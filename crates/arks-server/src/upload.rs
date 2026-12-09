@@ -1,6 +1,8 @@
 //! upload-pack service (fetch/clone path).
 
-use crate::advertise::{encode_http_advertisement, encode_pack_advertisement};
+use crate::advertise::{
+    encode_http_advertisement, encode_pack_advertisement, is_internal_arks_ref,
+};
 use crate::error::ServerError;
 use crate::walk::{ObjectFilter, collect_closure_filtered};
 use arks_config::ConfigSet;
@@ -68,7 +70,7 @@ pub fn upload_pack_result_with_nak(
 ) -> Result<Vec<u8>, ServerError> {
     let req = parse_upload_request(body)?;
     let mut wants = req.wants;
-    let filter = match req.filter {
+    let filter = match req.filter_spec {
         Some(spec) => {
             if !uploadpack_allow_filter(repo) {
                 return Err(ServerError::Protocol(
@@ -93,14 +95,16 @@ pub fn upload_pack_result_with_nak(
     // J-CLONE-LOCAL / bare clone: tips already live in objects/pack/*.pack.
     // Reuse the on-disk pack when no negotiation `have`s or shallow/filter
     // clauses apply instead of re-walking + zlib re-encoding undeltified.
-    if req.haves.is_empty() && !req.has_shallow_or_filter && filter.is_none() {
-        if let Some(pack) = try_reuse_on_disk_pack(repo, &wants)? {
-            return if want_sideband {
-                sideband_pack(&pack, include_nak)
-            } else {
-                raw_pack_result(&pack, include_nak)
-            };
-        }
+    if req.haves.is_empty()
+        && !req.has_shallow_or_filter
+        && filter.is_none()
+        && let Some(pack) = try_reuse_on_disk_pack(repo, &wants)?
+    {
+        return if want_sideband {
+            sideband_pack(&pack, include_nak)
+        } else {
+            raw_pack_result(&pack, include_nak)
+        };
     }
     let objects = match collect_objects_with_bitmap(
         repo,
@@ -203,6 +207,121 @@ pub(crate) fn encode_pack_streaming(
     Ok(streamed.writer)
 }
 
+/// Encode `objects` into a packfile with sliding-window `OBJ_OFS_DELTA` compression.
+///
+/// Deduplicates objects by OID, sorts by `(ObjectKind, payload.len() desc)` so larger
+/// bases precede smaller targets of the same type, and tries up to `WINDOW = 10` recent
+/// bases (max chain depth `50`). Falls back to a full object entry unless a delta saves
+/// at least half of the target's raw payload bytes.
+pub(crate) fn encode_pack_with_deltas(
+    format: ObjectFormat,
+    objects: &[arks_object::RawObject],
+) -> Result<Vec<u8>, ServerError> {
+    const WINDOW: usize = 10;
+    const MAX_DEPTH: usize = 50;
+    const MIN_DELTA_LEN: usize = 32;
+
+    if objects.is_empty() {
+        let writer = arks_pack::PackWriter::new(format, 0, None);
+        return Ok(writer.finish().pack);
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(objects.len());
+    let mut items: Vec<(Oid, usize)> = Vec::with_capacity(objects.len());
+    for (idx, obj) in objects.iter().enumerate() {
+        let oid = obj
+            .oid(format)
+            .map_err(|e| ServerError::Protocol(format!("object oid: {e}")))?;
+        if seen.insert(oid) {
+            items.push((oid, idx));
+        }
+    }
+
+    let kind_rank = |k: arks_object::ObjectKind| -> u8 {
+        match k {
+            arks_object::ObjectKind::Commit => 0,
+            arks_object::ObjectKind::Tree => 1,
+            arks_object::ObjectKind::Blob => 2,
+            arks_object::ObjectKind::Tag => 3,
+        }
+    };
+    items.sort_by(|a, b| {
+        let oa = &objects[a.1];
+        let ob = &objects[b.1];
+        kind_rank(oa.kind)
+            .cmp(&kind_rank(ob.kind))
+            .then_with(|| ob.payload.len().cmp(&oa.payload.len()))
+            .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+    });
+
+    let byte_hint: usize = items
+        .iter()
+        .map(|&(_, idx)| (objects[idx].payload.len() / 2).saturating_add(16))
+        .fold(64usize, usize::saturating_add);
+    let count = u32::try_from(items.len())
+        .map_err(|_| ServerError::Protocol("pack object count exceeds u32".into()))?;
+    let mut writer = arks_pack::PackWriter::with_capacity(format, count, None, byte_hint);
+
+    struct WindowBase<'a> {
+        oid: Oid,
+        depth: usize,
+        index: arks_pack::DeltaIndex<'a>,
+    }
+
+    let mut cur_kind: Option<arks_object::ObjectKind> = None;
+    let mut window: std::collections::VecDeque<WindowBase<'_>> =
+        std::collections::VecDeque::with_capacity(WINDOW);
+
+    for (oid, idx) in items {
+        let obj = &objects[idx];
+        if cur_kind != Some(obj.kind) {
+            cur_kind = Some(obj.kind);
+            window.clear();
+        }
+        let mut chosen_depth = 0usize;
+        let mut best: Option<(Oid, usize, Vec<u8>)> = None;
+        if obj.payload.len() >= MIN_DELTA_LEN {
+            let mut best_limit = obj.payload.len() / 2;
+            for base in &window {
+                if base.depth >= MAX_DEPTH {
+                    continue;
+                }
+                if let Some(delta) = base.index.create_delta(&obj.payload, best_limit)
+                    && delta.len() < best_limit
+                {
+                    best_limit = delta.len();
+                    best = Some((base.oid, base.depth + 1, delta));
+                }
+            }
+        }
+        if let Some((base_oid, depth, delta)) = best {
+            writer
+                .add_ofs_delta(oid, &base_oid, &delta)
+                .map_err(|e| ServerError::Protocol(format!("pack delta encode: {e}")))?;
+            chosen_depth = depth;
+        } else {
+            writer
+                .add_full(oid, obj.kind, &obj.payload)
+                .map_err(|e| ServerError::Protocol(format!("pack full encode: {e}")))?;
+        }
+        if chosen_depth < MAX_DEPTH
+            && obj.payload.len() >= MIN_DELTA_LEN
+            && let Some(index) = arks_pack::DeltaIndex::build(&obj.payload)
+        {
+            if window.len() == WINDOW {
+                window.pop_front();
+            }
+            window.push_back(WindowBase {
+                oid,
+                depth: chosen_depth,
+                index,
+            });
+        }
+    }
+
+    Ok(writer.finish().pack)
+}
+
 /// When every `want` is present in a single on-disk pack+idx, return that pack's
 /// bytes. Extra objects in the pack are fine (client did not request thin-pack).
 fn try_reuse_on_disk_pack(
@@ -252,15 +371,20 @@ fn list_refs_and_head(repo: &Repository) -> Result<RefsAndHead, ServerError> {
         .refs()
         .list_refs("refs/")
         .map_err(|e| ServerError::Msg(e.to_string()))?;
+    refs.retain(|(name, _)| !is_internal_arks_ref(name));
     refs.sort_by(|a, b| a.0.cmp(&b.0));
     let head = match repo.head_target() {
         Ok(RefTarget::Symbolic(t)) => {
-            if let Ok(oid) = repo.refs().resolve("HEAD") {
-                if !refs.iter().any(|(n, _)| n == "HEAD") {
+            if is_internal_arks_ref(&t) {
+                None
+            } else {
+                if let Ok(oid) = repo.refs().resolve("HEAD")
+                    && !refs.iter().any(|(n, _)| n == "HEAD")
+                {
                     refs.insert(0, ("HEAD".into(), oid));
                 }
+                Some(t)
             }
-            Some(t)
         }
         Ok(RefTarget::Direct(oid)) => {
             if !refs.iter().any(|(n, _)| n == "HEAD") {
@@ -277,7 +401,7 @@ struct UploadRequest {
     wants: Vec<Oid>,
     haves: Vec<Oid>,
     has_shallow_or_filter: bool,
-    filter: Option<String>,
+    filter_spec: Option<String>,
 }
 
 fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, ServerError> {
@@ -285,7 +409,7 @@ fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, ServerError> {
     let mut wants = Vec::new();
     let mut haves = Vec::new();
     let mut has_shallow_or_filter = false;
-    let mut filter = None;
+    let mut filter_spec = None;
     while offset < body.len() {
         let (packet, n) =
             decode_packet(&body[offset..]).map_err(|e| ServerError::Protocol(e.to_string()))?;
@@ -306,18 +430,18 @@ fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, ServerError> {
                     }
                 } else if let Some(rest) = text.strip_prefix("have ") {
                     let hex = rest.split_whitespace().next().unwrap_or("");
-                    if let Ok(oid) = Oid::from_hex(hex) {
-                        if !haves.contains(&oid) {
-                            haves.push(oid);
-                        }
+                    if let Ok(oid) = Oid::from_hex(hex)
+                        && !haves.contains(&oid)
+                    {
+                        haves.push(oid);
                     }
                 } else if let Some(spec) = text.strip_prefix("filter ") {
-                    if filter.is_some() {
+                    if filter_spec.is_some() {
                         return Err(ServerError::Protocol(
                             "multiple filter lines are not supported".into(),
                         ));
                     }
-                    filter = Some(spec.trim().to_string());
+                    filter_spec = Some(spec.trim().to_string());
                     has_shallow_or_filter = true;
                 } else if text.starts_with("shallow ") || text.starts_with("deepen") {
                     has_shallow_or_filter = true;
@@ -330,7 +454,7 @@ fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, ServerError> {
         wants,
         haves,
         has_shallow_or_filter,
-        filter,
+        filter_spec,
     })
 }
 
@@ -344,7 +468,10 @@ fn include_tags_for(repo: &Repository, wants: &mut Vec<Oid>) -> Result<(), Serve
         .list_refs("refs/tags/")
         .map_err(|e| ServerError::Msg(e.to_string()))?;
     let mut annotated: Vec<(Oid, Oid)> = Vec::new();
-    for (_, oid) in &tags {
+    for (name, oid) in &tags {
+        if is_internal_arks_ref(name) {
+            continue;
+        }
         if let Some(peeled) = peel_annotated(repo, oid)? {
             annotated.push((*oid, peeled));
         }
@@ -501,6 +628,122 @@ mod tests {
     use super::*;
     use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
     use tempfile::TempDir;
+
+    fn seed_repo_with_internal_refs() -> (TempDir, Repository, Oid) {
+        let dir = TempDir::new().unwrap();
+        let git = dir.path();
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+        std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let mut repo = Repository::open(git).unwrap();
+        let blob = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Blob, b"hello\n".to_vec()),
+            )
+            .unwrap();
+        let tree = Tree::new(vec![TreeEntry {
+            mode: TreeMode::File,
+            name: "a.txt".into(),
+            oid: blob,
+        }])
+        .unwrap();
+        let tree_oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+            )
+            .unwrap();
+        let sig = Signature {
+            name: "arks".into(),
+            email: "arks@example.invalid".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree: tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "init\n".into(),
+        };
+        let oid = repo
+            .store_mut()
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/heads/main", &oid, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/arks/keep/pin1", &oid, None)
+            .unwrap();
+        repo.refs_mut()
+            .update("refs/arks/fabric/alice/change1", &oid, None)
+            .unwrap();
+        (dir, repo, oid)
+    }
+
+    #[test]
+    fn upload_advertisements_hide_internal_arks_refs() {
+        let (_dir, repo, _oid) = seed_repo_with_internal_refs();
+        let http_ad = String::from_utf8_lossy(&upload_advertisement(&repo).unwrap()).into_owned();
+        assert!(http_ad.contains("refs/heads/main"), "{http_ad}");
+        assert!(!http_ad.contains("refs/arks/"), "{http_ad}");
+
+        let pack_ad =
+            String::from_utf8_lossy(&upload_pack_advertisement(&repo).unwrap()).into_owned();
+        assert!(pack_ad.contains("refs/heads/main"), "{pack_ad}");
+        assert!(!pack_ad.contains("refs/arks/"), "{pack_ad}");
+        assert!(
+            !pack_ad.contains(" filter"),
+            "filter cap must stay disabled by default: {pack_ad}"
+        );
+    }
+
+    #[test]
+    fn upload_pack_honors_allow_filter_and_fails_closed_when_disabled() {
+        let (dir, repo, oid) = seed_repo_with_internal_refs();
+
+        let mut req = encode_text_line(&format!("want {} filter", oid.to_hex())).unwrap();
+        req.extend(encode_text_line("filter blob:none").unwrap());
+        req.extend(encode_packet(&Packet::Flush).unwrap());
+        req.extend(encode_text_line("done").unwrap());
+
+        // Disabled by default -> fail closed.
+        assert!(upload_pack_result(&repo, &req).is_err());
+
+        // Enable uploadpack.allowFilter = true -> advertise filter and omit blobs.
+        std::fs::write(
+            dir.path().join("config"),
+            "[uploadpack]\n\tallowFilter = true\n",
+        )
+        .unwrap();
+        let ad = String::from_utf8_lossy(&upload_advertisement(&repo).unwrap()).into_owned();
+        assert!(ad.contains("filter"), "missing filter cap: {ad}");
+
+        let resp = upload_pack_result(&repo, &req).unwrap();
+        // Raw pack follows "0008NAK\n".
+        let pack_start = resp.windows(4).position(|w| w == b"PACK").unwrap();
+        let decoded =
+            arks_pack::DecodedPack::decode(&resp[pack_start..], ObjectFormat::Sha1).unwrap();
+        assert_eq!(
+            decoded.objects.len(),
+            2,
+            "blob:none must omit blob (commit + tree)"
+        );
+        assert!(
+            decoded
+                .objects
+                .iter()
+                .all(|o| o.object.kind != ObjectKind::Blob)
+        );
+    }
 
     fn encode_ewah_simple(bits: &[usize]) -> Vec<u8> {
         let bit_size = bits.iter().max().map_or(0, |m| m + 1);
@@ -726,92 +969,33 @@ mod tests {
     }
 
     #[test]
-    fn upload_pack_honors_allow_filter_and_fails_closed_when_disabled() {
-        let dir = TempDir::new().unwrap();
-        let git = dir.path();
-        std::fs::create_dir_all(git.join("objects")).unwrap();
-        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
-        std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
-        let mut repo = Repository::open(git).unwrap();
-        let blob = RawObject::new(ObjectKind::Blob, b"hello filter\n".to_vec());
-        let blob_oid = repo.store_mut().put(ObjectFormat::Sha1, &blob).unwrap();
-        let tree = Tree::new(vec![TreeEntry {
-            mode: TreeMode::File,
-            name: "hello.txt".into(),
-            oid: blob_oid,
-        }])
-        .unwrap();
-        let tree_oid = repo
-            .store_mut()
-            .put(
-                ObjectFormat::Sha1,
-                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
-            )
-            .unwrap();
-        let sig = Signature {
-            name: "arks".into(),
-            email: "arks@example.com".into(),
-            timestamp: 1_700_000_000,
-            timezone: "+0000".into(),
-        };
-        let commit = Commit {
-            tree: tree_oid,
-            parents: Vec::new(),
-            author: sig.clone(),
-            committer: sig,
-            gpgsig: None,
-            message: "seed\n".into(),
-        };
-        let oid = repo
-            .store_mut()
-            .put(
-                ObjectFormat::Sha1,
-                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
-            )
-            .unwrap();
-        repo.refs_mut()
-            .update("refs/heads/main", &oid, None)
-            .unwrap();
-
-        let pack_ad =
-            String::from_utf8_lossy(&upload_pack_advertisement(&repo).unwrap()).into_owned();
+    fn encode_pack_with_deltas_shrinks_similar_blobs_and_decodes_losslessly() {
+        let mut base = Vec::with_capacity(8192);
+        for i in 0..512u32 {
+            base.extend_from_slice(&format!("line-{i:04}: arks delta pack payload\n").into_bytes());
+        }
+        let mut modified = base.clone();
+        modified.extend_from_slice(b"tail-extra-bytes-delta-target\n");
+        let objs = vec![
+            arks_object::RawObject::new(arks_object::ObjectKind::Blob, base.clone()),
+            arks_object::RawObject::new(arks_object::ObjectKind::Blob, modified.clone()),
+        ];
+        let raw_pack = encode_pack_streaming(ObjectFormat::Sha1, &objs).unwrap();
+        let delta_pack = encode_pack_with_deltas(ObjectFormat::Sha1, &objs).unwrap();
         assert!(
-            !pack_ad.contains(" filter"),
-            "filter cap must stay disabled by default: {pack_ad}"
+            delta_pack.len() < raw_pack.len(),
+            "expected delta pack ({}) < undeltified pack ({})",
+            delta_pack.len(),
+            raw_pack.len()
         );
-
-        let mut req = encode_text_line(&format!("want {} filter", oid.to_hex())).unwrap();
-        req.extend(encode_text_line("filter blob:none").unwrap());
-        req.extend(encode_packet(&Packet::Flush).unwrap());
-        req.extend(encode_text_line("done").unwrap());
-
-        // Disabled by default -> fail closed.
-        assert!(upload_pack_result(&repo, &req).is_err());
-
-        // Enable uploadpack.allowFilter = true -> advertise filter and omit blobs.
-        std::fs::write(
-            dir.path().join("config"),
-            "[uploadpack]\n\tallowFilter = true\n",
-        )
-        .unwrap();
-        let ad = String::from_utf8_lossy(&upload_advertisement(&repo).unwrap()).into_owned();
-        assert!(ad.contains("filter"), "missing filter cap: {ad}");
-
-        let resp = upload_pack_result(&repo, &req).unwrap();
-        // Raw pack follows "0008NAK\n".
-        let pack_start = resp.windows(4).position(|w| w == b"PACK").unwrap();
-        let decoded =
-            arks_pack::DecodedPack::decode(&resp[pack_start..], ObjectFormat::Sha1).unwrap();
-        assert_eq!(
-            decoded.objects.len(),
-            2,
-            "blob:none must omit blob (commit + tree)"
-        );
-        assert!(
-            decoded
-                .objects
-                .iter()
-                .all(|o| o.object.kind != ObjectKind::Blob)
-        );
+        let decoded = arks_pack::DecodedPack::decode(&delta_pack, ObjectFormat::Sha1).unwrap();
+        assert_eq!(decoded.objects.len(), 2);
+        let payloads: Vec<Vec<u8>> = decoded
+            .objects
+            .into_iter()
+            .map(|o| o.object.payload)
+            .collect();
+        assert!(payloads.contains(&base));
+        assert!(payloads.contains(&modified));
     }
 }

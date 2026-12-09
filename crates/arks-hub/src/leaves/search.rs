@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use std::io::Write;
 
 pub(crate) const HELP: &str = "\
-arks search — search the arks forge (gh-symmetric argv; host-tested Partial)
+arks search — search the arks forge (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks search {issues|prs|repos|code|commits} [<query>] [flags]

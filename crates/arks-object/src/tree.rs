@@ -242,6 +242,7 @@ fn parse_mode_bytes(bytes: &[u8]) -> Result<TreeMode, ObjectError> {
 }
 
 fn validate_entries(entries: &[TreeEntry]) -> Result<(), ObjectError> {
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
     for e in entries {
         if e.name.is_empty() {
             return Err(ObjectError::BadTreeEntry("empty name".into()));
@@ -252,6 +253,12 @@ fn validate_entries(entries: &[TreeEntry]) -> Result<(), ObjectError> {
         if e.name == "." || e.name == ".." || e.name.eq_ignore_ascii_case(".git") {
             return Err(ObjectError::BadTreeEntry(format!(
                 "forbidden name {}",
+                e.name
+            )));
+        }
+        if !seen.insert(e.name.as_str()) {
+            return Err(ObjectError::BadTreeEntry(format!(
+                "duplicate entry {}",
                 e.name
             )));
         }
@@ -363,5 +370,64 @@ mod tests {
             obj.oid(ObjectFormat::Sha1).unwrap().to_hex(),
             "68aba62e560c0ebc3396e8ae9335232cd93a3f60"
         );
+    }
+
+    #[test]
+    fn reject_duplicate_entry_names_same_mode() {
+        let res = Tree::new(vec![
+            TreeEntry {
+                mode: TreeMode::File,
+                name: "dup.txt".into(),
+                oid: oid(1),
+            },
+            TreeEntry {
+                mode: TreeMode::File,
+                name: "dup.txt".into(),
+                oid: oid(2),
+            },
+        ]);
+        assert!(matches!(
+            res,
+            Err(ObjectError::BadTreeEntry(msg)) if msg.contains("duplicate entry dup.txt")
+        ));
+    }
+
+    #[test]
+    fn reject_duplicate_file_and_dir_with_intervening_entry() {
+        // After tree sort: "foo" (file) < "foo-bar" (file) < "foo" (dir).
+        let res = Tree::new(vec![
+            TreeEntry {
+                mode: TreeMode::File,
+                name: "foo".into(),
+                oid: oid(1),
+            },
+            TreeEntry {
+                mode: TreeMode::File,
+                name: "foo-bar".into(),
+                oid: oid(2),
+            },
+            TreeEntry {
+                mode: TreeMode::Tree,
+                name: "foo".into(),
+                oid: oid(3),
+            },
+        ]);
+        assert!(matches!(
+            res,
+            Err(ObjectError::BadTreeEntry(msg)) if msg.contains("duplicate entry foo")
+        ));
+    }
+
+    #[test]
+    fn reject_duplicate_entry_on_decode() {
+        let mut raw = Vec::new();
+        for n in [1u8, 2u8] {
+            raw.extend_from_slice(b"100644 same.txt\0");
+            raw.extend_from_slice(oid(n).as_bytes());
+        }
+        assert!(matches!(
+            Tree::decode(&raw, OidKind::Sha1),
+            Err(ObjectError::BadTreeEntry(msg)) if msg.contains("duplicate entry same.txt")
+        ));
     }
 }

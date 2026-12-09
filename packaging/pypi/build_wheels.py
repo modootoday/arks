@@ -74,6 +74,34 @@ def read_workspace_version() -> str:
     return match.group(1)
 
 
+_SEMVER_PRE_RE = re.compile(
+    r"^(?P<core>\d+\.\d+\.\d+)-(?P<label>alpha|a|beta|b|rc|dev)\.?((?P<num>\d+))?$",
+    re.IGNORECASE,
+)
+
+
+def normalize_pep440_version(version: str) -> str:
+    """Convert SemVer release/prerelease strings (e.g. 2.0.0-rc.1) to PEP 440 (2.0.0rc1)."""
+    cleaned = version.strip().lstrip("vV")
+    match = _SEMVER_PRE_RE.match(cleaned)
+    if not match:
+        if "-" in cleaned:
+            raise SystemExit(
+                f"FAIL: unsupported SemVer prerelease '{version}' for PEP 440 wheel version"
+            )
+        return cleaned
+    core = match.group("core")
+    label = match.group("label").lower()
+    num = match.group("num") or "0"
+    if label in ("alpha", "a"):
+        return f"{core}a{num}"
+    if label in ("beta", "b"):
+        return f"{core}b{num}"
+    if label == "rc":
+        return f"{core}rc{num}"
+    return f"{core}.dev{num}"
+
+
 def extract_binary_from_archive(archive_path: Path, bin_name: str) -> bytes:
     if archive_path.suffix == ".zip":
         with zipfile.ZipFile(archive_path, "r") as zf:
@@ -137,6 +165,7 @@ def build_wheel(
     readme_text: str,
     license_files: dict[str, bytes],
 ) -> Path:
+    version = normalize_pep440_version(version)
     spec = TARGET_SPECS[target]
     wheel_tag = spec["wheel_tag"]
     bin_name = spec["bin_name"]

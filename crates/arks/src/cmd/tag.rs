@@ -113,10 +113,11 @@ pub fn cmd_tag(args: &[String]) -> CliResult<()> {
     let ignore_case = p.on("ignore-case");
     let column = crate::cmd::branch_cmd::column_mode(&p)?;
     if list || lines.is_some() || positional.is_empty() {
-        if let Some(f) = &format {
-            if f.is_empty() && p.on("omit-empty") {
-                return Ok(());
-            }
+        if let Some(f) = &format
+            && f.is_empty()
+            && p.on("omit-empty")
+        {
+            return Ok(());
         }
         if format.is_some() || sorted {
             let f = format.unwrap_or_else(|| "%(refname:strip=2)".to_string());
@@ -224,10 +225,10 @@ pub fn cmd_tag(args: &[String]) -> CliResult<()> {
     } else {
         repo.refs_mut().update(&full, &target, old.as_ref())?;
     }
-    if p.on("create-reflog") {
-        if let Ok(new) = repo.refs().resolve(&full) {
-            let _ = crate::reflog::append_reflog(&repo, &full, old.as_ref(), &new, "tag: tagging");
-        }
+    if p.on("create-reflog")
+        && let Ok(new) = repo.refs().resolve(&full)
+    {
+        let _ = crate::reflog::append_reflog(&repo, &full, old.as_ref(), &new, "tag: tagging");
     }
     // git-tag -f reports a replaced tag on stdout.
     if let Some(prev) = old

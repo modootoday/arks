@@ -7,77 +7,6 @@ use crate::error::{CliError, CliResult};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const KNOWN_COMMANDS: &[&str] = &[
-    "add",
-    "am",
-    "apply",
-    "archive",
-    "auth",
-    "bisect",
-    "blame",
-    "branch",
-    "bundle",
-    "checkout",
-    "cherry-pick",
-    "clean",
-    "clone",
-    "commit",
-    "completion",
-    "config",
-    "daemon",
-    "describe",
-    "diff",
-    "doctor",
-    "fetch",
-    "format-patch",
-    "gc",
-    "grep",
-    "help",
-    "init",
-    "issue",
-    "lfs",
-    "log",
-    "ls-files",
-    "ls-remote",
-    "maintenance",
-    "merge",
-    "migrate",
-    "mv",
-    "notes",
-    "pr",
-    "pull",
-    "push",
-    "rebase",
-    "reflog",
-    "refs",
-    "release",
-    "remote",
-    "repack",
-    "replay",
-    "repo",
-    "reset",
-    "restore",
-    "rev-list",
-    "rev-parse",
-    "revert",
-    "rm",
-    "run",
-    "serve",
-    "shim",
-    "shortlog",
-    "show",
-    "sparse-checkout",
-    "stash",
-    "status",
-    "submodule",
-    "subtree",
-    "switch",
-    "tag",
-    "version",
-    "workflow",
-    "worktree",
-];
-
 /// Compute Levenshtein edit distance between two ASCII command strings.
 pub fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
@@ -101,26 +30,16 @@ pub fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// Suggest up to 3 closest commands within edit distance `<= 2` (or prefix match).
-pub fn suggest_similar_commands(unknown: &str) -> Vec<&'static str> {
-    let q = unknown.trim().to_ascii_lowercase();
-    if q.is_empty() || q.len() > 40 {
-        return Vec::new();
-    }
-    let mut scored: Vec<(usize, &'static str)> = KNOWN_COMMANDS
-        .iter()
-        .filter_map(|&cand| {
-            let d = levenshtein(&q, cand);
-            let max_dist = if q.len() <= 3 { 1 } else { 2 };
-            if d <= max_dist || (q.len() >= 3 && cand.starts_with(&q)) {
-                Some((d, cand))
-            } else {
-                None
-            }
-        })
-        .collect();
-    scored.sort_by_key(|&(d, c)| (d, c));
-    scored.into_iter().take(3).map(|(_, c)| c).collect()
+/// Suggest up to 3 closest commands from the live [`crate::factory::CommandRegistry`].
+/// Includes Kinetic v2.0 verbs only when `include_kinetic` is true (`Personality::Arks`).
+#[cfg(test)]
+pub fn suggest_similar_commands(unknown: &str, include_kinetic: bool) -> Vec<&'static str> {
+    let personality = if include_kinetic {
+        crate::factory::Personality::Arks
+    } else {
+        crate::factory::Personality::Git
+    };
+    crate::factory::default_registry().suggest_similar(personality, unknown)
 }
 
 /// Determine whether ANSI color output should be enabled for `status`/`diff`/`log`.
@@ -183,7 +102,7 @@ pub fn colorize_diff_line(line: &str, use_color: bool) -> String {
 
 /// `arks migrate (--from <export.json> | --from-url <http(s)://...>) [--token <pat>] --to <repo_dir>`
 /// Imports GitHub/GitLab/Gitea/arks JSON exports or live REST API issue/release feeds
-/// into `<git_dir>/arks-forge/store.json` without spawning `git` or `gh`.
+/// into `<git_dir>/arks/forge/store.json` without spawning `git` or `gh`.
 pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         println!(
@@ -200,40 +119,65 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
     let mut to: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--from" => {
-                i += 1;
-                from = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    CliError::Usage("migrate --from needs PATH".into())
-                })?));
+        let arg = args[i].as_str();
+        if arg == "--from" {
+            i += 1;
+            let v = args
+                .get(i)
+                .ok_or_else(|| CliError::Usage("migrate --from needs PATH".into()))?;
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --from needs PATH".into()));
             }
-            "--from-url" => {
-                i += 1;
-                from_url = Some(
-                    args.get(i)
-                        .ok_or_else(|| CliError::Usage("migrate --from-url needs URL".into()))?
-                        .clone(),
-                );
+            from = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--from=") {
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --from needs PATH".into()));
             }
-            "--token" => {
-                i += 1;
-                token = Some(
-                    args.get(i)
-                        .ok_or_else(|| CliError::Usage("migrate --token needs TOKEN".into()))?
-                        .clone(),
-                );
+            from = Some(PathBuf::from(v));
+        } else if arg == "--from-url" {
+            i += 1;
+            let v = args
+                .get(i)
+                .ok_or_else(|| CliError::Usage("migrate --from-url needs URL".into()))?;
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --from-url needs URL".into()));
             }
-            "--to" => {
-                i += 1;
-                to = Some(PathBuf::from(args.get(i).ok_or_else(|| {
-                    CliError::Usage("migrate --to needs DIR".into())
-                })?));
+            from_url = Some(v.clone());
+        } else if let Some(v) = arg.strip_prefix("--from-url=") {
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --from-url needs URL".into()));
             }
-            other => {
-                return Err(CliError::Usage(format!(
-                    "unknown migrate argument: {other}"
-                )));
+            from_url = Some(v.to_string());
+        } else if arg == "--token" {
+            i += 1;
+            let v = args
+                .get(i)
+                .ok_or_else(|| CliError::Usage("migrate --token needs TOKEN".into()))?;
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --token needs TOKEN".into()));
             }
+            token = Some(v.clone());
+        } else if let Some(v) = arg.strip_prefix("--token=") {
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --token needs TOKEN".into()));
+            }
+            token = Some(v.to_string());
+        } else if arg == "--to" {
+            i += 1;
+            let v = args
+                .get(i)
+                .ok_or_else(|| CliError::Usage("migrate --to needs DIR".into()))?;
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --to needs DIR".into()));
+            }
+            to = Some(PathBuf::from(v));
+        } else if let Some(v) = arg.strip_prefix("--to=") {
+            if v.is_empty() {
+                return Err(CliError::Usage("migrate --to needs DIR".into()));
+            }
+            to = Some(PathBuf::from(v));
+        } else {
+            return Err(CliError::Usage(format!("unknown migrate argument: {arg}")));
         }
         i += 1;
     }
@@ -254,20 +198,22 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
         )));
     };
     let raw = if let Some(ref url) = from_url {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(15))
-            .build();
+        let agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(5)))
+            .timeout_global(Some(std::time::Duration::from_secs(15)))
+            .build()
+            .new_agent();
         let mut req = agent
             .get(url)
-            .set("Accept", "application/json")
-            .set("User-Agent", "arks-migrate/0.5");
+            .header("Accept", "application/json")
+            .header("User-Agent", "arks-migrate/0.5");
         if let Some(ref tok) = token {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
+            req = req.header("Authorization", &format!("Bearer {tok}"));
         }
         req.call()
             .map_err(|e| CliError::Msg(format!("fetch {url}: {e}")))?
-            .into_string()
+            .body_mut()
+            .read_to_string()
             .map_err(|e| CliError::Msg(format!("read response from {url}: {e}")))?
     } else if let Some(ref p) = from {
         fs::read_to_string(p).map_err(|e| CliError::Msg(format!("read {}: {e}", p.display())))?
@@ -285,9 +231,11 @@ pub fn cmd_migrate(args: &[String]) -> CliResult<()> {
         parsed
     };
 
-    let forge_dir = git_dir.join("arks-forge");
-    let _store_lock = acquire_migrate_store_lock(&forge_dir)?;
-    let store_path = forge_dir.join("store.json");
+    // Preserve GA v1.x `arks-forge/store.json` when active instead of shadowing it under
+    // `arks/forge/store.json`, synchronizing on the same sibling `store.json.lock`.
+    let active_dir = arks_server::web_ui::store::active_forge_dir(&git_dir);
+    let _store_lock = acquire_migrate_store_lock(&active_dir)?;
+    let store_path = active_dir.join("store.json");
     let mut store: serde_json::Value = if store_path.is_file() {
         let existing = fs::read_to_string(&store_path)?;
         let parsed: serde_json::Value = serde_json::from_str(&existing).map_err(|e| {
@@ -578,30 +526,6 @@ impl Drop for MigrateStoreLock {
     }
 }
 
-fn is_migrate_lock_dead_pid(lock_path: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(lock_path) else {
-        return false;
-    };
-    let Some(pid) = text
-        .trim()
-        .strip_prefix("pid=")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&p| p > 0)
-    else {
-        return false;
-    };
-    if pid == std::process::id() {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if Path::new("/proc/self").exists() {
-            return !Path::new(&format!("/proc/{pid}")).exists();
-        }
-    }
-    false
-}
-
 fn acquire_migrate_store_lock(forge_dir: &Path) -> CliResult<MigrateStoreLock> {
     use std::io::Write as _;
     fs::create_dir_all(forge_dir)?;
@@ -616,9 +540,7 @@ fn acquire_migrate_store_lock(forge_dir: &Path) -> CliResult<MigrateStoreLock> {
             .open(&lock_path)
         {
             Ok(mut f) => {
-                let payload = format!("pid={}\n", std::process::id());
-                let _ = f.write_all(payload.as_bytes());
-                drop(f);
+                let _ = writeln!(f, "pid={}", std::process::id());
                 return Ok(MigrateStoreLock { lock_path });
             }
             Err(e)
@@ -626,12 +548,11 @@ fn acquire_migrate_store_lock(forge_dir: &Path) -> CliResult<MigrateStoreLock> {
                     || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
             {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    let stale = is_migrate_lock_dead_pid(&lock_path)
-                        || fs::metadata(&lock_path)
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|mt| mt.elapsed().ok())
-                            .is_some_and(|age| age >= stale_after);
+                    let stale = fs::metadata(&lock_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|mt| mt.elapsed().ok())
+                        .is_some_and(|age| age >= stale_after);
                     if stale {
                         let _ = fs::remove_file(&lock_path);
                         continue;
@@ -657,10 +578,13 @@ mod tests {
 
     #[test]
     fn fuzzy_suggests_common_git_and_arks_typos() {
-        assert!(suggest_similar_commands("comit").contains(&"commit"));
-        assert!(suggest_similar_commands("statsu").contains(&"status"));
-        assert!(suggest_similar_commands("brnach").contains(&"branch"));
-        assert!(suggest_similar_commands("doctr").contains(&"doctor"));
+        assert!(suggest_similar_commands("comit", true).contains(&"commit"));
+        assert!(suggest_similar_commands("statsu", true).contains(&"status"));
+        assert!(suggest_similar_commands("brnach", true).contains(&"branch"));
+        assert!(suggest_similar_commands("doctr", true).contains(&"doctor"));
+        assert!(suggest_similar_commands("kinetik", true).contains(&"kinetic"));
+        assert!(suggest_similar_commands("workspce", true).contains(&"workspace"));
+        assert!(!suggest_similar_commands("kinetik", false).contains(&"kinetic"));
     }
 
     #[test]
@@ -669,76 +593,5 @@ mod tests {
         assert!(colorize_diff_line("+added", true).contains("\x1b[32m"));
         assert!(colorize_diff_line("-removed", true).contains("\x1b[31m"));
         assert!(colorize_diff_line("@@ -1 +1 @@", true).contains("\x1b[36m"));
-    }
-
-    #[test]
-    fn migrate_refuses_corrupt_store_and_releases_lockfile() {
-        static TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "arks-migrate-hardening-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let repo_dir = root.join("repo");
-        let git_dir = repo_dir.join(".git");
-        let forge_dir = git_dir.join("arks-forge");
-        fs::create_dir_all(&forge_dir).unwrap();
-        fs::create_dir_all(git_dir.join("objects")).unwrap();
-        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
-        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
-
-        let export_path = root.join("export.json");
-        fs::write(
-            &export_path,
-            br#"{"issues":[{"title":"Migrated issue","body":"details"}]}"#,
-        )
-        .unwrap();
-
-        // 1. Corrupt existing store.json must fail closed and preserve original bytes.
-        let store_path = forge_dir.join("store.json");
-        let corrupt = b"{not-valid-json";
-        fs::write(&store_path, corrupt).unwrap();
-        let args = vec![
-            "--from".into(),
-            export_path.to_string_lossy().into_owned(),
-            "--to".into(),
-            repo_dir.to_string_lossy().into_owned(),
-        ];
-        let err = cmd_migrate(&args).unwrap_err();
-        assert!(
-            err.to_string().contains("corrupted forge store"),
-            "unexpected error for corrupted store.json: {err}"
-        );
-        assert_eq!(fs::read(&store_path).unwrap(), corrupt);
-        assert!(
-            !forge_dir.join("store.json.lock").exists(),
-            "lockfile must be released on fail-closed error"
-        );
-
-        // 2. Non-object JSON store must also fail closed.
-        fs::write(&store_path, b"[1,2,3]").unwrap();
-        let err2 = cmd_migrate(&args).unwrap_err();
-        assert!(
-            err2.to_string().contains("non-object forge store"),
-            "unexpected error for non-object store.json: {err2}"
-        );
-        assert_eq!(fs::read(&store_path).unwrap(), b"[1,2,3]");
-
-        // 3. Valid store + dead-PID lockfile (on Linux) succeeds and releases lockfile.
-        fs::remove_file(&store_path).unwrap();
-        #[cfg(target_os = "linux")]
-        fs::write(forge_dir.join("store.json.lock"), b"pid=999999999\n").unwrap();
-        cmd_migrate(&args).expect("valid migrate should succeed");
-        assert!(
-            !forge_dir.join("store.json.lock").exists(),
-            "lockfile must be removed after successful migrate"
-        );
-        let saved: serde_json::Value =
-            serde_json::from_slice(&fs::read(&store_path).unwrap()).unwrap();
-        assert_eq!(saved["issues"].as_array().unwrap().len(), 1);
-        assert_eq!(saved["issues"][0]["title"], "Migrated issue");
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

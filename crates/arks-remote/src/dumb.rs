@@ -21,7 +21,7 @@ use crate::url::join_url;
 use arks_object::{
     Commit, ObjectKind, RawObject, Tree, TreeMode, loose_rel_path, zlib_compress, zlib_decompress,
 };
-use arks_oid::{Oid, OidKind};
+use arks_oid::Oid;
 use arks_repo::{Repository, ancestor_set};
 use arks_store::ObjectStore;
 use std::collections::HashSet;
@@ -94,19 +94,36 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
     }
 
     crate::advertise::ensure_remote_object_format(repo, ad)?;
+    let (head_branch, head_oid) = head_from_dumb(transport, url, ad)?;
+
+    // Demand-fetch (`want_oids`) fetches only the requested object closure into the
+    // local ODB without rewriting `refs/remotes/*` tracking refs.
+    if let Some(oids) = &opts.want_oids {
+        if !oids.is_empty() {
+            download_packs(transport, repo, url)?;
+            for tip in oids {
+                ensure_object_closure(transport, repo, url, tip)?;
+            }
+        }
+        return Ok(FetchOutcome {
+            updated: Vec::new(),
+            head_branch,
+            head_oid,
+        });
+    }
+
     download_packs(transport, repo, url)?;
 
-    let (head_branch, head_oid) = head_from_dumb(transport, url, ad)?;
     let mut wants: Vec<Oid> = Vec::new();
     for r in &ad.refs {
         if r.name.starts_with("refs/heads/") && !wants.contains(&r.oid) {
             wants.push(r.oid);
         }
     }
-    if wants.is_empty() {
-        if let Some(oid) = head_oid {
-            wants.push(oid);
-        }
+    if wants.is_empty()
+        && let Some(oid) = head_oid
+    {
+        wants.push(oid);
     }
 
     for tip in &wants {
@@ -126,19 +143,19 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
             }
         }
     }
-    if let Some(branch) = &head_branch {
-        if let Some(rest) = branch.strip_prefix("refs/heads/") {
-            let tracking = format!("refs/remotes/{remote_name}/{rest}");
-            let sym = format!("refs/remotes/{remote_name}/HEAD");
-            if let Some(oid) = head_oid {
-                repo.refs_mut()
-                    .update(&tracking, &oid, None)
-                    .map_err(|e| RemoteError::Msg(e.to_string()))?;
-            }
+    if let Some(branch) = &head_branch
+        && let Some(rest) = branch.strip_prefix("refs/heads/")
+    {
+        let tracking = format!("refs/remotes/{remote_name}/{rest}");
+        let sym = format!("refs/remotes/{remote_name}/HEAD");
+        if let Some(oid) = head_oid {
             repo.refs_mut()
-                .set_symbolic(&sym, &tracking)
+                .update(&tracking, &oid, None)
                 .map_err(|e| RemoteError::Msg(e.to_string()))?;
         }
+        repo.refs_mut()
+            .set_symbolic(&sym, &tracking)
+            .map_err(|e| RemoteError::Msg(e.to_string()))?;
     }
 
     Ok(FetchOutcome {
@@ -159,19 +176,17 @@ fn head_from_dumb<T: Transport>(
         url: head_url,
         headers: Vec::new(),
         body: Vec::new(),
-    }) {
-        if resp.status == 200 {
-            if let Ok(text) = std::str::from_utf8(&resp.body) {
-                let text = text.trim();
-                if let Some(target) = text.strip_prefix("ref: ") {
-                    let name = target.trim().to_string();
-                    let oid = ad.refs.iter().find(|r| r.name == name).map(|r| r.oid);
-                    return Ok((Some(name), oid));
-                }
-                if let Ok(oid) = Oid::from_hex(text) {
-                    return Ok((None, Some(oid)));
-                }
-            }
+    }) && resp.status == 200
+        && let Ok(text) = std::str::from_utf8(&resp.body)
+    {
+        let text = text.trim();
+        if let Some(target) = text.strip_prefix("ref: ") {
+            let name = target.trim().to_string();
+            let oid = ad.refs.iter().find(|r| r.name == name).map(|r| r.oid);
+            return Ok((Some(name), oid));
+        }
+        if let Ok(oid) = Oid::from_hex(text) {
+            return Ok((None, Some(oid)));
         }
     }
     if let Some(r) = ad.refs.iter().find(|r| r.name.starts_with("refs/heads/")) {
@@ -186,12 +201,16 @@ fn download_packs<T: Transport>(
     url: &str,
 ) -> Result<(), RemoteError> {
     let packs_url = join_url(url, "objects/info/packs");
-    let resp = transport.exchange(&HttpRequest {
+    let resp = match transport.exchange(&HttpRequest {
         method: "GET".into(),
         url: packs_url,
         headers: Vec::new(),
         body: Vec::new(),
-    })?;
+    }) {
+        Ok(r) => r,
+        Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => return Ok(()),
+        Err(e) => return Err(e),
+    };
     if resp.status == 404 {
         return Ok(());
     }
@@ -248,7 +267,7 @@ fn ensure_object_closure<T: Transport>(
                 frontier.extend(c.parents);
             }
             ObjectKind::Tree => {
-                let t = Tree::decode(&obj.payload, OidKind::Sha1)
+                let t = Tree::decode(&obj.payload, repo.oid_kind())
                     .map_err(|e| RemoteError::Msg(e.to_string()))?;
                 for e in t.entries {
                     if e.mode == TreeMode::Gitlink {
@@ -257,7 +276,15 @@ fn ensure_object_closure<T: Transport>(
                     frontier.push(e.oid);
                 }
             }
-            ObjectKind::Tag | ObjectKind::Blob => {}
+            ObjectKind::Tag => {
+                if let Ok(text) = std::str::from_utf8(&obj.payload)
+                    && let Some(hex) = text.lines().next().and_then(|l| l.strip_prefix("object "))
+                    && let Ok(target) = Oid::from_hex(hex.trim())
+                {
+                    frontier.push(target);
+                }
+            }
+            ObjectKind::Blob => {}
         }
     }
     Ok(())
@@ -684,6 +711,23 @@ fn dav_unlock<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch::fetch_with;
+    use crate::mock::MemoryPeer;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    fn init_empty_repo(root: &Path) -> Repository {
+        let git = root.join(".git");
+        std::fs::create_dir_all(git.join("objects")).unwrap();
+        std::fs::create_dir_all(git.join("refs").join("heads")).unwrap();
+        std::fs::write(git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            git.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        Repository::open(&git).unwrap()
+    }
 
     #[test]
     fn parse_dumb_refs_tab_separated() {
@@ -700,5 +744,85 @@ a3c2e2402b99163d1d59756e5f207ae21cccba4c\trefs/tags/v1.0^{}\n";
             Some("application/x-git-upload-pack-advertisement"),
             body
         ));
+    }
+
+    #[test]
+    fn dumb_fetch_want_oids_fetches_exact_closure_without_overwriting_tracking_refs() {
+        let mut peer = MemoryPeer::new();
+        peer.prefer_dumb = true;
+        // Seed notes ref first, then main branch so HEAD points to refs/heads/main.
+        let notes_oid = peer
+            .seed_file(
+                "refs/notes/arks/meta",
+                "note-entry",
+                b"{\"schema\":1}\n",
+                "portable note",
+            )
+            .unwrap();
+        let main_oid = peer
+            .seed_file("refs/heads/main", "README.md", b"main branch\n", "main")
+            .unwrap();
+        assert_ne!(notes_oid, main_oid);
+
+        // Case 1: Existing tracking ref must NOT be overwritten during want_oids demand fetch.
+        let tmp = TempDir::new().unwrap();
+        let mut repo = init_empty_repo(tmp.path());
+        let prior_tracking = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
+        repo.refs_mut()
+            .update("refs/remotes/origin/main", &prior_tracking, None)
+            .unwrap();
+
+        let outcome = fetch_with(
+            &mut peer,
+            &mut repo,
+            "http://memory.test/repo.git",
+            "origin",
+            &FetchOptions {
+                want_oids: Some(vec![notes_oid]),
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            outcome.updated.is_empty(),
+            "want_oids demand fetch must not report ref updates"
+        );
+        // Full closure (commit -> tree -> blob) of notes_oid is present in local ODB.
+        let notes_obj = repo.get_object(&notes_oid).unwrap();
+        assert_eq!(notes_obj.kind, ObjectKind::Commit);
+        let notes_commit = Commit::decode(&notes_obj.payload).unwrap();
+        let tree_obj = repo.get_object(&notes_commit.tree).unwrap();
+        assert_eq!(tree_obj.kind, ObjectKind::Tree);
+        let tree = Tree::decode(&tree_obj.payload, repo.oid_kind()).unwrap();
+        assert_eq!(tree.entries.len(), 1);
+        let blob_obj = repo.get_object(&tree.entries[0].oid).unwrap();
+        assert_eq!(blob_obj.payload, b"{\"schema\":1}\n");
+
+        // Unrequested branch commit must NOT be fetched and existing tracking ref stays intact.
+        assert!(!repo.store().exists(&main_oid).unwrap());
+        assert_eq!(
+            repo.refs().resolve("refs/remotes/origin/main").unwrap(),
+            prior_tracking
+        );
+        assert!(repo.refs().read("refs/remotes/origin/HEAD").is_err());
+
+        // Case 2: Empty want_oids returns cleanly without creating tracking refs.
+        let tmp2 = TempDir::new().unwrap();
+        let mut repo2 = init_empty_repo(tmp2.path());
+        let empty_outcome = fetch_with(
+            &mut peer,
+            &mut repo2,
+            "http://memory.test/repo.git",
+            "origin",
+            &FetchOptions {
+                want_oids: Some(Vec::new()),
+                ..FetchOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(empty_outcome.updated.is_empty());
+        assert!(repo2.refs().resolve("refs/remotes/origin/main").is_err());
+        assert!(repo2.refs().read("refs/remotes/origin/HEAD").is_err());
     }
 }

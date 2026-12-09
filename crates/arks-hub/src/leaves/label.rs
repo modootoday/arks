@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use std::io::Write;
 
 pub(crate) const HELP: &str = "\
-arks label — repository labels on the arks forge (gh-symmetric argv; host-tested Partial)
+arks label — repository labels on the arks forge (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks label {list|create|edit|delete|clone} [flags]";

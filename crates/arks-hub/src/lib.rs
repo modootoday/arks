@@ -1,10 +1,10 @@
-//! `arks-hub` — forge collaboration surface (Partial local forge API + client).
+//! `arks-hub` — forge collaboration surface (local forge API and native HTTPS client).
 //!
 //! Wired as flat forge leaves (`arks pr|issue|auth|…`) and transitional
 //! `arks hub …`. Library-only. MUST NOT spawn `gh` or `git`.
 //!
 //! Local forge host: `arks hub serve` or the forge module under `arks serve`
-//! ([[sot:root/arks-self-host-server]]). Design ≠ Claimed.
+//! ([[sot:root/arks-self-host-server]]).
 //!
 //! Cite: `.spec/sot/arks-hub-cli-surface.sot.md`,
 //! `.spec/sot/arks-cli-personality-factory.sot.md`
@@ -14,6 +14,7 @@
 
 pub mod device_flow;
 mod forge;
+pub mod github_app;
 mod http_min;
 pub mod jq;
 mod key_formats;
@@ -21,6 +22,9 @@ mod leaves;
 mod local_tls_smoke;
 pub mod sealed_box;
 pub mod serve;
+mod sqlite_compat;
+mod sqlite_store;
+pub mod stack;
 mod store;
 
 use http_min::http_exchange;
@@ -36,7 +40,559 @@ pub use serve::{
     default_forge_data_dir, forge_serve_scheme, serve_forge_api, spawn_forge_api,
 };
 
-/// Flat / hub groups shown in stub help (gh-shaped + hub-native markers).
+/// Unified metadata entry for a flat forge client command exposed under `arks` and `gh`.
+#[derive(Debug, Clone, Copy)]
+pub struct HubCommandSpec {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub subcommands: &'static [&'static str],
+    pub flags: &'static [&'static str],
+    pub summary: &'static str,
+    pub show_in_top_help: bool,
+}
+
+/// Authoritative flat forge client command catalog shared with the CLI factory and completions.
+pub const HUB_COMMAND_CATALOG: &[HubCommandSpec] = &[
+    HubCommandSpec {
+        name: "auth",
+        aliases: &[],
+        subcommands: &["login", "logout", "status", "token"],
+        flags: &[
+            "--hostname",
+            "--git-protocol",
+            "--scopes",
+            "--with-token",
+            "--web",
+            "--user",
+            "--show-token",
+            "--json",
+            "--help",
+        ],
+        summary: "Authenticate with a forge host",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "pr",
+        aliases: &[],
+        subcommands: &[
+            "list", "view", "create", "checkout", "merge", "review", "diff", "checks", "close",
+            "reopen",
+        ],
+        flags: &[
+            "--repo",
+            "--state",
+            "--limit",
+            "--base",
+            "--head",
+            "--title",
+            "--body",
+            "--draft",
+            "--label",
+            "--assignee",
+            "--reviewer",
+            "--merge",
+            "--squash",
+            "--rebase",
+            "--approve",
+            "--comment",
+            "--request-changes",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--help",
+        ],
+        summary: "Manage pull requests",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "issue",
+        aliases: &[],
+        subcommands: &[
+            "list", "view", "create", "edit", "comment", "close", "reopen",
+        ],
+        flags: &[
+            "--repo",
+            "--state",
+            "--limit",
+            "--title",
+            "--body",
+            "--body-file",
+            "--label",
+            "--assignee",
+            "--milestone",
+            "--author",
+            "--search",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--help",
+        ],
+        summary: "Manage issues",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "release",
+        aliases: &[],
+        subcommands: &["list", "view", "create", "download", "upload", "delete"],
+        flags: &[
+            "--repo",
+            "--limit",
+            "--title",
+            "--notes",
+            "--notes-file",
+            "--target",
+            "--draft",
+            "--prerelease",
+            "--generate-notes",
+            "--pattern",
+            "--dir",
+            "--clobber",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--yes",
+            "--help",
+        ],
+        summary: "Manage releases",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "run",
+        aliases: &[],
+        subcommands: &["list", "view", "watch", "rerun", "cancel"],
+        flags: &[
+            "--repo",
+            "--workflow",
+            "--branch",
+            "--status",
+            "--limit",
+            "--log",
+            "--log-failed",
+            "--interval",
+            "--exit-status",
+            "--failed",
+            "--name",
+            "--dir",
+            "--json",
+            "--jq",
+            "--template",
+            "--help",
+        ],
+        summary: "Inspect and manage workflow runs",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "workflow",
+        aliases: &[],
+        subcommands: &["list", "view", "run", "enable", "disable"],
+        flags: &[
+            "--repo",
+            "--all",
+            "--limit",
+            "--ref",
+            "--raw-field",
+            "--field",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--help",
+        ],
+        summary: "Inspect and trigger forge workflows",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "cache",
+        aliases: &[],
+        subcommands: &["list", "delete"],
+        flags: &[
+            "--repo",
+            "--key",
+            "--ref",
+            "--limit",
+            "--succeed-on-no-caches",
+            "--json",
+            "--jq",
+            "--template",
+            "--help",
+        ],
+        summary: "Manage forge action caches",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "secret",
+        aliases: &[],
+        subcommands: &["list", "set", "delete"],
+        flags: &[
+            "--repo",
+            "--env",
+            "--org",
+            "--body",
+            "--json",
+            "--jq",
+            "--template",
+            "--help",
+        ],
+        summary: "Manage repository and organization secrets",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "variable",
+        aliases: &[],
+        subcommands: &["list", "get", "set", "delete"],
+        flags: &[
+            "--repo",
+            "--env",
+            "--org",
+            "--body",
+            "--json",
+            "--jq",
+            "--template",
+            "--help",
+        ],
+        summary: "Manage repository and organization variables",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "label",
+        aliases: &[],
+        subcommands: &["list", "create", "edit", "delete"],
+        flags: &[
+            "--repo",
+            "--color",
+            "--description",
+            "--name",
+            "--limit",
+            "--order",
+            "--sort",
+            "--search",
+            "--force",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--yes",
+            "--help",
+        ],
+        summary: "Manage labels",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "milestone",
+        aliases: &[],
+        subcommands: &["list", "create", "edit", "delete"],
+        flags: &[
+            "--repo",
+            "--state",
+            "--limit",
+            "--title",
+            "--description",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--yes",
+            "--help",
+        ],
+        summary: "Manage milestones",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "search",
+        aliases: &[],
+        subcommands: &["issues", "prs", "repos", "code", "commits"],
+        flags: &[
+            "--repo",
+            "--owner",
+            "--state",
+            "--label",
+            "--author",
+            "--assignee",
+            "--language",
+            "--sort",
+            "--order",
+            "--limit",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--help",
+        ],
+        summary: "Search issues, pull requests, repositories, code, and commits",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "api",
+        aliases: &[],
+        subcommands: &[],
+        flags: &[
+            "--method",
+            "--field",
+            "--raw-field",
+            "--header",
+            "--input",
+            "--paginate",
+            "--slurp",
+            "--include",
+            "--silent",
+            "--verbose",
+            "--jq",
+            "--template",
+            "--help",
+        ],
+        summary: "Make an authenticated forge API request",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "org",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--limit", "--help"],
+        summary: "Manage organizations",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "ruleset",
+        aliases: &["rs"],
+        subcommands: &["list", "view", "check"],
+        flags: &[
+            "--repo",
+            "--org",
+            "--limit",
+            "--parents",
+            "--default",
+            "--web",
+            "--help",
+        ],
+        summary: "Inspect repository rulesets (alias: rs)",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "ssh-key",
+        aliases: &[],
+        subcommands: &["list", "add", "delete"],
+        flags: &["--title", "--type", "--yes", "--help"],
+        summary: "Manage SSH keys",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "gpg-key",
+        aliases: &[],
+        subcommands: &["list", "add", "delete"],
+        flags: &["--title", "--yes", "--help"],
+        summary: "Manage GPG keys",
+        show_in_top_help: true,
+    },
+    HubCommandSpec {
+        name: "alias",
+        aliases: &[],
+        subcommands: &["list", "set", "delete"],
+        flags: &["--clobber", "--shell", "--all", "--help"],
+        summary: "Manage command aliases",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "co",
+        aliases: &[],
+        subcommands: &[],
+        flags: &[
+            "--repo",
+            "--branch",
+            "--detach",
+            "--force",
+            "--recurse-submodules",
+            "--help",
+        ],
+        summary: "Shorthand for `pr checkout`",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "browse",
+        aliases: &[],
+        subcommands: &[],
+        flags: &[
+            "--repo",
+            "--branch",
+            "--commit",
+            "--blame",
+            "--no-browser",
+            "--projects",
+            "--releases",
+            "--settings",
+            "--wiki",
+            "--help",
+        ],
+        summary: "Print the forge URL for the current repository",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "gist",
+        aliases: &[],
+        subcommands: &["list", "view", "create", "edit", "delete"],
+        flags: &[
+            "--desc",
+            "--filename",
+            "--public",
+            "--secret",
+            "--limit",
+            "--filter",
+            "--include-content",
+            "--files",
+            "--raw",
+            "--add",
+            "--remove",
+            "--web",
+            "--yes",
+            "--help",
+        ],
+        summary: "Manage gists",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "discussion",
+        aliases: &[],
+        subcommands: &["list", "view", "create"],
+        flags: &[
+            "--repo",
+            "--title",
+            "--body",
+            "--body-file",
+            "--category",
+            "--label",
+            "--state",
+            "--author",
+            "--search",
+            "--answered",
+            "--sort",
+            "--order",
+            "--limit",
+            "--comments",
+            "--json",
+            "--jq",
+            "--template",
+            "--web",
+            "--yes",
+            "--help",
+        ],
+        summary: "Manage repository discussions",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "project",
+        aliases: &[],
+        subcommands: &["list", "view", "create"],
+        flags: &[
+            "--owner",
+            "--title",
+            "--description",
+            "--closed",
+            "--limit",
+            "--format",
+            "--jq",
+            "--template",
+            "--repo",
+            "--undo",
+            "--visibility",
+            "--web",
+            "--help",
+        ],
+        summary: "Manage forge projects",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "skill",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "List forge skills",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "agent-task",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "List forge agent tasks",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "preview",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--repo", "--help"],
+        summary: "List forge previews",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "licenses",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "Print common SPDX license identifiers",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "attestation",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "List repository attestations",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "codespace",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "Platform-specific codespaces command",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "extension",
+        aliases: &[],
+        subcommands: &[],
+        flags: &["--help"],
+        summary: "Platform-specific extensions command",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "copilot",
+        aliases: &[],
+        subcommands: &[],
+        flags: &["--help"],
+        summary: "Platform-specific copilot command",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "event",
+        aliases: &[],
+        subcommands: &["list"],
+        flags: &["--help"],
+        summary: "List repository events",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "inbox",
+        aliases: &[],
+        subcommands: &[],
+        flags: &["--org", "--exclude", "--help"],
+        summary: "Forge status alias",
+        show_in_top_help: false,
+    },
+    HubCommandSpec {
+        name: "forge-config",
+        aliases: &[],
+        subcommands: &[],
+        flags: &["--help"],
+        summary: "Show forge client API, token, and data paths",
+        show_in_top_help: false,
+    },
+];
+
+/// Flat / hub groups shown in help and completions.
 pub const GROUPS: &[&str] = &[
     "auth",
     "pr",
@@ -86,17 +642,17 @@ pub const GROUPS: &[&str] = &[
 pub const HUB_OUT_GROUPS: &[&str] = &["extension", "copilot", "attestation", "codespace", "event"];
 
 /// Refuse reason for GitHub-platform-only groups and leaves.
-const PLATFORM_ONLY_WHY: &str = "GitHub-platform-only (attestations/Codespaces/Event Streams) — \
-     out of scope for the arks forge ([[adr:root/20261119230000]])";
+const PLATFORM_ONLY_WHY: &str = "GitHub-platform-only services (attestations/Codespaces/Event Streams) are \
+     out of scope for the arks forge";
 
 pub const HUB_HELP_TEXT: &str = "\
-arks hub — forge collaboration (Partial local API; not Claimed)
+arks hub — forge collaboration client (prefer flat `arks pr`, `arks issue`, …)
 
 USAGE:
     arks hub [OPTIONS] <COMMAND>
-    arks <COMMAND> …   (flat forge leaves under arks / gh personality)
+    arks <COMMAND> …   (flat forge commands under `arks` / `gh` personality)
 
-COMMANDS (gh-symmetric argv; host-tested Partial, not Claimed):
+COMMANDS (gh-compatible CLI):
     auth          login|logout|status|switch|token|refresh (multi-account hosts file)
     pr            create|list|status|view|diff|edit|close|reopen|comment|merge|ready|
                   review|checks|lock|unlock|update-branch|revert|checkout (alias: co)
@@ -111,24 +667,20 @@ COMMANDS (gh-symmetric argv; host-tested Partial, not Claimed):
     variable      list|get|set|delete
     secret        list|set|delete
     label         list|create|edit|delete|clone
-    ruleset, rs   list|view|check (rulesets stored by the arks forge)
+    ruleset, rs   list|view|check (repository rulesets)
     search        issues|prs|repos|code|commits
     status        Assigned issues / pull requests, review requests, mentions
     browse        Print the forge URL (never launches a browser)
-    api           Authenticated request to the arks forge API
+    api           Authenticated request to the forge REST API
     org           list
-    config        get|set|list|clear-cache (arks client settings; not git config)
+    config        get|set|list|clear-cache (forge client settings; not git config)
     alias         set|list|delete|import
     completion    Shell completion script
     gist, project, discussion, ssh-key, gpg-key
-                  arks-owned forge groups
-    milestone     list|create|edit|close|delete (hub-native; arks-defined argv)
-    serve         Local forge API listen (transitional — prefer arks serve)
-    review        Refused: use `arks pr review` (exit 2)
-    licenses, skill, preview, agent-task, inbox, forge-config, smoke
-                  hub-native helpers (local Partial)
-    extension, copilot and the GitHub-platform-only groups (attestations,
-    Codespaces) are out of scope and refuse with exit 2.
+                  Forge collaboration resources
+    milestone     list|create|edit|close|delete
+    serve         Local forge API listen (transitional — prefer `arks serve`)
+    review        Use `arks pr review`
 
 ENV:
     ARKS_HUB_API         default http://127.0.0.1:3920 for local mode
@@ -137,7 +689,7 @@ ENV:
     ARKS_HUB_DATA        serve data dir
     ARKS_HUB_HOSTS_FILE  accounts file (default ~/.config/arks/hub-hosts.json)
 
-Never spawns git/gh. Design ≠ Claimed.
+Native client — never spawns git or gh.
 ";
 
 pub fn print_help() {
@@ -299,7 +851,7 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
             leaves::misc::browse,
         ),
         "inbox" => {
-            eprintln!("arks hub inbox → status (demoted alias; Partial)");
+            eprintln!("arks hub inbox → status (demoted alias)");
             leaves::flat(
                 "status",
                 leaves::misc::STATUS_HELP,
@@ -357,15 +909,10 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
                 || args.get(1).map(String::as_str) == Some("-h")
                 || args.get(1).map(String::as_str) == Some("help")
             {
-                eprintln!(
-                    "arks hub {cmd}: Partial stub help (not Claimed); refuse depth until evidenced"
-                );
+                eprintln!("arks hub {cmd}: command group is not supported against local forge");
                 return ExitCode::SUCCESS;
             }
-            eprintln!(
-                "arks hub: `{cmd}` recognized (Partial/Missing stub); refuse exit 2 — \
-                 design ≠ Claimed ([[sot:root/arks-hub-cli-surface]])"
-            );
+            eprintln!("arks hub: `{cmd}` is not supported by the local forge API");
             ExitCode::from(2)
         }
         other => {
@@ -453,12 +1000,11 @@ fn api_base() -> String {
             return format!("https://{host}/api/v3");
         }
     }
-    if let Some(remote_url) = discover_origin_remote_url() {
-        if let Some((Some(host), _, _)) = parse_remote_url(&remote_url) {
-            if host.eq_ignore_ascii_case("github.com") {
-                return "https://api.github.com".into();
-            }
-        }
+    if let Some(remote_url) = discover_origin_remote_url()
+        && let Some((Some(host), _, _)) = parse_remote_url(&remote_url)
+        && host.eq_ignore_ascii_case("github.com")
+    {
+        return "https://api.github.com".into();
     }
     let has_local_hub_token_env = ["ARKS_HUB_TOKEN", "ARKS_HUB_TOKEN_FILE"]
         .iter()
@@ -540,14 +1086,13 @@ fn parse_origin_url_from_config(text: &str) -> Option<String> {
             };
             continue;
         }
-        if in_origin {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("url") {
-                    let val = v.trim().trim_matches('"').to_string();
-                    if !val.is_empty() {
-                        found = Some(val);
-                    }
-                }
+        if in_origin
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("url")
+        {
+            let val = v.trim().trim_matches('"').to_string();
+            if !val.is_empty() {
+                found = Some(val);
             }
         }
     }
@@ -646,10 +1191,10 @@ fn repo_slug(args: &[String]) -> Result<(String, String), String> {
             .ok_or_else(|| "default_repo must be owner/name".to_string())?;
         return Ok((o.to_string(), n.to_string()));
     }
-    if let Some(remote_url) = discover_origin_remote_url() {
-        if let Some((_, owner, name)) = parse_remote_url(&remote_url) {
-            return Ok((owner, name));
-        }
+    if let Some(remote_url) = discover_origin_remote_url()
+        && let Some((_, owner, name)) = parse_remote_url(&remote_url)
+    {
+        return Ok((owner, name));
     }
     Err("set ARKS_HUB_REPO=owner/name, --repo owner/name, or hub repo set-default".to_string())
 }
@@ -662,26 +1207,21 @@ fn require_api() -> Result<(String, String), String> {
         ));
     }
     if base.starts_with("https://") {
-        eprintln!(
-            "note: HTTPS remote hub client Partial via ureq TLS — design ≠ Claimed forge remote e2e; never spawns gh"
-        );
+        eprintln!("note: using native HTTPS client (no external `gh` subprocess)");
     }
     let tok = read_token().ok_or_else(|| "not logged in — arks hub auth login".to_string())?;
     Ok((base, tok))
 }
 
-/// Remote HTTPS forge e2e harness Partial: smoke against `https://` ARKS_HUB_API
-/// (or `--url`), else document Missing and optionally probe local `http://`.
-/// Never spawns `gh`. Design ≠ Claimed forge remote e2e.
+/// Remote HTTPS forge diagnostic smoke against `https://` ARKS_HUB_API (or `--url`).
 fn cmd_https_smoke(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
             "arks hub smoke [--url URL] [--path /user] [--out-refuse] [--local-tls]\n  \
-             HTTPS forge e2e harness Partial (ureq TLS). Prefer https:// ARKS_HUB_API.\n  \
-             Without a reachable https endpoint: documents Missing (not Claimed).\n  \
-             --local-tls: ephemeral self-signed HTTPS stub + insecure ureq client path Partial.\n  \
-             --out-refuse: residual OUT harness Partial (OUT groups exit 2; never gh).\n  \
-             Optional local http:// fallback probe — never spawns gh. Claimed forge e2e Missing."
+             Diagnostic HTTPS smoke check for the native hub client.\n  \
+             Set ARKS_HUB_API=https://... or pass --url.\n  \
+             --local-tls: run against an ephemeral local self-signed HTTPS listener.\n  \
+             --out-refuse: verify platform-only command groups return exit 2."
         );
         return ExitCode::SUCCESS;
     }
@@ -701,7 +1241,7 @@ fn cmd_https_smoke(args: &[String]) -> ExitCode {
     let base = url_override.unwrap_or_else(api_base);
     let tok = read_token().unwrap_or_else(|| "local-dev-token".into());
 
-    println!("hub_smoke=partial");
+    println!("hub_smoke=diagnostic");
     println!("base_url={base}");
     println!("path={path}");
     println!("spawns_gh=never");
@@ -715,9 +1255,6 @@ fn cmd_https_smoke(args: &[String]) -> ExitCode {
                     let preview: String = body.chars().take(240).collect();
                     println!("body_preview={preview}");
                 }
-                eprintln!(
-                    "note: HTTPS forge smoke Partial succeeded — design ≠ Claimed forge remote e2e"
-                );
                 if code >= 400 {
                     ExitCode::from(1)
                 } else {
@@ -727,44 +1264,33 @@ fn cmd_https_smoke(args: &[String]) -> ExitCode {
             Err(e) => {
                 println!("https_smoke=fail");
                 println!("error={e}");
-                eprintln!(
-                    "note: HTTPS forge e2e harness Partial — transport/TLS fail; \
-                     Claimed forge remote e2e still Missing; never spawns gh"
-                );
+                eprintln!("note: HTTPS forge smoke failed due to transport/TLS error");
                 ExitCode::from(1)
             }
         }
     } else if is_local_http(&base) {
-        println!("https_smoke=Missing");
+        println!("https_smoke=skipped");
         println!(
-            "missing_reason=ARKS_HUB_API is http local ({base}); set https:// URL for HTTPS harness Partial"
+            "skip_reason=ARKS_HUB_API is local http ({base}); pass an https:// URL for HTTPS smoke"
         );
         match http_exchange(&base, "GET", &path, Some(&tok), None) {
             Ok((code, _)) => {
                 println!("local_http_fallback=ok");
                 println!("http_status={code}");
-                eprintln!(
-                    "note: documented HTTPS Missing; local http probe Partial only — \
-                     Claimed forge remote e2e Missing"
-                );
                 ExitCode::SUCCESS
             }
             Err(e) => {
                 println!("local_http_fallback=fail");
                 println!("error={e}");
                 eprintln!(
-                    "note: HTTPS Missing (no local https forge); local http also unreachable — \
-                     start `arks serve --no-ssh` / hub serve, or point ARKS_HUB_API at https://"
+                    "note: local HTTP forge unreachable — start `arks serve` or set ARKS_HUB_API=https://..."
                 );
                 ExitCode::from(1)
             }
         }
     } else if base.starts_with("http://") {
-        println!("https_smoke=Missing");
-        println!(
-            "missing_reason=non-https ARKS_HUB_API ({base}); use https:// for harness Partial"
-        );
-        eprintln!("note: Claimed forge remote e2e Missing; never spawns gh");
+        println!("https_smoke=skipped");
+        println!("skip_reason=non-https ARKS_HUB_API ({base}); use https:// for HTTPS smoke");
         ExitCode::from(2)
     } else {
         eprintln!("arks hub smoke: expected http:// or https:// base (got {base})");
@@ -772,14 +1298,12 @@ fn cmd_https_smoke(args: &[String]) -> ExitCode {
     }
 }
 
-/// Local self-signed HTTPS + remote-client path smoke Partial (not Claimed TLS / forge e2e).
+/// Local self-signed HTTPS client path smoke check.
 fn cmd_hub_local_tls_smoke(args: &[String]) -> ExitCode {
     let path = flag_value(args, &["--path"]).unwrap_or("/user");
-    println!("hub_smoke=partial");
-    println!("local_tls_smoke=partial");
+    println!("hub_smoke=diagnostic");
+    println!("local_tls_smoke=running");
     println!("spawns_gh=never");
-    println!("claimed_forge_remote_e2e=Missing");
-    println!("claimed_in_process_tls=Missing");
     match local_tls_smoke::run_local_https_smoke(path) {
         Ok((addr, status, body)) => {
             println!("listen=https://{addr}");
@@ -790,41 +1314,28 @@ fn cmd_hub_local_tls_smoke(args: &[String]) -> ExitCode {
             }
             if (200..300).contains(&status) {
                 println!("local_tls_smoke=ok");
-                eprintln!(
-                    "note: local HTTPS self-signed smoke Partial (ureq insecure client path) ok — \
-                     design ≠ Claimed forge remote e2e / in-process TLS product; never spawns gh"
-                );
                 ExitCode::SUCCESS
             } else {
-                println!("local_tls_smoke=partial_http_{status}");
-                eprintln!(
-                    "note: local TLS stub reachable but HTTP {status}; Claimed forge e2e Missing"
-                );
+                println!("local_tls_smoke=http_{status}");
                 ExitCode::from(1)
             }
         }
         Err(e) => {
             println!("local_tls_smoke=fail");
             println!("error={e}");
-            eprintln!(
-                "note: local HTTPS smoke Partial failed; Claimed forge remote e2e Missing; \
-                 never spawns gh"
-            );
             ExitCode::from(1)
         }
     }
 }
 
-/// Residual OUT refuse smoke Partial: prove every `HUB_OUT_GROUPS` leaf stays OUT exit 2.
-/// Never spawns `gh`. Does **not** invent Claimed forge remote e2e.
+/// Diagnostic out-of-scope refuse smoke: prove every `HUB_OUT_GROUPS` leaf stays exit 2.
+/// Never spawns `gh`.
 fn cmd_hub_out_refuse_smoke() -> ExitCode {
-    println!("hub_smoke=partial");
-    println!("out_refuse_smoke=partial");
+    println!("hub_smoke=diagnostic");
+    println!("out_refuse_smoke=running");
     println!("spawns_gh=never");
-    println!("claimed_forge_remote_e2e=Missing");
     let mut failed = false;
     for name in HUB_OUT_GROUPS {
-        // Invoke the same OUT refuse path operators hit (`arks hub extension|run|…`).
         let code = cmd_out_explicit_refuse(name, &[]);
         let ok = code == ExitCode::from(2);
         println!("out_group={name}");
@@ -837,83 +1348,57 @@ fn cmd_hub_out_refuse_smoke() -> ExitCode {
         }
     }
     if failed {
-        eprintln!(
-            "note: residual OUT refuse smoke Partial failed expectation — \
-             Claimed forge remote e2e still Missing; never spawns gh"
-        );
         ExitCode::from(1)
     } else {
-        eprintln!(
-            "note: residual OUT refuse smoke Partial ok (all OUT groups refuse); \
-             Claimed forge remote HTTPS e2e still Missing; never spawns gh"
-        );
         ExitCode::SUCCESS
     }
 }
 
-/// Explicit OUT refuse for marketplace/vendor leaves (`extension` / `copilot`).
-/// Not graduated to local forge list — product boundary is refuse, not empty invent.
+/// Explicit refusal for platform-only marketplace/vendor command groups.
 fn cmd_out_explicit_refuse(name: &str, args: &[String]) -> ExitCode {
     if args.first().map(String::as_str) == Some("--help")
         || args.first().map(String::as_str) == Some("-h")
         || args.first().map(String::as_str) == Some("help")
     {
         eprintln!(
-            "arks hub {name}: OUT matrix leaf — explicit refuse (not local-forge Partial list). \
-             Marketplace/vendor depth and GitHub-platform-only services are out of \
-             self-host forge scope ([[sot:root/arks-hub-cli-surface]], \
-             [[adr:root/20261119230000]]). Design ≠ Claimed."
+            "arks hub {name}: not supported by the local arks forge (platform-specific vendor service)."
         );
         return ExitCode::SUCCESS;
     }
     let why = match name {
-        "extension" => {
-            "GitHub Marketplace / IDE extensions are OUT — no local forge inventory invent"
-        }
-        "copilot" => "GitHub Copilot / vendor assistant APIs are OUT — not a local forge leaf",
+        "extension" => "GitHub Marketplace / IDE extensions are platform-specific",
+        "copilot" => "GitHub Copilot / vendor assistant APIs are platform-specific",
         _ => PLATFORM_ONLY_WHY,
     };
-    eprintln!(
-        "arks hub: `{name}` OUT explicit refuse exit 2 — {why} \
-         ([[sot:root/arks-hub-cli-surface]]); never spawns gh; design ≠ Claimed"
-    );
+    eprintln!("arks hub: `{name}` is not supported by the local forge — {why}");
     ExitCode::from(2)
 }
 
-/// `arks hub review`: refused duplicate of `pr review`
-/// ([[sot:root/arks-hub-gh-command-matrix]] rule 12c). No forge call.
+/// `arks hub review`: refused duplicate of `pr review`. No forge call.
 fn cmd_review_refuse(args: &[String]) -> ExitCode {
-    let why = "a top-level review group would duplicate `arks pr review` (gh-identical argv); \
-               refused, out of scope ([[sot:root/arks-hub-gh-command-matrix]] rule 12c, \
-               [[adr:root/20261119230000]])";
+    let why = "top-level `review` duplicates `pr review`; use `arks hub pr review`";
     if matches!(
         args.first().map(String::as_str),
         Some("-h" | "--help" | "help")
     ) {
         eprintln!(
-            "arks review: {why}\nUse: arks pr review [<number>] --approve|--comment|--request-changes -b <body>"
+            "arks review: {why}\nUse: arks hub pr review [<number>] --approve|--comment|--request-changes -b <body>"
         );
         return ExitCode::SUCCESS;
     }
-    eprintln!("arks review: refused — {why}; use `arks pr review`");
+    eprintln!("arks review: {why}");
     usage_exit()
 }
 
-/// Cheap OUT→local graduation: list against local forge path or empty JSON array.
-/// `needs_repo` selects whether `--repo` / ARKS_HUB_REPO is required for path fill.
+/// List items from a local forge endpoint or fall back to an empty JSON array.
 fn cmd_out_local_list(name: &str, args: &[String], path_tmpl: &str, needs_repo: bool) -> ExitCode {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     if matches!(sub, "-h" | "--help" | "help") {
-        eprintln!(
-            "arks hub {name} [list] — local forge Partial list (OUT graduation; no gh spawn; \
-             design ≠ Claimed)"
-        );
+        eprintln!("arks hub {name} [list] — list {name} from the configured forge API");
         return ExitCode::SUCCESS;
     }
     if !matches!(sub, "" | "list") {
-        eprintln!(
-            "arks hub {name} {sub}: Partial — only `list` wired; depth beyond inventory refused"
-        );
+        eprintln!("arks hub {name} {sub}: only `list` is supported");
         return ExitCode::from(2);
     }
     let path = if needs_repo {
@@ -933,50 +1418,38 @@ fn cmd_out_local_list(name: &str, args: &[String], path_tmpl: &str, needs_repo: 
     let (base, tok) = match require_api() {
         Ok(v) => v,
         Err(e) => {
-            // Empty local inventory when forge is down — still Partial discoverability.
             eprintln!("arks hub {name} list: {e}");
             println!("[]");
-            eprintln!(
-                "note: {name} Partial empty list (API unavailable) — design ≠ Claimed; never spawns gh"
-            );
             return ExitCode::SUCCESS;
         }
     };
     match http_exchange(&base, "GET", &path, Some(&tok), None) {
         Ok((code, body)) => {
             if code >= 400 {
-                // Forge may not implement the leaf yet — empty array + honesty.
                 println!("[]");
-                eprintln!(
-                    "note: {name} Partial empty list (HTTP {code} from {path}) — design ≠ Claimed leaf API"
-                );
                 ExitCode::SUCCESS
             } else {
                 println!("{body}");
-                eprintln!("note: {name} Partial local list — design ≠ Claimed");
                 ExitCode::SUCCESS
             }
         }
         Err(e) => {
             println!("[]");
-            eprintln!("note: {name} Partial empty list ({e}) — design ≠ Claimed; never spawns gh");
+            eprintln!("arks hub {name} list: forge request failed ({e})");
             ExitCode::SUCCESS
         }
     }
 }
 
-/// Cheap OUT graduation: static SPDX-ish inventory (Partial; not Claimed license API).
+/// Common SPDX license identifiers.
 fn cmd_licenses(args: &[String]) -> ExitCode {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     match sub {
         "" | "list" | "-h" | "--help" | "help" => {
             if matches!(sub, "-h" | "--help" | "help") {
-                eprintln!(
-                    "arks hub licenses [list] — common SPDX license ids (Partial local; no gh spawn)"
-                );
+                eprintln!("arks hub licenses [list] — print common SPDX license identifiers");
                 return ExitCode::SUCCESS;
             }
-            // Small static set — Partial discoverability only (not full SPDX Claimed).
             const IDS: &[&str] = &[
                 "MIT",
                 "Apache-2.0",
@@ -992,15 +1465,10 @@ fn cmd_licenses(args: &[String]) -> ExitCode {
             for id in IDS {
                 println!("{id}");
             }
-            eprintln!(
-                "note: licenses Partial static inventory — design ≠ Claimed SPDX/forge license API"
-            );
             ExitCode::SUCCESS
         }
         other => {
-            eprintln!(
-                "arks hub licenses {other}: Partial — only `list` wired; depth beyond inventory refused"
-            );
+            eprintln!("arks hub licenses {other}: only `list` is supported");
             ExitCode::from(2)
         }
     }
@@ -1009,14 +1477,13 @@ fn cmd_licenses(args: &[String]) -> ExitCode {
 fn cmd_forge_config(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
-            "arks hub forge-config — show hub client paths (Partial; ≠ arks config / serve config)"
+            "arks hub forge-config — show hub client API, token, and data paths (distinct from `arks config` and `arks serve config`)"
         );
         return ExitCode::SUCCESS;
     }
     println!("api={}", api_base());
     println!("token_file={}", token_path().display());
     println!("data_dir={}", store::HubStore::data_dir().display());
-    eprintln!("note: forge-config Partial client facet — design ≠ Claimed");
     ExitCode::SUCCESS
 }
 
@@ -1191,6 +1658,72 @@ mod tests {
             parse_origin_url_from_config(cfg).as_deref(),
             Some("https://github.com/modootoday/arks.git")
         );
+    }
+
+    #[test]
+    fn hub_command_catalog_has_no_duplicates_and_routes_every_entry() {
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(!HUB_COMMAND_CATALOG.is_empty());
+        for spec in HUB_COMMAND_CATALOG {
+            assert!(!spec.name.is_empty(), "catalog entry has empty name");
+            assert!(
+                !spec.summary.is_empty(),
+                "catalog entry `{}` has empty summary",
+                spec.name
+            );
+            assert!(
+                seen.insert(spec.name),
+                "duplicate command name `{}` in HUB_COMMAND_CATALOG",
+                spec.name
+            );
+            assert!(
+                GROUPS.contains(&spec.name) || HUB_OUT_GROUPS.contains(&spec.name),
+                "`{}` missing from GROUPS/HUB_OUT_GROUPS",
+                spec.name
+            );
+            assert_eq!(
+                run_from_args(&[spec.name.to_string(), "--help".to_string()]),
+                ExitCode::SUCCESS,
+                "`{} --help` must succeed",
+                spec.name
+            );
+            for &alias in spec.aliases {
+                assert!(
+                    seen.insert(alias),
+                    "duplicate alias `{alias}` in HUB_COMMAND_CATALOG"
+                );
+                assert!(
+                    GROUPS.contains(&alias) || HUB_OUT_GROUPS.contains(&alias),
+                    "alias `{alias}` missing from GROUPS/HUB_OUT_GROUPS"
+                );
+                assert_eq!(
+                    run_from_args(&[alias.to_string(), "--help".to_string()]),
+                    ExitCode::SUCCESS,
+                    "alias `{alias} --help` must succeed"
+                );
+            }
+            let mut sub_seen = std::collections::BTreeSet::new();
+            for &sub in spec.subcommands {
+                assert!(
+                    sub_seen.insert(sub),
+                    "duplicate subcommand `{sub}` in `{}`",
+                    spec.name
+                );
+            }
+            let mut flag_seen = std::collections::BTreeSet::new();
+            for &flag in spec.flags {
+                assert!(
+                    flag.starts_with('-'),
+                    "flag `{flag}` in `{}` must start with '-'",
+                    spec.name
+                );
+                assert!(
+                    flag_seen.insert(flag),
+                    "duplicate flag `{flag}` in `{}`",
+                    spec.name
+                );
+            }
+        }
     }
 
     #[test]

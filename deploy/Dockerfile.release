@@ -11,7 +11,7 @@ ARG ARKS_VERSION=dev
 
 LABEL org.opencontainers.image.title="arks" \
       org.opencontainers.image.description="Single-binary Git-compatible CLI and self-hosted Git/Forge server" \
-      org.opencontainers.image.url="https://modootoday.github.io/arks/" \
+      org.opencontainers.image.url="https://arks.build/" \
       org.opencontainers.image.source="https://github.com/modootoday/arks" \
       org.opencontainers.image.version="${ARKS_VERSION}" \
       org.opencontainers.image.licenses="Apache-2.0 OR MIT"

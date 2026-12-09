@@ -147,11 +147,12 @@ impl ConfigFile {
         let mut removed = 0;
         for (start, end) in self.sections(sec, sub).into_iter().rev() {
             for i in (start + 1..end).rev() {
-                if let Some((k, v)) = key_of(&self.lines[i]) {
-                    if k == key.to_ascii_lowercase() && drop(&v) {
-                        self.lines.remove(i);
-                        removed += 1;
-                    }
+                if let Some((k, v)) = key_of(&self.lines[i])
+                    && k == key.to_ascii_lowercase()
+                    && drop(&v)
+                {
+                    self.lines.remove(i);
+                    removed += 1;
                 }
             }
         }
@@ -162,10 +163,10 @@ impl ConfigFile {
         let mut out = Vec::new();
         for (start, end) in self.sections(sec, sub) {
             for l in &self.lines[start + 1..end] {
-                if let Some((k, v)) = key_of(l) {
-                    if k == key.to_ascii_lowercase() {
-                        out.push(v);
-                    }
+                if let Some((k, v)) = key_of(l)
+                    && k == key.to_ascii_lowercase()
+                {
+                    out.push(v);
                 }
             }
         }
@@ -713,10 +714,11 @@ fn stale_refs(
         .filter(|s| !s.negative)
     {
         for (n, _) in &local {
-            if let Some(src) = spec.map_dst(n) {
-                if !remote_refs.iter().any(|(r, _)| *r == src) && !out.contains(n) {
-                    out.push(n.clone());
-                }
+            if let Some(src) = spec.map_dst(n)
+                && !remote_refs.iter().any(|(r, _)| *r == src)
+                && !out.contains(n)
+            {
+                out.push(n.clone());
             }
         }
     }

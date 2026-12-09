@@ -15,6 +15,12 @@ categories.workspace = true
 name = "arks"
 path = "src/main.rs"
 
+[features]
+default = []
+# OD-3: Tier 2 OS-API VFS mount engines (FUSE v7, Loopback NFSv3, FSKit, ProjFS) stay opt-in;
+# Tier 1B CoW reflink, native OS watchers, and cross-OS fsmonitor--daemon IPC compile by default.
+vfs = ["arks-vfs/vfs"]
+
 [dependencies]
 arks-config = { workspace = true }
 arks-net = { workspace = true }
@@ -25,23 +31,30 @@ arks-store = { workspace = true }
 arks-refs = { workspace = true }
 arks-index = { workspace = true }
 arks-repo = { workspace = true }
+arks-kinetic = { workspace = true }
+arks-revset = { workspace = true }
 arks-remote = { workspace = true }
 arks-server = { workspace = true }
 arks-hub = { workspace = true }
 arks-agent = { workspace = true }
 arks-pack = { workspace = true }
 arks-lease = { workspace = true }
+arks-vfs = { workspace = true }
 thiserror = { workspace = true }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rustls = { workspace = true }
 webpki-roots = { workspace = true }
 base64 = { workspace = true }
 ureq = { workspace = true }
+ed25519-dalek = { workspace = true }
+flate2 = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [dev-dependencies]
+arks-protocol = { workspace = true }
 tempfile = { workspace = true }
 # Test CA + leaf for the `arks agent` HTTPS smoke tests (same pin as arks-server;
 # no PEM fixtures in tracked paths).

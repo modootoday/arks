@@ -162,7 +162,6 @@ fn subtree_add_merge_and_split_roundtrip() {
     let dir = tmp.path();
 
     ok(dir, &["init", "-b", "main"]);
-    ok(dir, &["config", "core.autocrlf", "false"]);
     commit_file(dir, "app.txt", "main app v1\n", "main init");
 
     // Create an orphan branch `lib` representing an independent library repo.

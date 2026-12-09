@@ -106,7 +106,7 @@ fn lock_inspect(args: &[String]) -> CliResult<()> {
 
 fn print_lock_honesty_notes(repo: &arks_repo::Repository, reports: &[LockReport]) {
     println!(
-        "note: AGENT-003 — on lock contention, backoff/retry with jitter; blind herds amplify storms (no M12 lease scheduler)"
+        "note: on lock contention, wait and retry with jitter or coordinate parallel sessions with `arks lease`"
     );
     if reports
         .iter()
@@ -372,16 +372,16 @@ fn print_lock_honesty_notes(repo: &arks_repo::Repository, reports: &[LockReport]
         "note: TOCTOU-004 — credential exists-check then store races; two helpers can store different tokens — serialize approve"
     );
     let pack_dir = repo.common_dir().join("objects/pack");
-    if pack_dir.is_dir() {
-        if let Ok(rd) = fs::read_dir(&pack_dir) {
-            let has_keep = rd
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().ends_with(".keep"));
-            if has_keep {
-                println!(
-                    "note: PACK-009 — detected *.keep under objects/pack (crash leftover class); do not invent unlock-by-delete under live fetch"
-                );
-            }
+    if pack_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(&pack_dir)
+    {
+        let has_keep = rd
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".keep"));
+        if has_keep {
+            println!(
+                "note: PACK-009 — detected *.keep under objects/pack (crash leftover class); do not invent unlock-by-delete under live fetch"
+            );
         }
     }
     if repo.common_dir().join("gc.log").is_file() {
@@ -430,18 +430,25 @@ fn print_lock_honesty_notes(repo: &arks_repo::Repository, reports: &[LockReport]
             "note: REF-022 — packed-refs.lock held; readers (for-each-ref) stay safe; writers (pack-refs) must fail-closed"
         );
     }
+    let common = repo.common_dir();
     let hooks = repo.git_dir().join("hooks");
+    let common_hooks = common.join("hooks");
     let resolved_hooks = crate::cmd::hooks::resolve_hooks_dir(repo);
-    if hooks.join(".arks-hooks-swap").is_file()
-        || hooks.join(".githooks-swap-in-progress").is_file()
+    if common
+        .join("arks")
+        .join("state")
+        .join("hooks-swap")
+        .is_file()
+        || common_hooks.join(".arks-hooks-swap").is_file()
         || resolved_hooks.join(".arks-hooks-swap").is_file()
         || resolved_hooks.join(".githooks-swap-in-progress").is_file()
+        || hooks.join(".arks-hooks-swap").is_file()
+        || hooks.join(".githooks-swap-in-progress").is_file()
     {
         println!(
             "note: MISC-011 — hooks swap-in-progress marker detected; mid-flight hook deploy vs writers"
         );
     }
-    let common = repo.common_dir();
     let has_wt = common.join("worktrees").is_dir();
     let has_modules = common.join("modules").is_dir();
     if has_wt && has_modules {
@@ -475,17 +482,17 @@ fn print_lock_honesty_notes(repo: &arks_repo::Repository, reports: &[LockReport]
             "note: CORR-003 — refs/replace concurrent updates / live lock delete anti-pattern; serialize replace-refs writers"
         );
     }
-    if pack_dir.is_dir() {
-        if let Ok(rd) = fs::read_dir(&pack_dir) {
-            let has_cruft = rd.flatten().any(|e| {
-                let n = e.file_name().to_string_lossy().to_string();
-                n.contains("cruft") || n.ends_with(".keep")
-            });
-            if has_cruft {
-                println!(
-                    "note: PACK-005 — cruft/.keep detected under objects/pack; serialize maintenance vs writers"
-                );
-            }
+    if pack_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(&pack_dir)
+    {
+        let has_cruft = rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.contains("cruft") || n.ends_with(".keep")
+        });
+        if has_cruft {
+            println!(
+                "note: PACK-005 — cruft/.keep detected under objects/pack; serialize maintenance vs writers"
+            );
         }
     }
     if common.join("untracked-cache.lock").is_file()

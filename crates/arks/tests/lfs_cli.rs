@@ -87,10 +87,10 @@ fn spawn_mock_lfs_server(max_requests: usize) -> (String, MockStore) {
                     header_end = Some(pos + 4);
                     let hdr = String::from_utf8_lossy(&raw[..pos]);
                     for line in hdr.lines() {
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.trim().eq_ignore_ascii_case("content-length") {
-                                content_len = v.trim().parse().unwrap_or(0);
-                            }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
                         }
                     }
                 }

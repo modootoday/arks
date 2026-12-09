@@ -358,11 +358,11 @@ fn windows_bash() -> Command {
 #[cfg(windows)]
 fn bash_style_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
-    if let Some((drive, rest)) = s.split_once(':') {
-        if drive.len() == 1 {
-            let d = drive.chars().next().unwrap().to_ascii_lowercase();
-            return format!("/{d}{rest}");
-        }
+    if let Some((drive, rest)) = s.split_once(':')
+        && let [b] = drive.as_bytes()
+    {
+        let d = b.to_ascii_lowercase() as char;
+        return format!("/{d}{rest}");
     }
     s
 }
@@ -457,16 +457,16 @@ fn run_named_hook(
     let mut child = cmd
         .spawn()
         .map_err(|e| ServerError::Msg(format!("hook {name}: {e}")))?;
-    if let Some(bytes) = stdin {
-        if let Some(mut hin) = child.stdin.take() {
-            // Hook may exit before reading stdin (e.g. `exit 1`); BrokenPipe is
-            // not a server fault — wait for status and apply fail-closed Decline.
-            match hin.write_all(bytes) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-                Err(e) => {
-                    return Err(ServerError::Msg(format!("hook {name} stdin: {e}")));
-                }
+    if let Some(bytes) = stdin
+        && let Some(mut hin) = child.stdin.take()
+    {
+        // Hook may exit before reading stdin (e.g. `exit 1`); BrokenPipe is
+        // not a server fault — wait for status and apply fail-closed Decline.
+        match hin.write_all(bytes) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => {
+                return Err(ServerError::Msg(format!("hook {name} stdin: {e}")));
             }
         }
     }

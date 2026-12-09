@@ -20,13 +20,15 @@ use crate::credential::{CredentialSource, resolve_authorization};
 use crate::error::RemoteError;
 use crate::transport::{HttpRequest, HttpResponse, Transport};
 use crate::url::prepare_url_with_source;
+use std::collections::HashMap;
 use std::io::{IoSlice, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
 pub struct UreqTransport {
-    /// Built lazily on first `https://` exchange only.
-    agent: Option<ureq::Agent>,
+    /// Agents built lazily and cached by normalized `(host, proxy)` so distinct hosts
+    /// (e.g. Git server vs external `packfile-uris` CDN) honor `no_proxy` independently.
+    agents: HashMap<(String, Option<String>), ureq::Agent>,
     source: CredentialSource,
     discovered: bool,
 }
@@ -45,7 +47,7 @@ impl UreqTransport {
 
     fn with_source_lazy(source: CredentialSource, discovered: bool) -> Self {
         Self {
-            agent: None,
+            agents: HashMap::new(),
             source,
             discovered,
         }
@@ -59,22 +61,29 @@ impl UreqTransport {
         self.discovered = true;
     }
 
-    /// Built on first `https://` exchange with the shared CA + proxy policy
+    /// Built on first exchange per `(host, proxy)` with the shared CA + proxy policy
     /// ([[sot:root/cloud-agent-dropin]] §T).
     fn https_agent(&mut self, url: &str) -> Result<&ureq::Agent, RemoteError> {
-        if self.agent.is_none() {
-            let base = ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout_connect(Duration::from_secs(15))
-                .timeout_read(Duration::from_secs(120))
-                .timeout_write(Duration::from_secs(120))
-                .user_agent("arks/0.0.0");
-            let builder = arks_net::HttpsPolicy::from_environment()
-                .apply(base, arks_net::url_host(url))
-                .map_err(RemoteError::Http)?;
-            self.agent = Some(builder.build());
+        let host = arks_net::url_host(url).to_ascii_lowercase();
+        let policy = arks_net::HttpsPolicy::from_environment();
+        let key = (host.clone(), policy.proxy_for(&host));
+        if !self.agents.contains_key(&key) {
+            let agent = policy
+                .agent_config_builder(&host)
+                .map_err(RemoteError::Http)?
+                .max_redirects(0)
+                .timeout_connect(Some(Duration::from_secs(15)))
+                .timeout_per_read(Some(Duration::from_secs(120)))
+                .timeout_per_write(Some(Duration::from_secs(120)))
+                .user_agent("arks/2.0.0")
+                .http_status_as_error(false)
+                .build()
+                .new_agent();
+            self.agents.insert(key.clone(), agent);
         }
-        Ok(self.agent.as_ref().expect("agent built above"))
+        self.agents
+            .get(&key)
+            .ok_or_else(|| RemoteError::Http("HTTPS agent not initialized".into()))
     }
 }
 
@@ -132,6 +141,32 @@ fn url_has_userinfo(url: &str) -> bool {
     authority.contains('@')
 }
 
+/// True when the operator requested HTTP/2 via `ARKS_HTTP_VERSION=2` or Git config `http.version=HTTP/2`.
+fn wants_http2(url: &str) -> bool {
+    if let Ok(v) = std::env::var("ARKS_HTTP_VERSION") {
+        let norm = v.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "2" | "h2" | "h2c" | "http/2" | "http2") {
+            return true;
+        }
+        if matches!(norm.as_str(), "1" | "1.1" | "http/1.1" | "http1") {
+            return false;
+        }
+    }
+    let selected = arks_net::http_version_for_url(url);
+    matches!(
+        selected.as_deref(),
+        Some("2" | "h2" | "h2c" | "http/2" | "http2")
+    )
+}
+
+enum H2ExchangeError {
+    /// Peer negotiated HTTP/1.1 or an HTTP proxy is configured; retry via `ureq` HTTP/1.1.
+    FallbackToHttp1 {
+        force_ureq: bool,
+    },
+    Fatal(RemoteError),
+}
+
 impl UreqTransport {
     fn exchange_once(
         &mut self,
@@ -144,47 +179,106 @@ impl UreqTransport {
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
         let effective_auth = if extra_has_auth { None } else { authorization };
-        if url.starts_with("http://") {
+        let mut force_ureq = false;
+        if wants_http2(url) {
+            match exchange_http2(request, url, effective_auth, &extra_headers) {
+                Ok(resp) => return Ok(resp),
+                Err(H2ExchangeError::FallbackToHttp1 { force_ureq: u }) => {
+                    force_ureq = u;
+                }
+                Err(H2ExchangeError::Fatal(err)) => return Err(err),
+            }
+        }
+        if url.starts_with("http://") && !force_ureq {
             return exchange_cleartext(request, url, effective_auth, &extra_headers);
         }
         let agent = self.https_agent(url)?;
-        let mut call = match request.method.as_str() {
-            "GET" => agent.get(url),
-            "POST" => agent.post(url),
-            "PUT" => agent.put(url),
-            other => {
-                return Err(RemoteError::Http(format!(
-                    "unsupported HTTP method {other}"
-                )));
-            }
-        };
+        let mut req_builder = ureq::http::Request::builder()
+            .method(request.method.as_str())
+            .uri(url);
         for (name, value) in &request.headers {
-            call = call.set(name, value);
+            req_builder = req_builder.header(name.as_str(), value.as_str());
         }
         for (name, value) in &extra_headers {
-            call = call.set(name, value);
+            req_builder = req_builder.header(name.as_str(), value.as_str());
         }
         if let Some(auth) = effective_auth {
-            call = call.set("Authorization", auth);
+            req_builder = req_builder.header("Authorization", auth);
         }
-        let result = if request.method == "POST" || request.method == "PUT" {
-            call.send_bytes(&request.body)
+        let resp = if request.method == "POST" || request.method == "PUT" {
+            let req = req_builder
+                .body(request.body.as_slice())
+                .map_err(|e| RemoteError::Http(e.to_string()))?;
+            agent
+                .run(req)
+                .map_err(|e| RemoteError::Http(e.to_string()))?
         } else {
-            call.call()
+            let req = req_builder
+                .body(())
+                .map_err(|e| RemoteError::Http(e.to_string()))?;
+            agent
+                .run(req)
+                .map_err(|e| RemoteError::Http(e.to_string()))?
         };
-        match result {
-            Ok(response) => read_ureq_response(response),
-            Err(ureq::Error::Status(code, response)) => {
-                let mut snippet = String::new();
-                let _ = response
-                    .into_reader()
-                    .take(512)
-                    .read_to_string(&mut snippet);
-                Err(RemoteError::Http(format!("HTTP {code}: {snippet}")))
-            }
-            Err(err) => Err(RemoteError::Http(err.to_string())),
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let mut snippet = String::new();
+            let _ = resp
+                .into_body()
+                .into_reader()
+                .take(512)
+                .read_to_string(&mut snippet);
+            return Err(RemoteError::Http(format!("HTTP {status}: {snippet}")));
         }
+        read_ureq_response(resp)
     }
+}
+
+fn exchange_http2(
+    request: &HttpRequest,
+    url: &str,
+    authorization: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> Result<HttpResponse, H2ExchangeError> {
+    let mut headers = Vec::with_capacity(request.headers.len() + extra_headers.len() + 2);
+    headers.push(("user-agent".into(), "arks/2.0.0".into()));
+    for (name, value) in &request.headers {
+        headers.push((name.clone(), value.clone()));
+    }
+    for (name, value) in extra_headers {
+        headers.push((name.clone(), value.clone()));
+    }
+    if let Some(auth) = authorization {
+        headers.push(("authorization".into(), auth.to_string()));
+    }
+    let policy = arks_net::HttpsPolicy::from_environment();
+    let resp = match arks_net::h2::h2_request_over_tcp_or_tls(
+        url,
+        &policy,
+        &request.method,
+        &headers,
+        &request.body,
+    ) {
+        Ok(r) => r,
+        Err(err) if arks_net::h2::is_h2_fallback_error(&err) => {
+            let force_ureq = err.starts_with(arks_net::h2::H2_FALLBACK_PROXY_PREFIX)
+                || url.starts_with("https://");
+            return Err(H2ExchangeError::FallbackToHttp1 { force_ureq });
+        }
+        Err(err) => return Err(H2ExchangeError::Fatal(RemoteError::Http(err))),
+    };
+    if !(200..300).contains(&resp.status) {
+        let snippet = String::from_utf8_lossy(&resp.body[..resp.body.len().min(512)]);
+        return Err(H2ExchangeError::Fatal(RemoteError::Http(format!(
+            "HTTP {}: {snippet}",
+            resp.status
+        ))));
+    }
+    Ok(HttpResponse {
+        status: resp.status,
+        headers: resp.headers,
+        body: resp.body,
+    })
 }
 
 /// One TCP connect per request — CGI peers close after each response.
@@ -199,7 +293,12 @@ fn exchange_cleartext(
         match TcpStream::connect((host.as_str(), port)) {
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             res => {
-                break res.map_err(|e| RemoteError::Http(format!("connect {host}:{port}: {e}")))?;
+                break res.map_err(|e| {
+                    RemoteError::Http(format!(
+                        "connect {}: {e}",
+                        arks_net::ipv6::format_host_port(&host, port)
+                    ))
+                })?;
             }
         }
     };
@@ -266,20 +365,13 @@ fn split_http_url(url: &str) -> Result<(String, u16, String), RemoteError> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    if authority.is_empty() {
-        return Err(RemoteError::Http(format!("missing host in {url}")));
-    }
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        if h.contains(':') {
-            return Err(RemoteError::Http(format!("unsupported host in {url}")));
-        }
-        let port: u16 = p
-            .parse()
-            .map_err(|_| RemoteError::Http(format!("invalid port in {url}")))?;
-        (h.to_string(), port)
-    } else {
-        (authority.to_string(), 80)
-    };
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let (host, port_opt) = arks_net::ipv6::parse_authority_host_port(host_port)
+        .map_err(|e| RemoteError::Http(format!("{e} in {url}")))?;
+    let port = port_opt.unwrap_or(80);
     let path_query = if path.is_empty() {
         "/".to_string()
     } else {
@@ -303,12 +395,8 @@ fn write_http_request(
     hdr.push(b' ');
     hdr.extend_from_slice(path_query.as_bytes());
     hdr.extend_from_slice(b" HTTP/1.1\r\nHost: ");
-    hdr.extend_from_slice(host.as_bytes());
-    if port != 80 {
-        hdr.push(b':');
-        let mut port_buf = [0u8; 5];
-        hdr.extend_from_slice(write_decimal_u16(port, &mut port_buf));
-    }
+    let host_header = arks_net::ipv6::format_http_host_header(host, Some(port), 80);
+    hdr.extend_from_slice(host_header.as_bytes());
     // Explicit close: matches git http-backend CGI; avoids half-closed reuse.
     hdr.extend_from_slice(b"\r\nUser-Agent: arks/0.0.0\r\nConnection: close\r\n");
     for (name, value) in &request.headers {
@@ -381,20 +469,6 @@ fn write_vectored_retry_eintr<W: Write>(
     }
 }
 
-fn write_decimal_u16(mut n: u16, buf: &mut [u8; 5]) -> &[u8] {
-    if n == 0 {
-        buf[4] = b'0';
-        return &buf[4..];
-    }
-    let mut i = 5;
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    &buf[i..]
-}
-
 fn write_decimal_usize(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
     if n == 0 {
         buf[19] = b'0';
@@ -430,12 +504,14 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteErr
             return Err(RemoteError::Http("cleartext headers too large".into()));
         }
     }
-    let (status, content_length, content_type, lock_token) =
+    let (status, content_length, is_chunked, content_type, lock_token) =
         parse_cleartext_headers(&buf[..header_end])?;
     // Build the body Vec directly — Vec::split_off allocates+copies the whole
     // upload-pack PACK (multi-MB on J-CLONE-LOCAL).
-    let body = if let Some(len) = content_length {
-        let mut body = Vec::with_capacity(len);
+    let body = if is_chunked {
+        read_chunked_body(stream, &buf[header_end..])?
+    } else if let Some(len) = content_length {
+        let mut body = Vec::with_capacity(len.min(64 * 1024));
         let already = &buf[header_end..];
         let take = already.len().min(len);
         body.extend_from_slice(&already[..take]);
@@ -496,6 +572,119 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteErr
     })
 }
 
+fn read_crlf_line<R: Read>(
+    stream: &mut R,
+    pending: &mut Vec<u8>,
+    cursor: &mut usize,
+    scratch: &mut [u8],
+) -> Result<Vec<u8>, RemoteError> {
+    loop {
+        if let Some(rel) = pending[*cursor..].windows(2).position(|w| w == b"\r\n") {
+            let line = pending[*cursor..*cursor + rel].to_vec();
+            *cursor += rel + 2;
+            if *cursor > 4096 && *cursor == pending.len() {
+                pending.clear();
+                *cursor = 0;
+            }
+            return Ok(line);
+        }
+        if pending.len() - *cursor > 16 * 1024 {
+            return Err(RemoteError::Http("chunked header line too large".into()));
+        }
+        if *cursor > 4096 {
+            pending.drain(..*cursor);
+            *cursor = 0;
+        }
+        let n = read_retry_eintr(stream, scratch).map_err(|e| RemoteError::Http(e.to_string()))?;
+        if n == 0 {
+            return Err(RemoteError::Http(
+                "unexpected EOF in chunked HTTP response".into(),
+            ));
+        }
+        pending.extend_from_slice(&scratch[..n]);
+    }
+}
+
+fn read_chunked_body<R: Read>(stream: &mut R, initial: &[u8]) -> Result<Vec<u8>, RemoteError> {
+    let mut pending = initial.to_vec();
+    let mut cursor = 0usize;
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 8192];
+    let mut big_scratch: Option<Vec<u8>> = None;
+
+    loop {
+        let line_bytes = read_crlf_line(stream, &mut pending, &mut cursor, &mut scratch)?;
+        let line = std::str::from_utf8(&line_bytes)
+            .map_err(|_| RemoteError::Http("non-UTF-8 chunk size line".into()))?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| RemoteError::Http(format!("invalid chunk size: {size_hex:?}")))?;
+        if chunk_size == 0 {
+            loop {
+                let trailer = read_crlf_line(stream, &mut pending, &mut cursor, &mut scratch)?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        out.reserve(chunk_size.min(64 * 1024));
+        let avail = pending.len() - cursor;
+        let take = avail.min(chunk_size);
+        out.extend_from_slice(&pending[cursor..cursor + take]);
+        cursor += take;
+        let mut remaining = chunk_size - take;
+        if remaining > 0 {
+            pending.clear();
+            cursor = 0;
+            let buf: &mut [u8] = if remaining > 16 * 1024 {
+                big_scratch
+                    .get_or_insert_with(|| vec![0u8; 64 * 1024])
+                    .as_mut_slice()
+            } else {
+                &mut scratch[..]
+            };
+            while remaining > 0 {
+                let n =
+                    read_retry_eintr(stream, buf).map_err(|e| RemoteError::Http(e.to_string()))?;
+                if n == 0 {
+                    return Err(RemoteError::Http(
+                        "unexpected EOF while reading chunk data".into(),
+                    ));
+                }
+                let copy = n.min(remaining);
+                out.extend_from_slice(&buf[..copy]);
+                remaining -= copy;
+                if copy < n {
+                    pending.extend_from_slice(&buf[copy..n]);
+                }
+            }
+        }
+
+        while pending.len() - cursor < 2 {
+            let n = read_retry_eintr(stream, &mut scratch)
+                .map_err(|e| RemoteError::Http(e.to_string()))?;
+            if n == 0 {
+                return Err(RemoteError::Http(
+                    "unexpected EOF before chunk CRLF terminator".into(),
+                ));
+            }
+            pending.extend_from_slice(&scratch[..n]);
+        }
+        if &pending[cursor..cursor + 2] != b"\r\n" {
+            return Err(RemoteError::Http(
+                "missing CRLF terminator after HTTP chunk".into(),
+            ));
+        }
+        cursor += 2;
+        if cursor > 4096 && cursor == pending.len() {
+            pending.clear();
+            cursor = 0;
+        }
+    }
+}
+
 /// Plain HTTP(S) GET for claimed client helpers (e.g. `--bundle-uri` download).
 pub fn http_get(url: &str) -> Result<HttpResponse, RemoteError> {
     let mut transport = UreqTransport::new();
@@ -507,7 +696,7 @@ pub fn http_get(url: &str) -> Result<HttpResponse, RemoteError> {
     })
 }
 
-type CleartextHeaders = (u16, Option<usize>, Option<String>, Option<String>);
+type CleartextHeaders = (u16, Option<usize>, bool, Option<String>, Option<String>);
 
 fn parse_cleartext_headers(header_bytes: &[u8]) -> Result<CleartextHeaders, RemoteError> {
     let header_text = String::from_utf8_lossy(header_bytes);
@@ -519,6 +708,7 @@ fn parse_cleartext_headers(header_bytes: &[u8]) -> Result<CleartextHeaders, Remo
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     let mut content_length = None;
+    let mut is_chunked = false;
     let mut content_type = None;
     let mut lock_token = None;
     for line in lines {
@@ -531,33 +721,39 @@ fn parse_cleartext_headers(header_bytes: &[u8]) -> Result<CleartextHeaders, Remo
         };
         if name.eq_ignore_ascii_case("content-length") {
             content_length = value.trim().parse().ok();
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if value
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+            {
+                is_chunked = true;
+            }
         } else if name.eq_ignore_ascii_case("content-type") {
             content_type = Some(value.trim().to_string());
         } else if name.eq_ignore_ascii_case("lock-token") {
             lock_token = Some(value.trim().to_string());
         }
     }
-    Ok((status, content_length, content_type, lock_token))
+    Ok((status, content_length, is_chunked, content_type, lock_token))
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn read_ureq_response(response: ureq::Response) -> Result<HttpResponse, RemoteError> {
-    let status = response.status();
+fn read_ureq_response(
+    response: ureq::http::Response<ureq::Body>,
+) -> Result<HttpResponse, RemoteError> {
+    let status = response.status().as_u16();
     let mut headers = Vec::new();
-    if let Some(cl) = response.header("content-length") {
-        headers.push(("content-length".into(), cl.to_string()));
-    }
-    if let Some(ct) = response.header("content-type") {
-        headers.push(("content-type".into(), ct.to_string()));
-    }
-    if let Some(tok) = response.header("lock-token") {
-        headers.push(("lock-token".into(), tok.to_string()));
+    for key in ["content-length", "content-type", "lock-token"] {
+        if let Some(val) = response.headers().get(key).and_then(|v| v.to_str().ok()) {
+            headers.push((key.to_string(), val.to_string()));
+        }
     }
     let mut body = Vec::new();
     response
+        .into_body()
         .into_reader()
         .read_to_end(&mut body)
         .map_err(|e| RemoteError::Http(e.to_string()))?;
@@ -650,5 +846,68 @@ mod eintr_tests {
         let n = write_vectored_retry_eintr(&mut writer, &bufs).expect("retry write_vectored");
         assert_eq!(n, 11);
         assert_eq!(writer.written, b"HDR\r\n\r\nBODY");
+    }
+
+    #[test]
+    fn cleartext_http_chunked_response_streams_across_eintr_splits() {
+        let mut reader = FlakyReader {
+            chunks: vec![
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/x-git-upload-pack-result\r\n\r\n",
+                b"5;ext=1\r\nhe",
+                b"llo\r\n",
+                b"6\r\n world\r\n",
+                b"0\r\nX-Trailer: ok\r\n\r\n",
+            ],
+            idx: 0,
+            interrupt_next: true,
+        };
+        let resp = read_http_response(&mut reader).expect("chunked response must decode");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
+    }
+
+    #[test]
+    fn split_http_url_accepts_ipv6_literals() {
+        let (host, port, path) = split_http_url("http://[::1]:8080/repo.git/info/refs").unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(port, 8080);
+        assert_eq!(path, "/repo.git/info/refs");
+
+        let (host2, port2, path2) = split_http_url("http://[2001:db8::1]/r.git").unwrap();
+        assert_eq!(host2, "2001:db8::1");
+        assert_eq!(port2, 80);
+        assert_eq!(path2, "/r.git");
+    }
+
+    #[test]
+    fn untrusted_content_length_and_chunk_size_do_not_panic_on_overflow() {
+        let mut huge_cl = std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\nhi".as_slice(),
+        );
+        let resp = read_http_response(&mut huge_cl).expect("capped Content-Length must not panic");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hi");
+
+        let mut huge_chunk = std::io::Cursor::new(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nhi"
+                .as_slice(),
+        );
+        let err = read_http_response(&mut huge_chunk)
+            .expect_err("truncated huge chunk must error cleanly without panic");
+        assert!(matches!(err, RemoteError::Http(_)));
+    }
+
+    #[test]
+    fn https_agent_caches_independently_per_host() {
+        let mut tr = UreqTransport::new();
+        assert!(tr.agents.is_empty());
+        let _ = tr.https_agent("https://git.example.com/repo.git").unwrap();
+        let _ = tr.https_agent("https://cdn.example.net/pack.pack").unwrap();
+        let _ = tr.https_agent("https://GIT.EXAMPLE.COM/other.git").unwrap();
+        assert_eq!(
+            tr.agents.len(),
+            2,
+            "distinct hosts must keep separate cached ureq::Agent entries"
+        );
     }
 }

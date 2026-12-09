@@ -205,15 +205,15 @@ Full history rewrite not claimed (use rebase/filter carefully outside arks).
                 payload: encoded,
             },
         )?;
-        if let Ok(head_oid) = repo.head_oid() {
-            if head_oid == old_oid {
-                let sym_target = match repo.refs().read("HEAD") {
-                    Ok(arks_refs::RefTarget::Symbolic(refname)) => Some(refname),
-                    _ => None,
-                };
-                if let Some(refname) = sym_target {
-                    repo.refs_mut().update(&refname, &new_oid, Some(&old_oid))?;
-                }
+        if let Ok(head_oid) = repo.head_oid()
+            && head_oid == old_oid
+        {
+            let sym_target = match repo.refs().read("HEAD") {
+                Ok(arks_refs::RefTarget::Symbolic(refname)) => Some(refname),
+                _ => None,
+            };
+            if let Some(refname) = sym_target {
+                repo.refs_mut().update(&refname, &new_oid, Some(&old_oid))?;
             }
         }
         println!("{}", new_oid.to_hex());

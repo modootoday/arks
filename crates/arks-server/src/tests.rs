@@ -121,6 +121,8 @@ fn smart_http_info_refs_upload() {
         cookie: None,
         origin: None,
         forwarded_proto: None,
+        sec_fetch_site: None,
+        headers: Vec::new(),
     };
     let resp = handle_smart_http(&mut repo, &req).unwrap();
     assert_eq!(resp.status, 200);
@@ -146,6 +148,8 @@ fn smart_http_basic_auth_challenge_and_accept() {
         cookie: None,
         origin: None,
         forwarded_proto: None,
+        sec_fetch_site: None,
+        headers: Vec::new(),
     };
     let resp = handle_smart_http_auth(&mut repo, &denied, Some(&cfg)).unwrap();
     assert_eq!(resp.status, 401);
@@ -167,6 +171,8 @@ fn smart_http_basic_auth_challenge_and_accept() {
         cookie: None,
         origin: None,
         forwarded_proto: None,
+        sec_fetch_site: None,
+        headers: Vec::new(),
     };
     let resp = handle_smart_http_auth(&mut repo, &ok, Some(&cfg)).unwrap();
     assert_eq!(resp.status, 200);
@@ -574,8 +580,8 @@ fn atomic_concurrency_slot_reservation_never_exceeds_limit() {
         h.join().unwrap();
     }
     assert!(
-        granted.load(Ordering::SeqCst) <= limit,
-        "granted {} > limit {limit}",
+        granted.load(Ordering::SeqCst) >= 1 && granted.load(Ordering::SeqCst) <= cap,
+        "granted {} outside 1..={cap} (base={base}, limit={limit})",
         granted.load(Ordering::SeqCst)
     );
     assert!(
@@ -619,7 +625,7 @@ fn per_server_http_concurrency_slots_are_isolated_between_listeners() {
 #[test]
 fn forgestore_startup_gc_sweeps_dead_pid_temps_only() {
     let dir = TempDir::new().unwrap();
-    let forge_dir = dir.path().join("arks-forge");
+    let forge_dir = crate::web_ui::store::forge_dir(dir.path());
     std::fs::create_dir_all(&forge_dir).unwrap();
 
     let canonical = forge_dir.join("store.json");

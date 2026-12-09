@@ -1,10 +1,10 @@
-//! Local HTTPS forge smoke Partial: ephemeral self-signed TLS + ureq client path.
+//! Local HTTPS forge diagnostic smoke: ephemeral self-signed TLS + ureq client path.
 //!
 //! Exercises the remote HTTPS client against a loopback self-signed cert.
-//! Design ≠ Claimed in-process TLS product / Claimed forge remote e2e.
+//! Diagnostic loopback harness only (distinct from product in-process TLS termination).
 //! Never spawns `gh` / `openssl` / reverse-proxy CLIs.
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 /// Smoke-only localhost cert (CN=localhost, SAN DNS:localhost + IP:127.0.0.1).
-/// Generated for Partial harness; not a product trust root / Claimed TLS story.
+/// Generated for the diagnostic loopback smoke harness; not a product trust root.
 const SMOKE_CERT_PEM: &str = r#"-----BEGIN CERTIFICATE-----
 MIIDJTCCAg2gAwIBAgIUEczqHqDl1X1F33SWFtl/NqLeZMAwDQYJKoZIhvcNAQEL
 BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTExMDIyMzI0NloXDTM2MTEw
@@ -65,47 +65,6 @@ AIpvLZDqaUMUpOcnRVa+Kw==
 -----END PRIVATE KEY-----
 "#;
 
-#[derive(Debug)]
-struct InsecureServerVerifier;
-
-impl rustls::client::danger::ServerCertVerifier for InsecureServerVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        // arks uses rustls's ring provider intentionally for zero-CMake/NASM 8-target portability.
-        #[allow(deprecated)]
-        let ring = rustls::crypto::ring::default_provider();
-        ring.signature_verification_algorithms.supported_schemes()
-    }
-}
-
 fn load_smoke_certs() -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
     use rustls::pki_types::pem::PemObject;
     let certs: Vec<CertificateDer<'static>> =
@@ -122,9 +81,9 @@ fn load_smoke_certs() -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'st
 
 fn forge_like_response(path: &str) -> (u16, &'static str, String) {
     let body = if path.starts_with("/user") {
-        r#"{"login":"arks-local-tls-smoke","id":1,"partial":true,"claimed":false}"#.to_string()
+        r#"{"login":"arks-local-tls-smoke","id":1,"diagnostic":true}"#.to_string()
     } else {
-        format!(r#"{{"ok":true,"path":{path:?},"partial":true}}"#)
+        format!(r#"{{"ok":true,"path":{path:?},"diagnostic":true}}"#)
     };
     (200, "application/json", body)
 }
@@ -138,7 +97,7 @@ fn handle_tls_client(stream: TcpStream, config: Arc<rustls::ServerConfig>) {
         Err(_) => return,
     };
     let mut tls = rustls::StreamOwned::new(conn, stream);
-    // Complete handshake before HTTP read (Partial smoke stub).
+    // Complete handshake before HTTP read (diagnostic smoke listener).
     if tls.conn.complete_io(&mut tls.sock).is_err() {
         return;
     }
@@ -170,41 +129,46 @@ fn handle_tls_client(stream: TcpStream, config: Arc<rustls::ServerConfig>) {
         .unwrap_or("/user");
     let (status, ctype, body) = forge_like_response(path);
     let resp = format!(
-        "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nX-Arks-Hub-Tls-Smoke: partial\r\n\r\n{body}",
+        "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nX-Arks-Hub-Tls-Smoke: diagnostic\r\n\r\n{body}",
         body.len()
     );
     let _ = tls.write_all(resp.as_bytes());
     let _ = tls.flush();
 }
 
-/// ureq HTTPS GET that accepts the smoke self-signed cert (Partial only).
+/// ureq HTTPS GET that accepts the smoke self-signed cert (diagnostic only).
 pub fn https_get_insecure(url: &str, token: Option<&str>) -> Result<(u16, String), String> {
     // arks uses rustls's ring provider intentionally for zero-CMake/NASM 8-target portability.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(InsecureServerVerifier))
-        .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(10))
-        .timeout_write(Duration::from_secs(10))
-        .redirects(0)
-        .user_agent("arks-hub/0.0.0 (+Partial local-tls smoke; design≠Claimed)")
-        .tls_config(Arc::new(config))
+    let tls_cfg = ureq::tls::TlsConfig::builder()
+        .disable_verification(true)
         .build();
-    let mut req = agent.get(url).set("Accept", "application/json");
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_per_read(Some(Duration::from_secs(10)))
+        .timeout_per_write(Some(Duration::from_secs(10)))
+        .max_redirects(0)
+        .user_agent(concat!(
+            "arks-hub/",
+            env!("CARGO_PKG_VERSION"),
+            " (+local-tls-diagnostic)"
+        ))
+        .tls_config(tls_cfg)
+        .proxy(None)
+        .build()
+        .new_agent();
+    let mut req = agent.get(url).header("Accept", "application/json");
     if let Some(t) = token {
-        req = req.set("Authorization", &format!("Bearer {t}"));
+        req = req.header("Authorization", &format!("Bearer {t}"));
     }
-    let resp = req
+    let mut resp = req
         .call()
-        .map_err(|e| format!("local-tls https Partial: {e}"))?;
-    let status = resp.status();
+        .map_err(|e| format!("local-tls https error: {e}"))?;
+    let status = resp.status().as_u16();
     let body = resp
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .map_err(|e| format!("local-tls body: {e}"))?;
     Ok((status, body))
 }

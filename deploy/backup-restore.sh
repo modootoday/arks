@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Atomic backup & restore helper for `arks serve --root <repos_dir>`.
+# Offline backup & restore helper for `arks serve --root <repos_dir>`.
+# This is a plain tar of the directory, not a crash-consistent snapshot:
+# stop `arks serve` before running `backup` so refs, packs, and store.json agree.
 set -euo pipefail
 
 usage() {

@@ -39,3 +39,9 @@ x25519-dalek = { workspace = true }
 crypto_secretbox = { workspace = true }
 salsa20 = { workspace = true }
 blake2 = { workspace = true }
+# In-process RS256 JWT signing for GitHub App authentication (zero openssl spawn).
+ring = { workspace = true }
+# Unified SQLite WAL local forge storage (G68).
+sqlite = { workspace = true }
+# Clone-free Arks-Change-Id / Change-Id / Arks-Stack trailer parsing (G68).
+arks-lease = { workspace = true }

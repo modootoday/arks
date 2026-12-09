@@ -44,6 +44,7 @@ pub mod index_plumbing;
 pub mod inspect;
 pub mod interactive_patch;
 pub mod internal_helpers;
+pub mod kinetic;
 pub mod lease;
 pub mod lfs;
 pub mod line_log;
@@ -60,6 +61,7 @@ pub mod mailmap;
 pub mod maint;
 pub mod matrix_cmds;
 pub mod matrix_rest;
+pub mod mcp;
 pub mod merge;
 pub mod merge_base;
 pub mod merge_engine;
@@ -79,6 +81,7 @@ pub mod patch_id;
 pub mod pick;
 pub mod plumbing;
 pub mod plumbing_ext;
+pub mod policy;
 pub mod porcelain_opts;
 pub mod pull;
 pub mod push;
@@ -112,6 +115,7 @@ pub mod tag;
 pub mod trailers;
 pub mod unified_diff;
 pub mod update_check;
+pub mod update_self;
 pub mod working_tree;
 pub mod worktree;
 
@@ -197,6 +201,7 @@ pub use plumbing::{
     cmd_pack_objects, cmd_read_tree, cmd_show_ref, cmd_symbolic_ref, cmd_update_index,
     cmd_write_tree,
 };
+pub use policy::cmd_policy;
 pub mod ergonomics;
 mod onboarding;
 pub use ergonomics::cmd_migrate;

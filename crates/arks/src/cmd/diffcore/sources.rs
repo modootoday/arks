@@ -16,32 +16,7 @@ use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-
-/// Cached repository work-tree configuration shared across diff source checks.
-#[derive(Clone, Debug)]
-pub struct WorktreeSourceCtx {
-    pub work: PathBuf,
-    pub eol_cfg: crate::cmd::attr::EolConfig,
-    pub check_filemode: bool,
-    pub check_symlinks: bool,
-}
-
-impl WorktreeSourceCtx {
-    pub fn load(repo: &Repository, work: &Path) -> Self {
-        let common_dir = repo.common_dir();
-        let eol_cfg = crate::cmd::attr::EolConfig::load(common_dir);
-        let repo_cfg = arks_config::ConfigSet::load(Some(common_dir));
-        let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
-        let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
-        Self {
-            work: work.to_path_buf(),
-            eol_cfg,
-            check_filemode,
-            check_symlinks,
-        }
-    }
-}
+use std::path::Path;
 
 /// Stage-0 index entries by path, plus the unmerged paths.
 pub fn index_entries(
@@ -83,6 +58,49 @@ pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata) -> bool {
     }
 }
 
+/// git `ie_match_stat` (core.checkStat=default) with optional racy-git guard.
+pub(crate) fn stat_clean_with_mtime(
+    e: &IndexEntry,
+    meta: &fs::Metadata,
+    index_mtime: Option<(u32, u32)>,
+) -> bool {
+    if !stat_clean(e, meta) {
+        return false;
+    }
+    if let Some((idx_s, idx_ns)) = index_mtime
+        && (e.mtime_sec, e.mtime_nsec) >= (idx_s, idx_ns)
+    {
+        return false;
+    }
+    true
+}
+
+/// Cached repository config and EOL settings shared across worktree diff entries.
+#[derive(Clone, Debug)]
+pub struct DiffWorktreeCtx {
+    pub eol_cfg: crate::cmd::attr::EolConfig,
+    pub check_filemode: bool,
+    pub check_symlinks: bool,
+    pub index_mtime: Option<(u32, u32)>,
+}
+
+impl DiffWorktreeCtx {
+    pub fn load(repo: &Repository) -> Self {
+        let common_dir = repo.common_dir();
+        let repo_cfg = arks_config::ConfigSet::load(Some(common_dir));
+        let eol_cfg = crate::cmd::attr::EolConfig::load(common_dir);
+        let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
+        let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
+        let index_mtime = crate::cmd::shared::index_file_mtime(repo);
+        Self {
+            eol_cfg,
+            check_filemode,
+            check_symlinks,
+            index_mtime,
+        }
+    }
+}
+
 /// Fast path for index-vs-worktree diff: returns `Ok(None)` when the working-tree
 /// entry matches the index entry without allocating `Side` or cloning `e.path`.
 /// Returns `Ok(Some(None))` when deleted on disk, or `Ok(Some(Some(side)))` when modified.
@@ -93,8 +111,8 @@ pub fn worktree_side_if_changed(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
-    let ctx = WorktreeSourceCtx::load(repo, work);
-    worktree_side_if_changed_at_with_ctx(repo, &ctx, false, e, refresh)
+    let ctx = DiffWorktreeCtx::load(repo);
+    worktree_side_if_changed_at_with_ctx(repo, work, &ctx, false, e, refresh)
 }
 
 /// Same as [`worktree_side_if_changed`], using relative `Path::new(&e.path)` when
@@ -107,14 +125,15 @@ pub fn worktree_side_if_changed_at(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
-    let ctx = WorktreeSourceCtx::load(repo, work);
-    worktree_side_if_changed_at_with_ctx(repo, &ctx, cwd_is_work, e, refresh)
+    let ctx = DiffWorktreeCtx::load(repo);
+    worktree_side_if_changed_at_with_ctx(repo, work, &ctx, cwd_is_work, e, refresh)
 }
 
-/// Same as [`worktree_side_if_changed_at`], reusing a preloaded [`WorktreeSourceCtx`].
+/// Same as [`worktree_side_if_changed_at`], reusing a preloaded [`DiffWorktreeCtx`].
 pub fn worktree_side_if_changed_at_with_ctx(
     repo: &Repository,
-    ctx: &WorktreeSourceCtx,
+    work: &Path,
+    ctx: &DiffWorktreeCtx,
     cwd_is_work: bool,
     e: &IndexEntry,
     refresh: bool,
@@ -125,7 +144,7 @@ pub fn worktree_side_if_changed_at_with_ctx(
     let meta = if cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
     } else {
-        fs::symlink_metadata(ctx.work.join(&e.path))
+        fs::symlink_metadata(work.join(&e.path))
     };
     let Ok(meta) = meta else {
         return Ok(Some(None));
@@ -147,10 +166,10 @@ pub fn worktree_side_if_changed_at_with_ctx(
     } else {
         crate::cmd::shared::file_mode(&meta)
     };
-    if stat_clean(e, &meta) && mode == e.mode {
+    if stat_clean_with_mtime(e, &meta, ctx.index_mtime) && mode == e.mode {
         return Ok(None);
     }
-    let abs = ctx.work.join(&e.path);
+    let abs = work.join(&e.path);
     let side = Side {
         path: e.path.clone(),
         mode,
@@ -170,7 +189,7 @@ pub fn worktree_side_if_changed_at_with_ctx(
         } else {
             let raw = fs::read(read_path)?;
             ctx.eol_cfg
-                .normalize_checkin_for_entry(repo, &ctx.work, &e.path, Some(&e.oid), &raw)
+                .normalize_checkin_for_entry(repo, work, &e.path, Some(&e.oid), &raw)
                 .into_owned()
         };
         let oid = RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
@@ -184,19 +203,6 @@ pub fn worktree_side_if_changed_at_with_ctx(
     Ok(Some(Some(side)))
 }
 
-/// Work-tree side of an index entry (`None`: file gone), reusing a preloaded [`WorktreeSourceCtx`].
-pub fn worktree_side_with_ctx(
-    repo: &Repository,
-    ctx: &WorktreeSourceCtx,
-    e: &IndexEntry,
-    refresh: bool,
-) -> CliResult<Option<Side>> {
-    match worktree_side_if_changed_at_with_ctx(repo, ctx, false, e, refresh)? {
-        None => Ok(Some(index_side(e))),
-        Some(changed) => Ok(changed),
-    }
-}
-
 /// Work-tree side of an index entry (`None`: file gone). With `refresh`,
 /// stat-dirty files are hashed and keep the index id when unchanged.
 #[allow(dead_code)]
@@ -206,8 +212,22 @@ pub fn worktree_side(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Side>> {
-    let ctx = WorktreeSourceCtx::load(repo, work);
-    worktree_side_with_ctx(repo, &ctx, e, refresh)
+    let ctx = DiffWorktreeCtx::load(repo);
+    worktree_side_with_ctx(repo, work, &ctx, e, refresh)
+}
+
+/// Same as [`worktree_side`], reusing a preloaded [`DiffWorktreeCtx`].
+pub fn worktree_side_with_ctx(
+    repo: &Repository,
+    work: &Path,
+    ctx: &DiffWorktreeCtx,
+    e: &IndexEntry,
+    refresh: bool,
+) -> CliResult<Option<Side>> {
+    match worktree_side_if_changed_at_with_ctx(repo, work, ctx, false, e, refresh)? {
+        None => Ok(Some(index_side(e))),
+        Some(changed) => Ok(changed),
+    }
 }
 
 /// Flat `Side` map of a tree.
@@ -274,19 +294,20 @@ mod tests {
         let oid = put_blob(&mut repo, data);
         fs::write(work.join("run.sh"), data).unwrap();
         let entry = make_entry("run.sh", 0o100755, oid, data.len() as u32);
-        let ctx = WorktreeSourceCtx {
-            work: work.to_path_buf(),
-            eol_cfg: crate::cmd::attr::EolConfig::load(repo.common_dir()),
+        let ctx = DiffWorktreeCtx {
+            eol_cfg: crate::cmd::attr::EolConfig::load(repo.git_dir()),
             check_filemode: false,
             check_symlinks: true,
+            index_mtime: None,
         };
 
-        let res = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true).unwrap();
+        let res =
+            worktree_side_if_changed_at_with_ctx(&repo, work, &ctx, false, &entry, true).unwrap();
         assert!(res.is_none(), "expected unchanged executable entry");
 
         // Content edit preserves 0o100755 when check_filemode is false.
         fs::write(work.join("run.sh"), b"#!/bin/sh\necho changed\n").unwrap();
-        let changed = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true)
+        let changed = worktree_side_if_changed_at_with_ctx(&repo, work, &ctx, false, &entry, true)
             .unwrap()
             .unwrap()
             .unwrap();
@@ -306,10 +327,10 @@ mod tests {
         fs::write(&path, data).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let entry = make_entry("run.sh", 0o100755, oid, data.len() as u32);
-        let ctx = WorktreeSourceCtx::load(&repo, work);
+        let ctx = DiffWorktreeCtx::load(&repo);
         assert!(ctx.check_filemode);
 
-        let side = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true)
+        let side = worktree_side_if_changed_at_with_ctx(&repo, work, &ctx, false, &entry, true)
             .unwrap()
             .unwrap()
             .unwrap();
@@ -329,10 +350,11 @@ mod tests {
         let oid = put_blob(&mut repo, target);
         fs::write(work.join("skills"), target).unwrap();
         let entry = make_entry("skills", MODE_LINK, oid, target.len() as u32);
-        let ctx = WorktreeSourceCtx::load(&repo, work);
+        let ctx = DiffWorktreeCtx::load(&repo);
         assert!(!ctx.check_symlinks);
 
-        let res = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true).unwrap();
+        let res =
+            worktree_side_if_changed_at_with_ctx(&repo, work, &ctx, false, &entry, true).unwrap();
         assert!(res.is_none(), "expected plain-file symlink fallback clean");
     }
 
@@ -346,9 +368,9 @@ mod tests {
         let lf_oid = put_blob(&mut repo, lf_bytes);
         fs::write(work.join("lf.txt"), b"line1\r\nline2\r\n").unwrap();
         let lf_entry = make_entry("lf.txt", 0o100644, lf_oid, lf_bytes.len() as u32);
-        let ctx = WorktreeSourceCtx::load(&repo, work);
+        let ctx = DiffWorktreeCtx::load(&repo);
         assert!(
-            worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &lf_entry, true)
+            worktree_side_if_changed_at_with_ctx(&repo, work, &ctx, false, &lf_entry, true)
                 .unwrap()
                 .is_none()
         );
@@ -359,7 +381,7 @@ mod tests {
         fs::write(work.join("keep.txt"), crlf_bytes).unwrap();
         let crlf_entry = make_entry("keep.txt", 0o100644, crlf_oid, crlf_bytes.len() as u32);
         assert!(
-            worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &crlf_entry, true)
+            worktree_side_if_changed_at_with_ctx(&repo, work, &ctx, false, &crlf_entry, true)
                 .unwrap()
                 .is_none()
         );

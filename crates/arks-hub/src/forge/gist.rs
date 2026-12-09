@@ -249,10 +249,10 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                 return Ok(Some(not_found()));
             };
             let mut files = g.files.clone();
-            if let Some(patch) = v.get("files").and_then(Value::as_object) {
-                if let Err(e) = apply_files_patch(&mut files, patch) {
-                    return Ok(Some(invalid(e)));
-                }
+            if let Some(patch) = v.get("files").and_then(Value::as_object)
+                && let Err(e) = apply_files_patch(&mut files, patch)
+            {
+                return Ok(Some(invalid(e)));
             }
             g.files = files;
             if let Some(d) = v.get("description").and_then(Value::as_str) {

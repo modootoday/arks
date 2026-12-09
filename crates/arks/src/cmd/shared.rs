@@ -366,12 +366,11 @@ fn parse_commit_lite(
             // Format: `Name <email> <unix_ts> <tz>`
             if let Some(gt) = rest.iter().rposition(|&b| b == b'>') {
                 let tail = &rest[gt + 1..];
-                if let Ok(s) = std::str::from_utf8(tail) {
-                    if let Some(ts_str) = s.split_whitespace().next() {
-                        if let Ok(ts) = ts_str.parse::<i64>() {
-                            committer_ts = ts;
-                        }
-                    }
+                if let Ok(s) = std::str::from_utf8(tail)
+                    && let Some(ts_str) = s.split_whitespace().next()
+                    && let Ok(ts) = ts_str.parse::<i64>()
+                {
+                    committer_ts = ts;
                 }
             }
             break;
@@ -782,12 +781,12 @@ fn resolve_reflog_spec(repo: &Repository, rev: &str) -> CliResult<Option<Oid>> {
         }
         let mut seen = 0;
         for (_, _, msg) in crate::reflog::read_entries(repo, "HEAD").iter().rev() {
-            if let Some(rest) = msg.strip_prefix("checkout: moving from ") {
-                if let Some((from, _)) = rest.split_once(" to ") {
-                    seen += 1;
-                    if seen == n {
-                        return resolve_rev(repo, from).map(Some);
-                    }
+            if let Some(rest) = msg.strip_prefix("checkout: moving from ")
+                && let Some((from, _)) = rest.split_once(" to ")
+            {
+                seen += 1;
+                if seen == n {
+                    return resolve_rev(repo, from).map(Some);
                 }
             }
         }
@@ -811,10 +810,10 @@ fn resolve_reflog_spec(repo: &Repository, rev: &str) -> CliResult<Option<Oid>> {
     if n < entries.len() {
         return Ok(Some(entries[entries.len() - 1 - n].1));
     }
-    if n == entries.len() {
-        if let Some((Some(old), _, _)) = entries.first() {
-            return Ok(Some(*old));
-        }
+    if n == entries.len()
+        && let Some((Some(old), _, _)) = entries.first()
+    {
+        return Ok(Some(*old));
     }
     Err(CliError::fatal(format!(
         "log for '{}' only has {} entries",
@@ -925,10 +924,10 @@ pub(crate) fn default_abbrev_len_with_cfg(
         if v == "no" || v == "false" {
             return hex_len;
         }
-        if v != "auto" {
-            if let Ok(n) = v.parse::<usize>() {
-                return if n == 0 { hex_len } else { n.clamp(4, hex_len) };
-            }
+        if v != "auto"
+            && let Ok(n) = v.parse::<usize>()
+        {
+            return if n == 0 { hex_len } else { n.clamp(4, hex_len) };
         }
     }
     let approx = repo
@@ -1078,12 +1077,11 @@ fn collect_untracked_rec(
         let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
         let is_indexed = indexed.contains(rel_buf.as_str());
         let mut ignored = false;
-        if !is_indexed {
-            if let Some(ig) = ignore.as_deref_mut() {
-                if ig.is_ignored(rel_buf.as_str(), is_dir) {
-                    ignored = true;
-                }
-            }
+        if !is_indexed
+            && let Some(ig) = ignore.as_deref_mut()
+            && ig.is_ignored(rel_buf.as_str(), is_dir)
+        {
+            ignored = true;
         }
         if !ignored {
             if is_dir {
@@ -1196,12 +1194,11 @@ fn collect_untracked_sorted_rec(
             let child_entries = index_slice_under_dir(entries, rel_buf.as_str());
             let is_indexed = index_contains_path(entries, rel_buf.as_str());
             let mut ignored = false;
-            if !is_indexed {
-                if let Some(ig) = ignore.as_deref_mut() {
-                    if ig.is_ignored(rel_buf.as_str(), true) {
-                        ignored = true;
-                    }
-                }
+            if !is_indexed
+                && let Some(ig) = ignore.as_deref_mut()
+                && ig.is_ignored(rel_buf.as_str(), true)
+            {
+                ignored = true;
             }
             if !ignored {
                 let child_dir = dir.join(&name);
@@ -1216,12 +1213,11 @@ fn collect_untracked_sorted_rec(
         } else {
             let is_indexed = index_contains_path(entries, rel_buf.as_str());
             let mut ignored = false;
-            if !is_indexed {
-                if let Some(ig) = ignore.as_deref_mut() {
-                    if ig.is_ignored(rel_buf.as_str(), false) {
-                        ignored = true;
-                    }
-                }
+            if !is_indexed
+                && let Some(ig) = ignore.as_deref_mut()
+                && ig.is_ignored(rel_buf.as_str(), false)
+            {
+                ignored = true;
             }
             if !ignored && !is_indexed {
                 out.push(rel_buf.clone());
@@ -1351,6 +1347,35 @@ pub(crate) fn index_stat_matches(entry: &arks_index::IndexEntry, meta: &fs::Meta
     }
 }
 
+/// Index file mtime `(sec, nsec)` used to detect racily-clean index entries
+/// (primary: <https://git-scm.com/docs/racy-git>).
+pub(crate) fn index_file_mtime(repo: &Repository) -> Option<(u32, u32)> {
+    let meta = fs::metadata(repo.index_path()).ok()?;
+    let (_, _, mtime_sec, mtime_nsec) = file_times(&meta);
+    Some((mtime_sec, mtime_nsec))
+}
+
+/// Racy-git aware stat short-circuit: returns `true` only when size and mtime
+/// match AND the entry's mtime is strictly older than `index_mtime`. When an
+/// entry's mtime is `>= index_mtime`, it is racily clean and callers must
+/// verify file content instead of trusting stat metadata.
+/// Primary: <https://git-scm.com/docs/racy-git>.
+pub(crate) fn index_stat_matches_clean(
+    entry: &arks_index::IndexEntry,
+    meta: &fs::Metadata,
+    index_mtime: Option<(u32, u32)>,
+) -> bool {
+    if !index_stat_matches(entry, meta) {
+        return false;
+    }
+    if let Some((idx_s, idx_ns)) = index_mtime
+        && (entry.mtime_sec, entry.mtime_nsec) >= (idx_s, idx_ns)
+    {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn file_mode(meta: &fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
@@ -1455,14 +1480,14 @@ pub(crate) fn parse_git_date(v: &str) -> Option<(i64, String)> {
     };
     let raw = v.strip_prefix('@').unwrap_or(v);
     let mut parts = raw.split_whitespace();
-    if let Some(first) = parts.next() {
-        if let Ok(secs) = first.parse::<i64>() {
-            let tz = match parts.next() {
-                Some(t) => norm_tz(t)?,
-                None => "+0000".into(),
-            };
-            return Some((secs, tz));
-        }
+    if let Some(first) = parts.next()
+        && let Ok(secs) = first.parse::<i64>()
+    {
+        let tz = match parts.next() {
+            Some(t) => norm_tz(t)?,
+            None => "+0000".into(),
+        };
+        return Some((secs, tz));
     }
     // ISO 8601.
     let (date, rest) = v.split_at(v.find(['T', ' '])?);
@@ -1728,6 +1753,47 @@ mod stat_mtime_clean_tests {
             (now - 5) as i64,
             0,
             now
+        ));
+    }
+
+    #[test]
+    fn racy_git_index_mtime_boundary_forces_rehash() {
+        use super::index_stat_matches_clean;
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("tracked.txt");
+        fs::write(&file, b"hello").unwrap();
+        let meta = fs::metadata(&file).unwrap();
+        let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) = super::file_times(&meta);
+        // Set mtime strictly in the past so base `index_stat_matches` would otherwise pass.
+        // We simulate past mtime by testing with `index_mtime` relative to `mtime_sec`.
+        let entry = arks_index::IndexEntry {
+            ctime_sec,
+            ctime_nsec,
+            mtime_sec,
+            mtime_nsec,
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            size: 5,
+            oid: arks_oid::Oid::from_hex("b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0").unwrap(),
+            flags: 11,
+            flags_extended: None,
+            path: "tracked.txt".into(),
+        };
+        // Entry with mtime == index_mtime is racily clean -> must return false.
+        assert!(!index_stat_matches_clean(
+            &entry,
+            &meta,
+            Some((mtime_sec, mtime_nsec))
+        ));
+        // Entry with mtime > index_mtime is also racily clean -> must return false.
+        assert!(!index_stat_matches_clean(
+            &entry,
+            &meta,
+            Some((mtime_sec.saturating_sub(1), 0))
         ));
     }
 }

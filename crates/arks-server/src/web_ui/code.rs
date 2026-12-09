@@ -82,6 +82,7 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
         return render_blob(repo, ctx, rev, subpath);
     }
 
+    let m = ctx.mount_prefix();
     let root_entries = sorted_tree_entries(repo, commit.tree);
     let entries = sorted_tree_entries(repo, target_oid);
 
@@ -99,7 +100,7 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
             "blob"
         };
         sidebar_tree.push_str(&format!(
-            "<a href=\"/{route}/{}/{}\">{icon}<span>{}</span></a>",
+            "<a href=\"{m}/{route}/{}/{}\">{icon}<span>{}</span></a>",
             html_escape(rev),
             html_escape(&e.name),
             html_escape(&e.name)
@@ -110,14 +111,14 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
     let mut branch_items = String::new();
     for (b, _) in &ctx.branches {
         branch_items.push_str(&format!(
-            "<a href=\"/tree/{}\"><span>{}</span><span class=\"muted\">branch</span></a>",
+            "<a href=\"{m}/tree/{}\"><span>{}</span><span class=\"muted\">branch</span></a>",
             html_escape(b),
             html_escape(b)
         ));
     }
     for (t, _) in &ctx.tags {
         branch_items.push_str(&format!(
-            "<a href=\"/tree/{}\"><span>{}</span><span class=\"muted\">tag</span></a>",
+            "<a href=\"{m}/tree/{}\"><span>{}</span><span class=\"muted\">tag</span></a>",
             html_escape(t),
             html_escape(t)
         ));
@@ -128,9 +129,9 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
     if !subpath.is_empty() {
         let parent = subpath.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         let href = if parent.is_empty() {
-            format!("/tree/{}", html_escape(rev))
+            format!("{m}/tree/{}", html_escape(rev))
         } else {
-            format!("/tree/{}/{}", html_escape(rev), html_escape(parent))
+            format!("{m}/tree/{}/{}", html_escape(rev), html_escape(parent))
         };
         rows.push_str(&format!(
             "<tr><td><a href=\"{href}\">..</a></td><td class=\"muted\">parent directory</td></tr>"
@@ -151,8 +152,8 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
         let icon = if is_dir { ICON_DIR } else { ICON_FILE };
         let route = if is_dir { "tree" } else { "blob" };
         rows.push_str(&format!(
-            "<tr><td>{icon} <a href=\"/{route}/{}/{}\">{}</a></td>\
-             <td class=\"mono muted\" style=\"text-align:right\">{}</td></tr>",
+            "<tr><td>{icon} <a href=\"{m}/{route}/{}/{}\">{}</a></td>\
+             <td class=\"mono muted u-right\">{}</td></tr>",
             html_escape(rev),
             html_escape(&full),
             html_escape(&e.name),
@@ -169,27 +170,28 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
                 "<div class=\"card\"><div class=\"card-header\"><strong>README.md</strong>\
                  <span class=\"badge\">GFM</span></div>\
                  <div class=\"card-body md\">{}</div></div>",
-                render_safe_markdown(&text)
+                render_safe_markdown_with_mount(&text, m)
             )
         })
         .unwrap_or_default();
 
-    // Languages bar
+    // Languages bar (strict-CSP: SVG presentation geometry + CSS language color classes)
     let lang_stats = compute_language_stats(repo, commit.tree, 300);
-    let mut lang_bar = String::new();
+    let mut lang_rects = String::new();
     let mut lang_legend = String::new();
+    let mut x_offset = 0.0_f64;
     for st in &lang_stats {
-        lang_bar.push_str(&format!(
-            "<div style=\"width:{:.1}%;background:{}\" title=\"{} {:.1}%\"></div>",
-            st.pct.max(1.5),
-            st.color,
-            st.name,
-            st.pct
+        let cls = st.css_class;
+        let seg_w = st.pct.max(1.5).min((100.0 - x_offset).max(0.0));
+        lang_rects.push_str(&format!(
+            "<rect x=\"{x_offset:.1}\" y=\"0\" width=\"{seg_w:.1}\" height=\"8\" class=\"{cls}\"><title>{} {:.1}%</title></rect>",
+            st.name, st.pct
         ));
+        x_offset = (x_offset + seg_w).min(100.0);
         lang_legend.push_str(&format!(
-            "<span><i class=\"lang-dot\" style=\"background:{}\"></i><strong>{}</strong> \
+            "<span><i class=\"lang-dot {cls}\"></i><strong>{}</strong> \
              <span class=\"muted\">{:.1}%</span></span>",
-            st.color, st.name, st.pct
+            st.name, st.pct
         ));
     }
     let langs_section = if lang_stats.is_empty() {
@@ -197,14 +199,14 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
     } else {
         format!(
             "<div class=\"sidebar-section\"><h3>Languages</h3>\
-             <div class=\"lang-bar\">{lang_bar}</div>\
+             <svg class=\"lang-bar-svg\" viewBox=\"0 0 100 8\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"Language breakdown\">{lang_rects}</svg>\
              <div class=\"lang-legend\">{lang_legend}</div></div>"
         )
     };
 
     let subject = commit.message.lines().next().unwrap_or("(no message)");
     let sig_badge = if super::commit_has_sig(&commit) {
-        "<span class=\"badge badge-green\">Verified</span>"
+        super::SIG_BADGE_UNVERIFIED
     } else {
         ""
     };
@@ -224,21 +226,21 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
                  <div class=\"popover-list\">{branch_items}</div></div>\
                </details>\
                <input class=\"input\" type=\"search\" name=\"q\" placeholder=\"Find file (HTMX)...\" \
-                 hx-get=\"/search?rev={}\" hx-trigger=\"input changed delay:200ms, search\" \
+                 hx-get=\"{m}/search?rev={}\" hx-trigger=\"input changed delay:200ms, search\" \
                  hx-target=\"#file-search-results\" />\
              </div>\
              <div class=\"toolbar-group\">\
-               <a class=\"btn\" href=\"/archive/{rev_esc}.tar.gz\">.tar.gz</a>\
-               <a class=\"btn\" href=\"/archive/{rev_esc}.zip\">.zip</a>\
-               <a class=\"btn\" href=\"/commits/{}\">History</a>\
-               <a class=\"btn\" href=\"/compare\">Compare</a>\
+               <a class=\"btn\" href=\"{m}/archive/{rev_esc}.tar.gz\">.tar.gz</a>\
+               <a class=\"btn\" href=\"{m}/archive/{rev_esc}.zip\">.zip</a>\
+               <a class=\"btn\" href=\"{m}/commits/{}\">History</a>\
+               <a class=\"btn\" href=\"{m}/compare\">Compare</a>\
              </div>\
            </div>\
            <div id=\"file-search-results\"></div>\
            <div class=\"card\">\
              <div class=\"card-header\">\
-               <div><strong>{}</strong> <a href=\"/commit/{}\" class=\"muted\">{}</a></div>\
-               <div class=\"toolbar-group\">{sig_badge}<a href=\"/commit/{}\" class=\"mono muted\">{}</a>\
+               <div><strong>{}</strong> <a href=\"{m}/commit/{}\" class=\"muted\">{}</a></div>\
+               <div class=\"toolbar-group\">{sig_badge}<a href=\"{m}/commit/{}\" class=\"mono muted\">{}</a>\
                <span class=\"muted\">{}</span></div>\
              </div>\
              <table class=\"tree-table\">{rows}</table>\
@@ -256,7 +258,7 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
            </div>\
            {langs_section}\
            <div class=\"sidebar-section\"><h3>Releases &amp; Refs</h3>\
-             <div><a href=\"/branches\">{} branches</a> · <a href=\"/tags\">{} tags</a></div>\
+             <div><a href=\"{m}/branches\">{} branches</a> · <a href=\"{m}/tags\">{} tags</a></div>\
            </div>\
          </aside></div>",
         html_escape(rev),
@@ -286,123 +288,6 @@ pub fn render_tree(repo: &Repository, ctx: &RepoContext, rev: &str, subpath: &st
         &format!("{} — {}", ctx.name, rev),
         &body,
     )
-}
-
-/// Render HTMX partial `/search?rev=<rev>&q=<query>` matching repository file paths AND code content.
-pub fn render_search_partial(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
-    let mut rev = ctx.default_branch.as_str();
-    let mut q = String::new();
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "rev" && !v.is_empty() {
-                rev = v;
-            } else if k == "q" {
-                q = url_decode_basic(v);
-            }
-        }
-    }
-    let needle = q.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return render_partial(200, "");
-    }
-    let Some(commit_oid) = resolve_rev_oid(repo, rev) else {
-        return render_partial(200, "");
-    };
-    let Some(commit) = super::load_commit(repo, &commit_oid) else {
-        return render_partial(200, "");
-    };
-
-    let mut path_matches = Vec::new();
-    search_tree_paths(repo, commit.tree, "", &needle, &mut path_matches, 20);
-
-    let mut content_matches: Vec<(String, usize, String)> = Vec::new();
-    if let Ok(tree_map) = arks_repo::commit_tree_map(repo, &commit_oid) {
-        let mut sorted: Vec<_> = tree_map.into_iter().collect();
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        for (path, oid) in sorted {
-            if content_matches.len() >= 25 {
-                break;
-            }
-            let Some(bytes) = super::load_blob(repo, &oid) else {
-                continue;
-            };
-            if bytes.len() > 131_072 || bytes.contains(&0) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            for (idx, line) in text.lines().enumerate() {
-                if line.to_ascii_lowercase().contains(&needle) {
-                    let snippet: String = line.trim().chars().take(120).collect();
-                    content_matches.push((path.clone(), idx + 1, snippet));
-                    if content_matches.len() >= 25 {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let total = path_matches.len() + content_matches.len();
-    let mut html = format!(
-        "<div class=\"card\"><div class=\"card-header\"><strong>Search results for &ldquo;{}&rdquo;</strong>\
-         <span class=\"muted\">{} file(s) · {} code match(es)</span></div><table class=\"tree-table\">",
-        html_escape(&q),
-        path_matches.len(),
-        content_matches.len(),
-    );
-    if total == 0 {
-        html.push_str("<tr><td class=\"muted\">No matching files or code lines.</td></tr>");
-    } else {
-        for m in path_matches {
-            html.push_str(&format!(
-                "<tr><td>{ICON_FILE} <a href=\"/blob/{}/{}\"><strong>{}</strong></a> \
-                 <span class=\"badge\">file</span></td></tr>",
-                html_escape(rev),
-                html_escape(&m),
-                html_escape(&m)
-            ));
-        }
-        for (path, line_no, snippet) in content_matches {
-            html.push_str(&format!(
-                "<tr><td>{ICON_FILE} <a href=\"/blob/{}/{}#L{line_no}\"><strong>{}:{line_no}</strong></a>\
-                 <div class=\"muted mono\" style=\"font-size:12px\">{}</div></td></tr>",
-                html_escape(rev),
-                html_escape(&path),
-                html_escape(&path),
-                html_escape(&snippet),
-            ));
-        }
-    }
-    html.push_str("</table></div>");
-    render_partial(200, &html)
-}
-
-fn search_tree_paths(
-    repo: &Repository,
-    tree_oid: Oid,
-    prefix: &str,
-    needle: &str,
-    out: &mut Vec<String>,
-    limit: usize,
-) {
-    if out.len() >= limit {
-        return;
-    }
-    for e in sorted_tree_entries(repo, tree_oid) {
-        if out.len() >= limit {
-            break;
-        }
-        let full = if prefix.is_empty() {
-            e.name.clone()
-        } else {
-            format!("{prefix}/{}", e.name)
-        };
-        if e.mode == TreeMode::Tree {
-            search_tree_paths(repo, e.oid, &full, needle, out, limit);
-        } else if full.to_ascii_lowercase().contains(needle) {
-            out.push(full);
-        }
-    }
 }
 
 /// Render `/blob/<rev>/<path>` with pure-Rust syntax highlighting, LFS pointer card, or image preview.
@@ -441,24 +326,25 @@ pub fn render_blob(repo: &Repository, ctx: &RepoContext, rev: &str, path: &str) 
         return render_page(404, ctx, ActiveTab::Code, "Not found", "Blob not found.");
     };
 
-    let raw_href = format!("/raw/{}/{}", html_escape(rev), html_escape(path));
-    let blame_href = format!("/blame/{}/{}", html_escape(rev), html_escape(path));
-    let tree_href = format!("/tree/{}", html_escape(rev));
+    let m = ctx.mount_prefix();
+    let raw_href = format!("{m}/raw/{}/{}", html_escape(rev), html_escape(path));
+    let blame_href = format!("{m}/blame/{}/{}", html_escape(rev), html_escape(path));
+    let tree_href = format!("{m}/tree/{}", html_escape(rev));
 
     let content_html = if let Some((lfs_oid, lfs_size)) = parse_lfs_pointer(&bytes) {
         format!(
-            "<div class=\"card-body\" style=\"text-align:center;padding:32px\">\
+            "<div class=\"card-body u-center u-pad-8\">\
              <span class=\"badge badge-gold\">Stored with Git LFS</span>\
-             <h3 style=\"margin:12px 0 6px\">Git LFS Pointer ({} bytes)</h3>\
+             <h3 class=\"u-my-2\">Git LFS Pointer ({} bytes)</h3>\
              <code class=\"muted\">sha256:{}</code>\
-             <div style=\"margin-top:14px\"><a class=\"btn btn-primary\" href=\"{raw_href}\">Download Pointer / Raw</a></div></div>",
+             <div class=\"u-mt-35\"><a class=\"btn btn-primary\" href=\"{raw_href}\">Download Pointer / Raw</a></div></div>",
             lfs_size,
             html_escape(&lfs_oid)
         )
     } else if is_image_path(path) {
         format!(
-            "<div class=\"card-body\" style=\"text-align:center;padding:24px\">\
-             <img src=\"{raw_href}\" alt=\"{}\" style=\"max-width:100%;max-height:520px;border-radius:6px\"></div>",
+            "<div class=\"card-body u-center u-pad-6\">\
+             <img src=\"{raw_href}\" alt=\"{}\" class=\"media-preview\"></div>",
             html_escape(path)
         )
     } else if bytes.contains(&0) {
@@ -493,7 +379,7 @@ pub fn render_blob(repo: &Repository, ctx: &RepoContext, rev: &str, path: &str) 
            <span class=\"mono\">{}</span> {lang_badge}</div>\
            <div class=\"toolbar-group\">\
              <div class=\"btn-group\">\
-               <a class=\"btn active\" href=\"/blob/{}/{}\">Code</a>\
+               <a class=\"btn active\" href=\"{m}/blob/{}/{}\">Code</a>\
                <a class=\"btn\" href=\"{blame_href}\">Blame</a>\
              </div>\
              <a class=\"btn\" href=\"{raw_href}\">Raw</a>\
@@ -562,13 +448,14 @@ pub fn render_blame(repo: &Repository, ctx: &RepoContext, rev: &str, path: &str)
         }
     }
 
+    let m = ctx.mount_prefix();
     let lang = detect_language(path).map(|(n, _)| n);
     let mut tbl = String::from("<div class=\"code-wrap\"><table class=\"code-table\">");
     for (i, line) in lines.iter().enumerate() {
         let n = i + 1;
         let (c_oid, author) = &attribution[i];
         tbl.push_str(&format!(
-            "<tr id=\"L{n}\"><td class=\"blame-cell\"><a href=\"/commit/{}\">{}</a> · {}</td>\
+            "<tr id=\"L{n}\"><td class=\"blame-cell\"><a href=\"{m}/commit/{}\">{}</a> · {}</td>\
              <td class=\"ln\"><a class=\"ln-anchor\" href=\"#L{n}\">{n}</a></td>\
              <td class=\"code-line\">{}</td></tr>",
             html_escape(&c_oid.to_hex()),
@@ -581,11 +468,11 @@ pub fn render_blame(repo: &Repository, ctx: &RepoContext, rev: &str, path: &str)
 
     let body = format!(
         "<div class=\"toolbar\">\
-           <div class=\"toolbar-group\"><a href=\"/tree/{}\"><strong>{}</strong></a> / \
+           <div class=\"toolbar-group\"><a href=\"{m}/tree/{}\"><strong>{}</strong></a> / \
            <span class=\"mono\">{}</span> <span class=\"badge\">Blame</span></div>\
            <div class=\"btn-group\">\
-             <a class=\"btn\" href=\"/blob/{}/{}\">Code</a>\
-             <a class=\"btn active\" href=\"/blame/{}/{}\">Blame</a>\
+             <a class=\"btn\" href=\"{m}/blob/{}/{}\">Code</a>\
+             <a class=\"btn active\" href=\"{m}/blame/{}/{}\">Blame</a>\
            </div></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Blame: {}</strong>\
          <span class=\"muted\">{} lines</span></div>{tbl}</div>",
@@ -615,6 +502,7 @@ pub fn render_commits(
     rev: &str,
     query: &str,
 ) -> HttpResponse {
+    let m = ctx.mount_prefix();
     let mut after: Option<String> = None;
     let mut partial = false;
     for pair in query.split('&') {
@@ -642,9 +530,9 @@ pub fn render_commits(
     for (oid, c) in &commits {
         let subject = c.message.lines().next().unwrap_or("(no message)");
         rows.push_str(&format!(
-            "<tr><td><a href=\"/commit/{}\"><strong>{}</strong></a>\
+            "<tr><td><a href=\"{m}/commit/{}\"><strong>{}</strong></a>\
              <div class=\"muted\">{} · {}</div></td>\
-             <td class=\"mono\" style=\"text-align:right\"><a href=\"/commit/{}\">{}</a></td></tr>",
+             <td class=\"mono u-right\"><a href=\"{m}/commit/{}\">{}</a></td></tr>",
             html_escape(&oid.to_hex()),
             html_escape(subject),
             html_escape(&c.author.name),
@@ -655,8 +543,8 @@ pub fn render_commits(
     }
     if let Some(next) = next_oid {
         rows.push_str(&format!(
-            "<tr id=\"load-more-row\"><td colspan=\"2\" style=\"text-align:center;padding:12px\">\
-             <button type=\"button\" class=\"btn\" hx-get=\"/commits/{}?after={}&amp;partial=1\" \
+            "<tr id=\"load-more-row\"><td colspan=\"2\" class=\"u-center u-pad-3\">\
+             <button type=\"button\" class=\"btn\" hx-get=\"{m}/commits/{}?after={}&amp;partial=1\" \
              hx-target=\"#load-more-row\" hx-swap=\"outerHTML\">Load more commits</button></td></tr>",
             html_escape(rev),
             html_escape(&next)
@@ -683,6 +571,7 @@ pub fn render_commits(
 
 /// Render `/branches` and `/tags`.
 pub fn render_branches(ctx: &RepoContext) -> HttpResponse {
+    let m = ctx.mount_prefix();
     let mut rows = String::new();
     for (b, oid) in &ctx.branches {
         let def = if b == &ctx.default_branch {
@@ -691,9 +580,9 @@ pub fn render_branches(ctx: &RepoContext) -> HttpResponse {
             ""
         };
         rows.push_str(&format!(
-            "<tr><td><a href=\"/tree/{}\"><strong>{}</strong></a>{def}</td>\
-             <td class=\"mono\" style=\"text-align:right\"><a href=\"/commit/{}\">{}</a> \
-             <a class=\"btn\" style=\"margin-left:8px\" href=\"/compare/{}..{}\">Compare</a></td></tr>",
+            "<tr><td><a href=\"{m}/tree/{}\"><strong>{}</strong></a>{def}</td>\
+             <td class=\"mono u-right\"><a href=\"{m}/commit/{}\">{}</a> \
+             <a class=\"btn u-ml-2\" href=\"{m}/compare/{}..{}\">Compare</a></td></tr>",
             html_escape(b),
             html_escape(b),
             html_escape(&oid.to_hex()),
@@ -717,11 +606,12 @@ pub fn render_branches(ctx: &RepoContext) -> HttpResponse {
 }
 
 pub fn render_tags(ctx: &RepoContext) -> HttpResponse {
+    let m = ctx.mount_prefix();
     let mut rows = String::new();
     for (t, oid) in &ctx.tags {
         rows.push_str(&format!(
-            "<tr><td><a href=\"/tree/{}\"><strong>{}</strong></a></td>\
-             <td class=\"mono\" style=\"text-align:right\"><a href=\"/commit/{}\">{}</a></td></tr>",
+            "<tr><td><a href=\"{m}/tree/{}\"><strong>{}</strong></a></td>\
+             <td class=\"mono u-right\"><a href=\"{m}/commit/{}\">{}</a></td></tr>",
             html_escape(t),
             html_escape(t),
             html_escape(&oid.to_hex()),
@@ -810,33 +700,9 @@ fn is_image_path(path: &str) -> bool {
     )
 }
 
-fn url_decode_basic(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'+' {
-            out.push(' ');
-            i += 1;
-        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(val) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
-                out.push(val as char);
-                i += 3;
-                continue;
-            }
-            out.push('%');
-            i += 1;
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    out
-}
-
 /// Safe, XSS-proof server-side GFM Markdown renderer
-/// (headings, fenced code, tables, task lists, lists, `#123` issue auto-links, paragraphs).
-pub fn render_safe_markdown(input: &str) -> String {
+/// (headings, fenced code, tables, task lists, lists, `#123` issue auto-links under `mount`, paragraphs).
+pub fn render_safe_markdown_with_mount(input: &str, mount: &str) -> String {
     let mut out = String::new();
     let mut in_code = false;
     let mut in_list = false;
@@ -882,7 +748,10 @@ pub fn render_safe_markdown(input: &str) -> String {
                 }
                 out.push_str("<table class=\"tree-table\"><thead><tr>");
                 for c in cells {
-                    out.push_str(&format!("<th>{}</th>", linkify_refs(&html_escape(c))));
+                    out.push_str(&format!(
+                        "<th>{}</th>",
+                        linkify_refs(&html_escape(c), mount)
+                    ));
                 }
                 out.push_str("</tr></thead><tbody>\n");
                 in_table = true;
@@ -891,7 +760,10 @@ pub fn render_safe_markdown(input: &str) -> String {
             } else if in_table {
                 out.push_str("<tr>");
                 for c in cells {
-                    out.push_str(&format!("<td>{}</td>", linkify_refs(&html_escape(c))));
+                    out.push_str(&format!(
+                        "<td>{}</td>",
+                        linkify_refs(&html_escape(c), mount)
+                    ));
                 }
                 out.push_str("</tr>\n");
                 i += 1;
@@ -904,13 +776,22 @@ pub fn render_safe_markdown(input: &str) -> String {
 
         if let Some(rest) = trimmed.strip_prefix("### ") {
             close_list_and_table(&mut out, &mut in_list, &mut in_table);
-            out.push_str(&format!("<h3>{}</h3>\n", linkify_refs(&html_escape(rest))));
+            out.push_str(&format!(
+                "<h3>{}</h3>\n",
+                linkify_refs(&html_escape(rest), mount)
+            ));
         } else if let Some(rest) = trimmed.strip_prefix("## ") {
             close_list_and_table(&mut out, &mut in_list, &mut in_table);
-            out.push_str(&format!("<h2>{}</h2>\n", linkify_refs(&html_escape(rest))));
+            out.push_str(&format!(
+                "<h2>{}</h2>\n",
+                linkify_refs(&html_escape(rest), mount)
+            ));
         } else if let Some(rest) = trimmed.strip_prefix("# ") {
             close_list_and_table(&mut out, &mut in_list, &mut in_table);
-            out.push_str(&format!("<h1>{}</h1>\n", linkify_refs(&html_escape(rest))));
+            out.push_str(&format!(
+                "<h1>{}</h1>\n",
+                linkify_refs(&html_escape(rest), mount)
+            ));
         } else if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -925,19 +806,25 @@ pub fn render_safe_markdown(input: &str) -> String {
             {
                 out.push_str(&format!(
                     "<li><input type=\"checkbox\" checked disabled /> {}</li>\n",
-                    linkify_refs(&html_escape(task))
+                    linkify_refs(&html_escape(task), mount)
                 ));
             } else if let Some(task) = rest.strip_prefix("[ ] ") {
                 out.push_str(&format!(
                     "<li><input type=\"checkbox\" disabled /> {}</li>\n",
-                    linkify_refs(&html_escape(task))
+                    linkify_refs(&html_escape(task), mount)
                 ));
             } else {
-                out.push_str(&format!("<li>{}</li>\n", linkify_refs(&html_escape(rest))));
+                out.push_str(&format!(
+                    "<li>{}</li>\n",
+                    linkify_refs(&html_escape(rest), mount)
+                ));
             }
         } else {
             close_list_and_table(&mut out, &mut in_list, &mut in_table);
-            out.push_str(&format!("<p>{}</p>\n", linkify_refs(&html_escape(trimmed))));
+            out.push_str(&format!(
+                "<p>{}</p>\n",
+                linkify_refs(&html_escape(trimmed), mount)
+            ));
         }
         i += 1;
     }
@@ -970,8 +857,8 @@ fn is_table_separator(line: &str) -> bool {
         && line.contains('-')
 }
 
-/// Convert `#123` tokens inside already HTML-escaped text into `/issues/123` links.
-fn linkify_refs(escaped: &str) -> String {
+/// Convert `#123` tokens inside already HTML-escaped text into `{mount}/issues/123` links.
+fn linkify_refs(escaped: &str, mount: &str) -> String {
     let mut out = String::with_capacity(escaped.len());
     let bytes = escaped.as_bytes();
     let mut i = 0;
@@ -986,7 +873,7 @@ fn linkify_refs(escaped: &str) -> String {
             }
             if end > start && end - start <= 7 {
                 let num = &escaped[start..end];
-                out.push_str(&format!("<a href=\"/issues/{num}\">#{num}</a>"));
+                out.push_str(&format!("<a href=\"{mount}/issues/{num}\">#{num}</a>"));
                 i = end;
                 continue;
             }

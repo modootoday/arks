@@ -1,39 +1,118 @@
-//! `arks lease` — durable product lease porcelain (M13 Cd-1 / G18).
+//! Unified `arks lease` — durable resource leases (v1) and scoped intent leases (v2).
 //!
-//! Cite: `.spec/sot/arks-lease.sot.md`, `.spec/sot/lease-concurrency-intent.sot.md`
-//! ADR: `.spec/adr/20261109032955-m13-cd1-lease-grant-resource-schema.adr.md`
+//! Under native `arks` personality (`arks lease` and `arks kinetic lease`):
+//!   - Intent leases (path-prefix, code symbol, or ChangeUid, bound to K-Journal epochs):
+//!     `acquire`, `check`, `release --path|--symbol|--change`, `list`
+//!   - Durable resource leases (ref/index/worktree advisory coordination):
+//!     `grant`, `inspect`, `expire`, `release <resource_id>`, `list`
 //!
-//! Honesty: lease ≠ skip Git locks. L3 HighConcurrency = opt-in claimed shape (M23 Claimed).
-//! AGENT-003 (differentiate): AlreadyHeld teaches wait/backoff — do not stampede locks.
+//! Under `ARKS_PERSONALITY=git`, classic v1 durable resource lease subcommands
+//! (`grant|release|inspect|list|expire`) remain unchanged.
 
+use crate::cmd::kinetic::{default_actor, default_workspace_id};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
-use arks_lease::{DurableLeaseStore, LeaseError, LeaseRecord};
+use arks_config::ConfigSet;
+use arks_kinetic::KineticStore;
+use arks_lease::{
+    DurableLeaseStore, IntentLeaseStore, LeaseError, LeaseRecord, intent_change, intent_symbol,
+    validate_rel_prefix,
+};
+use std::io::Read as _;
 use std::time::Duration;
 
 const DEFAULT_TTL_SECS: u64 = 60;
+const DEFAULT_INTENT_TTL_SECS: u64 = 300;
+const REMOTE_LEASE_TIMEOUT_SECS: u64 = 10;
+const REMOTE_LEASE_MAX_BODY_BYTES: usize = 1_048_576;
 
+const LEASE_HELP: &str = "\
+Usage: arks lease <subcommand> [options]
+
+Manage durable resource leases and v2 scoped intent leases for multi-agent coordination.
+Also reachable via `arks kinetic lease <subcommand>`.
+
+Intent lease subcommands (path-prefix, symbol, & ChangeUid, K-Journal epoch bound):
+  acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--json]
+  check   [--path <prefix>]... [--symbol <file#kind:name>]... [--change <uid>] [--holder <name>] [--lease-endpoint <url>] [--lease-token <tok>] [--json]
+  release (--path <prefix> | --symbol <file#kind:name> | --change <uid> | <resource_id>) [--holder <name>] [--json]
+  list    [--intent-only | --resource-only] [--json]
+
+Durable resource lease subcommands (Git ref/index/worktree coordination):
+  grant   <resource_id> --holder <name> [--ttl-secs <N>] [--json]
+  inspect [<resource_id>] [--json]
+  expire  [--json]
+
+Note: Advisory leases coordinate parallel sessions and do not bypass Git `.lock` files.";
+
+const GIT_LEASE_HELP: &str = "\
+Usage: git lease <grant|release|inspect|list|expire> [options]
+
+Manage advisory durable resource leases for multi-session repository coordination:
+  grant   <resource_id> --holder <name> [--ttl-secs <N>] [--json]
+  release <resource_id> --holder <name> [--json]
+  inspect [<resource_id>] [--json]
+  list    [--json]
+  expire  [--json]";
+
+/// Classic `git` personality entry point (durable resource leases).
 pub fn cmd_lease(args: &[String]) -> CliResult<()> {
-    let sub = args
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| CliError::Usage("lease <grant|release|inspect|list|expire>".into()))?;
+    let Some(sub) = args.first().map(String::as_str) else {
+        println!("{GIT_LEASE_HELP}");
+        return Ok(());
+    };
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!("{GIT_LEASE_HELP}");
+        return Ok(());
+    }
     let rest = &args[1..];
     match sub {
         "grant" => lease_grant(rest),
-        "release" => lease_release(rest),
+        "release" => lease_release_durable(rest),
         "inspect" => lease_inspect(rest),
-        "list" => lease_list(rest),
+        "list" => lease_list_durable(rest),
         "expire" => lease_expire(rest),
-        other => Err(CliError::NotImplemented(format!(
-            "lease {other} not claimed; see M13 Cd-1 (grant/release/inspect/list/expire)"
+        other => Err(CliError::Usage(format!(
+            "unknown `lease` subcommand `{other}` (expected grant|release|inspect|list|expire)"
         ))),
     }
 }
 
+/// Unified `arks` personality entry point (`arks lease` and `arks kinetic lease`).
+/// When `intent_list_default` is true (`arks kinetic lease list`), `list --json`
+/// preserves the flat intent-lease JSON array format for backward compatibility.
+pub fn cmd_lease_unified(args: &[String], intent_list_default: bool) -> CliResult<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        println!("{LEASE_HELP}");
+        return Ok(());
+    };
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!("{LEASE_HELP}");
+        return Ok(());
+    }
+    let rest = &args[1..];
+    match sub {
+        "acquire" => intent_acquire(rest),
+        "check" => intent_check(rest),
+        "grant" => lease_grant(rest),
+        "inspect" => lease_inspect(rest),
+        "expire" => lease_expire(rest),
+        "release" => unified_release(rest),
+        "list" => unified_list(rest, intent_list_default),
+        other => Err(CliError::Usage(format!(
+            "unknown `arks lease` subcommand `{other}` (expected acquire|check|grant|release|list|inspect|expire)"
+        ))),
+    }
+}
+
+fn wants_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
+}
+
 fn open_store() -> CliResult<DurableLeaseStore> {
     let repo = open_repo()?;
-    DurableLeaseStore::open(repo.git_dir()).map_err(lease_err)
+    // Linked worktrees share one repository coordination domain via common_dir (WT-001/AGENT-007).
+    DurableLeaseStore::open(repo.common_dir()).map_err(lease_err)
 }
 
 fn lease_err(e: LeaseError) -> CliError {
@@ -42,7 +121,7 @@ fn lease_err(e: LeaseError) -> CliError {
             resource_id,
             holder,
         } => CliError::Msg(format!(
-            "lease already held by {holder} on {resource_id}; AGENT-003: wait/backoff with jitter — do not stampede Git locks (M13 Cd-1 lease coordination; lease ≠ skip locks)"
+            "lease already held by {holder} on {resource_id}; wait and retry with jitter"
         )),
         LeaseError::HighConcurrencyRefused => CliError::Msg(e.to_string()),
         other => CliError::Msg(other.to_string()),
@@ -72,17 +151,15 @@ fn positionals(args: &[String]) -> Vec<&str> {
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if a == "--holder" || a == "--ttl-secs" {
+        if matches!(a.as_str(), "--holder" | "--ttl-secs" | "--ttl") {
             i += 2;
             continue;
         }
-        if a.starts_with("--holder=") || a.starts_with("--ttl-secs=") {
+        if a.starts_with("--holder=") || a.starts_with("--ttl-secs=") || a.starts_with("--ttl=") {
             i += 1;
             continue;
         }
-        if a.starts_with('-') {
-            // Unknown flags handled by callers.
-            out.push(a.as_str());
+        if a == "--json" {
             i += 1;
             continue;
         }
@@ -100,22 +177,39 @@ fn print_record(rec: &LeaseRecord) {
 }
 
 fn lease_grant(args: &[String]) -> CliResult<()> {
+    if wants_help(args) {
+        println!("Usage: arks lease grant <resource_id> --holder <name> [--ttl-secs <N>] [--json]");
+        return Ok(());
+    }
+    let json_out = take_flag(args, "--json");
     for a in args {
-        if a.starts_with('-') && !a.starts_with("--holder") && !a.starts_with("--ttl-secs") {
-            return Err(CliError::NotImplemented(format!("unsupported option: {a}")));
+        if a.starts_with('-')
+            && !a.starts_with("--holder")
+            && !a.starts_with("--ttl-secs")
+            && !a.starts_with("--ttl")
+            && a != "--json"
+        {
+            return Err(CliError::Usage(format!("unsupported option: {a}")));
         }
     }
     let pos = positionals(args);
     let resource = pos.first().copied().ok_or_else(|| {
-        CliError::Usage("lease grant <resource_id> --holder <name> [--ttl-secs N]".into())
+        CliError::Usage(
+            "usage: arks lease grant <resource_id> --holder <name> [--ttl-secs <N>] [--json]"
+                .into(),
+        )
     })?;
     let holder = take_opt(args, "--holder").ok_or_else(|| {
-        CliError::Usage("lease grant <resource_id> --holder <name> [--ttl-secs N]".into())
+        CliError::Usage(
+            "usage: arks lease grant <resource_id> --holder <name> [--ttl-secs <N>] [--json]"
+                .into(),
+        )
     })?;
     let ttl_secs: u64 = take_opt(args, "--ttl-secs")
+        .or_else(|| take_opt(args, "--ttl"))
         .map(|s| {
             s.parse::<u64>()
-                .map_err(|_| CliError::Usage(format!("invalid --ttl-secs: {s}")))
+                .map_err(|_| CliError::Usage(format!("invalid ttl seconds: {s}")))
         })
         .transpose()?
         .unwrap_or(DEFAULT_TTL_SECS);
@@ -126,40 +220,78 @@ fn lease_grant(args: &[String]) -> CliResult<()> {
         .grant(resource, holder, Duration::from_secs(ttl_secs))
         .map_err(lease_err)?;
     store.save().map_err(lease_err)?;
-    println!("granted");
-    print_record(&rec);
-    println!("note: lease ≠ skip Git locks — still acquire ref/index *.lock on Git-compat writes");
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "kind": "resource",
+                "status": "granted",
+                "resource_id": rec.resource_id,
+                "holder": rec.holder,
+                "expires_at_ms": rec.expires_at_ms
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("granted");
+        print_record(&rec);
+    }
     Ok(())
 }
 
-fn lease_release(args: &[String]) -> CliResult<()> {
+fn lease_release_durable(args: &[String]) -> CliResult<()> {
+    if wants_help(args) {
+        println!("Usage: arks lease release <resource_id> --holder <name> [--json]");
+        return Ok(());
+    }
+    let json_out = take_flag(args, "--json");
     for a in args {
-        if a.starts_with('-') && !a.starts_with("--holder") {
-            return Err(CliError::NotImplemented(format!("unsupported option: {a}")));
+        if a.starts_with('-') && !a.starts_with("--holder") && a != "--json" {
+            return Err(CliError::Usage(format!("unsupported option: {a}")));
         }
     }
     let pos = positionals(args);
-    let resource = pos
-        .first()
-        .copied()
-        .ok_or_else(|| CliError::Usage("lease release <resource_id> --holder <name>".into()))?;
-    let holder = take_opt(args, "--holder")
-        .ok_or_else(|| CliError::Usage("lease release <resource_id> --holder <name>".into()))?;
+    let resource = pos.first().copied().ok_or_else(|| {
+        CliError::Usage("usage: arks lease release <resource_id> --holder <name> [--json]".into())
+    })?;
+    let holder = take_opt(args, "--holder").ok_or_else(|| {
+        CliError::Usage("usage: arks lease release <resource_id> --holder <name> [--json]".into())
+    })?;
     let mut store = open_store()?;
     store
         .manager_mut()
         .release(resource, holder)
         .map_err(lease_err)?;
     store.save().map_err(lease_err)?;
-    println!("released {resource} (holder={holder})");
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "kind": "resource",
+                "status": "released",
+                "resource_id": resource,
+                "released": resource,
+                "holder": holder
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("released {resource} (holder={holder})");
+    }
     Ok(())
 }
 
 fn lease_inspect(args: &[String]) -> CliResult<()> {
+    if wants_help(args) {
+        println!("Usage: arks lease inspect [<resource_id>] [--json]");
+        return Ok(());
+    }
     let json = take_flag(args, "--json");
     if args.iter().any(|a| a.starts_with('-') && a != "--json") {
         return Err(CliError::Usage(
-            "lease inspect [<resource_id>] [--json]".into(),
+            "usage: arks lease inspect [<resource_id>] [--json]".into(),
         ));
     }
     let pos: Vec<&str> = args
@@ -409,13 +541,14 @@ fn lease_inspect(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-fn lease_list(args: &[String]) -> CliResult<()> {
+fn lease_list_durable(args: &[String]) -> CliResult<()> {
+    if wants_help(args) {
+        println!("Usage: git lease list [--json]");
+        return Ok(());
+    }
     let json = take_flag(args, "--json");
-    if args
-        .iter()
-        .any(|a| a.starts_with('-') && a != "--help" && a != "--json")
-    {
-        return Err(CliError::Usage("lease list [--json]".into()));
+    if args.iter().any(|a| a.starts_with('-') && a != "--json") {
+        return Err(CliError::Usage("usage: git lease list [--json]".into()));
     }
     if json {
         return lease_inspect(&["--json".to_string()]);
@@ -435,9 +568,13 @@ fn lease_list(args: &[String]) -> CliResult<()> {
 }
 
 fn lease_expire(args: &[String]) -> CliResult<()> {
+    if wants_help(args) {
+        println!("Usage: arks lease expire [--json]");
+        return Ok(());
+    }
     let json = take_flag(args, "--json");
     if args.iter().any(|a| a.starts_with('-') && a != "--json") {
-        return Err(CliError::Usage("lease expire [--json]".into()));
+        return Err(CliError::Usage("usage: arks lease expire [--json]".into()));
     }
     let mut store = open_store()?;
     let expired = store.manager_mut().expire_due();
@@ -456,6 +593,7 @@ fn lease_expire(args: &[String]) -> CliResult<()> {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
                 "expired_count": items.len(),
                 "expired": items
             }))
@@ -469,6 +607,982 @@ fn lease_expire(args: &[String]) -> CliResult<()> {
         println!("expired {}", expired.len());
         for rec in &expired {
             print_record(rec);
+        }
+    }
+    Ok(())
+}
+
+fn intent_acquire(args: &[String]) -> CliResult<()> {
+    if wants_help(args) {
+        println!(
+            "Usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--json]"
+        );
+        return Ok(());
+    }
+    let mut path_arg: Option<String> = None;
+    let mut symbol_arg: Option<String> = None;
+    let mut change_arg: Option<String> = None;
+    let mut holder = default_actor();
+    let mut lane_arg: Option<String> = None;
+    let mut ttl_secs: u64 = DEFAULT_INTENT_TTL_SECS;
+    let mut summary = String::new();
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--path" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --path".into()))?;
+            path_arg = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--path=") {
+            path_arg = Some(val.to_string());
+            i += 1;
+        } else if a == "--symbol" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --symbol".into()))?;
+            symbol_arg = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--symbol=") {
+            symbol_arg = Some(val.to_string());
+            i += 1;
+        } else if a == "--change" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --change".into()))?;
+            change_arg = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--change=") {
+            change_arg = Some(val.to_string());
+            i += 1;
+        } else if a == "--holder" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --holder".into()))?;
+            holder = val.clone();
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--holder=") {
+            holder = val.to_string();
+            i += 1;
+        } else if a == "--lane" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --lane".into()))?;
+            lane_arg = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--lane=") {
+            lane_arg = Some(val.to_string());
+            i += 1;
+        } else if matches!(a, "--ttl" | "--ttl-secs") {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage(format!("missing value for {a}")))?;
+            ttl_secs = val
+                .parse()
+                .map_err(|_| CliError::Usage("invalid --ttl seconds".into()))?;
+            i += 2;
+        } else if let Some(val) = a
+            .strip_prefix("--ttl=")
+            .or_else(|| a.strip_prefix("--ttl-secs="))
+        {
+            ttl_secs = val
+                .parse()
+                .map_err(|_| CliError::Usage("invalid --ttl seconds".into()))?;
+            i += 1;
+        } else if a == "--intent" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --intent".into()))?;
+            summary = val.clone();
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--intent=") {
+            summary = val.to_string();
+            i += 1;
+        } else if a == "--json" {
+            json_out = true;
+            i += 1;
+        } else if a.starts_with('-') {
+            return Err(CliError::Usage(format!("unsupported option: {a}")));
+        } else {
+            i += 1;
+        }
+    }
+
+    if let Some(ref lane) = lane_arg {
+        arks_kinetic::validate_lane_name(lane).map_err(|e| CliError::Usage(e.to_string()))?;
+    }
+
+    let selected = usize::from(path_arg.is_some())
+        + usize::from(symbol_arg.is_some())
+        + usize::from(change_arg.is_some());
+    if selected != 1 {
+        return Err(CliError::Usage(
+            "usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--json]"
+                .into(),
+        ));
+    }
+
+    let repo = open_repo()?;
+    let mut store =
+        IntentLeaseStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let (heads, mut view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let next_epoch = view.lease_epoch.saturating_add(1);
+
+    let rec = if let Some(p) = path_arg {
+        store
+            .acquire_path_with_lane(
+                &p,
+                &holder,
+                default_workspace_id(),
+                next_epoch,
+                Duration::from_secs(ttl_secs),
+                summary,
+                lane_arg.clone(),
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?
+    } else if let Some(sym) = symbol_arg {
+        store
+            .acquire_symbol_with_lane(
+                &sym,
+                &holder,
+                default_workspace_id(),
+                next_epoch,
+                Duration::from_secs(ttl_secs),
+                summary,
+                lane_arg.clone(),
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?
+    } else if let Some(c) = change_arg {
+        store
+            .acquire_change_with_lane(
+                &c,
+                &holder,
+                default_workspace_id(),
+                next_epoch,
+                Duration::from_secs(ttl_secs),
+                summary,
+                lane_arg.clone(),
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?
+    } else {
+        return Err(CliError::Usage(
+            "usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--json]"
+                .into(),
+        ));
+    };
+
+    store.save().map_err(|e| CliError::Msg(e.to_string()))?;
+    view.lease_epoch = next_epoch;
+    let _ = kstore.journal().commit_op(
+        heads,
+        &view,
+        &holder,
+        default_workspace_id(),
+        vec!["arks".into(), "lease".into(), "acquire".into()],
+        format!("acquire intent lease {}", rec.resource_id),
+    );
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "kind": "intent",
+                "resource_id": rec.resource_id,
+                "holder": rec.holder,
+                "workspace_id": rec.workspace_id,
+                "journal_epoch": rec.journal_epoch,
+                "expires_at_ms": rec.expires_at_ms,
+                "intent_summary": rec.intent_summary,
+                "lane": rec.lane
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        let lane_suffix = rec
+            .lane
+            .as_deref()
+            .map(|l| format!(", lane={l}"))
+            .unwrap_or_default();
+        println!(
+            "Granted intent lease {} to {} (epoch={}{lane_suffix})",
+            rec.resource_id, rec.holder, rec.journal_epoch
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RemoteLeaseCheckResponse {
+    #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
+    conflicts: Option<bool>,
+    #[serde(default)]
+    diagnostics: Vec<serde_json::Value>,
+}
+
+enum RemoteLeaseCheckOutcome {
+    Clear {
+        endpoint: String,
+    },
+    Conflict {
+        endpoint: String,
+        status: u16,
+        diagnostics: Vec<serde_json::Value>,
+    },
+}
+
+fn sanitize_endpoint_for_output(url: &str) -> String {
+    let without_qf = url.split(['?', '#']).next().unwrap_or(url);
+    let Some((scheme, rest)) = without_qf.split_once("://") else {
+        return without_qf.to_string();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => rest.split_at(idx),
+        None => (rest, ""),
+    };
+    let clean_authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    format!("{scheme}://{clean_authority}{path}")
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+fn parse_and_check_loopback_authority(authority: &str) -> CliResult<bool> {
+    if authority.is_empty() {
+        return Err(CliError::Usage(
+            "lease endpoint URL must include a valid host".into(),
+        ));
+    }
+    if authority.contains('@') {
+        return Err(CliError::Usage(
+            "lease endpoint URL must not contain userinfo (`@`)".into(),
+        ));
+    }
+    if authority.contains('\\') {
+        return Err(CliError::Usage(
+            "lease endpoint URL authority contains invalid backslash".into(),
+        ));
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((inside, rest)) = after_bracket.split_once(']') else {
+            return Err(CliError::Usage(
+                "lease endpoint URL has malformed IPv6 host".into(),
+            ));
+        };
+        if inside.is_empty() {
+            return Err(CliError::Usage(
+                "lease endpoint URL has empty IPv6 host".into(),
+            ));
+        }
+        if !rest.is_empty() && !rest.strip_prefix(':').is_some_and(is_valid_port) {
+            return Err(CliError::Usage(
+                "lease endpoint URL has invalid port".into(),
+            ));
+        }
+        return Ok(inside == "::1");
+    }
+    let (host, port_ok) = match authority.split_once(':') {
+        Some((h, p)) => (h, is_valid_port(p)),
+        None => (authority, true),
+    };
+    if host.is_empty() || !port_ok {
+        return Err(CliError::Usage(
+            "lease endpoint URL must include a valid host and port".into(),
+        ));
+    }
+    Ok(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
+}
+
+fn normalize_lease_check_endpoint(raw: &str) -> CliResult<String> {
+    if raw.chars().any(char::is_control) {
+        return Err(CliError::Usage(
+            "lease endpoint URL must not contain control characters".into(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage(
+            "lease endpoint URL must not be empty".into(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(CliError::Usage(
+            "lease endpoint URL must not contain whitespace or control characters".into(),
+        ));
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(CliError::Usage(
+            "lease endpoint URL must not contain query (`?`) or fragment (`#`) components".into(),
+        ));
+    }
+    let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
+        return Err(CliError::Usage(
+            "lease endpoint URL must use https:// (or http:// for loopback only)".into(),
+        ));
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(CliError::Usage(
+            "lease endpoint URL must use https:// (or http:// for loopback only)".into(),
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let is_loopback = parse_and_check_loopback_authority(authority)?;
+    if scheme == "http" && !is_loopback {
+        return Err(CliError::Usage(
+            "plaintext http:// lease endpoints are only allowed for explicit loopback hosts (127.0.0.1, localhost, [::1]); use https:// for remote endpoints"
+                .into(),
+        ));
+    }
+    if arks_net::url_host(trimmed).is_empty() {
+        return Err(CliError::Usage(
+            "lease endpoint URL must include a valid host".into(),
+        ));
+    }
+    let base = trimmed.trim_end_matches('/');
+    if base.ends_with("/api/v1/lease/check") {
+        Ok(base.to_string())
+    } else {
+        Ok(format!("{base}/api/v1/lease/check"))
+    }
+}
+
+fn validate_lease_token(token: &str) -> CliResult<String> {
+    if token.trim().is_empty() {
+        return Err(CliError::Usage(
+            "lease bearer token must not be empty or whitespace-only".into(),
+        ));
+    }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(CliError::Usage(
+            "lease bearer token must contain only printable ASCII graphic characters".into(),
+        ));
+    }
+    Ok(token.to_string())
+}
+
+fn resolve_remote_lease_endpoint(cli_opt: Option<&str>, cfg: &ConfigSet) -> Option<String> {
+    if let Some(raw) = cli_opt {
+        return Some(raw.to_string());
+    }
+    if let Ok(raw) = std::env::var("ARKS_LEASE_ENDPOINT")
+        && !raw.trim().is_empty()
+    {
+        return Some(raw);
+    }
+    if let Some(raw) = cfg.get("arks.lease.endpoint")
+        && !raw.trim().is_empty()
+    {
+        return Some(raw);
+    }
+    None
+}
+
+fn resolve_remote_lease_token(cli_opt: Option<&str>) -> CliResult<Option<String>> {
+    if let Some(raw) = cli_opt {
+        return Ok(Some(validate_lease_token(raw)?));
+    }
+    if let Ok(raw) = std::env::var("ARKS_LEASE_TOKEN")
+        && !raw.is_empty()
+    {
+        return Ok(Some(validate_lease_token(&raw)?));
+    }
+    Ok(None)
+}
+
+fn check_remote_lease_endpoint(
+    raw_endpoint: &str,
+    token: Option<&str>,
+    cfg: &ConfigSet,
+    holder: &str,
+    norm_paths: &[String],
+    norm_symbols: &[String],
+    change: Option<&str>,
+) -> CliResult<RemoteLeaseCheckOutcome> {
+    let target_url = normalize_lease_check_endpoint(raw_endpoint)?;
+    let safe_url = sanitize_endpoint_for_output(&target_url);
+
+    let timeout = Duration::from_secs(REMOTE_LEASE_TIMEOUT_SECS);
+    let agent = arks_net::HttpsPolicy::resolve(cfg)
+        .agent_config_builder(arks_net::url_host(&target_url))
+        .map_err(|e| CliError::Msg(format!("remote lease HTTP policy error: {e}")))?
+        .max_redirects(0)
+        .timeout_connect(Some(timeout))
+        .timeout_per_read(Some(timeout))
+        .timeout_per_write(Some(timeout))
+        .timeout_global(Some(timeout))
+        .user_agent(concat!("arks/", env!("CARGO_PKG_VERSION")))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+
+    let payload = serde_json::json!({
+        "holder": holder,
+        "paths": norm_paths,
+        "symbols": norm_symbols,
+        "change": change,
+    });
+    let body_bytes =
+        serde_json::to_vec(&payload).map_err(|e| CliError::Msg(format!("encode JSON: {e}")))?;
+
+    let mut req = agent
+        .post(&target_url)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .header("Accept-Encoding", "identity")
+        .header("Connection", "close");
+    if let Some(tok) = token {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+
+    let mut resp = req.send(&body_bytes).map_err(|e| {
+        CliError::Msg(format!(
+            "remote lease endpoint unreachable at {safe_url}: {e}"
+        ))
+    })?;
+
+    let status = resp.status().as_u16();
+    let mut raw_body = Vec::new();
+    let limit = (REMOTE_LEASE_MAX_BODY_BYTES as u64).saturating_add(1);
+    resp.body_mut()
+        .as_reader()
+        .take(limit)
+        .read_to_end(&mut raw_body)
+        .map_err(|e| {
+            CliError::Msg(format!(
+                "remote lease response read failed from {safe_url} (HTTP {status}): {e}"
+            ))
+        })?;
+    if raw_body.len() > REMOTE_LEASE_MAX_BODY_BYTES {
+        return Err(CliError::Msg(format!(
+            "remote lease response from {safe_url} exceeded {REMOTE_LEASE_MAX_BODY_BYTES} bytes"
+        )));
+    }
+
+    if (300..=399).contains(&status) {
+        return Err(CliError::Msg(format!(
+            "remote lease endpoint {safe_url} returned redirect HTTP {status}; redirects are disabled"
+        )));
+    }
+    if (500..=599).contains(&status) {
+        return Err(CliError::Msg(format!(
+            "remote lease endpoint {safe_url} returned server error HTTP {status}"
+        )));
+    }
+    if !(200..=299).contains(&status) && status != 409 {
+        return Err(CliError::Msg(format!(
+            "remote lease endpoint {safe_url} returned unexpected HTTP {status}"
+        )));
+    }
+
+    let parsed: RemoteLeaseCheckResponse = serde_json::from_slice(&raw_body).map_err(|e| {
+        CliError::Msg(format!(
+            "remote lease endpoint {safe_url} returned malformed JSON (HTTP {status}): {e}"
+        ))
+    })?;
+
+    if status == 409 || parsed.conflicts == Some(true) || parsed.ok == Some(false) {
+        return Ok(RemoteLeaseCheckOutcome::Conflict {
+            endpoint: safe_url,
+            status,
+            diagnostics: parsed.diagnostics,
+        });
+    }
+
+    if parsed.conflicts != Some(false) {
+        return Err(CliError::Msg(format!(
+            "remote lease endpoint {safe_url} response missing required boolean `conflicts` field"
+        )));
+    }
+
+    Ok(RemoteLeaseCheckOutcome::Clear { endpoint: safe_url })
+}
+
+fn intent_check(args: &[String]) -> CliResult<()> {
+    if wants_help(args) {
+        println!(
+            "Usage: arks lease check [--path <prefix>]... [--symbol <file#kind:name>]... [--change <uid>] [--holder <name>] [--lease-endpoint <url>] [--lease-token <tok>] [--json]"
+        );
+        return Ok(());
+    }
+    let mut holder = default_actor();
+    let mut paths = Vec::new();
+    let mut symbols = Vec::new();
+    let mut change: Option<String> = None;
+    let mut endpoint_opt: Option<String> = None;
+    let mut token_opt: Option<String> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--holder" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --holder".into()))?;
+            holder = val.clone();
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--holder=") {
+            holder = val.to_string();
+            i += 1;
+        } else if a == "--path" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --path".into()))?;
+            paths.push(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--path=") {
+            paths.push(val.to_string());
+            i += 1;
+        } else if a == "--symbol" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --symbol".into()))?;
+            symbols.push(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--symbol=") {
+            symbols.push(val.to_string());
+            i += 1;
+        } else if a == "--change" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --change".into()))?;
+            change = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--change=") {
+            change = Some(val.to_string());
+            i += 1;
+        } else if a == "--lease-endpoint" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --lease-endpoint".into()))?;
+            endpoint_opt = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--lease-endpoint=") {
+            endpoint_opt = Some(val.to_string());
+            i += 1;
+        } else if a == "--lease-token" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --lease-token".into()))?;
+            token_opt = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--lease-token=") {
+            token_opt = Some(val.to_string());
+            i += 1;
+        } else if a == "--json" {
+            json_out = true;
+            i += 1;
+        } else if a.starts_with('-') {
+            return Err(CliError::Usage(format!("unsupported option: {a}")));
+        } else {
+            return Err(CliError::Usage(format!(
+                "unexpected positional argument `{a}` (use `--path`, `--symbol`, or `--change`)"
+            )));
+        }
+    }
+
+    if paths.is_empty() && symbols.is_empty() && change.is_none() {
+        return Err(CliError::Usage(
+            "usage: arks lease check requires at least one `--path`, `--symbol`, or `--change` selector"
+                .into(),
+        ));
+    }
+    if let Some(tok) = token_opt.as_deref() {
+        let _ = validate_lease_token(tok)?;
+    }
+
+    let mut norm_paths = Vec::with_capacity(paths.len());
+    for p in &paths {
+        norm_paths.push(validate_rel_prefix(p).map_err(|e| CliError::Msg(e.to_string()))?);
+    }
+    let mut norm_symbols = Vec::with_capacity(symbols.len());
+    for s in &symbols {
+        norm_symbols.push(intent_symbol(s).map_err(|e| CliError::Msg(e.to_string()))?);
+    }
+
+    let repo = open_repo()?;
+    let cfg = ConfigSet::load(Some(repo.common_dir()));
+    let store =
+        IntentLeaseStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if let Some(diag) = store
+        .diagnose_conflicts_at(
+            &holder,
+            &norm_paths,
+            &norm_symbols,
+            change.as_deref(),
+            arks_lease::now_ms(),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?
+    {
+        let held_lane = store
+            .list_active()
+            .into_iter()
+            .find(|r| r.resource_id == diag.held_resource && r.holder == diag.holder)
+            .and_then(|r| r.lane);
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": false,
+                    "conflicts": true,
+                    "holder": holder,
+                    "paths": paths,
+                    "symbols": norm_symbols,
+                    "change": change,
+                    "lane": held_lane,
+                    "diagnostics": [diag]
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+            return Err(CliError::silent(1));
+        }
+        let lane_tag = held_lane
+            .as_deref()
+            .map(|l| format!(" [lane={l}]"))
+            .unwrap_or_default();
+        return Err(CliError::Msg(format!(
+            "resource already leased by {}{lane_tag}: {} ({})",
+            diag.holder, diag.held_resource, diag.reason
+        )));
+    }
+
+    if let Some(raw_endpoint) = resolve_remote_lease_endpoint(endpoint_opt.as_deref(), &cfg) {
+        let token = resolve_remote_lease_token(token_opt.as_deref())?;
+        match check_remote_lease_endpoint(
+            &raw_endpoint,
+            token.as_deref(),
+            &cfg,
+            &holder,
+            &norm_paths,
+            &norm_symbols,
+            change.as_deref(),
+        )? {
+            RemoteLeaseCheckOutcome::Clear { endpoint } => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "conflicts": false,
+                            "holder": holder,
+                            "paths": paths,
+                            "symbols": norm_symbols,
+                            "change": change,
+                            "remote": {
+                                "endpoint": endpoint,
+                                "checked": true,
+                                "conflicts": false
+                            }
+                        }))
+                        .map_err(|e| CliError::Msg(e.to_string()))?
+                    );
+                } else {
+                    println!("OK: no conflicting intent leases (local + remote checked)");
+                }
+                return Ok(());
+            }
+            RemoteLeaseCheckOutcome::Conflict {
+                endpoint,
+                status,
+                diagnostics,
+            } => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": false,
+                            "conflicts": true,
+                            "holder": holder,
+                            "paths": paths,
+                            "symbols": norm_symbols,
+                            "change": change,
+                            "remote": {
+                                "endpoint": endpoint,
+                                "checked": true,
+                                "status": status,
+                                "conflicts": true
+                            },
+                            "diagnostics": diagnostics
+                        }))
+                        .map_err(|e| CliError::Msg(e.to_string()))?
+                    );
+                    return Err(CliError::silent(1));
+                }
+                let detail = if diagnostics.is_empty() {
+                    "conflict reported by remote coordinator".to_string()
+                } else {
+                    serde_json::to_string(&diagnostics)
+                        .unwrap_or_else(|_| "conflict diagnostics present".into())
+                };
+                return Err(CliError::Msg(format!(
+                    "remote lease conflict (HTTP {status}) at {endpoint}: {detail}"
+                )));
+            }
+        }
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "conflicts": false,
+                "holder": holder,
+                "paths": paths,
+                "symbols": norm_symbols,
+                "change": change
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("OK: no conflicting intent leases");
+    }
+    Ok(())
+}
+
+fn unified_release(args: &[String]) -> CliResult<()> {
+    if wants_help(args) {
+        println!(
+            "Usage: arks lease release (--path <prefix> | --symbol <file#kind:name> | --change <uid> | <resource_id>) [--holder <name>] [--json]"
+        );
+        return Ok(());
+    }
+    let is_intent = args.iter().any(|a| {
+        a == "--path"
+            || a == "--symbol"
+            || a == "--change"
+            || a.starts_with("--path=")
+            || a.starts_with("--symbol=")
+            || a.starts_with("--change=")
+            || a.starts_with("intent:")
+            || a.starts_with("path:")
+            || a.starts_with("symbol:")
+            || a.starts_with("change:")
+    });
+    if !is_intent {
+        return lease_release_durable(args);
+    }
+
+    let mut resource: Option<String> = None;
+    let mut holder = default_actor();
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--path" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --path".into()))?;
+            let norm = validate_rel_prefix(val).map_err(|e| CliError::Msg(e.to_string()))?;
+            resource = Some(format!("{}{norm}", arks_lease::PREFIX_INTENT_PATH));
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--path=") {
+            let norm = validate_rel_prefix(val).map_err(|e| CliError::Msg(e.to_string()))?;
+            resource = Some(format!("{}{norm}", arks_lease::PREFIX_INTENT_PATH));
+            i += 1;
+        } else if a == "--symbol" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --symbol".into()))?;
+            resource = Some(intent_symbol(val).map_err(|e| CliError::Msg(e.to_string()))?);
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--symbol=") {
+            resource = Some(intent_symbol(val).map_err(|e| CliError::Msg(e.to_string()))?);
+            i += 1;
+        } else if a == "--change" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --change".into()))?;
+            resource = Some(intent_change(val));
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--change=") {
+            resource = Some(intent_change(val));
+            i += 1;
+        } else if a == "--holder" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --holder".into()))?;
+            holder = val.clone();
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--holder=") {
+            holder = val.to_string();
+            i += 1;
+        } else if a == "--json" {
+            json_out = true;
+            i += 1;
+        } else if !a.starts_with('-') && resource.is_none() {
+            resource = Some(a.to_string());
+            i += 1;
+        } else if a.starts_with('-') {
+            return Err(CliError::Usage(format!("unsupported option: {a}")));
+        } else {
+            i += 1;
+        }
+    }
+    let res_id = resource.ok_or_else(|| {
+        CliError::Usage(
+            "specify `--path <prefix>`, `--symbol <file#kind:name>`, `--change <uid>`, or resource id"
+                .into(),
+        )
+    })?;
+    let repo = open_repo()?;
+    let mut store =
+        IntentLeaseStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    store
+        .release(&res_id, &holder)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    store.save().map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "kind": "intent",
+                "released": res_id,
+                "holder": holder
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("Released intent lease {res_id}");
+    }
+    Ok(())
+}
+
+fn unified_list(args: &[String], intent_list_default: bool) -> CliResult<()> {
+    if wants_help(args) {
+        println!("Usage: arks lease list [--intent-only | --resource-only] [--json]");
+        return Ok(());
+    }
+    let json_out = take_flag(args, "--json");
+    let intent_only = take_flag(args, "--intent-only") || intent_list_default;
+    let resource_only = take_flag(args, "--resource-only");
+
+    let repo = open_repo()?;
+    let intent_active = if !resource_only {
+        IntentLeaseStore::open(repo.common_dir())
+            .map(|s| s.list_active())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if intent_only {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&intent_active)
+                    .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else if intent_active.is_empty() {
+            println!("No active intent leases.");
+        } else {
+            for r in intent_active {
+                let lane_col = r
+                    .lane
+                    .as_deref()
+                    .map(|l| format!("\tlane={l}"))
+                    .unwrap_or_default();
+                println!(
+                    "{}\tholder={}\tepoch={}{lane_col}\t{}",
+                    r.resource_id, r.holder, r.journal_epoch, r.intent_summary
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let mut dstore = DurableLeaseStore::open(repo.git_dir()).map_err(lease_err)?;
+    dstore.manager_mut().expire_due();
+    let _ = dstore.save();
+    let res_active: Vec<serde_json::Value> = dstore
+        .manager()
+        .list()
+        .into_iter()
+        .map(|rec| {
+            serde_json::json!({
+                "kind": "resource",
+                "resource_id": rec.resource_id,
+                "holder": rec.holder,
+                "expires_at_ms": rec.expires_at_ms
+            })
+        })
+        .collect();
+
+    if resource_only {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&res_active)
+                    .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else if res_active.is_empty() {
+            println!("No active resource leases.");
+        } else {
+            for rec in dstore.manager().list() {
+                print_record(rec);
+            }
+        }
+        return Ok(());
+    }
+
+    if json_out {
+        let mut combined: Vec<serde_json::Value> = res_active;
+        for rec in &intent_active {
+            let mut val = serde_json::to_value(rec).map_err(|e| CliError::Msg(e.to_string()))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("kind".into(), serde_json::Value::String("intent".into()));
+            }
+            combined.push(val);
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&combined).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        let mut printed = false;
+        if !intent_active.is_empty() {
+            println!("Intent leases:");
+            for r in intent_active {
+                let lane_col = r
+                    .lane
+                    .as_deref()
+                    .map(|l| format!("\tlane={l}"))
+                    .unwrap_or_default();
+                println!(
+                    "  {}\tholder={}\tepoch={}{lane_col}\t{}",
+                    r.resource_id, r.holder, r.journal_epoch, r.intent_summary
+                );
+            }
+            printed = true;
+        }
+        if !res_active.is_empty() {
+            println!("Resource leases:");
+            for rec in dstore.manager().list() {
+                print!("  ");
+                print_record(rec);
+            }
+            printed = true;
+        }
+        if !printed {
+            println!("No active leases.");
         }
     }
     Ok(())

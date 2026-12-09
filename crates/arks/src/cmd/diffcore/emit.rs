@@ -369,18 +369,18 @@ pub fn emit(
         if o.shortstat {
             write_shortstat(&mut out, &stats)?;
         }
-        if let Some(d) = &o.dirstat {
-            if d.mode == DirstatMode::Lines {
-                dirstat(&mut out, c, o, pairs, Some(&stats))?;
-            }
+        if let Some(d) = &o.dirstat
+            && d.mode == DirstatMode::Lines
+        {
+            dirstat(&mut out, c, o, pairs, Some(&stats))?;
         }
         separator = true;
     }
-    if let Some(d) = &o.dirstat {
-        if d.mode != DirstatMode::Lines {
-            dirstat(&mut out, c, o, pairs, None)?;
-            separator = true;
-        }
+    if let Some(d) = &o.dirstat
+        && d.mode != DirstatMode::Lines
+    {
+        dirstat(&mut out, c, o, pairs, None)?;
+        separator = true;
     }
     if o.summary {
         let mut any = false;
@@ -684,10 +684,10 @@ fn write_stat<W: Write>(
     } else {
         bin_width - 4
     };
-    if let Some(g) = o.stat_opts.graph_width {
-        if g < graph_width {
-            graph_width = g;
-        }
+    if let Some(g) = o.stat_opts.graph_width
+        && g < graph_width
+    {
+        graph_width = g;
     }
     let mut name_width = match o.stat_opts.name_width {
         Some(n) if n > 0 && n < max_len => n,
@@ -698,10 +698,10 @@ fn write_stat<W: Write>(
         if graph_width > cap {
             graph_width = cap.max(6);
         }
-        if let Some(g) = o.stat_opts.graph_width {
-            if graph_width > g {
-                graph_width = g;
-            }
+        if let Some(g) = o.stat_opts.graph_width
+            && graph_width > g
+        {
+            graph_width = g;
         }
         let room = width.saturating_sub(number_width + 6 + graph_width);
         if name_width > room {
@@ -931,21 +931,21 @@ fn write_summary<W: Write>(out: &mut Out<'_, W>, p: &Pair) -> CliResult<bool> {
         out.line("", &format!(" rewrite {name} ({}%)", score_pct(p.score)))?;
         any = true;
     }
-    if let (Some(a), Some(b)) = (&p.old, &p.new) {
-        if a.mode != b.mode {
-            if p.is_rename_or_copy() {
-                out.line(
-                    "",
-                    &format!(" mode change {:06o} => {:06o}", a.mode, b.mode),
-                )?;
-            } else {
-                out.line(
-                    "",
-                    &format!(" mode change {:06o} => {:06o} {name}", a.mode, b.mode),
-                )?;
-            }
-            any = true;
+    if let (Some(a), Some(b)) = (&p.old, &p.new)
+        && a.mode != b.mode
+    {
+        if p.is_rename_or_copy() {
+            out.line(
+                "",
+                &format!(" mode change {:06o} => {:06o}", a.mode, b.mode),
+            )?;
+        } else {
+            out.line(
+                "",
+                &format!(" mode change {:06o} => {:06o} {name}", a.mode, b.mode),
+            )?;
         }
+        any = true;
     }
     Ok(any)
 }
@@ -991,10 +991,10 @@ fn check<W: Write>(
                         .copied()
                         .take_while(|c| *c == b' ' || *c == b'\t')
                         .collect();
-                    if let Some(t) = indent.iter().rposition(|c| *c == b'\t') {
-                        if indent[..t].contains(&b' ') {
-                            errs.push("space before tab in indent");
-                        }
+                    if let Some(t) = indent.iter().rposition(|c| *c == b'\t')
+                        && indent[..t].contains(&b' ')
+                    {
+                        errs.push("space before tab in indent");
                     }
                     let marker = |m: &[u8]| {
                         body.len() >= 7 && body[..7] == *m && (body.len() == 7 || body[7] == b' ')
@@ -1187,10 +1187,10 @@ fn write_patch<W: Write>(
             index_hex(c, o, p.old.as_ref(), is_bin)?,
             index_hex(c, o, p.new.as_ref(), is_bin)?
         );
-        if let (Some(a), Some(b)) = (&p.old, &p.new) {
-            if a.mode == b.mode {
-                idx.push_str(&format!(" {:06o}", a.mode));
-            }
+        if let (Some(a), Some(b)) = (&p.old, &p.new)
+            && a.mode == b.mode
+        {
+            idx.push_str(&format!(" {:06o}", a.mode));
         }
         out.line(META, &idx)?;
         let line = |s: &Option<Side>| -> CliResult<Option<String>> {
@@ -1238,10 +1238,10 @@ fn write_patch<W: Write>(
         index_hex(c, o, p.old.as_ref(), is_bin)?,
         index_hex(c, o, p.new.as_ref(), is_bin)?
     );
-    if let (Some(a), Some(b)) = (&p.old, &p.new) {
-        if a.mode == b.mode {
-            idx.push_str(&format!(" {:06o}", a.mode));
-        }
+    if let (Some(a), Some(b)) = (&p.old, &p.new)
+        && a.mode == b.mode
+    {
+        idx.push_str(&format!(" {:06o}", a.mode));
     }
     out.line(META, &idx)?;
     let a_name = if p.old.is_some() {

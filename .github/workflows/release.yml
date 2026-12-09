@@ -214,27 +214,32 @@ jobs:
           PY_VER="$("$SMOKE/venv/bin/arks" --version)"
           echo "- PyPI wheels (${WHL_COUNT} targets): OK (\`${PY_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 2. npm platform packages + root shim (@modootoday/*)
+          # 2. npm platform packages + root shim (@modootoday/*, 8 platforms + root)
           node packaging/npm/build_packages.mjs \
             --artifacts-dir artifacts \
             --out-dir "$SMOKE/npm"
           mkdir -p "$SMOKE/npm-tgz" "$SMOKE/npm-app"
-          for p in arks-linux-x64 arks-darwin-arm64 arks-win32-x64 arks; do
+          for p in \
+            arks-linux-x64-gnu arks-linux-x64-musl \
+            arks-linux-arm64-gnu arks-linux-arm64-musl \
+            arks-darwin-x64 arks-darwin-arm64 \
+            arks-win32-x64 arks-win32-arm64 \
+            arks; do
             (cd "$SMOKE/npm/$p" && npm pack --quiet --pack-destination "$SMOKE/npm-tgz")
           done
           (cd "$SMOKE/npm-app" && npm init -y >/dev/null && \
             npm install --no-audit --no-fund --offline \
-              "$SMOKE/npm-tgz"/modootoday-arks-linux-x64-*.tgz \
+              "$SMOKE/npm-tgz"/modootoday-arks-linux-x64-gnu-*.tgz \
               "$SMOKE/npm-tgz"/modootoday-arks-[0-9]*.tgz >/dev/null)
           NPM_VER="$("$SMOKE/npm-app/node_modules/.bin/arks" --version)"
-          echo "- npm packages (@modootoday/*, 3 OIDC platforms + root): OK (\`${NPM_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "- npm packages (@modootoday/*, 8 platforms + root): OK (\`${NPM_VER}\`)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 3. RubyGems platform gems (7 targets)
+          # 3. RubyGems platform gems (8 targets)
           ruby packaging/rubygems/build_gems.rb \
             --artifacts-dir artifacts \
             --out-dir "$SMOKE/gems"
           GEM_COUNT="$(ls -1 "$SMOKE/gems"/*.gem | wc -l)"
-          test "$GEM_COUNT" -eq 7
+          test "$GEM_COUNT" -eq 8
           GEM_HOME="$SMOKE/gem-home" GEM_PATH="$SMOKE/gem-home" \
             gem install --local --no-document "$SMOKE/gems"/arks-*-x86_64-linux.gem
           GEM_VER="$(GEM_HOME="$SMOKE/gem-home" GEM_PATH="$SMOKE/gem-home" \
@@ -267,6 +272,20 @@ jobs:
           grep -q "source_aarch64" "$SMOKE/arks-bin.SRCINFO"
           echo "- Arch AUR recipes (\`PKGBUILD\` + \`arks-bin.SRCINFO\`, x86_64 + aarch64): OK" | tee -a "$GITHUB_STEP_SUMMARY"
 
+          # 6b. arks update manifest.json + ephemeral Ed25519 DSSE signing & loopback verify smoke
+          python3 packaging/update/render_manifest.py \
+            --checksums artifacts/SHA256SUMS \
+            --out "$SMOKE/manifest.json"
+          python3 -c "import json; d = json.load(open('$SMOKE/manifest.json')); assert len(d['artifacts']) == 8 and d.get('min_glibc')"
+          mkdir -p "$SMOKE/gnu-x64"
+          tar -xzf artifacts/arks-x86_64-unknown-linux-gnu.tar.gz -C "$SMOKE/gnu-x64"
+          python3 -I packaging/update/sign_sha256sums_dsse.py \
+            --checksums artifacts/SHA256SUMS \
+            --ephemeral-key \
+            --verify-with-arks "$SMOKE/gnu-x64/arks-x86_64-unknown-linux-gnu/arks" \
+            --out "$SMOKE/SHA256SUMS.dsse.json"
+          echo "- Self-update manifest & DSSE Ed25519 verify (\`manifest.json\` + \`SHA256SUMS.dsse.json\`, 8 targets): OK" | tee -a "$GITHUB_STEP_SUMMARY"
+
           # 7. CycloneDX 1.5 SBOM (zero gix, zero celir)
           python3 scripts/generate-sbom.py --out "$SMOKE/arks-cyclonedx.sbom.json"
           echo "- CycloneDX 1.5 SBOM (0 gix, 0 celir): OK" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -296,12 +315,13 @@ jobs:
           test -s "$SMOKE/RELEASE_NOTES.md"
           echo "- Release notes extractor (\`scripts/extract-release-notes.py\`): OK" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # --- Ungated: draft GitHub Release + SBOM + Homebrew/Scoop/AUR recipes + Attestations ---
+  # --- Gated by release-signing env: signed SHA256SUMS.dsse.json + draft GitHub Release ---
   github-release:
-    name: GitHub Release (draft)
+    name: GitHub Release (draft + Ed25519 DSSE)
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: dist
     runs-on: ubuntu-24.04
+    environment: release-signing
     permissions:
       contents: write
       id-token: write
@@ -324,9 +344,10 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Assemble SHA256SUMS, CycloneDX SBOM, and Homebrew/Scoop/AUR recipes
+      - name: Assemble SHA256SUMS, Ed25519 DSSE attestation, CycloneDX SBOM, and package recipes
         env:
           TAG: ${{ github.ref_name }}
+          ARKS_RELEASE_SIGNING_KEY: ${{ secrets.ARKS_RELEASE_SIGNING_KEY }}
         shell: bash
         run: |
           set -euo pipefail
@@ -357,6 +378,20 @@ jobs:
             --out-pkgbuild artifacts/PKGBUILD \
             --out-srcinfo artifacts/arks-bin.SRCINFO
           bash -n artifacts/PKGBUILD
+          python3 packaging/update/render_manifest.py \
+            --tag "$TAG" \
+            --checksums artifacts/SHA256SUMS \
+            --out artifacts/manifest.json
+          python3 -c "import json; d = json.load(open('artifacts/manifest.json')); assert len(d['artifacts']) == 8"
+          mkdir -p "${RUNNER_TEMP}/arks-verify-bin"
+          tar -xzf artifacts/arks-x86_64-unknown-linux-gnu.tar.gz -C "${RUNNER_TEMP}/arks-verify-bin"
+          python3 -I packaging/update/sign_sha256sums_dsse.py \
+            --tag "$TAG" \
+            --checksums artifacts/SHA256SUMS \
+            --key-env ARKS_RELEASE_SIGNING_KEY \
+            --verify-with-arks "${RUNNER_TEMP}/arks-verify-bin/arks-x86_64-unknown-linux-gnu/arks" \
+            --use-embedded-key \
+            --out artifacts/SHA256SUMS.dsse.json
 
       - name: Generate build provenance attestations
         uses: actions/attest-build-provenance@v4
@@ -365,6 +400,8 @@ jobs:
             artifacts/arks-*.tar.gz
             artifacts/arks-*.zip
             artifacts/SHA256SUMS
+            artifacts/SHA256SUMS.dsse.json
+            artifacts/manifest.json
             artifacts/arks-*-cyclonedx.sbom.json
 
       - name: Create or reuse draft release + upload
@@ -381,12 +418,16 @@ jobs:
             --changelog CHANGELOG.md \
             --repo "$GH_REPO" \
             --out "$NOTES_FILE"
+          PRERELEASE_ARGS=()
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_ARGS=(--prerelease --latest=false)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG exists; refreshing notes from CHANGELOG.md and uploading missing assets"
-            gh release edit "$TAG" --title "arks $TAG" --notes-file "$NOTES_FILE"
+            gh release edit "$TAG" --title "arks $TAG" --notes-file "$NOTES_FILE" "${PRERELEASE_ARGS[@]}"
           else
             gh release create "$TAG" --draft --title "arks $TAG" \
-              --notes-file "$NOTES_FILE"
+              --notes-file "$NOTES_FILE" "${PRERELEASE_ARGS[@]}"
           fi
           gh release upload "$TAG" artifacts/* --clobber
 
@@ -510,7 +551,7 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
 
-      - name: cargo publish (18 workspace crates, topological order)
+      - name: cargo publish (21 workspace crates, topological order)
         if: steps.gate.outputs.skip != 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
@@ -554,12 +595,18 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: npm publish (4 packages, OIDC + provenance)
+      - name: npm publish (9 packages, 8 platforms + root, OIDC + provenance)
         if: steps.gate.outputs.skip != 'true'
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           npm --version
-          bash scripts/bootstrap-npm-publish.sh --artifacts-dir artifacts --provenance
+          TAG_ARGS=()
+          if [[ "$TAG" == *-* ]]; then
+            TAG_ARGS=(--tag next)
+          fi
+          bash scripts/bootstrap-npm-publish.sh --artifacts-dir artifacts --provenance "${TAG_ARGS[@]}"
 
   # --- Approve-gated OIDC: PyPI ---
   publish-pypi:
@@ -645,7 +692,7 @@ jobs:
           ruby-version: "3.3"
           bundler-cache: false
 
-      - name: Build multi-platform gems (7 targets)
+      - name: Build multi-platform gems (8 targets)
         if: steps.gate.outputs.skip != 'true'
         run: |
           set -euo pipefail

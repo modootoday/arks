@@ -655,6 +655,83 @@ fn log_follow_tracks_exact_and_inexact_renames_across_history() {
 }
 
 #[test]
+fn core_abbrev_config_and_explicit_overrides_across_rev_parse_log_branch() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("abbrev-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+    fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+    assert_ok(&run_arks(&repo_dir, &["add", "a.txt"], &[]), "add a");
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "chore: seed"], &[]),
+        "commit seed",
+    );
+    let full = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "HEAD"], &[]),
+        "full oid",
+    );
+    let full = full.trim();
+    assert_eq!(full.len(), 40);
+
+    // 1. Default auto on tiny repo -> 7 chars
+    let rp_auto = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "--short", "HEAD"], &[]),
+        "rev-parse --short auto",
+    );
+    assert_eq!(rp_auto.trim(), &full[..7]);
+
+    // 2. core.abbrev = 10 applies to rev-parse --short, log --oneline, log --format=%h, rev-list, branch -v
+    assert_ok(
+        &run_arks(&repo_dir, &["config", "core.abbrev", "10"], &[]),
+        "config core.abbrev 10",
+    );
+    let rp_10 = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "--short", "HEAD"], &[]),
+        "rev-parse --short core.abbrev=10",
+    );
+    assert_eq!(rp_10.trim(), &full[..10]);
+
+    let log_10 = assert_ok(
+        &run_arks(&repo_dir, &["log", "--oneline", "-1"], &[]),
+        "log --oneline core.abbrev=10",
+    );
+    assert!(
+        log_10.starts_with(&format!("{} ", &full[..10])),
+        "got: {log_10:?}"
+    );
+
+    let fmt_10 = assert_ok(
+        &run_arks(&repo_dir, &["log", "-1", "--format=%h"], &[]),
+        "log --format=%h core.abbrev=10",
+    );
+    assert_eq!(fmt_10.trim(), &full[..10]);
+
+    let br_10 = assert_ok(
+        &run_arks(&repo_dir, &["branch", "-v"], &[]),
+        "branch -v core.abbrev=10",
+    );
+    assert!(br_10.contains(&full[..10]), "got: {br_10:?}");
+
+    // 3. Explicit --short=6 / --abbrev=6 overrides core.abbrev
+    let rp_6 = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "--short=6", "HEAD"], &[]),
+        "rev-parse --short=6",
+    );
+    assert_eq!(rp_6.trim(), &full[..6]);
+
+    // 4. core.abbrev = no emits full 40-char hash
+    assert_ok(
+        &run_arks(&repo_dir, &["config", "core.abbrev", "no"], &[]),
+        "config core.abbrev no",
+    );
+    let rp_no = assert_ok(
+        &run_arks(&repo_dir, &["rev-parse", "--short", "HEAD"], &[]),
+        "rev-parse --short core.abbrev=no",
+    );
+    assert_eq!(rp_no.trim(), full);
+}
+
+#[test]
 fn log_and_show_signature_displays_verification_and_honors_config() {
     let tmp = TempDir::new().unwrap();
     let key_dir = tmp.path().join("keys");
@@ -797,6 +874,201 @@ fn log_and_show_signature_displays_verification_and_honors_config() {
         "expected inline verification diagnostic:\n{log_err_inline}"
     );
 }
+
+#[test]
+fn cross_worktree_durable_lease_shared_via_common_dir_and_json_output() {
+    let tmp = TempDir::new().unwrap();
+    let main_wt = tmp.path().join("main-wt");
+    let wt0 = tmp.path().join("wt0");
+    let wt1 = tmp.path().join("wt1");
+    let wt2 = tmp.path().join("wt2");
+    fs::create_dir_all(&main_wt).unwrap();
+
+    assert_ok(&run_arks(&main_wt, &["init", "-b", "main"], &[]), "init");
+    fs::write(main_wt.join("README.md"), "seed\n").unwrap();
+    assert_ok(&run_arks(&main_wt, &["add", "README.md"], &[]), "add seed");
+    assert_ok(
+        &run_arks(&main_wt, &["commit", "-m", "chore: seed"], &[]),
+        "commit seed",
+    );
+    for (branch, dir) in [("lane-0", &wt0), ("lane-1", &wt1), ("lane-2", &wt2)] {
+        assert_ok(
+            &run_arks(
+                &main_wt,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    branch,
+                    dir.to_str().unwrap(),
+                    "HEAD",
+                ],
+                &[],
+            ),
+            &format!("worktree add {branch}"),
+        );
+    }
+
+    // 1. Grant from wt0 with --json (matching LEASE_HELP)
+    let grant_out = assert_ok(
+        &run_arks(
+            &wt0,
+            &[
+                "lease",
+                "grant",
+                "lane:pack-d:hotfile",
+                "--holder",
+                "agent-wt0",
+                "--ttl-secs",
+                "60",
+                "--json",
+            ],
+            &[("ARKS_PERSONALITY", "arks")],
+        ),
+        "lease grant --json from wt0",
+    );
+    let grant_json: serde_json::Value = serde_json::from_str(&grant_out).expect("valid grant json");
+    assert_eq!(grant_json["status"], "granted");
+    assert_eq!(grant_json["resource_id"], "lane:pack-d:hotfile");
+    assert_eq!(grant_json["holder"], "agent-wt0");
+
+    // 2. Contending grant from sibling linked worktree wt1 MUST fail closed!
+    let contend = run_arks(
+        &wt1,
+        &[
+            "lease",
+            "grant",
+            "lane:pack-d:hotfile",
+            "--holder",
+            "agent-wt1",
+            "--ttl-secs",
+            "60",
+        ],
+        &[("ARKS_PERSONALITY", "arks")],
+    );
+    assert!(
+        !contend.status.success(),
+        "wt1 must not bypass active lease held by wt0"
+    );
+
+    // 3. Inspect from sibling linked worktree wt2 sees wt0's active lease
+    let inspect_out = assert_ok(
+        &run_arks(
+            &wt2,
+            &["lease", "inspect", "--json"],
+            &[("ARKS_PERSONALITY", "arks")],
+        ),
+        "lease inspect --json from wt2",
+    );
+    assert!(
+        inspect_out.contains("lane:pack-d:hotfile") && inspect_out.contains("agent-wt0"),
+        "wt2 inspect must show wt0 lease:\n{inspect_out}"
+    );
+
+    // 4. Release with --json from wt0, then wt1 can acquire
+    let rel_out = assert_ok(
+        &run_arks(
+            &wt0,
+            &[
+                "lease",
+                "release",
+                "lane:pack-d:hotfile",
+                "--holder",
+                "agent-wt0",
+                "--json",
+            ],
+            &[("ARKS_PERSONALITY", "arks")],
+        ),
+        "lease release --json from wt0",
+    );
+    let rel_json: serde_json::Value = serde_json::from_str(&rel_out).expect("valid release json");
+    assert_eq!(rel_json["status"], "released");
+
+    assert_ok(
+        &run_arks(
+            &wt1,
+            &[
+                "lease",
+                "grant",
+                "lane:pack-d:hotfile",
+                "--holder",
+                "agent-wt1",
+                "--ttl-secs",
+                "60",
+            ],
+            &[("ARKS_PERSONALITY", "arks")],
+        ),
+        "lease grant from wt1 after release",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_add_commit_status_and_restore_preserve_120000_mode() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("sym-repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
+    fs::write(repo_dir.join("README.md"), "# target\n").unwrap();
+    fs::write(repo_dir.join("other.txt"), "other\n").unwrap();
+    assert_ok(
+        &run_arks(&repo_dir, &["add", "README.md", "other.txt"], &[]),
+        "add base",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "chore: base"], &[]),
+        "commit base",
+    );
+
+    let sym = repo_dir.join("link_to_readme");
+    std::os::unix::fs::symlink("README.md", &sym).unwrap();
+    assert_ok(
+        &run_arks(&repo_dir, &["add", "link_to_readme"], &[]),
+        "add symlink",
+    );
+    assert_ok(
+        &run_arks(&repo_dir, &["commit", "-m", "feat: add symlink"], &[]),
+        "commit symlink",
+    );
+
+    let ls_tree = assert_ok(
+        &run_arks(&repo_dir, &["ls-tree", "HEAD", "link_to_readme"], &[]),
+        "ls-tree symlink",
+    );
+    assert!(
+        ls_tree.starts_with("120000 blob "),
+        "expected 120000 blob entry, got: {ls_tree:?}"
+    );
+
+    // Retarget symlink and verify status + restore preserve symlink without clobbering target
+    fs::remove_file(&sym).unwrap();
+    std::os::unix::fs::symlink("other.txt", &sym).unwrap();
+    let st = assert_ok(
+        &run_arks(&repo_dir, &["status", "--porcelain=v1"], &[]),
+        "status retargeted symlink",
+    );
+    assert!(
+        st.contains(" M link_to_readme"),
+        "expected retargeted symlink in status, got: {st:?}"
+    );
+
+    assert_ok(
+        &run_arks(&repo_dir, &["restore", "link_to_readme"], &[]),
+        "restore symlink",
+    );
+    assert!(sym.is_symlink(), "restore must preserve symlink type");
+    assert_eq!(
+        fs::read_link(&sym).unwrap().to_str().unwrap(),
+        "README.md",
+        "restore must revert symlink target"
+    );
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("other.txt")).unwrap(),
+        "other\n",
+        "restore must not overwrite previous symlink target"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn status_detects_staged_and_worktree_filemode_changes() {
@@ -851,78 +1123,88 @@ fn status_detects_staged_and_worktree_filemode_changes() {
 }
 
 #[test]
-fn core_abbrev_config_and_explicit_overrides_across_rev_parse_log_branch() {
+fn gitattributes_crlf_lf_binary_checkin_status_and_checkout() {
     let tmp = TempDir::new().unwrap();
-    let repo_dir = tmp.path().join("abbrev-repo");
+    let repo_dir = tmp.path().join("attr-repo");
     fs::create_dir_all(&repo_dir).unwrap();
     assert_ok(&run_arks(&repo_dir, &["init", "-b", "main"], &[]), "init");
-    fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
-    assert_ok(&run_arks(&repo_dir, &["add", "a.txt"], &[]), "add a");
     assert_ok(
-        &run_arks(&repo_dir, &["commit", "-m", "chore: seed"], &[]),
-        "commit seed",
+        &run_arks(&repo_dir, &["config", "core.autocrlf", "false"], &[]),
+        "config core.autocrlf false",
     );
-    let full = assert_ok(
-        &run_arks(&repo_dir, &["rev-parse", "HEAD"], &[]),
-        "full oid",
-    );
-    let full = full.trim();
-    assert_eq!(full.len(), 40);
 
-    // 1. Default auto on tiny repo -> 7 chars
-    let rp_auto = assert_ok(
-        &run_arks(&repo_dir, &["rev-parse", "--short", "HEAD"], &[]),
-        "rev-parse --short auto",
-    );
-    assert_eq!(rp_auto.trim(), &full[..7]);
+    fs::write(
+        repo_dir.join(".gitattributes"),
+        "* text=auto\n*.win text eol=crlf\n*.lf text eol=lf\n*.bin binary\n",
+    )
+    .unwrap();
+    let bin_bytes: &[u8] = b"\x00\x01\r\n\xff\xfe";
+    fs::write(repo_dir.join("sample.win"), b"win1\r\nwin2\r\n").unwrap();
+    fs::write(repo_dir.join("sample.lf"), b"lf1\r\nlf2\r\n").unwrap();
+    fs::write(repo_dir.join("sample.bin"), bin_bytes).unwrap();
 
-    // 2. core.abbrev = 10 applies to rev-parse --short, log --oneline, log --format=%h, rev-list, branch -v
     assert_ok(
-        &run_arks(&repo_dir, &["config", "core.abbrev", "10"], &[]),
-        "config core.abbrev 10",
+        &run_arks(
+            &repo_dir,
+            &[
+                "add",
+                ".gitattributes",
+                "sample.win",
+                "sample.lf",
+                "sample.bin",
+            ],
+            &[],
+        ),
+        "add gitattributes fixtures",
     );
-    let rp_10 = assert_ok(
-        &run_arks(&repo_dir, &["rev-parse", "--short", "HEAD"], &[]),
-        "rev-parse --short core.abbrev=10",
-    );
-    assert_eq!(rp_10.trim(), &full[..10]);
-
-    let log_10 = assert_ok(
-        &run_arks(&repo_dir, &["log", "--oneline", "-1"], &[]),
-        "log --oneline core.abbrev=10",
-    );
-    assert!(
-        log_10.starts_with(&format!("{} ", &full[..10])),
-        "got: {log_10:?}"
-    );
-
-    let fmt_10 = assert_ok(
-        &run_arks(&repo_dir, &["log", "-1", "--format=%h"], &[]),
-        "log --format=%h core.abbrev=10",
-    );
-    assert_eq!(fmt_10.trim(), &full[..10]);
-
-    let br_10 = assert_ok(
-        &run_arks(&repo_dir, &["branch", "-v"], &[]),
-        "branch -v core.abbrev=10",
-    );
-    assert!(br_10.contains(&full[..10]), "got: {br_10:?}");
-
-    // 3. Explicit --short=6 / --abbrev=6 overrides core.abbrev
-    let rp_6 = assert_ok(
-        &run_arks(&repo_dir, &["rev-parse", "--short=6", "HEAD"], &[]),
-        "rev-parse --short=6",
-    );
-    assert_eq!(rp_6.trim(), &full[..6]);
-
-    // 4. core.abbrev = no emits full 40-char hash
     assert_ok(
-        &run_arks(&repo_dir, &["config", "core.abbrev", "no"], &[]),
-        "config core.abbrev no",
+        &run_arks(&repo_dir, &["commit", "-m", "feat: gitattributes"], &[]),
+        "commit gitattributes fixtures",
     );
-    let rp_no = assert_ok(
-        &run_arks(&repo_dir, &["rev-parse", "--short", "HEAD"], &[]),
-        "rev-parse --short core.abbrev=no",
+
+    // 1. Check stored blobs directly via arks cat-file -p
+    let lf_blob = run_arks(&repo_dir, &["cat-file", "-p", "HEAD:sample.lf"], &[]);
+    assert!(lf_blob.status.success());
+    assert_eq!(lf_blob.stdout, b"lf1\nlf2\n");
+
+    let win_blob = run_arks(&repo_dir, &["cat-file", "-p", "HEAD:sample.win"], &[]);
+    assert!(win_blob.status.success());
+    assert_eq!(win_blob.stdout, b"win1\nwin2\n");
+
+    let bin_blob = run_arks(&repo_dir, &["cat-file", "-p", "HEAD:sample.bin"], &[]);
+    assert!(bin_blob.status.success());
+    assert_eq!(bin_blob.stdout, bin_bytes);
+
+    // 2. Status immediately after commit is clean
+    let st_clean = assert_ok(
+        &run_arks(&repo_dir, &["status", "--porcelain=v1"], &[]),
+        "status clean after checkin",
     );
-    assert_eq!(rp_no.trim(), full);
+    assert_eq!(st_clean.trim(), "");
+
+    // 3. Delete worktree files and restore via checkout --: eol=crlf -> CRLF, eol=lf -> LF, binary -> exact
+    for name in ["sample.win", "sample.lf", "sample.bin"] {
+        fs::remove_file(repo_dir.join(name)).unwrap();
+    }
+    assert_ok(
+        &run_arks(
+            &repo_dir,
+            &["checkout", "--", "sample.win", "sample.lf", "sample.bin"],
+            &[],
+        ),
+        "checkout -- eol files",
+    );
+    assert_eq!(
+        fs::read(repo_dir.join("sample.win")).unwrap(),
+        b"win1\r\nwin2\r\n"
+    );
+    assert_eq!(fs::read(repo_dir.join("sample.lf")).unwrap(), b"lf1\nlf2\n");
+    assert_eq!(fs::read(repo_dir.join("sample.bin")).unwrap(), bin_bytes);
+
+    // 4. Status stays clean even after checkout materializes CRLF for sample.win
+    let st_after = assert_ok(
+        &run_arks(&repo_dir, &["status", "--porcelain=v1"], &[]),
+        "status clean after checkout",
+    );
+    assert_eq!(st_after.trim(), "");
 }

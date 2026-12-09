@@ -13,27 +13,33 @@ categories.workspace = true
 
 [dependencies]
 arks-config = { workspace = true }
+arks-net = { workspace = true }
 arks-protocol = { workspace = true }
 arks-pack = { workspace = true }
 arks-oid = { workspace = true }
 arks-object = { workspace = true }
 arks-store = { workspace = true }
 arks-refs = { workspace = true }
+arks-index = { workspace = true }
 arks-repo = { workspace = true }
+arks-kinetic = { workspace = true }
 flate2 = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 x25519-dalek = { workspace = true }
 ed25519-dalek = { workspace = true }
+ml-kem = { workspace = true }
 chacha20 = { workspace = true }
 poly1305 = { workspace = true }
 subtle = { workspace = true }
 base64 = { workspace = true }
 # Product in-process TLS terminate (B9); operator-supplied PEM — not ops reverse-proxy alone.
 rustls = { workspace = true }
+ring = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { workspace = true }
+sqlite = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -1,13 +1,18 @@
-//! CLI personality + CommandLayer registry skeleton.
+//! Adaptive CLI Core Interface, Personality Resolver, and CommandLayer Factory.
 //!
-//! Cite: `.spec/sot/arks-cli-personality-factory.sot.md`,
-//! `.spec/sot/arks-cli-output-exit-contract.sot.md`
-//! Design/Partial — stubs exit non-zero; do not invent Claimed.
+//! Spec: `.spec/sot/arks-cli-personality-factory.sot.md`,
+//! `.spec/sot/arks-cli-output-exit-contract.sot.md`.
 
+pub mod core;
+pub mod effects;
 mod exit_code;
 mod git_dispatch;
+pub mod global_opts;
+pub mod help_render;
+pub mod layers;
 mod overlap;
-mod personality;
-mod registry;
+pub mod personality;
+pub mod registry;
 
-pub use registry::dispatch_argv;
+pub use personality::Personality;
+pub use registry::{default_registry, dispatch_argv};

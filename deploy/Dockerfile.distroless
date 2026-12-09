@@ -1,0 +1,37 @@
+# Multi-stage distroless container build for `arks serve`.
+#
+# Builds the native Rust `arks` binary in `rust:1.89-bookworm` and copies only
+# the stripped release binary and non-root `/data` hierarchy into
+# `gcr.io/distroless/cc-debian12:nonroot` (UID/GID 65532, zero shell).
+
+FROM rust:1.89-bookworm AS builder
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock README.md LICENSE LICENSE-APACHE LICENSE-MIT ./
+COPY crates ./crates
+
+RUN cargo build --locked --release -p arks \
+    && install -d -m 0755 -o 65532 -g 65532 /data /data/repos
+
+FROM gcr.io/distroless/cc-debian12:nonroot
+
+ARG ARKS_VERSION=2.2.0
+
+LABEL org.opencontainers.image.title="arks" \
+      org.opencontainers.image.description="Single-binary Git-compatible CLI and self-hosted Git/Forge server (distroless)" \
+      org.opencontainers.image.url="https://arks.build/" \
+      org.opencontainers.image.source="https://github.com/modootoday/arks" \
+      org.opencontainers.image.version="${ARKS_VERSION}" \
+      org.opencontainers.image.licenses="Apache-2.0 OR MIT"
+
+COPY --from=builder --chmod=0755 /src/target/release/arks /usr/local/bin/arks
+COPY --from=builder --chown=65532:65532 /data /data
+
+USER 65532:65532
+WORKDIR /data
+VOLUME ["/data/repos"]
+EXPOSE 8080 2222
+
+ENTRYPOINT ["/usr/local/bin/arks", "serve"]
+CMD ["--root", "/data/repos", "--listen", "0.0.0.0:8080", "--ssh-listen", "0.0.0.0:2222"]

@@ -8,7 +8,7 @@
 //! - xAI Grok API (`/v1/chat/completions`, `Authorization: Bearer`)
 
 use std::io::{Read, Write};
-use std::net::{Ipv6Addr, TcpStream};
+use std::net::TcpStream;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -194,80 +194,13 @@ pub(crate) fn parse_host_port(base_url: &str) -> Result<(String, u16), String> {
         .map(|(_, hp)| hp)
         .unwrap_or(authority);
     let default_port = if is_https { 443 } else { 80 };
-    let (host, opt_port) = parse_authority_host_port(hostport)
+    let (host, opt_port) = arks_net::ipv6::parse_authority_host_port(hostport)
         .map_err(|e| format!("bad authority in base URL: {e}"))?;
     let port = opt_port.unwrap_or(default_port);
     if host.is_empty() || host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err("base URL host is empty or contains invalid characters".into());
     }
     Ok((host, port))
-}
-
-fn parse_authority_host_port(authority: &str) -> Result<(String, Option<u16>), String> {
-    if authority.is_empty()
-        || authority
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(format!("invalid authority `{authority}`"));
-    }
-
-    let hostport = match authority.rsplit_once('@') {
-        Some((_, rest)) if !rest.is_empty() => rest,
-        Some(_) => return Err(format!("missing host after userinfo in `{authority}`")),
-        None => authority,
-    };
-
-    if let Some(rest) = hostport.strip_prefix('[') {
-        let Some((inner, tail)) = rest.split_once(']') else {
-            return Err(format!("unclosed IPv6 bracket in `{authority}`"));
-        };
-        if inner.is_empty() || inner.contains('[') || inner.contains(']') {
-            return Err(format!("malformed IPv6 literal in `{authority}`"));
-        }
-        if inner.contains('%') || inner.parse::<Ipv6Addr>().is_err() {
-            return Err(format!("invalid IPv6 address `{inner}` in `{authority}`"));
-        }
-        if tail.is_empty() {
-            return Ok((inner.to_string(), None));
-        }
-        let Some(port_str) = tail.strip_prefix(':') else {
-            return Err(format!(
-                "unexpected trailing characters after IPv6 literal in `{authority}`"
-            ));
-        };
-        let port = parse_strict_port(port_str, authority)?;
-        return Ok((inner.to_string(), Some(port)));
-    }
-
-    if hostport.contains('[') || hostport.contains(']') {
-        return Err(format!("unexpected bracket in authority `{authority}`"));
-    }
-
-    match hostport.split_once(':') {
-        None => Ok((hostport.to_string(), None)),
-        Some((host, port_str)) => {
-            if host.is_empty() {
-                return Err(format!("missing host before port in `{authority}`"));
-            }
-            if port_str.contains(':') {
-                return Err(format!(
-                    "unbracketed IPv6 literal in authority `{authority}` (use `[...]`)"
-                ));
-            }
-            let port = parse_strict_port(port_str, authority)?;
-            Ok((host.to_string(), Some(port)))
-        }
-    }
-}
-
-fn parse_strict_port(port_str: &str, context: &str) -> Result<u16, String> {
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("invalid port `{port_str}` in `{context}`"));
-    }
-    port_str
-        .parse::<u16>()
-        .map_err(|_| format!("port out of range `{port_str}` in `{context}`"))
 }
 
 /// Format an HTTP `Host` header value with brackets for bare IPv6 literals.
@@ -657,10 +590,8 @@ pub fn extract_assistant_text(kind: ProviderKind, raw_body: &str) -> Option<Stri
                     .and_then(Value::as_str)
                     .map(|t| t == "text")
                     .unwrap_or(true);
-                if is_text {
-                    if let Some(t) = block.get("text").and_then(Value::as_str) {
-                        parts.push(t);
-                    }
+                if is_text && let Some(t) = block.get("text").and_then(Value::as_str) {
+                    parts.push(t);
                 }
             }
             let combined = parts.join("\n");
@@ -912,39 +843,40 @@ fn read_plain_http_response(
         }
     });
 
-    if let Some(cl) = content_length {
-        if !is_chunked && cl > max_bytes {
-            return Err(format!(
-                "HTTP response Content-Length {cl} exceeds {max_bytes} byte limit"
-            ));
-        }
+    if let Some(cl) = content_length
+        && !is_chunked
+        && cl > max_bytes
+    {
+        return Err(format!(
+            "HTTP response Content-Length {cl} exceeds {max_bytes} byte limit"
+        ));
     }
 
     // Read body bounded to max_total, stopping promptly once Content-Length is satisfied.
-    if let Some(cl) = content_length {
-        if !is_chunked {
-            while buf.len().saturating_sub(body_start) < cl {
-                let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if buf.len() > max_total {
-                    return Err(format!("HTTP response exceeds {max_bytes} byte limit"));
-                }
+    if let Some(cl) = content_length
+        && !is_chunked
+    {
+        while buf.len().saturating_sub(body_start) < cl {
+            let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
             }
-            let raw_body = &buf[body_start..];
-            if raw_body.len() < cl {
-                return Err(format!(
-                    "truncated HTTP response body ({} < Content-Length {cl})",
-                    raw_body.len()
-                ));
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > max_total {
+                return Err(format!("HTTP response exceeds {max_bytes} byte limit"));
             }
-            return Ok((
-                status,
-                String::from_utf8_lossy(&raw_body[..cl]).into_owned(),
+        }
+        let raw_body = &buf[body_start..];
+        if raw_body.len() < cl {
+            return Err(format!(
+                "truncated HTTP response body ({} < Content-Length {cl})",
+                raw_body.len()
             ));
         }
+        return Ok((
+            status,
+            String::from_utf8_lossy(&raw_body[..cl]).into_owned(),
+        ));
     }
 
     loop {

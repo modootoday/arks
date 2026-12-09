@@ -657,16 +657,15 @@ pub fn resolve_tips(repo: &Repository, o: &RevOpts, default: Option<&str>) -> Cl
         }
         any_positive = true;
     }
-    if !any_positive && !o.has_ref_selection() {
-        if let Some(d) = default {
-            if let Ok(h) = resolve_rev(repo, d) {
-                if let Some(c) = peel_commit(repo, &h)? {
-                    t.include.push(c);
-                    t.given.push(c);
-                    t.names.entry(c).or_insert_with(|| d.to_string());
-                }
-            }
-        }
+    if !any_positive
+        && !o.has_ref_selection()
+        && let Some(d) = default
+        && let Ok(h) = resolve_rev(repo, d)
+        && let Some(c) = peel_commit(repo, &h)?
+    {
+        t.include.push(c);
+        t.given.push(c);
+        t.names.entry(c).or_insert_with(|| d.to_string());
     }
     if t.symmetric {
         let mut l = HashSet::new();
@@ -1425,10 +1424,10 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
         if !show {
             continue;
         }
-        if let Some(t) = o.since {
-            if lite.committer_ts < t {
-                continue;
-            }
+        if let Some(t) = o.since
+            && lite.committer_ts < t
+        {
+            continue;
         }
         if o.until.is_some_and(|t| lite.committer_ts > t) {
             continue;

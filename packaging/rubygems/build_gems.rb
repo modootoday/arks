@@ -47,6 +47,11 @@ TARGETS = {
     archive: "arks-x86_64-pc-windows-msvc.zip",
     bin_name: "arks.exe",
     platform: "x64-mingw-ucrt"
+  },
+  "aarch64-pc-windows-msvc" => {
+    archive: "arks-aarch64-pc-windows-msvc.zip",
+    bin_name: "arks.exe",
+    platform: "arm64-mingw-ucrt"
   }
 }.freeze
 
@@ -158,7 +163,7 @@ TARGETS.each do |target, cfg|
     }
   end
 
-  gem_file = File.join(options[:out_dir], "arks-#{version}-#{cfg[:platform]}.gem")
+  gem_file = File.join(options[:out_dir], "arks-#{spec.version}-#{cfg[:platform]}.gem")
   Dir.chdir(stage) do
     built_name = Gem::Package.build(spec)
     FileUtils.mv(built_name, gem_file)

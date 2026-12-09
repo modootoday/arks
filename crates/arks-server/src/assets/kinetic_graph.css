@@ -1,0 +1,154 @@
+/* arks v2.0 Zero-Node Kinetic Graph & Swarm Topology Stylesheet (Apache-2.0 OR MIT) */
+.kg-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 900px) {
+  .kg-layout {
+    grid-template-columns: 1fr;
+  }
+}
+.kg-banner {
+  padding: 8px 12px;
+  border-radius: 6px;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+.kg-banner-ok {
+  background: rgba(46, 160, 67, 0.14);
+  border: 1px solid rgba(46, 160, 67, 0.4);
+}
+.kg-banner-err {
+  background: rgba(248, 81, 73, 0.14);
+  border: 1px solid rgba(248, 81, 73, 0.45);
+}
+.kg-svg {
+  display: block;
+  width: 100%;
+  background: rgba(128, 128, 128, 0.04);
+  border-radius: 6px;
+}
+.kg-edge {
+  fill: none;
+  stroke: #58a6ff;
+  stroke-width: 2;
+  opacity: 0.7;
+}
+.kg-node-group {
+  cursor: pointer;
+}
+.kg-dot {
+  fill: #58a6ff;
+  stroke: #0d1117;
+  stroke-width: 2;
+}
+.kg-dot-wc {
+  fill: #d29922;
+}
+.kg-dot-trunk {
+  fill: #8b949e;
+}
+.kg-dot-verified {
+  fill: #3fb950;
+}
+.kg-dot-conflict {
+  fill: #f85149;
+}
+.kg-label {
+  fill: currentColor;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.kg-dnd-list {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.kg-dnd-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+  border-radius: 6px;
+  cursor: grab;
+  font-size: 13px;
+}
+.kg-dnd-row.kg-dragging {
+  opacity: 0.45;
+}
+.kg-dnd-row.kg-drop-target {
+  border-color: #58a6ff;
+  background: rgba(88, 166, 255, 0.12);
+}
+.kg-glyph {
+  font-weight: 700;
+  width: 16px;
+  text-align: center;
+}
+.kg-uid {
+  color: var(--accent);
+}
+.kg-oid {
+  opacity: 0.75;
+}
+.kg-subject {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kg-pill {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 10px;
+  background: rgba(88, 166, 255, 0.16);
+}
+.kg-pill-ok {
+  background: rgba(63, 185, 80, 0.2);
+}
+.kg-pill-conflict {
+  background: rgba(248, 81, 73, 0.22);
+}
+.kg-op-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.16);
+  font-size: 12px;
+}
+.kg-op-desc {
+  flex: 1;
+}
+.kg-evo-head {
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.kg-evo-card {
+  padding: 8px;
+  border: 1px solid rgba(128, 128, 128, 0.2);
+  border-radius: 6px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+.kg-diff-pre {
+  font-size: 11px;
+  max-height: 260px;
+  overflow: auto;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.22);
+}
+.kg-empty,
+.kg-muted {
+  opacity: 0.72;
+  font-size: 12px;
+}
+.kg-btn-sm {
+  padding: 2px 8px;
+  font-size: 11px;
+}

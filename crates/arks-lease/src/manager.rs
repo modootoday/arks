@@ -44,13 +44,13 @@ impl LeaseManager {
         let resource_id = resource_id.into();
         let holder = holder.into();
         self.expire_due_at(now);
-        if let Some(existing) = self.leases.get(&resource_id) {
-            if existing.holder != holder {
-                return Err(LeaseError::AlreadyHeld {
-                    resource_id: resource_id.clone(),
-                    holder: existing.holder.clone(),
-                });
-            }
+        if let Some(existing) = self.leases.get(&resource_id)
+            && existing.holder != holder
+        {
+            return Err(LeaseError::AlreadyHeld {
+                resource_id: resource_id.clone(),
+                holder: existing.holder.clone(),
+            });
         }
         let record = LeaseRecord {
             resource_id: resource_id.clone(),

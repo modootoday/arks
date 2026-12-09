@@ -206,11 +206,11 @@ fn bisect_and_add_interactive_helpers_route_to_their_porcelain() {
         b"",
     );
     assert!(o.status.success(), "{o:?}");
-    // arks keeps its bisect state under .git/arks-bisect.
-    assert!(d.join(".git/arks-bisect").exists());
+    // arks keeps its bisect state under .git/arks/state/bisect.
+    assert!(d.join(".git/arks/state/bisect").exists());
     let o = run_in(&d, &["bisect--helper", "reset"], b"");
     assert!(o.status.success(), "{o:?}");
-    assert!(!d.join(".git/arks-bisect").exists());
+    assert!(!d.join(".git/arks/state/bisect").exists());
     let o = run_in(&d, &["bisect--helper", "--bogus"], b"");
     assert_eq!(o.status.code(), Some(129));
     let o = run_in(&d, &["add--interactive", "--patch=bogus"], b"");
@@ -245,7 +245,7 @@ fn upload_archive_writer_and_checkout_worker_streams() {
     let req = format!("{}0000", pkt("argument HEAD"));
     let o = run_in(&d, &["upload-archive--writer", "."], req.as_bytes());
     assert!(o.status.success(), "{o:?}");
-    assert!(o.stdout.len() >= 1024 && o.stdout.len() % 512 == 0);
+    assert!(o.stdout.len() >= 1024 && o.stdout.len().is_multiple_of(512));
     assert_eq!(&o.stdout[257..262], b"ustar");
     let req = format!("{}{}0000", pkt("argument --remote=x"), pkt("argument HEAD"));
     let o = run_in(&d, &["upload-archive--writer", "."], req.as_bytes());

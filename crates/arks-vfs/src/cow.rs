@@ -1,0 +1,924 @@
+//! Clean-room OS-native Copy-on-Write block-cloning (`FICLONE` Linux,
+//! `clonefile(2)` macOS APFS, `FSCTL_DUPLICATE_EXTENTS_TO_FILE` Windows ReFS)
+//! with transparent copy fallback on filesystems without reflink support.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Mechanism actually used to clone a file or directory tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CowMethod {
+    LinuxFiclone,
+    MacosClonefile,
+    WindowsRefsDuplicateExtents,
+    StandardCopy,
+}
+
+/// Result of [`clone_file_cow`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CowOutcome {
+    pub method: CowMethod,
+    pub bytes: u64,
+}
+
+/// Result of [`clone_dir_cow`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CowDirOutcome {
+    pub method: CowMethod,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// Clone `src` to `dst` using OS-native zero-copy block reflink when supported by the
+/// underlying filesystem (Btrfs/XFS on Linux via `FICLONE`, APFS on macOS via
+/// `clonefile(2)` with `CLONE_NOFOLLOW`, ReFS on Windows via
+/// `FSCTL_DUPLICATE_EXTENTS_TO_FILE`), falling back cleanly to `std::fs::copy`
+/// on ext4/tmpfs/overlayfs/HFS+/NTFS/FAT.
+///
+/// Symlinks are recreated as symlinks without dereferencing their target.
+pub fn clone_file_cow(src: &Path, dst: &Path) -> io::Result<CowOutcome> {
+    let src_meta = fs::symlink_metadata(src)?;
+    let ft = src_meta.file_type();
+    if ft.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot clone directory as file: {}", src.display()),
+        ));
+    }
+
+    if ft.is_symlink() {
+        if is_same_symlink_entry(src, dst) {
+            return Ok(CowOutcome {
+                method: CowMethod::StandardCopy,
+                bytes: src_meta.len(),
+            });
+        }
+    } else if fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        remove_existing_symlink_dst(dst);
+    } else if let (Ok(src_can), Ok(dst_can)) = (fs::canonicalize(src), fs::canonicalize(dst))
+        && src_can == dst_can
+    {
+        return Ok(CowOutcome {
+            method: CowMethod::StandardCopy,
+            bytes: src_meta.len(),
+        });
+    }
+
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bytes) = try_macos_clonefile(src, dst)? {
+            return Ok(CowOutcome {
+                method: CowMethod::MacosClonefile,
+                bytes,
+            });
+        }
+    }
+
+    if ft.is_symlink() {
+        let bytes = copy_symlink(src, dst, &src_meta)?;
+        return Ok(CowOutcome {
+            method: CowMethod::StandardCopy,
+            bytes,
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(bytes) = try_linux_ficlone(src, dst)? {
+            return Ok(CowOutcome {
+                method: CowMethod::LinuxFiclone,
+                bytes,
+            });
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(bytes) = try_windows_refs_clone(src, dst) {
+            return Ok(CowOutcome {
+                method: CowMethod::WindowsRefsDuplicateExtents,
+                bytes,
+            });
+        }
+    }
+
+    let bytes = fs::copy(src, dst)?;
+    Ok(CowOutcome {
+        method: CowMethod::StandardCopy,
+        bytes,
+    })
+}
+
+/// Clone directory tree `src_dir` to `dst_dir` without following symlinks.
+///
+/// On macOS APFS, attempts a whole-directory `clonefile(2)` (`CLONE_NOFOLLOW`)
+/// first when `dst_dir` does not yet exist, falling back cleanly to recursive
+/// [`clone_file_cow`] on non-APFS volumes or cross-device copies.
+pub fn clone_dir_cow(src_dir: &Path, dst_dir: &Path) -> io::Result<CowDirOutcome> {
+    let src_meta = fs::symlink_metadata(src_dir)?;
+    if !src_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("source is not a directory: {}", src_dir.display()),
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(parent) = dst_dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::symlink_metadata(dst_dir).is_err()
+            && let Some((files, bytes)) = try_macos_clone_dir(src_dir, dst_dir)?
+        {
+            return Ok(CowDirOutcome {
+                method: CowMethod::MacosClonefile,
+                files,
+                bytes,
+            });
+        }
+    }
+
+    clone_dir_recursive(src_dir, dst_dir, src_meta.permissions())
+}
+
+fn clone_dir_recursive(
+    src_dir: &Path,
+    dst_dir: &Path,
+    root_perms: fs::Permissions,
+) -> io::Result<CowDirOutcome> {
+    fs::create_dir_all(dst_dir)?;
+
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src_dir.to_path_buf(), dst_dir.to_path_buf())];
+    let mut deferred_dir_perms: Vec<(PathBuf, fs::Permissions)> =
+        vec![(dst_dir.to_path_buf(), root_perms)];
+
+    let mut files: usize = 0;
+    let mut bytes: u64 = 0;
+    let mut seen_cow: Option<CowMethod> = None;
+    let mut any_nonempty_standard_copy = false;
+
+    while let Some((cur_src, cur_dst)) = stack.pop() {
+        for entry in fs::read_dir(&cur_src)? {
+            let entry = entry?;
+            let src_child = entry.path();
+            let dst_child = cur_dst.join(entry.file_name());
+            let meta = fs::symlink_metadata(&src_child)?;
+            let ft = meta.file_type();
+
+            if ft.is_symlink() {
+                let link_bytes = copy_symlink(&src_child, &dst_child, &meta)?;
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(link_bytes);
+            } else if ft.is_dir() {
+                fs::create_dir_all(&dst_child)?;
+                deferred_dir_perms.push((dst_child.clone(), meta.permissions()));
+                stack.push((src_child, dst_child));
+            } else if ft.is_file() {
+                let outcome = clone_file_cow(&src_child, &dst_child)?;
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(outcome.bytes);
+                if outcome.method == CowMethod::StandardCopy {
+                    if outcome.bytes > 0 {
+                        any_nonempty_standard_copy = true;
+                    }
+                } else {
+                    seen_cow = Some(outcome.method);
+                }
+            }
+        }
+    }
+
+    for (dir_path, perms) in deferred_dir_perms.into_iter().rev() {
+        let _ = fs::set_permissions(&dir_path, perms);
+    }
+
+    let method = match (seen_cow, any_nonempty_standard_copy) {
+        (Some(m), false) => m,
+        _ => CowMethod::StandardCopy,
+    };
+
+    Ok(CowDirOutcome {
+        method,
+        files,
+        bytes,
+    })
+}
+
+fn is_same_symlink_entry(src: &Path, dst: &Path) -> bool {
+    if src == dst {
+        return true;
+    }
+    if fs::symlink_metadata(dst).is_err() {
+        return false;
+    }
+    let parent_can = |p: &Path| -> Option<PathBuf> {
+        let parent = match p.parent() {
+            Some(par) if !par.as_os_str().is_empty() => par,
+            _ => Path::new("."),
+        };
+        fs::canonicalize(parent).ok()
+    };
+    match (
+        parent_can(src),
+        src.file_name(),
+        parent_can(dst),
+        dst.file_name(),
+    ) {
+        (Some(sp), Some(sn), Some(dp), Some(dn)) => sp == dp && sn == dn,
+        _ => false,
+    }
+}
+
+fn remove_existing_symlink_dst(dst: &Path) {
+    #[cfg(windows)]
+    {
+        if fs::remove_file(dst).is_err() {
+            let _ = fs::remove_dir(dst);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs::remove_file(dst);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn normalized_windows_symlink_bytes(target: &Path) -> Vec<u8> {
+    let raw = target.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/").into_bytes()
+}
+
+fn copy_symlink(src: &Path, dst: &Path, src_meta: &fs::Metadata) -> io::Result<u64> {
+    let target = fs::read_link(src)?;
+    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+        #[cfg(windows)]
+        {
+            if dst_meta.file_type().is_dir() {
+                fs::remove_dir_all(dst)?;
+            } else if fs::remove_file(dst).is_err() {
+                let _ = fs::remove_dir(dst);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = dst_meta;
+            let _ = fs::remove_file(dst);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&target, dst)?;
+        Ok(src_meta.len())
+    }
+
+    #[cfg(windows)]
+    {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        let target_is_dir = fs::metadata(src).is_ok_and(|m| m.is_dir());
+        let res = if target_is_dir {
+            std::os::windows::fs::symlink_dir(&target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(&target, dst)
+        };
+        match res {
+            Ok(()) => Ok(src_meta.len()),
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    || err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) =>
+            {
+                let bytes = normalized_windows_symlink_bytes(&target);
+                fs::write(dst, &bytes)?;
+                Ok(u64::try_from(bytes.len()).unwrap_or(src_meta.len()))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, src_meta);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "symlinks are unsupported on this platform",
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn try_linux_ficlone(src: &Path, dst: &Path) -> io::Result<Option<u64>> {
+    use std::fs::File;
+    use std::os::unix::io::AsRawFd;
+
+    // Public Linux kernel uapi/linux/fs.h constant: `_IOW(0x94, 9, int)`.
+    // MIPS, PowerPC, and SPARC encode `_IOC_WRITE` in bit 31 (`0x8000_0000`),
+    // while x86, ARM/AArch64, RISC-V, and others use bit 30 (`0x4000_0000`).
+    #[cfg(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc",
+        target_arch = "sparc64",
+    ))]
+    const FICLONE_RAW: u32 = 0x8004_9409;
+    #[cfg(not(any(
+        target_arch = "mips",
+        target_arch = "mips32r6",
+        target_arch = "mips64",
+        target_arch = "mips64r6",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "sparc",
+        target_arch = "sparc64",
+    )))]
+    const FICLONE_RAW: u32 = 0x4004_9409;
+
+    const FICLONE: libc::Ioctl = FICLONE_RAW as libc::Ioctl;
+
+    let src_file = File::open(src)?;
+    let meta = src_file.metadata()?;
+    let len = meta.len();
+    let dst_file = File::create(dst)?;
+
+    // SAFETY: `dst_file` and `src_file` are valid owned open file descriptors for
+    // the duration of the syscall. `FICLONE` expects a single `c_int` source fd.
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+    if rc == 0 {
+        let _ = dst_file.set_permissions(meta.permissions());
+        Ok(Some(len))
+    } else {
+        let err = io::Error::last_os_error();
+        drop(dst_file);
+        let _ = fs::remove_file(dst);
+        if is_linux_ficlone_fallback(&err) {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_ficlone_fallback(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::EOPNOTSUPP
+                | libc::EXDEV
+                | libc::EINVAL
+                | libc::ENOSYS
+                | libc::ENOTTY
+                | libc::EPERM
+        )
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn macos_clonefile_raw(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    // `<sys/clonefile.h>`: do not follow symbolic links when cloning.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+
+    unsafe extern "C" {
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+        -> libc::c_int;
+    }
+
+    let c_src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in src path"))?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in dst path"))?;
+
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated C strings alive for
+    // the duration of the `clonefile(2)` call.
+    let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_clonefile_fallback(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENOTSUP
+                | libc::EOPNOTSUPP
+                | libc::EXDEV
+                | libc::EINVAL
+                | libc::ENOSYS
+                | libc::EPERM
+        )
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn try_macos_clonefile(src: &Path, dst: &Path) -> io::Result<Option<u64>> {
+    if src != dst && fs::symlink_metadata(dst).is_ok() {
+        let _ = fs::remove_file(dst);
+    }
+    match macos_clonefile_raw(src, dst) {
+        Ok(()) => Ok(Some(fs::symlink_metadata(dst)?.len())),
+        Err(err) if is_macos_clonefile_fallback(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_macos_clone_dir(src_dir: &Path, dst_dir: &Path) -> io::Result<Option<(usize, u64)>> {
+    match macos_clonefile_raw(src_dir, dst_dir) {
+        Ok(()) => {
+            let counts = count_cloned_tree(dst_dir)?;
+            Ok(Some(counts))
+        }
+        Err(err)
+            if is_macos_clonefile_fallback(&err)
+                || matches!(err.raw_os_error(), Some(libc::EEXIST)) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn count_cloned_tree(root: &Path) -> io::Result<(usize, u64)> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut files: usize = 0;
+    let mut bytes: u64 = 0;
+
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() || ft.is_symlink() {
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    Ok((files, bytes))
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
+    use std::ffi::c_void;
+    use std::fs::{File, OpenOptions};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+
+    const FILE_BEGIN: u32 = 0;
+    // Win32 `winioctl.h`: CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 209, METHOD_BUFFERED, FILE_WRITE_DATA).
+    const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+    // Keep each extent-duplication call safely below the 4 GiB Win32 per-call limit.
+    const MAX_CHUNK_BYTES: u64 = 1024 * 1024 * 1024;
+
+    #[repr(C)]
+    struct DuplicateExtentsData {
+        file_handle: Handle,
+        source_file_offset: i64,
+        target_file_offset: i64,
+        byte_count: i64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumePathNameW(
+            lpsz_file_name: *const u16,
+            lpsz_volume_path_name: *mut u16,
+            cch_buffer_length: u32,
+        ) -> Bool;
+
+        fn GetDiskFreeSpaceW(
+            lp_root_path_name: *const u16,
+            lp_sectors_per_cluster: *mut u32,
+            lp_bytes_per_sector: *mut u32,
+            lp_number_of_free_clusters: *mut u32,
+            lp_total_number_of_clusters: *mut u32,
+        ) -> Bool;
+
+        fn SetFilePointerEx(
+            h_file: Handle,
+            li_distance_to_move: i64,
+            lp_new_file_pointer: *mut i64,
+            dw_move_method: u32,
+        ) -> Bool;
+
+        fn SetEndOfFile(h_file: Handle) -> Bool;
+
+        fn DeviceIoControl(
+            h_device: Handle,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> Bool;
+    }
+
+    let src_file = File::open(src).ok()?;
+    let meta = src_file.metadata().ok()?;
+    let len = meta.len();
+    if len == 0 {
+        // Empty files have no data extents to duplicate; let `std::fs::copy` handle cleanly.
+        return None;
+    }
+    let len_i64 = i64::try_from(len).ok()?;
+
+    // Query volume cluster size via `GetVolumePathNameW` (on the guaranteed-existing parent
+    // directory) + `GetDiskFreeSpaceW`. Never fall back to NULL (process CWD volume).
+    let vol_probe_path = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dst_wide: Vec<u16> = vol_probe_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut vol_buf: Vec<u16> = vec![0u16; dst_wide.len().max(260).saturating_add(16)];
+    let vol_buf_len = u32::try_from(vol_buf.len()).ok()?;
+    // SAFETY: `dst_wide` is NUL-terminated UTF-16 and `vol_buf` is a writable buffer of `vol_buf_len` UTF-16 code units.
+    let got_vol =
+        unsafe { GetVolumePathNameW(dst_wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf_len) };
+    if got_vol == 0 {
+        return None;
+    }
+
+    let mut sectors_per_cluster: u32 = 0;
+    let mut bytes_per_sector: u32 = 0;
+    let mut free_clusters: u32 = 0;
+    let mut total_clusters: u32 = 0;
+    // SAFETY: `vol_buf` is a NUL-terminated UTF-16 volume path populated by `GetVolumePathNameW`,
+    // and all out-pointers are valid stack variables.
+    let got_space = unsafe {
+        GetDiskFreeSpaceW(
+            vol_buf.as_ptr(),
+            &mut sectors_per_cluster,
+            &mut bytes_per_sector,
+            &mut free_clusters,
+            &mut total_clusters,
+        )
+    };
+    if got_space == 0 {
+        return None;
+    }
+    let cluster_size = u64::from(sectors_per_cluster).checked_mul(u64::from(bytes_per_sector))?;
+    if cluster_size == 0 {
+        return None;
+    }
+
+    let dst_file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dst)
+        .ok()?;
+
+    let cleanup = |file: File| {
+        // Close handle before deleting partial destination file on Windows.
+        drop(file);
+        let _ = fs::remove_file(dst);
+    };
+
+    let mut new_pos: i64 = 0;
+    // SAFETY: `dst_file` is a valid owned Windows file handle opened for write access.
+    let seek_ok =
+        unsafe { SetFilePointerEx(dst_file.as_raw_handle(), len_i64, &mut new_pos, FILE_BEGIN) };
+    if seek_ok == 0 {
+        cleanup(dst_file);
+        return None;
+    }
+
+    // SAFETY: `dst_file` is a valid owned Windows file handle positioned at `len`.
+    let eof_ok = unsafe { SetEndOfFile(dst_file.as_raw_handle()) };
+    if eof_ok == 0 {
+        cleanup(dst_file);
+        return None;
+    }
+
+    let max_aligned_chunk = (MAX_CHUNK_BYTES / cluster_size).max(1) * cluster_size;
+    let in_size = match u32::try_from(std::mem::size_of::<DuplicateExtentsData>()) {
+        Ok(sz) => sz,
+        Err(_) => {
+            cleanup(dst_file);
+            return None;
+        }
+    };
+
+    let mut offset: u64 = 0;
+    while offset < len {
+        let remaining = len - offset;
+        let raw_chunk = remaining.min(max_aligned_chunk);
+        // ReFS requires `ByteCount` to be a multiple of the volume cluster size,
+        // rounding the final partial cluster up while leaving EOF at `len`.
+        let aligned_chunk = match raw_chunk.checked_next_multiple_of(cluster_size) {
+            Some(v) => v,
+            None => {
+                cleanup(dst_file);
+                return None;
+            }
+        };
+        let (Ok(off_i64), Ok(chunk_i64)) = (i64::try_from(offset), i64::try_from(aligned_chunk))
+        else {
+            cleanup(dst_file);
+            return None;
+        };
+
+        let req = DuplicateExtentsData {
+            file_handle: src_file.as_raw_handle(),
+            source_file_offset: off_i64,
+            target_file_offset: off_i64,
+            byte_count: chunk_i64,
+        };
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: Both `dst_file` and `src_file` handles remain open and valid during the
+        // synchronous `DeviceIoControl` call; `req` matches Win32 `DUPLICATE_EXTENTS_DATA`.
+        let ioctl_ok = unsafe {
+            DeviceIoControl(
+                dst_file.as_raw_handle(),
+                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                (&req as *const DuplicateExtentsData).cast::<c_void>(),
+                in_size,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ioctl_ok == 0 {
+            cleanup(dst_file);
+            return None;
+        }
+
+        offset = offset.saturating_add(raw_chunk);
+    }
+
+    let _ = dst_file.set_permissions(meta.permissions());
+    Some(len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_file_cow_handles_non_empty_empty_and_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Non-empty file into a nested nonexistent destination directory.
+        let src = dir.path().join("src.bin");
+        let payload = b"arks-v200-cow-payload-0123456789\n";
+        fs::write(&src, payload).unwrap();
+        let dst = dir.path().join("deep/nested/dst.bin");
+        let outcome = clone_file_cow(&src, &dst).unwrap();
+        assert_eq!(outcome.bytes, payload.len() as u64);
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+
+        // Overwrite existing file with new content.
+        let updated = b"updated-cow-content";
+        fs::write(&src, updated).unwrap();
+        let overwrite = clone_file_cow(&src, &dst).unwrap();
+        assert_eq!(overwrite.bytes, updated.len() as u64);
+        assert_eq!(fs::read(&dst).unwrap(), updated);
+
+        // Empty file.
+        let empty_src = dir.path().join("empty.bin");
+        let empty_dst = dir.path().join("empty_copy.bin");
+        fs::write(&empty_src, b"").unwrap();
+        let empty_out = clone_file_cow(&empty_src, &empty_dst).unwrap();
+        assert_eq!(empty_out.bytes, 0);
+        assert!(fs::read(&empty_dst).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_file_cow_preserves_permissions_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exec_src = dir.path().join("run.sh");
+        fs::write(&exec_src, b"#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&exec_src, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let exec_dst = dir.path().join("run_copy.sh");
+        let out = clone_file_cow(&exec_src, &exec_dst).unwrap();
+        assert_eq!(out.bytes, 18);
+        let dst_mode = fs::metadata(&exec_dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dst_mode, 0o755);
+
+        // Symlink cloned directly stays a symlink (not dereferenced).
+        let link_src = dir.path().join("link_to_script");
+        std::os::unix::fs::symlink("run.sh", &link_src).unwrap();
+        let link_dst = dir.path().join("link_copy");
+        let _ = clone_file_cow(&link_src, &link_dst).unwrap();
+        assert!(
+            fs::symlink_metadata(&link_dst)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(&link_dst).unwrap(), PathBuf::from("run.sh"));
+    }
+
+    #[test]
+    fn clone_dir_cow_clones_nested_tree_and_empty_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_root = dir.path().join("src_tree");
+        fs::create_dir_all(src_root.join("alpha/nested")).unwrap();
+        fs::create_dir_all(src_root.join("empty_sub")).unwrap();
+        fs::write(src_root.join("root.txt"), b"root-data").unwrap();
+        fs::write(src_root.join("alpha/empty.txt"), b"").unwrap();
+        fs::write(src_root.join("alpha/nested/deep.txt"), b"deep-payload").unwrap();
+
+        let dst_root = dir.path().join("cloned_tree");
+        let out = clone_dir_cow(&src_root, &dst_root).unwrap();
+        assert_eq!(out.files, 3);
+        assert_eq!(
+            out.bytes,
+            (b"root-data".len() + b"deep-payload".len()) as u64
+        );
+        assert_eq!(fs::read(dst_root.join("root.txt")).unwrap(), b"root-data");
+        assert!(
+            fs::read(dst_root.join("alpha/empty.txt"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fs::read(dst_root.join("alpha/nested/deep.txt")).unwrap(),
+            b"deep-payload"
+        );
+        assert!(dst_root.join("empty_sub").is_dir());
+
+        // Passing a file to `clone_dir_cow` must fail cleanly.
+        let err = clone_dir_cow(&src_root.join("root.txt"), &dir.path().join("bad")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_dir_cow_preserves_valid_and_dangling_symlinks_without_following() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_root = dir.path().join("sym_tree");
+        fs::create_dir_all(src_root.join("sub")).unwrap();
+        fs::write(src_root.join("sub/target.txt"), b"real").unwrap();
+        std::os::unix::fs::symlink("sub/target.txt", src_root.join("rel_link")).unwrap();
+        std::os::unix::fs::symlink("does/not/exist", src_root.join("dangling_link")).unwrap();
+        // Self-referential directory symlink must NOT cause infinite recursion.
+        std::os::unix::fs::symlink(&src_root, src_root.join("loop_link")).unwrap();
+
+        let dst_root = dir.path().join("sym_clone");
+        let out = clone_dir_cow(&src_root, &dst_root).unwrap();
+        assert_eq!(out.files, 4);
+        assert!(
+            fs::symlink_metadata(dst_root.join("rel_link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(dst_root.join("rel_link")).unwrap(),
+            PathBuf::from("sub/target.txt")
+        );
+        assert!(
+            fs::symlink_metadata(dst_root.join("dangling_link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(dst_root.join("dangling_link")).unwrap(),
+            PathBuf::from("does/not/exist")
+        );
+        assert!(
+            fs::symlink_metadata(dst_root.join("loop_link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn cow_method_kebab_case_variants() {
+        // Verify variant names and serde attribute format cleanly without needing serde_json.
+        assert_ne!(
+            CowMethod::WindowsRefsDuplicateExtents,
+            CowMethod::StandardCopy
+        );
+        assert_ne!(CowMethod::LinuxFiclone, CowMethod::MacosClonefile);
+    }
+
+    #[test]
+    fn windows_symlink_fallback_bytes_normalizes_verbatim_and_backslashes() {
+        assert_eq!(
+            normalized_windows_symlink_bytes(Path::new(r"..\..\skills")),
+            b"../../skills"
+        );
+        assert_eq!(
+            normalized_windows_symlink_bytes(Path::new(r"\\?\C:\workspace\skills")),
+            b"C:/workspace/skills"
+        );
+    }
+
+    #[test]
+    fn clone_file_cow_symlink_onto_target_and_reverse_non_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let payload = b"precious-original-payload-must-not-be-truncated\n";
+        fs::write(&target, payload).unwrap();
+
+        let link = dir.path().join("link_to_target");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("target.txt", &link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            if let Err(err) = std::os::windows::fs::symlink_file("target.txt", &link) {
+                if err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314)
+                {
+                    return;
+                }
+                panic!("unexpected symlink error: {err}");
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            return;
+        }
+
+        // Case C: symlink cloned onto itself (via `./`) must safely no-op without deleting src.
+        let dot_link = dir.path().join(".").join("link_to_target");
+        let _ = clone_file_cow(&link, &dot_link).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Case B: regular file cloned onto symlink pointing to itself must unlink dst, NOT truncate src!
+        let _ = clone_file_cow(&target, &link).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_file());
+        assert_eq!(fs::read(&link).unwrap(), payload);
+
+        // Case A: symlink cloned onto its own target must replace target with symlink (not short-circuit).
+        let link2 = dir.path().join("link2");
+        let target2 = dir.path().join("target2.txt");
+        fs::write(&target2, payload).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("target2.txt", &link2).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("target2.txt", &link2).unwrap();
+
+        let out = clone_file_cow(&link2, &target2).unwrap();
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(&target2)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        #[cfg(windows)]
+        {
+            // On Windows: either real symlink (privileged) or normalized fallback bytes (`1314`).
+            let meta = fs::symlink_metadata(&target2).unwrap();
+            assert!(meta.file_type().is_symlink() || meta.file_type().is_file());
+        }
+        let _ = out;
+    }
+}

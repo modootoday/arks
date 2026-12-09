@@ -73,6 +73,13 @@ enum WalkNode {
     Blob { oid: Oid, depth: usize },
 }
 
+pub fn collect_closure<F>(tips: &[Oid], get: F) -> Result<Vec<RawObject>, ServerError>
+where
+    F: FnMut(&Oid) -> Result<Option<RawObject>, ServerError>,
+{
+    collect_closure_filtered(tips, None, get)
+}
+
 pub fn collect_closure_filtered<F>(
     tips: &[Oid],
     filter: Option<ObjectFilter>,
@@ -99,10 +106,10 @@ where
                 (id, false, 0usize)
             }
             WalkNode::Tree { oid, depth } => {
-                if let Some(ObjectFilter::TreeDepth(max_depth)) = filter {
-                    if depth >= max_depth {
-                        continue;
-                    }
+                if let Some(ObjectFilter::TreeDepth(max_depth)) = filter
+                    && depth >= max_depth
+                {
+                    continue;
                 }
                 if min_tree_depth.get(&oid).is_some_and(|&prev| prev <= depth) {
                     continue;
@@ -114,10 +121,10 @@ where
                 if let Some(ObjectFilter::BlobNone) = filter {
                     continue;
                 }
-                if let Some(ObjectFilter::TreeDepth(max_depth)) = filter {
-                    if depth >= max_depth {
-                        continue;
-                    }
+                if let Some(ObjectFilter::TreeDepth(max_depth)) = filter
+                    && depth >= max_depth
+                {
+                    continue;
                 }
                 if !visited_non_tree.insert(oid) {
                     continue;
@@ -182,10 +189,10 @@ where
                         if line.is_empty() {
                             break;
                         }
-                        if let Some(hex) = line.strip_prefix("object ") {
-                            if let Ok(id) = Oid::from_hex(hex.trim()) {
-                                stack.push(WalkNode::CommitOrTag(id));
-                            }
+                        if let Some(hex) = line.strip_prefix("object ")
+                            && let Ok(id) = Oid::from_hex(hex.trim())
+                        {
+                            stack.push(WalkNode::CommitOrTag(id));
                         }
                     }
                 }

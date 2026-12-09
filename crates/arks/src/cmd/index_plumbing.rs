@@ -336,10 +336,10 @@ impl Ui<'_> {
                     .entries
                     .iter()
                     .find(|x| x.path == path && x.stage() == 0)
+                    && !filemode_trusted(self.repo)
+                    && e.mode != 0o120000
                 {
-                    if !filemode_trusted(self.repo) && e.mode != 0o120000 {
-                        e.mode = old.mode;
-                    }
+                    e.mode = old.mode;
                 }
                 self.put(e);
             }
@@ -813,11 +813,11 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
     if show_version {
         ui.out.push_str(&format!("{disk_version}\n"));
     }
-    if let Some(v) = new_version {
-        if v != ui.index.version {
-            ui.index.version = v;
-            ui.st.changed = true;
-        }
+    if let Some(v) = new_version
+        && v != ui.index.version
+    {
+        ui.index.version = v;
+        ui.st.changed = true;
     }
     let Ui {
         repo,
@@ -1189,13 +1189,13 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             match cur.get(p) {
                 Some(e) if same(e, b) => {
                     let mut keep = e.clone();
-                    if reset && update {
-                        if let Some(w) = work.as_ref() {
-                            if !worktree_matches(&repo, w, e) {
-                                writes.push((p.clone(), Some(*b)));
-                                keep = zero_entry(p, b.oid, b.mode, 0);
-                            }
-                        }
+                    if reset
+                        && update
+                        && let Some(w) = work.as_ref()
+                        && !worktree_matches(&repo, w, e)
+                    {
+                        writes.push((p.clone(), Some(*b)));
+                        keep = zero_entry(p, b.oid, b.mode, 0);
                     }
                     result.push(keep);
                 }
@@ -1333,28 +1333,24 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     if dry_run {
         return Ok(());
     }
-    if update {
-        if let Some(w) = work.as_ref() {
-            for (p, v) in &writes {
-                let abs = w.join(p);
-                match v {
-                    Some(b) => {
-                        write_worktree_file(&repo, &abs, &b.oid, b.mode)?;
-                        if let Ok(meta) = fs::symlink_metadata(&abs) {
-                            if let Some(e) =
-                                result.iter_mut().find(|e| e.path == *p && e.stage() == 0)
-                            {
-                                let mut fresh = entry_from_stat(p, b.oid, &meta);
-                                fresh.mode = b.mode;
-                                *e = fresh;
-                            }
-                        }
+    if update && let Some(w) = work.as_ref() {
+        for (p, v) in &writes {
+            let abs = w.join(p);
+            match v {
+                Some(b) => {
+                    write_worktree_file(&repo, &abs, &b.oid, b.mode)?;
+                    if let Ok(meta) = fs::symlink_metadata(&abs)
+                        && let Some(e) = result.iter_mut().find(|e| e.path == *p && e.stage() == 0)
+                    {
+                        let mut fresh = entry_from_stat(p, b.oid, &meta);
+                        fresh.mode = b.mode;
+                        *e = fresh;
                     }
-                    None => {
-                        if abs.is_file() || abs.is_symlink() {
-                            let _ = fs::remove_file(&abs);
-                            remove_empty_parents(w, &abs);
-                        }
+                }
+                None => {
+                    if abs.is_file() || abs.is_symlink() {
+                        let _ = fs::remove_file(&abs);
+                        remove_empty_parents(w, &abs);
                     }
                 }
             }
@@ -1604,15 +1600,16 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
             continue;
         }
         write_worktree_file(&repo, &abs, &e.oid, e.mode)?;
-        if update_stat && prefix.is_empty() {
-            if let Ok(meta) = fs::symlink_metadata(&abs) {
-                let mut fresh = entry_from_stat(&e.path, e.oid, &meta);
-                fresh.mode = e.mode;
-                fresh.flags = e.flags;
-                fresh.flags_extended = e.flags_extended;
-                index.entries[i] = fresh;
-                changed = true;
-            }
+        if update_stat
+            && prefix.is_empty()
+            && let Ok(meta) = fs::symlink_metadata(&abs)
+        {
+            let mut fresh = entry_from_stat(&e.path, e.oid, &meta);
+            fresh.mode = e.mode;
+            fresh.flags = e.flags;
+            fresh.flags_extended = e.flags_extended;
+            index.entries[i] = fresh;
+            changed = true;
         }
     }
     if changed {

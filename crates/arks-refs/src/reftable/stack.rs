@@ -158,11 +158,100 @@ impl ReftableStack {
         Ok(out)
     }
 
+    fn read_ref_from_tables(
+        tables: &[(String, TableReader)],
+        name: &str,
+    ) -> Result<RefTarget, RefsError> {
+        for (_tname, reader) in tables.iter().rev() {
+            if let Some(rec) = reader.seek_ref(name)? {
+                return match rec.value {
+                    RefValue::Deletion => Err(RefsError::NotFound(name.to_string())),
+                    RefValue::Direct(oid) | RefValue::Peeled { value: oid, .. } => {
+                        Ok(RefTarget::Direct(oid))
+                    }
+                    RefValue::Symbolic(target) => Ok(RefTarget::Symbolic(target)),
+                };
+            }
+        }
+        Err(RefsError::NotFound(name.to_string()))
+    }
+
+    fn check_expected_old(current: &RefTarget, old: Option<&Oid>) -> Result<(), RefsError> {
+        let Some(expected) = old else {
+            return Ok(());
+        };
+        match current {
+            RefTarget::Direct(actual) if actual == expected => Ok(()),
+            RefTarget::Direct(actual) => Err(RefsError::UpdateRejected {
+                expected: expected.to_hex(),
+                actual: actual.to_hex(),
+            }),
+            RefTarget::Symbolic(sym) => Err(RefsError::UpdateRejected {
+                expected: expected.to_hex(),
+                actual: format!("ref: {sym}"),
+            }),
+        }
+    }
+
+    /// Atomically verify optional `old` CAS expectation under `tables.list.lock`
+    /// and append a direct ref update transaction.
+    pub fn update_checked(
+        &self,
+        name: &str,
+        new: Oid,
+        old: Option<&Oid>,
+    ) -> Result<u64, RefsError> {
+        let _lock = self.acquire_lock()?;
+        let mut tables = self.load_tables()?;
+        match Self::read_ref_from_tables(&tables, name) {
+            Ok(current) => Self::check_expected_old(&current, old)?,
+            Err(RefsError::NotFound(_)) => {
+                if let Some(expected) = old {
+                    return Err(RefsError::UpdateRejected {
+                        expected: expected.to_hex(),
+                        actual: "(missing)".into(),
+                    });
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        self.append_transaction_locked(
+            &mut tables,
+            vec![(name.to_string(), RefValue::Direct(new))],
+            vec![],
+        )
+    }
+
+    /// Atomically verify optional `old` CAS expectation under `tables.list.lock`
+    /// and append a ref deletion tombstone.
+    pub fn delete_checked(&self, name: &str, old: Option<&Oid>) -> Result<u64, RefsError> {
+        let _lock = self.acquire_lock()?;
+        let mut tables = self.load_tables()?;
+        match Self::read_ref_from_tables(&tables, name) {
+            Ok(current) => {
+                Self::check_expected_old(&current, old)?;
+                self.append_transaction_locked(
+                    &mut tables,
+                    vec![(name.to_string(), RefValue::Deletion)],
+                    vec![],
+                )
+            }
+            Err(RefsError::NotFound(_)) => {
+                if old.is_some() {
+                    Err(RefsError::NotFound(name.to_string()))
+                } else {
+                    Ok(0)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Atomically append a batch of ref updates (and optional logs) as a new immutable `.ref`
     /// table, then run geometric factor-2 compaction if needed.
     pub fn append_transaction(
         &self,
-        mut updates: Vec<(String, RefValue)>,
+        updates: Vec<(String, RefValue)>,
         logs: Vec<LogRecord>,
     ) -> Result<u64, RefsError> {
         if updates.is_empty() && logs.is_empty() {
@@ -170,6 +259,15 @@ impl ReftableStack {
         }
         let _lock = self.acquire_lock()?;
         let mut tables = self.load_tables()?;
+        self.append_transaction_locked(&mut tables, updates, logs)
+    }
+
+    fn append_transaction_locked(
+        &self,
+        tables: &mut Vec<(String, TableReader)>,
+        mut updates: Vec<(String, RefValue)>,
+        logs: Vec<LogRecord>,
+    ) -> Result<u64, RefsError> {
         let next_idx = tables
             .iter()
             .map(|(_, t)| t.header().max_update_index)
@@ -205,10 +303,10 @@ impl ReftableStack {
         tables.push((new_name, new_reader));
 
         // Update tables.list atomically.
-        self.write_tables_list(&tables)?;
+        self.write_tables_list(tables)?;
 
         // Geometric factor-2 auto-compaction (matching git/reftable/stack.c).
-        self.auto_compact_locked(&mut tables)?;
+        self.auto_compact_locked(tables)?;
         Ok(next_idx)
     }
 

@@ -253,12 +253,11 @@ fn set_repo_ref_storage_config(common_dir: &Path, ref_storage: &str) -> CliResul
             let t = line.trim();
             if t.starts_with('[') && t.ends_with(']') {
                 sec = t[1..t.len() - 1].trim().to_string();
-            } else if sec.eq_ignore_ascii_case("extensions") {
-                if let Some((k, _)) = t.split_once('=') {
-                    if !k.trim().eq_ignore_ascii_case("refstorage") {
-                        has_other_extensions = true;
-                    }
-                }
+            } else if sec.eq_ignore_ascii_case("extensions")
+                && let Some((k, _)) = t.split_once('=')
+                && !k.trim().eq_ignore_ascii_case("refstorage")
+            {
+                has_other_extensions = true;
             }
         }
     }

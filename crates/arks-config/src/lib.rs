@@ -15,11 +15,13 @@
 mod ident;
 mod include_if;
 mod parse;
+pub mod policy;
 mod set;
 
 pub use ident::{Ident, IdentError, IdentRole, resolve_ident};
 pub use include_if::{include_if_condition, include_if_matches};
 pub use parse::{ParseError, parse_config_text};
+pub use policy::{KineticPolicy, RefsPolicy, RepoPolicy, TrunkMode, TrunkPolicy};
 pub use set::{
     ConfigEntry, ConfigScope, ConfigSet, cli_overrides, parse_bool, parse_config_parameters,
     push_cli_override,

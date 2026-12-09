@@ -131,14 +131,13 @@ fn upsert_config_key(text: &str, section: &str, key: &str, value: &str) -> Strin
             out.push_str(line);
             continue;
         }
-        if in_section {
-            if let Some((k, _)) = trimmed.split_once('=') {
-                if k.trim().eq_ignore_ascii_case(key) {
-                    out.push_str(&format!("\t{key} = {value}\n"));
-                    key_written = true;
-                    continue;
-                }
-            }
+        if in_section
+            && let Some((k, _)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            out.push_str(&format!("\t{key} = {value}\n"));
+            key_written = true;
+            continue;
         }
         out.push_str(line);
     }
@@ -197,14 +196,14 @@ pub fn set_remote_url(config_file: &Path, name: &str, url: &str) -> Result<(), R
             out.push_str(line);
             continue;
         }
-        if in_remote {
-            if let Some((k, _)) = trimmed.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("url") && !url_written {
-                    out.push_str(&format!("\turl = {encoded_url}\n"));
-                    url_written = true;
-                    continue;
-                }
-            }
+        if in_remote
+            && let Some((k, _)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("url")
+            && !url_written
+        {
+            out.push_str(&format!("\turl = {encoded_url}\n"));
+            url_written = true;
+            continue;
         }
         out.push_str(line);
     }
@@ -298,10 +297,10 @@ fn parse_remotes(text: &str) -> Vec<RemoteConfig> {
             continue;
         }
         if trimmed.starts_with('[') {
-            if let Some(cfg) = current.take() {
-                if !cfg.url.is_empty() {
-                    out.push(cfg);
-                }
+            if let Some(cfg) = current.take()
+                && !cfg.url.is_empty()
+            {
+                out.push(cfg);
             }
             current = remote_header_name(trimmed).map(|name| RemoteConfig {
                 name,
@@ -322,10 +321,10 @@ fn parse_remotes(text: &str) -> Vec<RemoteConfig> {
             cfg.fetch.push(value);
         }
     }
-    if let Some(cfg) = current {
-        if !cfg.url.is_empty() {
-            out.push(cfg);
-        }
+    if let Some(cfg) = current
+        && !cfg.url.is_empty()
+    {
+        out.push(cfg);
     }
     out
 }

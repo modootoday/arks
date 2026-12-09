@@ -1,16 +1,34 @@
 //! CLI error type (exit non-zero; honest refuse messages).
 
+use serde::Serialize;
 use std::fmt;
 
 #[derive(Debug)]
 pub enum CliError {
     Usage(String),
+    NotFound(String),
     NotImplemented(String),
     Msg(String),
     /// Peer-faithful exit: print the message verbatim to stderr (when non-empty)
     /// and exit with the given status (git uses 128 for `fatal:` and 1 for
     /// quiet boolean checks such as `merge-base --is-ancestor`).
     Exit(u8, String),
+}
+
+/// Structured error payload for `--json` command failures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JsonErrorDetail {
+    pub code: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Standardized top-level JSON error envelope (`{"ok": false, "error": {...}}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JsonErrorEnvelope {
+    pub ok: bool,
+    pub error: JsonErrorDetail,
 }
 
 impl CliError {
@@ -24,14 +42,97 @@ impl CliError {
     pub fn silent(code: u8) -> Self {
         Self::Exit(code, String::new())
     }
+
+    /// Map this CLI error into the standardized machine-readable JSON error envelope.
+    pub fn to_json_envelope(&self) -> JsonErrorEnvelope {
+        let (code, raw_message) = match self {
+            Self::Usage(m) => ("usage_error", m.as_str()),
+            Self::NotFound(m) => ("not_found", m.as_str()),
+            Self::NotImplemented(m) => ("unsupported", m.as_str()),
+            Self::Exit(status, m) => {
+                let code = if *status == 2 || *status == 129 {
+                    "usage_error"
+                } else {
+                    "command_failed"
+                };
+                (code, m.as_str())
+            }
+            Self::Msg(m) => ("error", m.as_str()),
+        };
+        JsonErrorEnvelope {
+            ok: false,
+            error: JsonErrorDetail {
+                code,
+                message: raw_message.to_string(),
+                hint: extract_error_hint(raw_message),
+            },
+        }
+    }
+}
+
+/// Serialize a [`CliError`] as a single-line JSON error envelope using `serde_json`.
+pub fn format_json_error(err: &CliError) -> String {
+    let envelope = err.to_json_envelope();
+    serde_json::to_string(&envelope).unwrap_or_else(|_| {
+        let fallback = JsonErrorEnvelope {
+            ok: false,
+            error: JsonErrorDetail {
+                code: "error",
+                message: "failed to serialize error envelope".to_string(),
+                hint: None,
+            },
+        };
+        serde_json::to_string(&fallback).unwrap_or_default()
+    })
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let n = needle.as_bytes();
+    if n.is_empty() || haystack.len() < n.len() {
+        return None;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .position(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn extract_error_hint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(pos) = find_ascii_ci(trimmed, "hint:") {
+        let rest = trimmed[pos + "hint:".len()..].trim();
+        let cleaned = rest.trim_end_matches(')').trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_string());
+        }
+    }
+    if let Some((_, rhs)) = trimmed.split_once("; ") {
+        let candidate = rhs.trim();
+        if !candidate.is_empty() {
+            return Some(candidate.to_string());
+        }
+    }
+    if let Some(pos) = find_ascii_ci(trimmed, "run `") {
+        let rest = trimmed[pos..].trim();
+        let cleaned = rest.trim_end_matches(')').trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
 }
 
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage(m) | Self::NotImplemented(m) | Self::Msg(m) | Self::Exit(_, m) => {
-                f.write_str(m)
-            }
+            Self::Usage(m)
+            | Self::NotFound(m)
+            | Self::NotImplemented(m)
+            | Self::Msg(m)
+            | Self::Exit(_, m) => f.write_str(m),
         }
     }
 }
@@ -48,7 +149,7 @@ impl From<arks_refs::RefsError> for CliError {
     fn from(e: arks_refs::RefsError) -> Self {
         match e {
             arks_refs::RefsError::LockFailed(m) => Self::Msg(format!(
-                "{m}; AGENT-003: backoff/retry with jitter — blind retry herds amplify lock storms; no lease scheduler in M12"
+                "{m}; wait and retry with jitter (consider coordinating writers with `arks lease`)"
             )),
             other => Self::Msg(other.to_string()),
         }
@@ -71,7 +172,7 @@ impl From<arks_index::IndexError> for CliError {
     fn from(e: arks_index::IndexError) -> Self {
         match e {
             arks_index::IndexError::LockFailed(m) => Self::Msg(format!(
-                "{m}; AGENT-003: backoff/retry with jitter — blind retry herds amplify lock storms; no lease scheduler in M12"
+                "{m}; wait and retry with jitter (consider isolated workspaces via `arks workspace spawn` or `arks lease`)"
             )),
             other => Self::Msg(other.to_string()),
         }
@@ -101,7 +202,7 @@ impl From<arks_remote::RemoteError> for CliError {
         match e {
             arks_remote::RemoteError::NotImplemented(m) => Self::NotImplemented(m),
             arks_remote::RemoteError::UnsupportedUrl(u) => Self::NotImplemented(format!(
-                "unsupported remote URL (claimed: http(s), ssh://, user@host:path, local/file://): {u}"
+                "unsupported remote URL (supported: http(s)://, ssh://, git://, user@host:path, local/file://): {u}"
             )),
             other => Self::Msg(other.to_string()),
         }
@@ -115,7 +216,7 @@ impl From<arks_lease::LeaseError> for CliError {
                 resource_id,
                 holder,
             } => Self::Msg(format!(
-                "lease already held by {holder} on {resource_id}; AGENT-003: wait/backoff with jitter — do not stampede Git locks (M13 Cd-1 lease coordination; lease ≠ skip locks)"
+                "lease already held by {holder} on {resource_id}; wait and retry with jitter"
             )),
             other => Self::Msg(other.to_string()),
         }
@@ -123,3 +224,71 @@ impl From<arks_lease::LeaseError> for CliError {
 }
 
 pub type CliResult<T> = Result<T, CliError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_error_envelope_maps_variants_and_exit_codes() {
+        let u = CliError::Usage(
+            "unknown option `--bad` for `doctor`; run `arks doctor --help` for valid options"
+                .into(),
+        );
+        let env_u = u.to_json_envelope();
+        assert!(!env_u.ok);
+        assert_eq!(env_u.error.code, "usage_error");
+        assert_eq!(
+            env_u.error.hint.as_deref(),
+            Some("run `arks doctor --help` for valid options")
+        );
+
+        let ni = CliError::NotImplemented("feature disabled".into());
+        let env_ni = ni.to_json_envelope();
+        assert_eq!(env_ni.error.code, "unsupported");
+        assert_eq!(env_ni.error.hint, None);
+
+        let e2 = CliError::Exit(2, "bad flag".into()).to_json_envelope();
+        assert_eq!(e2.error.code, "usage_error");
+        let e129 = CliError::Exit(129, "invalid option".into()).to_json_envelope();
+        assert_eq!(e129.error.code, "usage_error");
+        let e1 = CliError::Exit(1, "merge failed".into()).to_json_envelope();
+        assert_eq!(e1.error.code, "command_failed");
+        let e128 = CliError::fatal("not a git repository").to_json_envelope();
+        assert_eq!(e128.error.code, "command_failed");
+
+        let m = CliError::Msg("something broke".into()).to_json_envelope();
+        assert_eq!(m.error.code, "error");
+        assert_eq!(m.error.hint, None);
+    }
+
+    #[test]
+    fn json_error_hint_extraction_and_serialization() {
+        let with_hint = CliError::Msg("kinetic disabled (hint: run `arks kinetic enable`)".into());
+        let json_str = format_json_error(&with_hint);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid json");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"]["code"], "error");
+        assert_eq!(parsed["error"]["hint"], "run `arks kinetic enable`");
+
+        let with_run = CliError::Msg(
+            "repository missing kinetic metadata; try to run `arks kinetic enable`".into(),
+        );
+        let parsed_run: serde_json::Value =
+            serde_json::from_str(&format_json_error(&with_run)).expect("valid json");
+        assert_eq!(
+            parsed_run["error"]["hint"],
+            "try to run `arks kinetic enable`"
+        );
+
+        let run_only = CliError::Msg("not initialized (run `arks init`)".into());
+        let env_run = run_only.to_json_envelope();
+        assert_eq!(env_run.error.hint.as_deref(), Some("run `arks init`"));
+
+        let no_hint = CliError::Msg("plain failure".into());
+        let no_hint_json = format_json_error(&no_hint);
+        let parsed_no_hint: serde_json::Value =
+            serde_json::from_str(&no_hint_json).expect("valid json");
+        assert!(parsed_no_hint["error"].get("hint").is_none());
+    }
+}

@@ -229,19 +229,21 @@ impl Ctx {
         } else {
             self.api("POST", "/graphql", Some(&payload))?
         };
-        if let Some(errs) = resp.get("errors").and_then(Value::as_array) {
-            if !errs.is_empty() {
-                let msgs: Vec<&str> = errs
-                    .iter()
-                    .filter_map(|e| e.get("message").and_then(Value::as_str))
-                    .collect();
-                let detail = if msgs.is_empty() {
-                    resp["errors"].to_string()
-                } else {
-                    msgs.join("; ")
-                };
-                return Err(Fail::Api(format!("GraphQL error: {detail}")));
-            }
+        if let Some(errs) = resp
+            .get("errors")
+            .and_then(Value::as_array)
+            .filter(|e| !e.is_empty())
+        {
+            let msgs: Vec<&str> = errs
+                .iter()
+                .filter_map(|e| e.get("message").and_then(Value::as_str))
+                .collect();
+            let detail = if msgs.is_empty() {
+                resp["errors"].to_string()
+            } else {
+                msgs.join("; ")
+            };
+            return Err(Fail::Api(format!("GraphQL error: {detail}")));
         }
         Ok(resp.get("data").cloned().unwrap_or(Value::Null))
     }

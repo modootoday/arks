@@ -158,15 +158,15 @@ fn handle_tcp(
 ) -> Result<Outcome, ServerError> {
     // git re-executes the server per connection (after any privilege drop), and
     // that process re-checks the base path before it logs or answers anything.
-    if let Some(base) = opts.base_path.as_deref() {
-        if !base.is_dir() {
-            let msg = format!(
-                "base-path '{}' does not exist or is not a directory",
-                base.display()
-            );
-            opts.log.fatal(&msg);
-            return Err(ServerError::Msg(msg));
-        }
+    if let Some(base) = opts.base_path.as_deref()
+        && !base.is_dir()
+    {
+        let msg = format!(
+            "base-path '{}' does not exist or is not a directory",
+            base.display()
+        );
+        opts.log.fatal(&msg);
+        return Err(ServerError::Msg(msg));
     }
     // Accepted sockets may inherit non-blocking mode from the listener.
     stream.set_nonblocking(false)?;

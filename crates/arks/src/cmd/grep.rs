@@ -1168,10 +1168,10 @@ fn search_worktree_streaming(
                         if file.read_to_end(&mut buf).is_err() {
                             continue;
                         }
-                        if let Some(pf) = prefilter {
-                            if !pf.may_match(&buf) {
-                                continue;
-                            }
+                        if let Some(pf) = prefilter
+                            && !pf.may_match(&buf)
+                        {
+                            continue;
                         }
                         let shown_owned;
                         let name: &str = if prefix.is_empty() || o.full_name {
@@ -1451,13 +1451,13 @@ fn process_file<W: Write>(
     printed_any_group: &mut bool,
     pager_files: &mut Vec<String>,
 ) -> CliResult<FileResult> {
-    if let Some(pf) = prefilter {
-        if !pf.may_match(bytes) {
-            return Ok(FileResult {
-                any: false,
-                listed_without: false,
-            });
-        }
+    if let Some(pf) = prefilter
+        && !pf.may_match(bytes)
+    {
+        return Ok(FileResult {
+            any: false,
+            listed_without: false,
+        });
     }
     let binary = !o.text && bytes[..bytes.len().min(8000)].contains(&0);
     if binary && o.skip_binary {
@@ -1466,31 +1466,30 @@ fn process_file<W: Write>(
             listed_without: false,
         });
     }
-    if let Some(bmh) = exact_bmh {
-        if !o.word
-            && !o.invert
-            && !o.only
-            && !o.column
-            && !o.color
-            && !o.show_function
-            && !o.function_context
-            && !ctx_on
-            && !o.files_without
-            && !o.all_match
-        {
-            return process_file_literal_fast(
-                o,
-                bmh,
-                pager_on,
-                name,
-                bytes,
-                binary,
-                out,
-                first_file,
-                printed_any_group,
-                pager_files,
-            );
-        }
+    if let Some(bmh) = exact_bmh
+        && !o.word
+        && !o.invert
+        && !o.only
+        && !o.column
+        && !o.color
+        && !o.show_function
+        && !o.function_context
+        && !ctx_on
+        && !o.files_without
+        && !o.all_match
+    {
+        return process_file_literal_fast(
+            o,
+            bmh,
+            pager_on,
+            name,
+            bytes,
+            binary,
+            out,
+            first_file,
+            printed_any_group,
+            pager_files,
+        );
     }
     let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let lines: Vec<&[u8]> = if bytes.is_empty() {
@@ -1772,22 +1771,22 @@ fn finish_grep(
     any: bool,
     listed_without: bool,
 ) -> CliResult<()> {
-    if let (Some(pager), true) = (&o.pager, pager_on) {
-        if !pager_files.is_empty() {
-            let cmd = pager
-                .clone()
-                .or_else(|| std::env::var("GIT_PAGER").ok())
-                .or_else(|| std::env::var("PAGER").ok())
-                .unwrap_or_else(|| "less".into());
-            let status = crate::cmd::hooks::shell_command()
-                .arg("-c")
-                .arg(format!("{cmd} \"$@\""))
-                .arg(&cmd)
-                .args(pager_files)
-                .status()?;
-            if !status.success() {
-                return Err(CliError::silent(status.code().unwrap_or(1) as u8));
-            }
+    if let (Some(pager), true) = (&o.pager, pager_on)
+        && !pager_files.is_empty()
+    {
+        let cmd = pager
+            .clone()
+            .or_else(|| std::env::var("GIT_PAGER").ok())
+            .or_else(|| std::env::var("PAGER").ok())
+            .unwrap_or_else(|| "less".into());
+        let status = crate::cmd::hooks::shell_command()
+            .arg("-c")
+            .arg(format!("{cmd} \"$@\""))
+            .arg(&cmd)
+            .args(pager_files)
+            .status()?;
+        if !status.success() {
+            return Err(CliError::silent(status.code().unwrap_or(1) as u8));
         }
     }
     // git-grep -L: success when at least one file was listed.
@@ -1820,11 +1819,11 @@ fn write_lead<W: Write>(
         out.paint(C_LNO, (x + 1).to_string().as_bytes())?;
         field_sep(out)?;
     }
-    if o.column {
-        if let Some(c) = col {
-            out.paint(C_LNO, (c + 1).to_string().as_bytes())?;
-            field_sep(out)?;
-        }
+    if o.column
+        && let Some(c) = col
+    {
+        out.paint(C_LNO, (c + 1).to_string().as_bytes())?;
+        field_sep(out)?;
     }
     Ok(())
 }

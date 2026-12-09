@@ -1243,10 +1243,10 @@ fn expand_home_path(v: &str) -> PathBuf {
     if v == "~" {
         return home_dir_path().unwrap_or_else(|| PathBuf::from(v));
     }
-    if let Some(rest) = v.strip_prefix("~/") {
-        if let Some(h) = home_dir_path() {
-            return h.join(rest);
-        }
+    if let Some(rest) = v.strip_prefix("~/")
+        && let Some(h) = home_dir_path()
+    {
+        return h.join(rest);
     }
     PathBuf::from(v)
 }
@@ -1324,13 +1324,13 @@ fn load_checkout_config(repo: &Repository) -> HashMap<String, String> {
     if wt_cfg.is_file() && (is_linked || wt_cfg_enabled) {
         read_config_file_into(&wt_cfg, &mut map, 0);
     }
-    if let Ok(count_s) = std::env::var("GIT_CONFIG_COUNT") {
-        if let Ok(count) = count_s.trim().parse::<usize>() {
-            for i in 0..count {
-                if let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{i}")) {
-                    let v = std::env::var(format!("GIT_CONFIG_VALUE_{i}")).unwrap_or_default();
-                    map.insert(k.to_ascii_lowercase(), v);
-                }
+    if let Ok(count_s) = std::env::var("GIT_CONFIG_COUNT")
+        && let Ok(count) = count_s.trim().parse::<usize>()
+    {
+        for i in 0..count {
+            if let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{i}")) {
+                let v = std::env::var(format!("GIT_CONFIG_VALUE_{i}")).unwrap_or_default();
+                map.insert(k.to_ascii_lowercase(), v);
             }
         }
     }
