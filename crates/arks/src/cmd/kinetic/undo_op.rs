@@ -235,27 +235,33 @@ fn build_undo_candidates(
 pub fn cmd_undo(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
-            "Usage: arks undo [<N>] [--preview] [-i|--interactive] [--json]\n\n\
+            "Usage: arks undo [<N>] [--preview|-n|--dry-run] [-i|--interactive] [--json]\n\n\
              Atomically undo the last N K-Journal operations (default: 1; also `arks kinetic undo`)."
         );
         return Ok(());
     }
     let mut steps: usize = 1;
+    let mut steps_set = false;
     let mut preview = false;
     let mut interactive = false;
     let mut json_out = false;
 
     for a in args {
         match a.as_str() {
-            "--preview" => preview = true,
+            "--preview" | "--dry-run" | "-n" => preview = true,
             "-i" | "--interactive" => interactive = true,
             "--json" => json_out = true,
-            s if !s.starts_with('-') => {
+            s if !s.starts_with('-') && !steps_set => {
                 steps = s
                     .parse()
                     .map_err(|_| CliError::Usage(format!("invalid undo step count `{s}`")))?;
+                steps_set = true;
             }
-            _ => {}
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks undo`"
+                )));
+            }
         }
     }
 
@@ -303,15 +309,10 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
             .and_then(|idx| target_op_ids.get(idx).cloned());
     }
 
-    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
-    let ws_id = colocated::workspace_id_for_repo(&repo);
-    let (_, cur_view) = kstore
-        .journal()
-        .current_view()
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    let prev_wc = colocated::current_wc_oid_for_repo(&repo, &cur_view);
-
     if preview {
+        let Some((_repo, kstore, _)) = open_kinetic_if_enabled(false)? else {
+            return emit_kinetic_disabled_notice("undo", json_out);
+        };
         let p = kstore
             .journal()
             .preview_undo(steps)
@@ -342,6 +343,14 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         }
         return Ok(());
     }
+
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let (_, cur_view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let prev_wc = colocated::current_wc_oid_for_repo(&repo, &cur_view);
 
     let explicit_target = chosen_target_op_id.is_some();
     let target_op_id = match chosen_target_op_id {
@@ -471,7 +480,17 @@ pub fn cmd_redo(args: &[String]) -> CliResult<()> {
     }
     colocated::preflight_mutation("redo")?;
 
-    let json_out = args.iter().any(|a| a == "--json");
+    let mut json_out = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_out = true,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks redo`"
+                )));
+            }
+        }
+    }
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let (heads, cur_view) = kstore
@@ -571,11 +590,27 @@ fn cmd_op_log(args: &[String]) -> CliResult<()> {
                     .map_err(|_| CliError::Usage("invalid -n limit".into()))?;
                 i += 2;
             }
+            "-n" | "--limit" => {
+                return Err(CliError::Usage(format!(
+                    "option `{}` requires a limit value",
+                    args[i]
+                )));
+            }
+            s if s.starts_with("--limit=") => {
+                limit = s["--limit=".len()..]
+                    .parse()
+                    .map_err(|_| CliError::Usage("invalid --limit".into()))?;
+                i += 1;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks op log`"
+                )));
+            }
         }
     }
     let Some((_repo, kstore, _)) = open_kinetic_if_enabled(false)? else {
@@ -616,8 +651,22 @@ fn cmd_op_restore(args: &[String]) -> CliResult<()> {
     }
     colocated::preflight_mutation("op restore")?;
 
-    let json_out = args.iter().any(|a| a == "--json");
-    let Some(target) = args.iter().find(|a| !a.starts_with('-')) else {
+    let mut json_out = false;
+    let mut target_opt: Option<String> = None;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_out = true,
+            s if !s.starts_with('-') && target_opt.is_none() => {
+                target_opt = Some(s.to_string());
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks op restore`"
+                )));
+            }
+        }
+    }
+    let Some(target) = target_opt.as_deref() else {
         return Err(CliError::Usage(
             "usage: arks op restore <op-id-prefix> [--json]".into(),
         ));
@@ -684,8 +733,22 @@ fn cmd_op_revert(args: &[String]) -> CliResult<()> {
     }
     colocated::preflight_mutation("op revert")?;
 
-    let json_out = args.iter().any(|a| a == "--json");
-    let Some(target) = args.iter().find(|a| !a.starts_with('-')) else {
+    let mut json_out = false;
+    let mut target_opt: Option<String> = None;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_out = true,
+            s if !s.starts_with('-') && target_opt.is_none() => {
+                target_opt = Some(s.to_string());
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks op revert`"
+                )));
+            }
+        }
+    }
+    let Some(target) = target_opt.as_deref() else {
         return Err(CliError::Usage(
             "usage: arks op revert <op-id-prefix> [--json]".into(),
         ));

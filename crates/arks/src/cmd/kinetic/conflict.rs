@@ -278,7 +278,11 @@ fn cmd_conflict_resolve(args: &[String]) -> CliResult<()> {
                 rev_set = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks conflict resolve`"
+                )));
+            }
         }
     }
 

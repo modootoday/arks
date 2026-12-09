@@ -329,7 +329,11 @@ fn cmd_history_sync(args: &[String]) -> CliResult<()> {
                     "unknown `arks history sync` option `{other}`"
                 )));
             }
-            _ => {}
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks history sync`"
+                )));
+            }
         }
     }
 

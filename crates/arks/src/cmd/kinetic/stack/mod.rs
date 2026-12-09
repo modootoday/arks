@@ -103,7 +103,7 @@ struct StackCommonOpts {
     json: bool,
 }
 
-fn parse_stack_opts(args: &[String]) -> StackCommonOpts {
+fn parse_stack_opts(args: &[String]) -> CliResult<StackCommonOpts> {
     let mut opts = StackCommonOpts {
         remote: None,
         provider: None,
@@ -149,10 +149,14 @@ fn parse_stack_opts(args: &[String]) -> StackCommonOpts {
                 opts.json = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks stack`"
+                )));
+            }
         }
     }
-    opts
+    Ok(opts)
 }
 
 fn env_non_empty(name: &str) -> Option<String> {
@@ -1107,7 +1111,7 @@ fn detect_trunk_merged_specs(
 }
 
 fn cmd_stack_submit(args: &[String]) -> CliResult<()> {
-    let opts = parse_stack_opts(args);
+    let opts = parse_stack_opts(args)?;
     preflight_mutation("stack submit")?;
     let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
     let (_heads, view, _dag) = load_view_and_dag(&repo, &kstore)?;
@@ -1193,7 +1197,7 @@ fn cmd_stack_submit(args: &[String]) -> CliResult<()> {
 }
 
 fn cmd_stack_sync(args: &[String]) -> CliResult<()> {
-    let opts = parse_stack_opts(args);
+    let opts = parse_stack_opts(args)?;
     preflight_mutation("stack sync")?;
     let (pre_sync_heads, pre_sync_view) = capture_pre_sync_baseline();
     let (mut repo, kstore, _) = open_kinetic_and_sync(true)?;
@@ -1577,7 +1581,7 @@ fn restack_open_commits(
 }
 
 fn cmd_stack_status(args: &[String]) -> CliResult<()> {
-    let opts = parse_stack_opts(args);
+    let opts = parse_stack_opts(args)?;
     let Some((repo, _kstore, _)) = open_kinetic_if_enabled(false)? else {
         return emit_kinetic_disabled_notice("stack status", opts.json);
     };

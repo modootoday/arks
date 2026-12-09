@@ -909,7 +909,11 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
                 first_paths.push(s.to_string());
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks split`"
+                )));
+            }
         }
     }
 
@@ -1192,7 +1196,11 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks fold`"
+                )));
+            }
         }
     }
 

@@ -267,7 +267,11 @@ pub fn cmd_ui(args: &[String]) -> CliResult<()> {
                 );
                 return Ok(());
             }
-            _ => i += 1,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks ui`"
+                )));
+            }
         }
     }
 

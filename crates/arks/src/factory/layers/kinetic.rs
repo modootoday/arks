@@ -209,7 +209,12 @@ const FOLD_FLAGS: &[FlagSpec] = &[
 ];
 
 const UNDO_FLAGS: &[FlagSpec] = &[
-    fl_bool("--preview", None, "Preview rollback without mutating state"),
+    fl_bool(
+        "--preview",
+        Some('n'),
+        "Preview rollback without mutating state (also `--dry-run`)",
+    ),
+    fl_bool("--dry-run", None, "Alias for `--preview`"),
     fl_bool(
         "--interactive",
         Some('i'),
@@ -1374,7 +1379,7 @@ impl CommandLayer for KineticLayer {
                 completion_flags: &[],
                 subcommand_tree: &[],
                 strict_flags: false,
-                summary: "Atomic K-Journal rollback (`[N]`, `--preview`, `-i`, `--json`)",
+                summary: "Atomic K-Journal rollback (`[N]`, `--preview|-n|--dry-run`, `-i`, `--json`)",
                 arks_summary: None,
                 show_in_top_help: true,
             },
