@@ -2162,23 +2162,37 @@ fn issue_797_submodule_gitlink_lane_status_assign_lease_commit_and_conflict() {
     assert_ne!(sub_oid_2, sub_oid_3);
 
     let main_before = assert_ok(&run_git(&root, &["rev-parse", "main"]), "main before swarm");
-    let conflict_sw: serde_json::Value = serde_json::from_str(&assert_ok(
-        &run_arks(
-            &root,
-            &[
-                "swarm",
-                "integrate",
-                &lp_head,
-                &lq_head,
-                "--onto",
-                "main",
-                "--json",
-            ],
-            &[],
-        ),
-        "swarm integrate conflicting gitlinks",
-    ))
-    .unwrap();
+    let conflict_out = run_arks(
+        &root,
+        &[
+            "swarm",
+            "integrate",
+            &lp_head,
+            &lq_head,
+            "--onto",
+            "main",
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        conflict_out.status.code(),
+        Some(3),
+        "swarm integrate conflict without --allow-conflicts must exit 3: stderr={}",
+        String::from_utf8_lossy(&conflict_out.stderr)
+    );
+    let conflict_sw: serde_json::Value =
+        serde_json::from_slice(&conflict_out.stdout).expect("conflict swarm json");
+    assert_eq!(conflict_sw["ok"], serde_json::json!(false));
+    assert_eq!(conflict_sw["landed"], serde_json::json!(false));
+    assert!(conflict_sw.get("integrated_commit_oid").is_none());
+    assert!(
+        conflict_sw["conflicted_commit_oid"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected non-empty conflicted_commit_oid: {conflict_sw}"
+    );
+    assert!(conflict_sw["updated_ref"].is_null());
     assert_eq!(conflict_sw["has_conflicts"], serde_json::json!(true));
     assert!(
         conflict_sw["delegation_tickets"]
@@ -3229,4 +3243,192 @@ fn issue_803_swarm_integrate_onto_non_checked_out_branch_preserves_head_and_work
         head_reflog_attached.contains("attaching HEAD from main to trunk"),
         "expected HEAD reflog entry for --attach-head, got: {head_reflog_attached}"
     );
+}
+
+#[test]
+fn issue_804_swarm_conflict_exit_code_3_and_unknown_lane_lease_rejection() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    // 1. Unknown `--lane` must be rejected by `arks lease acquire`.
+    let unknown_lane = run_arks(
+        &root,
+        &[
+            "lease", "acquire", "--path", "nope", "--lane", "ghost", "--holder", "x", "--ttl",
+            "600", "--json",
+        ],
+        &[],
+    );
+    assert!(
+        !unknown_lane.status.success(),
+        "lease acquire with unknown lane must fail"
+    );
+    let err_payload: serde_json::Value = serde_json::from_slice(&unknown_lane.stderr)
+        .or_else(|_| serde_json::from_slice(&unknown_lane.stdout))
+        .expect("unknown lane json error");
+    assert_eq!(err_payload["ok"], false);
+    assert_eq!(err_payload["error"]["code"], "not_found");
+    let lease_list: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lease", "list", "--intent-only", "--json"], &[]),
+        "lease list after failed acquire",
+    ))
+    .unwrap();
+    assert_eq!(
+        lease_list.as_array().map(Vec::len).unwrap_or(99),
+        0,
+        "unknown lane rejection must not persist any lease: {lease_list}"
+    );
+
+    // 2. Help text documents exit code 3 and conflict resolution commands.
+    let swarm_help = assert_ok(&run_arks(&root, &["swarm", "--help"], &[]), "swarm help");
+    assert!(
+        swarm_help.contains("3") && swarm_help.contains("arks conflict"),
+        "expected exit code 3 and `arks conflict` guidance in swarm help: {swarm_help}"
+    );
+
+    // 3. Content conflict on `trunk` in `--linear` and `--squash` modes without `--allow-conflicts`
+    //    must exit 3, emit `ok: false`, `landed: false`, `conflicted_commit_oid` (no `integrated_commit_oid`),
+    //    leave `trunk` unchanged, and allow opt-in `--allow-conflicts` (exit 0, `ok: true`, `landed: true`).
+    fs::write(
+        root.join("shared.txt"),
+        "line1\nline2\nline3\nline4\nbase\nline6\n",
+    )
+    .unwrap();
+    assert_ok(&run_arks(&root, &["add", "shared.txt"], &[]), "add shared");
+    assert_ok(
+        &run_arks(&root, &["commit", "-m", "chore: shared"], &[]),
+        "commit shared",
+    );
+
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "lc"], &[]),
+        "create lc",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease",
+                "acquire",
+                "--path",
+                "shared.txt",
+                "--lane",
+                "lc",
+                "--holder",
+                "c",
+                "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease lc",
+    );
+    fs::write(
+        root.join("shared.txt"),
+        "line1\nline2\nline3\nline4\nlane\nline6\n",
+    )
+    .unwrap();
+    let lc_commit: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "lc", "-m", "feat: lane", "--json"],
+            &[],
+        ),
+        "lane commit lc",
+    ))
+    .unwrap();
+    let lc_oid = lc_commit["commit_oid"].as_str().unwrap().to_string();
+
+    // Advance `trunk` separately so integrating `lc_oid` conflicts on line 5.
+    assert_ok(
+        &run_arks(&root, &["checkout", "-b", "trunk", "main"], &[]),
+        "checkout trunk",
+    );
+    fs::write(
+        root.join("shared.txt"),
+        "line1\nline2\nline3\nline4\ntrunk\nline6\n",
+    )
+    .unwrap();
+    assert_ok(
+        &run_arks(&root, &["commit", "-am", "chore: trunk advance"], &[]),
+        "commit trunk",
+    );
+    let trunk_before = assert_ok(&run_git(&root, &["rev-parse", "trunk"]), "rev-parse trunk")
+        .trim()
+        .to_string();
+
+    for mode in ["--linear", "--squash"] {
+        let out = run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &lc_oid,
+                "--onto",
+                "trunk",
+                mode,
+                "--json",
+            ],
+            &[],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "swarm integrate {mode} conflict must exit 3: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("conflict json payload");
+        assert_eq!(payload["ok"], false, "{mode}: {payload}");
+        assert_eq!(payload["landed"], false, "{mode}: {payload}");
+        assert_eq!(payload["has_conflicts"], true, "{mode}: {payload}");
+        assert!(
+            payload.get("integrated_commit_oid").is_none(),
+            "{mode} unlanded conflict must omit integrated_commit_oid: {payload}"
+        );
+        assert!(
+            payload["conflicted_commit_oid"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{mode} must return conflicted_commit_oid: {payload}"
+        );
+        assert!(payload["updated_ref"].is_null(), "{mode}: {payload}");
+        assert!(
+            !payload["delegation_tickets"].as_array().unwrap().is_empty(),
+            "{mode}: expected delegation tickets: {payload}"
+        );
+        let trunk_after = assert_ok(&run_git(&root, &["rev-parse", "trunk"]), "trunk unchanged")
+            .trim()
+            .to_string();
+        assert_eq!(trunk_after, trunk_before, "{mode} must leave trunk intact");
+        assert_ok(&run_arks(&root, &["undo"], &[]), "undo conflict");
+    }
+
+    // `--allow-conflicts` explicitly lands the conflicted commit and exits 0.
+    let allow_out = assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &lc_oid,
+                "--onto",
+                "trunk",
+                "--allow-conflicts",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate --allow-conflicts",
+    );
+    let allow_json: serde_json::Value = serde_json::from_str(&allow_out).unwrap();
+    assert_eq!(allow_json["ok"], true);
+    assert_eq!(allow_json["landed"], true);
+    assert_eq!(allow_json["has_conflicts"], true);
+    assert!(
+        allow_json["integrated_commit_oid"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(allow_json["updated_ref"], "refs/heads/trunk");
 }

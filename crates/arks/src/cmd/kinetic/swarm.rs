@@ -62,7 +62,11 @@ Atomically fold or replay N parallel agent revisions onto `<target>` via algebra
 (also `arks kinetic swarm`; distinct from `arks agent` LLM review bot).
 
 Subcommands:
-  integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--no-verify|-n] [--json]";
+  integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--no-verify|-n] [--json]
+
+Exit codes:
+  0  Target `<target>` updated cleanly (or landed with `--allow-conflicts`)
+  3  Conflicts prevented updating `<target>` (delegation tickets emitted; inspect with `arks conflict list` / `arks conflict inspect <oid>`, resolve and re-integrate, roll back with `arks undo`, or force-land with `--allow-conflicts`)";
 
 pub fn cmd_swarm(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("help");
@@ -927,10 +931,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
 
     if json_out {
         let mut payload = serde_json::json!({
-            "ok": true,
+            "ok": landed,
+            "landed": landed,
             "mode": mode_label,
             "integrated_count": integrated_count,
-            "integrated_commit_oid": final_oid.to_hex(),
             "change_uid": final_uid,
             "has_conflicts": has_conflicts,
             "updated_ref": updated_ref,
@@ -942,12 +946,30 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             "skipped": skipped,
             "op_id": op.op_id,
         });
-        if use_linear {
-            payload["integrated_commits"] = serde_json::json!(integrated_commits);
+        if landed {
+            payload["integrated_commit_oid"] = serde_json::json!(final_oid.to_hex());
+            if use_linear {
+                payload["integrated_commits"] = serde_json::json!(integrated_commits);
+            }
+        } else {
+            payload["conflicted_commit_oid"] = serde_json::json!(final_oid.to_hex());
         }
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else if !landed {
+        println!(
+            "Conflict prevented updating {onto} ({mode_label}) -> conflicted commit {} with {} conflict ticket(s):",
+            &final_oid.to_hex()[..10],
+            tickets.len()
+        );
+        for t in &tickets {
+            println!("  {}  {}  [{}]", t.ticket_id, t.path, t.kind);
+        }
+        println!(
+            "Next steps: inspect with `arks conflict list` or `arks conflict inspect {}`, resolve and re-integrate, roll back with `arks undo`, or re-run with `--allow-conflicts`.",
+            &final_oid.to_hex()[..10]
         );
     } else if has_conflicts {
         println!(
@@ -963,6 +985,9 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             "Cleanly integrated ({mode_label}) {integrated_count} commit(s) onto {onto} -> {} (1-command rollback: `arks undo`)",
             &final_oid.to_hex()[..10]
         );
+    }
+    if !landed {
+        return Err(CliError::silent(3));
     }
     Ok(())
 }
