@@ -19,7 +19,7 @@ sections:
 
 | Method | Command | Best for |
 |--------|---------|----------|
-| **Shell installer** (Linux / macOS) | `curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh \| bash` | Fastest zero-dependency binary install with automatic `SHA256SUMS` verification & musl/arch auto-detection |
+| **Shell installer** (Linux / macOS) | `curl -fsSL https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.sh \| bash` | Fastest zero-dependency binary install with automatic `SHA256SUMS` verification, glibc/musl floor detection, & arch auto-detection |
 | **PowerShell installer** (Windows) | `irm https://raw.githubusercontent.com/modootoday/arks/main/scripts/install.ps1 \| iex` | Windows workstations & CI runners (`x64` / `arm64` auto-detection + `SHA256SUMS` verification) |
 | **Homebrew** (`modootoday/homebrew-tap`) | `brew install modootoday/tap/arks` | macOS & Linux developers (brand-wide tap; checksummed unsigned release tarballs) |
 | **Scoop** (`modootoday/scoop-bucket`) | `scoop bucket add modootoday https://github.com/modootoday/scoop-bucket && scoop install modootoday/arks` | Windows developers (brand-wide bucket; checksummed unsigned release zips) |
@@ -32,6 +32,8 @@ sections:
 | **GitHub Releases** | Download archive + `SHA256SUMS` + CycloneDX 1.5 SBOM from [Releases](https://github.com/modootoday/arks/releases) | Air-gapped or checksum-pinned deploys (22 assets incl. Arch AUR `PKGBUILD` / `.SRCINFO`) |
 
 All four language package registries (`crates.io`, `PyPI`, `npm`, `RubyGems`) publish via zero-token GitHub Actions OIDC Trusted Publishing on `v*` releases. See [Release channels](../release/).
+
+On Linux (`x86_64` and `aarch64`), `scripts/install.sh` inspects host glibc (`getconf GNU_LIBC_VERSION` / `ldd --version`) against the release `manifest.json` `min_glibc` floor (`2.39` by default) and automatically selects the static `-musl` archive whenever the host uses musl, has an older glibc (for example Ubuntu 22.04 `2.35`, Debian 12 `2.36`, or RHEL 9 `2.34`), or reports an unknown libc version. Set `ARKS_LIBC=gnu` or `ARKS_LIBC=musl` (or `ARKS_MIN_GLIBC=X.Y`) to override.
 
 ## Verify checksums, SBOM, and attestations
 

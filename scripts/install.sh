@@ -6,14 +6,75 @@
 # Environment overrides:
 #   ARKS_VERSION        Release tag to install (default: latest)
 #   ARKS_INSTALL_DIR    Destination directory (default: $HOME/.local/bin)
-#   ARKS_LIBC           On Linux (x86_64/aarch64): gnu or musl (default: auto-detect)
+#   ARKS_LIBC           On Linux (x86_64/aarch64): gnu or musl (default: auto-detect;
+#                       automatically selects musl when host glibc < release min_glibc)
+#   ARKS_MIN_GLIBC      Minimum host glibc required for Linux -gnu builds (default:
+#                       from release manifest.json `min_glibc`, or 2.39)
 #   ARKS_SKIP_CHECKSUM  Set to 1 to skip SHA256SUMS verification (not recommended)
+#   ARKS_PRINT_TRIPLE   Set to 1 to print the resolved target triple and exit
 set -euo pipefail
 
 REPO="modootoday/arks"
 INSTALL_DIR="${ARKS_INSTALL_DIR:-$HOME/.local/bin}"
-OS="$(uname -s)"
-ARCH="$(uname -m)"
+OS="${ARKS_OS:-$(uname -s)}"
+ARCH="${ARKS_ARCH:-$(uname -m)}"
+
+TAG="${ARKS_VERSION:-latest}"
+if [[ "$TAG" == "latest" ]]; then
+  BASE_URL="https://github.com/${REPO}/releases/latest/download"
+else
+  BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+fi
+
+version_lt() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    na = split(a, pa, ".");
+    nb = split(b, pb, ".");
+    n = (na > nb ? na : nb);
+    for (i = 1; i <= n; i++) {
+      va = pa[i] + 0;
+      vb = pb[i] + 0;
+      if (va < vb) exit 0;
+      if (va > vb) exit 1;
+    }
+    exit 1;
+  }'
+}
+
+detect_host_glibc() {
+  if [[ -n "${ARKS_HOST_GLIBC+x}" ]]; then
+    printf '%s\n' "$ARKS_HOST_GLIBC"
+    return 0
+  fi
+  local raw ver=""
+  if command -v getconf >/dev/null 2>&1; then
+    raw="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    ver="$(printf '%s\n' "$raw" | sed -n 's/.*glibc[[:space:]]\{1,\}\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)"
+  fi
+  if [[ -z "$ver" ]] && command -v ldd >/dev/null 2>&1; then
+    raw="$(ldd --version 2>&1 | head -n 1 || true)"
+    if ! printf '%s\n' "$raw" | grep -qi musl; then
+      ver="$(printf '%s\n' "$raw" | sed -n 's/.*[[:space:]]\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)"
+    fi
+  fi
+  printf '%s\n' "$ver"
+}
+
+resolve_min_glibc() {
+  if [[ -n "${ARKS_MIN_GLIBC:-}" ]]; then
+    printf '%s\n' "$ARKS_MIN_GLIBC"
+    return 0
+  fi
+  local manifest_url manifest_json ver=""
+  manifest_url="${ARKS_MANIFEST_URL:-${BASE_URL}/manifest.json}"
+  if command -v curl >/dev/null 2>&1; then
+    manifest_json="$(curl -fsSL --max-time 5 "$manifest_url" 2>/dev/null || true)"
+    if [[ -n "$manifest_json" ]]; then
+      ver="$(printf '%s' "$manifest_json" | tr '\n' ' ' | sed -n 's/.*"min_glibc"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)"
+    fi
+  fi
+  printf '%s\n' "${ver:-2.39}"
+}
 
 is_musl_linux() {
   if [[ "${ARKS_LIBC:-}" == "musl" ]]; then
@@ -22,10 +83,23 @@ is_musl_linux() {
   if [[ "${ARKS_LIBC:-}" == "gnu" ]]; then
     return 1
   fi
-  if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+  if [[ -z "${ARKS_HOST_GLIBC+x}" ]]; then
+    if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+      return 0
+    fi
+    if compgen -G "/lib/ld-musl-*.so*" >/dev/null 2>&1 && ! compgen -G "/lib*/ld-linux*.so*" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  local host_glibc min_glibc
+  host_glibc="$(detect_host_glibc)"
+  min_glibc="$(resolve_min_glibc)"
+  if [[ -z "$host_glibc" ]]; then
+    echo "Note: could not determine host glibc version; selecting static musl build (set ARKS_LIBC=gnu to override)." >&2
     return 0
   fi
-  if compgen -G "/lib/ld-musl-*.so*" >/dev/null 2>&1 && ! compgen -G "/lib*/ld-linux*.so*" >/dev/null 2>&1; then
+  if version_lt "$host_glibc" "$min_glibc"; then
+    echo "Note: detected glibc ${host_glibc} < ${min_glibc} required by Linux gnu binary; selecting static musl build (set ARKS_LIBC=gnu to override)." >&2
     return 0
   fi
   return 1
@@ -60,13 +134,12 @@ case "$OS:$ARCH" in
     ;;
 esac
 
-ARCHIVE="arks-${TRIPLE}.tar.gz"
-TAG="${ARKS_VERSION:-latest}"
-if [[ "$TAG" == "latest" ]]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
-else
-  BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+if [[ "${ARKS_PRINT_TRIPLE:-0}" == "1" ]]; then
+  printf '%s\n' "$TRIPLE"
+  exit 0
 fi
+
+ARCHIVE="arks-${TRIPLE}.tar.gz"
 URL="${BASE_URL}/${ARCHIVE}"
 
 TMP="$(mktemp -d)"
