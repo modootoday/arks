@@ -178,6 +178,7 @@ All subcommands MUST also be reachable via `arks kinetic bookmark <subcommand>`.
 1. **Valid trailer formatting:** `upsert_change_id_trailer` MUST separate `Arks-Change-Id:` from non-trailer subjects/bodies by at least one blank line so `git interpret-trailers --parse` and `%(trailers)` always recognize it as a Git trailer.
 2. **Integration modes & policy default:** `arks swarm integrate` supports `--squash` (default unless `.arks/policy.toml` sets `[trunk] integrate = "linear"`), `--linear` / `--preserve` (replaying each candidate's commits onto `--onto` in order via 3-way `K-Merge` preserving original subject, body, author, and `ChangeUid` inside one `K-Journal` op), `-m`/`--message <msg>`, and `--message-from <rev>` (for squash commits; default squash body lists integrated commit subjects).
 3. **Skipped ancestors:** Candidate revisions already reachable from `--onto <target>` MUST be reported in `--json` output under `skipped` (`{ id, commit_oid, reason: "already-ancestor" }`).
+4. **Bookmark advancement & optional cleanup (`--delete-bookmarks`):** When `arks swarm integrate` succeeds cleanly (or with `--allow-conflicts`), any non-target local bookmark (`refs/heads/<name>`) pointing at an integrated source commit MUST be advanced onto the corresponding integration commit inside the same `K-Journal` operation by default (`updated_bookmarks` in `--json`), or deleted from Git `refs/heads/<name>` and `RepoView` when `--delete-bookmarks` is passed (`deleted_bookmarks` in `--json`).
 
 ---
 
