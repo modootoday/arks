@@ -61,7 +61,44 @@ pub struct LaneRecord {
     pub intent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bookmark: Option<String>,
+    /// Owning worktree / workspace ID (`"default"` for main checkout, `"wt:<name>"` for linked
+    /// worktrees, or `"<ws_id>"` for `arks ws` checkouts). `None` for legacy manifests created
+    /// before `#801` (treated as `"default"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
     pub updated_at_ms: u64,
+}
+
+/// Canonical worktree identifier derived from `repo.git_dir()` vs `repo.common_dir()`.
+///
+/// Matches `colocated::workspace_id_for_repo`: `"default"`, `"<ws_id>"`, or `"wt:<name>"`.
+pub fn worktree_id_for_repo(repo: &arks_repo::Repository) -> String {
+    if repo.git_dir() == repo.common_dir() {
+        return "default".to_string();
+    }
+    match repo.git_dir().file_name().and_then(|n| n.to_str()) {
+        Some(name) if !name.is_empty() => {
+            if let Some(ws_id) = name.strip_prefix("arks-")
+                && !ws_id.is_empty()
+            {
+                return ws_id.to_string();
+            }
+            format!("wt:{name}")
+        }
+        _ => "default".to_string(),
+    }
+}
+
+impl LaneRecord {
+    /// Effective owning worktree ID (`"default"` for legacy records without `worktree_id`).
+    pub fn effective_worktree_id(&self) -> &str {
+        self.worktree_id.as_deref().unwrap_or("default")
+    }
+
+    /// Return `true` iff this lane is currently applied in `worktree_id`.
+    pub fn is_applied_in(&self, worktree_id: &str) -> bool {
+        self.applied && self.effective_worktree_id() == worktree_id
+    }
 }
 
 /// Structured conflict diagnostic emitted when lanes overlap on a file or hunk span.
