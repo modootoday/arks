@@ -20,7 +20,7 @@ Give every concurrent AI agent or parallel build session the right isolation lev
 | **Tier 1B (`--cow --profile`)** | `arks ws spawn <id> --cow --profile <name> [--dir <path>] [--share-cache]` | Parallel compilers or test runners (`cargo`, `npm`) needing isolated files; registers a stock Git linked worktree (`colocated: true`); `--share-cache` opts into shared build caches |
 | **Unified Linked Worktree** | `arks worktree add <path> <branch>` / `arks ws spawn --colocate` | Full OS checkout shared with external tools, auto-registered in `K-Journal` when Kinetic is enabled |
 
-Note: `arks workspace <cmd>`, `arks ws <cmd>`, and `arks kinetic workspace <cmd>` are identical aliases. `--cow` and `--physical` always register a stock-Git linked worktree (`git worktree list`) alongside `--colocate`; configure repository-local placement with `arks config workspace.root .claude/worktrees` or `[workspace] root` in `.arks/policy.toml` (nested `--dir` paths inside the main worktree are allowed when git-ignored and free of tracked files). Inspect all active lanes, linked worktrees, and workspaces together via `arks sl --json` or `arks ui`.
+Note: `arks workspace <cmd>`, `arks ws <cmd>`, and `arks kinetic workspace <cmd>` are identical aliases. `--cow` and `--physical` always register a stock-Git linked worktree (`git worktree list`) alongside `--colocate`; configure repository-local placement with `arks config workspace.root .worktrees` or `[workspace] root` in `.arks/policy.toml` (nested `--dir` paths inside the main worktree are allowed when git-ignored and free of tracked files). Inspect all active lanes, linked worktrees, and workspaces together via `arks sl --json` or `arks ui`.
 
 ## 2. Unified `worktree` / `ws` Registration & Opt-In `--share-cache`
 

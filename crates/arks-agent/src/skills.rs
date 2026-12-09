@@ -1316,16 +1316,29 @@ metadata:
     #[test]
     fn embedded_marketplace_manifests_are_valid_and_single_source() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for legacy_hook_file in [
+            "hooks.json",
+            "hooks/hooks.json",
+            "hooks/gemini-hooks.json",
+            "scripts/arks-gap-hook.mjs",
+        ] {
+            assert!(
+                !root.join(legacy_hook_file).exists(),
+                "default plugin distribution must not bundle legacy hook file {legacy_hook_file}"
+            );
+        }
+
         let manifest_paths = [
             "plugin.json",
             "mcp.json",
             "mcp_config.json",
-            "hooks.json",
-            "hooks/hooks.json",
-            "hooks/gemini-hooks.json",
             "gemini-extension.json",
             ".claude-plugin/plugin.json",
             ".claude-plugin/marketplace.json",
+            "contrib/runtime-hooks/package.json",
+            "contrib/runtime-hooks/antigravity/hooks.json",
+            "contrib/runtime-hooks/claude-code/hooks.json",
+            "contrib/runtime-hooks/gemini-cli/hooks.json",
         ];
 
         let mut parsed: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
@@ -1342,18 +1355,21 @@ metadata:
         let root_plugin = &parsed["plugin.json"];
         let mcp = &parsed["mcp.json"];
         let mcp_config = &parsed["mcp_config.json"];
-        let hooks = &parsed["hooks.json"];
-        let claude_hooks = &parsed["hooks/hooks.json"];
-        let gemini_hooks = &parsed["hooks/gemini-hooks.json"];
         let gemini = &parsed["gemini-extension.json"];
         let claude_plugin = &parsed[".claude-plugin/plugin.json"];
         let market = &parsed[".claude-plugin/marketplace.json"];
+        let agy_hooks = &parsed["contrib/runtime-hooks/antigravity/hooks.json"];
+        let claude_hooks = &parsed["contrib/runtime-hooks/claude-code/hooks.json"];
+        let gemini_hooks = &parsed["contrib/runtime-hooks/gemini-cli/hooks.json"];
 
         assert_eq!(root_plugin["name"], "arks");
         assert_eq!(root_plugin["logo"], "assets/logo.svg");
         assert_eq!(claude_plugin["name"], "arks");
         assert_eq!(claude_plugin["skills"], "./skills");
-        assert_eq!(claude_plugin["hooks"], "./hooks/hooks.json");
+        assert!(
+            claude_plugin.get("hooks").is_none(),
+            ".claude-plugin/plugin.json must remain hook-free in default distribution"
+        );
         assert_eq!(gemini["name"], "arks");
 
         let version = root_plugin["version"]
@@ -1400,31 +1416,43 @@ metadata:
             );
         }
 
-        assert!(hooks.is_object(), "hooks.json must be a JSON object");
         assert!(
-            hooks.to_string().contains("./scripts/arks-gap-hook.mjs"),
-            "hooks.json must reference ./scripts/arks-gap-hook.mjs"
+            agy_hooks["arks-gap-tracker"]["PreToolUse"][0]["matcher"] == "run_command"
+                && agy_hooks["arks-gap-tracker"]["PostToolUse"][0]["matcher"] == "run_command"
+                && agy_hooks
+                    .to_string()
+                    .contains("./scripts/arks-gap-hook.mjs"),
+            "antigravity/hooks.json must wire PreToolUse/PostToolUse for run_command"
         );
         assert!(
             claude_hooks["hooks"]["PreToolUse"][0]["matcher"] == "Bash"
+                && claude_hooks["hooks"]["PostToolUse"][0]["matcher"] == "Bash"
                 && claude_hooks
                     .to_string()
                     .contains("${CLAUDE_PLUGIN_ROOT}/scripts/arks-gap-hook.mjs"),
-            "hooks/hooks.json must wire Bash with ${{CLAUDE_PLUGIN_ROOT}}"
+            "claude-code/hooks.json must wire Bash with ${{CLAUDE_PLUGIN_ROOT}}"
         );
         assert!(
-            gemini_hooks["hooks"]["PreToolUse"][0]["matcher"] == "run_shell_command"
+            gemini_hooks["hooks"].get("PreToolUse").is_none()
+                && gemini_hooks["hooks"].get("PostToolUse").is_none(),
+            "gemini-cli/hooks.json must NOT use Claude event names PreToolUse/PostToolUse"
+        );
+        assert!(
+            gemini_hooks["hooks"]["BeforeTool"][0]["matcher"] == "run_shell_command"
+                && gemini_hooks["hooks"]["AfterTool"][0]["matcher"] == "run_shell_command"
                 && gemini_hooks
                     .to_string()
-                    .contains("${GEMINI_EXTENSION_PATH}/scripts/arks-gap-hook.mjs"),
-            "hooks/gemini-hooks.json must wire run_shell_command with ${{GEMINI_EXTENSION_PATH}}"
+                    .contains("./scripts/arks-gap-hook.mjs")
+                && !gemini_hooks.to_string().contains("GEMINI_EXTENSION_PATH"),
+            "gemini-cli/hooks.json must wire BeforeTool/AfterTool with run_shell_command and ./scripts/arks-gap-hook.mjs"
         );
 
         for rel in [
             "assets/logo.svg",
             "rules/AGENTS.md",
             "agents/arks-kinetic-operator.md",
-            "scripts/arks-gap-hook.mjs",
+            "contrib/runtime-hooks/README.md",
+            "contrib/runtime-hooks/scripts/arks-gap-hook.mjs",
         ] {
             let full = root.join(rel);
             assert!(full.is_file(), "missing bundle path {rel}");
