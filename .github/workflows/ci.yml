@@ -322,6 +322,10 @@ jobs:
           assert set(cc_hooks["hooks"].keys()) == {"PreToolUse", "PostToolUse"}
           gem_hooks = json.loads(Path("contrib/runtime-hooks/gemini-cli/hooks.json").read_text(encoding="utf-8"))
           assert set(gem_hooks["hooks"].keys()) == {"BeforeTool", "AfterTool"}
+          for ev in ("BeforeTool", "AfterTool"):
+              for entry in gem_hooks["hooks"][ev]:
+                  for h in entry["hooks"]:
+                      assert int(h["timeout"]) >= 1000, f"gemini-cli {ev} timeout must be ms (>= 1000), got {h['timeout']}"
 
           for agy_file in [
               Path("assets/logo.svg"),

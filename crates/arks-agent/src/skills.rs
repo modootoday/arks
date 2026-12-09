@@ -1446,6 +1446,15 @@ metadata:
                 && !gemini_hooks.to_string().contains("GEMINI_EXTENSION_PATH"),
             "gemini-cli/hooks.json must wire BeforeTool/AfterTool with run_shell_command and ./scripts/arks-gap-hook.mjs"
         );
+        for event in ["BeforeTool", "AfterTool"] {
+            let timeout_ms = gemini_hooks["hooks"][event][0]["hooks"][0]["timeout"]
+                .as_u64()
+                .expect("gemini-cli hook timeout must be a positive integer (ms)");
+            assert!(
+                timeout_ms >= 1000,
+                "gemini-cli/hooks.json `{event}` timeout must be in milliseconds (>= 1000), got {timeout_ms}"
+            );
+        }
 
         for rel in [
             "assets/logo.svg",
