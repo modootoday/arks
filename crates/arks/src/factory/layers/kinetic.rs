@@ -451,6 +451,17 @@ const WS_SPAWN_FLAGS: &[FlagSpec] = &[
         arity: FlagArity::OptionalValue("paths"),
         summary: "Opt-in shared build cache for CoW/physical workspaces (optional comma-separated paths)",
     },
+    fl_bool(
+        "--recurse-submodules",
+        None,
+        "Populate initialized submodules inside spawned workspace (shorthand for --submodules=init)",
+    ),
+    fl_val(
+        "--submodules",
+        None,
+        "mode",
+        "Submodule materialization mode for spawned workspace (none|init|share)",
+    ),
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 

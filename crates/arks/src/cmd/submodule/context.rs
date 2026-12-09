@@ -91,7 +91,7 @@ impl Super {
     }
 }
 
-pub(super) fn canonical(p: &Path) -> PathBuf {
+pub(crate) fn canonical(p: &Path) -> PathBuf {
     strip_verbatim(fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
 }
 
@@ -105,15 +105,15 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
 
 /// One `[submodule "<name>"]` section of `.gitmodules`.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Module {
-    pub(super) name: String,
-    pub(super) path: String,
-    pub(super) url: String,
-    pub(super) branch: Option<String>,
-    pub(super) update: Option<String>,
+pub(crate) struct Module {
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) url: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) update: Option<String>,
 }
 
-fn parse_gitmodules(text: &str) -> Vec<Module> {
+pub(crate) fn parse_gitmodules(text: &str) -> Vec<Module> {
     let mut out: Vec<Module> = Vec::new();
     let mut cur: Option<usize> = None;
     for line in text.lines() {

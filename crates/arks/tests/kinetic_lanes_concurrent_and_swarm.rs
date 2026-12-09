@@ -1948,3 +1948,455 @@ fn issue_795_swarm_integrate_runs_hooks_and_policy_blocks_bypass() {
         "swarm integrate --no-verify must fail under require_hooks"
     );
 }
+
+#[test]
+fn issue_797_submodule_gitlink_lane_status_assign_lease_commit_and_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    // Build a bare upstream repo for submodule `apps/brand`.
+    let sub_bare = tmp.path().join("brand.git");
+    assert_ok(
+        &run_git(tmp.path(), &["init", "--bare", sub_bare.to_str().unwrap()]),
+        "init bare sub",
+    );
+    assert_ok(
+        &run_git(&sub_bare, &["symbolic-ref", "HEAD", "refs/heads/main"]),
+        "point bare HEAD to main",
+    );
+    let sub_work = tmp.path().join("brand-seed");
+    assert_ok(
+        &run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                sub_bare.to_str().unwrap(),
+                sub_work.to_str().unwrap(),
+            ],
+        ),
+        "clone bare sub",
+    );
+    assert_ok(
+        &run_git(&sub_work, &["checkout", "-b", "main"]),
+        "sub main branch",
+    );
+    fs::write(sub_work.join("brand.txt"), "v1\n").unwrap();
+    assert_ok(&run_git(&sub_work, &["add", "brand.txt"]), "add sub file");
+    assert_ok(
+        &run_git(&sub_work, &["commit", "-q", "-m", "brand v1"]),
+        "commit sub v1",
+    );
+    assert_ok(
+        &run_git(&sub_work, &["push", "-q", "origin", "main"]),
+        "push sub v1",
+    );
+    let sub_oid_1 = assert_ok(&run_git(&sub_work, &["rev-parse", "HEAD"]), "sub oid 1")
+        .trim()
+        .to_string();
+
+    assert_ok(
+        &run_git(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub_bare.to_str().unwrap(),
+                "apps/brand",
+            ],
+        ),
+        "submodule add",
+    );
+    assert_ok(
+        &run_arks(&root, &["add", ".gitmodules"], &[]),
+        "add .gitmodules",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["commit", "-q", "-m", "chore: add brand submodule"],
+            &[],
+        ),
+        "commit submodule",
+    );
+    assert_ok(
+        &run_arks(&root, &["push", "-q", "origin", "main"], &[]),
+        "push root",
+    );
+
+    // Advance submodule commit inside working checkout `apps/brand`.
+    let sub_in_root = root.join("apps/brand");
+    fs::write(sub_in_root.join("brand.txt"), "v2\n").unwrap();
+    assert_ok(
+        &run_git(&sub_in_root, &["add", "brand.txt"]),
+        "stage sub v2",
+    );
+    assert_ok(
+        &run_git(&sub_in_root, &["commit", "-q", "-m", "brand v2"]),
+        "commit sub v2",
+    );
+    let sub_oid_2 = assert_ok(&run_git(&sub_in_root, &["rev-parse", "HEAD"]), "sub oid 2")
+        .trim()
+        .to_string();
+
+    // Create lane `lp`, verify `lane status` renders `(submodule <old7> -> <new7>)`.
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "lp"], &[]),
+        "create lane lp",
+    );
+    let st_unassigned = assert_ok(
+        &run_arks(&root, &["lane", "status"], &[]),
+        "lane status before lease",
+    );
+    let expected_tag = format!(
+        "apps/brand (submodule {} -> {})",
+        &sub_oid_1[..7],
+        &sub_oid_2[..7]
+    );
+    assert!(
+        st_unassigned.contains(&expected_tag),
+        "expected `{expected_tag}` in lane status:\n{st_unassigned}"
+    );
+
+    // Lease on `apps/brand` auto-attributes the bumped gitlink to `lp`.
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease",
+                "acquire",
+                "--path",
+                "apps/brand",
+                "--lane",
+                "lp",
+                "--holder",
+                "p",
+                "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease acquire apps/brand",
+    );
+    let st_leased: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "status", "--json"], &[]),
+        "lane status json after lease",
+    ))
+    .unwrap();
+    assert_eq!(
+        st_leased["lanes"][0]["lane"]["owned_files"],
+        serde_json::json!(["apps/brand"])
+    );
+
+    let c_lp: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "lp", "-m", "chore(pins): brand", "--json"],
+            &[],
+        ),
+        "lane commit lp",
+    ))
+    .unwrap();
+    let lp_head = c_lp["commit_oid"].as_str().unwrap().to_string();
+    let ls_lp = assert_ok(
+        &run_git(&root, &["ls-tree", &lp_head, "apps/brand"]),
+        "ls-tree lp commit",
+    );
+    assert!(
+        ls_lp.contains(&format!("160000 commit {sub_oid_2}")),
+        "expected 160000 gitlink `{sub_oid_2}` on lane commit, got: {ls_lp}"
+    );
+
+    // Create competing lane `lq` from `main` (before `lp` unapplied/integrated), bump to `v3`,
+    // and verify `swarm integrate <lp_head> <lq_head> --onto main` raises a conflict!
+    assert_ok(
+        &run_arks(&root, &["lane", "unapply", "lp"], &[]),
+        "unapply lp",
+    );
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "lq", "--from", "main"], &[]),
+        "create lane lq",
+    );
+    let sub_oid_3 = {
+        fs::write(sub_in_root.join("brand.txt"), "v3\n").unwrap();
+        assert_ok(
+            &run_git(&sub_in_root, &["add", "brand.txt"]),
+            "stage sub v3",
+        );
+        assert_ok(
+            &run_git(&sub_in_root, &["commit", "-q", "-m", "brand v3"]),
+            "commit sub v3",
+        );
+        assert_ok(&run_git(&sub_in_root, &["rev-parse", "HEAD"]), "sub oid 3")
+            .trim()
+            .to_string()
+    };
+    assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "assign", "apps/brand", "--lane", "lq"],
+            &[],
+        ),
+        "assign apps/brand to lq",
+    );
+    let c_lq: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "commit",
+                "lq",
+                "-m",
+                "chore(pins): brand v3",
+                "--json",
+            ],
+            &[],
+        ),
+        "lane commit lq",
+    ))
+    .unwrap();
+    let lq_head = c_lq["commit_oid"].as_str().unwrap().to_string();
+    assert_ne!(sub_oid_2, sub_oid_3);
+
+    let main_before = assert_ok(&run_git(&root, &["rev-parse", "main"]), "main before swarm");
+    let conflict_sw: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &lp_head,
+                &lq_head,
+                "--onto",
+                "main",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate conflicting gitlinks",
+    ))
+    .unwrap();
+    assert_eq!(conflict_sw["has_conflicts"], serde_json::json!(true));
+    assert!(
+        conflict_sw["delegation_tickets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["path"] == "apps/brand"),
+        "expected conflict ticket on apps/brand: {conflict_sw}"
+    );
+    let main_after_conflict = assert_ok(
+        &run_git(&root, &["rev-parse", "main"]),
+        "main unchanged on conflict",
+    );
+    assert_eq!(main_before.trim(), main_after_conflict.trim());
+
+    // Undo conflicting wave, cleanly integrate `lp_head` onto `main`, and verify 160000 pin arrives.
+    assert_ok(&run_arks(&root, &["undo"], &[]), "undo conflicting swarm");
+    assert_ok(
+        &run_arks(
+            &root,
+            &["swarm", "integrate", &lp_head, "--onto", "main", "--json"],
+            &[],
+        ),
+        "swarm integrate clean lp",
+    );
+    let ls_main = assert_ok(
+        &run_git(&root, &["ls-tree", "main", "apps/brand"]),
+        "ls-tree main after swarm",
+    );
+    assert!(
+        ls_main.contains(&format!("160000 commit {sub_oid_2}")),
+        "expected 160000 gitlink `{sub_oid_2}` on main, got: {ls_main}"
+    );
+}
+
+#[test]
+fn issue_797_ws_spawn_recurse_submodules_and_policy_share() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    // Initialize a bare submodule remote + commit and register it at `apps/brand`.
+    let sub_bare = tmp.path().join("brand.git");
+    assert_ok(
+        &run_git(tmp.path(), &["init", "--bare", sub_bare.to_str().unwrap()]),
+        "init bare sub",
+    );
+    assert_ok(
+        &run_git(&sub_bare, &["symbolic-ref", "HEAD", "refs/heads/main"]),
+        "point bare HEAD to main",
+    );
+    let sub_work = tmp.path().join("brand-seed");
+    assert_ok(
+        &run_git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                sub_bare.to_str().unwrap(),
+                sub_work.to_str().unwrap(),
+            ],
+        ),
+        "clone bare sub",
+    );
+    assert_ok(&run_git(&sub_work, &["checkout", "-b", "main"]), "sub main");
+    fs::write(sub_work.join("brand.txt"), "brand-payload\n").unwrap();
+    assert_ok(&run_git(&sub_work, &["add", "brand.txt"]), "add brand.txt");
+    assert_ok(
+        &run_git(&sub_work, &["commit", "-q", "-m", "init brand"]),
+        "commit brand",
+    );
+    assert_ok(
+        &run_git(&sub_work, &["push", "-q", "origin", "main"]),
+        "push brand",
+    );
+    let brand_oid = assert_ok(&run_git(&sub_work, &["rev-parse", "HEAD"]), "brand oid")
+        .trim()
+        .to_string();
+
+    assert_ok(
+        &run_git(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub_bare.to_str().unwrap(),
+                "apps/brand",
+            ],
+        ),
+        "submodule add",
+    );
+    // Also register an uninitialized gitlink at `apps/uninit`.
+    assert_ok(
+        &run_git(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{brand_oid},apps/uninit"),
+            ],
+        ),
+        "add uninit gitlink",
+    );
+    fs::create_dir_all(root.join("apps/uninit")).unwrap();
+    let mut gm = fs::read_to_string(root.join(".gitmodules")).unwrap();
+    gm.push_str("\n[submodule \"apps/uninit\"]\n\tpath = apps/uninit\n\turl = https://example.com/uninit.git\n");
+    fs::write(root.join(".gitmodules"), gm).unwrap();
+    assert_ok(
+        &run_arks(&root, &["add", ".gitmodules"], &[]),
+        "stage .gitmodules",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["commit", "-q", "-m", "submodules: brand + uninit"],
+            &[],
+        ),
+        "commit submodules",
+    );
+
+    // 1. `--cow --submodules=share` populates `apps/brand` via alternates and skips `apps/uninit`.
+    let share_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "ws",
+                "spawn",
+                "ws-share",
+                "--cow",
+                "--submodules=share",
+                "--json",
+            ],
+            &[],
+        ),
+        "ws spawn --cow --submodules=share",
+    ))
+    .unwrap();
+    assert_eq!(share_out["submodules_mode"], "share");
+    assert_eq!(
+        share_out["submodules_populated"],
+        serde_json::json!(["apps/brand"])
+    );
+    assert_eq!(
+        share_out["submodules_skipped"],
+        serde_json::json!(["apps/uninit"])
+    );
+    let share_root = std::path::PathBuf::from(share_out["root_path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(share_root.join("apps/brand/brand.txt")).unwrap(),
+        "brand-payload\n"
+    );
+    let alt_path =
+        root.join(".git/worktrees/arks-ws-share/modules/apps/brand/objects/info/alternates");
+    assert!(
+        alt_path.is_file(),
+        "expected alternates at {}",
+        alt_path.display()
+    );
+    let sub_st = assert_ok(
+        &run_git(&share_root, &["submodule", "status"]),
+        "git submodule status in ws-share",
+    );
+    assert!(
+        sub_st.contains(&format!(" {brand_oid} apps/brand")),
+        "expected clean populated submodule in git submodule status:\n{sub_st}"
+    );
+    assert!(
+        sub_st.contains(&format!("-{brand_oid} apps/uninit")),
+        "expected uninitialized skip in git submodule status:\n{sub_st}"
+    );
+
+    // 2. `--physical --recurse-submodules` populates independent copy.
+    let phys_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "ws",
+                "spawn",
+                "ws-phys",
+                "--physical",
+                "--recurse-submodules",
+                "--json",
+            ],
+            &[],
+        ),
+        "ws spawn --physical --recurse-submodules",
+    ))
+    .unwrap();
+    assert_eq!(phys_out["submodules_mode"], "init");
+    assert_eq!(
+        phys_out["submodules_populated"],
+        serde_json::json!(["apps/brand"])
+    );
+    let phys_root = std::path::PathBuf::from(phys_out["root_path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(phys_root.join("apps/brand/brand.txt")).unwrap(),
+        "brand-payload\n"
+    );
+
+    // 3. `.arks/policy.toml` `[workspace] submodules = "share"` applies automatically.
+    fs::create_dir_all(root.join(".arks")).unwrap();
+    fs::write(
+        root.join(".arks/policy.toml"),
+        "[workspace]\nsubmodules = \"share\"\n",
+    )
+    .unwrap();
+    let pol_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["ws", "spawn", "ws-pol", "--cow", "--json"], &[]),
+        "ws spawn with policy submodules=share",
+    ))
+    .unwrap();
+    assert_eq!(pol_out["submodules_mode"], "share");
+    let pol_root = std::path::PathBuf::from(pol_out["root_path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(pol_root.join("apps/brand/brand.txt")).unwrap(),
+        "brand-payload\n"
+    );
+}

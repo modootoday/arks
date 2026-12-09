@@ -28,6 +28,7 @@ pub mod tui;
 pub mod ui;
 pub mod undo_op;
 pub mod ws;
+pub(crate) mod ws_submodules;
 
 use crate::cmd::shared::committer_signature;
 use crate::error::{CliError, CliResult};
