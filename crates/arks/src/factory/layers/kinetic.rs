@@ -580,6 +580,24 @@ const SANDBOX_FORK_FLAGS: &[FlagSpec] = &[
     fl_val("--prefix", None, "prefix", "Sandbox identifier prefix"),
     fl_bool("--in-memory", None, "Use in-memory virtual sandbox storage"),
     fl_bool("--cow", None, "Use copy-on-write sandbox storage"),
+    fl_val("--profile", None, "name", "Sparse checkout profile name"),
+    fl_val(
+        "--dir",
+        None,
+        "path",
+        "Explicit target directory (requires --cow --count 1)",
+    ),
+    fl_bool(
+        "--share-cache",
+        None,
+        "Share ignored ecosystem build/dependency caches (optional `=path1,path2`)",
+    ),
+    fl_val(
+        "--overlay-ignored",
+        None,
+        "paths",
+        "Comma-separated ignored dependency paths symlinked from the main worktree",
+    ),
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 
@@ -604,6 +622,18 @@ const SANDBOX_COMMIT_FLAGS: &[FlagSpec] = &[
 const SANDBOX_EVAL_FLAGS: &[FlagSpec] = &[
     fl_val("--policy", None, "id", "Evaluation policy identifier"),
     fl_val("--actor", None, "id", "Actor identifier"),
+    fl_val(
+        "--overlay-ignored",
+        None,
+        "paths",
+        "Comma-separated ignored dependency paths symlinked from the main worktree",
+    ),
+    fl_val(
+        "--log",
+        None,
+        "file",
+        "Write bounded evaluation output to file",
+    ),
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 

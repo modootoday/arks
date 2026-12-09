@@ -8,7 +8,8 @@
 //! `arks sandbox eval` / Headless Agent Commit API attestations (Wave 6).
 
 use crate::atomic::{
-    now_ms, read_file_if_exists_retrying, sha256_hex, write_content_addressed_sharded,
+    now_ms, read_file_if_exists_retrying, sha256_hex, write_atomic_nosync,
+    write_content_addressed_sharded,
 };
 use crate::error::KineticError;
 use crate::format::{
@@ -17,7 +18,12 @@ use crate::format::{
 use crate::store::validate_safe_id;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Maximum bytes retained per persisted verification log (64 KiB).
+pub const MAX_ATTESTATION_LOG_BYTES: usize = 64 * 1024;
+const LOG_TRUNCATION_MARKER: &str = "\n... [truncated; output exceeded 65536 byte cap]\n";
 
 /// Input specification to create a signed/chained verification attestation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +55,8 @@ pub struct VerificationAttestation {
     pub prev_attest_oid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsse_envelope: Option<crate::dsse::DsseEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,6 +101,7 @@ impl VerificationAttestation {
 fn build_attestation(
     spec: AttestationSpec,
     dsse_envelope: Option<crate::dsse::DsseEnvelope>,
+    log_ref: Option<String>,
 ) -> Result<VerificationAttestation, KineticError> {
     let ts = now_ms();
     let body = AttestationBody {
@@ -122,7 +131,47 @@ fn build_attestation(
         timestamp_ms: ts,
         prev_attest_oid: spec.prev_attest_oid,
         dsse_envelope,
+        log_ref,
     })
+}
+
+/// Directory storing bounded verification logs referenced by `VerificationAttestation.log_ref`.
+pub fn attestation_logs_dir(common_dir: &Path) -> PathBuf {
+    attestations_dir(common_dir).join("logs")
+}
+
+/// Bound `bytes` to `max_bytes` UTF-8-safely, appending a truncation marker when truncated.
+pub fn format_bounded_output_bytes(bytes: &[u8], max_bytes: usize) -> (String, bool) {
+    if bytes.len() <= max_bytes {
+        return (String::from_utf8_lossy(bytes).into_owned(), false);
+    }
+    let slice = &bytes[..max_bytes];
+    let mut s = String::from_utf8_lossy(slice).into_owned();
+    s.push_str(LOG_TRUNCATION_MARKER);
+    (s, true)
+}
+
+/// Persist bounded verification log bytes under `<common_dir>/arks/kinetic/attestations/logs/<attest_oid>.log`.
+pub fn save_attestation_log(
+    common_dir: &Path,
+    attest_oid: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, bool), KineticError> {
+    ensure_kinetic_layout(common_dir)?;
+    let safe_id = validate_safe_id(attest_oid, "attestation")?;
+    let logs_dir = attestation_logs_dir(common_dir);
+    fs::create_dir_all(&logs_dir)?;
+    let path = logs_dir.join(format!("{safe_id}.log"));
+    let truncated = bytes.len() > MAX_ATTESTATION_LOG_BYTES;
+    let payload: Vec<u8> = if truncated {
+        let mut buf = bytes[..MAX_ATTESTATION_LOG_BYTES].to_vec();
+        buf.extend_from_slice(LOG_TRUNCATION_MARKER.as_bytes());
+        buf
+    } else {
+        bytes.to_vec()
+    };
+    write_atomic_nosync(&path, &payload)?;
+    Ok((path, truncated))
 }
 
 /// Persist a new SHA-256-chained `VerificationAttestation` with an optional pre-built DSSE
@@ -148,7 +197,7 @@ pub fn record_attestation_with_dsse(
             )));
         }
     }
-    let rec = build_attestation(spec, dsse_envelope)?;
+    let rec = build_attestation(spec, dsse_envelope, None)?;
     let bytes = serde_json::to_vec(&rec)?;
     write_content_addressed_sharded(
         &attestations_dir(common_dir),
@@ -157,6 +206,31 @@ pub fn record_attestation_with_dsse(
         &bytes,
     )?;
     Ok(rec)
+}
+
+/// Persist a new SHA-256-chained `VerificationAttestation` alongside optional bounded log bytes.
+pub fn record_attestation_with_log(
+    common_dir: &Path,
+    spec: AttestationSpec,
+    log_bytes: Option<&[u8]>,
+) -> Result<(VerificationAttestation, Option<PathBuf>, bool), KineticError> {
+    ensure_kinetic_layout(common_dir)?;
+    let mut rec = build_attestation(spec, None, None)?;
+    let (log_path, truncated) = if let Some(raw) = log_bytes {
+        let (path, trunc) = save_attestation_log(common_dir, &rec.attest_oid, raw)?;
+        rec.log_ref = Some(format!("logs/{}.log", rec.attest_oid));
+        (Some(path), trunc)
+    } else {
+        (None, false)
+    };
+    let bytes = serde_json::to_vec(&rec)?;
+    write_content_addressed_sharded(
+        &attestations_dir(common_dir),
+        &rec.attest_oid,
+        "json",
+        &bytes,
+    )?;
+    Ok((rec, log_path, truncated))
 }
 
 /// Persist a new SHA-256-chained `VerificationAttestation` (unsigned; `dsse_envelope: None`).
@@ -175,7 +249,7 @@ pub fn record_signed_attestation(
     signing_key: &ed25519_dalek::SigningKey,
 ) -> Result<VerificationAttestation, KineticError> {
     ensure_kinetic_layout(common_dir)?;
-    let mut rec = build_attestation(spec, None)?;
+    let mut rec = build_attestation(spec, None, None)?;
     let envelope = crate::dsse::sign_attestation_dsse(&rec, signing_key)?;
     rec.dsse_envelope = Some(envelope);
     let bytes = serde_json::to_vec(&rec)?;
@@ -392,6 +466,7 @@ mod tests {
             timestamp_ms: 42,
             prev_attest_oid: None,
             dsse_envelope: None,
+            log_ref: None,
         };
         let flat_path = attestations_dir(common).join(format!("{legacy_oid}.json"));
         fs::write(&flat_path, serde_json::to_vec(&legacy_rec).unwrap()).unwrap();
