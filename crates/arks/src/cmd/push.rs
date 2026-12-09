@@ -243,12 +243,23 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         }
         let spec = parse_refspec(raw);
         let force = spec.force || force_all;
+        let mut skipped_arks_refs = false;
         if spec.is_glob() {
+            let explicit_arks = spec.src.starts_with("refs/arks");
             prune_globs.push(spec.clone());
             for (n, oid) in &local_refs {
+                if !explicit_arks && n.starts_with("refs/arks/") {
+                    skipped_arks_refs = true;
+                    continue;
+                }
                 if let Some(d) = spec.map_src(n) {
                     add(lp(n, &d, Some(*oid), force), &mut updates);
                 }
+            }
+            if skipped_arks_refs && !p.on("porcelain") && !p.on("quiet") {
+                eprintln!(
+                    "note: skipped internal `refs/arks/*` refs on wildcard push (use an explicit `refs/arks/...` refspec to override)"
+                );
             }
             continue;
         }
@@ -280,7 +291,11 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     }
     if p.on("prune") {
         for spec in &prune_globs {
+            let explicit_arks = spec.src.starts_with("refs/arks");
             for (n, _) in &remote_refs {
+                if !explicit_arks && n.starts_with("refs/arks/") {
+                    continue;
+                }
                 if let Some(src) = spec.map_dst(n)
                     && !local_refs.iter().any(|(l, _)| *l == src)
                 {

@@ -822,6 +822,7 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
         kinetic_heads,
         kinetic_workspaces,
         kinetic_conflicts,
+        kinetic_warnings,
     ) = match repo_opt.as_ref() {
         Some(repo) => {
             let fmt = format!("{:?}", repo.object_format());
@@ -832,7 +833,7 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
                 .is_file();
             let lfs = repo.common_dir().join("lfs").join("objects").is_dir();
             let k_en = arks_kinetic::is_kinetic_enabled(repo.common_dir());
-            let (k_heads, k_ws, k_conf) = if k_en {
+            let (k_heads, k_ws, k_conf, k_warns) = if k_en {
                 let heads = arks_kinetic::KineticStore::open(repo.common_dir())
                     .ok()
                     .and_then(|ks| ks.journal().current_view().ok())
@@ -857,9 +858,11 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
                         Some(count)
                     })
                     .unwrap_or(0);
-                (heads, ws_n, conf_n)
+                let warns =
+                    crate::cmd::kinetic::colocated::collect_mirror_or_wildcard_push_warnings(repo);
+                (heads, ws_n, conf_n, warns)
             } else {
-                (0, 0, 0)
+                (0, 0, 0, Vec::new())
             };
             (
                 true,
@@ -870,9 +873,20 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
                 k_heads,
                 k_ws,
                 k_conf,
+                k_warns,
             )
         }
-        None => (false, "none".into(), "none", false, false, 0, 0, 0),
+        None => (
+            false,
+            "none".into(),
+            "none",
+            false,
+            false,
+            0,
+            0,
+            0,
+            Vec::new(),
+        ),
     };
 
     if json_mode {
@@ -906,7 +920,8 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
                     "enabled": kinetic_enabled,
                     "journal_heads": kinetic_heads,
                     "workspaces": kinetic_workspaces,
-                    "unresolved_conflicts": kinetic_conflicts
+                    "unresolved_conflicts": kinetic_conflicts,
+                    "warnings": kinetic_warnings
                 }
             }
         });
@@ -974,6 +989,9 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
             println!(
                 "    Kinetic mode:  enabled (journal_heads={kinetic_heads}, workspaces={kinetic_workspaces}, conflicts={kinetic_conflicts})"
             );
+            for w in &kinetic_warnings {
+                println!("    warning:       {w}");
+            }
         } else {
             println!("    Kinetic mode:  disabled (run `arks kinetic enable` to opt in)");
         }
