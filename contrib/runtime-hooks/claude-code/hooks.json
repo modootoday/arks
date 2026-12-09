@@ -1,5 +1,5 @@
 {
-  "description": "Claude Code PreToolUse and PostToolUse hooks for arks priority routing, gap tracking, and optional .arks/policy.toml enforcement (ARKS_HOOK_POLICY=enforce)",
+  "description": "Optional Claude Code PreToolUse and PostToolUse hooks for arks gap tracking, opt-in rewriting (ARKS_AUTO_REWRITE=1 or [agent] rewrite_git_reads = true), and optional .arks/policy.toml enforcement (ARKS_HOOK_POLICY=enforce)",
   "hooks": {
     "PreToolUse": [
       {

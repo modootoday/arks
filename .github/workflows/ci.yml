@@ -245,12 +245,20 @@ jobs:
               if skill_dir == "merge-order" and "#N" not in desc:
                   raise SystemExit(f"{skill_md}: parsed description missing '#N' (YAML # comment truncation?): {desc!r}")
 
-          # 2. Validate all 7 JSON manifests & AGY bundle files
+          # 2. Validate the 6 runtime-neutral JSON manifests & optional contrib/runtime-hooks/
+          for forbidden_legacy in (
+              Path("hooks.json"),
+              Path("hooks/hooks.json"),
+              Path("hooks/gemini-hooks.json"),
+              Path("scripts/arks-gap-hook.mjs"),
+          ):
+              if forbidden_legacy.exists():
+                  raise SystemExit(f"Default distribution must remain hook-free; unexpected legacy file: {forbidden_legacy}")
+
           manifest_paths = [
               Path("plugin.json"),
               Path("mcp.json"),
               Path("mcp_config.json"),
-              Path("hooks.json"),
               Path("gemini-extension.json"),
               Path(".claude-plugin/plugin.json"),
               Path(".claude-plugin/marketplace.json"),
@@ -262,6 +270,9 @@ jobs:
               raw = mp.read_text(encoding="utf-8")
               assert_no_hangul(mp, raw)
               manifests[mp.as_posix()] = json.loads(raw)
+
+          if "hooks" in manifests[".claude-plugin/plugin.json"]:
+              raise SystemExit(".claude-plugin/plugin.json must not register runtime hooks in default distribution")
 
           for key in ("plugin.json", ".claude-plugin/plugin.json", "gemini-extension.json"):
               if manifests[key].get("name") != "arks":
@@ -293,21 +304,31 @@ jobs:
               Path("assets/logo.svg"),
               Path("rules/AGENTS.md"),
               Path("agents/arks-kinetic-operator.md"),
-              Path("scripts/arks-gap-hook.mjs"),
+              Path("contrib/runtime-hooks/package.json"),
+              Path("contrib/runtime-hooks/README.md"),
+              Path("contrib/runtime-hooks/antigravity/hooks.json"),
+              Path("contrib/runtime-hooks/claude-code/hooks.json"),
+              Path("contrib/runtime-hooks/gemini-cli/hooks.json"),
+              Path("contrib/runtime-hooks/scripts/arks-gap-hook.mjs"),
           ]
-          hooks_raw = Path("hooks.json").read_text(encoding="utf-8")
-          for ref in re.findall(r"(?:\./)?scripts/[A-Za-z0-9._-]+", hooks_raw):
-              rel_paths.append(Path(ref))
 
           for rp in rel_paths:
               if not rp.exists():
                   raise SystemExit(f"Referenced relative path does not exist: {rp}")
 
+          agy_hooks = json.loads(Path("contrib/runtime-hooks/antigravity/hooks.json").read_text(encoding="utf-8"))
+          assert set(agy_hooks["arks-gap-tracker"].keys()) >= {"PreToolUse", "PostToolUse"}
+          cc_hooks = json.loads(Path("contrib/runtime-hooks/claude-code/hooks.json").read_text(encoding="utf-8"))
+          assert set(cc_hooks["hooks"].keys()) == {"PreToolUse", "PostToolUse"}
+          gem_hooks = json.loads(Path("contrib/runtime-hooks/gemini-cli/hooks.json").read_text(encoding="utf-8"))
+          assert set(gem_hooks["hooks"].keys()) == {"BeforeTool", "AfterTool"}
+
           for agy_file in [
               Path("assets/logo.svg"),
               Path("rules/AGENTS.md"),
               Path("agents/arks-kinetic-operator.md"),
-              Path("scripts/arks-gap-hook.mjs"),
+              Path("contrib/runtime-hooks/README.md"),
+              Path("contrib/runtime-hooks/scripts/arks-gap-hook.mjs"),
           ]:
               assert_no_hangul(agy_file, agy_file.read_text(encoding="utf-8"))
 

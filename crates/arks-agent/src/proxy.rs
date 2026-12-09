@@ -13,8 +13,8 @@ use crate::client::{
 };
 use crate::https;
 use crate::provider::{
-    config_model_for, default_model_for, effective_base_url, flag_value, load_config_map,
-    non_empty_env, resolve_api_key_for, resolve_provider_kind,
+    effective_base_url, flag_value, load_config_map, non_empty_env, resolve_api_key_for,
+    resolve_model_for, resolve_provider_kind,
 };
 
 /// CLI handler for `arks agent serve` and `arks agent bot`.
@@ -63,6 +63,13 @@ pub(crate) fn cmd_serve_bot(kind: &str, args: &[String]) -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    let default_model = match resolve_model_for(args, &map, &provider_id, false) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("arks agent {kind}: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let listener = match TcpListener::bind(addr) {
         Ok(l) => l,
         Err(e) => {
@@ -72,10 +79,6 @@ pub(crate) fn cmd_serve_bot(kind: &str, args: &[String]) -> ExitCode {
     };
     let _ = listener.set_nonblocking(false);
     let base = effective_base_url(&provider_id, flag_value(args, &["--base-url"]));
-    let default_model = flag_value(args, &["--model"])
-        .map(str::to_string)
-        .or_else(|| config_model_for(&map, &provider_id))
-        .unwrap_or_else(|| default_model_for(&provider_id).to_string());
     let api_key = resolve_api_key_for(&provider_id);
 
     eprintln!(

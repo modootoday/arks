@@ -1,0 +1,29 @@
+{
+  "description": "Optional Gemini CLI BeforeTool and AfterTool hooks for arks gap tracking and optional .arks/policy.toml enforcement (ARKS_HOOK_POLICY=enforce; advice/gap-logging only, no command rewrite)",
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/arks-gap-hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/arks-gap-hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
