@@ -274,6 +274,16 @@ pub struct LaneUndoOutcome {
     pub restored_lanes: Vec<String>,
 }
 
+/// Outcome of deleting a single-directory virtual lane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneDeleteOutcome {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_ref: Option<String>,
+    pub had_unintegrated_commits: bool,
+    pub op_id: String,
+}
+
 /// Callback to normalize/filter working-tree regular file bytes on checkin (`.gitattributes`
 /// EOL normalization, clean filters, `ident`, `working-tree-encoding`).
 pub type CheckinConvertFn<'a> = dyn Fn(
@@ -300,7 +310,7 @@ pub use ops::{
     absorb_into_lanes, apply_lane, assign_all_unassigned, assign_file, assign_file_with_converter,
     assign_hunk, assign_hunk_spec, assign_hunk_spec_with_converter, auto_attribute_unassigned,
     auto_attribute_unassigned_with_converter, commit_lane, commit_lane_with_hooks,
-    commit_lane_with_trailer, create_lane, lane_status, lane_status_with_converter,
+    commit_lane_with_trailer, create_lane, delete_lane_op, lane_status, lane_status_with_converter,
     list_lanes_filtered, preview_lane_commit_tree, preview_lane_commit_tree_with_converter,
     repair_lanes, unapply_lane, unassign, undo_lane_op,
 };
