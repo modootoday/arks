@@ -593,20 +593,15 @@ fn run_pre_push(
     updates: &[LocalPush],
     remote_refs: &[(String, Oid)],
 ) -> CliResult<()> {
-    let hook = crate::cmd::hooks::resolve_hooks_dir(repo).join("pre-push");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        match std::fs::metadata(&hook) {
-            Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {}
-            _ => return Ok(()),
-        }
-    }
-    #[cfg(not(unix))]
-    if !hook.is_file() {
+    let Some(hook) = crate::cmd::hooks::executable_hook_path(repo, "pre-push")? else {
         return Ok(());
-    }
-    let zero = "0".repeat(40);
+    };
+    let hex_len = updates
+        .iter()
+        .find_map(|u| u.new.as_ref().map(|o| o.to_hex().len()))
+        .or_else(|| remote_refs.first().map(|(_, o)| o.to_hex().len()))
+        .unwrap_or(40);
+    let zero = "0".repeat(hex_len);
     let mut stdin = String::new();
     for u in updates {
         let remote = remote_refs
@@ -620,11 +615,20 @@ fn run_pre_push(
         };
         stdin.push_str(&format!("{lref} {loid} {} {remote}\n", u.dst));
     }
-    let mut child = crate::cmd::hooks::hook_command(&hook)
-        .arg(name)
+    let mut cmd = crate::cmd::hooks::hook_command(&hook);
+    cmd.arg(name)
         .arg(url)
         .env("GIT_DIR", repo.git_dir())
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::piped());
+    match crate::util::work_tree(repo) {
+        Ok(wt) => {
+            cmd.current_dir(&wt).env("GIT_WORK_TREE", &wt);
+        }
+        Err(_) => {
+            cmd.current_dir(repo.git_dir());
+        }
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| CliError::Msg(format!("pre-push: {e}")))?;
     if let Some(mut s) = child.stdin.take() {
