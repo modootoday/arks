@@ -628,7 +628,7 @@ pub fn cli_result_to_exit(res: CliResult<()>) -> ExitCode {
             }
             ExitCode::from(code)
         }
-        Err(CliError::Msg(m)) => {
+        Err(CliError::NotFound(m)) | Err(CliError::Msg(m)) => {
             if !m.is_empty() {
                 eprintln!("error: {m}");
             }

@@ -12,6 +12,7 @@ mod ignore;
 
 pub use cache_miss::detect_secret;
 use cache_miss::*;
+pub use ignore::is_path_gitignored;
 pub(crate) use ignore::resolve_core_symlinks;
 use ignore::*;
 
@@ -234,6 +235,7 @@ pub fn snapshot_working_copy(
     let policy_fp = compute_snapshot_policy_fp(format, policy);
 
     let mut ignore_rules = load_initial_ignore_rules(repo, work_tree);
+    let registered_ws_rels = collect_registered_workspace_rels(repo, work_tree);
     let mut new_flat: BTreeMap<String, (TreeMode, Oid)> = BTreeMap::new();
     let mut new_blob_cache: BTreeMap<String, CachedBlobEntry> = BTreeMap::new();
     let mut oversized_skipped = Vec::new();
@@ -257,6 +259,7 @@ pub fn snapshot_working_copy(
             clock_jumped_back,
             policy_fp,
             policy,
+            registered_ws_rels: &registered_ws_rels,
             out: &mut new_flat,
             new_blob_cache: &mut new_blob_cache,
             oversized: &mut oversized_skipped,
@@ -961,11 +964,33 @@ struct WalkCtx<'a> {
     clock_jumped_back: bool,
     policy_fp: u64,
     policy: &'a SnapshotPolicy,
+    registered_ws_rels: &'a BTreeSet<String>,
     out: &'a mut BTreeMap<String, (TreeMode, Oid)>,
     new_blob_cache: &'a mut BTreeMap<String, CachedBlobEntry>,
     oversized: &'a mut Vec<OversizedFile>,
     secrets: &'a mut Vec<SecretFinding>,
     pending_misses: &'a mut Vec<CacheMissTask>,
+}
+
+fn collect_registered_workspace_rels(repo: &Repository, work_tree: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let wt_canon = fs::canonicalize(work_tree).unwrap_or_else(|_| work_tree.to_path_buf());
+    if let Ok(records) = crate::cow_ws::list_workspace_records(repo.common_dir()) {
+        for rec in records {
+            if let Some(ref raw_root) = rec.root_path {
+                let p = Path::new(raw_root);
+                let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                if let Ok(rel) = canon.strip_prefix(&wt_canon) {
+                    let s = rel.to_string_lossy().replace('\\', "/");
+                    let trimmed = s.trim_matches('/');
+                    if !trimmed.is_empty() {
+                        out.insert(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn walk_work_tree(
@@ -1002,6 +1027,9 @@ fn walk_work_tree(
         // NEVER recurse into a directory that has a `.git` entry or was a Gitlink in `prev_files`,
         // and NEVER look up submodule OIDs in the superproject ODB.
         if is_dir {
+            if ctx.registered_ws_rels.contains(&rel) {
+                continue;
+            }
             let is_prev_gitlink = matches!(ctx.prev_files.get(&rel), Some((TreeMode::Gitlink, _)));
             let has_dot_git = fs::symlink_metadata(full.join(".git")).is_ok();
             if is_prev_gitlink || has_dot_git {

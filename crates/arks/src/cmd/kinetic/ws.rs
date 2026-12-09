@@ -28,6 +28,8 @@ Usage: arks workspace <spawn|exec|list|remove|scan|mount|unmount|vfs-probe> [<ar
 
 Manage isolated parallel workspaces sharing one `.git` object store
 (also `arks kinetic workspace` / `arks kinetic ws`).
+Materialized tiers (`--cow`, `--physical`, `--colocate`) always register
+a stock-Git linked worktree (`colocated: true`, visible in `git worktree list`).
 
 Subcommands:
   spawn     <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--json]
@@ -37,7 +39,12 @@ Subcommands:
   scan      <id> [--dirty <dir1,dir2>] [--json]
   mount     <id> <mountpoint> [--backend auto|fuse|nfs] [--probe-only] [--json]
   unmount   <mountpoint> [--json]              (alias: umount)
-  vfs-probe [--json]";
+  vfs-probe [--json]
+
+Configuration:
+  `workspace.root` / `arks.workspace.root` (Git config) or `[workspace] root` (`.arks/policy.toml`)
+  sets the default parent directory when `--dir` is omitted; git-ignored paths inside
+  the main worktree containing no tracked files are allowed.";
 
 pub fn cmd_ws(args: &[String]) -> CliResult<()> {
     let Some(sub) = args.first().map(String::as_str) else {
@@ -54,7 +61,9 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
             if wants_help_flag(rest) {
                 println!(
                     "Usage: arks workspace spawn <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--json]\n\n\
-                     Spawn a new isolated workspace (auto-enables Kinetic mode if not already active; `--colocate` registers a stock-Git linked worktree)."
+                     Spawn a new isolated workspace (auto-enables Kinetic mode if not already active).\n\
+                     `--cow`, `--physical`, and `--colocate` always register a stock-Git linked worktree (`colocated: true`, visible in `git worktree list`).\n\
+                     When `--dir` is omitted, resolves `workspace.root` / `arks.workspace.root` -> `[workspace] root` in `.arks/policy.toml` -> sibling `.arks-workspaces`; `--dir` inside the main worktree is permitted when git-ignored with no tracked files."
                 );
                 return Ok(());
             }
@@ -268,9 +277,19 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
             "workspace `{ws_id}` already exists; remove it first (`arks ws remove {ws_id}`) or choose a different workspace id"
         )));
     }
-    if let Some(ref dir) = dir_override {
-        colocated::validate_external_workspace_dir(&repo, dir)?;
-    }
+    let resolved_target_dir = if matches!(tier, WorkspaceTier::Cow | WorkspaceTier::Physical) {
+        let dir = match dir_override.clone() {
+            Some(d) => d,
+            None => colocated::resolve_default_workspace_dir(&repo, &ws_id)?,
+        };
+        colocated::validate_external_workspace_dir(&repo, &dir)?;
+        Some(dir)
+    } else {
+        if let Some(ref dir) = dir_override {
+            colocated::validate_external_workspace_dir(&repo, dir)?;
+        }
+        None
+    };
 
     let cur_ws = colocated::workspace_id_for_repo(&repo);
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
@@ -312,7 +331,7 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
                 None => None,
             };
 
-            let target_dir = dir_override.unwrap_or_else(|| {
+            let target_dir = resolved_target_dir.unwrap_or_else(|| {
                 colocated::default_external_workspace_root(&repo, &format!("wt-{ws_id}"))
             });
             colocated::validate_external_workspace_dir(&repo, &target_dir)?;
@@ -810,6 +829,18 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
     colocated::validate_workspace_id(&ws_id)?;
     let repo = open_repo()?;
     let cur_ws = colocated::workspace_id_for_repo(&repo);
+    let has_record = load_workspace_record(repo.common_dir(), &ws_id).is_ok();
+    let has_admin = colocated::linked_worktree_admin_dir(&repo, &ws_id).exists();
+    let has_view = KineticStore::open_readonly(repo.common_dir())
+        .ok()
+        .flatten()
+        .and_then(|ks| ks.journal().current_view().ok())
+        .is_some_and(|(_, v)| v.workspaces.contains_key(&ws_id));
+    if !has_record && !has_admin && !has_view {
+        return Err(CliError::NotFound(format!(
+            "workspace `{ws_id}` not found"
+        )));
+    }
     colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;
     remove_workspace_record(repo.common_dir(), &ws_id, !keep_files)
         .map_err(|e| CliError::Msg(e.to_string()))?;
