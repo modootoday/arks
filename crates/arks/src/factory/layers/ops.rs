@@ -658,5 +658,29 @@ impl CommandLayer for OpsLayer {
             },
             |_ctx, args| cli_result_to_exit_with_json(args, true, cmd::cmd_policy(args)),
         ));
+        builder.register_command(FnCommand::new(
+            CommandMeta {
+                name: "land",
+                aliases: &[],
+                layer: LayerId::Ops,
+                domain: CommandDomain::Ops,
+                tier: CommandTier::Core,
+                personalities: ARKS_ONLY,
+                umbrella_subcommand: false,
+                canonical_path: "arks land",
+                json_support: false,
+                help_mode: HelpMode::Delegated,
+                preserve_short_h: false,
+                subcommands: &[],
+                flags: HELP_FLAGS,
+                completion_flags: &[],
+                subcommand_tree: &[],
+                strict_flags: false,
+                summary: "Run configured trunk.land_command with ARKS_LAND=1",
+                arks_summary: None,
+                show_in_top_help: false,
+            },
+            |_ctx, args| cli_result_to_exit(cmd::cmd_land(args)),
+        ));
     }
 }

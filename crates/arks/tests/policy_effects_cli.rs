@@ -928,3 +928,349 @@ fn issue_787_measured_mutations_match_help_json_and_explain_effects() {
         "git fsck oracle must pass after draft"
     );
 }
+
+#[test]
+fn issue_789_policy_subcommands_scopes_override_lander_and_worktree() {
+    fn run_arks_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(arks_bin());
+        cmd.args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Policy Test")
+            .env("GIT_AUTHOR_EMAIL", "policy@example.com")
+            .env("GIT_COMMITTER_NAME", "Policy Test")
+            .env("GIT_COMMITTER_EMAIL", "policy@example.com");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn arks")
+    }
+
+    fn policy_check(cwd: &Path, target: &[&str], envs: &[(&str, &str)]) -> (bool, Value) {
+        let mut argv = vec!["policy", "check", "--json", "--"];
+        argv.extend_from_slice(target);
+        let out = run_arks_env(cwd, &argv, envs);
+        let parsed: Value = serde_json::from_slice(&out.stdout).expect("valid policy check json");
+        (out.status.success(), parsed)
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Gaps 1, 2, 3: init --kinetic bypass, subcommand allow/deny, and classic-repo ws spawn refusal
+    let repo1 = tmp.path().join("gaps123");
+    fs::create_dir_all(&repo1).unwrap();
+    init_repo(&repo1);
+    fs::create_dir_all(repo1.join(".arks")).unwrap();
+    fs::write(
+        repo1.join(".arks/policy.toml"),
+        r#"
+[kinetic]
+allow = ["kinetic status", "ws spawn"]
+deny = ["kinetic enable", "kinetic disable"]
+"#,
+    )
+    .unwrap();
+
+    // Gap 1: `init --kinetic` and `init-db --kinetic` are checked as `kinetic enable`
+    for init_bin in ["init", "init-db"] {
+        let (ok, chk) = policy_check(&repo1, &[init_bin, "--kinetic", "sub"], &[]);
+        assert!(!ok, "{init_bin} --kinetic must be denied: {chk}");
+        assert_eq!(chk["explained"]["kinetic_verb"], "kinetic enable");
+        assert_eq!(chk["violations"][0]["key"], "kinetic.deny");
+    }
+    let init_real = run_arks_env(&repo1, &["init", "--kinetic", "sub"], &[]);
+    assert!(!init_real.status.success());
+    assert!(!repo1.join("sub/.git/arks/kinetic").exists());
+
+    // Gap 2: subcommand granularity (`kinetic status` allowed, `kinetic enable|disable` denied, `ws remove` denied)
+    assert!(policy_check(&repo1, &["kinetic", "status"], &[]).0);
+    let (_, chk_dis) = policy_check(&repo1, &["kinetic", "disable"], &[]);
+    assert_eq!(chk_dis["violations"][0]["key"], "kinetic.deny");
+    let (_, chk_ws_rm) = policy_check(&repo1, &["ws", "remove", "w1"], &[]);
+    assert_eq!(chk_ws_rm["violations"][0]["key"], "kinetic.allow");
+
+    // Gap 3: on a classic repo without Kinetic, `ws spawn` & `sandbox fork` fail closed with `kinetic.deny`
+    let (_, chk_ws_spawn) = policy_check(&repo1, &["ws", "spawn", "w1", "--cow"], &[]);
+    assert_eq!(chk_ws_spawn["allowed"], false);
+    assert_eq!(chk_ws_spawn["violations"][0]["key"], "kinetic.deny");
+    let outside_ws = tmp.path().join("denied-ws-w1");
+    let ws_real = run_arks_env(
+        &repo1,
+        &[
+            "ws",
+            "spawn",
+            "w1",
+            "--cow",
+            "--dir",
+            outside_ws.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!ws_real.status.success());
+    assert!(!repo1.join(".git/arks/kinetic").exists());
+    let sbx_real = run_arks_env(&repo1, &["sandbox", "fork", "--count", "1"], &[]);
+    assert!(!sbx_real.status.success());
+    assert!(!repo1.join(".git/arks/kinetic").exists());
+
+    // Gap 5 (part A): non-TTY ARKS_POLICY_OVERRIDE is refused without `[override] allow_non_tty = true`
+    let refused_ovr = run_arks_env(
+        &repo1,
+        &["kinetic", "enable"],
+        &[("ARKS_POLICY_OVERRIDE", "agent attempt")],
+    );
+    assert!(!refused_ovr.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused_ovr.stderr).contains("interactive TTY"),
+        "expected non-TTY refusal, stderr: {}",
+        String::from_utf8_lossy(&refused_ovr.stderr)
+    );
+    assert!(!repo1.join(".git/arks/kinetic").exists());
+
+    // Gap 5 (part B): with `[override] allow_non_tty = true`, override works and is audited in JSONL + `op log`
+    fs::write(
+        repo1.join(".arks/policy.toml"),
+        r#"
+[kinetic]
+allow = ["kinetic status", "ws spawn"]
+deny = ["kinetic enable", "kinetic disable"]
+[override]
+enabled = true
+allow_non_tty = true
+"#,
+    )
+    .unwrap();
+    let granted_ovr = run_arks_env(
+        &repo1,
+        &["kinetic", "enable"],
+        &[("ARKS_POLICY_OVERRIDE", "ops bootstrap")],
+    );
+    assert!(
+        granted_ovr.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&granted_ovr.stderr)
+    );
+    let jsonl = fs::read_to_string(repo1.join(".git/arks/policy-overrides.jsonl"))
+        .expect("override jsonl audit file");
+    assert!(jsonl.contains("ops bootstrap"), "{jsonl}");
+    let oplog = run_arks_env(&repo1, &["op", "log", "--json"], &[]);
+    assert!(oplog.status.success());
+    let oplog_txt = String::from_utf8_lossy(&oplog.stdout);
+    assert!(oplog_txt.contains("ops bootstrap"), "{oplog_txt}");
+
+    // Gap 4: checkout-scoped `[kinetic.main_checkout]` vs `[kinetic.workspace]`
+    let repo_scope = tmp.path().join("scopes");
+    let scope_ws = tmp.path().join("scopes-ws-w1");
+    fs::create_dir_all(&repo_scope).unwrap();
+    init_repo(&repo_scope);
+    fs::create_dir_all(repo_scope.join(".arks")).unwrap();
+    fs::write(
+        repo_scope.join(".arks/policy.toml"),
+        r#"
+[kinetic.main_checkout]
+deny = ["draft", "absorb", "undo"]
+
+[kinetic.workspace]
+allow = ["draft", "absorb", "undo", "lane", "lease"]
+"#,
+    )
+    .unwrap();
+    assert!(
+        run_arks(&repo_scope, &["add", ".arks/policy.toml"])
+            .status
+            .success()
+    );
+    assert!(
+        run_arks(&repo_scope, &["commit", "-q", "-m", "add scope policy"])
+            .status
+            .success()
+    );
+    assert!(
+        run_arks(&repo_scope, &["kinetic", "enable"])
+            .status
+            .success()
+    );
+    assert!(
+        run_arks_env(
+            &repo_scope,
+            &[
+                "ws",
+                "spawn",
+                "w1",
+                "--cow",
+                "--dir",
+                scope_ws.to_str().unwrap()
+            ],
+            &[],
+        )
+        .status
+        .success()
+    );
+    let draft_main_denied = run_arks(&repo_scope, &["draft", "-m", "main wip"]);
+    assert!(!draft_main_denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&draft_main_denied.stderr).contains("kinetic.main_checkout.deny"),
+        "{}",
+        String::from_utf8_lossy(&draft_main_denied.stderr)
+    );
+    let draft_ws_ok = run_arks(&scope_ws, &["draft", "-m", "ws wip"]);
+    assert!(
+        draft_ws_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&draft_ws_ok.stderr)
+    );
+    let swarm_ws_denied = run_arks(&scope_ws, &["swarm", "integrate", "--onto", "main"]);
+    assert!(!swarm_ws_denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&swarm_ws_denied.stderr).contains("kinetic.workspace.allow"),
+        "{}",
+        String::from_utf8_lossy(&swarm_ws_denied.stderr)
+    );
+
+    // Gap 6: `trunk.mode = "lander"` exemption under `ARKS_LAND=1` + `arks land`
+    let repo_land = tmp.path().join("lander");
+    let remote_land = tmp.path().join("lander-remote.git");
+    fs::create_dir_all(&repo_land).unwrap();
+    fs::create_dir_all(&remote_land).unwrap();
+    assert!(
+        run_arks(&remote_land, &["init", "--bare", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    init_repo(&repo_land);
+    let remote_s = remote_land.to_string_lossy().replace('\\', "/");
+    assert!(
+        run_arks(&repo_land, &["remote", "add", "origin", &remote_s])
+            .status
+            .success()
+    );
+    assert!(
+        run_arks(&repo_land, &["push", "-u", "origin", "main"])
+            .status
+            .success()
+    );
+    fs::create_dir_all(repo_land.join(".arks")).unwrap();
+    fs::write(
+        repo_land.join(".arks/policy.toml"),
+        r#"
+[trunk]
+branch = "main"
+mode = "lander"
+land_command = "arks push origin main"
+
+[refs]
+protected = ["main"]
+forbid_force = true
+"#,
+    )
+    .unwrap();
+    assert!(
+        run_arks(&repo_land, &["add", ".arks/policy.toml"])
+            .status
+            .success()
+    );
+    assert!(
+        run_arks(&repo_land, &["commit", "-q", "-m", "add policy"])
+            .status
+            .success()
+    );
+
+    assert!(
+        !run_arks(&repo_land, &["push", "origin", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        !run_arks_env(
+            &repo_land,
+            &["push", "--force", "origin", "main"],
+            &[("ARKS_LAND", "1")],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !run_arks_env(
+            &repo_land,
+            &["push", "origin", "HEAD:refs/heads/feat"],
+            &[("ARKS_LAND", "1")],
+        )
+        .status
+        .success()
+    );
+    let land_ok = run_arks(&repo_land, &["land"]);
+    assert!(
+        land_ok.status.success(),
+        "arks land failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&land_ok.stdout),
+        String::from_utf8_lossy(&land_ok.stderr)
+    );
+
+    // Gap 7: `[worktree]` forbid_discard, forbid_stage_all, and forbid_no_verify
+    let repo_wt = tmp.path().join("wt-guards");
+    fs::create_dir_all(&repo_wt).unwrap();
+    init_repo(&repo_wt);
+    fs::create_dir_all(repo_wt.join(".arks")).unwrap();
+    fs::write(
+        repo_wt.join(".arks/policy.toml"),
+        r#"
+[worktree]
+forbid_discard = true
+forbid_stage_all = true
+forbid_no_verify = true
+"#,
+    )
+    .unwrap();
+
+    for (args, expected_key) in [
+        (&["reset", "--hard", "HEAD"][..], "worktree.forbid_discard"),
+        (
+            &["checkout", "--", "README.md"][..],
+            "worktree.forbid_discard",
+        ),
+        (&["restore", "README.md"][..], "worktree.forbid_discard"),
+        (&["clean", "-fd"][..], "worktree.forbid_discard"),
+        (&["stash"][..], "worktree.forbid_discard"),
+        (&["add", "-A"][..], "worktree.forbid_stage_all"),
+        (&["add", "."][..], "worktree.forbid_stage_all"),
+        (&["commit", "-am", "msg"][..], "worktree.forbid_stage_all"),
+        (
+            &["commit", "--no-verify", "-m", "msg"][..],
+            "worktree.forbid_no_verify",
+        ),
+        (&["commit", "-nm", "msg"][..], "worktree.forbid_no_verify"),
+        (
+            &["push", "--no-verify", "origin", "main"][..],
+            "worktree.forbid_no_verify",
+        ),
+    ] {
+        let (ok, chk) = policy_check(&repo_wt, args, &[]);
+        assert!(!ok, "expected {args:?} to be denied: {chk}");
+        assert!(
+            chk["violations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["key"] == expected_key),
+            "expected key {expected_key} for {args:?}: {chk}"
+        );
+    }
+
+    for allowed_args in [
+        &["stash", "list"][..],
+        &["restore", "--staged", "README.md"][..],
+        &["add", "README.md"][..],
+        &["push", "-n", "origin", "main"][..],
+    ] {
+        let (ok, chk) = policy_check(&repo_wt, allowed_args, &[]);
+        assert!(ok, "expected {allowed_args:?} to be allowed: {chk}");
+    }
+
+    // Real command execution also fails closed on destructive working-tree commands.
+    fs::write(repo_wt.join("README.md"), "dirty edit\n").unwrap();
+    let reset_real = run_arks(&repo_wt, &["reset", "--hard", "HEAD"]);
+    assert!(!reset_real.status.success());
+    assert_eq!(
+        fs::read_to_string(repo_wt.join("README.md")).unwrap(),
+        "dirty edit\n"
+    );
+}
