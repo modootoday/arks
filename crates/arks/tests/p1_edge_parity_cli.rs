@@ -449,3 +449,68 @@ fn stash_push_keep_index_then_stash_branch_succeeds() {
     assert_eq!(branch, "from-stash");
     ok_stdout(dir, &["fsck", "--full"]);
 }
+
+#[test]
+fn issue_800_status_ignores_concurrent_external_index_lock() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    ok_stdout(dir, &["init", "-b", "main"]);
+    ok_stdout(dir, &["config", "user.name", "Tester"]);
+    ok_stdout(dir, &["config", "user.email", "tester@example.com"]);
+
+    fs::create_dir_all(dir.join("a")).unwrap();
+    for i in 0..30 {
+        fs::write(dir.join(format!("a/f{i}.txt")), format!("{i}\n")).unwrap();
+    }
+    ok_stdout(dir, &["add", "."]);
+    ok_stdout(dir, &["commit", "-m", "init"]);
+
+    // 1. Direct deterministic reproduction: external `index.lock` held while `arks status` runs.
+    let lock_path = dir.join(".git/index.lock");
+    fs::write(&lock_path, b"999999\n").unwrap();
+    let with_lock = run_arks(dir, &["status", "--porcelain"]);
+    assert!(
+        with_lock.status.success(),
+        "arks status must succeed when external index.lock is held; stderr={}",
+        String::from_utf8_lossy(&with_lock.stderr)
+    );
+    fs::remove_file(&lock_path).ok();
+
+    // 2. Race test: background writer continuously toggles `.git/index.lock` while `arks status`
+    // runs in a tight loop, reproducing concurrent `git commit` / `arks commit` index writes.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let bg_lock = lock_path.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let _ = fs::write(&bg_lock, b"concurrent\n");
+            std::thread::sleep(Duration::from_millis(2));
+            let _ = fs::remove_file(&bg_lock);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = fs::remove_file(&bg_lock);
+    });
+
+    for i in 0..40 {
+        let out = run_arks(dir, &["status", "--porcelain"]);
+        assert!(
+            out.status.success(),
+            "run #{i}: arks status failed under concurrent external index.lock:\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+
+    // 3. When no writer exists, `arks status` must never leave `.git/index.lock` behind.
+    assert!(!lock_path.exists());
+    let clean = run_arks(dir, &["status"]);
+    assert!(clean.status.success());
+    assert!(!lock_path.exists());
+}

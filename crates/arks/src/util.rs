@@ -130,7 +130,18 @@ pub fn read_index_raw(repo: &Repository) -> CliResult<Index> {
             extensions: Vec::new(),
         });
     }
-    Ok(Index::read_path(&path, repo.oid_kind())?)
+    let kind = repo.oid_kind();
+    let mut attempt = 0u8;
+    loop {
+        match Index::read_path(&path, kind) {
+            Ok(idx) => return Ok(idx),
+            Err(arks_index::IndexError::Io(_)) if attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 fn decode_tree_entries(
