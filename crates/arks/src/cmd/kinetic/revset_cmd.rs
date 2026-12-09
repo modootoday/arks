@@ -1,12 +1,11 @@
 //! `arks revset <expr> [--json]`: evaluate declarative Kinetic Revsets over `K-DAG` & `K-Store`.
 
 use crate::cmd::kinetic::{
-    build_revset_ctx, commit_subject, emit_kinetic_disabled_notice, load_view_and_dag,
-    open_kinetic_if_enabled, wants_help_flag,
+    build_revset_ctx, commit_subject, emit_kinetic_disabled_notice,
+    evaluate_revset_with_git_fallback, load_view_and_dag, open_kinetic_if_enabled, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_object::Commit;
-use arks_revset::evaluate;
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -37,7 +36,7 @@ pub fn cmd_revset(args: &[String]) -> CliResult<()> {
     };
     let (_heads, view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
-    let oids = evaluate(expr, &ctx).map_err(|e| CliError::Msg(e.to_string()))?;
+    let oids = evaluate_revset_with_git_fallback(expr, &repo, &ctx)?;
 
     let mut rows = Vec::with_capacity(oids.len());
     for oid in oids {

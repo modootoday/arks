@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use crate::cmd::kinetic::{
-    build_revset_ctx, colocated, commit_subject, load_view_and_dag_readonly,
+    build_revset_ctx, colocated, commit_subject, evaluate_revset_with_git_fallback,
+    load_view_and_dag_readonly,
 };
 use crate::cmd::mcp::{
     McpContext, ToolError, collect_repo_files, count_kinetic_conflicts, decode_uri_rel_path,
@@ -13,7 +14,7 @@ use crate::cmd::mcp::{
 };
 use crate::cmd::status_report::{self, Untracked};
 use crate::cmd::unified_diff::{StatChange, stat_change, write_file_patch_ctx};
-use arks_kinetic::{KineticStore, is_kinetic_enabled};
+use arks_kinetic::{KineticStore, is_kinetic_enabled, lane_status, list_lanes};
 use arks_lease::{IntentLeaseStore, validate_rel_prefix};
 use arks_object::Commit;
 use arks_oid::Oid;
@@ -166,7 +167,10 @@ fn dispatch_request(
             }),
         ),
         "notifications/initialized" | "initialized" | "ping" => JsonRpcResponse::ok(id, json!({})),
-        "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tool_definitions() })),
+        "tools/list" => JsonRpcResponse::ok(
+            id,
+            json!({ "tools": tool_definitions_for_mode(ctx.allow_write) }),
+        ),
         "tools/call" => handle_tools_call(id, params, ctx),
         "resources/list" => match list_resources(ctx) {
             Ok(res) => JsonRpcResponse::ok(id, res),
@@ -429,7 +433,8 @@ pub(crate) fn query_smartlog(
         } else {
             "trunk() | mutable() | @"
         });
-        let oids = evaluate(expr, &rctx).map_err(exec_err)?;
+        let oids = evaluate_revset_with_git_fallback(expr, &repo, &rctx)
+            .map_err(|e| ToolError::Exec(e.to_string()))?;
         let wc_hex = colocated::current_wc_oid_for_repo(&repo, &view).map(|o| o.to_hex());
         let mut entries = Vec::with_capacity(oids.len().min(limit));
         for oid in oids.into_iter().take(limit) {
@@ -528,7 +533,8 @@ pub(crate) fn query_revset(ctx: &McpContext, expr: &str) -> Result<Value, ToolEr
     };
     let (_, view, dag) = load_view_and_dag_readonly(&repo, &kstore).map_err(exec_err)?;
     let rctx = build_revset_ctx(&repo, &kstore, &dag, &view);
-    let oids = evaluate(expr, &rctx).map_err(exec_err)?;
+    let oids = evaluate_revset_with_git_fallback(expr, &repo, &rctx)
+        .map_err(|e| ToolError::Exec(e.to_string()))?;
     let mut matches = Vec::with_capacity(oids.len());
     for oid in oids {
         let env = kstore
@@ -682,6 +688,68 @@ pub(crate) fn query_lease_check(
     }))
 }
 
+pub(crate) fn query_lane_list(ctx: &McpContext) -> Result<Value, ToolError> {
+    let repo = open_repo_at(&ctx.repo_path)?;
+    let kinetic_enabled = is_kinetic_enabled(repo.common_dir());
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let head_oid = repo.head_oid().ok().map(|o| o.to_hex());
+    let lanes = if kinetic_enabled {
+        list_lanes(repo.common_dir()).map_err(exec_err)?
+    } else {
+        Vec::new()
+    };
+    Ok(json!({
+        "ok": true,
+        "kinetic_enabled": kinetic_enabled,
+        "workspace_id": ws_id,
+        "head_oid": head_oid,
+        "count": lanes.len(),
+        "lanes": lanes,
+    }))
+}
+
+pub(crate) fn query_lane_status(ctx: &McpContext, lane: Option<&str>) -> Result<Value, ToolError> {
+    let mut repo = open_repo_at(&ctx.repo_path)?;
+    let kinetic_enabled = is_kinetic_enabled(repo.common_dir());
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let head_oid = repo.head_oid().ok().map(|o| o.to_hex());
+    if !kinetic_enabled {
+        return Ok(json!({
+            "ok": true,
+            "kinetic_enabled": false,
+            "workspace_id": ws_id,
+            "head_oid": head_oid,
+            "lanes": [],
+            "unassigned_files": [],
+            "unassigned_hunks": [],
+            "conflicts": [],
+            "gitlink_changes": [],
+        }));
+    }
+    let wt = repo_work_tree(&repo)?;
+    let report = lane_status(&mut repo, &wt, lane).map_err(exec_err)?;
+    let lanes = if let Some(target) = lane {
+        report
+            .lanes
+            .into_iter()
+            .filter(|entry| entry.lane.name == target)
+            .collect()
+    } else {
+        report.lanes
+    };
+    Ok(json!({
+        "ok": true,
+        "kinetic_enabled": true,
+        "workspace_id": ws_id,
+        "head_oid": head_oid,
+        "lanes": lanes,
+        "unassigned_files": report.unassigned_files,
+        "unassigned_hunks": report.unassigned_hunks,
+        "conflicts": report.conflicts,
+        "gitlink_changes": report.gitlink_changes,
+    }))
+}
+
 const TOOL_SPECS: &[&str] = &[
     "arks_status|ro|Return repository/Kinetic status, HEAD, changes, conflicts, and leases.||",
     "arks_smartlog|ro|Return Kinetic DAG or commit graph entries.|revset:string,all:boolean,limit:integer|",
@@ -689,6 +757,8 @@ const TOOL_SPECS: &[&str] = &[
     "arks_diff|ro|Compute unified diff and summary between HEAD/`from` and working tree/`to`.|from:string,to:string,path:string,context:integer|",
     "arks_conflict_list|ro|List active Kinetic algebraic and classic index conflicts.||",
     "arks_lease_check|ro|Check scoped intent lease conflicts for paths or a ChangeUid.|holder:string,paths:str_arr,path:string,change:string|",
+    "arks_lane_list|ro|List Kinetic virtual lanes with applied worktree, base/head OIDs, ChangeUid, bookmarks, and owned paths.||",
+    "arks_lane_status|ro|Inspect Kinetic virtual lane status including owned files/hunks, unassigned changes, conflicts, and HEAD.|lane:string|",
     "arks_draft|rw|Create a Kinetic draft revision with a stable ChangeUid (requires --allow-write).|message:string,base:string,intent:string,task:string,actor:string|",
     "arks_amend|rw|Amend the current `@` Kinetic change and restack descendants (requires --allow-write).|message:string,actor:string|",
     "arks_conflict_resolve|rw|Resolve conflicted path(s) via confined `content` or `side` (requires --allow-write).|path:string,content:string,side:side,rev:string,message:string|",
@@ -698,8 +768,14 @@ const TOOL_SPECS: &[&str] = &[
     "arks_lease_release|rw|Release an active scoped intent lease (requires --allow-write).|resource_id:string,path:string,change:string,holder:string|holder",
 ];
 
-/// Complete MCP tool catalog with JSON Schema `inputSchema` and `annotations.readOnlyHint`.
+/// Complete MCP tool catalog (all read and write tools).
+#[allow(dead_code)]
 pub fn tool_definitions() -> Value {
+    tool_definitions_for_mode(true)
+}
+
+/// MCP tool catalog filtered to read-only tools when `allow_write` is `false`.
+pub fn tool_definitions_for_mode(allow_write: bool) -> Value {
     Value::Array(
         TOOL_SPECS
             .iter()
@@ -712,6 +788,9 @@ pub fn tool_definitions() -> Value {
                     parts.next()?,
                     parts.next()?,
                 );
+                if !allow_write && mode != "ro" {
+                    return None;
+                }
                 let mut props = Map::new();
                 for spec in fields.split(',').filter(|s| !s.is_empty()) {
                     if let Some((k, ty)) = spec.split_once(':') {

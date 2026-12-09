@@ -792,3 +792,132 @@ fn e2e_git_and_gh_personalities_reject_lane_and_bookmark() {
         );
     }
 }
+
+#[test]
+fn issue_871_kinetic_commands_accept_git_revision_syntax() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    assert_ok(&run_arks(root, &["init", "-b", "main"], &[]), "init");
+    fs::write(root.join("a.txt"), "one\n").unwrap();
+    assert_ok(&run_arks(root, &["add", "a.txt"], &[]), "add 1");
+    assert_ok(&run_arks(root, &["commit", "-m", "first"], &[]), "commit 1");
+    let c1 = assert_ok(&run_arks(root, &["rev-parse", "HEAD"], &[]), "rev-parse c1")
+        .trim()
+        .to_string();
+
+    fs::write(root.join("a.txt"), "two\n").unwrap();
+    assert_ok(&run_arks(root, &["add", "a.txt"], &[]), "add 2");
+    assert_ok(
+        &run_arks(root, &["commit", "-m", "second"], &[]),
+        "commit 2",
+    );
+    let c2 = assert_ok(&run_arks(root, &["rev-parse", "HEAD"], &[]), "rev-parse c2")
+        .trim()
+        .to_string();
+
+    assert_ok(
+        &run_arks(root, &["kinetic", "enable"], &[]),
+        "kinetic enable",
+    );
+
+    // 1. `arks revset` accepts Git revision syntax: `HEAD~1`, `main~1`, `HEAD^`, `HEAD@{0}`.
+    for (expr, expected) in [
+        ("HEAD~1", &c1),
+        ("main~1", &c1),
+        ("HEAD^", &c1),
+        ("HEAD@{0}", &c2),
+    ] {
+        let out = assert_ok(
+            &run_arks(root, &["revset", expr, "--json"], &[]),
+            &format!("revset {expr}"),
+        );
+        let rows: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(rows[0]["commit_oid"], expected.as_str(), "expr={expr}");
+    }
+
+    // 2. `arks sl -r HEAD~1` succeeds cleanly.
+    let sl_out = assert_ok(
+        &run_arks(root, &["sl", "-r", "HEAD~1", "--json"], &[]),
+        "sl -r HEAD~1",
+    );
+    assert!(sl_out.contains(&c1), "sl missing {c1}: {sl_out}");
+
+    // 3. `lane create --from HEAD~1` resolves to c1 instead of building `refs/heads/HEAD~1`.
+    let lane_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            root,
+            &[
+                "lane",
+                "create",
+                "lx",
+                "--from",
+                "HEAD~1",
+                "--no-apply",
+                "--json",
+            ],
+            &[],
+        ),
+        "lane create --from HEAD~1",
+    ))
+    .unwrap();
+    assert_eq!(lane_json["base_commit_oid"], c1);
+
+    // 4. `sandbox fork --from HEAD~1` & `ws spawn --from HEAD~1` accept `HEAD~1`.
+    assert_ok(
+        &run_arks(
+            root,
+            &["sandbox", "fork", "--count", "1", "--from", "HEAD~1"],
+            &[],
+        ),
+        "sandbox fork --from HEAD~1",
+    );
+    assert_ok(
+        &run_arks(
+            root,
+            &["ws", "spawn", "wq", "--in-memory", "--from", "HEAD~1"],
+            &[],
+        ),
+        "ws spawn --from HEAD~1",
+    );
+
+    // 5. `bookmark move bk --to HEAD~1` and `swarm integrate HEAD@{0} --onto main`.
+    assert_ok(
+        &run_arks(root, &["bookmark", "create", "bk"], &[]),
+        "bookmark create",
+    );
+    assert_ok(
+        &run_arks(
+            root,
+            &[
+                "bookmark",
+                "move",
+                "bk",
+                "--to",
+                "HEAD~1",
+                "--allow-backwards",
+            ],
+            &[],
+        ),
+        "bookmark move --to HEAD~1",
+    );
+    let sw = assert_ok(
+        &run_arks(
+            root,
+            &["swarm", "integrate", "HEAD@{0}", "--onto", "main", "--json"],
+            &[],
+        ),
+        "swarm integrate HEAD@{0}",
+    );
+    let sw_json: serde_json::Value = serde_json::from_str(&sw).unwrap();
+    assert_eq!(sw_json["ok"], true);
+
+    // 6. Invalid revision error explains both Git and revset syntax.
+    let bad = run_arks(root, &["revset", "HEAD~999"], &[]);
+    assert!(!bad.status.success());
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_err.contains("@-") && bad_err.contains("HEAD~1"),
+        "expected syntax hint, got: {bad_err}"
+    );
+}

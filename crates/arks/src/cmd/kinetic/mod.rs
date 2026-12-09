@@ -606,7 +606,42 @@ pub fn build_revset_ctx<'a>(
     ctx
 }
 
-/// Resolve a revset expression expecting exactly one commit OID.
+/// Evaluate a Kinetic revset expression, falling back to classic Git revision syntax
+/// (`HEAD~1`, `main~1`, `HEAD^`, `HEAD@{0}`) when revset parsing/lookup fails.
+pub fn evaluate_revset_with_git_fallback(
+    expr: &str,
+    repo: &Repository,
+    ctx: &RevsetContext<'_>,
+) -> CliResult<Vec<Oid>> {
+    match evaluate(expr, ctx) {
+        Ok(oids) => Ok(oids),
+        Err(orig_err) => {
+            let trimmed = expr.trim();
+            if !trimmed.is_empty()
+                && let Ok(oid) = crate::cmd::shared::resolve_rev(repo, trimmed)
+            {
+                let commit_oid = if let Ok(raw) = repo.get_object(&oid)
+                    && raw.kind == ObjectKind::Tag
+                {
+                    crate::cmd::shared::resolve_rev(repo, &format!("{trimmed}^{{commit}}"))
+                        .unwrap_or(oid)
+                } else {
+                    oid
+                };
+                if let Ok(raw) = repo.get_object(&commit_oid)
+                    && raw.kind == ObjectKind::Commit
+                {
+                    return Ok(vec![commit_oid]);
+                }
+            }
+            Err(CliError::Msg(format!(
+                "{orig_err} (hint: Git revision syntax such as `HEAD~1`, `HEAD^`, `HEAD@{{0}}` or Kinetic revsets such as `@-`, `x-` are supported; revset `~` denotes set difference)"
+            )))
+        }
+    }
+}
+
+/// Resolve a revset expression or Git revision expecting exactly one commit OID.
 pub fn resolve_single_rev(
     expr: &str,
     repo: &Repository,
@@ -615,7 +650,7 @@ pub fn resolve_single_rev(
     view: &RepoView,
 ) -> CliResult<Oid> {
     let ctx = build_revset_ctx(repo, kstore, dag, view);
-    let matches = evaluate(expr, &ctx).map_err(|e| CliError::Msg(e.to_string()))?;
+    let matches = evaluate_revset_with_git_fallback(expr, repo, &ctx)?;
     match matches.len() {
         0 => Err(CliError::Msg(format!(
             "revset `{expr}` matched 0 revisions"
