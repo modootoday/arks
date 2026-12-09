@@ -1064,7 +1064,7 @@ fn peel_hex_to_commit_hex(repo: &Repository, oid_hex: &str) -> Option<String> {
     peel_to_commit_oid(repo, &oid).map(|c| c.to_hex())
 }
 
-fn peel_to_commit_oid(repo: &Repository, start: &Oid) -> Option<Oid> {
+pub(crate) fn peel_to_commit_oid(repo: &Repository, start: &Oid) -> Option<Oid> {
     let mut cur = *start;
     for _ in 0..16 {
         let raw = repo.get_object(&cur).ok()?;

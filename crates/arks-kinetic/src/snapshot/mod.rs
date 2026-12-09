@@ -23,13 +23,13 @@ use crate::envelope::{ChangeUid, MutationCause, MutationEdge, Visibility};
 use crate::error::KineticError;
 use crate::format::is_kinetic_enabled;
 use crate::journal::WorkspaceView;
-use crate::store::{KineticCommitSpec, KineticStore};
+use crate::store::{KineticCommitSpec, KineticStore, peel_to_commit_oid};
 use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::ops::Bound;
 use std::path::Path;
@@ -119,6 +119,60 @@ pub struct SnapshotReport {
     pub oversized_skipped: Vec<OversizedFile>,
     pub secret_findings: Vec<SecretFinding>,
     pub git_head_untouched: bool,
+}
+
+/// Return `true` when `target` is reachable from any immutable head (`refs/remotes/*`
+/// or `refs/tags/*`) so `snapshot_working_copy` never amends published history.
+fn is_commit_immutable(repo: &Repository, target: &Oid) -> bool {
+    const MAX_IMMUTABLE_SCAN: usize = 65_536;
+    let mut tips = Vec::new();
+    for prefix in ["refs/remotes/", "refs/tags/"] {
+        if let Ok(refs) = repo.refs().list_refs(prefix) {
+            for (_, oid) in refs {
+                if let Some(commit_oid) = peel_to_commit_oid(repo, &oid) {
+                    if commit_oid == *target {
+                        return true;
+                    }
+                    tips.push(commit_oid);
+                }
+            }
+        }
+    }
+    if tips.is_empty() {
+        return false;
+    }
+
+    let mut queue = VecDeque::from(tips);
+    let mut visited = HashSet::new();
+    while let Some(cur) = queue.pop_front() {
+        if cur == *target {
+            return true;
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        if visited.len() >= MAX_IMMUTABLE_SCAN {
+            break;
+        }
+        let Ok(raw) = repo.get_object(&cur) else {
+            continue;
+        };
+        if raw.kind != ObjectKind::Commit {
+            continue;
+        }
+        let Ok(commit) = Commit::decode(&raw.payload) else {
+            continue;
+        };
+        for p in commit.parents {
+            if p == *target {
+                return true;
+            }
+            if !visited.contains(&p) {
+                queue.push_back(p);
+            }
+        }
+    }
+    false
 }
 
 /// Snapshot `work_tree` into the current workspace's Kinetic draft revision `@`,
@@ -303,10 +357,13 @@ pub fn snapshot_working_copy(
             });
         }
 
-        // Amend current draft revision ONLY when it has an explicit persisted Draft envelope;
-        // never silently amend stock-Git commits! Otherwise spawn a new draft child.
+        // Amend current draft revision ONLY when it has an explicit persisted Draft envelope
+        // AND is mutable (Draft visibility and not reachable from refs/remotes/* or refs/tags/*).
+        // Otherwise spawn a new draft child commit so published history is never rewritten.
         let env = kstore.get_or_synth_envelope(repo, &coid)?;
-        let is_draft = kstore.is_explicit_draft(&coid)
+        let immutable = env.visibility != Visibility::Draft || is_commit_immutable(repo, &coid);
+        let is_draft = !immutable
+            && kstore.is_explicit_draft(&coid)
             && view
                 .workspaces
                 .get(workspace_id)
