@@ -84,10 +84,20 @@ impl DraftInMainCheckoutPolicy {
     }
 }
 
+/// Checkout-scoped `[kinetic.main_checkout]` / `[kinetic.workspace]` rules (`#789`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KineticScopeRules {
+    pub allow: Option<Vec<String>>,
+    pub deny: Vec<String>,
+}
+
 /// `[kinetic]` section of `.arks/policy.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KineticPolicy {
     pub allow: Option<Vec<String>>,
+    pub deny: Vec<String>,
+    pub main_checkout: KineticScopeRules,
+    pub workspace: KineticScopeRules,
     pub publish: Option<bool>,
     pub require_lease: Option<bool>,
     pub draft_in_main_checkout: Option<DraftInMainCheckoutPolicy>,
@@ -99,6 +109,21 @@ pub struct WorkspacePolicy {
     pub root: Option<String>,
 }
 
+/// `[worktree]` working-tree safety guards (`#789`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreePolicy {
+    pub forbid_discard: bool,
+    pub forbid_stage_all: bool,
+    pub forbid_no_verify: bool,
+}
+
+/// `[override]` audited operator override configuration (`#789`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverridePolicy {
+    pub enabled: Option<bool>,
+    pub allow_non_tty: bool,
+}
+
 /// Parsed `.arks/policy.toml` repository workflow policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoPolicy {
@@ -107,6 +132,8 @@ pub struct RepoPolicy {
     pub refs: RefsPolicy,
     pub kinetic: KineticPolicy,
     pub workspace: WorkspacePolicy,
+    pub worktree: WorktreePolicy,
+    pub override_policy: OverridePolicy,
 }
 
 impl RepoPolicy {
@@ -132,10 +159,17 @@ impl RepoPolicy {
                 }
                 let name = stripped[1..stripped.len() - 1].trim();
                 match name {
-                    "trunk" | "refs" | "kinetic" | "workspace" => section = Some(name.to_string()),
+                    "trunk"
+                    | "refs"
+                    | "kinetic"
+                    | "kinetic.main_checkout"
+                    | "kinetic.workspace"
+                    | "workspace"
+                    | "worktree"
+                    | "override" => section = Some(name.to_string()),
                     other => {
                         return Err(format!(
-                            "line {line_no}: unknown policy section `[{other}]` (allowed: [trunk], [refs], [kinetic], [workspace])"
+                            "line {line_no}: unknown policy section `[{other}]` (allowed: [trunk], [refs], [kinetic], [kinetic.main_checkout], [kinetic.workspace], [workspace], [worktree], [override])"
                         ));
                     }
                 }
@@ -174,7 +208,7 @@ impl RepoPolicy {
             }
 
             let cur_section = section.as_deref().ok_or_else(|| {
-                format!("line {start_line}: key `{key}` must appear inside [trunk], [refs], [kinetic], or [workspace]")
+                format!("line {start_line}: key `{key}` must appear inside a policy section (e.g. [trunk], [refs], [kinetic], [workspace], [worktree], [override])")
             })?;
             apply_key_value(&mut policy, cur_section, key, val_buf.trim(), start_line)?;
         }
@@ -232,14 +266,107 @@ impl RepoPolicy {
         })
     }
 
-    /// Return `true` if the given Kinetic command verb is permitted by `[kinetic].allow`.
-    pub fn is_kinetic_verb_allowed(&self, verb: &str) -> bool {
-        let Some(allow) = &self.kinetic.allow else {
-            return true;
+    /// Normalize a Kinetic verb (`workspace` -> `ws`) for rule matching.
+    fn canonical_kinetic_verb(raw: &str) -> String {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "workspace" {
+            "ws".to_string()
+        } else {
+            lower
+        }
+    }
+
+    /// Return `true` when `rule` (`"<verb>"` or `"<verb> <sub>"`) matches `(verb, subcommand)`.
+    pub fn kinetic_rule_matches(rule: &str, verb: &str, subcommand: Option<&str>) -> bool {
+        let parts: Vec<&str> = rule.split_whitespace().collect();
+        match parts.as_slice() {
+            [v] => Self::canonical_kinetic_verb(v) == Self::canonical_kinetic_verb(verb),
+            [v, sub] => {
+                Self::canonical_kinetic_verb(v) == Self::canonical_kinetic_verb(verb)
+                    && subcommand.is_some_and(|s| s.trim().eq_ignore_ascii_case(sub))
+            }
+            _ => false,
+        }
+    }
+
+    /// Evaluate `[kinetic]` / `[kinetic.main_checkout]` / `[kinetic.workspace]` `deny` and `allow`
+    /// rules against `(verb, subcommand)`, returning the violating policy key and label on denial.
+    pub fn evaluate_kinetic_command(
+        &self,
+        verb: &str,
+        subcommand: Option<&str>,
+        is_main_checkout: bool,
+        is_linked_workspace: bool,
+    ) -> Result<(), (&'static str, String)> {
+        let invoked = match subcommand {
+            Some(sub) if !sub.trim().is_empty() => format!("{verb} {sub}"),
+            _ => verb.to_string(),
         };
-        allow
+        if is_main_checkout
+            && self
+                .kinetic
+                .main_checkout
+                .deny
+                .iter()
+                .any(|r| Self::kinetic_rule_matches(r, verb, subcommand))
+        {
+            return Err(("kinetic.main_checkout.deny", invoked));
+        }
+        if is_linked_workspace
+            && self
+                .kinetic
+                .workspace
+                .deny
+                .iter()
+                .any(|r| Self::kinetic_rule_matches(r, verb, subcommand))
+        {
+            return Err(("kinetic.workspace.deny", invoked));
+        }
+        if self
+            .kinetic
+            .deny
             .iter()
-            .any(|v| v.trim().eq_ignore_ascii_case(verb.trim()))
+            .any(|r| Self::kinetic_rule_matches(r, verb, subcommand))
+        {
+            return Err(("kinetic.deny", invoked));
+        }
+
+        // `kinetic`, `kinetic status`, and `kinetic help` stay exempt from `allow` lists
+        // unless explicitly matched by a `deny` entry above.
+        if Self::canonical_kinetic_verb(verb) == "kinetic"
+            && matches!(subcommand, None | Some("status" | "help"))
+        {
+            return Ok(());
+        }
+
+        let (allow_key, allow_opt) =
+            if is_main_checkout && self.kinetic.main_checkout.allow.is_some() {
+                (
+                    "kinetic.main_checkout.allow",
+                    self.kinetic.main_checkout.allow.as_deref(),
+                )
+            } else if is_linked_workspace && self.kinetic.workspace.allow.is_some() {
+                (
+                    "kinetic.workspace.allow",
+                    self.kinetic.workspace.allow.as_deref(),
+                )
+            } else {
+                ("kinetic.allow", self.kinetic.allow.as_deref())
+            };
+        if let Some(allow_list) = allow_opt
+            && !allow_list
+                .iter()
+                .any(|r| Self::kinetic_rule_matches(r, verb, subcommand))
+        {
+            return Err((allow_key, invoked));
+        }
+        Ok(())
+    }
+
+    /// Return `true` if the given Kinetic command verb is permitted by `[kinetic].allow`/`deny`.
+    pub fn is_kinetic_verb_allowed(&self, verb: &str) -> bool {
+        self.evaluate_kinetic_command(verb, None, false, false)
+            .is_ok()
     }
 
     /// Return `true` unless `[kinetic].publish` is explicitly `false`.
@@ -354,6 +481,44 @@ impl RepoPolicy {
                 draft_pol.as_str()
             ));
         }
+        if !self.kinetic.deny.is_empty() {
+            let denied = self
+                .kinetic
+                .deny
+                .iter()
+                .map(|v| format!("`{v}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("- **Denied Kinetic commands:** {denied}\n"));
+        }
+        if self.kinetic.main_checkout.allow.is_some()
+            || !self.kinetic.main_checkout.deny.is_empty()
+            || self.kinetic.workspace.allow.is_some()
+            || !self.kinetic.workspace.deny.is_empty()
+        {
+            out.push_str(
+                "- **Checkout-scoped Kinetic rules:** active for `[kinetic.main_checkout]` and/or `[kinetic.workspace]`.\n",
+            );
+        }
+        if self.worktree.forbid_discard
+            || self.worktree.forbid_stage_all
+            || self.worktree.forbid_no_verify
+        {
+            let mut guards = Vec::new();
+            if self.worktree.forbid_discard {
+                guards.push("`forbid_discard`");
+            }
+            if self.worktree.forbid_stage_all {
+                guards.push("`forbid_stage_all`");
+            }
+            if self.worktree.forbid_no_verify {
+                guards.push("`forbid_no_verify`");
+            }
+            out.push_str(&format!(
+                "- **Worktree safety guards:** {}\n",
+                guards.join(", ")
+            ));
+        }
         if let Some(root) = &self.workspace.root {
             out.push_str(&format!(
                 "- **Default workspace root:** `{root}` (`workspace.root = \"{root}\"`).\n"
@@ -419,6 +584,21 @@ fn apply_key_value(
         ("kinetic", "allow") => {
             policy.kinetic.allow = Some(parse_toml_string_array(raw_val, line_no)?);
         }
+        ("kinetic", "deny") => {
+            policy.kinetic.deny = parse_toml_string_array(raw_val, line_no)?;
+        }
+        ("kinetic.main_checkout", "allow") => {
+            policy.kinetic.main_checkout.allow = Some(parse_toml_string_array(raw_val, line_no)?);
+        }
+        ("kinetic.main_checkout", "deny") => {
+            policy.kinetic.main_checkout.deny = parse_toml_string_array(raw_val, line_no)?;
+        }
+        ("kinetic.workspace", "allow") => {
+            policy.kinetic.workspace.allow = Some(parse_toml_string_array(raw_val, line_no)?);
+        }
+        ("kinetic.workspace", "deny") => {
+            policy.kinetic.workspace.deny = parse_toml_string_array(raw_val, line_no)?;
+        }
         ("kinetic", "publish") => {
             policy.kinetic.publish = Some(parse_toml_bool(raw_val, line_no)?);
         }
@@ -437,6 +617,21 @@ fn apply_key_value(
                 return Err(format!("line {line_no}: workspace.root must not be empty"));
             }
             policy.workspace.root = Some(s);
+        }
+        ("worktree", "forbid_discard") => {
+            policy.worktree.forbid_discard = parse_toml_bool(raw_val, line_no)?;
+        }
+        ("worktree", "forbid_stage_all") => {
+            policy.worktree.forbid_stage_all = parse_toml_bool(raw_val, line_no)?;
+        }
+        ("worktree", "forbid_no_verify") => {
+            policy.worktree.forbid_no_verify = parse_toml_bool(raw_val, line_no)?;
+        }
+        ("override", "enabled") => {
+            policy.override_policy.enabled = Some(parse_toml_bool(raw_val, line_no)?);
+        }
+        ("override", "allow_non_tty") => {
+            policy.override_policy.allow_non_tty = parse_toml_bool(raw_val, line_no)?;
         }
         _ => {
             return Err(format!("line {line_no}: unknown key `{section}.{key}`"));
@@ -813,6 +1008,76 @@ publish = false
             RepoPolicy::parse("[kinetic]\ndraft_in_main_checkout = \"bad\"\n")
                 .unwrap_err()
                 .contains("invalid kinetic.draft_in_main_checkout")
+        );
+    }
+
+    #[test]
+    fn parse_and_evaluate_subcommand_scopes_worktree_and_override() {
+        let raw = r#"
+[kinetic]
+allow = ["kinetic status", "ws spawn", "lane"]
+deny = ["kinetic enable", "ws remove"]
+
+[kinetic.main_checkout]
+deny = ["draft", "absorb", "undo"]
+
+[kinetic.workspace]
+allow = ["draft", "absorb", "undo", "lane", "lease"]
+
+[worktree]
+forbid_discard = true
+forbid_stage_all = true
+forbid_no_verify = true
+
+[override]
+enabled = true
+allow_non_tty = false
+"#;
+        let p = RepoPolicy::parse(raw).expect("valid #789 policy");
+        assert!(p.worktree.forbid_discard);
+        assert!(p.worktree.forbid_stage_all);
+        assert!(p.worktree.forbid_no_verify);
+        assert_eq!(p.override_policy.enabled, Some(true));
+        assert!(!p.override_policy.allow_non_tty);
+
+        // Global deny takes precedence over allow (`kinetic enable` denied, `kinetic status` allowed).
+        assert!(
+            p.evaluate_kinetic_command("kinetic", Some("status"), true, false)
+                .is_ok()
+        );
+        assert_eq!(
+            p.evaluate_kinetic_command("kinetic", Some("enable"), true, false)
+                .unwrap_err()
+                .0,
+            "kinetic.deny"
+        );
+        // `workspace spawn` matches `"ws spawn"` identically.
+        assert!(
+            p.evaluate_kinetic_command("workspace", Some("spawn"), true, false)
+                .is_ok()
+        );
+        assert_eq!(
+            p.evaluate_kinetic_command("workspace", Some("remove"), true, false)
+                .unwrap_err()
+                .0,
+            "kinetic.deny"
+        );
+        // Checkout scopes separate main checkout from linked workspaces.
+        assert_eq!(
+            p.evaluate_kinetic_command("draft", None, true, false)
+                .unwrap_err()
+                .0,
+            "kinetic.main_checkout.deny"
+        );
+        assert!(
+            p.evaluate_kinetic_command("draft", None, false, true)
+                .is_ok()
+        );
+        assert_eq!(
+            p.evaluate_kinetic_command("swarm", Some("integrate"), false, true)
+                .unwrap_err()
+                .0,
+            "kinetic.workspace.allow"
         );
     }
 }
