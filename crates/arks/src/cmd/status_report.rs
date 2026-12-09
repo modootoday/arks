@@ -14,6 +14,9 @@ use crate::cmd::shared::{
     collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, file_mode,
     index_contains_path, index_file_mtime, index_stat_matches_clean, tree_entry_at,
 };
+use crate::cmd::submodule_state::{
+    IgnoreSubmodules, SubmoduleIgnoreConfig, SubmoduleState, inspect_submodule,
+};
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, read_index_raw, work_tree};
 use arks_object::{ObjectKind, RawObject, Tree, TreeMode};
@@ -35,10 +38,14 @@ pub struct StatusData {
     pub head_abbrev: Option<String>,
     /// No commit on the current branch yet.
     pub initial: bool,
-    /// Index vs HEAD: path -> `A` / `M` / `D`.
+    /// Index vs HEAD: path -> `A` / `M` / `D` / `R` / `T`.
     pub staged: BTreeMap<String, char>,
-    /// Working tree vs index: path -> `M` / `D`.
+    /// Staged renames: `new_path -> (old_path, score_pct)`.
+    pub staged_renames: BTreeMap<String, (String, u32)>,
+    /// Working tree vs index: path -> `M` / `D` / `T`.
     pub unstaged: BTreeMap<String, char>,
+    /// Submodule states keyed by gitlink path.
+    pub submodule_states: BTreeMap<String, SubmoduleState>,
     /// Untracked paths (directories collapsed as `dir/` unless `all`).
     pub untracked: Vec<String>,
     /// Ignored untracked paths (`--ignored`; directories as `dir/`).
@@ -99,66 +106,68 @@ struct WorktreeCheckCtx<'a> {
     check_filemode: bool,
     check_symlinks: bool,
     index_mtime: Option<(u32, u32)>,
+    sub_ignore: &'a SubmoduleIgnoreConfig,
+    cli_ignore_submodules: Option<IgnoreSubmodules>,
+    depth: u8,
 }
+
+type WorktreeEntryOutcome = (Option<(String, char)>, Option<(String, SubmoduleState)>);
 
 fn check_worktree_entry(
     ctx: WorktreeCheckCtx<'_>,
     e: &arks_index::IndexEntry,
-) -> CliResult<Option<(String, char)>> {
+) -> CliResult<WorktreeEntryOutcome> {
     if e.is_skip_worktree() || e.is_sparse_dir() {
-        return Ok(None);
+        return Ok((None, None));
     }
-    let meta = if ctx.cwd_is_work {
-        fs::symlink_metadata(Path::new(&e.path))
-    } else {
-        fs::symlink_metadata(ctx.work.join(&e.path))
-    };
+    let abs_owned = (!ctx.cwd_is_work).then(|| ctx.work.join(&e.path));
+    let abs: &Path = abs_owned.as_deref().unwrap_or_else(|| Path::new(&e.path));
+    let meta = fs::symlink_metadata(abs);
     let Ok(meta) = meta else {
-        return Ok(Some((e.path.clone(), 'D')));
+        return Ok((Some((e.path.clone(), 'D')), None));
     };
     let ft = meta.file_type();
     if e.mode == 0o160000 {
         if ft.is_dir() {
-            return Ok(None);
+            let sub_abs = ctx.work.join(&e.path);
+            let ignore = ctx.sub_ignore.resolve(ctx.cli_ignore_submodules, &e.path);
+            let st = inspect_submodule(&sub_abs, e.oid, ignore, ctx.depth);
+            let unstaged = st.is_dirty().then(|| (e.path.clone(), 'M'));
+            return Ok((unstaged, Some((e.path.clone(), st))));
         }
         if ft.is_file() || ft.is_symlink() {
-            return Ok(Some((e.path.clone(), 'T')));
+            return Ok((Some((e.path.clone(), 'T')), None));
         }
-        return Ok(Some((e.path.clone(), 'D')));
+        return Ok((Some((e.path.clone(), 'D')), None));
     }
     if !ft.is_file() && !ft.is_symlink() {
-        return Ok(Some((e.path.clone(), 'D')));
+        return Ok((Some((e.path.clone(), 'D')), None));
     }
     let is_link = ft.is_symlink();
     let fallback_plain_link = !ctx.check_symlinks && e.mode == 0o120000 && !is_link && ft.is_file();
     if !fallback_plain_link && is_link != (e.mode == 0o120000) {
-        return Ok(Some((e.path.clone(), 'T')));
+        return Ok((Some((e.path.clone(), 'T')), None));
     }
     if ctx.check_filemode && !is_link && e.mode != 0o120000 && file_mode(&meta) != e.mode {
-        return Ok(Some((e.path.clone(), 'M')));
+        return Ok((Some((e.path.clone(), 'M')), None));
     }
     // Skip re-hash when index stat cache matches and entry is not racily clean.
     if index_stat_matches_clean(e, &meta, ctx.index_mtime) {
-        return Ok(None);
+        return Ok((None, None));
     }
-    let abs = if ctx.cwd_is_work {
-        std::path::PathBuf::from(&e.path)
-    } else {
-        ctx.work.join(&e.path)
-    };
     let bytes = if is_link {
-        crate::cmd::shared::read_link_git_bytes(&abs)?
+        crate::cmd::shared::read_link_git_bytes(abs)?
     } else {
-        let raw = fs::read(&abs)?;
+        let raw = fs::read(abs)?;
         ctx.eol_cfg
             .normalize_checkin_for_entry(ctx.repo, ctx.work, &e.path, Some(&e.oid), &raw)
             .into_owned()
     };
     let oid = RawObject::new(ObjectKind::Blob, bytes).oid(ctx.format)?;
     if oid != e.oid {
-        return Ok(Some((e.path.clone(), 'M')));
+        return Ok((Some((e.path.clone(), 'M')), None));
     }
-    Ok(None)
+    Ok((None, None))
 }
 
 enum IdxChild<'a> {
@@ -408,6 +417,112 @@ fn diff_head_vs_sparse_index(
 }
 
 pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
+    collect_inner(repo, mode, None, 0)
+}
+
+pub fn collect_with_options(
+    repo: &Repository,
+    mode: Untracked,
+    ignore_submodules: Option<IgnoreSubmodules>,
+) -> CliResult<StatusData> {
+    collect_inner(repo, mode, ignore_submodules, 0)
+}
+
+fn detect_staged_renames(
+    repo: &Repository,
+    head_oid: Option<&Oid>,
+    entries: &[arks_index::IndexEntry],
+    cfg: &arks_config::ConfigSet,
+    staged: &mut BTreeMap<String, char>,
+) -> CliResult<BTreeMap<String, (String, u32)>> {
+    let mut renames = BTreeMap::new();
+    let enabled = cfg
+        .get("status.renames")
+        .or_else(|| cfg.get("diff.renames"))
+        .map(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "false" | "no" | "off" | "0"
+            )
+        })
+        .unwrap_or(true);
+    if !enabled {
+        return Ok(renames);
+    }
+    let has_del = staged.values().any(|&c| c == 'D');
+    let has_add = staged.values().any(|&c| c == 'A');
+    if !has_del || !has_add {
+        return Ok(renames);
+    }
+    let Some(h) = head_oid else {
+        return Ok(renames);
+    };
+    let head_tree = commit_tree_fast(repo, h)?;
+    let head_flat = crate::cmd::diffcore::flat_tree(repo, &head_tree)?;
+    let idx_map: std::collections::HashMap<&str, &arks_index::IndexEntry> = entries
+        .iter()
+        .filter(|e| e.stage() == 0 && !e.is_sparse_dir())
+        .map(|e| (e.path.as_str(), e))
+        .collect();
+
+    let mut pairs = Vec::new();
+    for (p, &code) in staged.iter() {
+        match code {
+            'D' => {
+                if let Some(&(mode, oid)) = head_flat.get(p) {
+                    pairs.push(crate::cmd::diffcore::Pair::new(
+                        Some(crate::cmd::diffcore::Side::blob(p, mode, oid)),
+                        None,
+                    ));
+                }
+            }
+            'A' => {
+                if let Some(e) = idx_map.get(p.as_str()) {
+                    pairs.push(crate::cmd::diffcore::Pair::new(
+                        None,
+                        Some(crate::cmd::diffcore::Side::blob(p, e.mode, e.oid)),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(renames);
+    }
+    let content = crate::cmd::diffcore::Content::new(repo);
+    let mut opts = crate::cmd::diffcore::options::DiffOptions {
+        detect: crate::cmd::diffcore::options::Detect::Renames,
+        ..Default::default()
+    };
+    if let Some(n) = cfg
+        .get("status.renameLimit")
+        .or_else(|| cfg.get("diff.renamelimit"))
+        .and_then(|v| v.parse().ok())
+    {
+        opts.rename_limit = Some(n);
+    }
+    crate::cmd::diffcore::rename::detect(&content, &opts, &mut pairs, &[])?;
+    for pair in pairs {
+        if pair.status == Some('R')
+            && let (Some(old), Some(new)) = (pair.old, pair.new)
+        {
+            let pct = ((pair.score as u64 * 100) / crate::cmd::diffcore::options::MAX_SCORE as u64)
+                .min(100) as u32;
+            staged.remove(&old.path);
+            staged.insert(new.path.clone(), 'R');
+            renames.insert(new.path, (old.path, pct));
+        }
+    }
+    Ok(renames)
+}
+
+pub(crate) fn collect_inner(
+    repo: &Repository,
+    mode: Untracked,
+    cli_ignore_submodules: Option<IgnoreSubmodules>,
+    depth: u8,
+) -> CliResult<StatusData> {
     let work = work_tree(repo)?;
     let cwd_opt = crate::util::cwd().ok();
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
@@ -415,6 +530,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
     let common_dir = repo.common_dir().to_path_buf();
     let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
     let repo_cfg = arks_config::ConfigSet::load(Some(&common_dir));
+    let sub_ignore = SubmoduleIgnoreConfig::load(&work, &repo_cfg);
     let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
     let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
     let (branch, head_abbrev) = match repo.head_target()? {
@@ -523,6 +639,14 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         }
     }
 
+    let staged_renames = detect_staged_renames(
+        repo,
+        head_oid.as_ref(),
+        &index.entries,
+        &repo_cfg,
+        &mut staged,
+    )?;
+
     let format = repo.object_format();
     let check_ctx = WorktreeCheckCtx {
         repo,
@@ -533,7 +657,11 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         check_filemode,
         check_symlinks,
         index_mtime: index_file_mtime(repo),
+        sub_ignore: &sub_ignore,
+        cli_ignore_submodules,
+        depth,
     };
+    let mut submodule_states: BTreeMap<String, SubmoduleState> = BTreeMap::new();
     let mut untracked = Vec::new();
     let stage0: Vec<&arks_index::IndexEntry> = index
         .entries
@@ -551,7 +679,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         let (stat_res, untracked_res) = std::thread::scope(|s| {
             let need_un = mode != Untracked::No;
             if cpus <= 2 && need_un {
-                type UnstagedList = Vec<(String, char)>;
+                type UnstagedList = Vec<WorktreeEntryOutcome>;
                 // Balanced 2-thread split: thread 1 stats 60% of entries,
                 // thread 2 stats 40% + directory-sliced untracked walk (zero oversubscription).
                 let split = (stage0.len() * 3) / 5;
@@ -559,8 +687,9 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                 let h_right = s.spawn(move || -> CliResult<(UnstagedList, Vec<String>)> {
                     let mut local = Vec::new();
                     for &e in right {
-                        if let Some(hit) = check_worktree_entry(check_ctx, e)? {
-                            local.push(hit);
+                        let out = check_worktree_entry(check_ctx, e)?;
+                        if out.0.is_some() || out.1.is_some() {
+                            local.push(out);
                         }
                     }
                     let mut local_un = Vec::new();
@@ -571,8 +700,8 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                 let mut left_err = None;
                 for &e in left {
                     match check_worktree_entry(check_ctx, e) {
-                        Ok(Some(hit)) => local_left.push(hit),
-                        Ok(None) => {}
+                        Ok(out) if out.0.is_some() || out.1.is_some() => local_left.push(out),
+                        Ok(_) => {}
                         Err(err) => {
                             left_err = Some(err);
                             break;
@@ -606,11 +735,12 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                 });
                 let mut handles = Vec::with_capacity(stat_workers);
                 for chunk in stage0.chunks(chunk_len) {
-                    handles.push(s.spawn(move || -> CliResult<Vec<(String, char)>> {
+                    handles.push(s.spawn(move || -> CliResult<Vec<WorktreeEntryOutcome>> {
                         let mut local = Vec::new();
                         for &e in chunk {
-                            if let Some(hit) = check_worktree_entry(check_ctx, e)? {
-                                local.push(hit);
+                            let out = check_worktree_entry(check_ctx, e)?;
+                            if out.0.is_some() || out.1.is_some() {
+                                local.push(out);
                             }
                         }
                         Ok(local)
@@ -638,14 +768,23 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
                 )
             }
         });
-        for (p, code) in stat_res? {
-            unstaged.insert(p, code);
+        for (unstaged_hit, sub_hit) in stat_res? {
+            if let Some((p, code)) = unstaged_hit {
+                unstaged.insert(p, code);
+            }
+            if let Some((p, st)) = sub_hit {
+                submodule_states.insert(p, st);
+            }
         }
         untracked = untracked_res?;
     } else {
         for &e in &stage0 {
-            if let Some((p, code)) = check_worktree_entry(check_ctx, e)? {
+            let (unstaged_hit, sub_hit) = check_worktree_entry(check_ctx, e)?;
+            if let Some((p, code)) = unstaged_hit {
                 unstaged.insert(p, code);
+            }
+            if let Some((p, st)) = sub_hit {
+                submodule_states.insert(p, st);
             }
         }
         if mode != Untracked::No {
@@ -700,7 +839,9 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         head_abbrev,
         initial,
         staged,
+        staged_renames,
         unstaged,
+        submodule_states,
         untracked,
         ignored: Vec::new(),
         unmerged,
@@ -709,8 +850,9 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
 }
 
 /// Ignored, untracked paths below the work tree for `status --ignored`:
-/// an excluded directory without tracked files is listed once as `dir/`.
-pub fn collect_ignored(repo: &Repository) -> CliResult<Vec<String>> {
+/// in `traditional` mode (`matching_mode = false`), an excluded directory without
+/// tracked files (or a directory containing only ignored entries) is listed once as `dir/`.
+pub fn collect_ignored(repo: &Repository, matching_mode: bool) -> CliResult<Vec<String>> {
     let work = work_tree(repo)?;
     let indexed: HashSet<String> = read_index(repo)?
         .entries
@@ -719,9 +861,47 @@ pub fn collect_ignored(repo: &Repository) -> CliResult<Vec<String>> {
         .collect();
     let mut ig = crate::cmd::ignore::Ignore::new(&work);
     let mut out = Vec::new();
-    ignored_rec(&work, &work, &indexed, &mut ig, &mut out)?;
+    ignored_rec(&work, &work, &indexed, &mut ig, matching_mode, &mut out)?;
     out.sort();
     Ok(out)
+}
+
+fn dir_has_only_ignored(
+    work: &std::path::Path,
+    dir: &std::path::Path,
+    indexed: &HashSet<String>,
+    ig: &mut crate::cmd::ignore::Ignore,
+) -> CliResult<bool> {
+    let mut saw_any = false;
+    for ent in fs::read_dir(dir)? {
+        let ent = ent?;
+        if ent.file_name() == ".git" {
+            continue;
+        }
+        let path = ent.path();
+        let rel = path
+            .strip_prefix(work)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if indexed.contains(&rel) {
+            return Ok(false);
+        }
+        let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        saw_any = true;
+        if is_dir {
+            let prefix = format!("{rel}/");
+            if indexed.iter().any(|p| p.starts_with(&prefix)) {
+                return Ok(false);
+            }
+            if !ig.is_ignored(&rel, true) && !dir_has_only_ignored(work, &path, indexed, ig)? {
+                return Ok(false);
+            }
+        } else if !ig.is_ignored(&rel, false) {
+            return Ok(false);
+        }
+    }
+    Ok(saw_any)
 }
 
 fn ignored_rec(
@@ -729,6 +909,7 @@ fn ignored_rec(
     dir: &std::path::Path,
     indexed: &HashSet<String>,
     ig: &mut crate::cmd::ignore::Ignore,
+    matching_mode: bool,
     out: &mut Vec<String>,
 ) -> CliResult<()> {
     for ent in fs::read_dir(dir)? {
@@ -742,15 +923,20 @@ fn ignored_rec(
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        let is_dir = path.is_dir();
+        let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
         if indexed.contains(&rel) {
             continue;
         }
-        let has_tracked = is_dir && indexed.iter().any(|p| p.starts_with(&format!("{rel}/")));
+        let prefix = format!("{rel}/");
+        let has_tracked = is_dir && indexed.iter().any(|p| p.starts_with(&prefix));
         if ig.is_ignored(&rel, is_dir) && !has_tracked {
             out.push(if is_dir { format!("{rel}/") } else { rel });
         } else if is_dir {
-            ignored_rec(work, &path, indexed, ig, out)?;
+            if !matching_mode && !has_tracked && dir_has_only_ignored(work, &path, indexed, ig)? {
+                out.push(format!("{rel}/"));
+            } else {
+                ignored_rec(work, &path, indexed, ig, matching_mode, out)?;
+            }
         }
     }
     Ok(())
@@ -760,6 +946,7 @@ fn label(code: char) -> &'static str {
     match code {
         'A' => "new file:",
         'D' => "deleted:",
+        'R' => "renamed:",
         'T' => "typechange:",
         _ => "modified:",
     }
@@ -826,7 +1013,19 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
             writeln!(out, "  (use \"git restore --staged <file>...\" to unstage)")?;
         }
         for (p, c) in &d.staged {
-            writeln!(out, "\t{green}{:<12}{}{reset}", label(*c), d.show(p))?;
+            if *c == 'R'
+                && let Some((old, _)) = d.staged_renames.get(p)
+            {
+                writeln!(
+                    out,
+                    "\t{green}{:<12}{} -> {}{reset}",
+                    label(*c),
+                    d.show(old),
+                    d.show(p)
+                )?;
+            } else {
+                writeln!(out, "\t{green}{:<12}{}{reset}", label(*c), d.show(p))?;
+            }
         }
         writeln!(out)?;
     }
@@ -866,7 +1065,19 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
             "  (use \"git restore <file>...\" to discard changes in working directory)"
         )?;
         for (p, c) in &d.unstaged {
-            writeln!(out, "\t{red}{:<12}{}{reset}", label(*c), d.show(p))?;
+            let suffix = d
+                .submodule_states
+                .get(p)
+                .filter(|st| st.is_dirty())
+                .map(|st| st.long_suffix())
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "\t{red}{:<12}{}{}{reset}",
+                label(*c),
+                d.show(p),
+                suffix
+            )?;
         }
         writeln!(out)?;
     }
@@ -976,6 +1187,7 @@ mod tests {
         let sparse_dir = IndexEntry::sparse_dir("excluded/".to_owned(), oid);
 
         let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        let sub_ignore = SubmoduleIgnoreConfig::default();
         let ctx = WorktreeCheckCtx {
             repo: &repo,
             work: dir.path(),
@@ -985,9 +1197,15 @@ mod tests {
             check_filemode: false,
             check_symlinks: true,
             index_mtime: None,
+            sub_ignore: &sub_ignore,
+            cli_ignore_submodules: None,
+            depth: 0,
         };
-        assert_eq!(check_worktree_entry(ctx, &skipped).unwrap(), None);
-        assert_eq!(check_worktree_entry(ctx, &sparse_dir).unwrap(), None);
+        assert_eq!(check_worktree_entry(ctx, &skipped).unwrap(), (None, None));
+        assert_eq!(
+            check_worktree_entry(ctx, &sparse_dir).unwrap(),
+            (None, None)
+        );
     }
 
     #[test]

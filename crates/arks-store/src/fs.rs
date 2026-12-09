@@ -893,9 +893,12 @@ impl FilesystemGitStore {
             return None;
         }
         let readers = self.pack_readers.read().expect("pack_readers");
-        let total = readers
+        let mut total = readers
             .iter()
             .fold(0u64, |acc, r| acc.saturating_add(r.index().len() as u64));
+        for alt in self.alternate_stores() {
+            total = total.saturating_add(alt.loaded_packed_object_count()?);
+        }
         Some(total)
     }
 

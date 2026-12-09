@@ -300,11 +300,11 @@ impl<'r> Content<'r> {
         if let Some(v) = self.data.borrow().get(&key) {
             return Ok(SharedBytes::Owned(Rc::clone(v)));
         }
+        if s.mode == MODE_GITLINK {
+            return Ok(SharedBytes::Owned(self.bytes(s)?));
+        }
         match (&s.work, &s.oid) {
             (None, Some(o)) => {
-                if s.mode == MODE_GITLINK {
-                    return Ok(SharedBytes::Empty);
-                }
                 if let Some(obj) = self.shared_objects.borrow().get(o) {
                     return Ok(SharedBytes::Object(Arc::clone(obj)));
                 }
@@ -325,26 +325,30 @@ impl<'r> Content<'r> {
         if let Some(v) = self.data.borrow().get(&key) {
             return Ok(Rc::clone(v));
         }
-        let v = match (&s.work, &s.oid) {
-            (Some(p), _) => self.worktree_bytes(p, s.mode, &s.path),
-            (None, Some(o)) => {
-                if s.mode == MODE_GITLINK {
-                    Vec::new()
-                } else if let Some(cached) = self.shared_objects.borrow().get(o) {
-                    cached.payload.clone()
-                } else {
-                    let obj = self.repo.store().get_shared(o)?;
-                    match Arc::try_unwrap(obj) {
-                        Ok(raw) => raw.payload,
-                        Err(shared) => {
-                            let bytes = shared.payload.clone();
-                            self.shared_objects.borrow_mut().insert(*o, shared);
-                            bytes
+        let v = if s.mode == MODE_GITLINK {
+            let oid_hex = s.oid.map(|o| o.to_hex()).unwrap_or_default();
+            let dirty = if s.work.is_some() { "-dirty" } else { "" };
+            format!("Subproject commit {oid_hex}{dirty}\n").into_bytes()
+        } else {
+            match (&s.work, &s.oid) {
+                (Some(p), _) => self.worktree_bytes(p, s.mode, &s.path),
+                (None, Some(o)) => {
+                    if let Some(cached) = self.shared_objects.borrow().get(o) {
+                        cached.payload.clone()
+                    } else {
+                        let obj = self.repo.store().get_shared(o)?;
+                        match Arc::try_unwrap(obj) {
+                            Ok(raw) => raw.payload,
+                            Err(shared) => {
+                                let bytes = shared.payload.clone();
+                                self.shared_objects.borrow_mut().insert(*o, shared);
+                                bytes
+                            }
                         }
                     }
                 }
+                (None, None) => Vec::new(),
             }
-            (None, None) => Vec::new(),
         };
         let v = Rc::new(v);
         self.data.borrow_mut().insert(key, Rc::clone(&v));
@@ -721,7 +725,12 @@ pub fn flat_pairs(a: &BTreeMap<String, Side>, b: &BTreeMap<String, Side>) -> Vec
     for k in keys {
         let (x, y) = (a.get(k), b.get(k));
         let same = match (x, y) {
-            (Some(x), Some(y)) => x.mode == y.mode && x.oid.is_some() && x.oid == y.oid,
+            (Some(x), Some(y)) => {
+                x.mode == y.mode
+                    && x.oid.is_some()
+                    && x.oid == y.oid
+                    && !(x.mode == MODE_GITLINK && x.work.is_some() != y.work.is_some())
+            }
             _ => false,
         };
         if !same {
