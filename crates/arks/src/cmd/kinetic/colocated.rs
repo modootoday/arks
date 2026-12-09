@@ -320,6 +320,37 @@ pub fn current_symbolic_head(repo: &Repository) -> Option<String> {
     }
 }
 
+/// Resolve the default trunk/target branch name to reattach to when `HEAD` is detached.
+pub fn detect_reattach_branch_name(repo: &Repository) -> String {
+    let wt = work_tree(repo)
+        .ok()
+        .unwrap_or_else(|| repo.common_dir().to_path_buf());
+    if let Ok(Some(policy)) = arks_config::RepoPolicy::discover(&wt)
+        && let Some(branch) = policy.trunk.branch
+    {
+        let short = branch
+            .trim()
+            .strip_prefix("refs/heads/")
+            .unwrap_or(branch.trim())
+            .to_string();
+        if !short.is_empty() && repo.refs().resolve(&format!("refs/heads/{short}")).is_ok() {
+            return short;
+        }
+    }
+    for cand in ["main", "master"] {
+        if repo.refs().resolve(&format!("refs/heads/{cand}")).is_ok() {
+            return cand.to_string();
+        }
+    }
+    if let Ok(heads) = repo.refs().list_refs("refs/heads/")
+        && let Some((first, _)) = heads.first()
+        && let Some(short) = first.strip_prefix("refs/heads/")
+    {
+        return short.to_string();
+    }
+    "main".to_string()
+}
+
 /// Advance any local `refs/heads/*` currently pointing at an old commit in `rewrites`
 /// to its replacement commit, updating both Git refs and `view.refs`.
 pub fn update_local_branches_pointing_at(
