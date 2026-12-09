@@ -331,13 +331,15 @@ fn multi_cli_gap_hook_matches_all_runtimes_and_enforces_policy() {
     }
 
     let tmp = tempfile::tempdir().unwrap();
+    let plain_repo = tmp.path().join("plain_repo");
+    fs::create_dir_all(&plain_repo).unwrap();
+    init_repo(&plain_repo);
+
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     init_repo(&repo);
     fs::create_dir_all(repo.join(".arks")).unwrap();
-    fs::write(
-        repo.join(".arks").join("policy.toml"),
-        r#"
+    let base_policy = r#"
 [trunk]
 branch = "main"
 mode = "lander"
@@ -346,66 +348,255 @@ land_command = "./scripts/land <sha>"
 [refs]
 protected = ["refs/heads/main"]
 forbid_force = true
-"#,
-    )
-    .unwrap();
+"#;
+    fs::write(repo.join(".arks").join("policy.toml"), base_policy).unwrap();
 
     let hook_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/arks-gap-hook.mjs");
 
-    let run_hook = |payload: Value, enforce: bool| -> Value {
-        let mut cmd = Command::new("node");
-        cmd.arg(&hook_script)
-            .current_dir(&repo)
-            .env("ARKS_BIN", arks_bin())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if enforce {
-            cmd.env("ARKS_HOOK_POLICY", "enforce");
-        } else {
-            cmd.env_remove("ARKS_HOOK_POLICY");
-        }
-        let mut child = cmd.spawn().expect("spawn node hook");
-        if let Some(mut sin) = child.stdin.take() {
-            sin.write_all(payload.to_string().as_bytes()).unwrap();
-        }
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "hook failed: {:?}", out);
-        serde_json::from_slice(&out.stdout).expect("valid hook json")
-    };
+    let run_hook_raw =
+        |cwd: &Path, payload: Value, enforce: bool, auto_rewrite: Option<&str>| -> String {
+            let mut cmd = Command::new("node");
+            cmd.arg(&hook_script)
+                .current_dir(cwd)
+                .env("ARKS_BIN", arks_bin())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if enforce {
+                cmd.env("ARKS_HOOK_POLICY", "enforce");
+            } else {
+                cmd.env_remove("ARKS_HOOK_POLICY");
+            }
+            match auto_rewrite {
+                Some(v) => {
+                    cmd.env("ARKS_AUTO_REWRITE", v);
+                }
+                None => {
+                    cmd.env_remove("ARKS_AUTO_REWRITE");
+                }
+            }
+            let mut child = cmd.spawn().expect("spawn node hook");
+            if let Some(mut sin) = child.stdin.take() {
+                sin.write_all(payload.to_string().as_bytes()).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "hook failed: {:?}", out);
+            String::from_utf8(out.stdout).expect("utf8 hook stdout")
+        };
 
-    // Advisory mode rewrites read-only git across Bash, shell_command, and run_shell_command.
+    // 1. Unconfigured stock-Git repo: silent exit 0 (empty stdout, no decision=allow)
     for (tool_name, args_obj) in [
+        ("Bash", serde_json::json!({ "command": "git status" })),
         (
             "run_command",
             serde_json::json!({ "CommandLine": "git status" }),
         ),
-        ("Bash", serde_json::json!({ "command": "git status" })),
+        ("Bash", serde_json::json!({ "command": "ls -la" })),
         (
-            "shell_command",
-            serde_json::json!({ "command": "git status" }),
-        ),
-        (
-            "run_shell_command",
-            serde_json::json!({ "command": "git status" }),
+            "run_command",
+            serde_json::json!({ "CommandLine": "ls -la" }),
         ),
     ] {
-        let resp = run_hook(
+        let stdout = run_hook_raw(
+            &plain_repo,
             serde_json::json!({
                 "hookEventName": "PreToolUse",
+                "cwd": plain_repo.display().to_string(),
                 "toolCall": { "name": tool_name, "args": args_obj }
             }),
             false,
+            None,
         );
-        assert_eq!(resp["decision"], "allow", "tool={tool_name} resp={resp}");
-        assert_eq!(
-            resp["overwrite"]["CommandLine"], "arks status",
-            "tool={tool_name} resp={resp}"
+        assert!(
+            stdout.is_empty(),
+            "expected empty stdout for plain repo tool={tool_name}, got: {stdout}"
         );
     }
 
-    // Enforcing mode blocks policy-violating `arks push origin --onto main` on Claude Code Bash
-    let deny_arks = run_hook(
+    // 2. `.arks/policy.toml` without `[agent]` and Kinetic disabled: does not rewrite git reads
+    let no_agent_stdout = run_hook_raw(
+        &repo,
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "git status" },
+            "cwd": repo.display().to_string()
+        }),
+        false,
+        None,
+    );
+    assert!(
+        no_agent_stdout.is_empty(),
+        "expected empty stdout without [agent].rewrite_git_reads, got: {no_agent_stdout}"
+    );
+
+    // 3. `[agent] rewrite_git_reads = true`: schema-accurate rewrite + pipeline exclusion
+    fs::write(
+        repo.join(".arks").join("policy.toml"),
+        format!("{base_policy}\n[agent]\nrewrite_git_reads = true\n"),
+    )
+    .unwrap();
+    let show_out = run_arks(&repo, &["policy", "show", "--json"]);
+    assert!(show_out.status.success());
+    let show_json: Value = serde_json::from_slice(&show_out.stdout).expect("policy show json");
+    assert_eq!(show_json["agent"]["rewrite_git_reads"], true);
+
+    // 3a. Antigravity `run_command` gets decision=allow + overwrite.CommandLine
+    let agy_raw = run_hook_raw(
+        &repo,
+        serde_json::json!({
+            "hookEventName": "PreToolUse",
+            "cwd": repo.display().to_string(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "git status" } }
+        }),
+        false,
+        None,
+    );
+    let agy_resp: Value = serde_json::from_str(&agy_raw).expect("valid agy json");
+    assert_eq!(agy_resp["decision"], "allow", "resp={agy_resp}");
+    assert_eq!(
+        agy_resp["overwrite"]["CommandLine"], "arks status",
+        "resp={agy_resp}"
+    );
+
+    // 3b. Claude Code `Bash` gets hookSpecificOutput.updatedInput preserving extra fields (no overwrite/decision)
+    let claude_raw = run_hook_raw(
+        &repo,
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "git status", "timeout": 5000 },
+            "cwd": repo.display().to_string()
+        }),
+        false,
+        None,
+    );
+    let claude_resp: Value = serde_json::from_str(&claude_raw).expect("valid claude json");
+    assert!(
+        claude_resp.get("decision").is_none(),
+        "Bash rewrite must not emit top-level decision: {claude_resp}"
+    );
+    assert!(
+        claude_resp.get("overwrite").is_none(),
+        "Bash rewrite must not emit Antigravity overwrite: {claude_resp}"
+    );
+    assert_eq!(
+        claude_resp["hookSpecificOutput"]["hookEventName"], "PreToolUse",
+        "resp={claude_resp}"
+    );
+    assert_eq!(
+        claude_resp["hookSpecificOutput"]["updatedInput"]["command"], "arks status",
+        "resp={claude_resp}"
+    );
+    assert_eq!(
+        claude_resp["hookSpecificOutput"]["updatedInput"]["timeout"], 5000,
+        "resp={claude_resp}"
+    );
+
+    // 3c. run_shell_command / shell_command without verified rewrite field exit silently
+    for tool_name in ["run_shell_command", "shell_command"] {
+        let other_raw = run_hook_raw(
+            &repo,
+            serde_json::json!({
+                "hookEventName": "PreToolUse",
+                "cwd": repo.display().to_string(),
+                "toolCall": { "name": tool_name, "args": { "command": "git status" } }
+            }),
+            false,
+            None,
+        );
+        assert!(
+            other_raw.is_empty(),
+            "tool={tool_name} must not emit ignored overwrite payload, got: {other_raw}"
+        );
+    }
+
+    // 3d. Pipelines, redirects, command substitutions, and ARKS_AUTO_REWRITE=0 are not rewritten
+    for cmd in [
+        "git log -n 5 | head -n 1",
+        "git diff < /dev/null",
+        "git log $(echo HEAD)",
+        "git log `echo HEAD`",
+    ] {
+        let pipe_raw = run_hook_raw(
+            &repo,
+            serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": { "command": cmd },
+                "cwd": repo.display().to_string()
+            }),
+            false,
+            None,
+        );
+        assert!(
+            pipe_raw.is_empty(),
+            "shell operator/subshell `{cmd}` must not rewrite, got: {pipe_raw}"
+        );
+    }
+    let disabled_env_raw = run_hook_raw(
+        &repo,
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "git status" },
+            "cwd": repo.display().to_string()
+        }),
+        false,
+        Some("0"),
+    );
+    assert!(
+        disabled_env_raw.is_empty(),
+        "ARKS_AUTO_REWRITE=0 must suppress rewrite, got: {disabled_env_raw}"
+    );
+
+    // 4. Kinetic-enabled repo rewrites Bash reads; `[agent] rewrite_git_reads = false` disables it
+    let kin_repo = tmp.path().join("kin_repo");
+    fs::create_dir_all(&kin_repo).unwrap();
+    init_repo(&kin_repo);
+    assert!(run_arks(&kin_repo, &["kinetic", "enable"]).status.success());
+    let kin_raw = run_hook_raw(
+        &kin_repo,
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "git status" },
+            "cwd": kin_repo.display().to_string()
+        }),
+        false,
+        None,
+    );
+    let kin_resp: Value = serde_json::from_str(&kin_raw).expect("valid kinetic json");
+    assert_eq!(
+        kin_resp["hookSpecificOutput"]["updatedInput"]["command"],
+        "arks status"
+    );
+
+    fs::create_dir_all(kin_repo.join(".arks")).unwrap();
+    fs::write(
+        kin_repo.join(".arks").join("policy.toml"),
+        "[agent]\nrewrite_git_reads = false\n",
+    )
+    .unwrap();
+    let kin_opt_out_raw = run_hook_raw(
+        &kin_repo,
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "git status" },
+            "cwd": kin_repo.display().to_string()
+        }),
+        false,
+        None,
+    );
+    assert!(
+        kin_opt_out_raw.is_empty(),
+        "rewrite_git_reads=false must override kinetic opt-in, got: {kin_opt_out_raw}"
+    );
+
+    // 5. Enforcing mode blocks policy-violating `arks push origin --onto main` on Claude Code Bash
+    let deny_arks_raw = run_hook_raw(
+        &repo,
         serde_json::json!({
             "hook_event_name": "PreToolUse",
             "tool_name": "Bash",
@@ -413,7 +604,9 @@ forbid_force = true
             "cwd": repo.display().to_string()
         }),
         true,
+        None,
     );
+    let deny_arks: Value = serde_json::from_str(&deny_arks_raw).expect("valid deny_arks json");
     assert_eq!(deny_arks["decision"], "deny");
     assert_eq!(
         deny_arks["hookSpecificOutput"]["permissionDecision"],
@@ -427,13 +620,16 @@ forbid_force = true
     );
 
     // Enforcing mode also blocks policy-violating `git push --force origin feat` on Gemini CLI
-    let deny_git = run_hook(
+    let deny_git_raw = run_hook_raw(
+        &repo,
         serde_json::json!({
             "hookEventName": "PreToolUse",
             "toolCall": { "name": "run_shell_command", "args": { "command": "git push --force origin feat" } }
         }),
         true,
+        None,
     );
+    let deny_git: Value = serde_json::from_str(&deny_git_raw).expect("valid deny_git json");
     assert_eq!(deny_git["decision"], "deny");
     assert!(
         deny_git["reason"]
