@@ -89,15 +89,15 @@ fn validate_lane_arg(name: &str) -> CliResult<()> {
     validate_lane_name(name).map_err(|e| CliError::Usage(e.to_string()))
 }
 
-/// Collect active `arks-lease v2` scoped intent leases bound to applied virtual lanes.
-pub fn collect_lease_lane_scopes(common_dir: &Path) -> Vec<LeaseLaneScope> {
+/// Collect active `arks-lease v2` scoped intent leases bound to virtual lanes applied in `worktree_id`.
+pub fn collect_lease_lane_scopes(common_dir: &Path, worktree_id: &str) -> Vec<LeaseLaneScope> {
     let Ok(store) = IntentLeaseStore::open(common_dir) else {
         return Vec::new();
     };
     let applied_lanes: BTreeSet<String> = list_lanes(common_dir)
         .unwrap_or_default()
         .into_iter()
-        .filter(|l| l.applied)
+        .filter(|l| l.is_applied_in(worktree_id))
         .map(|l| l.name)
         .collect();
     if applied_lanes.is_empty() {
@@ -180,11 +180,13 @@ pub fn auto_attribute_for_env_and_leases(
     let preferred_applied = if require_lease {
         None
     } else {
-        env_pref
-            .as_deref()
-            .filter(|pref| lanes.iter().any(|l| l.name == *pref && l.applied))
+        env_pref.as_deref().filter(|pref| {
+            lanes
+                .iter()
+                .any(|l| l.name == *pref && l.is_applied_in(ws_id))
+        })
     };
-    let scopes = collect_lease_lane_scopes(repo.common_dir());
+    let scopes = collect_lease_lane_scopes(repo.common_dir(), ws_id);
     if preferred_applied.is_none() && scopes.is_empty() {
         return Ok(None);
     }
@@ -365,13 +367,18 @@ fn cmd_lane_list(args: &[String]) -> CliResult<()> {
     } else {
         for l in &lanes {
             let state = if l.applied { "applied" } else { "unapplied" };
+            let wt_tag = l
+                .worktree_id
+                .as_deref()
+                .map(|w| format!(" worktree={w}"))
+                .unwrap_or_default();
             let bm = l
                 .bookmark
                 .as_deref()
                 .map(|b| format!(" bookmark={b}"))
                 .unwrap_or_default();
             println!(
-                "{}\t{state}\thead={}\tfiles={}\thunks={}{bm}",
+                "{}\t{state}\thead={}\tfiles={}\thunks={}{wt_tag}{bm}",
                 l.name,
                 &l.head_commit_oid[..8.min(l.head_commit_oid.len())],
                 l.owned_files.len(),
@@ -455,8 +462,14 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
                 } else {
                     "unapplied"
                 };
+                let wt_tag = entry
+                    .lane
+                    .worktree_id
+                    .as_deref()
+                    .map(|w| format!(" worktree={w}"))
+                    .unwrap_or_default();
                 println!(
-                    "lane {} [{state}] head={} files={} hunks={} conflicts={}",
+                    "lane {} [{state}{wt_tag}] head={} files={} hunks={} conflicts={}",
                     entry.lane.name,
                     &entry.lane.head_commit_oid[..8.min(entry.lane.head_commit_oid.len())],
                     entry.pending_files,
@@ -905,6 +918,12 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
 
     let pre_lane =
         load_lane(repo.common_dir(), &lane_name).map_err(|e| CliError::Msg(e.to_string()))?;
+    if pre_lane.applied && pre_lane.effective_worktree_id() != ws_id {
+        return Err(CliError::Msg(format!(
+            "cannot commit lane `{lane_name}`: lane is applied in worktree `{}` (current worktree is `{ws_id}`)",
+            pre_lane.effective_worktree_id()
+        )));
+    }
     let old_head_oid =
         Oid::from_hex(&pre_lane.head_commit_oid).map_err(|e| CliError::Msg(e.to_string()))?;
 
@@ -1455,7 +1474,7 @@ fn cmd_lane_repair(args: &[String]) -> CliResult<()> {
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
-    let scopes = collect_lease_lane_scopes(repo.common_dir());
+    let scopes = collect_lease_lane_scopes(repo.common_dir(), &ws_id);
     let outcome = repair_lanes(
         &mut repo,
         &kstore,
