@@ -308,14 +308,17 @@ pub use hunk::{
 };
 pub use ops::{
     absorb_into_lanes, apply_lane, assign_all_unassigned, assign_file, assign_file_with_converter,
-    assign_hunk, assign_hunk_spec, assign_hunk_spec_with_converter, auto_attribute_unassigned,
-    auto_attribute_unassigned_with_converter, commit_lane, commit_lane_with_hooks,
-    commit_lane_with_trailer, create_lane, delete_lane_op, lane_status, lane_status_with_converter,
-    list_lanes_filtered, preview_lane_commit_tree, preview_lane_commit_tree_with_converter,
-    repair_lanes, unapply_lane, unassign, undo_lane_op,
+    assign_file_with_options, assign_hunk, assign_hunk_spec, assign_hunk_spec_with_converter,
+    auto_attribute_unassigned, auto_attribute_unassigned_with_converter, commit_lane,
+    commit_lane_with_hooks, commit_lane_with_trailer, create_lane, delete_lane_op, lane_status,
+    lane_status_with_converter, list_lanes_filtered, preview_lane_commit_tree,
+    preview_lane_commit_tree_with_converter, repair_lanes, takeover_lane_scope, unapply_lane,
+    unassign, undo_lane_op,
 };
 pub use store::{
-    LaneLockGuard, acquire_lane_lock, delete_lane, lane_manifest_path, list_lanes, load_lane,
-    load_lane_op_snapshot, save_lane, save_lane_op_snapshot, validate_lane_name,
-    validate_repo_rel_path,
+    LaneLockGuard, LaneLockScope, acquire_lane_lock, acquire_lane_scoped_lock,
+    acquire_scoped_lane_lock, acquire_worktree_lock, cleanup_legacy_lane_lock, delete_lane,
+    lane_manifest_path, list_lanes, load_lane, load_lane_op_snapshot, save_lane,
+    save_lane_op_snapshot, try_acquire_scoped_lane_lock, try_acquire_worktree_lock,
+    validate_lane_name, validate_repo_rel_path,
 };

@@ -15,12 +15,14 @@ use crate::util::{open_repo, work_tree};
 use arks_kinetic::{
     AutoAttributeOutcome, ChangeUid, KineticCommitSpec, KineticError, KineticStore, LaneOpSnapshot,
     LaneRecord, LeaseLaneScope, MutationCause, MutationEdge, RefState, Visibility,
-    absorb_into_lanes, acquire_lane_lock, advance_bookmarks_for_change_rewrite, apply_lane,
-    assign_all_unassigned, assign_file_with_converter, assign_hunk_spec_with_converter,
+    absorb_into_lanes, acquire_lane_scoped_lock, acquire_worktree_lock,
+    advance_bookmarks_for_change_rewrite, apply_lane, assign_all_unassigned,
+    assign_file_with_options, assign_hunk_spec_with_converter,
     auto_attribute_unassigned_with_converter, commit_lane_with_hooks, create_lane, delete_lane_op,
     is_kinetic_enabled, lane_ref_name, lane_status_with_converter, list_lanes, list_lanes_filtered,
     load_lane, load_lane_op_snapshot, preview_lane_commit_tree_with_converter, repair_lanes,
-    save_lane, save_lane_op_snapshot, unapply_lane, unassign, validate_lane_name,
+    save_lane, save_lane_op_snapshot, try_acquire_worktree_lock, unapply_lane, unassign,
+    validate_lane_name,
 };
 use arks_lease::IntentLeaseStore;
 use arks_object::Commit;
@@ -41,7 +43,7 @@ Subcommands:
   status   [<name>] [--lane <name>] [--all] [--json]
   apply    <name> [--json]
   unapply  <name> [--force] [--json]
-  assign   [<path-or-hunk-spec>...] [--lane <name>] [--all-unassigned] [--json]
+  assign   [<path-or-hunk-spec>...] [--lane <name>] [--all-unassigned] [--force] [--json]
   unassign <path-or-hunk-spec>... [--lane <name>] [--json]
   commit   [<name>] -m <msg> [--lane <name>] [--all] [--amend] [--no-verify|-n] [--json]
   absorb   [--lane <name>] [-n|--dry-run] [--json]
@@ -195,17 +197,16 @@ pub fn format_lease_held_error(rec: &arks_lease::IntentLeaseRecord) -> String {
     )
 }
 
-/// Under `[kinetic] require_lease = true`, verify that `lane_name` holds an active
-/// non-expired intent lease for every touched path in `touched_paths`.
+/// Verify live-lease fencing unconditionally for every touched path in `touched_paths`
+/// (refusing paths covered by a live lease held by another lane even when `require_lease = false`),
+/// and under `[kinetic] require_lease = true`, also require `lane_name` to hold an active lease.
 pub fn enforce_lane_lease_fencing(
     repo: &Repository,
     work_tree: &Path,
     lane_name: &str,
     touched_paths: &[String],
 ) -> CliResult<()> {
-    if !is_lane_lease_required(repo, work_tree) {
-        return Ok(());
-    }
+    let require_lease = is_lane_lease_required(repo, work_tree);
     let active = IntentLeaseStore::open(repo.common_dir())
         .map_err(|e| CliError::Msg(e.to_string()))?
         .list_active();
@@ -217,7 +218,7 @@ pub fn enforce_lane_lease_fencing(
         if let Some(other) = covering.iter().find(|r| !lease_matches_lane(r, lane_name)) {
             return Err(CliError::Msg(format_lease_held_error(other)));
         }
-        if !covering.iter().any(|r| lease_matches_lane(r, lane_name)) {
+        if require_lease && !covering.iter().any(|r| lease_matches_lane(r, lane_name)) {
             return Err(CliError::Msg(format!(
                 "require_lease denied: lane `{lane_name}` does not hold an active lease for `{path}` (acquire or renew via `arks lease acquire --path {path} --lane {lane_name}`)"
             )));
@@ -542,7 +543,12 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
-    let _ = auto_attribute_for_env_and_leases(&mut repo, &kstore, &wt, None, &actor, &ws_id)?;
+    // Keep read-only `lane status` non-blocking: only persist lease auto-attribution
+    // if the worktree lock is immediately free.
+    if let Ok(Some(_wt_lock)) = try_acquire_worktree_lock(repo.common_dir(), &ws_id, "lane status")
+    {
+        let _ = auto_attribute_for_env_and_leases(&mut repo, &kstore, &wt, None, &actor, &ws_id)?;
+    }
 
     let mut report = lane_status_with_converter(
         &mut repo,
@@ -700,8 +706,6 @@ fn cmd_lane_apply(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("lane apply")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
-    let _lane_lock =
-        acquire_lane_lock(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -744,8 +748,6 @@ fn cmd_lane_unapply(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("lane unapply")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
-    let _lane_lock =
-        acquire_lane_lock(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -766,12 +768,13 @@ fn cmd_lane_unapply(args: &[String]) -> CliResult<()> {
 fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
-            "Usage: arks lane assign [<path-or-hunk-spec>...] [--lane <name>] [--all-unassigned] [--json]"
+            "Usage: arks lane assign [<path-or-hunk-spec>...] [--lane <name>] [--all-unassigned] [--force] [--json]"
         );
         return Ok(());
     }
     let mut lane_opt: Option<String> = None;
     let mut all_unassigned = false;
+    let mut force = false;
     let mut json_out = false;
     let mut specs: Vec<String> = Vec::new();
 
@@ -788,6 +791,10 @@ fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
             }
             "--all-unassigned" => {
                 all_unassigned = true;
+                i += 1;
+            }
+            "--force" | "-f" => {
+                force = true;
                 i += 1;
             }
             "--json" => {
@@ -828,13 +835,13 @@ fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
 
     colocated::preflight_mutation("lane assign")?;
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
-    let _lane_lock =
-        acquire_lane_lock(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
 
     if all_unassigned {
+        let _wt_lock = acquire_worktree_lock(repo.common_dir(), &ws_id, "lane assign")
+            .map_err(|e| CliError::Msg(e.to_string()))?;
         // Route active lane-bound leases first so sibling leased edits go to their owners.
         let lease_outcome =
             auto_attribute_for_env_and_leases(&mut repo, &kstore, &wt, None, &actor, &ws_id)?;
@@ -873,8 +880,31 @@ fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
     }
 
     let lane_name = lane_resolved.expect("checked non-none above");
+    let active_leases = if force {
+        Some(
+            IntentLeaseStore::open(repo.common_dir())
+                .map_err(|e| CliError::Msg(e.to_string()))?
+                .list_active(),
+        )
+    } else {
+        None
+    };
     let mut last_rec: Option<LaneRecord> = None;
     for spec in &specs {
+        if let Some(ref active) = active_leases {
+            let rel_path = spec
+                .split_once(':')
+                .map(|(p, _)| p)
+                .unwrap_or(spec.as_str())
+                .trim_start_matches("./")
+                .replace('\\', "/");
+            if let Some(other) = active
+                .iter()
+                .find(|r| lease_covers_path(r, &rel_path) && !lease_matches_lane(r, &lane_name))
+            {
+                return Err(CliError::Msg(format_lease_held_error(other)));
+            }
+        }
         let rec = if spec.contains(':') {
             assign_hunk_spec_with_converter(
                 &mut repo,
@@ -887,7 +917,7 @@ fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
                 Some(&lane_checkin_converter),
             )
         } else {
-            assign_file_with_converter(
+            assign_file_with_options(
                 &mut repo,
                 &kstore,
                 &wt,
@@ -895,6 +925,7 @@ fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
                 spec,
                 &actor,
                 &ws_id,
+                force,
                 Some(&lane_checkin_converter),
             )
         }
@@ -1067,8 +1098,6 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("lane commit")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
-    let _lane_lock =
-        acquire_lane_lock(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -1195,6 +1224,10 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
 
+    if !amend_msg_only {
+        enforce_lane_lease_fencing(&repo, &wt, &lane_name, &preview_paths)?;
+    }
+
     let sig = default_signature(&repo);
     let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
     let mut outcome = commit_lane_with_hooks(
@@ -1300,81 +1333,90 @@ fn amend_lane_head_in_place(
         .pin_gc_keep_ref(repo, &new_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
-    let mut pre_lanes = BTreeMap::new();
-    for l in list_lanes(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))? {
-        pre_lanes.insert(l.name.clone(), l);
-    }
-    let (heads, mut view) = kstore
-        .journal()
-        .current_view()
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    view.record_change_commit(
-        &new_env.change_uid.to_base32(),
-        &new_oid.to_hex(),
-        Some(&old_head_oid.to_hex()),
-    );
-    let lref = lane_ref_name(&lane.name);
-    repo.refs_mut().update(&lref, &new_oid, None)?;
-    view.refs.insert(lref, RefState::Resolved(new_oid.to_hex()));
-    if let Some(ref bm) = lane.bookmark {
-        let refname = if bm.starts_with("refs/") {
-            bm.clone()
-        } else {
-            format!("refs/heads/{bm}")
-        };
-        repo.refs_mut().update(&refname, &new_oid, None)?;
-        view.refs
-            .insert(refname, RefState::Resolved(new_oid.to_hex()));
-    }
-    lane.head_commit_oid = new_oid.to_hex();
-    lane.updated_at_ms = arks_kinetic::atomic::now_ms();
-    save_lane(repo.common_dir(), &lane).map_err(|e| CliError::Msg(e.to_string()))?;
+    let op = {
+        let _wt_lock = acquire_worktree_lock(repo.common_dir(), ws_id, "lane commit --amend")
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let _lane_lock =
+            acquire_lane_scoped_lock(repo.common_dir(), &lane.name, "lane commit --amend")
+                .map_err(|e| CliError::Msg(e.to_string()))?;
 
-    let mut post_lanes = BTreeMap::new();
-    for l in list_lanes(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))? {
-        post_lanes.insert(l.name.clone(), l);
-    }
-    let op = kstore
-        .journal()
-        .commit_op(
-            heads,
-            &view,
-            actor,
-            ws_id,
-            vec![
-                "arks".into(),
-                "lane".into(),
-                "commit".into(),
-                "--amend".into(),
-                lane.name.clone(),
-            ],
-            format!("amend virtual lane `{}` -> {}", lane.name, new_oid.to_hex()),
+        let mut pre_lanes = BTreeMap::new();
+        for l in list_lanes(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))? {
+            pre_lanes.insert(l.name.clone(), l);
+        }
+        let (heads, mut view) = kstore
+            .journal()
+            .current_view()
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        view.record_change_commit(
+            &new_env.change_uid.to_base32(),
+            &new_oid.to_hex(),
+            Some(&old_head_oid.to_hex()),
+        );
+        let lref = lane_ref_name(&lane.name);
+        repo.refs_mut().update(&lref, &new_oid, None)?;
+        view.refs.insert(lref, RefState::Resolved(new_oid.to_hex()));
+        if let Some(ref bm) = lane.bookmark {
+            let refname = if bm.starts_with("refs/") {
+                bm.clone()
+            } else {
+                format!("refs/heads/{bm}")
+            };
+            repo.refs_mut().update(&refname, &new_oid, None)?;
+            view.refs
+                .insert(refname, RefState::Resolved(new_oid.to_hex()));
+        }
+        lane.head_commit_oid = new_oid.to_hex();
+        lane.updated_at_ms = arks_kinetic::atomic::now_ms();
+        save_lane(repo.common_dir(), &lane).map_err(|e| CliError::Msg(e.to_string()))?;
+
+        let mut post_lanes = BTreeMap::new();
+        for l in list_lanes(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))? {
+            post_lanes.insert(l.name.clone(), l);
+        }
+        let op = kstore
+            .journal()
+            .commit_op(
+                heads,
+                &view,
+                actor,
+                ws_id,
+                vec![
+                    "arks".into(),
+                    "lane".into(),
+                    "commit".into(),
+                    "--amend".into(),
+                    lane.name.clone(),
+                ],
+                format!("amend virtual lane `{}` -> {}", lane.name, new_oid.to_hex()),
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        save_lane_op_snapshot(
+            repo.common_dir(),
+            &LaneOpSnapshot {
+                op_id: op.op_id.clone(),
+                pre_lanes,
+                post_lanes,
+                pre_wt_tree_oid: None,
+                post_wt_tree_oid: None,
+                pre_index_tree_oid: None,
+                post_index_tree_oid: None,
+            },
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    save_lane_op_snapshot(
-        repo.common_dir(),
-        &LaneOpSnapshot {
-            op_id: op.op_id.clone(),
-            pre_lanes,
-            post_lanes,
-            pre_wt_tree_oid: None,
-            post_wt_tree_oid: None,
-            pre_index_tree_oid: None,
-            post_index_tree_oid: None,
-        },
-    )
-    .map_err(|e| CliError::Msg(e.to_string()))?;
 
-    let _ = advance_bookmarks_for_change_rewrite(
-        repo,
-        kstore,
-        new_env.change_uid,
-        &old_head_oid,
-        &new_oid,
-        actor,
-        ws_id,
-    )
-    .map_err(|e| CliError::Msg(e.to_string()))?;
+        let _ = advance_bookmarks_for_change_rewrite(
+            repo,
+            kstore,
+            new_env.change_uid,
+            &old_head_oid,
+            &new_oid,
+            actor,
+            ws_id,
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+        op
+    };
 
     let out = arks_kinetic::LaneCommitOutcome {
         lane,
@@ -1651,8 +1693,6 @@ fn cmd_lane_repair(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("lane repair")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
-    let _lane_lock =
-        acquire_lane_lock(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);

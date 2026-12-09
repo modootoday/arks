@@ -16,8 +16,9 @@ use crate::lanes::projection::{
     scan_working_tree_with_converter, snapshot_composite_wt_tree, sync_index_to_tree,
 };
 use crate::lanes::store::{
-    acquire_lane_lock, delete_lane as delete_lane_manifest, list_lanes, load_lane_op_snapshot,
-    load_lanes_map, restore_lanes_map, save_lane, save_lane_op_snapshot, validate_lane_name,
+    acquire_lane_scoped_lock, acquire_worktree_lock, cleanup_legacy_lane_lock,
+    delete_lane as delete_lane_manifest, list_lanes, load_lane_op_snapshot, load_lanes_map,
+    restore_lanes_map, save_lane, save_lane_op_snapshot, validate_lane_name,
     validate_repo_rel_path,
 };
 use crate::lanes::{
@@ -258,7 +259,7 @@ pub fn create_lane(
     workspace_id: &str,
 ) -> Result<LaneRecord, KineticError> {
     validate_lane_name(name)?;
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let _lock = acquire_lane_scoped_lock(repo.common_dir(), name, "lane create")?;
     let pre_lanes = load_lanes_map(repo.common_dir())?;
     if pre_lanes.contains_key(name) {
         return Err(KineticError::InvalidOp(format!(
@@ -442,16 +443,43 @@ pub fn assign_file_with_converter(
     workspace_id: &str,
     checkin_convert: Option<&CheckinConvertFn<'_>>,
 ) -> Result<LaneRecord, KineticError> {
+    assign_file_with_options(
+        repo,
+        kstore,
+        work_tree,
+        lane_name,
+        rel_path,
+        actor,
+        workspace_id,
+        false,
+        checkin_convert,
+    )
+}
+
+/// Bind a repo-relative file path to `lane_name`; when `force` is `true`, also
+/// transfer any sibling lane's hunk-level or file-level ownership on that path.
+#[allow(clippy::too_many_arguments)]
+pub fn assign_file_with_options(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    work_tree: &Path,
+    lane_name: &str,
+    rel_path: &str,
+    actor: &str,
+    workspace_id: &str,
+    force: bool,
+    checkin_convert: Option<&CheckinConvertFn<'_>>,
+) -> Result<LaneRecord, KineticError> {
     validate_lane_name(lane_name)?;
     let clean_path = validate_repo_rel_path(rel_path)?;
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane assign")?;
     let mut pre_lanes = load_lanes_map(repo.common_dir())?;
     let snapshot_pre = pre_lanes.clone();
 
     let Some(target) = pre_lanes.get(lane_name) else {
         return Err(KineticError::NotFound(format!("lane `{lane_name}`")));
     };
-    let cur_wt = worktree_id_for_repo(repo);
     ensure_lane_owned_by_worktree(target, &cur_wt, "assign")?;
     if !target.applied {
         return Err(KineticError::InvalidOp(format!(
@@ -474,15 +502,17 @@ pub fn assign_file_with_converter(
         )));
     }
 
-    for other in pre_lanes.values() {
-        if other.name == lane_name || !other.is_applied_in(&cur_wt) {
-            continue;
-        }
-        if other.owned_hunks.iter().any(|h| h.path == clean_path) {
-            return Err(KineticError::InvalidConflict(format!(
-                "cannot assign whole file `{clean_path}` to `{lane_name}`: lane `{}` owns hunks on `{clean_path}`",
-                other.name
-            )));
+    if !force {
+        for other in pre_lanes.values() {
+            if other.name == lane_name || !other.is_applied_in(&cur_wt) {
+                continue;
+            }
+            if other.owned_hunks.iter().any(|h| h.path == clean_path) {
+                return Err(KineticError::InvalidConflict(format!(
+                    "cannot assign whole file `{clean_path}` to `{lane_name}`: lane `{}` owns hunks on `{clean_path}` (pass `--force` to take over)",
+                    other.name
+                )));
+            }
         }
     }
 
@@ -491,9 +521,13 @@ pub fn assign_file_with_converter(
         if other_name == lane_name || !other.is_applied_in(&cur_wt) {
             continue;
         }
-        let before = other.owned_files.len();
+        let before_files = other.owned_files.len();
+        let before_hunks = other.owned_hunks.len();
         other.owned_files.retain(|f| f != &clean_path);
-        if other.owned_files.len() != before {
+        if force {
+            other.owned_hunks.retain(|h| h.path != clean_path);
+        }
+        if other.owned_files.len() != before_files || other.owned_hunks.len() != before_hunks {
             other.updated_at_ms = now_ms();
             transferred_from.push(other_name.clone());
         }
@@ -563,13 +597,13 @@ pub fn assign_hunk(
     let mut hunk = hunk;
     hunk.path = clean_path.clone();
 
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane assign-hunk")?;
     let pre_lanes = load_lanes_map(repo.common_dir())?;
     let mut target = pre_lanes
         .get(lane_name)
         .cloned()
         .ok_or_else(|| KineticError::NotFound(format!("lane `{lane_name}`")))?;
-    let cur_wt = worktree_id_for_repo(repo);
     ensure_lane_owned_by_worktree(&target, &cur_wt, "assign")?;
     if !target.applied {
         return Err(KineticError::InvalidOp(format!(
@@ -651,13 +685,13 @@ pub fn assign_hunk_spec_with_converter(
 ) -> Result<LaneRecord, KineticError> {
     validate_lane_name(lane_name)?;
     let (path, start, end) = parse_hunk_spec(spec)?;
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane assign-hunk-spec")?;
     let pre_lanes = load_lanes_map(repo.common_dir())?;
     let mut target = pre_lanes
         .get(lane_name)
         .cloned()
         .ok_or_else(|| KineticError::NotFound(format!("lane `{lane_name}`")))?;
-    let cur_wt = worktree_id_for_repo(repo);
     ensure_lane_owned_by_worktree(&target, &cur_wt, "assign")?;
     if !target.applied {
         return Err(KineticError::InvalidOp(format!(
@@ -747,13 +781,13 @@ pub fn assign_all_unassigned(
     workspace_id: &str,
 ) -> Result<LaneRecord, KineticError> {
     validate_lane_name(lane_name)?;
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane assign-all")?;
     let pre_lanes = load_lanes_map(repo.common_dir())?;
     let mut target = pre_lanes
         .get(lane_name)
         .cloned()
         .ok_or_else(|| KineticError::NotFound(format!("lane `{lane_name}`")))?;
-    let cur_wt = worktree_id_for_repo(repo);
     ensure_lane_owned_by_worktree(&target, &cur_wt, "assign")?;
     if !target.applied {
         return Err(KineticError::InvalidOp(format!(
@@ -847,13 +881,13 @@ pub fn unassign(
     workspace_id: &str,
 ) -> Result<LaneRecord, KineticError> {
     validate_lane_name(lane_name)?;
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane unassign")?;
     let pre_lanes = load_lanes_map(repo.common_dir())?;
     let mut target = pre_lanes
         .get(lane_name)
         .cloned()
         .ok_or_else(|| KineticError::NotFound(format!("lane `{lane_name}`")))?;
-    let cur_wt = worktree_id_for_repo(repo);
     ensure_lane_owned_by_worktree(&target, &cur_wt, "unassign")?;
 
     if path_or_spec.contains(':') {
@@ -912,6 +946,131 @@ pub fn unassign(
     )?;
 
     Ok(target)
+}
+
+/// Transfer all `owned_files` and `owned_hunks` matching `resource_id` from sibling
+/// applied lanes in the current worktree to `target_lane`, recording a `K-Journal` op.
+///
+/// Returns `(taken_files_count, taken_hunks_count)`.
+pub fn takeover_lane_scope(
+    repo: &Repository,
+    kstore: &KineticStore,
+    target_lane: &str,
+    resource_id: &str,
+    actor: &str,
+    workspace_id: &str,
+) -> Result<(usize, usize), KineticError> {
+    validate_lane_name(target_lane)?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lease takeover")?;
+    let mut lanes = load_lanes_map(repo.common_dir())?;
+    let pre_lanes = lanes.clone();
+    if !lanes
+        .get(target_lane)
+        .is_some_and(|l| l.is_applied_in(&cur_wt))
+    {
+        return Err(KineticError::NotFound(format!(
+            "applied lane `{target_lane}` in worktree `{cur_wt}`"
+        )));
+    }
+
+    let mut moved_files = Vec::new();
+    let mut moved_hunks = Vec::new();
+    let mut touched_others = Vec::new();
+    for (name, lane) in &mut lanes {
+        if name == target_lane || !lane.is_applied_in(&cur_wt) {
+            continue;
+        }
+        let mut changed = false;
+        let mut kept_files = Vec::with_capacity(lane.owned_files.len());
+        for f in lane.owned_files.drain(..) {
+            if lease_resource_matches_path(resource_id, &f) {
+                moved_files.push(f);
+                changed = true;
+            } else {
+                kept_files.push(f);
+            }
+        }
+        lane.owned_files = kept_files;
+
+        let mut kept_hunks = Vec::with_capacity(lane.owned_hunks.len());
+        for h in lane.owned_hunks.drain(..) {
+            if lease_resource_matches_path(resource_id, &h.path) {
+                moved_hunks.push(h);
+                changed = true;
+            } else {
+                kept_hunks.push(h);
+            }
+        }
+        lane.owned_hunks = kept_hunks;
+        if changed {
+            lane.updated_at_ms = now_ms();
+            touched_others.push(name.clone());
+        }
+    }
+
+    let taken_files = moved_files.len();
+    let taken_hunks = moved_hunks.len();
+    if taken_files == 0 && taken_hunks == 0 {
+        return Ok((0, 0));
+    }
+
+    {
+        let target = lanes
+            .get_mut(target_lane)
+            .ok_or_else(|| KineticError::NotFound(format!("lane `{target_lane}`")))?;
+        for f in moved_files {
+            if !target.owned_files.contains(&f) {
+                target.owned_files.push(f);
+            }
+        }
+        target.owned_files.sort();
+        for h in moved_hunks {
+            if !target.owned_files.contains(&h.path) {
+                upsert_owned_hunk(target, h, None);
+            }
+        }
+        target.updated_at_ms = now_ms();
+    }
+
+    let (heads, view) = kstore.journal().current_view()?;
+    for other_name in touched_others {
+        if let Some(other) = lanes.get(&other_name) {
+            save_lane(repo.common_dir(), other)?;
+        }
+    }
+    if let Some(target) = lanes.get(target_lane) {
+        save_lane(repo.common_dir(), target)?;
+    }
+    let post_lanes = load_lanes_map(repo.common_dir())?;
+    let op = kstore.journal().commit_op(
+        heads,
+        &view,
+        actor,
+        workspace_id,
+        vec![
+            "arks".into(),
+            "lease".into(),
+            "takeover".into(),
+            target_lane.into(),
+            resource_id.into(),
+        ],
+        format!("transfer ownership under `{resource_id}` to lane `{target_lane}`"),
+    )?;
+    save_lane_op_snapshot(
+        repo.common_dir(),
+        &LaneOpSnapshot {
+            op_id: op.op_id,
+            pre_lanes,
+            post_lanes,
+            pre_wt_tree_oid: None,
+            post_wt_tree_oid: None,
+            pre_index_tree_oid: None,
+            post_index_tree_oid: None,
+        },
+    )?;
+
+    Ok((taken_files, taken_hunks))
 }
 
 fn ensure_hunk_disjoint_from_siblings(
@@ -1049,10 +1208,10 @@ pub fn auto_attribute_unassigned_with_converter(
     workspace_id: &str,
     checkin_convert: Option<&CheckinConvertFn<'_>>,
 ) -> Result<AutoAttributeOutcome, KineticError> {
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane auto-attribute")?;
     let mut lanes = load_lanes_map(repo.common_dir())?;
     let pre_lanes = lanes.clone();
-    let cur_wt = worktree_id_for_repo(repo);
 
     if let Some(pref) = preferred_lane {
         validate_lane_name(pref)?;
@@ -1300,13 +1459,13 @@ pub fn unapply_lane(
     workspace_id: &str,
 ) -> Result<LaneUnapplyOutcome, KineticError> {
     validate_lane_name(lane_name)?;
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane unapply")?;
     let mut lanes = load_lanes_map(repo.common_dir())?;
     let pre_lanes = lanes.clone();
     let Some(existing) = lanes.get(lane_name).cloned() else {
         return Err(KineticError::NotFound(format!("lane `{lane_name}`")));
     };
-    let cur_wt = worktree_id_for_repo(repo);
     ensure_lane_owned_by_worktree(&existing, &cur_wt, "unapply")?;
     if !existing.applied {
         return Err(KineticError::InvalidOp(format!(
@@ -1529,7 +1688,8 @@ pub fn apply_lane(
     workspace_id: &str,
 ) -> Result<LaneApplyOutcome, KineticError> {
     validate_lane_name(lane_name)?;
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane apply")?;
     let mut lanes = load_lanes_map(repo.common_dir())?;
     let pre_lanes = lanes.clone();
     let Some(existing) = lanes.get(lane_name).cloned() else {
@@ -1540,8 +1700,6 @@ pub fn apply_lane(
             "lane `{lane_name}` is already applied"
         )));
     }
-
-    let cur_wt = worktree_id_for_repo(repo);
     let oid_kind = oid_kind_for(repo);
     let format = repo.object_format();
     let applied_before: Vec<&LaneRecord> = lanes
@@ -1838,7 +1996,6 @@ pub fn preview_lane_commit_tree_with_converter(
     checkin_convert: Option<&CheckinConvertFn<'_>>,
 ) -> Result<(Oid, Vec<String>), KineticError> {
     validate_lane_name(lane_name)?;
-    let _lock = acquire_lane_lock(repo.common_dir())?;
     let lanes = load_lanes_map(repo.common_dir())?;
     let Some(mut target) = lanes.get(lane_name).cloned() else {
         return Err(KineticError::NotFound(format!("lane `{lane_name}`")));
@@ -1975,141 +2132,77 @@ pub fn commit_lane_with_hooks(
     commit_sign: Option<&CommitSignFn<'_>>,
 ) -> Result<LaneCommitOutcome, KineticError> {
     validate_lane_name(lane_name)?;
-    let _lock = acquire_lane_lock(repo.common_dir())?;
-    let mut lanes = load_lanes_map(repo.common_dir())?;
-    let pre_lanes = lanes.clone();
-    let Some(mut target) = lanes.get(lane_name).cloned() else {
+    let cur_wt = worktree_id_for_repo(repo);
+    let oid_kind = oid_kind_for(repo);
+    let format = repo.object_format();
+
+    // Phase A (UNLOCKED): inspect lane, build isolated ODB commit tree, run signing, and
+    // persist the immutable Git commit + KineticEnvelope without blocking sibling lanes.
+    let phase_a_lanes = load_lanes_map(repo.common_dir())?;
+    let Some(mut phase_a_target) = phase_a_lanes.get(lane_name).cloned() else {
         return Err(KineticError::NotFound(format!("lane `{lane_name}`")));
     };
-    let cur_wt = worktree_id_for_repo(repo);
-    ensure_lane_owned_by_worktree(&target, &cur_wt, "commit")?;
-    if !target.applied {
+    ensure_lane_owned_by_worktree(&phase_a_target, &cur_wt, "commit")?;
+    if !phase_a_target.applied {
         return Err(KineticError::InvalidOp(format!(
             "cannot commit unapplied lane `{lane_name}`"
         )));
     }
+    let expected_head_oid = phase_a_target.head_commit_oid.clone();
 
-    let oid_kind = oid_kind_for(repo);
-    let format = repo.object_format();
-    let applied_before: Vec<&LaneRecord> = lanes
+    let phase_a_applied: Vec<&LaneRecord> = phase_a_lanes
         .values()
         .filter(|l| l.is_applied_in(&cur_wt))
         .collect();
-    let old_comp_tree = composite_committed_tree(repo, &applied_before)?;
-    let old_comp_flat = flatten_tree_with_mode(repo, oid_kind, old_comp_tree)?;
-    let wt = scan_working_tree_with_converter(repo, work_tree, &old_comp_flat, checkin_convert)?;
-    let mut unassigned = compute_unassigned_changes(&applied_before, &wt);
+    let phase_a_comp_tree = composite_committed_tree(repo, &phase_a_applied)?;
+    let phase_a_comp_flat = flatten_tree_with_mode(repo, oid_kind, phase_a_comp_tree)?;
+    let phase_a_wt =
+        scan_working_tree_with_converter(repo, work_tree, &phase_a_comp_flat, checkin_convert)?;
+    let mut phase_a_unassigned = compute_unassigned_changes(&phase_a_applied, &phase_a_wt);
 
     if include_all_unassigned {
-        for path in unassigned.files {
-            if !target.owned_files.contains(&path) {
-                target.owned_files.push(path);
+        for path in phase_a_unassigned.files {
+            if !phase_a_target.owned_files.contains(&path) {
+                phase_a_target.owned_files.push(path);
             }
         }
-        target.owned_files.sort();
-        for hunk in unassigned.hunks {
-            let live_hashes: Option<BTreeSet<&str>> = wt
+        phase_a_target.owned_files.sort();
+        for hunk in phase_a_unassigned.hunks {
+            let live_hashes: Option<BTreeSet<&str>> = phase_a_wt
                 .file_hunks
                 .get(&hunk.path)
                 .map(|list| list.iter().map(|h| h.hunk_hash.as_str()).collect());
-            upsert_owned_hunk(&mut target, hunk, live_hashes.as_ref());
+            upsert_owned_hunk(&mut phase_a_target, hunk, live_hashes.as_ref());
         }
-        unassigned.files = BTreeSet::new();
-        unassigned.hunks = Vec::new();
+        phase_a_unassigned.files = BTreeSet::new();
+        phase_a_unassigned.hunks = Vec::new();
     }
 
-    if target.owned_files.is_empty() && target.owned_hunks.is_empty() {
+    if phase_a_target.owned_files.is_empty() && phase_a_target.owned_hunks.is_empty() {
         return Err(KineticError::InvalidOp(format!(
             "lane `{lane_name}` has no owned files or hunks to commit"
         )));
     }
 
-    check_commit_conflicts(&target, &lanes, &cur_wt, &unassigned.hunks)?;
-
-    // Snapshot pre-commit working tree and sibling pending trees BEFORE mutating anything.
-    let extra_owned: BTreeSet<String> = lanes
-        .values()
-        .filter(|l| l.is_applied_in(&cur_wt))
-        .flat_map(|l| l.owned_files.iter().cloned())
-        .chain(target.owned_files.iter().cloned())
-        .collect();
-    let pre_wt_tree = snapshot_composite_wt_tree(repo, &old_comp_flat, &wt, &extra_owned)?;
-    kstore.pin_gc_tree(repo, &pre_wt_tree)?;
-    kstore.pin_gc_tree(repo, &old_comp_tree)?;
-
-    let mut target_touched_paths: BTreeSet<String> = target.owned_files.iter().cloned().collect();
-    for h in &target.owned_hunks {
-        target_touched_paths.insert(h.path.clone());
-    }
-
-    let mut sibling_deltas: Vec<(String, Oid)> = Vec::new();
-    let mut sibling_pending_flats: BTreeMap<String, BTreeMap<String, (TreeMode, Oid)>> =
-        BTreeMap::new();
-    for other in lanes.values() {
-        if !other.is_applied_in(&cur_wt) || other.name == lane_name {
-            continue;
-        }
-        let pending_res = extract_pending_tree(
-            repo,
-            &old_comp_flat,
-            &wt,
-            &other.owned_files,
-            &other.owned_hunks,
-        );
-        let pending = match pending_res {
-            Ok(tree) => tree,
-            Err(_) => {
-                // Cross-lane isolation: an unrelated sibling's stale/broken hunks on disjoint
-                // paths must NEVER block this lane's commit. Extract strict hunks only for shared
-                // paths and preserve untouched working-tree contents on disjoint sibling paths.
-                let shared_hunks: Vec<HunkOwnership> = other
-                    .owned_hunks
-                    .iter()
-                    .filter(|h| target_touched_paths.contains(&h.path))
-                    .cloned()
-                    .collect();
-                let mut disjoint_paths: BTreeSet<String> = other
-                    .owned_files
-                    .iter()
-                    .filter(|p| !target_touched_paths.contains(*p))
-                    .cloned()
-                    .collect();
-                for h in &other.owned_hunks {
-                    if !target_touched_paths.contains(&h.path) {
-                        disjoint_paths.insert(h.path.clone());
-                    }
-                }
-                let shared_tree =
-                    extract_pending_tree(repo, &old_comp_flat, &wt, &[], &shared_hunks)?;
-                if disjoint_paths.is_empty() {
-                    shared_tree
-                } else {
-                    let shared_flat = flatten_tree_with_mode(repo, oid_kind, shared_tree)?;
-                    preserve_paths_from_wt_tree(repo, &shared_flat, &wt, &disjoint_paths)?
-                }
-            }
-        };
-        if pending != old_comp_tree {
-            sibling_pending_flats.insert(
-                other.name.clone(),
-                flatten_tree_with_mode(repo, oid_kind, pending)?,
-            );
-            sibling_deltas.push((other.name.clone(), pending));
-        }
-    }
-    let unassigned_files_vec: Vec<String> = unassigned.files.iter().cloned().collect();
-    let unassigned_tree = extract_pending_tree(
-        repo,
-        &old_comp_flat,
-        &wt,
-        &unassigned_files_vec,
-        &unassigned.hunks,
+    check_commit_conflicts(
+        &phase_a_target,
+        &phase_a_lanes,
+        &cur_wt,
+        &phase_a_unassigned.hunks,
     )?;
 
-    // Build isolated tree applying ONLY `target`'s owned files & hunks onto `target.head_commit_oid`.
-    let commit_tree = build_lane_commit_tree(repo, &target, &old_comp_flat, &wt)?;
-    let old_head_oid = Oid::from_hex(&target.head_commit_oid)?;
-    let change_uid = ChangeUid::parse_flexible(&target.change_uid)?;
+    let committed_files_set: BTreeSet<String> =
+        phase_a_target.owned_files.iter().cloned().collect();
+    let committed_hunk_hashes: BTreeSet<String> = phase_a_target
+        .owned_hunks
+        .iter()
+        .map(|h| h.hunk_hash.clone())
+        .collect();
+
+    let commit_tree =
+        build_lane_commit_tree(repo, &phase_a_target, &phase_a_comp_flat, &phase_a_wt)?;
+    let old_head_oid = Oid::from_hex(&expected_head_oid)?;
+    let change_uid = ChangeUid::parse_flexible(&phase_a_target.change_uid)?;
 
     let spec = KineticCommitSpec {
         tree_oid: commit_tree,
@@ -2144,10 +2237,171 @@ pub fn commit_lane_with_hooks(
     };
     let (new_commit_oid, new_env) = kstore.create_kinetic_commit_signed(repo, spec, gpgsig)?;
 
+    // Phase B (SHORT CRITICAL SECTION: `wt-<cur_wt>` then `lane-<lane_name>`):
+    // CAS-verify lane head, check composite conflicts against live sibling lanes,
+    // advance lane/bookmark refs, update `.git/index` and changed projection paths, and journal.
+    let _wt_lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane commit")?;
+    let _lane_lock = acquire_lane_scoped_lock(repo.common_dir(), lane_name, "lane commit")?;
+
+    let mut lanes = load_lanes_map(repo.common_dir())?;
+    let pre_lanes = lanes.clone();
+    let Some(live_target) = lanes.get(lane_name).cloned() else {
+        return Err(KineticError::NotFound(format!("lane `{lane_name}`")));
+    };
+    ensure_lane_owned_by_worktree(&live_target, &cur_wt, "commit")?;
+    if !live_target.applied {
+        return Err(KineticError::InvalidOp(format!(
+            "cannot commit unapplied lane `{lane_name}`"
+        )));
+    }
+    if live_target.head_commit_oid != expected_head_oid {
+        return Err(KineticError::InvalidConflict(format!(
+            "concurrent commit moved lane `{lane_name}` head from {} to {}; retry `arks lane commit`",
+            &expected_head_oid[..8.min(expected_head_oid.len())],
+            &live_target.head_commit_oid[..8.min(live_target.head_commit_oid.len())]
+        )));
+    }
+
+    let can_reuse_phase_a_scan = !include_all_unassigned
+        && lanes.values().filter(|l| l.is_applied_in(&cur_wt)).count() == phase_a_applied.len()
+        && lanes.iter().all(|(k, v)| {
+            !v.is_applied_in(&cur_wt)
+                || phase_a_lanes
+                    .get(k)
+                    .is_some_and(|pa| pa.head_commit_oid == v.head_commit_oid)
+        });
+
+    let applied_before: Vec<&LaneRecord> = lanes
+        .values()
+        .filter(|l| l.is_applied_in(&cur_wt))
+        .collect();
+    let (old_comp_tree, old_comp_flat, wt_owned_buf);
+    let wt: &WorkingTreeState = if can_reuse_phase_a_scan {
+        old_comp_tree = phase_a_comp_tree;
+        old_comp_flat = phase_a_comp_flat;
+        &phase_a_wt
+    } else {
+        old_comp_tree = composite_committed_tree(repo, &applied_before)?;
+        old_comp_flat = flatten_tree_with_mode(repo, oid_kind, old_comp_tree)?;
+        wt_owned_buf =
+            scan_working_tree_with_converter(repo, work_tree, &old_comp_flat, checkin_convert)?;
+        &wt_owned_buf
+    };
+    let unassigned = compute_unassigned_changes(&applied_before, wt);
+
+    let mut target = live_target;
+    if include_all_unassigned {
+        for path in &unassigned.files {
+            if !target.owned_files.contains(path) {
+                target.owned_files.push(path.clone());
+            }
+        }
+        target.owned_files.sort();
+        for hunk in &unassigned.hunks {
+            let live_hashes: Option<BTreeSet<&str>> = wt
+                .file_hunks
+                .get(&hunk.path)
+                .map(|list| list.iter().map(|h| h.hunk_hash.as_str()).collect());
+            upsert_owned_hunk(&mut target, hunk.clone(), live_hashes.as_ref());
+        }
+    }
+
+    let extra_owned: BTreeSet<String> = lanes
+        .values()
+        .filter(|l| l.is_applied_in(&cur_wt))
+        .flat_map(|l| l.owned_files.iter().cloned())
+        .chain(target.owned_files.iter().cloned())
+        .collect();
+    let pre_wt_tree = snapshot_composite_wt_tree(repo, &old_comp_flat, wt, &extra_owned)?;
+    kstore.pin_gc_tree(repo, &pre_wt_tree)?;
+    kstore.pin_gc_tree(repo, &old_comp_tree)?;
+
+    let mut target_touched_paths: BTreeSet<String> = target.owned_files.iter().cloned().collect();
+    for h in &target.owned_hunks {
+        target_touched_paths.insert(h.path.clone());
+    }
+
+    let mut sibling_deltas: Vec<(String, Oid)> = Vec::new();
+    let mut sibling_pending_flats: BTreeMap<String, BTreeMap<String, (TreeMode, Oid)>> =
+        BTreeMap::new();
+    for other in lanes.values() {
+        if !other.is_applied_in(&cur_wt) || other.name == lane_name {
+            continue;
+        }
+        let pending_res = extract_pending_tree(
+            repo,
+            &old_comp_flat,
+            wt,
+            &other.owned_files,
+            &other.owned_hunks,
+        );
+        let pending = match pending_res {
+            Ok(tree) => tree,
+            Err(_) => {
+                // Cross-lane isolation: an unrelated sibling's stale/broken hunks on disjoint
+                // paths must NEVER block this lane's commit. Extract strict hunks only for shared
+                // paths and preserve untouched working-tree contents on disjoint sibling paths.
+                let shared_hunks: Vec<HunkOwnership> = other
+                    .owned_hunks
+                    .iter()
+                    .filter(|h| target_touched_paths.contains(&h.path))
+                    .cloned()
+                    .collect();
+                let mut disjoint_paths: BTreeSet<String> = other
+                    .owned_files
+                    .iter()
+                    .filter(|p| !target_touched_paths.contains(*p))
+                    .cloned()
+                    .collect();
+                for h in &other.owned_hunks {
+                    if !target_touched_paths.contains(&h.path) {
+                        disjoint_paths.insert(h.path.clone());
+                    }
+                }
+                let shared_tree =
+                    extract_pending_tree(repo, &old_comp_flat, wt, &[], &shared_hunks)?;
+                if disjoint_paths.is_empty() {
+                    shared_tree
+                } else {
+                    let shared_flat = flatten_tree_with_mode(repo, oid_kind, shared_tree)?;
+                    preserve_paths_from_wt_tree(repo, &shared_flat, wt, &disjoint_paths)?
+                }
+            }
+        };
+        if pending != old_comp_tree {
+            sibling_pending_flats.insert(
+                other.name.clone(),
+                flatten_tree_with_mode(repo, oid_kind, pending)?,
+            );
+            sibling_deltas.push((other.name.clone(), pending));
+        }
+    }
+    let unassigned_tree = if include_all_unassigned {
+        old_comp_tree
+    } else {
+        let unassigned_files_vec: Vec<String> = unassigned.files.iter().cloned().collect();
+        extract_pending_tree(
+            repo,
+            &old_comp_flat,
+            wt,
+            &unassigned_files_vec,
+            &unassigned.hunks,
+        )?
+    };
+
     let mut post_commit_target = target.clone();
     post_commit_target.head_commit_oid = new_commit_oid.to_hex();
-    post_commit_target.owned_files.clear();
-    post_commit_target.owned_hunks.clear();
+    if include_all_unassigned {
+        post_commit_target.owned_files.clear();
+        post_commit_target.owned_hunks.clear();
+    } else {
+        post_commit_target
+            .owned_files
+            .retain(|f| !committed_files_set.contains(f));
+        post_commit_target
+            .owned_hunks
+            .retain(|h| !committed_hunk_hashes.contains(&h.hunk_hash));
+    }
     post_commit_target.unapplied_tree_oid = None;
     post_commit_target.updated_at_ms = now_ms();
     lanes.insert(lane_name.to_string(), post_commit_target.clone());
@@ -2361,14 +2615,18 @@ pub fn absorb_into_lanes(
     if let Some(name) = target_lane {
         validate_lane_name(name)?;
     }
+    let cur_wt = worktree_id_for_repo(repo);
     let _lock = if !dry_run {
-        Some(acquire_lane_lock(repo.common_dir())?)
+        Some(acquire_worktree_lock(
+            repo.common_dir(),
+            &cur_wt,
+            "lane absorb",
+        )?)
     } else {
         None
     };
     let mut lanes = load_lanes_map(repo.common_dir())?;
     let pre_lanes = lanes.clone();
-    let cur_wt = worktree_id_for_repo(repo);
 
     if let Some(name) = target_lane {
         let Some(rec) = lanes.get(name) else {
@@ -2639,7 +2897,8 @@ pub fn undo_lane_op(
     if steps == 0 {
         return Err(KineticError::InvalidOp("undo steps must be >= 1".into()));
     }
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane undo")?;
     let heads = kstore.journal().head_op_ids()?;
     let Some(tip_id) = heads.last().cloned() else {
         return Err(KineticError::NotFound("operation journal is empty".into()));
@@ -2782,10 +3041,11 @@ pub fn repair_lanes(
     if let Some(name) = target_lane {
         validate_lane_name(name)?;
     }
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    cleanup_legacy_lane_lock(repo.common_dir());
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane repair")?;
     let mut lanes = load_lanes_map(repo.common_dir())?;
     let pre_lanes = lanes.clone();
-    let cur_wt = worktree_id_for_repo(repo);
 
     if let Some(name) = target_lane {
         let Some(rec) = lanes.get(name) else {
@@ -3102,12 +3362,13 @@ pub fn delete_lane_op(
     workspace_id: &str,
 ) -> Result<LaneDeleteOutcome, KineticError> {
     validate_lane_name(lane_name)?;
-    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let _wt_lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane delete")?;
+    let _lane_lock = acquire_lane_scoped_lock(repo.common_dir(), lane_name, "lane delete")?;
     let pre_lanes = load_lanes_map(repo.common_dir())?;
     let Some(target) = pre_lanes.get(lane_name).cloned() else {
         return Err(KineticError::NotFound(format!("lane `{lane_name}`")));
     };
-    let cur_wt = worktree_id_for_repo(repo);
     if target.applied {
         ensure_lane_owned_by_worktree(&target, &cur_wt, "delete")?;
     }
