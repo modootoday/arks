@@ -1,7 +1,9 @@
 //! On-disk validation, canonical containment, and atomic persistence for
 //! `.git/arks/kinetic/lanes/<lane>.json` and lane operation snapshots.
 
-use crate::atomic::{read_file_if_exists_retrying, remove_file_if_exists, write_atomic};
+use crate::atomic::{
+    read_file_if_exists_retrying, remove_file_if_exists, write_atomic, write_atomic_nosync,
+};
 use crate::envelope::ChangeUid;
 use crate::error::KineticError;
 use crate::format::{ensure_kinetic_layout, is_kinetic_enabled, lanes_dir};
@@ -9,23 +11,77 @@ use crate::lanes::{LANE_SCHEMA_VERSION, LaneOpSnapshot, LaneRecord};
 use arks_oid::Oid;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
+
+struct HeldLaneLockEntry {
+    file: File,
+    meta_path: PathBuf,
+    depth: usize,
+}
 
 thread_local! {
-    static HELD_LANE_LOCKS: RefCell<HashMap<PathBuf, usize>> = RefCell::new(HashMap::new());
+    static HELD_LANE_LOCKS: RefCell<HashMap<PathBuf, HeldLaneLockEntry>> = RefCell::new(HashMap::new());
 }
 
 const LANE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
-const LANE_LOCK_STALE_MS: u128 = 120_000;
 
-/// Reentrant per-repository exclusive lock guard over `.git/arks/kinetic/lanes/.lanes.lock`.
+/// Scope for OS-kernel-backed advisory virtual-lane locks.
 ///
-/// Serializes mutating virtual-lane operations across concurrent processes and threads
-/// while permitting reentrant acquisitions on the same thread (e.g. `cmd_lane_commit`
-/// spanning auto-attribution, commit, and amend).
+/// Lock acquisition order when holding multiple locks MUST be `Worktree` before `Lane`
+/// to guarantee deadlock freedom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaneLockScope {
+    /// Repository-wide fallback scope (`.locks/repo.lock`).
+    Repo,
+    /// Per-worktree scope (`.locks/wt-<slug>.lock`) protecting shared `.git/index` and
+    /// working-tree re-projection inside one checkout without blocking sibling worktrees.
+    Worktree(String),
+    /// Per-lane scope (`.locks/lane-<slug>.lock`) protecting a single lane's manifest and
+    /// `refs/arks/lanes/<name>` ref updates.
+    Lane(String),
+}
+
+impl LaneLockScope {
+    fn slug(&self) -> String {
+        match self {
+            Self::Repo => "repo".to_string(),
+            Self::Worktree(id) => format!("wt-{}", encode_scope_slug(id)),
+            Self::Lane(name) => format!("lane-{}", encode_scope_slug(name)),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Repo => "repo".to_string(),
+            Self::Worktree(id) => format!("worktree:{id}"),
+            Self::Lane(name) => format!("lane:{name}"),
+        }
+    }
+}
+
+fn encode_scope_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("_{b:02x}"));
+        }
+    }
+    if out.is_empty() {
+        "default".to_string()
+    } else {
+        out
+    }
+}
+
+/// Reentrant OS advisory lock guard over `.git/arks/kinetic/lanes/.locks/<scope>.lock`.
+///
+/// Uses Rust 1.89 `std::fs::File::try_lock` (`flock` on Unix / `LockFileEx` on Windows)
+/// so the OS kernel releases held locks instantaneously when a process crashes or is killed,
+/// eliminating multi-minute stale-lock delays while keeping per-thread reentrancy safe.
 #[derive(Debug)]
 pub struct LaneLockGuard {
     key: PathBuf,
@@ -40,104 +96,255 @@ impl Drop for LaneLockGuard {
         self.released = true;
         HELD_LANE_LOCKS.with(|map| {
             let mut m = map.borrow_mut();
-            if let Some(depth) = m.get_mut(&self.key) {
-                if *depth > 1 {
-                    *depth -= 1;
-                    return;
+            let should_remove = match m.get_mut(&self.key) {
+                Some(entry) if entry.depth > 1 => {
+                    entry.depth -= 1;
+                    false
                 }
-                m.remove(&self.key);
+                Some(_) => true,
+                None => false,
+            };
+            if should_remove && let Some(entry) = m.remove(&self.key) {
+                let _ = remove_file_if_exists(&entry.meta_path);
+                let _ = entry.file.unlock();
+                drop(entry.file);
             }
-            let _ = remove_file_if_exists(&self.key);
         });
     }
 }
 
-fn is_lane_lock_stale(lock_path: &Path) -> bool {
-    let now = crate::atomic::now_ms() as u128;
-    if let Ok(text) = fs::read_to_string(lock_path) {
-        for line in text.lines() {
-            if let Some(raw_ts) = line.strip_prefix("ts_ms=")
-                && let Ok(ts) = raw_ts.trim().parse::<u128>()
-            {
-                return now.saturating_sub(ts) > LANE_LOCK_STALE_MS;
-            }
-        }
-    }
-    if let Ok(meta) = fs::metadata(lock_path)
-        && let Ok(mtime) = meta.modified()
-        && let Ok(elapsed) = SystemTime::now().duration_since(mtime)
-    {
-        return elapsed.as_millis() > LANE_LOCK_STALE_MS;
-    }
-    false
-}
-
-/// Acquire the repository-scoped virtual-lane mutation lock (`.git/arks/kinetic/lanes/.lanes.lock`).
-pub fn acquire_lane_lock(common_dir: &Path) -> Result<LaneLockGuard, KineticError> {
+fn lock_paths(
+    common_dir: &Path,
+    scope: &LaneLockScope,
+) -> Result<(PathBuf, PathBuf), KineticError> {
     let dir = lanes_dir(common_dir);
     if !is_kinetic_enabled(common_dir) || !dir.is_dir() {
         ensure_kinetic_layout(common_dir)?;
     }
     let canon_dir = fs::canonicalize(&dir).unwrap_or(dir);
-    let lock_path = canon_dir.join(".lanes.lock");
+    let locks_dir = canon_dir.join(".locks");
+    if !locks_dir.is_dir() {
+        fs::create_dir_all(&locks_dir)?;
+    }
+    let slug = scope.slug();
+    Ok((
+        locks_dir.join(format!("{slug}.lock")),
+        locks_dir.join(format!("{slug}.meta")),
+    ))
+}
 
-    let already_held = HELD_LANE_LOCKS.with(|map| {
+fn write_lock_meta(meta_path: &Path, scope: &LaneLockScope, cmd: &str) {
+    let pid = std::process::id();
+    let ts = crate::atomic::now_ms();
+    let body = format!(
+        "pid={pid}\nts_ms={ts}\nscope={}\ncmd={cmd}\n",
+        scope.label()
+    );
+    let _ = write_atomic_nosync(meta_path, body.as_bytes());
+}
+
+fn format_lock_holder_diag(meta_path: &Path) -> String {
+    let Ok(Some(bytes)) = read_file_if_exists_retrying(meta_path) else {
+        return "holder=unknown".to_string();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut pid = None;
+    let mut ts_ms = None;
+    let mut scope = None;
+    let mut cmd = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("pid=") {
+            pid = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("ts_ms=") {
+            ts_ms = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("scope=") {
+            scope = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("cmd=") {
+            cmd = Some(v.trim());
+        }
+    }
+    let age_part = ts_ms
+        .map(|ts| format!(", age={}ms", crate::atomic::now_ms().saturating_sub(ts)))
+        .unwrap_or_default();
+    format!(
+        "holder_pid={}{age_part}, scope={}, cmd={}",
+        pid.unwrap_or("unknown"),
+        scope.unwrap_or("unknown"),
+        cmd.unwrap_or("unknown")
+    )
+}
+
+/// Remove any legacy `create_new` `.lanes.lock` marker left behind by older `arks` versions.
+pub fn cleanup_legacy_lane_lock(common_dir: &Path) {
+    let legacy = lanes_dir(common_dir).join(".lanes.lock");
+    let _ = remove_file_if_exists(&legacy);
+}
+
+/// Attempt once (non-blocking) to acquire an OS advisory lock for `scope`.
+///
+/// Returns `Ok(None)` immediately when another process/thread holds the lock.
+pub fn try_acquire_scoped_lane_lock(
+    common_dir: &Path,
+    scope: &LaneLockScope,
+    cmd: &str,
+) -> Result<Option<LaneLockGuard>, KineticError> {
+    let (lock_path, meta_path) = lock_paths(common_dir, scope)?;
+    let reentered = HELD_LANE_LOCKS.with(|map| {
         let mut m = map.borrow_mut();
-        if let Some(depth) = m.get_mut(&lock_path) {
-            *depth += 1;
+        if let Some(entry) = m.get_mut(&lock_path) {
+            entry.depth += 1;
             true
         } else {
             false
         }
     });
-    if already_held {
+    if reentered {
+        return Ok(Some(LaneLockGuard {
+            key: lock_path,
+            released: false,
+        }));
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+
+    match file.try_lock() {
+        Ok(()) => {
+            write_lock_meta(&meta_path, scope, cmd);
+            HELD_LANE_LOCKS.with(|map| {
+                map.borrow_mut().insert(
+                    lock_path.clone(),
+                    HeldLaneLockEntry {
+                        file,
+                        meta_path,
+                        depth: 1,
+                    },
+                );
+            });
+            Ok(Some(LaneLockGuard {
+                key: lock_path,
+                released: false,
+            }))
+        }
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+/// Acquire a blocking OS advisory lock for `scope` (bounded by `LANE_LOCK_TIMEOUT`)
+/// with diagnostic holder metadata on contention.
+pub fn acquire_scoped_lane_lock(
+    common_dir: &Path,
+    scope: &LaneLockScope,
+    cmd: &str,
+) -> Result<LaneLockGuard, KineticError> {
+    let (lock_path, meta_path) = lock_paths(common_dir, scope)?;
+    let reentered = HELD_LANE_LOCKS.with(|map| {
+        let mut m = map.borrow_mut();
+        if let Some(entry) = m.get_mut(&lock_path) {
+            entry.depth += 1;
+            true
+        } else {
+            false
+        }
+    });
+    if reentered {
         return Ok(LaneLockGuard {
             key: lock_path,
             released: false,
         });
     }
 
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+
     let started = Instant::now();
-    let pid = std::process::id();
+    let pid = u64::from(std::process::id());
     let mut attempt = 0u64;
     loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let ts = crate::atomic::now_ms();
-                let body = format!("pid={pid}\nts_ms={ts}\n");
-                let _ = file.write_all(body.as_bytes());
-                drop(file);
+        match file.try_lock() {
+            Ok(()) => {
+                write_lock_meta(&meta_path, scope, cmd);
                 HELD_LANE_LOCKS.with(|map| {
-                    map.borrow_mut().insert(lock_path.clone(), 1);
+                    map.borrow_mut().insert(
+                        lock_path.clone(),
+                        HeldLaneLockEntry {
+                            file,
+                            meta_path,
+                            depth: 1,
+                        },
+                    );
                 });
                 return Ok(LaneLockGuard {
                     key: lock_path,
                     released: false,
                 });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if is_lane_lock_stale(&lock_path) {
-                    let _ = fs::remove_file(&lock_path);
-                    continue;
-                }
+            Err(TryLockError::WouldBlock) => {
                 if started.elapsed() >= LANE_LOCK_TIMEOUT {
+                    let diag = format_lock_holder_diag(&meta_path);
                     return Err(KineticError::Io(format!(
-                        "timed out waiting for virtual lane lock `{}`",
+                        "timed out waiting for virtual lane lock `{}` ({diag})",
                         lock_path.display()
                     )));
                 }
                 attempt = attempt.saturating_add(1);
-                let jitter = (attempt.wrapping_mul(17).wrapping_add(u64::from(pid))) % 40;
-                let sleep_ms = (10 + jitter).min(80);
+                let jitter = (attempt.wrapping_mul(17).wrapping_add(pid)) % 30;
+                let sleep_ms = (5 + jitter).min(50);
                 std::thread::sleep(Duration::from_millis(sleep_ms));
             }
-            Err(err) => return Err(err.into()),
+            Err(TryLockError::Error(err)) => return Err(err.into()),
         }
     }
+}
+
+/// Acquire the per-worktree OS advisory lock protecting shared `.git/index` and
+/// working-tree projection inside `worktree_id`.
+pub fn acquire_worktree_lock(
+    common_dir: &Path,
+    worktree_id: &str,
+    cmd: &str,
+) -> Result<LaneLockGuard, KineticError> {
+    acquire_scoped_lane_lock(
+        common_dir,
+        &LaneLockScope::Worktree(worktree_id.to_string()),
+        cmd,
+    )
+}
+
+/// Try once (non-blocking) to acquire the per-worktree OS advisory lock.
+pub fn try_acquire_worktree_lock(
+    common_dir: &Path,
+    worktree_id: &str,
+    cmd: &str,
+) -> Result<Option<LaneLockGuard>, KineticError> {
+    try_acquire_scoped_lane_lock(
+        common_dir,
+        &LaneLockScope::Worktree(worktree_id.to_string()),
+        cmd,
+    )
+}
+
+/// Acquire the per-lane OS advisory lock protecting `<lane>.json` and `refs/arks/lanes/<lane>`.
+pub fn acquire_lane_scoped_lock(
+    common_dir: &Path,
+    lane_name: &str,
+    cmd: &str,
+) -> Result<LaneLockGuard, KineticError> {
+    acquire_scoped_lane_lock(common_dir, &LaneLockScope::Lane(lane_name.to_string()), cmd)
+}
+
+/// Acquire the repository-scoped virtual-lane mutation lock.
+pub fn acquire_lane_lock(common_dir: &Path) -> Result<LaneLockGuard, KineticError> {
+    acquire_scoped_lane_lock(common_dir, &LaneLockScope::Repo, "repo")
 }
 
 const MAX_LANE_NAME_LEN: usize = 64;

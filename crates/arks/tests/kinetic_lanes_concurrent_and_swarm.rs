@@ -2117,6 +2117,14 @@ fn issue_797_submodule_gitlink_lane_status_assign_lease_commit_and_conflict() {
         "unapply lp",
     );
     assert_ok(
+        &run_arks(
+            &root,
+            &["lease", "release", "--path", "apps/brand", "--holder", "p"],
+            &[],
+        ),
+        "release lp lease before competing lq",
+    );
+    assert_ok(
         &run_arks(&root, &["lane", "create", "lq", "--from", "main"], &[]),
         "create lane lq",
     );
@@ -4434,6 +4442,589 @@ fn issue_832_sandbox_fork_share_cache_overlay_and_eval_output_retention() {
         fs::read_to_string(root.join("node_modules/pkg/dep.txt"))
             .unwrap()
             .contains("DEP_READY_832")
+    );
+}
+
+#[test]
+fn issue_851_crashed_holder_releases_lock_immediately() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    if let Ok(lock_path) = std::env::var("ARKS_TEST_HOLD_LOCK_PATH") {
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        f.try_lock().unwrap();
+        println!("LOCKED");
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "la"], &[]),
+        "create la",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease la",
+    );
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 11;\n").unwrap();
+
+    // Seed legacy `.lanes.lock` (stale format) and verify `lane status` / `lane commit` do not stall
+    // and `lane repair` removes the legacy lock file.
+    let lanes_dir = root.join(".git/arks/kinetic/lanes");
+    let legacy_lock = lanes_dir.join(".lanes.lock");
+    fs::write(&legacy_lock, "pid=9999999\nts=0\n").unwrap();
+    assert!(legacy_lock.is_file());
+
+    let locks_dir = lanes_dir.join(".locks");
+    fs::create_dir_all(&locks_dir).unwrap();
+    let wt_lock = locks_dir.join("wt-default.lock");
+
+    // Spawn a child holding the OS advisory `wt-default.lock` and kill it abruptly.
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "issue_851_crashed_holder_releases_lock_immediately",
+            "--nocapture",
+        ])
+        .env("ARKS_TEST_HOLD_LOCK_PATH", &wt_lock)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Wait until the child writes "LOCKED" (skipping cargo test harness header lines).
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut got_locked = false;
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if line.contains("LOCKED") {
+            got_locked = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(
+        got_locked,
+        "child lock holder failed to acquire OS lock cleanly (last line: {line:?})"
+    );
+
+    // Even while the OS lock is held by a live holder, read-only `lane status` stays non-blocking.
+    let t_status = Instant::now();
+    assert_ok(
+        &run_arks(&root, &["lane", "status", "--json"], &[]),
+        "non-blocking lane status while lock held",
+    );
+    assert!(
+        t_status.elapsed() < Duration::from_secs(5),
+        "read-only `lane status` blocked for {:?}",
+        t_status.elapsed()
+    );
+
+    // Abruptly crash the holder without invoking any userspace unlock/drop.
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    // OS kernel releases `wt-default.lock` immediately upon process termination -> no 120s delay!
+    let t_commit = Instant::now();
+    let commit_out = assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "commit",
+                "la",
+                "-m",
+                "feat(a): after crash",
+                "--json",
+            ],
+            &[],
+        ),
+        "commit immediately after holder crash",
+    );
+    assert!(
+        t_commit.elapsed() < Duration::from_secs(5),
+        "commit after crash waited {:?} (expected immediate OS release)",
+        t_commit.elapsed()
+    );
+    let commit_json: serde_json::Value = serde_json::from_str(&commit_out).unwrap();
+    assert!(!commit_json["commit_oid"].as_str().unwrap().is_empty());
+
+    // `lane repair` removes legacy `.lanes.lock`.
+    assert_ok(
+        &run_arks(&root, &["lane", "repair", "--json"], &[]),
+        "lane repair",
+    );
+    assert!(
+        !legacy_lock.exists(),
+        "legacy .lanes.lock should be removed"
+    );
+}
+
+#[test]
+fn issue_851_long_pre_commit_hook_does_not_block_disjoint_lane_or_status() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "la"], &[]),
+        "create la",
+    );
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "lb"], &[]),
+        "create lb",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease la",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-b", "--lane", "lb", "--holder", "b", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease lb",
+    );
+
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 21;\n").unwrap();
+    fs::write(root.join("pkg-b/index.ts"), "export const b = 21;\n").unwrap();
+
+    // `pre-commit` sleeps 4s ONLY when `ARKS_LANE=la` and writes a marker file right before sleep.
+    let marker = root.join(".git/la-hook-started.txt");
+    write_hook_script(
+        &root.join(".git/hooks"),
+        "pre-commit",
+        "#!/bin/sh\nif [ \"$ARKS_LANE\" = \"la\" ]; then\n  printf 'started\\n' > \"$GIT_DIR/la-hook-started.txt\"\n  sleep 4\nfi\nexit 0\n",
+    );
+
+    let la_child = Command::new(arks_bin())
+        .current_dir(&root)
+        .args(["lane", "commit", "la", "-m", "feat(a): slow hook", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait up to 5s for `la` to actually enter its sleeping `pre-commit` hook.
+    let wait_start = Instant::now();
+    while !marker.exists() {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "la never entered pre-commit hook"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // While `la` is actively sleeping inside `pre-commit`, BOTH `lane status` and disjoint `lb`
+    // commit must complete well before the 4s hook ends.
+    let t_concurrent = Instant::now();
+    assert_ok(
+        &run_arks(&root, &["lane", "status", "--json"], &[]),
+        "lane status while la hook sleeps",
+    );
+    let lb_out = assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "commit",
+                "lb",
+                "-m",
+                "feat(b): fast disjoint",
+                "--json",
+            ],
+            &[],
+        ),
+        "lb commit while la hook sleeps",
+    );
+    let concurrent_elapsed = t_concurrent.elapsed();
+    assert!(
+        concurrent_elapsed < Duration::from_millis(3200),
+        "disjoint lane/status blocked on la's slow pre-commit hook: took {:?}",
+        concurrent_elapsed
+    );
+
+    let la_out = la_child.wait_with_output().unwrap();
+    let la_str = assert_ok(&la_out, "wait for slow la commit");
+    let la_json: serde_json::Value = serde_json::from_str(&la_str).unwrap();
+    let lb_json: serde_json::Value = serde_json::from_str(&lb_out).unwrap();
+    assert_ne!(la_json["commit_oid"], lb_json["commit_oid"]);
+
+    assert_ok(
+        &run_git(&root, &["rev-parse", "refs/arks/lanes/la"]),
+        "la ref exists",
+    );
+    assert_ok(
+        &run_git(&root, &["rev-parse", "refs/arks/lanes/lb"]),
+        "lb ref exists",
+    );
+}
+
+#[test]
+fn issue_851_parallel_disjoint_lane_commits_and_separate_worktrees() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+    fs::create_dir_all(root.join("pkg-c")).unwrap();
+    fs::write(root.join("pkg-c/index.ts"), "export const c = 1;\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["add", "pkg-c/index.ts"], &[]),
+        "add pkg-c",
+    );
+    assert_ok(
+        &run_arks(&root, &["commit", "-m", "chore: add pkg-c"], &[]),
+        "commit pkg-c",
+    );
+
+    let d1 = tmp.path().join("wt-c");
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-c-branch",
+                d1.to_str().unwrap(),
+                "main",
+            ],
+            &[],
+        ),
+        "add linked worktree d1",
+    );
+
+    assert_ok(&run_arks(&root, &["lane", "create", "la"], &[]), "la");
+    assert_ok(&run_arks(&root, &["lane", "create", "lb"], &[]), "lb");
+    assert_ok(&run_arks(&d1, &["lane", "create", "lc"], &[]), "lc");
+
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease la",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-b", "--lane", "lb", "--holder", "b", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease lb",
+    );
+    assert_ok(
+        &run_arks(
+            &d1,
+            &[
+                "lease", "acquire", "--path", "pkg-c", "--lane", "lc", "--holder", "c", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease lc",
+    );
+
+    let r1 = root.clone();
+    let r2 = root.clone();
+    let d1_clone = d1.clone();
+    let t1 = std::thread::spawn(move || {
+        for i in 2..=4 {
+            fs::write(
+                r1.join("pkg-a/index.ts"),
+                format!("export const a = {i};\n"),
+            )
+            .unwrap();
+            assert_ok(
+                &run_arks(
+                    &r1,
+                    &[
+                        "lane",
+                        "commit",
+                        "la",
+                        "-m",
+                        &format!("la step {i}"),
+                        "--json",
+                    ],
+                    &[],
+                ),
+                "parallel la",
+            );
+        }
+    });
+    let t2 = std::thread::spawn(move || {
+        for i in 2..=4 {
+            fs::write(
+                r2.join("pkg-b/index.ts"),
+                format!("export const b = {i};\n"),
+            )
+            .unwrap();
+            assert_ok(
+                &run_arks(
+                    &r2,
+                    &[
+                        "lane",
+                        "commit",
+                        "lb",
+                        "-m",
+                        &format!("lb step {i}"),
+                        "--json",
+                    ],
+                    &[],
+                ),
+                "parallel lb",
+            );
+        }
+    });
+    let t3 = std::thread::spawn(move || {
+        for i in 2..=4 {
+            fs::write(
+                d1_clone.join("pkg-c/index.ts"),
+                format!("export const c = {i};\n"),
+            )
+            .unwrap();
+            assert_ok(
+                &run_arks(
+                    &d1_clone,
+                    &[
+                        "lane",
+                        "commit",
+                        "lc",
+                        "-m",
+                        &format!("lc step {i}"),
+                        "--json",
+                    ],
+                    &[],
+                ),
+                "parallel lc in linked worktree",
+            );
+        }
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+    t3.join().unwrap();
+
+    for lane in ["la", "lb", "lc"] {
+        assert_ok(
+            &run_git(&root, &["rev-parse", &format!("refs/arks/lanes/{lane}")]),
+            "lane ref valid",
+        );
+    }
+    let meta_left: Vec<_> = fs::read_dir(root.join(".git/arks/kinetic/lanes/.locks"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("meta"))
+        .collect();
+    assert!(
+        meta_left.is_empty(),
+        "no diagnostic .meta files should remain after clean unlocks: {meta_left:?}"
+    );
+}
+
+#[test]
+fn issue_857_lease_takeover_transfers_hunks_and_blocks_expired_holder_without_require_lease() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    // Ensure `require_lease` stays default `false`.
+    let req_cfg = run_git(&root, &["config", "--get", "kinetic.requireLease"]);
+    assert!(!req_cfg.status.success());
+
+    assert_ok(&run_arks(&root, &["lane", "create", "la"], &[]), "la");
+    assert_ok(&run_arks(&root, &["lane", "create", "lb"], &[]), "lb");
+
+    // 1. `la` acquires a short 3s TTL lease on `pkg-a`, edits `pkg-a/index.ts`, and auto-attributes it.
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "3",
+            ],
+            &[],
+        ),
+        "la short lease",
+    );
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 99;\n").unwrap();
+    let st_before: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "status", "--json"], &[]),
+        "status before expiry",
+    ))
+    .unwrap();
+    let la_before = st_before["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["lane"]["name"] == "la")
+        .unwrap();
+    let la_owned_before = la_before["lane"]["owned_files"].as_array().unwrap().len()
+        + la_before["lane"]["owned_hunks"].as_array().unwrap().len();
+    assert!(
+        la_owned_before >= 1,
+        "expected la to own pkg-a file or hunk before expiry: {la_before}"
+    );
+
+    // 2. Wait for `la`'s 3s lease to expire, then `lb` acquires lease with `--take-hunks`.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let take_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease",
+                "acquire",
+                "--path",
+                "pkg-a",
+                "--lane",
+                "lb",
+                "--holder",
+                "b",
+                "--ttl",
+                "600",
+                "--take-hunks",
+                "--json",
+            ],
+            &[],
+        ),
+        "lb acquire with --take-hunks",
+    ))
+    .unwrap();
+    assert_eq!(take_json["ok"], true);
+    assert!(
+        take_json["taken_files"].as_u64().unwrap() + take_json["taken_hunks"].as_u64().unwrap()
+            >= 1,
+        "expected --take-hunks to transfer pkg-a ownership: {take_json}"
+    );
+
+    // 3. Even WITHOUT `require_lease = true`, live-lease fencing blocks `la` from committing a path
+    //    covered by `lb`'s active lease (`pkg-b`).
+    fs::write(root.join("pkg-b/index.ts"), "export const b = 77;\n").unwrap();
+    assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "assign", "pkg-b/index.ts", "--lane", "la"],
+            &[],
+        ),
+        "assign pkg-b/index.ts to la before lb leases pkg-b",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-b", "--lane", "lb", "--holder", "b", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lb acquires live lease on pkg-b",
+    );
+    let la_commit_blocked = run_arks(
+        &root,
+        &["lane", "commit", "la", "-m", "unauthorized write"],
+        &[],
+    );
+    assert!(
+        !la_commit_blocked.status.success(),
+        "la must be blocked by lb's live lease even with require_lease = false"
+    );
+    let err_txt = String::from_utf8_lossy(&la_commit_blocked.stderr);
+    assert!(
+        err_txt.contains("lease for path:pkg-b is held by"),
+        "expected lease-held error, got: {err_txt}"
+    );
+
+    // 4. `lane assign --force` respects live leases (blocks `la`, allows lease holder `lb`),
+    //    and `lane unassign` cleanly clears ownership.
+    let force_blocked = run_arks(
+        &root,
+        &[
+            "lane",
+            "assign",
+            "pkg-a/index.ts",
+            "--lane",
+            "la",
+            "--force",
+        ],
+        &[],
+    );
+    assert!(
+        !force_blocked.status.success(),
+        "`lane assign --force` must refuse taking file covered by lb's live lease"
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "assign",
+                "pkg-b/index.ts",
+                "--lane",
+                "lb",
+                "--force",
+            ],
+            &[],
+        ),
+        "lb can force-reassign pkg-b/index.ts while holding live lease",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "unassign", "pkg-b/index.ts", "--lane", "lb"],
+            &[],
+        ),
+        "unassign pkg-b/index.ts from lb",
+    );
+
+    // 5. `lb` cleanly commits `pkg-a/index.ts` that it took over.
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "commit",
+                "lb",
+                "-m",
+                "feat(a): committed by lb",
+                "--json",
+            ],
+            &[],
+        ),
+        "lb commits taken-over pkg-a/index.ts",
     );
 }
 

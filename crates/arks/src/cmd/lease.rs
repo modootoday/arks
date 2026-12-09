@@ -617,7 +617,7 @@ fn lease_expire(args: &[String]) -> CliResult<()> {
 fn intent_acquire(args: &[String]) -> CliResult<()> {
     if wants_help(args) {
         println!(
-            "Usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--json]"
+            "Usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--take-hunks] [--json]"
         );
         return Ok(());
     }
@@ -628,6 +628,7 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
     let mut lane_arg: Option<String> = None;
     let mut ttl_secs: u64 = DEFAULT_INTENT_TTL_SECS;
     let mut summary = String::new();
+    let mut take_hunks = false;
     let mut json_out = false;
 
     let mut i = 0;
@@ -703,6 +704,9 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
         } else if let Some(val) = a.strip_prefix("--intent=") {
             summary = val.to_string();
             i += 1;
+        } else if a == "--take-hunks" {
+            take_hunks = true;
+            i += 1;
         } else if a == "--json" {
             json_out = true;
             i += 1;
@@ -716,13 +720,18 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
     if let Some(ref lane) = lane_arg {
         arks_kinetic::validate_lane_name(lane).map_err(|e| CliError::Usage(e.to_string()))?;
     }
+    if take_hunks && lane_arg.is_none() {
+        return Err(CliError::Usage(
+            "`--take-hunks` requires `--lane <name>`".into(),
+        ));
+    }
 
     let selected = usize::from(path_arg.is_some())
         + usize::from(symbol_arg.is_some())
         + usize::from(change_arg.is_some());
     if selected != 1 {
         return Err(CliError::Usage(
-            "usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--json]"
+            "usage: arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--take-hunks] [--json]"
                 .into(),
         ));
     }
@@ -789,6 +798,22 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
     };
 
     store.save().map_err(|e| CliError::Msg(e.to_string()))?;
+    let mut taken_files: usize = 0;
+    let mut taken_hunks: usize = 0;
+    if take_hunks && let Some(ref lane) = rec.lane {
+        let (tf, th) = arks_kinetic::takeover_lane_scope(
+            &repo,
+            &kstore,
+            lane,
+            &rec.resource_id,
+            &holder,
+            default_workspace_id(),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+        taken_files = tf;
+        taken_hunks = th;
+    }
+
     view.lease_epoch = next_epoch;
     let _ = kstore.journal().commit_op(
         heads,
@@ -811,7 +836,9 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
                 "journal_epoch": rec.journal_epoch,
                 "expires_at_ms": rec.expires_at_ms,
                 "intent_summary": rec.intent_summary,
-                "lane": rec.lane
+                "lane": rec.lane,
+                "taken_files": taken_files,
+                "taken_hunks": taken_hunks
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
@@ -821,8 +848,13 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
             .as_deref()
             .map(|l| format!(", lane={l}"))
             .unwrap_or_default();
+        let take_suffix = if take_hunks {
+            format!(", taken_files={taken_files}, taken_hunks={taken_hunks}")
+        } else {
+            String::new()
+        };
         println!(
-            "Granted intent lease {} to {} (epoch={}{lane_suffix})",
+            "Granted intent lease {} to {} (epoch={}{lane_suffix}{take_suffix})",
             rec.resource_id, rec.holder, rec.journal_epoch
         );
     }
