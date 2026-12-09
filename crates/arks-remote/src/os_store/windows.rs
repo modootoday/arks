@@ -159,10 +159,8 @@ mod api {
             } else {
                 std::slice::from_raw_parts(c.credential_blob, c.credential_blob_size as usize)
             };
-            let units: Vec<u16> = blob
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                .collect();
+            let (chunks, _rem) = blob.as_chunks::<2>();
+            let units: Vec<u16> = chunks.iter().copied().map(u16::from_le_bytes).collect();
             Found {
                 target: from_wide(c.target_name).unwrap_or_default(),
                 user: from_wide(c.user_name),

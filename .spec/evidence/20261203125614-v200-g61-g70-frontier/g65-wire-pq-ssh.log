@@ -1,0 +1,103 @@
+[G65] Starting Gate G65 Wire & Toolchain Pin Clean-Room Verification
+[G65]   in_docker=true head=6d3de22 receipt=.spec/evidence/20261203125614-v200-g61-g70-frontier/receipt_g65.json
+[G65]   git=git version 2.47.3
+[G65]   openssh=OpenSSH_10.0p2 Debian-7+deb13u4, OpenSSL 3.5.7 9 Jun 2026
+[G65]   rustc=rustc 1.99.1 (58cf8f9c3 2026-10-13)
+[G65 1/6] Verifying stock Git (>= 2.47.0), OpenSSH (>= 10.0), and PQ KEX support...
+[G65]   pin check OK: git=(2, 47, 3) openssh=(10, 0)
+[G65]   ssh -Q kex includes mlkem768x25519-sha256 and cipher includes aes256-gcm (OpenSSH)
+[G65 2/6] Locating or building arks binary...
+[G65]   using arks binary: /target/debug/arks
+[G65 3/6] Testing stock git Protocol v2 --depth 1 --filter=blob:none HTTP clone + fsck...
+[G65]   HTTP v2 advertisement confirmed version 2 + arks-kinetic-v1 + filter
+[G65]   stock git v2 HTTP --depth 1 --filter=blob:none clone + fsck PASS
+[G65 4/6] Testing live OpenSSH 10 PQ KEX + git v2 clone + git-lfs-authenticate...
+[G65]   git-lfs-authenticate over PQ SSH returned valid JSON + Bearer token
+[G65]   stock git v2 SSH clone over PQ KEX + fsck PASS
+[G65 5/6] Testing live arks partial clone + arks backfill --min-batch-size=2 + fsck...
+[G65]   arks partial clone + backfill (missing 5 -> 0) + fsck PASS
+[G65 6/6] Running targeted Cargo G65 test suites...
+   Compiling arks-net v1.3.0 (/workspace/crates/arks-net)
+   Compiling arks-kinetic v1.3.0 (/workspace/crates/arks-kinetic)
+   Compiling arks-server v1.3.0 (/workspace/crates/arks-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.84s
+     Running tests/g65_pq_ssh_and_wire_interop.rs (/target/debug/deps/g65_pq_ssh_and_wire_interop-055814fd34f8346a)
+
+running 6 tests
+test fido2_sk_ed25519_and_sk_ecdsa_p256_wire_auth ... ok
+test large_transfer_automatic_rekey_and_small_window_adjust ... ok
+test mlkem768x25519_aes256gcm_ed25519_and_git_upload_pack_v1_and_v2 ... ok
+test openssh_user_cert_v01_auth_over_mlkem_aes256gcm ... ok
+test strict_kex_fails_closed_on_unexpected_pre_newkeys_packet ... ok
+test git_lfs_authenticate_upload_download_and_rbac ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.53s
+
+   Compiling arks v1.3.0 (/workspace/crates/arks)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.58s
+     Running tests/g65_backfill_and_compat_format.rs (/target/debug/deps/g65_backfill_and_compat_format-3e54ea84f668311d)
+
+running 5 tests
+test backfill_sparse_hydrates_only_cone_paths_and_no_sparse_hydrates_rest ... ok
+test backfill_unborn_head_is_noop_and_invalid_cli_args_keep_exit_codes ... ok
+test backfill_hydrates_partial_clone_blobs_in_batches_over_loopback_http ... ok
+test compat_object_format_config_recognition_and_fail_closed_guards ... ok
+test compat_object_map_atomic_roundtrip_and_conflict_rejection ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.73s
+
+   Compiling arks-kinetic v1.3.0 (/workspace/crates/arks-kinetic)
+   Compiling arks-remote v1.3.0 (/workspace/crates/arks-remote)
+   Compiling arks-server v1.3.0 (/workspace/crates/arks-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.20s
+     Running tests/g65_kinetic_v1_v2_wire.rs (/target/debug/deps/g65_kinetic_v1_v2_wire-4136fbb8d9e4af34)
+
+running 6 tests
+test classic_bare_repo_non_coercion_od1_int_s10 ... ok
+test kinetic_v1_command_ssh_v2_negotiation_and_v1_fallback ... ok
+test kinetic_v1_commands_over_http2_h2c_direct_and_ureq_env ... ok
+test kinetic_v1_commands_over_ipv6_loopback_http1_and_h2c ... ok
+test v1_only_non_kinetic_v2_and_dumb_http_peers_return_ok_none ... ok
+test probe_and_all_four_kinetic_v1_commands_over_http1 ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+[G65] PASS: emitted clean-room receipt to .spec/evidence/20261203125614-v200-g61-g70-frontier/receipt_g65.json
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.57s
+     Running tests/g65_kinetic_v1_v2_wire.rs (/target/debug/deps/g65_kinetic_v1_v2_wire-4136fbb8d9e4af34)
+
+running 6 tests
+test classic_bare_repo_non_coercion_od1_int_s10 ... ok
+test kinetic_v1_command_ssh_v2_negotiation_and_v1_fallback ... ok
+test kinetic_v1_commands_over_http2_h2c_direct_and_ureq_env ... ok
+test kinetic_v1_commands_over_ipv6_loopback_http1_and_h2c ... ok
+test v1_only_non_kinetic_v2_and_dumb_http_peers_return_ok_none ... ok
+test probe_and_all_four_kinetic_v1_commands_over_http1 ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.22s
+     Running tests/g65_pq_ssh_and_wire_interop.rs (/target/debug/deps/g65_pq_ssh_and_wire_interop-055814fd34f8346a)
+
+running 6 tests
+test fido2_sk_ed25519_and_sk_ecdsa_p256_wire_auth ... ok
+test git_lfs_authenticate_upload_download_and_rbac ... ok
+test mlkem768x25519_aes256gcm_ed25519_and_git_upload_pack_v1_and_v2 ... ok
+test openssh_user_cert_v01_auth_over_mlkem_aes256gcm ... ok
+test large_transfer_automatic_rekey_and_small_window_adjust ... ok
+test strict_kex_fails_closed_on_unexpected_pre_newkeys_packet ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.27s
+     Running tests/g65_backfill_and_compat_format.rs (/target/debug/deps/g65_backfill_and_compat_format-3e54ea84f668311d)
+
+running 5 tests
+test backfill_sparse_hydrates_only_cone_paths_and_no_sparse_hydrates_rest ... ok
+test backfill_unborn_head_is_noop_and_invalid_cli_args_keep_exit_codes ... ok
+test backfill_hydrates_partial_clone_blobs_in_batches_over_loopback_http ... ok
+test compat_object_format_config_recognition_and_fail_closed_guards ... ok
+test compat_object_map_atomic_roundtrip_and_conflict_rejection ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.74s
+

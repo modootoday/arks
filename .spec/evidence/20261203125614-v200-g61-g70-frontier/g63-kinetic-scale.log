@@ -1,0 +1,262 @@
+   Compiling arks-store v1.3.0 (/workspace/crates/arks-store)
+   Compiling arks-index v1.3.0 (/workspace/crates/arks-index)
+   Compiling arks-repo v1.3.0 (/workspace/crates/arks-repo)
+   Compiling arks-lease v1.3.0 (/workspace/crates/arks-lease)
+   Compiling arks-kinetic v1.3.0 (/workspace/crates/arks-kinetic)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.11s
+     Running unittests src/lib.rs (/target/debug/deps/arks_kinetic-f4494f8538a6a210)
+
+running 120 tests
+test absorb::tests::absorb_multi_commit_line_offset_shift_preserves_exact_content ... ok
+test absorb::tests::absorb_preserves_crlf_and_handles_adjacent_multi_hunks ... ok
+test absorb::tests::absorb_supports_file_deletion_mode_change_and_symlink_hunks ... ok
+test absorb::tests::absorb_skips_multi_parent_merge_and_conflicted_stack_commits_fail_closed ... ok
+test atomic::tests::clean_orphan_tmp_files_removes_all_tmp_files_and_skips_dirs ... ok
+test atomic::tests::clean_orphan_tmp_files_scans_two_hex_buckets_and_skips_non_hex_dirs ... ok
+test atomic::tests::normalize_windows_symlink_target_strips_verbatim_and_maps_backslashes ... ok
+test atomic::tests::read_file_if_exists_retrying_handles_present_missing_and_dir ... ok
+test atomic::tests::remove_file_if_exists_ignores_missing_and_propagates_non_not_found ... ok
+test atomic::tests::sync_parent_dir_classifies_benign_vs_real_io_errors ... ok
+test atomic::tests::write_atomic_overwrites_cleanly_and_leaves_no_tmp ... ok
+test absorb::tests::absorb_tracks_lines_through_renamed_file_in_stack ... ok
+test atomic::tests::write_content_addressed_heals_truncated_and_corrupt_existing_file ... ok
+test attest::tests::load_attestation_rejects_invalid_and_traversal_ids ... ok
+test atomic::tests::write_content_addressed_sharded_creates_bucket_heals_and_rejects_bad_ids ... ok
+test attest::tests::record_load_list_and_legacy_flat_attestations_work_together ... ok
+test conflict::lattice_proof_tests::kmerge_algebraic_lattice_laws_exhaustive_64 ... ok
+test conflict::tests::criss_cross_diamond_find_all_lcas_and_recursive_virtual_base_merge ... ok
+test conflict::tests::rename_file_dir_collisions_record_conflict_without_tree_error ... ok
+test conflict::tests::rename_modify_clean_both_sides_preserves_lazy_subtrees ... ok
+test conflict::tests::rename_modify_conflict_emits_diff3_and_structured_kind ... ok
+test conflict::tests::rename_rename_one_to_two_two_to_one_and_rename_delete ... ok
+test conflict::tests::rename_similarity_threshold_and_identical_rename_policies ... ok
+test conflict::tests::similarity_percent_boundary_and_determinism ... ok
+test cow_ws::tests::diamond_sparse_profile_inheritance_succeeds_and_true_cycles_fail ... ok
+test cow_ws::tests::materialize_sparse_cone_respects_core_symlinks_false_and_replaces_existing ... ok
+test cow_ws::tests::materialize_sparse_cone_unlinks_preexisting_entries_for_regular_file ... ok
+test cow_ws::tests::materialize_sparse_cone_verifies_cow_oid_and_handles_gitlink_and_symlink ... ok
+test dag::tests::binary_rejects_one_bit_tamper_truncation_bad_magic_and_corrupt_tables ... ok
+test dag::tests::binary_roundtrip_sha1_sha256_and_empty_dag ... ok
+test dag::tests::bloom_zero_false_negatives_across_file_dir_transitions_and_merges ... ok
+test dag::tests::corrupted_cyclic_in_memory_dag_never_panics_or_loops ... ok
+test attest::tests::record_signed_attestation_and_has_valid_signed_attestation_fail_closed ... ok
+test dag::tests::legacy_index_json_fallback_and_upgrade_on_save ... ok
+test dag::tests::kinetic_dag_view_zero_copy_parity_against_kinetic_dag ... ok
+test dag::tests::load_or_rebuild_auto_heals_missing_corrupt_and_tampered_index ... ok
+test dag::tests::verify_integrity_rejects_corrupted_invariants ... ok
+test dirstate_v2::tests::dir_replaced_by_symlink_to_dir_transitions_cleanly ... ok
+test dirstate_v2::tests::dirstate_v2_normalizes_windows_symlink_targets ... ok
+test dag::tests::update_incremental_matches_full_rebuild_across_complex_dag ... ok
+test dirstate_v2::tests::join_rel_normalized_splits_separators_and_guards_parent_traversal ... ok
+test dirstate_v2::tests::legacy_v2_json_upgrades_and_future_version_rejected_fail_closed ... ok
+test dirstate_v2::tests::racy_git_same_tick_same_length_rewrite_always_detected ... ok
+test dirstate_v2::tests::racy_git_future_mtime_and_backward_clock_always_rehash ... ok
+test dirstate_v2::tests::racy_git_survives_unrelated_targeted_scan ... ok
+test dirstate_v2::tests::submodule_gitlink_tracks_head_without_recursing_dir_and_gitfile ... ok
+test dirstate_v2::tests::symlinks_regular_dangling_and_dir_loop_never_dereferenced ... ok
+test dirstate_v2::tests::settled_files_hit_stat_cache_with_zero_rehash ... ok
+test dirstate_v2::tests::type_transitions_and_new_nested_subdirs_match_build_full ... ok
+test dirstate_v2::tests::unix_full_stat_identity_exec_bit_and_inode_replacement ... ok
+test dsse::tests::dsse_pae_matches_standard_v1_format ... ok
+test dsse::tests::parse_ed25519_verifying_key_accepts_hex_and_base64_and_rejects_invalid ... ok
+test dirstate_v2::tests::targeted_scan_after_backward_clock_or_legacy_v2_preserves_rehash_for_unvisited_dirs ... ok
+test dsse::tests::sign_verify_happy_path_and_sigstore_bundle_roundtrip ... ok
+test dsse::tests::verify_rejects_tampered_payload_tampered_signature_untrusted_and_empty_keys ... ok
+test envelope::tests::extract_any_change_id_ignores_markdown_fenced_code_blocks ... ok
+test envelope::tests::extract_any_change_id_rejects_malformed_tokens ... ok
+test envelope::tests::extract_any_change_id_supports_all_three_formats ... ok
+test envelope::tests::extract_stack_trailer_enforces_strict_stack_id_validation ... ok
+test envelope::tests::extract_trailers_suppress_html_comments_fences_indents_and_blockquotes ... ok
+test envelope::tests::from_change_id_string_is_deterministic_and_preserves_base32 ... ok
+test format::tests::ensure_kinetic_layout_rejects_unknown_and_legacy_format_headers ... ok
+test format::tests::format_enable_disable_reenable_and_purge_lifecycle ... ok
+test dsse::tests::verify_rejects_mismatched_commit_tree_stdout_and_nonzero_exit ... ok
+test format::tests::two_hex_dir_name_and_sharded_object_path_validation ... ok
+test format::tests::resolve_and_list_object_files_prefer_sharded_and_support_legacy_flat ... ok
+test journal::invariant_proof_tests::kjournal_pin_epoch_monotonicity_invariant ... ok
+test journal::tests::collect_retained_commit_oids_scans_all_view_fields ... ok
+test journal::tests::gc_journal_fails_closed_on_corrupt_head_without_pruning ... ok
+test journal::tests::gc_journal_preserves_immutable_op_json_and_retains_skewed_heads ... ok
+test journal::tests::gc_lock_reclaim_serialization_enforces_mutual_exclusion ... ok
+test journal::tests::gc_journal_unwritten_inflight_pins_do_not_consume_retain_count_budget ... ok
+test journal::tests::open_readonly_creates_zero_directories_or_files ... ok
+test journal::tests::quarantine_and_restore_handles_revival_and_concurrent_rewrite ... ok
+test journal::tests::load_view_and_load_op_fail_closed_on_bitflip_and_id_mismatch ... ok
+test journal::tests::recover_dangling_heads_propagates_io_errors_fail_closed ... ok
+test journal::tests::resolve_op_id_handles_multibyte_utf8_prefix_and_commit_heals_same_len_bitflip ... ok
+test journal::tests::sharded_ops_views_prefix_resolution_and_non_hex_dir_findings ... ok
+test journal::tests::verify_integrity_clean_orphan_temps_and_recover_dangling_heads ... ok
+test mem_ws::tests::in_memory_workspace_skips_gitlink_without_reading_missing_submodule_object ... ok
+test notes_history::tests::attestation_binding_does_not_copy_c1_attestation_onto_amended_c2 ... ok
+test journal::tests::writer_pin_protects_stalled_writer_across_gc_and_reclaims_dead_pin ... ok
+test notes_history::tests::export_and_import_support_legacy_flat_and_sharded_meta_envelopes ... ok
+test notes_history::tests::export_import_roundtrip_and_load_or_synthesize_from_notes ... ok
+test notes_history::tests::flat_notes_read_write_and_stock_git_interop ... ok
+test notes_history::tests::import_kinetic_history_from_notes_upgrades_synthetic_change_uid ... ok
+test notes_history::tests::merge_history_notes_refs_divergent_three_way_with_collision_union ... ok
+test notes_history::tests::merge_history_notes_refs_handles_ancestor_noop_fast_forward_and_diverged ... ok
+test notes_history::tests::mirror_envelope_to_notes_attaches_attestations_and_unions_on_remirror ... ok
+test resolvers::tests::empty_whitespace_and_duplicate_base_edge_cases ... ok
+test resolvers::tests::json_object_merge_handles_crlf_bom_and_empty_inputs ... ok
+test resolvers::tests::sorted_lines_handles_crlf_mixed_eol_and_trailing_cr ... ok
+test snapshot::tests::has_crlf_and_strip_crlf_in_place_cover_edge_cases ... ok
+test snapshot::tests::parse_ignore_rule_preserves_escaped_leading_hash_and_bang ... ok
+test snapshot::tests::snapshot_autocrlf_normalizes_text_but_preserves_binary_and_existing_crlf ... ok
+test snapshot::tests::snapshot_conflict_resolution_and_gitfile_submodule_and_sparse_collision ... ok
+test snapshot::tests::snapshot_core_filemode_false_preserves_prior_executable_mode_without_false_diffs ... ok
+test snapshot::tests::snapshot_detects_same_tick_same_length_file_edit ... ok
+test snapshot::tests::snapshot_full_gitignore_and_policy_flags ... ok
+test snapshot::tests::snapshot_nested_gitignore_negation_ignored_parent_and_core_excludes_file ... ok
+test snapshot::tests::snapshot_never_silently_amends_stock_git_commit ... ok
+test snapshot::tests::snapshot_parallel_cache_miss_matches_sequential_semantics_and_autocrlf ... ok
+test snapshot::tests::snapshot_preserves_conflict_manifest_until_diff3_markers_resolved ... ok
+test snapshot::tests::snapshot_preserves_submodules_without_recursing_or_storing_submodule_blobs ... ok
+test snapshot::tests::snapshot_refreshes_primed_loose_dir_mask_and_buckets_seq_and_par ... ok
+test snapshot::tests::snapshot_resolves_core_symlinks_and_normalizes_windows_symlinks ... ok
+test snapshot::tests::snapshot_type_transitions_file_symlink_dir_produce_exact_trees ... ok
+test store::tests::conflict_manifest_and_verify_integrity_reject_path_traversal_ids ... ok
+test store::tests::create_kinetic_commit_signed_preserves_gpgsig ... ok
+test store::tests::gc_and_prune_all_cleans_obsolete_kmeta_conflicts_and_keep_refs ... ok
+test store::tests::get_conflict_manifest_rejects_bitflip_corruption ... ok
+test store::tests::get_envelope_rejects_commit_oid_mismatch ... ok
+test store::tests::open_readonly_respects_disabled_and_absent_without_disk_writes ... ok
+test store::tests::pin_gc_tree_wraps_tree_in_synthetic_commit_and_unpin_all_clears_keep_refs ... ok
+test store::tests::rebase_commit_algebraic_preserves_merge_secondary_parents_and_pins_refs ... ok
+test store::tests::reconcile_external_git_skips_arks_and_stash_peels_tags_preserves_conflict_and_updates_ws ... ok
+test store::tests::reconcile_external_git_skips_arks_notes_refs_without_appending_op ... ok
+test store::tests::verify_integrity_accepts_legacy_flat_and_rejects_non_hex_dirs_in_sidecars ... ok
+test store::tests::verify_integrity_detects_sidecar_corruption_and_cleans_orphan_temps ... ok
+test notes_history::tests::fanout_notes_over_256_entries_and_non_hex_helpers_ignored ... ok
+
+test result: ok. 120 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.41s
+
+   Compiling arks-kinetic v1.3.0 (/workspace/crates/arks-kinetic)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.83s
+     Running tests/g45_monorepo_kdag_scale.rs (/target/debug/deps/g45_monorepo_kdag_scale-467e3776854d2f65)
+
+running 2 tests
+test g45_100k_commit_kdag_o1_ancestry_and_segment_compression ... ok
+test g45_dirstate_v2_merkle_o_changed_incremental_scan ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.36s
+
+     Running tests/g55_crash_and_corruption_integrity.rs (/target/debug/deps/g55_crash_and_corruption_integrity-71dcf4da5dcfd500)
+
+running 6 tests
+test g55_concurrent_32_worker_commit_gc_converge_undo_storm ... ok
+test g55_active_writer_pin_protects_stalled_commit_from_gc_journal ... ok
+test g55_cross_process_commit_and_gc_zero_loss ... ok
+test g55_dangling_head_detection_and_safe_recovery ... ok
+test g55_write_content_addressed_heals_truncated_corrupt_file ... ok
+test g55_fault_injection_matrix_all_sidecar_dirs_fail_closed ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.92s
+
+     Running tests/g56_dirstate_racy_git_and_special_entries.rs (/target/debug/deps/g56_dirstate_racy_git_and_special_entries-d424688a82423ad1)
+
+running 4 tests
+test g56_racy_git_same_tick_same_length_rewrite_always_detected ... ok
+test g56_dirstate_and_snapshot_working_copy_parity ... ok
+test g56_special_entries_symlinks_gitlinks_exec_and_type_transitions ... ok
+test g56_seeded_1000_random_mutations_incremental_vs_full_oracle ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s
+
+     Running tests/g57_kmerge_algebraic_laws_and_renames.rs (/target/debug/deps/g57_kmerge_algebraic_laws_and_renames-448435e7106eede7)
+
+running 5 tests
+test g57_algebraic_laws_10000_seeds ... ok
+test g57_crisscross_multi_lca_and_rich_conflict_matrix ... ok
+test g57_absorb_edge_cases_renames_crlf_conflicts_and_merges ... ok
+test g57_rename_and_copy_matrix_zero_jjconflict ... ok
+test g57_stock_git_merge_tree_differential_oracle ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.09s
+
+     Running tests/g58_kdag_oracle_and_scale.rs (/target/debug/deps/g58_kdag_oracle_and_scale-7bfe42b03a16d144)
+
+running 3 tests
+test g58_changed_paths_bloom_zero_false_negatives_oracle ... ok
+test g58_kdag_100k_commit_scale_and_integrity ... ok
+test g58_kdag_incremental_vs_full_vs_bfs_oracle_complex_dags ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
+
+     Running tests/g63_dirstate_kflow_scale.rs (/target/debug/deps/g63_dirstate_kflow_scale-a3ba08f6f6b35f9a)
+
+running 6 tests
+test binary_dirstate_round_trip_view_and_fail_closed_tamper_truncation ... ok
+test legacy_json_fallback_upgrade_and_cow_ws_lifecycle ... ok
+test incremental_tree_oid_matches_write_flat_tree_across_all_mutations ... ok
+test snapshot_incremental_dirstate_cache_hit_racy_clock_jump_and_self_heal ... ok
+test snapshot_policy_change_invalidates_blob_cache_autocrlf_and_filemode ... ok
+test scale_2000_files_single_edit_snapshot_fast_path_and_correctness ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.49s
+
+   Compiling arks-revset v1.3.0 (/workspace/crates/arks-revset)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.74s
+     Running unittests src/lib.rs (/target/debug/deps/arks_revset-c74361d441388076)
+
+running 21 tests
+test eval::tests::ambiguous_short_oid_prefix_fails_closed ... ok
+test eval::tests::cyclic_and_malformed_dag_never_loops_or_panics ... ok
+test eval::tests::deep_ast_eval_exceeds_max_eval_depth_fails_closed ... ok
+test eval::tests::file_dir_transition_matches_both_sides_in_file_revset ... ok
+test eval::tests::optimizer_and_evaluator_exact_equivalence_on_compound_exprs ... ok
+test eval::tests::divergent_change_uid_via_view_and_kstore ... ok
+test eval::tests::trunk_falls_back_when_no_remote_head_exists ... ok
+test eval::tests::trunk_resolves_non_origin_remote_head_symbolic_target ... ok
+test eval::tests::unborn_empty_repo_all_predicates_return_empty ... ok
+test fileset::tests::deep_nesting_parse_and_eval_fail_closed ... ok
+test fileset::tests::malformed_and_edge_case_globs_never_panic ... ok
+test fileset::tests::mixed_operator_chain_exceeding_max_fileset_depth_fails_closed ... ok
+test optimizer::tests::algebraic_identities_preserve_equivalence_shapes ... ok
+test optimizer::tests::deep_ast_beyond_max_opt_depth_returns_without_stack_overflow ... ok
+test optimizer::tests::fallible_symbol_is_not_dropped_by_absorbing_identities ... ok
+test parser::tests::deep_functions_binary_chains_and_file_predicate_fail_closed ... ok
+test parser::tests::deep_parens_at_limit_succeeds_and_over_limit_fails_closed ... ok
+test parser::tests::deep_prefix_and_postfix_fail_closed ... ok
+test parser::tests::mixed_operator_and_nested_paren_ast_height_never_exceeds_limit ... ok
+test eval::tests::trunk_resolves_origin_head_symbolic_target_before_fallbacks ... ok
+test parser::tests::utf8_escaped_string_literal_parses_cleanly ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+
+     Running tests/g58_kdag_revset_differential_fuzz.rs (/target/debug/deps/g58_kdag_revset_differential_fuzz-ec90fd11237bdc15)
+
+running 3 tests
+test g58_adversarial_malformed_deep_nesting_and_unborn_zero_panics ... ok
+test g58_fileset_1000_random_expr_differential_oracle ... ok
+test g58_revset_5000_random_ast_differential_oracle ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.36s
+
+     Running tests/g66_wasm_pure_eval.rs (/target/debug/deps/g66_wasm_pure_eval-ec97740cb86a159a)
+
+running 3 tests
+test pure_eval_deduplicates_duplicate_oids_and_matches_agent_predicate ... ok
+test pure_eval_errors_on_unknown_and_ambiguous_symbols_and_survives_cycles ... ok
+test pure_eval_supports_core_dag_set_and_predicate_operators ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/g67_glob_wasm.rs (/target/debug/deps/g67_glob_wasm-3afcc2fd77a65442)
+
+running 4 tests
+test match_glob_path_normalizes_leading_slashes_and_redundant_segments ... ok
+test match_glob_path_fails_closed_on_empty_or_root_slash_inputs ... ok
+test match_glob_path_normalizes_windows_backslashes_and_dot_slash ... ok
+test match_glob_path_supports_doublestar_star_question_and_dir_prefixes ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/revset_and_fileset.rs (/target/debug/deps/revset_and_fileset-f95298b055844961)
+
+running 3 tests
+test fileset_globs_doublestar_and_boolean_ops ... ok
+test optimizer_simplifies_identities_and_reorders_cost ... ok
+test revset_evaluates_all_operators_and_predicates_end_to_end ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+

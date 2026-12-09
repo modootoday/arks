@@ -1,0 +1,234 @@
+//! Gate `G64` CLI integration tests for:
+//! - Default-build `arks ws vfs-probe --json` and `arks ws spawn --cow`
+//! - `arks ws mount` / `arks ws unmount` (both default feature-gated honesty and `--features vfs` loopback NFSv3 probe)
+//! - Native cross-OS `arks fsmonitor--daemon {start,status,query,stop}` CLI lifecycle and Linux `git` personality corpus preservation
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+fn arks_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_arks")
+}
+
+fn run_arks(cwd: &Path, personality: &str, args: &[&str]) -> std::process::Output {
+    Command::new(arks_bin())
+        .current_dir(cwd)
+        .env("ARKS_PERSONALITY", personality)
+        .env("GIT_AUTHOR_NAME", "G64 CLI")
+        .env("GIT_AUTHOR_EMAIL", "g64@example.invalid")
+        .env("GIT_COMMITTER_NAME", "G64 CLI")
+        .env("GIT_COMMITTER_EMAIL", "g64@example.invalid")
+        .args(args)
+        .output()
+        .expect("spawn arks")
+}
+
+fn seed_repo(dir: &Path) {
+    let out = run_arks(dir, "arks", &["init", "-b", "main"]);
+    assert!(
+        out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::create_dir_all(dir.join("pkg")).unwrap();
+    fs::write(dir.join("pkg/hello.txt"), b"hello g64 cli\n").unwrap();
+    let add = run_arks(dir, "arks", &["add", "."]);
+    assert!(add.status.success());
+    let commit = run_arks(dir, "arks", &["commit", "-m", "seed"]);
+    assert!(commit.status.success());
+}
+
+#[test]
+fn g64_cli_vfs_probe_default_cow_and_mount_lifecycle() {
+    let dir = TempDir::new().unwrap();
+    seed_repo(dir.path());
+
+    // 1. `arks ws vfs-probe --json` reports honest capability flags in ALL builds.
+    let probe = run_arks(dir.path(), "arks", &["ws", "vfs-probe", "--json"]);
+    assert!(
+        probe.status.success(),
+        "vfs-probe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let caps: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(
+        caps["cow_reflink_supported"],
+        cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        ))
+    );
+    assert_eq!(caps["fskit_signed_extension_available"], false);
+    assert_eq!(caps["projfs_driver_available"], false);
+    assert_eq!(caps["vfs_feature_enabled"], cfg!(feature = "vfs"));
+
+    // 2. Default-build Tier 1B CoW workspace spawn works without `--features vfs`.
+    let cow_parent = TempDir::new().unwrap();
+    let cow_dir = cow_parent.path().join("cow_ws");
+    let spawn = run_arks(
+        dir.path(),
+        "arks",
+        &[
+            "ws",
+            "spawn",
+            "cow-agent",
+            "--cow",
+            "--dir",
+            cow_dir.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        spawn.status.success(),
+        "ws spawn --cow failed: {}",
+        String::from_utf8_lossy(&spawn.stderr)
+    );
+    assert_eq!(
+        fs::read(cow_dir.join("pkg/hello.txt")).unwrap(),
+        b"hello g64 cli\n"
+    );
+
+    // 3. `arks ws mount --backend nfs --probe-only --json`:
+    //    succeeds with loopback NFSv3 addr under `--features vfs`, fails closed with actionable hint without.
+    let mp = dir.path().join("mnt");
+    fs::create_dir_all(&mp).unwrap();
+    let mount_probe = run_arks(
+        dir.path(),
+        "arks",
+        &[
+            "ws",
+            "mount",
+            "cow-agent",
+            mp.to_str().unwrap(),
+            "--backend",
+            "nfs",
+            "--probe-only",
+            "--json",
+        ],
+    );
+    #[cfg(feature = "vfs")]
+    {
+        assert!(
+            mount_probe.status.success(),
+            "ws mount --probe-only failed: {}",
+            String::from_utf8_lossy(&mount_probe.stderr)
+        );
+        let mv: serde_json::Value = serde_json::from_slice(&mount_probe.stdout).unwrap();
+        assert_eq!(mv["ok"], true);
+        assert_eq!(mv["backend"], "nfs");
+        assert!(
+            mv["loopback_addr"]
+                .as_str()
+                .unwrap()
+                .starts_with("127.0.0.1:")
+        );
+    }
+    #[cfg(not(feature = "vfs"))]
+    {
+        assert!(!mount_probe.status.success());
+        let err = String::from_utf8_lossy(&mount_probe.stderr);
+        assert!(
+            err.contains("--features vfs"),
+            "expected --features vfs hint, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn g64_cli_fsmonitor_daemon_lifecycle_and_linux_git_oracle_guard() {
+    let dir = TempDir::new().unwrap();
+    seed_repo(dir.path());
+
+    // 1. On Linux under `git` personality without `core.fsmonitor=true`, preserve stock Linux Git oracle (exit 128).
+    #[cfg(target_os = "linux")]
+    {
+        let git_status = run_arks(dir.path(), "git", &["fsmonitor--daemon", "status"]);
+        assert_eq!(git_status.status.code(), Some(128));
+    }
+
+    // 2. Under `arks` personality on ALL OSes, native cross-OS fsmonitor--daemon lifecycle works end-to-end!
+    let status0 = run_arks(
+        dir.path(),
+        "arks",
+        &["fsmonitor--daemon", "status", "--json"],
+    );
+    assert_eq!(status0.status.code(), Some(1));
+
+    let start = run_arks(dir.path(), "arks", &["fsmonitor--daemon", "start"]);
+    assert!(
+        start.status.success(),
+        "fsmonitor--daemon start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    let status1 = run_arks(
+        dir.path(),
+        "arks",
+        &["fsmonitor--daemon", "status", "--json"],
+    );
+    assert!(
+        status1.status.success(),
+        "fsmonitor--daemon status failed: {}",
+        String::from_utf8_lossy(&status1.stderr)
+    );
+    let sv: serde_json::Value = serde_json::from_slice(&status1.stdout).unwrap();
+    assert_eq!(sv["running"], true);
+
+    let q0 = run_arks(
+        dir.path(),
+        "arks",
+        &["fsmonitor--daemon", "query", "--json"],
+    );
+    assert!(
+        q0.status.success(),
+        "fsmonitor--daemon query failed: {}",
+        String::from_utf8_lossy(&q0.stderr)
+    );
+    let q0v: serde_json::Value = serde_json::from_slice(&q0.stdout).unwrap();
+    let token = q0v["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("builtin:"));
+
+    // Mutate a tracked subdirectory file and query with the previous token.
+    fs::write(dir.path().join("pkg/edited.txt"), b"updated\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_pkg = false;
+    let mut cur_token = token;
+    while Instant::now() < deadline && !saw_pkg {
+        let q1 = run_arks(
+            dir.path(),
+            "arks",
+            &["fsmonitor--daemon", "query", &cur_token, "--json"],
+        );
+        assert!(q1.status.success());
+        let q1v: serde_json::Value = serde_json::from_slice(&q1.stdout).unwrap();
+        cur_token = q1v["token"].as_str().unwrap().to_string();
+        if q1v["trivial_full_rescan"] == true
+            || q1v["dirty_paths"].as_array().is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.contains("pkg")))
+            })
+        {
+            saw_pkg = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        saw_pkg,
+        "expected fsmonitor--daemon query to detect pkg/ change"
+    );
+
+    let stop = run_arks(dir.path(), "arks", &["fsmonitor--daemon", "stop"]);
+    assert!(
+        stop.status.success(),
+        "fsmonitor--daemon stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+
+    let status2 = run_arks(dir.path(), "arks", &["fsmonitor--daemon", "status"]);
+    assert_eq!(status2.status.code(), Some(1));
+}

@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod compat_format;
 mod fs;
 mod memory;
 
@@ -18,6 +19,10 @@ pub use arks_hash::ObjectFormat;
 pub use arks_object::RawObject;
 pub use arks_oid::Oid;
 
+pub use compat_format::{
+    COMPAT_OBJECT_MAP_HEADER, COMPAT_OBJECT_MAP_REL_PATH, CompatObjectMap,
+    compute_blob_compat_pair, validate_compat_object_format,
+};
 pub use fs::{FilesystemGitStore, PackSession, PendingPackPersist, write_promisor_marker};
 pub use memory::MemoryObjectStore;
 
@@ -42,6 +47,8 @@ pub enum StoreError {
     NotFound(String),
     #[error("I/O: {0}")]
     Io(String),
+    #[error("compat object format: {0}")]
+    CompatFormat(String),
     #[error(transparent)]
     Object(#[from] arks_object::ObjectError),
 }

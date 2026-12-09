@@ -1,0 +1,18 @@
+{
+  "gate": "v2.0-g45-monorepo-kdag-scale",
+  "sot": "arks-v2-nextgen-kinetic-architecture",
+  "plan": "plan:root/20261129160000",
+  "status": "PASS",
+  "in_docker": true,
+  "stock_git_version": "git version 2.39.5",
+  "kdag_commits": 100000,
+  "kdag_ancestry_queries": 20000,
+  "dev_fuse_kernel_mount_available": false,
+  "checks": {
+    "kdag_100k_commit_o1_ancestry_and_segments": "PASS",
+    "dirstate_v2_merkle_o_changed_incremental_scan": "PASS",
+    "arks_vfs_virtual_tree_fs_and_fuse_v7_wire_codec": "PASS",
+    "arks_vfs_cow_reflink_and_inotify_watcher": "PASS",
+    "arks_cli_optional_vfs_feature_build": "PASS"
+  }
+}

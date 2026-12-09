@@ -307,40 +307,40 @@ impl Ctx<'_> {
         while let Some(i) = rest.find('%') {
             out.push_str(&rest[..i]);
             let tail = &rest[i..];
-            if let Some(body) = tail.strip_prefix("%(") {
-                if let Some(close) = body.find(')') {
-                    let atom = &body[..close];
-                    let size =
-                        || -> CliResult<usize> { Ok(self.repo.get_object(&e.oid)?.payload.len()) };
-                    let v = match atom {
-                        "objectmode" => format!("{:06o}", e.mode),
-                        "objectname" => self.hex(e),
-                        "objecttype" => match e.mode & 0o170000 {
-                            0o160000 => "commit".into(),
-                            0o040000 => "tree".into(),
-                            _ => "blob".into(),
-                        },
-                        "objectsize" => size()?.to_string(),
-                        "objectsize:padded" => format!("{:>7}", size()?),
-                        "stage" => e.stage().to_string(),
-                        "path" => self.show(&e.path),
-                        "eolinfo:index" => {
-                            let b = self.repo.get_object(&e.oid)?.payload;
-                            eolinfo(Some(&b)).to_string()
-                        }
-                        "eolinfo:worktree" => {
-                            let abs = self.work.join(&e.path);
-                            eolinfo(fs::read(&abs).ok().as_deref()).to_string()
-                        }
-                        "eolattr" => eolattr(&self.attrs(&e.path)),
-                        _ => {
-                            return Err(CliError::fatal(format!("bad ls-files format: %({atom})")));
-                        }
-                    };
-                    out.push_str(&v);
-                    rest = &body[close + 1..];
-                    continue;
-                }
+            if let Some(body) = tail.strip_prefix("%(")
+                && let Some(close) = body.find(')')
+            {
+                let atom = &body[..close];
+                let size =
+                    || -> CliResult<usize> { Ok(self.repo.get_object(&e.oid)?.payload.len()) };
+                let v = match atom {
+                    "objectmode" => format!("{:06o}", e.mode),
+                    "objectname" => self.hex(e),
+                    "objecttype" => match e.mode & 0o170000 {
+                        0o160000 => "commit".into(),
+                        0o040000 => "tree".into(),
+                        _ => "blob".into(),
+                    },
+                    "objectsize" => size()?.to_string(),
+                    "objectsize:padded" => format!("{:>7}", size()?),
+                    "stage" => e.stage().to_string(),
+                    "path" => self.show(&e.path),
+                    "eolinfo:index" => {
+                        let b = self.repo.get_object(&e.oid)?.payload;
+                        eolinfo(Some(&b)).to_string()
+                    }
+                    "eolinfo:worktree" => {
+                        let abs = self.work.join(&e.path);
+                        eolinfo(fs::read(&abs).ok().as_deref()).to_string()
+                    }
+                    "eolattr" => eolattr(&self.attrs(&e.path)),
+                    _ => {
+                        return Err(CliError::fatal(format!("bad ls-files format: %({atom})")));
+                    }
+                };
+                out.push_str(&v);
+                rest = &body[close + 1..];
+                continue;
             }
             if let Some(t) = tail.strip_prefix("%%") {
                 out.push('%');
@@ -856,17 +856,17 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
         }
     }
     out.flush()?;
-    if o.error_unmatch {
-        if let Some(i) = matched.iter().position(|m| !m) {
-            return Err(CliError::Exit(
-                1,
-                format!(
-                    "error: pathspec '{}' did not match any file(s) known to git\n\
+    if o.error_unmatch
+        && let Some(i) = matched.iter().position(|m| !m)
+    {
+        return Err(CliError::Exit(
+            1,
+            format!(
+                "error: pathspec '{}' did not match any file(s) known to git\n\
                      Did you forget to 'git add'?",
-                    o.specs.get(i).cloned().unwrap_or_default()
-                ),
-            ));
-        }
+                o.specs.get(i).cloned().unwrap_or_default()
+            ),
+        ));
     }
     Ok(())
 }

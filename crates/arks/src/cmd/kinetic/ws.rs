@@ -1,0 +1,1331 @@
+//! `arks ws spawn|exec|list|remove` and `arks clone --profile <name>`:
+//! 3-Tier Virtual Workspaces (Tier 1A In-Memory, Tier 1B CoW + Sparse Profiles,
+//! Tier 2 optional `arks-vfs`, Tier 3 Merkle `dirstate-v2`).
+//!
+//! OD-1: `arks ws spawn` enables Kinetic mode by default.
+
+use crate::cmd::kinetic::{
+    colocated, default_actor, default_signature, load_view_and_dag, resolve_single_rev,
+    wants_help_flag,
+};
+use crate::error::{CliError, CliResult};
+use crate::util::{open_repo, work_tree};
+use arks_kinetic::{
+    DirstateV2, InMemoryWorkspace, KineticStore, SparseProfile, WorkspaceRecord, WorkspaceTier,
+    WorkspaceView, list_workspace_records, load_workspace_record, materialize_sparse_cone,
+    remove_workspace_record, save_workspace_record, spawn_in_memory_workspace,
+};
+use arks_object::TreeMode;
+use arks_oid::Oid;
+use arks_repo::Repository;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const WORKSPACE_HELP: &str = "\
+Usage: arks workspace <spawn|exec|list|remove|scan|mount|unmount|vfs-probe> [<args>]
+       arks ws <spawn|exec|list|remove|scan|mount|unmount|vfs-probe> [<args>]
+
+Manage isolated parallel workspaces sharing one `.git` object store
+(also `arks kinetic workspace` / `arks kinetic ws`).
+Materialized tiers (`--cow`, `--physical`, `--colocate`) always register
+a stock-Git linked worktree (`colocated: true`, visible in `git worktree list`).
+
+Subcommands:
+  spawn     <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--json]
+  exec      <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]
+  list      [--json]
+  remove    <id> [--keep-files] [--json]       (alias: rm)
+  scan      <id> [--dirty <dir1,dir2>] [--json]
+  mount     <id> <mountpoint> [--backend auto|fuse|nfs] [--probe-only] [--json]
+  unmount   <mountpoint> [--json]              (alias: umount)
+  vfs-probe [--json]
+
+Configuration:
+  `workspace.root` / `arks.workspace.root` (Git config) or `[workspace] root` (`.arks/policy.toml`)
+  sets the default parent directory when `--dir` is omitted; git-ignored paths inside
+  the main worktree containing no tracked files are allowed.";
+
+pub fn cmd_ws(args: &[String]) -> CliResult<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        println!("{WORKSPACE_HELP}");
+        return Ok(());
+    };
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!("{WORKSPACE_HELP}");
+        return Ok(());
+    }
+    let rest = &args[1..];
+    match sub {
+        "spawn" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks workspace spawn <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--json]\n\n\
+                     Spawn a new isolated workspace (auto-enables Kinetic mode if not already active).\n\
+                     `--cow`, `--physical`, and `--colocate` always register a stock-Git linked worktree (`colocated: true`, visible in `git worktree list`).\n\
+                     When `--dir` is omitted, resolves `workspace.root` / `arks.workspace.root` -> `[workspace] root` in `.arks/policy.toml` -> sibling `.arks-workspaces`; `--dir` inside the main worktree is permitted when git-ignored with no tracked files."
+                );
+                return Ok(());
+            }
+            cmd_ws_spawn(rest)
+        }
+        "exec" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks workspace exec <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]\n\n\
+                     Read, write, diff, or commit files inside a spawned workspace."
+                );
+                return Ok(());
+            }
+            cmd_ws_exec(rest)
+        }
+        "list" | "ls" => {
+            if wants_help_flag(rest) {
+                println!("Usage: arks workspace list [--json]");
+                return Ok(());
+            }
+            cmd_ws_list(rest)
+        }
+        "remove" | "rm" => {
+            if wants_help_flag(rest) {
+                println!("Usage: arks workspace remove <id> [--keep-files] [--json]");
+                return Ok(());
+            }
+            cmd_ws_remove(rest)
+        }
+        "scan" => {
+            if wants_help_flag(rest) {
+                println!("Usage: arks workspace scan <id> [--dirty <dir1,dir2>] [--json]");
+                return Ok(());
+            }
+            cmd_ws_scan(rest)
+        }
+        "mount" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks workspace mount <id> <mountpoint> [--backend auto|fuse|nfs] [--probe-only] [--json]\n\n\
+                     Mount a Tier 2 virtual workspace projection via Linux /dev/fuse or zero-install loopback NFSv3 (requires `--features vfs`)."
+                );
+                return Ok(());
+            }
+            cmd_ws_mount(rest)
+        }
+        "unmount" | "umount" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks workspace unmount <mountpoint> [--json]\n\n\
+                     Unmount a Tier 2 virtual workspace mountpoint (requires `--features vfs`)."
+                );
+                return Ok(());
+            }
+            cmd_ws_unmount(rest)
+        }
+        "vfs-probe" => {
+            if wants_help_flag(rest) {
+                println!(
+                    "Usage: arks workspace vfs-probe [--json]\n\n\
+                     Report honest host OS CoW, VFS mount, and native FS-watcher capabilities."
+                );
+                return Ok(());
+            }
+            cmd_ws_vfs_probe(rest)
+        }
+        other => Err(CliError::Usage(format!(
+            "unknown `arks workspace` subcommand `{other}` (expected spawn|exec|list|remove|scan|mount|unmount|vfs-probe)"
+        ))),
+    }
+}
+
+fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
+    let mut ws_id: Option<String> = None;
+    let mut tier_override: Option<WorkspaceTier> = None;
+    let mut colocate = false;
+    let mut from_expr: Option<String> = None;
+    let mut profile_name: Option<String> = None;
+    let mut dir_override: Option<PathBuf> = None;
+    let mut share_cache_cfg: Option<arks_kinetic::cow_ws::ShareCacheConfig> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--colocate" => {
+                colocate = true;
+                i += 1;
+            }
+            "--in-memory" | "--mem" => {
+                tier_override = Some(WorkspaceTier::InMemory);
+                i += 1;
+            }
+            "--cow" => {
+                tier_override = Some(WorkspaceTier::Cow);
+                i += 1;
+            }
+            "--vfs" => {
+                tier_override = Some(WorkspaceTier::Vfs);
+                i += 1;
+            }
+            "--physical" => {
+                tier_override = Some(WorkspaceTier::Physical);
+                i += 1;
+            }
+            "--from" => {
+                if i + 1 >= args.len() {
+                    return Err(CliError::Usage(
+                        "option `--from` requires a revision value".into(),
+                    ));
+                }
+                from_expr = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--share-cache" => {
+                share_cache_cfg = Some(arks_kinetic::cow_ws::ShareCacheConfig::default_enabled());
+                i += 1;
+            }
+            other if other.starts_with("--share-cache=") => {
+                let raw = other.trim_start_matches("--share-cache=");
+                let paths: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).collect();
+                if paths.is_empty() || paths.iter().any(|p| p.is_empty()) {
+                    return Err(CliError::Usage(format!(
+                        "invalid `--share-cache` path list `{raw}`"
+                    )));
+                }
+                let cfg = arks_kinetic::cow_ws::ShareCacheConfig::with_paths(paths)
+                    .map_err(|e| CliError::Usage(e.to_string()))?;
+                share_cache_cfg = Some(cfg);
+                i += 1;
+            }
+            "--profile" => {
+                if i + 1 >= args.len() {
+                    return Err(CliError::Usage(
+                        "option `--profile` requires a profile name".into(),
+                    ));
+                }
+                profile_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--dir" => {
+                if i + 1 >= args.len() {
+                    return Err(CliError::Usage(
+                        "option `--dir` requires a directory path".into(),
+                    ));
+                }
+                dir_override = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other if other.starts_with("--from=") => {
+                from_expr = Some(other.trim_start_matches("--from=").to_string());
+                i += 1;
+            }
+            other if other.starts_with("--profile=") => {
+                profile_name = Some(other.trim_start_matches("--profile=").to_string());
+                i += 1;
+            }
+            other if other.starts_with("--dir=") => {
+                dir_override = Some(PathBuf::from(other.trim_start_matches("--dir=")));
+                i += 1;
+            }
+            s if !s.starts_with('-') && ws_id.is_none() => {
+                ws_id = Some(s.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown argument `{other}` for `arks workspace spawn`"
+                )));
+            }
+        }
+    }
+
+    let tier = match (colocate, tier_override) {
+        (true, Some(WorkspaceTier::InMemory) | Some(WorkspaceTier::Vfs)) => {
+            return Err(CliError::Usage(
+                "--colocate requires a materialized filesystem workspace (--physical or --cow)"
+                    .into(),
+            ));
+        }
+        (true, Some(t)) => t,
+        (true, None) => WorkspaceTier::Cow,
+        (false, Some(t)) => t,
+        (false, None) => WorkspaceTier::InMemory,
+    };
+
+    if share_cache_cfg.is_some() && !matches!(tier, WorkspaceTier::Cow | WorkspaceTier::Physical) {
+        return Err(CliError::Usage(
+            "`--share-cache` requires a materialized `--cow` or `--physical` workspace".into(),
+        ));
+    }
+
+    let ws_id =
+        ws_id.ok_or_else(|| CliError::Usage("usage: arks ws spawn <workspace-id> ...".into()))?;
+    colocated::validate_workspace_id(&ws_id)?;
+    colocated::preflight_mutation("workspace spawn")?;
+    let started = Instant::now();
+
+    // OD-1: `arks ws spawn` defaults Kinetic mode ON — validate uniqueness and target paths
+    // strictly BEFORE enabling Kinetic or creating any workspace directories.
+    let repo = open_repo()?;
+    if load_workspace_record(repo.common_dir(), &ws_id).is_ok()
+        || colocated::linked_worktree_admin_dir(&repo, &ws_id).exists()
+    {
+        return Err(CliError::Msg(format!(
+            "workspace `{ws_id}` already exists; remove it first (`arks ws remove {ws_id}`) or choose a different workspace id"
+        )));
+    }
+    let resolved_target_dir = if matches!(tier, WorkspaceTier::Cow | WorkspaceTier::Physical) {
+        let dir = match dir_override.clone() {
+            Some(d) => d,
+            None => colocated::resolve_default_workspace_dir(&repo, &ws_id)?,
+        };
+        colocated::validate_external_workspace_dir(&repo, &dir)?;
+        Some(dir)
+    } else {
+        if let Some(ref dir) = dir_override {
+            colocated::validate_external_workspace_dir(&repo, dir)?;
+        }
+        None
+    };
+
+    let cur_ws = colocated::workspace_id_for_repo(&repo);
+    let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let _ = kstore.reconcile_external_git(&repo, &cur_ws);
+    let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
+
+    let base_oid = if let Some(expr) = from_expr {
+        resolve_single_rev(&expr, &repo, &kstore, &dag, &view)?
+    } else if let Some(wc) = colocated::current_wc_oid_for_repo(&repo, &view) {
+        wc
+    } else if let Ok(h) = repo.head_oid() {
+        h
+    } else {
+        return Err(CliError::Msg(
+            "cannot spawn workspace on an unborn repository without commits".into(),
+        ));
+    };
+
+    let mut bound_shared_cache: Vec<String> = Vec::new();
+    let (rec, files_materialized) = match tier {
+        WorkspaceTier::InMemory => {
+            let rec = spawn_in_memory_workspace(&repo, &ws_id, base_oid)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            (rec, 0usize)
+        }
+        WorkspaceTier::Cow | WorkspaceTier::Physical => {
+            let profile = match profile_name.as_deref() {
+                Some(pname) => Some(
+                    SparseProfile::load_resolved_from_tree(&repo, &base_oid, pname)
+                        .or_else(|_| {
+                            work_tree(&repo)
+                                .map_err(|e| {
+                                    arks_kinetic::KineticError::InvalidFormat(e.to_string())
+                                })
+                                .and_then(|wt| SparseProfile::load_resolved_from_dir(&wt, pname))
+                        })
+                        .map_err(|e| CliError::Msg(e.to_string()))?,
+                ),
+                None => None,
+            };
+
+            let target_dir = resolved_target_dir.unwrap_or_else(|| {
+                colocated::default_external_workspace_root(&repo, &format!("wt-{ws_id}"))
+            });
+            colocated::validate_external_workspace_dir(&repo, &target_dir)?;
+            let cow_src = if tier == WorkspaceTier::Cow {
+                work_tree(&repo).ok().filter(|p| p.is_dir())
+            } else {
+                None
+            };
+            let written = materialize_sparse_cone(
+                &repo,
+                &base_oid,
+                &target_dir,
+                profile.as_ref(),
+                cow_src.as_deref(),
+                clone_cow_helper,
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+
+            // Register standard Git linked worktree metadata so stock `git`, `arks`, and IDEs
+            // operate natively inside the spawned workspace.
+            if let Some(ref prof) = profile {
+                colocated::register_linked_worktree_for_workspace_with_profile(
+                    &repo,
+                    &ws_id,
+                    &target_dir,
+                    &base_oid,
+                    Some(prof),
+                )?;
+            } else {
+                colocated::register_linked_worktree_for_workspace(
+                    &repo,
+                    &ws_id,
+                    &target_dir,
+                    &base_oid,
+                )?;
+            }
+
+            // Initialize Merkle dirstate-v2 for fast O(changed) future scans!
+            if let Ok((ds, _)) = DirstateV2::build_full(&target_dir) {
+                let _ = ds.save(repo.common_dir(), &ws_id);
+            }
+
+            let wt_path = colocated::linked_worktree_info_for_workspace(&repo, &ws_id)
+                .map(|info| colocated::normalize_git_path(&info.worktree_path))
+                .unwrap_or_else(|| colocated::normalize_git_path(&target_dir));
+
+            if let Some(ref sc_cfg) = share_cache_cfg {
+                let eff = sc_cfg
+                    .effective_paths(profile.as_ref())
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+                let primary_wt = work_tree(&repo).ok();
+                match arks_kinetic::cow_ws::bind_shared_cache(
+                    repo.common_dir(),
+                    primary_wt.as_deref(),
+                    &target_dir,
+                    &eff,
+                ) {
+                    Ok(bound) => {
+                        let cache_root =
+                            arks_kinetic::cow_ws::shared_cache_root_for_repo(repo.common_dir())
+                                .map_err(|e| CliError::Msg(e.to_string()))?;
+                        arks_kinetic::cow_ws::save_workspace_share_cache(
+                            repo.common_dir(),
+                            &ws_id,
+                            &bound,
+                            &cache_root,
+                        )
+                        .map_err(|e| CliError::Msg(e.to_string()))?;
+                        bound_shared_cache = bound;
+                    }
+                    Err(e) => {
+                        let _ = colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id);
+                        let _ = fs::remove_dir_all(&target_dir);
+                        return Err(CliError::Msg(e.to_string()));
+                    }
+                }
+            }
+
+            let rec = WorkspaceRecord {
+                workspace_id: ws_id.clone(),
+                tier,
+                base_commit_oid: base_oid.to_hex(),
+                current_commit_oid: base_oid.to_hex(),
+                profile: profile_name.clone(),
+                root_path: Some(wt_path),
+                created_at_ms: arks_kinetic::atomic::now_ms(),
+                in_memory: None,
+            };
+            save_workspace_record(repo.common_dir(), &rec)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            (rec, written)
+        }
+        WorkspaceTier::Vfs => {
+            #[cfg(feature = "vfs")]
+            let vfs_note = {
+                let caps = arks_vfs::probe_platform_vfs_capabilities();
+                let _ = caps;
+                true
+            };
+            #[cfg(not(feature = "vfs"))]
+            let vfs_note = false;
+            let _ = vfs_note;
+
+            // Virtual lazy projection backed by InMemoryWorkspace overlay (zero upfront checkout!).
+            let mem = InMemoryWorkspace::spawn(&repo, &ws_id, base_oid)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            let rec = WorkspaceRecord {
+                workspace_id: ws_id.clone(),
+                tier: WorkspaceTier::Vfs,
+                base_commit_oid: base_oid.to_hex(),
+                current_commit_oid: base_oid.to_hex(),
+                profile: profile_name.clone(),
+                root_path: dir_override.map(|p| p.to_string_lossy().into_owned()),
+                created_at_ms: arks_kinetic::atomic::now_ms(),
+                in_memory: Some(mem),
+            };
+            save_workspace_record(repo.common_dir(), &rec)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            (rec, 0usize)
+        }
+    };
+
+    let base_env = kstore
+        .get_or_synth_envelope(&repo, &base_oid)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    view.workspaces.insert(
+        ws_id.clone(),
+        WorkspaceView {
+            workspace_id: ws_id.clone(),
+            commit_oid: base_oid.to_hex(),
+            change_uid: Some(base_env.change_uid.to_base32()),
+        },
+    );
+    kstore
+        .journal()
+        .commit_op(
+            heads,
+            &view,
+            default_actor(),
+            &ws_id,
+            vec!["arks".into(), "ws".into(), "spawn".into(), ws_id.clone()],
+            format!("spawn {:?} workspace `{ws_id}`", rec.tier),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let wt_info = colocated::linked_worktree_info_for_workspace(&repo, &rec.workspace_id);
+    let is_colocated = wt_info.is_some();
+    let git_worktree_path = wt_info
+        .as_ref()
+        .map(|info| colocated::normalize_git_path(&info.worktree_path));
+
+    let elapsed_us = started.elapsed().as_micros();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "workspace_id": rec.workspace_id,
+                "tier": rec.tier,
+                "colocated": is_colocated,
+                "base_commit_oid": rec.base_commit_oid,
+                "profile": rec.profile,
+                "root_path": rec.root_path,
+                "git_worktree_path": git_worktree_path,
+                "shared_cache_paths": bound_shared_cache,
+                "files_materialized": files_materialized,
+                "spawn_us": elapsed_us,
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else if let Some(ref wt_path) = git_worktree_path {
+        println!(
+            "Spawned {:?} workspace `{}` at {} (colocated worktree={}, files={}, {} us)",
+            rec.tier,
+            rec.workspace_id,
+            &rec.base_commit_oid[..8],
+            wt_path,
+            files_materialized,
+            elapsed_us
+        );
+    } else {
+        println!(
+            "Spawned {:?} workspace `{}` at {} (files={}, {} us)",
+            rec.tier,
+            rec.workspace_id,
+            &rec.base_commit_oid[..8],
+            files_materialized,
+            elapsed_us
+        );
+    }
+    Ok(())
+}
+
+fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
+    let Some(ws_id) = args.first().cloned() else {
+        return Err(CliError::Usage(
+            "usage: arks ws exec <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>]"
+                .into(),
+        ));
+    };
+    colocated::validate_workspace_id(&ws_id)?;
+    let rest = &args[1..];
+    let mut read_path: Option<String> = None;
+    let mut write_path: Option<String> = None;
+    let mut content: Option<String> = None;
+    let mut delete_path: Option<String> = None;
+    let mut show_diff = false;
+    let mut do_commit = false;
+    let mut commit_msg = String::from("ws: workspace commit\n");
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--read" if i + 1 < rest.len() => {
+                read_path = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--write" if i + 1 < rest.len() => {
+                write_path = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--content" if i + 1 < rest.len() => {
+                content = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--delete" if i + 1 < rest.len() => {
+                delete_path = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            "--diff" => {
+                show_diff = true;
+                i += 1;
+            }
+            "--commit" => {
+                do_commit = true;
+                i += 1;
+            }
+            "-m" | "--message" if i + 1 < rest.len() => {
+                commit_msg = format!("{}\n", rest[i + 1].trim_end_matches('\n'));
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if write_path.is_some() || delete_path.is_some() || do_commit {
+        colocated::reject_at_op_on_mutation("workspace exec")?;
+    }
+
+    let mut repo = open_repo()?;
+    let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let mut rec = load_workspace_record(repo.common_dir(), &ws_id)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let mut mem = match rec.in_memory.take() {
+        Some(m) => m,
+        None => {
+            let base = match colocated::linked_worktree_info_for_workspace(&repo, &ws_id)
+                .and_then(|info| info.head_oid)
+                .and_then(|hex| Oid::from_hex(&hex).ok())
+            {
+                Some(live) => live,
+                None => Oid::from_hex(&rec.current_commit_oid)?,
+            };
+            InMemoryWorkspace::spawn(&repo, &ws_id, base)
+                .map_err(|e| CliError::Msg(e.to_string()))?
+        }
+    };
+
+    if let Some(p) = read_path {
+        let data = mem
+            .read_file(&repo, &p)
+            .map_err(|e| CliError::Msg(e.to_string()))?
+            .ok_or_else(|| CliError::Msg(format!("path `{p}` not found in workspace `{ws_id}`")))?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "workspace_id": ws_id,
+                    "path": p,
+                    "content": String::from_utf8_lossy(&data),
+                })
+            );
+        } else {
+            print!("{}", String::from_utf8_lossy(&data));
+        }
+        rec.in_memory = Some(mem);
+        save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+        return Ok(());
+    }
+
+    if let Some(p) = write_path {
+        let norm =
+            InMemoryWorkspace::normalize_path(&p).map_err(|e| CliError::Msg(e.to_string()))?;
+        let body = content.unwrap_or_default();
+        mem.write_file(&norm, body.as_bytes().to_vec(), TreeMode::File)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        if let Some(ref root) = rec.root_path {
+            let full = Path::new(root).join(&norm);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&full, body.as_bytes())?;
+        }
+    }
+    if let Some(p) = delete_path {
+        let norm =
+            InMemoryWorkspace::normalize_path(&p).map_err(|e| CliError::Msg(e.to_string()))?;
+        mem.delete_file(&norm)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        if let Some(ref root) = rec.root_path {
+            let _ = fs::remove_file(Path::new(root).join(&norm));
+        }
+    }
+
+    if show_diff {
+        let entries = mem.diff_entries();
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&entries).map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            for e in &entries {
+                println!("{} {} ({} bytes)", e.status, e.path, e.bytes);
+            }
+        }
+    }
+
+    if do_commit {
+        let sig = default_signature(&repo);
+        let actor = default_actor();
+        let (new_oid, env) = mem
+            .commit_to_store(&mut repo, &kstore, sig, &actor, commit_msg, None)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let _ = kstore.pin_gc_keep_ref(&mut repo, &new_oid);
+        if let Some(ref root) = rec.root_path {
+            let admin = colocated::linked_worktree_admin_dir(&repo, &ws_id);
+            if admin.is_dir() {
+                let profile = rec.profile.as_deref().and_then(|pname| {
+                    SparseProfile::load_resolved_from_tree(&repo, &new_oid, pname)
+                        .or_else(|_| SparseProfile::load_resolved_from_dir(Path::new(root), pname))
+                        .or_else(|_| {
+                            work_tree(&repo)
+                                .map_err(|e| {
+                                    arks_kinetic::KineticError::InvalidFormat(e.to_string())
+                                })
+                                .and_then(|wt| SparseProfile::load_resolved_from_dir(&wt, pname))
+                        })
+                        .ok()
+                });
+                let head_path = admin.join("HEAD");
+                let sym_branch = fs::read_to_string(&head_path)
+                    .ok()
+                    .and_then(|raw| {
+                        raw.trim()
+                            .strip_prefix("ref:")
+                            .map(|r| r.trim().to_string())
+                    })
+                    .filter(|r| !r.is_empty());
+                if let Some(ref sym_ref) = sym_branch {
+                    repo.refs_mut().update(sym_ref, &new_oid, None)?;
+                } else {
+                    fs::write(&head_path, format!("{}\n", new_oid.to_hex()))?;
+                }
+                colocated::sync_index_to_tree_at(
+                    &repo,
+                    Some(Path::new(root)),
+                    &admin.join("index"),
+                    &new_oid,
+                    profile.as_ref(),
+                )?;
+            }
+        }
+        rec.current_commit_oid = new_oid.to_hex();
+        rec.in_memory = Some(mem);
+        save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "workspace_id": ws_id,
+                    "commit_oid": new_oid.to_hex(),
+                    "change_uid": env.change_uid.to_base32(),
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!(
+                "Committed workspace `{ws_id}` -> k-{} ({})",
+                &env.change_uid.to_base32()[..8],
+                &new_oid.to_hex()[..8]
+            );
+        }
+        return Ok(());
+    }
+
+    rec.in_memory = Some(mem);
+    save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+    if !show_diff {
+        println!("Updated workspace `{ws_id}`");
+    }
+    Ok(())
+}
+
+fn cmd_ws_list(args: &[String]) -> CliResult<()> {
+    let json_out = args.iter().any(|a| a == "--json");
+    let repo = open_repo()?;
+    let list =
+        list_workspace_records(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    if json_out {
+        let compact: Vec<_> = list
+            .iter()
+            .map(|r| {
+                let wt_info = colocated::linked_worktree_info_for_workspace(&repo, &r.workspace_id);
+                let is_colocated = wt_info.is_some();
+                let git_worktree_path = wt_info
+                    .as_ref()
+                    .map(|info| colocated::normalize_git_path(&info.worktree_path));
+                let live_head = wt_info
+                    .as_ref()
+                    .and_then(|info| info.head_oid.clone())
+                    .unwrap_or_else(|| r.current_commit_oid.clone());
+                let shared_cache_paths = arks_kinetic::cow_ws::load_workspace_share_cache(
+                    repo.common_dir(),
+                    &r.workspace_id,
+                )
+                .ok()
+                .flatten()
+                .map(|m| m.shared_cache_paths)
+                .unwrap_or_default();
+                serde_json::json!({
+                    "workspace_id": r.workspace_id,
+                    "tier": r.tier,
+                    "colocated": is_colocated,
+                    "current_commit_oid": live_head,
+                    "profile": r.profile,
+                    "root_path": r.root_path,
+                    "git_worktree_path": git_worktree_path,
+                    "shared_cache_paths": shared_cache_paths,
+                    "dirty_overlay_paths": r.in_memory.as_ref().map(|m| m.overlay.len()).unwrap_or(0),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&compact).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else if list.is_empty() {
+        println!("No additional Kinetic workspaces registered.");
+    } else {
+        for r in list {
+            let wt_info = colocated::linked_worktree_info_for_workspace(&repo, &r.workspace_id);
+            let live_head = wt_info
+                .as_ref()
+                .and_then(|info| info.head_oid.clone())
+                .unwrap_or_else(|| r.current_commit_oid.clone());
+            if let Some(info) = wt_info {
+                println!(
+                    "{}\ttier={:?}\thead={}\tprofile={}\tcolocated=true\tworktree={}",
+                    r.workspace_id,
+                    r.tier,
+                    &live_head[..8.min(live_head.len())],
+                    r.profile.as_deref().unwrap_or("-"),
+                    colocated::normalize_git_path(&info.worktree_path),
+                );
+            } else {
+                println!(
+                    "{}\ttier={:?}\thead={}\tprofile={}\tcolocated=false",
+                    r.workspace_id,
+                    r.tier,
+                    &live_head[..8.min(live_head.len())],
+                    r.profile.as_deref().unwrap_or("-"),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
+    colocated::reject_at_op_on_mutation("workspace remove")?;
+
+    let keep_files = args.iter().any(|a| a == "--keep-files");
+    let json_out = args.iter().any(|a| a == "--json");
+    let Some(ws_id) = args.iter().find(|a| !a.starts_with('-')).cloned() else {
+        return Err(CliError::Usage(
+            "usage: arks workspace remove <id> [--keep-files] [--json]".into(),
+        ));
+    };
+    colocated::validate_workspace_id(&ws_id)?;
+    let repo = open_repo()?;
+    let cur_ws = colocated::workspace_id_for_repo(&repo);
+    let has_record = load_workspace_record(repo.common_dir(), &ws_id).is_ok();
+    let has_admin = colocated::linked_worktree_admin_dir(&repo, &ws_id).exists();
+    let has_view = KineticStore::open_readonly(repo.common_dir())
+        .ok()
+        .flatten()
+        .and_then(|ks| ks.journal().current_view().ok())
+        .is_some_and(|(_, v)| v.workspaces.contains_key(&ws_id));
+    if !has_record && !has_admin && !has_view {
+        return Err(CliError::NotFound(format!("workspace `{ws_id}` not found")));
+    }
+    colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;
+    remove_workspace_record(repo.common_dir(), &ws_id, !keep_files)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    if let Ok(kstore) = KineticStore::open(repo.common_dir())
+        && let Ok((heads, mut view)) = kstore.journal().current_view()
+        && view.workspaces.remove(&ws_id).is_some()
+    {
+        let _ = kstore.journal().commit_op(
+            heads,
+            &view,
+            default_actor(),
+            &cur_ws,
+            vec!["arks".into(), "ws".into(), "remove".into(), ws_id.clone()],
+            format!("remove workspace `{ws_id}`"),
+        );
+    }
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "removed": ws_id,
+                "kept_files": keep_files
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("Removed workspace `{ws_id}`");
+    }
+    Ok(())
+}
+
+fn cmd_ws_scan(args: &[String]) -> CliResult<()> {
+    let json_out = args.iter().any(|a| a == "--json");
+    let mut ws_id = String::from("default");
+    let mut dirty_hints: Option<Vec<String>> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dirty" if i + 1 < args.len() => {
+                dirty_hints = Some(
+                    args[i + 1]
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .collect(),
+                );
+                i += 2;
+            }
+            "--json" => i += 1,
+            s if !s.starts_with('-') => {
+                ws_id = s.to_string();
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if ws_id != "default" {
+        colocated::validate_workspace_id(&ws_id)?;
+    }
+
+    let repo = open_repo()?;
+    let target_dir =
+        if ws_id == "default" {
+            work_tree(&repo)?
+        } else {
+            let rec = load_workspace_record(repo.common_dir(), &ws_id)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            PathBuf::from(rec.root_path.ok_or_else(|| {
+                CliError::Msg(format!("workspace `{ws_id}` is headless in-memory"))
+            })?)
+        };
+
+    let (mut ds, mut report) = match DirstateV2::load(repo.common_dir(), &ws_id)
+        .map_err(|e| CliError::Msg(e.to_string()))?
+    {
+        Some(existing) => (existing, arks_kinetic::DirstateScanReport::default()),
+        None => DirstateV2::build_full(&target_dir).map_err(|e| CliError::Msg(e.to_string()))?,
+    };
+    if report.dirs_inspected == 0 {
+        report = ds
+            .scan_incremental(&target_dir, dirty_hints.as_deref())
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+    }
+    ds.save(repo.common_dir(), &ws_id)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "dirstate-v2 scan `{ws_id}`: +{} ~{} -{} (dirs_inspected={}, files_hashed={})",
+            report.added.len(),
+            report.modified.len(),
+            report.deleted.len(),
+            report.dirs_inspected,
+            report.files_hashed
+        );
+    }
+    Ok(())
+}
+
+/// `arks clone --profile <name> <url> [<dir>]`: clones repository, enables Kinetic mode,
+/// and materializes only the versioned `.arks/profiles/<name>.toml` sparse cone!
+pub fn cmd_clone_with_profile(args: &[String]) -> CliResult<()> {
+    let mut profile_name: Option<String> = None;
+    let mut pass_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--profile" && i + 1 < args.len() {
+            profile_name = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--profile=") {
+            profile_name = Some(val.to_string());
+            i += 1;
+        } else {
+            pass_args.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let profile_name =
+        profile_name.ok_or_else(|| CliError::Usage("missing --profile <name>".into()))?;
+
+    // Clone with `--no-checkout` first so we materialize ONLY the sparse profile cone!
+    let mut clone_args = vec!["--no-checkout".to_string()];
+    clone_args.extend(pass_args.iter().cloned());
+    crate::cmd::clone::cmd_clone(&clone_args)?;
+
+    // Resolve cloned destination directory from positional args (url, [dir]).
+    let pos: Vec<&String> = pass_args.iter().filter(|a| !a.starts_with('-')).collect();
+    let dest = if pos.len() >= 2 {
+        PathBuf::from(pos[1])
+    } else if let Some(url) = pos.first() {
+        let base = url
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("repo")
+            .trim_end_matches(".git");
+        PathBuf::from(base)
+    } else {
+        return Err(CliError::Usage("missing repository URL".into()));
+    };
+
+    let git_dir = dest.join(".git");
+    let repo = Repository::open(&git_dir)?;
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let head_oid = repo.head_oid()?;
+    let profile = SparseProfile::load_resolved_from_tree(&repo, &head_oid, &profile_name)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let written = materialize_sparse_cone(
+        &repo,
+        &head_oid,
+        &dest,
+        Some(&profile),
+        None,
+        clone_cow_helper,
+    )
+    .map_err(|e| CliError::Msg(e.to_string()))?;
+    if !profile.include.is_empty() {
+        let _ = colocated::set_repo_config_kv(&repo, "core", "sparseCheckout", "true");
+    }
+    colocated::sync_index_to_tree_sparse(&repo, &head_oid, Some(&profile))?;
+    let _ = colocated::configure_kinetic_hide_refs(&repo, true);
+    let _ = kstore.reconcile_external_git(&repo, &ws_id);
+    // Initialize Merkle dirstate-v2 for fast O(changed) subsequent scans and status queries.
+    if let Ok((ds, _)) = DirstateV2::build_full(&dest) {
+        let _ = ds.save(repo.common_dir(), &ws_id);
+    }
+    let rec = WorkspaceRecord {
+        workspace_id: ws_id,
+        tier: WorkspaceTier::Physical,
+        base_commit_oid: head_oid.to_hex(),
+        current_commit_oid: head_oid.to_hex(),
+        profile: Some(profile_name.clone()),
+        root_path: Some(dest.to_string_lossy().into_owned()),
+        created_at_ms: arks_kinetic::atomic::now_ms(),
+        in_memory: None,
+    };
+    save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+    println!(
+        "Cloned with sparse profile `{profile_name}` ({written} file(s) materialized in {})",
+        dest.display()
+    );
+    Ok(())
+}
+
+fn cmd_ws_vfs_probe(args: &[String]) -> CliResult<()> {
+    let json_out = args.iter().any(|a| a == "--json");
+    let mut caps = arks_vfs::probe_platform_vfs_capabilities();
+    if !cfg!(feature = "vfs") {
+        // Cargo workspace feature unification can activate `arks-vfs/vfs` when testing
+        // the entire workspace even though the `arks` binary itself omits `--features vfs`.
+        caps.vfs_feature_enabled = false;
+        caps.loopback_nfsv3_available = false;
+        caps.kernel_mount_ready = false;
+        caps.host_mount_status =
+            "feature-gated: rebuild with --features vfs for Tier 2 mounts".to_string();
+    }
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&caps).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!("OS: {}", caps.os);
+        println!("Primary VFS backend: {}", caps.primary_backend);
+        println!("Host mount status: {}", caps.host_mount_status);
+        println!("CoW reflink supported: {}", caps.cow_reflink_supported);
+        println!("FS watcher backend: {}", caps.fs_watcher_backend);
+        println!("vfs feature enabled: {}", caps.vfs_feature_enabled);
+        println!(
+            "/dev/fuse kernel mount available: {}",
+            caps.dev_fuse_kernel_mount_available
+        );
+        println!("fanotify available: {}", caps.fanotify_available);
+        println!(
+            "loopback NFSv3 available: {}",
+            caps.loopback_nfsv3_available
+        );
+        println!(
+            "FSKit signed extension available: {}",
+            caps.fskit_signed_extension_available
+        );
+        println!("ProjFS driver available: {}", caps.projfs_driver_available);
+        println!("NTFS USN journal available: {}", caps.usn_journal_available);
+    }
+    Ok(())
+}
+
+fn cmd_ws_mount(args: &[String]) -> CliResult<()> {
+    let mut ws_id: Option<String> = None;
+    let mut mountpoint: Option<PathBuf> = None;
+    let mut backend = String::from("auto");
+    let mut probe_only = false;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backend" if i + 1 < args.len() => {
+                backend = args[i + 1].clone();
+                i += 2;
+            }
+            "--probe-only" => {
+                probe_only = true;
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            other if other.starts_with("--backend=") => {
+                backend = other.trim_start_matches("--backend=").to_string();
+                i += 1;
+            }
+            other if !other.starts_with('-') => {
+                if ws_id.is_none() {
+                    ws_id = Some(other.to_string());
+                } else if mountpoint.is_none() {
+                    mountpoint = Some(PathBuf::from(other));
+                } else {
+                    return Err(CliError::Usage(format!(
+                        "unexpected extra argument `{other}` for `arks workspace mount`"
+                    )));
+                }
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown option `{other}` for `arks workspace mount`"
+                )));
+            }
+        }
+    }
+
+    let ws_id = ws_id.ok_or_else(|| {
+        CliError::Usage("missing workspace id: `arks workspace mount <id> <mountpoint>`".into())
+    })?;
+    colocated::validate_workspace_id(&ws_id)?;
+    let mountpoint = mountpoint.ok_or_else(|| {
+        CliError::Usage("missing mountpoint: `arks workspace mount <id> <mountpoint>`".into())
+    })?;
+    let resolved_backend = match backend.as_str() {
+        "auto" => {
+            if cfg!(target_os = "linux") {
+                "fuse"
+            } else {
+                "nfs"
+            }
+        }
+        "fuse" | "nfs" => backend.as_str(),
+        other => {
+            return Err(CliError::Usage(format!(
+                "unsupported VFS mount backend `{other}` (expected auto|fuse|nfs)"
+            )));
+        }
+    };
+
+    #[cfg(not(feature = "vfs"))]
+    {
+        let _ = (&ws_id, &mountpoint, resolved_backend, probe_only, json_out);
+        Err(CliError::Msg(
+            "Tier 2 VFS mount requires compiling `arks` with `--features vfs`; default builds include Tier 1A in-memory, Tier 1B CoW reflink, and native `arks fsmonitor--daemon` IPC"
+                .into(),
+        ))
+    }
+
+    #[cfg(feature = "vfs")]
+    {
+        let repo = open_repo()?;
+        let rec = load_workspace_record(repo.common_dir(), &ws_id)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let commit_oid = Oid::from_hex(&rec.current_commit_oid)
+            .map_err(|e| CliError::Msg(format!("invalid workspace commit oid: {e}")))?;
+        let caps = arks_vfs::probe_platform_vfs_capabilities();
+
+        if resolved_backend == "nfs" {
+            let mut server = arks_vfs::LoopbackNfsV3Server::spawn(
+                repo.common_dir().to_path_buf(),
+                ws_id.clone(),
+                commit_oid,
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+            let addr = server.addr();
+            let mount_args = arks_vfs::macos_mount_nfs_args(addr, &mountpoint);
+            if probe_only {
+                server.stop();
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "probe_only": true,
+                            "workspace_id": ws_id,
+                            "backend": "nfs",
+                            "loopback_addr": addr.to_string(),
+                            "mountpoint": mountpoint.display().to_string(),
+                            "mount_nfs_args": mount_args,
+                            "capabilities": caps,
+                        }))
+                        .map_err(|e| CliError::Msg(e.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "Loopback NFSv3 ready for workspace `{ws_id}` on {addr} (mount_nfs {})",
+                        mount_args.join(" ")
+                    );
+                }
+                return Ok(());
+            }
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "workspace_id": ws_id,
+                        "backend": "nfs",
+                        "loopback_addr": addr.to_string(),
+                        "mountpoint": mountpoint.display().to_string(),
+                        "mount_nfs_args": mount_args,
+                    }))
+                    .map_err(|e| CliError::Msg(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "Serving loopback NFSv3 for workspace `{ws_id}` on {addr}\nMount with: mount_nfs {}",
+                    mount_args.join(" ")
+                );
+            }
+            // Wait until process termination; dropping `server` stops cleanly.
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
+
+        if probe_only {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": caps.dev_fuse_kernel_mount_available,
+                        "probe_only": true,
+                        "workspace_id": ws_id,
+                        "backend": "fuse",
+                        "mountpoint": mountpoint.display().to_string(),
+                        "capabilities": caps,
+                    }))
+                    .map_err(|e| CliError::Msg(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "FUSE mount probe for workspace `{ws_id}` at {}: {}",
+                    mountpoint.display(),
+                    caps.host_mount_status
+                );
+            }
+            return Ok(());
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&ws_id, &mountpoint, commit_oid);
+            Err(CliError::Msg(
+                "host-gated: Linux /dev/fuse mount is only supported on Linux; use `--backend nfs` for zero-install loopback NFSv3 mounts"
+                    .into(),
+            ))
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let cfg = arks_vfs::LinuxMountConfig {
+                mountpoint: mountpoint.clone(),
+                fsname: format!("arks-{ws_id}"),
+                allow_other: false,
+                read_only: false,
+            };
+            let mounted = arks_vfs::mount_dev_fuse_linux(&cfg)
+                .map_err(|e| CliError::Msg(format!("host-gated VFS mount failed: {e}")))?;
+            let mut vfs = match arks_vfs::VirtualTreeFs::open(&repo, &ws_id, commit_oid) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = arks_vfs::unmount_fuse_path(&mountpoint);
+                    return Err(CliError::Msg(e.to_string()));
+                }
+            };
+            let dev_file = mounted.into_dev_fuse_file();
+            arks_vfs::serve_dev_fuse_file(&mut vfs, &repo, dev_file, None)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
+fn cmd_ws_unmount(args: &[String]) -> CliResult<()> {
+    let mut mountpoint: Option<PathBuf> = None;
+    let mut json_out = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_out = true,
+            other if !other.starts_with('-') && mountpoint.is_none() => {
+                mountpoint = Some(PathBuf::from(other));
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks workspace unmount`"
+                )));
+            }
+        }
+    }
+    let mountpoint = mountpoint.ok_or_else(|| {
+        CliError::Usage("missing mountpoint: `arks workspace unmount <mountpoint>`".into())
+    })?;
+
+    #[cfg(not(feature = "vfs"))]
+    {
+        let _ = (&mountpoint, json_out);
+        Err(CliError::Msg(
+            "Tier 2 VFS unmount requires compiling `arks` with `--features vfs`".into(),
+        ))
+    }
+
+    #[cfg(feature = "vfs")]
+    {
+        arks_vfs::unmount_fuse_path(&mountpoint).map_err(|e| {
+            CliError::Msg(format!("unmount `{}` failed: {e}", mountpoint.display()))
+        })?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "unmounted": mountpoint.display().to_string(),
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!("Unmounted {}", mountpoint.display());
+        }
+        Ok(())
+    }
+}
+
+fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
+    arks_vfs::clone_file_cow(src, dst).map(|_| ())
+}

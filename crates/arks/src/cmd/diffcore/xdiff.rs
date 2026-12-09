@@ -95,10 +95,10 @@ impl LineOpts {
             None => (line, false),
         };
         let mut body = body;
-        if self.ignore_cr_at_eol || self.ignore_all_space || self.ignore_space_change {
-            if let Some(b) = body.strip_suffix(b"\r") {
-                body = b;
-            }
+        if (self.ignore_cr_at_eol || self.ignore_all_space || self.ignore_space_change)
+            && let Some(b) = body.strip_suffix(b"\r")
+        {
+            body = b;
         }
         let mut k: Vec<u8> = if self.ignore_all_space {
             body.iter()
@@ -422,33 +422,33 @@ fn histogram(a: &[u32], b: &[u32], out: &mut Vec<Op>) {
     let mut bi = 0;
     while bi < b.len() {
         let mut next_b = bi + 1;
-        if let Some(list) = occ.get(&b[bi]) {
-            if list.len() <= MAX_CHAIN {
-                for &ai in list {
-                    let (mut as_, mut bs) = (ai, bi);
-                    let mut rc = list.len();
-                    while as_ > 0 && bs > 0 && a[as_ - 1] == b[bs - 1] {
-                        as_ -= 1;
-                        bs -= 1;
-                        rc = rc.min(cnt(a[as_]));
-                    }
-                    let (mut ae, mut be) = (ai + 1, bi + 1);
-                    while ae < a.len() && be < b.len() && a[ae] == b[be] {
-                        rc = rc.min(cnt(a[ae]));
-                        ae += 1;
-                        be += 1;
-                    }
-                    if next_b < be {
-                        next_b = be;
-                    }
-                    let len = ae - as_;
-                    let better = match best {
-                        None => true,
-                        Some((_, _, blen, bcnt)) => len > blen || rc < bcnt,
-                    };
-                    if better {
-                        best = Some((as_, bs, len, rc));
-                    }
+        if let Some(list) = occ.get(&b[bi])
+            && list.len() <= MAX_CHAIN
+        {
+            for &ai in list {
+                let (mut as_, mut bs) = (ai, bi);
+                let mut rc = list.len();
+                while as_ > 0 && bs > 0 && a[as_ - 1] == b[bs - 1] {
+                    as_ -= 1;
+                    bs -= 1;
+                    rc = rc.min(cnt(a[as_]));
+                }
+                let (mut ae, mut be) = (ai + 1, bi + 1);
+                while ae < a.len() && be < b.len() && a[ae] == b[be] {
+                    rc = rc.min(cnt(a[ae]));
+                    ae += 1;
+                    be += 1;
+                }
+                if next_b < be {
+                    next_b = be;
+                }
+                let len = ae - as_;
+                let better = match best {
+                    None => true,
+                    Some((_, _, blen, bcnt)) => len > blen || rc < bcnt,
+                };
+                if better {
+                    best = Some((as_, bs, len, rc));
                 }
             }
         }

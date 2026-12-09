@@ -225,10 +225,10 @@ impl GitRepo {
         let mut seen = HashSet::new();
         let mut frontier: Vec<(i64, Oid, Commit)> = Vec::new();
         for t in tips {
-            if seen.insert(*t) {
-                if let Ok(c) = self.commit(t) {
-                    frontier.push((c.committer.timestamp, *t, c));
-                }
+            if seen.insert(*t)
+                && let Ok(c) = self.commit(t)
+            {
+                frontier.push((c.committer.timestamp, *t, c));
             }
         }
         let mut out = Vec::new();
@@ -238,10 +238,10 @@ impl GitRepo {
             };
             let (_, oid, c) = frontier.swap_remove(i);
             for p in &c.parents {
-                if seen.insert(*p) {
-                    if let Ok(pc) = self.commit(p) {
-                        frontier.push((pc.committer.timestamp, *p, pc));
-                    }
+                if seen.insert(*p)
+                    && let Ok(pc) = self.commit(p)
+                {
+                    frontier.push((pc.committer.timestamp, *p, pc));
                 }
             }
             out.push((oid, c));

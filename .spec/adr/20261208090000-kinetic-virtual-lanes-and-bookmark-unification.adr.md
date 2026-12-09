@@ -8,13 +8,14 @@ tags: [adr, v2, kinetic, virtual-lanes, bookmark, worktree, workspace, share-cac
 rel:
   depends_on:
     - research:root/20261208081500
+    - sot:root/arks-v2-nextgen-kinetic-architecture
+    - sot:root/arks-repository-layout-and-history-preservation
     - sot:root/arks-lease
     - sot:root/arks-built-in-agentic-skills
     - adr:root/20261119200000
+    - adr:root/20261129153000
     - adr:root/20261202120500
 ---
-
-<!-- Cross-references (on `v2.0` line): `sot:root/arks-v2-nextgen-kinetic-architecture`, `sot:root/arks-repository-layout-and-history-preservation`, `adr:root/20261129153000`. -->
 
 # Adopt Kinetic Virtual Lanes, Bookmark `ChangeUid` Sync, and Unified Worktree/Workspace Registration
 

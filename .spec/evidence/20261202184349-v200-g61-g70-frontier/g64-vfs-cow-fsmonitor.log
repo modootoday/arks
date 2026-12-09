@@ -1,0 +1,91 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.74s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.14s
+     Running unittests src/lib.rs (/target/debug/deps/arks_vfs-89b0081802b1115f)
+
+running 41 tests
+test cow::tests::clone_dir_cow_clones_nested_tree_and_empty_dirs ... ok
+test cow::tests::clone_file_cow_handles_non_empty_empty_and_overwrite ... ok
+test cow::tests::clone_file_cow_preserves_permissions_and_symlinks ... ok
+test cow::tests::cow_method_kebab_case_variants ... ok
+test fskit::tests::fskit_capability_reports_honest_host_gate ... ok
+test cow::tests::clone_dir_cow_preserves_valid_and_dangling_symlinks_without_following ... ok
+test fsmonitor::tests::endpoint_hashing_respects_unix_sun_path_limit_and_windows_pipe_format ... ok
+test fskit::tests::fskit_volume_adapter_full_operations ... ok
+test fsmonitor::tests::pkt_line_framing_round_trips_small_empty_and_multichunk_payloads ... ok
+test fsmonitor::tests::request_and_response_wire_codecs_round_trip ... ok
+test fsmonitor::tests::state_journal_handles_incremental_stale_unknown_and_overflow_tokens ... ok
+test fsmonitor::tests::windows_command_line_quoting_and_env_block_preserve_escaping_and_overrides ... ok
+test fuse_proto::tests::fuse_init_negotiates_readdirplus_and_passthrough_flags2 ... ok
+test fuse_proto::tests::fuse_v7_extended_seven_opcodes_dispatch_and_errnos ... ok
+test fuse_proto::tests::passthrough_backing_table_and_fail_closed_mount_probe ... ok
+test miri_tests::miri_ub_fsmonitor_pktline_and_utf16_path_helpers ... ok
+test miri_tests::miri_ub_fuse_v7_frame_marshaling_and_alignment ... ok
+test miri_tests::miri_ub_watcher_event_record_parsing ... ok
+test fsmonitor::tests::live_daemon_round_trip_status_mutation_query_and_stop ... ok
+test nfs_v3::tests::rpc_record_marking_multi_fragment_and_dispatch_error_paths ... ok
+test projection::tests::bounded_lru_evicts_least_recently_used_and_respects_cap ... ok
+test projection::tests::extended_posix_ops_fallocate_fsync_xattr_access_lseek ... ok
+test projection::tests::lazy_blob_hydrator_verifies_oid_and_fails_closed_on_corruption ... ok
+test projfs::tests::projfs_adapter_callbacks_enumeration_hydration_and_notifications ... ok
+test projfs::tests::projfs_capability_probe_is_honestly_host_gated ... ok
+test watcher::tests::cross_batch_in_move_self_keeps_rebound_dir_watched_and_prunes_moved_out_dir ... ok
+test watcher::tests::dynamic_nested_dir_creation_catches_initial_and_subsequent_edits ... ok
+test watcher::tests::join_rel_pushes_individual_components_safely ... ok
+test watcher::tests::overflow_event_triggers_full_rescan_on_all_oses ... ok
+test watcher::tests::parse_inotify_events_rejects_truncated_and_oversized_buffers_safely ... ok
+test watcher::tests::poll_fallback_detects_same_tick_same_size_in_place_overwrite ... ok
+test watcher::tests::synthetic_create_dir_skips_git_symlinks_and_handles_watch_removal ... ok
+test watcher_fanotify::tests::encode_and_parse_fanotify_normal_dfid_name_and_overflow_events ... ok
+test watcher_fanotify::tests::parse_fanotify_events_safely_rejects_truncated_and_malformed_buffers ... ok
+test watcher_fanotify::tests::parse_fanotify_events_skips_non_dfid_info_record_before_dfid_name ... ok
+test watcher_fanotify::tests::probe_and_watch_honest_host_gated_behavior ... ok
+test watcher_macos::tests::fsevents_state_normalizes_nested_paths_and_skips_git ... ok
+test watcher_macos::tests::fsevents_state_sets_overflow_full_rescan_on_drop_and_must_scan_flags ... ok
+test watcher_windows::tests::file_notify_information_roundtrip_nested_unicode_and_malformed_safety ... ok
+test watcher_windows::tests::usn_journal_capability_probe_does_not_panic ... ok
+test nfs_v3::tests::loopback_nfsv3_full_mount_and_posix_rpc_lifecycle ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.45s
+
+     Running tests/g59_vfs_posix_lifecycle_and_watcher_stress.rs (/target/debug/deps/g59_vfs_posix_lifecycle_and_watcher_stress-34e506b4e8df171d)
+
+running 3 tests
+test g59_fuse_stream_session_loop_and_dev_fuse_fail_closed ... ok
+test g59_dynamic_nested_dir_watcher_stress_and_overflow_recovery ... ok
+test g59_fuse_v7_all_19_opcodes_posix_lifecycle_and_errnos ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests/g64_cross_os_vfs_cow_and_fsmonitor.rs (/target/debug/deps/g64_cross_os_vfs_cow_and_fsmonitor-1c4f1535f4e5c8f0)
+
+running 3 tests
+test g64_extended_fuse_v7_bounded_lru_and_lazy_promisor_hydration ... ok
+test g64_cross_os_watcher_codecs_and_live_fsmonitor_daemon_ipc ... ok
+test g64_loopback_nfsv3_fskit_projfs_cow_and_honest_capabilities ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/vfs_projection_and_watcher.rs (/target/debug/deps/vfs_projection_and_watcher-464d2456585c834e)
+
+running 2 tests
+test cow_clone_and_dirty_dir_watcher_feed_dirstate_v2 ... ok
+test virtual_tree_fs_lazy_projection_and_fuse_v7_frame_dispatch ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.27s
+     Running tests/g44_ws_cli.rs (/target/debug/deps/g44_ws_cli-87782a73c277b857)
+
+running 1 test
+test g44_cli_ws_in_memory_cow_profile_and_clone_profile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+     Running tests/g64_ws_mount_and_fsmonitor_cli.rs (/target/debug/deps/g64_ws_mount_and_fsmonitor_cli-ed8e82fafdf6cd37)
+
+running 2 tests
+test g64_cli_fsmonitor_daemon_lifecycle_and_linux_git_oracle_guard ... ok
+test g64_cli_vfs_probe_default_cow_and_mount_lifecycle ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+

@@ -124,22 +124,21 @@ fn generate_notes(
         ));
         prs += 1;
     }
-    if prs == 0 {
-        if let Some(g) = st.git_dir(owner, repo).and_then(|d| GitRepo::open(&d).ok()) {
-            if let Some(tip) = g.resolve(target).or_else(|| g.resolve(tag)) {
-                let commits = match prev.as_deref().and_then(|p| g.resolve(p)) {
-                    Some(base) => g.range(&base, &tip),
-                    None => g.log(&[tip], 200).into_iter().rev().collect(),
-                };
-                for (o, c) in commits {
-                    lines.push(format!(
-                        "* {} ({}) by {}",
-                        c.subject(),
-                        &o.to_hex()[..7],
-                        c.author.name
-                    ));
-                }
-            }
+    if prs == 0
+        && let Some(g) = st.git_dir(owner, repo).and_then(|d| GitRepo::open(&d).ok())
+        && let Some(tip) = g.resolve(target).or_else(|| g.resolve(tag))
+    {
+        let commits = match prev.as_deref().and_then(|p| g.resolve(p)) {
+            Some(base) => g.range(&base, &tip),
+            None => g.log(&[tip], 200).into_iter().rev().collect(),
+        };
+        for (o, c) in commits {
+            lines.push(format!(
+                "* {} ({}) by {}",
+                c.subject(),
+                &o.to_hex()[..7],
+                c.author.name
+            ));
         }
     }
     if lines.len() == 1 {
@@ -306,10 +305,10 @@ fn create(st: &mut HubStore, owner: &str, repo: &str, v: &Value) -> Result<Resp,
     if r.name.is_empty() {
         r.name = tag.clone();
     }
-    if let Some(cat) = r.discussion_category.clone() {
-        if !r.draft {
-            super::discussion::create_for_release(st, owner, repo, &r.name, &r.body, &cat);
-        }
+    if let Some(cat) = r.discussion_category.clone()
+        && !r.draft
+    {
+        super::discussion::create_for_release(st, owner, repo, &r.name, &r.body, &cat);
     }
     st.db.releases.push(r.clone());
     st.save()?;
@@ -448,12 +447,13 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                             return Ok(Some(invalid(e)));
                         }
                     }
-                    if was_draft && !r.draft {
-                        if let Some(cat) = r.discussion_category.clone() {
-                            super::discussion::create_for_release(
-                                st, &owner, &repo, &r.name, &r.body, &cat,
-                            );
-                        }
+                    if was_draft
+                        && !r.draft
+                        && let Some(cat) = r.discussion_category.clone()
+                    {
+                        super::discussion::create_for_release(
+                            st, &owner, &repo, &r.name, &r.body, &cat,
+                        );
                     }
                     st.db.releases[idx] = r.clone();
                     st.save()?;

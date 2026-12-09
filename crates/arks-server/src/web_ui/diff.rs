@@ -201,12 +201,12 @@ fn render_diff_section(diffs: &[FileDiff]) -> String {
         "<div class=\"toolbar\"><div class=\"toolbar-group\">\
          <strong>{} changed file(s)</strong>\
          <span class=\"badge badge-green\">+{}</span>\
-         <span class=\"badge\" style=\"color:var(--red)\">-{}</span></div>\
+         <span class=\"badge u-text-red\">-{}</span></div>\
          <div class=\"btn-group\">\
            <button type=\"button\" class=\"btn active\" data-diff-mode=\"line-by-line\">Unified</button>\
            <button type=\"button\" class=\"btn\" data-diff-mode=\"side-by-side\">Split</button>\
          </div></div>\n\
-         <script type=\"text/plain\" id=\"raw-diff-payload\">{}</script>\n\
+         <textarea id=\"raw-diff-payload\" hidden>{}</textarea>\n\
          <div id=\"diff2html-mount\" data-diff2html-raw=\"raw-diff-payload\"></div>\n",
         diffs.len(),
         total_adds,
@@ -326,23 +326,24 @@ pub fn render_commit(repo: &Repository, ctx: &RepoContext, oid_str: &str) -> Htt
     let diffs = diff_two_trees(repo, parent_tree, commit.tree);
     let has_sig = super::commit_has_sig(&commit);
     let sig_badge = if has_sig {
-        "<span class=\"badge badge-green\">Signed (gpgsig)</span>"
+        super::SIG_BADGE_UNVERIFIED
     } else {
         "<span class=\"badge\">Unsigned</span>"
     };
 
+    let m = ctx.mount_prefix();
     let oid_hex = oid.to_hex();
     let subject = commit.message.lines().next().unwrap_or("(no message)");
     let body = format!(
         "<div class=\"card\"><div class=\"card-header\">\
          <div><strong>{}</strong> {}</div>\
-         <div style=\"display:flex;gap:8px;align-items:center\">\
+         <div class=\"u-flex u-gap-2 u-items-center\">\
            <span class=\"mono muted\">{}</span>\
-           <a class=\"btn\" href=\"/commit/{}.patch\">.patch</a>\
+           <a class=\"btn\" href=\"{m}/commit/{}.patch\">.patch</a>\
          </div></div>\
          <div class=\"card-body\">\
            <div class=\"muted\">Author: <strong>{}</strong> &lt;{}&gt; · {}</div>\
-           <pre style=\"margin:12px 0 0;white-space:pre-wrap\">{}</pre>\
+           <pre class=\"u-mt-3 u-pre-wrap\">{}</pre>\
          </div></div>\n{}",
         html_escape(subject),
         sig_badge,

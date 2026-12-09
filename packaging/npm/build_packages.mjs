@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 
-// Build npm platform packages (`arks-linux-x64`, `arks-darwin-arm64`,
-// `arks-win32-x64`) and the root `arks` launcher package from the exact
-// prebuilt `dist` archives emitted by `.github/workflows/release.yml`.
+// Build npm platform packages across all 8 universal release targets
+// (`@modootoday/arks-linux-{x64,arm64}-{gnu,musl}`,
+// `@modootoday/arks-darwin-{x64,arm64}`, `@modootoday/arks-win32-{x64,arm64}`)
+// and the root `@modootoday/arks` launcher package from the exact prebuilt
+// `dist` archives emitted by `.github/workflows/release.yml`.
 //
 // Cite: .spec/sot/external-distribution-and-registry-publishing.sot.md
 
@@ -16,11 +18,47 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..");
 
 const TARGETS = {
   "x86_64-unknown-linux-gnu": {
-    dirName: "arks-linux-x64",
-    pkgName: "@modootoday/arks-linux-x64",
+    dirName: "arks-linux-x64-gnu",
+    pkgName: "@modootoday/arks-linux-x64-gnu",
     archive: "arks-x86_64-unknown-linux-gnu.tar.gz",
     binName: "arks",
     os: ["linux"],
+    cpu: ["x64"],
+    libc: ["glibc"],
+  },
+  "x86_64-unknown-linux-musl": {
+    dirName: "arks-linux-x64-musl",
+    pkgName: "@modootoday/arks-linux-x64-musl",
+    archive: "arks-x86_64-unknown-linux-musl.tar.gz",
+    binName: "arks",
+    os: ["linux"],
+    cpu: ["x64"],
+    libc: ["musl"],
+  },
+  "aarch64-unknown-linux-gnu": {
+    dirName: "arks-linux-arm64-gnu",
+    pkgName: "@modootoday/arks-linux-arm64-gnu",
+    archive: "arks-aarch64-unknown-linux-gnu.tar.gz",
+    binName: "arks",
+    os: ["linux"],
+    cpu: ["arm64"],
+    libc: ["glibc"],
+  },
+  "aarch64-unknown-linux-musl": {
+    dirName: "arks-linux-arm64-musl",
+    pkgName: "@modootoday/arks-linux-arm64-musl",
+    archive: "arks-aarch64-unknown-linux-musl.tar.gz",
+    binName: "arks",
+    os: ["linux"],
+    cpu: ["arm64"],
+    libc: ["musl"],
+  },
+  "x86_64-apple-darwin": {
+    dirName: "arks-darwin-x64",
+    pkgName: "@modootoday/arks-darwin-x64",
+    archive: "arks-x86_64-apple-darwin.tar.gz",
+    binName: "arks",
+    os: ["darwin"],
     cpu: ["x64"],
   },
   "aarch64-apple-darwin": {
@@ -39,6 +77,14 @@ const TARGETS = {
     os: ["win32"],
     cpu: ["x64"],
   },
+  "aarch64-pc-windows-msvc": {
+    dirName: "arks-win32-arm64",
+    pkgName: "@modootoday/arks-win32-arm64",
+    archive: "arks-aarch64-pc-windows-msvc.zip",
+    binName: "arks.exe",
+    os: ["win32"],
+    cpu: ["arm64"],
+  },
 };
 
 function readWorkspaceVersion() {
@@ -51,17 +97,28 @@ function readWorkspaceVersion() {
 }
 
 function parseArgs(argv) {
-  const opts = { version: null, artifactsDir: null, outDir: null, singleBinaries: {} };
+  const opts = {
+    version: null,
+    artifactsDir: null,
+    outDir: null,
+    singleBinaries: {},
+    emitAllOptional: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--version") opts.version = argv[++i];
     else if (a === "--artifacts-dir") opts.artifactsDir = path.resolve(argv[++i]);
     else if (a === "--out-dir") opts.outDir = path.resolve(argv[++i]);
+    else if (a === "--emit-all-optional") opts.emitAllOptional = true;
     else if (a === "--single-binary") {
       const spec = argv[++i];
       const idx = spec.indexOf("=");
       if (idx === -1) throw new Error(`invalid --single-binary: ${spec}`);
-      opts.singleBinaries[spec.slice(0, idx)] = path.resolve(spec.slice(idx + 1));
+      const target = spec.slice(0, idx);
+      if (!Object.prototype.hasOwnProperty.call(TARGETS, target)) {
+        throw new Error(`unknown --single-binary target: ${target}`);
+      }
+      opts.singleBinaries[target] = path.resolve(spec.slice(idx + 1));
     } else {
       throw new Error(`unknown argument: ${a}`);
     }
@@ -140,10 +197,11 @@ function main() {
     fs.chmodSync(binDest, 0o755);
     copyCommonDocs(pkgDir);
 
+    const libcSuffix = spec.libc ? ` (${spec.libc[0]})` : "";
     const pkgJson = {
       name: spec.pkgName,
       version,
-      description: `Prebuilt arks binary for ${spec.os[0]}/${spec.cpu[0]}`,
+      description: `Prebuilt arks binary for ${spec.os[0]}/${spec.cpu[0]}${libcSuffix}`,
       license: "Apache-2.0 OR MIT",
       homepage: "https://arks.build/",
       repository: {
@@ -155,6 +213,7 @@ function main() {
       },
       os: spec.os,
       cpu: spec.cpu,
+      ...(spec.libc ? { libc: spec.libc } : {}),
       files: [`bin/${spec.binName}`, "LICENSE", "LICENSE-APACHE", "LICENSE-MIT", "README.md"],
       preferUnplugged: true,
     };
@@ -170,7 +229,8 @@ function main() {
   // Clean temporary extraction dir
   fs.rmSync(path.join(opts.outDir, ".tmp-extract"), { recursive: true, force: true });
 
-  // Root `@modootoday/arks` package with optionalDependencies pointing to all 3 scoped platform packages
+  // Root `@modootoday/arks` package with optionalDependencies pointing to built
+  // platform packages (or all 8 targets when --emit-all-optional is set).
   const rootDir = path.join(opts.outDir, "arks");
   fs.rmSync(rootDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(rootDir, "bin"), { recursive: true });
@@ -180,8 +240,14 @@ function main() {
   copyCommonDocs(rootDir);
 
   const optionalDependencies = {};
-  for (const spec of Object.values(TARGETS)) {
-    optionalDependencies[spec.pkgName] = version;
+  if (opts.emitAllOptional) {
+    for (const spec of Object.values(TARGETS)) {
+      optionalDependencies[spec.pkgName] = version;
+    }
+  } else {
+    for (const pkgName of builtPlatformPkgs) {
+      optionalDependencies[pkgName] = version;
+    }
   }
 
   const rootPkgJson = {
@@ -209,7 +275,9 @@ function main() {
     optionalDependencies,
   };
   fs.writeFileSync(path.join(rootDir, "package.json"), JSON.stringify(rootPkgJson, null, 2) + "\n");
-  console.log(`built npm root package @modootoday/arks@${version}`);
+  console.log(
+    `built npm root package @modootoday/arks@${version} (optionalDependencies=${Object.keys(optionalDependencies).length})`
+  );
 }
 
 main();

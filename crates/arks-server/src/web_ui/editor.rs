@@ -4,13 +4,14 @@
 //! Writes Git blob, tree, and commit objects directly via `arks-repo` with atomic CAS
 //! ref updates (zero `git` subprocess).
 
+use super::auth_api::pusher_from_http;
 use super::merge::write_nested_tree;
-use super::store::{ForgeStore, now_unix, parse_form_urlencoded};
+use super::store::{now_unix, parse_form_urlencoded};
 use super::{
-    ActiveTab, RepoContext, format_timestamp, html_escape, load_blob, redirect_see_other,
-    render_page, resolve_rev_oid,
+    ActiveTab, RepoContext, format_timestamp, html_escape, load_blob, render_page, resolve_rev_oid,
 };
 use crate::http::{HttpRequest, HttpResponse};
+use crate::ref_gate::{GatedRefUpdate, apply_gated_ref_update_interactive};
 use arks_object::{Commit, ObjectKind, RawObject, Signature, TreeMode};
 use arks_repo::{Repository, commit_tree_map};
 use arks_store::ObjectStore;
@@ -54,17 +55,20 @@ pub fn render_edit_file(
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
 
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
     let body = format!(
         "<div class=\"toolbar\">\
-           <div class=\"toolbar-group\"><a href=\"/blob/{}/{}\">← Cancel</a> \
+           <div class=\"toolbar-group\"><a href=\"{m}/blob/{}/{}\">← Cancel</a> \
            <strong>Edit {}</strong> <span class=\"badge\">{}</span></div>\
          </div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Web File Editor</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/edit/{}/{}\" style=\"display:flex;flex-direction:column;gap:10px\">\
-           <textarea class=\"input mono\" name=\"content\" rows=\"18\" style=\"font-family:monospace\">{}</textarea>\
-           <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\
-             <input class=\"input\" type=\"text\" name=\"message\" placeholder=\"Commit message (default: Update file)\" style=\"flex:2\" />\
-             <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" style=\"flex:1\" />\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"{m}/edit/{}/{}\">\
+           {csrf}\
+           <textarea class=\"input mono\" name=\"content\" rows=\"18\">{}</textarea>\
+           <div class=\"u-flex u-gap-2 u-wrap\">\
+             <input class=\"input u-grow-2\" type=\"text\" name=\"message\" placeholder=\"Commit message (default: Update file)\" />\
+             <input class=\"input u-grow\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Commit changes</button>\
            </div>\
          </form></div>",
@@ -87,18 +91,21 @@ pub fn render_edit_file(
 
 /// Render `GET /new/<rev>` form to create a new file directly on branch `rev`.
 pub fn render_new_file(_repo: &Repository, ctx: &RepoContext, rev: &str) -> HttpResponse {
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
     let body = format!(
         "<div class=\"toolbar\">\
-           <div class=\"toolbar-group\"><a href=\"/tree/{}\">← Cancel</a> \
+           <div class=\"toolbar-group\"><a href=\"{m}/tree/{}\">← Cancel</a> \
            <strong>New File on {}</strong></div>\
          </div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Create File</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/new/{}\" style=\"display:flex;flex-direction:column;gap:10px\">\
+         <form class=\"card-body u-stack u-gap-25\" method=\"post\" action=\"{m}/new/{}\">\
+           {csrf}\
            <input class=\"input mono\" type=\"text\" name=\"path\" placeholder=\"Relative path (e.g. docs/notes.md)\" required />\
            <textarea class=\"input mono\" name=\"content\" rows=\"16\" placeholder=\"File contents...\"></textarea>\
-           <div style=\"display:flex;gap:8px;flex-wrap:wrap\">\
-             <input class=\"input\" type=\"text\" name=\"message\" placeholder=\"Commit message\" style=\"flex:2\" />\
-             <input class=\"input\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" style=\"flex:1\" />\
+           <div class=\"u-flex u-gap-2 u-wrap\">\
+             <input class=\"input u-grow-2\" type=\"text\" name=\"message\" placeholder=\"Commit message\" />\
+             <input class=\"input u-grow\" type=\"text\" name=\"author\" placeholder=\"Author (default: operator)\" />\
              <button class=\"btn btn-primary\" type=\"submit\">Create &amp; Commit</button>\
            </div>\
          </form></div>",
@@ -137,7 +144,7 @@ pub fn handle_save_file(
         .filter(|s| !s.is_empty())
         .unwrap_or("operator")
         .to_string();
-    commit_single_file(repo, ctx, rev, subpath, &content, &msg, &author)
+    commit_single_file(repo, ctx, rev, subpath, &content, &msg, &author, req)
 }
 
 /// Handle `POST /new/<rev>` creating a new file and committing it to `refs/heads/<rev>`.
@@ -162,9 +169,10 @@ pub fn handle_create_file(
         .filter(|s| !s.is_empty())
         .unwrap_or("operator")
         .to_string();
-    commit_single_file(repo, ctx, rev, path, &content, &msg, &author)
+    commit_single_file(repo, ctx, rev, path, &content, &msg, &author, req)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_single_file(
     repo: &mut Repository,
     ctx: &RepoContext,
@@ -173,6 +181,7 @@ fn commit_single_file(
     content: &str,
     message: &str,
     author_name: &str,
+    req: &HttpRequest,
 ) -> HttpResponse {
     if !is_safe_repo_path(rel_path) {
         return render_page(
@@ -270,19 +279,30 @@ fn commit_single_file(
             "Failed to write commit object.",
         );
     };
-    if let Err(e) = repo.refs_mut().update(&full_ref, &new_oid, Some(&base_oid)) {
+    let store = ctx.forge_store(repo.common_dir());
+    let pusher = pusher_from_http(&store, req);
+    let upd = GatedRefUpdate {
+        refname: full_ref,
+        old_oid: Some(base_oid),
+        new_oid: Some(new_oid),
+        allow_non_ff: false,
+        pusher,
+        allow_internal_arks_ref: false,
+        trigger_ci: true,
+    };
+    if let Err(rej) = apply_gated_ref_update_interactive(repo, &upd) {
         return render_page(
-            409,
+            rej.http_status(),
             ctx,
             ActiveTab::Code,
-            "Ref update conflict",
+            "Ref update refused",
             &format!(
-                "<div class=\"card\"><div class=\"card-body\">Branch updated concurrently: {}</div></div>",
-                html_escape(&e.to_string())
+                "<div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(rej.message())
             ),
         );
     }
-    redirect_see_other(&format!("/blob/{branch}/{rel_path}"))
+    ctx.redirect(&format!("/blob/{branch}/{rel_path}"))
 }
 
 /// Extract `@username` mentions from free text.
@@ -304,7 +324,8 @@ pub fn extract_mentions(text: &str) -> Vec<String> {
 
 /// Render `GET /notifications` listing `@mentions` across Issues, comments, and PR reviews.
 pub fn render_notifications(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let store = ctx.forge_store(repo.common_dir());
     let params = parse_form_urlencoded(query.as_bytes());
     let user_filter = params
         .get("user")
@@ -313,30 +334,30 @@ pub fn render_notifications(repo: &Repository, ctx: &RepoContext, query: &str) -
 
     let mut items = Vec::new();
     for issue in &store.issues {
-        for m in extract_mentions(&format!("{} {}", issue.title, issue.body)) {
+        for mention in extract_mentions(&format!("{} {}", issue.title, issue.body)) {
             if user_filter
                 .as_deref()
-                .is_none_or(|u| u.eq_ignore_ascii_case(&m))
+                .is_none_or(|u| u.eq_ignore_ascii_case(&mention))
             {
                 items.push((
                     issue.created_at,
-                    m,
-                    format!("/issues/{}", issue.id),
+                    mention,
+                    format!("{m}/issues/{}", issue.id),
                     format!("Issue #{}: {}", issue.id, issue.title),
                     issue.author.clone(),
                 ));
             }
         }
         for c in &issue.comments {
-            for m in extract_mentions(&c.body) {
+            for mention in extract_mentions(&c.body) {
                 if user_filter
                     .as_deref()
-                    .is_none_or(|u| u.eq_ignore_ascii_case(&m))
+                    .is_none_or(|u| u.eq_ignore_ascii_case(&mention))
                 {
                     items.push((
                         c.created_at,
-                        m,
-                        format!("/issues/{}", issue.id),
+                        mention,
+                        format!("{m}/issues/{}", issue.id),
                         format!("Comment on Issue #{}", issue.id),
                         c.author.clone(),
                     ));
@@ -345,15 +366,15 @@ pub fn render_notifications(repo: &Repository, ctx: &RepoContext, query: &str) -
         }
     }
     for prc in &store.pr_comments {
-        for m in extract_mentions(&prc.body) {
+        for mention in extract_mentions(&prc.body) {
             if user_filter
                 .as_deref()
-                .is_none_or(|u| u.eq_ignore_ascii_case(&m))
+                .is_none_or(|u| u.eq_ignore_ascii_case(&mention))
             {
                 items.push((
                     prc.created_at,
-                    m,
-                    format!("/pulls/{}", prc.branch),
+                    mention,
+                    format!("{m}/pulls/{}", prc.branch),
                     format!("PR review on {}", prc.branch),
                     prc.author.clone(),
                 ));
@@ -385,7 +406,7 @@ pub fn render_notifications(repo: &Repository, ctx: &RepoContext, query: &str) -
         "<div class=\"toolbar\">\
            <div class=\"toolbar-group\"><strong>Notifications &amp; Mentions</strong>\
            <span class=\"badge badge-green\">{}</span></div>\
-           <form method=\"get\" action=\"/notifications\" style=\"display:flex;gap:6px\">\
+           <form method=\"get\" action=\"{m}/notifications\" class=\"u-flex u-gap-1\">\
              <input class=\"input\" type=\"text\" name=\"user\" value=\"{u_val}\" placeholder=\"Filter @user...\" />\
              <button class=\"btn\" type=\"submit\">Filter</button>\
            </form></div>\
@@ -475,11 +496,20 @@ pub fn handle_delete_file(
         message: format!("{msg}\n"),
     };
     let fmt = repo.object_format();
+    let Ok(commit_bytes) = commit.encode() else {
+        return render_page(
+            500,
+            ctx,
+            ActiveTab::Code,
+            "Error",
+            "Failed to encode commit.",
+        );
+    };
     let Ok(new_commit) = repo.store_mut().put(
         fmt,
         &RawObject {
             kind: ObjectKind::Commit,
-            payload: commit.encode().unwrap_or_default(),
+            payload: commit_bytes,
         },
     ) else {
         return render_page(
@@ -490,19 +520,27 @@ pub fn handle_delete_file(
             "Failed to write commit.",
         );
     };
-    if let Err(e) = repo
-        .refs_mut()
-        .update(&ref_name, &new_commit, Some(&parent_oid))
-    {
+    let store = ctx.forge_store(repo.common_dir());
+    let pusher = pusher_from_http(&store, req);
+    let upd = GatedRefUpdate {
+        refname: ref_name,
+        old_oid: Some(parent_oid),
+        new_oid: Some(new_commit),
+        allow_non_ff: false,
+        pusher,
+        allow_internal_arks_ref: false,
+        trigger_ci: true,
+    };
+    if let Err(rej) = apply_gated_ref_update_interactive(repo, &upd) {
         return render_page(
-            409,
+            rej.http_status(),
             ctx,
             ActiveTab::Code,
-            "Branch updated concurrently",
-            &html_escape(&e.to_string()),
+            "Ref update refused",
+            &html_escape(rej.message()),
         );
     }
-    redirect_see_other(&format!("/tree/{rev}"))
+    ctx.redirect(&format!("/tree/{rev}"))
 }
 
 /// Handle `POST /upload/<rev>` uploading a file (plain text or base64 content) directly into `arks-repo`.
@@ -580,11 +618,20 @@ pub fn handle_upload_file(
         gpgsig: None,
         message: format!("{msg}\n"),
     };
+    let Ok(commit_bytes) = commit.encode() else {
+        return render_page(
+            500,
+            ctx,
+            ActiveTab::Code,
+            "Error",
+            "Failed to encode commit.",
+        );
+    };
     let Ok(new_commit) = repo.store_mut().put(
         fmt,
         &RawObject {
             kind: ObjectKind::Commit,
-            payload: commit.encode().unwrap_or_default(),
+            payload: commit_bytes,
         },
     ) else {
         return render_page(
@@ -595,15 +642,32 @@ pub fn handle_upload_file(
             "Failed to write commit.",
         );
     };
-    let _ = repo
-        .refs_mut()
-        .update(&ref_name, &new_commit, parent_oid.as_ref());
-    redirect_see_other(&format!("/blob/{rev}/{rel_path}"))
+    let store = ctx.forge_store(repo.common_dir());
+    let pusher = pusher_from_http(&store, req);
+    let upd = GatedRefUpdate {
+        refname: ref_name,
+        old_oid: parent_oid,
+        new_oid: Some(new_commit),
+        allow_non_ff: false,
+        pusher,
+        allow_internal_arks_ref: false,
+        trigger_ci: true,
+    };
+    if let Err(rej) = apply_gated_ref_update_interactive(repo, &upd) {
+        return render_page(
+            rej.http_status(),
+            ctx,
+            ActiveTab::Code,
+            "Ref update refused",
+            &html_escape(rej.message()),
+        );
+    }
+    ctx.redirect(&format!("/blob/{rev}/{rel_path}"))
 }
 
 fn decode_simple_base64(input: &str) -> Option<Vec<u8>> {
     let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let val = |b: u8| -> Option<u8> {
@@ -617,7 +681,7 @@ fn decode_simple_base64(input: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));
@@ -685,16 +749,27 @@ pub fn handle_create_branch(
             "Branch already exists.",
         );
     }
-    if let Err(e) = repo.refs_mut().update(&ref_name, &target_oid, None) {
+    let store = ctx.forge_store(repo.common_dir());
+    let pusher = pusher_from_http(&store, req);
+    let upd = GatedRefUpdate {
+        refname: ref_name,
+        old_oid: None,
+        new_oid: Some(target_oid),
+        allow_non_ff: false,
+        pusher,
+        allow_internal_arks_ref: false,
+        trigger_ci: false,
+    };
+    if let Err(rej) = apply_gated_ref_update_interactive(repo, &upd) {
         return render_page(
-            500,
+            rej.http_status(),
             ctx,
             ActiveTab::Code,
             "Error",
-            &html_escape(&e.to_string()),
+            &html_escape(rej.message()),
         );
     }
-    redirect_see_other("/branches")
+    ctx.redirect("/branches")
 }
 
 /// Handle `POST /tags/create` creating a new lightweight tag on an existing ref/branch.
@@ -738,14 +813,25 @@ pub fn handle_create_tag(
             "Tag already exists.",
         );
     }
-    if let Err(e) = repo.refs_mut().update(&ref_name, &target_oid, None) {
+    let store = ctx.forge_store(repo.common_dir());
+    let pusher = pusher_from_http(&store, req);
+    let upd = GatedRefUpdate {
+        refname: ref_name,
+        old_oid: None,
+        new_oid: Some(target_oid),
+        allow_non_ff: false,
+        pusher,
+        allow_internal_arks_ref: false,
+        trigger_ci: false,
+    };
+    if let Err(rej) = apply_gated_ref_update_interactive(repo, &upd) {
         return render_page(
-            500,
+            rej.http_status(),
             ctx,
             ActiveTab::Code,
             "Error",
-            &html_escape(&e.to_string()),
+            &html_escape(rej.message()),
         );
     }
-    redirect_see_other("/tags")
+    ctx.redirect("/tags")
 }

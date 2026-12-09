@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::Path;
 
 pub(crate) const HELP: &str = "\
-arks issue — issues on the arks forge (gh-symmetric argv; host-tested Partial)
+arks issue — issues on the arks forge (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks issue <command> [flags]
@@ -222,30 +222,54 @@ pub(crate) fn run(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
     }
 }
 
-/// Body of a named issue template from the repository's `.github/ISSUE_TEMPLATE/`.
+/// Body of a named issue template from the repository's `.arks/ISSUE_TEMPLATE/`,
+/// `.github/ISSUE_TEMPLATE/`, or root `ISSUE_TEMPLATE/` (in SoT §2.2 precedence order).
 fn template_body(ctx: &Ctx, o: &str, r: &str, name: &str) -> Result<String, Fail> {
-    let dir = ctx.get(&format!("/repos/{o}/{r}/contents/.github/ISSUE_TEMPLATE"))?;
-    for e in arr(&dir) {
-        let f = ctx.get(&format!("/repos/{o}/{r}/contents/{}", s(e, "path")))?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(s(&f, "content"))
-            .unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        let tname = text
-            .lines()
-            .find_map(|l| l.strip_prefix("name:"))
-            .map(|x| x.trim().trim_matches('"').to_string())
-            .unwrap_or_else(|| s(e, "name").to_string());
-        if tname.eq_ignore_ascii_case(name) || s(e, "name").eq_ignore_ascii_case(name) {
-            let body = match text.strip_prefix("---") {
-                Some(rest) => rest
-                    .split_once("\n---")
-                    .map(|(_, b)| b.trim_start().to_string())
-                    .unwrap_or(text.clone()),
-                None => text,
-            };
-            return Ok(body);
+    let mut any_dir_ok = false;
+    let mut last_err: Option<Fail> = None;
+    for dir_rel in [
+        ".arks/ISSUE_TEMPLATE",
+        ".github/ISSUE_TEMPLATE",
+        "ISSUE_TEMPLATE",
+    ] {
+        let dir = match ctx.get(&format!("/repos/{o}/{r}/contents/{dir_rel}")) {
+            Ok(d) => {
+                any_dir_ok = true;
+                d
+            }
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        for e in arr(&dir) {
+            if s(e, "type") != "file" {
+                continue;
+            }
+            let f = ctx.get(&format!("/repos/{o}/{r}/contents/{}", s(e, "path")))?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(s(&f, "content"))
+                .unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let tname = text
+                .lines()
+                .find_map(|l| l.strip_prefix("name:"))
+                .map(|x| x.trim().trim_matches('"').to_string())
+                .unwrap_or_else(|| s(e, "name").to_string());
+            if tname.eq_ignore_ascii_case(name) || s(e, "name").eq_ignore_ascii_case(name) {
+                let body = match text.strip_prefix("---") {
+                    Some(rest) => rest
+                        .split_once("\n---")
+                        .map(|(_, b)| b.trim_start().to_string())
+                        .unwrap_or(text.clone()),
+                    None => text,
+                };
+                return Ok(body);
+            }
         }
+    }
+    if !any_dir_ok && let Some(err) = last_err {
+        return Err(err);
     }
     usage(format!("no template named {name:?} in {o}/{r}"))
 }
@@ -285,10 +309,10 @@ fn create(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         .or(rec["title"].as_str().map(str::to_string));
     let mut body = body_of(&a, &["-b", "--body"], &["-F", "--body-file"])?
         .or(rec["body"].as_str().map(str::to_string));
-    if body.is_none() {
-        if let Some(t) = a.get(&["-T", "--template"]) {
-            body = Some(template_body(ctx, &o, &r, t)?);
-        }
+    if body.is_none()
+        && let Some(t) = a.get(&["-T", "--template"])
+    {
+        body = Some(template_body(ctx, &o, &r, t)?);
     }
     if a.has(&["-e", "--editor"]) {
         let (t, b) = title_body(&edit_text(&format!(
@@ -563,12 +587,12 @@ fn close(ctx: &Ctx, raw: &[String], out: &mut dyn Write) -> Res {
         &[],
     )?;
     let reason = a.get(&["-r", "--reason"]).map(|r| r.to_ascii_lowercase());
-    if let Some(rs) = &reason {
-        if !matches!(rs.as_str(), "completed" | "not planned" | "duplicate") {
-            return usage(format!(
-                "invalid argument {rs:?} for \"-r, --reason\" flag: valid values are {{completed|not planned|duplicate}}"
-            ));
-        }
+    if let Some(rs) = &reason
+        && !matches!(rs.as_str(), "completed" | "not planned" | "duplicate")
+    {
+        return usage(format!(
+            "invalid argument {rs:?} for \"-r, --reason\" flag: valid values are {{completed|not planned|duplicate}}"
+        ));
     }
     let ((o, r), i) = resolve(ctx, &a, a.positionals().first().copied())?;
     if s(&i, "state") == "closed" {
@@ -740,12 +764,12 @@ fn lock(ctx: &Ctx, raw: &[String], out: &mut dyn Write, on: bool) -> Res {
         Args::parse(raw, R, &[])?
     };
     let reason = a.get(&["-r", "--reason"]);
-    if let Some(rs) = reason {
-        if !matches!(rs, "off_topic" | "resolved" | "spam" | "too_heated") {
-            return usage(format!(
-                "invalid reason {rs:?}: valid reasons are off_topic, resolved, spam, too_heated"
-            ));
-        }
+    if let Some(rs) = reason
+        && !matches!(rs, "off_topic" | "resolved" | "spam" | "too_heated")
+    {
+        return usage(format!(
+            "invalid reason {rs:?}: valid reasons are off_topic, resolved, spam, too_heated"
+        ));
     }
     let ((o, r), i) = resolve(ctx, &a, a.positionals().first().copied())?;
     let path = format!("{}/lock", ipath(&o, &r, &i));
@@ -1283,5 +1307,199 @@ fn artifact(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
         other => usage(format!(
             "unknown command {other:?} for \"arks issue artifact\""
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::net::TcpListener;
+
+    fn spawn_contents_mock(
+        routes: Vec<(String, u16, String)>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let max_reqs = routes.len().max(1) * 4 + 8;
+        let handle = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            for _ in 0..max_reqs {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                if req_path == "/__stop" {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    break;
+                }
+                let (status, body) = routes
+                    .iter()
+                    .find(|(p, _, _)| p == req_path)
+                    .map(|(_, s, b)| (*s, b.as_str()))
+                    .unwrap_or((404, r#"{"message":"Not Found"}"#));
+                let reason = if status == 200 { "OK" } else { "Not Found" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn issue_template_prefers_arks_dir_and_falls_back_to_github_dir() {
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
+
+        // 1. All 3 tiers present + subdirectories (`type: "dir"`) that MUST be skipped without fetching.
+        //    `.arks/` wins over `.github/` and root; `.github/` wins over root; root resolves unique templates.
+        let routes = vec![
+            (
+                "/repos/acme/demo/contents/.arks/ISSUE_TEMPLATE".to_string(),
+                200,
+                r#"[{"type":"dir","name":"nested","path":".arks/ISSUE_TEMPLATE/nested"},{"type":"file","name":"bug.md","path":".arks/ISSUE_TEMPLATE/bug.md"}]"#.to_string(),
+            ),
+            (
+                "/repos/acme/demo/contents/.arks/ISSUE_TEMPLATE/bug.md".to_string(),
+                200,
+                serde_json::json!({
+                    "content": b64("---\nname: Bug Report\n---\narks bug body\n")
+                })
+                .to_string(),
+            ),
+            (
+                "/repos/acme/demo/contents/.github/ISSUE_TEMPLATE".to_string(),
+                200,
+                r#"[{"type":"dir","name":"sub","path":".github/ISSUE_TEMPLATE/sub"},{"type":"file","name":"bug.md","path":".github/ISSUE_TEMPLATE/bug.md"},{"type":"file","name":"feature.md","path":".github/ISSUE_TEMPLATE/feature.md"}]"#.to_string(),
+            ),
+            (
+                "/repos/acme/demo/contents/.github/ISSUE_TEMPLATE/bug.md".to_string(),
+                200,
+                serde_json::json!({
+                    "content": b64("---\nname: Bug Report\n---\ngithub bug body\n")
+                })
+                .to_string(),
+            ),
+            (
+                "/repos/acme/demo/contents/.github/ISSUE_TEMPLATE/feature.md".to_string(),
+                200,
+                serde_json::json!({
+                    "content": b64("---\nname: Feature Request\n---\ngithub feature body\n")
+                })
+                .to_string(),
+            ),
+            (
+                "/repos/acme/demo/contents/ISSUE_TEMPLATE".to_string(),
+                200,
+                r#"[{"type":"dir","name":"extra","path":"ISSUE_TEMPLATE/extra"},{"type":"file","name":"feature.md","path":"ISSUE_TEMPLATE/feature.md"},{"type":"file","name":"security.md","path":"ISSUE_TEMPLATE/security.md"}]"#.to_string(),
+            ),
+            (
+                "/repos/acme/demo/contents/ISSUE_TEMPLATE/feature.md".to_string(),
+                200,
+                serde_json::json!({
+                    "content": b64("---\nname: Feature Request\n---\nroot feature body\n")
+                })
+                .to_string(),
+            ),
+            (
+                "/repos/acme/demo/contents/ISSUE_TEMPLATE/security.md".to_string(),
+                200,
+                serde_json::json!({
+                    "content": b64("---\nname: Security Advisory\n---\nroot security body\n")
+                })
+                .to_string(),
+            ),
+        ];
+        let (base, handle) = spawn_contents_mock(routes);
+        let ctx = Ctx {
+            base: base.clone(),
+            token: Some("test-tok".into()),
+            default_repo: Some("acme/demo".into()),
+        };
+
+        let bug = template_body(&ctx, "acme", "demo", "Bug Report").expect("resolve arks bug");
+        assert_eq!(bug.trim(), "arks bug body");
+
+        let feat = template_body(&ctx, "acme", "demo", "Feature Request")
+            .expect("fallback to github feature");
+        assert_eq!(feat.trim(), "github feature body");
+
+        let sec = template_body(&ctx, "acme", "demo", "Security Advisory")
+            .expect("fallback to root ISSUE_TEMPLATE");
+        assert_eq!(sec.trim(), "root security body");
+
+        let _ = ctx.get("/__stop");
+        let _ = handle.join();
+
+        // 2. When `.arks/ISSUE_TEMPLATE` is 404, `.github/ISSUE_TEMPLATE` serves cleanly.
+        let routes_gh_only = vec![
+            (
+                "/repos/acme/legacy/contents/.github/ISSUE_TEMPLATE".to_string(),
+                200,
+                r#"[{"type":"file","name":"bug.md","path":".github/ISSUE_TEMPLATE/bug.md"}]"#
+                    .to_string(),
+            ),
+            (
+                "/repos/acme/legacy/contents/.github/ISSUE_TEMPLATE/bug.md".to_string(),
+                200,
+                serde_json::json!({
+                    "content": b64("---\nname: Bug Report\n---\ngithub only body\n")
+                })
+                .to_string(),
+            ),
+        ];
+        let (base2, handle2) = spawn_contents_mock(routes_gh_only);
+        let ctx2 = Ctx {
+            base: base2,
+            token: Some("test-tok".into()),
+            default_repo: Some("acme/legacy".into()),
+        };
+        let body2 =
+            template_body(&ctx2, "acme", "legacy", "Bug Report").expect("resolve github-only bug");
+        assert_eq!(body2.trim(), "github only body");
+        let _ = ctx2.get("/__stop");
+        let _ = handle2.join();
+
+        // 3. When both `.arks/ISSUE_TEMPLATE` and `.github/ISSUE_TEMPLATE` are 404, root `ISSUE_TEMPLATE` serves cleanly.
+        let routes_root_only = vec![
+            (
+                "/repos/acme/rootonly/contents/ISSUE_TEMPLATE".to_string(),
+                200,
+                r#"[{"type":"dir","name":"ignored_dir","path":"ISSUE_TEMPLATE/ignored_dir"},{"type":"file","name":"bug.md","path":"ISSUE_TEMPLATE/bug.md"}]"#.to_string(),
+            ),
+            (
+                "/repos/acme/rootonly/contents/ISSUE_TEMPLATE/bug.md".to_string(),
+                200,
+                serde_json::json!({
+                    "content": b64("---\nname: Bug Report\n---\nroot only body\n")
+                })
+                .to_string(),
+            ),
+        ];
+        let (base3, handle3) = spawn_contents_mock(routes_root_only);
+        let ctx3 = Ctx {
+            base: base3,
+            token: Some("test-tok".into()),
+            default_repo: Some("acme/rootonly".into()),
+        };
+        let body3 =
+            template_body(&ctx3, "acme", "rootonly", "Bug Report").expect("resolve root-only bug");
+        assert_eq!(body3.trim(), "root only body");
+        let _ = ctx3.get("/__stop");
+        let _ = handle3.join();
     }
 }

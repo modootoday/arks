@@ -1,0 +1,30 @@
+   Compiling arks v1.3.0 (/workspace/crates/arks)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.47s
+     Running tests/g70_macos_apfs_oracle.rs (/target/debug/deps/g70_macos_apfs_oracle-3c8ead3f67d624af)
+
+running 2 tests
+test macos_cow_clonefile_and_fsmonitor_ipc_contract ... ok
+test macos_unicode_nfc_nfd_and_case_folding_status_contract ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+     Running tests/g70_self_updater_cli.rs (/target/debug/deps/g70_self_updater_cli-6c6d62e4045379ff)
+
+running 6 tests
+test arks_update_check_and_install_happy_path_tar_gz ... ok
+test arks_update_glibc_to_musl_automatic_fallback ... ok
+test arks_update_downgrade_refusal_and_up_to_date_idempotency ... ok
+test arks_update_pre_swap_probe_failure_and_post_swap_atomic_rollback ... ok
+test git_personality_rejects_update_with_exit_1 ... ok
+test arks_update_rejects_tampered_checksum_signature_traversal_and_http_url ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.98s
+
+     Running tests/g70_windows_ntfs_refs_oracle.rs (/target/debug/deps/g70_windows_ntfs_refs_oracle-677a63209a04b951)
+
+running 2 tests
+test windows_cow_fallback_and_fsmonitor_protocol_contract ... ok
+test windows_crlf_autocrlf_and_reserved_name_safety_contract ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+

@@ -77,12 +77,12 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
             "--delete doesn't make sense without any refs",
         ));
     }
-    if let Some(sm) = p.value("recurse-submodules") {
-        if !matches!(sm.as_str(), "check" | "on-demand" | "only" | "no") {
-            return Err(CliError::fatal(format!(
-                "bad recurse-submodules argument: {sm}"
-            )));
-        }
+    if let Some(sm) = p.value("recurse-submodules")
+        && !matches!(sm.as_str(), "check" | "on-demand" | "only" | "no")
+    {
+        return Err(CliError::fatal(format!(
+            "bad recurse-submodules argument: {sm}"
+        )));
     }
     let signed = p.value("signed").unwrap_or_else(|| {
         if p.on("signed") {
@@ -173,11 +173,20 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         specs = specs.iter().map(|s| format!(":{s}")).collect();
     }
     if mirror {
-        for (n, oid) in local_refs.iter().filter(|(n, _)| n != "refs/stash") {
+        for (n, oid) in local_refs
+            .iter()
+            .filter(|(n, _)| n != "refs/stash" && !n.starts_with("refs/arks/"))
+        {
             add(lp(n, n, Some(*oid), true), &mut updates);
         }
         for (n, _) in &remote_refs {
-            if !local_refs.iter().any(|(l, _)| l == n && l != "refs/stash") {
+            if n.starts_with("refs/arks/") {
+                continue;
+            }
+            if !local_refs
+                .iter()
+                .any(|(l, _)| l == n && l != "refs/stash" && !l.starts_with("refs/arks/"))
+            {
                 add(lp("", n, None, true), &mut updates);
             }
         }
@@ -272,10 +281,10 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     if p.on("prune") {
         for spec in &prune_globs {
             for (n, _) in &remote_refs {
-                if let Some(src) = spec.map_dst(n) {
-                    if !local_refs.iter().any(|(l, _)| *l == src) {
-                        add(lp("", n, None, true), &mut updates);
-                    }
+                if let Some(src) = spec.map_dst(n)
+                    && !local_refs.iter().any(|(l, _)| *l == src)
+                {
+                    add(lp("", n, None, true), &mut updates);
                 }
             }
         }
@@ -349,6 +358,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
             "warning: not sending a push certificate since the receiving end does not support --signed push"
         );
     }
+    check_kinetic_push_fence(&repo, &updates, &remote_refs)?;
     if !p.on("no-verify") && !p.on("dry-run") {
         run_pre_push(&repo, &remote_name, &url, &updates, &remote_refs)?;
     }
@@ -435,6 +445,28 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     }
     if statuses.iter().any(|s| !ok(s)) {
         return Err(CliError::silent(1));
+    }
+    if !opts.dry_run
+        && !updates
+            .iter()
+            .any(|u| u.dst == arks_kinetic::notes_history::HISTORY_NOTES_REF)
+    {
+        let sync_mode = crate::cmd::kinetic::colocated::history_sync_mode(&repo_mut);
+        if matches!(sync_mode.as_str(), "push" | "both")
+            && repo_mut
+                .refs()
+                .resolve(arks_kinetic::notes_history::HISTORY_NOTES_REF)
+                .is_ok()
+        {
+            let outcome =
+                crate::cmd::kinetic::history::push_history_notes_best_effort(&repo_mut, &url);
+            if let Some(warn) = outcome.push_warning
+                && !opts.quiet
+                && !opts.porcelain
+            {
+                eprintln!("warning: {warn}");
+            }
+        }
     }
     Ok(())
 }
@@ -573,6 +605,86 @@ fn follow_tags(
             updates.push(lp(n, n, Some(*oid), false));
         }
     }
+    Ok(())
+}
+
+/// Fail closed before transferring objects if any pushed commit (excluding the
+/// `refs/arks/fabric/*` draft namespace) carries an unresolved Kinetic algebraic
+/// conflict. Preserves OD-1 zero-sidecar behavior when Kinetic mode is disabled.
+fn check_kinetic_push_fence(
+    repo: &Repository,
+    updates: &[LocalPush],
+    remote_refs: &[(String, Oid)],
+) -> CliResult<()> {
+    if !arks_kinetic::is_kinetic_enabled(repo.common_dir()) {
+        return Ok(());
+    }
+    let Some(kstore) = arks_kinetic::KineticStore::open_readonly(repo.common_dir())
+        .map_err(|e| CliError::Msg(e.to_string()))?
+    else {
+        return Ok(());
+    };
+
+    // Only treat non-internal remote refs as already accepted boundaries so a
+    // conflicted commit synced under `refs/arks/fabric/*` is still fenced when
+    // pushed to a regular branch or tag.
+    let mut remote_known: std::collections::HashSet<Oid> = std::collections::HashSet::new();
+    for (name, oid) in remote_refs {
+        if !name.starts_with("refs/arks/") {
+            remote_known.insert(*oid);
+            let peeled = crate::cmd::remote_local::peel(repo, oid);
+            remote_known.insert(peeled);
+        }
+    }
+
+    const MAX_WALK: usize = 4096;
+    let mut visited: std::collections::HashSet<Oid> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<Oid> = std::collections::VecDeque::new();
+    let mut pushed_commits: Vec<Oid> = Vec::new();
+
+    for u in updates {
+        if u.dst.starts_with("refs/arks/fabric/") {
+            continue;
+        }
+        let Some(new_oid) = u.new else {
+            continue;
+        };
+        let tip = crate::cmd::remote_local::peel(repo, &new_oid);
+        if visited.insert(tip) {
+            queue.push_back(tip);
+        }
+    }
+
+    while let Some(oid) = queue.pop_front() {
+        pushed_commits.push(oid);
+        if pushed_commits.len() >= MAX_WALK {
+            break;
+        }
+        if remote_known.contains(&oid) {
+            continue;
+        }
+        let Ok(raw) = repo.get_object(&oid) else {
+            continue;
+        };
+        if raw.kind != arks_object::ObjectKind::Commit {
+            continue;
+        }
+        let Ok(commit) = arks_object::Commit::decode(&raw.payload) else {
+            continue;
+        };
+        for parent in commit.parents {
+            if !remote_known.contains(&parent) && visited.insert(parent) {
+                queue.push_back(parent);
+            }
+        }
+    }
+
+    if pushed_commits.is_empty() {
+        return Ok(());
+    }
+    kstore
+        .push_fence_check(&pushed_commits, false)
+        .map_err(|e| CliError::fatal(e.to_string()))?;
     Ok(())
 }
 

@@ -130,10 +130,10 @@ impl MultiPackIndex {
             if off < toc_end || off > body_end {
                 return Err(PackError::CorruptMidx("chunk offset out of bounds"));
             }
-            if let Some(prev) = prev_off {
-                if off < prev {
-                    return Err(PackError::CorruptMidx("non-monotonic chunk offsets"));
-                }
+            if let Some(prev) = prev_off
+                && off < prev
+            {
+                return Err(PackError::CorruptMidx("non-monotonic chunk offsets"));
             }
             prev_off = Some(off);
 
@@ -204,12 +204,12 @@ impl MultiPackIndex {
             return Err(PackError::CorruptMidx("OOFF chunk length mismatch"));
         }
 
-        if let Some((start, end)) = loff {
-            if end.saturating_sub(start) % 8 != 0 {
-                return Err(PackError::CorruptMidx(
-                    "LOFF chunk length not divisible by 8",
-                ));
-            }
+        if let Some((start, end)) = loff
+            && end.saturating_sub(start) % 8 != 0
+        {
+            return Err(PackError::CorruptMidx(
+                "LOFF chunk length not divisible by 8",
+            ));
         }
 
         if let Some((start, end)) = ridx {
@@ -398,14 +398,12 @@ impl MultiPackIndex {
                 if out.len() >= limit {
                     break;
                 }
-                if let Some(slice) = self.oid_slice(idx) {
-                    if (slice[0] >> 4) == nibble {
-                        if let Ok(oid) = Oid::from_bytes(oid_kind, slice) {
-                            if !out.contains(&oid) {
-                                out.push(oid);
-                            }
-                        }
-                    }
+                if let Some(slice) = self.oid_slice(idx)
+                    && (slice[0] >> 4) == nibble
+                    && let Ok(oid) = Oid::from_bytes(oid_kind, slice)
+                    && !out.contains(&oid)
+                {
+                    out.push(oid);
                 }
             }
             return;
@@ -464,15 +462,15 @@ impl MultiPackIndex {
             if slice[..full_bytes] != lower[..full_bytes] {
                 break;
             }
-            if let Some(hi_n) = odd_nibble {
-                if (slice[full_bytes] >> 4) != hi_n {
-                    break;
-                }
+            if let Some(hi_n) = odd_nibble
+                && (slice[full_bytes] >> 4) != hi_n
+            {
+                break;
             }
-            if let Ok(oid) = Oid::from_bytes(oid_kind, slice) {
-                if !out.contains(&oid) {
-                    out.push(oid);
-                }
+            if let Ok(oid) = Oid::from_bytes(oid_kind, slice)
+                && !out.contains(&oid)
+            {
+                out.push(oid);
             }
             idx += 1;
         }
@@ -505,10 +503,10 @@ impl MultiPackIndex {
             let oid = self
                 .oid_slice(idx)
                 .ok_or(PackError::CorruptMidx("OIDL entry out of bounds"))?;
-            if let Some(prev) = prev_oid {
-                if prev >= oid {
-                    return Err(PackError::CorruptMidx("OIDL is not strictly sorted"));
-                }
+            if let Some(prev) = prev_oid
+                && prev >= oid
+            {
+                return Err(PackError::CorruptMidx("OIDL is not strictly sorted"));
             }
             prev_oid = Some(oid);
 
@@ -527,12 +525,12 @@ impl MultiPackIndex {
             }
             let raw_off = read_u32_be(ooff, rec_at + 4)
                 .ok_or(PackError::CorruptMidx("OOFF offset out of bounds"))?;
-            if raw_off & LARGE_OFFSET_BIT != 0 {
-                if let Some(max_loff) = loff_count {
-                    let loff_idx = (raw_off & LARGE_OFFSET_MASK) as usize;
-                    if loff_idx >= max_loff {
-                        return Err(PackError::CorruptMidx("LOFF index out of range"));
-                    }
+            if raw_off & LARGE_OFFSET_BIT != 0
+                && let Some(max_loff) = loff_count
+            {
+                let loff_idx = (raw_off & LARGE_OFFSET_MASK) as usize;
+                if loff_idx >= max_loff {
+                    return Err(PackError::CorruptMidx("LOFF index out of range"));
                 }
             }
         }

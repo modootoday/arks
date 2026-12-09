@@ -18,7 +18,7 @@ use crate::cmd::diffcore::combined;
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
 use crate::cmd::diffcore::options::{Args, DiffOptions};
 use crate::cmd::diffcore::sources::{
-    WorktreeSourceCtx, index_entries, index_side, tree_sides, worktree_side_with_ctx,
+    DiffWorktreeCtx, index_entries, index_side, tree_sides, worktree_side_with_ctx,
 };
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
 use crate::cmd::log_format::read_commit;
@@ -286,10 +286,10 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
 
 fn resolve_cwd_context(repo: &Repository, o: &mut Opts) {
     if let Ok(work) = work_tree(repo) {
-        if let Some(r) = o.diff.relative.as_mut() {
-            if r.is_empty() {
-                *r = crate::cmd::diff_cmd::cwd_prefix(&work);
-            }
+        if let Some(r) = o.diff.relative.as_mut()
+            && r.is_empty()
+        {
+            *r = crate::cmd::diff_cmd::cwd_prefix(&work);
         }
         for s in &mut o.specs {
             *s = crate::cmd::diff_cmd::pathspec(&work, s);
@@ -424,17 +424,17 @@ pub fn cmd_diff_index(args: &[String]) -> CliResult<()> {
     let old = tree_sides(&repo, &tree)?;
     let (index, unmerged) = index_entries(&repo)?;
     let mut new: BTreeMap<String, Side> = BTreeMap::new();
-    let wt_ctx = if o.cached {
+    let work = if o.cached {
         None
     } else {
-        Some(WorktreeSourceCtx::load(&repo, &work_tree(&repo)?))
+        Some((work_tree(&repo)?, DiffWorktreeCtx::load(&repo)))
     };
     for (p, e) in &index {
-        match &wt_ctx {
+        match &work {
             None => {
                 new.insert(p.clone(), index_side(e));
             }
-            Some(ctx) => match worktree_side_with_ctx(&repo, ctx, e, false)? {
+            Some((w, wt_ctx)) => match worktree_side_with_ctx(&repo, w, wt_ctx, e, false)? {
                 Some(s) => {
                     new.insert(p.clone(), s);
                 }
@@ -495,7 +495,7 @@ pub fn cmd_diff_files(args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
     resolve_cwd_context(&repo, &mut o);
     let work = work_tree(&repo)?;
-    let wt_ctx = WorktreeSourceCtx::load(&repo, &work);
+    let wt_ctx = DiffWorktreeCtx::load(&repo);
     let (index, unmerged) = index_entries(&repo)?;
     let mut pairs = Vec::new();
     for (p, e) in &index {
@@ -503,7 +503,7 @@ pub fn cmd_diff_files(args: &[String]) -> CliResult<()> {
             continue;
         }
         let old = index_side(e);
-        let new = worktree_side_with_ctx(&repo, &wt_ctx, e, false)?;
+        let new = worktree_side_with_ctx(&repo, &work, &wt_ctx, e, false)?;
         if new.is_none() && o.silent_missing {
             continue;
         }

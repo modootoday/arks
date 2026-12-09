@@ -145,10 +145,10 @@ pub fn detect_lsm() -> Vec<LsmKind> {
             _ => {}
         }
     }
-    if let Ok(v) = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled") {
-        if v.trim().eq_ignore_ascii_case("Y") {
-            out.push(LsmKind::ApparmorEnabled);
-        }
+    if let Ok(v) = std::fs::read_to_string("/sys/module/apparmor/parameters/enabled")
+        && v.trim().eq_ignore_ascii_case("Y")
+    {
+        out.push(LsmKind::ApparmorEnabled);
     }
     out
 }

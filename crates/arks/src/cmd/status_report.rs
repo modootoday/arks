@@ -12,7 +12,7 @@
 
 use crate::cmd::shared::{
     collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, file_mode,
-    index_contains_path, index_stat_matches, tree_entry_at,
+    index_contains_path, index_file_mtime, index_stat_matches_clean, tree_entry_at,
 };
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, read_index_raw, work_tree};
@@ -98,6 +98,7 @@ struct WorktreeCheckCtx<'a> {
     format: arks_store::ObjectFormat,
     check_filemode: bool,
     check_symlinks: bool,
+    index_mtime: Option<(u32, u32)>,
 }
 
 fn check_worktree_entry(
@@ -136,8 +137,8 @@ fn check_worktree_entry(
     if ctx.check_filemode && !is_link && e.mode != 0o120000 && file_mode(&meta) != e.mode {
         return Ok(Some((e.path.clone(), 'M')));
     }
-    // Skip re-hash when index stat cache matches (git ce_match_stat class).
-    if index_stat_matches(e, &meta) {
+    // Skip re-hash when index stat cache matches and entry is not racily clean.
+    if index_stat_matches_clean(e, &meta, ctx.index_mtime) {
         return Ok(None);
     }
     let abs = if ctx.cwd_is_work {
@@ -531,6 +532,7 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         format,
         check_filemode,
         check_symlinks,
+        index_mtime: index_file_mtime(repo),
     };
     let mut untracked = Vec::new();
     let stage0: Vec<&arks_index::IndexEntry> = index
@@ -969,6 +971,10 @@ mod tests {
         )
         .unwrap();
         let repo = Repository::open(&git_dir).unwrap();
+        let oid = Oid::from_bytes(arks_oid::OidKind::Sha1, &[0xaa; 20]).unwrap();
+        let skipped = file_entry("missing_skipped.txt", oid, true);
+        let sparse_dir = IndexEntry::sparse_dir("excluded/".to_owned(), oid);
+
         let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
         let ctx = WorktreeCheckCtx {
             repo: &repo,
@@ -976,13 +982,10 @@ mod tests {
             eol_cfg: &eol_cfg,
             cwd_is_work: false,
             format: arks_store::ObjectFormat::Sha1,
-            check_filemode: true,
+            check_filemode: false,
             check_symlinks: true,
+            index_mtime: None,
         };
-        let oid = Oid::from_bytes(arks_oid::OidKind::Sha1, &[0xaa; 20]).unwrap();
-        let skipped = file_entry("missing_skipped.txt", oid, true);
-        let sparse_dir = IndexEntry::sparse_dir("excluded/".to_owned(), oid);
-
         assert_eq!(check_worktree_entry(ctx, &skipped).unwrap(), None);
         assert_eq!(check_worktree_entry(ctx, &sparse_dir).unwrap(), None);
     }

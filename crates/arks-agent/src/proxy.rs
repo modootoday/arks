@@ -278,13 +278,13 @@ fn read_http_request_limited(
                 if line.is_empty() {
                     break;
                 }
-                if let Some((k, v)) = line.split_once(':') {
-                    if k.trim().eq_ignore_ascii_case("content-length") {
-                        content_length = v
-                            .trim()
-                            .parse::<usize>()
-                            .map_err(|_| "invalid Content-Length header".to_string())?;
-                    }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| "invalid Content-Length header".to_string())?;
                 }
             }
             if content_length > max_body {

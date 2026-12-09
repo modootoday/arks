@@ -59,10 +59,10 @@ pub(super) fn handle_request<S: Read + Write>(
         return refuse(stream, opts, dir, "repository not exported");
     }
     let mut enabled = policy.enabled;
-    if policy.overridable {
-        if let Some(v) = ConfigSet::load(Some(&repo.git_dir)).get_bool(service.config_key()) {
-            enabled = v;
-        }
+    if policy.overridable
+        && let Some(v) = ConfigSet::load(Some(&repo.git_dir)).get_bool(service.config_key())
+    {
+        enabled = v;
     }
     if !enabled {
         log.error(&format!(
@@ -84,6 +84,18 @@ pub(super) fn handle_request<S: Read + Write>(
             let msg = msg.unwrap_or_else(|| "service rejected".to_string());
             return refuse(stream, opts, dir, &msg);
         }
+    }
+    let forge_store = crate::web_ui::store::ForgeStore::load_shared(&repo.git_dir);
+    if forge_store.corrupt || forge_store.is_private() {
+        log.error(&format!(
+            "'{}': access denied (private or corrupted forge metadata).",
+            repo.validated
+        ));
+        return refuse(stream, opts, dir, "access denied");
+    }
+    if service == DaemonService::ReceivePack && forge_store.archived {
+        log.error(&format!("'{}': repository is archived.", repo.validated));
+        return refuse(stream, opts, dir, "repository is archived");
     }
     run_service(stream, service, &repo, opts)
 }
@@ -343,5 +355,63 @@ mod tests {
         std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
         let (out, _) = ask(&opts, b"git-upload-pack /pub.git\0");
         assert_eq!(out, Outcome::Served);
+    }
+
+    #[test]
+    fn daemon_refuses_private_repo_and_blocks_receive_pack_on_archived_repo() {
+        let (root, mut opts) = setup();
+        opts.informative_errors = true;
+        opts.services.receive_pack.enabled = true;
+
+        // Private repository refuses both upload-pack and receive-pack with "access denied".
+        let priv_dir = root.path().join("priv.git");
+        bare(&priv_dir, true);
+        {
+            let mut st = crate::web_ui::store::ForgeStore::lock_mut(&priv_dir);
+            st.visibility = "private".into();
+            st.commit().unwrap();
+        }
+        let (out_up, text_up) = ask(&opts, b"git-upload-pack /priv.git\0");
+        assert_eq!(out_up, Outcome::Refused);
+        assert!(
+            text_up.ends_with("ERR access denied: /priv.git"),
+            "{text_up}"
+        );
+        let (out_rp, text_rp) = ask(&opts, b"git-receive-pack /priv.git\0");
+        assert_eq!(out_rp, Outcome::Refused);
+        assert!(
+            text_rp.ends_with("ERR access denied: /priv.git"),
+            "{text_rp}"
+        );
+
+        // Archived repository allows upload-pack but refuses receive-pack.
+        let archived_dir = root.path().join("archived.git");
+        bare(&archived_dir, true);
+        {
+            let mut st = crate::web_ui::store::ForgeStore::lock_mut(&archived_dir);
+            st.archived = true;
+            st.commit().unwrap();
+        }
+        let (out_a_up, text_a_up) = ask(&opts, b"git-upload-pack /archived.git\0");
+        assert_eq!(out_a_up, Outcome::Served, "{text_a_up}");
+        let (out_a_rp, text_a_rp) = ask(&opts, b"git-receive-pack /archived.git\0");
+        assert_eq!(out_a_rp, Outcome::Refused);
+        assert!(
+            text_a_rp.ends_with("ERR repository is archived: /archived.git"),
+            "{text_a_rp}"
+        );
+
+        // Corrupt store.json fails closed for both services.
+        let corrupt_dir = root.path().join("corrupt.git");
+        bare(&corrupt_dir, true);
+        let corrupt_forge = crate::web_ui::store::forge_dir(&corrupt_dir);
+        std::fs::create_dir_all(&corrupt_forge).unwrap();
+        std::fs::write(corrupt_forge.join("store.json"), b"{bad").unwrap();
+        let (out_c_up, text_c_up) = ask(&opts, b"git-upload-pack /corrupt.git\0");
+        assert_eq!(out_c_up, Outcome::Refused);
+        assert!(
+            text_c_up.ends_with("ERR access denied: /corrupt.git"),
+            "{text_c_up}"
+        );
     }
 }

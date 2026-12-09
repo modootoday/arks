@@ -175,11 +175,12 @@ impl Walk<'_> {
                     continue;
                 }
                 for p in self.nodes[c].commit.parents.clone() {
-                    if let Some(pn) = self.nodes.get_mut(&p) {
-                        if pn.seen && pn.flags & UNINTERESTING == 0 {
-                            pn.flags |= UNINTERESTING;
-                            changed = true;
-                        }
+                    if let Some(pn) = self.nodes.get_mut(&p)
+                        && pn.seen
+                        && pn.flags & UNINTERESTING == 0
+                    {
+                        pn.flags |= UNINTERESTING;
+                        changed = true;
                     }
                 }
             }
@@ -385,10 +386,10 @@ fn display_name(refname: &str, all_heads: bool) -> String {
     if let Some(s) = refname.strip_prefix("refs/heads/") {
         return s.to_string();
     }
-    if let Some(s) = refname.strip_prefix("refs/remotes/") {
-        if !all_heads {
-            return s.to_string();
-        }
+    if let Some(s) = refname.strip_prefix("refs/remotes/")
+        && !all_heads
+    {
+        return s.to_string();
     }
     refname.strip_prefix("refs/").unwrap_or(refname).to_string()
 }
@@ -649,15 +650,14 @@ pub fn cmd_show_branch(args: &[String]) -> CliResult<()> {
         if all_remotes {
             add_refs("refs/remotes/")?;
         }
-        if p.on("current") {
-            if let Some(h) = &head_ref {
-                if !ref_names.iter().any(|n| rev_is_head(Some(h), n)) {
-                    let short = h.strip_prefix("refs/heads/").unwrap_or(h).to_string();
-                    if let Ok(oid) = repo.refs().resolve(h) {
-                        ref_names.push(short);
-                        revs.push(oid);
-                    }
-                }
+        if p.on("current")
+            && let Some(h) = &head_ref
+            && !ref_names.iter().any(|n| rev_is_head(Some(h), n))
+        {
+            let short = h.strip_prefix("refs/heads/").unwrap_or(h).to_string();
+            if let Ok(oid) = repo.refs().resolve(h) {
+                ref_names.push(short);
+                revs.push(oid);
             }
         }
     }

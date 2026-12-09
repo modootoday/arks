@@ -1,0 +1,127 @@
+   Compiling arks-kinetic v1.3.0 (/workspace/crates/arks-kinetic)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.83s
+     Running tests/g66_ast_merge.rs (/target/debug/deps/g66_ast_merge-0d4ddd1c6809f845)
+
+running 8 tests
+test disjoint_eof_sibling_additions_auto_merge_all_five_languages ... ok
+test extract_symbols_all_five_languages_exact_canonical_ids ... ok
+test language_detection_covers_all_supported_extensions ... ok
+test disjoint_edits_imports_attributes_decorators_and_reorders_merge_cleanly ... ok
+test merge_trees_algebraic_with_ast_merge_and_toml_config_end_to_end ... ok
+test overlapping_edits_delete_modify_and_malformed_syntax_fail_closed_to_g57 ... ok
+test wave5b_adversarial_fail_closed_and_span_regressions ... ok
+test n_way_iterative_merge_crlf_preservation_and_byte_determinism ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests/g66_intent_graph.rs (/target/debug/deps/g66_intent_graph-c6366a7bcb0d7878)
+
+running 4 tests
+test duplicate_canonical_id_non_symbol_edits_doc_comments_and_parse_error_leases ... ok
+test disjoint_same_file_symbol_leases_auto_merge_via_ast_k_merge ... ok
+test overlapping_symbol_lease_and_unauthorized_symbol_edit_fail_closed ... ok
+test go_and_ts_import_symbol_leases_accepted_and_paths_normalized_consistently ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+   Compiling arks-agent v1.3.0 (/workspace/crates/arks-agent)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.15s
+     Running tests/g66_providers_and_cev.rs (/target/debug/deps/g66_providers_and_cev-cc12a10ae57a55ab)
+
+running 18 tests
+test cev_hangul_scanner_covers_all_five_unicode_hangul_blocks ... ok
+test anthropic_messages_wire_protocol_headers_system_and_blocks ... ok
+test cev_skips_oversized_files_with_claim_and_attributes_claimed_line_accurately ... ok
+test cev_pure_serde_json_contract_roundtrips_without_stdout ... ok
+test cev_v1_json_contract_matches_exact_schema_across_success_action_required_and_failure ... ok
+test cli_cev_check_json_and_text_modes_work_on_clean_and_hangul_files ... ok
+test cli_cev_check_rejects_unknown_flags_and_extra_args_and_supports_double_dash ... ok
+test cli_chat_multi_turn_works_across_anthropic_and_gemini ... ok
+test cev_v1_json_rejects_oversized_payload_and_excessive_max_file_bytes ... ok
+test encode_and_extract_handles_escapes_without_manual_string_hacking ... ok
+test gemini_filters_thought_parts_and_serializes_max_tokens ... ok
+test gemini_generate_content_wire_protocol_headers_and_role_mapping ... ok
+test gemini_rejects_malformed_model_path_traversal ... ok
+test openai_compat_wire_protocol_roundtrip_and_chunked_decode ... ok
+test parses_responses_over_32kib_and_skips_100_continue ... ok
+test rejects_crlf_header_injection_and_gemini_colon_smuggling ... ok
+test xai_grok_wire_protocol_roundtrip ... ok
+test cli_provider_smoke_mock_passes_across_all_four_provider_families ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+   Compiling arks-lease v1.3.0 (/workspace/crates/arks-lease)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.42s
+     Running tests/g66_wasm_and_symbol_leases.rs (/target/debug/deps/g66_wasm_and_symbol_leases-4bb959067878e744)
+
+running 5 tests
+test compute_merge_order_groups_disjoint_symbols_serializes_overlaps_and_detects_cycles ... ok
+test drive_prefix_segments_git_dots_expanded_symbol_chars_and_hierarchy_overlap ... ok
+test parse_and_canonicalize_symbol_refs_strictly ... ok
+test pure_conflict_checker_handles_disjoint_symbols_collisions_and_path_overlaps ... ok
+test durable_intent_store_persists_symbol_leases_and_enforces_cross_scope_conflicts ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/g67_wasm_entrypoints_and_trailers.rs (/target/debug/deps/g67_wasm_entrypoints_and_trailers-c9468c5ffee83f67)
+
+running 11 tests
+test evaluate_lease_guard_json_covers_success_neutral_failure_and_exact_keys ... ok
+test evaluate_lease_guard_normalizes_dot_slash_leading_slash_and_backslashes ... ok
+test evaluate_lease_guard_json_fails_closed_on_malformed_or_oversized_input ... ok
+test evaluate_policy_gate_json_handles_defaults_custom_config_and_errors ... ok
+test format_clone_free_trailers_validates_and_roundtrips ... ok
+test match_glob_path_covers_exact_doublestar_single_star_dir_prefix_and_normalization ... ok
+test match_glob_path_fails_closed_on_root_dot_empty_and_unifies_semantics ... ok
+test parse_clone_free_trailers_extracts_real_trailers_surrounding_ignored_blocks ... ok
+test parse_clone_free_trailers_is_immune_to_fenced_blocks_quotes_html_comments_and_inline_code ... ok
+test stable_change_id_and_stack_id_validators_enforce_strict_contracts ... ok
+test parse_clone_free_trailers_extracts_all_formats_precedence_and_dedup ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running tests/g66_wasm_pure_eval.rs (/target/debug/deps/g66_wasm_pure_eval-ec97740cb86a159a)
+
+running 3 tests
+test pure_eval_deduplicates_duplicate_oids_and_matches_agent_predicate ... ok
+test pure_eval_errors_on_unknown_and_ambiguous_symbols_and_survives_cycles ... ok
+test pure_eval_supports_core_dag_set_and_predicate_operators ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/g67_glob_wasm.rs (/target/debug/deps/g67_glob_wasm-3afcc2fd77a65442)
+
+running 4 tests
+test match_glob_path_fails_closed_on_empty_or_root_slash_inputs ... ok
+test match_glob_path_normalizes_leading_slashes_and_redundant_segments ... ok
+test match_glob_path_normalizes_windows_backslashes_and_dot_slash ... ok
+test match_glob_path_supports_doublestar_star_question_and_dir_prefixes ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling arks v1.3.0 (/workspace/crates/arks)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.29s
+     Running tests/g66_mcp_server_e2e.rs (/target/debug/deps/g66_mcp_server_e2e-d26a1b0b0e0b42e6)
+
+running 7 tests
+test g66_mcp_http_auth_off_loopback_guard_and_endpoints_e2e ... ok
+test g66_mcp_http_smuggling_framing_once_and_dns_rebinding_regressions ... ok
+test g66_mcp_personality_and_flag_guards ... ok
+test g66_mcp_read_only_policy_and_path_confinement_fail_closed ... ok
+test g66_mcp_conflict_resolve_non_wc_preserves_working_tree_and_descendant_uid ... ok
+test g66_mcp_stdio_lifecycle_read_and_write_tools_e2e ... ok
+test g66_mcp_stdio_oversize_confinement_and_onto_ref_regressions ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.39s
+
+     Running tests/g66_remote_and_symbol_lease_cli.rs (/target/debug/deps/g66_remote_and_symbol_lease_cli-2f20b2833e321feb)
+
+running 4 tests
+test remote_lease_endpoint_cli_flag_allow_conflict_config_and_fail_closed ... ok
+test remote_lease_security_precedence_tls_url_token_and_cli_regressions ... ok
+test remote_lease_ipv6_schemes_normalization_redirects_precedence_and_limits ... ok
+test symbol_lease_cli_acquire_check_and_release_flow ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+

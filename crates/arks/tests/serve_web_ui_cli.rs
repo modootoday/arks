@@ -92,8 +92,18 @@ fn serve_embedded_web_ui_renders_escapes_xss_sets_csp_and_coexists_with_git() {
         "missing strict CSP header:\n{hdr}"
     );
     assert!(body.contains("hx-boost=\"true\""), "missing hx-boost");
-    assert!(body.contains("/assets/htmx.min.js"), "missing htmx script");
-    assert!(body.contains("/favicon.svg"), "missing favicon link");
+    assert!(
+        body.contains(arks_server::web::core::assets::core_asset_url(
+            "/assets/htmx.min.js"
+        )),
+        "missing fingerprinted htmx script"
+    );
+    assert!(
+        body.contains(arks_server::web::core::assets::core_asset_url(
+            "/favicon.svg"
+        )),
+        "missing fingerprinted favicon link"
+    );
     assert!(
         body.contains("<h1>Demo Repo</h1>"),
         "missing README preview"
@@ -345,8 +355,14 @@ fn serve_interactive_forge_issues_comments_and_pr_fast_forward_merge() {
         "refs/heads/main should have fast-forwarded to feat/demo"
     );
 
-    // 8. Verify ForgeStore persisted atomically under `<git_dir>/arks-forge/store.json`.
-    assert!(git_dir.join("arks-forge").join("store.json").is_file());
+    // 8. Verify ForgeStore persisted atomically under `<git_dir>/arks/forge/store.json`.
+    assert!(
+        git_dir
+            .join("arks")
+            .join("forge")
+            .join("store.json")
+            .is_file()
+    );
 
     // 9. Verify POST /git-upload-pack is NOT swallowed by the Web UI (returns protocol status, not 405).
     let (st_rpc, _, _) = http_post(addr, "/git-upload-pack", "");
@@ -709,12 +725,11 @@ fn http_post_headers(
 
 fn extract_session_cookie(hdr: &str) -> String {
     for line in hdr.lines() {
-        if let Some(rest) = line.strip_prefix("Set-Cookie: ") {
-            if let Some(kv) = rest.split(';').next() {
-                if kv.starts_with("arks_session=") {
-                    return kv.to_string();
-                }
-            }
+        if let Some(rest) = line.strip_prefix("Set-Cookie: ")
+            && let Some(kv) = rest.split(';').next()
+            && (kv.starts_with("__Host-arks_session=") || kv.starts_with("arks_session="))
+        {
+            return kv.to_string();
         }
     }
     String::new()
@@ -771,8 +786,11 @@ fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
     assert_eq!(st_401, 401);
 
     // 3. Register a `reader` account -> write MUST fail with 403 Forbidden.
-    let (st_reg2, hdr_reg2, _) =
-        http_post(addr, "/register", "username=viewer&password=pw&role=reader");
+    let (st_reg2, hdr_reg2, _) = http_post(
+        addr,
+        "/register",
+        "username=viewer&password=viewerpw123&role=reader",
+    );
     assert_eq!(st_reg2, 303);
     let viewer_cookie = extract_session_cookie(&hdr_reg2);
     let viewer_csrf = fetch_csrf_token(addr, &viewer_cookie);
@@ -802,7 +820,8 @@ fn serve_wave3_auth_rbac_ssh_keys_oauth_device_and_unified_api() {
         &[("Cookie", &alice_cookie)],
     );
     assert_eq!(st_key, 303);
-    let auth_keys = fs::read_to_string(git_dir.join("arks-forge").join("authorized_keys")).unwrap();
+    let auth_keys =
+        fs::read_to_string(git_dir.join("arks").join("forge").join("authorized_keys")).unwrap();
     assert!(auth_keys.contains("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"));
 
     // 5. Self-hosted RFC 8628 OAuth Device Flow -> poll pending -> approve -> receive PAT.
@@ -923,6 +942,21 @@ fn serve_wave4_prs_inline_review_releases_webhooks_and_branch_rules() {
     // 3. HMAC-SHA256 signed Webhook delivery to a real loopback receiver.
     let hook_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let hook_addr = hook_listener.local_addr().unwrap();
+    let (st_wh, _, _) = http_post(
+        addr,
+        "/settings/webhooks",
+        &format!("url=http%3A%2F%2F{hook_addr}%2Fhook&secret=topsecret&events=push%2Cping"),
+    );
+    assert_eq!(st_wh, 303);
+    // Default SSRF policy (SEC-04) blocks loopback webhook delivery until explicitly opted in.
+    let (st_blocked_ping, _, _) = http_post(addr, "/settings/webhooks/1/test", "");
+    assert_eq!(st_blocked_ping, 303);
+    let (_, _, wh_blocked_body) = http_get(addr, "/settings/webhooks");
+    assert!(
+        wh_blocked_body.contains("403"),
+        "loopback webhook ping must be blocked with 403 by default: {wh_blocked_body}"
+    );
+    let _loopback_guard = arks_server::web_ui::allow_loopback_webhooks_for_repo(&git_dir);
     let hook_thread = std::thread::spawn(move || {
         let (mut s, _) = hook_listener.accept().unwrap();
         let mut buf = [0u8; 2048];
@@ -930,17 +964,18 @@ fn serve_wave4_prs_inline_review_releases_webhooks_and_branch_rules() {
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         String::from_utf8_lossy(&buf[..n]).into_owned()
     });
-    let (st_wh, _, _) = http_post(
-        addr,
-        "/settings/webhooks",
-        &format!("url=http%3A%2F%2F{hook_addr}%2Fhook&secret=topsecret&events=push%2Cping"),
-    );
-    assert_eq!(st_wh, 303);
     let (st_ping, _, _) = http_post(addr, "/settings/webhooks/1/test", "");
     assert_eq!(st_ping, 303);
     let received_req = hook_thread.join().unwrap();
-    assert!(received_req.contains("X-Arks-Event: ping"));
-    assert!(received_req.contains("X-Arks-Signature-256: sha256="));
+    let received_lower = received_req.to_ascii_lowercase();
+    assert!(
+        received_lower.contains("x-arks-event: ping"),
+        "got: {received_req}"
+    );
+    assert!(
+        received_lower.contains("x-arks-signature-256: sha256="),
+        "got: {received_req}"
+    );
 
     // 4. Branch Protection Rule blocks branch deletion (409), then allows once rule removed.
     let (st_br, _, _) = http_post(
@@ -1131,9 +1166,13 @@ fn serve_v040_wave1_p0_multirepo_auth_webhooks_verdicts_rules() {
         body_ui.contains("href=\"/alpha/issues\""),
         "multi-repo links must be prefixed with /alpha, got: {body_ui}"
     );
+    let root_css_href = format!(
+        "href=\"{}\"",
+        arks_server::web::core::assets::core_asset_url("/style.css")
+    );
     assert!(
-        body_ui.contains("href=\"/style.css\""),
-        "shared root CSS must remain at /style.css"
+        body_ui.contains(&root_css_href),
+        "shared root CSS must remain at root fingerprinted path {root_css_href}"
     );
 
     // Clicking /alpha/issues and creating an issue redirects under /alpha/issues/1!
@@ -1647,8 +1686,16 @@ fn serve_v050_wave1_p0_security_hardening() {
     );
     assert_eq!(st_ok_repo, 303);
 
-    // Multi-repo POST /logout clears session; POST /login re-authenticates!
-    let (st_out, hdr_out, _) = http_post_headers(m_addr, "/logout", "", &[("Cookie", &reg_cookie)]);
+    // Multi-repo POST /logout without _csrf is rejected (403, SEC-10); with _csrf clears session!
+    let (st_out_no_csrf, _, _) =
+        http_post_headers(m_addr, "/logout", "", &[("Cookie", &reg_cookie)]);
+    assert_eq!(st_out_no_csrf, 403);
+    let (st_out, hdr_out, _) = http_post_headers(
+        m_addr,
+        "/logout",
+        &format!("_csrf={root_csrf}"),
+        &[("Cookie", &reg_cookie)],
+    );
     assert_eq!(st_out, 303);
     assert!(hdr_out.contains("Max-Age=0"));
 
@@ -1756,6 +1803,7 @@ fn serve_v050_wave2_p0_webhooks_unified_repos_api_and_async_actions() {
     assert!(body_web.contains("Unified CLI Issue"));
 
     // 2. Real HTTP webhook delivery to a live TCP receiver (verifies X-Arks-Signature-256 + honest 200)
+    let _loopback_guard = arks_server::web_ui::allow_loopback_webhooks_for_repo(&git_dir);
     let wh_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let wh_addr = wh_listener.local_addr().unwrap();
     let wh_rx = std::thread::spawn(move || {
@@ -1777,9 +1825,13 @@ fn serve_v050_wave2_p0_webhooks_unified_repos_api_and_async_actions() {
     let (st_i2, _, _) = http_post(addr, "/issues", "title=TriggerLiveWebhook&body=hi");
     assert_eq!(st_i2, 303);
     let received = wh_rx.join().unwrap();
-    assert!(received.contains("X-Arks-Event: issues"), "got: {received}");
+    let received_lower = received.to_ascii_lowercase();
     assert!(
-        received.contains("X-Arks-Signature-256: sha256="),
+        received_lower.contains("x-arks-event: issues"),
+        "got: {received}"
+    );
+    assert!(
+        received_lower.contains("x-arks-signature-256: sha256="),
         "got: {received}"
     );
 
@@ -1977,12 +2029,9 @@ fn serve_v050_wave5_p2_p3_enterprise_polish() {
 
     let git_dir = repo_dir.join(".git");
     // Seed a stale agent lease file
-    fs::create_dir_all(git_dir.join("arks-leases")).unwrap();
-    fs::write(
-        git_dir.join("arks-leases").join("stale-agent.lease"),
-        "holder=bot1\n",
-    )
-    .unwrap();
+    let server_leases_dir = git_dir.join("arks").join("leases").join("server");
+    fs::create_dir_all(&server_leases_dir).unwrap();
+    fs::write(server_leases_dir.join("stale-agent.lease"), "holder=bot1\n").unwrap();
 
     let (addr, stop, handle) = spawn_loopback_with_opts(
         git_dir.clone(),
@@ -2024,7 +2073,7 @@ fn serve_v050_wave5_p2_p3_enterprise_polish() {
     let (_, _, b_repo) = http_get(addr, "/settings/repo");
     assert!(b_repo.contains("Archived (read-only)"));
     let audit_jsonl_disk =
-        fs::read_to_string(git_dir.join("arks-forge").join("audit.jsonl")).unwrap();
+        fs::read_to_string(git_dir.join("arks").join("forge").join("audit.jsonl")).unwrap();
     assert!(audit_jsonl_disk.contains("repo.settings_updated"));
     let (st_csv, _, b_csv) = http_get(addr, "/admin/audit.csv");
     assert_eq!(st_csv, 200);
@@ -2067,12 +2116,7 @@ fn serve_v050_wave5_p2_p3_enterprise_polish() {
         http_post(addr, "/agents/leases/unlock", "lease=stale-agent.lease").0,
         303
     );
-    assert!(
-        !git_dir
-            .join("arks-leases")
-            .join("stale-agent.lease")
-            .exists()
-    );
+    assert!(!server_leases_dir.join("stale-agent.lease").exists());
 
     // 5. Emoji reactions + Markdown preview
     assert_eq!(http_post(addr, "/issues", "title=React+Me&body=hi").0, 303);
@@ -2089,7 +2133,8 @@ fn serve_v050_wave5_p2_p3_enterprise_polish() {
     let mut saw_disk_log = false;
     for _ in 0..40 {
         if git_dir
-            .join("arks-forge")
+            .join("arks")
+            .join("forge")
             .join("logs")
             .join("run-1.log")
             .is_file()
@@ -2142,12 +2187,9 @@ fn serve_v060_round1_archived_enforcement_ui_wiring_rest_writes_and_headers() {
     ok(&repo_dir, &["checkout", "main"]);
 
     let git_dir = repo_dir.join(".git");
-    fs::create_dir_all(git_dir.join("arks-leases")).unwrap();
-    fs::write(
-        git_dir.join("arks-leases").join("bot.lease"),
-        "holder=bot\n",
-    )
-    .unwrap();
+    let v060_leases = git_dir.join("arks").join("leases").join("server");
+    fs::create_dir_all(&v060_leases).unwrap();
+    fs::write(v060_leases.join("bot.lease"), "holder=bot\n").unwrap();
 
     let (addr, stop, handle) = spawn_loopback_with_opts(
         git_dir.clone(),
@@ -2162,7 +2204,7 @@ fn serve_v060_round1_archived_enforcement_ui_wiring_rest_writes_and_headers() {
     let (st_home, hdr_home, body_home) = http_get(addr, "/");
     assert_eq!(st_home, 200);
     assert!(hdr_home.contains("X-Frame-Options: DENY"), "hdr={hdr_home}");
-    assert!(hdr_home.contains("Referrer-Policy: same-origin"));
+    assert!(hdr_home.contains("Referrer-Policy: strict-origin-when-cross-origin"));
     assert!(body_home.contains("/archive/main.tar.gz"));
     assert!(body_home.contains("/archive/main.zip"));
 
@@ -2321,7 +2363,7 @@ fn serve_v070_round2_archived_rest_ssh_hsts_ui_wiring_and_apis() {
     ok(&repo_dir, &["checkout", "main"]);
 
     let git_dir = repo_dir.join(".git");
-    let leases_dir = git_dir.join("arks-leases");
+    let leases_dir = git_dir.join("arks").join("leases").join("server");
     fs::create_dir_all(&leases_dir).unwrap();
     fs::write(leases_dir.join("agent-r2.lease"), "holder=bot\n").unwrap();
 
@@ -2739,7 +2781,7 @@ fn serve_v100_verified_dast_ssrf_audit_chain_stress_and_backup_restore() {
     );
 
     // 6. Audit chain tamper detection: mutate audit.jsonl -> /admin/audit/verify returns 409
-    let audit_path = git_dir.join("arks-forge").join("audit.jsonl");
+    let audit_path = git_dir.join("arks").join("forge").join("audit.jsonl");
     let orig_audit = fs::read_to_string(&audit_path).unwrap();
     fs::write(
         &audit_path,

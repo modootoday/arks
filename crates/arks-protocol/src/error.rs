@@ -46,4 +46,7 @@ pub enum ProtocolError {
     /// gitprotocol-v2 `capability-advertisement` is version, capability lines, then flush-pkt.
     #[error("unexpected special pkt-line in v2 capability advertisement")]
     UnexpectedSpecial,
+    /// Malformed argument inside `command=arks-kinetic-v1`.
+    #[error("malformed arks-kinetic-v1 argument: {0}")]
+    MalformedKineticArg(String),
 }

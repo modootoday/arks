@@ -25,10 +25,14 @@ USAGE:
   arks auth token [-h <host>] [-u <user>]
   arks auth refresh [-h <host>] [-s <scopes>] [-r <scopes>] [--reset-scopes]
   arks auth git-credential <get|store|erase>
+  arks auth app login --app-id <id> --installation-id <id> --key-file <pem> [--host <host>]
+  arks auth app token [--installation-id <id>] [--host <host>]
+  arks auth app status [--host <host>]
 
-Token sources: standard input (--with-token), ARKS_HUB_TOKEN, or RFC 8628
-OAuth 2.0 Device Authorization Grant (--web with ARKS_OAUTH_CLIENT_ID / --client-id).
-arks never spawns a browser, git, or gh.";
+Token sources: standard input (--with-token), ARKS_HUB_TOKEN, GitHub App RS256 JWT
+(auth app / ARKS_APP_ID + ARKS_APP_INSTALLATION_ID + ARKS_APP_PRIVATE_KEY[_FILE]),
+or RFC 8628 OAuth 2.0 Device Authorization Grant (--web).
+arks never spawns a browser, openssl, git, or gh.";
 
 /// One account on one host.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -133,13 +137,12 @@ fn resolve_git_credential(
                     if host.is_none() && !hp.is_empty() {
                         host = Some(hp.to_string());
                     }
-                    if username.is_none() {
-                        if let Some(u) = ui
+                    if username.is_none()
+                        && let Some(u) = ui
                             .map(|s| s.split(':').next().unwrap_or(""))
                             .filter(|s| !s.is_empty())
-                        {
-                            username = Some(u.to_string());
-                        }
+                    {
+                        username = Some(u.to_string());
                     }
                 }
             }
@@ -147,10 +150,10 @@ fn resolve_git_credential(
         }
     }
 
-    if let Some(p) = protocol.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        if !(p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https")) {
-            return None;
-        }
+    if let Some(p) = protocol.as_deref().map(str::trim).filter(|p| !p.is_empty())
+        && !(p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"))
+    {
+        return None;
     }
     let host_raw = host.as_deref()?.trim();
     if host_raw.is_empty() {
@@ -250,12 +253,12 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             if a.has(&["-w", "--web"]) && a.has(&["--with-token"]) {
                 return usage("cannot combine --web and --with-token");
             }
-            if let Some(p) = a.get(&["-p", "--git-protocol"]) {
-                if !matches!(p, "ssh" | "https") {
-                    return usage(format!(
-                        "invalid argument {p:?} for \"-p, --git-protocol\" flag: valid values are {{ssh|https}}"
-                    ));
-                }
+            if let Some(p) = a.get(&["-p", "--git-protocol"])
+                && !matches!(p, "ssh" | "https")
+            {
+                return usage(format!(
+                    "invalid argument {p:?} for \"-p, --git-protocol\" flag: valid values are {{ssh|https}}"
+                ));
             }
             let host = a
                 .get(&["-h", "--hostname"])
@@ -485,22 +488,22 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                 &["-a", "--active", "-t", "--show-token"],
             )?;
             let mut h = load_hosts();
-            if h.hosts.is_empty() {
-                if let Some(t) = &ctx.token {
-                    h.hosts.insert(
-                        cur_host.clone(),
-                        Host {
-                            active: String::new(),
-                            accounts: BTreeMap::from([(
-                                String::new(),
-                                Account {
-                                    token: t.clone(),
-                                    git_protocol: "https".into(),
-                                },
-                            )]),
-                        },
-                    );
-                }
+            if h.hosts.is_empty()
+                && let Some(t) = &ctx.token
+            {
+                h.hosts.insert(
+                    cur_host.clone(),
+                    Host {
+                        active: String::new(),
+                        accounts: BTreeMap::from([(
+                            String::new(),
+                            Account {
+                                token: t.clone(),
+                                git_protocol: "https".into(),
+                            },
+                        )]),
+                    },
+                );
             }
             let only = a
                 .get(&["-h", "--hostname"])
@@ -621,6 +624,7 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             let _ = out;
             Ok(())
         }
+        "app" => auth_app(ctx, raw, out),
         "git-credential" => {
             let op = raw.first().map(String::as_str).unwrap_or("");
             match op {
@@ -643,10 +647,10 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                             if isolated {
                                 return None;
                             }
-                            if norm_host == cur_host {
-                                if let Some(t) = non_empty_env_trimmed("ARKS_HUB_TOKEN") {
-                                    return Some(t);
-                                }
+                            if norm_host == cur_host
+                                && let Some(t) = non_empty_env_trimmed("ARKS_HUB_TOKEN")
+                            {
+                                return Some(t);
                             }
                             if norm_host == "github.com" {
                                 return non_empty_env_trimmed("GH_TOKEN")
@@ -664,17 +668,134 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                 )),
             }
         }
-        "setup-git" => usage(
-            "auth setup-git is out of scope: arks is its own credential surface ([[adr:root/20261119230000]])",
-        ),
+        "setup-git" => usage("auth setup-git is not needed: arks manages credentials natively"),
         "" | "help" => Err(Fail::Help),
         other => usage(format!("unknown command {other:?} for \"arks auth\"")),
     }
 }
 
+fn auth_app(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
+    use crate::github_app::{
+        AppProfile, api_base_for_host, load_app_store, normalize_host, resolve_installation_token,
+        save_app_store, unix_now, validate_key_file,
+    };
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let raw = args.get(1..).unwrap_or(&[]);
+    let default_host = normalize_host(&ctx.base);
+    match sub {
+        "login" => {
+            let a = Args::parse(
+                raw,
+                &[
+                    "--app-id",
+                    "--installation-id",
+                    "--key-file",
+                    "-h",
+                    "--host",
+                    "--hostname",
+                ],
+                &[],
+            )?;
+            let app_id = a
+                .get(&["--app-id"])
+                .ok_or_else(|| Fail::Usage("usage: arks auth app login --app-id <id> --installation-id <id> --key-file <pem> [--host <host>]".into()))?;
+            let inst_id = a
+                .get(&["--installation-id"])
+                .ok_or_else(|| Fail::Usage("missing required --installation-id".into()))?;
+            let key_file = a
+                .get(&["--key-file"])
+                .ok_or_else(|| Fail::Usage("missing required --key-file".into()))?;
+            let host = normalize_host(
+                a.get(&["-h", "--host", "--hostname"])
+                    .unwrap_or(&default_host),
+            );
+            let abs_key = validate_key_file(std::path::Path::new(key_file)).map_err(Fail::Api)?;
+            let mut store = load_app_store();
+            store.hosts.insert(
+                host.clone(),
+                AppProfile {
+                    app_id: app_id.to_string(),
+                    installation_id: inst_id.to_string(),
+                    host: host.clone(),
+                    key_file: abs_key,
+                    cached_token: None,
+                },
+            );
+            save_app_store(&store).map_err(Fail::Api)?;
+            writeln!(
+                out,
+                "Configured GitHub App {app_id} (installation {inst_id}) for {host}"
+            )?;
+            Ok(())
+        }
+        "token" => {
+            let a = Args::parse(
+                raw,
+                &["--installation-id", "-h", "--host", "--hostname"],
+                &[],
+            )?;
+            let host = a
+                .get(&["-h", "--host", "--hostname"])
+                .unwrap_or(&default_host);
+            let api_base = if a.get(&["-h", "--host", "--hostname"]).is_some() {
+                api_base_for_host(host)
+            } else if ctx.base.starts_with("http://") || ctx.base.starts_with("https://") {
+                ctx.base.clone()
+            } else {
+                api_base_for_host(host)
+            };
+            let inst_override = a.get(&["--installation-id"]);
+            let tok =
+                resolve_installation_token(&api_base, host, inst_override).map_err(Fail::Api)?;
+            writeln!(out, "{}", tok.token)?;
+            Ok(())
+        }
+        "status" => {
+            let a = Args::parse(raw, &["-h", "--host", "--hostname"], &[])?;
+            let filter = a.get(&["-h", "--host", "--hostname"]).map(normalize_host);
+            let store = load_app_store();
+            let now = unix_now();
+            let mut shown = 0usize;
+            for (host, prof) in &store.hosts {
+                if filter.as_deref().is_some_and(|f| f != host) {
+                    continue;
+                }
+                let key_ok = std::path::Path::new(&prof.key_file).is_file();
+                let tok_state = match &prof.cached_token {
+                    Some(c) if c.is_fresh_at(now) => {
+                        format!(
+                            "cached ({}s remaining)",
+                            c.expires_at_unix.saturating_sub(now)
+                        )
+                    }
+                    Some(_) => "expired (will refresh)".into(),
+                    None => "not cached".into(),
+                };
+                writeln!(
+                    out,
+                    "{host}\n  App ID: {}\n  Installation ID: {}\n  Key file: {} ({})\n  Token: {tok_state}",
+                    prof.app_id,
+                    prof.installation_id,
+                    prof.key_file,
+                    if key_ok { "present" } else { "missing" }
+                )?;
+                shown += 1;
+            }
+            if shown == 0 {
+                return Err(Fail::Auth(
+                    "no GitHub App configured — run `arks auth app login`".into(),
+                ));
+            }
+            Ok(())
+        }
+        "" | "help" => Err(Fail::Help),
+        other => usage(format!("unknown command {other:?} for \"arks auth app\"")),
+    }
+}
+
 pub(crate) const STATUS_HELP: &str = "\
-arks status — your work across the arks forge: assigned issues and pull requests,
-review requests and mentions (gh-symmetric argv; host-tested Partial)
+arks status — your work across the forge: assigned issues and pull requests,
+review requests and mentions
 
 USAGE:
   arks status [-o <org>] [-e <owner/repo>,...]";
@@ -816,7 +937,7 @@ pub(crate) fn browse(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
     match chosen.first().copied() {
         Some("--actions") => {
             return usage(
-                "Actions are GitHub-platform-only; the arks forge has no actions page ([[adr:root/20261119230000]])",
+                "GitHub Actions are platform-specific; the local arks forge has no actions page",
             );
         }
         Some("--projects") => path.push_str("/projects"),
@@ -1038,13 +1159,13 @@ pub(crate) fn api(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
     {
         return usage("the `--slurp` option is not supported with `--jq` or `--template`");
     }
-    if let Some(h) = a.get(&["--hostname"]) {
-        if host_of(&ctx.base) != h {
-            return Err(Fail::Api(format!(
-                "this arks client talks to {} (ARKS_HUB_API); --hostname {h} is not configured",
-                host_of(&ctx.base)
-            )));
-        }
+    if let Some(h) = a.get(&["--hostname"])
+        && host_of(&ctx.base) != h
+    {
+        return Err(Fail::Api(format!(
+            "this arks client talks to {} (ARKS_HUB_API); --hostname {h} is not configured",
+            host_of(&ctx.base)
+        )));
     }
     if let Some(c) = a.get(&["--cache"]) {
         if !c.ends_with(['s', 'm', 'h']) || c[..c.len() - 1].parse::<u64>().is_err() {
@@ -1299,13 +1420,13 @@ pub(crate) fn config(_ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                 ("accessible_prompter", &["enabled", "disabled"]),
                 ("spinner", &["enabled", "disabled"]),
             ];
-            if let Some((_, vals)) = allowed.iter().find(|(k, _)| k == key) {
-                if !vals.contains(value) {
-                    return usage(format!(
-                        "failed to set {key:?} to {value:?}: valid values are {}",
-                        vals.join(", ")
-                    ));
-                }
+            if let Some((_, vals)) = allowed.iter().find(|(k, _)| k == key)
+                && !vals.contains(value)
+            {
+                return usage(format!(
+                    "failed to set {key:?} to {value:?}: valid values are {}",
+                    vals.join(", ")
+                ));
             }
             if matches!(*key, "api" | "token_file" | "client_state") {
                 return usage(format!(

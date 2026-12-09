@@ -107,10 +107,10 @@ pub fn patch_ids(text: &[u8], mode: Mode) -> Vec<(String, String)> {
             .map(|r| r.split_whitespace().next().unwrap_or("").to_string())
             .filter(|h| h.len() >= 40 && h.bytes().all(|b| b.is_ascii_hexdigit()));
         if let Some(h) = new_commit {
-            if let Some(a) = acc.take() {
-                if let Some(id) = a.finish() {
-                    out.push((id, commit.clone()));
-                }
+            if let Some(a) = acc.take()
+                && let Some(id) = a.finish()
+            {
+                out.push((id, commit.clone()));
             }
             commit = h;
             in_diff = false;
@@ -143,10 +143,10 @@ pub fn patch_ids(text: &[u8], mode: Mode) -> Vec<(String, String)> {
             a.add(line);
         }
     }
-    if let Some(a) = acc.take() {
-        if let Some(id) = a.finish() {
-            out.push((id, commit));
-        }
+    if let Some(a) = acc.take()
+        && let Some(id) = a.finish()
+    {
+        out.push((id, commit));
     }
     out
 }

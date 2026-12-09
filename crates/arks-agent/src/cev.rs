@@ -26,6 +26,9 @@ pub const CEV_V1_VERSION: &str = "1";
 /// Default per-file byte limit before skipping full content scans to bound memory.
 pub const DEFAULT_MAX_FILE_BYTES: usize = 512 * 1024;
 
+/// Maximum accepted input payload size (4 MiB) for CEV JSON and text evaluation.
+pub const MAX_CEV_INPUT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Maximum annotations emitted per rule per file to keep reports bounded.
 const MAX_ANNOTATIONS_PER_RULE: usize = 64;
 
@@ -257,18 +260,21 @@ pub fn find_hangul_spans(text: &str, limit: usize) -> Vec<(u32, u32, char)> {
     hits
 }
 
-fn oversized_report(path: &str, file_bytes: u64, input: &CevInput) -> CevReport {
+fn oversized_report(
+    path: &str,
+    file_bytes: u64,
+    effective_limit: usize,
+    input: &CevInput,
+) -> CevReport {
     let mut claims = input.claims.clone();
     let claim_id = "cev.max_file_bytes".to_string();
     let msg = format!(
-        "file size {file_bytes} bytes exceeds {} byte threshold — skipped for full scan",
-        input.max_file_bytes
+        "file size {file_bytes} bytes exceeds {effective_limit} byte threshold — skipped for full scan",
     );
     claims.push(CevClaim {
         id: claim_id.clone(),
         statement: format!(
-            "Inspected file size stays within {} byte full-scan budget",
-            input.max_file_bytes
+            "Inspected file size stays within {effective_limit} byte full-scan budget",
         ),
         category: "bounds".into(),
         scope_paths: vec![path.to_string()],
@@ -308,8 +314,9 @@ fn oversized_report(path: &str, file_bytes: u64, input: &CevInput) -> CevReport 
 /// Reusable directly in server handlers, webhook processors, and WASM-friendly
 /// pipelines without touching the filesystem or stdout.
 pub fn evaluate_cev_text(path: &str, raw: &str, input: &CevInput) -> CevReport {
-    if raw.len() > input.max_file_bytes {
-        return oversized_report(path, raw.len() as u64, input);
+    let effective_limit = input.max_file_bytes.min(MAX_CEV_INPUT_BYTES);
+    if raw.len() > effective_limit {
+        return oversized_report(path, raw.len() as u64, effective_limit, input);
     }
 
     let mut claims = input.claims.clone();
@@ -502,10 +509,11 @@ pub fn evaluate_cev(input: &CevInput) -> CevReport {
     }
 
     if target.is_file() {
-        if let Ok(meta) = fs::metadata(target) {
-            if meta.len() > input.max_file_bytes as u64 {
-                return oversized_report(&input.target_path, meta.len(), input);
-            }
+        let effective_limit = input.max_file_bytes.min(MAX_CEV_INPUT_BYTES);
+        if let Ok(meta) = fs::metadata(target)
+            && meta.len() > effective_limit as u64
+        {
+            return oversized_report(&input.target_path, meta.len(), effective_limit, input);
         }
         return match fs::read_to_string(target) {
             Ok(raw) => evaluate_cev_text(&input.target_path, &raw, input),
@@ -738,8 +746,20 @@ pub fn evaluate_cev_v1(input: &CevInput, engine: Option<String>) -> CevV1Report 
 /// When `text` is supplied in the JSON request, evaluation is 100% Zero-FS in memory;
 /// otherwise `target_path` is inspected from disk.
 pub fn evaluate_cev_v1_json(input_json: &str) -> Result<String, String> {
+    if input_json.len() > MAX_CEV_INPUT_BYTES {
+        return Err(format!(
+            "CEV v1 JSON input ({} bytes) exceeds maximum allowed size ({MAX_CEV_INPUT_BYTES} bytes)",
+            input_json.len()
+        ));
+    }
     let req: CevV1JsonRequest =
         serde_json::from_str(input_json).map_err(|e| format!("invalid CEV v1 JSON input: {e}"))?;
+    if req.max_file_bytes > MAX_CEV_INPUT_BYTES {
+        return Err(format!(
+            "CEV v1 max_file_bytes ({}) exceeds maximum allowed size ({MAX_CEV_INPUT_BYTES} bytes)",
+            req.max_file_bytes
+        ));
+    }
     let input = CevInput {
         target_path: req.target_path.clone(),
         claims: req.claims,
@@ -756,18 +776,41 @@ pub fn evaluate_cev_v1_json(input_json: &str) -> Result<String, String> {
 
 /// CLI handler for `arks agent cev-check [PATH] [--json]`.
 pub(crate) fn cmd_cev_check(args: &[String]) -> ExitCode {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!(
-            "arks agent cev-check [PATH] [--json] — structural repository/config inspection (CEV v1 JSON with --json)"
-        );
-        return ExitCode::SUCCESS;
+    let mut want_json = false;
+    let mut positional_target: Option<PathBuf> = None;
+    let mut after_double_dash = false;
+
+    for arg in args {
+        if !after_double_dash {
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    eprintln!(
+                        "arks agent cev-check [PATH] [--json] — structural repository/config inspection (CEV v1 JSON with --json)"
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                "--json" => {
+                    want_json = true;
+                    continue;
+                }
+                "--" => {
+                    after_double_dash = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    eprintln!("arks agent cev-check: unknown option `{other}`");
+                    return ExitCode::from(2);
+                }
+                _ => {}
+            }
+        }
+        if positional_target.is_some() {
+            eprintln!("arks agent cev-check: unexpected extra argument `{arg}`");
+            return ExitCode::from(2);
+        }
+        positional_target = Some(PathBuf::from(arg));
     }
-    let want_json = args.iter().any(|a| a == "--json");
-    let target = args
-        .iter()
-        .find(|a| !a.starts_with('-'))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let target = positional_target.unwrap_or_else(|| PathBuf::from("."));
 
     let started = Instant::now();
     let report = inspect_path(&target);

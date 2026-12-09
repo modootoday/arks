@@ -6,8 +6,8 @@
 
 use super::store::{ForgeStore, now_unix, parse_form_urlencoded};
 use super::{
-    ActiveTab, RepoContext, format_timestamp, html_escape, load_blob, load_commit,
-    redirect_see_other, render_page, resolve_rev_oid,
+    ActiveTab, RepoContext, format_timestamp, html_escape, load_blob, load_commit, render_page,
+    resolve_rev_oid,
 };
 use crate::http::{HttpRequest, HttpResponse};
 use arks_object::TreeMode;
@@ -181,13 +181,16 @@ pub fn redact_secrets(log: &str, secrets: &std::collections::BTreeMap<String, St
 
 /// Render `GET /settings/secrets` — self-hosted Actions Secrets management (values never echoed).
 pub fn render_secrets_settings(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
     let mut rows = String::new();
     for name in store.action_secrets.keys() {
         rows.push_str(&format!(
             "<tr><td class=\"mono\"><strong>{}</strong></td>\
              <td class=\"muted\">••••••••</td>\
-             <td style=\"text-align:right\"><form method=\"post\" action=\"/settings/secrets/{}/delete\">\
+             <td class=\"u-right\"><form method=\"post\" action=\"{m}/settings/secrets/{}/delete\">\
+               {csrf}\
                <button class=\"btn\" type=\"submit\">Delete</button></form></td></tr>",
             html_escape(name),
             html_escape(name),
@@ -199,11 +202,12 @@ pub fn render_secrets_settings(repo: &Repository, ctx: &RepoContext) -> HttpResp
         );
     }
     let body = format!(
-        "<div class=\"toolbar\"><a href=\"/settings\">← Settings</a> <strong>Actions Secrets</strong></div>\
+        "<div class=\"toolbar\"><a href=\"{m}/settings\">← Settings</a> <strong>Actions Secrets</strong></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Configured Secrets</strong></div>\
          <table class=\"tree-table\">{rows}</table></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Add / Update Secret</strong></div>\
-         <form class=\"card-body\" method=\"post\" action=\"/settings/secrets\" style=\"display:flex;gap:8px;flex-wrap:wrap\">\
+         <form class=\"card-body u-flex u-gap-2 u-wrap\" method=\"post\" action=\"{m}/settings/secrets\">\
+           {csrf}\
            <input class=\"input mono\" type=\"text\" name=\"name\" placeholder=\"SECRET_NAME\" required />\
            <input class=\"input\" type=\"password\" name=\"value\" placeholder=\"Secret value\" required />\
            <button class=\"btn btn-primary\" type=\"submit\">Save Secret</button>\
@@ -219,30 +223,69 @@ pub fn render_secrets_settings(repo: &Repository, ctx: &RepoContext) -> HttpResp
 }
 
 /// Handle `POST /settings/secrets` — upserts an Actions secret.
-pub fn handle_upsert_secret(repo: &Repository, req: &HttpRequest) -> HttpResponse {
+pub fn handle_upsert_secret(
+    repo: &Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+) -> HttpResponse {
     let form = parse_form_urlencoded(&req.body);
-    let name = form
-        .get("name")
-        .map(|s| s.trim())
-        .unwrap_or("")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect::<String>();
+    let name = form.get("name").map(|s| s.trim()).unwrap_or("");
     let value = form.get("value").cloned().unwrap_or_default();
-    if !name.is_empty() && !value.is_empty() {
-        let mut store = ForgeStore::lock_mut(repo.common_dir());
-        store.action_secrets.insert(name, value);
-        let _ = store.commit();
+    if let Err(err) = crate::web_ui::sqlite_store::validate_secret_name(name) {
+        let m = ctx.mount_prefix();
+        return render_page(
+            400,
+            ctx,
+            ActiveTab::Settings,
+            "Invalid secret name",
+            &format!(
+                "<div class=\"toolbar\"><a href=\"{m}/settings/secrets\">← Actions Secrets</a> \
+                 <strong>Invalid Secret Name</strong></div>\
+                 <div class=\"card\"><div class=\"card-body\">{}</div></div>",
+                html_escape(&err)
+            ),
+        );
     }
-    redirect_see_other("/settings/secrets")
+    if value.is_empty() {
+        let m = ctx.mount_prefix();
+        return render_page(
+            400,
+            ctx,
+            ActiveTab::Settings,
+            "Invalid secret value",
+            &format!(
+                "<div class=\"toolbar\"><a href=\"{m}/settings/secrets\">← Actions Secrets</a> \
+                 <strong>Invalid Secret Value</strong></div>\
+                 <div class=\"card\"><div class=\"card-body\">Secret value must not be empty.</div></div>"
+            ),
+        );
+    }
+    let mut store = ForgeStore::lock_mut(repo.common_dir());
+    store.action_secrets.insert(name.to_string(), value);
+    if let Err(err) = store.commit() {
+        let m = ctx.mount_prefix();
+        return render_page(
+            500,
+            ctx,
+            ActiveTab::Settings,
+            "Failed to save secret",
+            &format!(
+                "<div class=\"toolbar\"><a href=\"{m}/settings/secrets\">← Actions Secrets</a> \
+                 <strong>Failed to Save Secret</strong></div>\
+                 <div class=\"card\"><div class=\"card-body\">Failed to persist secret: {}</div></div>",
+                html_escape(&err.to_string())
+            ),
+        );
+    }
+    ctx.redirect("/settings/secrets")
 }
 
 /// Handle `POST /settings/secrets/<name>/delete` — removes an Actions secret.
-pub fn handle_delete_secret(repo: &Repository, name: &str) -> HttpResponse {
+pub fn handle_delete_secret(repo: &Repository, ctx: &RepoContext, name: &str) -> HttpResponse {
     let mut store = ForgeStore::lock_mut(repo.common_dir());
     store.action_secrets.remove(name);
     let _ = store.commit();
-    redirect_see_other("/settings/secrets")
+    ctx.redirect("/settings/secrets")
 }
 
 fn strip_outer_quotes(s: &str) -> &str {
@@ -272,12 +315,44 @@ fn collect_workflow_files(repo: &Repository, default_branch: &str) -> Vec<String
     let Some(commit) = load_commit(repo, &head_oid) else {
         return workflows;
     };
+    let mut seen_names = std::collections::BTreeSet::new();
     for dir_path in [".arks/workflows", ".github/workflows"] {
-        collect_dir_names(repo, commit.tree, dir_path, &mut workflows);
+        let mut dir_entries = Vec::new();
+        collect_dir_names(repo, commit.tree, dir_path, &mut dir_entries);
+        for full in dir_entries {
+            if !(full.ends_with(".yml") || full.ends_with(".yaml")) {
+                continue;
+            }
+            let file_name = full
+                .rsplit_once('/')
+                .map(|(_, f)| f)
+                .unwrap_or(full.as_str())
+                .to_string();
+            if seen_names.insert(file_name) {
+                workflows.push(full);
+            }
+        }
     }
-    workflows.retain(|p| p.ends_with(".yml") || p.ends_with(".yaml"));
     workflows.sort();
     workflows
+}
+
+/// Resolve a local reusable composite action referenced by `uses:` (such as
+/// `./.arks/actions/<name>`, `./.github/actions/<name>`, or `<name>`) using strict
+/// `.arks/` -> `.github/` -> root precedence.
+#[allow(dead_code)]
+pub fn resolve_local_action(
+    repo: &Repository,
+    rev: &str,
+    uses_ref: &str,
+) -> Option<(String, String)> {
+    let trimmed = uses_ref.trim().trim_start_matches("./");
+    let action_name = trimmed
+        .strip_prefix(".arks/actions/")
+        .or_else(|| trimmed.strip_prefix(".github/actions/"))
+        .or_else(|| trimmed.strip_prefix("actions/"))
+        .unwrap_or(trimmed);
+    super::forge_extras::resolve_local_composite_action_at_rev(repo, rev, action_name)
 }
 
 fn collect_dir_names(repo: &Repository, root_tree: Oid, dir_path: &str, out: &mut Vec<String>) {
@@ -310,8 +385,10 @@ pub fn render_actions(
     ctx: &RepoContext,
     allow_local_actions: bool,
 ) -> HttpResponse {
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
     let workflows = collect_workflow_files(repo, &ctx.default_branch);
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let store = ctx.forge_store(repo.common_dir());
 
     let runner_badge = if allow_local_actions {
         "<span class=\"badge badge-green\">Local Runner Enabled</span>"
@@ -323,14 +400,15 @@ pub fn render_actions(
     let mut wf_rows = String::new();
     for wf in &workflows {
         let href = format!(
-            "/blob/{}/{}",
+            "{m}/blob/{}/{}",
             html_escape(&ctx.default_branch),
             html_escape(wf)
         );
         side.push_str(&format!("<a href=\"{href}\">{}</a>", html_escape(wf)));
         let run_action = if allow_local_actions {
             format!(
-                "<form method=\"post\" action=\"/actions/run\" style=\"display:inline\">\
+                "<form method=\"post\" action=\"{m}/actions/run\" class=\"u-inline-form\">\
+                 {csrf}\
                  <input type=\"hidden\" name=\"workflow\" value=\"{}\" />\
                  <button class=\"btn btn-primary\" type=\"submit\">Run workflow</button></form>",
                 html_escape(wf)
@@ -341,15 +419,13 @@ pub fn render_actions(
         wf_rows.push_str(&format!(
             "<tr><td><a href=\"{href}\"><strong>{}</strong></a></td>\
              <td class=\"muted mono\">{}</td>\
-             <td style=\"text-align:right\">{run_action}</td></tr>",
+             <td class=\"u-right\">{run_action}</td></tr>",
             html_escape(wf),
             html_escape(&ctx.default_branch),
         ));
     }
     if wf_rows.is_empty() {
-        side.push_str(
-            "<div class=\"muted\" style=\"padding:8px\">No workflow files detected</div>",
-        );
+        side.push_str("<div class=\"muted u-pad-xs\">No workflow files detected</div>");
         wf_rows.push_str(
             "<tr><td colspan=\"3\" class=\"muted\">No <code>.arks/workflows/*.yml</code> or \
              <code>.github/workflows/*.yml</code> files in default branch.</td></tr>",
@@ -361,13 +437,13 @@ pub fn render_actions(
         let badge = if run.status == "success" {
             "<span class=\"badge badge-green\">success</span>"
         } else {
-            "<span class=\"badge\" style=\"color:var(--red)\">failed</span>"
+            "<span class=\"badge u-text-red\">failed</span>"
         };
         let dur = (run.finished_at - run.started_at).max(0);
         run_rows.push_str(&format!(
-            "<tr><td>{badge} <a href=\"/actions/runs/{}\"><strong>#{} {}</strong></a>\
+            "<tr><td>{badge} <a href=\"{m}/actions/runs/{}\"><strong>#{} {}</strong></a>\
              <div class=\"muted\">exit {} · {}s · {}</div></td>\
-             <td style=\"text-align:right\"><a class=\"btn\" href=\"/actions/runs/{}\">Logs</a></td></tr>",
+             <td class=\"u-right\"><a class=\"btn\" href=\"{m}/actions/runs/{}\">Logs</a></td></tr>",
             run.id,
             run.id,
             html_escape(&run.workflow),
@@ -390,7 +466,7 @@ pub fn render_actions(
          <div class=\"layout-side\">\
          <aside class=\"card\"><div class=\"card-header\"><strong>Workflows</strong></div>\
          <div class=\"tree-sidebar-list\">{side}</div></aside>\
-         <div style=\"display:flex;flex-direction:column;gap:12px\">\
+         <div class=\"u-stack u-gap-3\">\
            <div class=\"card\"><div class=\"card-header\"><strong>Discovered Workflows</strong></div>\
            <table class=\"tree-table\">{wf_rows}</table></div>\
            <div class=\"card\"><div class=\"card-header\"><strong>Workflow Runs</strong></div>\
@@ -411,7 +487,9 @@ pub fn render_action_run(repo: &Repository, ctx: &RepoContext, id_str: &str) -> 
     let Ok(id) = id_str.parse::<u64>() else {
         return render_page(404, ctx, ActiveTab::Actions, "Not found", "Invalid run ID.");
     };
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let m = ctx.mount_prefix();
+    let csrf = ctx.csrf_hidden();
+    let store = ctx.forge_store(repo.common_dir());
     let Some(run) = store.workflow_runs.iter().find(|r| r.id == id) else {
         return render_page(
             404,
@@ -425,12 +503,13 @@ pub fn render_action_run(repo: &Repository, ctx: &RepoContext, id_str: &str) -> 
         "success" => "<span class=\"badge badge-green\">success</span>",
         "running" => "<span class=\"badge\">running</span>",
         "cancelled" => "<span class=\"badge\">cancelled</span>",
-        _ => "<span class=\"badge\" style=\"color:var(--red)\">failed</span>",
+        _ => "<span class=\"badge u-text-red\">failed</span>",
     };
     let dur = (run.finished_at - run.started_at).max(0);
     let cancel_btn = if run.status == "running" {
         format!(
-            "<form method=\"post\" action=\"/actions/runs/{}/cancel\" style=\"display:inline\">\
+            "<form method=\"post\" action=\"{m}/actions/runs/{}/cancel\" class=\"u-inline-form\">\
+             {csrf}\
              <button class=\"btn\" type=\"submit\">Cancel Run</button></form>",
             run.id
         )
@@ -439,7 +518,7 @@ pub fn render_action_run(repo: &Repository, ctx: &RepoContext, id_str: &str) -> 
     };
     let poll_attr = if run.status == "running" {
         format!(
-            " hx-get=\"/actions/runs/{}/log-partial\" hx-trigger=\"every 2s\" hx-swap=\"outerHTML\"",
+            " hx-get=\"{m}/actions/runs/{}/log-partial\" hx-trigger=\"every 2s\" hx-swap=\"outerHTML\"",
             run.id
         )
     } else {
@@ -447,15 +526,16 @@ pub fn render_action_run(repo: &Repository, ctx: &RepoContext, id_str: &str) -> 
     };
     let body = format!(
         "<div class=\"toolbar\"><div class=\"toolbar-group\">\
-         <a href=\"/actions\">← Actions</a> {badge} <strong>#{} {}</strong>\
+         <a href=\"{m}/actions\">← Actions</a> {badge} <strong>#{} {}</strong>\
          <span class=\"muted\">exit {} · {}s</span></div>\
          <div class=\"toolbar-group\">{cancel_btn}\
-         <form method=\"post\" action=\"/actions/runs/{}/rerun\" style=\"display:inline\">\
+         <form method=\"post\" action=\"{m}/actions/runs/{}/rerun\" class=\"u-inline-form\">\
+           {csrf}\
            <button class=\"btn\" type=\"submit\">Re-run</button></form>\
-         <a class=\"btn\" href=\"/actions/runs/{}/stream\">Live Log Stream</a></div></div>\
+         <a class=\"btn\" href=\"{m}/actions/runs/{}/stream\">Live Log Stream</a></div></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Run Log</strong>\
          <span class=\"muted\">{}</span></div>\
-         <div id=\"run-log-box\" class=\"card-body\"{poll_attr}><pre class=\"mono\" style=\"margin:0;white-space:pre-wrap;overflow-x:auto\">{}</pre></div></div>",
+         <div id=\"run-log-box\" class=\"card-body\"{poll_attr}><pre class=\"mono u-m-0 u-pre-wrap u-overflow-x\">{}</pre></div></div>",
         run.id,
         html_escape(&run.workflow),
         run.exit_code,
@@ -486,7 +566,11 @@ fn active_runs() -> &'static std::sync::Mutex<
 }
 
 /// Handle `GET /actions/runs/<id>/stream` returning current status + incremental run log.
-pub fn render_action_run_stream(repo: &Repository, id_str: &str) -> HttpResponse {
+pub fn render_action_run_stream(
+    repo: &Repository,
+    ctx: &RepoContext,
+    id_str: &str,
+) -> HttpResponse {
     let Ok(id) = id_str.parse::<u64>() else {
         return HttpResponse {
             status: 404,
@@ -496,7 +580,7 @@ pub fn render_action_run_stream(repo: &Repository, id_str: &str) -> HttpResponse
             extra_headers: vec![("Content-Security-Policy".into(), super::WEB_UI_CSP.into())],
         };
     };
-    let store = ForgeStore::load_shared(repo.common_dir());
+    let store = ctx.forge_store(repo.common_dir());
     let Some(run) = store.workflow_runs.iter().find(|r| r.id == id) else {
         return HttpResponse {
             status: 404,
@@ -540,24 +624,24 @@ pub fn handle_cancel_workflow_run(
         );
     }
     let Ok(id) = id_str.parse::<u64>() else {
-        return redirect_see_other("/actions");
+        return ctx.redirect("/actions");
     };
-    if let Ok(map) = active_runs().lock() {
-        if let Some(flag) = map.get(&id) {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
+    if let Ok(map) = active_runs().lock()
+        && let Some(flag) = map.get(&id)
+    {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let mut store = ForgeStore::lock_mut(repo.common_dir());
-    if let Some(run) = store.workflow_runs.iter_mut().find(|r| r.id == id) {
-        if run.status == "running" {
-            run.status = "cancelled".into();
-            run.exit_code = 130;
-            run.finished_at = now_unix();
-            run.log.push_str("\n[Run cancelled by operator]\n");
-            let _ = store.commit();
-        }
+    if let Some(run) = store.workflow_runs.iter_mut().find(|r| r.id == id)
+        && run.status == "running"
+    {
+        run.status = "cancelled".into();
+        run.exit_code = 130;
+        run.finished_at = now_unix();
+        run.log.push_str("\n[Run cancelled by operator]\n");
+        let _ = store.commit();
     }
-    redirect_see_other(&format!("/actions/runs/{id}"))
+    ctx.redirect(&format!("/actions/runs/{id}"))
 }
 
 /// Handle `POST /actions/run` — fail-closed `403` unless `allow_local_actions` is enabled.
@@ -745,7 +829,7 @@ pub fn handle_run_workflow(
             if let Ok(mut map) = active_runs().lock() {
                 map.remove(&run_id);
             }
-            let logs_dir = common_dir.join("arks-forge").join("logs");
+            let logs_dir = super::store::forge_dir(&common_dir).join("logs");
             let _ = fs::create_dir_all(&logs_dir);
             let _ = fs::write(logs_dir.join(format!("run-{run_id}.log")), &log);
             let mut st = ForgeStore::lock_mut(&common_dir);
@@ -762,7 +846,7 @@ pub fn handle_run_workflow(
                 let _ = st.commit();
             }
         });
-        return redirect_see_other(&format!("/actions/runs/{run_id}"));
+        return ctx.redirect(&format!("/actions/runs/{run_id}"));
     }
 
     let mut log = initial_log;
@@ -816,27 +900,27 @@ pub fn handle_run_workflow(
         finished_at,
     );
     let _ = store.commit();
-    redirect_see_other(&format!("/actions/runs/{run_id}"))
+    ctx.redirect(&format!("/actions/runs/{run_id}"))
 }
 
 /// Render a concise Commit Status check badge from the latest recorded workflow run.
-pub fn latest_commit_check_badge(store: &ForgeStore) -> String {
+pub fn latest_commit_check_badge(store: &ForgeStore, mount: &str) -> String {
     match store.workflow_runs.last() {
         Some(r) if r.status == "success" => {
             format!(
-                "<a class=\"badge badge-green\" href=\"/actions/runs/{}\">Checks: passing</a>",
+                "<a class=\"badge badge-green\" href=\"{mount}/actions/runs/{}\">Checks: passing</a>",
                 r.id
             )
         }
         Some(r) if r.status == "running" => {
             format!(
-                "<a class=\"badge\" href=\"/actions/runs/{}\">Checks: running</a>",
+                "<a class=\"badge\" href=\"{mount}/actions/runs/{}\">Checks: running</a>",
                 r.id
             )
         }
         Some(r) => {
             format!(
-                "<a class=\"badge\" style=\"color:var(--red)\" href=\"/actions/runs/{}\">Checks: {}</a>",
+                "<a class=\"badge u-text-red\" href=\"{mount}/actions/runs/{}\">Checks: {}</a>",
                 r.id,
                 html_escape(&r.status)
             )
@@ -1011,5 +1095,61 @@ jobs:
         assert!(!is_valid_workflow_path("../escape.yml"));
         assert!(!is_valid_workflow_path(".arks/workflows/../evil.yml"));
         assert!(!is_valid_workflow_path("README.md"));
+    }
+
+    #[test]
+    fn handle_upsert_secret_validates_secret_name_and_rejects_invalid_with_400() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bare = crate::web_ui::init_bare_repo(dir.path(), "demo", "desc").unwrap();
+        let repo = Repository::open(&bare).unwrap();
+        let ctx = RepoContext::from_repo(&repo, None);
+
+        let too_long = "A".repeat(129);
+        for bad in [
+            "",
+            "1BAD",
+            "BAD-DASH",
+            "HAS%20SPACE",
+            "..%2FTRAV",
+            &too_long,
+        ] {
+            let body = format!("name={bad}&value=super-secret-value");
+            let req = HttpRequest::new("POST", "/settings/secrets", "", body.into_bytes());
+            let resp = handle_upsert_secret(&repo, &ctx, &req);
+            assert_eq!(resp.status, 400, "invalid name '{bad}' must return 400");
+            let html = String::from_utf8_lossy(&resp.body);
+            assert!(html.contains("Invalid Secret Name"), "{html}");
+            assert!(!html.contains("super-secret-value"));
+        }
+        assert!(
+            ForgeStore::load_shared(repo.common_dir())
+                .action_secrets
+                .is_empty()
+        );
+
+        let empty_val = HttpRequest::new(
+            "POST",
+            "/settings/secrets",
+            "",
+            b"name=VALID_KEY&value=".to_vec(),
+        );
+        let empty_resp = handle_upsert_secret(&repo, &ctx, &empty_val);
+        assert_eq!(empty_resp.status, 400);
+
+        let ok_req = HttpRequest::new(
+            "POST",
+            "/settings/secrets",
+            "",
+            b"name=DEPLOY_TOKEN_1&value=super-secret-value".to_vec(),
+        );
+        let ok_resp = handle_upsert_secret(&repo, &ctx, &ok_req);
+        assert_eq!(ok_resp.status, 303);
+        assert_eq!(
+            ForgeStore::load_shared(repo.common_dir())
+                .action_secrets
+                .get("DEPLOY_TOKEN_1")
+                .map(String::as_str),
+            Some("super-secret-value")
+        );
     }
 }

@@ -313,10 +313,10 @@ fn has_signature(msg: &[u8]) -> Option<usize> {
         "-----BEGIN SIGNED MESSAGE-----",
     ] {
         let m = marker.as_bytes();
-        if let Some(p) = msg.windows(m.len()).position(|w| w == m) {
-            if p == 0 || msg[p - 1] == b'\n' {
-                return Some(p);
-            }
+        if let Some(p) = msg.windows(m.len()).position(|w| w == m)
+            && (p == 0 || msg[p - 1] == b'\n')
+        {
+            return Some(p);
         }
     }
     None
@@ -559,11 +559,11 @@ impl Exporter<'_> {
 
     fn progress(&mut self) {
         self.objects += 1;
-        if let Some(n) = self.o.progress {
-            if self.objects % n == 0 {
-                self.out
-                    .extend_from_slice(format!("progress {} objects\n", self.objects).as_bytes());
-            }
+        if let Some(n) = self.o.progress
+            && self.objects.is_multiple_of(n)
+        {
+            self.out
+                .extend_from_slice(format!("progress {} objects\n", self.objects).as_bytes());
         }
     }
 
@@ -668,12 +668,12 @@ impl Exporter<'_> {
             };
             for p in parents {
                 src.entry(p).or_insert_with(|| name.clone());
-                if seen.insert(p) {
-                    if let Ok(pc) = crate::cmd::log_format::read_commit(self.repo, &p) {
-                        heap.push((pc.committer.timestamp, std::cmp::Reverse(seq)));
-                        by_seq.insert(seq, p);
-                        seq += 1;
-                    }
+                if seen.insert(p)
+                    && let Ok(pc) = crate::cmd::log_format::read_commit(self.repo, &p)
+                {
+                    heap.push((pc.committer.timestamp, std::cmp::Reverse(seq)));
+                    by_seq.insert(seq, p);
+                    seq += 1;
                 }
             }
         }
@@ -686,16 +686,12 @@ impl Exporter<'_> {
         // Tag objects among the positive tips: warn early about tree tags.
         let tip_refs = positive_tip_refs(repo, rev)?;
         for (_, oid) in &tip_refs {
-            if let Ok(obj) = repo.get_object(oid) {
-                if obj.kind == ObjectKind::Tag {
-                    if let Some(k) = tag_target_kind(repo, oid) {
-                        if k == ObjectKind::Tree {
-                            eprintln!(
-                                "warning: Tag points to object of unexpected type tree, skipping."
-                            );
-                        }
-                    }
-                }
+            if let Ok(obj) = repo.get_object(oid)
+                && obj.kind == ObjectKind::Tag
+                && let Some(k) = tag_target_kind(repo, oid)
+                && k == ObjectKind::Tree
+            {
+                eprintln!("warning: Tag points to object of unexpected type tree, skipping.");
             }
         }
         // Sort the whole limited history first, then apply the parent-count
@@ -806,23 +802,22 @@ impl Exporter<'_> {
         }
         if !self.o.no_data {
             for (_, n) in &changes {
-                if let Some((mode, boid)) = n {
-                    if *mode != 0o160000 {
-                        self.emit_blob(boid)?;
-                    }
+                if let Some((mode, boid)) = n
+                    && *mode != 0o160000
+                {
+                    self.emit_blob(boid)?;
                 }
             }
         }
-        if let Some(enc) = &rc.encoding {
-            if self.o.reencode == Reencode::Abort
-                && !self.o.anonymize
-                && !enc.eq_ignore_ascii_case("utf-8")
-            {
-                return Err(CliError::fatal(format!(
-                    "Encountered commit-specific encoding {enc} in commit {}; use --reencode=[yes|no] to handle it",
-                    oid.to_hex()
-                )));
-            }
+        if let Some(enc) = &rc.encoding
+            && self.o.reencode == Reencode::Abort
+            && !self.o.anonymize
+            && !enc.eq_ignore_ascii_case("utf-8")
+        {
+            return Err(CliError::fatal(format!(
+                "Encountered commit-specific encoding {enc} in commit {}; use --reencode=[yes|no] to handle it",
+                oid.to_hex()
+            )));
         }
         changes.sort_by(|a, b| depth_first(&a.0, &b.0));
         let refname = self.export_ref(label);
@@ -1108,10 +1103,10 @@ fn positive_tip_refs(repo: &Repository, rev: &RevOpts) -> CliResult<Vec<(String,
             if !full.starts_with("refs/") {
                 continue;
             }
-            if let Ok(oid) = repo.refs().resolve(&full) {
-                if !out.iter().any(|(n, _)| n == &full) {
-                    out.push((full, oid));
-                }
+            if let Ok(oid) = repo.refs().resolve(&full)
+                && !out.iter().any(|(n, _)| n == &full)
+            {
+                out.push((full, oid));
             }
         }
     }

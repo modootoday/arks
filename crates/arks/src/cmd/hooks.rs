@@ -104,6 +104,11 @@ pub(crate) fn executable_hook_path(repo: &Repository, name: &str) -> CliResult<O
     Ok(Some(path))
 }
 
+/// Returns true if an executable sync hook `name` exists in the resolved hooks directory.
+pub(crate) fn has_executable_hook(repo: &Repository, name: &str) -> bool {
+    executable_hook_path(repo, name).ok().flatten().is_some()
+}
+
 /// Run one named sync hook with positional arguments and optional stdin unless `no_verify`.
 pub(crate) fn run_sync_hook_with_args(
     repo: &Repository,
@@ -174,11 +179,11 @@ fn exec_hook_file(
     let mut child = cmd
         .spawn()
         .map_err(|e| CliError::Msg(format!("hook {name}: {e}")))?;
-    if let Some(bytes) = stdin {
-        if let Some(mut hin) = child.stdin.take() {
-            hin.write_all(bytes)
-                .map_err(|e| CliError::Msg(format!("hook {name} stdin: {e}")))?;
-        }
+    if let Some(bytes) = stdin
+        && let Some(mut hin) = child.stdin.take()
+    {
+        hin.write_all(bytes)
+            .map_err(|e| CliError::Msg(format!("hook {name} stdin: {e}")))?;
     }
     let status = child
         .wait()

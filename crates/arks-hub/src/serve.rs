@@ -1,8 +1,8 @@
-//! Local forge API host (Partial; not Claimed).
+//! Local forge API host.
 //!
 //! Used by transitional `arks hub serve` and by the forge module under
 //! `arks serve` ([[sot:root/arks-self-host-server]]). Default bind:
-//! `127.0.0.1:3920`. Never spawns git/gh. In-process TLS when `tls` is set (B3/B9 pattern).
+//! `127.0.0.1:3920`. Never spawns git/gh. In-process TLS when `tls` is set.
 
 use crate::http_min::{bearer_token, read_http_request, write_http_response};
 use crate::store::HubStore;
@@ -19,15 +19,15 @@ use std::time::{Duration, Instant};
 /// Stop flag + join handle of a background listener thread.
 type ListenerThread = thread::JoinHandle<Result<(), String>>;
 
-/// Shared slot for Partial live listen rebind (polled in forge accept loop).
+/// Shared slot for live listen rebind (polled in forge accept loop).
 pub type ForgeListenRebindSlot = Arc<Mutex<Option<SocketAddr>>>;
 
-/// Options for the in-process local forge API listener (Partial).
+/// Options for the in-process local forge API listener.
 #[derive(Clone)]
 pub struct ForgeServeOptions {
     pub listen: SocketAddr,
     pub data_dir: PathBuf,
-    /// Optional live listen rebind target (Partial; not Claimed zero-downtime).
+    /// Optional live listen rebind target (bounded dual-bind drain).
     pub rebind_desired: Option<ForgeListenRebindSlot>,
     /// Optional rustls server config for in-process TLS terminate (B3/B9).
     pub tls: Option<Arc<ServerConfig>>,
@@ -189,7 +189,7 @@ pub fn run_serve(args: &[String]) -> Result<(), ServeError> {
     .map_err(ServeError::Runtime)
 }
 
-/// Bind and serve the local forge API until `stop` is set (Partial; not Claimed).
+/// Bind and serve the local forge API until `stop` is set.
 pub fn serve_forge_api(opts: ForgeServeOptions, stop: Arc<AtomicBool>) -> Result<(), String> {
     let mut hub = HubStore::open(&opts.data_dir)?;
     if let Some(root) = &opts.git_root {
@@ -217,53 +217,47 @@ pub fn serve_forge_api(opts: ForgeServeOptions, stop: Arc<AtomicBool>) -> Result
     let mut current = opts.listen;
     let scheme = forge_serve_scheme(&opts);
     eprintln!(
-        "arks forge API listening on {scheme}://{}/ (data={}; Partial local API — IW-B7-FORGE drain)",
+        "arks forge API listening on {scheme}://{}/ (data={})",
         listener.local_addr().map_err(|e| e.to_string())?,
         opts.data_dir.display()
     );
     if opts.tls.is_some() {
         eprintln!(
-            "arks forge API: in-process TLS terminate armed (operator PEMs; same pattern as arks serve HTTP B9)"
+            "arks forge API: in-process TLS termination active (operator-supplied PEM certificate/key)"
         );
     }
-    // Bounded dual-bind drain (mirror HTTP B7 Claimed; research:root/20261111090827).
+    // Bounded dual-bind drain.
     let mut draining: Vec<(TcpListener, SocketAddr, Instant)> = Vec::new();
     while !stop.load(Ordering::SeqCst) {
-        if let Some(slot) = &opts.rebind_desired {
-            if let Ok(mut g) = slot.lock() {
-                if let Some(new_addr) = g.take() {
-                    if new_addr != current {
-                        match TcpListener::bind(new_addr) {
-                            Ok(l) => match l.set_nonblocking(true) {
-                                Ok(()) => {
-                                    eprintln!(
-                                        "arks forge API: live rebind dual-bind {current} → {new_addr}; \
+        if let Some(slot) = &opts.rebind_desired
+            && let Ok(mut g) = slot.lock()
+            && let Some(new_addr) = g.take()
+            && new_addr != current
+        {
+            match TcpListener::bind(new_addr) {
+                Ok(l) => match l.set_nonblocking(true) {
+                    Ok(()) => {
+                        eprintln!(
+                            "arks forge API: live rebind dual-bind {current} → {new_addr}; \
                                          prior listener draining for 5s"
-                                    );
-                                    let old = std::mem::replace(&mut listener, l);
-                                    draining.push((
-                                        old,
-                                        current,
-                                        Instant::now() + Duration::from_secs(5),
-                                    ));
-                                    current = new_addr;
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "arks forge API: live rebind Partial nonblocking fail \
-                                         ({e}); keeping {current}"
-                                    );
-                                    *g = Some(new_addr);
-                                }
-                            },
-                            Err(e) => {
-                                eprintln!(
-                                    "arks forge API: live rebind Partial fail {current} → \
-                                     {new_addr} ({e}); keeping prior listen"
-                                );
-                            }
-                        }
+                        );
+                        let old = std::mem::replace(&mut listener, l);
+                        draining.push((old, current, Instant::now() + Duration::from_secs(5)));
+                        current = new_addr;
                     }
+                    Err(e) => {
+                        eprintln!(
+                            "arks forge API: live rebind nonblocking setup failed \
+                                         ({e}); keeping {current}"
+                        );
+                        *g = Some(new_addr);
+                    }
+                },
+                Err(e) => {
+                    eprintln!(
+                        "arks forge API: live rebind failed {current} → \
+                                     {new_addr} ({e}); keeping prior listen"
+                    );
                 }
             }
         }
@@ -384,7 +378,7 @@ fn handle_client<S: Read + Write>(
         .map_err(|_| "store lock poisoned".to_string())?;
     // Health is unauthenticated.
     if req.method == "GET" && (path == "/" || path == "/health") {
-        let body = json!({"ok":true,"service":"arks-hub","partial":true});
+        let body = json!({"ok":true,"service":"arks-hub"});
         return respond(stream, 200, &body);
     }
 
@@ -424,11 +418,11 @@ fn handle_client<S: Read + Write>(
             &json!({"login": login, "id": 1, "type": "User", "name": login}),
         );
     }
-    if req.method == "GET" {
-        if let Some(login) = path.strip_prefix("/users/").filter(|l| !l.contains('/')) {
-            let body = crate::forge::repos::user_json(&st, login);
-            return respond(stream, 200, &body);
-        }
+    if req.method == "GET"
+        && let Some(login) = path.strip_prefix("/users/").filter(|l| !l.contains('/'))
+    {
+        let body = crate::forge::repos::user_json(&st, login);
+        return respond(stream, 200, &body);
     }
 
     let accept = header_value(&req.headers, "accept").unwrap_or_default();
@@ -473,7 +467,7 @@ fn handle_client<S: Read + Write>(
     )
 }
 
-/// Minimal percent-decode for `q=` (Partial; spaces via `+` or `%20`).
+/// Minimal percent-decode for `q=` (spaces via `+` or `%20`).
 pub(crate) fn urlencoding_lite_decode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();

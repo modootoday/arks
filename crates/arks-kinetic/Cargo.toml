@@ -1,0 +1,40 @@
+[package]
+name = "arks-kinetic"
+description = "arks v2.0 Kinetic engine: K-Store dual-plane metadata, K-Merge algebraic conflict lattice, K-Journal lock-free MVCC op-log, and deterministic resolvers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+arks-hash = { workspace = true }
+arks-oid = { workspace = true }
+arks-object = { workspace = true }
+arks-store = { workspace = true }
+arks-refs = { workspace = true }
+arks-index = { workspace = true }
+arks-repo = { workspace = true }
+arks-lease = { workspace = true }
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tree-sitter = { workspace = true }
+tree-sitter-rust = { workspace = true }
+tree-sitter-python = { workspace = true }
+tree-sitter-typescript = { workspace = true }
+tree-sitter-go = { workspace = true }
+tree-sitter-json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

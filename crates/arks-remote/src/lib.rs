@@ -40,6 +40,7 @@ mod error;
 mod fetch;
 mod git;
 mod http;
+pub mod kinetic;
 pub mod lfs;
 mod local;
 mod ls_remote;
@@ -47,6 +48,7 @@ mod os_store;
 mod push;
 mod shallow;
 mod ssh;
+pub mod ssh_agent;
 pub mod ssh_config;
 mod transport;
 mod url;
@@ -74,9 +76,18 @@ pub use credential::{
 pub use error::RemoteError;
 pub use fetch::{
     FetchOptions, FetchOutcome, fetch_git, fetch_git_with, fetch_http, fetch_http_with,
-    fetch_remote, fetch_remote_with, fetch_ssh, fetch_ssh_with, validate_claimed_filter,
+    fetch_object_info_v2_http, fetch_remote, fetch_remote_with, fetch_ssh, fetch_ssh_with,
+    validate_claimed_filter,
 };
 pub use http::{UreqTransport, http_get};
+pub use kinetic::{
+    FabricDraftClientSummary, FabricHeadClientEntry, FabricRecoverClientResponse,
+    FabricSyncClientRequest, FabricSyncClientResponse, PushOntoClientRequest,
+    PushOntoClientResponse, PushOntoRewrittenCommit, build_pack_for_commits, encode_pack_b64,
+    fabric_list_http, fabric_recover_http, fabric_sync_http, ingest_pack_b64_into_repo,
+    kinetic_api_base, kinetic_v1_command_http, kinetic_v1_command_ssh, probe_kinetic_v1_v2_http,
+    push_onto_http,
+};
 pub use local::{copy_objects, is_local_remote, local_refs, open_local_remote};
 pub use ls_remote::{RemoteRef, ls_remote, ls_remote_for_push, ls_remote_with_head};
 pub use os_store::{OsStore, run_os_store_helper, select_os_store};
@@ -333,15 +344,15 @@ pub mod win_shell {
                 }
             }
 
-            if name.eq_ignore_ascii_case("ssh") {
-                if let Some(sys_root) = std::env::var_os("SystemRoot") {
-                    let openssh = PathBuf::from(sys_root)
-                        .join("System32")
-                        .join("OpenSSH")
-                        .join("ssh.exe");
-                    if openssh.is_file() {
-                        return Some(openssh);
-                    }
+            if name.eq_ignore_ascii_case("ssh")
+                && let Some(sys_root) = std::env::var_os("SystemRoot")
+            {
+                let openssh = PathBuf::from(sys_root)
+                    .join("System32")
+                    .join("OpenSSH")
+                    .join("ssh.exe");
+                if openssh.is_file() {
+                    return Some(openssh);
                 }
             }
             None

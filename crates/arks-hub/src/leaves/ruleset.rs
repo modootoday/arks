@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::io::Write;
 
 pub(crate) const HELP: &str = "\
-arks ruleset (alias rs) — rulesets on the arks forge (gh-symmetric argv; host-tested Partial)
+arks ruleset (alias rs) — rulesets on the arks forge (gh-symmetric argv; arks forge client)
 
 USAGE:
   arks ruleset list [-L <n>] [-o <org>] [-p=false] [-w]

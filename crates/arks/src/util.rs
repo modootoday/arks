@@ -45,10 +45,10 @@ pub fn set_cli_work_tree(path: PathBuf) {
 }
 
 fn effective_git_dir() -> Option<PathBuf> {
-    if let Ok(g) = CLI_GIT_DIR.lock() {
-        if let Some(p) = g.clone() {
-            return Some(p);
-        }
+    if let Ok(g) = CLI_GIT_DIR.lock()
+        && let Some(p) = g.clone()
+    {
+        return Some(p);
     }
     env::var_os("GIT_DIR")
         .filter(|v| !v.is_empty())
@@ -56,10 +56,10 @@ fn effective_git_dir() -> Option<PathBuf> {
 }
 
 fn effective_work_tree() -> Option<PathBuf> {
-    if let Ok(g) = CLI_WORK_TREE.lock() {
-        if let Some(p) = g.clone() {
-            return Some(p);
-        }
+    if let Ok(g) = CLI_WORK_TREE.lock()
+        && let Some(p) = g.clone()
+    {
+        return Some(p);
     }
     env::var_os("GIT_WORK_TREE")
         .filter(|v| !v.is_empty())

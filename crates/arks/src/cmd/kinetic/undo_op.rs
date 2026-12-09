@@ -1,0 +1,881 @@
+#![forbid(unsafe_code)]
+//! `arks undo [N] [--preview|-i] [--json]`, `arks redo [--json]`, and `arks op log|restore|revert [--json]`.
+
+use crate::cmd::kinetic::{
+    colocated, commit_subject, default_actor, emit_kinetic_disabled_notice,
+    materialize_commit_to_worktree, open_kinetic_and_sync, open_kinetic_if_enabled, tui,
+    wants_help_flag,
+};
+use crate::error::{CliError, CliResult};
+use arks_kinetic::{KineticStore, RefState, RepoView, Visibility};
+use arks_object::Commit;
+use arks_oid::Oid;
+use arks_repo::Repository;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+const MAX_UNDO_TUI_STEPS: usize = 30;
+const MAX_SMARTLOG_PREVIEW_COMMITS: usize = 12;
+
+const OP_HELP: &str = "\
+Usage: arks op <log|restore|revert> [<args>]
+
+Inspect or travel through immutable K-Journal operation history (also `arks kinetic op`).
+
+Subcommands:
+  log     [-n|--limit <N>] [--json]        Show recent K-Journal operations
+  restore <op-id-prefix> [--json]          Restore repository state to a historical operation
+  revert  <op-id-prefix> [--json]          Revert the effect of a specific operation";
+
+fn short_ref_state(state: &RefState) -> String {
+    match state {
+        RefState::Resolved(hex) => hex[..8.min(hex.len())].to_string(),
+        RefState::Conflicted(targets) => {
+            let parts: Vec<String> = targets
+                .iter()
+                .map(|h| h[..8.min(h.len())].to_string())
+                .collect();
+            format!("conflict({})", parts.join("|"))
+        }
+    }
+}
+
+fn format_ref_change(
+    rname: &str,
+    before: Option<&RefState>,
+    after: Option<&RefState>,
+) -> Option<String> {
+    match (before, after) {
+        (None, Some(a)) => Some(format!("+ {rname} -> {}", short_ref_state(a))),
+        (Some(b), None) => Some(format!("- {rname} (was {})", short_ref_state(b))),
+        (Some(b), Some(a)) => Some(format!(
+            "~ {rname}: {} -> {}",
+            short_ref_state(b),
+            short_ref_state(a)
+        )),
+        (None, None) => None,
+    }
+}
+
+fn format_head_summary(repo: &Repository, hex: &str) -> String {
+    let short = &hex[..8.min(hex.len())];
+    if let Ok(oid) = Oid::from_hex(hex)
+        && let Ok(raw) = repo.get_object(&oid)
+        && let Ok(commit) = Commit::decode(&raw.payload)
+    {
+        return format!("{short} {}", commit_subject(&commit.message));
+    }
+    short.to_string()
+}
+
+fn render_view_smartlog_lines(
+    repo: &Repository,
+    kstore: &KineticStore,
+    view: &RepoView,
+) -> Vec<String> {
+    let target_wc = colocated::current_wc_oid_for_repo(repo, view);
+    let mut bookmarks_by_oid: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut trunk_hexes: BTreeSet<String> = BTreeSet::new();
+    for (rname, state) in &view.refs {
+        if let Some(short) = rname.strip_prefix("refs/heads/") {
+            for t in state.targets() {
+                bookmarks_by_oid
+                    .entry(t.to_string())
+                    .or_default()
+                    .push(short.to_string());
+                if matches!(short, "main" | "master") {
+                    trunk_hexes.insert(t.to_string());
+                }
+            }
+        } else if rname.starts_with("refs/remotes/") {
+            for t in state.targets() {
+                trunk_hexes.insert(t.to_string());
+            }
+        }
+    }
+
+    let mut queue: VecDeque<Oid> = VecDeque::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let push_hex = |hex: &str, q: &mut VecDeque<Oid>, s: &mut BTreeSet<String>| {
+        if let Ok(oid) = Oid::from_hex(hex)
+            && s.insert(oid.to_hex())
+        {
+            q.push_back(oid);
+        }
+    };
+    if let Some(wc) = target_wc {
+        push_hex(&wc.to_hex(), &mut queue, &mut seen);
+    }
+    if let Some(ref h) = view.head_oid {
+        push_hex(h, &mut queue, &mut seen);
+    }
+    for h in &view.visible_heads {
+        push_hex(h, &mut queue, &mut seen);
+    }
+    for (rname, state) in &view.refs {
+        if rname.starts_with("refs/heads/") {
+            for t in state.targets() {
+                push_hex(t, &mut queue, &mut seen);
+            }
+        }
+    }
+
+    let mut rows: Vec<String> = Vec::new();
+    while let Some(oid) = queue.pop_front() {
+        if rows.len() >= MAX_SMARTLOG_PREVIEW_COMMITS {
+            break;
+        }
+        let Ok(raw) = repo.get_object(&oid) else {
+            continue;
+        };
+        let Ok(commit) = Commit::decode(&raw.payload) else {
+            continue;
+        };
+        let hex = oid.to_hex();
+        let env = kstore.get_or_synth_envelope(repo, &oid).ok();
+        let short_uid = env
+            .as_ref()
+            .map(|e| {
+                let u = e.change_uid.to_base32();
+                format!("k-{}", &u[..8.min(u.len())])
+            })
+            .unwrap_or_else(|| "k-????????".to_string());
+        let is_wc = target_wc == Some(oid);
+        let is_trunk = trunk_hexes.contains(&hex)
+            || env
+                .as_ref()
+                .is_some_and(|e| e.visibility == Visibility::Public);
+        let glyph = if is_wc {
+            "@"
+        } else if is_trunk {
+            "*"
+        } else {
+            "o"
+        };
+        let bm_badge = match bookmarks_by_oid.get(&hex) {
+            Some(list) if !list.is_empty() => format!(" [{}]", list.join(",")),
+            _ => String::new(),
+        };
+        rows.push(format!(
+            "{glyph} {short_uid} {}{} {}",
+            &hex[..8.min(hex.len())],
+            bm_badge,
+            commit_subject(&commit.message)
+        ));
+        for parent in &commit.parents {
+            let phex = parent.to_hex();
+            if seen.insert(phex) {
+                queue.push_back(*parent);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(rows.len().saturating_mul(2));
+    for (idx, row) in rows.iter().enumerate() {
+        out.push(row.clone());
+        if idx + 1 < rows.len() {
+            out.push("|".to_string());
+        }
+    }
+    out
+}
+
+fn build_undo_candidates(
+    repo: &Repository,
+    kstore: &KineticStore,
+) -> CliResult<(Vec<tui::UndoCandidate>, Vec<String>)> {
+    let mut candidates = Vec::new();
+    let mut target_op_ids = Vec::new();
+    for step in 1..=MAX_UNDO_TUI_STEPS {
+        let Ok(preview) = kstore.journal().preview_undo(step) else {
+            break;
+        };
+        let (target_op, target_view) = kstore
+            .journal()
+            .load_at_op(&preview.target_op_id)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let refs_changed: Vec<String> = preview
+            .refs_changed
+            .iter()
+            .filter_map(|(rname, before, after)| {
+                format_ref_change(rname, before.as_ref(), after.as_ref())
+            })
+            .collect();
+        let heads_added: Vec<String> = preview
+            .heads_added
+            .iter()
+            .map(|h| format_head_summary(repo, h))
+            .collect();
+        let heads_removed: Vec<String> = preview
+            .heads_removed
+            .iter()
+            .map(|h| format_head_summary(repo, h))
+            .collect();
+        let smartlog_lines = render_view_smartlog_lines(repo, kstore, &target_view);
+        let command = if target_op.command.is_empty() {
+            "arks".to_string()
+        } else {
+            target_op.command.join(" ")
+        };
+        target_op_ids.push(target_op.op_id.clone());
+        candidates.push(tui::UndoCandidate {
+            step,
+            op_id_short: target_op.op_id[..12.min(target_op.op_id.len())].to_string(),
+            timestamp: tui::format_timestamp_utc(target_op.timestamp_ms),
+            command,
+            summary: target_op.description,
+            refs_changed,
+            heads_added,
+            heads_removed,
+            smartlog_lines,
+        });
+    }
+    Ok((candidates, target_op_ids))
+}
+
+pub fn cmd_undo(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks undo [<N>] [--preview] [-i|--interactive] [--json]\n\n\
+             Atomically undo the last N K-Journal operations (default: 1; also `arks kinetic undo`)."
+        );
+        return Ok(());
+    }
+    let mut steps: usize = 1;
+    let mut preview = false;
+    let mut interactive = false;
+    let mut json_out = false;
+
+    for a in args {
+        match a.as_str() {
+            "--preview" => preview = true,
+            "-i" | "--interactive" => interactive = true,
+            "--json" => json_out = true,
+            s if !s.starts_with('-') => {
+                steps = s
+                    .parse()
+                    .map_err(|_| CliError::Usage(format!("invalid undo step count `{s}`")))?;
+            }
+            _ => {}
+        }
+    }
+
+    if interactive && !preview {
+        tui::ensure_interactive_available(tui::TuiFlow::Undo, json_out)?;
+    }
+
+    if !preview {
+        colocated::preflight_mutation("undo")?;
+    }
+
+    let mut chosen_target_op_id: Option<String> = None;
+    if interactive && !preview {
+        // Strictly read-only pre-TUI inspection: never enable Kinetic or commit ops on cancel.
+        let ro_repo = crate::util::open_repo()?;
+        let Some(ro_kstore) = KineticStore::open_readonly(ro_repo.common_dir())
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        else {
+            return Err(CliError::Msg(
+                "Kinetic mode is not enabled in this repository; no operations available to undo"
+                    .into(),
+            ));
+        };
+        let (candidates, target_op_ids) = build_undo_candidates(&ro_repo, &ro_kstore)?;
+        drop(ro_kstore);
+        drop(ro_repo);
+        let Some(chosen_steps) = tui::run_undo_tui(&candidates, json_out)? else {
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "cancelled": true
+                    }))
+                    .map_err(|e| CliError::Msg(e.to_string()))?
+                );
+            } else {
+                println!("undo cancelled");
+            }
+            return Ok(());
+        };
+        steps = chosen_steps;
+        chosen_target_op_id = chosen_steps
+            .checked_sub(1)
+            .and_then(|idx| target_op_ids.get(idx).cloned());
+    }
+
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let (_, cur_view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let prev_wc = colocated::current_wc_oid_for_repo(&repo, &cur_view);
+
+    if preview {
+        let p = kstore
+            .journal()
+            .preview_undo(steps)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&p).map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!(
+                "Undo preview ({steps} step(s)): target op {} ({})",
+                &p.target_op_id[..12.min(p.target_op_id.len())],
+                p.target_description
+            );
+            println!("  refs changed:   {}", p.refs_changed.len());
+            println!("  heads added:    {}", p.heads_added.len());
+            println!("  heads removed:  {}", p.heads_removed.len());
+            for (rname, _, _) in &p.refs_changed {
+                println!("    ~ ref {rname}");
+            }
+            for h in &p.heads_added {
+                println!("    + head {}", &h[..8.min(h.len())]);
+            }
+            for h in &p.heads_removed {
+                println!("    - head {}", &h[..8.min(h.len())]);
+            }
+        }
+        return Ok(());
+    }
+
+    let target_op_id = match chosen_target_op_id {
+        Some(id) => id,
+        None => {
+            kstore
+                .journal()
+                .preview_undo(steps)
+                .map_err(|e| CliError::Msg(e.to_string()))?
+                .target_op_id
+        }
+    };
+
+    let heads_now = kstore.journal().head_op_ids().unwrap_or_default();
+    let mut is_lane_op = false;
+    if let Some(tip_id) = heads_now.last()
+        && let Ok(mut cur) = kstore.journal().load_op(tip_id)
+    {
+        let mut earliest_undone = cur.op_id.clone();
+        let mut walk_ok = true;
+        for _ in 0..steps {
+            earliest_undone = cur.op_id.clone();
+            if let Some(pid) = cur.parent_ops.first().cloned()
+                && let Ok(parent) = kstore.journal().load_op(&pid)
+            {
+                cur = parent;
+            } else {
+                walk_ok = false;
+                break;
+            }
+        }
+        if walk_ok
+            && (arks_kinetic::load_lane_op_snapshot(repo.common_dir(), &earliest_undone)
+                .ok()
+                .flatten()
+                .is_some()
+                || arks_kinetic::load_lane_op_snapshot(repo.common_dir(), &target_op_id)
+                    .ok()
+                    .flatten()
+                    .is_some())
+        {
+            is_lane_op = true;
+        }
+    }
+
+    if is_lane_op && let Ok(wt) = crate::util::work_tree(&repo) {
+        let outcome =
+            arks_kinetic::undo_lane_op(&mut repo, &kstore, &wt, steps, &default_actor(), &ws_id)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "steps": steps,
+                    "op_id": outcome.undo_op_id,
+                    "target_op_id": outcome.restored_target_op_id,
+                    "restored_lanes": outcome.restored_lanes,
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!(
+                "Undid {steps} lane operation(s) -> op {} (restored lanes: {})",
+                &outcome.undo_op_id[..12.min(outcome.undo_op_id.len())],
+                outcome.restored_lanes.join(", ")
+            );
+        }
+        return Ok(());
+    }
+
+    // Load and verify target view, sync Git refs/HEAD/index/worktree, record the exact
+    // colocated HEAD state, and commit the undo op atomically so the next command sees
+    // zero HEAD mismatch (preserving `arks undo` -> `arks redo`).
+    let (heads, _) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let (_, mut restored_view) = kstore
+        .journal()
+        .load_at_op(&target_op_id)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
+    colocated::record_colocated_head_in_view(&repo, &mut restored_view);
+    sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
+    let op = kstore
+        .journal()
+        .commit_op(
+            heads,
+            &restored_view,
+            default_actor(),
+            &ws_id,
+            vec!["arks".into(), "undo".into(), steps.to_string()],
+            format!(
+                "undo {steps} op(s) -> {}",
+                &target_op_id[..12.min(target_op_id.len())]
+            ),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "steps": steps,
+                "op_id": op.op_id,
+                "target_op_id": target_op_id,
+                "working_copy_oid": colocated::current_wc_oid_for_repo(&repo, &restored_view).map(|o| o.to_hex())
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Undid {steps} operation(s) -> op {}",
+            &op.op_id[..12.min(op.op_id.len())]
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_redo(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks redo [--json]\n\n\
+             Redo the most recent undo operation in the K-Journal (also `arks kinetic redo`)."
+        );
+        return Ok(());
+    }
+    colocated::preflight_mutation("redo")?;
+
+    let json_out = args.iter().any(|a| a == "--json");
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let (heads, cur_view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let prev_wc = colocated::current_wc_oid_for_repo(&repo, &cur_view);
+    let log = kstore
+        .journal()
+        .op_log(2)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let Some(latest) = log.first() else {
+        return Err(CliError::Msg("nothing to redo".into()));
+    };
+    if !latest.description.starts_with("undo") && !latest.command.iter().any(|a| a == "undo") {
+        return Err(CliError::Msg(
+            "latest operation is not an `undo`; use `arks op restore <op>` instead".into(),
+        ));
+    }
+    let p = kstore
+        .journal()
+        .preview_undo(1)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let (_, mut restored_view) = kstore
+        .journal()
+        .load_at_op(&p.target_op_id)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
+    colocated::record_colocated_head_in_view(&repo, &mut restored_view);
+    sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
+    let op = kstore
+        .journal()
+        .commit_op(
+            heads,
+            &restored_view,
+            default_actor(),
+            &ws_id,
+            vec!["arks".into(), "redo".into()],
+            format!(
+                "redo -> {}",
+                &p.target_op_id[..12.min(p.target_op_id.len())]
+            ),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "op_id": op.op_id,
+                "working_copy_oid": colocated::current_wc_oid_for_repo(&repo, &restored_view).map(|o| o.to_hex())
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Redid operation -> op {}",
+            &op.op_id[..12.min(op.op_id.len())]
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_op(args: &[String]) -> CliResult<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        println!("{OP_HELP}");
+        return Ok(());
+    };
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!("{OP_HELP}");
+        return Ok(());
+    }
+    let rest = &args[1..];
+    match sub {
+        "log" => cmd_op_log(rest),
+        "restore" => cmd_op_restore(rest),
+        "revert" => cmd_op_revert(rest),
+        other => Err(CliError::Usage(format!(
+            "unknown `arks op` subcommand `{other}` (expected log|restore|revert)"
+        ))),
+    }
+}
+
+fn cmd_op_log(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks op log [-n|--limit <N>] [--json]");
+        return Ok(());
+    }
+    let mut limit: usize = 30;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-n" | "--limit" if i + 1 < args.len() => {
+                limit = args[i + 1]
+                    .parse()
+                    .map_err(|_| CliError::Usage("invalid -n limit".into()))?;
+                i += 2;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let Some((_repo, kstore, _)) = open_kinetic_if_enabled(false)? else {
+        return emit_kinetic_disabled_notice("op log", json_out);
+    };
+    let ops = kstore
+        .journal()
+        .op_log(limit)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ops).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+        return Ok(());
+    }
+    if ops.is_empty() {
+        println!("(no operations recorded yet)");
+        return Ok(());
+    }
+    for (idx, op) in ops.iter().enumerate() {
+        let marker = if idx == 0 { "@" } else { "○" };
+        println!(
+            "{marker} {} [{}@{}] {}",
+            &op.op_id[..12.min(op.op_id.len())],
+            op.actor,
+            op.workspace_id,
+            op.description
+        );
+    }
+    Ok(())
+}
+
+fn cmd_op_restore(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks op restore <op-id-prefix> [--json]");
+        return Ok(());
+    }
+    colocated::preflight_mutation("op restore")?;
+
+    let json_out = args.iter().any(|a| a == "--json");
+    let Some(target) = args.iter().find(|a| !a.starts_with('-')) else {
+        return Err(CliError::Usage(
+            "usage: arks op restore <op-id-prefix> [--json]".into(),
+        ));
+    };
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let (heads, cur_view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let prev_wc = colocated::current_wc_oid_for_repo(&repo, &cur_view);
+
+    let (target_op, mut restored_view) = kstore
+        .journal()
+        .load_at_op(target)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
+    colocated::record_colocated_head_in_view(&repo, &mut restored_view);
+    sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
+    let op = kstore
+        .journal()
+        .commit_op(
+            heads,
+            &restored_view,
+            default_actor(),
+            &ws_id,
+            vec![
+                "arks".into(),
+                "op".into(),
+                "restore".into(),
+                target_op.op_id.clone(),
+            ],
+            format!(
+                "restore op {}",
+                &target_op.op_id[..12.min(target_op.op_id.len())]
+            ),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "restored_target": target,
+                "op_id": op.op_id,
+                "working_copy_oid": colocated::current_wc_oid_for_repo(&repo, &restored_view).map(|o| o.to_hex())
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Restored repository to op {} -> new op {}",
+            target,
+            &op.op_id[..12.min(op.op_id.len())]
+        );
+    }
+    Ok(())
+}
+
+fn cmd_op_revert(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks op revert <op-id-prefix> [--json]");
+        return Ok(());
+    }
+    colocated::preflight_mutation("op revert")?;
+
+    let json_out = args.iter().any(|a| a == "--json");
+    let Some(target) = args.iter().find(|a| !a.starts_with('-')) else {
+        return Err(CliError::Usage(
+            "usage: arks op revert <op-id-prefix> [--json]".into(),
+        ));
+    };
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let (heads, cur_view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let prev_wc = colocated::current_wc_oid_for_repo(&repo, &cur_view);
+
+    let (target_op, target_view) = kstore
+        .journal()
+        .load_at_op(target)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let parent_view = match target_op.parent_ops.first() {
+        Some(pid) => {
+            kstore
+                .journal()
+                .load_at_op(pid)
+                .map_err(|e| CliError::Msg(e.to_string()))?
+                .1
+        }
+        None => arks_kinetic::RepoView::default(),
+    };
+    let mut reverted_view =
+        arks_kinetic::RepoView::merge_three_way(&target_view, &cur_view, &parent_view);
+    sync_git_refs_and_worktree(&mut repo, &reverted_view, prev_wc.as_ref())?;
+    colocated::record_colocated_head_in_view(&repo, &mut reverted_view);
+    sync_unmanaged_refs_in_view(&repo, &mut reverted_view)?;
+    let op = kstore
+        .journal()
+        .commit_op(
+            heads,
+            &reverted_view,
+            default_actor(),
+            &ws_id,
+            vec![
+                "arks".into(),
+                "op".into(),
+                "revert".into(),
+                target_op.op_id.clone(),
+            ],
+            format!(
+                "revert op {}",
+                &target_op.op_id[..12.min(target_op.op_id.len())]
+            ),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "reverted_target": target,
+                "op_id": op.op_id,
+                "working_copy_oid": colocated::current_wc_oid_for_repo(&repo, &reverted_view).map(|o| o.to_hex())
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Reverted op {} -> new op {}",
+            target,
+            &op.op_id[..12.min(op.op_id.len())]
+        );
+    }
+    Ok(())
+}
+
+fn verify_view_objects_exist(
+    repo: &arks_repo::Repository,
+    target_view: &arks_kinetic::RepoView,
+) -> CliResult<()> {
+    for (ref_name, state) in &target_view.refs {
+        if !(ref_name.starts_with("refs/heads/") || ref_name.starts_with("refs/tags/")) {
+            continue;
+        }
+        if let arks_kinetic::RefState::Resolved(hex) = state {
+            let oid = Oid::from_hex(hex).map_err(|e| {
+                CliError::Msg(format!(
+                    "cannot restore ref `{ref_name}`: invalid OID `{hex}` ({e})"
+                ))
+            })?;
+            if repo.get_object(&oid).is_err() {
+                return Err(CliError::Msg(format!(
+                    "cannot restore ref `{ref_name}`: object `{hex}` is missing from the Git object store (it may have been garbage-collected)"
+                )));
+            }
+        }
+    }
+    if let Some(ref h_hex) = target_view.head_oid {
+        let oid = Oid::from_hex(h_hex).map_err(|e| {
+            CliError::Msg(format!("cannot restore HEAD: invalid OID `{h_hex}` ({e})"))
+        })?;
+        if repo.get_object(&oid).is_err() {
+            return Err(CliError::Msg(format!(
+                "cannot restore HEAD: object `{h_hex}` is missing from the Git object store (it may have been garbage-collected)"
+            )));
+        }
+    }
+    if let Some(wc_oid) = colocated::current_wc_oid_for_repo(repo, target_view)
+        && repo.get_object(&wc_oid).is_err()
+    {
+        return Err(CliError::Msg(format!(
+            "cannot restore working copy `@`: object `{}` is missing from the Git object store (it may have been garbage-collected)",
+            wc_oid.to_hex()
+        )));
+    }
+    Ok(())
+}
+
+fn sync_git_refs_and_worktree(
+    repo: &mut arks_repo::Repository,
+    target_view: &arks_kinetic::RepoView,
+    prev_wc: Option<&Oid>,
+) -> CliResult<()> {
+    verify_view_objects_exist(repo, target_view)?;
+
+    for (ref_name, state) in &target_view.refs {
+        if !(ref_name.starts_with("refs/heads/") || ref_name.starts_with("refs/tags/")) {
+            continue;
+        }
+        if let arks_kinetic::RefState::Resolved(hex) = state {
+            let oid = Oid::from_hex(hex)?;
+            repo.refs_mut().update(ref_name, &oid, None)?;
+        }
+    }
+
+    // Delete local branches and tags created after the restored operation.
+    let live_refs = repo.refs().list_refs("refs/")?;
+    for (live_name, _) in live_refs {
+        if !(live_name.starts_with("refs/heads/") || live_name.starts_with("refs/tags/")) {
+            continue;
+        }
+        if !target_view.refs.contains_key(&live_name) {
+            crate::cmd::remote_local::delete_ref_any(repo, &live_name)?;
+        }
+    }
+
+    let new_wc = colocated::current_wc_oid_for_repo(repo, target_view);
+
+    // Restore HEAD (symbolic if it agrees with working copy, else detached).
+    if let Some(ref head_ref) = target_view.head_ref {
+        let branch_oid = repo.refs().resolve(head_ref).ok();
+        if branch_oid.is_some() && (new_wc.is_none() || branch_oid == new_wc) {
+            repo.refs_mut().set_symbolic("HEAD", head_ref)?;
+        } else if let Some(wc) = new_wc {
+            repo.refs_mut().update("HEAD", &wc, None)?;
+        } else if let Some(ref h_hex) = target_view.head_oid {
+            let h_oid = Oid::from_hex(h_hex)?;
+            repo.refs_mut().update("HEAD", &h_oid, None)?;
+        }
+    } else if let Some(wc) = new_wc {
+        repo.refs_mut().update("HEAD", &wc, None)?;
+    } else if let Some(ref h_hex) = target_view.head_oid {
+        let h_oid = Oid::from_hex(h_hex)?;
+        repo.refs_mut().update("HEAD", &h_oid, None)?;
+    }
+
+    let mat_oid = new_wc.or_else(|| repo.head_oid().ok());
+    if let Some(oid) = mat_oid {
+        materialize_commit_to_worktree(repo, &oid, prev_wc)?;
+        colocated::sync_index_to_tree(repo, &oid)?;
+    }
+    Ok(())
+}
+
+/// Synchronize refs not rewritten by `sync_git_refs_and_worktree` (such as `refs/remotes/*`)
+/// with the live Git ref store so the next command's `reconcile_external_git` does not append
+/// a spurious reconcile op immediately after `undo`/`redo`/`op restore`/`op revert`.
+fn sync_unmanaged_refs_in_view(
+    repo: &arks_repo::Repository,
+    view: &mut arks_kinetic::RepoView,
+) -> CliResult<()> {
+    view.refs
+        .retain(|k, _| k.starts_with("refs/heads/") || k.starts_with("refs/tags/"));
+    for (name, oid) in repo.refs().list_refs("refs/")? {
+        if name.starts_with("refs/heads/")
+            || name.starts_with("refs/tags/")
+            || name.starts_with("refs/arks/")
+            || name.starts_with("refs/notes/arks/")
+            || name == "refs/stash"
+        {
+            continue;
+        }
+        view.refs
+            .insert(name, arks_kinetic::RefState::resolved(oid.to_hex()));
+    }
+    Ok(())
+}

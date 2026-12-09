@@ -1,0 +1,116 @@
+{
+  "gate": "G55-G60",
+  "program": "arks v2.0 Kinetic Engine Completeness & Integrity R&D Verification",
+  "status": "PASS",
+  "in_docker": true,
+  "started_at": "2026-11-30T21:00:13Z",
+  "finished_at": "2026-11-30T21:09:11Z",
+  "git_version": "git version 2.39.5",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "head_sha": "c63916a",
+  "workspace_version": "1.3.0",
+  "release_scheduled": false,
+  "gates": {
+    "G55": {
+      "status": "PASS",
+      "scope": "Storage durability, crash-consistency & pin/epoch-safe K-Journal GC",
+      "tests_passed": 90,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "log_file": "g55-durability.log"
+    },
+    "G56": {
+      "status": "PASS",
+      "scope": "DirstateV2 racy-git elimination, full stat identity & special entries",
+      "tests_passed": 4,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "log_file": "g56-dirstate.log"
+    },
+    "G57": {
+      "status": "PASS",
+      "scope": "K-Merge algebraic completeness, rename/copy detection & 10k property fuzz",
+      "tests_passed": 5,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "log_file": "g57-kmerge.log"
+    },
+    "G58": {
+      "status": "PASS",
+      "scope": "K-DAG & arks-revset differential equivalence, 0-FN Bloom & 100k scale",
+      "tests_passed": 32,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "log_file": "g58-kdag-revset.log"
+    },
+    "G59": {
+      "status": "PASS",
+      "scope": "arks-vfs complete POSIX FUSE v7 protocol, dynamic OS watchers & --features vfs build",
+      "tests_passed": 13,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "log_file": "g59-vfs.log"
+    },
+    "G60": {
+      "status": "PASS",
+      "scope": "Long-horizon mixed Git <-> Kinetic <-> Notes <-> Serve state-machine chaos oracle",
+      "tests_passed": 2,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "log_file": "g60-chaos-oracle.log"
+    }
+  },
+  "g40_cleanroom_ip": {
+    "status": "PASS",
+    "packages": 161,
+    "ws_members": 21,
+    "rs_scanned": 453,
+    "violations": 0,
+    "log_file": "g40-check.json"
+  },
+  "prod_hygiene": {
+    "status": "PASS",
+    "files_scanned": 61,
+    "unwrap_todo_hits": 0,
+    "hangul_hits": 0,
+    "log_file": "prod-hygiene-audit.txt"
+  },
+  "osv_audit": {
+    "status": "PASS",
+    "mode": "live",
+    "packages_audited": 140,
+    "vulns_found": 0,
+    "log_file": "osv-audit.json"
+  },
+  "non_regression": {
+    "status": "PASS",
+    "v1_x_and_v2_0_tests_passed": 44,
+    "v1_regressions": 0,
+    "public_surface_drift_strict": "PASS",
+    "log_file": "non-regression.log"
+  },
+  "totals": {
+    "g55_g60_tests_passed": 146,
+    "non_regression_tests_passed": 44,
+    "total_cleanroom_tests_passed": 190,
+    "total_failed": 0
+  },
+  "dev_fuse_kernel_mount_available": false,
+  "honesty_notes": [
+    "Ongoing non-release R&D verification track on dedicated integration branch v2.0 (release_scheduled: false); passing G55-G60 certifies Kinetic engine completeness and integrity but does not authorize release promotion, tagging, or registry publishing.",
+    "main and v1.0 remain strictly untouched; Cargo.toml workspace version remains frozen at 1.3.0 pending explicit Level A2 owner promotion and release sign-off.",
+    "Host-gated /dev/fuse kernel mount boundary observed honestly (dev_fuse_kernel_mount_available: false); pure-Rust 19-opcode POSIX FUSE v7 frame dispatch, VirtualTreeFs projection, dynamic OS watcher stress, and optional --features vfs workspace compilation verified cleanly while live kernel FUSE mounts remain host-privileged."
+  ],
+  "stress_cgroup_container": {
+    "image": "arks-stress:latest",
+    "memory_limit": "1g",
+    "cpus": "2",
+    "suites": [
+      "g58_kdag_oracle_and_scale",
+      "g55_crash_and_corruption_integrity",
+      "g60_kinetic_state_machine_chaos_oracle"
+    ],
+    "status": "PASS",
+    "log_file": "stress-cgroup.log"
+  }
+}

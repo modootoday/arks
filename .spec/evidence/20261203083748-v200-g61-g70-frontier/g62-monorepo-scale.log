@@ -1,0 +1,139 @@
+   Compiling arks-object v1.3.0 (/workspace/crates/arks-object)
+   Compiling arks-pack v1.3.0 (/workspace/crates/arks-pack)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.51s
+     Running unittests src/lib.rs (/target/debug/deps/arks_pack-e7ee656823ee6aeb)
+
+running 48 tests
+test bitmap::tests::ewah_rejects_malformed_and_oom_attack ... ok
+test bitmap::tests::ewah_roundtrip_runs_literals_and_word_aligned_lengths ... ok
+test bitmap::tests::pack_bitmap_xor_chain_resolution_and_failure_guards ... ok
+test bitmap::tests::rev_index_roundtrip_sha1_and_sha256 ... ok
+test bitmap::tests::bitmap_index_single_pack_and_midx_sha1_and_sha256 ... ok
+test bundle::tests::refuse_non_v2 ... ok
+test bundle::tests::roundtrip_empty_pack ... ok
+test delta::create_tests::delta_round_trips ... ok
+test delta::create_tests::miri_ub_and_delta_slice_bounds_exhaustive ... ok
+test delta::create_tests::delta_index_reuses_across_multiple_targets ... ok
+test delta::tests::copy_and_insert_hello ... ok
+test delta::tests::copy_size_zero_means_64k ... ok
+test delta::tests::omitted_middle_offset_byte_keeps_place ... ok
+test delta::tests::read_copy_all_bit_positions_and_truncation_guards ... ok
+test delta::tests::refuse_base_size_mismatch_and_short_result ... ok
+test delta::tests::refuse_reserved_opcode ... ok
+test midx::tests::detects_out_of_range_loff_index ... ok
+test midx::tests::detects_unsorted_oidl_in_verify ... ok
+test midx::tests::rejects_corrupt_checksum_and_truncated_header ... ok
+test midx::tests::rejects_duplicate_chunk_ids ... ok
+test midx::tests::rejects_non_monotonic_fanout ... ok
+test midx::tests::sha1_midx_full_roundtrip_with_loff_ridx_and_prefix ... ok
+test midx::tests::sha256_midx_roundtrip ... ok
+test name_hash::tests::v1_exact_parity_and_incremental_consistency ... ok
+test name_hash::tests::v2_same_dir_locality_and_incremental_parity ... ok
+test name_hash::tests::v2_separates_same_basename_in_different_dirs ... ok
+test midx::tests::rejects_incremental_midx_chains_fail_closed ... ok
+test name_hash::tests::version_roundtrip_and_default ... ok
+test pack::entry::tests::inflate_stops_at_zlib_end ... ok
+test pack::entry::tests::ofs_offset_roundtrip ... ok
+test pack::entry::tests::refuse_type_zero_and_five ... ok
+test pack::entry::tests::type_size_roundtrip_widths ... ok
+test pack::reader::tests::depth1_cached_base_ofs_delta_fast_path_and_reentrant_fallback ... ok
+test pack::encode::tests::write_undeltified_streaming_matches_in_memory_encoder ... ok
+test tests::crc32_matches_zlib_check_value ... ok
+test tests::duplicate_oid_is_refused_on_encode ... ok
+test tests::idx_fanout_and_lookup ... ok
+test tests::idx_fanout_mismatch_and_unsorted_names ... ok
+test tests::pack_index_view_lookup_and_prefix_search ... ok
+test tests::pack_reader_resolves_ofs_ref_external_deltas_and_large_streaming_blobs ... ok
+test tests::refuse_invalid_magic_version_and_type ... ok
+test tests::resolve_ofs_and_ref_deltas ... ok
+test tests::roundtrip_undeltified_pack_and_idx ... ok
+test tests::undeltified_sha256_width_roundtrip ... ok
+test writer::tests::streaming_count_mismatch_and_invalid_inputs_fail_closed ... ok
+test pack::reuse::tests::file_scanner_matches_slice_scanner_and_populates_base_idx ... ok
+test writer::tests::streaming_matches_pack_writer_byte_for_byte_sha1_and_sha256 ... ok
+test writer::tests::streaming_finish_patching_count_matches_pack_writer_across_chunks ... ok
+
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+   Compiling arks-index v1.3.0 (/workspace/crates/arks-index)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.65s
+     Running unittests src/lib.rs (/target/debug/deps/arks_index-1382eafa91e02935)
+
+running 28 tests
+test cache_tree::tests::refuses_truncated_payload ... ok
+test cache_tree::tests::roundtrip_nested_and_invalidated_subtrees ... ok
+test cache_tree::tests::roundtrip_sha256_cache_tree ... ok
+test extension::tests::entry_dependent_extensions_are_dropped ... ok
+test tests::tests::checksum_mismatch ... ok
+test tests::tests::collapse_to_sparse_nested_cones_and_lossless_roundtrip ... ok
+test tests::tests::collapse_to_sparse_reuses_nested_sparse_dir_and_uses_git_tree_order ... ok
+test tests::tests::expand_sparse_recursive_and_noop_on_non_sparse ... ok
+test tests::tests::invalid_sparse_dir_entries_fail_closed ... ok
+test tests::tests::ce_namemask_extended_entry_byte_layout_and_long_paths ... ok
+test tests::tests::memcmp_path_order ... ok
+test tests::tests::path_nul_rejected_on_write ... ok
+test tests::tests::read_rejects_corrupt_sparse_dir_entry ... ok
+test tests::tests::rewrite_drops_stale_cache_tree_keeps_reuc ... ok
+test tests::tests::roundtrip_empty_v2 ... ok
+test tests::tests::link_split_index_extension_remains_refused ... ok
+test tests::tests::roundtrip_single_and_multi_sorted ... ok
+test tests::tests::roundtrip_v4_prefix_compression ... ok
+test tests::tests::sdir_nonzero_payload_is_fail_closed ... ok
+test tests::tests::stage_bits_roundtrip ... ok
+test tests::tests::sdir_roundtrip_sha1_and_sha256_and_extension_order ... ok
+test tests::tests::truncated_and_bad_signature ... ok
+test tests::tests::unsorted_write_rejected ... ok
+test tests::tests::unsupported_version ... ok
+test tests::tests::visit_paths_v2_v3_returns_none_on_sparse_index ... ok
+test tests::tests::write_path_refuses_existing_lock ... ok
+test tests::tests::write_path_uses_lock ... ok
+test tests::tests::stock_git_advisory_roundtrip ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Compiling arks-pack v1.3.0 (/workspace/crates/arks-pack)
+   Compiling arks-store v1.3.0 (/workspace/crates/arks-store)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.26s
+     Running unittests src/lib.rs (/target/debug/deps/arks_store-eb25e16803f5e78d)
+
+running 24 tests
+test compat_format::tests::compat_object_map_rejects_conflicting_remapping_and_wrong_kinds ... ok
+test compat_format::tests::index_blob_compat_pair_detects_tampered_existing_entry ... ok
+test compat_format::tests::open_or_empty_rejects_corrupt_header_and_malformed_lines ... ok
+test compat_format::tests::validate_compat_object_format_accepts_distinct_and_none ... ok
+test compat_format::tests::validate_compat_object_format_rejects_identical_and_unknown ... ok
+test compat_format::tests::compat_object_map_atomic_roundtrip_and_sorted_format ... ok
+test facade_tests::filesystem_backend_via_trait ... ok
+test facade_tests::memory_backend_via_trait ... ok
+test fs::tests::alternates_supply_missing_objects ... ok
+test facade_tests::memory_and_filesystem_sha256_roundtrip ... ok
+test fs::tests::empty_and_hello_known_oids ... ok
+test fs::tests::corrupt_midx_fails_closed_and_falls_back_to_idx_v2 ... ok
+test fs::tests::exists_false_and_get_not_found_for_missing ... ok
+test fs::tests::ingest_pack_roundtrip_without_loose ... ok
+test fs::tests::find_oid_prefix_packed_loose_and_bucket_invalidation ... ok
+test fs::tests::midx_lookup_resolves_objects_across_multiple_packs ... ok
+test fs::tests::midx_finds_newly_added_uncovered_pack_for_race_safety ... ok
+test fs::tests::put_get_roundtrip ... ok
+test fs::tests::put_is_idempotent_oid ... ok
+test memory::tests::empty_blob_known_oid ... ok
+test memory::tests::exists_false_for_missing ... ok
+test memory::tests::put_get_roundtrip ... ok
+test memory::tests::put_is_idempotent_oid ... ok
+test fs::tests::walk_first_parent_n_matches_step_by_step_across_midx_packs_and_loose ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Compiling arks v1.3.0 (/workspace/crates/arks)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.77s
+     Running tests/g62_monorepo_core_scale.rs (/target/debug/deps/g62_monorepo_core_scale-3ea78779dfdcc719)
+
+running 5 tests
+test g62_midx_and_bitmap_stock_git_interchange_and_corrupt_fallback ... ok
+test g62_sdir_sparse_index_bidirectional_stock_git_roundtrip ... ok
+test g62_sha256_sdir_midx_and_streaming_pack_interop ... ok
+test g62_deep_blame_and_show_parity_with_stock_git ... ok
+test g62_streaming_pack_and_name_hash_v2_stock_git_verify ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.51s
+

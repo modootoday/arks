@@ -268,7 +268,7 @@ impl<'r> Content<'r> {
         map.get(rel).copied()
     }
 
-    fn worktree_bytes(&self, p: &Path, side_path: &str, mode: u32) -> Vec<u8> {
+    fn worktree_bytes(&self, p: &Path, mode: u32, fallback_path: &str) -> Vec<u8> {
         if mode == MODE_LINK {
             if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
                 return crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default();
@@ -286,7 +286,7 @@ impl<'r> Content<'r> {
             return raw;
         };
         let rel_owned = relative_work_path(p, &work);
-        let rel = rel_owned.as_deref().unwrap_or(side_path);
+        let rel = rel_owned.as_deref().unwrap_or(fallback_path);
         let entry_oid = self.index_oid_for(rel);
         eol_cfg
             .normalize_checkin_for_entry(self.repo, &work, rel, entry_oid.as_ref(), &raw)
@@ -326,7 +326,7 @@ impl<'r> Content<'r> {
             return Ok(Rc::clone(v));
         }
         let v = match (&s.work, &s.oid) {
-            (Some(p), _) => self.worktree_bytes(p, &s.path, s.mode),
+            (Some(p), _) => self.worktree_bytes(p, s.mode, &s.path),
             (None, Some(o)) => {
                 if s.mode == MODE_GITLINK {
                     Vec::new()
@@ -849,10 +849,10 @@ pub fn pickaxe_hit(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<bool
                         Some(bl[bi - 1])
                     }
                 };
-                if let Some(l) = line {
-                    if re.is_match(l.strip_suffix(b"\n").unwrap_or(l)) {
-                        return Ok(true);
-                    }
+                if let Some(l) = line
+                    && re.is_match(l.strip_suffix(b"\n").unwrap_or(l))
+                {
+                    return Ok(true);
                 }
             }
             Ok(false)

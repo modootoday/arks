@@ -1,0 +1,84 @@
+ Downloading crates ...
+  Downloaded aead v0.5.2
+  Downloaded x25519-dalek v3.0.0
+  Downloaded num-traits v0.2.19
+  Downloaded time-core v0.1.9
+  Downloaded inout v0.1.4
+  Downloaded kem v0.3.0
+  Downloaded opaque-debug v0.3.1
+  Downloaded num-conv v0.2.2
+  Downloaded sponge-cursor v0.1.0
+  Downloaded powerfmt v0.2.1
+  Downloaded crypto_secretbox v0.1.1
+  Downloaded salsa20 v0.10.2
+  Downloaded universal-hash v0.5.1
+  Downloaded deranged v0.5.9
+  Downloaded pem v3.0.6
+  Downloaded chacha20 v0.9.1
+  Downloaded sqlite v0.37.4
+  Downloaded cipher v0.4.4
+  Downloaded keccak v0.2.2
+  Downloaded rand_core v0.10.1
+  Downloaded pkg-config v0.3.34
+  Downloaded poly1305 v0.8.0
+  Downloaded module-lattice v0.2.4
+  Downloaded cmov v0.5.4
+  Downloaded yasna v0.5.2
+  Downloaded autocfg v1.5.1
+  Downloaded ctutils v0.4.8
+  Downloaded sqlite3-sys v0.18.2
+  Downloaded blake2 v0.10.6
+  Downloaded ml-kem v0.3.4
+  Downloaded rcgen v0.13.2
+  Downloaded sha3 v0.12.0
+  Downloaded time v0.3.55
+  Downloaded shake v0.1.0
+  Downloaded sqlite3-src v0.7.2
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.70s
+     Running tests/cli_ux_governance.rs (/cargo-target/debug/deps/cli_ux_governance-9dc7e0dcd59d72e5)
+
+running 7 tests
+test u1_u3_help_json_introspection_and_personality_filtering ... ok
+test u5_zero_leaked_internal_governance_tokens_across_cli_surfaces ... ok
+test u4_od1_readonly_kinetic_queries_never_mutate_classic_repo ... ok
+test u1_top_help_kinetic_help_and_all_subcommand_help_never_fallback_to_git_manpage ... ok
+test u4_completion_typos_shim_remove_and_doctor_kinetic_diagnostics ... ok
+test u2_u3_u6_unified_lease_and_git_personality_preservation ... ok
+test u2_u3_umbrella_forwarding_workspace_equivalence_and_100pct_json_symmetry ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.12s
+
+     Running tests/g43_kinetic_ux_and_personality.rs (/cargo-target/debug/deps/g43_kinetic_ux_and_personality-ed95066c7038e47a)
+
+running 3 tests
+test g43_strict_personality_isolation_git_and_gh_unaffected ... ok
+test g43_guarded_auto_snapshot_safety_gates_and_head_stabilization ... ok
+test g43_full_kflow_journey_absorb_amend_split_fold_compose_undo_at_op_and_leases ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.66s
+
+     Running tests/g67_colocate_worktree_and_stack_sync.rs (/cargo-target/debug/deps/g67_colocate_worktree_and_stack_sync-2a279c093e4c164a)
+
+running 7 tests
+test g67_envelope_extract_any_change_id_and_markdown_fences ... ok
+test g67_ws_spawn_colocate_rejects_non_materialized_tiers ... ok
+test g67_ws_validation_duplicate_dir_guards_and_symbolic_head_preserve ... ok
+test g67_stack_sync_all_landed_advances_head_and_preflight_guards ... ok
+test g67_stack_sync_dirty_worktree_recovers_pre_rewrite_baseline ... ok
+test g67_ws_spawn_colocate_linked_worktree_and_concurrent_commits ... ok
+test g67_stack_sync_change_id_and_patch_id_survival_oracle ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.48s
+
+     Running tests/kinetic_lanes_cli.rs (/cargo-target/debug/deps/kinetic_lanes_cli-591e82b102962d1d)
+
+running 6 tests
+test e2e_git_and_gh_personalities_reject_lane_and_bookmark ... ok
+test e2e_ws_spawn_cow_share_cache_and_traversal_rejection ... ok
+test e2e_worktree_ws_unification_and_classic_zero_sidecar_noop ... ok
+test e2e_arks_lane_env_and_lease_acquire_lane_auto_attribution ... ok
+test e2e_bookmark_create_amend_auto_advance_and_git_ref_sync ... ok
+test e2e_two_lane_disjoint_edits_independent_commits_undo_push_and_fsck ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.03s
+

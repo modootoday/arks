@@ -178,15 +178,15 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         Some((_, value, false)) => Some(value.unwrap_or("true").to_string()),
         None => None,
     };
-    if let Some(m) = &rebase_mode {
-        if !matches!(
+    if let Some(m) = &rebase_mode
+        && !matches!(
             m.as_str(),
             "true" | "false" | "merges" | "interactive" | "i" | "m"
-        ) {
-            return Err(CliError::fatal(format!(
-                "invalid value for '--rebase': '{m}'"
-            )));
-        }
+        )
+    {
+        return Err(CliError::fatal(format!(
+            "invalid value for '--rebase': '{m}'"
+        )));
     }
     let current = match repo.head_target()? {
         RefTarget::Symbolic(s) => s.strip_prefix("refs/heads/").map(String::from),
@@ -258,14 +258,14 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
             return Err(CliError::fatal("Cannot rebase onto multiple branches."));
         }
         let onto = heads[0].oid;
-        if let Some(h) = head {
-            if is_ancestor(&repo, &onto, &h)? {
-                println!(
-                    "Current branch {} is up to date.",
-                    current.as_deref().unwrap_or("HEAD")
-                );
-                return Ok(());
-            }
+        if let Some(h) = head
+            && is_ancestor(&repo, &onto, &h)?
+        {
+            println!(
+                "Current branch {} is up to date.",
+                current.as_deref().unwrap_or("HEAD")
+            );
+            return Ok(());
         }
         drop(repo);
         return crate::cmd::replay::rebase_onto(&onto.to_hex());
@@ -304,13 +304,13 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         let who = crate::cmd::shared::committer_signature()?;
         msg.push_str(&format!("\n\nSigned-off-by: {} <{}>", who.name, who.email));
     }
-    if let Some(mode) = p.value("cleanup") {
-        if !matches!(
+    if let Some(mode) = p.value("cleanup")
+        && !matches!(
             mode.as_str(),
             "strip" | "whitespace" | "verbatim" | "scissors" | "default"
-        ) {
-            return Err(CliError::fatal(format!("Invalid cleanup mode {mode}")));
-        }
+        )
+    {
+        return Err(CliError::fatal(format!("Invalid cleanup mode {mode}")));
     }
     let autostash = p
         .flag("autostash")
