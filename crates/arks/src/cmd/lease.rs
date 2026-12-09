@@ -34,6 +34,7 @@ Also reachable via `arks kinetic lease <subcommand>`.
 
 Intent lease subcommands (path-prefix, symbol, & ChangeUid, K-Journal epoch bound):
   acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--intent <text>] [--json]
+  renew   (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--json]
   check   [--path <prefix>]... [--symbol <file#kind:name>]... [--change <uid>] [--holder <name>] [--lease-endpoint <url>] [--lease-token <tok>] [--json]
   release (--path <prefix> | --symbol <file#kind:name> | --change <uid> | <resource_id>) [--holder <name>] [--json]
   list    [--intent-only | --resource-only] [--json]
@@ -93,6 +94,7 @@ pub fn cmd_lease_unified(args: &[String], intent_list_default: bool) -> CliResul
     let rest = &args[1..];
     match sub {
         "acquire" => intent_acquire(rest),
+        "renew" => intent_renew(rest),
         "check" => intent_check(rest),
         "grant" => lease_grant(rest),
         "inspect" => lease_inspect(rest),
@@ -100,7 +102,7 @@ pub fn cmd_lease_unified(args: &[String], intent_list_default: bool) -> CliResul
         "release" => unified_release(rest),
         "list" => unified_list(rest, intent_list_default),
         other => Err(CliError::Usage(format!(
-            "unknown `arks lease` subcommand `{other}` (expected acquire|check|grant|release|list|inspect|expire)"
+            "unknown `arks lease` subcommand `{other}` (expected acquire|renew|check|grant|release|list|inspect|expire)"
         ))),
     }
 }
@@ -814,6 +816,155 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
             .unwrap_or_default();
         println!(
             "Granted intent lease {} to {} (epoch={}{lane_suffix})",
+            rec.resource_id, rec.holder, rec.journal_epoch
+        );
+    }
+    Ok(())
+}
+
+fn intent_renew(args: &[String]) -> CliResult<()> {
+    if wants_help(args) {
+        println!(
+            "Usage: arks lease renew (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--json]"
+        );
+        return Ok(());
+    }
+    let mut path_arg: Option<String> = None;
+    let mut symbol_arg: Option<String> = None;
+    let mut change_arg: Option<String> = None;
+    let mut holder = default_actor();
+    let mut lane_arg: Option<String> = None;
+    let mut ttl_secs: u64 = DEFAULT_INTENT_TTL_SECS;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--path" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --path".into()))?;
+            path_arg = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--path=") {
+            path_arg = Some(val.to_string());
+            i += 1;
+        } else if a == "--symbol" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --symbol".into()))?;
+            symbol_arg = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--symbol=") {
+            symbol_arg = Some(val.to_string());
+            i += 1;
+        } else if a == "--change" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --change".into()))?;
+            change_arg = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--change=") {
+            change_arg = Some(val.to_string());
+            i += 1;
+        } else if a == "--holder" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --holder".into()))?;
+            holder = val.clone();
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--holder=") {
+            holder = val.to_string();
+            i += 1;
+        } else if a == "--lane" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage("missing value for --lane".into()))?;
+            lane_arg = Some(val.clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--lane=") {
+            lane_arg = Some(val.to_string());
+            i += 1;
+        } else if matches!(a, "--ttl" | "--ttl-secs") {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| CliError::Usage(format!("missing value for {a}")))?;
+            ttl_secs = val
+                .parse()
+                .map_err(|_| CliError::Usage("invalid --ttl seconds".into()))?;
+            i += 2;
+        } else if let Some(val) = a
+            .strip_prefix("--ttl=")
+            .or_else(|| a.strip_prefix("--ttl-secs="))
+        {
+            ttl_secs = val
+                .parse()
+                .map_err(|_| CliError::Usage("invalid --ttl seconds".into()))?;
+            i += 1;
+        } else if a == "--json" {
+            json_out = true;
+            i += 1;
+        } else if a.starts_with('-') {
+            return Err(CliError::Usage(format!("unsupported option: {a}")));
+        } else {
+            i += 1;
+        }
+    }
+
+    if let Some(ref lane) = lane_arg {
+        arks_kinetic::validate_lane_name(lane).map_err(|e| CliError::Usage(e.to_string()))?;
+    }
+
+    let selected = usize::from(path_arg.is_some())
+        + usize::from(symbol_arg.is_some())
+        + usize::from(change_arg.is_some());
+    if selected != 1 {
+        return Err(CliError::Usage(
+            "usage: arks lease renew (--path <prefix> | --symbol <file#kind:name> | --change <uid>) [--holder <name>] [--lane <name>] [--ttl <secs>] [--json]"
+                .into(),
+        ));
+    }
+
+    let repo = open_repo()?;
+    let mut store =
+        IntentLeaseStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let ttl = Duration::from_secs(ttl_secs);
+    let rec = if let Some(p) = path_arg {
+        store.renew_path(&p, &holder, lane_arg.clone(), ttl)
+    } else if let Some(sym) = symbol_arg {
+        store.renew_symbol(&sym, &holder, lane_arg.clone(), ttl)
+    } else if let Some(c) = change_arg {
+        store.renew_change(&c, &holder, lane_arg.clone(), ttl)
+    } else {
+        unreachable!()
+    }
+    .map_err(lease_err)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "kind": "intent",
+                "status": "renewed",
+                "resource_id": rec.resource_id,
+                "holder": rec.holder,
+                "workspace_id": rec.workspace_id,
+                "journal_epoch": rec.journal_epoch,
+                "expires_at_ms": rec.expires_at_ms,
+                "intent_summary": rec.intent_summary,
+                "lane": rec.lane
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        let lane_suffix = rec
+            .lane
+            .as_deref()
+            .map(|l| format!(", lane={l}"))
+            .unwrap_or_default();
+        println!(
+            "Renewed intent lease {} for {} (epoch={}{lane_suffix})",
             rec.resource_id, rec.holder, rec.journal_epoch
         );
     }

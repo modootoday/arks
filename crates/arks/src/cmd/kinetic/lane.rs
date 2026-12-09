@@ -150,6 +150,79 @@ pub fn is_lane_lease_required(repo: &Repository, work_tree: &Path) -> bool {
     false
 }
 
+/// Return `true` if `rec` covers repo-relative `rel_path` via `path:` or `symbol:`.
+pub fn lease_covers_path(rec: &arks_lease::IntentLeaseRecord, rel_path: &str) -> bool {
+    if let Some(prefix) = rec.path_prefix() {
+        let p = prefix.trim_matches('/');
+        p.is_empty() || rel_path == p || rel_path.starts_with(&format!("{p}/"))
+    } else if let Some(sym) = rec.symbol_ref() {
+        sym.path == rel_path
+    } else {
+        false
+    }
+}
+
+/// Return `true` if `rec` belongs to `lane_name`.
+pub fn lease_matches_lane(rec: &arks_lease::IntentLeaseRecord, lane_name: &str) -> bool {
+    if let Some(ref rec_lane) = rec.lane {
+        return rec_lane == lane_name;
+    }
+    if let Some(summary_lane) = rec
+        .intent_summary
+        .strip_prefix("lane:")
+        .and_then(|s| s.split_whitespace().next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return summary_lane == lane_name;
+    }
+    rec.holder == lane_name
+}
+
+/// Format the fenced lease refusal message when another active lease holds a path.
+pub fn format_lease_held_error(rec: &arks_lease::IntentLeaseRecord) -> String {
+    let lane_suffix = rec
+        .lane
+        .as_deref()
+        .map(|l| format!(", lane={l}"))
+        .unwrap_or_default();
+    format!(
+        "lease for {} is held by {} (epoch {}{lane_suffix})",
+        rec.resource_id, rec.holder, rec.journal_epoch
+    )
+}
+
+/// Under `[kinetic] require_lease = true`, verify that `lane_name` holds an active
+/// non-expired intent lease for every touched path in `touched_paths`.
+pub fn enforce_lane_lease_fencing(
+    repo: &Repository,
+    work_tree: &Path,
+    lane_name: &str,
+    touched_paths: &[String],
+) -> CliResult<()> {
+    if !is_lane_lease_required(repo, work_tree) {
+        return Ok(());
+    }
+    let active = IntentLeaseStore::open(repo.common_dir())
+        .map_err(|e| CliError::Msg(e.to_string()))?
+        .list_active();
+    for path in touched_paths {
+        let covering: Vec<&arks_lease::IntentLeaseRecord> = active
+            .iter()
+            .filter(|r| lease_covers_path(r, path))
+            .collect();
+        if let Some(other) = covering.iter().find(|r| !lease_matches_lane(r, lane_name)) {
+            return Err(CliError::Msg(format_lease_held_error(other)));
+        }
+        if !covering.iter().any(|r| lease_matches_lane(r, lane_name)) {
+            return Err(CliError::Msg(format!(
+                "require_lease denied: lane `{lane_name}` does not hold an active lease for `{path}` (acquire or renew via `arks lease acquire --path {path} --lane {lane_name}`)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Auto-attribute unassigned working-tree edits to `ARKS_LANE` and/or active
 /// lane-bound intent leases when Kinetic virtual lanes exist.
 pub fn auto_attribute_for_env_and_leases(
@@ -444,8 +517,51 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let _ = auto_attribute_for_env_and_leases(&mut repo, &kstore, &wt, None, &actor, &ws_id)?;
 
-    let report = lane_status(&mut repo, &wt, target_filter.as_deref())
+    let mut report = lane_status(&mut repo, &wt, target_filter.as_deref())
         .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let active_leases = IntentLeaseStore::open(repo.common_dir())
+        .map(|s| s.list_active())
+        .unwrap_or_default();
+    let require_lease = is_lane_lease_required(&repo, &wt);
+    for entry in &mut report.lanes {
+        if !entry.lane.is_applied_in(&ws_id) {
+            continue;
+        }
+        let mut pending_paths: BTreeSet<String> = entry.lane.owned_files.iter().cloned().collect();
+        for h in &entry.lane.owned_hunks {
+            pending_paths.insert(h.path.clone());
+        }
+        for path in pending_paths {
+            let covering: Vec<&arks_lease::IntentLeaseRecord> = active_leases
+                .iter()
+                .filter(|r| lease_covers_path(r, &path))
+                .collect();
+            if let Some(other) = covering
+                .iter()
+                .find(|r| !lease_matches_lane(r, &entry.lane.name))
+            {
+                let lane_suffix = other
+                    .lane
+                    .as_deref()
+                    .map(|l| format!(", lane={l}"))
+                    .unwrap_or_default();
+                entry.warnings.push(format!(
+                    "lane `{}` owns `{path}` while lease for {} is held by {} (epoch {}{lane_suffix})",
+                    entry.lane.name, other.resource_id, other.holder, other.journal_epoch
+                ));
+            } else if require_lease
+                && !covering
+                    .iter()
+                    .any(|r| lease_matches_lane(r, &entry.lane.name))
+            {
+                entry.warnings.push(format!(
+                    "lane `{}` owns `{path}` without an active lease (expired or missing)",
+                    entry.lane.name
+                ));
+            }
+        }
+    }
 
     if json_out {
         println!(
@@ -494,6 +610,9 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
                         h.base_start,
                         h.base_start + h.base_count.saturating_sub(1)
                     );
+                }
+                for w in &entry.warnings {
+                    println!("  warning: {w}");
                 }
             }
         }
@@ -957,6 +1076,9 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         preview_lane_commit_tree(&mut repo, &wt, &lane_name, include_all)
             .map_err(|e| CliError::Msg(e.to_string()))?
     };
+    if !amend_msg_only {
+        enforce_lane_lease_fencing(&repo, &wt, &lane_name, &preview_paths)?;
+    }
     let lane_paths_joined = preview_paths.join("\n");
     {
         let temp_idx =
