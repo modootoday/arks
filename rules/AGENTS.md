@@ -25,6 +25,10 @@
 - **Non-Negotiable Safety:**
   Never force-push `main`, `v1.0`, `v2.0`, or release branches, and never stage unrelated dirty paths owned by sibling sessions.
 
+- **Repository Workflow Policy (`.arks/policy.toml`) & Command Effects:**
+  - When `.arks/policy.toml` exists in the repository, follow its `[trunk]`, `[refs]`, and `[kinetic]` rules (`arks policy show --json` to inspect, `arks policy check --json -- <argv...>` to pre-check, `arks explain-effects --json -- <argv...>` or `arks help --json` to classify command effects). `arks agent skills show|install` automatically reflects the active policy.
+  - Multi-CLI plugin hooks (`hooks.json` for Antigravity `run_command`, `hooks/hooks.json` for Claude Code `Bash` via `${CLAUDE_PLUGIN_ROOT}`, `hooks/gemini-hooks.json` for Gemini CLI `run_shell_command` via `${GEMINI_EXTENSION_PATH}`, and Codex CLI shell matchers) resolve `scripts/arks-gap-hook.mjs` relative to the plugin install root and support optional fail-closed enforcement via `ARKS_HOOK_POLICY=enforce`.
+
 - **Native Forge Coverage & Gap Capture Infrastructure:**
   - `arks` natively implements `run` (`list`/`view`/`watch`/`rerun`/`cancel`/`delete`/`download`), `workflow` (`list`/`view`/`run`/`enable`/`disable`), `api`, `release`, `cache`, `variable`, and `secret` (verify with `arks help --json` or `arks <cmd> --help` before falling back to `gh`).
   - Annotate intentional stock-Git verification checks with `# arks-oracle` (or use `git fsck`) so the fail-open `arks-gap-tracker` hook excludes oracle checks from fallback logging.
