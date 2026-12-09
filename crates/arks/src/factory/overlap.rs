@@ -19,27 +19,54 @@ pub enum PeerMode {
 
 impl PeerMode {
     /// Parse overlap peer-selection flags (`--git-only`, `--forge-only`) and machine-output hints.
+    #[cfg(test)]
     pub fn from_args(args: &[String]) -> (Self, Vec<String>) {
+        Self::from_args_for_leaf("", args)
+    }
+
+    /// Same as [`Self::from_args`], also detecting combined short flags like `-sb` on `status`.
+    pub fn from_args_for_leaf(leaf: &str, args: &[String]) -> (Self, Vec<String>) {
         let mut mode = Self::Unified;
         let mut rest = Vec::with_capacity(args.len());
+        let mut after_dd = false;
         for a in args {
-            match a.as_str() {
-                "--git-only" => mode = Self::GitOnly,
-                "--forge-only" => mode = Self::ForgeOnly,
-                // Machine-readable Git output flags on overlap leaves MUST NOT emit
-                // human `=== Git (...) ===` / `=== Forge (...) ===` banners.
-                s if mode == Self::Unified
-                    && (s == "--porcelain"
-                        || s.starts_with("--porcelain=")
-                        || s == "--short"
-                        || s == "-s"
-                        || s == "-z") =>
-                {
-                    mode = Self::GitOnly;
-                    rest.push(a.clone());
-                }
-                _ => rest.push(a.clone()),
+            if a == "--" {
+                after_dd = true;
+                rest.push(a.clone());
+                continue;
             }
+            if !after_dd {
+                match a.as_str() {
+                    "--git-only" => {
+                        mode = Self::GitOnly;
+                        continue;
+                    }
+                    "--forge-only" => {
+                        mode = Self::ForgeOnly;
+                        continue;
+                    }
+                    // Machine-readable Git output flags on overlap leaves MUST NOT emit
+                    // human `=== Git (...) ===` / `=== Forge (...) ===` banners.
+                    s if mode == Self::Unified
+                        && (s == "--porcelain"
+                            || s.starts_with("--porcelain=")
+                            || s == "--short"
+                            || s == "-s"
+                            || s == "-z"
+                            || (leaf == "status"
+                                && s.starts_with('-')
+                                && !s.starts_with("--")
+                                && s.len() >= 2
+                                && s[1..].chars().any(|c| c == 's' || c == 'z'))) =>
+                    {
+                        mode = Self::GitOnly;
+                        rest.push(a.clone());
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            rest.push(a.clone());
         }
         (mode, rest)
     }
@@ -62,7 +89,7 @@ pub fn dispatch_overlap(personality: Personality, leaf: &str, args: &[String]) -
     let (mut mode, rest) = match personality {
         Personality::Git => (PeerMode::GitOnly, args.to_vec()),
         Personality::Gh => (PeerMode::ForgeOnly, args.to_vec()),
-        Personality::Arks => PeerMode::from_args(args),
+        Personality::Arks => PeerMode::from_args_for_leaf(leaf, args),
     };
     if leaf == "config"
         && matches!(mode, PeerMode::GitOnly | PeerMode::Unified)

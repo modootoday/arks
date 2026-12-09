@@ -144,6 +144,8 @@ pub struct DiffOptions {
     pub ita_invisible: bool,
     /// `--ws-error-highlight` covers context lines (`context` / `all`).
     pub ws_highlight_context: bool,
+    /// `--ignore-submodules=<when>` override when set explicitly.
+    pub ignore_submodules: Option<crate::cmd::submodule_state::IgnoreSubmodules>,
 }
 
 impl Default for DiffOptions {
@@ -208,6 +210,7 @@ impl Default for DiffOptions {
             output: None,
             ita_invisible: false,
             ws_highlight_context: false,
+            ignore_submodules: None,
         }
     }
 }
@@ -671,13 +674,12 @@ impl DiffOptions {
         } else if let Some(v) = a.long_opt("--relative") {
             self.relative = Some(v.unwrap_or_default());
         } else if let Some(v) = a.long_opt("--ignore-submodules") {
-            if let Some(v) = v
-                && !matches!(v.as_str(), "none" | "untracked" | "dirty" | "all")
-            {
-                return Err(CliError::fatal(format!(
-                    "bad --ignore-submodules argument: {v}"
-                )));
-            }
+            let mode_str = v.as_deref().unwrap_or("all");
+            let parsed = crate::cmd::submodule_state::IgnoreSubmodules::parse(mode_str)
+                .ok_or_else(|| {
+                    CliError::fatal(format!("bad --ignore-submodules argument: {mode_str}"))
+                })?;
+            self.ignore_submodules = Some(parsed);
         } else if let Some(v) = a.long_opt("--submodule") {
             if let Some(v) = v
                 && !matches!(v.as_str(), "short" | "log" | "diff")

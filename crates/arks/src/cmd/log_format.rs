@@ -393,6 +393,24 @@ pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> String 
         match n {
             '%' => out.push('%'),
             'n' => out.push('\n'),
+            'x' => {
+                let mut probe = chars.clone();
+                if let (Some(c1), Some(c2)) = (probe.next(), probe.next())
+                    && c1.is_ascii_hexdigit()
+                    && c2.is_ascii_hexdigit()
+                {
+                    chars.next();
+                    chars.next();
+                    let mut hex_pair = String::with_capacity(2);
+                    hex_pair.push(c1);
+                    hex_pair.push(c2);
+                    if let Ok(byte) = u8::from_str_radix(&hex_pair, 16) {
+                        out.push(byte as char);
+                    }
+                } else {
+                    out.push_str("%x");
+                }
+            }
             'H' => out.push_str(&hex),
             'h' => out.push_str(&ctx.short_hex(oid)),
             'T' => out.push_str(&c.tree.to_hex()),
@@ -787,6 +805,10 @@ mod tests {
         assert_eq!(
             expand("%h %s|%an <%ae>|%%|%x", &oid, &c),
             "0123456 subj line wrapped|A U Thor <author@example.com>|%|%x"
+        );
+        assert_eq!(
+            expand("%h%x09%an%x09%s|%xZ1", &oid, &c),
+            "0123456\tA U Thor\tsubj line wrapped|%xZ1"
         );
         assert_eq!(expand("%b", &oid, &c), "body text\n");
     }
