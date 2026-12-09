@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
-pub(super) struct IgnoreRule {
+pub(crate) struct IgnoreRule {
     /// Directory relative to worktree root where the `.gitignore` lives (`""` for root / info/exclude).
     pub(super) base_dir: String,
     pub(super) pattern: String,
@@ -14,7 +14,7 @@ pub(super) struct IgnoreRule {
     pub(super) anchored: bool,
 }
 
-pub(super) fn load_initial_ignore_rules(repo: &Repository, work_tree: &Path) -> Vec<IgnoreRule> {
+pub(crate) fn load_initial_ignore_rules(repo: &Repository, work_tree: &Path) -> Vec<IgnoreRule> {
     let mut rules = Vec::new();
     // Lowest precedence per gitignore(5): `core.excludesFile` (or XDG default).
     if let Some(excludes_path) = resolve_excludes_file_path(repo, work_tree) {
@@ -314,7 +314,7 @@ fn parse_git_config_value(src: &str) -> Option<String> {
     Some(out)
 }
 
-pub(super) fn append_ignore_file(path: &Path, base_dir: &str, out: &mut Vec<IgnoreRule>) {
+pub(crate) fn append_ignore_file(path: &Path, base_dir: &str, out: &mut Vec<IgnoreRule>) {
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
@@ -422,7 +422,7 @@ pub fn is_path_gitignored(
     false
 }
 
-pub(super) fn is_ignored_path(rel: &str, is_dir: bool, rules: &[IgnoreRule]) -> bool {
+pub(crate) fn is_ignored_path(rel: &str, is_dir: bool, rules: &[IgnoreRule]) -> bool {
     let mut ignored = false;
     for rule in rules {
         if rule.dir_only && !is_dir {

@@ -397,23 +397,15 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
             .map_err(|e| CliError::Msg(e.to_string()))?;
 
             // Register standard Git linked worktree metadata so stock `git`, `arks`, and IDEs
-            // operate natively inside the spawned workspace.
-            if let Some(ref prof) = profile {
-                colocated::register_linked_worktree_for_workspace_with_profile(
-                    &repo,
-                    &ws_id,
-                    &target_dir,
-                    &base_oid,
-                    Some(prof),
-                )?;
-            } else {
-                colocated::register_linked_worktree_for_workspace(
-                    &repo,
-                    &ws_id,
-                    &target_dir,
-                    &base_oid,
-                )?;
-            }
+            // operate natively inside the spawned workspace. Skip redundant SHA-1 verification
+            // against source files since `target_dir` was just materialized from `base_oid`.
+            colocated::register_fresh_linked_worktree_for_workspace_with_profile(
+                &repo,
+                &ws_id,
+                &target_dir,
+                &base_oid,
+                profile.as_ref(),
+            )?;
 
             if sub_mode != SubmoduleSpawnMode::None {
                 sub_outcome = ws_submodules::materialize_workspace_submodules(
@@ -428,8 +420,14 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
                 )?;
             }
 
-            // Initialize Merkle dirstate-v2 for fast O(changed) future scans!
-            if let Ok((ds, _)) = DirstateV2::build_full(&target_dir) {
+            // Pre-warm Merkle dirstate-v2 eagerly for small or narrow sparse-profile workspaces
+            // so an immediate `arks ws scan --dirty` stays O(changed). For large monorepo
+            // checkouts (> 512 files), defer full-tree SHA-256 hashing until the first `ws scan`
+            // or snapshot so `ws spawn` does not re-read every freshly materialized file.
+            const EAGER_DIRSTATE_MAX_FILES: usize = 512;
+            if written <= EAGER_DIRSTATE_MAX_FILES
+                && let Ok((ds, _)) = DirstateV2::build_full(&target_dir)
+            {
                 let _ = ds.save(repo.common_dir(), &ws_id);
             }
 
@@ -1420,5 +1418,19 @@ fn cmd_ws_unmount(args: &[String]) -> CliResult<()> {
 }
 
 fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
-    arks_vfs::clone_file_cow(src, dst).map(|_| ())
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REFLINK_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+    if REFLINK_UNSUPPORTED.load(Ordering::Relaxed)
+        && !fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return fs::copy(src, dst).map(|_| ());
+    }
+    let out = arks_vfs::clone_file_cow(src, dst)?;
+    if out.method == arks_vfs::CowMethod::StandardCopy
+        && !fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        REFLINK_UNSUPPORTED.store(true, Ordering::Relaxed);
+    }
+    Ok(())
 }

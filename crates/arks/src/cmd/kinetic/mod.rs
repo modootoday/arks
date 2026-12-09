@@ -473,18 +473,18 @@ fn load_dag_for_tips(
         match KineticDag::load(repo.common_dir()) {
             Ok(Some(mut loaded)) if loaded.verify_integrity().is_ok() => {
                 let added = loaded
-                    .update_incremental(repo, tips_vec, true)
+                    .update_incremental(repo, tips_vec, false)
                     .map_err(|e| CliError::Msg(e.to_string()))?;
                 (loaded, added > 0)
             }
             _ => {
-                let rebuilt = KineticDag::build_from_repo(repo, tips_vec)
+                let rebuilt = KineticDag::build_from_repo_with_bloom(repo, tips_vec, false)
                     .map_err(|e| CliError::Msg(e.to_string()))?;
                 (rebuilt, true)
             }
         }
     } else {
-        let built = KineticDag::build_from_repo(repo, tips_vec)
+        let built = KineticDag::build_from_repo_with_bloom(repo, tips_vec, false)
             .map_err(|e| CliError::Msg(e.to_string()))?;
         (built, true)
     };
