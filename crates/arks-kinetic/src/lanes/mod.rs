@@ -274,15 +274,35 @@ pub struct LaneUndoOutcome {
     pub restored_lanes: Vec<String>,
 }
 
+/// Callback to normalize/filter working-tree regular file bytes on checkin (`.gitattributes`
+/// EOL normalization, clean filters, `ident`, `working-tree-encoding`).
+pub type CheckinConvertFn<'a> = dyn Fn(
+        &arks_repo::Repository,
+        &std::path::Path,
+        &str,
+        Option<&arks_oid::Oid>,
+        &[u8],
+    ) -> Result<Vec<u8>, crate::error::KineticError>
+    + 'a;
+
+/// Callback to sign a commit object when `commit.gpgsign` is enabled.
+pub type CommitSignFn<'a> = dyn Fn(
+        &arks_repo::Repository,
+        &arks_object::Commit,
+    ) -> Result<Option<String>, crate::error::KineticError>
+    + 'a;
+
 pub use hunk::{
     apply_hunks_to_bytes, compute_hunk_hash, decompose_file_hunks, hunk_to_zero_based,
     hunks_overlap, parse_hunk_spec, project_hunks_onto_base,
 };
 pub use ops::{
-    absorb_into_lanes, apply_lane, assign_all_unassigned, assign_file, assign_hunk,
-    assign_hunk_spec, auto_attribute_unassigned, commit_lane, commit_lane_with_trailer,
-    create_lane, lane_status, list_lanes_filtered, preview_lane_commit_tree, repair_lanes,
-    unapply_lane, unassign, undo_lane_op,
+    absorb_into_lanes, apply_lane, assign_all_unassigned, assign_file, assign_file_with_converter,
+    assign_hunk, assign_hunk_spec, assign_hunk_spec_with_converter, auto_attribute_unassigned,
+    auto_attribute_unassigned_with_converter, commit_lane, commit_lane_with_hooks,
+    commit_lane_with_trailer, create_lane, lane_status, lane_status_with_converter,
+    list_lanes_filtered, preview_lane_commit_tree, preview_lane_commit_tree_with_converter,
+    repair_lanes, unapply_lane, unassign, undo_lane_op,
 };
 pub use store::{
     LaneLockGuard, acquire_lane_lock, delete_lane, lane_manifest_path, list_lanes, load_lane,
