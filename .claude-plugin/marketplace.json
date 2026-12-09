@@ -6,14 +6,14 @@
     "url": "https://github.com/modootoday"
   },
   "metadata": {
-    "version": "2.2.0"
+    "version": "2.2.1"
   },
   "plugins": [
     {
       "name": "arks",
       "source": "./",
       "strict": true,
-      "version": "2.2.0",
+      "version": "2.2.1",
       "description": "Stacked PR workflows, parallel and single-path virtual lanes (arks lane), ChangeUid bookmarks (arks bookmark), Arks-Change-Id hygiene, conflict-free merge ordering, K-Flow, shared-cache workspaces/leases, speculative swarm, and atomic push --onto."
     }
   ]
