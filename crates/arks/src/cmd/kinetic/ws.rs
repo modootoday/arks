@@ -1417,7 +1417,7 @@ fn cmd_ws_unmount(args: &[String]) -> CliResult<()> {
     }
 }
 
-fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(super) fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     static REFLINK_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
