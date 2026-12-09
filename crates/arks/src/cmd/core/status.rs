@@ -234,7 +234,26 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
     } else {
         let mut long = Vec::new();
         write_long(&mut long, &d, mode)?;
-        let long = String::from_utf8_lossy(&long).into_owned();
+        let mut long = String::from_utf8_lossy(&long).into_owned();
+        if d.branch.is_none()
+            && d.head_abbrev.is_some()
+            && crate::factory::personality::resolve_personality(std::env::args().next().as_deref())
+                == Ok(crate::factory::personality::Personality::Arks)
+            && arks_kinetic::is_kinetic_enabled(repo.common_dir())
+            && let Ok(head_oid) = repo.head_oid()
+            && let Ok(Some(kstore)) = arks_kinetic::KineticStore::open_readonly(repo.common_dir())
+            && let Ok(Some(env)) = kstore.get_envelope(&head_oid)
+            && env.visibility == arks_kinetic::Visibility::Draft
+            && let Some(nl) = long.find('\n')
+        {
+            let uid_b32 = env.change_uid.to_base32();
+            let short_uid = &uid_b32[..8.min(uid_b32.len())];
+            let branch = crate::cmd::kinetic::colocated::detect_reattach_branch_name(&repo);
+            let note = format!(
+                "  (detached by Kinetic draft k-{short_uid}; run \"arks switch {branch}\" to reattach)\n"
+            );
+            long.insert_str(nl + 1, &note);
+        }
         // `--show-stash` goes before the closing "nothing to commit" summary.
         let (body, summary) = split_status_summary(&long, d.staged.is_empty());
         out.extend_from_slice(body.as_bytes());
