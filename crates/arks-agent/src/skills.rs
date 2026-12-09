@@ -1321,6 +1321,8 @@ metadata:
             "mcp.json",
             "mcp_config.json",
             "hooks.json",
+            "hooks/hooks.json",
+            "hooks/gemini-hooks.json",
             "gemini-extension.json",
             ".claude-plugin/plugin.json",
             ".claude-plugin/marketplace.json",
@@ -1341,6 +1343,8 @@ metadata:
         let mcp = &parsed["mcp.json"];
         let mcp_config = &parsed["mcp_config.json"];
         let hooks = &parsed["hooks.json"];
+        let claude_hooks = &parsed["hooks/hooks.json"];
+        let gemini_hooks = &parsed["hooks/gemini-hooks.json"];
         let gemini = &parsed["gemini-extension.json"];
         let claude_plugin = &parsed[".claude-plugin/plugin.json"];
         let market = &parsed[".claude-plugin/marketplace.json"];
@@ -1349,6 +1353,7 @@ metadata:
         assert_eq!(root_plugin["logo"], "assets/logo.svg");
         assert_eq!(claude_plugin["name"], "arks");
         assert_eq!(claude_plugin["skills"], "./skills");
+        assert_eq!(claude_plugin["hooks"], "./hooks/hooks.json");
         assert_eq!(gemini["name"], "arks");
 
         let version = root_plugin["version"]
@@ -1399,6 +1404,20 @@ metadata:
         assert!(
             hooks.to_string().contains("./scripts/arks-gap-hook.mjs"),
             "hooks.json must reference ./scripts/arks-gap-hook.mjs"
+        );
+        assert!(
+            claude_hooks["hooks"]["PreToolUse"][0]["matcher"] == "Bash"
+                && claude_hooks
+                    .to_string()
+                    .contains("${CLAUDE_PLUGIN_ROOT}/scripts/arks-gap-hook.mjs"),
+            "hooks/hooks.json must wire Bash with ${{CLAUDE_PLUGIN_ROOT}}"
+        );
+        assert!(
+            gemini_hooks["hooks"]["PreToolUse"][0]["matcher"] == "run_shell_command"
+                && gemini_hooks
+                    .to_string()
+                    .contains("${GEMINI_EXTENSION_PATH}/scripts/arks-gap-hook.mjs"),
+            "hooks/gemini-hooks.json must wire run_shell_command with ${{GEMINI_EXTENSION_PATH}}"
         );
 
         for rel in [
