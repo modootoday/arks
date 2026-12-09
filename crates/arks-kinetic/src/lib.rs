@@ -49,9 +49,11 @@ pub use absorb::{
 pub use ast_merge::{AstLanguage, SymbolSpan, extract_symbols, merge_ast_semantic};
 pub use atomic::{clean_orphan_tmp_files, sync_parent_dir, write_content_addressed_sharded};
 pub use attest::{
-    AttestationSpec, VerificationAttestation, has_valid_signed_attestation, list_attestations,
-    load_attestation, record_attestation, record_attestation_with_dsse, record_signed_attestation,
-    verified_commit_and_change_sets, verify_attestation_chain,
+    AttestationSpec, MAX_ATTESTATION_LOG_BYTES, VerificationAttestation, attestation_logs_dir,
+    format_bounded_output_bytes, has_valid_signed_attestation, list_attestations, load_attestation,
+    record_attestation, record_attestation_with_dsse, record_attestation_with_log,
+    record_signed_attestation, save_attestation_log, verified_commit_and_change_sets,
+    verify_attestation_chain,
 };
 pub use bookmark::*;
 pub use conflict::{
@@ -60,9 +62,13 @@ pub use conflict::{
     merge_text_algebraic, merge_text_three_way, merge_trees_algebraic, similarity_percent,
 };
 pub use cow_ws::{
-    SparseProfile, WorkspaceRecord, WorkspaceTier, list_workspace_records, load_workspace_record,
-    materialize_sparse_cone, materialize_sparse_cone_with_symlinks, remove_workspace_record,
-    save_workspace_record, spawn_in_memory_workspace,
+    ShareCacheConfig, SparseProfile, WorkspaceOverlayMetadata, WorkspaceRecord,
+    WorkspaceShareCacheMetadata, WorkspaceTier, bind_shared_cache, bind_worktree_ignored_overlay,
+    default_share_cache_dirs, list_workspace_records, load_workspace_overlay_paths,
+    load_workspace_record, load_workspace_share_cache, materialize_sparse_cone,
+    materialize_sparse_cone_with_symlinks, remove_workspace_record, save_workspace_overlay_paths,
+    save_workspace_record, save_workspace_share_cache, shared_cache_root_for_repo,
+    spawn_in_memory_workspace, unlink_overlay_links, validate_share_cache_rel_path,
 };
 pub use dag::{DagNode, DagSegmentHeader, KineticDag, KineticDagView, PathBloom};
 pub use dirstate_v2::{

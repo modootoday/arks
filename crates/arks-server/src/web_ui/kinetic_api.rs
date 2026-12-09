@@ -938,6 +938,7 @@ pub fn api_headless_post_attest(repo: &Repository, req: &HttpRequest) -> HttpRes
             timestamp_ms,
             prev_attest_oid: parsed.prev_attest_oid,
             dsse_envelope: Some(dsse_env),
+            log_ref: None,
         };
         let verified = match arks_kinetic::dsse::verify_attestation_dsse(&candidate, &trusted) {
             Ok(v) => v,
