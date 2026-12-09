@@ -387,13 +387,19 @@ fn cmd_lane_create(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("lane create")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let resolved_from = if let Some(ref expr) = from_rev {
+        let (_heads, view, dag) = crate::cmd::kinetic::load_view_and_dag(&repo, &kstore)?;
+        Some(crate::cmd::kinetic::resolve_single_rev(expr, &repo, &kstore, &dag, &view)?.to_hex())
+    } else {
+        None
+    };
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let rec = create_lane(
         &mut repo,
         &kstore,
         &name,
-        from_rev.as_deref(),
+        resolved_from.as_deref(),
         intent.as_deref(),
         !no_apply,
         &actor,

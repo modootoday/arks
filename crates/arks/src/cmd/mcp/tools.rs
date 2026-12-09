@@ -10,7 +10,8 @@ use crate::cmd::kinetic::{
     resolve_single_rev, restack_mutable_descendants,
 };
 use crate::cmd::mcp::protocol::{
-    query_conflict_list, query_diff, query_lease_check, query_revset, query_smartlog, query_status,
+    query_conflict_list, query_diff, query_lane_list, query_lane_status, query_lease_check,
+    query_revset, query_smartlog, query_status,
 };
 use crate::cmd::mcp::{
     McpContext, ToolError, commit_and_pin_kinetic, exec_err, finalize_kinetic_wc_update,
@@ -71,6 +72,8 @@ pub fn call_tool(
             opt_u64(args, "context")?.unwrap_or(3).min(20) as usize,
         ),
         "arks_conflict_list" => query_conflict_list(ctx),
+        "arks_lane_list" => query_lane_list(ctx),
+        "arks_lane_status" => query_lane_status(ctx, opt_str(args, "lane")?),
         "arks_lease_check" => {
             let holder = opt_str(args, "holder")?.unwrap_or("arks-mcp");
             let mut raw_paths: Vec<&str> = opt_str(args, "path")?.into_iter().collect();

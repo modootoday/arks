@@ -2,8 +2,8 @@
 
 use crate::cmd::kinetic::push_onto::resolve_remote_url;
 use crate::cmd::kinetic::{
-    build_revset_ctx, colocated, commit_subject, emit_kinetic_disabled_notice, load_view_and_dag,
-    open_kinetic_if_enabled, wants_help_flag,
+    build_revset_ctx, colocated, commit_subject, emit_kinetic_disabled_notice,
+    evaluate_revset_with_git_fallback, load_view_and_dag, open_kinetic_if_enabled, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use arks_hub::stack::{
@@ -172,7 +172,7 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
         "trunk() | mutable() | @"
     };
     let expr = revset_arg.as_deref().unwrap_or(default_expr);
-    let mut oids = evaluate(expr, &ctx).map_err(|e| CliError::Msg(e.to_string()))?;
+    let mut oids = evaluate_revset_with_git_fallback(expr, &repo, &ctx)?;
 
     let active_lanes = list_lanes(repo.common_dir()).unwrap_or_default();
     let registered_ws = list_workspace_records(repo.common_dir()).unwrap_or_default();
