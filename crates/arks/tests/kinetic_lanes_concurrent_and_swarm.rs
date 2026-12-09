@@ -2550,3 +2550,277 @@ fn issue_798_ignored_node_modules_fast_initial_sl_revset_and_cow_share_cache() {
         "shared node_modules symlink should exist in spawned workspace"
     );
 }
+
+#[test]
+fn issue_801_linked_worktree_lanes_serial_isolation_and_cross_worktree_refusal() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+    let d1 = tmp.path().join("d1");
+    let d2 = tmp.path().join("d2");
+
+    assert_ok(
+        &run_arks(
+            &root,
+            &["worktree", "add", "-b", "d1", d1.to_str().unwrap(), "main"],
+            &[],
+        ),
+        "worktree add d1",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["worktree", "add", "-b", "d2", d2.to_str().unwrap(), "main"],
+            &[],
+        ),
+        "worktree add d2",
+    );
+
+    // 1. d1 creates w1, leases pkg-a, edits pkg-a/index.ts, commits x, then edits again & checks status.
+    assert_ok(
+        &run_arks(&d1, &["lane", "create", "w1"], &[]),
+        "create w1 in d1",
+    );
+    assert_ok(
+        &run_arks(
+            &d1,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "w1", "--holder", "d1", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "acquire lease w1 in d1",
+    );
+    fs::write(d1.join("pkg-a/index.ts"), "export const a = 101;\n").unwrap();
+    assert_ok(
+        &run_arks(&d1, &["lane", "commit", "w1", "-m", "x", "--json"], &[]),
+        "d1 initial commit w1",
+    );
+    fs::write(d1.join("pkg-a/index.ts"), "export const a = 102;\n").unwrap();
+    assert_ok(
+        &run_arks(&d1, &["lane", "status", "w1"], &[]),
+        "d1 lane status w1",
+    );
+
+    // 2. d2 edits pkg-b/index.ts, creates w2, leases pkg-b, and runs lane status w2.
+    fs::write(d2.join("pkg-b/index.ts"), "export const b = 202;\n").unwrap();
+    assert_ok(
+        &run_arks(&d2, &["lane", "create", "w2"], &[]),
+        "create w2 in d2",
+    );
+    assert_ok(
+        &run_arks(
+            &d2,
+            &[
+                "lease", "acquire", "--path", "pkg-b", "--lane", "w2", "--holder", "d2", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "acquire lease w2 in d2",
+    );
+    assert_ok(
+        &run_arks(&d2, &["lane", "status", "w2"], &[]),
+        "d2 lane status w2",
+    );
+
+    // 3. Both d1 (--amend) and d2 must commit cleanly without cross-worktree hunk breakage.
+    let amend_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &d1,
+            &["lane", "commit", "w1", "--amend", "-m", "y", "--json"],
+            &[],
+        ),
+        "d1 amend commit w1",
+    ))
+    .unwrap();
+    let w1_oid = amend_out["commit_oid"].as_str().unwrap().to_string();
+
+    let d2_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&d2, &["lane", "commit", "w2", "-m", "z", "--json"], &[]),
+        "d2 commit w2",
+    ))
+    .unwrap();
+    let w2_oid = d2_out["commit_oid"].as_str().unwrap().to_string();
+
+    // Verify each lane commit holds its own worktree's changes.
+    assert!(
+        assert_ok(
+            &run_arks(&root, &["show", &format!("{w1_oid}:pkg-a/index.ts")], &[]),
+            "show w1 pkg-a"
+        )
+        .contains("102")
+    );
+    assert!(
+        assert_ok(
+            &run_arks(&root, &["show", &format!("{w2_oid}:pkg-b/index.ts")], &[]),
+            "show w2 pkg-b"
+        )
+        .contains("202")
+    );
+
+    // 4. `arks lane status --all --json` from main checkout reports zero conflicts and labels worktrees.
+    let all_status: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "status", "--all", "--json"], &[]),
+        "main lane status --all",
+    ))
+    .unwrap();
+    assert_eq!(all_status["conflicts"], serde_json::json!([]));
+    let lanes = all_status["lanes"].as_array().unwrap();
+    let w1_entry = lanes
+        .iter()
+        .find(|e| e["lane"]["name"] == "w1")
+        .expect("w1 in status");
+    let w2_entry = lanes
+        .iter()
+        .find(|e| e["lane"]["name"] == "w2")
+        .expect("w2 in status");
+    assert_eq!(w1_entry["lane"]["worktree_id"], "wt:d1");
+    assert_eq!(w2_entry["lane"]["worktree_id"], "wt:d2");
+
+    let text_status = assert_ok(
+        &run_arks(&root, &["lane", "status", "--all"], &[]),
+        "main lane status --all text",
+    );
+    assert!(
+        text_status.contains("worktree=wt:d1") && text_status.contains("worktree=wt:d2"),
+        "expected owning worktrees in status --all output:\n{text_status}"
+    );
+
+    // 5. Attempting to commit w2 from d1 (or main) must fail with a clear cross-worktree error.
+    for (label, dir) in [("d1", &d1), ("main", &root)] {
+        let bad = run_arks(dir, &["lane", "commit", "w2", "-m", "bad", "--json"], &[]);
+        assert!(
+            !bad.status.success(),
+            "committing w2 from {label} must fail"
+        );
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.contains("applied in worktree") && stderr.contains("wt:d2"),
+            "expected cross-worktree refusal message from {label}, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn issue_801_linked_worktree_lanes_parallel_commits() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+    let d1 = tmp.path().join("d1");
+    let d2 = tmp.path().join("d2");
+
+    assert_ok(
+        &run_arks(
+            &root,
+            &["worktree", "add", "-b", "d1", d1.to_str().unwrap(), "main"],
+            &[],
+        ),
+        "worktree add d1",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["worktree", "add", "-b", "d2", d2.to_str().unwrap(), "main"],
+            &[],
+        ),
+        "worktree add d2",
+    );
+
+    assert_ok(
+        &run_arks(&d1, &["lane", "create", "w1"], &[]),
+        "create w1 in d1",
+    );
+    assert_ok(
+        &run_arks(
+            &d1,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "w1", "--holder", "d1", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease pkg-a in d1",
+    );
+
+    assert_ok(
+        &run_arks(&d2, &["lane", "create", "w2"], &[]),
+        "create w2 in d2",
+    );
+    assert_ok(
+        &run_arks(
+            &d2,
+            &[
+                "lease", "acquire", "--path", "pkg-b", "--lane", "w2", "--holder", "d2", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease pkg-b in d2",
+    );
+
+    let d1_path = d1.clone();
+    let d2_path = d2.clone();
+    let h1 = std::thread::spawn(move || {
+        for i in 2..=11 {
+            fs::write(
+                d1_path.join("pkg-a/index.ts"),
+                format!("export const a = {i};\n"),
+            )
+            .unwrap();
+            let msg = format!("w1 step {i}");
+            assert_ok(
+                &run_arks(
+                    &d1_path,
+                    &["lane", "commit", "w1", "-m", &msg, "--json"],
+                    &[],
+                ),
+                &format!("parallel d1 commit {i}"),
+            );
+        }
+    });
+    let h2 = std::thread::spawn(move || {
+        for i in 2..=11 {
+            fs::write(
+                d2_path.join("pkg-b/index.ts"),
+                format!("export const b = {i};\n"),
+            )
+            .unwrap();
+            let msg = format!("w2 step {i}");
+            assert_ok(
+                &run_arks(
+                    &d2_path,
+                    &["lane", "commit", "w2", "-m", &msg, "--json"],
+                    &[],
+                ),
+                &format!("parallel d2 commit {i}"),
+            );
+        }
+    });
+
+    h1.join().expect("d1 worker panicked");
+    h2.join().expect("d2 worker panicked");
+
+    let w1_tip = assert_ok(
+        &run_arks(&root, &["rev-parse", "--verify", "refs/arks/lanes/w1"], &[]),
+        "verify refs/arks/lanes/w1",
+    );
+    let w2_tip = assert_ok(
+        &run_arks(&root, &["rev-parse", "--verify", "refs/arks/lanes/w2"], &[]),
+        "verify refs/arks/lanes/w2",
+    );
+    assert_ne!(w1_tip.trim(), w2_tip.trim());
+    assert!(
+        assert_ok(
+            &run_arks(&root, &["show", "refs/arks/lanes/w1:pkg-a/index.ts"], &[],),
+            "show w1 final content"
+        )
+        .contains("11")
+    );
+    assert!(
+        assert_ok(
+            &run_arks(&root, &["show", "refs/arks/lanes/w2:pkg-b/index.ts"], &[],),
+            "show w2 final content"
+        )
+        .contains("11")
+    );
+}
