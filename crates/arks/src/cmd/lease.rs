@@ -728,6 +728,13 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
     }
 
     let repo = open_repo()?;
+    if let Some(ref lane) = lane_arg {
+        arks_kinetic::load_lane(repo.common_dir(), lane).map_err(|_| {
+            CliError::NotFound(format!(
+                "lane `{lane}` does not exist; create it first with `arks lane create {lane}`"
+            ))
+        })?;
+    }
     let mut store =
         IntentLeaseStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
 
