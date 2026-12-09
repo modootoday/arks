@@ -782,18 +782,19 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         integrated_count = agent_oids.len();
     }
 
-    let prev_wc = colocated::current_wc_oid_for_repo(&repo, &view);
-    materialize_commit_to_worktree(&repo, &final_oid, prev_wc.as_ref())?;
+    let landed = !has_conflicts || allow_conflicts;
 
     // Advance target branch ref when clean (or when `--allow-conflicts` is explicitly passed)
-    // and keep colocated HEAD + `.git/index` synchronized.
+    // and keep colocated HEAD + `.git/index` synchronized ONLY when the target branch is checked
+    // out in this worktree (or `--attach-head` / policy opts into attaching HEAD).
     let mut updated_ref: Option<String> = None;
     let mut head_attached: Option<String> = None;
-    let mut head_advanced = false;
+    let mut worktree_updated = false;
     let mut updated_bookmarks: Vec<String> = Vec::new();
     let mut deleted_bookmarks: Vec<String> = Vec::new();
     let mut abandoned_drafts: Vec<String> = Vec::new();
-    let was_detached = colocated::current_symbolic_head(&repo).is_none();
+    let current_sym = colocated::current_symbolic_head(&repo);
+    let was_detached = current_sym.is_none();
     let should_attach_head = if attach_head_flag {
         true
     } else if no_attach_head_flag {
@@ -803,22 +804,23 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     } else {
         was_detached
     };
-    if !has_conflicts || allow_conflicts {
+    if landed {
         let candidate_ref = if onto.starts_with("refs/") {
             onto.clone()
         } else {
             format!("refs/heads/{onto}")
         };
         if repo.refs().resolve(&candidate_ref).is_ok() {
-            let is_checked_out =
-                colocated::current_symbolic_head(&repo).as_deref() == Some(candidate_ref.as_str());
+            let is_checked_out = current_sym.as_deref() == Some(candidate_ref.as_str());
             if is_checked_out || should_attach_head {
+                let prev_wc = colocated::current_wc_oid_for_repo(&repo, &view);
+                materialize_commit_to_worktree(&repo, &final_oid, prev_wc.as_ref())?;
                 colocated::sync_colocated_head_and_index(
                     &mut repo,
                     &final_oid,
                     Some(&candidate_ref),
                 )?;
-                head_advanced = true;
+                worktree_updated = true;
                 if !is_checked_out {
                     head_attached = Some(
                         candidate_ref
@@ -828,13 +830,35 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                     );
                 }
             } else {
+                let old_target_oid = repo.refs().resolve(&candidate_ref).ok();
                 repo.refs_mut().update(&candidate_ref, &final_oid, None)?;
+                if old_target_oid.as_ref() != Some(&final_oid) {
+                    let sig = default_signature(&repo);
+                    let short_ref = candidate_ref
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(candidate_ref.as_str());
+                    let new_hex = final_oid.to_hex();
+                    let short8 = &new_hex[..8.min(new_hex.len())];
+                    let _ = crate::reflog::append_reflog_with_sig(
+                        &repo,
+                        &candidate_ref,
+                        old_target_oid.as_ref(),
+                        &final_oid,
+                        &sig,
+                        &format!("arks swarm integrate: update {short_ref} to {short8}"),
+                    );
+                }
             }
             view.refs.insert(
                 candidate_ref.clone(),
                 RefState::Resolved(final_oid.to_hex()),
             );
             updated_ref = Some(candidate_ref.clone());
+        } else if was_detached || attach_head_flag {
+            let prev_wc = colocated::current_wc_oid_for_repo(&repo, &view);
+            materialize_commit_to_worktree(&repo, &final_oid, prev_wc.as_ref())?;
+            colocated::sync_colocated_head_and_index(&mut repo, &final_oid, None)?;
+            worktree_updated = true;
         }
 
         reconcile_integrated_bookmarks(
@@ -847,11 +871,8 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             &mut deleted_bookmarks,
         )?;
     }
-    if !head_advanced {
-        colocated::sync_colocated_head_and_index(&mut repo, &final_oid, None)?;
-    }
     colocated::record_colocated_head_in_view(&repo, &mut view);
-    if (!has_conflicts || allow_conflicts) && abandon_drafts {
+    if landed && abandon_drafts {
         abandon_integrated_drafts(
             &repo,
             &kstore,
@@ -865,14 +886,16 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     }
 
     view.visible_heads.insert(final_oid.to_hex());
-    view.workspaces.insert(
-        ws_id.clone(),
-        WorkspaceView {
-            workspace_id: ws_id.clone(),
-            commit_oid: final_oid.to_hex(),
-            change_uid: Some(final_uid.clone()),
-        },
-    );
+    if worktree_updated {
+        view.workspaces.insert(
+            ws_id.clone(),
+            WorkspaceView {
+                workspace_id: ws_id.clone(),
+                commit_oid: final_oid.to_hex(),
+                change_uid: Some(final_uid.clone()),
+            },
+        );
+    }
 
     let op = kstore
         .journal()
@@ -897,7 +920,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
-    if !skip_hooks && integrated_count > 0 {
+    if landed && !skip_hooks && integrated_count > 0 {
         let envs = [("ARKS_SWARM_ONTO", std::ffi::OsStr::new(&onto))];
         crate::cmd::hooks::run_post_commit_hook_best_effort(&repo, false, &envs);
     }
