@@ -390,6 +390,66 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     let actor = actor_arg.unwrap_or_else(default_actor);
     let ts_ms = arks_kinetic::atomic::now_ms();
     let format = repo.object_format();
+    let oid_kind = match format {
+        arks_hash::ObjectFormat::Sha1 => arks_oid::OidKind::Sha1,
+        arks_hash::ObjectFormat::Sha256 => arks_oid::OidKind::Sha256,
+    };
+
+    if let Some(ref wt_dir) = wt_opt
+        && crate::cmd::kinetic::lane::is_lane_lease_required(&repo, wt_dir)
+    {
+        let all_lanes = arks_kinetic::list_lanes(repo.common_dir()).unwrap_or_default();
+        let active_leases = arks_lease::IntentLeaseStore::open(repo.common_dir())
+            .map_err(|e| CliError::Msg(e.to_string()))?
+            .list_active();
+        for cand_oid in &agent_oids {
+            let cand_commit = Commit::decode(&repo.get_object(cand_oid)?.payload)?;
+            let parent_flat = if let Some(&parent_oid) = cand_commit.parents.first() {
+                let p_commit = Commit::decode(&repo.get_object(&parent_oid)?.payload)?;
+                crate::cmd::kinetic::flatten_tree_local(&repo, oid_kind, p_commit.tree)?
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            let cand_flat =
+                crate::cmd::kinetic::flatten_tree_local(&repo, oid_kind, cand_commit.tree)?;
+            let changed_set: std::collections::BTreeSet<String> = parent_flat
+                .keys()
+                .chain(cand_flat.keys())
+                .filter(|p| parent_flat.get(*p) != cand_flat.get(*p))
+                .cloned()
+                .collect();
+            let changed_paths: Vec<String> = changed_set.into_iter().collect();
+
+            if let Some(lane) = all_lanes
+                .iter()
+                .find(|l| l.head_commit_oid == cand_oid.to_hex())
+            {
+                crate::cmd::kinetic::lane::enforce_lane_lease_fencing(
+                    &repo,
+                    wt_dir,
+                    &lane.name,
+                    &changed_paths,
+                )?;
+            } else {
+                for path in &changed_paths {
+                    let covering: Vec<&arks_lease::IntentLeaseRecord> = active_leases
+                        .iter()
+                        .filter(|r| crate::cmd::kinetic::lane::lease_covers_path(r, path))
+                        .collect();
+                    if let Some(other) = covering.iter().find(|r| r.holder != actor) {
+                        return Err(CliError::Msg(
+                            crate::cmd::kinetic::lane::format_lease_held_error(other),
+                        ));
+                    }
+                    if !covering.iter().any(|r| r.holder == actor) {
+                        return Err(CliError::Msg(format!(
+                            "require_lease denied: actor `{actor}` does not hold an active lease for `{path}`"
+                        )));
+                    }
+                }
+            }
+        }
+    }
     let resolvers = ResolverRegistry::default();
     let sig = default_signature(&repo);
     let emit_trailer = colocated::should_emit_change_id_trailer(&repo);

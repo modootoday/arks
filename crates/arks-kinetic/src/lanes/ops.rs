@@ -369,6 +369,7 @@ pub fn lane_status(
             pending_hunks: lane.owned_hunks.len(),
             lane: lane.clone(),
             conflicts: lane_conflicts,
+            warnings: Vec::new(),
         });
     }
 
