@@ -464,7 +464,15 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
                     entry.conflicts.len()
                 );
                 for f in &entry.lane.owned_files {
-                    println!("  file  {f}");
+                    if let Some(gc) = report.gitlink_changes.get(f) {
+                        println!(
+                            "  file  {f} (submodule {} -> {})",
+                            &gc.old_oid[..7.min(gc.old_oid.len())],
+                            &gc.new_oid[..7.min(gc.new_oid.len())]
+                        );
+                    } else {
+                        println!("  file  {f}");
+                    }
                 }
                 for h in &entry.lane.owned_hunks {
                     println!(
@@ -483,7 +491,15 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
                 report.unassigned_hunks.len()
             );
             for f in &report.unassigned_files {
-                println!("  ? {f}");
+                if let Some(gc) = report.gitlink_changes.get(f) {
+                    println!(
+                        "  ? {f} (submodule {} -> {})",
+                        &gc.old_oid[..7.min(gc.old_oid.len())],
+                        &gc.new_oid[..7.min(gc.new_oid.len())]
+                    );
+                } else {
+                    println!("  ? {f}");
+                }
             }
             for h in &report.unassigned_hunks {
                 println!(

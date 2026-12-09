@@ -7,6 +7,7 @@
 use crate::cmd::kinetic::{
     colocated, default_actor, default_signature, load_view_and_dag, resolve_single_rev,
     wants_help_flag,
+    ws_submodules::{self, SubmoduleSpawnMode, SubmoduleSpawnOutcome},
 };
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -32,7 +33,7 @@ Materialized tiers (`--cow`, `--physical`, `--colocate`) always register
 a stock-Git linked worktree (`colocated: true`, visible in `git worktree list`).
 
 Subcommands:
-  spawn     <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--json]
+  spawn     <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--recurse-submodules] [--submodules <none|init|share>] [--json]
   exec      <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]
   list      [--json]
   remove    <id> [--keep-files] [--json]       (alias: rm)
@@ -60,9 +61,10 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
         "spawn" => {
             if wants_help_flag(rest) {
                 println!(
-                    "Usage: arks workspace spawn <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--json]\n\n\
+                    "Usage: arks workspace spawn <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--recurse-submodules] [--submodules <none|init|share>] [--json]\n\n\
                      Spawn a new isolated workspace (auto-enables Kinetic mode if not already active).\n\
                      `--cow`, `--physical`, and `--colocate` always register a stock-Git linked worktree (`colocated: true`, visible in `git worktree list`).\n\
+                     `--recurse-submodules` (`--submodules=init`) or `--submodules=share` populates initialized submodules (`--submodules=share` reuses primary `.git/modules` objects via `alternates`); override default via `.arks/policy.toml` `[workspace] submodules`.\n\
                      When `--dir` is omitted, resolves `workspace.root` / `arks.workspace.root` -> `[workspace] root` in `.arks/policy.toml` -> sibling `.arks-workspaces`; `--dir` inside the main worktree is permitted when git-ignored with no tracked files."
                 );
                 return Ok(());
@@ -144,6 +146,8 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
     let mut profile_name: Option<String> = None;
     let mut dir_override: Option<PathBuf> = None;
     let mut share_cache_cfg: Option<arks_kinetic::cow_ws::ShareCacheConfig> = None;
+    let mut sub_mode_cli: Option<SubmoduleSpawnMode> = None;
+    let mut recurse_submodules = false;
     let mut json_out = false;
 
     let mut i = 0;
@@ -214,6 +218,24 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
                 dir_override = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--recurse-submodules" => {
+                recurse_submodules = true;
+                i += 1;
+            }
+            "--submodules" => {
+                if i + 1 >= args.len() {
+                    return Err(CliError::Usage(
+                        "option `--submodules` requires `none`, `init`, or `share`".into(),
+                    ));
+                }
+                sub_mode_cli = Some(SubmoduleSpawnMode::parse(&args[i + 1])?);
+                i += 2;
+            }
+            other if other.starts_with("--submodules=") => {
+                let raw = other.trim_start_matches("--submodules=");
+                sub_mode_cli = Some(SubmoduleSpawnMode::parse(raw)?);
+                i += 1;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -270,6 +292,25 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
     // OD-1: `arks ws spawn` defaults Kinetic mode ON — validate uniqueness and target paths
     // strictly BEFORE enabling Kinetic or creating any workspace directories.
     let repo = open_repo()?;
+    let policy_sub_mode = work_tree(&repo)
+        .ok()
+        .and_then(|wt| arks_config::RepoPolicy::discover(&wt).ok().flatten())
+        .and_then(|pol| pol.workspace.submodules)
+        .map(|s| SubmoduleSpawnMode::parse(&s))
+        .transpose()?
+        .unwrap_or(SubmoduleSpawnMode::None);
+    let sub_mode = sub_mode_cli.unwrap_or(if recurse_submodules {
+        SubmoduleSpawnMode::Init
+    } else {
+        policy_sub_mode
+    });
+    if sub_mode != SubmoduleSpawnMode::None
+        && !matches!(tier, WorkspaceTier::Cow | WorkspaceTier::Physical)
+    {
+        return Err(CliError::Usage(
+            "`--recurse-submodules` / `--submodules` require a materialized `--cow` or `--physical` workspace".into(),
+        ));
+    }
     if load_workspace_record(repo.common_dir(), &ws_id).is_ok()
         || colocated::linked_worktree_admin_dir(&repo, &ws_id).exists()
     {
@@ -313,6 +354,7 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
     };
 
     let mut bound_shared_cache: Vec<String> = Vec::new();
+    let mut sub_outcome = SubmoduleSpawnOutcome::default();
     let (rec, files_materialized) = match tier {
         WorkspaceTier::InMemory => {
             let rec = spawn_in_memory_workspace(&repo, &ws_id, base_oid)
@@ -370,6 +412,19 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
                     &ws_id,
                     &target_dir,
                     &base_oid,
+                )?;
+            }
+
+            if sub_mode != SubmoduleSpawnMode::None {
+                sub_outcome = ws_submodules::materialize_workspace_submodules(
+                    &repo,
+                    &ws_id,
+                    &base_oid,
+                    &target_dir,
+                    profile.as_ref(),
+                    tier,
+                    sub_mode,
+                    clone_cow_helper,
                 )?;
             }
 
@@ -489,30 +544,46 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
 
     let elapsed_us = started.elapsed().as_micros();
     if json_out {
+        let mut payload = serde_json::json!({
+            "workspace_id": rec.workspace_id,
+            "tier": rec.tier,
+            "colocated": is_colocated,
+            "base_commit_oid": rec.base_commit_oid,
+            "profile": rec.profile,
+            "root_path": rec.root_path,
+            "git_worktree_path": git_worktree_path,
+            "shared_cache_paths": bound_shared_cache,
+            "files_materialized": files_materialized,
+            "spawn_us": elapsed_us,
+        });
+        if sub_mode != SubmoduleSpawnMode::None {
+            payload["submodules_mode"] = serde_json::json!(sub_mode.as_str());
+            payload["submodules_populated"] = serde_json::json!(sub_outcome.populated);
+            payload["submodules_skipped"] = serde_json::json!(sub_outcome.skipped);
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "workspace_id": rec.workspace_id,
-                "tier": rec.tier,
-                "colocated": is_colocated,
-                "base_commit_oid": rec.base_commit_oid,
-                "profile": rec.profile,
-                "root_path": rec.root_path,
-                "git_worktree_path": git_worktree_path,
-                "shared_cache_paths": bound_shared_cache,
-                "files_materialized": files_materialized,
-                "spawn_us": elapsed_us,
-            }))
-            .map_err(|e| CliError::Msg(e.to_string()))?
+            serde_json::to_string_pretty(&payload).map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else if let Some(ref wt_path) = git_worktree_path {
+        let sub_note = if sub_mode != SubmoduleSpawnMode::None {
+            format!(
+                ", submodules={} (populated={}, skipped={})",
+                sub_mode.as_str(),
+                sub_outcome.populated.len(),
+                sub_outcome.skipped.len()
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "Spawned {:?} workspace `{}` at {} (colocated worktree={}, files={}, {} us)",
+            "Spawned {:?} workspace `{}` at {} (colocated worktree={}, files={}{}, {} us)",
             rec.tier,
             rec.workspace_id,
             &rec.base_commit_oid[..8],
             wt_path,
             files_materialized,
+            sub_note,
             elapsed_us
         );
     } else {
