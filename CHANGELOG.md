@@ -108,6 +108,19 @@ First major general-availability release of `arks` (`2.x` line; `1.x` continues 
 - Preserves 100% `v1.x` drop-in stock-Git parity (including `bundle` shallow boundary handling, racy-git `index_mtime` checks, and Windows `diff --stat` / CRLF parity) with zero regressions verified in Docker clean-room against stock `git 2.47.3` and `OpenSSH 10.0p2`.
 - Ships across 8 universal targets (`x86_64`/`aarch64` Linux gnu & static musl, macOS arm64 & x64, Windows x64 & arm64) on GitHub Releases (`manifest.json` + `SHA256SUMS.dsse.json` + CycloneDX 1.5 SBOM + attestations), `crates.io` (21 crates), `PyPI` (`arks-cli`, 8 wheels), `npm` (`@modootoday/arks` + 8 platform packages), `RubyGems` (`arks`, 8 platform gems incl. `arm64-mingw-ucrt`), GHCR multi-arch container, Homebrew (`arks` + `arks@1`), Scoop (`arks` + `arks1`), Nix Flake, and AUR/Deb/RPM/Helm/WinGet templates.
 
+## [1.3.16] - 2026-12-09
+
+`1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89` MSRV, zero `v2.0` Kinetic infrastructure; expedited under `owner-override`): bumps `rustls` to `0.23.48`, quotes Core skill YAML descriptions, resolves `core.hooksPath` and Git common dir paths cleanly across client hook managers, and adds automatic musl fallback in `scripts/install.sh` when host glibc is below the release floor.
+
+### Fixed
+
+- **Security & Dependency Hardening (`Cargo.toml`, `Cargo.lock`):**
+  - Updated `rustls` to `0.23.48` on the `v1.0` maintenance line (PR `#747`, backport of `#732`).
+- **Installer glibc Floor & Client Hook Path Resolution (`scripts/install.sh`, `crates/arks/`):**
+  - Detected host glibc version against release `manifest.json` `min_glibc` (`2.39` default, `ARKS_MIN_GLIBC` / `ARKS_LIBC` overrides) and automatically fell back to `*-unknown-linux-musl` when needed (PR `#777`, backport of `#768`).
+  - Resolved `core.hooksPath` and `$GIT_COMMON_DIR` cleanly across `arks` client hook wrappers (PR `#766`, backport of `#760`).
+  - Properly quoted YAML descriptions in bundled Core skills (PR `#750`).
+
 ## [1.3.15] - 2026-12-04
 
 `1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89` MSRV, zero `v2.0` Kinetic infrastructure; expedited under `owner-override` to port verified GitHub Actions forge CLI fixes from `v2.0.2`): decodes ZIP log archives in `arks run view --log` / `--log-failed`, documents all Actions command leaves in `arks hub --help`, exposes `jobs` in `arks run view --json`, and adds organization visibility controls to `arks secret set` / `arks variable set`.
