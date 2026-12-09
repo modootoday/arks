@@ -315,7 +315,7 @@ pub fn command_effects(name: &str) -> &'static [&'static str] {
 pub fn subcommand_effects(parent: &str, sub: &str) -> &'static [&'static str] {
     match (parent, sub) {
         ("lane", "list" | "status") => &[EFF_READ],
-        ("lane", "create" | "assign" | "unassign") => &[EFF_SIDECAR],
+        ("lane", "create" | "assign" | "unassign" | "repair") => &[EFF_SIDECAR],
         ("lane", "apply" | "unapply") => &[EFF_WORKTREE, EFF_SIDECAR],
         ("lane", "commit" | "absorb") => &[EFF_HISTORY_REWRITE, EFF_REF_MOVE, EFF_SIDECAR],
         ("lane", "push") => &[EFF_REMOTE_PUBLISH, EFF_REF_MOVE],

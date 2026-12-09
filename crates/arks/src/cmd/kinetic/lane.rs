@@ -15,11 +15,11 @@ use crate::util::{open_repo, work_tree};
 use arks_kinetic::{
     AutoAttributeOutcome, ChangeUid, KineticCommitSpec, KineticStore, LaneOpSnapshot, LaneRecord,
     LeaseLaneScope, MutationCause, MutationEdge, RefState, Visibility, absorb_into_lanes,
-    advance_bookmarks_for_change_rewrite, apply_lane, assign_all_unassigned, assign_file,
-    assign_hunk_spec, auto_attribute_unassigned, commit_lane_with_trailer, create_lane,
-    is_kinetic_enabled, lane_ref_name, lane_status, list_lanes, list_lanes_filtered, load_lane,
-    load_lane_op_snapshot, save_lane, save_lane_op_snapshot, unapply_lane, unassign,
-    validate_lane_name,
+    acquire_lane_lock, advance_bookmarks_for_change_rewrite, apply_lane, assign_all_unassigned,
+    assign_file, assign_hunk_spec, auto_attribute_unassigned, commit_lane_with_trailer,
+    create_lane, is_kinetic_enabled, lane_ref_name, lane_status, list_lanes, list_lanes_filtered,
+    load_lane, load_lane_op_snapshot, repair_lanes, save_lane, save_lane_op_snapshot, unapply_lane,
+    unassign, validate_lane_name,
 };
 use arks_lease::IntentLeaseStore;
 use arks_object::Commit;
@@ -43,6 +43,7 @@ Subcommands:
   unassign <path-or-hunk-spec>... [--lane <name>] [--json]
   commit   [<name>] -m <msg> [--lane <name>] [--all] [--amend] [--json]
   absorb   [--lane <name>] [-n|--dry-run] [--json]
+  repair   [<name>] [--lane <name>] [--json]
   push     <name> [--remote <name|url>] [--onto <branch>] [--force-with-lease] [--json]
 
 Environment:
@@ -68,9 +69,10 @@ pub fn cmd_lane(args: &[String]) -> CliResult<()> {
         "unassign" => cmd_lane_unassign(rest),
         "commit" => cmd_lane_commit(rest),
         "absorb" => cmd_lane_absorb(rest),
+        "repair" => cmd_lane_repair(rest),
         "push" => cmd_lane_push(rest),
         other => Err(CliError::Usage(format!(
-            "unknown `arks lane` subcommand `{other}` (expected create|list|status|apply|unapply|assign|unassign|commit|absorb|push)"
+            "unknown `arks lane` subcommand `{other}` (expected create|list|status|apply|unapply|assign|unassign|commit|absorb|repair|push)"
         ))),
     }
 }
@@ -517,6 +519,8 @@ fn cmd_lane_apply(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("lane apply")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let _lane_lock =
+        acquire_lane_lock(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -559,6 +563,8 @@ fn cmd_lane_unapply(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("lane unapply")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let _lane_lock =
+        acquire_lane_lock(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -641,6 +647,8 @@ fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
 
     colocated::preflight_mutation("lane assign")?;
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let _lane_lock =
+        acquire_lane_lock(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -854,6 +862,8 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("lane commit")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let _lane_lock =
+        acquire_lane_lock(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -949,6 +959,9 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
             serde_json::to_string_pretty(&outcome).map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else {
+        for w in &outcome.warnings {
+            eprintln!("warning: {w}");
+        }
         println!(
             "Committed lane `{}` -> {} (change={})",
             outcome.lane.name,
@@ -1088,6 +1101,7 @@ fn amend_lane_head_in_place(
         change_uid: new_env.change_uid.to_base32(),
         op_id: op.op_id,
         refreshed_lanes: Vec::new(),
+        warnings: Vec::new(),
     };
     if json_out {
         println!(
@@ -1308,6 +1322,91 @@ fn cmd_lane_absorb(args: &[String]) -> CliResult<()> {
         }
         for amb in &plan.ambiguous {
             println!("  !  {} ({})", amb.path, amb.reason);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_lane_repair(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks lane repair [<name>] [--lane <name>] [--json]");
+        return Ok(());
+    }
+    let mut pos_name: Option<String> = None;
+    let mut lane_flag: Option<String> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lane" if i + 1 < args.len() => {
+                lane_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            s if s.starts_with("--lane=") => {
+                lane_flag = Some(s["--lane=".len()..].to_string());
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            s if !s.starts_with('-') && pos_name.is_none() => {
+                pos_name = Some(s.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks lane repair`"
+                )));
+            }
+        }
+    }
+    let target_lane = lane_flag.or(pos_name);
+    if let Some(ref name) = target_lane {
+        validate_lane_arg(name)?;
+    }
+    colocated::preflight_mutation("lane repair")?;
+
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let _lane_lock =
+        acquire_lane_lock(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let wt = work_tree(&repo)?;
+    let actor = default_actor();
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let scopes = collect_lease_lane_scopes(repo.common_dir());
+    let outcome = repair_lanes(
+        &mut repo,
+        &kstore,
+        &wt,
+        target_lane.as_deref(),
+        &scopes,
+        arks_kinetic::atomic::now_ms(),
+        &actor,
+        &ws_id,
+    )
+    .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Repaired {} lane(s) ({} conflict warning(s))",
+            outcome.repaired_lanes.len(),
+            outcome.skipped_conflicts.len()
+        );
+        for entry in &outcome.repaired_lanes {
+            println!(
+                "  {}  -stale_hunks={} -dup_hunks={} -clean_files={} +files={} +hunks={}",
+                entry.lane,
+                entry.removed_stale_hunks,
+                entry.removed_duplicate_hunks,
+                entry.removed_clean_files,
+                entry.attributed_files,
+                entry.attributed_hunks
+            );
         }
     }
     Ok(())
