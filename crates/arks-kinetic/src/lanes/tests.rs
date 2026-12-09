@@ -811,3 +811,203 @@ fn auto_attribute_unassigned_supports_arks_lane_and_lease_scopes() {
     assert_eq!(ui_lane.owned_hunks.len(), 1);
     assert_eq!(ui_lane.owned_hunks[0].path, "src/ui.rs");
 }
+
+#[test]
+fn repeated_lease_attribution_replaces_hunk_without_duplication() {
+    let dir = TempDir::new().unwrap();
+    let (mut repo, _) = init_repo_with_files(dir.path(), &[("p1/v.txt", b"0\n")]);
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+    create_lane(&mut repo, &kstore, "l1", None, None, true, "dev", "ws-1").unwrap();
+
+    let mut lease_store = IntentLeaseStore::open(repo.common_dir()).unwrap();
+    lease_store
+        .acquire_path("p1", "l1", "ws-1", 1, Duration::from_secs(60), "lane:l1")
+        .unwrap();
+
+    for i in 1..=5 {
+        fs::write(dir.path().join("p1/v.txt"), format!("{i}\n")).unwrap();
+        let _ = auto_attribute_unassigned(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            None,
+            &[],
+            arks_lease::now_ms(),
+            "dev",
+            "ws-1",
+        )
+        .unwrap();
+        let lane = load_lane(repo.common_dir(), "l1").unwrap();
+        assert_eq!(
+            lane.owned_hunks.len(),
+            1,
+            "iteration {i} duplicated hunks: {:?}",
+            lane.owned_hunks
+        );
+    }
+
+    let out = commit_lane(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "l1",
+        "feat(p1): 5\n",
+        sig(200),
+        sig(200),
+        false,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    assert_eq!(
+        read_commit_file(&repo, Oid::from_hex(&out.commit_oid).unwrap(), "p1/v.txt").as_deref(),
+        Some("5\n")
+    );
+}
+
+#[test]
+fn broken_sibling_hunk_never_blocks_disjoint_lane_commit() {
+    let dir = TempDir::new().unwrap();
+    let (mut repo, _) =
+        init_repo_with_files(dir.path(), &[("p1/v.txt", b"0\n"), ("p2/v.txt", b"0\n")]);
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+    create_lane(&mut repo, &kstore, "l1", None, None, true, "dev", "ws-1").unwrap();
+    create_lane(&mut repo, &kstore, "l2", None, None, true, "dev", "ws-1").unwrap();
+
+    // Inject a stale/corrupted hunk into `l2` referencing a hash not present in `wt`.
+    let mut l2 = load_lane(repo.common_dir(), "l2").unwrap();
+    l2.owned_hunks.push(HunkOwnership {
+        path: "p2/v.txt".into(),
+        base_start: 1,
+        base_count: 1,
+        new_start: 1,
+        new_count: 1,
+        hunk_hash: "0000000000000000".into(),
+    });
+    save_lane(repo.common_dir(), &l2).unwrap();
+
+    fs::write(dir.path().join("p1/v.txt"), b"1\n").unwrap();
+    fs::write(dir.path().join("p2/v.txt"), b"uncommitted-p2\n").unwrap();
+    assign_file(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "l1",
+        "p1/v.txt",
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+
+    // Committing `l1` must succeed and preserve `p2/v.txt` untouched on disk.
+    let out = commit_lane(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "l1",
+        "feat(p1): isolated\n",
+        sig(200),
+        sig(200),
+        false,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    assert_eq!(
+        read_commit_file(&repo, Oid::from_hex(&out.commit_oid).unwrap(), "p1/v.txt").as_deref(),
+        Some("1\n")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("p2/v.txt")).unwrap(),
+        "uncommitted-p2\n"
+    );
+
+    // Repair removes the stale broken hunk from `l2` and cleanly rebuilds ownership if leased.
+    let mut lease_store = IntentLeaseStore::open(repo.common_dir()).unwrap();
+    lease_store
+        .acquire_path("p2", "l2", "ws-1", 1, Duration::from_secs(60), "lane:l2")
+        .unwrap();
+    let rep = repair_lanes(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        Some("l2"),
+        &[],
+        arks_lease::now_ms(),
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    assert_eq!(rep.repaired_lanes[0].removed_stale_hunks, 1);
+    assert_eq!(rep.repaired_lanes[0].attributed_hunks, 1);
+    let repaired_l2 = load_lane(repo.common_dir(), "l2").unwrap();
+    assert_eq!(repaired_l2.owned_hunks.len(), 1);
+    assert_ne!(repaired_l2.owned_hunks[0].hunk_hash, "0000000000000000");
+}
+
+#[test]
+fn commit_lane_retries_transient_index_lock_and_warns_if_held_past_timeout() {
+    let dir = TempDir::new().unwrap();
+    let (mut repo, _) = init_repo_with_files(dir.path(), &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+    create_lane(&mut repo, &kstore, "la", None, None, true, "dev", "ws-1").unwrap();
+    create_lane(&mut repo, &kstore, "lb", None, None, true, "dev", "ws-1").unwrap();
+
+    // 1. Transient lock cleared after 200ms: retry succeeds with zero warnings.
+    fs::write(dir.path().join("a.txt"), b"a2\n").unwrap();
+    assign_file(&mut repo, &kstore, dir.path(), "la", "a.txt", "dev", "ws-1").unwrap();
+    let lock_path = repo.index_path().with_extension("lock");
+    let lock_file = repo.common_dir().join("index.lock");
+    let _ = lock_path;
+    fs::write(&lock_file, b"busy").unwrap();
+    let lock_clone = lock_file.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = fs::remove_file(lock_clone);
+    });
+    let out1 = commit_lane(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "la",
+        "feat(a): transient lock\n",
+        sig(200),
+        sig(200),
+        false,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    releaser.join().unwrap();
+    assert!(
+        out1.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        out1.warnings
+    );
+
+    // 2. Persistent lock held past retry timeout after lane ref move: returns Ok with warning.
+    fs::write(dir.path().join("b.txt"), b"b2\n").unwrap();
+    assign_file(&mut repo, &kstore, dir.path(), "lb", "b.txt", "dev", "ws-1").unwrap();
+    fs::write(&lock_file, b"stuck").unwrap();
+    let out2 = commit_lane(
+        &mut repo,
+        &kstore,
+        dir.path(),
+        "lb",
+        "feat(b): warn on stuck index lock\n",
+        sig(300),
+        sig(300),
+        false,
+        "dev",
+        "ws-1",
+    )
+    .unwrap();
+    let _ = fs::remove_file(&lock_file);
+    assert!(
+        !out2.warnings.is_empty(),
+        "expected index sync warning when index.lock stays held"
+    );
+    let lb = load_lane(repo.common_dir(), "lb").unwrap();
+    assert_eq!(lb.head_commit_oid, out2.commit_oid);
+    assert!(lb.owned_files.is_empty());
+}
