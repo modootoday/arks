@@ -8,6 +8,7 @@ use crate::factory::core::{
     FlagSpec, FnCommand, HelpMode, LayerId, SubcommandMeta, cli_result_to_exit,
     cli_result_to_exit_with_json, print_version, wants_json_flag,
 };
+use crate::factory::effects;
 use crate::factory::help_render;
 use crate::factory::registry::CommandRegistryBuilder;
 use std::process::ExitCode;
@@ -587,6 +588,33 @@ impl CommandLayer for OpsLayer {
             },
             |_ctx, args| {
                 cli_result_to_exit_with_json(args, true, cmd::update_self::cmd_update(args))
+            },
+        ));
+
+        builder.register_command(FnCommand::new(
+            CommandMeta {
+                name: "explain-effects",
+                aliases: &[],
+                layer: LayerId::Ops,
+                domain: CommandDomain::Ops,
+                tier: CommandTier::Core,
+                personalities: ARKS_ONLY,
+                umbrella_subcommand: false,
+                canonical_path: "arks explain-effects",
+                json_support: true,
+                help_mode: HelpMode::CatalogSummary,
+                preserve_short_h: false,
+                subcommands: &[],
+                flags: HELP_FLAGS,
+                completion_flags: &[],
+                subcommand_tree: &[],
+                strict_flags: false,
+                summary: "Classify command effect classes, target refs, remote, and force flags without mutating state",
+                arks_summary: None,
+                show_in_top_help: false,
+            },
+            |_ctx, args| {
+                cli_result_to_exit_with_json(args, true, effects::cmd_explain_effects(args))
             },
         ));
     }
