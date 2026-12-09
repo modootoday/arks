@@ -83,7 +83,9 @@ const UNSUPPORTED_ERR_RE =
 const HANGUL_RE = /[\uac00-\ud7a3\u1100-\u11ff\u3130-\u318f]/g;
 
 function emit(obj) {
-  process.stdout.write(JSON.stringify(obj || {}));
+  if (obj && typeof obj === "object" && Object.keys(obj).length > 0) {
+    process.stdout.write(JSON.stringify(obj));
+  }
   process.exit(0);
 }
 
@@ -404,13 +406,188 @@ function hasChainingOrRedirectOutsideQuotes(cmdLine) {
       inDouble = !inDouble;
       continue;
     }
+    if (!inSingle) {
+      if (ch === "`") return true;
+      if (ch === "$" && cmdLine[i + 1] === "(") return true;
+    }
     if (!inSingle && !inDouble) {
-      if (ch === "\r" || ch === "\n" || ch === ";" || ch === ">") return true;
-      if (ch === "&" && cmdLine[i + 1] === "&") return true;
-      if (ch === "|" && cmdLine[i + 1] === "|") return true;
+      if (ch === "\r" || ch === "\n" || ch === ";" || ch === ">" || ch === "<" || ch === "|" || ch === "&") {
+        return true;
+      }
     }
   }
   return false;
+}
+
+function stripTomlComment(line) {
+  let inDouble = false;
+  let inSingle = false;
+  let escapeNext = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (escapeNext) {
+      escapeNext = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\") {
+        escapeNext = true;
+      } else if (ch === "\"") {
+        inDouble = false;
+      }
+    } else if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+    } else if (ch === "\"") {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parsePolicyAgentRewrite(policyPath) {
+  try {
+    const raw = fs.readFileSync(policyPath, "utf8");
+    let section = "";
+    for (const rawLine of raw.split(/\r?\n/)) {
+      const line = stripTomlComment(rawLine).trim();
+      if (!line) continue;
+      if (line.startsWith("[") && line.endsWith("]") && !line.startsWith("[[")) {
+        section = line.slice(1, -1).trim();
+        continue;
+      }
+      if (section !== "agent") continue;
+      const eq = line.indexOf("=");
+      if (eq === -1) continue;
+      const key = line.slice(0, eq).trim();
+      const val = line.slice(eq + 1).trim();
+      if (key === "rewrite_git_reads") {
+        if (val === "true") return true;
+        if (val === "false") return false;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function resolveCommonGitDir(repoRoot) {
+  const dotGit = path.join(repoRoot, ".git");
+  let stat;
+  try {
+    stat = fs.statSync(dotGit);
+  } catch {
+    return null;
+  }
+  if (stat.isDirectory()) return dotGit;
+  if (!stat.isFile()) return null;
+
+  try {
+    const raw = fs.readFileSync(dotGit, "utf8");
+    const m = raw.match(/^gitdir:\s*(.+)$/im);
+    if (!m) return null;
+    const gitDir = path.resolve(repoRoot, m[1].trim());
+    const commonMarker = path.join(gitDir, "commondir");
+    if (fs.existsSync(commonMarker)) {
+      const rel = fs.readFileSync(commonMarker, "utf8").trim();
+      if (rel) return path.resolve(gitDir, rel);
+    }
+    return gitDir;
+  } catch {
+    return null;
+  }
+}
+
+function isKineticFormatEnabled(commonDir) {
+  if (!commonDir) return false;
+  try {
+    const raw = fs.readFileSync(path.join(commonDir, "arks", "kinetic", "format"), "utf8");
+    const lines = raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines[0] !== "arks-kinetic") return false;
+    return lines.includes("schema=2") && lines.includes("state=enabled") && !lines.includes("state=disabled");
+  } catch {
+    return false;
+  }
+}
+
+function resolveRepoContext(payload) {
+  const startRaw = String(payload?.cwd || payload?.workspace || "").trim() || process.cwd();
+  let cur = path.resolve(startRaw);
+  let policyPath = null;
+  let repoRoot = null;
+
+  while (true) {
+    if (!policyPath) {
+      const candidate = path.join(cur, ".arks", "policy.toml");
+      try {
+        if (fs.statSync(candidate).isFile()) {
+          policyPath = candidate;
+        }
+      } catch {}
+    }
+    if (fs.existsSync(path.join(cur, ".git"))) {
+      repoRoot = cur;
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  const commonDir = repoRoot ? resolveCommonGitDir(repoRoot) : null;
+  const kineticEnabled = isKineticFormatEnabled(commonDir);
+  const policyRewriteGitReads = policyPath ? parsePolicyAgentRewrite(policyPath) : null;
+
+  return {
+    foundRepo: Boolean(repoRoot),
+    repoRoot,
+    policyPath,
+    policyRewriteGitReads,
+    kineticEnabled,
+    optedIn: Boolean(policyPath || kineticEnabled),
+  };
+}
+
+function shouldRewriteReadOnly(repoCtx) {
+  const envVal = String(process.env.ARKS_AUTO_REWRITE ?? "").trim();
+  if (envVal === "0") return false;
+  if (repoCtx.policyRewriteGitReads === false) return false;
+  if (repoCtx.policyRewriteGitReads === true) return true;
+  if (envVal === "1") return true;
+  if (repoCtx.kineticEnabled) return true;
+  return false;
+}
+
+function buildRewriteResponse(toolName, args, rewritten, inv) {
+  const normTool = String(toolName || "").trim().toLowerCase();
+  const target = inv.subcmds.slice(0, 2).join(" ");
+  const reason = `[arks-gap-tracker] auto-rewrote read-only '${inv.cli} ${target}' -> 'arks ${target}' (add # arks-oracle or ARKS_AUTO_REWRITE=0 to bypass)`;
+
+  if (normTool === "run_command") {
+    return {
+      decision: "allow",
+      reason,
+      overwrite: { CommandLine: rewritten },
+    };
+  }
+  if (normTool === "bash") {
+    const baseInput = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        updatedInput: { ...baseInput, command: rewritten },
+        additionalContext: reason,
+      },
+    };
+  }
+  return null;
 }
 
 function isSafeGhApiGet(restTokens) {
@@ -530,32 +707,32 @@ function evaluatePolicyCheck(payload, inv) {
 }
 
 function mainSync(raw) {
-  if (!raw || !raw.trim()) return {};
+  if (!raw || !raw.trim()) return null;
   let payload;
   try {
     payload = JSON.parse(raw);
   } catch {
-    return {};
+    return null;
   }
 
   const event = String(
     payload?.hookEventName ?? payload?.hook_event_name ?? payload?.event ?? ""
   ).trim().toLowerCase();
-  if (event !== "pretooluse" && event !== "posttooluse") return {};
+  if (event !== "pretooluse" && event !== "posttooluse") return null;
 
   const tc = payload?.toolCall ?? payload?.tool_call ?? {};
   const toolName = String(
     tc?.name ?? tc?.tool_name ?? tc?.toolName ?? payload?.tool_name ?? payload?.toolName ?? ""
   );
   if (!isSupportedShellTool(toolName)) {
-    return event === "pretooluse" ? { decision: "allow" } : {};
+    return null;
   }
 
   const args =
     tc?.args ?? tc?.arguments ?? tc?.input ?? payload?.tool_input ?? payload?.toolInput ?? payload?.args ?? {};
   const cmdLine = extractCommandLine(args);
   if (!cmdLine) {
-    return event === "pretooluse" ? { decision: "allow" } : {};
+    return null;
   }
 
   const inv = detectCliInvocation(cmdLine);
@@ -580,33 +757,24 @@ function mainSync(raw) {
   }
 
   if (isOracleExempt(cmdLine)) {
-    return event === "pretooluse" ? { decision: "allow" } : {};
+    return null;
   }
 
   if (!inv) {
-    return event === "pretooluse" ? { decision: "allow" } : {};
+    return null;
   }
 
-  const caps = loadCapabilities();
-  const nativeSupported = Boolean(inv.topSubcmd && caps.commands.has(inv.topSubcmd));
+  const repoCtx = resolveRepoContext(payload);
 
   if (event === "pretooluse") {
-    if ((inv.cli === "git" || inv.cli === "gh") && nativeSupported) {
-      const target = inv.subcmds.slice(0, 2).join(" ");
+    if ((inv.cli === "git" || inv.cli === "gh") && shouldRewriteReadOnly(repoCtx)) {
+      const caps = loadCapabilities();
       const rewritten = maybeRewriteReadOnly(cmdLine, inv, caps);
       if (rewritten) {
-        return {
-          decision: "allow",
-          reason: `[arks-gap-tracker] auto-rewrote read-only '${inv.cli} ${target}' -> 'arks ${target}' (add # arks-oracle or ARKS_AUTO_REWRITE=0 to bypass)`,
-          overwrite: { CommandLine: rewritten },
-        };
+        return buildRewriteResponse(toolName, args, rewritten, inv);
       }
-      return {
-        decision: "allow",
-        reason: `[arks-gap-tracker] native 'arks ${target}' is available; prefer 'arks' over '${inv.cli}' unless performing an explicit oracle check (# arks-oracle)`,
-      };
     }
-    return { decision: "allow" };
+    return null;
   }
 
   // PostToolUse capture
@@ -627,6 +795,7 @@ function mainSync(raw) {
   );
 
   if (inv.cli === "arks") {
+    const caps = loadCapabilities();
     const isUnsupported = UNSUPPORTED_ERR_RE.test(errText) || exitCode === 129;
     if (isUnsupported) {
       appendJournal({
@@ -642,10 +811,12 @@ function mainSync(raw) {
         notes: "Captured fail-closed or unsupported arks invocation",
       });
     }
-    return {};
+    return null;
   }
 
-  if (inv.cli === "git" || inv.cli === "gh") {
+  if ((inv.cli === "git" || inv.cli === "gh") && (repoCtx.optedIn || process.env.ARKS_GAP_LOG === "1")) {
+    const caps = loadCapabilities();
+    const nativeSupported = Boolean(inv.topSubcmd && caps.commands.has(inv.topSubcmd));
     appendJournal({
       ts: new Date().toISOString(),
       cli: inv.cli,
@@ -663,9 +834,9 @@ function mainSync(raw) {
     });
   }
 
-  return {};
+  return null;
 }
 
 readStdin()
   .then((raw) => emit(mainSync(raw)))
-  .catch(() => emit({}));
+  .catch(() => emit(null));
