@@ -48,16 +48,15 @@ The four Core skills (`arks-lines: "v1,v2"`) work out of the box on **`arks v1.x
 | `skills/kinetic-swarm/SKILL.md` | `v2` | Guides speculative candidate exploration (`arks sandbox fork\|write\|commit\|eval\|promote\|discard`), SHA-256 verification attestations, atomic `arks swarm integrate --onto` + `arks undo`, `arks revset` queries, and zero-checkout Headless Cloud Commit API workflows. |
 | `skills/kinetic-stack-push/SKILL.md` | `v2` | Guides contention-free trunk integration via server-side `arks push origin --onto main`, stacked PR lifecycle (`arks stack submit\|sync\|status`, `arks sl --live`), Commit Fabric draft recovery (`arks kinetic fabric sync\|list\|recover`), and Zero-Node Graph UI (`arks ui --check --json`, distinct from terminal `arks gui`). |
 
-## 3. Embedded Marketplace & Multi-CLI Plugin Bundle (Normative)
+## 3. Embedded Marketplace & Runtime-Neutral Plugin Bundle (Normative)
 
-1. `modootoday/arks` MUST ship the single-source plugin bundle and **7 JSON plugin manifests** at repository root / `.claude-plugin/`:
+1. `modootoday/arks` MUST ship the runtime-neutral default plugin bundle and **6 JSON manifests** at repository root / `.claude-plugin/` (per-runtime hook files move out to optional `contrib/runtime-hooks/` per #835/#836):
    - `plugin.json` (Antigravity / universal plugin manifest, carrying `version`, `suggestedPrompts`, `logo`)
    - `mcp.json` and `mcp_config.json` (read-only `arks mcp serve --stdio --read-only` MCP server descriptors)
-   - `hooks.json` (fail-open command-gap hook pointing to `./scripts/arks-gap-hook.mjs`)
    - `gemini-extension.json` (Gemini CLI extension manifest, version-locked to `plugin.json`)
-   - `.claude-plugin/plugin.json` (`name: "arks"`, `skills: "./skills"`, version-locked to `plugin.json`)
+   - `.claude-plugin/plugin.json` (`name: "arks"`, `skills: "./skills"`, version-locked to `plugin.json`, without a `"hooks"` entry)
    - `.claude-plugin/marketplace.json` (`name: "modootoday-arks"`, `owner: { "name": "modootoday" }`, `plugins: [{ "name": "arks", "source": "./", "strict": true, "description": "..." }]`)
-   - Shared always-on bundle assets: `rules/AGENTS.md` (Priority 0 routing including `arks lane` and `arks bookmark` for `2.2.0`) and `agents/arks-kinetic-operator.md`.
+   - Shared always-on bundle assets: neutral opt-in `rules/AGENTS.md` (covering `.agents/skills`, opt-in Kinetic workflows, and `.arks/policy.toml` / `arks policy check`) and `agents/arks-kinetic-operator.md`. Per-runtime hooks (`antigravity/hooks.json`, `claude-code/hooks.json`, `gemini-cli/hooks.json` using `BeforeTool`/`AfterTool`, and `scripts/arks-gap-hook.mjs`) live exclusively in optional `contrib/runtime-hooks/`.
 2. **Version `2.2.0` Lockstep Co-Evolution:** When Kinetic Virtual Lanes, Bookmark Unification, and `--share-cache` ship on `v2.0` per [[sot:root/arks-kinetic-virtual-lanes]] and [[plan:root/20261208090500]] Phase VL6, all 4 impacted skills (`parallel-lane`, `stacked-pr`, `kinetic-flow`, `kinetic-workspaces`), `rules/AGENTS.md`, `agents/arks-kinetic-operator.md`, all 7 JSON manifests (`version: "2.2.0"` + updated `suggestedPrompts`), `crates/arks-agent/src/skills.rs` (`BUILTIN_SKILLS`), and `docs/` MUST update in lockstep.
 3. Users of Claude Code install directly from `modootoday/arks`:
    - `claude plugin marketplace add modootoday/arks`
@@ -92,7 +91,7 @@ Extends [[sot:root/arks-agent-cli-surface]] inside the single `arks` binary (int
 
 1. `main` and `v2.0` ship the full 8-skill suite (Core + Kinetic); `v1.0` keeps only the 4 `v1,v2` Core skills (Kinetic-free LTS).
 2. Required automated verification before Claimed:
-   - Rust unit tests in `crates/arks-agent/src/skills.rs`: frontmatter parser validation (`agentskills.io` / YAML 1.2 constraints), byte-equality check between embedded strings (`BUILTIN_SKILLS`) and `<repo-root>/skills/*/SKILL.md`, offline `install`/`doctor`/`--line`/`--dry-run`/`--force` across temp project & home directories, and 7-manifest schema/path/version-lock validation (`plugin.json`, `mcp.json`, `mcp_config.json`, `hooks.json`, `gemini-extension.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`).
+   - Rust unit tests in `crates/arks-agent/src/skills.rs`: frontmatter parser validation (`agentskills.io` / YAML 1.2 constraints), byte-equality check between embedded strings (`BUILTIN_SKILLS`) and `<repo-root>/skills/*/SKILL.md`, offline `install`/`doctor`/`--line`/`--dry-run`/`--force` across temp project & home directories, 6-manifest runtime-neutral default schema/path/version-lock validation (`plugin.json`, `mcp.json`, `mcp_config.json`, `gemini-extension.json`, `.claude-plugin/plugin.json` without `"hooks"`, `.claude-plugin/marketplace.json`), plus `contrib/runtime-hooks/` per-runtime hook event-name validation (`BeforeTool`/`AfterTool` for Gemini CLI, `PreToolUse`/`PostToolUse` for Antigravity and Claude Code).
    - Multi-CLI validation gates for `2.2.0`: `claude plugin validate --strict .`, `agy plugin validate --strict`, and `gemini extensions validate` (plus JSON schema checks for Cursor/Codex/OpenCode MCP discovery).
    - Zero forbidden `git`/`gh`/`node`/`npx` subprocess spawns in `arks-agent`.
    - `spec check` clean (`0` errors, `0` warnings).

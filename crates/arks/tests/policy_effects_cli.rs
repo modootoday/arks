@@ -351,7 +351,8 @@ forbid_force = true
 "#;
     fs::write(repo.join(".arks").join("policy.toml"), base_policy).unwrap();
 
-    let hook_script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/arks-gap-hook.mjs");
+    let hook_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contrib/runtime-hooks/scripts/arks-gap-hook.mjs");
 
     let run_hook_raw =
         |cwd: &Path, payload: Value, enforce: bool, auto_rewrite: Option<&str>| -> String {
@@ -550,12 +551,12 @@ forbid_force = true
         "ARKS_AUTO_REWRITE=0 must suppress rewrite, got: {disabled_env_raw}"
     );
 
-    // 4. Kinetic-enabled repo rewrites Bash reads; `[agent] rewrite_git_reads = false` disables it
+    // 4. Rewriting is OFF by default even on Kinetic-enabled repos; requires `[agent] rewrite_git_reads = true` or `ARKS_AUTO_REWRITE=1`
     let kin_repo = tmp.path().join("kin_repo");
     fs::create_dir_all(&kin_repo).unwrap();
     init_repo(&kin_repo);
     assert!(run_arks(&kin_repo, &["kinetic", "enable"]).status.success());
-    let kin_raw = run_hook_raw(
+    let kin_default_raw = run_hook_raw(
         &kin_repo,
         serde_json::json!({
             "hook_event_name": "PreToolUse",
@@ -566,7 +567,22 @@ forbid_force = true
         false,
         None,
     );
-    let kin_resp: Value = serde_json::from_str(&kin_raw).expect("valid kinetic json");
+    assert!(
+        kin_default_raw.is_empty(),
+        "Kinetic-enabled repo must NOT rewrite by default, got: {kin_default_raw}"
+    );
+    let kin_env_raw = run_hook_raw(
+        &kin_repo,
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "git status" },
+            "cwd": kin_repo.display().to_string()
+        }),
+        false,
+        Some("1"),
+    );
+    let kin_resp: Value = serde_json::from_str(&kin_env_raw).expect("valid kinetic json");
     assert_eq!(
         kin_resp["hookSpecificOutput"]["updatedInput"]["command"],
         "arks status"
@@ -587,11 +603,11 @@ forbid_force = true
             "cwd": kin_repo.display().to_string()
         }),
         false,
-        None,
+        Some("1"),
     );
     assert!(
         kin_opt_out_raw.is_empty(),
-        "rewrite_git_reads=false must override kinetic opt-in, got: {kin_opt_out_raw}"
+        "rewrite_git_reads=false must override ARKS_AUTO_REWRITE=1, got: {kin_opt_out_raw}"
     );
 
     // 5. Enforcing mode blocks policy-violating `arks push origin --onto main` on Claude Code Bash
@@ -619,12 +635,13 @@ forbid_force = true
             .contains("./scripts/land <sha>")
     );
 
-    // Enforcing mode also blocks policy-violating `git push --force origin feat` on Gemini CLI
+    // Enforcing mode blocks policy-violating `git push --force origin feat` on Gemini CLI `BeforeTool`
     let deny_git_raw = run_hook_raw(
         &repo,
         serde_json::json!({
-            "hookEventName": "PreToolUse",
-            "toolCall": { "name": "run_shell_command", "args": { "command": "git push --force origin feat" } }
+            "hook_event_name": "BeforeTool",
+            "tool_name": "run_shell_command",
+            "tool_input": { "command": "git push --force origin feat" }
         }),
         true,
         None,
@@ -636,6 +653,22 @@ forbid_force = true
             .as_str()
             .unwrap()
             .contains("refs.forbid_force")
+    );
+
+    // Gemini `BeforeTool` never rewrites read-only commands even with `ARKS_AUTO_REWRITE=1`
+    let gem_readonly_raw = run_hook_raw(
+        &repo,
+        serde_json::json!({
+            "hook_event_name": "BeforeTool",
+            "tool_name": "run_shell_command",
+            "tool_input": { "command": "git status" }
+        }),
+        false,
+        Some("1"),
+    );
+    assert!(
+        gem_readonly_raw.is_empty(),
+        "Gemini run_shell_command must stay silent without rewrite payload, got: {gem_readonly_raw}"
     );
 }
 

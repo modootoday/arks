@@ -12,9 +12,9 @@ use crate::client::{
     ChatMessage, ChatRequest, ProviderKind, classify_provider_err, failure_reason, send_chat,
 };
 use crate::provider::{
-    cmd_doctor, config_model_for, default_model_for, effective_base_url, flag_value,
-    load_config_map, non_empty_env, resolve_api_key_for, resolve_provider_kind,
-    spawn_in_process_mock, stop_mock,
+    cmd_doctor, effective_base_url, flag_value, load_config_map, non_empty_env,
+    resolve_api_key_for, resolve_model_for, resolve_provider_kind, spawn_in_process_mock,
+    stop_mock,
 };
 
 fn repeated_flag_values(args: &[String], name: &str) -> Result<Vec<String>, String> {
@@ -83,16 +83,13 @@ pub(crate) fn cmd_chat(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| "openai-compat".into());
     let kind = resolve_provider_kind(&id);
     let base = effective_base_url(&id, flag_value(args, &["--base-url"]));
-    let model = flag_value(args, &["--model"])
-        .map(str::to_string)
-        .or_else(|| config_model_for(&map, &id))
-        .unwrap_or_else(|| {
-            if id == "openai-compat" {
-                "arks-fixture".to_string()
-            } else {
-                default_model_for(&id).to_string()
-            }
-        });
+    let model = match resolve_model_for(args, &map, &id, id == "openai-compat") {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("arks agent chat: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let api_key = resolve_api_key_for(&id);
     let mut history: Vec<ChatMessage> = Vec::new();
     println!("provider={id}");
@@ -165,10 +162,13 @@ pub(crate) fn cmd_review(args: &[String]) -> ExitCode {
         })
         .unwrap_or_else(|| "ollama".into());
     let kind = resolve_provider_kind(&id);
-    let model = flag_value(args, &["--model"])
-        .map(str::to_string)
-        .or_else(|| config_model_for(&map, &id))
-        .unwrap_or_else(|| default_model_for(&id).to_string());
+    let model = match resolve_model_for(args, &map, &id, want_mock) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("arks agent review: {e}");
+            return ExitCode::from(2);
+        }
+    };
 
     let mut mock_stop: Option<Arc<AtomicBool>> = None;
     let mut mock_handle: Option<thread::JoinHandle<()>> = None;
