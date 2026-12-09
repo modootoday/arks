@@ -3043,3 +3043,190 @@ fn issue_805_require_lease_fences_expired_holder_and_supports_renew() {
         "expected epoch-3 fencing error on swarm integrate, got: {sw_err}"
     );
 }
+
+#[test]
+fn issue_803_swarm_integrate_onto_non_checked_out_branch_preserves_head_and_worktree() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    let main_before = assert_ok(&run_git(&root, &["rev-parse", "main"]), "rev-parse main")
+        .trim()
+        .to_string();
+    assert_ok(
+        &run_git(&root, &["branch", "trunk", "main"]),
+        "create trunk branch",
+    );
+    assert_eq!(
+        assert_ok(&run_git(&root, &["symbolic-ref", "HEAD"]), "symref before").trim(),
+        "refs/heads/main"
+    );
+    let head_reflog_before = assert_ok(
+        &run_git(&root, &["reflog", "show", "-n", "10", "HEAD"]),
+        "head reflog before",
+    );
+
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "la"], &[]),
+        "create la",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "acquire lease la",
+    );
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 803;\n").unwrap();
+    // Unrelated dirty worktree change that must NOT be clobbered when integrating onto `trunk`.
+    fs::write(root.join("pkg-b/index.ts"), "export const b = 80399;\n").unwrap();
+
+    let commit_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "feat: 803 lane a", "--json"],
+            &[],
+        ),
+        "lane commit la",
+    ))
+    .unwrap();
+    let lane_commit_oid = commit_json["commit_oid"].as_str().unwrap().to_string();
+
+    // Integrate onto `trunk` (NOT checked out; HEAD is on `main`).
+    let int_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &lane_commit_oid,
+                "--onto",
+                "trunk",
+                "--linear",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate onto trunk",
+    ))
+    .unwrap();
+    assert_eq!(int_json["ok"], true);
+    assert_eq!(int_json["updated_ref"], "refs/heads/trunk");
+    assert!(
+        int_json["head_attached"].is_null(),
+        "head_attached must be null when target is not checked out: {int_json}"
+    );
+    let trunk_after = assert_ok(&run_git(&root, &["rev-parse", "trunk"]), "rev-parse trunk")
+        .trim()
+        .to_string();
+    assert_ne!(
+        trunk_after, main_before,
+        "trunk must advance to integrated commit"
+    );
+    let trunk_file = assert_ok(
+        &run_git(&root, &["show", "trunk:pkg-a/index.ts"]),
+        "show trunk pkg-a",
+    );
+    assert_eq!(trunk_file, "export const a = 803;\n");
+
+    // Trunk reflog must record the update.
+    let trunk_reflog = assert_ok(
+        &run_git(&root, &["reflog", "show", "-n", "5", "refs/heads/trunk"]),
+        "trunk reflog",
+    );
+    assert!(
+        trunk_reflog.contains("arks swarm integrate: update trunk"),
+        "expected trunk reflog entry, got: {trunk_reflog}"
+    );
+
+    // HEAD must stay attached to `refs/heads/main`, main unchanged, worktree dirty edits untouched,
+    // and HEAD reflog unchanged (no silent detach!).
+    assert_eq!(
+        assert_ok(&run_git(&root, &["symbolic-ref", "HEAD"]), "symref after").trim(),
+        "refs/heads/main"
+    );
+    let main_after = assert_ok(
+        &run_git(&root, &["rev-parse", "main"]),
+        "rev-parse main after",
+    )
+    .trim()
+    .to_string();
+    assert_eq!(main_after, main_before, "main must stay untouched");
+    assert_eq!(
+        fs::read_to_string(root.join("pkg-b/index.ts")).unwrap(),
+        "export const b = 80399;\n",
+        "unrelated worktree edit in pkg-b must not be clobbered"
+    );
+    let status_after = assert_ok(
+        &run_git(&root, &["status", "--porcelain"]),
+        "status porcelain after",
+    );
+    assert!(
+        status_after.contains(" M pkg-b/index.ts"),
+        "worktree status must preserve dirty pkg-b edit, got: {status_after}"
+    );
+    let head_reflog_after = assert_ok(
+        &run_git(&root, &["reflog", "show", "-n", "10", "HEAD"]),
+        "head reflog after",
+    );
+    assert_eq!(
+        head_reflog_after, head_reflog_before,
+        "HEAD reflog must not change when integrating onto a non-checked-out branch"
+    );
+
+    // Explicit `--attach-head` opts into attaching HEAD to `trunk`, materializing worktree,
+    // and recording a HEAD reflog entry.
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 8032;\n").unwrap();
+    let commit2_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "feat: 803 lane a 2", "--json"],
+            &[],
+        ),
+        "lane commit la 2",
+    ))
+    .unwrap();
+    let lane_commit2_oid = commit2_json["commit_oid"].as_str().unwrap().to_string();
+    let attach_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &lane_commit2_oid,
+                "--onto",
+                "trunk",
+                "--linear",
+                "--attach-head",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate --attach-head onto trunk",
+    ))
+    .unwrap();
+    assert_eq!(attach_json["head_attached"], "trunk");
+    assert_eq!(
+        assert_ok(
+            &run_git(&root, &["symbolic-ref", "HEAD"]),
+            "symref attached"
+        )
+        .trim(),
+        "refs/heads/trunk"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("pkg-a/index.ts")).unwrap(),
+        "export const a = 8032;\n"
+    );
+    let head_reflog_attached = assert_ok(
+        &run_git(&root, &["reflog", "show", "-n", "5", "HEAD"]),
+        "head reflog attached",
+    );
+    assert!(
+        head_reflog_attached.contains("attaching HEAD from main to trunk"),
+        "expected HEAD reflog entry for --attach-head, got: {head_reflog_attached}"
+    );
+}
