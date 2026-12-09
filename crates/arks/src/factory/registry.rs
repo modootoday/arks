@@ -346,8 +346,8 @@ impl CommandRegistry {
                 help_render::print_top_help(self, personality);
                 ExitCode::SUCCESS
             }
-            GlobalParseAction::PrintVersion => {
-                print_version(personality);
+            GlobalParseAction::PrintVersion { json } => {
+                print_version(personality, json);
                 ExitCode::SUCCESS
             }
             GlobalParseAction::Exit(code) => code,
@@ -600,8 +600,8 @@ pub fn dispatch_argv() -> ExitCode {
             help_render::print_top_help(default_registry(), personality);
             ExitCode::SUCCESS
         }
-        GlobalParseAction::PrintVersion => {
-            print_version(personality);
+        GlobalParseAction::PrintVersion { json } => {
+            print_version(personality, json);
             ExitCode::SUCCESS
         }
         GlobalParseAction::Exit(code) => code,

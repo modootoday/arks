@@ -52,21 +52,88 @@ impl CliError {
             Self::Exit(status, m) => {
                 let code = if *status == 2 || *status == 129 {
                     "usage_error"
+                } else if *status == 3 {
+                    "conflict"
                 } else {
-                    "command_failed"
+                    let classified = classify_msg_error(m);
+                    if classified == "error" {
+                        "command_failed"
+                    } else {
+                        classified
+                    }
                 };
                 (code, m.as_str())
             }
-            Self::Msg(m) => ("error", m.as_str()),
+            Self::Msg(m) => (classify_msg_error(m), m.as_str()),
         };
+        let hint = extract_error_hint(raw_message).or_else(|| default_hint_for_code(code));
         JsonErrorEnvelope {
             ok: false,
             error: JsonErrorDetail {
                 code,
                 message: raw_message.to_string(),
-                hint: extract_error_hint(raw_message),
+                hint,
             },
         }
+    }
+}
+
+fn classify_msg_error(raw: &str) -> &'static str {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("not a git repository")
+        || lower.contains("not a repository")
+        || lower.contains("repository not found")
+        || lower.contains("not inside a git")
+    {
+        "not_a_repo"
+    } else if lower.contains("not_holder")
+        || lower.contains("not holder")
+        || (lower.contains("is held by") && lower.contains("not by"))
+        || lower.contains("not held by")
+    {
+        "not_holder"
+    } else if lower.contains("require_lease denied")
+        || lower.contains("already held by")
+        || (lower.contains("lease ") && lower.contains("is held by"))
+    {
+        "lease_held"
+    } else if lower.contains("timed out")
+        || lower.contains("lock timeout")
+        || lower.contains("unable to create")
+        || lower.contains("lockfailed")
+    {
+        "lock_timeout"
+    } else if lower.contains("would be overwritten")
+        || lower.contains("dirty worktree")
+        || lower.contains("contains modified or untracked")
+        || lower.contains("uncommitted")
+    {
+        "dirty_worktree"
+    } else if lower.contains("conflict") {
+        "conflict"
+    } else if lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("unknown revision")
+        || lower.contains("ambiguous argument")
+        || lower.contains("could not resolve")
+    {
+        "not_found"
+    } else if lower.contains("usage:")
+        || lower.contains("unexpected argument")
+        || lower.contains("unsupported option")
+        || lower.contains("unknown flag")
+        || lower.contains("missing value")
+    {
+        "usage_error"
+    } else {
+        "error"
+    }
+}
+
+fn default_hint_for_code(code: &str) -> Option<String> {
+    match code {
+        "not_a_repo" => Some("run inside a Git repository or pass `-C <path>`".to_string()),
+        _ => None,
     }
 }
 
@@ -254,8 +321,54 @@ mod tests {
         assert_eq!(e129.error.code, "usage_error");
         let e1 = CliError::Exit(1, "merge failed".into()).to_json_envelope();
         assert_eq!(e1.error.code, "command_failed");
-        let e128 = CliError::fatal("not a git repository").to_json_envelope();
-        assert_eq!(e128.error.code, "command_failed");
+        let e128_repo = CliError::fatal("not a git repository").to_json_envelope();
+        assert_eq!(e128_repo.error.code, "not_a_repo");
+        assert!(e128_repo.error.hint.is_some());
+        let e128_generic = CliError::fatal("transport closed").to_json_envelope();
+        assert_eq!(e128_generic.error.code, "command_failed");
+
+        assert_eq!(
+            CliError::Msg("lane 'x' does not exist".into())
+                .to_json_envelope()
+                .error
+                .code,
+            "not_found"
+        );
+        assert_eq!(
+            CliError::Msg("lease for path:a is held by b (epoch 1)".into())
+                .to_json_envelope()
+                .error
+                .code,
+            "lease_held"
+        );
+        assert_eq!(
+            CliError::Msg("lease path:a is held by h, not by intruder".into())
+                .to_json_envelope()
+                .error
+                .code,
+            "not_holder"
+        );
+        assert_eq!(
+            CliError::Msg("lock timed out after 30s".into())
+                .to_json_envelope()
+                .error
+                .code,
+            "lock_timeout"
+        );
+        assert_eq!(
+            CliError::Msg("merge conflict on file a".into())
+                .to_json_envelope()
+                .error
+                .code,
+            "conflict"
+        );
+        assert_eq!(
+            CliError::Msg("Your local changes would be overwritten".into())
+                .to_json_envelope()
+                .error
+                .code,
+            "dirty_worktree"
+        );
 
         let m = CliError::Msg("something broke".into()).to_json_envelope();
         assert_eq!(m.error.code, "error");

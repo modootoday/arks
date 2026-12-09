@@ -53,6 +53,7 @@ impl PeerMode {
                             || s == "--short"
                             || s == "-s"
                             || s == "-z"
+                            || (leaf == "status" && s == "--json")
                             || (leaf == "status"
                                 && s.starts_with('-')
                                 && !s.starts_with("--")
@@ -117,11 +118,14 @@ pub fn dispatch_overlap(personality: Personality, leaf: &str, args: &[String]) -
             // Keep Forge skipped in unified mode so local Git exit codes stay faithful.
             println!("=== Git ({leaf}) ===");
             let g = run_git(leaf, &rest);
+            let git_ok = g == LayerOutcome::Success;
             outcomes.push(g);
-            println!("=== Forge ({leaf}) ===");
-            eprintln!(
-                "note: arks {leaf}: run `arks {leaf} --forge-only` or `ARKS_PERSONALITY=gh arks {leaf}` for forge details"
-            );
+            if git_ok {
+                println!("=== Forge ({leaf}) ===");
+                println!(
+                    "note: arks {leaf}: run `arks {leaf} --forge-only` or `ARKS_PERSONALITY=gh arks {leaf}` for forge details"
+                );
+            }
             outcomes.push(LayerOutcome::Skipped);
         }
     }
@@ -166,18 +170,28 @@ fn rank_parse(leaf: &str, args: &[String]) -> PeerMode {
 }
 
 fn run_git(leaf: &str, args: &[String]) -> LayerOutcome {
+    let emit_json = leaf == "status" && crate::factory::core::wants_json_flag(args);
     match dispatch_git_leaf(leaf, args) {
         Ok(()) => LayerOutcome::Success,
-        Err(CliError::Usage(m)) | Err(CliError::NotImplemented(m)) => {
-            eprintln!("error: {m}");
+        Err(err @ CliError::Usage(_)) | Err(err @ CliError::NotImplemented(_)) => {
+            if emit_json {
+                println!("{}", crate::error::format_json_error(&err));
+            }
+            eprintln!("error: {err}");
             // Preserve Claimed git failure class → Failed (maps to 1 under git/arks OR).
             LayerOutcome::Failed
         }
-        Err(CliError::NotFound(m)) | Err(CliError::Msg(m)) => {
-            eprintln!("error: {m}");
+        Err(ref err @ CliError::NotFound(_)) | Err(ref err @ CliError::Msg(_)) => {
+            if emit_json {
+                println!("{}", crate::error::format_json_error(err));
+            }
+            eprintln!("error: {err}");
             LayerOutcome::Failed
         }
-        Err(CliError::Exit(_, m)) => {
+        Err(ref err @ CliError::Exit(_, ref m)) => {
+            if emit_json {
+                println!("{}", crate::error::format_json_error(err));
+            }
             if !m.is_empty() {
                 eprintln!("{m}");
             }

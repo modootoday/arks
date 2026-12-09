@@ -550,3 +550,148 @@ fn issue_856_kinetic_refs_hidden_on_push_and_warned_in_enable_and_doctor() {
         "mirror push leaked refs/arks/* to mirror remote: {mirror_arks}"
     );
 }
+
+#[test]
+fn issue_861_status_c_quoting_and_show_empty_format_parity() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    ok_stdout(&run_git(&ws, &["init", "-q", "-b", "main"]), "git init");
+    fs::write(ws.join("a.txt"), "1\n").unwrap();
+    ok_stdout(&run_git(&ws, &["add", "-A"]), "git add");
+    ok_stdout(&run_git(&ws, &["commit", "-qm", "init"]), "git commit");
+
+    fs::write(ws.join("sp ace.txt"), "q\n").unwrap();
+    let space_porcelain = ok_stdout(&run_arks(&ws, &["status", "--porcelain"]), "porcelain");
+    assert!(
+        space_porcelain.contains("?? \"sp ace.txt\""),
+        "expected C-quoted space path, got: {space_porcelain:?}"
+    );
+    let space_short = ok_stdout(&run_arks(&ws, &["status", "--short"]), "short");
+    assert!(
+        space_short.contains("?? \"sp ace.txt\""),
+        "expected C-quoted space path in --short, got: {space_short:?}"
+    );
+    let space_nul = run_arks(&ws, &["status", "--porcelain", "-z"]);
+    assert!(space_nul.status.success());
+    assert!(
+        String::from_utf8_lossy(&space_nul.stdout).contains("?? sp ace.txt\0"),
+        "expected raw NUL-delimited path with -z"
+    );
+
+    // Non-Windows filesystems allow literal tab characters in file names too.
+    #[cfg(unix)]
+    {
+        fs::write(ws.join("tab\tx.txt"), "r\n").unwrap();
+        let tab_porcelain = ok_stdout(&run_arks(&ws, &["status", "--porcelain"]), "tab porcelain");
+        assert!(
+            tab_porcelain.contains("?? \"tab\\tx.txt\""),
+            "expected C-quoted tab path, got: {tab_porcelain:?}"
+        );
+    }
+
+    let show_out = ok_stdout(
+        &run_arks(&ws, &["show", "--name-only", "--format=", "HEAD"]),
+        "show --name-only --format=",
+    );
+    assert_eq!(show_out.replace("\r\n", "\n"), "a.txt\n");
+}
+
+#[test]
+fn issue_862_863_880_unknown_flags_json_error_contract_status_and_epipe() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("ws");
+    let nonrepo = tmp.path().join("nonrepo");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&nonrepo).unwrap();
+    ok_stdout(&run_git(&ws, &["init", "-q", "-b", "main"]), "git init");
+    fs::write(ws.join("a.txt"), "1\n").unwrap();
+    ok_stdout(&run_git(&ws, &["add", "-A"]), "git add");
+    ok_stdout(&run_git(&ws, &["commit", "-qm", "init"]), "git commit");
+
+    // 1. Unknown flags rejected BEFORE side effects (`#862`).
+    for args in [
+        vec!["--version", "--bogus"],
+        vec!["kinetic", "enable", "--bogus"],
+        vec!["sandbox", "list", "--bogus"],
+        vec!["ws", "list", "--bogus"],
+    ] {
+        let out = run_arks(&ws, &args);
+        assert!(
+            !out.status.success(),
+            "expected failure for `arks {}`",
+            args.join(" ")
+        );
+    }
+    assert!(
+        !ws.join(".git/arks/kinetic/mode").exists(),
+        "kinetic enable --bogus must fail before initializing kinetic mode"
+    );
+    let ver_json: serde_json::Value = serde_json::from_str(&ok_stdout(
+        &run_arks(&ws, &["--version", "--json"]),
+        "--version --json",
+    ))
+    .unwrap();
+    assert_eq!(ver_json["ok"], true);
+    assert!(ver_json["version"].as_str().is_some());
+
+    // 2. `--json` status + clean stderr + consistent error codes (`#863`).
+    let plain_status = run_arks(&ws, &["status"]);
+    assert!(plain_status.status.success());
+    assert!(
+        plain_status.stderr.is_empty(),
+        "plain `arks status` must not emit stderr noise: {}",
+        String::from_utf8_lossy(&plain_status.stderr)
+    );
+    let st_json: serde_json::Value = serde_json::from_str(&ok_stdout(
+        &run_arks(&ws, &["status", "--json"]),
+        "arks status --json",
+    ))
+    .unwrap();
+    assert_eq!(st_json["ok"], true);
+    assert_eq!(st_json["branch"], "main");
+    assert_eq!(st_json["clean"], true);
+
+    let st_nonrepo = run_arks(&nonrepo, &["status", "--json"]);
+    assert!(!st_nonrepo.status.success());
+    let nonrepo_err: serde_json::Value =
+        serde_json::from_slice(&st_nonrepo.stdout).expect("nonrepo json");
+    assert_eq!(nonrepo_err["ok"], false);
+    assert_eq!(nonrepo_err["error"]["code"], "not_a_repo");
+
+    ok_stdout(&run_arks(&ws, &["kinetic", "enable"]), "kinetic enable");
+    let missing_lane_commit = run_arks(&ws, &["lane", "commit", "nolane", "-m", "x", "--json"]);
+    assert!(!missing_lane_commit.status.success());
+    let ml_json: serde_json::Value =
+        serde_json::from_slice(&missing_lane_commit.stdout).expect("lane commit missing json");
+    assert_eq!(ml_json["error"]["code"], "not_found");
+
+    // 3. Closed stdout pipe never panics with SIGABRT / "Broken pipe" (`#880`).
+    for i in 0..250 {
+        fs::write(ws.join(format!("f{i}.txt")), format!("{i}\n")).unwrap();
+    }
+    for sub in [&["status"][..], &["lease", "inspect"][..], &["help"][..]] {
+        let mut child = Command::new(arks_bin())
+            .current_dir(&ws)
+            .args(sub)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdout = child.stdout.take().unwrap();
+            let mut buf = [0u8; 1];
+            let _ = stdout.read(&mut buf);
+        }
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("panicked at") && !err.contains("Broken pipe"),
+            "`arks {}` panicked on closed pipe: {err}",
+            sub.join(" ")
+        );
+    }
+}
