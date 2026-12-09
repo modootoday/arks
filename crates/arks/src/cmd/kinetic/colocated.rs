@@ -78,8 +78,19 @@ pub fn sync_index_to_tree_at(
 ) -> CliResult<()> {
     let raw = repo.get_object(commit_oid)?;
     let commit = Commit::decode(&raw.payload)?;
+    sync_index_to_tree_oid_at(repo, wt, index_path, &commit.tree, profile)
+}
+
+/// Build and atomically write a Git index at `index_path` matching `tree_oid`.
+pub fn sync_index_to_tree_oid_at(
+    repo: &Repository,
+    wt: Option<&Path>,
+    index_path: &Path,
+    tree_oid: &Oid,
+    profile: Option<&SparseProfile>,
+) -> CliResult<()> {
     let oid_kind = repo.oid_kind();
-    let flat = flatten_tree_local(repo, oid_kind, commit.tree)?;
+    let flat = flatten_tree_local(repo, oid_kind, *tree_oid)?;
 
     let existing_index = Index::read_path(index_path, oid_kind).ok();
     let index_mtime_sec = fs::metadata(index_path)

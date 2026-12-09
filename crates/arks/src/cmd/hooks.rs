@@ -7,10 +7,78 @@ use crate::error::{CliError, CliResult};
 use crate::util::work_tree;
 use arks_config::{ConfigScope, ConfigSet};
 use arks_repo::Repository;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_HOOK_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Return `false` if repo-local Git config disables hooks via `arks.hooks = off|false|none`.
+pub(crate) fn hooks_enabled_in_config(repo: &Repository) -> bool {
+    let cfg = ConfigSet::load(Some(repo.common_dir()));
+    if let Some(mode) = cfg.get("arks.hooks") {
+        let m = mode.trim();
+        if m.eq_ignore_ascii_case("off")
+            || m.eq_ignore_ascii_case("false")
+            || m.eq_ignore_ascii_case("none")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// RAII guard for temporary hook index files (`GIT_INDEX_FILE`), removing both
+/// the temp index and any stray `.lock` file when dropped.
+pub(crate) struct TempIndexGuard {
+    path: PathBuf,
+}
+
+impl TempIndexGuard {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        let mut lock = self.path.as_os_str().to_os_string();
+        lock.push(".lock");
+        let _ = fs::remove_file(PathBuf::from(lock));
+    }
+}
+
+struct TempMsgFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempMsgFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Build a temporary Git index file under `repo.git_dir()` holding `tree_oid`
+/// for hook inspection (`GIT_INDEX_FILE`), removed automatically on drop.
+pub(crate) fn build_temp_index_for_tree(
+    repo: &Repository,
+    wt: Option<&Path>,
+    tree_oid: &arks_oid::Oid,
+) -> CliResult<TempIndexGuard> {
+    let nonce = TEMP_HOOK_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = repo
+        .git_dir()
+        .join(format!("arks-hook-index-{}-{nonce}", std::process::id()));
+    let guard = TempIndexGuard {
+        path: tmp_path.clone(),
+    };
+    crate::cmd::kinetic::colocated::sync_index_to_tree_oid_at(repo, wt, &tmp_path, tree_oid, None)?;
+    Ok(guard)
+}
 
 /// Resolve the active Git hooks directory (`core.hooksPath` first, then `$GIT_COMMON_DIR/hooks`).
 ///
@@ -117,6 +185,18 @@ pub(crate) fn run_sync_hook_with_args(
     args: &[&str],
     stdin: Option<&[u8]>,
 ) -> CliResult<()> {
+    run_sync_hook_with_env(repo, no_verify, name, args, stdin, &[])
+}
+
+/// Run one named sync hook with positional arguments, optional stdin, and extra env vars unless `no_verify`.
+pub(crate) fn run_sync_hook_with_env(
+    repo: &Repository,
+    no_verify: bool,
+    name: &str,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    extra_envs: &[(&str, &OsStr)],
+) -> CliResult<()> {
     if no_verify {
         return Ok(());
     }
@@ -124,7 +204,7 @@ pub(crate) fn run_sync_hook_with_args(
         return Ok(());
     };
     let work = work_tree(repo).ok();
-    exec_hook_file(repo, work.as_deref(), &path, name, args, stdin)
+    exec_hook_file(repo, work.as_deref(), &path, name, args, stdin, extra_envs)
 }
 
 pub(crate) use arks_remote::win_shell::{apply_windows_shell_path, shell_command, shell_path_arg};
@@ -152,6 +232,7 @@ fn exec_hook_file(
     name: &str,
     args: &[&str],
     stdin: Option<&[u8]>,
+    extra_envs: &[(&str, &OsStr)],
 ) -> CliResult<()> {
     // Unix: execute hook path directly. Windows host advisory: prefer Git for
     // Windows `sh.exe` (with Git `usr/bin` and `bin` on `PATH`) rather than
@@ -168,6 +249,9 @@ fn exec_hook_file(
         None => {
             cmd.current_dir(repo.git_dir());
         }
+    }
+    for &(k, v) in extra_envs {
+        cmd.env(k, v);
     }
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
@@ -263,9 +347,124 @@ pub(crate) fn run_commit_msg_hook(
         "commit-msg",
         &[arg_str.as_str()],
         None,
+        &[],
     )?;
     if let Ok(updated) = fs::read_to_string(&msg_path) {
         *message = updated;
     }
     Ok(())
+}
+
+fn format_hook_arg_path(work: Option<&Path>, msg_path: &Path) -> String {
+    let arg_path = match work {
+        Some(wt) => msg_path
+            .strip_prefix(wt)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| msg_path.to_path_buf()),
+        None => msg_path.to_path_buf(),
+    };
+    #[cfg(windows)]
+    {
+        normalize_shell_path(&arg_path)
+    }
+    #[cfg(not(windows))]
+    {
+        arg_path.to_string_lossy().into_owned()
+    }
+}
+
+/// Run `prepare-commit-msg <file> <source> [sha]` with extra env vars and read back edits on success.
+pub(crate) fn run_prepare_commit_msg_hook_with_env(
+    repo: &Repository,
+    no_verify: bool,
+    message: &mut String,
+    source: &str,
+    sha: Option<&str>,
+    extra_envs: &[(&str, &OsStr)],
+) -> CliResult<()> {
+    if no_verify {
+        return Ok(());
+    }
+    let Some(hook_path) = executable_hook_path(repo, "prepare-commit-msg")? else {
+        return Ok(());
+    };
+    let nonce = TEMP_HOOK_NONCE.fetch_add(1, Ordering::Relaxed);
+    let msg_path = repo.git_dir().join(format!(
+        "KINETIC_COMMIT_EDITMSG_{}_{nonce}",
+        std::process::id()
+    ));
+    let _guard = TempMsgFileGuard {
+        path: msg_path.clone(),
+    };
+    fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let work = work_tree(repo).ok();
+    let arg_str = format_hook_arg_path(work.as_deref(), &msg_path);
+    let mut hook_args = vec![arg_str.as_str(), source];
+    if let Some(s) = sha {
+        hook_args.push(s);
+    }
+    exec_hook_file(
+        repo,
+        work.as_deref(),
+        &hook_path,
+        "prepare-commit-msg",
+        &hook_args,
+        None,
+        extra_envs,
+    )?;
+    if let Ok(updated) = fs::read_to_string(&msg_path) {
+        *message = updated;
+    }
+    Ok(())
+}
+
+/// Run `commit-msg <file>` using an isolated temp message file and extra env vars, reading back edits on success.
+pub(crate) fn run_commit_msg_hook_with_env(
+    repo: &Repository,
+    no_verify: bool,
+    message: &mut String,
+    extra_envs: &[(&str, &OsStr)],
+) -> CliResult<()> {
+    if no_verify {
+        return Ok(());
+    }
+    let Some(hook_path) = executable_hook_path(repo, "commit-msg")? else {
+        return Ok(());
+    };
+    let nonce = TEMP_HOOK_NONCE.fetch_add(1, Ordering::Relaxed);
+    let msg_path = repo.git_dir().join(format!(
+        "KINETIC_COMMIT_EDITMSG_{}_{nonce}",
+        std::process::id()
+    ));
+    let _guard = TempMsgFileGuard {
+        path: msg_path.clone(),
+    };
+    fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let work = work_tree(repo).ok();
+    let arg_str = format_hook_arg_path(work.as_deref(), &msg_path);
+    exec_hook_file(
+        repo,
+        work.as_deref(),
+        &hook_path,
+        "commit-msg",
+        &[arg_str.as_str()],
+        None,
+        extra_envs,
+    )?;
+    if let Ok(updated) = fs::read_to_string(&msg_path) {
+        *message = updated;
+    }
+    Ok(())
+}
+
+/// Run `post-commit` best-effort per `githooks(5)` (exit code does not abort already-created commit).
+pub(crate) fn run_post_commit_hook_best_effort(
+    repo: &Repository,
+    no_verify: bool,
+    extra_envs: &[(&str, &OsStr)],
+) {
+    if no_verify {
+        return;
+    }
+    let _ = run_sync_hook_with_env(repo, false, "post-commit", &[], None, extra_envs);
 }
