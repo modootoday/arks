@@ -29,8 +29,8 @@ arks kinetic status --json   # inspect active state, @, journal head, K-DAG, and
 | Goal | Command | Notes |
 |---|---|---|
 | Inspect unified concurrency graph | `arks sl` / `arks sl --all` / `arks sl --live` | Surfaces stacks, virtual lanes, linked worktrees, and workspaces; `--live` adds PR/CI badges |
-| Start & navigate drafts | `arks draft -m "..."` / `arks next` / `arks prev` | Supports `--intent`, `--task`, `--actor`, `--json` |
-| Amend ancestor & restack | `arks amend [--to <change-uid>]` | Automatically restacks descendants and advances matching `arks bookmark` targets |
+| Start & navigate drafts | `arks draft -m "..."` / `arks next` / `arks prev` | Supports `--intent`, `--task`, `--actor`, `--json`; guard shared primary checkouts with `[kinetic] draft_in_main_checkout = "warn"\|"deny"` in `.arks/policy.toml` |
+| Amend ancestor & restack | `arks amend [--to <change-uid>]` | Automatically restacks descendants and advances matching `arks bookmark` targets; when integrating lanes onto trunk from a detached draft, `arks swarm integrate --onto main --attach-head --abandon-drafts` (configured via `[trunk] attach_head`) reattaches `HEAD` and prunes empty/integrated drafts |
 | Auto-route working hunks | `arks absorb --dry-run` then `arks absorb` | Routes modified hunks straight to owning stack commits |
 | Shape history non-interactively | `arks split --paths <p1,p2> -m "..."` / `arks fold --from <a> --into <b>` | Deterministic, script/agent-friendly (`--json`) |
 | Multi-parent compose / diverge | `arks compose <rev1> <rev2> [-m "..."]` / `arks converge [<change-uid>]` | Algebraic non-modal `K-Merge` composition & rewrite convergence |

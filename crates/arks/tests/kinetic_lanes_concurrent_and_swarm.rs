@@ -1,8 +1,9 @@
-//! E2E regression tests covering #769, #770, #771, and #773:
+//! E2E regression tests covering #769, #770, #771, #773, and #786:
 //! - #769: Immutable pushed commit guard on snapshot + `push --onto` remote pre-validation
 //! - #770: Concurrent virtual lanes lease gating, `refs/arks/lanes/<name>`, GC safety, clean index
 //! - #771: `arks swarm integrate --linear` / `-m` / `--message-from` / `skipped` / valid Change-Id trailers
 //! - #773: Nested git-ignored `ws spawn --dir`, `workspace.root` / `[workspace] root`, and fail-closed `ws remove`
+//! - #786: `[kinetic].draft_in_main_checkout`, detached-by-draft visibility, `swarm integrate` HEAD reattach & `--abandon-drafts`
 
 use std::fs;
 use std::path::Path;
@@ -894,4 +895,440 @@ fn issue_773_nested_gitignored_ws_spawn_root_config_and_unknown_remove() {
         spawn_help.contains("--cow") && spawn_help.contains("linked worktree"),
         "help must document linked worktree registration on --cow:\n{spawn_help}"
     );
+}
+
+#[test]
+fn issue_786_draft_policy_swarm_reattach_head_abandon_drafts_and_visibility() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    // Commit `.gitignore` ignoring `.arks/worktrees/`.
+    fs::write(root.join(".gitignore"), ".arks/worktrees/\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["add", ".gitignore"], &[]),
+        "add gitignore",
+    );
+    assert_ok(
+        &run_arks(&root, &["commit", "-m", "chore: ignore worktrees"], &[]),
+        "commit gitignore",
+    );
+
+    // 1. `[kinetic].draft_in_main_checkout = "deny"` blocks `arks draft` in main checkout
+    //    while still allowing `arks draft` inside a spawned linked workspace.
+    fs::create_dir_all(root.join(".arks")).unwrap();
+    fs::write(
+        root.join(".arks/policy.toml"),
+        "[kinetic]\ndraft_in_main_checkout = \"deny\"\n",
+    )
+    .unwrap();
+    let deny_out = run_arks(&root, &["draft", "-m", "wip"], &[]);
+    assert!(
+        !deny_out.status.success(),
+        "draft in main checkout must be denied when policy is deny"
+    );
+    let deny_err = String::from_utf8_lossy(&deny_out.stderr);
+    assert!(
+        deny_err.contains("draft_in_main_checkout"),
+        "deny error must mention draft_in_main_checkout: {deny_err}"
+    );
+    let check_out = run_arks(
+        &root,
+        &["policy", "check", "--", "arks", "draft", "-m", "wip"],
+        &[],
+    );
+    assert!(
+        !check_out.status.success(),
+        "policy check must fail closed for denied draft"
+    );
+
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "ws",
+                "spawn",
+                "w1",
+                "--cow",
+                "--dir",
+                ".arks/worktrees/w1",
+                "--json",
+            ],
+            &[],
+        ),
+        "ws spawn w1",
+    );
+    assert_ok(
+        &run_arks(
+            &root.join(".arks/worktrees/w1"),
+            &["draft", "-m", "wip inside ws"],
+            &[],
+        ),
+        "draft inside linked workspace",
+    );
+    assert_ok(
+        &run_arks(&root, &["ws", "remove", "w1", "--json"], &[]),
+        "ws remove w1",
+    );
+
+    // 2. `[kinetic].draft_in_main_checkout = "warn"` allows `arks draft` with warning,
+    //    and surfaces detached-by-draft visibility in `sl` and `ARKS_PERSONALITY=arks status`.
+    fs::write(
+        root.join(".arks/policy.toml"),
+        "[kinetic]\ndraft_in_main_checkout = \"warn\"\n",
+    )
+    .unwrap();
+    assert_ok(
+        &run_arks(&root, &["add", ".arks/policy.toml"], &[]),
+        "add policy warn",
+    );
+    assert_ok(
+        &run_arks(&root, &["commit", "-m", "chore: warn draft policy"], &[]),
+        "commit policy warn",
+    );
+
+    let warn_draft = run_arks(&root, &["draft", "-m", "wip"], &[]);
+    let _ = assert_ok(&warn_draft, "draft under warn policy");
+    let warn_err = String::from_utf8_lossy(&warn_draft.stderr);
+    assert!(
+        warn_err.contains("draft_in_main_checkout"),
+        "warn policy must print warning referencing draft_in_main_checkout: {warn_err}"
+    );
+    assert!(
+        !run_git(&root, &["symbolic-ref", "--short", "HEAD"])
+            .status
+            .success(),
+        "draft must detach HEAD"
+    );
+
+    let sl_rows: Vec<serde_json::Value> = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["sl", "--json"], &[]),
+        "sl json detached draft",
+    ))
+    .unwrap();
+    assert!(
+        sl_rows.iter().any(|r| {
+            r["is_working_copy"] == true
+                && r["head_detached_by"] == "draft"
+                && r["reattach_hint"]
+                    .as_str()
+                    .is_some_and(|h| h.contains("arks switch main"))
+        }),
+        "sl --json must surface head_detached_by=draft & reattach_hint: {sl_rows:?}"
+    );
+    let sl_text = assert_ok(&run_arks(&root, &["sl"], &[]), "sl text detached draft");
+    assert!(
+        sl_text.contains("HEAD detached by Kinetic draft") && sl_text.contains("arks switch main"),
+        "sl text must show reattach hint: {sl_text}"
+    );
+
+    let arks_status = assert_ok(&run_arks(&root, &["status"], &[]), "arks status");
+    assert!(
+        arks_status.contains("detached by Kinetic draft")
+            && arks_status.contains("arks switch main"),
+        "arks status must hint detached draft: {arks_status}"
+    );
+    let git_status = assert_ok(
+        &run_arks(&root, &["status"], &[("ARKS_PERSONALITY", "git")]),
+        "git personality status",
+    );
+    assert!(
+        !git_status.contains("detached by Kinetic draft"),
+        "git personality status must stay clean: {git_status}"
+    );
+    let porcelain_status = assert_ok(
+        &run_arks(&root, &["status", "--porcelain"], &[]),
+        "porcelain",
+    );
+    assert!(
+        !porcelain_status.contains("detached by Kinetic draft"),
+        "porcelain status must stay clean: {porcelain_status}"
+    );
+
+    // 3. Create two disjoint lanes from `main` while HEAD is detached, then integrate with
+    //    `--linear --abandon-drafts`: HEAD reattaches to `main`, `wip` is pruned, and `arks undo`
+    //    restores both detached HEAD and the `wip` draft.
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "la", "--from", "main"], &[]),
+        "lane la",
+    );
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "lb", "--from", "main"], &[]),
+        "lane lb",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "sa", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease la",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-b", "--lane", "lb", "--holder", "sb", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease lb",
+    );
+    fs::write(root.join("pkg-a/index.ts"), "export const a = 786;\n").unwrap();
+    fs::write(root.join("pkg-b/index.ts"), "export const b = 786;\n").unwrap();
+    let la_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "feat(a): 786", "--json"],
+            &[],
+        ),
+        "commit la",
+    ))
+    .unwrap();
+    let la_oid = la_json["commit_oid"].as_str().unwrap().to_string();
+    let lb_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "lb", "-m", "feat(b): 786", "--json"],
+            &[],
+        ),
+        "commit lb",
+    ))
+    .unwrap();
+    let lb_oid = lb_json["commit_oid"].as_str().unwrap().to_string();
+
+    let int_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &la_oid,
+                &lb_oid,
+                "--onto",
+                "main",
+                "--linear",
+                "--abandon-drafts",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate abandon-drafts",
+    ))
+    .unwrap();
+    assert_eq!(
+        int_json["head_attached"], "main",
+        "HEAD must reattach: {int_json}"
+    );
+    let head_branch = assert_ok(
+        &run_git(&root, &["symbolic-ref", "--short", "HEAD"]),
+        "head branch",
+    );
+    assert_eq!(head_branch.trim(), "main");
+    let abandoned = int_json["abandoned_drafts"]
+        .as_array()
+        .expect("abandoned_drafts array");
+    assert!(
+        !abandoned.is_empty(),
+        "expected integrated/empty draft to be abandoned: {int_json}"
+    );
+    let sl_after_abandon: Vec<serde_json::Value> = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["sl", "--json"], &[]),
+        "sl after abandon",
+    ))
+    .unwrap();
+    assert!(
+        !sl_after_abandon.iter().any(|r| r["subject"] == "wip"),
+        "wip draft should be removed from smartlog after --abandon-drafts: {sl_after_abandon:?}"
+    );
+
+    // Undo restores detached HEAD and the `wip` draft.
+    assert_ok(&run_arks(&root, &["undo"], &[]), "undo integrate");
+    assert!(
+        !run_git(&root, &["symbolic-ref", "--short", "HEAD"])
+            .status
+            .success(),
+        "undo must restore detached HEAD"
+    );
+    let sl_after_undo: Vec<serde_json::Value> = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["sl", "--json"], &[]),
+        "sl after undo",
+    ))
+    .unwrap();
+    assert!(
+        sl_after_undo.iter().any(|r| r["subject"] == "wip"),
+        "undo must restore abandoned wip draft: {sl_after_undo:?}"
+    );
+
+    // 4. `--no-attach-head` and `[trunk].attach_head = false` keep HEAD detached,
+    //    and `--attach-head` overrides `[trunk].attach_head = false`.
+    let no_attach_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &la_oid,
+                &lb_oid,
+                "--onto",
+                "main",
+                "--linear",
+                "--no-attach-head",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate --no-attach-head",
+    ))
+    .unwrap();
+    assert!(
+        no_attach_json["head_attached"].is_null(),
+        "--no-attach-head must leave head_attached null: {no_attach_json}"
+    );
+    assert!(
+        !run_git(&root, &["symbolic-ref", "--short", "HEAD"])
+            .status
+            .success(),
+        "--no-attach-head must keep HEAD detached"
+    );
+
+    assert_ok(&run_arks(&root, &["switch", "main"], &[]), "switch main");
+    fs::write(
+        root.join(".arks/policy.toml"),
+        "[kinetic]\ndraft_in_main_checkout = \"warn\"\n\n[trunk]\nattach_head = false\n",
+    )
+    .unwrap();
+    assert_ok(
+        &run_arks(&root, &["add", ".arks/policy.toml"], &[]),
+        "add trunk policy",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["commit", "-m", "chore: trunk attach_head false"],
+            &[],
+        ),
+        "commit trunk policy",
+    );
+    assert_ok(
+        &run_arks(&root, &["draft", "-m", "wip2"], &[]),
+        "draft wip2",
+    );
+
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "lc", "--from", "main"], &[]),
+        "lane lc",
+    );
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "ld", "--from", "main"], &[]),
+        "lane ld",
+    );
+    fs::create_dir_all(root.join("pkg-c")).unwrap();
+    fs::create_dir_all(root.join("pkg-d")).unwrap();
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-c", "--lane", "lc", "--holder", "sc", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease lc",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-d", "--lane", "ld", "--holder", "sd", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease ld",
+    );
+    fs::write(root.join("pkg-c/index.ts"), "export const c = 7862;\n").unwrap();
+    fs::write(root.join("pkg-d/index.ts"), "export const d = 7862;\n").unwrap();
+    let lc_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "lc", "-m", "feat(a): 7862", "--json"],
+            &[],
+        ),
+        "commit lc",
+    ))
+    .unwrap();
+    let lc_oid = lc_json["commit_oid"].as_str().unwrap().to_string();
+    let ld_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "ld", "-m", "feat(b): 7862", "--json"],
+            &[],
+        ),
+        "commit ld",
+    ))
+    .unwrap();
+    let ld_oid = ld_json["commit_oid"].as_str().unwrap().to_string();
+
+    let policy_no_attach: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &lc_oid,
+                &ld_oid,
+                "--onto",
+                "main",
+                "--linear",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate under attach_head=false",
+    ))
+    .unwrap();
+    assert!(
+        policy_no_attach["head_attached"].is_null(),
+        "[trunk].attach_head=false must keep head_attached null: {policy_no_attach}"
+    );
+    assert!(
+        !run_git(&root, &["symbolic-ref", "--short", "HEAD"])
+            .status
+            .success(),
+        "[trunk].attach_head=false must keep HEAD detached"
+    );
+
+    assert_ok(&run_arks(&root, &["undo"], &[]), "undo attach_head=false");
+    let override_attach: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &lc_oid,
+                &ld_oid,
+                "--onto",
+                "main",
+                "--linear",
+                "--attach-head",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate --attach-head override",
+    ))
+    .unwrap();
+    assert_eq!(
+        override_attach["head_attached"], "main",
+        "--attach-head must override [trunk].attach_head=false: {override_attach}"
+    );
+    let final_branch = assert_ok(
+        &run_git(&root, &["symbolic-ref", "--short", "HEAD"]),
+        "final symbolic-ref",
+    );
+    assert_eq!(final_branch.trim(), "main");
 }
