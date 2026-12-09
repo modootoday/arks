@@ -445,6 +445,12 @@ pub fn remove_workspace_record(
         {
             let p = PathBuf::from(root);
             if p.is_dir() {
+                if let Ok(Some(sc)) = load_workspace_share_cache(common_dir, workspace_id) {
+                    unlink_overlay_links(&p, &sc.shared_cache_paths);
+                }
+                if let Ok(ov) = load_workspace_overlay_paths(common_dir, workspace_id) {
+                    unlink_overlay_links(&p, &ov);
+                }
                 let _ = fs::remove_dir_all(&p);
             }
         }
@@ -456,6 +462,10 @@ pub fn remove_workspace_record(
     let _ = crate::atomic::remove_file_if_exists(&dir.join(format!("{workspace_id}.dirstate.bin")));
     let _ = remove_file_if_exists(
         &dir.join(".share-cache")
+            .join(format!("{workspace_id}.json")),
+    );
+    let _ = remove_file_if_exists(
+        &dir.join(".overlay-ignored")
             .join(format!("{workspace_id}.json")),
     );
     Ok(())
@@ -964,6 +974,90 @@ pub fn load_workspace_share_cache(
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
+/// Sidecar metadata recording ignored dependency overlay relative paths for a workspace or sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceOverlayMetadata {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub overlay_paths: Vec<String>,
+    pub updated_at_ms: u64,
+}
+
+fn overlay_meta_path(common_dir: &Path, workspace_id: &str) -> PathBuf {
+    workspaces_dir(common_dir)
+        .join(".overlay-ignored")
+        .join(format!("{workspace_id}.json"))
+}
+
+/// Persist validated `--overlay-ignored` relative paths for `workspace_id` under
+/// `.git/arks/kinetic/workspaces/.overlay-ignored/<workspace_id>.json`.
+pub fn save_workspace_overlay_paths(
+    common_dir: &Path,
+    workspace_id: &str,
+    overlay_paths: &[String],
+) -> Result<(), KineticError> {
+    validate_workspace_id(workspace_id)?;
+    let wdir = workspaces_dir(common_dir);
+    if !wdir.is_dir() {
+        ensure_kinetic_layout(common_dir)?;
+    }
+    let mut validated = Vec::with_capacity(overlay_paths.len());
+    let mut seen = BTreeSet::new();
+    for raw in overlay_paths {
+        let norm = validate_share_cache_rel_path(raw)?;
+        if seen.insert(norm.clone()) {
+            validated.push(norm);
+        }
+    }
+    let meta = WorkspaceOverlayMetadata {
+        workspace_id: workspace_id.to_string(),
+        overlay_paths: validated,
+        updated_at_ms: now_ms(),
+    };
+    let bytes = serde_json::to_vec_pretty(&meta)?;
+    write_atomic_nosync(&overlay_meta_path(common_dir, workspace_id), &bytes)
+}
+
+/// Load persisted `--overlay-ignored` relative paths for `workspace_id`.
+pub fn load_workspace_overlay_paths(
+    common_dir: &Path,
+    workspace_id: &str,
+) -> Result<Vec<String>, KineticError> {
+    validate_workspace_id(workspace_id)?;
+    let path = overlay_meta_path(common_dir, workspace_id);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(&path)?;
+    let meta: WorkspaceOverlayMetadata = serde_json::from_slice(&bytes)?;
+    Ok(meta.overlay_paths)
+}
+
+/// Safely unlink any directory symlinks at `rel_paths` inside `ws_root` without modifying the
+/// symlink target directories.
+pub fn unlink_overlay_links(ws_root: &Path, rel_paths: &[String]) {
+    for raw in rel_paths {
+        let Ok(norm) = validate_share_cache_rel_path(raw) else {
+            continue;
+        };
+        let target = norm
+            .split('/')
+            .fold(ws_root.to_path_buf(), |p, seg| p.join(seg));
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
+        {
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_dir(&target).or_else(|_| fs::remove_file(&target));
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
+}
+
 fn normalize_git_path(p: &Path) -> String {
     let raw = p.to_string_lossy();
     let stripped = raw
@@ -1329,39 +1423,174 @@ pub fn bind_shared_cache(
             )));
         }
 
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&canon_backing, &ws_target)?;
-        }
-        #[cfg(windows)]
-        {
-            let clean_backing = strip_verbatim_path(canon_backing.clone());
-            std::os::windows::fs::symlink_dir(&clean_backing, &ws_target)?;
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            return Err(KineticError::InvalidOp(
-                "shared cache directory links are unsupported on this platform".into(),
-            ));
-        }
+        create_dir_symlink_checked(&canon_backing, &ws_target, &canon_cache_root)?;
 
-        // Post-link canonical containment verification.
-        let post_meta = fs::symlink_metadata(&ws_target)?;
-        if !post_meta.file_type().is_symlink() {
+        bound.push(rel);
+    }
+
+    Ok(bound)
+}
+
+fn create_dir_symlink_checked(
+    canon_target: &Path,
+    link_path: &Path,
+    allowed_root: &Path,
+) -> Result<(), KineticError> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(canon_target, link_path)?;
+    }
+    #[cfg(windows)]
+    {
+        let clean_target = strip_verbatim_path(canon_target.to_path_buf());
+        std::os::windows::fs::symlink_dir(&clean_target, link_path)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        return Err(KineticError::InvalidOp(
+            "directory overlay links are unsupported on this platform".into(),
+        ));
+    }
+
+    // Post-link canonical containment verification.
+    let post_meta = fs::symlink_metadata(link_path)?;
+    if !post_meta.file_type().is_symlink() {
+        return Err(KineticError::InvalidOp(format!(
+            "post-link verification failed: `{}` is not a directory link",
+            link_path.display()
+        )));
+    }
+    let post_canon = fs::canonicalize(link_path)?;
+    if post_canon != canon_target || !post_canon.starts_with(allowed_root) {
+        let _ = remove_existing_entry(link_path);
+        return Err(KineticError::InvalidOp(format!(
+            "post-link canonical containment failed for `{}`",
+            link_path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Bind ignored dependency/build directories (for example `node_modules` or `dist`) from
+/// `source_work_tree` into `ws_root` via containment-verified directory symlinks.
+///
+/// Paths missing in `source_work_tree` are skipped without error; existing non-empty or
+/// non-directory targets in `ws_root` fail closed so tracked files are never overwritten.
+pub fn bind_worktree_ignored_overlay(
+    source_work_tree: &Path,
+    ws_root: &Path,
+    overlay_rel_paths: &[String],
+) -> Result<Vec<String>, KineticError> {
+    if overlay_rel_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut validated = Vec::with_capacity(overlay_rel_paths.len());
+    let mut seen = BTreeSet::new();
+    for raw in overlay_rel_paths {
+        let norm = validate_share_cache_rel_path(raw)?;
+        if seen.insert(norm.clone()) {
+            validated.push(norm);
+        }
+    }
+
+    let ws_meta = fs::symlink_metadata(ws_root)?;
+    if ws_meta.file_type().is_symlink() || !ws_meta.file_type().is_dir() {
+        return Err(KineticError::InvalidOp(format!(
+            "workspace root `{}` must be a real non-symlink directory",
+            ws_root.display()
+        )));
+    }
+    let src_meta = fs::symlink_metadata(source_work_tree)?;
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_dir() {
+        return Err(KineticError::InvalidOp(format!(
+            "source worktree `{}` must be a real non-symlink directory",
+            source_work_tree.display()
+        )));
+    }
+    let canon_ws_root = fs::canonicalize(ws_root)?;
+    let canon_src_root = fs::canonicalize(source_work_tree)?;
+    if canon_ws_root == canon_src_root {
+        return Err(KineticError::InvalidOp(format!(
+            "refusing ignored overlay directly inside primary worktree `{}`",
+            ws_root.display()
+        )));
+    }
+
+    let mut bound = Vec::with_capacity(validated.len());
+    for rel in validated {
+        let segs: Vec<&str> = rel.split('/').collect();
+        let mut src_cur = source_work_tree.to_path_buf();
+        let mut missing_in_source = false;
+        for seg in &segs {
+            src_cur.push(seg);
+            match fs::symlink_metadata(&src_cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(KineticError::InvalidOp(format!(
+                            "ignored overlay source `{}` must be a real directory inside `{}`",
+                            src_cur.display(),
+                            source_work_tree.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    missing_in_source = true;
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if missing_in_source {
+            continue;
+        }
+        let canon_src_target = fs::canonicalize(&src_cur)?;
+        if !canon_src_target.starts_with(&canon_src_root) || canon_src_target == canon_src_root {
             return Err(KineticError::InvalidOp(format!(
-                "post-link verification failed: `{}` is not a directory link",
-                ws_target.display()
+                "ignored overlay source `{}` escaped worktree root `{}`",
+                canon_src_target.display(),
+                canon_src_root.display()
             )));
         }
-        let post_canon = fs::canonicalize(&ws_target)?;
-        if post_canon != canon_backing || !post_canon.starts_with(&canon_cache_root) {
-            let _ = remove_existing_entry(&ws_target);
+
+        let (parent_segs, leaf) = segs.split_at(segs.len() - 1);
+        let leaf = leaf[0];
+        ensure_no_symlink_in_ancestors(ws_root, parent_segs)?;
+        let ws_parent = parent_segs
+            .iter()
+            .fold(ws_root.to_path_buf(), |p, s| p.join(s));
+        let canon_ws_parent = fs::canonicalize(&ws_parent)?;
+        if !canon_ws_parent.starts_with(&canon_ws_root) {
             return Err(KineticError::InvalidOp(format!(
-                "post-link canonical containment failed for `{}`",
-                ws_target.display()
+                "workspace overlay parent `{}` escaped workspace root `{}`",
+                canon_ws_parent.display(),
+                canon_ws_root.display()
             )));
         }
 
+        let ws_target = ws_parent.join(leaf);
+        if let Ok(meta) = fs::symlink_metadata(&ws_target) {
+            if meta.file_type().is_symlink() {
+                // Already linked (for example an earlier `--share-cache` or fork-time overlay).
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                if fs::read_dir(&ws_target)?.next().is_some() {
+                    return Err(KineticError::InvalidOp(format!(
+                        "cannot overlay ignored directory over non-empty workspace path `{}`",
+                        ws_target.display()
+                    )));
+                }
+                fs::remove_dir(&ws_target)?;
+            } else {
+                return Err(KineticError::InvalidOp(format!(
+                    "cannot overlay ignored directory over existing non-directory `{}`",
+                    ws_target.display()
+                )));
+            }
+        }
+
+        create_dir_symlink_checked(&canon_src_target, &ws_target, &canon_src_root)?;
         bound.push(rel);
     }
 

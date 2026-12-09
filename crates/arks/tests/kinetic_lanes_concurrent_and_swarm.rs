@@ -4208,3 +4208,231 @@ fn issue_806_kinetic_compaction_active_leases_pack_refs_and_lane_delete() {
         "refs/arks/lanes/lb must be deleted"
     );
 }
+
+#[test]
+fn issue_832_sandbox_fork_share_cache_overlay_and_eval_output_retention() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _origin) = setup_repo_with_origin(&tmp);
+    fs::create_dir_all(root.join(".arks/profiles")).unwrap();
+    fs::create_dir_all(root.join("app")).unwrap();
+    fs::create_dir_all(root.join("other")).unwrap();
+    fs::write(
+        root.join(".arks/profiles/app.toml"),
+        "include = [\"app/**\"]\n",
+    )
+    .unwrap();
+    fs::write(root.join(".gitignore"), "node_modules/\ndist/\n").unwrap();
+    fs::write(root.join("app/main.txt"), "hello\n").unwrap();
+    fs::write(root.join("other/skipped.txt"), "outside profile\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["add", ".arks", ".gitignore", "app", "other"], &[]),
+        "stage fixture files",
+    );
+    assert_ok(
+        &run_arks(&root, &["commit", "-m", "feat: add app and profile"], &[]),
+        "commit fixture",
+    );
+
+    // Seed ignored dependency tree in main checkout (never committed).
+    fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    fs::write(root.join("node_modules/pkg/dep.txt"), "DEP_READY_832\n").unwrap();
+
+    // 1. Tier 1B `--cow` fork with `--profile`, `--dir`, `--share-cache`, `--overlay-ignored`.
+    let custom_dir = root.parent().unwrap().join("sbx-cow-custom-dir");
+    let custom_dir_str = custom_dir.to_string_lossy().to_string();
+    let fork_cow: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "sandbox",
+                "fork",
+                "--count",
+                "1",
+                "--prefix",
+                "sbx-cow",
+                "--cow",
+                "--profile",
+                "app",
+                "--dir",
+                &custom_dir_str,
+                "--share-cache=dist",
+                "--overlay-ignored",
+                "node_modules",
+                "--json",
+            ],
+            &[],
+        ),
+        "sandbox fork --cow with profile, dir, share-cache, overlay-ignored",
+    ))
+    .unwrap();
+    assert_eq!(fork_cow["ok"], true);
+    assert_eq!(fork_cow["sandboxes"][0]["id"], "sbx-cow-00");
+    assert_eq!(fork_cow["sandboxes"][0]["profile"], "app");
+    assert_eq!(
+        fork_cow["sandboxes"][0]["shared_cache_paths"],
+        serde_json::json!(["dist"])
+    );
+    assert_eq!(
+        fork_cow["sandboxes"][0]["overlay_ignored_paths"],
+        serde_json::json!(["node_modules"])
+    );
+    assert!(custom_dir.join("app/main.txt").is_file());
+    assert!(
+        !custom_dir.join("other/skipped.txt").exists(),
+        "sparse profile must exclude non-matching files"
+    );
+    assert!(
+        custom_dir.join("node_modules/pkg/dep.txt").is_file(),
+        "overlaid ignored directory must be visible inside sandbox"
+    );
+    assert!(
+        custom_dir.join("dist").exists(),
+        "shared cache directory must be bound inside sandbox"
+    );
+
+    // 2. Failing `sandbox eval --log <file> --json` preserves bounded logs + diagnostics.
+    let explicit_log = root.parent().unwrap().join("explicit-eval-832.log");
+    let explicit_log_str = explicit_log.to_string_lossy().to_string();
+    #[cfg(windows)]
+    let (sh, sh_flag, fail_script) = (
+        "cmd",
+        "/C",
+        "type node_modules\\pkg\\dep.txt && echo EVAL_FAIL_STDERR 1>&2 && exit /b 2",
+    );
+    #[cfg(not(windows))]
+    let (sh, sh_flag, fail_script) = (
+        "sh",
+        "-c",
+        "cat node_modules/pkg/dep.txt && echo EVAL_FAIL_STDERR >&2 && exit 2",
+    );
+    let fail_out = run_arks(
+        &root,
+        &[
+            "sandbox",
+            "eval",
+            "sbx-cow-00",
+            "--log",
+            &explicit_log_str,
+            "--json",
+            "--",
+            sh,
+            sh_flag,
+            fail_script,
+        ],
+        &[],
+    );
+    assert!(
+        !fail_out.status.success(),
+        "failing sandbox eval must return non-zero exit status"
+    );
+    let fail_json: serde_json::Value =
+        serde_json::from_slice(&fail_out.stdout).expect("eval --json must still emit JSON on fail");
+    assert_eq!(fail_json["ok"], false);
+    assert_eq!(fail_json["output_truncated"], false);
+    assert!(
+        fail_json["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("DEP_READY_832")
+    );
+    assert!(
+        fail_json["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("EVAL_FAIL_STDERR")
+    );
+    assert!(fail_json["attestation"]["log_ref"].as_str().is_some());
+    let stored_log_path = std::path::PathBuf::from(fail_json["log_path"].as_str().unwrap());
+    assert!(stored_log_path.is_file());
+    let stored_log_text = fs::read_to_string(&stored_log_path).unwrap();
+    assert!(stored_log_text.contains("DEP_READY_832"));
+    assert!(stored_log_text.contains("EVAL_FAIL_STDERR"));
+    assert_eq!(fs::read_to_string(&explicit_log).unwrap(), stored_log_text);
+
+    // Non-JSON failure must include exit code, log path, and diagnostic excerpt.
+    let human_fail = run_arks(
+        &root,
+        &[
+            "sandbox",
+            "eval",
+            "sbx-cow-00",
+            "--",
+            sh,
+            sh_flag,
+            fail_script,
+        ],
+        &[],
+    );
+    assert!(!human_fail.status.success());
+    let human_err = String::from_utf8_lossy(&human_fail.stderr);
+    assert!(human_err.contains("exited with code 2"));
+    assert!(human_err.contains("EVAL_FAIL_STDERR"));
+    assert!(human_err.contains("attestations/logs/"));
+
+    // Discard CoW sandbox and verify primary checkout's ignored `node_modules` survived intact.
+    assert_ok(
+        &run_arks(&root, &["sandbox", "discard", "sbx-cow-00", "--json"], &[]),
+        "discard cow sandbox",
+    );
+    assert!(!custom_dir.exists());
+    assert_eq!(
+        fs::read_to_string(root.join("node_modules/pkg/dep.txt")).unwrap(),
+        "DEP_READY_832\n",
+        "discarding sandbox must never delete target files inside primary worktree"
+    );
+
+    // 3. Tier 1A `--in-memory` eval with `--overlay-ignored` and 64 KiB log cap truncation.
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "sandbox",
+                "fork",
+                "--count",
+                "1",
+                "--prefix",
+                "sbx-mem",
+                "--in-memory",
+                "--json",
+            ],
+            &[],
+        ),
+        "fork in-memory sandbox",
+    );
+    let big_file = root.join("node_modules/pkg/big.txt");
+    fs::write(&big_file, "X".repeat(72 * 1024)).unwrap();
+    #[cfg(windows)]
+    let pass_script = "type node_modules\\pkg\\dep.txt && type node_modules\\pkg\\big.txt";
+    #[cfg(not(windows))]
+    let pass_script = "cat node_modules/pkg/dep.txt && cat node_modules/pkg/big.txt";
+    let mem_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "sandbox",
+                "eval",
+                "sbx-mem-00",
+                "--overlay-ignored",
+                "node_modules",
+                "--json",
+                "--",
+                sh,
+                sh_flag,
+                pass_script,
+            ],
+            &[],
+        ),
+        "eval in-memory sandbox with --overlay-ignored",
+    ))
+    .unwrap();
+    assert_eq!(mem_json["ok"], true);
+    assert_eq!(mem_json["output_truncated"], true);
+    assert!(mem_json["chain_length"].as_u64().unwrap_or(0) >= 1);
+    let mem_log = fs::read_to_string(mem_json["log_path"].as_str().unwrap()).unwrap();
+    assert!(mem_log.contains("truncated; output exceeded 65536 byte cap"));
+    assert!(
+        fs::read_to_string(root.join("node_modules/pkg/dep.txt"))
+            .unwrap()
+            .contains("DEP_READY_832")
+    );
+}

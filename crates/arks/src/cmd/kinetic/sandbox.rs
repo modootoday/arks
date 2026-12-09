@@ -1,10 +1,10 @@
 //! `arks sandbox`: Speculative Ephemeral Sandboxes & SHA-256-Chained Attestations (`K-Agent`).
 //!
 //! Subcommands (native `arks` personality only; OD-1 auto-enables Kinetic mode):
-//! - `arks sandbox fork --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--json]`
+//! - `arks sandbox fork --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--overlay-ignored <paths>] [--json]`
 //! - `arks sandbox write <id> <path> --content <text> [--json]`
 //! - `arks sandbox commit <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]`
-//! - `arks sandbox eval <id> [--policy <id>] [--actor <id>] [--json] -- <cmd...>`
+//! - `arks sandbox eval <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--log <file>] [--json] -- <cmd...>`
 //! - `arks sandbox promote <id> [--onto <branch>] [--actor <id>] [--json]`
 //! - `arks sandbox discard <id> [--all] [--json]`
 //! - `arks sandbox list [--json]`
@@ -17,18 +17,24 @@ use crate::cmd::kinetic::{
     open_kinetic_if_enabled, resolve_single_rev, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
+use crate::util::work_tree;
 use arks_kinetic::{
-    ActorKind, AttestationSpec, ChangeUid, InMemoryWorkspace, KineticCommitSpec, ProvenanceHeader,
-    RefState, Visibility, WorkspaceRecord, WorkspaceTier, WorkspaceView, apply_overlay_to_tree,
-    atomic::now_ms, atomic::sha256_hex, list_attestations, list_workspace_records,
-    load_workspace_record, record_attestation, remove_workspace_record, save_workspace_record,
-    spawn_in_memory_workspace, verify_attestation_chain, workspaces_dir,
+    ActorKind, AttestationSpec, ChangeUid, InMemoryWorkspace, KineticCommitSpec,
+    MAX_ATTESTATION_LOG_BYTES, ProvenanceHeader, RefState, ShareCacheConfig, SparseProfile,
+    Visibility, WorkspaceRecord, WorkspaceTier, WorkspaceView, apply_overlay_to_tree,
+    atomic::now_ms, atomic::sha256_hex, bind_shared_cache, bind_worktree_ignored_overlay,
+    format_bounded_output_bytes, list_attestations, list_workspace_records,
+    load_workspace_overlay_paths, load_workspace_record, load_workspace_share_cache,
+    materialize_sparse_cone, record_attestation_with_log, remove_workspace_record,
+    save_workspace_overlay_paths, save_workspace_record, save_workspace_share_cache,
+    shared_cache_root_for_repo, spawn_in_memory_workspace, unlink_overlay_links,
+    validate_share_cache_rel_path, verify_attestation_chain, workspaces_dir,
 };
 use arks_object::{Commit, ObjectKind, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,15 +69,18 @@ Manage speculative ephemeral sandboxes and SHA-256-chained verification attestat
 for autonomous coding agents (also `arks kinetic sandbox`; distinct from `arks agent` LLM bot).
 
 Subcommands:
-  fork    --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--json]
+  fork    --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--overlay-ignored <paths>] [--json]
   write   <id> <path> --content <text> [--json]
   commit  <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]
-  eval    <id> [--policy <id>] [--actor <id>] [--json] -- <cmd...>
+  eval    <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--log <file>] [--json] -- <cmd...>
   promote <id> [--onto <branch>] [--actor <id>] [--json]
   discard (<id> | --all) [--json]       (alias: rm)
   list    [--json]                      (alias: ls)";
 
-struct EphemeralDir(PathBuf);
+struct EphemeralDir {
+    path: PathBuf,
+    linked_paths: Vec<String>,
+}
 
 impl EphemeralDir {
     fn create(sandbox_id: &str) -> CliResult<Self> {
@@ -92,17 +101,66 @@ impl EphemeralDir {
             now_ms()
         ));
         fs::create_dir_all(&path)?;
-        Ok(Self(path))
+        Ok(Self {
+            path,
+            linked_paths: Vec::new(),
+        })
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    fn register_links(&mut self, paths: Vec<String>) {
+        self.linked_paths.extend(paths);
     }
 }
 
 impl Drop for EphemeralDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        unlink_overlay_links(&self.path, &self.linked_paths);
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+struct OverlayGuard {
+    root: PathBuf,
+    linked_paths: Vec<String>,
+}
+
+impl Drop for OverlayGuard {
+    fn drop(&mut self) {
+        unlink_overlay_links(&self.root, &self.linked_paths);
+    }
+}
+
+fn parse_rel_path_list(raw: &str, flag_name: &str) -> CliResult<Vec<String>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::Usage(format!(
+                "invalid `{flag_name}` path list `{raw}`"
+            )));
+        }
+        let norm =
+            validate_share_cache_rel_path(trimmed).map_err(|e| CliError::Usage(e.to_string()))?;
+        out.push(norm);
+    }
+    if out.is_empty() {
+        return Err(CliError::Usage(format!(
+            "invalid `{flag_name}` path list `{raw}`"
+        )));
+    }
+    Ok(out)
+}
+
+fn append_unique_paths(dest: &mut Vec<String>, additions: Vec<String>) {
+    let mut seen: BTreeSet<String> = dest.iter().cloned().collect();
+    for p in additions {
+        if seen.insert(p.clone()) {
+            dest.push(p);
+        }
     }
 }
 
@@ -113,7 +171,7 @@ pub fn cmd_sandbox(args: &[String]) -> CliResult<()> {
         "fork" => {
             if wants_help_flag(rest) {
                 println!(
-                    "Usage: arks sandbox fork --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--json]"
+                    "Usage: arks sandbox fork --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--overlay-ignored <paths>] [--json]"
                 );
                 return Ok(());
             }
@@ -138,7 +196,7 @@ pub fn cmd_sandbox(args: &[String]) -> CliResult<()> {
         "eval" => {
             if wants_help_flag(rest) {
                 println!(
-                    "Usage: arks sandbox eval <id> [--policy <id>] [--actor <id>] [--json] -- <cmd...>"
+                    "Usage: arks sandbox eval <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--log <file>] [--json] -- <cmd...>"
                 );
                 return Ok(());
             }
@@ -184,6 +242,10 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
     let mut from_rev: Option<String> = None;
     let mut prefix = "sbx".to_string();
     let mut use_cow = false;
+    let mut profile_name: Option<String> = None;
+    let mut dir_override: Option<PathBuf> = None;
+    let mut share_cache_cfg: Option<ShareCacheConfig> = None;
+    let mut overlay_paths: Vec<String> = Vec::new();
     let mut json_out = false;
 
     let mut i = 0;
@@ -203,11 +265,42 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
                 prefix = args[i + 1].clone();
                 i += 2;
             }
+            "--profile" if i + 1 < args.len() => {
+                profile_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--dir" if i + 1 < args.len() => {
+                dir_override = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--share-cache" => {
+                share_cache_cfg = Some(ShareCacheConfig::default_enabled());
+                i += 1;
+            }
+            other if other.starts_with("--share-cache=") => {
+                let raw = other.trim_start_matches("--share-cache=");
+                let paths = parse_rel_path_list(raw, "--share-cache")?;
+                let cfg = ShareCacheConfig::with_paths(paths)
+                    .map_err(|e| CliError::Usage(e.to_string()))?;
+                share_cache_cfg = Some(cfg);
+                i += 1;
+            }
+            "--overlay-ignored" if i + 1 < args.len() => {
+                let paths = parse_rel_path_list(&args[i + 1], "--overlay-ignored")?;
+                append_unique_paths(&mut overlay_paths, paths);
+                i += 2;
+            }
+            other if other.starts_with("--overlay-ignored=") => {
+                let raw = other.trim_start_matches("--overlay-ignored=");
+                let paths = parse_rel_path_list(raw, "--overlay-ignored")?;
+                append_unique_paths(&mut overlay_paths, paths);
+                i += 1;
+            }
             "--cow" => {
                 use_cow = true;
                 i += 1;
             }
-            "--in-memory" => {
+            "--in-memory" | "--mem" => {
                 use_cow = false;
                 i += 1;
             }
@@ -225,9 +318,20 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
     if count == 0 || count > 256 {
         return Err(CliError::Usage("--count must be between 1 and 256".into()));
     }
+    if dir_override.is_some() && !use_cow {
+        return Err(CliError::Usage(
+            "`--dir` is only supported with `--cow`".into(),
+        ));
+    }
+    if dir_override.is_some() && count != 1 {
+        return Err(CliError::Usage("`--dir` requires `--count 1`".into()));
+    }
 
     // OD-1: `arks sandbox` enables Kinetic mode automatically.
     let (repo, kstore, _) = open_kinetic_and_sync(false)?;
+    if let Some(ref dir) = dir_override {
+        colocated::validate_external_workspace_dir(&repo, dir)?;
+    }
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let cur_ws = colocated::workspace_id_for_repo(&repo);
     let base_oid = match from_rev.as_deref() {
@@ -237,22 +341,126 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
             .ok_or_else(|| CliError::Msg("cannot fork sandbox: unborn repository".into()))?,
     };
 
-    let mut spawned = Vec::with_capacity(count);
+    let primary_wt = work_tree(&repo).ok().filter(|p| p.is_dir());
+    if !overlay_paths.is_empty() && primary_wt.is_none() {
+        return Err(CliError::Msg(
+            "`--overlay-ignored` requires a non-bare repository worktree".into(),
+        ));
+    }
+
+    let profile = match profile_name.as_deref() {
+        Some(pname) => Some(
+            SparseProfile::load_resolved_from_tree(&repo, &base_oid, pname)
+                .or_else(|_| {
+                    work_tree(&repo)
+                        .map_err(|e| arks_kinetic::KineticError::InvalidFormat(e.to_string()))
+                        .and_then(|wt| SparseProfile::load_resolved_from_dir(&wt, pname))
+                })
+                .map_err(|e| CliError::Msg(e.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let effective_share_paths = match share_cache_cfg.as_ref() {
+        Some(sc_cfg) => sc_cfg
+            .effective_paths(profile.as_ref())
+            .map_err(|e| CliError::Msg(e.to_string()))?,
+        None => Vec::new(),
+    };
+    let share_cache_root = if share_cache_cfg.is_some() {
+        Some(
+            shared_cache_root_for_repo(repo.common_dir())
+                .map_err(|e| CliError::Msg(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    struct ForkedSandboxRow {
+        record: WorkspaceRecord,
+        shared_cache_paths: Vec<String>,
+        overlay_ignored_paths: Vec<String>,
+    }
+
+    let mut spawned: Vec<ForkedSandboxRow> = Vec::with_capacity(count);
     for idx in 0..count {
         let id = format!("{prefix}-{idx:02}");
         if use_cow {
-            let wt_dir = colocated::default_external_workspace_root(&repo, &format!("{id}-wt"));
-            fs::create_dir_all(&wt_dir)?;
-            materialize_commit_to_dir(&repo, &base_oid, &wt_dir)?;
-            colocated::register_linked_worktree_for_workspace(&repo, &id, &wt_dir, &base_oid)?;
+            let wt_dir = match dir_override.clone() {
+                Some(d) => d,
+                None => colocated::default_external_workspace_root(&repo, &format!("{id}-wt")),
+            };
+            colocated::validate_external_workspace_dir(&repo, &wt_dir)?;
+            let cow_src = primary_wt.as_deref();
+            materialize_sparse_cone(
+                &repo,
+                &base_oid,
+                &wt_dir,
+                profile.as_ref(),
+                cow_src,
+                super::ws::clone_cow_helper,
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+            if profile.is_some() {
+                colocated::register_fresh_linked_worktree_for_workspace_with_profile(
+                    &repo,
+                    &id,
+                    &wt_dir,
+                    &base_oid,
+                    profile.as_ref(),
+                )?;
+            } else {
+                colocated::register_linked_worktree_for_workspace(&repo, &id, &wt_dir, &base_oid)?;
+            }
+
+            let mut bound_sc = Vec::new();
+            if let Some(ref cache_root) = share_cache_root {
+                match bind_shared_cache(
+                    repo.common_dir(),
+                    primary_wt.as_deref(),
+                    &wt_dir,
+                    &effective_share_paths,
+                ) {
+                    Ok(bound) => {
+                        save_workspace_share_cache(kstore.common_dir(), &id, &bound, cache_root)
+                            .map_err(|e| CliError::Msg(e.to_string()))?;
+                        bound_sc = bound;
+                    }
+                    Err(e) => {
+                        let _ = colocated::unregister_linked_worktree_for_workspace(&repo, &id);
+                        let _ = fs::remove_dir_all(&wt_dir);
+                        return Err(CliError::Msg(e.to_string()));
+                    }
+                }
+            }
+
+            let mut bound_ov = Vec::new();
+            if !overlay_paths.is_empty()
+                && let Some(ref src_wt) = primary_wt
+            {
+                match bind_worktree_ignored_overlay(src_wt, &wt_dir, &overlay_paths) {
+                    Ok(bound) => {
+                        save_workspace_overlay_paths(kstore.common_dir(), &id, &bound)
+                            .map_err(|e| CliError::Msg(e.to_string()))?;
+                        bound_ov = bound;
+                    }
+                    Err(e) => {
+                        unlink_overlay_links(&wt_dir, &bound_sc);
+                        let _ = colocated::unregister_linked_worktree_for_workspace(&repo, &id);
+                        let _ = fs::remove_dir_all(&wt_dir);
+                        return Err(CliError::Msg(e.to_string()));
+                    }
+                }
+            }
+
             let uid = ChangeUid::generate().to_base32();
             let rec = WorkspaceRecord {
                 workspace_id: id.clone(),
                 tier: WorkspaceTier::Cow,
                 base_commit_oid: base_oid.to_hex(),
                 current_commit_oid: base_oid.to_hex(),
-                profile: None,
-                root_path: Some(wt_dir.display().to_string()),
+                profile: profile_name.clone(),
+                root_path: Some(colocated::normalize_git_path(&wt_dir)),
                 created_at_ms: now_ms(),
                 in_memory: None,
             };
@@ -267,10 +475,32 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
                     change_uid: Some(uid),
                 },
             );
-            spawned.push(rec);
+            spawned.push(ForkedSandboxRow {
+                record: rec,
+                shared_cache_paths: bound_sc,
+                overlay_ignored_paths: bound_ov,
+            });
         } else {
-            let rec = spawn_in_memory_workspace(&repo, &id, base_oid)
+            let mut rec = spawn_in_memory_workspace(&repo, &id, base_oid)
                 .map_err(|e| CliError::Msg(e.to_string()))?;
+            if profile_name.is_some() {
+                rec.profile = profile_name.clone();
+                save_workspace_record(kstore.common_dir(), &rec)
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+            }
+            if let Some(ref cache_root) = share_cache_root {
+                save_workspace_share_cache(
+                    kstore.common_dir(),
+                    &id,
+                    &effective_share_paths,
+                    cache_root,
+                )
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            }
+            if !overlay_paths.is_empty() {
+                save_workspace_overlay_paths(kstore.common_dir(), &id, &overlay_paths)
+                    .map_err(|e| CliError::Msg(e.to_string()))?;
+            }
             mark_as_sandbox(kstore.common_dir(), &id)?;
             let uid = rec.in_memory.as_ref().map(|m| m.change_uid.clone());
             view.workspaces.insert(
@@ -281,7 +511,11 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
                     change_uid: uid,
                 },
             );
-            spawned.push(rec);
+            spawned.push(ForkedSandboxRow {
+                record: rec,
+                shared_cache_paths: effective_share_paths.clone(),
+                overlay_ignored_paths: overlay_paths.clone(),
+            });
         }
     }
 
@@ -313,10 +547,13 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
                 "count": spawned.len(),
                 "base_commit_oid": base_oid.to_hex(),
                 "sandboxes": spawned.iter().map(|s| serde_json::json!({
-                    "id": s.workspace_id,
-                    "tier": format!("{:?}", s.tier).to_ascii_lowercase(),
-                    "commit_oid": s.current_commit_oid,
-                    "root_path": s.root_path,
+                    "id": s.record.workspace_id,
+                    "tier": format!("{:?}", s.record.tier).to_ascii_lowercase(),
+                    "commit_oid": s.record.current_commit_oid,
+                    "root_path": s.record.root_path,
+                    "profile": s.record.profile,
+                    "shared_cache_paths": s.shared_cache_paths,
+                    "overlay_ignored_paths": s.overlay_ignored_paths,
                 })).collect::<Vec<_>>()
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
@@ -328,7 +565,7 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
             &base_oid.to_hex()[..10]
         );
         for s in &spawned {
-            println!("  {}  [{:?}]", s.workspace_id, s.tier);
+            println!("  {}  [{:?}]", s.record.workspace_id, s.record.tier);
         }
     }
     Ok(())
@@ -627,10 +864,12 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
     colocated::reject_at_op_on_mutation("sandbox eval")?;
 
     let id = args.first().ok_or_else(|| {
-        CliError::Usage("`arks sandbox eval <id> [--policy <p>] -- <cmd...>`".into())
+        CliError::Usage("`arks sandbox eval <id> [--policy <p>] [--overlay-ignored <paths>] [--log <file>] -- <cmd...>`".into())
     })?;
     let mut policy_id = "sandbox-eval".to_string();
     let mut actor_arg: Option<String> = None;
+    let mut eval_overlay_paths: Vec<String> = Vec::new();
+    let mut log_file: Option<PathBuf> = None;
     let mut json_out = false;
     let mut cmd_vec: Vec<String> = Vec::new();
 
@@ -647,6 +886,21 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
             }
             "--actor" if i + 1 < args.len() => {
                 actor_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--overlay-ignored" if i + 1 < args.len() => {
+                let paths = parse_rel_path_list(&args[i + 1], "--overlay-ignored")?;
+                append_unique_paths(&mut eval_overlay_paths, paths);
+                i += 2;
+            }
+            other if other.starts_with("--overlay-ignored=") => {
+                let raw = other.trim_start_matches("--overlay-ignored=");
+                let paths = parse_rel_path_list(raw, "--overlay-ignored")?;
+                append_unique_paths(&mut eval_overlay_paths, paths);
+                i += 1;
+            }
+            "--log" if i + 1 < args.len() => {
+                log_file = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--json" => {
@@ -679,13 +933,67 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let change_uid = env.change_uid.to_base32();
 
+    let primary_wt = work_tree(&repo).ok().filter(|p| p.is_dir());
+    let saved_share_cache = load_workspace_share_cache(kstore.common_dir(), id)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let mut combined_overlays = load_workspace_overlay_paths(kstore.common_dir(), id)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    append_unique_paths(&mut combined_overlays, eval_overlay_paths.clone());
+
+    if ((rec.root_path.is_some() && !eval_overlay_paths.is_empty())
+        || (rec.root_path.is_none() && !combined_overlays.is_empty()))
+        && primary_wt.is_none()
+    {
+        return Err(CliError::Msg(
+            "`--overlay-ignored` requires a non-bare repository worktree".into(),
+        ));
+    }
+
     // Prepare isolated execution directory (ephemeral dir for Tier 1A in-memory; auto-cleaned).
     let mut temp_guard: Option<EphemeralDir> = None;
+    let mut eval_overlay_guard: Option<OverlayGuard> = None;
     let run_dir = if let Some(ref root) = rec.root_path {
-        PathBuf::from(root)
+        let root_path = PathBuf::from(root);
+        if !eval_overlay_paths.is_empty()
+            && let Some(ref src_wt) = primary_wt
+        {
+            let bound = bind_worktree_ignored_overlay(src_wt, &root_path, &eval_overlay_paths)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            if !bound.is_empty() {
+                eval_overlay_guard = Some(OverlayGuard {
+                    root: root_path.clone(),
+                    linked_paths: bound,
+                });
+            }
+        }
+        root_path
     } else {
-        let td = EphemeralDir::create(id)?;
-        materialize_commit_to_dir(&repo, &commit_oid, td.path())?;
+        let mut td = EphemeralDir::create(id)?;
+        let profile = match rec.profile.as_deref() {
+            Some(pname) => Some(
+                SparseProfile::load_resolved_from_tree(&repo, &commit_oid, pname)
+                    .or_else(|_| {
+                        work_tree(&repo)
+                            .map_err(|e| arks_kinetic::KineticError::InvalidFormat(e.to_string()))
+                            .and_then(|wt| SparseProfile::load_resolved_from_dir(&wt, pname))
+                    })
+                    .map_err(|e| CliError::Msg(e.to_string()))?,
+            ),
+            None => None,
+        };
+        if let Some(ref prof) = profile {
+            materialize_sparse_cone(
+                &repo,
+                &commit_oid,
+                td.path(),
+                Some(prof),
+                primary_wt.as_deref(),
+                super::ws::clone_cow_helper,
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        } else {
+            materialize_commit_to_dir(&repo, &commit_oid, td.path())?;
+        }
         if let Some(ref mem) = rec.in_memory {
             for (rel, edit) in &mem.overlay {
                 let full = td.path().join(rel);
@@ -702,6 +1010,25 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
                 }
             }
         }
+        if let Some(ref sc) = saved_share_cache
+            && !sc.shared_cache_paths.is_empty()
+        {
+            let bound = bind_shared_cache(
+                repo.common_dir(),
+                primary_wt.as_deref(),
+                td.path(),
+                &sc.shared_cache_paths,
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+            td.register_links(bound);
+        }
+        if !combined_overlays.is_empty()
+            && let Some(ref src_wt) = primary_wt
+        {
+            let bound = bind_worktree_ignored_overlay(src_wt, td.path(), &combined_overlays)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            td.register_links(bound);
+        }
         let p = td.path().to_path_buf();
         temp_guard = Some(td);
         p
@@ -713,12 +1040,27 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
         .current_dir(&run_dir)
         .output()
         .map_err(|e| CliError::Msg(format!("failed to execute `{}`: {e}", cmd_vec[0])))?;
+    drop(eval_overlay_guard);
     drop(temp_guard);
 
     let exit_code = output.status.code().unwrap_or(1);
     let mut combined = output.stdout.clone();
     combined.extend_from_slice(&output.stderr);
     let stdout_digest = sha256_hex(&combined);
+
+    let mut formatted_log = Vec::with_capacity(combined.len().min(MAX_ATTESTATION_LOG_BYTES + 64));
+    if output.stderr.is_empty() {
+        formatted_log.extend_from_slice(&output.stdout);
+    } else if output.stdout.is_empty() {
+        formatted_log.extend_from_slice(&output.stderr);
+    } else {
+        formatted_log.extend_from_slice(&output.stdout);
+        if !formatted_log.ends_with(b"\n") {
+            formatted_log.push(b'\n');
+        }
+        formatted_log.extend_from_slice(b"--- stderr ---\n");
+        formatted_log.extend_from_slice(&output.stderr);
+    }
 
     // `list_attestations` returns newest-first; pick the first match to build a linear chain.
     let prev = list_attestations(kstore.common_dir())
@@ -729,7 +1071,7 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
                 .map(|a| a.attest_oid)
         });
 
-    let att = record_attestation(
+    let (att, saved_log_path, log_truncated) = record_attestation_with_log(
         kstore.common_dir(),
         AttestationSpec {
             change_uid: change_uid.clone(),
@@ -742,13 +1084,31 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
             actor: actor_arg.unwrap_or_else(default_actor),
             prev_attest_oid: prev,
         },
+        Some(&formatted_log),
     )
     .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if let (Some(user_log), Some(saved_path)) = (log_file.as_ref(), saved_log_path.as_ref()) {
+        if let Some(parent) = user_log.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(saved_path, user_log)?;
+    }
     colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &commit_oid);
 
     let chain_len = verify_attestation_chain(kstore.common_dir(), &att.attest_oid)
         .map(|c| c.len())
         .unwrap_or(0);
+
+    let stream_cap = MAX_ATTESTATION_LOG_BYTES / 2;
+    let (stdout_str, out_trunc) = format_bounded_output_bytes(&output.stdout, stream_cap);
+    let (stderr_str, err_trunc) = format_bounded_output_bytes(&output.stderr, stream_cap);
+    let output_truncated = log_truncated || out_trunc || err_trunc;
+    let log_path_str = saved_log_path
+        .as_ref()
+        .map(|p| colocated::normalize_git_path(p));
 
     if json_out {
         println!(
@@ -758,16 +1118,21 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
                 "sandbox_id": id,
                 "attestation": att,
                 "chain_length": chain_len,
+                "log_path": log_path_str,
+                "stdout": stdout_str,
+                "stderr": stderr_str,
+                "output_truncated": output_truncated,
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else {
         println!(
-            "Sandbox `{id}` eval {}: attest={} chain={} policy={}",
+            "Sandbox `{id}` eval {}: attest={} chain={} policy={} log={}",
             if exit_code == 0 { "PASS" } else { "FAIL" },
             &att.attest_oid[..12],
             chain_len,
-            att.policy_id
+            att.policy_id,
+            log_path_str.as_deref().unwrap_or("<none>")
         );
     }
 
@@ -775,9 +1140,23 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
         if json_out {
             return Err(CliError::silent(1));
         }
-        return Err(CliError::Msg(format!(
-            "sandbox `{id}` verification exited with code {exit_code}"
-        )));
+        let diag_src = if !stderr_str.trim().is_empty() {
+            stderr_str.trim()
+        } else {
+            stdout_str.trim()
+        };
+        let excerpt: String = diag_src.chars().take(512).collect();
+        return Err(CliError::Msg(if excerpt.is_empty() {
+            format!(
+                "sandbox `{id}` verification exited with code {exit_code} (log: {})",
+                log_path_str.as_deref().unwrap_or("<none>")
+            )
+        } else {
+            format!(
+                "sandbox `{id}` verification exited with code {exit_code} (log: {}): {excerpt}",
+                log_path_str.as_deref().unwrap_or("<none>")
+            )
+        }));
     }
     Ok(())
 }
@@ -964,6 +1343,16 @@ fn cmd_sandbox_discard(args: &[String]) -> CliResult<()> {
     };
 
     for rec in targets {
+        if let Some(ref root) = rec.root_path {
+            let root_path = Path::new(root);
+            if let Ok(Some(sc)) = load_workspace_share_cache(kstore.common_dir(), &rec.workspace_id)
+            {
+                unlink_overlay_links(root_path, &sc.shared_cache_paths);
+            }
+            if let Ok(ov) = load_workspace_overlay_paths(kstore.common_dir(), &rec.workspace_id) {
+                unlink_overlay_links(root_path, &ov);
+            }
+        }
         colocated::unregister_linked_worktree_for_workspace(&repo, &rec.workspace_id)?;
         if let Some(ref root) = rec.root_path {
             let _ = fs::remove_dir_all(root);
