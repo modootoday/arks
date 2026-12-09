@@ -343,6 +343,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
 
+    let explicit_target = chosen_target_op_id.is_some();
     let target_op_id = match chosen_target_op_id {
         Some(id) => id,
         None => {
@@ -356,13 +357,20 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
 
     let heads_now = kstore.journal().head_op_ids().unwrap_or_default();
     let mut is_lane_op = false;
-    if let Some(tip_id) = heads_now.last()
+    if !explicit_target
+        && let Some(tip_id) = heads_now.last()
         && let Ok(mut cur) = kstore.journal().load_op(tip_id)
     {
-        let mut earliest_undone = cur.op_id.clone();
         let mut walk_ok = true;
+        let mut all_undone_are_lane = steps > 0;
         for _ in 0..steps {
-            earliest_undone = cur.op_id.clone();
+            if arks_kinetic::load_lane_op_snapshot(repo.common_dir(), &cur.op_id)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                all_undone_are_lane = false;
+            }
             if let Some(pid) = cur.parent_ops.first().cloned()
                 && let Ok(parent) = kstore.journal().load_op(&pid)
             {
@@ -372,16 +380,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
                 break;
             }
         }
-        if walk_ok
-            && (arks_kinetic::load_lane_op_snapshot(repo.common_dir(), &earliest_undone)
-                .ok()
-                .flatten()
-                .is_some()
-                || arks_kinetic::load_lane_op_snapshot(repo.common_dir(), &target_op_id)
-                    .ok()
-                    .flatten()
-                    .is_some())
-        {
+        if walk_ok && all_undone_are_lane {
             is_lane_op = true;
         }
     }

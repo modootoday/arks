@@ -70,6 +70,10 @@ struct SmartlogRow {
     lanes: Vec<SmartlogLaneInfo>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     workspaces: Vec<SmartlogWorkspaceInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    head_detached_by: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reattach_hint: Option<String>,
 }
 
 pub fn cmd_sl(args: &[String]) -> CliResult<()> {
@@ -257,6 +261,8 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
         .map(|o| o.to_hex())
         .collect();
     let wc_hex = colocated::current_wc_oid_for_repo(&repo, &view).map(|o| o.to_hex());
+    let is_detached_head = colocated::current_symbolic_head(&repo).is_none();
+    let reattach_branch = colocated::detect_reattach_branch_name(&repo);
     let (v_commits, v_changes) =
         verified_commit_and_change_sets(kstore.common_dir()).unwrap_or_default();
 
@@ -339,6 +345,12 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
 
         let row_lanes = lanes_by_oid.remove(&hex).unwrap_or_default();
         let row_workspaces = ws_by_oid.remove(&hex).unwrap_or_default();
+        let detached_by_draft = is_detached_head && is_wc && env.visibility == Visibility::Draft;
+        let row_reattach_hint = if detached_by_draft {
+            Some(format!("arks switch {reattach_branch}"))
+        } else {
+            None
+        };
 
         rows.push(SmartlogRow {
             short_oid: hex[..8.min(hex.len())].to_string(),
@@ -356,6 +368,12 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
             live_pr,
             lanes: row_lanes,
             workspaces: row_workspaces,
+            head_detached_by: if detached_by_draft {
+                Some("draft")
+            } else {
+                None
+            },
+            reattach_hint: row_reattach_hint,
         });
     }
 
@@ -430,6 +448,14 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
             active_lanes.len(),
             linked_count,
             registered_ws.len()
+        );
+    }
+    if let Some(row) = rows.iter().find(|r| r.head_detached_by.is_some())
+        && let Some(ref hint) = row.reattach_hint
+    {
+        println!(
+            "HEAD detached by Kinetic draft {}; run `{hint}` (or `arks swarm integrate ... --onto {reattach_branch}`) to reattach.",
+            row.short_change_uid
         );
     }
     Ok(())

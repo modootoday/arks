@@ -7,7 +7,7 @@ use crate::error::{CliError, CliResult};
 use crate::factory::effects::{
     EFF_REF_DELETE, EFF_REF_MOVE, EFF_REMOTE_PUBLISH, ExplainedEffects, explain_argv,
 };
-use arks_config::{RepoPolicy, TrunkMode};
+use arks_config::{DraftInMainCheckoutPolicy, RepoPolicy, TrunkMode};
 use serde::Serialize;
 use std::path::Path;
 
@@ -44,6 +44,8 @@ struct TrunkJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     integrate: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    attach_head: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     land_command: Option<&'a str>,
 }
 
@@ -62,6 +64,8 @@ struct KineticJson<'a> {
     publish: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     require_lease: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_in_main_checkout: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,17 +93,60 @@ pub fn current_branch_ref(work_dir: &Path) -> Option<String> {
     head.trim().strip_prefix("ref: ").map(str::to_string)
 }
 
-/// Evaluate one concrete command against `policy`.
-pub fn evaluate_policy(
+/// Return `true` when `work_dir` resolves inside the shared primary checkout
+/// (`GitDirKind::DotGitDir`) rather than a linked `arks ws` / Git worktree.
+pub fn is_main_checkout(work_dir: &Path) -> bool {
+    arks_repo::Repository::discover(work_dir)
+        .ok()
+        .is_some_and(|r| {
+            r.kind() == arks_repo::GitDirKind::DotGitDir && r.git_dir() == r.common_dir()
+        })
+}
+
+/// Return `true` when the command creates or advances an anonymous `@` draft commit.
+pub fn is_draft_creating_command(explained: &ExplainedEffects) -> bool {
+    explained.command == "draft"
+        || (explained.command == "kinetic" && explained.subcommand.as_deref() == Some("draft"))
+        || (explained.command == "sl" && explained.flags.iter().any(|f| f == "--snapshot"))
+}
+
+/// Evaluate one concrete command against `policy` assuming a shared main checkout context.
+#[cfg(test)]
+fn evaluate_policy(
     policy: &RepoPolicy,
     explained: &ExplainedEffects,
     current_branch: Option<&str>,
+) -> Vec<PolicyViolation> {
+    evaluate_policy_with_context(policy, explained, current_branch, true)
+}
+
+/// Evaluate one concrete command against `policy` with checkout context (`in_main_checkout`).
+pub fn evaluate_policy_with_context(
+    policy: &RepoPolicy,
+    explained: &ExplainedEffects,
+    current_branch: Option<&str>,
+    in_main_checkout: bool,
 ) -> Vec<PolicyViolation> {
     let mut violations = Vec::new();
     let land_cmd = policy.trunk.land_command.clone();
 
     if explained.flags.iter().any(|f| f == "--help") {
         return violations;
+    }
+
+    // 0. `[kinetic].draft_in_main_checkout = "deny"` (#786)
+    if in_main_checkout
+        && is_draft_creating_command(explained)
+        && policy.draft_in_main_checkout() == DraftInMainCheckoutPolicy::Deny
+    {
+        violations.push(PolicyViolation {
+            key: "kinetic.draft_in_main_checkout".into(),
+            message: format!(
+                "creating an anonymous draft via `{}` in the shared main checkout is forbidden by `kinetic.draft_in_main_checkout = \"deny\"` (spawn a workspace via `arks ws spawn --cow --dir <ignored-path>` or use `arks lane`)",
+                explained.command
+            ),
+            land_command: land_cmd.clone(),
+        });
     }
 
     // 1. `[kinetic].allow`
@@ -269,8 +316,18 @@ pub fn enforce_active_policy(cmd: &str, args: &[String], work_dir: &Path) -> Cli
         return Ok(());
     };
     let branch = current_branch_ref(work_dir);
-    let violations = evaluate_policy(&policy, &explained, branch.as_deref());
+    let in_main = is_main_checkout(work_dir);
+    let violations = evaluate_policy_with_context(&policy, &explained, branch.as_deref(), in_main);
     if violations.is_empty() {
+        if in_main
+            && is_draft_creating_command(&explained)
+            && policy.draft_in_main_checkout() == DraftInMainCheckoutPolicy::Warn
+        {
+            eprintln!(
+                "warning: `{}` creates an anonymous draft on a detached HEAD in the shared main checkout (`kinetic.draft_in_main_checkout = \"warn\"`); use `arks ws spawn` for isolated drafts or `arks swarm integrate --onto <branch> --attach-head` after integrating",
+                explained.command
+            );
+        }
         return Ok(());
     }
     let mut msg = String::from("policy denied by `.arks/policy.toml`:");
@@ -337,6 +394,7 @@ fn cmd_policy_show(args: &[String]) -> CliResult<()> {
                     branch: p.trunk.branch.as_deref(),
                     mode: p.trunk.mode.map(TrunkMode::as_str),
                     integrate: p.trunk.integrate.as_deref(),
+                    attach_head: p.trunk.attach_head,
                     land_command: p.trunk.land_command.as_deref(),
                 }),
                 refs: Some(RefsJson {
@@ -348,6 +406,10 @@ fn cmd_policy_show(args: &[String]) -> CliResult<()> {
                     allow: p.kinetic.allow.as_deref(),
                     publish: p.kinetic.publish,
                     require_lease: p.kinetic.require_lease,
+                    draft_in_main_checkout: p
+                        .kinetic
+                        .draft_in_main_checkout
+                        .map(DraftInMainCheckoutPolicy::as_str),
                 }),
                 workspace: Some(WorkspaceJson {
                     root: p.workspace.root.as_deref(),
@@ -423,11 +485,13 @@ fn cmd_policy_check(args: &[String]) -> CliResult<()> {
     let policy = RepoPolicy::discover(&cwd).map_err(CliError::fatal)?;
     let branch = current_branch_ref(&cwd);
 
+    let in_main = is_main_checkout(&cwd);
+
     let (policy_path, land_command, violations) = match &policy {
         Some(p) => (
             p.path.as_ref().map(|path| path.display().to_string()),
             p.trunk.land_command.clone(),
-            evaluate_policy(p, &explained, branch.as_deref()),
+            evaluate_policy_with_context(p, &explained, branch.as_deref(), in_main),
         ),
         None => (None, None, Vec::new()),
     };
@@ -526,5 +590,20 @@ publish = false
 
         let sl_ok = explain_argv(&vecs(&["sl"]));
         assert!(evaluate_policy(&policy, &sl_ok, Some("refs/heads/main")).is_empty());
+
+        let draft_deny = RepoPolicy::parse(
+            "[kinetic]\ndraft_in_main_checkout = \"deny\"\n[trunk]\nattach_head = false\n",
+        )
+        .unwrap();
+        let draft_cmd = explain_argv(&vecs(&["draft"]));
+        assert!(
+            evaluate_policy_with_context(&draft_deny, &draft_cmd, Some("refs/heads/main"), true)
+                .iter()
+                .any(|v| v.key == "kinetic.draft_in_main_checkout")
+        );
+        assert!(
+            evaluate_policy_with_context(&draft_deny, &draft_cmd, Some("refs/heads/main"), false)
+                .is_empty()
+        );
     }
 }

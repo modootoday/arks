@@ -56,13 +56,13 @@ pub struct IntegratedCommitSummary {
 }
 
 const SWARM_HELP: &str = "\
-Usage: arks swarm integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--delete-bookmarks] [--actor <id>] [--allow-conflicts] [--json]
+Usage: arks swarm integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--json]
 
 Atomically fold or replay N parallel agent revisions onto `<target>` via algebraic K-Merge
 (also `arks kinetic swarm`; distinct from `arks agent` LLM review bot).
 
 Subcommands:
-  integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--delete-bookmarks] [--actor <id>] [--allow-conflicts] [--json]";
+  integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--json]";
 
 pub fn cmd_swarm(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("help");
@@ -153,6 +153,9 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     let mut custom_message: Option<String> = None;
     let mut message_from: Option<String> = None;
     let mut delete_bookmarks = false;
+    let mut attach_head_flag = false;
+    let mut no_attach_head_flag = false;
+    let mut abandon_drafts = false;
     let mut json_out = false;
 
     let mut i = 0;
@@ -206,6 +209,18 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 delete_bookmarks = true;
                 i += 1;
             }
+            "--attach-head" => {
+                attach_head_flag = true;
+                i += 1;
+            }
+            "--no-attach-head" => {
+                no_attach_head_flag = true;
+                i += 1;
+            }
+            "--abandon-drafts" => {
+                abandon_drafts = true;
+                i += 1;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -225,6 +240,11 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     if linear_flag && squash_flag {
         return Err(CliError::Usage(
             "`--linear`/`--preserve` and `--squash` cannot be combined".into(),
+        ));
+    }
+    if attach_head_flag && no_attach_head_flag {
+        return Err(CliError::Usage(
+            "`--attach-head` and `--no-attach-head` cannot be combined".into(),
         ));
     }
     if custom_message.is_some() && message_from.is_some() {
@@ -248,10 +268,12 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     }
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
-    let policy_integrate = work_tree(&repo)
+    let trunk_policy = work_tree(&repo)
         .ok()
         .and_then(|wt| arks_config::RepoPolicy::discover(&wt).ok().flatten())
-        .and_then(|p| p.trunk.integrate);
+        .map(|p| p.trunk);
+    let policy_integrate = trunk_policy.as_ref().and_then(|t| t.integrate.clone());
+    let policy_attach_head = trunk_policy.as_ref().and_then(|t| t.attach_head);
     let use_linear = if linear_flag {
         true
     } else if squash_flag || custom_message.is_some() || message_from.is_some() {
@@ -330,8 +352,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                     "integrated_commit_oid": target_oid.to_hex(),
                     "has_conflicts": false,
                     "updated_ref": serde_json::Value::Null,
+                    "head_attached": serde_json::Value::Null,
                     "updated_bookmarks": [],
                     "deleted_bookmarks": [],
+                    "abandoned_drafts": [],
                     "delegation_tickets": [],
                     "skipped": skipped,
                     "op_id": serde_json::Value::Null,
@@ -631,9 +655,21 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     // Advance target branch ref when clean (or when `--allow-conflicts` is explicitly passed)
     // and keep colocated HEAD + `.git/index` synchronized.
     let mut updated_ref: Option<String> = None;
+    let mut head_attached: Option<String> = None;
     let mut head_advanced = false;
     let mut updated_bookmarks: Vec<String> = Vec::new();
     let mut deleted_bookmarks: Vec<String> = Vec::new();
+    let mut abandoned_drafts: Vec<String> = Vec::new();
+    let was_detached = colocated::current_symbolic_head(&repo).is_none();
+    let should_attach_head = if attach_head_flag {
+        true
+    } else if no_attach_head_flag {
+        false
+    } else if let Some(pol) = policy_attach_head {
+        pol
+    } else {
+        was_detached
+    };
     if !has_conflicts || allow_conflicts {
         let candidate_ref = if onto.starts_with("refs/") {
             onto.clone()
@@ -643,13 +679,21 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         if repo.refs().resolve(&candidate_ref).is_ok() {
             let is_checked_out =
                 colocated::current_symbolic_head(&repo).as_deref() == Some(candidate_ref.as_str());
-            if is_checked_out {
+            if is_checked_out || should_attach_head {
                 colocated::sync_colocated_head_and_index(
                     &mut repo,
                     &final_oid,
                     Some(&candidate_ref),
                 )?;
                 head_advanced = true;
+                if !is_checked_out {
+                    head_attached = Some(
+                        candidate_ref
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(candidate_ref.as_str())
+                            .to_string(),
+                    );
+                }
             } else {
                 repo.refs_mut().update(&candidate_ref, &final_oid, None)?;
             }
@@ -660,59 +704,32 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             updated_ref = Some(candidate_ref.clone());
         }
 
-        let current_sym = colocated::current_symbolic_head(&repo);
-        let mut branch_targets: std::collections::BTreeMap<String, Option<Oid>> =
-            std::collections::BTreeMap::new();
-        for (refname, oid) in repo.refs().list_refs("refs/heads/")? {
-            branch_targets.insert(refname, Some(oid));
-        }
-        for (refname, state) in &view.refs {
-            if refname.starts_with("refs/heads/") && !branch_targets.contains_key(refname) {
-                let parsed = match state {
-                    RefState::Resolved(hex) => Oid::from_hex(hex).ok(),
-                    RefState::Conflicted(_) => None,
-                };
-                branch_targets.insert(refname.clone(), parsed);
-            }
-        }
-        for (refname, maybe_oid) in branch_targets {
-            if refname == candidate_ref || current_sym.as_deref() == Some(refname.as_str()) {
-                continue;
-            }
-            let Some(short) = refname.strip_prefix("refs/heads/") else {
-                continue;
-            };
-            let Some(cur_oid) = maybe_oid else {
-                continue;
-            };
-            let Some((new_oid, new_uid_b32)) = source_to_integrated.get(&cur_oid) else {
-                continue;
-            };
-            if delete_bookmarks {
-                if let Ok(git_oid) = repo.refs().resolve(&refname) {
-                    repo.refs_mut().delete(&refname, Some(&git_oid))?;
-                }
-                view.refs.remove(&refname);
-                view.bookmark_changes.remove(short);
-                view.bookmark_tracking.remove(short);
-                deleted_bookmarks.push(short.to_string());
-            } else {
-                let old_git = repo.refs().resolve(&refname).ok();
-                repo.refs_mut()
-                    .update(&refname, new_oid, old_git.as_ref())?;
-                view.refs
-                    .insert(refname.clone(), RefState::Resolved(new_oid.to_hex()));
-                view.bookmark_changes
-                    .insert(short.to_string(), new_uid_b32.clone());
-                view.record_change_commit(new_uid_b32, &new_oid.to_hex(), None);
-                updated_bookmarks.push(short.to_string());
-            }
-        }
+        reconcile_integrated_bookmarks(
+            &mut repo,
+            &mut view,
+            &candidate_ref,
+            &source_to_integrated,
+            delete_bookmarks,
+            &mut updated_bookmarks,
+            &mut deleted_bookmarks,
+        )?;
     }
     if !head_advanced {
         colocated::sync_colocated_head_and_index(&mut repo, &final_oid, None)?;
     }
     colocated::record_colocated_head_in_view(&repo, &mut view);
+    if (!has_conflicts || allow_conflicts) && abandon_drafts {
+        abandon_integrated_drafts(
+            &repo,
+            &kstore,
+            &mut view,
+            &ws_id,
+            &target_oid,
+            &final_oid,
+            &source_to_integrated,
+            &mut abandoned_drafts,
+        )?;
+    }
 
     view.visible_heads.insert(final_oid.to_hex());
     view.workspaces.insert(
@@ -756,8 +773,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             "change_uid": final_uid,
             "has_conflicts": has_conflicts,
             "updated_ref": updated_ref,
+            "head_attached": head_attached,
             "updated_bookmarks": updated_bookmarks,
             "deleted_bookmarks": deleted_bookmarks,
+            "abandoned_drafts": abandoned_drafts,
             "delegation_tickets": tickets,
             "skipped": skipped,
             "op_id": op.op_id,
@@ -783,6 +802,163 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             "Cleanly integrated ({mode_label}) {integrated_count} commit(s) onto {onto} -> {} (1-command rollback: `arks undo`)",
             &final_oid.to_hex()[..10]
         );
+    }
+    Ok(())
+}
+
+fn reconcile_integrated_bookmarks(
+    repo: &mut Repository,
+    view: &mut arks_kinetic::RepoView,
+    candidate_ref: &str,
+    source_to_integrated: &std::collections::HashMap<Oid, (Oid, String)>,
+    delete_bookmarks: bool,
+    updated_bookmarks: &mut Vec<String>,
+    deleted_bookmarks: &mut Vec<String>,
+) -> CliResult<()> {
+    let current_sym = colocated::current_symbolic_head(repo);
+    let mut branch_targets: std::collections::BTreeMap<String, Option<Oid>> =
+        std::collections::BTreeMap::new();
+    for (refname, oid) in repo.refs().list_refs("refs/heads/")? {
+        branch_targets.insert(refname, Some(oid));
+    }
+    for (refname, state) in &view.refs {
+        if refname.starts_with("refs/heads/") && !branch_targets.contains_key(refname) {
+            let parsed = match state {
+                RefState::Resolved(hex) => Oid::from_hex(hex).ok(),
+                RefState::Conflicted(_) => None,
+            };
+            branch_targets.insert(refname.clone(), parsed);
+        }
+    }
+    for (refname, maybe_oid) in branch_targets {
+        if refname == candidate_ref || current_sym.as_deref() == Some(refname.as_str()) {
+            continue;
+        }
+        let Some(short) = refname.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        let Some(cur_oid) = maybe_oid else {
+            continue;
+        };
+        let Some((new_oid, new_uid_b32)) = source_to_integrated.get(&cur_oid) else {
+            continue;
+        };
+        if delete_bookmarks {
+            if let Ok(git_oid) = repo.refs().resolve(&refname) {
+                repo.refs_mut().delete(&refname, Some(&git_oid))?;
+            }
+            view.refs.remove(&refname);
+            view.bookmark_changes.remove(short);
+            view.bookmark_tracking.remove(short);
+            deleted_bookmarks.push(short.to_string());
+        } else {
+            let old_git = repo.refs().resolve(&refname).ok();
+            repo.refs_mut()
+                .update(&refname, new_oid, old_git.as_ref())?;
+            view.refs
+                .insert(refname.clone(), RefState::Resolved(new_oid.to_hex()));
+            view.bookmark_changes
+                .insert(short.to_string(), new_uid_b32.clone());
+            view.record_change_commit(new_uid_b32, &new_oid.to_hex(), None);
+            updated_bookmarks.push(short.to_string());
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn abandon_integrated_drafts(
+    repo: &Repository,
+    kstore: &arks_kinetic::KineticStore,
+    view: &mut arks_kinetic::RepoView,
+    ws_id: &str,
+    target_oid: &Oid,
+    final_oid: &Oid,
+    source_to_integrated: &std::collections::HashMap<Oid, (Oid, String)>,
+    abandoned_drafts: &mut Vec<String>,
+) -> CliResult<()> {
+    let mut protected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    protected.insert(final_oid.to_hex());
+    for (_, oid) in repo.refs().list_refs("refs/heads/")? {
+        protected.insert(oid.to_hex());
+    }
+    for (_, oid) in repo.refs().list_refs("refs/arks/lanes/")? {
+        protected.insert(oid.to_hex());
+    }
+    for state in view.refs.values() {
+        for t in state.targets() {
+            protected.insert(t.to_string());
+        }
+    }
+    for (k, ws) in &view.workspaces {
+        if k != ws_id {
+            protected.insert(ws.commit_oid.clone());
+        }
+    }
+
+    let target_tree = repo
+        .get_object(target_oid)
+        .ok()
+        .and_then(|r| Commit::decode(&r.payload).ok())
+        .map(|c| c.tree);
+    let final_tree = repo
+        .get_object(final_oid)
+        .ok()
+        .and_then(|r| Commit::decode(&r.payload).ok())
+        .map(|c| c.tree);
+
+    let mut candidates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for h in &view.visible_heads {
+        candidates.insert(h.clone());
+    }
+    for oids in view.change_index.values() {
+        for h in oids {
+            candidates.insert(h.clone());
+        }
+    }
+
+    let mut to_abandon: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for hex in candidates {
+        if protected.contains(&hex) {
+            continue;
+        }
+        let Ok(oid) = Oid::from_hex(&hex) else {
+            continue;
+        };
+        let Ok(env) = kstore.get_or_synth_envelope(repo, &oid) else {
+            continue;
+        };
+        if env.visibility != Visibility::Draft {
+            continue;
+        }
+        let Ok(raw) = repo.get_object(&oid) else {
+            continue;
+        };
+        let Ok(commit) = Commit::decode(&raw.payload) else {
+            continue;
+        };
+        let is_empty_against_parent = commit
+            .parents
+            .first()
+            .and_then(|p| repo.get_object(p).ok())
+            .and_then(|r| Commit::decode(&r.payload).ok())
+            .is_some_and(|pc| pc.tree == commit.tree);
+        let matches_integrated = source_to_integrated.contains_key(&oid)
+            || target_tree.is_some_and(|t| t == commit.tree)
+            || final_tree.is_some_and(|t| t == commit.tree)
+            || is_empty_against_parent;
+        if matches_integrated {
+            to_abandon.insert(hex);
+        }
+    }
+
+    if !to_abandon.is_empty() {
+        view.visible_heads.retain(|h| !to_abandon.contains(h));
+        view.change_index.retain(|_, oids| {
+            oids.retain(|h| !to_abandon.contains(h));
+            !oids.is_empty()
+        });
+        abandoned_drafts.extend(to_abandon);
     }
     Ok(())
 }
