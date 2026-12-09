@@ -1009,6 +1009,13 @@ const LANE_SUBCOMMANDS: &[SubcommandMeta] = &[
         subcommands: &[],
     },
     SubcommandMeta {
+        name: "repair",
+        aliases: &[],
+        summary: "Rebuild hunk/file ownership from active leases and the working tree",
+        flags: LANE_STATUS_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
         name: "push",
         aliases: &[],
         summary: "Push a single lane's commit chain to a remote or --onto branch",

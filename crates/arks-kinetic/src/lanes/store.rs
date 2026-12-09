@@ -7,9 +7,138 @@ use crate::error::KineticError;
 use crate::format::{ensure_kinetic_layout, is_kinetic_enabled, lanes_dir};
 use crate::lanes::{LANE_SCHEMA_VERSION, LaneOpSnapshot, LaneRecord};
 use arks_oid::Oid;
-use std::collections::BTreeMap;
-use std::fs;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+thread_local! {
+    static HELD_LANE_LOCKS: RefCell<HashMap<PathBuf, usize>> = RefCell::new(HashMap::new());
+}
+
+const LANE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const LANE_LOCK_STALE_MS: u128 = 120_000;
+
+/// Reentrant per-repository exclusive lock guard over `.git/arks/kinetic/lanes/.lanes.lock`.
+///
+/// Serializes mutating virtual-lane operations across concurrent processes and threads
+/// while permitting reentrant acquisitions on the same thread (e.g. `cmd_lane_commit`
+/// spanning auto-attribution, commit, and amend).
+#[derive(Debug)]
+pub struct LaneLockGuard {
+    key: PathBuf,
+    released: bool,
+}
+
+impl Drop for LaneLockGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        HELD_LANE_LOCKS.with(|map| {
+            let mut m = map.borrow_mut();
+            if let Some(depth) = m.get_mut(&self.key) {
+                if *depth > 1 {
+                    *depth -= 1;
+                    return;
+                }
+                m.remove(&self.key);
+            }
+            let _ = remove_file_if_exists(&self.key);
+        });
+    }
+}
+
+fn is_lane_lock_stale(lock_path: &Path) -> bool {
+    let now = crate::atomic::now_ms() as u128;
+    if let Ok(text) = fs::read_to_string(lock_path) {
+        for line in text.lines() {
+            if let Some(raw_ts) = line.strip_prefix("ts_ms=")
+                && let Ok(ts) = raw_ts.trim().parse::<u128>()
+            {
+                return now.saturating_sub(ts) > LANE_LOCK_STALE_MS;
+            }
+        }
+    }
+    if let Ok(meta) = fs::metadata(lock_path)
+        && let Ok(mtime) = meta.modified()
+        && let Ok(elapsed) = SystemTime::now().duration_since(mtime)
+    {
+        return elapsed.as_millis() > LANE_LOCK_STALE_MS;
+    }
+    false
+}
+
+/// Acquire the repository-scoped virtual-lane mutation lock (`.git/arks/kinetic/lanes/.lanes.lock`).
+pub fn acquire_lane_lock(common_dir: &Path) -> Result<LaneLockGuard, KineticError> {
+    let dir = lanes_dir(common_dir);
+    if !is_kinetic_enabled(common_dir) || !dir.is_dir() {
+        ensure_kinetic_layout(common_dir)?;
+    }
+    let canon_dir = fs::canonicalize(&dir).unwrap_or(dir);
+    let lock_path = canon_dir.join(".lanes.lock");
+
+    let already_held = HELD_LANE_LOCKS.with(|map| {
+        let mut m = map.borrow_mut();
+        if let Some(depth) = m.get_mut(&lock_path) {
+            *depth += 1;
+            true
+        } else {
+            false
+        }
+    });
+    if already_held {
+        return Ok(LaneLockGuard {
+            key: lock_path,
+            released: false,
+        });
+    }
+
+    let started = Instant::now();
+    let pid = std::process::id();
+    let mut attempt = 0u64;
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let ts = crate::atomic::now_ms();
+                let body = format!("pid={pid}\nts_ms={ts}\n");
+                let _ = file.write_all(body.as_bytes());
+                drop(file);
+                HELD_LANE_LOCKS.with(|map| {
+                    map.borrow_mut().insert(lock_path.clone(), 1);
+                });
+                return Ok(LaneLockGuard {
+                    key: lock_path,
+                    released: false,
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_lane_lock_stale(&lock_path) {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                if started.elapsed() >= LANE_LOCK_TIMEOUT {
+                    return Err(KineticError::Io(format!(
+                        "timed out waiting for virtual lane lock `{}`",
+                        lock_path.display()
+                    )));
+                }
+                attempt = attempt.saturating_add(1);
+                let jitter = (attempt.wrapping_mul(17).wrapping_add(u64::from(pid))) % 40;
+                let sleep_ms = (10 + jitter).min(80);
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
 
 const MAX_LANE_NAME_LEN: usize = 64;
 

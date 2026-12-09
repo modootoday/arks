@@ -11,18 +11,19 @@ use crate::lanes::hunk::{hunk_matches_line_span, hunks_overlap, parse_hunk_spec}
 use crate::lanes::projection::{
     WorkingTreeState, build_lane_commit_tree, commit_tree_oid, composite_committed_tree,
     composite_committed_tree_with_conflicts, compute_unassigned_changes, extract_pending_tree,
-    materialize_tree_to_work_tree, oid_kind_for, refresh_lane_hunks_after_base_shift,
-    scan_working_tree, snapshot_composite_wt_tree, sync_index_to_tree,
+    materialize_tree_to_work_tree, materialize_tree_to_work_tree_against, oid_kind_for,
+    preserve_paths_from_wt_tree, refresh_lane_hunks_after_base_shift, scan_working_tree,
+    snapshot_composite_wt_tree, sync_index_to_tree,
 };
 use crate::lanes::store::{
-    list_lanes, load_lane_op_snapshot, load_lanes_map, restore_lanes_map, save_lane,
-    save_lane_op_snapshot, validate_lane_name, validate_repo_rel_path,
+    acquire_lane_lock, list_lanes, load_lane_op_snapshot, load_lanes_map, restore_lanes_map,
+    save_lane, save_lane_op_snapshot, validate_lane_name, validate_repo_rel_path,
 };
 use crate::lanes::{
     AutoAttributeOutcome, HunkOwnership, LANE_SCHEMA_VERSION, LaneAbsorbAmbiguity, LaneAbsorbEntry,
     LaneAbsorbPlan, LaneApplyOutcome, LaneCommitOutcome, LaneConflictDetail, LaneOpSnapshot,
-    LaneRecord, LaneStatusEntry, LaneStatusReport, LaneUnapplyOutcome, LaneUndoOutcome,
-    LeaseLaneScope,
+    LaneRecord, LaneRepairEntry, LaneRepairOutcome, LaneStatusEntry, LaneStatusReport,
+    LaneUnapplyOutcome, LaneUndoOutcome, LeaseLaneScope,
 };
 use crate::resolvers::ResolverRegistry;
 use crate::store::{KineticCommitSpec, KineticStore};
@@ -183,6 +184,49 @@ fn detect_lane_conflicts(
     conflicts
 }
 
+fn sort_owned_hunks(hunks: &mut [HunkOwnership]) {
+    hunks.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.base_start.cmp(&b.base_start))
+            .then_with(|| a.hunk_hash.cmp(&b.hunk_hash))
+    });
+}
+
+fn upsert_owned_hunk(
+    lane: &mut LaneRecord,
+    hunk: HunkOwnership,
+    live_hashes_for_path: Option<&BTreeSet<&str>>,
+) -> bool {
+    if lane.owned_files.contains(&hunk.path) {
+        return false;
+    }
+    let before = lane.owned_hunks.clone();
+    lane.owned_hunks.retain(|existing| {
+        if existing.path != hunk.path {
+            return true;
+        }
+        if hunks_overlap(existing, &hunk) {
+            return false;
+        }
+        if let Some(live) = live_hashes_for_path
+            && !live.contains(existing.hunk_hash.as_str())
+        {
+            return false;
+        }
+        true
+    });
+    if !lane
+        .owned_hunks
+        .iter()
+        .any(|h| h.path == hunk.path && h.hunk_hash == hunk.hunk_hash)
+    {
+        lane.owned_hunks.push(hunk);
+    }
+    sort_owned_hunks(&mut lane.owned_hunks);
+    lane.owned_hunks != before
+}
+
 /// Create a new Kinetic Virtual Lane anchored at `base_rev` (default `HEAD`).
 #[allow(clippy::too_many_arguments)]
 pub fn create_lane(
@@ -196,6 +240,7 @@ pub fn create_lane(
     workspace_id: &str,
 ) -> Result<LaneRecord, KineticError> {
     validate_lane_name(name)?;
+    let _lock = acquire_lane_lock(repo.common_dir())?;
     let pre_lanes = load_lanes_map(repo.common_dir())?;
     if pre_lanes.contains_key(name) {
         return Err(KineticError::InvalidOp(format!(
@@ -325,6 +370,7 @@ pub fn assign_file(
 ) -> Result<LaneRecord, KineticError> {
     validate_lane_name(lane_name)?;
     let clean_path = validate_repo_rel_path(rel_path)?;
+    let _lock = acquire_lane_lock(repo.common_dir())?;
     let mut pre_lanes = load_lanes_map(repo.common_dir())?;
     let snapshot_pre = pre_lanes.clone();
 
@@ -438,6 +484,7 @@ pub fn assign_hunk(
     let mut hunk = hunk;
     hunk.path = clean_path.clone();
 
+    let _lock = acquire_lane_lock(repo.common_dir())?;
     let pre_lanes = load_lanes_map(repo.common_dir())?;
     let mut target = pre_lanes
         .get(lane_name)
@@ -451,22 +498,7 @@ pub fn assign_hunk(
 
     ensure_hunk_disjoint_from_siblings(&pre_lanes, lane_name, &hunk)?;
 
-    if !target.owned_files.contains(&clean_path)
-        && !target
-            .owned_hunks
-            .iter()
-            .any(|h| h.path == hunk.path && h.hunk_hash == hunk.hunk_hash)
-    {
-        target
-            .owned_hunks
-            .retain(|existing| !hunks_overlap(existing, &hunk));
-        target.owned_hunks.push(hunk.clone());
-        target.owned_hunks.sort_by(|a, b| {
-            a.path
-                .cmp(&b.path)
-                .then_with(|| a.base_start.cmp(&b.base_start))
-        });
-    }
+    upsert_owned_hunk(&mut target, hunk, None);
     target.updated_at_ms = now_ms();
 
     let (heads, view) = kstore.journal().current_view()?;
@@ -514,6 +546,7 @@ pub fn assign_hunk_spec(
 ) -> Result<LaneRecord, KineticError> {
     validate_lane_name(lane_name)?;
     let (path, start, end) = parse_hunk_spec(spec)?;
+    let _lock = acquire_lane_lock(repo.common_dir())?;
     let pre_lanes = load_lanes_map(repo.common_dir())?;
     let mut target = pre_lanes
         .get(lane_name)
@@ -551,22 +584,14 @@ pub fn assign_hunk_spec(
         ensure_hunk_disjoint_from_siblings(&pre_lanes, lane_name, hunk)?;
     }
 
+    let live_hashes: BTreeSet<&str> = wt
+        .file_hunks
+        .get(&path)
+        .map(|list| list.iter().map(|h| h.hunk_hash.as_str()).collect())
+        .unwrap_or_default();
     for hunk in matched {
-        if !target.owned_files.contains(&hunk.path)
-            && !target
-                .owned_hunks
-                .iter()
-                .any(|h| h.path == hunk.path && h.hunk_hash == hunk.hunk_hash)
-        {
-            target.owned_hunks.retain(|e| !hunks_overlap(e, &hunk));
-            target.owned_hunks.push(hunk);
-        }
+        upsert_owned_hunk(&mut target, hunk, Some(&live_hashes));
     }
-    target.owned_hunks.sort_by(|a, b| {
-        a.path
-            .cmp(&b.path)
-            .then_with(|| a.base_start.cmp(&b.base_start))
-    });
     target.updated_at_ms = now_ms();
 
     let (heads, view) = kstore.journal().current_view()?;
@@ -612,6 +637,7 @@ pub fn assign_all_unassigned(
     workspace_id: &str,
 ) -> Result<LaneRecord, KineticError> {
     validate_lane_name(lane_name)?;
+    let _lock = acquire_lane_lock(repo.common_dir())?;
     let pre_lanes = load_lanes_map(repo.common_dir())?;
     let mut target = pre_lanes
         .get(lane_name)
@@ -654,20 +680,12 @@ pub fn assign_all_unassigned(
     }
     target.owned_files.sort();
     for hunk in unassigned.hunks {
-        if !target.owned_files.contains(&hunk.path)
-            && !target
-                .owned_hunks
-                .iter()
-                .any(|h| h.path == hunk.path && h.hunk_hash == hunk.hunk_hash)
-        {
-            target.owned_hunks.push(hunk);
-        }
+        let live_hashes: Option<BTreeSet<&str>> = wt
+            .file_hunks
+            .get(&hunk.path)
+            .map(|list| list.iter().map(|h| h.hunk_hash.as_str()).collect());
+        upsert_owned_hunk(&mut target, hunk, live_hashes.as_ref());
     }
-    target.owned_hunks.sort_by(|a, b| {
-        a.path
-            .cmp(&b.path)
-            .then_with(|| a.base_start.cmp(&b.base_start))
-    });
     target.updated_at_ms = now_ms();
 
     let (heads, view) = kstore.journal().current_view()?;
@@ -714,6 +732,7 @@ pub fn unassign(
     workspace_id: &str,
 ) -> Result<LaneRecord, KineticError> {
     validate_lane_name(lane_name)?;
+    let _lock = acquire_lane_lock(repo.common_dir())?;
     let pre_lanes = load_lanes_map(repo.common_dir())?;
     let mut target = pre_lanes
         .get(lane_name)
@@ -878,6 +897,7 @@ pub fn auto_attribute_unassigned(
     actor: &str,
     workspace_id: &str,
 ) -> Result<AutoAttributeOutcome, KineticError> {
+    let _lock = acquire_lane_lock(repo.common_dir())?;
     let mut lanes = load_lanes_map(repo.common_dir())?;
     let pre_lanes = lanes.clone();
 
@@ -908,10 +928,46 @@ pub fn auto_attribute_unassigned(
     let oid_kind = oid_kind_for(repo);
     let base_flat = flatten_tree_with_mode(repo, oid_kind, comp_tree)?;
     let wt = scan_working_tree(repo, work_tree, &base_flat)?;
-    let unassigned = compute_unassigned_changes(&applied_refs, &wt);
 
     let mut outcome = AutoAttributeOutcome::default();
     let mut touched_lanes: BTreeSet<String> = BTreeSet::new();
+
+    // Prune stale hunk hashes on leased modified paths before attributing live hunks
+    // so repeated edits to a leased file replace old records rather than accumulating stale ones.
+    let live_hashes_by_path: BTreeMap<String, BTreeSet<String>> = wt
+        .file_hunks
+        .iter()
+        .map(|(p, list)| {
+            (
+                p.clone(),
+                list.iter().map(|h| h.hunk_hash.clone()).collect(),
+            )
+        })
+        .collect();
+    for lane in lanes.values_mut() {
+        if !lane.applied || lane.owned_hunks.is_empty() {
+            continue;
+        }
+        let before = lane.owned_hunks.len();
+        lane.owned_hunks.retain(|h| {
+            let has_lease = scopes.iter().any(|s| {
+                s.lane == lane.name && lease_resource_matches_path(&s.resource_id, &h.path)
+            });
+            if !has_lease {
+                return true;
+            }
+            live_hashes_by_path
+                .get(&h.path)
+                .is_some_and(|live| live.contains(&h.hunk_hash))
+        });
+        if lane.owned_hunks.len() != before {
+            lane.updated_at_ms = now_ms();
+            touched_lanes.insert(lane.name.clone());
+        }
+    }
+
+    let applied_refs_after_prune: Vec<&LaneRecord> = lanes.values().filter(|l| l.applied).collect();
+    let unassigned = compute_unassigned_changes(&applied_refs_after_prune, &wt);
 
     for path in unassigned.files {
         let mut candidates: BTreeSet<String> = BTreeSet::new();
@@ -1015,12 +1071,11 @@ pub fn auto_attribute_unassigned(
                 .iter()
                 .any(|h| h.path == hunk.path && h.hunk_hash == hunk.hunk_hash)
         {
-            lane.owned_hunks.push(hunk.clone());
-            lane.owned_hunks.sort_by(|a, b| {
-                a.path
-                    .cmp(&b.path)
-                    .then_with(|| a.base_start.cmp(&b.base_start))
-            });
+            let live_hashes: Option<BTreeSet<&str>> = wt
+                .file_hunks
+                .get(&hunk.path)
+                .map(|list| list.iter().map(|h| h.hunk_hash.as_str()).collect());
+            upsert_owned_hunk(lane, hunk.clone(), live_hashes.as_ref());
             lane.updated_at_ms = now_ms();
             touched_lanes.insert(target_lane.clone());
             if !via_lease {
@@ -1082,6 +1137,7 @@ pub fn unapply_lane(
     workspace_id: &str,
 ) -> Result<LaneUnapplyOutcome, KineticError> {
     validate_lane_name(lane_name)?;
+    let _lock = acquire_lane_lock(repo.common_dir())?;
     let mut lanes = load_lanes_map(repo.common_dir())?;
     let pre_lanes = lanes.clone();
     let Some(existing) = lanes.get(lane_name).cloned() else {
@@ -1290,6 +1346,7 @@ pub fn apply_lane(
     workspace_id: &str,
 ) -> Result<LaneApplyOutcome, KineticError> {
     validate_lane_name(lane_name)?;
+    let _lock = acquire_lane_lock(repo.common_dir())?;
     let mut lanes = load_lanes_map(repo.common_dir())?;
     let pre_lanes = lanes.clone();
     let Some(existing) = lanes.get(lane_name).cloned() else {
@@ -1609,6 +1666,7 @@ pub fn commit_lane_with_trailer(
     workspace_id: &str,
 ) -> Result<LaneCommitOutcome, KineticError> {
     validate_lane_name(lane_name)?;
+    let _lock = acquire_lane_lock(repo.common_dir())?;
     let mut lanes = load_lanes_map(repo.common_dir())?;
     let pre_lanes = lanes.clone();
     let Some(mut target) = lanes.get(lane_name).cloned() else {
@@ -1636,20 +1694,12 @@ pub fn commit_lane_with_trailer(
         }
         target.owned_files.sort();
         for hunk in unassigned.hunks {
-            if !target.owned_files.contains(&hunk.path)
-                && !target
-                    .owned_hunks
-                    .iter()
-                    .any(|h| h.path == hunk.path && h.hunk_hash == hunk.hunk_hash)
-            {
-                target.owned_hunks.push(hunk);
-            }
+            let live_hashes: Option<BTreeSet<&str>> = wt
+                .file_hunks
+                .get(&hunk.path)
+                .map(|list| list.iter().map(|h| h.hunk_hash.as_str()).collect());
+            upsert_owned_hunk(&mut target, hunk, live_hashes.as_ref());
         }
-        target.owned_hunks.sort_by(|a, b| {
-            a.path
-                .cmp(&b.path)
-                .then_with(|| a.base_start.cmp(&b.base_start))
-        });
         unassigned.files = BTreeSet::new();
         unassigned.hunks = Vec::new();
     }
@@ -1673,6 +1723,11 @@ pub fn commit_lane_with_trailer(
     kstore.pin_gc_tree(repo, &pre_wt_tree)?;
     kstore.pin_gc_tree(repo, &old_comp_tree)?;
 
+    let mut target_touched_paths: BTreeSet<String> = target.owned_files.iter().cloned().collect();
+    for h in &target.owned_hunks {
+        target_touched_paths.insert(h.path.clone());
+    }
+
     let mut sibling_deltas: Vec<(String, Oid)> = Vec::new();
     let mut sibling_pending_flats: BTreeMap<String, BTreeMap<String, (TreeMode, Oid)>> =
         BTreeMap::new();
@@ -1680,13 +1735,46 @@ pub fn commit_lane_with_trailer(
         if !other.applied || other.name == lane_name {
             continue;
         }
-        let pending = extract_pending_tree(
+        let pending_res = extract_pending_tree(
             repo,
             &old_comp_flat,
             &wt,
             &other.owned_files,
             &other.owned_hunks,
-        )?;
+        );
+        let pending = match pending_res {
+            Ok(tree) => tree,
+            Err(_) => {
+                // Cross-lane isolation: an unrelated sibling's stale/broken hunks on disjoint
+                // paths must NEVER block this lane's commit. Extract strict hunks only for shared
+                // paths and preserve untouched working-tree contents on disjoint sibling paths.
+                let shared_hunks: Vec<HunkOwnership> = other
+                    .owned_hunks
+                    .iter()
+                    .filter(|h| target_touched_paths.contains(&h.path))
+                    .cloned()
+                    .collect();
+                let mut disjoint_paths: BTreeSet<String> = other
+                    .owned_files
+                    .iter()
+                    .filter(|p| !target_touched_paths.contains(*p))
+                    .cloned()
+                    .collect();
+                for h in &other.owned_hunks {
+                    if !target_touched_paths.contains(&h.path) {
+                        disjoint_paths.insert(h.path.clone());
+                    }
+                }
+                let shared_tree =
+                    extract_pending_tree(repo, &old_comp_flat, &wt, &[], &shared_hunks)?;
+                if disjoint_paths.is_empty() {
+                    shared_tree
+                } else {
+                    let shared_flat = flatten_tree_with_mode(repo, oid_kind, shared_tree)?;
+                    preserve_paths_from_wt_tree(repo, &shared_flat, &wt, &disjoint_paths)?
+                }
+            }
+        };
         if pending != old_comp_tree {
             sibling_pending_flats.insert(
                 other.name.clone(),
@@ -1726,39 +1814,13 @@ pub fn commit_lane_with_trailer(
         },
     )?;
 
-    // Advance lane ref (`refs/arks/lanes/<name>`), GC keep ref, and optional bound bookmark.
-    let (heads, mut view) = kstore.journal().current_view()?;
-    view.record_change_commit(
-        &new_env.change_uid.to_base32(),
-        &new_commit_oid.to_hex(),
-        None,
-    );
-    let lane_ref = crate::lanes::lane_ref_name(lane_name);
-    repo.refs_mut().update(&lane_ref, &new_commit_oid, None)?;
-    view.refs.insert(
-        lane_ref,
-        crate::journal::RefState::Resolved(new_commit_oid.to_hex()),
-    );
-    kstore.pin_gc_keep_ref(repo, &new_commit_oid)?;
-    if let Some(ref bm) = target.bookmark {
-        let ref_name = if bm.starts_with("refs/") {
-            bm.clone()
-        } else {
-            format!("refs/heads/{bm}")
-        };
-        repo.refs_mut().update(&ref_name, &new_commit_oid, None)?;
-        view.refs.insert(
-            ref_name,
-            crate::journal::RefState::Resolved(new_commit_oid.to_hex()),
-        );
-    }
-
-    target.head_commit_oid = new_commit_oid.to_hex();
-    target.owned_files.clear();
-    target.owned_hunks.clear();
-    target.unapplied_tree_oid = None;
-    target.updated_at_ms = now_ms();
-    lanes.insert(lane_name.to_string(), target.clone());
+    let mut post_commit_target = target.clone();
+    post_commit_target.head_commit_oid = new_commit_oid.to_hex();
+    post_commit_target.owned_files.clear();
+    post_commit_target.owned_hunks.clear();
+    post_commit_target.unapplied_tree_oid = None;
+    post_commit_target.updated_at_ms = now_ms();
+    lanes.insert(lane_name.to_string(), post_commit_target.clone());
 
     let applied_after: Vec<&LaneRecord> = lanes.values().filter(|l| l.applied).collect();
     let new_comp_tree = composite_committed_tree(repo, &applied_after)?;
@@ -1801,11 +1863,55 @@ pub fn commit_lane_with_trailer(
     let new_wt_tree = wt_outcome.git_tree_oid;
     kstore.pin_gc_tree(repo, &new_wt_tree)?;
 
+    // Advance lane ref (`refs/arks/lanes/<name>`), GC keep ref, and optional bound bookmark
+    // only after all conflict checks and tree projections succeed cleanly.
+    let (heads, mut view) = kstore.journal().current_view()?;
+    view.record_change_commit(
+        &new_env.change_uid.to_base32(),
+        &new_commit_oid.to_hex(),
+        None,
+    );
+    let lane_ref = crate::lanes::lane_ref_name(lane_name);
+    repo.refs_mut().update(&lane_ref, &new_commit_oid, None)?;
+    view.refs.insert(
+        lane_ref,
+        crate::journal::RefState::Resolved(new_commit_oid.to_hex()),
+    );
+    kstore.pin_gc_keep_ref(repo, &new_commit_oid)?;
+    if let Some(ref bm) = post_commit_target.bookmark {
+        let ref_name = if bm.starts_with("refs/") {
+            bm.clone()
+        } else {
+            format!("refs/heads/{bm}")
+        };
+        repo.refs_mut().update(&ref_name, &new_commit_oid, None)?;
+        view.refs.insert(
+            ref_name,
+            crate::journal::RefState::Resolved(new_commit_oid.to_hex()),
+        );
+    }
+
     let managed_prev = collect_managed_paths(&old_comp_flat, &pre_lanes);
-    materialize_tree_to_work_tree(repo, work_tree, new_wt_tree, &managed_prev)?;
+    materialize_tree_to_work_tree_against(
+        repo,
+        work_tree,
+        new_wt_tree,
+        Some(pre_wt_tree),
+        &managed_prev,
+    )?;
     let pre_head_index_tree = head_or_fallback_index_tree(repo, old_comp_tree);
     let post_head_index_tree = head_or_fallback_index_tree(repo, new_comp_tree);
-    sync_index_to_tree(repo, Some(work_tree), post_head_index_tree)?;
+    let mut warnings = Vec::new();
+    let synced_index_oid = match sync_index_to_tree(repo, Some(work_tree), post_head_index_tree) {
+        Ok(()) => Some(post_head_index_tree.to_hex()),
+        Err(err) => {
+            warnings.push(format!(
+                "lane `{lane_name}` commit {} landed, but syncing `.git/index` failed: {err}",
+                &new_commit_oid.to_hex()[..8]
+            ));
+            None
+        }
+    };
 
     let mut refreshed_lanes = Vec::new();
     if new_comp_tree != old_comp_tree {
@@ -1826,7 +1932,7 @@ pub fn commit_lane_with_trailer(
         }
     }
 
-    save_lane(repo.common_dir(), &target)?;
+    save_lane(repo.common_dir(), &post_commit_target)?;
     let post_lanes = load_lanes_map(repo.common_dir())?;
     let op = kstore.journal().commit_op(
         heads,
@@ -1853,17 +1959,18 @@ pub fn commit_lane_with_trailer(
             pre_wt_tree_oid: Some(pre_wt_tree.to_hex()),
             post_wt_tree_oid: Some(new_wt_tree.to_hex()),
             pre_index_tree_oid: Some(pre_head_index_tree.to_hex()),
-            post_index_tree_oid: Some(post_head_index_tree.to_hex()),
+            post_index_tree_oid: synced_index_oid,
         },
     )?;
 
     Ok(LaneCommitOutcome {
-        lane: target,
+        lane: post_commit_target,
         commit_oid: new_commit_oid.to_hex(),
         tree_oid: commit_tree.to_hex(),
         change_uid: new_env.change_uid.to_base32(),
         op_id: op.op_id,
         refreshed_lanes,
+        warnings,
     })
 }
 
@@ -1909,6 +2016,11 @@ pub fn absorb_into_lanes(
     if let Some(name) = target_lane {
         validate_lane_name(name)?;
     }
+    let _lock = if !dry_run {
+        Some(acquire_lane_lock(repo.common_dir())?)
+    } else {
+        None
+    };
     let mut lanes = load_lanes_map(repo.common_dir())?;
     let pre_lanes = lanes.clone();
 
@@ -2120,19 +2232,12 @@ pub fn absorb_into_lanes(
                 lane.owned_files.push(item.path.clone());
                 lane.owned_files.sort();
             }
-        } else if let Some(ref hunk) = item.hunk
-            && !lane.owned_files.contains(&hunk.path)
-            && !lane
-                .owned_hunks
-                .iter()
-                .any(|h| h.path == hunk.path && h.hunk_hash == hunk.hunk_hash)
-        {
-            lane.owned_hunks.push(hunk.clone());
-            lane.owned_hunks.sort_by(|a, b| {
-                a.path
-                    .cmp(&b.path)
-                    .then_with(|| a.base_start.cmp(&b.base_start))
-            });
+        } else if let Some(ref hunk) = item.hunk {
+            let live_hashes: Option<BTreeSet<&str>> = wt
+                .file_hunks
+                .get(&hunk.path)
+                .map(|list| list.iter().map(|h| h.hunk_hash.as_str()).collect());
+            upsert_owned_hunk(lane, hunk.clone(), live_hashes.as_ref());
         }
         lane.updated_at_ms = now_ms();
         touched_lanes.insert(item.lane.clone());
@@ -2183,6 +2288,7 @@ pub fn undo_lane_op(
     if steps == 0 {
         return Err(KineticError::InvalidOp("undo steps must be >= 1".into()));
     }
+    let _lock = acquire_lane_lock(repo.common_dir())?;
     let heads = kstore.journal().head_op_ids()?;
     let Some(tip_id) = heads.last().cloned() else {
         return Err(KineticError::NotFound("operation journal is empty".into()));
@@ -2300,5 +2406,280 @@ pub fn undo_lane_op(
         undo_op_id: undo_op.op_id,
         restored_target_op_id: target_op_id,
         restored_lanes,
+    })
+}
+
+/// Rebuild virtual-lane file/hunk ownership cleanly from active leases and the working tree,
+/// removing duplicate/stale hunk records and no-longer-dirty owned files.
+#[allow(clippy::too_many_arguments)]
+pub fn repair_lanes(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    work_tree: &Path,
+    target_lane: Option<&str>,
+    lease_scopes: &[LeaseLaneScope],
+    now: u64,
+    actor: &str,
+    workspace_id: &str,
+) -> Result<LaneRepairOutcome, KineticError> {
+    if let Some(name) = target_lane {
+        validate_lane_name(name)?;
+    }
+    let _lock = acquire_lane_lock(repo.common_dir())?;
+    let mut lanes = load_lanes_map(repo.common_dir())?;
+    let pre_lanes = lanes.clone();
+
+    if let Some(name) = target_lane {
+        let Some(rec) = lanes.get(name) else {
+            return Err(KineticError::NotFound(format!("lane `{name}`")));
+        };
+        if !rec.applied {
+            return Err(KineticError::InvalidOp(format!(
+                "cannot repair unapplied lane `{name}`"
+            )));
+        }
+    }
+
+    let oid_kind = oid_kind_for(repo);
+    let applied_refs: Vec<&LaneRecord> = lanes.values().filter(|l| l.applied).collect();
+    let comp_tree = composite_committed_tree(repo, &applied_refs)?;
+    let base_flat = flatten_tree_with_mode(repo, oid_kind, comp_tree)?;
+    let wt = scan_working_tree(repo, work_tree, &base_flat)?;
+    let scopes = collect_active_lease_scopes(repo, &lanes, lease_scopes, now);
+
+    let dirty_files: BTreeSet<String> = wt
+        .untracked_paths
+        .iter()
+        .chain(wt.deleted_paths.iter())
+        .chain(wt.modified_paths.iter())
+        .cloned()
+        .collect();
+    let live_hashes_by_path: BTreeMap<String, BTreeSet<String>> = wt
+        .file_hunks
+        .iter()
+        .map(|(p, list)| {
+            (
+                p.clone(),
+                list.iter().map(|h| h.hunk_hash.clone()).collect(),
+            )
+        })
+        .collect();
+
+    let target_names: Vec<String> = lanes
+        .values()
+        .filter(|l| l.applied && target_lane.is_none_or(|t| t == l.name))
+        .map(|l| l.name.clone())
+        .collect();
+
+    let mut report_by_lane: BTreeMap<String, LaneRepairEntry> = BTreeMap::new();
+    let mut any_lane_changed = false;
+
+    for name in &target_names {
+        let Some(lane) = lanes.get_mut(name) else {
+            continue;
+        };
+        let orig_files_len = lane.owned_files.len();
+        lane.owned_files.retain(|f| dirty_files.contains(f));
+        let removed_clean_files = orig_files_len.saturating_sub(lane.owned_files.len());
+
+        let mut removed_duplicate_hunks = 0usize;
+        let mut removed_stale_hunks = 0usize;
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut retained = Vec::with_capacity(lane.owned_hunks.len());
+        for h in lane.owned_hunks.drain(..) {
+            if lane.owned_files.contains(&h.path) {
+                removed_duplicate_hunks += 1;
+                continue;
+            }
+            if !seen.insert((h.path.clone(), h.hunk_hash.clone())) {
+                removed_duplicate_hunks += 1;
+                continue;
+            }
+            let is_live = live_hashes_by_path
+                .get(&h.path)
+                .is_some_and(|set| set.contains(&h.hunk_hash));
+            if !is_live {
+                removed_stale_hunks += 1;
+                continue;
+            }
+            if retained
+                .iter()
+                .any(|existing: &HunkOwnership| hunks_overlap(existing, &h))
+            {
+                removed_duplicate_hunks += 1;
+                continue;
+            }
+            retained.push(h);
+        }
+        sort_owned_hunks(&mut retained);
+        lane.owned_hunks = retained;
+
+        let changed =
+            removed_clean_files > 0 || removed_duplicate_hunks > 0 || removed_stale_hunks > 0;
+        if changed {
+            lane.updated_at_ms = now_ms();
+            any_lane_changed = true;
+        }
+        report_by_lane.insert(
+            name.clone(),
+            LaneRepairEntry {
+                lane: name.clone(),
+                removed_stale_hunks,
+                removed_duplicate_hunks,
+                removed_clean_files,
+                attributed_files: 0,
+                attributed_hunks: 0,
+            },
+        );
+    }
+
+    let applied_after_prune: Vec<&LaneRecord> = lanes.values().filter(|l| l.applied).collect();
+    let unassigned = compute_unassigned_changes(&applied_after_prune, &wt);
+    let mut skipped_conflicts = Vec::new();
+
+    for path in unassigned.files {
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        for scope in &scopes {
+            if lease_resource_matches_path(&scope.resource_id, &path) {
+                candidates.insert(scope.lane.clone());
+            }
+        }
+        if candidates.len() > 1 {
+            skipped_conflicts.push(LaneConflictDetail {
+                lane: candidates.iter().cloned().collect::<Vec<_>>().join(","),
+                other_lane: None,
+                path,
+                base_start: 1,
+                base_count: 0,
+                reason: "ambiguous lease scopes match multiple lanes".into(),
+            });
+            continue;
+        }
+        let Some(owner) = candidates.into_iter().next() else {
+            continue;
+        };
+        if target_lane.is_some_and(|t| t != owner) {
+            continue;
+        }
+        let sibling_owns_hunk = lanes.values().any(|other| {
+            other.name != owner && other.applied && other.owned_hunks.iter().any(|h| h.path == path)
+        });
+        if sibling_owns_hunk {
+            skipped_conflicts.push(LaneConflictDetail {
+                lane: owner,
+                other_lane: None,
+                path,
+                base_start: 1,
+                base_count: 0,
+                reason: "sibling lane owns hunks on this file".into(),
+            });
+            continue;
+        }
+        if let Some(lane) = lanes.get_mut(&owner)
+            && !lane.owned_files.contains(&path)
+        {
+            lane.owned_files.push(path);
+            lane.owned_files.sort();
+            lane.updated_at_ms = now_ms();
+            any_lane_changed = true;
+            if let Some(entry) = report_by_lane.get_mut(&owner) {
+                entry.attributed_files += 1;
+            }
+        }
+    }
+
+    for hunk in unassigned.hunks {
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
+        for scope in &scopes {
+            if lease_resource_matches_path(&scope.resource_id, &hunk.path) {
+                candidates.insert(scope.lane.clone());
+            }
+        }
+        if candidates.len() > 1 {
+            skipped_conflicts.push(LaneConflictDetail {
+                lane: candidates.iter().cloned().collect::<Vec<_>>().join(","),
+                other_lane: None,
+                path: hunk.path.clone(),
+                base_start: hunk.base_start,
+                base_count: hunk.base_count,
+                reason: "ambiguous lease scopes match multiple lanes".into(),
+            });
+            continue;
+        }
+        let Some(owner) = candidates.into_iter().next() else {
+            continue;
+        };
+        if target_lane.is_some_and(|t| t != owner) {
+            continue;
+        }
+        if let Err(err) = ensure_hunk_disjoint_from_siblings(&lanes, &owner, &hunk) {
+            skipped_conflicts.push(LaneConflictDetail {
+                lane: owner,
+                other_lane: None,
+                path: hunk.path.clone(),
+                base_start: hunk.base_start,
+                base_count: hunk.base_count,
+                reason: err.to_string(),
+            });
+            continue;
+        }
+        if let Some(lane) = lanes.get_mut(&owner) {
+            let live_hashes: Option<BTreeSet<&str>> = live_hashes_by_path
+                .get(&hunk.path)
+                .map(|set| set.iter().map(String::as_str).collect());
+            if upsert_owned_hunk(lane, hunk, live_hashes.as_ref()) {
+                lane.updated_at_ms = now_ms();
+                any_lane_changed = true;
+                if let Some(entry) = report_by_lane.get_mut(&owner) {
+                    entry.attributed_hunks += 1;
+                }
+            }
+        }
+    }
+
+    let op_id = if any_lane_changed {
+        let (heads, view) = kstore.journal().current_view()?;
+        for name in &target_names {
+            if let Some(lane) = lanes.get(name) {
+                save_lane(repo.common_dir(), lane)?;
+            }
+        }
+        let post_lanes = load_lanes_map(repo.common_dir())?;
+        let mut argv = vec!["arks".into(), "lane".into(), "repair".into()];
+        if let Some(name) = target_lane {
+            argv.push(name.into());
+        }
+        let op = kstore.journal().commit_op(
+            heads,
+            &view,
+            actor,
+            workspace_id,
+            argv,
+            format!(
+                "repair virtual lane(s){}",
+                target_lane.map(|n| format!(" `{n}`")).unwrap_or_default()
+            ),
+        )?;
+        save_lane_op_snapshot(
+            repo.common_dir(),
+            &LaneOpSnapshot {
+                op_id: op.op_id.clone(),
+                pre_lanes,
+                post_lanes,
+                pre_wt_tree_oid: None,
+                post_wt_tree_oid: None,
+                pre_index_tree_oid: None,
+                post_index_tree_oid: None,
+            },
+        )?;
+        Some(op.op_id)
+    } else {
+        None
+    };
+
+    Ok(LaneRepairOutcome {
+        repaired_lanes: report_by_lane.into_values().collect(),
+        skipped_conflicts,
+        op_id,
     })
 }
