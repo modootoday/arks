@@ -1012,6 +1012,12 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
             .iter()
             .any(|f| f == "--no-verify" || short_cluster_has(f, 'n')),
         "push" => flags.iter().any(|f| f == "--no-verify"),
+        "lane" if subcommand.as_deref() == Some("commit") => flags
+            .iter()
+            .any(|f| f == "--no-verify" || short_cluster_has(f, 'n')),
+        "swarm" if subcommand.as_deref() == Some("integrate") => flags
+            .iter()
+            .any(|f| f == "--no-verify" || short_cluster_has(f, 'n')),
         _ => false,
     };
 

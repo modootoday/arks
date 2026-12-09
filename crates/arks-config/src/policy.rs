@@ -44,6 +44,7 @@ pub struct TrunkPolicy {
     pub mode: Option<TrunkMode>,
     pub integrate: Option<String>,
     pub attach_head: Option<bool>,
+    pub require_hooks: bool,
     pub land_command: Option<String>,
 }
 
@@ -474,6 +475,11 @@ impl RepoPolicy {
                 "- **Swarm integrate `HEAD` reattach:** `{attach}` (`trunk.attach_head = {attach}`).\n"
             ));
         }
+        if self.trunk.require_hooks {
+            out.push_str(
+                "- **Commit hooks required:** skipping hooks (`--no-verify` / `-n` or `arks.hooks = off`) on `lane commit` and `swarm integrate` is denied (`trunk.require_hooks = true`).\n",
+            );
+        }
         if let Some(draft_pol) = self.kinetic.draft_in_main_checkout {
             out.push_str(&format!(
                 "- **Draft in shared main checkout:** `{}` (`kinetic.draft_in_main_checkout = \"{}\"`).\n",
@@ -568,6 +574,9 @@ fn apply_key_value(
         }
         ("trunk", "attach_head") => {
             policy.trunk.attach_head = Some(parse_toml_bool(raw_val, line_no)?);
+        }
+        ("trunk", "require_hooks") => {
+            policy.trunk.require_hooks = parse_toml_bool(raw_val, line_no)?;
         }
         ("trunk", "land_command") => {
             policy.trunk.land_command = Some(parse_toml_string(raw_val, line_no)?);

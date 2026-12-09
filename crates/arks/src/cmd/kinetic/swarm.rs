@@ -56,13 +56,13 @@ pub struct IntegratedCommitSummary {
 }
 
 const SWARM_HELP: &str = "\
-Usage: arks swarm integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--json]
+Usage: arks swarm integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--no-verify|-n] [--json]
 
 Atomically fold or replay N parallel agent revisions onto `<target>` via algebraic K-Merge
 (also `arks kinetic swarm`; distinct from `arks agent` LLM review bot).
 
 Subcommands:
-  integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--json]";
+  integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--no-verify|-n] [--json]";
 
 pub fn cmd_swarm(args: &[String]) -> CliResult<()> {
     let sub = args.first().map(String::as_str).unwrap_or("help");
@@ -156,6 +156,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     let mut attach_head_flag = false;
     let mut no_attach_head_flag = false;
     let mut abandon_drafts = false;
+    let mut no_verify = false;
     let mut json_out = false;
 
     let mut i = 0;
@@ -221,6 +222,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 abandon_drafts = true;
                 i += 1;
             }
+            "--no-verify" | "-n" => {
+                no_verify = true;
+                i += 1;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -268,9 +273,20 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     }
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
-    let trunk_policy = work_tree(&repo)
-        .ok()
-        .and_then(|wt| arks_config::RepoPolicy::discover(&wt).ok().flatten())
+    let wt_opt = work_tree(&repo).ok();
+    let hooks_cfg_enabled = crate::cmd::hooks::hooks_enabled_in_config(&repo);
+    if let Some(ref wt_dir) = wt_opt {
+        crate::cmd::policy::enforce_require_hooks_runtime(
+            wt_dir,
+            "swarm integrate",
+            !hooks_cfg_enabled,
+        )?;
+    }
+    let skip_hooks = no_verify || !hooks_cfg_enabled;
+
+    let trunk_policy = wt_opt
+        .as_deref()
+        .and_then(|wt| arks_config::RepoPolicy::discover(wt).ok().flatten())
         .map(|p| p.trunk);
     let policy_integrate = trunk_policy.as_ref().and_then(|t| t.integrate.clone());
     let policy_attach_head = trunk_policy.as_ref().and_then(|t| t.attach_head);
@@ -437,11 +453,34 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                     has_conflicts = true;
                 }
 
-                let msg = if emit_trailer {
+                let mut msg = if emit_trailer {
                     src_commit.message.clone()
                 } else {
                     strip_change_id_trailers(&src_commit.message)
                 };
+                if !skip_hooks {
+                    let temp_idx = crate::cmd::hooks::build_temp_index_for_tree(
+                        &repo,
+                        wt_opt.as_deref(),
+                        &outcome.git_tree_oid,
+                    )?;
+                    let envs = [
+                        ("GIT_INDEX_FILE", temp_idx.path().as_os_str()),
+                        ("ARKS_SWARM_ONTO", std::ffi::OsStr::new(&onto)),
+                    ];
+                    crate::cmd::hooks::run_sync_hook_with_env(
+                        &repo,
+                        false,
+                        "pre-commit",
+                        &[],
+                        None,
+                        &envs,
+                    )?;
+                    crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
+                        &repo, false, &mut msg, "message", None, &envs,
+                    )?;
+                    crate::cmd::hooks::run_commit_msg_hook_with_env(&repo, false, &mut msg, &envs)?;
+                }
                 let subject = msg
                     .lines()
                     .next()
@@ -578,7 +617,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             .as_ref()
             .is_some_and(|m| !m.is_empty());
 
-        let commit_message = if let Some(msg) = custom_message {
+        let mut commit_message = if let Some(msg) = custom_message {
             let trimmed = msg.trim_end_matches(['\r', '\n']);
             format!("{trimmed}\n")
         } else if let Some(ref src_rev) = message_from {
@@ -600,6 +639,40 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             }
             body
         };
+
+        if !skip_hooks {
+            let temp_idx = crate::cmd::hooks::build_temp_index_for_tree(
+                &repo,
+                wt_opt.as_deref(),
+                &outcome.git_tree_oid,
+            )?;
+            let envs = [
+                ("GIT_INDEX_FILE", temp_idx.path().as_os_str()),
+                ("ARKS_SWARM_ONTO", std::ffi::OsStr::new(&onto)),
+            ];
+            crate::cmd::hooks::run_sync_hook_with_env(
+                &repo,
+                false,
+                "pre-commit",
+                &[],
+                None,
+                &envs,
+            )?;
+            crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
+                &repo,
+                false,
+                &mut commit_message,
+                "message",
+                None,
+                &envs,
+            )?;
+            crate::cmd::hooks::run_commit_msg_hook_with_env(
+                &repo,
+                false,
+                &mut commit_message,
+                &envs,
+            )?;
+        }
 
         let wave_uid = ChangeUid::generate();
         let (integrated_oid, integrated_env) = kstore
@@ -763,6 +836,11 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    if !skip_hooks && integrated_count > 0 {
+        let envs = [("ARKS_SWARM_ONTO", std::ffi::OsStr::new(&onto))];
+        crate::cmd::hooks::run_post_commit_hook_best_effort(&repo, false, &envs);
+    }
 
     if json_out {
         let mut payload = serde_json::json!({
