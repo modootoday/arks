@@ -21,22 +21,23 @@ Version **0.1.0**. Normative design specification for:
 2. Repository-declared workflow policies (`.arks/policy.toml`) enforced fail-closed by the CLI (`arks policy show|check`, `CommandRegistry` dispatch, `Arks-Change-Id` / Kinetic publish gating) and reflected dynamically in `arks agent skills show|install|doctor` (#763).
 3. Multi-runtime plugin hook manifests and optional enforcing mode across Antigravity (`run_command`), Claude Code (`Bash`, `${CLAUDE_PLUGIN_ROOT}`), Gemini CLI (`run_shell_command`, `${GEMINI_EXTENSION_PATH}`), and Codex CLI (`shell`, `shell_command`, `exec_command`, `local_shell`) (#764).
 
-## 1. Command Effect Taxonomy & Introspection (#762)
+## 1. Command Effect Taxonomy & Introspection (#762, #787)
 
 1. Canonical effect labels (subset per command or concrete invocation):
    - `read`: non-mutating inspection (`status`, `log`, `show`, `diff`, `sl`, `revset`, `help`, `explain-effects`, `policy`).
-   - `worktree`: modifies working-tree files (`checkout`, `switch`, `restore`, `clean`, `merge`, `rebase`, `cherry-pick`, `revert`, `apply`, `lane apply|unapply`, `draft`, `amend`, `absorb`, `ws`).
-   - `index`: modifies staging index (`add`, `rm`, `mv`, `reset`, `update-index`, `read-tree`).
+   - `worktree`: modifies working-tree files (`checkout`, `switch`, `restore`, `clean`, `merge`, `rebase`, `cherry-pick`, `revert`, `apply`, `lane apply|unapply`, `draft`, `next`, `prev`, `amend`, `absorb`, `ws`).
+   - `index`: modifies staging index (`add`, `rm`, `mv`, `reset`, `update-index`, `read-tree`, `draft`, `next`, `prev`, `amend`, `absorb`, `undo`, `redo`).
    - `history-rewrite`: creates, rewrites, or drops commits (`commit`, `amend`, `absorb`, `split`, `fold`, `rebase`, `replay`, `cherry-pick`, `revert`, `filter-branch`, `lane commit|absorb`, `history reword`).
    - `ref-move`: creates or advances local refs (`branch`, `checkout -b|-B`, `switch -c|-C`, `tag`, `bookmark create|move|rename|track|untrack`, `update-ref`, `reset`, `push`, `lane push`, `stack submit|sync`, `undo`, `op restore|revert`).
+   - `head-move`: moves, detaches, or reattaches `HEAD` (`checkout`, `switch`, `reset`, `commit`, `merge`, `rebase`, `cherry-pick`, `revert`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `compose`, `converge`, `undo`, `redo`, `op restore|revert`, `kinetic disable`, `swarm integrate`, `init`, `clone`) — distinct from `ref-move` (branch/tag refs) and `worktree` (working-tree files). Kinetic `HEAD` detach/reattach/move operations append a stock-Git-compatible `HEAD` reflog entry (#787).
    - `ref-delete`: deletes refs (`branch -d|-D`, `tag -d`, `bookmark delete`, `push --delete` / `:ref`, `remote rm`, `worktree remove`).
    - `remote-publish`: pushes objects, refs, or notes to a remote (`push`, `push --onto`, `lane push`, `stack submit`, `history sync` unless `--fetch-only`, `fabric sync`, `send-email`, `pr create|merge`, `release create`).
    - `discard`: discards uncommitted or unreferenced changes (`reset --hard`, `checkout --`, `restore`, `clean -f`, `stash drop|clear`, `undo`, `sandbox discard`, `kinetic disable --purge`).
-   - `sidecar`: mutates `.git/arks/kinetic/` metadata or ephemeral workspaces (`kinetic enable|disable`, `lane`, `bookmark`, `sl --snapshot`, `ws`, `sandbox`, `swarm`, `lease`, `op`, `conflict resolve`).
-   - `config`: writes repository or global configuration (`config`, `remote add|set-url|rename|remove`, `shim`, `completion --install`).
+   - `sidecar`: mutates `.git/arks/kinetic/` metadata or ephemeral workspaces (`kinetic enable|disable`, `lane`, `bookmark`, `sl --snapshot`, `ws`, `sandbox`, `swarm`, `lease`, `op`, `conflict resolve`). Bare `kinetic disable` performs a soft disable (materializes `@`, syncs `HEAD`/index, unpins `refs/arks/keep/*`, and preserves `.git/arks/kinetic/` and `.git/config` keys for lossless re-enable); `--purge` deletes `.git/arks/kinetic/` and removes the Kinetic `.git/config` keys (`transfer.hideRefs`, `log.excludeDecoration`, `notes.rewriteRef`, `notes.rewrite.{amend,rebase}`). Implicit Kinetic enablement on `ws spawn` / `sandbox fork` writes the exact same 5 `.git/config` keys as `kinetic enable` (#787).
+   - `config`: writes repository or global configuration (`config`, `remote add|set-url|rename|remove`, `shim`, `completion --install`, `kinetic enable`, `init --kinetic`, `kinetic disable --purge`, `ws spawn`, `sandbox fork`).
 2. `arks help --json` (`arks-cli-help/v1`) MUST add strictly additive fields while preserving all existing fields:
    - `commands[*].effects`: non-empty array of canonical effect labels for the base command.
-   - `commands[*].effect_flags`: array of `{ flag, adds, summary }` entries documenting flags that elevate effect classes (`--force`, `-f`, `--force-with-lease`, `--onto`, `--purge`, `--snapshot`, `--hard`, `--delete`, `-d`, `-D`, `-b`, `-B`, `-c`, `-C`).
+   - `commands[*].effect_flags`: array of `{ flag, adds, summary }` entries documenting flags that elevate effect classes (`--force`, `-f`, `--force-with-lease`, `--onto`, `--kinetic`, `--purge`, `--snapshot`, `--hard`, `--delete`, `-d`, `-D`, `-b`, `-B`, `-c`, `-C`).
    - `commands[*].subcommand_tree[*].effects`: effect labels for each registered subcommand leaf.
 3. `arks explain-effects [--json] -- <argv...>` emits `arks-explain-effects/v1` JSON (`command`, `effects`, `read_only`, `force`, `onto`, `remote`, `refs`, `creates_branch`, `kinetic_verb`, `flags`) for any concrete `arks`, `git`, or `gh` invocation without mutating repository state.
 

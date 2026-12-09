@@ -442,3 +442,489 @@ forbid_force = true
             .contains("refs.forbid_force")
     );
 }
+
+#[test]
+fn issue_787_measured_mutations_match_help_json_and_explain_effects() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RepoSnapshot {
+        config_lines: Vec<String>,
+        branch_and_tag_refs: Vec<String>,
+        head_raw: String,
+        head_oid: String,
+        index_lines: Vec<String>,
+        worktree_files: BTreeMap<String, Vec<u8>>,
+        sidecar_entries: BTreeSet<String>,
+    }
+
+    fn run_git_oracle(cwd: &Path, args: &[&str]) -> Output {
+        // arks-oracle: inspect repository state with stock Git for differential effect validation.
+        Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("spawn git oracle")
+    }
+
+    fn collect_tree_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if path.is_dir() {
+                collect_tree_files(base, &path, out);
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, fs::read(&path).unwrap_or_default());
+            }
+        }
+    }
+
+    fn collect_sidecar_paths(base: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path.is_dir() {
+                out.insert(format!("{rel}/"));
+                collect_sidecar_paths(base, &path, out);
+            } else {
+                out.insert(rel);
+            }
+        }
+    }
+
+    fn snapshot_repo(repo: &Path) -> RepoSnapshot {
+        let cfg_out = run_git_oracle(repo, &["config", "--local", "-l"]);
+        let mut config_lines: Vec<String> = String::from_utf8_lossy(&cfg_out.stdout)
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        config_lines.sort();
+
+        let ref_out = run_git_oracle(repo, &["for-each-ref", "--format=%(refname) %(objectname)"]);
+        let mut branch_and_tag_refs = Vec::new();
+        let mut sidecar_entries = BTreeSet::new();
+        for line in String::from_utf8_lossy(&ref_out.stdout).lines() {
+            if line.starts_with("refs/arks/") || line.starts_with("refs/notes/arks/") {
+                sidecar_entries.insert(format!("ref:{line}"));
+            } else {
+                branch_and_tag_refs.push(line.to_string());
+            }
+        }
+        branch_and_tag_refs.sort();
+
+        let head_raw = fs::read_to_string(repo.join(".git").join("HEAD"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let head_oid_out = run_git_oracle(repo, &["rev-parse", "--verify", "HEAD"]);
+        let head_oid = String::from_utf8_lossy(&head_oid_out.stdout)
+            .trim()
+            .to_string();
+
+        let idx_out = run_git_oracle(repo, &["ls-files", "--stage"]);
+        let index_lines: Vec<String> = String::from_utf8_lossy(&idx_out.stdout)
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+
+        let mut worktree_files = BTreeMap::new();
+        collect_tree_files(repo, repo, &mut worktree_files);
+        collect_sidecar_paths(
+            &repo.join(".git"),
+            &repo.join(".git").join("arks"),
+            &mut sidecar_entries,
+        );
+
+        RepoSnapshot {
+            config_lines,
+            branch_and_tag_refs,
+            head_raw,
+            head_oid,
+            index_lines,
+            worktree_files,
+            sidecar_entries,
+        }
+    }
+
+    fn help_effects_for_argv(help: &Value, argv: &[&str]) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let cmds = help["commands"].as_array().expect("commands array");
+        let find_cmd = |name: &str| {
+            cmds.iter().find(|c| {
+                c["name"] == name
+                    || c["aliases"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|x| x == name))
+            })
+        };
+
+        let mut cmd_name = argv[0];
+        let mut rest = &argv[1..];
+        if cmd_name == "kinetic"
+            && let Some(&sub) = rest.first()
+            && !sub.starts_with('-')
+            && !matches!(sub, "enable" | "disable" | "status" | "gc-journal" | "help")
+            && let Some(forwarded) = find_cmd(sub)
+            && forwarded["umbrella_subcommand"] == true
+        {
+            cmd_name = sub;
+            rest = &rest[1..];
+        }
+
+        let meta =
+            find_cmd(cmd_name).unwrap_or_else(|| panic!("missing `{cmd_name}` in help --json"));
+
+        let first_pos = rest.iter().find(|a| !a.starts_with('-')).copied();
+        let mut used_sub = false;
+        if let Some(sub) = first_pos
+            && let Some(tree) = meta["subcommand_tree"].as_array()
+            && let Some(node) = tree.iter().find(|n| n["name"] == sub)
+        {
+            for eff in node["effects"].as_array().unwrap() {
+                out.insert(eff.as_str().unwrap().to_string());
+            }
+            used_sub = true;
+        }
+        if !used_sub {
+            for eff in meta["effects"].as_array().unwrap() {
+                out.insert(eff.as_str().unwrap().to_string());
+            }
+        }
+        if let Some(eflags) = meta["effect_flags"].as_array() {
+            for ef in eflags {
+                let flag = ef["flag"].as_str().unwrap();
+                if rest.contains(&flag) {
+                    for eff in ef["adds"].as_array().unwrap() {
+                        out.insert(eff.as_str().unwrap().to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_measured_matches_declared(
+        repo: &Path,
+        argv: &[&str],
+        help: &Value,
+    ) -> (Output, RepoSnapshot, RepoSnapshot) {
+        let mut exp_args = vec!["explain-effects", "--json", "--"];
+        exp_args.extend_from_slice(argv);
+        let exp_out = run_arks(repo, &exp_args);
+        assert!(
+            exp_out.status.success(),
+            "explain-effects failed for {argv:?}: {}",
+            String::from_utf8_lossy(&exp_out.stderr)
+        );
+        let exp: Value = serde_json::from_slice(&exp_out.stdout).expect("valid explain json");
+        let exp_effs: BTreeSet<String> = exp["effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        let help_effs = help_effects_for_argv(help, argv);
+
+        let before = snapshot_repo(repo);
+        let cmd_out = run_arks(repo, argv);
+        assert!(
+            cmd_out.status.success(),
+            "command {argv:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&cmd_out.stdout),
+            String::from_utf8_lossy(&cmd_out.stderr)
+        );
+        let after = snapshot_repo(repo);
+
+        let mut observed: Vec<&'static str> = Vec::new();
+        if before.config_lines != after.config_lines {
+            observed.push("config");
+        }
+        if before.branch_and_tag_refs != after.branch_and_tag_refs {
+            observed.push("ref-move");
+        }
+        if before.head_raw != after.head_raw || before.head_oid != after.head_oid {
+            observed.push("head-move");
+        }
+        if before.index_lines != after.index_lines {
+            observed.push("index");
+        }
+        if before.worktree_files != after.worktree_files {
+            observed.push("worktree");
+        }
+        if before.sidecar_entries != after.sidecar_entries {
+            observed.push("sidecar");
+        }
+
+        for eff in &observed {
+            assert!(
+                exp_effs.contains(*eff),
+                "command {argv:?} mutated `{eff}` without declaring it in explain-effects: {exp_effs:?}"
+            );
+            assert!(
+                help_effs.contains(*eff),
+                "command {argv:?} mutated `{eff}` without declaring it in help --json: {help_effs:?}"
+            );
+        }
+        (cmd_out, before, after)
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let help_raw = run_arks(tmp.path(), &["help", "--json"]);
+    assert!(help_raw.status.success());
+    let help: Value = serde_json::from_slice(&help_raw.stdout).expect("help json");
+
+    // 1. Read-only queries produce zero mutations across all 6 dimensions.
+    let ro_repo = tmp.path().join("ro");
+    fs::create_dir_all(&ro_repo).unwrap();
+    init_repo(&ro_repo);
+    for ro_argv in [
+        &["status"][..],
+        &["sl"][..],
+        &["log", "-n", "1"][..],
+        &["kinetic", "status"][..],
+    ] {
+        let (_, before, after) = assert_measured_matches_declared(&ro_repo, ro_argv, &help);
+        assert_eq!(before, after, "read-only command {ro_argv:?} mutated repo");
+        let help_effs = help_effects_for_argv(&help, ro_argv);
+        assert_eq!(
+            help_effs,
+            BTreeSet::from(["read".to_string()]),
+            "{ro_argv:?}"
+        );
+    }
+
+    // 2. `init --kinetic` declares `sidecar` + `config` in effect_flags and writes the 5 config keys.
+    let init_kin_dir = tmp.path().join("init-kin");
+    let init_help_effs = help_effects_for_argv(&help, &["init", "--kinetic", "init-kin"]);
+    assert!(init_help_effs.contains("config"));
+    assert!(init_help_effs.contains("sidecar"));
+    assert!(init_help_effs.contains("head-move"));
+    let init_exp: Value = serde_json::from_slice(
+        &run_arks(
+            tmp.path(),
+            &[
+                "explain-effects",
+                "--json",
+                "--",
+                "init",
+                "--kinetic",
+                "init-kin",
+            ],
+        )
+        .stdout,
+    )
+    .unwrap();
+    let init_exp_effs: Vec<&str> = init_exp["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(init_exp_effs.contains(&"config"));
+    assert!(init_exp_effs.contains(&"sidecar"));
+    assert!(init_exp_effs.contains(&"head-move"));
+    assert!(
+        run_arks(
+            tmp.path(),
+            &[
+                "init",
+                "--kinetic",
+                "-b",
+                "main",
+                init_kin_dir.to_str().unwrap()
+            ]
+        )
+        .status
+        .success()
+    );
+    let init_snap = snapshot_repo(&init_kin_dir);
+    for expected_key in [
+        "log.excludedecoration=refs/arks/",
+        "notes.rewrite.amend=true",
+        "notes.rewrite.rebase=true",
+        "notes.rewriteref=refs/notes/arks/*",
+        "transfer.hiderefs=refs/arks/",
+    ] {
+        assert!(
+            init_snap.config_lines.contains(&expected_key.to_string()),
+            "init --kinetic missing config `{expected_key}`: {:?}",
+            init_snap.config_lines
+        );
+    }
+
+    // 3. `kinetic enable`, soft `kinetic disable` (documents & keeps config), and `--purge` (cleans config + sidecar).
+    let lifecycle_repo = tmp.path().join("lifecycle");
+    fs::create_dir_all(&lifecycle_repo).unwrap();
+    init_repo(&lifecycle_repo);
+
+    let (_, _, after_enable) =
+        assert_measured_matches_declared(&lifecycle_repo, &["kinetic", "enable"], &help);
+    for expected_key in [
+        "log.excludedecoration=refs/arks/",
+        "notes.rewrite.amend=true",
+        "notes.rewrite.rebase=true",
+        "notes.rewriteref=refs/notes/arks/*",
+        "transfer.hiderefs=refs/arks/",
+    ] {
+        assert!(
+            after_enable
+                .config_lines
+                .contains(&expected_key.to_string()),
+            "kinetic enable missing config `{expected_key}`: {:?}",
+            after_enable.config_lines
+        );
+    }
+
+    let disable_help = run_arks(&lifecycle_repo, &["kinetic", "disable", "--help"]);
+    assert!(disable_help.status.success());
+    let disable_help_txt = String::from_utf8_lossy(&disable_help.stdout);
+    assert!(
+        disable_help_txt.contains("soft disable") && disable_help_txt.contains("--purge"),
+        "kinetic disable --help must explain soft disable vs --purge:\n{disable_help_txt}"
+    );
+
+    let (_, before_soft, after_soft) =
+        assert_measured_matches_declared(&lifecycle_repo, &["kinetic", "disable"], &help);
+    assert_eq!(
+        before_soft.config_lines, after_soft.config_lines,
+        "soft disable keeps config"
+    );
+    assert!(lifecycle_repo.join(".git/arks/kinetic").is_dir());
+    let soft_status: Value =
+        serde_json::from_slice(&run_arks(&lifecycle_repo, &["kinetic", "status", "--json"]).stdout)
+            .expect("kinetic status json after soft disable");
+    assert_eq!(soft_status["enabled"], false);
+
+    let (_, _, after_purge) = assert_measured_matches_declared(
+        &lifecycle_repo,
+        &["kinetic", "disable", "--purge"],
+        &help,
+    );
+    assert!(!lifecycle_repo.join(".git/arks/kinetic").exists());
+    for removed_key in [
+        "log.excludedecoration=refs/arks/",
+        "notes.rewrite.amend=true",
+        "notes.rewrite.rebase=true",
+        "notes.rewriteref=refs/notes/arks/*",
+        "transfer.hiderefs=refs/arks/",
+    ] {
+        assert!(
+            !after_purge.config_lines.contains(&removed_key.to_string()),
+            "kinetic disable --purge left `{removed_key}` in config: {:?}",
+            after_purge.config_lines
+        );
+    }
+
+    // 4. `ws spawn` and `sandbox fork` on classic repos implicitly enable Kinetic WITH the same 5 config keys.
+    let ws_repo = tmp.path().join("ws-implicit");
+    let ws_outside = tmp.path().join("ws-outside-w1");
+    fs::create_dir_all(&ws_repo).unwrap();
+    init_repo(&ws_repo);
+    let (_, _, after_ws) = assert_measured_matches_declared(
+        &ws_repo,
+        &[
+            "ws",
+            "spawn",
+            "w1",
+            "--cow",
+            "--dir",
+            ws_outside.to_str().unwrap(),
+            "--json",
+        ],
+        &help,
+    );
+    for expected_key in [
+        "log.excludedecoration=refs/arks/",
+        "notes.rewrite.amend=true",
+        "notes.rewrite.rebase=true",
+        "notes.rewriteref=refs/notes/arks/*",
+        "transfer.hiderefs=refs/arks/",
+    ] {
+        assert!(
+            after_ws.config_lines.contains(&expected_key.to_string()),
+            "ws spawn missing `{expected_key}`: {:?}",
+            after_ws.config_lines
+        );
+    }
+
+    let sbx_repo = tmp.path().join("sbx-implicit");
+    fs::create_dir_all(&sbx_repo).unwrap();
+    init_repo(&sbx_repo);
+    let (_, _, after_sbx) = assert_measured_matches_declared(
+        &sbx_repo,
+        &["sandbox", "fork", "--count", "1", "--json"],
+        &help,
+    );
+    for expected_key in [
+        "log.excludedecoration=refs/arks/",
+        "notes.rewrite.amend=true",
+        "notes.rewrite.rebase=true",
+        "notes.rewriteref=refs/notes/arks/*",
+        "transfer.hiderefs=refs/arks/",
+    ] {
+        assert!(
+            after_sbx.config_lines.contains(&expected_key.to_string()),
+            "sandbox fork missing `{expected_key}`: {:?}",
+            after_sbx.config_lines
+        );
+    }
+
+    // 5. `draft` declares `head-move`, detaches HEAD, and writes a stock-Git HEAD reflog entry.
+    let draft_repo = tmp.path().join("draft-reflog");
+    fs::create_dir_all(&draft_repo).unwrap();
+    init_repo(&draft_repo);
+    assert!(
+        run_arks(&draft_repo, &["kinetic", "enable"])
+            .status
+            .success()
+    );
+    let kinetic_draft_effs = help_effects_for_argv(&help, &["kinetic", "draft", "-m", "wip"]);
+    assert!(
+        kinetic_draft_effs.contains("head-move"),
+        "help --json kinetic subcommand_tree draft must include head-move: {kinetic_draft_effs:?}"
+    );
+    let (_, _, after_draft) =
+        assert_measured_matches_declared(&draft_repo, &["draft", "-m", "wip"], &help);
+    assert!(
+        !after_draft.head_raw.starts_with("ref: "),
+        "draft must detach HEAD: {}",
+        after_draft.head_raw
+    );
+    let reflog_out = run_git_oracle(&draft_repo, &["reflog", "-1", "HEAD"]);
+    assert!(reflog_out.status.success());
+    let reflog_line = String::from_utf8_lossy(&reflog_out.stdout);
+    assert!(
+        reflog_line.contains("arks kinetic: detaching HEAD"),
+        "expected HEAD reflog entry for detached draft, got: {reflog_line}"
+    );
+    assert!(
+        run_arks(&draft_repo, &["fsck", "--full", "--strict"])
+            .status
+            .success(),
+        "arks fsck must pass after draft"
+    );
+    assert!(
+        run_git_oracle(&draft_repo, &["fsck", "--full", "--strict"])
+            .status
+            .success(),
+        "git fsck oracle must pass after draft"
+    );
+}
