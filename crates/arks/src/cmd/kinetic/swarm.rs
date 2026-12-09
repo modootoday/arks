@@ -573,24 +573,24 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                     })
                 });
 
-                let (new_oid, new_env) = kstore
-                    .create_kinetic_commit(
-                        &mut repo,
-                        KineticCommitSpec {
-                            tree_oid: outcome.git_tree_oid,
-                            parents: vec![current_tip],
-                            author: src_commit.author,
-                            committer: sig.clone(),
-                            message: msg,
-                            change_uid: src_env.change_uid,
-                            predecessors: preds,
-                            conflict_manifest: outcome.conflict_manifest.clone(),
-                            provenance: prov,
-                            visibility: Visibility::Draft,
-                            emit_change_id_trailer: emit_trailer,
-                        },
-                    )
-                    .map_err(|e| CliError::Msg(e.to_string()))?;
+                let (new_oid, new_env) = colocated::create_kinetic_commit_honoring_gpgsign(
+                    &mut repo,
+                    &kstore,
+                    KineticCommitSpec {
+                        tree_oid: outcome.git_tree_oid,
+                        parents: vec![current_tip],
+                        author: src_commit.author,
+                        committer: sig.clone(),
+                        message: msg,
+                        change_uid: src_env.change_uid,
+                        predecessors: preds,
+                        conflict_manifest: outcome.conflict_manifest.clone(),
+                        provenance: prov,
+                        visibility: Visibility::Draft,
+                        emit_change_id_trailer: emit_trailer,
+                    },
+                    None,
+                )?;
                 kstore
                     .pin_gc_keep_ref(&mut repo, &new_oid)
                     .map_err(|e| CliError::Msg(e.to_string()))?;
@@ -739,34 +739,34 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         }
 
         let wave_uid = ChangeUid::generate();
-        let (integrated_oid, integrated_env) = kstore
-            .create_kinetic_commit(
-                &mut repo,
-                KineticCommitSpec {
-                    tree_oid: outcome.git_tree_oid,
-                    parents: vec![target_oid],
-                    author: sig.clone(),
-                    committer: sig,
-                    message: commit_message,
-                    change_uid: wave_uid,
-                    predecessors,
-                    conflict_manifest: outcome.conflict_manifest.clone(),
-                    provenance: Some(ProvenanceHeader {
-                        actor_kind: ActorKind::Agent,
-                        actor_id: actor.clone(),
-                        session_id: Some(actor.clone()),
-                        task_ref: Some(format!("swarm-wave-{}", agent_oids.len())),
-                        intent_summary: Some(format!(
-                            "atomic K-Merge fan-in of {} agent revisions",
-                            agent_oids.len()
-                        )),
-                        attestation_oids: Vec::new(),
-                    }),
-                    visibility: Visibility::Draft,
-                    emit_change_id_trailer: emit_trailer,
-                },
-            )
-            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let (integrated_oid, integrated_env) = colocated::create_kinetic_commit_honoring_gpgsign(
+            &mut repo,
+            &kstore,
+            KineticCommitSpec {
+                tree_oid: outcome.git_tree_oid,
+                parents: vec![target_oid],
+                author: sig.clone(),
+                committer: sig,
+                message: commit_message,
+                change_uid: wave_uid,
+                predecessors,
+                conflict_manifest: outcome.conflict_manifest.clone(),
+                provenance: Some(ProvenanceHeader {
+                    actor_kind: ActorKind::Agent,
+                    actor_id: actor.clone(),
+                    session_id: Some(actor.clone()),
+                    task_ref: Some(format!("swarm-wave-{}", agent_oids.len())),
+                    intent_summary: Some(format!(
+                        "atomic K-Merge fan-in of {} agent revisions",
+                        agent_oids.len()
+                    )),
+                    attestation_oids: Vec::new(),
+                }),
+                visibility: Visibility::Draft,
+                emit_change_id_trailer: emit_trailer,
+            },
+            None,
+        )?;
         kstore
             .pin_gc_keep_ref(&mut repo, &integrated_oid)
             .map_err(|e| CliError::Msg(e.to_string()))?;

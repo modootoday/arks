@@ -13,13 +13,14 @@ use crate::cmd::kinetic::{
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_kinetic::{
-    AutoAttributeOutcome, ChangeUid, KineticCommitSpec, KineticStore, LaneOpSnapshot, LaneRecord,
-    LeaseLaneScope, MutationCause, MutationEdge, RefState, Visibility, absorb_into_lanes,
-    acquire_lane_lock, advance_bookmarks_for_change_rewrite, apply_lane, assign_all_unassigned,
-    assign_file, assign_hunk_spec, auto_attribute_unassigned, commit_lane_with_trailer,
-    create_lane, is_kinetic_enabled, lane_ref_name, lane_status, list_lanes, list_lanes_filtered,
-    load_lane, load_lane_op_snapshot, preview_lane_commit_tree, repair_lanes, save_lane,
-    save_lane_op_snapshot, unapply_lane, unassign, validate_lane_name,
+    AutoAttributeOutcome, ChangeUid, KineticCommitSpec, KineticError, KineticStore, LaneOpSnapshot,
+    LaneRecord, LeaseLaneScope, MutationCause, MutationEdge, RefState, Visibility,
+    absorb_into_lanes, acquire_lane_lock, advance_bookmarks_for_change_rewrite, apply_lane,
+    assign_all_unassigned, assign_file_with_converter, assign_hunk_spec_with_converter,
+    auto_attribute_unassigned_with_converter, commit_lane_with_hooks, create_lane,
+    is_kinetic_enabled, lane_ref_name, lane_status_with_converter, list_lanes, list_lanes_filtered,
+    load_lane, load_lane_op_snapshot, preview_lane_commit_tree_with_converter, repair_lanes,
+    save_lane, save_lane_op_snapshot, unapply_lane, unassign, validate_lane_name,
 };
 use arks_lease::IntentLeaseStore;
 use arks_object::Commit;
@@ -225,6 +226,29 @@ pub fn enforce_lane_lease_fencing(
 
 /// Auto-attribute unassigned working-tree edits to `ARKS_LANE` and/or active
 /// lane-bound intent leases when Kinetic virtual lanes exist.
+fn lane_checkin_converter(
+    repo: &Repository,
+    work_tree: &Path,
+    rel: &str,
+    entry_oid: Option<&Oid>,
+    raw: &[u8],
+) -> Result<Vec<u8>, KineticError> {
+    crate::cmd::core::normalize_checkin_bytes(repo, work_tree, rel, entry_oid, raw)
+        .map_err(|e| KineticError::InvalidOp(e.to_string()))
+}
+
+fn lane_commit_signer(repo: &Repository, commit: &Commit) -> Result<Option<String>, KineticError> {
+    let (want_sign, key_override) = crate::cmd::sign::want_sign_commit(&[], repo)
+        .map_err(|e| KineticError::InvalidOp(e.to_string()))?;
+    if !want_sign {
+        return Ok(None);
+    }
+    let mut signed = commit.clone();
+    crate::cmd::sign::sign_commit(repo, &mut signed, key_override.as_deref())
+        .map_err(|e| KineticError::InvalidOp(e.to_string()))?;
+    Ok(signed.gpgsig)
+}
+
 pub fn auto_attribute_for_env_and_leases(
     repo: &mut Repository,
     kstore: &KineticStore,
@@ -264,7 +288,7 @@ pub fn auto_attribute_for_env_and_leases(
         return Ok(None);
     }
 
-    let outcome = auto_attribute_unassigned(
+    let outcome = auto_attribute_unassigned_with_converter(
         repo,
         kstore,
         work_tree,
@@ -273,6 +297,7 @@ pub fn auto_attribute_for_env_and_leases(
         arks_kinetic::atomic::now_ms(),
         actor,
         ws_id,
+        Some(&lane_checkin_converter),
     )
     .map_err(|e| CliError::Msg(e.to_string()))?;
     if !outcome.unleased_attributed_files.is_empty()
@@ -517,8 +542,13 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let _ = auto_attribute_for_env_and_leases(&mut repo, &kstore, &wt, None, &actor, &ws_id)?;
 
-    let mut report = lane_status(&mut repo, &wt, target_filter.as_deref())
-        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let mut report = lane_status_with_converter(
+        &mut repo,
+        &wt,
+        target_filter.as_deref(),
+        Some(&lane_checkin_converter),
+    )
+    .map_err(|e| CliError::Msg(e.to_string()))?;
 
     let active_leases = IntentLeaseStore::open(repo.common_dir())
         .map(|s| s.list_active())
@@ -844,9 +874,27 @@ fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
     let mut last_rec: Option<LaneRecord> = None;
     for spec in &specs {
         let rec = if spec.contains(':') {
-            assign_hunk_spec(&mut repo, &kstore, &wt, &lane_name, spec, &actor, &ws_id)
+            assign_hunk_spec_with_converter(
+                &mut repo,
+                &kstore,
+                &wt,
+                &lane_name,
+                spec,
+                &actor,
+                &ws_id,
+                Some(&lane_checkin_converter),
+            )
         } else {
-            assign_file(&mut repo, &kstore, &wt, &lane_name, spec, &actor, &ws_id)
+            assign_file_with_converter(
+                &mut repo,
+                &kstore,
+                &wt,
+                &lane_name,
+                spec,
+                &actor,
+                &ws_id,
+                Some(&lane_checkin_converter),
+            )
         }
         .map_err(|e| CliError::Msg(e.to_string()))?;
         last_rec = Some(rec);
@@ -1073,8 +1121,14 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         let old_commit = Commit::decode(&repo.get_object(&old_head_oid)?.payload)?;
         (old_commit.tree, Vec::new())
     } else {
-        preview_lane_commit_tree(&mut repo, &wt, &lane_name, include_all)
-            .map_err(|e| CliError::Msg(e.to_string()))?
+        preview_lane_commit_tree_with_converter(
+            &mut repo,
+            &wt,
+            &lane_name,
+            include_all,
+            Some(&lane_checkin_converter),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?
     };
     if !amend_msg_only {
         enforce_lane_lease_fencing(&repo, &wt, &lane_name, &preview_paths)?;
@@ -1141,7 +1195,7 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
 
     let sig = default_signature(&repo);
     let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
-    let mut outcome = commit_lane_with_trailer(
+    let mut outcome = commit_lane_with_hooks(
         &mut repo,
         &kstore,
         &wt,
@@ -1153,6 +1207,8 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         emit_trailer,
         &actor,
         &ws_id,
+        Some(&lane_checkin_converter),
+        Some(&lane_commit_signer),
     )
     .map_err(|e| CliError::Msg(e.to_string()))?;
 
@@ -1219,24 +1275,25 @@ fn amend_lane_head_in_place(
     });
     let sig = default_signature(repo);
     let emit_trailer = colocated::should_emit_change_id_trailer(repo);
-    let (new_oid, new_env) = kstore
-        .create_kinetic_commit(
-            repo,
-            KineticCommitSpec {
-                tree_oid: old_commit.tree,
-                parents: old_commit.parents,
-                author: old_commit.author,
-                committer: sig,
-                message: new_message,
-                change_uid: old_env.change_uid,
-                predecessors: preds,
-                conflict_manifest: None,
-                provenance: old_env.provenance,
-                visibility: Visibility::Draft,
-                emit_change_id_trailer: emit_trailer,
-            },
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let old_had_sig = old_commit.gpgsig.is_some();
+    let (new_oid, new_env) = colocated::create_kinetic_commit_honoring_gpgsign(
+        repo,
+        kstore,
+        KineticCommitSpec {
+            tree_oid: old_commit.tree,
+            parents: old_commit.parents,
+            author: old_commit.author,
+            committer: sig,
+            message: new_message,
+            change_uid: old_env.change_uid,
+            predecessors: preds,
+            conflict_manifest: None,
+            provenance: old_env.provenance,
+            visibility: Visibility::Draft,
+            emit_change_id_trailer: emit_trailer,
+        },
+        Some((&old_head_oid, old_had_sig)),
+    )?;
     kstore
         .pin_gc_keep_ref(repo, &new_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
@@ -1367,24 +1424,25 @@ fn squash_amended_lane_commit(
     });
     let sig = default_signature(repo);
     let emit_trailer = colocated::should_emit_change_id_trailer(repo);
-    let (amended_oid, amended_env) = kstore
-        .create_kinetic_commit(
-            repo,
-            KineticCommitSpec {
-                tree_oid: inter_commit.tree,
-                parents: old_head_commit.parents,
-                author: old_head_commit.author,
-                committer: sig,
-                message: inter_commit.message,
-                change_uid: old_env.change_uid,
-                predecessors: preds,
-                conflict_manifest: None,
-                provenance: old_env.provenance,
-                visibility: Visibility::Draft,
-                emit_change_id_trailer: emit_trailer,
-            },
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let old_had_sig = old_head_commit.gpgsig.is_some();
+    let (amended_oid, amended_env) = colocated::create_kinetic_commit_honoring_gpgsign(
+        repo,
+        kstore,
+        KineticCommitSpec {
+            tree_oid: inter_commit.tree,
+            parents: old_head_commit.parents,
+            author: old_head_commit.author,
+            committer: sig,
+            message: inter_commit.message,
+            change_uid: old_env.change_uid,
+            predecessors: preds,
+            conflict_manifest: None,
+            provenance: old_env.provenance,
+            visibility: Visibility::Draft,
+            emit_change_id_trailer: emit_trailer,
+        },
+        Some((&old_head_oid, old_had_sig)),
+    )?;
     kstore
         .pin_gc_keep_ref(repo, &amended_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;

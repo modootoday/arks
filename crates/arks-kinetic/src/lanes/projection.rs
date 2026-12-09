@@ -8,7 +8,7 @@ use crate::conflict::{
 use crate::error::KineticError;
 use crate::lanes::hunk::{apply_hunks_to_bytes, decompose_file_hunks, project_hunks_onto_base};
 use crate::lanes::store::validate_repo_rel_path;
-use crate::lanes::{HunkOwnership, LaneRecord};
+use crate::lanes::{CheckinConvertFn, HunkOwnership, LaneRecord};
 use crate::snapshot::ignore::{
     IgnoreRule, append_ignore_file, is_ignored_path, load_initial_ignore_rules,
 };
@@ -312,6 +312,8 @@ fn is_registered_worktree_root(path: &Path, roots: &[PathBuf]) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn walk_dir_collect(
+    repo: &Repository,
+    work_root: &Path,
     dir: &Path,
     prefix: &str,
     base_flat: &BTreeMap<String, (TreeMode, Oid)>,
@@ -323,6 +325,7 @@ fn walk_dir_collect(
     cached_index: &HashMap<&str, &IndexEntry>,
     index_mtime_sec: u32,
     linked_worktree_roots: &[PathBuf],
+    checkin_convert: Option<&CheckinConvertFn<'_>>,
     out: &mut BTreeMap<String, WtFileEntry>,
 ) -> Result<(), KineticError> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
@@ -427,6 +430,8 @@ fn walk_dir_collect(
                 append_ignore_file(&path.join(".gitignore"), &rel, ignore_rules);
             }
             walk_dir_collect(
+                repo,
+                work_root,
                 &path,
                 &rel,
                 base_flat,
@@ -438,6 +443,7 @@ fn walk_dir_collect(
                 cached_index,
                 index_mtime_sec,
                 linked_worktree_roots,
+                checkin_convert,
                 out,
             )?;
             ignore_rules.truncate(saved_len);
@@ -471,7 +477,18 @@ fn walk_dir_collect(
                 );
                 continue;
             }
-            let bytes = fs::read(&path)?;
+            let raw = fs::read(&path)?;
+            let bytes = if let Some(convert) = checkin_convert {
+                convert(
+                    repo,
+                    work_root,
+                    &rel,
+                    base_entry.as_ref().map(|(_, oid)| oid),
+                    &raw,
+                )?
+            } else {
+                raw
+            };
             out.insert(
                 rel,
                 WtFileEntry {
@@ -491,6 +508,16 @@ pub(crate) fn scan_working_tree(
     repo: &Repository,
     work_tree: &Path,
     base_flat: &BTreeMap<String, (TreeMode, Oid)>,
+) -> Result<WorkingTreeState, KineticError> {
+    scan_working_tree_with_converter(repo, work_tree, base_flat, None)
+}
+
+/// Scan `work_tree` relative to `base_flat`, running an optional checkin byte converter.
+pub(crate) fn scan_working_tree_with_converter(
+    repo: &Repository,
+    work_tree: &Path,
+    base_flat: &BTreeMap<String, (TreeMode, Oid)>,
+    checkin_convert: Option<&CheckinConvertFn<'_>>,
 ) -> Result<WorkingTreeState, KineticError> {
     let mut ignore_rules = load_initial_ignore_rules(repo, work_tree);
     let respect_filemode = read_respect_filemode(repo);
@@ -521,6 +548,8 @@ pub(crate) fn scan_working_tree(
     let mut wt_files = BTreeMap::new();
     if work_tree.is_dir() {
         walk_dir_collect(
+            repo,
+            work_tree,
             work_tree,
             "",
             base_flat,
@@ -532,6 +561,7 @@ pub(crate) fn scan_working_tree(
             &cached_by_path,
             index_mtime_sec,
             &linked_worktree_roots,
+            checkin_convert,
             &mut wt_files,
         )?;
     }

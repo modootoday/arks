@@ -3557,3 +3557,385 @@ fn issue_834_nested_worktrees_never_swallowed_by_arks_lane_or_commit() {
         "export const a = 7;\n"
     );
 }
+
+#[test]
+fn issue_802_lane_commit_and_swarm_honor_gitattributes_clean_filters_and_gpgsign() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+
+    // 1. `.gitattributes` EOL normalization (`* text=auto eol=lf`), LFS clean filter (`*.bin filter=lfs`),
+    //    custom clean filter (`pkg-a/*.up filter=up`), and `ident` (`*.id ident`).
+    fs::write(
+        root.join(".gitattributes"),
+        "* text=auto eol=lf\n*.bin filter=lfs\npkg-a/*.up filter=up\n*.id ident\n",
+    )
+    .unwrap();
+    assert_ok(
+        &run_arks(&root, &["add", ".gitattributes"], &[]),
+        "add gitattributes",
+    );
+    assert_ok(
+        &run_arks(&root, &["commit", "-m", "chore: gitattributes"], &[]),
+        "commit gitattributes",
+    );
+
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "la"], &[]),
+        "create la",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "acquire lease la",
+    );
+
+    // 1a. CRLF input stored as LF under `* text=auto eol=lf`, and clean `git status` after integrate.
+    fs::write(
+        root.join("pkg-a/index.ts"),
+        b"export const a = 5;\r\nexport const c = 6;\r\n",
+    )
+    .unwrap();
+    let crlf_commit: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "feat: crlf norm", "--json"],
+            &[],
+        ),
+        "lane commit crlf",
+    ))
+    .unwrap();
+    let crlf_oid = crlf_commit["commit_oid"].as_str().unwrap();
+    let blob_crlf = assert_ok(
+        &run_git(
+            &root,
+            &["cat-file", "-p", &format!("{crlf_oid}:pkg-a/index.ts")],
+        ),
+        "cat-file crlf blob",
+    );
+    assert!(
+        !blob_crlf.contains('\r'),
+        "expected LF-normalized blob without CR, got: {blob_crlf:?}"
+    );
+    assert_eq!(blob_crlf, "export const a = 5;\nexport const c = 6;\n");
+
+    // 1b. `filter=lfs` clean filter produces a Git LFS pointer blob.
+    fs::write(
+        root.join("pkg-a/model.bin"),
+        b"\x00\x01binary-model-payload",
+    )
+    .unwrap();
+    let lfs_commit: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "feat: lfs clean", "--json"],
+            &[],
+        ),
+        "lane commit lfs",
+    ))
+    .unwrap();
+    let lfs_oid = lfs_commit["commit_oid"].as_str().unwrap();
+    let blob_lfs = assert_ok(
+        &run_git(
+            &root,
+            &["cat-file", "-p", &format!("{lfs_oid}:pkg-a/model.bin")],
+        ),
+        "cat-file lfs pointer",
+    );
+    assert!(
+        blob_lfs.starts_with("version https://git-lfs.github.com/spec/v1\n"),
+        "expected LFS pointer blob from lane commit, got: {blob_lfs:?}"
+    );
+
+    // 1c. `ident` collapses `$Id: <40-hex> $` -> `$Id$`.
+    fs::write(
+        root.join("pkg-a/tag.id"),
+        "id=$Id: 0123456789abcdef0123456789abcdef01234567 $\n",
+    )
+    .unwrap();
+    let ident_commit: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "feat: ident", "--json"],
+            &[],
+        ),
+        "lane commit ident",
+    ))
+    .unwrap();
+    let ident_oid = ident_commit["commit_oid"].as_str().unwrap();
+    let blob_ident = assert_ok(
+        &run_git(
+            &root,
+            &["cat-file", "-p", &format!("{ident_oid}:pkg-a/tag.id")],
+        ),
+        "cat-file ident blob",
+    );
+    assert_eq!(blob_ident, "id=$Id$\n");
+
+    // 1d. External custom clean filter (`tr a-z A-Z`) when `tr` is available on PATH.
+    let mut latest_oid = ident_oid.to_string();
+    if Command::new("tr").arg("--version").output().is_ok() {
+        assert_ok(
+            &run_arks(&root, &["config", "filter.up.clean", "tr a-z A-Z"], &[]),
+            "config filter.up.clean",
+        );
+        assert_ok(
+            &run_arks(&root, &["config", "filter.up.smudge", "cat"], &[]),
+            "config filter.up.smudge",
+        );
+        fs::write(root.join("pkg-a/sample.up"), "export const a = 66;\n").unwrap();
+        let filt_commit: serde_json::Value = serde_json::from_str(&assert_ok(
+            &run_arks(
+                &root,
+                &["lane", "commit", "la", "-m", "feat: clean filter", "--json"],
+                &[],
+            ),
+            "lane commit filter=up",
+        ))
+        .unwrap();
+        let filt_oid = filt_commit["commit_oid"].as_str().unwrap().to_string();
+        let blob_filt = assert_ok(
+            &run_git(
+                &root,
+                &["cat-file", "-p", &format!("{filt_oid}:pkg-a/sample.up")],
+            ),
+            "cat-file clean filter blob",
+        );
+        assert_eq!(blob_filt, "EXPORT CONST A = 66;\n");
+        latest_oid = filt_oid;
+    }
+
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &latest_oid,
+                "--onto",
+                "main",
+                "--linear",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate normalized commits",
+    );
+    let st_after = assert_ok(
+        &run_git(&root, &["status", "--porcelain"]),
+        "git status after integrate",
+    );
+    assert!(
+        st_after.trim().is_empty(),
+        "git status must be clean after integrating cleaned/normalized lane commits, got:\n{st_after}"
+    );
+
+    // 2. `commit.gpgsign = true` (`gpg.format = ssh`) honors signing in `lane commit`,
+    //    `lane commit --amend`, and `swarm integrate` (`--linear` and `--squash`).
+    if Command::new("ssh-keygen").arg("-V").output().is_ok() {
+        let key_path = tmp.path().join("sk");
+        let kg = Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                key_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn ssh-keygen");
+        assert!(
+            kg.status.success(),
+            "ssh-keygen failed: {}",
+            String::from_utf8_lossy(&kg.stderr)
+        );
+        let pub_path = format!("{}.pub", key_path.display());
+        assert_ok(
+            &run_arks(&root, &["config", "gpg.format", "ssh"], &[]),
+            "config gpg.format ssh",
+        );
+        assert_ok(
+            &run_arks(&root, &["config", "user.signingkey", &pub_path], &[]),
+            "config user.signingkey",
+        );
+        assert_ok(
+            &run_arks(&root, &["config", "commit.gpgsign", "true"], &[]),
+            "config commit.gpgsign true",
+        );
+
+        assert_ok(
+            &run_arks(&root, &["lane", "unapply", "la"], &[]),
+            "unapply la",
+        );
+        assert_ok(
+            &run_arks(
+                &root,
+                &["lease", "release", "--path", "pkg-a", "--holder", "a"],
+                &[],
+            ),
+            "release lease a",
+        );
+        assert_ok(
+            &run_arks(&root, &["lane", "create", "lsig", "--from", "main"], &[]),
+            "create lsig",
+        );
+        assert_ok(
+            &run_arks(
+                &root,
+                &[
+                    "lease", "acquire", "--path", "pkg-a", "--lane", "lsig", "--holder", "s",
+                    "--ttl", "600",
+                ],
+                &[],
+            ),
+            "lease lsig",
+        );
+        fs::write(root.join("pkg-a/index.ts"), "export const signed = 1;\n").unwrap();
+        let sig_commit: serde_json::Value = serde_json::from_str(&assert_ok(
+            &run_arks(
+                &root,
+                &[
+                    "lane",
+                    "commit",
+                    "lsig",
+                    "-m",
+                    "feat: signed lane commit",
+                    "--json",
+                ],
+                &[],
+            ),
+            "signed lane commit",
+        ))
+        .unwrap();
+        let sig_oid = sig_commit["commit_oid"].as_str().unwrap();
+        let raw_sig = assert_ok(
+            &run_git(&root, &["cat-file", "-p", sig_oid]),
+            "cat-file signed lane commit",
+        );
+        assert!(
+            raw_sig.contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+            "expected gpgsig on lane commit:\n{raw_sig}"
+        );
+
+        // `lane commit --amend` re-signs as well.
+        let amend_commit: serde_json::Value = serde_json::from_str(&assert_ok(
+            &run_arks(
+                &root,
+                &[
+                    "lane",
+                    "commit",
+                    "lsig",
+                    "--amend",
+                    "-m",
+                    "feat: signed amend",
+                    "--json",
+                ],
+                &[],
+            ),
+            "signed lane amend",
+        ))
+        .unwrap();
+        let amend_oid = amend_commit["commit_oid"].as_str().unwrap();
+        let raw_amend = assert_ok(
+            &run_git(&root, &["cat-file", "-p", amend_oid]),
+            "cat-file signed amend",
+        );
+        assert!(
+            raw_amend.contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+            "expected gpgsig on amended lane commit:\n{raw_amend}"
+        );
+
+        // `swarm integrate --linear` signs the integrated commit.
+        let lin_sw: serde_json::Value = serde_json::from_str(&assert_ok(
+            &run_arks(
+                &root,
+                &[
+                    "swarm",
+                    "integrate",
+                    amend_oid,
+                    "--onto",
+                    "main",
+                    "--linear",
+                    "--json",
+                ],
+                &[],
+            ),
+            "signed swarm integrate --linear",
+        ))
+        .unwrap();
+        let lin_oid = lin_sw["integrated_commit_oid"].as_str().unwrap();
+        let raw_lin = assert_ok(
+            &run_git(&root, &["cat-file", "-p", lin_oid]),
+            "cat-file linear integrated",
+        );
+        assert!(
+            raw_lin.contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+            "expected gpgsig on swarm integrate --linear commit:\n{raw_lin}"
+        );
+
+        // `swarm integrate --squash` signs the integrated commit as well.
+        assert_ok(
+            &run_arks(&root, &["lane", "unapply", "lsig"], &[]),
+            "unapply lsig",
+        );
+        assert_ok(
+            &run_arks(&root, &["lane", "create", "lsig2", "--from", "main"], &[]),
+            "create lsig2",
+        );
+        assert_ok(
+            &run_arks(
+                &root,
+                &[
+                    "lease", "acquire", "--path", "pkg-b", "--lane", "lsig2", "--holder", "s2",
+                    "--ttl", "600",
+                ],
+                &[],
+            ),
+            "lease lsig2",
+        );
+        fs::write(root.join("pkg-b/index.ts"), "export const signed = 2;\n").unwrap();
+        let s2_commit: serde_json::Value = serde_json::from_str(&assert_ok(
+            &run_arks(
+                &root,
+                &["lane", "commit", "lsig2", "-m", "feat: signed 2", "--json"],
+                &[],
+            ),
+            "signed lane commit 2",
+        ))
+        .unwrap();
+        let s2_oid = s2_commit["commit_oid"].as_str().unwrap();
+        let sq_sw: serde_json::Value = serde_json::from_str(&assert_ok(
+            &run_arks(
+                &root,
+                &[
+                    "swarm",
+                    "integrate",
+                    s2_oid,
+                    "--onto",
+                    "main",
+                    "--squash",
+                    "--json",
+                ],
+                &[],
+            ),
+            "signed swarm integrate --squash",
+        ))
+        .unwrap();
+        let sq_oid = sq_sw["integrated_commit_oid"].as_str().unwrap();
+        let raw_sq = assert_ok(
+            &run_git(&root, &["cat-file", "-p", sq_oid]),
+            "cat-file squash integrated",
+        );
+        assert!(
+            raw_sq.contains("gpgsig -----BEGIN SSH SIGNATURE-----"),
+            "expected gpgsig on swarm integrate --squash commit:\n{raw_sq}"
+        );
+    }
+}
