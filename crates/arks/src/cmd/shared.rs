@@ -853,39 +853,73 @@ fn resolve_upstream(repo: &Repository, branch: &str) -> CliResult<Oid> {
 }
 
 /// Approximate packed object count per Git `packfile.c:repo_approximate_object_count`:
-/// sums `fanout[255]` (`num_objects`) across all pack `.idx` headers in O(num_packs).
+/// sums `fanout[255]` (`num_objects`) across all pack `.idx` headers in O(num_packs),
+/// following `objects/info/alternates` for `--shared` clones.
 pub(crate) fn approximate_packed_object_count(repo: &Repository) -> u64 {
+    let mut visited = std::collections::HashSet::new();
+    approximate_packed_in_dir(repo.store().objects_dir(), 0, &mut visited)
+}
+
+fn approximate_packed_in_dir(
+    objects_dir: &Path,
+    depth: usize,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+) -> u64 {
     use std::io::Read as _;
-    let pack_dir = repo.store().objects_dir().join("pack");
-    let Ok(rd) = fs::read_dir(&pack_dir) else {
+    if depth > 5 {
         return 0;
-    };
+    }
+    let canon = fs::canonicalize(objects_dir).unwrap_or_else(|_| objects_dir.to_path_buf());
+    if !visited.insert(canon) {
+        return 0;
+    }
     let mut total: u64 = 0;
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("idx") {
-            continue;
+    let pack_dir = objects_dir.join("pack");
+    if let Ok(rd) = fs::read_dir(&pack_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("idx") {
+                continue;
+            }
+            let Ok(mut f) = fs::File::open(&path) else {
+                continue;
+            };
+            let mut hdr = [0u8; 1032];
+            let mut read_n = 0usize;
+            while read_n < hdr.len() {
+                match f.read(&mut hdr[read_n..]) {
+                    Ok(0) => break,
+                    Ok(n) => read_n += n,
+                    Err(_) => break,
+                }
+            }
+            let count = if read_n >= 1032 && hdr[0..4] == [0xff, b't', b'O', b'c'] {
+                u32::from_be_bytes([hdr[1028], hdr[1029], hdr[1030], hdr[1031]]) as u64
+            } else if read_n >= 1024 {
+                u32::from_be_bytes([hdr[1020], hdr[1021], hdr[1022], hdr[1023]]) as u64
+            } else {
+                0
+            };
+            total = total.saturating_add(count);
         }
-        let Ok(mut f) = fs::File::open(&path) else {
-            continue;
-        };
-        let mut hdr = [0u8; 1032];
-        let mut read_n = 0usize;
-        while read_n < hdr.len() {
-            match f.read(&mut hdr[read_n..]) {
-                Ok(0) => break,
-                Ok(n) => read_n += n,
-                Err(_) => break,
+    }
+    if let Ok(alt_text) = fs::read_to_string(objects_dir.join("info/alternates")) {
+        for raw_line in alt_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let alt_path = Path::new(line);
+            let resolved = if alt_path.is_absolute() {
+                alt_path.to_path_buf()
+            } else {
+                objects_dir.join(alt_path)
+            };
+            if resolved.is_dir() {
+                total =
+                    total.saturating_add(approximate_packed_in_dir(&resolved, depth + 1, visited));
             }
         }
-        let count = if read_n >= 1032 && hdr[0..4] == [0xff, b't', b'O', b'c'] {
-            u32::from_be_bytes([hdr[1028], hdr[1029], hdr[1030], hdr[1031]]) as u64
-        } else if read_n >= 1024 {
-            u32::from_be_bytes([hdr[1020], hdr[1021], hdr[1022], hdr[1023]]) as u64
-        } else {
-            0
-        };
-        total = total.saturating_add(count);
     }
     total
 }
@@ -1104,6 +1138,14 @@ pub(crate) fn index_contains_path(entries: &[arks_index::IndexEntry], path: &str
         .is_ok()
 }
 
+/// Binary-search whether sorted `entries` contains a `160000` gitlink entry at `path`.
+#[inline]
+pub(crate) fn index_entry_is_gitlink(entries: &[arks_index::IndexEntry], path: &str) -> bool {
+    entries
+        .binary_search_by(|e| e.path.as_bytes().cmp(path.as_bytes()))
+        .is_ok_and(|idx| entries[idx].mode == 0o160000)
+}
+
 /// Binary-search whether sorted `entries` contains any entry strictly under directory `dir/`.
 #[inline]
 pub(crate) fn index_has_tracked_under_dir(entries: &[arks_index::IndexEntry], dir: &str) -> bool {
@@ -1191,6 +1233,11 @@ fn collect_untracked_sorted_rec(
         rel_buf.push_str(&name_str);
         let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
         if is_dir {
+            let is_gitlink = index_entry_is_gitlink(entries, rel_buf.as_str());
+            if is_gitlink {
+                rel_buf.truncate(base_len);
+                continue;
+            }
             let child_entries = index_slice_under_dir(entries, rel_buf.as_str());
             let is_indexed = index_contains_path(entries, rel_buf.as_str());
             let mut ignored = false;
@@ -1202,13 +1249,17 @@ fn collect_untracked_sorted_rec(
             }
             if !ignored {
                 let child_dir = dir.join(&name);
-                collect_untracked_sorted_rec(
-                    &child_dir,
-                    rel_buf,
-                    child_entries,
-                    out,
-                    ignore.as_deref_mut(),
-                )?;
+                if !is_indexed && child_dir.join(".git").exists() {
+                    out.push(format!("{rel_buf}/"));
+                } else {
+                    collect_untracked_sorted_rec(
+                        &child_dir,
+                        rel_buf,
+                        child_entries,
+                        out,
+                        ignore.as_deref_mut(),
+                    )?;
+                }
             }
         } else {
             let is_indexed = index_contains_path(entries, rel_buf.as_str());

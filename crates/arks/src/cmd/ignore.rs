@@ -206,12 +206,38 @@ pub struct Ignore {
 impl Ignore {
     pub fn new(work: &Path) -> Self {
         let read = |p: &Path| fs::read_to_string(p).map(|t| parse(&t)).unwrap_or_default();
-        let git_dir = work.join(".git");
-        let info = if git_dir.is_dir() {
-            read(&git_dir.join("info").join("exclude"))
+        let dot_git = work.join(".git");
+        let git_dir = if dot_git.is_dir() {
+            Some(dot_git)
+        } else if dot_git.is_file() {
+            fs::read_to_string(&dot_git)
+                .ok()
+                .and_then(|t| {
+                    t.trim()
+                        .strip_prefix("gitdir:")
+                        .map(|s| s.trim().to_string())
+                })
+                .map(|raw| {
+                    let p = PathBuf::from(raw);
+                    if p.is_absolute() { p } else { work.join(p) }
+                })
         } else {
-            Vec::new()
+            None
         };
+        let common_dir = git_dir.as_deref().map(|gd| {
+            fs::read_to_string(gd.join("commondir"))
+                .ok()
+                .map(|c| {
+                    let p = PathBuf::from(c.trim());
+                    if p.is_absolute() { p } else { gd.join(p) }
+                })
+                .unwrap_or_else(|| gd.to_path_buf())
+        });
+        let info = common_dir
+            .as_deref()
+            .filter(|d| d.is_dir())
+            .map(|d| read(&d.join("info").join("exclude")))
+            .unwrap_or_default();
         let cfg = arks_config::ConfigSet::load_discovered(work);
         let global_path = cfg
             .get("core.excludesFile")

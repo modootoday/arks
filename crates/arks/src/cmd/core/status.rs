@@ -80,24 +80,26 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
             )));
         }
     };
-    let show_ignored = match p.last("ignored") {
-        None => false,
-        Some(None) => true,
+    let (show_ignored, ignored_matching) = match p.last("ignored") {
+        None => (false, false),
+        Some(None) => (true, false),
         Some(Some(v)) => match v.as_str() {
-            "traditional" | "matching" => true,
-            "no" => false,
+            "traditional" => (true, false),
+            "matching" => (true, true),
+            "no" => (false, false),
             other => {
                 return Err(CliError::fatal(format!("Invalid ignored mode '{other}'")));
             }
         },
     };
-    if let Some(Some(v)) = p.last("ignore-submodules")
-        && !matches!(v.as_str(), "none" | "untracked" | "dirty" | "all")
-    {
-        return Err(CliError::fatal(format!(
-            "bad --ignore-submodules argument: {v}"
-        )));
-    }
+    let ignore_submodules = match p.last("ignore-submodules") {
+        None => None,
+        Some(None) => Some(crate::cmd::submodule_state::IgnoreSubmodules::All),
+        Some(Some(v)) => Some(
+            crate::cmd::submodule_state::IgnoreSubmodules::parse(&v)
+                .ok_or_else(|| CliError::fatal(format!("bad --ignore-submodules argument: {v}")))?,
+        ),
+    };
     let porcelain_v2 = format == Fmt::V2;
     let porcelain_v1 = format == Fmt::V1 || porcelain_v2;
     let porcelain = format == Fmt::Short || porcelain_v1;
@@ -128,7 +130,7 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
         ));
     }
     let index_locks_before = arks_index::index_lock_creations();
-    use crate::cmd::status_report::{Untracked, collect, write_long};
+    use crate::cmd::status_report::{Untracked, collect_with_options, write_long};
     use std::io::Write as _;
     let mode = if untracked_no {
         Untracked::No
@@ -137,9 +139,9 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
     } else {
         Untracked::Normal
     };
-    let mut d = collect(&repo, mode)?;
+    let mut d = collect_with_options(&repo, mode, ignore_submodules)?;
     if show_ignored && mode != Untracked::No {
-        d.ignored = crate::cmd::status_report::collect_ignored(&repo)?;
+        d.ignored = crate::cmd::status_report::collect_ignored(&repo, ignored_matching)?;
     }
     // Pathspecs limit every section (git-status `[<pathspec>...]`).
     let specs: Vec<String> = {
@@ -160,8 +162,11 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
                     || s.starts_with(&format!("{p}/"))
             })
         };
-        d.staged.retain(|k, _| hit(k));
+        d.staged
+            .retain(|k, _| hit(k) || d.staged_renames.get(k).is_some_and(|(old, _)| hit(old)));
+        d.staged_renames.retain(|k, (old, _)| hit(k) || hit(old));
         d.unstaged.retain(|k, _| hit(k));
+        d.submodule_states.retain(|k, _| hit(k));
         d.ignored.retain(|k| hit(k));
         // A collapsed untracked directory shown through a deeper pathspec is
         // listed at the pathspec instead.
@@ -192,10 +197,10 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
     };
     let mut out: Vec<u8> = Vec::new();
     if porcelain_v2 {
-        write_porcelain_v2(&mut out, &repo, &d, show_branch, stash_entries)?;
+        write_porcelain_v2(&mut out, &repo, &d, show_branch, stash_entries, nul)?;
     } else if porcelain {
         // v1 porcelain: optional `## branch` then XY PATH (git-status §Short Format):
-        // X = index vs HEAD (A/M/D), Y = worktree vs index (M/D), sorted by path,
+        // X = index vs HEAD (A/M/D/R), Y = worktree vs index (M/D), sorted by path,
         // untracked (`??`) last.
         if show_branch {
             match (&d.branch, d.initial) {
@@ -221,7 +226,17 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
             }
         };
         for (p, (x, y)) in &tracked {
-            writeln!(out, "{x}{y} {}", show(p))?;
+            if *x == 'R'
+                && let Some((old, _)) = d.staged_renames.get(*p)
+            {
+                if nul {
+                    writeln!(out, "{x}{y} {}\0{}", show(p), show(old))?;
+                } else {
+                    writeln!(out, "{x}{y} {} -> {}", show(old), show(p))?;
+                }
+            } else {
+                writeln!(out, "{x}{y} {}", show(p))?;
+            }
         }
         for p in &d.untracked {
             writeln!(out, "?? {}", show(p))?;
@@ -377,6 +392,7 @@ fn write_porcelain_v2(
     d: &crate::cmd::status_report::StatusData,
     show_branch: bool,
     stash_entries: usize,
+    nul: bool,
 ) -> CliResult<()> {
     let zero = "0".repeat(repo.oid_kind().hex_len());
     if show_branch {
@@ -494,8 +510,13 @@ fn write_porcelain_v2(
             continue;
         }
         if let Some((x, y)) = tracked.get(&p) {
-            let (mh, hh) = head
+            let head_key = d
+                .staged_renames
                 .get(&p)
+                .map(|(old, _)| old.as_str())
+                .unwrap_or(p.as_str());
+            let (mh, hh) = head
+                .get(head_key)
                 .map_or((0, zero.clone()), |(m, o)| (*m, o.to_hex()));
             let (mi, hi) = index
                 .get(&p)
@@ -503,20 +524,43 @@ fn write_porcelain_v2(
             let mw = match y {
                 'D' => 0,
                 '.' => mi,
-                _ => fs::symlink_metadata(work.join(&p))
-                    .map(|m| {
-                        if m.file_type().is_symlink() {
-                            0o120000
-                        } else {
-                            file_mode(&m)
+                _ => {
+                    let meta = fs::symlink_metadata(work.join(&p));
+                    match meta {
+                        Ok(m) if mi == 0o160000 && m.file_type().is_dir() => 0o160000,
+                        Ok(m) => {
+                            if m.file_type().is_symlink() {
+                                0o120000
+                            } else {
+                                file_mode(&m)
+                            }
                         }
-                    })
-                    .unwrap_or(mi),
+                        Err(_) => mi,
+                    }
+                }
             };
-            writeln!(
-                out,
-                "1 {x}{y} N... {mh:06o} {mi:06o} {mw:06o} {hh} {hi} {p}"
-            )?;
+            let sub_field = if mi == 0o160000 || mh == 0o160000 {
+                d.submodule_states
+                    .get(&p)
+                    .map(|st| st.porcelain_v2_field())
+                    .unwrap_or_else(|| "S...".to_string())
+            } else {
+                "N...".to_string()
+            };
+            if *x == 'R'
+                && let Some((old, score)) = d.staged_renames.get(&p)
+            {
+                let sep = if nul { '\0' } else { '\t' };
+                writeln!(
+                    out,
+                    "2 {x}{y} {sub_field} {mh:06o} {mi:06o} {mw:06o} {hh} {hi} R{score} {p}{sep}{old}"
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "1 {x}{y} {sub_field} {mh:06o} {mi:06o} {mw:06o} {hh} {hi} {p}"
+                )?;
+            }
         }
     }
     for p in &d.untracked {
