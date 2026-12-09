@@ -944,10 +944,22 @@ pub(crate) fn apply_clean_filter(
     rel: &str,
     payload: &[u8],
 ) -> CliResult<Option<Vec<u8>>> {
-    let Some(name) = attribute_filter_name(work, rel)? else {
-        return Ok(None);
-    };
     let repo = open_repo()?;
+    apply_clean_filter_for_repo(&repo, work, rel, payload)
+}
+
+/// Repo-aware clean filter execution using full gitattributes(5) + merged config precedence.
+pub(crate) fn apply_clean_filter_for_repo(
+    repo: &Repository,
+    work: &Path,
+    rel: &str,
+    payload: &[u8],
+) -> CliResult<Option<Vec<u8>>> {
+    let attrs = crate::cmd::attr::Attributes::load(work, repo.common_dir(), rel).for_path(rel);
+    let name = match attrs.get("filter") {
+        Some(crate::cmd::attr::AttrValue::Value(v)) if !v.is_empty() => v.as_str(),
+        _ => return Ok(None),
+    };
     if name == "lfs" {
         let store = arks_remote::lfs::LfsStore::open(repo.common_dir());
         let mut out = Vec::new();
@@ -955,35 +967,16 @@ pub(crate) fn apply_clean_filter(
             .map_err(|e| CliError::Msg(format!("filter.lfs.clean: {e}")))?;
         return Ok(Some(out));
     }
-    let cfg = fs::read_to_string(repo.git_dir().join("config")).unwrap_or_default();
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     let key = format!("filter.{name}.clean");
-    let Some(cmd) = config_value(&cfg, &key) else {
+    let Some(cmd) = cfg.get(&key) else {
         return Ok(None);
     };
-    let mut argv: Vec<String> = cmd.split_whitespace().map(|s| s.to_string()).collect();
-    if argv.is_empty() {
+    let expanded = cmd.trim().replace("%f", rel);
+    if expanded.is_empty() {
         return Ok(None);
     }
-    for a in &mut argv {
-        *a = a.replace("%f", rel);
-    }
-    let mut child = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(work)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-        .map_err(|e| CliError::Msg(format!("filter.{name}.clean: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin
-            .write_all(payload)
-            .map_err(|e| CliError::Msg(format!("filter clean stdin: {e}")))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| CliError::Msg(format!("filter clean: {e}")))?;
+    let out = run_clean_filter_command(work, name, &expanded, payload)?;
     if !out.status.success() {
         return Err(CliError::Msg(format!(
             "filter.{name}.clean exited {}",
@@ -993,68 +986,171 @@ pub(crate) fn apply_clean_filter(
     Ok(Some(out.stdout))
 }
 
-fn attribute_filter_name(work: &Path, rel: &str) -> CliResult<Option<String>> {
-    let attr = work.join(".gitattributes");
-    if !attr.is_file() {
-        return Ok(None);
-    }
-    let text = fs::read_to_string(&attr)?;
-    let file = Path::new(rel)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+fn run_clean_filter_command(
+    work: &Path,
+    name: &str,
+    expanded: &str,
+    payload: &[u8],
+) -> CliResult<std::process::Output> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let spawn_with = |mut cmd: Command| -> Result<std::process::Output, std::io::Error> {
+        cmd.current_dir(work)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(payload)?;
         }
-        let mut parts = line.split_whitespace();
-        let pattern = parts.next().unwrap_or("");
-        let matches = pattern == "*"
-            || pattern == rel
-            || pattern == file
-            || (pattern.starts_with("*.") && file.ends_with(&pattern[1..]));
-        if !matches {
-            continue;
-        }
-        for attr in parts {
-            if let Some(name) = attr.strip_prefix("filter=") {
-                return Ok(Some(name.to_string()));
+        child.wait_with_output()
+    };
+
+    #[cfg(unix)]
+    let out = {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(expanded);
+        spawn_with(cmd)
+    };
+    #[cfg(not(unix))]
+    let out = {
+        let has_shell_meta = expanded.contains(['|', '&', ';', '>', '<', '$', '`', '"', '\'']);
+        let argv: Vec<&str> = expanded.split_whitespace().collect();
+        if !has_shell_meta && !argv.is_empty() {
+            let mut cmd = Command::new(argv[0]);
+            cmd.args(&argv[1..]);
+            match spawn_with(cmd) {
+                Ok(o) => Ok(o),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let mut sh = Command::new("sh");
+                    sh.arg("-c").arg(expanded);
+                    spawn_with(sh).or_else(|_| {
+                        let mut c = Command::new("cmd");
+                        c.arg("/C").arg(expanded);
+                        spawn_with(c)
+                    })
+                }
+                Err(e) => Err(e),
             }
+        } else {
+            let mut sh = Command::new("sh");
+            sh.arg("-c").arg(expanded);
+            spawn_with(sh).or_else(|_| {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(expanded);
+                spawn_with(c)
+            })
         }
-    }
-    Ok(None)
+    };
+    out.map_err(|e| CliError::Msg(format!("filter.{name}.clean: {e}")))
 }
 
-fn config_value(text: &str, key: &str) -> Option<String> {
-    let key = key.to_ascii_lowercase();
-    let mut section = String::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if line.starts_with('[') {
-            section = line
-                .trim_matches(|c| c == '[' || c == ']')
-                .to_ascii_lowercase()
-                .replace('"', "");
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let full = if section.contains(' ') {
-            let mut bits = section.split_whitespace();
-            let head = bits.next().unwrap_or("");
-            let name = bits.next().unwrap_or("");
-            format!("{head}.{name}.{}", k.trim().to_ascii_lowercase())
-        } else {
-            format!("{section}.{}", k.trim().to_ascii_lowercase())
-        };
-        if full == key {
-            return Some(v.trim().trim_matches('"').to_string());
-        }
+fn decode_utf16_bytes(bytes: &[u8], big_endian: bool, rel: &str, enc: &str) -> CliResult<Vec<u8>> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(CliError::Msg(format!(
+            "working-tree-encoding `{enc}` for `{rel}` has odd byte length"
+        )));
     }
-    None
+    let units: Vec<u16> = (0..bytes.len())
+        .step_by(2)
+        .map(|i| {
+            if big_endian {
+                u16::from_be_bytes([bytes[i], bytes[i + 1]])
+            } else {
+                u16::from_le_bytes([bytes[i], bytes[i + 1]])
+            }
+        })
+        .collect();
+    let s = String::from_utf16(&units).map_err(|_| {
+        CliError::Msg(format!(
+            "invalid {enc} sequence in `{rel}` for working-tree-encoding"
+        ))
+    })?;
+    Ok(s.strip_prefix('\u{feff}').unwrap_or(&s).as_bytes().to_vec())
+}
+
+fn collapse_ident_keywords(data: &[u8]) -> Vec<u8> {
+    if crate::cmd::attr::is_binary_bytes(data) || !data.windows(4).any(|w| w == b"$Id:") {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0usize;
+    while i < data.len() {
+        if data[i..].starts_with(b"$Id:")
+            && let Some(rel_end) = data[i + 4..].iter().position(|&b| b == b'$' || b == b'\n')
+        {
+            let inner = &data[i + 4..i + 4 + rel_end];
+            if data[i + 4 + rel_end] == b'$'
+                && let Ok(s) = std::str::from_utf8(inner)
+            {
+                let trimmed = s.trim();
+                if (trimmed.len() == 40 || trimmed.len() == 64)
+                    && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    out.extend_from_slice(b"$Id$");
+                    i += 4 + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Normalize working-tree bytes to canonical Git object bytes on checkin:
+/// `filter.<name>.clean` (incl. `filter.lfs`) -> `working-tree-encoding` ->
+/// `.gitattributes` / `core.autocrlf` EOL normalization -> `ident`.
+pub(crate) fn normalize_checkin_bytes(
+    repo: &Repository,
+    work: &Path,
+    rel: &str,
+    entry_oid: Option<&Oid>,
+    raw: &[u8],
+) -> CliResult<Vec<u8>> {
+    let attrs = crate::cmd::attr::Attributes::load(work, repo.common_dir(), rel).for_path(rel);
+    let is_lfs = matches!(
+        attrs.get("filter"),
+        Some(crate::cmd::attr::AttrValue::Value(v)) if v == "lfs"
+    );
+    let mut bytes = if let Some(filtered) = apply_clean_filter_for_repo(repo, work, rel, raw)? {
+        filtered
+    } else {
+        raw.to_vec()
+    };
+    if is_lfs {
+        return Ok(bytes);
+    }
+    if let Some(crate::cmd::attr::AttrValue::Value(enc)) = attrs.get("working-tree-encoding") {
+        let lower = enc.trim().to_ascii_lowercase();
+        bytes = match lower.as_str() {
+            "utf-8" | "utf8" => bytes,
+            "utf-16le" | "utf16le" => decode_utf16_bytes(&bytes, false, rel, enc)?,
+            "utf-16be" | "utf16be" => decode_utf16_bytes(&bytes, true, rel, enc)?,
+            "utf-16" | "utf16" => {
+                if bytes.starts_with(&[0xFE, 0xFF]) {
+                    decode_utf16_bytes(&bytes[2..], true, rel, enc)?
+                } else if bytes.starts_with(&[0xFF, 0xFE]) {
+                    decode_utf16_bytes(&bytes[2..], false, rel, enc)?
+                } else {
+                    decode_utf16_bytes(&bytes, false, rel, enc)?
+                }
+            }
+            _ => {
+                return Err(CliError::Msg(format!(
+                    "unsupported working-tree-encoding `{enc}` for `{rel}`"
+                )));
+            }
+        };
+    }
+    let eol = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let mut bytes = eol
+        .normalize_checkin_for_entry(repo, work, rel, entry_oid, &bytes)
+        .into_owned();
+    if matches!(attrs.get("ident"), Some(crate::cmd::attr::AttrValue::Set)) {
+        bytes = collapse_ident_keywords(&bytes);
+    }
+    Ok(bytes)
 }
