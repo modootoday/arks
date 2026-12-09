@@ -5,7 +5,7 @@
 //! - `arks sandbox write <id> <path> --content <text> [--json]`
 //! - `arks sandbox commit <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]`
 //! - `arks sandbox eval <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--log <file>] [--json] -- <cmd...>`
-//! - `arks sandbox promote <id> [--onto <branch>] [--actor <id>] [--json]`
+//! - `arks sandbox promote <id> [--onto <branch> | --detach] [--actor <id>] [--json]`
 //! - `arks sandbox discard <id> [--all] [--json]`
 //! - `arks sandbox list [--json]`
 //!
@@ -23,12 +23,13 @@ use arks_kinetic::{
     MAX_ATTESTATION_LOG_BYTES, ProvenanceHeader, RefState, ShareCacheConfig, SparseProfile,
     Visibility, WorkspaceRecord, WorkspaceTier, WorkspaceView, apply_overlay_to_tree,
     atomic::now_ms, atomic::sha256_hex, bind_shared_cache, bind_worktree_ignored_overlay,
-    format_bounded_output_bytes, list_attestations, list_workspace_records,
-    load_workspace_overlay_paths, load_workspace_record, load_workspace_share_cache,
-    materialize_sparse_cone, record_attestation_with_log, remove_workspace_record,
-    save_workspace_overlay_paths, save_workspace_record, save_workspace_share_cache,
-    shared_cache_root_for_repo, spawn_in_memory_workspace, unlink_overlay_links,
-    validate_share_cache_rel_path, verify_attestation_chain, workspaces_dir,
+    collect_managed_link_paths_for_worktree, format_bounded_output_bytes, list_attestations,
+    list_workspace_records, load_workspace_overlay_paths, load_workspace_record,
+    load_workspace_share_cache, materialize_sparse_cone, record_attestation_with_log,
+    register_managed_info_excludes, remove_workspace_record, save_workspace_overlay_paths,
+    save_workspace_record, save_workspace_share_cache, shared_cache_root_for_repo,
+    spawn_in_memory_workspace, unlink_overlay_links, validate_share_cache_rel_path,
+    verify_attestation_chain, workspaces_dir,
 };
 use arks_object::{Commit, ObjectKind, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
@@ -73,9 +74,13 @@ Subcommands:
   write   <id> <path> --content <text> [--json]
   commit  <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]
   eval    <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--log <file>] [--json] -- <cmd...>
-  promote <id> [--onto <branch>] [--actor <id>] [--json]
+  promote <id> [--onto <branch> | --detach] [--actor <id>] [--json]
   discard (<id> | --all) [--json]       (alias: rm)
-  list    [--json]                      (alias: ls)";
+  list    [--json]                      (alias: ls)
+
+Cache & overlay options:
+  --share-cache[=<paths>]    Bind persistent shared cache dirs (seeded on first bind from main checkout; excluded from commits)
+  --overlay-ignored <paths>  Symlink ignored dependency dirs from main checkout (real or symlinked source dirs; excluded from commits)";
 
 struct EphemeralDir {
     path: PathBuf,
@@ -424,6 +429,7 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
                     Ok(bound) => {
                         save_workspace_share_cache(kstore.common_dir(), &id, &bound, cache_root)
                             .map_err(|e| CliError::Msg(e.to_string()))?;
+                        let _ = register_managed_info_excludes(kstore.common_dir(), &bound);
                         bound_sc = bound;
                     }
                     Err(e) => {
@@ -442,6 +448,7 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
                     Ok(bound) => {
                         save_workspace_overlay_paths(kstore.common_dir(), &id, &bound)
                             .map_err(|e| CliError::Msg(e.to_string()))?;
+                        let _ = register_managed_info_excludes(kstore.common_dir(), &bound);
                         bound_ov = bound;
                     }
                     Err(e) => {
@@ -754,7 +761,7 @@ fn cmd_sandbox_commit(args: &[String]) -> CliResult<()> {
         mem.overlay.clear();
         (oid, env.change_uid.to_base32())
     } else if let Some(ref root) = rec.root_path {
-        let new_tree = write_dir_to_tree(&mut repo, Path::new(root), Some(&parent_oid))?;
+        let new_tree = write_dir_to_tree(&mut repo, Path::new(root), Some(&parent_oid), Some(id))?;
         let uid = ChangeUid::generate();
         let formatted_msg = if msg.ends_with('\n') {
             msg
@@ -1162,12 +1169,19 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
 }
 
 fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!(
+            "Usage: arks sandbox promote <id> [--onto <branch> | --detach] [--actor <id>] [--json]"
+        );
+        return Ok(());
+    }
     colocated::preflight_mutation("sandbox promote")?;
 
-    let id = args
-        .first()
-        .ok_or_else(|| CliError::Usage("`arks sandbox promote <id> [--onto <branch>]`".into()))?;
+    let id = args.first().ok_or_else(|| {
+        CliError::Usage("`arks sandbox promote <id> [--onto <branch> | --detach]`".into())
+    })?;
     let mut onto_branch: Option<String> = None;
+    let mut detach = false;
     let mut actor_arg: Option<String> = None;
     let mut json_out = false;
 
@@ -1177,6 +1191,14 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
             "--onto" if i + 1 < args.len() => {
                 onto_branch = Some(args[i + 1].clone());
                 i += 2;
+            }
+            s if s.starts_with("--onto=") => {
+                onto_branch = Some(s["--onto=".len()..].to_string());
+                i += 1;
+            }
+            "--detach" => {
+                detach = true;
+                i += 1;
             }
             "--actor" if i + 1 < args.len() => {
                 actor_arg = Some(args[i + 1].clone());
@@ -1193,6 +1215,11 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
             }
         }
     }
+    if detach && onto_branch.is_some() {
+        return Err(CliError::Usage(
+            "`--onto` and `--detach` cannot be combined in `arks sandbox promote`".into(),
+        ));
+    }
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let cur_ws = colocated::workspace_id_for_repo(&repo);
@@ -1204,6 +1231,25 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
         .get_or_synth_envelope(&repo, &commit_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let change_uid = env.change_uid.to_base32();
+
+    let head_before_sym = colocated::current_symbolic_head(&repo);
+    let head_before_oid = repo.head_oid().ok().map(|o| o.to_hex());
+    let head_before_label = head_before_sym
+        .clone()
+        .or_else(|| head_before_oid.clone())
+        .unwrap_or_else(|| "unborn".to_string());
+    let policy_attach_head = work_tree(&repo)
+        .ok()
+        .and_then(|wt| arks_config::RepoPolicy::discover(&wt).ok().flatten())
+        .and_then(|p| p.trunk.attach_head);
+
+    let effective_onto: Option<String> = if let Some(ref br) = onto_branch {
+        Some(br.clone())
+    } else if detach || policy_attach_head == Some(false) {
+        None
+    } else {
+        head_before_sym.clone()
+    };
 
     kstore
         .pin_gc_keep_ref(&mut repo, &commit_oid)
@@ -1217,14 +1263,14 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
     let prev_wc = colocated::current_wc_oid_for_repo(&repo, &view);
     materialize_commit_to_worktree(&repo, &commit_oid, prev_wc.as_ref())?;
 
-    if let Some(ref br) = onto_branch {
+    if let Some(ref br) = effective_onto {
         let full_ref = if br.starts_with("refs/") {
             br.clone()
         } else {
             format!("refs/heads/{br}")
         };
-        let is_checked_out =
-            colocated::current_symbolic_head(&repo).as_deref() == Some(full_ref.as_str());
+        let is_checked_out = !detach
+            && colocated::current_symbolic_head(&repo).as_deref() == Some(full_ref.as_str());
         if is_checked_out {
             colocated::sync_colocated_head_and_index(&mut repo, &commit_oid, Some(&full_ref))?;
         } else {
@@ -1237,6 +1283,13 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
         colocated::sync_colocated_head_and_index(&mut repo, &commit_oid, None)?;
     }
     colocated::record_colocated_head_in_view(&repo, &mut view);
+    let head_after_sym = colocated::current_symbolic_head(&repo);
+    let head_after_oid = repo.head_oid().ok().map(|o| o.to_hex());
+    let head_after_label = head_after_sym
+        .clone()
+        .or_else(|| head_after_oid.clone())
+        .unwrap_or_else(|| "detached".to_string());
+    let head_detached = head_after_sym.is_none();
 
     view.visible_heads.insert(commit_oid.to_hex());
     view.workspaces.remove(id);
@@ -1276,14 +1329,23 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
                 "promoted_sandbox": id,
                 "commit_oid": commit_oid.to_hex(),
                 "change_uid": change_uid,
-                "onto": onto_branch,
+                "onto": effective_onto,
+                "head_before": head_before_label,
+                "head_after": head_after_label,
+                "head_before_oid": head_before_oid,
+                "head_after_oid": head_after_oid,
+                "detached": head_detached,
                 "op_id": op.op_id,
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else {
+        let head_desc = match head_after_sym.as_deref() {
+            Some(sym) => format!("attached to `{sym}`"),
+            None => format!("detached (from `{head_before_label}`)"),
+        };
         println!(
-            "Promoted sandbox `{id}` -> {} (k-{})",
+            "Promoted sandbox `{id}` -> {} (k-{}; HEAD {head_desc})",
             &commit_oid.to_hex()[..10],
             &change_uid[..8.min(change_uid.len())]
         );
@@ -1519,6 +1581,7 @@ fn write_dir_to_tree(
     repo: &mut Repository,
     root: &Path,
     base_commit: Option<&Oid>,
+    sandbox_id: Option<&str>,
 ) -> CliResult<Oid> {
     let base_flat = match base_commit {
         Some(bc) => {
@@ -1528,8 +1591,17 @@ fn write_dir_to_tree(
         }
         None => None,
     };
+    let managed_links =
+        collect_managed_link_paths_for_worktree(repo.common_dir(), root, sandbox_id);
     let mut flat = BTreeMap::new();
-    collect_dir_blobs(repo, root, "", base_flat.as_ref(), &mut flat)?;
+    collect_dir_blobs(
+        repo,
+        root,
+        "",
+        base_flat.as_ref(),
+        &managed_links,
+        &mut flat,
+    )?;
     let fmt = repo.object_format();
     arks_kinetic::write_flat_tree(repo, fmt, &flat).map_err(|e| CliError::Msg(e.to_string()))
 }
@@ -1539,6 +1611,7 @@ fn collect_dir_blobs(
     dir: &Path,
     prefix: &str,
     base_flat: Option<&BTreeMap<String, (TreeMode, Oid)>>,
+    managed_links: &BTreeSet<String>,
     out: &mut BTreeMap<String, (TreeMode, Oid)>,
 ) -> CliResult<()> {
     use arks_store::ObjectStore as _;
@@ -1559,6 +1632,9 @@ fn collect_dir_blobs(
         let meta = fs::symlink_metadata(&path)?;
         let ftype = meta.file_type();
         if ftype.is_symlink() {
+            if managed_links.contains(&rel) && base_flat.is_none_or(|bf| !bf.contains_key(&rel)) {
+                continue;
+            }
             let target = fs::read_link(&path)?;
             #[cfg(unix)]
             let bytes = {
@@ -1575,7 +1651,7 @@ fn collect_dir_blobs(
             if let Some(&(TreeMode::Gitlink, gitlink_oid)) = base_flat.and_then(|bf| bf.get(&rel)) {
                 out.insert(rel, (TreeMode::Gitlink, gitlink_oid));
             } else {
-                collect_dir_blobs(repo, &path, &rel, base_flat, out)?;
+                collect_dir_blobs(repo, &path, &rel, base_flat, managed_links, out)?;
             }
         } else if ftype.is_file() {
             let bytes = fs::read(&path)?;

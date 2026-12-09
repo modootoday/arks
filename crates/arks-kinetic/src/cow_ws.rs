@@ -1033,6 +1033,105 @@ pub fn load_workspace_overlay_paths(
     Ok(meta.overlay_paths)
 }
 
+/// Collect all arks-managed cache/overlay symlink relative paths bound in `work_tree`.
+pub fn collect_managed_link_paths_for_worktree(
+    common_dir: &Path,
+    work_tree: &Path,
+    workspace_id_hint: Option<&str>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut candidate_ids: BTreeSet<String> = BTreeSet::new();
+    if let Some(id) = workspace_id_hint
+        && validate_workspace_id(id).is_ok()
+    {
+        candidate_ids.insert(id.to_string());
+    }
+    // Check `<work_tree>/.git` pointer -> `.../worktrees/arks-<id>`
+    let dot_git = work_tree.join(".git");
+    if dot_git.is_file()
+        && let Ok(text) = fs::read_to_string(&dot_git)
+        && let Some(raw) = text.trim().strip_prefix("gitdir:")
+    {
+        let p = Path::new(raw.trim());
+        if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+            let ws_id = fname.strip_prefix("arks-").unwrap_or(fname);
+            if validate_workspace_id(ws_id).is_ok() {
+                candidate_ids.insert(ws_id.to_string());
+            }
+        }
+    }
+    // Also match saved WorkspaceRecord whose root_path matches `work_tree`.
+    let canon_wt = fs::canonicalize(work_tree).ok();
+    if let Ok(records) = list_workspace_records(common_dir) {
+        for rec in records {
+            if let Some(ref rp) = rec.root_path {
+                let p = Path::new(rp);
+                let matches = p == work_tree
+                    || canon_wt
+                        .as_ref()
+                        .zip(fs::canonicalize(p).ok())
+                        .is_some_and(|(a, b)| *a == b);
+                if matches {
+                    candidate_ids.insert(rec.workspace_id);
+                }
+            }
+        }
+    }
+    for id in candidate_ids {
+        if let Ok(Some(sc)) = load_workspace_share_cache(common_dir, &id) {
+            out.extend(sc.shared_cache_paths);
+        }
+        if let Ok(ov) = load_workspace_overlay_paths(common_dir, &id) {
+            out.extend(ov);
+        }
+    }
+    out
+}
+
+/// Idempotently add root-anchored exclude entries (`/<rel>`) for arks-managed
+/// cache/overlay symlinks to `<common_dir>/info/exclude` so stock `git status`
+/// and `git add -A` inside CoW workspaces/sandboxes ignore bound symlinks.
+pub fn register_managed_info_excludes(
+    common_dir: &Path,
+    rel_paths: &[String],
+) -> Result<(), KineticError> {
+    if rel_paths.is_empty() {
+        return Ok(());
+    }
+    let info_dir = common_dir.join("info");
+    fs::create_dir_all(&info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+    let orig = if exclude_path.is_file() {
+        fs::read_to_string(&exclude_path)?
+    } else {
+        String::new()
+    };
+    let existing: BTreeSet<&str> = orig.lines().map(str::trim).collect();
+    let mut additions = Vec::new();
+    for raw in rel_paths {
+        let norm = validate_share_cache_rel_path(raw)?;
+        let anchored = format!("/{norm}");
+        if !existing.contains(anchored.as_str()) && !existing.contains(norm.as_str()) {
+            additions.push(anchored);
+        }
+    }
+    if additions.is_empty() {
+        return Ok(());
+    }
+    let mut updated = orig;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    if !updated.contains("# arks-managed-cache-excludes") {
+        updated.push_str("# arks-managed-cache-excludes\n");
+    }
+    for line in additions {
+        updated.push_str(&line);
+        updated.push('\n');
+    }
+    write_atomic_nosync(&exclude_path, updated.as_bytes())
+}
+
 /// Safely unlink any directory symlinks at `rel_paths` inside `ws_root` without modifying the
 /// symlink target directories.
 pub fn unlink_overlay_links(ws_root: &Path, rel_paths: &[String]) {
@@ -1397,7 +1496,7 @@ pub fn bind_shared_cache(
             .iter()
             .fold(cache_root.clone(), |p, s| p.join(s))
             .join(leaf);
-        if let Ok(meta) = fs::symlink_metadata(&backing) {
+        let backing_existed = if let Ok(meta) = fs::symlink_metadata(&backing) {
             if meta.file_type().is_symlink() {
                 return Err(KineticError::InvalidOp(format!(
                     "pre-existing symlink rejected in shared cache backing `{}`",
@@ -1410,9 +1509,11 @@ pub fn bind_shared_cache(
                     backing.display()
                 )));
             }
+            true
         } else {
-            fs::create_dir(&backing)?;
-        }
+            fs::create_dir_all(&backing)?;
+            false
+        };
 
         let canon_backing = fs::canonicalize(&backing)?;
         if !canon_backing.starts_with(&canon_cache_root) || canon_backing == canon_cache_root {
@@ -1423,7 +1524,25 @@ pub fn bind_shared_cache(
             )));
         }
 
-        create_dir_symlink_checked(&canon_backing, &ws_target, &canon_cache_root)?;
+        // Seed an empty shared cache entry on first bind from the primary worktree's
+        // existing ignored directory (if present and non-empty).
+        let cache_empty = fs::read_dir(&canon_backing)?.next().is_none();
+        if (!backing_existed || cache_empty)
+            && let Some(wt) = work_tree
+        {
+            let wt_src = rel.split('/').fold(wt.to_path_buf(), |p, s| p.join(s));
+            if let Ok(canon_src) = fs::canonicalize(&wt_src)
+                && canon_src.is_dir()
+                && canon_src != canon_backing
+                && fs::read_dir(&canon_src)?.next().is_some()
+            {
+                let _ = seed_cache_dir_from_worktree(&canon_src, &canon_backing, 0);
+            }
+        }
+
+        let link_target = relative_path_from(&canon_ws_parent, &canon_backing)
+            .unwrap_or_else(|| canon_backing.clone());
+        create_dir_symlink_checked(&link_target, &canon_backing, &ws_target, &canon_cache_root)?;
 
         bound.push(rel);
     }
@@ -1431,22 +1550,92 @@ pub fn bind_shared_cache(
     Ok(bound)
 }
 
+const MAX_CACHE_SEED_DEPTH: usize = 64;
+
+fn seed_cache_dir_from_worktree(
+    src_dir: &Path,
+    dst_dir: &Path,
+    depth: usize,
+) -> Result<(), KineticError> {
+    if depth >= MAX_CACHE_SEED_DEPTH {
+        return Ok(());
+    }
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(&name);
+        let meta = fs::symlink_metadata(&src_path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if !dst_path.exists() {
+                fs::create_dir_all(&dst_path)?;
+            }
+            seed_cache_dir_from_worktree(&src_path, &dst_path, depth + 1)?;
+        } else if ft.is_file() && !dst_path.exists() && fs::hard_link(&src_path, &dst_path).is_err()
+        {
+            let _ = fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn relative_path_from(base_dir: &Path, target: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    #[cfg(windows)]
+    let (base, tgt) = (
+        strip_verbatim_path(base_dir.to_path_buf()),
+        strip_verbatim_path(target.to_path_buf()),
+    );
+    #[cfg(not(windows))]
+    let (base, tgt) = (base_dir.to_path_buf(), target.to_path_buf());
+
+    let b_comps: Vec<Component<'_>> = base.components().collect();
+    let t_comps: Vec<Component<'_>> = tgt.components().collect();
+    // Require matching Prefix/RootDir (avoid mixing Windows drive letters).
+    if b_comps.first() != t_comps.first() {
+        return None;
+    }
+    let mut common = 0usize;
+    while common < b_comps.len() && common < t_comps.len() && b_comps[common] == t_comps[common] {
+        common += 1;
+    }
+    let mut rel = PathBuf::new();
+    for c in &b_comps[common..] {
+        if matches!(c, Component::Normal(_)) {
+            rel.push("..");
+        }
+    }
+    for c in &t_comps[common..] {
+        rel.push(c.as_os_str());
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push(".");
+    }
+    Some(rel)
+}
+
 fn create_dir_symlink_checked(
+    link_target: &Path,
     canon_target: &Path,
     link_path: &Path,
     allowed_root: &Path,
 ) -> Result<(), KineticError> {
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(canon_target, link_path)?;
+        std::os::unix::fs::symlink(link_target, link_path)?;
     }
     #[cfg(windows)]
     {
-        let clean_target = strip_verbatim_path(canon_target.to_path_buf());
+        let clean_target = strip_verbatim_path(link_target.to_path_buf());
         std::os::windows::fs::symlink_dir(&clean_target, link_path)?;
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = link_target;
         return Err(KineticError::InvalidOp(
             "directory overlay links are unsupported on this platform".into(),
         ));
@@ -1522,11 +1711,29 @@ pub fn bind_worktree_ignored_overlay(
         let segs: Vec<&str> = rel.split('/').collect();
         let mut src_cur = source_work_tree.to_path_buf();
         let mut missing_in_source = false;
-        for seg in &segs {
+        let mut saw_symlink = false;
+        for (idx, seg) in segs.iter().enumerate() {
             src_cur.push(seg);
             match fs::symlink_metadata(&src_cur) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    if meta.file_type().is_symlink() {
+                        saw_symlink = true;
+                        // Allow a symlinked directory source (e.g. `node_modules -> ../store/node_modules`)
+                        // as long as the resolved target is an existing directory distinct from worktree root.
+                        let Ok(resolved) = fs::canonicalize(&src_cur) else {
+                            missing_in_source = true;
+                            break;
+                        };
+                        if !resolved.is_dir() {
+                            return Err(KineticError::InvalidOp(format!(
+                                "ignored overlay source `{}` must resolve to a directory",
+                                src_cur.display()
+                            )));
+                        }
+                        if idx + 1 == segs.len() {
+                            break;
+                        }
+                    } else if !meta.file_type().is_dir() {
                         return Err(KineticError::InvalidOp(format!(
                             "ignored overlay source `{}` must be a real directory inside `{}`",
                             src_cur.display(),
@@ -1545,7 +1752,9 @@ pub fn bind_worktree_ignored_overlay(
             continue;
         }
         let canon_src_target = fs::canonicalize(&src_cur)?;
-        if !canon_src_target.starts_with(&canon_src_root) || canon_src_target == canon_src_root {
+        if canon_src_target == canon_src_root
+            || (!saw_symlink && !canon_src_target.starts_with(&canon_src_root))
+        {
             return Err(KineticError::InvalidOp(format!(
                 "ignored overlay source `{}` escaped worktree root `{}`",
                 canon_src_target.display(),
@@ -1590,7 +1799,14 @@ pub fn bind_worktree_ignored_overlay(
             }
         }
 
-        create_dir_symlink_checked(&canon_src_target, &ws_target, &canon_src_root)?;
+        let link_target = relative_path_from(&canon_ws_parent, &canon_src_target)
+            .unwrap_or_else(|| canon_src_target.clone());
+        let allowed_root = if saw_symlink {
+            &canon_src_target
+        } else {
+            &canon_src_root
+        };
+        create_dir_symlink_checked(&link_target, &canon_src_target, &ws_target, allowed_root)?;
         bound.push(rel);
     }
 

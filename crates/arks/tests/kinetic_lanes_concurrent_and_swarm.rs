@@ -4436,3 +4436,334 @@ fn issue_832_sandbox_fork_share_cache_overlay_and_eval_output_retention() {
             .contains("DEP_READY_832")
     );
 }
+
+#[test]
+fn issue_852_share_cache_excludes_symlinks_seeds_cache_and_protects_main_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _origin) = setup_repo_with_origin(&tmp);
+    fs::create_dir_all(root.join("pkg-a")).unwrap();
+    fs::write(root.join("a.txt"), "a\n").unwrap();
+    fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+    fs::write(root.join("pkg-a/index.ts"), "export const v = 1;\n").unwrap();
+    assert_ok(&run_git(&root, &["add", "-A"]), "add ignore and pkg");
+    assert_ok(
+        &run_git(&root, &["commit", "-m", "chore: setup"]),
+        "commit setup",
+    );
+    assert_ok(
+        &run_arks(&root, &["kinetic", "enable"], &[]),
+        "kinetic enable",
+    );
+
+    fs::create_dir_all(root.join("node_modules/dep")).unwrap();
+    fs::write(
+        root.join("node_modules/dep/index.js"),
+        "module.exports = 41;\n",
+    )
+    .unwrap();
+
+    // 1. `--cow --share-cache` seeds cache on first bind, passes eval, and never commits `120000` symlinks.
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "sandbox",
+                "fork",
+                "--count",
+                "1",
+                "--prefix",
+                "s",
+                "--cow",
+                "--share-cache",
+                "--json",
+            ],
+            &[],
+        ),
+        "sandbox fork --cow --share-cache",
+    );
+    #[cfg(windows)]
+    let (sh, sh_flag, check_dep) = ("cmd", "/C", "type node_modules\\dep\\index.js");
+    #[cfg(not(windows))]
+    let (sh, sh_flag, check_dep) = ("sh", "-c", "cat node_modules/dep/index.js");
+    let eval_out = assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "sandbox", "eval", "s-00", "--json", "--", sh, sh_flag, check_dep,
+            ],
+            &[],
+        ),
+        "sandbox eval finds seeded node_modules/dep/index.js",
+    );
+    let eval_json: serde_json::Value = serde_json::from_str(&eval_out).unwrap();
+    assert!(
+        eval_json["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("module.exports = 41;"),
+        "expected seeded dep output in eval: {eval_json}"
+    );
+
+    assert_ok(
+        &run_arks(
+            &root,
+            &["sandbox", "write", "s-00", "a.txt", "--content", "b\n"],
+            &[],
+        ),
+        "sandbox write",
+    );
+    assert_ok(
+        &run_arks(&root, &["sandbox", "commit", "s-00", "-m", "x"], &[]),
+        "sandbox commit",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["sandbox", "promote", "s-00", "--onto", "main"],
+            &[],
+        ),
+        "sandbox promote --onto main",
+    );
+
+    let main_tree = assert_ok(&run_git(&root, &["ls-tree", "main"]), "ls-tree main");
+    assert!(
+        !main_tree.contains("120000"),
+        "share-cache symlinks leaked into main tree:\n{main_tree}"
+    );
+    let nm_meta = fs::symlink_metadata(root.join("node_modules")).unwrap();
+    assert!(
+        nm_meta.file_type().is_dir() && !nm_meta.file_type().is_symlink(),
+        "main checkout node_modules must remain a real directory"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("node_modules/dep/index.js")).unwrap(),
+        "module.exports = 41;\n"
+    );
+
+    // Subsequent `--in-memory --share-cache` fork + eval must also succeed cleanly.
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "sandbox",
+                "fork",
+                "--count",
+                "1",
+                "--prefix",
+                "smem",
+                "--in-memory",
+                "--share-cache",
+                "--json",
+            ],
+            &[],
+        ),
+        "fork in-memory --share-cache",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "sandbox", "eval", "smem-00", "--json", "--", sh, sh_flag, check_dep,
+            ],
+            &[],
+        ),
+        "in-memory eval after cow promote succeeds",
+    );
+    assert_ok(
+        &run_arks(&root, &["sandbox", "discard", "smem-00"], &[]),
+        "discard smem-00",
+    );
+
+    // 2. `ws spawn --cow --share-cache` + `ARKS_LANE` stays clean in `git status` and never commits symlinks.
+    let ws1 = assert_ok(
+        &run_arks(
+            &root,
+            &["ws", "spawn", "w1", "--cow", "--share-cache", "--json"],
+            &[],
+        ),
+        "ws spawn w1 --cow --share-cache",
+    );
+    let ws1_json: serde_json::Value = serde_json::from_str(&ws1).unwrap();
+    let ws1_root = std::path::PathBuf::from(ws1_json["root_path"].as_str().unwrap());
+    let ws1_git_status = assert_ok(
+        &run_git(&ws1_root, &["status", "--porcelain"]),
+        "ws1 git status",
+    );
+    assert!(
+        !ws1_git_status.contains("node_modules") && !ws1_git_status.contains(".cargo"),
+        "expected share-cache symlinks excluded from stock git status:\n{ws1_git_status}"
+    );
+    assert_ok(
+        &run_arks(&ws1_root, &["lane", "create", "lw"], &[("ARKS_LANE", "lw")]),
+        "lane create lw in w1",
+    );
+    fs::write(ws1_root.join("pkg-a/index.ts"), "export const v = 2;\n").unwrap();
+    assert_ok(
+        &run_arks(
+            &ws1_root,
+            &["lane", "commit", "lw", "-m", "lw commit"],
+            &[("ARKS_LANE", "lw")],
+        ),
+        "lane commit lw in w1",
+    );
+    let lw_tree = assert_ok(
+        &run_git(&root, &["ls-tree", "refs/arks/lanes/lw"]),
+        "ls-tree refs/arks/lanes/lw",
+    );
+    assert!(
+        !lw_tree.contains("120000"),
+        "share-cache symlinks leaked into lane lw:\n{lw_tree}"
+    );
+    assert_ok(&run_arks(&root, &["ws", "rm", "w1"], &[]), "ws rm w1");
+
+    // 3. Symlinked `node_modules` store in main checkout is accepted by `--overlay-ignored`.
+    let ext_store = tmp.path().join("store/node_modules/dep");
+    fs::create_dir_all(&ext_store).unwrap();
+    fs::write(ext_store.join("index.js"), "module.exports = 99;\n").unwrap();
+    fs::remove_dir_all(root.join("node_modules")).unwrap();
+    let link_target = tmp.path().join("store/node_modules");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&link_target, root.join("node_modules")).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(&link_target, root.join("node_modules")).unwrap();
+
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "sandbox",
+                "fork",
+                "--count",
+                "1",
+                "--prefix",
+                "sov",
+                "--cow",
+                "--overlay-ignored",
+                "node_modules",
+                "--json",
+            ],
+            &[],
+        ),
+        "sandbox fork --cow --overlay-ignored on symlinked store",
+    );
+    let sov_eval = assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "sandbox", "eval", "sov-00", "--json", "--", sh, sh_flag, check_dep,
+            ],
+            &[],
+        ),
+        "sandbox eval reads through symlinked overlay-ignored source",
+    );
+    assert!(sov_eval.contains("module.exports = 99;"), "{sov_eval}");
+    assert_ok(
+        &run_arks(&root, &["sandbox", "discard", "sov-00"], &[]),
+        "discard sov-00",
+    );
+}
+
+#[test]
+fn issue_855_sandbox_promote_keeps_attached_head_by_default_and_supports_detach() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _origin) = setup_repo_with_origin(&tmp);
+    fs::write(root.join("a.txt"), "a\n").unwrap();
+    assert_ok(&run_git(&root, &["add", "-A"]), "add a.txt");
+    assert_ok(&run_git(&root, &["commit", "-m", "init"]), "commit init");
+    assert_ok(
+        &run_arks(&root, &["kinetic", "enable"], &[]),
+        "kinetic enable",
+    );
+
+    assert_ok(
+        &run_arks(
+            &root,
+            &["sandbox", "fork", "--count", "1", "--prefix", "s", "--json"],
+            &[],
+        ),
+        "fork s-00",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["sandbox", "write", "s-00", "a.txt", "--content", "b\n"],
+            &[],
+        ),
+        "write s-00",
+    );
+    let commit_out = assert_ok(
+        &run_arks(
+            &root,
+            &["sandbox", "commit", "s-00", "-m", "x", "--json"],
+            &[],
+        ),
+        "commit s-00",
+    );
+    let commit_oid = serde_json::from_str::<serde_json::Value>(&commit_out).unwrap()["commit_oid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Default promote without `--onto` on an attached branch advances the current branch cleanly.
+    let promote_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["sandbox", "promote", "s-00", "--json"], &[]),
+        "promote without --onto",
+    ))
+    .unwrap();
+    assert_eq!(promote_json["detached"], false);
+    assert_eq!(promote_json["head_before"], "refs/heads/main");
+    assert_eq!(promote_json["head_after"], "refs/heads/main");
+    assert_eq!(
+        assert_ok(&run_git(&root, &["symbolic-ref", "HEAD"]), "HEAD attached").trim(),
+        "refs/heads/main"
+    );
+    assert_eq!(
+        assert_ok(&run_git(&root, &["rev-parse", "main"]), "main updated").trim(),
+        commit_oid
+    );
+
+    // Explicit `--detach` detaches HEAD without moving `main`.
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "sandbox", "fork", "--count", "1", "--prefix", "sd", "--json",
+            ],
+            &[],
+        ),
+        "fork sd-00",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["sandbox", "write", "sd-00", "a.txt", "--content", "c\n"],
+            &[],
+        ),
+        "write sd-00",
+    );
+    assert_ok(
+        &run_arks(&root, &["sandbox", "commit", "sd-00", "-m", "y"], &[]),
+        "commit sd-00",
+    );
+    let detach_json: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["sandbox", "promote", "sd-00", "--detach", "--json"],
+            &[],
+        ),
+        "promote --detach",
+    ))
+    .unwrap();
+    assert_eq!(detach_json["detached"], true);
+    assert_eq!(detach_json["head_before"], "refs/heads/main");
+    assert!(
+        !run_git(&root, &["symbolic-ref", "-q", "HEAD"])
+            .status
+            .success(),
+        "HEAD must be detached after --detach"
+    );
+    assert_eq!(
+        assert_ok(&run_git(&root, &["rev-parse", "main"]), "main unchanged").trim(),
+        commit_oid
+    );
+}
