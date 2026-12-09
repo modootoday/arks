@@ -233,8 +233,8 @@ pub use hunk::{
 pub use ops::{
     absorb_into_lanes, apply_lane, assign_all_unassigned, assign_file, assign_hunk,
     assign_hunk_spec, auto_attribute_unassigned, commit_lane, commit_lane_with_trailer,
-    create_lane, lane_status, list_lanes_filtered, repair_lanes, unapply_lane, unassign,
-    undo_lane_op,
+    create_lane, lane_status, list_lanes_filtered, preview_lane_commit_tree, repair_lanes,
+    unapply_lane, unassign, undo_lane_op,
 };
 pub use store::{
     LaneLockGuard, acquire_lane_lock, delete_lane, lane_manifest_path, list_lanes, load_lane,

@@ -18,14 +18,15 @@ use arks_kinetic::{
     acquire_lane_lock, advance_bookmarks_for_change_rewrite, apply_lane, assign_all_unassigned,
     assign_file, assign_hunk_spec, auto_attribute_unassigned, commit_lane_with_trailer,
     create_lane, is_kinetic_enabled, lane_ref_name, lane_status, list_lanes, list_lanes_filtered,
-    load_lane, load_lane_op_snapshot, repair_lanes, save_lane, save_lane_op_snapshot, unapply_lane,
-    unassign, validate_lane_name,
+    load_lane, load_lane_op_snapshot, preview_lane_commit_tree, repair_lanes, save_lane,
+    save_lane_op_snapshot, unapply_lane, unassign, validate_lane_name,
 };
 use arks_lease::IntentLeaseStore;
 use arks_object::Commit;
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 const LANE_HELP: &str = "\
@@ -41,7 +42,7 @@ Subcommands:
   unapply  <name> [--force] [--json]
   assign   [<path-or-hunk-spec>...] [--lane <name>] [--all-unassigned] [--json]
   unassign <path-or-hunk-spec>... [--lane <name>] [--json]
-  commit   [<name>] -m <msg> [--lane <name>] [--all] [--amend] [--json]
+  commit   [<name>] -m <msg> [--lane <name>] [--all] [--amend] [--no-verify|-n] [--json]
   absorb   [--lane <name>] [-n|--dry-run] [--json]
   repair   [<name>] [--lane <name>] [--json]
   push     <name> [--remote <name|url>] [--onto <branch>] [--force-with-lease] [--json]
@@ -793,7 +794,7 @@ fn cmd_lane_unassign(args: &[String]) -> CliResult<()> {
 fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
-            "Usage: arks lane commit [<name>] -m <msg> [--lane <name>] [--all] [--amend] [--json]"
+            "Usage: arks lane commit [<name>] -m <msg> [--lane <name>] [--all] [--amend] [--no-verify|-n] [--json]"
         );
         return Ok(());
     }
@@ -802,6 +803,7 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     let mut message: Option<String> = None;
     let mut include_all = false;
     let mut amend = false;
+    let mut no_verify = false;
     let mut json_out = false;
 
     let mut i = 0;
@@ -834,6 +836,10 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
                 amend = true;
                 i += 1;
             }
+            "--no-verify" | "-n" => {
+                no_verify = true;
+                i += 1;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -855,7 +861,8 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         .or_else(env_lane_name)
         .ok_or_else(|| {
             CliError::Usage(
-                "usage: arks lane commit <name> -m <msg> [--all] [--amend] [--json]".into(),
+                "usage: arks lane commit <name> -m <msg> [--all] [--amend] [--no-verify|-n] [--json]"
+                    .into(),
             )
         })?;
     validate_lane_arg(&lane_name)?;
@@ -886,7 +893,7 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         Oid::from_hex(&pre_lane.head_commit_oid).map_err(|e| CliError::Msg(e.to_string()))?;
 
     let can_amend_head = amend && pre_lane.head_commit_oid != pre_lane.base_commit_oid;
-    let effective_msg = match message {
+    let mut effective_msg = match message {
         Some(m) => m,
         None if can_amend_head => {
             let raw = repo.get_object(&old_head_oid)?;
@@ -900,12 +907,68 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         }
     };
 
-    if can_amend_head
+    let amend_msg_only = can_amend_head
         && pre_lane.owned_files.is_empty()
         && pre_lane.owned_hunks.is_empty()
-        && !include_all
+        && !include_all;
+    let hooks_disabled = !crate::cmd::hooks::hooks_enabled_in_config(&repo);
+    crate::cmd::policy::enforce_require_hooks_runtime(&wt, "lane commit", hooks_disabled)?;
+    let skip_hooks = no_verify || hooks_disabled;
+
+    let (preview_tree_oid, preview_paths) = if amend_msg_only {
+        let old_commit = Commit::decode(&repo.get_object(&old_head_oid)?.payload)?;
+        (old_commit.tree, Vec::new())
+    } else {
+        preview_lane_commit_tree(&mut repo, &wt, &lane_name, include_all)
+            .map_err(|e| CliError::Msg(e.to_string()))?
+    };
+    let lane_paths_joined = preview_paths.join("\n");
     {
-        return amend_lane_head_in_place(
+        let temp_idx =
+            crate::cmd::hooks::build_temp_index_for_tree(&repo, Some(&wt), &preview_tree_oid)?;
+        let hook_envs: Vec<(&str, OsString)> = vec![
+            ("GIT_INDEX_FILE", temp_idx.path().as_os_str().to_os_string()),
+            ("ARKS_LANE", OsString::from(&lane_name)),
+            ("ARKS_LANE_PATHS", OsString::from(&lane_paths_joined)),
+        ];
+        let hook_env_refs: Vec<(&str, &OsStr)> =
+            hook_envs.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+        crate::cmd::hooks::run_sync_hook_with_env(
+            &repo,
+            skip_hooks,
+            "pre-commit",
+            &[],
+            None,
+            &hook_env_refs,
+        )?;
+        let (prep_source, prep_sha) = if can_amend_head {
+            ("commit", Some(old_head_oid.to_hex()))
+        } else {
+            ("message", None)
+        };
+        crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
+            &repo,
+            skip_hooks,
+            &mut effective_msg,
+            prep_source,
+            prep_sha.as_deref(),
+            &hook_env_refs,
+        )?;
+        crate::cmd::hooks::run_commit_msg_hook_with_env(
+            &repo,
+            skip_hooks,
+            &mut effective_msg,
+            &hook_env_refs,
+        )?;
+    }
+
+    let post_envs = [
+        ("ARKS_LANE", OsStr::new(lane_name.as_str())),
+        ("ARKS_LANE_PATHS", OsStr::new(lane_paths_joined.as_str())),
+    ];
+
+    if amend_msg_only {
+        amend_lane_head_in_place(
             &mut repo,
             &kstore,
             pre_lane,
@@ -914,7 +977,9 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
             &actor,
             &ws_id,
             json_out,
-        );
+        )?;
+        crate::cmd::hooks::run_post_commit_hook_best_effort(&repo, skip_hooks, &post_envs);
+        return Ok(());
     }
 
     let sig = default_signature(&repo);
@@ -969,6 +1034,7 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
             &outcome.change_uid[..8.min(outcome.change_uid.len())]
         );
     }
+    crate::cmd::hooks::run_post_commit_hook_best_effort(&repo, skip_hooks, &post_envs);
     Ok(())
 }
 

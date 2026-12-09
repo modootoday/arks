@@ -1452,3 +1452,499 @@ fn issue_794_concurrent_four_lanes_commit_amend_and_repair() {
     .unwrap();
     assert_eq!(rep["repaired_lanes"].as_array().unwrap().len(), 4);
 }
+
+fn write_hook_script(hooks_dir: &Path, name: &str, body: &str) {
+    fs::create_dir_all(hooks_dir).unwrap();
+    let path = hooks_dir.join(name);
+    fs::write(&path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+}
+
+fn install_recording_hooks(hooks_dir: &Path) {
+    write_hook_script(
+        hooks_dir,
+        "pre-commit",
+        "#!/bin/sh\nset -e\ntest -n \"$GIT_INDEX_FILE\"\ntest -f \"$GIT_INDEX_FILE\"\nprintf 'pre-commit|%s|%s|%s\\n' \"$ARKS_LANE\" \"$ARKS_LANE_PATHS\" \"$ARKS_SWARM_ONTO\" >> \"$GIT_DIR/hook-log.txt\"\n",
+    );
+    write_hook_script(
+        hooks_dir,
+        "prepare-commit-msg",
+        "#!/bin/sh\nset -e\nprintf 'prepare-commit-msg|%s|%s|%s|%s\\n' \"$2\" \"$3\" \"$ARKS_LANE\" \"$ARKS_SWARM_ONTO\" >> \"$GIT_DIR/hook-log.txt\"\norig=$(cat \"$1\")\nprintf '[prep] %s\\n' \"$orig\" > \"$1\"\n",
+    );
+    write_hook_script(
+        hooks_dir,
+        "commit-msg",
+        "#!/bin/sh\nset -e\nprintf 'commit-msg|%s|%s\\n' \"$ARKS_LANE\" \"$ARKS_SWARM_ONTO\" >> \"$GIT_DIR/hook-log.txt\"\nprintf '\\nReviewed-by: hook\\n' >> \"$1\"\n",
+    );
+    write_hook_script(
+        hooks_dir,
+        "post-commit",
+        "#!/bin/sh\nset -e\nprintf 'post-commit|%s|%s|%s\\n' \"$ARKS_LANE\" \"$ARKS_LANE_PATHS\" \"$ARKS_SWARM_ONTO\" >> \"$GIT_DIR/hook-log.txt\"\n",
+    );
+}
+
+#[test]
+fn issue_795_lane_commit_runs_hooks_and_policy_blocks_bypass() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+    let hooks_dir = root.join(".husky/_");
+    install_recording_hooks(&hooks_dir);
+    assert_ok(
+        &run_arks(&root, &["config", "core.hooksPath", ".husky/_"], &[]),
+        "set core.hooksPath",
+    );
+
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "l1"], &[]),
+        "lane create",
+    );
+    fs::write(root.join("a.txt"), "hello hooks\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["lane", "assign", "a.txt", "--lane", "l1"], &[]),
+        "lane assign",
+    );
+
+    // 1. All 4 hooks execute with env + temp index and commit-msg edit persists.
+    let commit_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "l1", "-m", "feat: hook test", "--json"],
+            &[],
+        ),
+        "lane commit with hooks",
+    ))
+    .unwrap();
+    let c1 = commit_out["commit_oid"].as_str().unwrap().to_string();
+    let log_txt = fs::read_to_string(root.join(".git/hook-log.txt")).unwrap();
+    assert!(
+        log_txt.contains("pre-commit|l1|a.txt|"),
+        "missing pre-commit: {log_txt}"
+    );
+    assert!(
+        log_txt.contains("prepare-commit-msg|message||l1|"),
+        "missing prepare-commit-msg: {log_txt}"
+    );
+    assert!(
+        log_txt.contains("commit-msg|l1|"),
+        "missing commit-msg: {log_txt}"
+    );
+    assert!(
+        log_txt.contains("post-commit|l1|a.txt|"),
+        "missing post-commit: {log_txt}"
+    );
+    let body = assert_ok(
+        &run_git(&root, &["log", "-1", "--format=%B", &c1]),
+        "show commit body",
+    );
+    assert!(
+        body.contains("[prep] feat: hook test"),
+        "prepare-commit-msg edit lost: {body}"
+    );
+    assert!(
+        body.contains("Reviewed-by: hook"),
+        "commit-msg edit lost: {body}"
+    );
+
+    // 2. `--amend` with edited file runs hooks with `commit` + old sha in prepare-commit-msg.
+    fs::write(root.join(".git/hook-log.txt"), "").unwrap();
+    fs::write(root.join("a.txt"), "hello hooks 2\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["lane", "assign", "a.txt", "--lane", "l1"], &[]),
+        "lane assign amend",
+    );
+    let amend_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "commit",
+                "l1",
+                "--amend",
+                "-m",
+                "feat: amended",
+                "--json",
+            ],
+            &[],
+        ),
+        "lane amend with hooks",
+    ))
+    .unwrap();
+    let c2 = amend_out["commit_oid"].as_str().unwrap().to_string();
+    let amend_log = fs::read_to_string(root.join(".git/hook-log.txt")).unwrap();
+    assert!(
+        amend_log.contains(&format!("prepare-commit-msg|commit|{c1}|l1|")),
+        "missing amend prepare-commit-msg: {amend_log}"
+    );
+    assert!(
+        amend_log.contains("post-commit|l1|a.txt|"),
+        "missing amend post-commit: {amend_log}"
+    );
+
+    // 3. Message-only `--amend` also runs hooks.
+    fs::write(root.join(".git/hook-log.txt"), "").unwrap();
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "commit",
+                "l1",
+                "--amend",
+                "-m",
+                "feat: reworded",
+                "--json",
+            ],
+            &[],
+        ),
+        "lane amend message-only with hooks",
+    );
+    let reword_log = fs::read_to_string(root.join(".git/hook-log.txt")).unwrap();
+    assert!(
+        reword_log.contains(&format!("prepare-commit-msg|commit|{c2}|l1|")),
+        "missing reword prepare-commit-msg: {reword_log}"
+    );
+
+    // 4. Failing pre-commit aborts without moving lane ref.
+    let head_before = assert_ok(
+        &run_git(&root, &["rev-parse", "refs/arks/lanes/l1"]),
+        "lane ref before pre-commit fail",
+    );
+    fs::write(root.join("a.txt"), "blocked\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["lane", "assign", "a.txt", "--lane", "l1"], &[]),
+        "lane assign pre-commit fail",
+    );
+    write_hook_script(
+        &hooks_dir,
+        "pre-commit",
+        "#!/bin/sh\necho blocked pre-commit >&2\nexit 1\n",
+    );
+    let fail_pre = run_arks(&root, &["lane", "commit", "l1", "-m", "should fail"], &[]);
+    assert!(!fail_pre.status.success(), "expected pre-commit failure");
+    assert!(
+        String::from_utf8_lossy(&fail_pre.stderr).contains("blocked pre-commit"),
+        "expected hook stderr, got: {}",
+        String::from_utf8_lossy(&fail_pre.stderr)
+    );
+    let head_after = assert_ok(
+        &run_git(&root, &["rev-parse", "refs/arks/lanes/l1"]),
+        "lane ref after pre-commit fail",
+    );
+    assert_eq!(head_before.trim(), head_after.trim());
+
+    // 5. Failing commit-msg aborts without moving lane ref.
+    install_recording_hooks(&hooks_dir);
+    write_hook_script(
+        &hooks_dir,
+        "commit-msg",
+        "#!/bin/sh\necho bad msg >&2\nexit 1\n",
+    );
+    let fail_msg = run_arks(&root, &["lane", "commit", "l1", "-m", "bad msg"], &[]);
+    assert!(!fail_msg.status.success(), "expected commit-msg failure");
+    assert!(
+        String::from_utf8_lossy(&fail_msg.stderr).contains("bad msg"),
+        "expected commit-msg stderr, got: {}",
+        String::from_utf8_lossy(&fail_msg.stderr)
+    );
+    let head_after_msg = assert_ok(
+        &run_git(&root, &["rev-parse", "refs/arks/lanes/l1"]),
+        "lane ref after commit-msg fail",
+    );
+    assert_eq!(head_before.trim(), head_after_msg.trim());
+
+    // 6. `--no-verify` and `-n` bypass failing hooks when no policy forbids it.
+    assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "l1", "-m", "bypass long", "--no-verify"],
+            &[],
+        ),
+        "lane commit --no-verify",
+    );
+    fs::write(root.join("a.txt"), "bypass short\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["lane", "assign", "a.txt", "--lane", "l1"], &[]),
+        "lane assign bypass short",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "l1", "-m", "bypass short", "-n"],
+            &[],
+        ),
+        "lane commit -n",
+    );
+
+    // 7. `[trunk] require_hooks = true` forbids `--no-verify`, `-n`, and `arks.hooks=off`.
+    fs::create_dir_all(root.join(".arks")).unwrap();
+    fs::write(
+        root.join(".arks/policy.toml"),
+        "[trunk]\nrequire_hooks = true\n",
+    )
+    .unwrap();
+    fs::write(root.join("a.txt"), "policy blocked\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["lane", "assign", "a.txt", "--lane", "l1"], &[]),
+        "lane assign policy",
+    );
+    let blocked_long = run_arks(
+        &root,
+        &["lane", "commit", "l1", "-m", "policy", "--no-verify"],
+        &[],
+    );
+    assert!(
+        !blocked_long.status.success(),
+        "--no-verify must fail under require_hooks"
+    );
+    let blocked_short = run_arks(&root, &["lane", "commit", "l1", "-m", "policy", "-n"], &[]);
+    assert!(
+        !blocked_short.status.success(),
+        "-n must fail under require_hooks"
+    );
+    let blocked_cfg = run_arks(
+        &root,
+        &[
+            "-c",
+            "arks.hooks=off",
+            "lane",
+            "commit",
+            "l1",
+            "-m",
+            "policy",
+        ],
+        &[],
+    );
+    assert!(
+        !blocked_cfg.status.success(),
+        "arks.hooks=off must fail under require_hooks"
+    );
+
+    // 8. `[worktree] forbid_no_verify = true` also forbids `--no-verify`.
+    fs::write(
+        root.join(".arks/policy.toml"),
+        "[worktree]\nforbid_no_verify = true\n",
+    )
+    .unwrap();
+    let blocked_wt = run_arks(
+        &root,
+        &["lane", "commit", "l1", "-m", "policy", "--no-verify"],
+        &[],
+    );
+    assert!(
+        !blocked_wt.status.success(),
+        "--no-verify must fail under forbid_no_verify"
+    );
+}
+
+#[test]
+fn issue_795_swarm_integrate_runs_hooks_and_policy_blocks_bypass() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+    let hooks_dir = root.join(".husky/_");
+    install_recording_hooks(&hooks_dir);
+    assert_ok(
+        &run_arks(&root, &["config", "core.hooksPath", ".husky/_"], &[]),
+        "set core.hooksPath",
+    );
+
+    assert_ok(&run_arks(&root, &["lane", "create", "sa"], &[]), "lane sa");
+    fs::write(root.join("sa.txt"), "sa\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["lane", "assign", "sa.txt", "--lane", "sa"], &[]),
+        "assign sa",
+    );
+    let sa_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "commit",
+                "sa",
+                "-m",
+                "feat: sa",
+                "--no-verify",
+                "--json",
+            ],
+            &[],
+        ),
+        "commit sa",
+    ))
+    .unwrap();
+    let sa_oid = sa_out["commit_oid"].as_str().unwrap().to_string();
+
+    assert_ok(&run_arks(&root, &["lane", "create", "sb"], &[]), "lane sb");
+    fs::write(root.join("sb.txt"), "sb\n").unwrap();
+    assert_ok(
+        &run_arks(&root, &["lane", "assign", "sb.txt", "--lane", "sb"], &[]),
+        "assign sb",
+    );
+    let sb_out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lane",
+                "commit",
+                "sb",
+                "-m",
+                "feat: sb",
+                "--no-verify",
+                "--json",
+            ],
+            &[],
+        ),
+        "commit sb",
+    ))
+    .unwrap();
+    let sb_oid = sb_out["commit_oid"].as_str().unwrap().to_string();
+
+    // 1. Failing commit-msg blocks swarm integrate without moving main.
+    let main_before = assert_ok(&run_git(&root, &["rev-parse", "main"]), "main before fail");
+    write_hook_script(
+        &hooks_dir,
+        "commit-msg",
+        "#!/bin/sh\necho bad swarm msg >&2\nexit 1\n",
+    );
+    let fail_sw = run_arks(
+        &root,
+        &[
+            "swarm",
+            "integrate",
+            &sa_oid,
+            &sb_oid,
+            "--onto",
+            "main",
+            "-m",
+            "swarm: blocked",
+        ],
+        &[],
+    );
+    assert!(
+        !fail_sw.status.success(),
+        "commit-msg failure must abort swarm integrate"
+    );
+    assert!(
+        String::from_utf8_lossy(&fail_sw.stderr).contains("bad swarm msg"),
+        "expected swarm hook stderr, got: {}",
+        String::from_utf8_lossy(&fail_sw.stderr)
+    );
+    let main_after_fail = assert_ok(&run_git(&root, &["rev-parse", "main"]), "main after fail");
+    assert_eq!(main_before.trim(), main_after_fail.trim());
+
+    // 2. Squash mode runs all 4 hooks and persists commit-msg edits.
+    install_recording_hooks(&hooks_dir);
+    fs::write(root.join(".git/hook-log.txt"), "").unwrap();
+    let sw_sq: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &sa_oid,
+                &sb_oid,
+                "--onto",
+                "main",
+                "-m",
+                "swarm: squash",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate squash with hooks",
+    ))
+    .unwrap();
+    let sw_head = sw_sq["integrated_commit_oid"].as_str().unwrap();
+    let sq_log = fs::read_to_string(root.join(".git/hook-log.txt")).unwrap();
+    assert!(
+        sq_log.contains("pre-commit|||main"),
+        "missing squash pre-commit: {sq_log}"
+    );
+    assert!(
+        sq_log.contains("prepare-commit-msg|message|||main"),
+        "missing squash prepare-commit-msg: {sq_log}"
+    );
+    assert!(
+        sq_log.contains("commit-msg||main"),
+        "missing squash commit-msg: {sq_log}"
+    );
+    assert!(
+        sq_log.contains("post-commit|||main"),
+        "missing squash post-commit: {sq_log}"
+    );
+    let sq_body = assert_ok(
+        &run_git(&root, &["log", "-1", "--format=%B", sw_head]),
+        "squash body",
+    );
+    assert!(
+        sq_body.contains("[prep] swarm: squash"),
+        "missing prep edit: {sq_body}"
+    );
+    assert!(
+        sq_body.contains("Reviewed-by: hook"),
+        "missing commit-msg edit: {sq_body}"
+    );
+
+    // 3. Linear mode runs hooks and policy blocks `--no-verify`.
+    assert_ok(&run_arks(&root, &["undo"], &[]), "undo squash integrate");
+    fs::write(root.join(".git/hook-log.txt"), "").unwrap();
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &sa_oid,
+                &sb_oid,
+                "--onto",
+                "main",
+                "--linear",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate linear with hooks",
+    );
+    let lin_log = fs::read_to_string(root.join(".git/hook-log.txt")).unwrap();
+    assert!(
+        lin_log.contains("pre-commit|||main"),
+        "missing linear pre-commit: {lin_log}"
+    );
+    assert!(
+        lin_log.contains("commit-msg||main"),
+        "missing linear commit-msg: {lin_log}"
+    );
+    assert!(
+        lin_log.contains("post-commit|||main"),
+        "missing linear post-commit: {lin_log}"
+    );
+
+    assert_ok(&run_arks(&root, &["undo"], &[]), "undo linear integrate");
+    fs::create_dir_all(root.join(".arks")).unwrap();
+    fs::write(
+        root.join(".arks/policy.toml"),
+        "[trunk]\nrequire_hooks = true\n",
+    )
+    .unwrap();
+    let blocked = run_arks(
+        &root,
+        &[
+            "swarm",
+            "integrate",
+            &sa_oid,
+            &sb_oid,
+            "--onto",
+            "main",
+            "--no-verify",
+        ],
+        &[],
+    );
+    assert!(
+        !blocked.status.success(),
+        "swarm integrate --no-verify must fail under require_hooks"
+    );
+}

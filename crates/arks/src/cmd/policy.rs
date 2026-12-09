@@ -531,6 +531,19 @@ pub fn evaluate_policy_with_context(
                 land_command: land_cmd.clone(),
             });
         }
+        if policy.trunk.require_hooks
+            && explained.no_verify
+            && matches!(explained.command.as_str(), "commit" | "lane" | "swarm")
+        {
+            violations.push(PolicyViolation {
+                key: "trunk.require_hooks".into(),
+                message: format!(
+                    "skipping hooks via `--no-verify` / `-n` on `{}` is forbidden by `trunk.require_hooks = true`",
+                    explained.command
+                ),
+                land_command: land_cmd.clone(),
+            });
+        }
         if policy.worktree.forbid_no_verify && explained.no_verify {
             violations.push(PolicyViolation {
                 key: "worktree.forbid_no_verify".into(),
@@ -544,6 +557,48 @@ pub fn evaluate_policy_with_context(
     }
 
     violations
+}
+
+/// Enforce `[trunk] require_hooks = true` when hooks were explicitly disabled via
+/// `arks.hooks = off|false|none` on `lane commit` or `swarm integrate` (honoring `ARKS_POLICY_OVERRIDE`).
+pub fn enforce_require_hooks_runtime(
+    work_dir: &Path,
+    cmd_label: &str,
+    hooks_disabled_in_cfg: bool,
+) -> CliResult<()> {
+    if !hooks_disabled_in_cfg {
+        return Ok(());
+    }
+    let Some(policy) = RepoPolicy::discover(work_dir).map_err(CliError::fatal)? else {
+        return Ok(());
+    };
+    if !policy.trunk.require_hooks {
+        return Ok(());
+    }
+    let ctx = PolicyEvalContext::from_cwd(work_dir);
+    let violated_key = vec!["trunk.require_hooks".to_string()];
+    let argv = vec![cmd_label.to_string()];
+    match check_override_eligibility(&policy, &ctx) {
+        Ok(Some(reason)) => {
+            record_policy_override_audit_file(work_dir, reason, &argv, &violated_key);
+            eprintln!(
+                "warning: policy override applied (reason: {reason}, bypassed: trunk.require_hooks)"
+            );
+            Ok(())
+        }
+        Err(refusal) => Err(CliError::Exit(
+            1,
+            format!(
+                "policy denied by `.arks/policy.toml` ({refusal}):\n  - [trunk.require_hooks] `arks.hooks` cannot disable commit hooks on `{cmd_label}` when `trunk.require_hooks = true`"
+            ),
+        )),
+        Ok(None) => Err(CliError::Exit(
+            1,
+            format!(
+                "policy denied by `.arks/policy.toml`:\n  - [trunk.require_hooks] `arks.hooks` cannot disable commit hooks on `{cmd_label}` when `trunk.require_hooks = true`"
+            ),
+        )),
+    }
 }
 
 /// Fail-closed policy check executed by `CommandRegistry` prior to command dispatch.
