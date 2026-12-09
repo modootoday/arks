@@ -43,6 +43,7 @@ pub struct TrunkPolicy {
     pub branch: Option<String>,
     pub mode: Option<TrunkMode>,
     pub integrate: Option<String>,
+    pub attach_head: Option<bool>,
     pub land_command: Option<String>,
 }
 
@@ -54,12 +55,42 @@ pub struct RefsPolicy {
     pub forbid_new_branches: bool,
 }
 
+/// Governance policy for anonymous drafts in a shared main checkout (`#786`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftInMainCheckoutPolicy {
+    Allow,
+    Warn,
+    Deny,
+}
+
+impl DraftInMainCheckoutPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Warn => "warn",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "allow" => Ok(Self::Allow),
+            "warn" => Ok(Self::Warn),
+            "deny" => Ok(Self::Deny),
+            other => Err(format!(
+                "invalid kinetic.draft_in_main_checkout `{other}` (expected \"allow\", \"warn\", or \"deny\")"
+            )),
+        }
+    }
+}
+
 /// `[kinetic]` section of `.arks/policy.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KineticPolicy {
     pub allow: Option<Vec<String>>,
     pub publish: Option<bool>,
     pub require_lease: Option<bool>,
+    pub draft_in_main_checkout: Option<DraftInMainCheckoutPolicy>,
 }
 
 /// `[workspace]` section of `.arks/policy.toml`.
@@ -221,6 +252,13 @@ impl RepoPolicy {
         self.kinetic.require_lease == Some(true)
     }
 
+    /// Policy for creating anonymous drafts in the shared main checkout (default `Allow`).
+    pub fn draft_in_main_checkout(&self) -> DraftInMainCheckoutPolicy {
+        self.kinetic
+            .draft_in_main_checkout
+            .unwrap_or(DraftInMainCheckoutPolicy::Allow)
+    }
+
     /// Render an active repository policy guidance banner for `arks agent skills show|install`.
     pub fn render_skill_banner(&self, skill_name: &str) -> String {
         let mut out = String::from("## Active Repository Policy (.arks/policy.toml)\n\n");
@@ -304,6 +342,18 @@ impl RepoPolicy {
                 "- **Default swarm integration mode:** `{integrate}` (`trunk.integrate = \"{integrate}\"`).\n"
             ));
         }
+        if let Some(attach) = self.trunk.attach_head {
+            out.push_str(&format!(
+                "- **Swarm integrate `HEAD` reattach:** `{attach}` (`trunk.attach_head = {attach}`).\n"
+            ));
+        }
+        if let Some(draft_pol) = self.kinetic.draft_in_main_checkout {
+            out.push_str(&format!(
+                "- **Draft in shared main checkout:** `{}` (`kinetic.draft_in_main_checkout = \"{}\"`).\n",
+                draft_pol.as_str(),
+                draft_pol.as_str()
+            ));
+        }
         if let Some(root) = &self.workspace.root {
             out.push_str(&format!(
                 "- **Default workspace root:** `{root}` (`workspace.root = \"{root}\"`).\n"
@@ -351,6 +401,9 @@ fn apply_key_value(
             }
             policy.trunk.integrate = Some(s);
         }
+        ("trunk", "attach_head") => {
+            policy.trunk.attach_head = Some(parse_toml_bool(raw_val, line_no)?);
+        }
         ("trunk", "land_command") => {
             policy.trunk.land_command = Some(parse_toml_string(raw_val, line_no)?);
         }
@@ -371,6 +424,12 @@ fn apply_key_value(
         }
         ("kinetic", "require_lease") => {
             policy.kinetic.require_lease = Some(parse_toml_bool(raw_val, line_no)?);
+        }
+        ("kinetic", "draft_in_main_checkout") => {
+            let s = parse_toml_string(raw_val, line_no)?;
+            policy.kinetic.draft_in_main_checkout = Some(
+                DraftInMainCheckoutPolicy::parse(&s).map_err(|e| format!("line {line_no}: {e}"))?,
+            );
         }
         ("workspace", "root") => {
             let s = parse_toml_string(raw_val, line_no)?;
@@ -740,5 +799,20 @@ publish = false
         assert!(banner.contains("./scripts/land <sha>"));
         assert!(banner.contains("Policy override for `stacked-pr`"));
         assert!(banner.contains("kinetic.publish = false"));
+
+        let draft_pol = RepoPolicy::parse(
+            "[trunk]\nattach_head = true\n[kinetic]\ndraft_in_main_checkout = \"deny\"\n",
+        )
+        .unwrap();
+        assert_eq!(draft_pol.trunk.attach_head, Some(true));
+        assert_eq!(
+            draft_pol.draft_in_main_checkout(),
+            DraftInMainCheckoutPolicy::Deny
+        );
+        assert!(
+            RepoPolicy::parse("[kinetic]\ndraft_in_main_checkout = \"bad\"\n")
+                .unwrap_err()
+                .contains("invalid kinetic.draft_in_main_checkout")
+        );
     }
 }
