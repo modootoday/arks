@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "arks",
   "displayName": "Arks v2 (Core + Hub + Kinetic)",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "description": "Opt-in governance rules block, 8 built-in Core & v2 Kinetic skills, a read-only MCP server, and a Kinetic operator subagent for stacked PRs, single-path virtual lanes (arks lane), ChangeUid bookmarks (arks bookmark), shared-cache CoW workspaces, leases, speculative sandboxes, and atomic push --onto.",
   "logo": "assets/logo.svg",
   "author": {
