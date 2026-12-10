@@ -43,6 +43,25 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Value of `ARKS_TEST_FSYNC` that turns `fsync` off: `0`, `false`, `no`, or `off`.
+/// Unset, empty, or anything else keeps it on.
+fn fsync_switch_is_on(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+/// Whether durable Kinetic writes call `fsync`. On unless `ARKS_TEST_FSYNC`
+/// turns it off for a test run on storage where `fsync` is slow; the atomic
+/// rename is kept either way. Read once per process.
+///
+/// Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` (Test switch).
+pub fn fsync_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| fsync_switch_is_on(std::env::var("ARKS_TEST_FSYNC").ok().as_deref()))
+}
+
 /// Write `bytes` atomically to `path` via a unique sibling `.tmp` file.
 ///
 /// Creates parent directories if missing. Handles Windows rename-over-existing
@@ -74,7 +93,7 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], do_sync: bool) -> Result<(), Ki
     let write_res = (|| -> std::io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
-        if do_sync {
+        if do_sync && fsync_enabled() {
             f.sync_all()?;
         }
         Ok(())
@@ -163,7 +182,7 @@ pub fn sync_parent_dir(path: &Path) -> Result<(), KineticError> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
-    if parent.as_os_str().is_empty() {
+    if parent.as_os_str().is_empty() || !fsync_enabled() {
         return Ok(());
     }
     let dir = match File::open(parent) {
@@ -301,7 +320,9 @@ pub fn write_content_addressed(
     let write_res = (|| -> std::io::Result<()> {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if fsync_enabled() {
+            f.sync_all()?;
+        }
         Ok(())
     })();
     if let Err(err) = write_res {
@@ -512,6 +533,26 @@ pub fn remove_file_if_exists(path: &Path) -> Result<(), KineticError> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn fsync_switch_turns_off_only_for_explicit_false_values() {
+        for off in ["0", "false", "FALSE", "no", "off", " off "] {
+            assert!(
+                !fsync_switch_is_on(Some(off)),
+                "{off:?} should turn fsync off"
+            );
+        }
+        for on in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("true"),
+            Some("yes"),
+            Some("none"),
+        ] {
+            assert!(fsync_switch_is_on(on), "{on:?} should keep fsync on");
+        }
+    }
 
     #[test]
     fn write_atomic_overwrites_cleanly_and_leaves_no_tmp() {
