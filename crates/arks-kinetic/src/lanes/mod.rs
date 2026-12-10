@@ -6,6 +6,7 @@
 //! zero `git`/`gh` spawns, zero CELIR.
 
 pub mod anchor;
+pub mod hook_restage;
 pub mod hunk;
 pub mod ops;
 mod projection;
@@ -311,6 +312,7 @@ pub use anchor::{
     CheckoutBehindLane, RepointedLanes, lane_checkout_behind, reanchor_landed_lanes,
     reanchor_landed_lanes_locked, repoint_integrated_lanes,
 };
+pub use hook_restage::{HunkHashesByPath, adopt_hook_restaged_hunks, working_tree_hunk_hashes};
 pub use hunk::{
     apply_hunks_to_bytes, compute_hunk_hash, decompose_file_hunks, hunk_to_zero_based,
     hunks_overlap, parse_hunk_spec, project_hunks_onto_base,
