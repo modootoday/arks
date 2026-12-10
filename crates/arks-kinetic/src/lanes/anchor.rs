@@ -21,7 +21,7 @@ const MAX_LANE_CHAIN: usize = 4096;
 /// Commit budget for one bounded ancestry walk.
 const MAX_ANCESTRY_WALK: usize = 100_000;
 /// Tolerated committer clock skew when pruning an ancestry walk by commit time.
-const CLOCK_SKEW_SECS: i64 = 86_400;
+pub(crate) const CLOCK_SKEW_SECS: i64 = 86_400;
 
 /// A lane whose landed base is no longer contained in the checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +44,7 @@ impl CheckoutBehindLane {
     }
 }
 
-fn decode_commit(repo: &Repository, oid: &Oid) -> Option<Commit> {
+pub(crate) fn decode_commit(repo: &Repository, oid: &Oid) -> Option<Commit> {
     let raw = repo.get_object(oid).ok()?;
     Commit::decode(&raw.payload).ok()
 }
@@ -54,7 +54,7 @@ fn decode_commit(repo: &Repository, oid: &Oid) -> Option<Commit> {
 ///
 /// Returns `None` when the budget is exhausted, so callers can fall back to
 /// "unknown" instead of acting on a truncated set.
-fn reachable_since(repo: &Repository, tip: &Oid, min_time: i64) -> Option<HashSet<Oid>> {
+pub(crate) fn reachable_since(repo: &Repository, tip: &Oid, min_time: i64) -> Option<HashSet<Oid>> {
     let mut seen: HashSet<Oid> = HashSet::new();
     let mut queue: VecDeque<Oid> = VecDeque::new();
     seen.insert(*tip);

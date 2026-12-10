@@ -73,7 +73,7 @@ Every **Arks Kinetic** command works both under **`arks kinetic <subcmd>`** (`ar
 | Goal | Command (flat shortcut or `arks kinetic <cmd>`) | Notes |
 |------|------------------------------------------------|-------|
 | Inspect active stacks & concurrency | `arks sl`, `arks sl --all`, `arks sl --live` | Read-only safe on classic repos; shows virtual lanes, linked worktrees, and workspaces; `--live` adds PR/CI badges; `-r <revset>` filters |
-| Single-path virtual lanes *(v2.0 active target)* | `arks lane create|list|status|apply|unapply|assign|commit|absorb|push` | Isolate parallel tasks inside one checkout (`arks kinetic lane ...` alias; not yet clean-room verified) |
+| Single-path virtual lanes *(v2.0 active target)* | `arks lane create|list|status|apply|unapply|assign|commit|absorb|retire|push` | Isolate parallel tasks inside one checkout (`arks kinetic lane ...` alias; not yet clean-room verified) |
 | `ChangeUid`-tracked bookmarks *(v2.0 active target)* | `arks bookmark create|move|rename|delete|track|list` | Follow rewrites across `amend`/`absorb`/`stack sync` and sync `refs/heads/<name>` (`arks kinetic bookmark ...`; not yet clean-room verified) |
 | Create & navigate drafts | `arks draft -m "..."`, `arks next`, `arks prev` | Optional `--intent`, `--task`, `--agent` headers; full `--json` support |
 | Amend & route hunks | `arks amend [--to <rev>]`, `arks absorb [-n]` | Auto-restacks descendants while keeping `ChangeUid`; full `--json` support |
@@ -110,10 +110,14 @@ arks lane apply fix-typo
 arks lane absorb --lane feat-auth --dry-run
 arks lane commit feat-auth -m "feat(auth): validate bearer tokens"
 arks lane push feat-auth --remote origin --onto main --force-with-lease
+
+# After the work landed in HEAD (merge, rebase, or squash), retire the lane without --force:
+arks lane retire feat-auth
 ```
 
 - **Disjoint isolation:** `arks lane commit <name>` extracts only `<name>`'s owned files and hunks while keeping sibling applied lanes' uncommitted working-tree edits intact.
 - **Same-hunk fail-closed safety:** Overlapping uncommitted hunks across two lanes fail closed on `lane commit` instead of mixing edits, and `arks conflict list` / `arks undo --preview` remain available.
+- **Retire landed lanes:** `arks lane retire <name>` removes a lane whose work is already in `HEAD`, either because its commits are ancestors of `HEAD` or because `HEAD` holds the lane's change at every path it touched (this recognises squash merges). It refuses lanes that have not landed or still own uncommitted edits, records a journal entry so `arks undo` restores the lane, and never touches the working tree. `arks lane delete --force` on a landed lane prints a notice pointing at `retire`. The check compares against the local `HEAD` only, so update the checkout first.
 - **When to use separate directories instead:** When parallel tasks touch conflicting `Cargo.toml` / lockfiles or need concurrent conflicting builds, spawn a CoW workspace (`arks ws spawn <id> --cow --profile <name> --share-cache`) or linked worktree (`arks worktree add` / `arks ws spawn --colocate`).
 
 ## First-class `arks bookmark` & unified `arks sl`
