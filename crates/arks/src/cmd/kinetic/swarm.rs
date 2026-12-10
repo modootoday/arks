@@ -1102,8 +1102,11 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             let Ok(head_oid) = Oid::from_hex(&lane.head_commit_oid) else {
                 continue;
             };
+            // A lane re-pointed above now heads at the integration commit, which is
+            // not a source key; it landed all the same.
             if !source_to_integrated.contains_key(&head_oid)
                 && !already_landed.contains_key(&head_oid)
+                && !repointed_lanes.contains(&lane.name)
             {
                 continue;
             }
