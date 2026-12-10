@@ -1,0 +1,19 @@
+=== Lane Maintenance Clean-Room Environment ===
+in_docker=true
+git=git version 2.47.3
+rustc=rustc 1.99.1 (58cf8f9c3 2026-10-13)
+head=c3cbe99e
+dirty_source_paths=0
+workspace_version=2.2.2
+tmp_filesystem=tmpfs
+=== 1. arks-kinetic unit tests ===
+arks_kinetic_unit exit=0
+=== 2. arks-revset unit + integration tests ===
+arks_revset exit=0
+=== 3. arks CLI integration suites (kinetic_lanes_cli kinetic_lanes_concurrent_and_swarm lane_landed_base lane_revset_spelling lane_commit_hook_restage swarm_integrate_skip_landed history_trailer_off lane_retire share_cache_workspace_links stash_reflog_selector git_index_file_env lane_landed_marker) ===
+arks_cli_e2e exit=0
+=== 4. Build Linux arks binary & run live smoke ===
+live_linux_smoke exit=0
+=== 5. G40 clean-room IP & subprocess check ===
+g40_cleanroom_ip exit=0
+=== 6. Receipt ===
