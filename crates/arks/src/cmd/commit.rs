@@ -67,7 +67,7 @@ fn read_commit(repo: &Repository, rev: &str) -> CliResult<(Oid, Commit)> {
 
 /// `--author=<author>`: `Name <email>`, or a pattern matched against the
 /// authors of commits reachable from HEAD (first match wins).
-fn author_from_arg(repo: &Repository, spec: &str) -> CliResult<(String, String)> {
+pub(crate) fn author_from_arg(repo: &Repository, spec: &str) -> CliResult<(String, String)> {
     if let Some((n, rest)) = spec.split_once('<')
         && let Some(e) = rest.strip_suffix('>')
     {

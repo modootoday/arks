@@ -1112,3 +1112,220 @@ fn issue_859_868_869_870_safety_guards_and_op_restore() {
     .unwrap();
     assert_eq!(leases_after.as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn issue_860_862_877_879_lane_commit_assign_split_reword_compose() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    assert_ok(&run_arks(root, &["init", "-b", "main"], &[]), "init");
+    fs::create_dir_all(root.join("pkg-a")).unwrap();
+    fs::create_dir_all(root.join("pkg-b")).unwrap();
+    fs::write(root.join("pkg-a/x"), "1\n").unwrap();
+    fs::write(root.join("pkg-b/y"), "1\n").unwrap();
+    assert_ok(&run_arks(root, &["add", "-A"], &[]), "add");
+    assert_ok(&run_arks(root, &["commit", "-m", "init"], &[]), "commit");
+    assert_ok(&run_arks(root, &["kinetic", "enable"], &[]), "enable");
+
+    // #862: lane create -- lx accepts `--` end-of-options marker.
+    assert_ok(
+        &run_arks(root, &["lane", "create", "--", "lx"], &[]),
+        "lane create -- lx",
+    );
+
+    // #877: lane assign refuses stealing from sibling lane unless --force, and blocks on live lease even with --force.
+    assert_ok(&run_arks(root, &["lane", "create", "la"], &[]), "lane la");
+    assert_ok(&run_arks(root, &["lane", "create", "lb"], &[]), "lane lb");
+    fs::write(root.join("pkg-a/x"), "e1\n").unwrap();
+    assert_ok(
+        &run_arks(root, &["lane", "assign", "pkg-a/x", "--lane", "la"], &[]),
+        "assign la",
+    );
+    let steal_refused = run_arks(root, &["lane", "assign", "pkg-a/x", "--lane", "lb"], &[]);
+    assert!(!steal_refused.status.success());
+
+    let forced: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            root,
+            &[
+                "lane", "assign", "pkg-a/x", "--lane", "lb", "--force", "--json",
+            ],
+            &[],
+        ),
+        "assign --force",
+    ))
+    .unwrap();
+    assert_eq!(forced["previous_owners"], serde_json::json!(["la"]));
+
+    // Lease blocks assign even with --force.
+    assert_ok(
+        &run_arks(
+            root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "lb", "--holder", "b", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease lb",
+    );
+    let leased_steal = run_arks(
+        root,
+        &["lane", "assign", "pkg-a/x", "--lane", "la", "--force"],
+        &[],
+    );
+    assert!(!leased_steal.status.success());
+    assert_ok(
+        &run_arks(
+            root,
+            &["lease", "release", "--path", "pkg-a", "--holder", "b"],
+            &[],
+        ),
+        "release lb",
+    );
+    assert_ok(
+        &run_arks(
+            root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease la",
+    );
+    assert_ok(
+        &run_arks(
+            root,
+            &["lane", "assign", "pkg-a/x", "--lane", "la", "--force"],
+            &[],
+        ),
+        "move back to la",
+    );
+
+    // #860: multiple -m join with \n\n, empty message rejected, GIT_AUTHOR_* honored, -F and --author work.
+    let c_multi: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            root,
+            &["lane", "commit", "la", "-m", "subj", "-m", "body", "--json"],
+            &[],
+        ),
+        "multi -m",
+    ))
+    .unwrap();
+    let multi_oid = c_multi["commit_oid"].as_str().unwrap();
+    let multi_body = assert_ok(
+        &run_arks(root, &["log", "-1", "--format=%B", multi_oid], &[]),
+        "log multi",
+    );
+    assert!(multi_body.contains("subj\n\nbody"), "body={multi_body}");
+
+    fs::write(root.join("pkg-a/x"), "e2\n").unwrap();
+    let empty_err = run_arks(root, &["lane", "commit", "la", "-m", ""], &[]);
+    assert!(!empty_err.status.success());
+
+    let c_env: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            root,
+            &["lane", "commit", "la", "-m", "envid", "--json"],
+            &[
+                ("GIT_AUTHOR_NAME", "envname"),
+                ("GIT_AUTHOR_EMAIL", "env@example.invalid"),
+                ("GIT_AUTHOR_DATE", "2001-01-01T00:00:00Z"),
+            ],
+        ),
+        "env author",
+    ))
+    .unwrap();
+    let env_oid = c_env["commit_oid"].as_str().unwrap();
+    let env_meta = assert_ok(
+        &run_arks(root, &["log", "-1", "--format=%an <%ae> %at", env_oid], &[]),
+        "log env meta",
+    );
+    assert!(
+        env_meta.contains("envname <env@example.invalid> 978307200"),
+        "{env_meta}"
+    );
+
+    let msg_file = dir.path().join("m.txt");
+    fs::write(&msg_file, "from file msg\n").unwrap();
+    fs::write(root.join("pkg-a/x"), "e3\n").unwrap();
+    let c_file: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            root,
+            &[
+                "lane",
+                "commit",
+                "la",
+                "-F",
+                msg_file.to_str().unwrap(),
+                "--author",
+                "Z <z@example.invalid>",
+                "--json",
+            ],
+            &[],
+        ),
+        "lane commit -F --author",
+    ))
+    .unwrap();
+    let file_oid = c_file["commit_oid"].as_str().unwrap();
+    let file_meta = assert_ok(
+        &run_arks(root, &["log", "-1", "--format=%an <%ae> %s", file_oid], &[]),
+        "log file meta",
+    );
+    assert!(
+        file_meta.contains("Z <z@example.invalid> from file msg"),
+        "{file_meta}"
+    );
+
+    // #879: compose prints HEAD detach notice, history reword rejects empty & prints summary, split --paths rejects non-matching path.
+    assert_ok(&run_arks(root, &["checkout", "-b", "b1"], &[]), "b1");
+    fs::write(root.join("pkg-a/b1"), "b1\n").unwrap();
+    assert_ok(&run_arks(root, &["add", "pkg-a/b1"], &[]), "add b1");
+    assert_ok(&run_arks(root, &["commit", "-m", "b1"], &[]), "commit b1");
+    assert_ok(&run_arks(root, &["checkout", "main"], &[]), "back main");
+    assert_ok(&run_arks(root, &["checkout", "-b", "b2"], &[]), "b2");
+    fs::write(root.join("pkg-b/b2"), "b2\n").unwrap();
+    assert_ok(&run_arks(root, &["add", "pkg-b/b2"], &[]), "add b2");
+    assert_ok(&run_arks(root, &["commit", "-m", "b2"], &[]), "commit b2");
+    assert_ok(&run_arks(root, &["checkout", "main"], &[]), "back main 2");
+
+    let comp_out = assert_ok(
+        &run_arks(
+            root,
+            &["kinetic", "compose", "b1", "b2", "-m", "merged"],
+            &[],
+        ),
+        "compose",
+    );
+    assert!(
+        comp_out.contains("HEAD detached") && comp_out.contains("arks switch main"),
+        "comp_out={comp_out}"
+    );
+
+    assert_ok(&run_arks(root, &["checkout", "main"], &[]), "reattach main");
+    fs::write(root.join("pkg-b/y"), "2\n").unwrap();
+    assert_ok(&run_arks(root, &["add", "pkg-b/y"], &[]), "add y");
+    assert_ok(
+        &run_arks(root, &["commit", "-m", "second"], &[]),
+        "commit second",
+    );
+
+    let empty_reword = run_arks(root, &["history", "reword", "-m", ""], &[]);
+    assert!(!empty_reword.status.success());
+    let rew_ok = assert_ok(
+        &run_arks(root, &["history", "reword", "-m", "rewritten"], &[]),
+        "reword ok",
+    );
+    assert!(
+        rew_ok.contains("Reworded") && rew_ok.contains("rewritten"),
+        "rew_ok={rew_ok}"
+    );
+
+    let bad_split = run_arks(
+        root,
+        &["split", "--paths", "no/such", "-m", "a", "--second", "b"],
+        &[],
+    );
+    assert!(!bad_split.status.success());
+}

@@ -352,12 +352,15 @@ const HISTORY_SYNC_FLAGS: &[FlagSpec] = &[
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 
-const HISTORY_REWORD_FLAGS: &[FlagSpec] = &[fl_val(
-    "--message",
-    Some('m'),
-    "msg",
-    "Replacement commit message",
-)];
+const HISTORY_REWORD_FLAGS: &[FlagSpec] = &[
+    fl_val("--message", Some('m'), "msg", "Replacement commit message"),
+    fl_bool(
+        "--allow-empty-message",
+        None,
+        "Allow recording a commit with an empty commit message",
+    ),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
 
 const HISTORY_SUBCOMMANDS: &[SubcommandMeta] = &[
     SubcommandMeta {
@@ -713,6 +716,17 @@ const SWARM_INTEGRATE_FLAGS: &[FlagSpec] = &[
         "Target branch or revision for atomic fan-in",
     ),
     fl_val("--actor", None, "id", "Actor identifier"),
+    fl_val(
+        "--message",
+        Some('m'),
+        "msg",
+        "Commit message for squash integration (repeatable)",
+    ),
+    fl_bool(
+        "--allow-empty-message",
+        None,
+        "Allow recording a commit with an empty commit message",
+    ),
     fl_bool(
         "--delete-bookmarks",
         None,
@@ -948,6 +962,11 @@ const LANE_ASSIGN_FLAGS: &[FlagSpec] = &[
         None,
         "Assign all unassigned working-tree changes to the lane",
     ),
+    fl_bool(
+        "--force",
+        Some('f'),
+        "Move files or hunks even when currently assigned to another lane",
+    ),
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 
@@ -958,7 +977,19 @@ const LANE_UNASSIGN_FLAGS: &[FlagSpec] = &[
 
 const LANE_COMMIT_FLAGS: &[FlagSpec] = &[
     fl_val("--lane", None, "name", "Target virtual lane name"),
-    fl_val("--message", Some('m'), "msg", "Commit message"),
+    fl_val("--message", Some('m'), "msg", "Commit message (repeatable)"),
+    fl_val(
+        "--file",
+        Some('F'),
+        "path",
+        "Read commit message from file (`-` for stdin)",
+    ),
+    fl_val("--author", None, "author", "Override commit author"),
+    fl_bool(
+        "--allow-empty-message",
+        None,
+        "Allow recording a commit with an empty commit message",
+    ),
     fl_bool(
         "--all",
         Some('a'),
