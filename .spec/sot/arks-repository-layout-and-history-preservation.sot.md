@@ -136,7 +136,7 @@ All configuration lives in standard Git config files (`$GIT_COMMON_DIR/config`, 
 |---|---|---|
 | `arks.history.notes` | `auto` | `auto` (mirror envelopes & attestations to `refs/notes/arks/meta` when Kinetic is enabled) \| `always` \| `off` |
 | `arks.history.sync` | `manual` | `manual` (Zero-Coercion default: no automatic remote notes push/fetch) \| `push` (best-effort notes push on `arks push`) \| `both` (also configures `remote.<name>.fetch = +refs/notes/arks/*:refs/notes/arks/*` and syncs on `fetch`/`push`) \| `off` |
-| `arks.history.trailer` | `auto` | `auto` \| `always` \| `never` (replaces unreleased `kinetic.commit.change-id-trailer`) |
+| `arks.history.trailer` | `auto` | `auto` \| `always` \| `never` (replaces unreleased `kinetic.commit.change-id-trailer`). `off`, `false`, and `no` are accepted synonyms of `never`. When disabled, every Kinetic commit producer (lane, sandbox, draft, amend, stack restack, `swarm integrate`) omits the `Arks-Change-Id:` trailer and change identity is tracked through `refs/notes/arks/meta` and local envelopes only |
 | `arks.history.githubPrMeta` | `auto` | `auto` (embed `<!-- arks:meta {"schema":1,"change_uid":...} -->` in GitHub/GitLab PR bodies for Squash & Merge lineage survival) \| `off` |
 | `arks.hooks` | `auto` | `auto` \| `enforce` \| `off` (replaces unreleased `kinetic.hooks`) |
 | `arks.snapshot.max-file-bytes` | `10485760` | Size Fence byte limit (replaces unreleased `kinetic.snapshot.max-file-bytes`) |
