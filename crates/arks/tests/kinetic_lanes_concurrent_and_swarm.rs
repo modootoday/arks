@@ -2716,11 +2716,13 @@ fn issue_801_linked_worktree_lanes_serial_isolation_and_cross_worktree_refusal()
             !bad.status.success(),
             "committing w2 from {label} must fail"
         );
-        let stderr = String::from_utf8_lossy(&bad.stderr);
+        // `--json` failures are reported once, as the stdout envelope (#898).
+        let refusal = String::from_utf8_lossy(&bad.stdout);
         assert!(
-            stderr.contains("applied in worktree") && stderr.contains("wt:d2"),
-            "expected cross-worktree refusal message from {label}, got: {stderr}"
+            refusal.contains("applied in worktree") && refusal.contains("wt:d2"),
+            "expected cross-worktree refusal message from {label}, got: {refusal}"
         );
+        assert!(bad.stderr.is_empty());
     }
 }
 
@@ -2954,7 +2956,8 @@ fn issue_805_require_lease_fences_expired_holder_and_supports_renew() {
         !stale_commit.status.success(),
         "fenced lane la must not commit"
     );
-    let stale_err = String::from_utf8_lossy(&stale_commit.stderr);
+    // `--json` failures are reported once, as the stdout envelope (#898).
+    let stale_err = String::from_utf8_lossy(&stale_commit.stdout);
     assert!(
         stale_err.contains("lease for path:pkg-a is held by b (epoch 2"),
         "expected fencing error on stale commit, got: {stale_err}"
@@ -3059,7 +3062,7 @@ fn issue_805_require_lease_fences_expired_holder_and_supports_renew() {
         !sw_fenced.status.success(),
         "swarm integrate must fail when another lane holds lease at epoch 3"
     );
-    let sw_err = String::from_utf8_lossy(&sw_fenced.stderr);
+    let sw_err = String::from_utf8_lossy(&sw_fenced.stdout);
     assert!(
         sw_err.contains("lease for path:pkg-a is held by a (epoch 3"),
         "expected epoch-3 fencing error on swarm integrate, got: {sw_err}"

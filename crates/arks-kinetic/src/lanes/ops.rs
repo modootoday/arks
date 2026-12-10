@@ -508,13 +508,13 @@ pub fn assign_file_with_options(
                 continue;
             }
             if other.owned_files.contains(&clean_path) {
-                return Err(KineticError::InvalidConflict(format!(
+                return Err(KineticError::LaneConflict(format!(
                     "path `{clean_path}` is already assigned to lane `{}`; unassign it first or pass `--force`",
                     other.name
                 )));
             }
             if other.owned_hunks.iter().any(|h| h.path == clean_path) {
-                return Err(KineticError::InvalidConflict(format!(
+                return Err(KineticError::LaneConflict(format!(
                     "cannot assign whole file `{clean_path}` to `{lane_name}`: lane `{}` owns hunks on `{clean_path}` (unassign it first or pass `--force`)",
                     other.name
                 )));
@@ -817,7 +817,7 @@ pub fn assign_all_unassigned(
                 continue;
             }
             if other.owned_hunks.iter().any(|h| &h.path == path) {
-                return Err(KineticError::InvalidConflict(format!(
+                return Err(KineticError::LaneConflict(format!(
                     "cannot assign `{path}` to `{lane_name}`: sibling lane `{}` owns hunks on `{path}`",
                     other.name
                 )));
@@ -1090,13 +1090,13 @@ fn ensure_hunk_disjoint_from_siblings(
             continue;
         }
         if other.owned_files.contains(&hunk.path) {
-            return Err(KineticError::InvalidConflict(format!(
+            return Err(KineticError::LaneConflict(format!(
                 "hunk on `{}` overlaps whole-file ownership held by lane `{}`",
                 hunk.path, other.name
             )));
         }
         if let Some(conflict) = other.owned_hunks.iter().find(|oh| hunks_overlap(oh, hunk)) {
-            return Err(KineticError::InvalidConflict(format!(
+            return Err(KineticError::LaneConflict(format!(
                 "hunk on `{}` lines {}..={} overlaps hunk owned by lane `{}` (lines {}..={})",
                 hunk.path,
                 hunk.base_start,
@@ -1526,7 +1526,7 @@ pub fn unapply_lane(
                 &ResolverRegistry::default(),
             )?;
             if merged.conflict_manifest.is_some() {
-                return Err(KineticError::InvalidConflict(format!(
+                return Err(KineticError::LaneConflict(format!(
                     "cannot snapshot unapplied edits for lane `{lane_name}`: algebraic merge conflict"
                 )));
             }
@@ -1584,7 +1584,7 @@ pub fn unapply_lane(
         composite_committed_tree_with_conflicts(repo, &applied_after)?;
     if let Some(manifest) = comp_conflicts {
         let _ = kstore.put_conflict_manifest(&manifest)?;
-        return Err(KineticError::InvalidConflict(format!(
+        return Err(KineticError::LaneConflict(format!(
             "committing lane `{lane_name}` conflicts with another applied lane on `{}`",
             manifest
                 .paths
@@ -1917,13 +1917,13 @@ fn check_commit_conflicts(
         }
         for file in &lane.owned_files {
             if other.owned_files.contains(file) {
-                return Err(KineticError::InvalidConflict(format!(
+                return Err(KineticError::LaneConflict(format!(
                     "lane `{}` cannot commit: file `{file}` is also owned by applied lane `{}`",
                     lane.name, other.name
                 )));
             }
             if let Some(oh) = other.owned_hunks.iter().find(|h| &h.path == file) {
-                return Err(KineticError::InvalidConflict(format!(
+                return Err(KineticError::LaneConflict(format!(
                     "lane `{}` cannot commit: file `{file}` overlaps hunk owned by `{}` (lines {}..={})",
                     lane.name,
                     other.name,
@@ -1934,7 +1934,7 @@ fn check_commit_conflicts(
         }
         for lh in &lane.owned_hunks {
             if other.owned_files.contains(&lh.path) {
-                return Err(KineticError::InvalidConflict(format!(
+                return Err(KineticError::LaneConflict(format!(
                     "lane `{}` cannot commit: hunk on `{}` (lines {}..={}) overlaps whole-file ownership in `{}`",
                     lane.name,
                     lh.path,
@@ -1944,7 +1944,7 @@ fn check_commit_conflicts(
                 )));
             }
             if let Some(oh) = other.owned_hunks.iter().find(|h| hunks_overlap(lh, h)) {
-                return Err(KineticError::InvalidConflict(format!(
+                return Err(KineticError::LaneConflict(format!(
                     "lane `{}` cannot commit: hunk on `{}` lines {}..={} overlaps hunk owned by `{}` (lines {}..={})",
                     lane.name,
                     lh.path,
@@ -1960,7 +1960,7 @@ fn check_commit_conflicts(
 
     for lh in &lane.owned_hunks {
         if let Some(uh) = unassigned_hunks.iter().find(|u| hunks_overlap(lh, u)) {
-            return Err(KineticError::InvalidConflict(format!(
+            return Err(KineticError::LaneConflict(format!(
                 "lane `{}` cannot commit: hunk on `{}` lines {}..={} overlaps unassigned working-tree hunk (lines {}..={})",
                 lane.name,
                 lh.path,
@@ -2261,7 +2261,7 @@ pub fn commit_lane_with_hooks(
         )));
     }
     if live_target.head_commit_oid != expected_head_oid {
-        return Err(KineticError::InvalidConflict(format!(
+        return Err(KineticError::LaneConflict(format!(
             "concurrent commit moved lane `{lane_name}` head from {} to {}; retry `arks lane commit`",
             &expected_head_oid[..8.min(expected_head_oid.len())],
             &live_target.head_commit_oid[..8.min(live_target.head_commit_oid.len())]
@@ -2420,7 +2420,7 @@ pub fn commit_lane_with_hooks(
         composite_committed_tree_with_conflicts(repo, &applied_after)?;
     if let Some(manifest) = comp_conflicts {
         let _ = kstore.put_conflict_manifest(&manifest)?;
-        return Err(KineticError::InvalidConflict(format!(
+        return Err(KineticError::LaneConflict(format!(
             "committing lane `{lane_name}` conflicts with another applied lane on `{}`",
             manifest
                 .paths
@@ -2456,7 +2456,7 @@ pub fn commit_lane_with_hooks(
     )?;
     if let Some(manifest) = wt_outcome.conflict_manifest {
         let _ = kstore.put_conflict_manifest(&manifest)?;
-        return Err(KineticError::InvalidConflict(format!(
+        return Err(KineticError::LaneConflict(format!(
             "re-projection after committing lane `{lane_name}` hit conflict on `{}`",
             manifest
                 .paths
@@ -2827,7 +2827,7 @@ pub fn absorb_into_lanes(
 
     if !plan.ambiguous.is_empty() {
         let first = &plan.ambiguous[0];
-        return Err(KineticError::InvalidConflict(format!(
+        return Err(KineticError::LaneConflict(format!(
             "absorb failed closed on ambiguous change `{}`: {}",
             first.path, first.reason
         )));

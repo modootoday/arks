@@ -1251,7 +1251,7 @@ pub(crate) fn refresh_lane_hunks_after_base_shift(
         } else {
             let merged = merge_text_three_way(&old_bytes, &new_bytes, &pending_bytes);
             if merged.has_conflicts {
-                return Err(KineticError::InvalidConflict(format!(
+                return Err(KineticError::LaneConflict(format!(
                     "committed change on `{path}` conflicts with sibling lane `{}`",
                     lane.name
                 )));

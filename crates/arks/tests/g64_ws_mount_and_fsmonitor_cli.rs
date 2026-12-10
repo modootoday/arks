@@ -130,11 +130,15 @@ fn g64_cli_vfs_probe_default_cow_and_mount_lifecycle() {
     #[cfg(not(feature = "vfs"))]
     {
         assert!(!mount_probe.status.success());
-        let err = String::from_utf8_lossy(&mount_probe.stderr);
+        // `--json` failures are reported once, as the stdout envelope (#898).
+        let env: serde_json::Value = serde_json::from_slice(&mount_probe.stdout).unwrap();
+        assert_eq!(env["ok"], false);
+        let err = env["error"]["message"].as_str().unwrap_or_default();
         assert!(
             err.contains("--features vfs"),
             "expected --features vfs hint, got: {err}"
         );
+        assert!(mount_probe.stderr.is_empty());
     }
 }
 
