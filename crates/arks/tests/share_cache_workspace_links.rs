@@ -27,9 +27,7 @@ fn run_arks(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
 fn assert_ok(out: &Output, ctx: &str) -> String {
     assert!(
         out.status.success(),
-        "{ctx} failed (status={:?}):
-stdout: {}
-stderr: {}",
+        "{ctx} failed (status={:?}):\nstdout: {}\nstderr: {}",
         out.status.code(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -55,18 +53,8 @@ fn issue_903_share_cache_keeps_workspace_package_links_per_workspace() {
     fs::create_dir_all(root.join("packages/lib")).unwrap();
 
     assert_ok(&run_arks(&root, &["init", "-b", "main"], &[]), "init");
-    fs::write(
-        root.join("packages/lib/index.js"),
-        "lib-v1
-",
-    )
-    .unwrap();
-    fs::write(
-        root.join(".gitignore"),
-        "node_modules/
-",
-    )
-    .unwrap();
+    fs::write(root.join("packages/lib/index.js"), "lib-v1\n").unwrap();
+    fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
     assert_ok(&run_arks(&root, &["add", "-A"], &[]), "add");
     assert_ok(&run_arks(&root, &["commit", "-m", "init"], &[]), "commit");
 
@@ -74,12 +62,7 @@ fn issue_903_share_cache_keeps_workspace_package_links_per_workspace() {
     // unscoped workspace-package link, and a link internal to `node_modules`.
     fs::create_dir_all(root.join("node_modules/@x")).unwrap();
     fs::create_dir_all(root.join("node_modules/ext")).unwrap();
-    fs::write(
-        root.join("node_modules/ext/index.js"),
-        "ext
-",
-    )
-    .unwrap();
+    fs::write(root.join("node_modules/ext/index.js"), "ext\n").unwrap();
     if !symlink_dir_for_test(
         &Path::new("..").join("..").join("packages").join("lib"),
         &root.join("node_modules/@x/lib"),
@@ -122,13 +105,11 @@ fn issue_903_share_cache_keeps_workspace_package_links_per_workspace() {
     );
     assert_eq!(
         fs::read_to_string(nm.join("ext/index.js")).unwrap(),
-        "ext
-"
+        "ext\n"
     );
     assert_eq!(
         fs::read_to_string(nm.join("alias/index.js")).unwrap(),
-        "ext
-",
+        "ext\n",
         "links internal to node_modules must survive seeding"
     );
     let cache_ext = fs::canonicalize(nm.join("ext")).unwrap();
@@ -142,21 +123,14 @@ fn issue_903_share_cache_keeps_workspace_package_links_per_workspace() {
     let ws_lib = fs::canonicalize(ws.join("packages/lib")).unwrap();
     assert_eq!(fs::canonicalize(nm.join("@x/lib")).unwrap(), ws_lib);
     assert_eq!(fs::canonicalize(nm.join("plain")).unwrap(), ws_lib);
-    fs::write(
-        ws.join("packages/lib/index.js"),
-        "lib-ws-edit
-",
-    )
-    .unwrap();
+    fs::write(ws.join("packages/lib/index.js"), "lib-ws-edit\n").unwrap();
     assert_eq!(
         fs::read_to_string(nm.join("@x/lib/index.js")).unwrap(),
-        "lib-ws-edit
-"
+        "lib-ws-edit\n"
     );
     assert_eq!(
         fs::read_to_string(root.join("packages/lib/index.js")).unwrap(),
-        "lib-v1
-"
+        "lib-v1\n"
     );
 
     // The bound directory never shows up as workspace content.
@@ -178,13 +152,11 @@ fn issue_903_share_cache_keeps_workspace_package_links_per_workspace() {
     assert!(!ws.exists());
     assert_eq!(
         fs::read_to_string(root.join("node_modules/ext/index.js")).unwrap(),
-        "ext
-"
+        "ext\n"
     );
     assert_eq!(
         fs::read_to_string(root.join("packages/lib/index.js")).unwrap(),
-        "lib-v1
-"
+        "lib-v1\n"
     );
     assert!(cache_ext.join("index.js").is_file());
 }
