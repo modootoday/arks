@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.2.3] - 2026-12-10
+
+`2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override`): fixes the virtual-lane life cycle after a lane lands (base advancement, checkout-behind guard, `arks lane retire`, landed marker), keeps the user's staging across lane commits and integrations, stops `swarm integrate` from re-landing changes the target already holds, honors `GIT_INDEX_FILE` and `arks.history.trailer off`, and adds `lane(<name>)` / `lanes()` revisions.
+
+### Added
+
+- **Kinetic Virtual Lanes (`crates/arks-kinetic/`, `crates/arks-revset/`, `crates/arks/`):**
+  - `arks lane retire <name>` removes a lane whose work is already in `HEAD`, by ancestry or by content after an upstream squash merge, and `arks lane status` / `arks sl` mark such lanes as landed (PR `#921`, `#933`; `#904`, `#929`).
+  - `lane(<name>)` and `lanes()` name lane heads wherever a revset is accepted, such as `arks sl -r`, `arks revset`, and `arks ws spawn --from` (PR `#915`; `#906`).
+  - `ARKS_TEST_FSYNC=0` skips `fsync` in durable Kinetic writes for test runs on storage where `fsync` is slow; default behavior is unchanged (PR `#946`; `#945`).
+
+### Fixed
+
+- **Kinetic Virtual Lanes & Swarm (`crates/arks-kinetic/`, `crates/arks/`):**
+  - Advanced a lane's base onto its landed commits so `arks lane commit` no longer reports a conflict with a single lane, re-pointed lanes that an integration landed, and refused `arks lane commit` when the checkout moved behind a landed lane base instead of committing a revert (PR `#911`, `#918`; `#899`, `#902`).
+  - Kept index entries the user staged with `git add`, `git add -p`, or `git rm --cached` across `arks lane commit`, `lane apply`, `lane unapply`, and `arks swarm integrate`, with a warning when an integration also changes a staged path (PR `#938`; `#907`).
+  - Skipped changes the target already holds in `arks swarm integrate --linear` instead of landing duplicate empty commits, and deleted lanes re-pointed by the same integration under `--delete-lane` (PR `#918`; `#905`).
+  - Committed the content a `pre-commit` hook re-stages during `arks lane commit`, and passed `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` to hooks without the Windows verbatim prefix (PR `#923`; `#900`).
+  - Marked lane-owned new files that no longer exist, refused the resulting empty lane commit, and restored a deleted `refs/arks/lanes/<name>` in `arks lane repair` (PR `#937`; `#908`).
+  - Accepted `off`, `false`, and `no` for `arks.history.trailer` so lane and integrated commits carry no `Arks-Change-Id` trailer (PR `#922`; `#901`).
+  - Kept workspace-package links in `node_modules` under `arks ws spawn --share-cache` (PR `#910`; `#903`).
+  - Removed the `invalid conflict expression:` prefix from `arks lane assign` refusals and printed `--json` errors once, on stdout (PR `#909`; `#898`).
+- **Classic Git Parity (`crates/arks-repo/`, `crates/arks/`):**
+  - Honored `GIT_INDEX_FILE` as the index file for every command (PR `#932`; `#928`).
+  - Resolved the base of `<refname>@{<n>}` by the gitrevisions lookup order so `stash@{0}` works as a revision (PR `#931`; `#927`).
+
 ## [2.2.2] - 2026-12-10
 
 `2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override`): hardens concurrent virtual-lane locking and lease takeover, `share-cache` symlink/checkout protection, `swarm integrate` dirty working-tree preservation, `ws remove` / `bookmark delete` / `op restore` safety, `lane assign` / `lane commit` / `split` / `history reword` / `compose` ergonomics, MCP read-only tool filtering, Git revision syntax across Kinetic commands, classic `status`/`show`/submodule parity, `--json` error consistency, and safe pipe handling without aborting hook stdin writes.
