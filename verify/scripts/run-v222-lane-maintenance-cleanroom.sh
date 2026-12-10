@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lane maintenance Docker clean-room runner (issues #898-#906 and follow-ups #927-#929).
+# Lane maintenance Docker clean-room runner (issues #898-#908 and #927-#929).
 #
 # Stages:
 #   1/6  arks-kinetic unit tests
@@ -254,7 +254,7 @@ dirty = int(E["LM_DIRTY"] or 0)
 ok = all(v == 0 for v in rc.values())
 receipt = {
     "gate": "Lane-Maintenance-v2.2.2",
-    "program": "arks v2.0 Kinetic lane maintenance: issues #898-#906 and follow-ups #927-#929",
+    "program": "arks v2.0 Kinetic lane maintenance: issues #898-#908 and #927-#929",
     "status": "PASS" if ok else "FAIL",
     "in_docker": in_docker,
     "docker_image": "arks-verify-m1:0.1.0" if in_docker else None,
@@ -308,7 +308,7 @@ lines += [
     "# Lane Maintenance Docker Clean-Room Receipt",
     "",
     f"Scoped Linux Docker run (`in_docker={str(in_docker).lower()}`, `{GIT_VER}`, `{RUST_VER}`, `HEAD {HEAD}`) "
-    f"for issues #898-#906 and follow-ups #927-#929: **{receipt['status']}**, "
+    f"for issues #898-#908 and #927-#929: **{receipt['status']}**, "
     f"{total_pass} tests passed, {total_fail} failed.",
     "",
     "Produced by `verify/scripts/run-v222-lane-maintenance-cleanroom.sh`. It covers the suites named in "
