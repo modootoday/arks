@@ -1462,7 +1462,21 @@ struct SandboxListRow {
 }
 
 fn cmd_sandbox_list(args: &[String]) -> CliResult<()> {
-    let json_out = args.iter().any(|a| a == "--json");
+    if wants_help_flag(args) {
+        println!("Usage: arks sandbox list [--json]");
+        return Ok(());
+    }
+    let mut json_out = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_out = true,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks sandbox list`"
+                )));
+            }
+        }
+    }
     let Some((_repo, kstore, _)) = open_kinetic_if_enabled(false)? else {
         return emit_kinetic_disabled_notice("sandbox list", json_out);
     };

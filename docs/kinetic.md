@@ -199,6 +199,24 @@ All settings live in standard Git config files (`.git/config`, `config.worktree`
 | `arks.snapshot.max-file-bytes` / `secret-guard` | `10485760` / `block` | Guarded auto-snapshot size fence & secret quarantine (`block` \| `warn`) |
 | `arks.journal.retain` / `arks.fabric.enabled` | `30d` / `false` | Journal GC retention window & opt-in Commit Fabric mirroring |
 
+## `--json` error contract
+
+When `--json` is passed and a command fails, `arks` emits `{"ok":false,"error":{"code":"...","message":"...","hint":"..."}}` using fixed machine-readable error codes:
+
+| `error.code` | Meaning |
+|---|---|
+| `usage_error` | Unknown flag, missing required option, or invalid CLI argument |
+| `not_found` | Missing lane, revision, file path, ref, or workspace target |
+| `not_a_repo` | Command invoked outside a valid Git repository |
+| `conflict` | Merge, rebase, or swarm integration conflict (`exit 3`) |
+| `lock_timeout` | Bounded lock acquisition timed out (`index.lock`, `wt-*`, or `lane-*` lock) |
+| `lease_held` | Action blocked because another holder/lane owns an active lease |
+| `not_holder` | Lease release/renew attempted by a non-holder identity |
+| `dirty_worktree` | Operation refused due to uncommitted/untracked local changes |
+| `unsupported` | Requested command or option is not supported in this mode |
+| `command_failed` | Non-zero child/Git failure without a more specific class |
+| `error` | Unclassified operational failure |
+
 ## Clean-room verification summary
 
 All **21/21** baseline **Arks Kinetic**, zero-coercion interoperability, and engine integrity suites (`G40–G60`) plus the **VL5 Virtual Lanes & Workspace Unification** clean-room suite (`244/244` tests + live Linux binary smoke, `git version 2.47.3`, `0` `G40` violations) pass Docker clean-room checks on the `v2.0` line with zero `v1.x` regressions and `0/140` OSV.dev advisories (`/dev/fuse` kernel mounts remain host-gated in containers, and the Windows ProjFS VFS backend remains explicitly deferred to a follow-up track):

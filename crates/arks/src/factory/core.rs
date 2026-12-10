@@ -629,6 +629,9 @@ pub fn cli_result_to_exit(res: CliResult<()>) -> ExitCode {
             ExitCode::from(code)
         }
         Err(CliError::NotFound(m)) | Err(CliError::Msg(m)) => {
+            if m.contains("Broken pipe") || m.contains("The pipe is being closed") {
+                return ExitCode::SUCCESS;
+            }
             if !m.is_empty() {
                 eprintln!("error: {m}");
             }
@@ -674,16 +677,32 @@ pub fn wants_help_flag(args: &[String], preserve_short_h: bool) -> bool {
 }
 
 /// Print personality-aware version banner (peer-compatible under `git` and `gh`).
-pub fn print_version(personality: Personality) {
+pub fn print_version(personality: Personality, json: bool) {
+    let ver = env!("CARGO_PKG_VERSION");
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "personality": match personality {
+                    Personality::Git => "git",
+                    Personality::Gh => "gh",
+                    Personality::Arks => "arks",
+                },
+                "version": ver,
+            })
+        );
+        return;
+    }
     match personality {
         Personality::Git => {
-            println!("git version 2.39.5.arks.{}", env!("CARGO_PKG_VERSION"));
+            println!("git version 2.39.5.arks.{ver}");
         }
         Personality::Gh => {
-            println!("gh version 2.65.0-arks.{}", env!("CARGO_PKG_VERSION"));
+            println!("gh version 2.65.0-arks.{ver}");
         }
         Personality::Arks => {
-            println!("arks version {}", env!("CARGO_PKG_VERSION"));
+            println!("arks version {ver}");
         }
     }
 }

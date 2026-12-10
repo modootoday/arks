@@ -21,13 +21,42 @@ pub struct GlobalOptions {
 /// Outcome of parsing leading global options before the subcommand verb.
 pub enum GlobalParseAction {
     PrintHelp,
-    PrintVersion,
+    PrintVersion {
+        json: bool,
+    },
     Exit(ExitCode),
     Dispatch {
         cmd: String,
         args: Vec<String>,
         opts: GlobalOptions,
     },
+}
+
+fn finish_version_action(personality: Personality, rest: &[String]) -> GlobalParseAction {
+    if rest.is_empty() {
+        return GlobalParseAction::PrintVersion { json: false };
+    }
+    if rest.len() == 1 && rest[0] == "--json" {
+        return GlobalParseAction::PrintVersion { json: true };
+    }
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        return GlobalParseAction::PrintHelp;
+    }
+    let bad = rest
+        .iter()
+        .find(|a| a.as_str() != "--json")
+        .map(String::as_str)
+        .unwrap_or("--unknown");
+    if rest.iter().any(|a| a == "--json") {
+        let err =
+            crate::error::CliError::Usage(format!("unexpected argument `{bad}` for `--version`"));
+        println!("{}", crate::error::format_json_error(&err));
+    }
+    eprintln!("error: unexpected argument `{bad}` for `--version`");
+    GlobalParseAction::Exit(ExitCodePolicy::map(
+        personality,
+        &[LayerOutcome::StubOrUsage],
+    ))
 }
 
 /// Parse leading global options, apply process-level Git/Kinetic overrides,
@@ -40,7 +69,7 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
         return GlobalParseAction::PrintHelp;
     }
     if args.first().map(String::as_str) == Some("--version") {
-        return GlobalParseAction::PrintVersion;
+        return finish_version_action(personality, &args[1..]);
     }
 
     let mut opts = GlobalOptions::default();
@@ -60,7 +89,7 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
         };
 
         if first == "-v" || first == "--version" {
-            return GlobalParseAction::PrintVersion;
+            return finish_version_action(personality, &args[1..]);
         }
         if first == "--help" || first == "-h" {
             return GlobalParseAction::PrintHelp;

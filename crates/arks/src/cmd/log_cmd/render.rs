@@ -323,6 +323,7 @@ impl HeaderFmt<'_> {
                 }
                 s
             }
+            Pretty::TFormat(f) if f.is_empty() => String::new(),
             Pretty::TFormat(f) => format!("{}{}\n", mark_for_format(mark), self.expand(f, oid, c)),
             Pretty::Format(f) => format!("{}{}", mark_for_format(mark), self.expand(f, oid, c)),
         }

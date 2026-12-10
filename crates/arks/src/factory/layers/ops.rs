@@ -475,8 +475,9 @@ impl CommandLayer for OpsLayer {
                 arks_summary: None,
                 show_in_top_help: false,
             },
-            |ctx, _args| {
-                print_version(ctx.personality);
+            |ctx, args| {
+                let json = args.iter().any(|a| a == "--json");
+                print_version(ctx.personality, json);
                 ExitCode::SUCCESS
             },
         ));
