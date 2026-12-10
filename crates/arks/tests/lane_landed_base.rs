@@ -251,3 +251,37 @@ fn issue_902_reset_behind_lane_refuses_commit_instead_of_reverting() {
         .to_string();
     assert_eq!(rev(&root, &format!("{two}^")), main1);
 }
+
+#[test]
+fn integrate_delete_lane_removes_a_lane_it_re_pointed() {
+    let (_dir, root, _init) = repo_with_one_lane_commit();
+    // Let the clock move on so the replayed commit gets a new object ID and the
+    // lane is re-pointed onto it before `--delete-lane` looks at it.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let head = lane(&root, "la")["head_commit_oid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let out: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "swarm",
+                "integrate",
+                &head,
+                "--onto",
+                "main",
+                "--linear",
+                "--delete-lane",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate --delete-lane",
+    ))
+    .unwrap();
+    assert_ne!(rev(&root, "main"), head, "replay must produce a new commit");
+    assert_eq!(out["deleted_lanes"], serde_json::json!(["la"]), "{out}");
+    let lanes = assert_ok(&run_arks(&root, &["lane", "list", "--json"], &[]), "list");
+    assert_eq!(lanes.trim(), "[]");
+}
