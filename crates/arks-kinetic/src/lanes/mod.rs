@@ -11,6 +11,7 @@ pub mod hunk;
 pub mod ops;
 mod projection;
 pub mod retire;
+pub mod stale;
 pub mod store;
 
 #[cfg(test)]
@@ -133,6 +134,10 @@ pub struct LaneStatusEntry {
     /// [`lane_landed`] (the decision `arks lane retire` uses).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed: Option<LaneLandedBy>,
+    /// Owned new files that no longer exist in the working tree and are in no
+    /// committed tree of the lane ([`stale`]); not counted in `pending_files`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vanished_files: Vec<String>,
 }
 
 /// Repository-wide gitlink OID transition `(old_oid -> new_oid)` for modified submodule paths.
@@ -175,6 +180,9 @@ pub struct LaneRepairEntry {
     pub removed_clean_files: usize,
     pub attributed_files: usize,
     pub attributed_hunks: usize,
+    /// `1` when a missing `refs/arks/lanes/<name>` was recreated at the lane head.
+    #[serde(default)]
+    pub refs_restored: usize,
 }
 
 /// Outcome of repairing virtual-lane hunk/file ownership from active leases and the working tree.
@@ -332,6 +340,7 @@ pub use ops::{
     takeover_lane_scope, unapply_lane, unassign, undo_lane_op,
 };
 pub use retire::{LaneLandedBy, LaneRetireOutcome, lane_landed, retire_lane_op};
+pub use stale::lane_ref_missing;
 pub use store::{
     LaneLockGuard, LaneLockScope, acquire_lane_lock, acquire_lane_scoped_lock,
     acquire_scoped_lane_lock, acquire_worktree_lock, cleanup_legacy_lane_lock, delete_lane,

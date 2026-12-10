@@ -496,9 +496,20 @@ fn cmd_lane_list(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
     if json_out {
+        // `ref_missing` is additive and only present on a lane whose ref is gone (#908).
+        let mut items = Vec::with_capacity(lanes.len());
+        for l in &lanes {
+            let mut item = serde_json::to_value(l).map_err(|e| CliError::Msg(e.to_string()))?;
+            if arks_kinetic::lane_ref_missing(&repo, l)
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.insert("ref_missing".into(), serde_json::Value::Bool(true));
+            }
+            items.push(item);
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&lanes).map_err(|e| CliError::Msg(e.to_string()))?
+            serde_json::to_string_pretty(&items).map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else if lanes.is_empty() {
         println!("No virtual lanes registered.");
@@ -515,8 +526,13 @@ fn cmd_lane_list(args: &[String]) -> CliResult<()> {
                 .as_deref()
                 .map(|b| format!(" bookmark={b}"))
                 .unwrap_or_default();
+            let ref_tag = if arks_kinetic::lane_ref_missing(&repo, l) {
+                " [ref missing]"
+            } else {
+                ""
+            };
             println!(
-                "{}\t{state}\thead={}\tfiles={}\thunks={}{wt_tag}{bm}",
+                "{}\t{state}\thead={}\tfiles={}\thunks={}{wt_tag}{bm}{ref_tag}",
                 l.name,
                 &l.head_commit_oid[..8.min(l.head_commit_oid.len())],
                 l.owned_files.len(),
@@ -688,6 +704,11 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
                             "  file  {f} (submodule {} -> {})",
                             &gc.old_oid[..7.min(gc.old_oid.len())],
                             &gc.new_oid[..7.min(gc.new_oid.len())]
+                        );
+                    } else if entry.vanished_files.contains(f) {
+                        println!(
+                            "  file  {f} (missing; run: arks lane repair {})",
+                            entry.lane.name
                         );
                     } else {
                         println!("  file  {f}");
@@ -1942,14 +1963,18 @@ fn cmd_lane_repair(args: &[String]) -> CliResult<()> {
         );
         for entry in &outcome.repaired_lanes {
             println!(
-                "  {}  -stale_hunks={} -dup_hunks={} -clean_files={} +files={} +hunks={}",
+                "  {}  -stale_hunks={} -dup_hunks={} -clean_files={} +files={} +hunks={} +refs={}",
                 entry.lane,
                 entry.removed_stale_hunks,
                 entry.removed_duplicate_hunks,
                 entry.removed_clean_files,
                 entry.attributed_files,
-                entry.attributed_hunks
+                entry.attributed_hunks,
+                entry.refs_restored
             );
+            if entry.refs_restored > 0 {
+                println!("    restored {}", arks_kinetic::lane_ref_name(&entry.lane));
+            }
         }
     }
     Ok(())
