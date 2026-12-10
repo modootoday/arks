@@ -47,6 +47,10 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
+            "--" => {
+                rev_exprs.extend(args[i + 1..].iter().cloned());
+                break;
+            }
             s if !s.starts_with('-') => {
                 rev_exprs.push(s.to_string());
                 i += 1;
@@ -144,6 +148,7 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
     colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &new_oid);
 
+    let prior_branch = colocated::current_symbolic_head(&repo);
     let uid_str = env.change_uid.to_base32();
     materialize_commit_to_worktree(&repo, &new_oid, prev_wc.as_ref())?;
     colocated::sync_colocated_head_and_index(&mut repo, &new_oid, None)?;
@@ -171,6 +176,9 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
         .as_ref()
         .map(|m| m.paths.len())
         .unwrap_or(0);
+    let detached_from = prior_branch
+        .as_deref()
+        .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
     if json_out {
         println!(
             "{}",
@@ -180,7 +188,8 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
                 "change_uid": uid_str,
                 "parent_count": parents.len(),
                 "parents": parents.iter().map(|p| p.to_hex()).collect::<Vec<_>>(),
-                "conflict_count": conflict_count
+                "conflict_count": conflict_count,
+                "detached_from": detached_from
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
@@ -192,6 +201,11 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
             &new_oid.to_hex()[..8],
             conflict_count
         );
+        if let Some(ref b) = detached_from {
+            println!(
+                "HEAD detached by Kinetic compose from `{b}`; run `arks switch {b}` to reattach."
+            );
+        }
     }
     Ok(())
 }

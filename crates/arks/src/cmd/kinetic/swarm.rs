@@ -12,9 +12,9 @@
 //! `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §3.5.
 
 use crate::cmd::kinetic::{
-    build_revset_ctx, colocated, default_actor, default_signature, flatten_tree_local,
-    load_view_and_dag, materialize_commit_to_worktree_diff, on_disk_entry_matches,
-    open_kinetic_and_sync, resolve_single_rev, wants_help_flag,
+    build_revset_ctx, colocated, default_actor, default_author_signature, default_signature,
+    flatten_tree_local, load_view_and_dag, materialize_commit_to_worktree_diff,
+    on_disk_entry_matches, open_kinetic_and_sync, resolve_single_rev, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use crate::util::work_tree;
@@ -276,7 +276,8 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     let mut allow_conflicts = false;
     let mut linear_flag = false;
     let mut squash_flag = false;
-    let mut custom_message: Option<String> = None;
+    let mut custom_msg_parts: Vec<String> = Vec::new();
+    let mut allow_empty_message = false;
     let mut message_from: Option<String> = None;
     let mut delete_bookmarks = false;
     let mut delete_lanes = false;
@@ -306,11 +307,15 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 i += 1;
             }
             "-m" | "--message" if i + 1 < args.len() => {
-                custom_message = Some(args[i + 1].clone());
+                custom_msg_parts.push(args[i + 1].clone());
                 i += 2;
             }
             s if s.starts_with("--message=") => {
-                custom_message = Some(s["--message=".len()..].to_string());
+                custom_msg_parts.push(s["--message=".len()..].to_string());
+                i += 1;
+            }
+            "--allow-empty-message" => {
+                allow_empty_message = true;
                 i += 1;
             }
             "--message-from" if i + 1 < args.len() => {
@@ -361,6 +366,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
+            "--" => {
+                spec_tokens.extend(args[i + 1..].iter().cloned());
+                break;
+            }
             other if !other.starts_with('-') => {
                 spec_tokens.push(other.to_string());
                 i += 1;
@@ -383,6 +392,21 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             "`--attach-head` and `--no-attach-head` cannot be combined".into(),
         ));
     }
+    let custom_message = if custom_msg_parts.is_empty() {
+        None
+    } else {
+        let joined: String = custom_msg_parts
+            .iter()
+            .map(|p| p.trim_end_matches(['\r', '\n']))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if joined.trim().is_empty() && !allow_empty_message {
+            return Err(CliError::Msg(
+                "Aborting commit due to empty commit message.".into(),
+            ));
+        }
+        Some(joined)
+    };
     if custom_message.is_some() && message_from.is_some() {
         return Err(CliError::Usage(
             "`-m`/`--message` and `--message-from` cannot be combined".into(),
@@ -865,6 +889,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             )?;
         }
 
+        let author_sig = default_author_signature(&repo);
         let wave_uid = ChangeUid::generate();
         let (integrated_oid, integrated_env) = colocated::create_kinetic_commit_honoring_gpgsign(
             &mut repo,
@@ -872,7 +897,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             KineticCommitSpec {
                 tree_oid: outcome.git_tree_oid,
                 parents: vec![target_oid],
-                author: sig.clone(),
+                author: author_sig,
                 committer: sig,
                 message: commit_message,
                 change_uid: wave_uid,
