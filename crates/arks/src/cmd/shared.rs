@@ -804,7 +804,7 @@ fn resolve_reflog_spec(repo: &Repository, rev: &str) -> CliResult<Option<Oid>> {
         },
         "HEAD" => "HEAD".to_string(),
         b if b.starts_with("refs/") => b.to_string(),
-        b => format!("refs/heads/{b}"),
+        b => reflog_base_refname(repo, b),
     };
     let entries = crate::reflog::read_entries(repo, &refname);
     if n < entries.len() {
@@ -820,6 +820,20 @@ fn resolve_reflog_spec(repo: &Repository, rev: &str) -> CliResult<Option<Oid>> {
         base.trim_start_matches("refs/heads/"),
         entries.len()
     )))
+}
+
+/// Full ref name for the short `<refname>` in `<refname>@{<n>}`: the first
+/// existing ref in the gitrevisions lookup order (`refs/<name>`,
+/// `refs/tags/<name>`, `refs/heads/<name>`, `refs/remotes/<name>`), so
+/// `stash@{0}` reads the `refs/stash` log. An unknown name keeps the branch
+/// spelling for the error message.
+/// Cite: <https://git-scm.com/docs/gitrevisions> (`<refname>`).
+fn reflog_base_refname(repo: &Repository, base: &str) -> String {
+    ["refs/", "refs/tags/", "refs/heads/", "refs/remotes/"]
+        .iter()
+        .map(|prefix| format!("{prefix}{base}"))
+        .find(|name| repo.refs().resolve(name).is_ok())
+        .unwrap_or_else(|| format!("refs/heads/{base}"))
 }
 
 /// `<branch>@{upstream}` → `refs/remotes/<remote>/<merge-branch>` from
