@@ -921,7 +921,7 @@ fn diff_and_materialize_trees(
     Ok(())
 }
 
-fn on_disk_entry_matches(full: &Path, mode: TreeMode, payload: &[u8]) -> bool {
+pub(crate) fn on_disk_entry_matches(full: &Path, mode: TreeMode, payload: &[u8]) -> bool {
     let Ok(meta) = fs::symlink_metadata(full) else {
         return false;
     };
