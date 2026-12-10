@@ -822,7 +822,21 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
 }
 
 fn cmd_ws_list(args: &[String]) -> CliResult<()> {
-    let json_out = args.iter().any(|a| a == "--json");
+    if wants_help_flag(args) {
+        println!("Usage: arks ws list [--json]");
+        return Ok(());
+    }
+    let mut json_out = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_out = true,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks ws list`"
+                )));
+            }
+        }
+    }
     let repo = open_repo()?;
     let list =
         list_workspace_records(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;

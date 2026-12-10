@@ -117,6 +117,14 @@ fn git_status_utf8(cwd: &Path, global_cfg: &Path) -> String {
     )
 }
 
+fn arks_status_utf8(cwd: &Path, global_cfg: &Path) -> String {
+    arks_ok(
+        cwd,
+        global_cfg,
+        &["-c", "core.quotePath=false", "status", "--porcelain"],
+    )
+}
+
 fn assert_git_fsck_strict(repo: &Path, global_cfg: &Path) {
     let _ = git_ok(repo, global_cfg, &["fsck", "--full", "--strict"]);
 }
@@ -202,13 +210,17 @@ fn macos_unicode_nfc_nfd_and_case_folding_status_contract() {
     fs::write(repo.join(NFD_CAFE), b"nfd write payload\n").unwrap();
     fs::write(repo.join("readmecase.txt"), b"folded write payload\n").unwrap();
 
-    let arks_mut = arks_ok(&repo, &cfg, &["status", "--porcelain"]);
+    let arks_mut = arks_status_utf8(&repo, &cfg);
     assert!(
         !arks_mut.trim().is_empty(),
         "expected non-empty mutated status"
     );
     if has_stock_git() {
         assert_eq!(arks_mut, git_status_utf8(&repo, &cfg));
+        assert_eq!(
+            arks_ok(&repo, &cfg, &["status", "--porcelain"]),
+            git_ok(&repo, &cfg, &["status", "--porcelain"])
+        );
     }
 
     arks_ok(&repo, &cfg, &["add", "."]);
@@ -450,9 +462,13 @@ fn g70_macos_apfs_native_stock_git_oracle() {
     // Mutate via NFD Unicode form and lowercased path on APFS; both tools must agree 1:1.
     fs::write(repo.join(NFD_CAFE), b"apfs nfd write v2\n").unwrap();
     fs::write(repo.join("docs/readme.md"), b"apfs lowercased write v2\n").unwrap();
-    let arks_st = arks_ok(&repo, &cfg, &["status", "--porcelain"]);
+    let arks_st = arks_status_utf8(&repo, &cfg);
     let git_st = git_status_utf8(&repo, &cfg);
     assert_eq!(arks_st, git_st);
+    assert_eq!(
+        arks_ok(&repo, &cfg, &["status", "--porcelain"]),
+        git_ok(&repo, &cfg, &["status", "--porcelain"])
+    );
     assert!(!arks_st.trim().is_empty());
 
     arks_ok(&repo, &cfg, &["add", "."]);

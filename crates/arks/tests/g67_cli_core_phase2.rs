@@ -279,9 +279,9 @@ fn g67_standardized_json_error_envelope_across_ops_mcp_and_kinetic() {
     let mcp_err = assert_json_err(root, &["mcp", "--json", "--bogus"], 2, "usage_error");
     assert!(mcp_err["error"]["hint"].as_str().is_some());
 
-    // Kinetic JSON-capable command errors outside a repository emit standardized JSON error envelopes.
-    assert_json_err(root, &["sl", "--json"], 1, "error");
-    assert_json_err(root, &["draft", "--json"], 1, "error");
+    // Kinetic JSON-capable command errors outside a repository emit `not_a_repo` JSON error envelopes.
+    assert_json_err(root, &["sl", "--json"], 1, "not_a_repo");
+    assert_json_err(root, &["draft", "--json"], 1, "not_a_repo");
 
     // Seed a Kinetic repository to test Kinetic syntax/usage & --at-op read-only JSON error envelopes.
     assert_ok(&run_arks(root, "arks", &["init", "-b", "main"]), "init");
@@ -579,8 +579,8 @@ fn g67_audit_regressions_umbrella_json_migrate_inline_shim_completion_double_das
     };
 
     // P0-2: `arks kinetic <subcmd> --json` outside a repo and unknown umbrella subcmd emit JSON error envelopes.
-    assert_json_err(root, &["kinetic", "status", "--json"], 1, "error");
-    assert_json_err(root, &["kinetic", "enable", "--json"], 1, "error");
+    assert_json_err(root, &["kinetic", "status", "--json"], 1, "not_a_repo");
+    assert_json_err(root, &["kinetic", "enable", "--json"], 1, "not_a_repo");
     assert_json_err(
         root,
         &["kinetic", "nonexistent-subcmd", "--json"],

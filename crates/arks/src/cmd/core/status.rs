@@ -10,7 +10,41 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 
-pub fn cmd_status(args: &[String]) -> CliResult<()> {
+fn quote_status_path(p: &str, quote_spaces: bool, quote_utf8: bool) -> String {
+    let needs = p.bytes().any(|b| {
+        b < 0x20
+            || b == b'"'
+            || b == b'\\'
+            || b == 0x7f
+            || (quote_spaces && b == b' ')
+            || (quote_utf8 && b >= 0x80)
+    });
+    if !needs {
+        return p.to_string();
+    }
+    let mut s = String::from("\"");
+    for b in p.bytes() {
+        match b {
+            b'"' => s.push_str("\\\""),
+            b'\\' => s.push_str("\\\\"),
+            b'\n' => s.push_str("\\n"),
+            b'\t' => s.push_str("\\t"),
+            0x07 => s.push_str("\\a"),
+            0x08 => s.push_str("\\b"),
+            0x0c => s.push_str("\\f"),
+            0x0d => s.push_str("\\r"),
+            0x0b => s.push_str("\\v"),
+            b if b == 0x7f || b < 0x20 || (quote_utf8 && b >= 0x80) => {
+                s.push_str(&format!("\\{b:03o}"));
+            }
+            b => s.push(b as char),
+        }
+    }
+    s.push('"');
+    s
+}
+
+pub fn cmd_status(args_in: &[String]) -> CliResult<()> {
     // Optional locks: stock Git may refresh the index under `index.lock` unless
     // `--no-optional-locks` / `GIT_OPTIONAL_LOCKS=0` (IDX-002 background status
     // vs writers; AGENT-006 / IDX-008 agent readers). arks status is read-only
@@ -20,11 +54,27 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
     // `--porcelain` when no format was chosen.
     // Cite: https://git-scm.com/docs/git-status
     use crate::cmd::opt_parse::{Item, Mode, parse};
-    let args: Vec<String> = args
-        .iter()
-        .filter(|a| *a != "--no-optional-locks")
-        .cloned()
-        .collect();
+    let is_arks_personality =
+        crate::factory::personality::resolve_personality(std::env::args().next().as_deref())
+            == Ok(crate::factory::personality::Personality::Arks);
+    let mut json_out = false;
+    let mut after_dd_scan = false;
+    let mut args: Vec<String> = Vec::with_capacity(args_in.len());
+    for a in args_in {
+        if a == "--" {
+            after_dd_scan = true;
+            args.push(a.clone());
+            continue;
+        }
+        if !after_dd_scan && a == "--no-optional-locks" {
+            continue;
+        }
+        if !after_dd_scan && is_arks_personality && a == "--json" {
+            json_out = true;
+            continue;
+        }
+        args.push(a.clone());
+    }
     let p = parse(
         "status",
         &args,
@@ -196,7 +246,32 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
         0
     };
     let mut out: Vec<u8> = Vec::new();
-    if porcelain_v2 {
+    if json_out {
+        let staged_renames_json: std::collections::BTreeMap<&String, serde_json::Value> = d
+            .staged_renames
+            .iter()
+            .map(|(k, (old, score))| (k, serde_json::json!({ "from": old, "score": score })))
+            .collect();
+        let clean = d.staged.is_empty()
+            && d.unstaged.is_empty()
+            && d.untracked.is_empty()
+            && d.unmerged.is_empty();
+        let payload = serde_json::to_string_pretty(&serde_json::json!({
+            "ok": true,
+            "branch": d.branch,
+            "head": d.head_abbrev,
+            "initial": d.initial,
+            "clean": clean,
+            "staged": d.staged,
+            "staged_renames": staged_renames_json,
+            "unstaged": d.unstaged,
+            "untracked": d.untracked,
+            "ignored": d.ignored,
+            "unmerged": d.unmerged,
+        }))
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+        writeln!(out, "{payload}")?;
+    } else if porcelain_v2 {
         write_porcelain_v2(&mut out, &repo, &d, show_branch, stash_entries, nul)?;
     } else if porcelain {
         // v1 porcelain: optional `## branch` then XY PATH (git-status §Short Format):
@@ -217,12 +292,21 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
         for (p, c) in &d.unstaged {
             tracked.entry(p).or_insert((' ', ' ')).1 = *c;
         }
+        let quote_utf8 = arks_config::ConfigSet::load(Some(repo.common_dir()))
+            .get_bool("core.quotepath")
+            .unwrap_or(true);
         // `--porcelain` paths are always root-relative; `-s` follows cwd.
+        // C-quote special/space paths when `-z` is not requested (`git status -s`/`--porcelain`).
         let show = |p: &str| {
-            if porcelain_v1 {
+            let raw = if porcelain_v1 {
                 p.to_string()
             } else {
                 d.show(p)
+            };
+            if nul {
+                raw
+            } else {
+                quote_status_path(&raw, true, quote_utf8)
             }
         };
         for (p, (x, y)) in &tracked {

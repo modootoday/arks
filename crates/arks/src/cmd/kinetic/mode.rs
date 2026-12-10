@@ -73,9 +73,19 @@ fn cmd_enable(args: &[String]) -> CliResult<()> {
         );
         return Ok(());
     }
+    let mut json_out = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json_out = true,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks kinetic enable`"
+                )));
+            }
+        }
+    }
     colocated::reject_at_op_on_mutation("kinetic enable")?;
 
-    let json_out = args.iter().any(|a| a == "--json");
     let repo = open_repo()?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
