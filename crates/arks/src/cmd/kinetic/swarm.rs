@@ -41,7 +41,8 @@ pub struct ConflictDelegationTicket {
     pub competing_change_uids: Vec<String>,
 }
 
-/// Candidate revision skipped because it was already an ancestor of `--onto`.
+/// Candidate revision skipped because it was already an ancestor of `--onto`, or because
+/// `--onto` already held its change.
 #[derive(Debug, Clone, Serialize)]
 pub struct SkippedRevision {
     pub id: String,
@@ -613,6 +614,9 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     let mut integrated_commits: Vec<IntegratedCommitSummary> = Vec::new();
     let mut source_to_integrated: std::collections::HashMap<Oid, (Oid, String)> =
         std::collections::HashMap::new();
+    // Source commits skipped because the target already held their change, mapped to
+    // the target tip they were replayed against.
+    let mut already_landed: std::collections::HashMap<Oid, Oid> = std::collections::HashMap::new();
     let final_oid: Oid;
     let final_uid: String;
     let mut has_conflicts = false;
@@ -666,6 +670,31 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                     .is_some_and(|m| !m.is_empty())
                 {
                     has_conflicts = true;
+                }
+
+                // A commit whose change the target already holds replays to the tip's own
+                // tree (a cherry-picked or rebased copy landed first). Skip it, as
+                // `git rebase` drops already-applied patches, instead of adding an empty
+                // duplicate. A commit that was empty to begin with is kept (#905).
+                let replay_is_noop = outcome
+                    .conflict_manifest
+                    .as_ref()
+                    .is_none_or(|m| m.is_empty())
+                    && commit_tree_of(&repo, &current_tip) == Some(outcome.git_tree_oid);
+                let source_was_empty = src_commit
+                    .parents
+                    .first()
+                    .and_then(|p| commit_tree_of(&repo, p))
+                    == Some(src_commit.tree);
+                if replay_is_noop && !source_was_empty {
+                    skipped.push(SkippedRevision {
+                        id: src_oid.to_hex(),
+                        commit_oid: src_oid.to_hex(),
+                        reason: format!("change already in `{onto}`"),
+                    });
+                    already_landed.insert(src_oid, current_tip);
+                    anc_oids.insert(src_oid);
+                    continue;
                 }
 
                 let mut msg = if emit_trailer {
@@ -1044,10 +1073,12 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     // restores the lane map recorded before it.
     let mut repointed_lanes: Vec<String> = Vec::new();
     if landed && !has_conflicts {
-        let landed_map: std::collections::HashMap<Oid, Oid> = source_to_integrated
-            .iter()
-            .map(|(src, (dst, _))| (*src, *dst))
-            .collect();
+        let mut landed_map: std::collections::HashMap<Oid, Oid> = already_landed.clone();
+        landed_map.extend(
+            source_to_integrated
+                .iter()
+                .map(|(src, (dst, _))| (*src, *dst)),
+        );
         let (_, post_lanes, names) = arks_kinetic::repoint_integrated_lanes(&mut repo, &landed_map)
             .map_err(|e| CliError::Msg(e.to_string()))?;
         for name in &names {
@@ -1071,7 +1102,12 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             let Ok(head_oid) = Oid::from_hex(&lane.head_commit_oid) else {
                 continue;
             };
-            if !source_to_integrated.contains_key(&head_oid) {
+            // A lane re-pointed above now heads at the integration commit, which is
+            // not a source key; it landed all the same.
+            if !source_to_integrated.contains_key(&head_oid)
+                && !already_landed.contains_key(&head_oid)
+                && !repointed_lanes.contains(&lane.name)
+            {
                 continue;
             }
             let lref = arks_kinetic::lane_ref_name(&lane.name);
@@ -1371,4 +1407,10 @@ fn abandon_integrated_drafts(
         abandoned_drafts.extend(to_abandon);
     }
     Ok(())
+}
+
+/// Tree of commit `oid`, when it can be read.
+fn commit_tree_of(repo: &Repository, oid: &Oid) -> Option<Oid> {
+    let raw = repo.get_object(oid).ok()?;
+    Commit::decode(&raw.payload).ok().map(|c| c.tree)
 }
