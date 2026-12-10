@@ -1,7 +1,7 @@
 //! `arks lane`: Single-directory Kinetic Virtual Lanes CLI (`v2.0`).
 //!
 //! Subcommands: `create`, `list`, `status`, `apply`, `unapply`, `assign`,
-//! `unassign`, `commit`, `absorb`, `push` (all supporting `--json`, also
+//! `unassign`, `commit`, `absorb`, `retire`, `push` (all supporting `--json`, also
 //! reachable via `arks kinetic lane <subcommand>`).
 //!
 //! Spec: `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §2.
@@ -19,10 +19,10 @@ use arks_kinetic::{
     advance_bookmarks_for_change_rewrite, apply_lane, assign_all_unassigned,
     assign_file_with_options, assign_hunk_spec_with_converter,
     auto_attribute_unassigned_with_converter, commit_lane_with_hooks, create_lane, delete_lane_op,
-    is_kinetic_enabled, lane_ref_name, lane_status_with_converter, list_lanes, list_lanes_filtered,
-    load_lane, load_lane_op_snapshot, preview_lane_commit_tree_with_converter, repair_lanes,
-    save_lane, save_lane_op_snapshot, try_acquire_worktree_lock, unapply_lane, unassign,
-    validate_lane_name,
+    is_kinetic_enabled, lane_landed, lane_ref_name, lane_status_with_converter, list_lanes,
+    list_lanes_filtered, load_lane, load_lane_op_snapshot, preview_lane_commit_tree_with_converter,
+    repair_lanes, retire_lane_op, save_lane, save_lane_op_snapshot, try_acquire_worktree_lock,
+    unapply_lane, unassign, validate_lane_name,
 };
 use arks_lease::IntentLeaseStore;
 use arks_object::Commit;
@@ -49,6 +49,7 @@ Subcommands:
   absorb   [--lane <name>] [-n|--dry-run] [--json]
   repair   [<name>] [--lane <name>] [--json]
   delete   <name> [--force] [--json]
+  retire   <name> [--json]     Remove a lane whose work already landed in HEAD (no --force)
   push     <name> [--remote <name|url>] [--onto <branch>] [--force-with-lease] [--json]
 
 Environment:
@@ -76,9 +77,10 @@ pub fn cmd_lane(args: &[String]) -> CliResult<()> {
         "absorb" => cmd_lane_absorb(rest),
         "repair" => cmd_lane_repair(rest),
         "delete" | "rm" | "remove" => cmd_lane_delete(rest),
+        "retire" => cmd_lane_retire(rest),
         "push" => cmd_lane_push(rest),
         other => Err(CliError::Usage(format!(
-            "unknown `arks lane` subcommand `{other}` (expected create|list|status|apply|unapply|assign|unassign|commit|absorb|repair|delete|push)"
+            "unknown `arks lane` subcommand `{other}` (expected create|list|status|apply|unapply|assign|unassign|commit|absorb|repair|delete|retire|push)"
         ))),
     }
 }
@@ -2145,9 +2147,26 @@ fn cmd_lane_delete(args: &[String]) -> CliResult<()> {
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
+    let landed_by = if force {
+        load_lane(repo.common_dir(), &lane_name)
+            .ok()
+            .and_then(|l| lane_landed(&repo, &l))
+    } else {
+        None
+    };
     let outcome = delete_lane_op(&mut repo, &kstore, &wt, &lane_name, force, &actor, &ws_id)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     release_lane_intent_leases(repo.common_dir(), &lane_name);
+    if let Some(by) = landed_by
+        && !json_out
+    {
+        eprintln!(
+            "note: lane `{}` had already landed in HEAD ({}); `arks lane retire {}` removes landed lanes without --force",
+            outcome.name,
+            by.as_str(),
+            outcome.name
+        );
+    }
 
     if json_out {
         println!(
@@ -2157,12 +2176,84 @@ fn cmd_lane_delete(args: &[String]) -> CliResult<()> {
                 "deleted": outcome.name,
                 "deleted_ref": outcome.deleted_ref,
                 "had_unintegrated_commits": outcome.had_unintegrated_commits,
+                "landed_by": landed_by.map(|b| b.as_str()),
                 "op_id": outcome.op_id,
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else {
         println!("Deleted virtual lane `{}`.", outcome.name);
+    }
+    Ok(())
+}
+
+fn cmd_lane_retire(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks lane retire <name> [--json]");
+        return Ok(());
+    }
+    let mut lane_flag: Option<String> = None;
+    let mut pos_name: Option<String> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lane" if i + 1 < args.len() => {
+                lane_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            s if s.starts_with("--lane=") => {
+                lane_flag = Some(s["--lane=".len()..].to_string());
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            s if !s.starts_with('-') && pos_name.is_none() => {
+                pos_name = Some(s.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks lane retire`"
+                )));
+            }
+        }
+    }
+    let lane_name = lane_flag
+        .or(pos_name)
+        .ok_or_else(|| CliError::Usage("usage: arks lane retire <name> [--json]".into()))?;
+    validate_lane_arg(&lane_name)?;
+    colocated::preflight_mutation("lane retire")?;
+
+    let Some((mut repo, kstore, _)) = open_kinetic_if_enabled(false)? else {
+        return emit_kinetic_disabled_notice("lane retire", json_out);
+    };
+    let actor = default_actor();
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let outcome = retire_lane_op(&mut repo, &kstore, &lane_name, &actor, &ws_id)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    release_lane_intent_leases(repo.common_dir(), &lane_name);
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "retired": outcome.name,
+                "landed_by": outcome.landed_by.as_str(),
+                "deleted_ref": outcome.deleted_ref,
+                "op_id": outcome.op_id,
+            }))
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        );
+    } else {
+        println!(
+            "Retired landed virtual lane `{}` (landed by {}).",
+            outcome.name,
+            outcome.landed_by.as_str()
+        );
     }
     Ok(())
 }
