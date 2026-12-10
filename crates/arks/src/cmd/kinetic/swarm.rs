@@ -1037,6 +1037,29 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         )?;
     }
     colocated::record_colocated_head_in_view(&repo, &mut view);
+    // Lanes whose head just landed follow it, so their next commit is a child of
+    // what landed instead of a second change against the same content (#899).
+    // No lane snapshot is attached to this op: `arks undo` classifies an op with a
+    // lane snapshot as a pure lane operation, and undoing the integration already
+    // restores the lane map recorded before it.
+    let mut repointed_lanes: Vec<String> = Vec::new();
+    if landed && !has_conflicts {
+        let landed_map: std::collections::HashMap<Oid, Oid> = source_to_integrated
+            .iter()
+            .map(|(src, (dst, _))| (*src, *dst))
+            .collect();
+        let (_, post_lanes, names) = arks_kinetic::repoint_integrated_lanes(&mut repo, &landed_map)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        for name in &names {
+            if let Some(rec) = post_lanes.get(name) {
+                view.refs.insert(
+                    arks_kinetic::lane_ref_name(name),
+                    RefState::Resolved(rec.head_commit_oid.clone()),
+                );
+            }
+        }
+        repointed_lanes = names;
+    }
     if landed
         && delete_lanes
         && let Ok(all_lanes) = arks_kinetic::list_lanes(repo.common_dir())
@@ -1141,6 +1164,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             "updated_bookmarks": updated_bookmarks,
             "deleted_bookmarks": deleted_bookmarks,
             "deleted_lanes": deleted_lanes,
+            "repointed_lanes": repointed_lanes,
             "abandoned_drafts": abandoned_drafts,
             "delegation_tickets": tickets,
             "skipped": skipped,

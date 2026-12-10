@@ -5,6 +5,7 @@
 //! Clean-room pure Rust (`Apache-2.0 OR MIT`), `#![forbid(unsafe_code)]`,
 //! zero `git`/`gh` spawns, zero CELIR.
 
+pub mod anchor;
 pub mod hunk;
 pub mod ops;
 mod projection;
@@ -66,6 +67,10 @@ pub struct LaneRecord {
     /// before `#801` (treated as `"default"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<String>,
+    /// `base_commit_oid` was advanced onto a commit observed in the checkout history
+    /// (an integrated or fast-forwarded lane commit). Enables the checkout-behind guard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_landed: bool,
     pub updated_at_ms: u64,
 }
 
@@ -302,6 +307,10 @@ pub type CommitSignFn<'a> = dyn Fn(
     ) -> Result<Option<String>, crate::error::KineticError>
     + 'a;
 
+pub use anchor::{
+    CheckoutBehindLane, RepointedLanes, lane_checkout_behind, reanchor_landed_lanes,
+    reanchor_landed_lanes_locked, repoint_integrated_lanes,
+};
 pub use hunk::{
     apply_hunks_to_bytes, compute_hunk_hash, decompose_file_hunks, hunk_to_zero_based,
     hunks_overlap, parse_hunk_spec, project_hunks_onto_base,
