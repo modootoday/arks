@@ -21,21 +21,11 @@ mod write_tree;
 use std::process::ExitCode;
 
 fn install_broken_pipe_guard() {
-    let first_arg = std::env::args().nth(1);
-    let is_long_lived_io = matches!(
-        first_arg.as_deref(),
-        Some("serve" | "daemon" | "mcp" | "agent")
-    );
-    #[cfg(unix)]
-    if !is_long_lived_io {
-        // Restore OS SIGPIPE semantics for CLI invocations so downstream pipe
-        // closure (`| head -1`) terminates cleanly like stock `git` without panicking.
-        unsafe {
-            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-        }
-    }
-    let _ = is_long_lived_io;
-
+    // Keep Rust's default `SIGPIPE = SIG_IGN`: restoring `SIG_DFL` globally would
+    // terminate `arks` on `EPIPE` when writing to child-process stdin pipes
+    // (e.g., `pre-push` hooks, clean/smudge filters, credential helpers).
+    // Closed stdout pipes are instead handled via the panic hook below and
+    // `ErrorKind::BrokenPipe` -> silent exit(0).
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let payload = info
