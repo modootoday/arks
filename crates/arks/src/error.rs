@@ -254,6 +254,9 @@ impl From<arks_oid::OidError> for CliError {
 
 impl From<std::io::Error> for CliError {
     fn from(e: std::io::Error) -> Self {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            return Self::Exit(0, String::new());
+        }
         Self::Msg(e.to_string())
     }
 }
