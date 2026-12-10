@@ -27,6 +27,7 @@ pub mod swarm;
 pub mod tui;
 pub mod ui;
 pub mod undo_op;
+pub mod user_staging;
 pub mod ws;
 pub(crate) mod ws_submodules;
 
