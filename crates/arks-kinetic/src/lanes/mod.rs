@@ -9,6 +9,7 @@ pub mod anchor;
 pub mod hunk;
 pub mod ops;
 mod projection;
+pub mod retire;
 pub mod store;
 
 #[cfg(test)]
@@ -324,6 +325,7 @@ pub use ops::{
     preview_lane_commit_tree_with_converter, repair_lanes, restore_lanes_and_refs_at_op,
     takeover_lane_scope, unapply_lane, unassign, undo_lane_op,
 };
+pub use retire::{LaneLandedBy, LaneRetireOutcome, lane_landed, retire_lane_op};
 pub use store::{
     LaneLockGuard, LaneLockScope, acquire_lane_lock, acquire_lane_scoped_lock,
     acquire_scoped_lane_lock, acquire_worktree_lock, cleanup_legacy_lane_lock, delete_lane,
