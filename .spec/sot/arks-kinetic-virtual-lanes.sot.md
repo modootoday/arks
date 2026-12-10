@@ -204,6 +204,11 @@ All subcommands MUST also be reachable via `arks kinetic bookmark <subcommand>`.
 3. **Strict containment & security invariants:**
    - Every cache relative path MUST reject `..`, root/drive prefixes, NUL bytes, and control characters.
    - Pre-linking and post-linking canonical path checks MUST verify that the workspace target resides strictly inside the spawned workspace root and the shared backing directory resides strictly inside the designated shared-cache root, failing closed on any pre-existing symlink escape or traversal attempt.
+4. **Links inside a shared cache directory (#903):**
+   - **Workspace-package links stay per workspace.** A symlink at `<cache-dir>/<pkg>` or `<cache-dir>/@<scope>/<pkg>` in the primary worktree that resolves to a directory inside that worktree but outside `<cache-dir>` (a package-manager workspace link such as `node_modules/@x/lib -> ../../packages/lib`) MUST NOT be stored in the shared cache. When at least one exists, the workspace's `<cache-dir>` is a real directory: each shared-cache entry is linked into it individually, and each workspace-package link is recreated to point at the same repo-relative path inside the spawned workspace, so the workspace loads its own checkout. A package absent from the workspace's checkout is left unlinked. Without such links, `<cache-dir>` remains one directory link into the shared cache.
+   - **Links internal to the cache directory are preserved.** A relative symlink that resolves inside the seeded directory (for example a `.pnpm` store entry or a `.bin` shim) is recreated verbatim in the shared cache on first seed. Absolute links and links resolving outside the directory are not copied.
+   - **Containment.** Every link created under these rules passes the same post-link canonical containment check: cache links resolve strictly inside the shared-cache root, workspace-package links strictly inside the spawned workspace root.
+   - **Scope of the per-entry layout.** Entries are enumerated when the workspace is bound; a package installed into the shared cache afterwards is visible to workspaces bound later, not to an already bound per-entry directory.
 
 ### 4.2 Explicit Deferral: Windows ProjFS VFS Backend
 
