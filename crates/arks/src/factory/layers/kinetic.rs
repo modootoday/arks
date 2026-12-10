@@ -1029,6 +1029,11 @@ const LANE_DELETE_FLAGS: &[FlagSpec] = &[
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 
+const LANE_RETIRE_FLAGS: &[FlagSpec] = &[
+    fl_val("--lane", None, "name", "Target virtual lane name"),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
 const LANE_PUSH_FLAGS: &[FlagSpec] = &[
     fl_val("--lane", None, "name", "Target virtual lane name"),
     fl_val(
@@ -1127,6 +1132,13 @@ const LANE_SUBCOMMANDS: &[SubcommandMeta] = &[
         aliases: &["rm", "remove"],
         summary: "Delete a virtual lane manifest and refs/arks/lanes/<name>",
         flags: LANE_DELETE_FLAGS,
+        subcommands: &[],
+    },
+    SubcommandMeta {
+        name: "retire",
+        aliases: &[],
+        summary: "Remove a lane whose work already landed in HEAD (ancestry or content)",
+        flags: LANE_RETIRE_FLAGS,
         subcommands: &[],
     },
     SubcommandMeta {
@@ -1733,13 +1745,13 @@ impl CommandLayer for KineticLayer {
                 preserve_short_h: false,
                 subcommands: &[
                     "create", "list", "status", "apply", "unapply", "assign", "unassign", "commit",
-                    "absorb", "push",
+                    "absorb", "retire", "push",
                 ],
                 flags: &[],
                 completion_flags: &[],
                 subcommand_tree: LANE_SUBCOMMANDS,
                 strict_flags: false,
-                summary: "Single-directory virtual lanes (`create`, `list`, `status`, `apply`, `unapply`, `assign`, `commit`, `absorb`, `push`)",
+                summary: "Single-directory virtual lanes (`create`, `list`, `status`, `apply`, `unapply`, `assign`, `commit`, `absorb`, `retire`, `push`)",
                 arks_summary: None,
                 show_in_top_help: true,
             },

@@ -70,7 +70,7 @@ fn resolve_base_commit(repo: &Repository, base_rev: Option<&str>) -> Result<Oid,
     Ok(oid)
 }
 
-fn ensure_lane_owned_by_worktree(
+pub(crate) fn ensure_lane_owned_by_worktree(
     lane: &LaneRecord,
     cur_wt: &str,
     verb: &str,
