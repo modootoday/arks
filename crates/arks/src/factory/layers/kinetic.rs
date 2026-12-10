@@ -782,8 +782,8 @@ const LEASE_CHECK_FLAGS: &[FlagSpec] = &[
 
 const LEASE_GRANT_FLAGS: &[FlagSpec] = &[
     fl_val("--holder", None, "name", "Lease holder identifier"),
-    fl_val("--ttl-secs", None, "secs", "Lease TTL in seconds"),
-    fl_val("--ttl", None, "secs", "Lease TTL in seconds (alias)"),
+    fl_val("--ttl", None, "secs", "Lease TTL in seconds (minimum 1)"),
+    fl_val("--ttl-secs", None, "secs", "Alias for --ttl"),
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 

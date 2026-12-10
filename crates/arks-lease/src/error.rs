@@ -7,8 +7,12 @@ use thiserror::Error;
 pub enum LeaseError {
     #[error("resource already leased by {holder}: {resource_id}")]
     AlreadyHeld { resource_id: String, holder: String },
-    #[error("lease not held by {holder}: {resource_id}")]
-    NotHeld { resource_id: String, holder: String },
+    #[error("lease {resource_id} is held by {holder}, not by {requester}")]
+    NotHeld {
+        resource_id: String,
+        holder: String,
+        requester: String,
+    },
     #[error("lease not found: {0}")]
     NotFound(String),
     /// Historical M10/M22 refuse variant — unused after M23 unlock; retained so
