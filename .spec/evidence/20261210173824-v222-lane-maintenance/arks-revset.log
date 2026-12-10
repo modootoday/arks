@@ -1,0 +1,74 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.99s
+     Running unittests src/lib.rs (/cargo-target/debug/deps/arks_revset-50e2343085dfb594)
+
+running 24 tests
+test eval::tests::ambiguous_short_oid_prefix_fails_closed ... ok
+test eval::tests::cyclic_and_malformed_dag_never_loops_or_panics ... ok
+test eval::tests::deep_ast_eval_exceeds_max_eval_depth_fails_closed ... ok
+test eval::tests::trunk_falls_back_when_no_remote_head_exists ... ok
+test eval::tests::draft_evaluates_identically_to_mutable ... ok
+test eval::tests::optimizer_and_evaluator_exact_equivalence_on_compound_exprs ... ok
+test eval::tests::file_dir_transition_matches_both_sides_in_file_revset ... ok
+test eval::tests::divergent_change_uid_via_view_and_kstore ... ok
+test eval::tests::trunk_resolves_non_origin_remote_head_symbolic_target ... ok
+test eval::tests::trunk_resolves_origin_head_symbolic_target_before_fallbacks ... ok
+test eval::tests::unborn_empty_repo_all_predicates_return_empty ... ok
+test fileset::tests::deep_nesting_parse_and_eval_fail_closed ... ok
+test fileset::tests::malformed_and_edge_case_globs_never_panic ... ok
+test fileset::tests::mixed_operator_chain_exceeding_max_fileset_depth_fails_closed ... ok
+test optimizer::tests::algebraic_identities_preserve_equivalence_shapes ... ok
+test optimizer::tests::deep_ast_beyond_max_opt_depth_returns_without_stack_overflow ... ok
+test optimizer::tests::fallible_symbol_is_not_dropped_by_absorbing_identities ... ok
+test parser::tests::deep_functions_binary_chains_and_file_predicate_fail_closed ... ok
+test parser::tests::deep_parens_at_limit_succeeds_and_over_limit_fails_closed ... ok
+test parser::tests::deep_prefix_and_postfix_fail_closed ... ok
+test parser::tests::draft_alias_parses_to_mutable ... ok
+test parser::tests::lane_functions_parse ... ok
+test parser::tests::mixed_operator_and_nested_paren_ast_height_never_exceeds_limit ... ok
+test parser::tests::utf8_escaped_string_literal_parses_cleanly ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/g58_kdag_revset_differential_fuzz.rs (/cargo-target/debug/deps/g58_kdag_revset_differential_fuzz-165e136ba5ab3049)
+
+running 3 tests
+test g58_adversarial_malformed_deep_nesting_and_unborn_zero_panics ... ok
+test g58_fileset_1000_random_expr_differential_oracle ... ok
+test g58_revset_5000_random_ast_differential_oracle ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.45s
+
+     Running tests/g66_wasm_pure_eval.rs (/cargo-target/debug/deps/g66_wasm_pure_eval-9c3eeeaf3cfff683)
+
+running 3 tests
+test pure_eval_errors_on_unknown_and_ambiguous_symbols_and_survives_cycles ... ok
+test pure_eval_deduplicates_duplicate_oids_and_matches_agent_predicate ... ok
+test pure_eval_supports_core_dag_set_and_predicate_operators ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/g67_glob_wasm.rs (/cargo-target/debug/deps/g67_glob_wasm-702e4cf275a9d36f)
+
+running 4 tests
+test match_glob_path_fails_closed_on_empty_or_root_slash_inputs ... ok
+test match_glob_path_normalizes_leading_slashes_and_redundant_segments ... ok
+test match_glob_path_normalizes_windows_backslashes_and_dot_slash ... ok
+test match_glob_path_supports_doublestar_star_question_and_dir_prefixes ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/revset_and_fileset.rs (/cargo-target/debug/deps/revset_and_fileset-496240d37648a954)
+
+running 3 tests
+test optimizer_simplifies_identities_and_reorders_cost ... ok
+test fileset_globs_doublestar_and_boolean_ops ... ok
+test revset_evaluates_all_operators_and_predicates_end_to_end ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+   Doc-tests arks_revset
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
