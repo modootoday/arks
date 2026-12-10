@@ -72,6 +72,7 @@ arks undo
 
 - **Disjoint edits:** Merge cleanly inside a single atomic journal transaction.
 - **Overlapping edits:** Emit compact conflict tickets (`--allow-conflicts` or JSON output). A resolver agent or human can fix those files without blocking the rest of the swarm.
+- **Already-landed changes:** With `--linear`, a commit whose change the target already holds (for example a cherry-picked or rebased copy that landed first) is skipped and listed under `skipped` in `--json`, instead of being added again as an empty commit.
 
 ## Zero-checkout Headless Cloud Commit API
 
