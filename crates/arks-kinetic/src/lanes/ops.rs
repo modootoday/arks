@@ -283,6 +283,7 @@ pub fn create_lane(
         intent: intent.map(ToString::to_string),
         bookmark: None,
         worktree_id: Some(cur_wt),
+        base_landed: false,
         updated_at_ms: now_ms(),
     };
 
