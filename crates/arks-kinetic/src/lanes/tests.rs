@@ -443,7 +443,7 @@ fn same_hunk_overlap_fails_closed_without_partial_commit() {
         "ws-1",
     )
     .unwrap_err();
-    assert!(matches!(assign_err, KineticError::InvalidConflict(_)));
+    assert!(matches!(assign_err, KineticError::LaneConflict(_)));
 
     // Even if overlapping ownership is manually persisted, commit_lane MUST fail closed.
     let hunks = decompose_file_hunks("app.txt", b"a\nb\nc\n", b"a\nb_changed\nc\n").unwrap();
@@ -464,7 +464,7 @@ fn same_hunk_overlap_fails_closed_without_partial_commit() {
         "ws-1",
     )
     .unwrap_err();
-    assert!(matches!(commit_err, KineticError::InvalidConflict(_)));
+    assert!(matches!(commit_err, KineticError::LaneConflict(_)));
     assert_eq!(
         load_lane(repo.common_dir(), "lane-a")
             .unwrap()
@@ -724,7 +724,7 @@ fn absorb_into_lanes_routes_unambiguously_and_fails_closed_on_ambiguity() {
     // Non-dry-run with ambiguous `b.txt` MUST fail closed.
     let err =
         absorb_into_lanes(&mut repo, &kstore, dir.path(), None, false, "dev", "ws-1").unwrap_err();
-    assert!(matches!(err, KineticError::InvalidConflict(_)));
+    assert!(matches!(err, KineticError::LaneConflict(_)));
 
     // Revert `b.txt` so only unambiguous `a.txt` remains -> succeeds!
     fs::write(dir.path().join("b.txt"), b"x1\nx2\nx3\n").unwrap();
@@ -1231,8 +1231,8 @@ fn issue_797_submodule_gitlink_lane_bump_assign_commit_and_conflict() {
     )
     .unwrap_err();
     assert!(
-        matches!(conflict_err, KineticError::InvalidConflict(_)),
-        "expected InvalidConflict on overlapping gitlink bump, got: {conflict_err}"
+        matches!(conflict_err, KineticError::LaneConflict(_)),
+        "expected LaneConflict on overlapping gitlink bump, got: {conflict_err}"
     );
 }
 

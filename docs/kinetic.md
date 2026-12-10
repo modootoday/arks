@@ -201,7 +201,7 @@ All settings live in standard Git config files (`.git/config`, `config.worktree`
 
 ## `--json` error contract
 
-When `--json` is passed and a command fails, `arks` emits `{"ok":false,"error":{"code":"...","message":"...","hint":"..."}}` using fixed machine-readable error codes:
+When `--json` is passed and a command fails, `arks` emits `{"ok":false,"error":{"code":"...","message":"...","hint":"..."}}` using fixed machine-readable error codes. The envelope is printed once, on stdout; the plain-text `error: ...` line is not repeated on stderr, so a caller that captures both streams together still reads a single JSON document:
 
 | `error.code` | Meaning |
 |---|---|

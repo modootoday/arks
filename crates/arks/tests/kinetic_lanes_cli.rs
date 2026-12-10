@@ -753,10 +753,11 @@ fn e2e_ws_spawn_cow_share_cache_and_traversal_rejection() {
                 .any(|p| p == "target")
         );
     } else {
-        let stderr = String::from_utf8_lossy(&spawn.stderr);
+        // `--json` failures are reported once, as the stdout envelope (#898).
+        let report = String::from_utf8_lossy(&spawn.stdout);
         assert!(
-            cfg!(windows) && stderr.contains("1314"),
-            "unexpected ws spawn --share-cache failure: {stderr}"
+            cfg!(windows) && report.contains("1314"),
+            "unexpected ws spawn --share-cache failure: {report}"
         );
     }
 }
@@ -1328,4 +1329,80 @@ fn issue_860_862_877_879_lane_commit_assign_split_reword_compose() {
         &[],
     );
     assert!(!bad_split.status.success());
+}
+
+#[test]
+fn issue_898_lane_refusal_wording_and_single_json_error() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    assert_ok(&run_arks(root, &["init", "-b", "main"], &[]), "init");
+    fs::create_dir_all(root.join("pkg-a")).unwrap();
+    fs::write(root.join("pkg-a/x"), "1\n2\n3\n").unwrap();
+    assert_ok(&run_arks(root, &["add", "-A"], &[]), "add");
+    assert_ok(&run_arks(root, &["commit", "-m", "init"], &[]), "commit");
+    assert_ok(&run_arks(root, &["kinetic", "enable"], &[]), "enable");
+    assert_ok(&run_arks(root, &["lane", "create", "la"], &[]), "lane la");
+    assert_ok(&run_arks(root, &["lane", "create", "lb"], &[]), "lane lb");
+    fs::write(root.join("pkg-a/x"), "1\n2\n3\ne\n").unwrap();
+    assert_ok(
+        &run_arks(root, &["lane", "assign", "pkg-a/x", "--lane", "la"], &[]),
+        "assign la",
+    );
+
+    // Text mode: the refusal names the real cause and never borrows the
+    // conflict-expression parser wording.
+    let refused = run_arks(root, &["lane", "assign", "pkg-a/x", "--lane", "lb"], &[]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("lane conflict: path `pkg-a/x` is already assigned to lane `la`"),
+        "unexpected refusal text: {stderr}"
+    );
+    assert!(
+        !stderr.contains("invalid conflict expression"),
+        "parser wording leaked into a lane refusal: {stderr}"
+    );
+    assert!(refused.stdout.is_empty());
+
+    // JSON mode: one envelope on stdout, nothing on stderr.
+    let refused_json = run_arks(
+        root,
+        &["lane", "assign", "pkg-a/x", "--lane", "lb", "--json"],
+        &[],
+    );
+    assert!(!refused_json.status.success());
+    assert_eq!(refused_json.status.code(), refused.status.code());
+    let env: serde_json::Value =
+        serde_json::from_slice(&refused_json.stdout).expect("stdout is one JSON document");
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["error"]["code"], "conflict");
+    assert!(
+        !env["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid conflict expression")
+    );
+    assert!(
+        refused_json.stderr.is_empty(),
+        "--json error duplicated on stderr: {}",
+        String::from_utf8_lossy(&refused_json.stderr)
+    );
+
+    // The same contract holds for an unrelated failure class.
+    let missing = run_arks(root, &["lane", "status", "nolane", "--json"], &[]);
+    assert!(!missing.status.success());
+    let env: serde_json::Value =
+        serde_json::from_slice(&missing.stdout).expect("stdout is one JSON document");
+    assert_eq!(env["error"]["code"], "not_found");
+    assert!(
+        missing.stderr.is_empty(),
+        "--json error duplicated on stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+
+    // Without --json the text diagnostic still reaches stderr.
+    let missing_text = run_arks(root, &["lane", "status", "nolane"], &[]);
+    assert!(!missing_text.status.success());
+    assert!(String::from_utf8_lossy(&missing_text.stderr).contains("not found: lane `nolane`"));
 }

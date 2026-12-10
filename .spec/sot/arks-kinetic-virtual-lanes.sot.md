@@ -137,6 +137,7 @@ Required fields are `schema`, `name`, `base_commit_oid`, `head_commit_oid`, `app
 
 1. **Fail-closed on `lane commit`:** If two applied lanes assert overlapping `owned_hunks` on the same `path` (overlapping base line intervals) or a modified hunk in the working tree overlaps another lane's already-owned hunk without disambiguation, `arks lane commit <name>` MUST fail closed (non-zero exit, zero partial commit or working-tree loss) and identify the conflicting lane, path, and line span.
 2. **Structured conflict manifests:** When algebraic `lane apply` or `compose` encounters a same-hunk conflict, `arks` MUST materialize a structured `ConflictManifest` under `.git/arks/kinetic/conflicts/` (inspectable via `arks conflict list|inspect`) while leaving standard `.git` `fsck`-clean and reversible via `arks undo --preview`.
+3. **Refusal wording & machine code (#898):** Lane ownership, overlap, and projection refusals MUST be reported as `lane conflict: <detail>` and MUST NOT reuse the algebraic conflict-expression parser wording (`invalid conflict expression:`), which is reserved for malformed `ConflictExpr` terms. With `--json`, these refusals carry `error.code = "conflict"`.
 
 ---
 
