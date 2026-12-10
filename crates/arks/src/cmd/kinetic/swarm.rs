@@ -12,8 +12,9 @@
 //! `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §3.5.
 
 use crate::cmd::kinetic::{
-    build_revset_ctx, colocated, default_actor, default_signature, load_view_and_dag,
-    materialize_commit_to_worktree, open_kinetic_and_sync, resolve_single_rev, wants_help_flag,
+    build_revset_ctx, colocated, default_actor, default_signature, flatten_tree_local,
+    load_view_and_dag, materialize_commit_to_worktree_diff, on_disk_entry_matches,
+    open_kinetic_and_sync, resolve_single_rev, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use crate::util::work_tree;
@@ -22,11 +23,13 @@ use arks_kinetic::{
     ResolverRegistry, SameChangePolicy, Visibility, WorkspaceView, atomic::sha256_hex,
     load_workspace_record, merge_trees_algebraic, strip_change_id_trailers,
 };
-use arks_object::Commit;
-use arks_oid::Oid;
+use arks_object::{Commit, TreeMode};
+use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
 use arks_revset::evaluate;
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// Machine-readable delegation ticket emitted when swarm agents overlap on the same lines/path.
 #[derive(Debug, Clone, Serialize)]
@@ -143,6 +146,125 @@ fn collect_unintegrated_chain(
     }
     chain.reverse();
     chain
+}
+
+fn worktree_entry_matches(
+    repo: &Repository,
+    wt: &Path,
+    rel: &str,
+    mode: TreeMode,
+    blob_oid: &Oid,
+) -> CliResult<bool> {
+    if mode == TreeMode::Gitlink {
+        return Ok(true);
+    }
+    let full = wt.join(rel);
+    let payload = repo.get_object(blob_oid)?.payload;
+    if on_disk_entry_matches(&full, mode, &payload) {
+        return Ok(true);
+    }
+    if mode == TreeMode::Symlink {
+        return Ok(false);
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&full) else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let is_exec = (meta.permissions().mode() & 0o111) != 0;
+        if is_exec != (mode == TreeMode::Executable) {
+            return Ok(false);
+        }
+    }
+    let Ok(raw) = std::fs::read(&full) else {
+        return Ok(false);
+    };
+    let normalized = crate::cmd::core::normalize_checkin_bytes(repo, wt, rel, Some(blob_oid), &raw)
+        .unwrap_or(raw);
+    Ok(normalized == payload)
+}
+
+fn check_and_preserve_worktree_for_integrate(
+    repo: &Repository,
+    prev_wc: Option<&Oid>,
+    target_commit: &Oid,
+) -> CliResult<()> {
+    let Ok(wt) = work_tree(repo) else {
+        return Ok(());
+    };
+    if !wt.is_dir() {
+        return Ok(());
+    }
+    let oid_kind = match repo.object_format() {
+        arks_hash::ObjectFormat::Sha1 => OidKind::Sha1,
+        arks_hash::ObjectFormat::Sha256 => OidKind::Sha256,
+    };
+    let target_raw = repo.get_object(target_commit)?;
+    let target_c = Commit::decode(&target_raw.payload)?;
+    let target_files = flatten_tree_local(repo, oid_kind, target_c.tree)?;
+
+    let prev_files: BTreeMap<String, (TreeMode, Oid)> = if let Some(prev) = prev_wc
+        && let Ok(prev_raw) = repo.get_object(prev)
+        && let Ok(prev_c) = Commit::decode(&prev_raw.payload)
+    {
+        flatten_tree_local(repo, oid_kind, prev_c.tree)?
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut changed: BTreeSet<&str> = BTreeSet::new();
+    for (p, prev_entry) in &prev_files {
+        if target_files.get(p) != Some(prev_entry) {
+            changed.insert(p.as_str());
+        }
+    }
+    for (p, target_entry) in &target_files {
+        if prev_files.get(p) != Some(target_entry) {
+            changed.insert(p.as_str());
+        }
+    }
+
+    let mut collisions = Vec::new();
+    for rel in changed {
+        let full = wt.join(rel);
+        let exists_on_disk = std::fs::symlink_metadata(&full).is_ok();
+        match (prev_files.get(rel), target_files.get(rel)) {
+            (Some((pm, po)), Some((tm, to))) => {
+                if !exists_on_disk {
+                    collisions.push(rel.to_string());
+                } else {
+                    let matches_prev = worktree_entry_matches(repo, &wt, rel, *pm, po)?;
+                    let matches_target = worktree_entry_matches(repo, &wt, rel, *tm, to)?;
+                    if !matches_prev && !matches_target {
+                        collisions.push(rel.to_string());
+                    }
+                }
+            }
+            (None, Some((tm, to))) => {
+                if exists_on_disk && !worktree_entry_matches(repo, &wt, rel, *tm, to)? {
+                    collisions.push(rel.to_string());
+                }
+            }
+            (Some((pm, po)), None) => {
+                if exists_on_disk && !worktree_entry_matches(repo, &wt, rel, *pm, po)? {
+                    collisions.push(rel.to_string());
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    if !collisions.is_empty() {
+        return Err(CliError::Msg(format!(
+            "Your local changes to the following files would be overwritten by swarm integrate:\n  {}\nPlease commit your changes or stash them before you integrate.",
+            collisions.join("\n  ")
+        )));
+    }
+    Ok(())
 }
 
 fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
@@ -823,8 +945,12 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         if repo.refs().resolve(&candidate_ref).is_ok() {
             let is_checked_out = current_sym.as_deref() == Some(candidate_ref.as_str());
             if is_checked_out || should_attach_head {
-                let prev_wc = colocated::current_wc_oid_for_repo(&repo, &view);
-                materialize_commit_to_worktree(&repo, &final_oid, prev_wc.as_ref())?;
+                let prev_wc = repo
+                    .head_oid()
+                    .ok()
+                    .or_else(|| colocated::current_wc_oid_for_repo(&repo, &view));
+                check_and_preserve_worktree_for_integrate(&repo, prev_wc.as_ref(), &final_oid)?;
+                materialize_commit_to_worktree_diff(&repo, &final_oid, prev_wc.as_ref())?;
                 colocated::sync_colocated_head_and_index(
                     &mut repo,
                     &final_oid,
@@ -865,8 +991,12 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             );
             updated_ref = Some(candidate_ref.clone());
         } else if was_detached || attach_head_flag {
-            let prev_wc = colocated::current_wc_oid_for_repo(&repo, &view);
-            materialize_commit_to_worktree(&repo, &final_oid, prev_wc.as_ref())?;
+            let prev_wc = repo
+                .head_oid()
+                .ok()
+                .or_else(|| colocated::current_wc_oid_for_repo(&repo, &view));
+            check_and_preserve_worktree_for_integrate(&repo, prev_wc.as_ref(), &final_oid)?;
+            materialize_commit_to_worktree_diff(&repo, &final_oid, prev_wc.as_ref())?;
             colocated::sync_colocated_head_and_index(&mut repo, &final_oid, None)?;
             worktree_updated = true;
         }

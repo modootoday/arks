@@ -3025,6 +3025,78 @@ pub fn undo_lane_op(
     })
 }
 
+/// Resolve the virtual lane map in effect as of `target_op_id` by walking back to the most
+/// recent operation at or before `target_op_id` that recorded a [`LaneOpSnapshot`].
+fn resolve_lanes_at_op(
+    kstore: &KineticStore,
+    common_dir: &Path,
+    target_op_id: &str,
+) -> Result<BTreeMap<String, LaneRecord>, KineticError> {
+    let mut visited = BTreeSet::new();
+    let mut cur_id = Some(target_op_id.to_string());
+    while let Some(id) = cur_id.take() {
+        if !visited.insert(id.clone()) || visited.len() > 65_536 {
+            break;
+        }
+        if let Some(snap) = load_lane_op_snapshot(common_dir, &id)? {
+            return Ok(snap.post_lanes);
+        }
+        if let Ok(op) = kstore.journal().load_op(&id) {
+            cur_id = op.parent_ops.first().cloned();
+        }
+    }
+    Ok(BTreeMap::new())
+}
+
+/// Before/after lane maps and restored lane names produced by [`restore_lanes_and_refs_at_op`].
+pub type RestoredLanesSnapshot = (
+    BTreeMap<String, LaneRecord>,
+    BTreeMap<String, LaneRecord>,
+    Vec<String>,
+);
+
+/// Reconcile lane manifests and `refs/arks/lanes/*` refs to match `target_op_id`.
+///
+/// Returns `(pre_lanes, post_lanes, restored_lane_names)`.
+pub fn restore_lanes_and_refs_at_op(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    target_op_id: &str,
+) -> Result<RestoredLanesSnapshot, KineticError> {
+    let cur_wt = worktree_id_for_repo(repo);
+    let _lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "op restore lanes")?;
+    let pre_lanes = load_lanes_map(repo.common_dir())?;
+    let target_lanes = resolve_lanes_at_op(kstore, repo.common_dir(), target_op_id)?;
+    let restored_names = restore_lanes_map(repo.common_dir(), &target_lanes)?;
+
+    let mut lane_ref_names: BTreeSet<String> = BTreeSet::new();
+    for lane_name in pre_lanes.keys().chain(target_lanes.keys()) {
+        lane_ref_names.insert(crate::lanes::lane_ref_name(lane_name));
+    }
+    if let Ok(live_lane_refs) = repo.refs().list_refs("refs/arks/lanes/") {
+        for (refname, _) in live_lane_refs {
+            lane_ref_names.insert(refname);
+        }
+    }
+    for ref_name in lane_ref_names {
+        let short = ref_name.strip_prefix("refs/arks/lanes/").unwrap_or("");
+        match target_lanes.get(short) {
+            Some(rec) if rec.head_commit_oid != rec.base_commit_oid => {
+                if let Ok(oid) = Oid::from_hex(&rec.head_commit_oid)
+                    && repo.get_object(&oid).is_ok()
+                {
+                    repo.refs_mut().update(&ref_name, &oid, None)?;
+                }
+            }
+            _ => {
+                let _ = repo.refs_mut().delete(&ref_name, None);
+            }
+        }
+    }
+
+    Ok((pre_lanes, target_lanes, restored_names))
+}
+
 /// Rebuild virtual-lane file/hunk ownership cleanly from active leases and the working tree,
 /// removing duplicate/stale hunk records and no-longer-dirty owned files.
 #[allow(clippy::too_many_arguments)]
