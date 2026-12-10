@@ -462,9 +462,13 @@ fn g70_macos_apfs_native_stock_git_oracle() {
     // Mutate via NFD Unicode form and lowercased path on APFS; both tools must agree 1:1.
     fs::write(repo.join(NFD_CAFE), b"apfs nfd write v2\n").unwrap();
     fs::write(repo.join("docs/readme.md"), b"apfs lowercased write v2\n").unwrap();
-    let arks_st = arks_ok(&repo, &cfg, &["status", "--porcelain"]);
+    let arks_st = arks_status_utf8(&repo, &cfg);
     let git_st = git_status_utf8(&repo, &cfg);
     assert_eq!(arks_st, git_st);
+    assert_eq!(
+        arks_ok(&repo, &cfg, &["status", "--porcelain"]),
+        git_ok(&repo, &cfg, &["status", "--porcelain"])
+    );
     assert!(!arks_st.trim().is_empty());
 
     arks_ok(&repo, &cfg, &["add", "."]);
