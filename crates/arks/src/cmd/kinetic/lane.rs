@@ -663,14 +663,25 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
                     .as_deref()
                     .map(|w| format!(" worktree={w}"))
                     .unwrap_or_default();
+                let landed_tag = entry
+                    .landed
+                    .map(|by| format!(" [landed: {}]", by.as_str()))
+                    .unwrap_or_default();
                 println!(
-                    "lane {} [{state}{wt_tag}] head={} files={} hunks={} conflicts={}",
+                    "lane {} [{state}{wt_tag}] head={} files={} hunks={} conflicts={}{landed_tag}",
                     entry.lane.name,
                     &entry.lane.head_commit_oid[..8.min(entry.lane.head_commit_oid.len())],
                     entry.pending_files,
                     entry.pending_hunks,
                     entry.conflicts.len()
                 );
+                if entry.landed.is_some()
+                    && entry.lane.owned_files.is_empty()
+                    && entry.lane.owned_hunks.is_empty()
+                    && (!entry.lane.applied || entry.lane.is_applied_in(&ws_id))
+                {
+                    println!("  retire with: arks lane retire {}", entry.lane.name);
+                }
                 for f in &entry.lane.owned_files {
                     if let Some(gc) = report.gitlink_changes.get(f) {
                         println!(

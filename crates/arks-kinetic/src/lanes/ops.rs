@@ -384,6 +384,7 @@ pub fn lane_status_with_converter(
             lane: lane.clone(),
             conflicts: lane_conflicts,
             warnings: Vec::new(),
+            landed: crate::lanes::lane_landed(repo, lane),
         });
     }
 
