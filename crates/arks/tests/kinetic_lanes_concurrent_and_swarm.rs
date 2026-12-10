@@ -826,7 +826,7 @@ fn issue_773_nested_gitignored_ws_spawn_root_config_and_unknown_remove() {
         "parent snapshot leaked nested workspace: {parent_tree}"
     );
     assert_ok(
-        &run_arks(&root, &["ws", "remove", "d1", "--json"], &[]),
+        &run_arks(&root, &["ws", "remove", "d1", "--force", "--json"], &[]),
         "rm d1",
     );
 
@@ -5205,7 +5205,10 @@ fn issue_852_share_cache_excludes_symlinks_seeds_cache_and_protects_main_dirs() 
         !lw_tree.contains("120000"),
         "share-cache symlinks leaked into lane lw:\n{lw_tree}"
     );
-    assert_ok(&run_arks(&root, &["ws", "rm", "w1"], &[]), "ws rm w1");
+    assert_ok(
+        &run_arks(&root, &["ws", "rm", "w1", "--force"], &[]),
+        "ws rm w1",
+    );
 
     // 3. Symlinked `node_modules` store in main checkout is accepted by `--overlay-ignored`.
     let ext_store = tmp.path().join("store/node_modules/dep");

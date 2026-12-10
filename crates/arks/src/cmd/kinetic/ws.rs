@@ -36,7 +36,7 @@ Subcommands:
   spawn     <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--recurse-submodules] [--submodules <none|init|share>] [--json]
   exec      <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]
   list      [--json]
-  remove    <id> [--keep-files] [--json]       (alias: rm)
+  remove    <id> [--keep-files] [--force|-f] [--json] (alias: rm)
   scan      <id> [--dirty <dir1,dir2>] [--json]
   mount     <id> <mountpoint> [--backend auto|fuse|nfs] [--probe-only] [--json]
   unmount   <mountpoint> [--json]              (alias: umount)
@@ -724,6 +724,19 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
     if let Some(p) = delete_path {
         let norm =
             InMemoryWorkspace::normalize_path(&p).map_err(|e| CliError::Msg(e.to_string()))?;
+        let exists_in_mem = mem
+            .read_file(&repo, &norm)
+            .map_err(|e| CliError::Msg(e.to_string()))?
+            .is_some();
+        let exists_on_disk = rec
+            .root_path
+            .as_ref()
+            .is_some_and(|r| Path::new(r).join(&norm).exists());
+        if !exists_in_mem && !exists_on_disk {
+            return Err(CliError::NotFound(format!(
+                "path `{norm}` not found in workspace `{ws_id}`"
+            )));
+        }
         mem.delete_file(&norm)
             .map_err(|e| CliError::Msg(e.to_string()))?;
         if let Some(ref root) = rec.root_path {
@@ -911,19 +924,44 @@ fn cmd_ws_list(args: &[String]) -> CliResult<()> {
 }
 
 fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
+    if wants_help_flag(args) {
+        println!("Usage: arks workspace remove <id> [--keep-files] [--force|-f] [--json]");
+        return Ok(());
+    }
     colocated::reject_at_op_on_mutation("workspace remove")?;
 
-    let keep_files = args.iter().any(|a| a == "--keep-files");
-    let json_out = args.iter().any(|a| a == "--json");
-    let Some(ws_id) = args.iter().find(|a| !a.starts_with('-')).cloned() else {
+    let mut keep_files = false;
+    let mut force = false;
+    let mut json_out = false;
+    let mut ws_id_opt: Option<String> = None;
+    for a in args {
+        match a.as_str() {
+            "--keep-files" => keep_files = true,
+            "--force" | "-f" => force = true,
+            "--json" => json_out = true,
+            s if !s.starts_with('-') && ws_id_opt.is_none() => ws_id_opt = Some(s.to_string()),
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unexpected argument `{other}` for `arks workspace remove`"
+                )));
+            }
+        }
+    }
+    let Some(ws_id) = ws_id_opt else {
         return Err(CliError::Usage(
-            "usage: arks workspace remove <id> [--keep-files] [--json]".into(),
+            "usage: arks workspace remove <id> [--keep-files] [--force|-f] [--json]".into(),
         ));
     };
     colocated::validate_workspace_id(&ws_id)?;
     let repo = open_repo()?;
     let cur_ws = colocated::workspace_id_for_repo(&repo);
+    let rec_dir = load_workspace_record(repo.common_dir(), &ws_id)
+        .ok()
+        .and_then(|r| r.root_path)
+        .map(PathBuf::from);
     let has_record = load_workspace_record(repo.common_dir(), &ws_id).is_ok();
+    let linked_dir =
+        colocated::linked_worktree_info_for_workspace(&repo, &ws_id).map(|i| i.worktree_path);
     let has_admin = colocated::linked_worktree_admin_dir(&repo, &ws_id).exists();
     let has_view = KineticStore::open_readonly(repo.common_dir())
         .ok()
@@ -932,6 +970,35 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
         .is_some_and(|(_, v)| v.workspaces.contains_key(&ws_id));
     if !has_record && !has_admin && !has_view {
         return Err(CliError::NotFound(format!("workspace `{ws_id}` not found")));
+    }
+    if !keep_files && !force {
+        let ws_dir_opt = rec_dir.or(linked_dir);
+        if let Some(ws_dir) = ws_dir_opt
+            && ws_dir.is_dir()
+            && let Ok(ws_repo) = Repository::discover(&ws_dir)
+            && let Ok(status) = crate::cmd::status_report::collect(
+                &ws_repo,
+                crate::cmd::status_report::Untracked::Normal,
+            )
+        {
+            let mut dirty = std::collections::BTreeSet::new();
+            for p in status
+                .staged
+                .keys()
+                .chain(status.unstaged.keys())
+                .chain(status.unmerged.keys())
+                .chain(status.untracked.iter())
+            {
+                dirty.insert(p.clone());
+            }
+            if !dirty.is_empty() {
+                let sample: Vec<String> = dirty.into_iter().take(10).collect();
+                return Err(CliError::Msg(format!(
+                    "workspace `{ws_id}` contains modified or untracked files, use --force to delete it:\n  {}",
+                    sample.join("\n  ")
+                )));
+            }
+        }
     }
     colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;
     remove_workspace_record(repo.common_dir(), &ws_id, !keep_files)
