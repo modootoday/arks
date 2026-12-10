@@ -656,6 +656,24 @@ fn ref_eval(expr: &RevsetExpr, model: &RefRevsetModel) -> BTreeSet<String> {
             }
             out
         }
+        RevsetExpr::Lane(name_opt) => {
+            // The generator never emits lane predicates; lanes are modeled by their pinning refs.
+            let mut out = BTreeSet::new();
+            for (refname, targets) in &model.refs {
+                let Some(lane) = refname.strip_prefix("refs/arks/lanes/") else {
+                    continue;
+                };
+                if name_opt.as_ref().is_none_or(|n| n == lane) {
+                    out.extend(
+                        targets
+                            .iter()
+                            .filter(|t| model.universe.contains(*t))
+                            .cloned(),
+                    );
+                }
+            }
+            out
+        }
         RevsetExpr::Change(prefix) => {
             let norm = ref_normalize_crockford_prefix(prefix);
             let mut out = BTreeSet::new();
@@ -783,6 +801,8 @@ fn render_revset(expr: &RevsetExpr) -> String {
         RevsetExpr::Agent(p) => format!("agent({})", quote_str(p)),
         RevsetExpr::Bookmark(None) => "bookmark()".into(),
         RevsetExpr::Bookmark(Some(p)) => format!("bookmark({})", quote_str(p)),
+        RevsetExpr::Lane(None) => "lanes()".into(),
+        RevsetExpr::Lane(Some(n)) => format!("lane({})", quote_str(n)),
         RevsetExpr::File(fs) => format!("file({})", quote_str(&render_fileset(fs))),
         RevsetExpr::Parents(x) => format!("parents({})", render_revset(x)),
         RevsetExpr::Children(x) => format!("children({})", render_revset(x)),
@@ -835,6 +855,7 @@ fn variant_index(expr: &RevsetExpr) -> usize {
         RevsetExpr::Description(_) => 28,
         RevsetExpr::Mine => 29,
         RevsetExpr::Agent(_) => 30,
+        RevsetExpr::Lane(_) => 31,
     }
 }
 

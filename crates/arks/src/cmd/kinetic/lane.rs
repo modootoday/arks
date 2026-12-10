@@ -565,6 +565,7 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
     // if the worktree lock is immediately free.
     if let Ok(Some(_wt_lock)) = try_acquire_worktree_lock(repo.common_dir(), &ws_id, "lane status")
     {
+        let _ = arks_kinetic::reanchor_landed_lanes_locked(&repo);
         let _ = auto_attribute_for_env_and_leases(&mut repo, &kstore, &wt, None, &actor, &ws_id)?;
     }
 
@@ -583,6 +584,9 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
     for entry in &mut report.lanes {
         if !entry.lane.is_applied_in(&ws_id) {
             continue;
+        }
+        if let Some(behind) = arks_kinetic::lane_checkout_behind(&repo, &entry.lane) {
+            entry.warnings.push(behind.message());
         }
         let mut pending_paths: BTreeSet<String> = entry.lane.owned_files.iter().cloned().collect();
         for h in &entry.lane.owned_hunks {
@@ -926,7 +930,7 @@ fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
             let owns_hunks = other.owned_hunks.iter().any(|h| h.path == rel_path);
             if spec.contains(':') && !force && owns_file {
                 return Err(CliError::Msg(format!(
-                    "path `{rel_path}` is already assigned to lane `{}`; unassign it first or pass `--force`",
+                    "lane conflict: path `{rel_path}` is already assigned to lane `{}`; unassign it first or pass `--force`",
                     other.name
                 )));
             }
@@ -1220,6 +1224,16 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     let wt = work_tree(&repo)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
+
+    // Follow lane commits that already landed in the checkout, then refuse when the
+    // checkout was moved back behind this lane's landed base (#899, #902).
+    arks_kinetic::reanchor_landed_lanes(&repo).map_err(|e| CliError::Msg(e.to_string()))?;
+    if let Ok(lane) = load_lane(repo.common_dir(), &lane_name)
+        && lane.is_applied_in(&ws_id)
+        && let Some(behind) = arks_kinetic::lane_checkout_behind(&repo, &lane)
+    {
+        return Err(CliError::Msg(behind.message()));
+    }
 
     // Honor `ARKS_LANE` (for this lane) and active lane-bound leases before committing.
     let env_pref = env_lane_name();

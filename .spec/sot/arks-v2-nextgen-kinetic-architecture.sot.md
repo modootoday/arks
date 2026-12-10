@@ -254,7 +254,8 @@ Repositories MAY commit declarative sparse checkout profiles at `.arks/profiles/
 Clean-room recursive-descent parser + cost-based optimizer evaluating over `K-DAG` and `K-Store`:
 
 - **Core Revset Operators:** `@` (working draft), `x-` (parents), `x+` (children), `::x` (ancestors), `x::` (descendants), `x..y` (`::y & ~::x`), `x::y` (DAG range), `|` (union), `&` (intersection), `~` (negation).
-- **Core Revset Predicates:** `trunk()`, `mutable()`, `immutable()`, `heads(x)`, `roots(x)`, `conflicts()`, `divergent()`, `mine()`, `author(pat)`, `description(pat)`, `file(fileset)`, `bookmark(pat)`, `change(uid)`, `agent(id)`, `verified()`, `unverified()`, `leased()`.
+- **Core Revset Predicates:** `trunk()`, `mutable()`, `immutable()`, `heads(x)`, `roots(x)`, `conflicts()`, `divergent()`, `mine()`, `author(pat)`, `description(pat)`, `file(fileset)`, `bookmark(pat)`, `lane(name)`, `lanes()`, `change(uid)`, `agent(id)`, `verified()`, `unverified()`, `leased()`.
+- **Lane Head Spelling (#906):** `lane(<name>)` resolves to the head commit of the named virtual lane and `lanes()` to the heads of all lanes. Every command that accepts a revset or a single revision (`arks revset`, `arks sl -r`, `arks swarm integrate`, `arks lane create --from`, `arks ws spawn --from`, `arks sandbox fork --from`) accepts it. An unknown lane name is an error, not an empty set. The label `lane:<name>` that `arks sl` prints is display-only and is not a revision spelling, because `<rev>:<path>` is Git syntax for a path inside a tree.
 - **Core Filesets:** Path globs, `root:<path>`, union/intersection/difference (`src/** & ~**/*.generated.rs`).
 
 ### 7.4 Option C — Two-Tier Hybrid CLI Surface & Agent Governance Contract (`v2.0`)

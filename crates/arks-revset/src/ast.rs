@@ -55,6 +55,8 @@ pub enum RevsetExpr {
     File(FilesetExpr),
     /// `bookmark([pat])` — revisions pointed to by bookmarks/branches matching optional glob.
     Bookmark(Option<String>),
+    /// `lane(name)` — head commit of the named virtual lane; `lanes()` — heads of all lanes.
+    Lane(Option<String>),
     /// `change(uid)` — revisions matching a `ChangeUid` prefix or exact Crockford Base32 ID.
     Change(String),
     /// `agent(id)` — revisions with agent provenance matching `id` glob (e.g. `"*"`, `"codex"`).

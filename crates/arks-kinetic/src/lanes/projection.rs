@@ -424,6 +424,10 @@ fn walk_dir_collect(
                 .range(dir_prefix.clone()..)
                 .next()
                 .is_some_and(|(k, _)| k.starts_with(&dir_prefix));
+            if managed_link_paths.contains(&rel) && !has_tracked_descendant {
+                // A bound cache directory materialized as a real directory of links.
+                continue;
+            }
             let dir_ignored = parent_ignored || is_ignored_path(&rel, true, ignore_rules);
             if dir_ignored && !has_tracked_descendant {
                 continue;
@@ -1251,7 +1255,7 @@ pub(crate) fn refresh_lane_hunks_after_base_shift(
         } else {
             let merged = merge_text_three_way(&old_bytes, &new_bytes, &pending_bytes);
             if merged.has_conflicts {
-                return Err(KineticError::InvalidConflict(format!(
+                return Err(KineticError::LaneConflict(format!(
                     "committed change on `{path}` conflicts with sibling lane `{}`",
                     lane.name
                 )));

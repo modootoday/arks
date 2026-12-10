@@ -1662,6 +1662,18 @@ fn collect_dir_blobs(
                 .put(fmt, &arks_object::RawObject::new(ObjectKind::Blob, bytes))?;
             out.insert(rel, (TreeMode::Symlink, oid));
         } else if ftype.is_dir() {
+            if managed_links.contains(&rel) {
+                // A bound cache directory materialized as a real directory of links.
+                let dir_prefix = format!("{rel}/");
+                let tracked = base_flat.is_some_and(|bf| {
+                    bf.range(dir_prefix.clone()..)
+                        .next()
+                        .is_some_and(|(k, _)| k.starts_with(&dir_prefix))
+                });
+                if !tracked {
+                    continue;
+                }
+            }
             if let Some(&(TreeMode::Gitlink, gitlink_oid)) = base_flat.and_then(|bf| bf.get(&rel)) {
                 out.insert(rel, (TreeMode::Gitlink, gitlink_oid));
             } else {
