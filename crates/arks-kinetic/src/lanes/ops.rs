@@ -15,6 +15,10 @@ use crate::lanes::projection::{
     preserve_paths_from_wt_tree, refresh_lane_hunks_after_base_shift, scan_working_tree,
     scan_working_tree_with_converter, snapshot_composite_wt_tree, sync_index_to_tree,
 };
+use crate::lanes::stale::{
+    drop_vanished_owned_files, lane_ref_missing, nothing_to_commit, restore_missing_lane_ref,
+    vanished_owned_files,
+};
 use crate::lanes::store::{
     acquire_lane_scoped_lock, acquire_worktree_lock, cleanup_legacy_lane_lock,
     delete_lane as delete_lane_manifest, list_lanes, load_lane_op_snapshot, load_lanes_map,
@@ -378,13 +382,28 @@ pub fn lane_status_with_converter(
             .filter(|c| c.lane == lane.name || c.other_lane.as_deref() == Some(&lane.name))
             .cloned()
             .collect();
+        // The working-tree scan describes this worktree only.
+        let vanished_files = if lane.is_applied_in(&cur_wt) {
+            vanished_owned_files(repo, lane, &base_flat, &wt)?
+        } else {
+            Vec::new()
+        };
+        let mut warnings = Vec::new();
+        if lane_ref_missing(repo, lane) {
+            warnings.push(format!(
+                "lane ref `{}` is missing; run `arks lane repair {}` to restore it",
+                crate::lanes::lane_ref_name(&lane.name),
+                lane.name
+            ));
+        }
         entries.push(LaneStatusEntry {
-            pending_files: lane.owned_files.len(),
+            pending_files: lane.owned_files.len().saturating_sub(vanished_files.len()),
             pending_hunks: lane.owned_hunks.len(),
             lane: lane.clone(),
             conflicts: lane_conflicts,
-            warnings: Vec::new(),
+            warnings,
             landed: crate::lanes::lane_landed(repo, lane),
+            vanished_files,
         });
     }
 
@@ -2044,10 +2063,9 @@ pub fn preview_lane_commit_tree_with_converter(
         unassigned.hunks = Vec::new();
     }
 
+    let vanished = drop_vanished_owned_files(repo, &mut target, &old_comp_flat, &wt)?;
     if target.owned_files.is_empty() && target.owned_hunks.is_empty() {
-        return Err(KineticError::InvalidOp(format!(
-            "lane `{lane_name}` has no owned files or hunks to commit"
-        )));
+        return Err(nothing_to_commit(lane_name, &vanished));
     }
 
     check_commit_conflicts(&target, &lanes, &cur_wt, &unassigned.hunks)?;
@@ -2186,10 +2204,10 @@ pub fn commit_lane_with_hooks(
         phase_a_unassigned.hunks = Vec::new();
     }
 
+    let phase_a_vanished =
+        drop_vanished_owned_files(repo, &mut phase_a_target, &phase_a_comp_flat, &phase_a_wt)?;
     if phase_a_target.owned_files.is_empty() && phase_a_target.owned_hunks.is_empty() {
-        return Err(KineticError::InvalidOp(format!(
-            "lane `{lane_name}` has no owned files or hunks to commit"
-        )));
+        return Err(nothing_to_commit(lane_name, &phase_a_vanished));
     }
 
     check_commit_conflicts(
@@ -2313,6 +2331,9 @@ pub fn commit_lane_with_hooks(
             upsert_owned_hunk(&mut target, hunk.clone(), live_hashes.as_ref());
         }
     }
+    // Vanished new files were left out of the commit tree; release them here so the
+    // lane does not keep owning a path that exists nowhere.
+    drop_vanished_owned_files(repo, &mut target, &old_comp_flat, wt)?;
 
     let extra_owned: BTreeSet<String> = lanes
         .values()
@@ -3139,6 +3160,18 @@ pub fn repair_lanes(
         }
     }
 
+    // Recreate lane refs deleted behind arks (#908). A lane ref is repository-wide, so
+    // an unnamed repair covers every lane, not only the ones applied in this worktree.
+    let mut restored_refs: BTreeMap<String, Oid> = BTreeMap::new();
+    for lane in pre_lanes.values() {
+        if target_lane.is_none_or(|t| t == lane.name)
+            && lane_ref_missing(repo, lane)
+            && let Some(head) = restore_missing_lane_ref(repo, &lane.name)?
+        {
+            restored_refs.insert(lane.name.clone(), head);
+        }
+    }
+
     let oid_kind = oid_kind_for(repo);
     let applied_refs: Vec<&LaneRecord> = lanes
         .values()
@@ -3231,8 +3264,23 @@ pub fn repair_lanes(
                 removed_clean_files,
                 attributed_files: 0,
                 attributed_hunks: 0,
+                refs_restored: 0,
             },
         );
+    }
+    for name in restored_refs.keys() {
+        report_by_lane
+            .entry(name.clone())
+            .or_insert_with(|| LaneRepairEntry {
+                lane: name.clone(),
+                removed_stale_hunks: 0,
+                removed_duplicate_hunks: 0,
+                removed_clean_files: 0,
+                attributed_files: 0,
+                attributed_hunks: 0,
+                refs_restored: 0,
+            })
+            .refs_restored = 1;
     }
 
     let applied_after_prune: Vec<&LaneRecord> = lanes
@@ -3344,8 +3392,14 @@ pub fn repair_lanes(
         }
     }
 
-    let op_id = if any_lane_changed {
-        let (heads, view) = kstore.journal().current_view()?;
+    let op_id = if any_lane_changed || !restored_refs.is_empty() {
+        let (heads, mut view) = kstore.journal().current_view()?;
+        for (name, head) in &restored_refs {
+            view.refs.insert(
+                crate::lanes::lane_ref_name(name),
+                crate::journal::RefState::Resolved(head.to_hex()),
+            );
+        }
         for name in &target_names {
             if let Some(lane) = lanes.get(name) {
                 save_lane(repo.common_dir(), lane)?;

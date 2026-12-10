@@ -34,6 +34,9 @@ struct SmartlogLaneInfo {
     /// Same decision as `arks lane retire` (`lane_landed`); omitted when not landed.
     #[serde(skip_serializing_if = "Option::is_none")]
     landed: Option<LaneLandedBy>,
+    /// The lane has committed but `refs/arks/lanes/<name>` is gone; omitted otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ref_missing: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -222,6 +225,7 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
                 owned_hunks_count: l.owned_hunks.len(),
                 bookmark: l.bookmark.clone(),
                 landed: lane_landed(&repo, l),
+                ref_missing: arks_kinetic::lane_ref_missing(&repo, l),
             });
     }
 
@@ -427,7 +431,8 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
                 .landed
                 .map(|by| format!(":landed:{}", by.as_str()))
                 .unwrap_or_default();
-            badges.push(format!("[lane:{}{state}{landed}]", l.name));
+            let ref_missing = if l.ref_missing { ":ref-missing" } else { "" };
+            badges.push(format!("[lane:{}{state}{landed}{ref_missing}]", l.name));
         }
         for w in &row.workspaces {
             let tag = if w.kind == "worktree" { "wt" } else { "ws" };
