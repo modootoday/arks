@@ -599,7 +599,7 @@ fn load_repo_config(repo: &Repository) -> ConfigSet {
     cfg
 }
 
-/// Return the configured `arks.history.trailer` mode (`auto`, `always`, `never`; default `"auto"`).
+/// Return the configured `arks.history.trailer` mode (`auto`, `always`, `never`, with `off`/`false`/`no` as synonyms of `never`; default `"auto"`).
 pub fn history_trailer_mode(repo: &Repository) -> String {
     let cfg = load_repo_config(repo);
     cfg.get("arks.history.trailer")
@@ -610,7 +610,7 @@ pub fn history_trailer_mode(repo: &Repository) -> String {
 
 /// Return whether Kinetic commits should emit the `Arks-Change-Id` trailer.
 ///
-/// Honors `arks.history.trailer` (`never` => `false`; `auto`/`always`/unset => `true`)
+/// Honors `arks.history.trailer` (`never`/`off`/`false`/`no` => `false`; `auto`/`always`/unset => `true`)
 /// and `.arks/policy.toml` (`kinetic.publish = false` => `false`).
 pub fn should_emit_change_id_trailer(repo: &Repository) -> bool {
     let policy_root =
@@ -620,7 +620,16 @@ pub fn should_emit_change_id_trailer(repo: &Repository) -> bool {
     {
         return false;
     }
-    !history_trailer_mode(repo).eq_ignore_ascii_case("never")
+    !trailer_mode_disables_trailer(&history_trailer_mode(repo))
+}
+
+/// Whether an `arks.history.trailer` value disables the trailer (`never`, or the `off`/`false`/`no`
+/// synonyms).
+fn trailer_mode_disables_trailer(mode: &str) -> bool {
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "never" | "off" | "false" | "no"
+    )
 }
 
 /// Return the configured `arks.history.notes` mode (`auto`, `always`, `off`; default `"auto"`).
