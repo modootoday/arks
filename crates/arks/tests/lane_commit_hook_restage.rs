@@ -169,3 +169,159 @@ fn restaged_edits_follow_the_lane(git: &str) {
     .unwrap();
     assert_eq!(status["lanes"][0]["pending_hunks"], 0, "status: {status}");
 }
+
+/// Repo with `pkg-a/x` and `pkg-b/x`, Kinetic enabled, `core.hooksPath` set, lanes
+/// `la` (leased on `pkg-a`) and `lb` (leased on `pkg-b`), and a pending edit to
+/// `pkg-a/x`.
+fn two_leased_lanes_with_hook(hook: &str) -> (TempDir, std::path::PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("ws");
+    for d in ["pkg-a", "pkg-b"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+        fs::write(root.join(d).join("x"), numbered(&[])).unwrap();
+    }
+    ok(&run_arks(&root, &["init", "-b", "main"], "arks"), "init");
+    ok(&run_arks(&root, &["add", "-A"], "arks"), "add");
+    ok(
+        &run_arks(&root, &["commit", "-m", "init"], "arks"),
+        "commit",
+    );
+    ok(&run_arks(&root, &["kinetic", "enable"], "arks"), "enable");
+    write_hook(&root, hook);
+    ok(
+        &run_arks(&root, &["config", "core.hooksPath", ".husky/_"], "arks"),
+        "set core.hooksPath",
+    );
+    for (dir, lane) in [("pkg-a", "la"), ("pkg-b", "lb")] {
+        ok(
+            &run_arks(&root, &["lane", "create", lane], "arks"),
+            "lane create",
+        );
+        ok(
+            &run_arks(
+                &root,
+                &[
+                    "lease", "acquire", "--path", dir, "--lane", lane, "--holder", lane, "--ttl",
+                    "600",
+                ],
+                "arks",
+            ),
+            "lease",
+        );
+    }
+    fs::write(root.join("pkg-a/x"), numbered(&["a2"])).unwrap();
+    (dir, root)
+}
+
+/// A hook that creates a file and stages it through `arks` (hook `GIT_INDEX_FILE`).
+fn generating_hook(path: &str) -> String {
+    let arks = env!("CARGO_BIN_EXE_arks").replace('\\', "/");
+    [
+        "#!/bin/sh".to_string(),
+        "set -e".to_string(),
+        format!("echo generated > {path}"),
+        format!("ARKS_PERSONALITY=git \"{arks}\" add {path}"),
+        String::new(),
+    ]
+    .join("\n")
+}
+
+#[test]
+fn issue_954_new_file_staged_by_the_hook_joins_the_lane_commit() {
+    let (_dir, root) = two_leased_lanes_with_hook(&generating_hook("pkg-a/gen.txt"));
+
+    let out: serde_json::Value = serde_json::from_str(&ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "gen", "--json"],
+            "arks",
+        ),
+        "lane commit with generating hook",
+    ))
+    .unwrap();
+    let commit = out["commit_oid"].as_str().unwrap().to_string();
+    let names = ok(
+        &run_arks(
+            &root,
+            &["diff-tree", "--no-commit-id", "--name-only", "-r", &commit],
+            "git",
+        ),
+        "diff-tree",
+    );
+    assert_eq!(
+        names.lines().collect::<Vec<_>>(),
+        vec!["pkg-a/gen.txt", "pkg-a/x"]
+    );
+    let generated = ok(
+        &run_arks(&root, &["show", &format!("{commit}:pkg-a/gen.txt")], "git"),
+        "show generated file",
+    );
+    assert_eq!(generated.replace('\r', ""), "generated\n");
+
+    let status: serde_json::Value = serde_json::from_str(&ok(
+        &run_arks(&root, &["lane", "status", "la", "--json"], "arks"),
+        "lane status",
+    ))
+    .unwrap();
+    assert_eq!(status["lanes"][0]["pending_files"], 0, "status: {status}");
+    assert!(
+        !status["unassigned_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "pkg-a/gen.txt"),
+        "generated file is not left unassigned: {status}"
+    );
+
+    // The hook stages the same file again on the next commit; it is not new any more.
+    fs::write(root.join("pkg-a/x"), numbered(&["a2", "a3"])).unwrap();
+    let out: serde_json::Value = serde_json::from_str(&ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "again", "--json"],
+            "arks",
+        ),
+        "second lane commit",
+    ))
+    .unwrap();
+    let names = ok(
+        &run_arks(
+            &root,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                out["commit_oid"].as_str().unwrap(),
+            ],
+            "git",
+        ),
+        "diff-tree",
+    );
+    assert_eq!(names.lines().collect::<Vec<_>>(), vec!["pkg-a/x"]);
+}
+
+#[test]
+fn issue_954_new_file_under_another_lanes_lease_fails_the_commit() {
+    let (_dir, root) = two_leased_lanes_with_hook(&generating_hook("pkg-b/gen.txt"));
+
+    let out = run_arks(&root, &["lane", "commit", "la", "-m", "gen"], "arks");
+    assert!(!out.status.success(), "commit must refuse");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("pre-commit hook staged new file `pkg-b/gen.txt`") && err.contains("lb"),
+        "refusal names the path and the holder: {err}"
+    );
+    let lanes: serde_json::Value = serde_json::from_str(&ok(
+        &run_arks(&root, &["lane", "list", "--json"], "arks"),
+        "lane list",
+    ))
+    .unwrap();
+    let la = lanes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["name"] == "la")
+        .unwrap();
+    assert_eq!(la["head_commit_oid"], la["base_commit_oid"], "no commit");
+}
