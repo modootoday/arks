@@ -926,7 +926,7 @@ fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
             let owns_hunks = other.owned_hunks.iter().any(|h| h.path == rel_path);
             if spec.contains(':') && !force && owns_file {
                 return Err(CliError::Msg(format!(
-                    "path `{rel_path}` is already assigned to lane `{}`; unassign it first or pass `--force`",
+                    "lane conflict: path `{rel_path}` is already assigned to lane `{}`; unassign it first or pass `--force`",
                     other.name
                 )));
             }

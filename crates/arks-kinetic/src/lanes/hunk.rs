@@ -248,7 +248,7 @@ pub fn apply_hunks_to_bytes(
             continue;
         }
         if let Some((_, overlapping)) = wt_hunks.iter().find(|(_, wh)| hunks_overlap(sel, wh)) {
-            return Err(KineticError::InvalidConflict(format!(
+            return Err(KineticError::LaneConflict(format!(
                 "hunk conflict on `{clean_path}` at lines {}-{}: working tree changed (expected hash {}, found {})",
                 overlapping.base_start,
                 overlapping.base_start + overlapping.base_count.saturating_sub(1),
@@ -278,7 +278,7 @@ pub fn apply_hunks_to_bytes(
     let mut cursor = 0usize;
     for edit in chosen_edits {
         if edit.base_start < cursor {
-            return Err(KineticError::InvalidConflict(format!(
+            return Err(KineticError::LaneConflict(format!(
                 "overlapping selected edits on `{clean_path}` around base line {}",
                 edit.base_start + 1
             )));
@@ -329,13 +329,13 @@ pub fn project_hunks_onto_base(
         || lane_head_bytes.contains(&0)
         || comp_with_hunks_bytes.contains(&0)
     {
-        return Err(KineticError::InvalidConflict(format!(
+        return Err(KineticError::LaneConflict(format!(
             "lane `{lane_name}` binary change on `{path}` cannot be 3-way projected onto diverged base"
         )));
     }
     let merged = merge_text_three_way(comp_base_bytes, lane_head_bytes, comp_with_hunks_bytes);
     if merged.has_conflicts {
-        return Err(KineticError::InvalidConflict(format!(
+        return Err(KineticError::LaneConflict(format!(
             "lane `{lane_name}` hunk on `{path}` conflicts with committed lane base"
         )));
     }

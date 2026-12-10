@@ -51,8 +51,9 @@ fn finish_version_action(personality: Personality, rest: &[String]) -> GlobalPar
         let err =
             crate::error::CliError::Usage(format!("unexpected argument `{bad}` for `--version`"));
         println!("{}", crate::error::format_json_error(&err));
+    } else {
+        eprintln!("error: unexpected argument `{bad}` for `--version`");
     }
-    eprintln!("error: unexpected argument `{bad}` for `--version`");
     GlobalParseAction::Exit(ExitCodePolicy::map(
         personality,
         &[LayerOutcome::StubOrUsage],

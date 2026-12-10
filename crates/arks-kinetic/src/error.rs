@@ -24,6 +24,11 @@ pub enum KineticError {
     InvalidFormat(String),
     #[error("invalid conflict expression: {0}")]
     InvalidConflict(String),
+    /// A virtual-lane ownership, overlap, or projection refusal. Distinct from
+    /// [`KineticError::InvalidConflict`], which reports a malformed algebraic
+    /// `ConflictExpr` term and never describes user input to `arks lane`.
+    #[error("lane conflict: {0}")]
+    LaneConflict(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("ambiguous prefix `{prefix}` matched {matches} candidates")]
