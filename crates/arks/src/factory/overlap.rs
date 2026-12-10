@@ -176,24 +176,25 @@ fn run_git(leaf: &str, args: &[String]) -> LayerOutcome {
         Err(err @ CliError::Usage(_)) | Err(err @ CliError::NotImplemented(_)) => {
             if emit_json {
                 println!("{}", crate::error::format_json_error(&err));
+            } else {
+                eprintln!("error: {err}");
             }
-            eprintln!("error: {err}");
             // Preserve Claimed git failure class → Failed (maps to 1 under git/arks OR).
             LayerOutcome::Failed
         }
         Err(ref err @ CliError::NotFound(_)) | Err(ref err @ CliError::Msg(_)) => {
             if emit_json {
                 println!("{}", crate::error::format_json_error(err));
+            } else {
+                eprintln!("error: {err}");
             }
-            eprintln!("error: {err}");
             LayerOutcome::Failed
         }
         Err(CliError::Exit(0, ref m)) if m.is_empty() => LayerOutcome::Success,
         Err(ref err @ CliError::Exit(_, ref m)) => {
             if emit_json {
                 println!("{}", crate::error::format_json_error(err));
-            }
-            if !m.is_empty() {
+            } else if !m.is_empty() {
                 eprintln!("{m}");
             }
             LayerOutcome::Failed

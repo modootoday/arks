@@ -614,16 +614,22 @@ pub fn wants_json_flag(args: &[String]) -> bool {
 
 /// Convert a standard `CliResult<()>` to a process `ExitCode` with uniform diagnostics.
 pub fn cli_result_to_exit(res: CliResult<()>) -> ExitCode {
+    cli_result_to_exit_inner(res, true)
+}
+
+/// Map a `CliResult<()>` to its `ExitCode`, printing the plain-text diagnostic
+/// on stderr only when `print_text` is set.
+fn cli_result_to_exit_inner(res: CliResult<()>, print_text: bool) -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::Usage(m)) | Err(CliError::NotImplemented(m)) => {
-            if !m.is_empty() {
+            if print_text && !m.is_empty() {
                 eprintln!("error: {m}");
             }
             ExitCodePolicy::from_class(ExitClass::StubOrUsage)
         }
         Err(CliError::Exit(code, m)) => {
-            if !m.is_empty() {
+            if print_text && !m.is_empty() {
                 eprintln!("{m}");
             }
             ExitCode::from(code)
@@ -632,7 +638,7 @@ pub fn cli_result_to_exit(res: CliResult<()>) -> ExitCode {
             if m.contains("Broken pipe") || m.contains("The pipe is being closed") {
                 return ExitCode::SUCCESS;
             }
-            if !m.is_empty() {
+            if print_text && !m.is_empty() {
                 eprintln!("error: {m}");
             }
             ExitCode::from(ExitClass::GenericFailure as u8)
@@ -643,6 +649,10 @@ pub fn cli_result_to_exit(res: CliResult<()>) -> ExitCode {
 /// Convert a `CliResult<()>` to a process `ExitCode`, emitting the standardized
 /// machine-readable JSON error envelope (`{"ok":false,"error":{...}}`) to stdout
 /// whenever `json_capable` is true and `--json` is present in `args`.
+///
+/// The failure is reported exactly once: when the envelope is written to
+/// stdout, the plain-text `error: ...` line is not repeated on stderr, so a
+/// caller capturing both streams together still parses one JSON document.
 pub fn cli_result_to_exit_with_json(
     args: &[String],
     json_capable: bool,
@@ -652,10 +662,16 @@ pub fn cli_result_to_exit_with_json(
         Ok(()) => ExitCode::SUCCESS,
         Err(CliError::Exit(code, m)) if m.is_empty() => ExitCode::from(code),
         Err(err) => {
-            if json_capable && wants_json_flag(args) {
+            let emit_json = json_capable && wants_json_flag(args);
+            if emit_json {
+                if let CliError::NotFound(m) | CliError::Msg(m) = &err
+                    && (m.contains("Broken pipe") || m.contains("The pipe is being closed"))
+                {
+                    return ExitCode::SUCCESS;
+                }
                 println!("{}", crate::error::format_json_error(&err));
             }
-            cli_result_to_exit(Err(err))
+            cli_result_to_exit_inner(Err(err), !emit_json)
         }
     }
 }
