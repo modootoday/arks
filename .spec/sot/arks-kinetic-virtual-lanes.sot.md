@@ -185,6 +185,15 @@ A stock Git command that puts a file back to its `HEAD` content (`git stash`, `g
 4. **Repair restores the content.** `arks lane repair [<name>] --restore-content` MUST write the composite committed content of §2.4 back to every reverted path of the named lane (or of every lane applied in the current worktree when no name is given) before it rebuilds ownership, so the hunk records that described the removal are dropped as stale by the same repair. Because a reverted path holds exactly its `HEAD` content, this overwrites no uncommitted edit. Other paths are not touched, and the index, lane heads, and refs do not change. Text output lists each path as `restored <path>`; with `--json` the paths are listed under `restored_content` (omitted when empty). Without the flag, repair does not write lane content to the working tree.
 5. **Known limits.** Only whole-file reverts to `HEAD` content are detected. A partial revert (some of the lane's committed lines removed, other edits kept) is an ordinary edit and commits as before. When a stash holds the user's own uncommitted edits to the same file, `git stash pop` brings both back and is the better recovery; after `--restore-content` the same pop can conflict on that file, as it would after any edit made while the stash was in place.
 
+### 2.12 Change Identity of Lane Commits (#952)
+
+A `ChangeUid` names one change: the commits that carry it are successive rewrites of each other, and two active commits with the same `ChangeUid` are a divergence (§3.2 item 2). A lane's `change_uid` is created with the lane (§2.1) and identifies the lane.
+
+1. **One change per new lane commit.** `arks lane commit <name>` MUST give the commit it creates the lane's `change_uid` only when no active commit carries that `ChangeUid` yet (the lane's first commit). Every later new commit of the lane MUST get a freshly generated `ChangeUid`, so `Arks-Change-Id`, `k-<id>`, and `arks log -r k-<id>` name exactly one commit of the lane chain.
+2. **Rewrites keep the identity.** `arks lane commit --amend` replaces the lane head and MUST keep the `ChangeUid` of the commit it replaces. Rewrites by `arks amend`, `arks absorb`, `arks restack`, and linear `arks swarm integrate` replay keep the `ChangeUid` of the rewritten commit as before.
+3. **Lane manifest unchanged.** The lane's own `change_uid` field does not change when the lane commits; `arks lane list`, `arks sl`, and change-bound intent leases keep resolving it to the lane. With `--json`, `arks lane commit` reports the `ChangeUid` of the commit it created under `change_uid`.
+4. **Existing history.** Lane commits created before this section keep the shared `ChangeUid` they were written with; no command rewrites them.
+
 ---
 
 ## 3. Layer 2 (P1) — First-Class `arks bookmark` & `worktree` / `ws` Unification
