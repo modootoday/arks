@@ -15,6 +15,7 @@ use crate::lanes::projection::{
     preserve_paths_from_wt_tree, refresh_lane_hunks_after_base_shift, scan_working_tree,
     scan_working_tree_with_converter, snapshot_composite_wt_tree, sync_index_to_tree,
 };
+use crate::lanes::reverted::{reverted_message, reverted_paths_in_checkout, reverted_refusal};
 use crate::lanes::stale::{
     drop_vanished_owned_files, lane_ref_missing, nothing_to_commit, restore_missing_lane_ref,
     vanished_owned_files,
@@ -396,6 +397,10 @@ pub fn lane_status_with_converter(
                 lane.name
             ));
         }
+        let reverted_paths = reverted_paths_in_checkout(repo, lane, &cur_wt, &wt)?;
+        if !reverted_paths.is_empty() {
+            warnings.push(reverted_message(&lane.name, &reverted_paths));
+        }
         entries.push(LaneStatusEntry {
             pending_files: lane.owned_files.len().saturating_sub(vanished_files.len()),
             pending_hunks: lane.owned_hunks.len(),
@@ -404,6 +409,7 @@ pub fn lane_status_with_converter(
             warnings,
             landed: crate::lanes::lane_landed(repo, lane),
             vanished_files,
+            reverted_paths,
         });
     }
 
@@ -2011,6 +2017,7 @@ pub fn preview_lane_commit_tree(
         lane_name,
         include_all_unassigned,
         None,
+        false,
     )
 }
 
@@ -2021,6 +2028,7 @@ pub fn preview_lane_commit_tree_with_converter(
     lane_name: &str,
     include_all_unassigned: bool,
     checkin_convert: Option<&CheckinConvertFn<'_>>,
+    allow_revert: bool,
 ) -> Result<(Oid, Vec<String>), KineticError> {
     validate_lane_name(lane_name)?;
     let lanes = load_lanes_map(repo.common_dir())?;
@@ -2044,6 +2052,15 @@ pub fn preview_lane_commit_tree_with_converter(
     let old_comp_flat = flatten_tree_with_mode(repo, oid_kind, old_comp_tree)?;
     let wt = scan_working_tree_with_converter(repo, work_tree, &old_comp_flat, checkin_convert)?;
     let mut unassigned = compute_unassigned_changes(&applied_before, &wt);
+
+    // Committed lane content put back to `HEAD` by stock Git would be committed as its
+    // own removal (#950).
+    if !allow_revert {
+        let reverted = reverted_paths_in_checkout(repo, &target, &cur_wt, &wt)?;
+        if !reverted.is_empty() {
+            return Err(reverted_refusal(lane_name, &reverted));
+        }
+    }
 
     if include_all_unassigned {
         for path in unassigned.files {
@@ -3442,6 +3459,7 @@ pub fn repair_lanes(
         repaired_lanes: report_by_lane.into_values().collect(),
         skipped_conflicts,
         op_id,
+        restored_content: Vec::new(),
     })
 }
 

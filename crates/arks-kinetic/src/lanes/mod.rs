@@ -11,6 +11,7 @@ pub mod hunk;
 pub mod ops;
 mod projection;
 pub mod retire;
+pub mod reverted;
 pub mod stale;
 pub mod store;
 
@@ -138,6 +139,10 @@ pub struct LaneStatusEntry {
     /// committed tree of the lane ([`stale`]); not counted in `pending_files`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vanished_files: Vec<String>,
+    /// Paths whose committed lane content was put back to `HEAD` content by a stock
+    /// Git command ([`reverted`]); `arks lane commit` refuses while any is listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverted_paths: Vec<String>,
 }
 
 /// Repository-wide gitlink OID transition `(old_oid -> new_oid)` for modified submodule paths.
@@ -193,6 +198,9 @@ pub struct LaneRepairOutcome {
     pub skipped_conflicts: Vec<LaneConflictDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op_id: Option<String>,
+    /// Paths whose committed lane content `--restore-content` wrote back ([`reverted`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_content: Vec<String>,
 }
 
 /// Result of re-applying a previously unapplied lane onto the composite working tree.
@@ -340,6 +348,7 @@ pub use ops::{
     takeover_lane_scope, unapply_lane, unassign, undo_lane_op,
 };
 pub use retire::{LaneLandedBy, LaneRetireOutcome, lane_landed, retire_lane_op};
+pub use reverted::restore_reverted_lane_content;
 pub use stale::lane_ref_missing;
 pub use store::{
     LaneLockGuard, LaneLockScope, acquire_lane_lock, acquire_lane_scoped_lock,
