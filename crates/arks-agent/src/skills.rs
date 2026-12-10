@@ -1375,16 +1375,16 @@ metadata:
         let version = root_plugin["version"]
             .as_str()
             .expect("plugin.json version");
-        assert_eq!(version, "2.2.2", "plugin.json must be bumped to 2.2.2");
-        assert_eq!(claude_plugin["version"].as_str(), Some("2.2.2"));
-        assert_eq!(gemini["version"].as_str(), Some("2.2.2"));
+        assert_eq!(version, "2.2.3", "plugin.json must be bumped to 2.2.3");
+        assert_eq!(claude_plugin["version"].as_str(), Some("2.2.3"));
+        assert_eq!(gemini["version"].as_str(), Some("2.2.3"));
 
         assert_eq!(market["name"], "modootoday-arks");
-        assert_eq!(market["metadata"]["version"].as_str(), Some("2.2.2"));
+        assert_eq!(market["metadata"]["version"].as_str(), Some("2.2.3"));
         assert_eq!(market["plugins"][0]["name"], "arks");
         assert_eq!(market["plugins"][0]["source"], "./");
         assert_eq!(market["plugins"][0]["strict"], true);
-        assert_eq!(market["plugins"][0]["version"].as_str(), Some("2.2.2"));
+        assert_eq!(market["plugins"][0]["version"].as_str(), Some("2.2.3"));
 
         let prompts = root_plugin["suggestedPrompts"]
             .as_array()
