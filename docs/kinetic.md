@@ -193,7 +193,7 @@ All settings live in standard Git config files (`.git/config`, `config.worktree`
 |---|---|---|
 | `arks.history.notes` | `auto` | Mirror envelopes & attestations to `refs/notes/arks/meta` (`auto` \| `always` \| `off`) |
 | `arks.history.sync` | `manual` | Remote `refs/notes/arks/*` sync policy (`manual` \| `push` \| `both` \| `off`) |
-| `arks.history.trailer` | `auto` | Emit `Arks-Change-Id:` commit trailer (`auto` \| `always` \| `never` for strict hook repos) |
+| `arks.history.trailer` | `auto` | Emit `Arks-Change-Id:` commit trailer (`auto` \| `always` \| `never` for strict hook repos; `off`, `false`, and `no` are synonyms of `never`). When disabled, lane, sandbox, draft, amend, restack, and `swarm integrate` commits carry no trailer and change identity lives in `refs/notes/arks/meta` and local envelopes |
 | `arks.history.githubPrMeta` | `auto` | Embed `<!-- arks:meta ... -->` in GitHub/GitLab PR bodies (`auto` \| `off`) |
 | `arks.hooks` | `auto` | Honor Git hooks at commit/push boundaries (`auto` \| `enforce` \| `off`) |
 | `arks.snapshot.max-file-bytes` / `secret-guard` | `10485760` / `block` | Guarded auto-snapshot size fence & secret quarantine (`block` \| `warn`) |
