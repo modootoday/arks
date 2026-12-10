@@ -11,7 +11,8 @@ use arks_hub::stack::{
 };
 use arks_kinetic::cow_ws::load_workspace_share_cache;
 use arks_kinetic::{
-    Visibility, list_lanes, list_workspace_records, verified_commit_and_change_sets,
+    LaneLandedBy, Visibility, lane_landed, list_lanes, list_workspace_records,
+    verified_commit_and_change_sets,
 };
 use arks_object::Commit;
 use arks_oid::Oid;
@@ -30,6 +31,9 @@ struct SmartlogLaneInfo {
     owned_hunks_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     bookmark: Option<String>,
+    /// Same decision as `arks lane retire` (`lane_landed`); omitted when not landed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    landed: Option<LaneLandedBy>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,6 +221,7 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
                 owned_files_count: l.owned_files.len(),
                 owned_hunks_count: l.owned_hunks.len(),
                 bookmark: l.bookmark.clone(),
+                landed: lane_landed(&repo, l),
             });
     }
 
@@ -418,7 +423,11 @@ pub fn cmd_sl(args: &[String]) -> CliResult<()> {
         }
         for l in &row.lanes {
             let state = if l.applied { "" } else { ":unapplied" };
-            badges.push(format!("[lane:{}{state}]", l.name));
+            let landed = l
+                .landed
+                .map(|by| format!(":landed:{}", by.as_str()))
+                .unwrap_or_default();
+            badges.push(format!("[lane:{}{state}{landed}]", l.name));
         }
         for w in &row.workspaces {
             let tag = if w.kind == "worktree" { "wt" } else { "ws" };
