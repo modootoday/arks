@@ -917,3 +917,176 @@ fn u5_zero_leaked_internal_governance_tokens_across_cli_surfaces() {
         assert_clean_user_text(&text, &format!("arks {} (envs={envs:?})", args.join(" ")));
     }
 }
+
+#[test]
+fn issue_864_872_878_lease_ttl_ownership_grant_inspect_and_list_flags() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let env = [
+        ("GIT_AUTHOR_NAME", "p"),
+        ("GIT_AUTHOR_EMAIL", "p@example.invalid"),
+        ("GIT_COMMITTER_NAME", "p"),
+        ("GIT_COMMITTER_EMAIL", "p@example.invalid"),
+        ("USER", "p"),
+    ];
+
+    assert_ok(&run_arks(root, &["init", "-b", "main"], &env), "init");
+    fs::create_dir_all(root.join("pkg-a")).unwrap();
+    fs::write(root.join("pkg-a/x.txt"), "1\n").unwrap();
+    assert_ok(&run_arks(root, &["add", "-A"], &env), "add");
+    assert_ok(&run_arks(root, &["commit", "-m", "init"], &env), "commit");
+    assert_ok(&run_arks(root, &["kinetic", "enable"], &env), "enable");
+    assert_ok(&run_arks(root, &["lane", "create", "la"], &env), "lane la");
+
+    // #864: --ttl 0 / --ttl-secs 0 rejected with usage exit code 2 across acquire, renew, grant.
+    for args in [
+        vec![
+            "lease", "acquire", "--path", "pkg-a", "--holder", "a", "--ttl", "0",
+        ],
+        vec![
+            "lease",
+            "acquire",
+            "--path",
+            "pkg-a",
+            "--holder",
+            "a",
+            "--ttl-secs",
+            "0",
+        ],
+        vec![
+            "lease",
+            "grant",
+            "ref:refs/heads/main",
+            "--holder",
+            "a",
+            "--ttl",
+            "0",
+        ],
+        vec![
+            "lease",
+            "grant",
+            "ref:refs/heads/main",
+            "--holder",
+            "a",
+            "--ttl-secs",
+            "0",
+        ],
+    ] {
+        let out = run_arks(root, &args, &env);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            combined_text(&out)
+        );
+    }
+
+    // #864 & #872: unified `--ttl` naming and default `--holder` documentation in help.
+    let help_out = assert_ok(&run_arks(root, &["lease", "--help"], &env), "lease help");
+    assert!(help_out.contains("grant   <resource_id> --holder <name> [--ttl <secs>]"));
+    assert!(help_out.contains("When --holder is omitted"));
+    let acq_help = assert_ok(
+        &run_arks(root, &["lease", "acquire", "--help"], &env),
+        "acquire help",
+    );
+    assert!(acq_help.contains("When --holder is omitted"));
+
+    // Acquire intent lease held by `h-la` on `la`.
+    assert_ok(
+        &run_arks(
+            root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "h-la", "--ttl",
+                "600",
+            ],
+            &env,
+        ),
+        "acquire h-la",
+    );
+
+    // #864: renew --ttl 0 rejected with exit 2.
+    let renew_zero = run_arks(
+        root,
+        &[
+            "lease", "renew", "--path", "pkg-a", "--holder", "h-la", "--lane", "la", "--ttl", "0",
+        ],
+        &env,
+    );
+    assert_eq!(renew_zero.status.code(), Some(2));
+
+    // #872: release & renew by non-holder name both actual holder and requester without retry-jitter advice.
+    let rel_bad = run_arks(
+        root,
+        &[
+            "lease", "release", "--path", "pkg-a", "--holder", "intruder",
+        ],
+        &env,
+    );
+    assert!(!rel_bad.status.success());
+    let rel_err = String::from_utf8_lossy(&rel_bad.stderr);
+    assert!(
+        rel_err.contains("is held by h-la, not by intruder"),
+        "rel_err={rel_err}"
+    );
+    assert!(!rel_err.contains("retry with jitter"));
+
+    let rel_default = run_arks(root, &["lease", "release", "--path", "pkg-a"], &env);
+    assert!(!rel_default.status.success());
+    let rel_def_err = String::from_utf8_lossy(&rel_default.stderr);
+    assert!(
+        rel_def_err.contains("is held by h-la, not by "),
+        "rel_def_err={rel_def_err}"
+    );
+    assert!(
+        !rel_def_err.contains("not by h-la"),
+        "rel_def_err={rel_def_err}"
+    );
+
+    let ren_bad = run_arks(
+        root,
+        &[
+            "lease", "renew", "--path", "pkg-a", "--holder", "intruder", "--lane", "la", "--ttl",
+            "600",
+        ],
+        &env,
+    );
+    assert!(!ren_bad.status.success());
+    let ren_err = String::from_utf8_lossy(&ren_bad.stderr);
+    assert!(
+        ren_err.contains("is held by h-la, not by intruder"),
+        "ren_err={ren_err}"
+    );
+    assert!(!ren_err.contains("retry with jitter"));
+
+    // #878: lease inspect (no args) covers intent leases too and suppresses catalog note spam by default.
+    let insp = assert_ok(&run_arks(root, &["lease", "inspect"], &env), "inspect");
+    assert!(
+        insp.contains("path:pkg-a") && insp.contains("h-la"),
+        "insp={insp}"
+    );
+    assert!(!insp.contains("note: AGENT-003"), "insp={insp}");
+
+    // #878: lease grant refuses malformed resource IDs and refuses overlapping intent leases.
+    for bad_id in ["garbage id", "nocolon", "unknown:id", "path:../escape"] {
+        let g = run_arks(root, &["lease", "grant", bad_id, "--holder", "b"], &env);
+        assert_eq!(g.status.code(), Some(2), "{bad_id}: {}", combined_text(&g));
+    }
+    let grant_overlap = run_arks(
+        root,
+        &[
+            "lease",
+            "grant",
+            "path:pkg-a",
+            "--holder",
+            "b",
+            "--ttl",
+            "60",
+        ],
+        &env,
+    );
+    assert!(!grant_overlap.status.success());
+
+    // #862: lease list --bogus rejected with exit 2.
+    let bogus_list = run_arks(root, &["lease", "list", "--bogus"], &env);
+    assert_eq!(bogus_list.status.code(), Some(2));
+}

@@ -424,6 +424,7 @@ impl IntentLeaseStore {
             return Err(LeaseError::NotHeld {
                 resource_id: canonical,
                 holder: self.records[pos].holder.clone(),
+                requester: holder.to_string(),
             });
         }
         self.records.remove(pos);
@@ -501,17 +502,23 @@ impl IntentLeaseStore {
             return Err(LeaseError::NotFound(canonical));
         };
         if self.records[pos].holder != holder {
-            return Err(LeaseError::AlreadyHeld {
+            return Err(LeaseError::NotHeld {
                 resource_id: canonical,
                 holder: self.records[pos].holder.clone(),
+                requester: holder,
             });
         }
         if let Some(req_lane) = lane.as_deref()
             && self.records[pos].lane.as_deref() != Some(req_lane)
         {
-            return Err(LeaseError::AlreadyHeld {
+            return Err(LeaseError::NotHeld {
                 resource_id: canonical,
-                holder: self.records[pos].holder.clone(),
+                holder: format!(
+                    "{} (lane {})",
+                    self.records[pos].holder,
+                    self.records[pos].lane.as_deref().unwrap_or("none")
+                ),
+                requester: format!("{holder} (lane {req_lane})"),
             });
         }
         self.records[pos].expires_at_ms = expiry_from(now, ttl);
@@ -925,6 +932,6 @@ mod tests {
                 renewed.expires_at_ms + 3,
             )
             .unwrap_err();
-        assert!(matches!(stolen_err, LeaseError::AlreadyHeld { .. }));
+        assert!(matches!(stolen_err, LeaseError::NotHeld { .. }));
     }
 }

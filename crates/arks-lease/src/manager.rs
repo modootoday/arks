@@ -77,6 +77,7 @@ impl LeaseManager {
             Some(rec) => Err(LeaseError::NotHeld {
                 resource_id: resource_id.to_string(),
                 holder: rec.holder.clone(),
+                requester: holder.to_string(),
             }),
             None => Err(LeaseError::NotFound(resource_id.to_string())),
         }
