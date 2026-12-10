@@ -203,6 +203,8 @@ All settings live in standard Git config files (`.git/config`, `config.worktree`
 | `arks.snapshot.max-file-bytes` / `secret-guard` | `10485760` / `block` | Guarded auto-snapshot size fence & secret quarantine (`block` \| `warn`) |
 | `arks.journal.retain` / `arks.fabric.enabled` | `30d` / `false` | Journal GC retention window & opt-in Commit Fabric mirroring |
 
+A `pre-commit` hook may rewrite and re-stage the files of an `arks lane commit` (for example a formatter followed by `git add`). The lane commits the re-staged content, as `git commit` does.
+
 ## `--json` error contract
 
 When `--json` is passed and a command fails, `arks` emits `{"ok":false,"error":{"code":"...","message":"...","hint":"..."}}` using fixed machine-readable error codes. The envelope is printed once, on stdout; the plain-text `error: ...` line is not repeated on stderr, so a caller that captures both streams together still reads a single JSON document:

@@ -240,11 +240,12 @@ fn exec_hook_file(
     // running `#!/bin/sh` hooks.
     let mut cmd = hook_command(path);
     cmd.args(args);
-    cmd.env("GIT_DIR", repo.git_dir());
+    // Stock Git, which hooks commonly call, rejects Windows verbatim (`\\?\`) paths.
+    cmd.env("GIT_DIR", shell_path_arg(repo.git_dir()));
     match work {
         Some(wt) => {
             cmd.current_dir(wt);
-            cmd.env("GIT_WORK_TREE", wt);
+            cmd.env("GIT_WORK_TREE", shell_path_arg(wt));
         }
         None => {
             cmd.current_dir(repo.git_dir());
