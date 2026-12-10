@@ -1524,25 +1524,52 @@ pub fn bind_shared_cache(
             )));
         }
 
+        // The primary worktree's copy of this cache directory, when it exists as a
+        // real directory distinct from the shared backing.
+        let canon_wt = work_tree.and_then(|wt| fs::canonicalize(wt).ok());
+        let canon_src = work_tree
+            .map(|wt| rel.split('/').fold(wt.to_path_buf(), |p, s| p.join(s)))
+            .and_then(|wt_src| fs::canonicalize(wt_src).ok())
+            .filter(|src| src.is_dir() && *src != canon_backing);
+
         // Seed an empty shared cache entry on first bind from the primary worktree's
         // existing ignored directory (if present and non-empty).
         let cache_empty = fs::read_dir(&canon_backing)?.next().is_none();
         if (!backing_existed || cache_empty)
-            && let Some(wt) = work_tree
+            && let Some(ref src) = canon_src
+            && fs::read_dir(src)?.next().is_some()
         {
-            let wt_src = rel.split('/').fold(wt.to_path_buf(), |p, s| p.join(s));
-            if let Ok(canon_src) = fs::canonicalize(&wt_src)
-                && canon_src.is_dir()
-                && canon_src != canon_backing
-                && fs::read_dir(&canon_src)?.next().is_some()
-            {
-                let _ = seed_cache_dir_from_worktree(&canon_src, &canon_backing, 0);
-            }
+            let mut internal_links = Vec::new();
+            let _ = seed_cache_dir_from_worktree(src, &canon_backing, 0, &mut internal_links);
+            seed_internal_symlinks(src, &canon_backing, &internal_links);
         }
 
-        let link_target = relative_path_from(&canon_ws_parent, &canon_backing)
-            .unwrap_or_else(|| canon_backing.clone());
-        create_dir_symlink_checked(&link_target, &canon_backing, &ws_target, &canon_cache_root)?;
+        // Workspace-package links (`node_modules/<pkg> -> ../packages/<pkg>`) point at
+        // checkout content, so they can never live in the shared cache: each workspace
+        // needs its own link to its own checkout.
+        let package_links = match (&canon_wt, &canon_src) {
+            (Some(wt), Some(src)) => collect_workspace_package_links(wt, src),
+            _ => Vec::new(),
+        };
+
+        if package_links.is_empty() {
+            let link_target = relative_path_from(&canon_ws_parent, &canon_backing)
+                .unwrap_or_else(|| canon_backing.clone());
+            create_dir_symlink_checked(
+                &link_target,
+                &canon_backing,
+                &ws_target,
+                &canon_cache_root,
+            )?;
+        } else {
+            bind_split_cache_dir(
+                &ws_target,
+                &canon_ws_root,
+                &canon_backing,
+                &canon_cache_root,
+                &package_links,
+            )?;
+        }
 
         bound.push(rel);
     }
@@ -1556,6 +1583,7 @@ fn seed_cache_dir_from_worktree(
     src_dir: &Path,
     dst_dir: &Path,
     depth: usize,
+    internal_links: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<(), KineticError> {
     if depth >= MAX_CACHE_SEED_DEPTH {
         return Ok(());
@@ -1568,17 +1596,251 @@ fn seed_cache_dir_from_worktree(
         let meta = fs::symlink_metadata(&src_path)?;
         let ft = meta.file_type();
         if ft.is_symlink() {
+            // Recreated after every real file exists; see `seed_internal_symlinks`.
+            internal_links.push((src_path, dst_path));
             continue;
         }
         if ft.is_dir() {
             if !dst_path.exists() {
                 fs::create_dir_all(&dst_path)?;
             }
-            seed_cache_dir_from_worktree(&src_path, &dst_path, depth + 1)?;
+            seed_cache_dir_from_worktree(&src_path, &dst_path, depth + 1, internal_links)?;
         } else if ft.is_file() && !dst_path.exists() && fs::hard_link(&src_path, &dst_path).is_err()
         {
             let _ = fs::copy(&src_path, &dst_path)?;
         }
+    }
+    Ok(())
+}
+
+fn create_symlink_raw(target: &Path, link: &Path, target_is_dir: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = target_is_dir;
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        if target_is_dir {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link, target_is_dir);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks are unsupported on this platform",
+        ))
+    }
+}
+
+/// Recreate, inside the shared cache, the relative symlinks of the seeded directory
+/// that resolve inside that same directory (package-manager stores such as
+/// `node_modules/<pkg> -> .pnpm/<pkg>@<ver>/node_modules/<pkg>` and `.bin` shims).
+///
+/// The link text is copied verbatim, so it resolves to the mirrored entry inside the
+/// cache. Absolute links, links leaving the seeded directory, and any recreated link
+/// that fails to resolve strictly inside `dst_root` are dropped. Best effort: a link
+/// that cannot be created is skipped.
+fn seed_internal_symlinks(src_root: &Path, dst_root: &Path, links: &[(PathBuf, PathBuf)]) {
+    let mut created = Vec::new();
+    for (src, dst) in links {
+        if fs::symlink_metadata(dst).is_ok() {
+            continue;
+        }
+        let Ok(raw) = fs::read_link(src) else {
+            continue;
+        };
+        if raw.is_absolute() || raw.has_root() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(src) else {
+            continue;
+        };
+        if !canon.starts_with(src_root) {
+            continue;
+        }
+        if create_symlink_raw(&raw, dst, canon.is_dir()).is_ok() {
+            created.push(dst.clone());
+        }
+    }
+    // Verify after all links exist so link-to-link chains resolve.
+    for dst in created {
+        let contained = fs::canonicalize(&dst).is_ok_and(|c| c.starts_with(dst_root));
+        if !contained {
+            let _ = remove_existing_entry(&dst);
+        }
+    }
+}
+
+/// A package-manager workspace link found in the primary worktree's cache directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspacePackageLink {
+    /// Entry name inside the cache directory: `<pkg>` or `@<scope>/<pkg>`.
+    name: String,
+    /// Repo-relative path segments of the package directory the link resolves to.
+    worktree_rel: Vec<String>,
+}
+
+/// Find symlinks at `<src>/<pkg>` and `<src>/@<scope>/<pkg>` that resolve to a
+/// directory inside the primary worktree but outside `canon_src` itself.
+fn collect_workspace_package_links(canon_wt: &Path, canon_src: &Path) -> Vec<WorkspacePackageLink> {
+    fn scan(
+        canon_wt: &Path,
+        canon_src: &Path,
+        dir: &Path,
+        scope: Option<&str>,
+        out: &mut Vec<WorkspacePackageLink>,
+    ) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canon.is_dir() || canon.starts_with(canon_src) {
+                    continue;
+                }
+                let Ok(rel) = canon.strip_prefix(canon_wt) else {
+                    continue;
+                };
+                let segs: Option<Vec<String>> = rel
+                    .components()
+                    .map(|c| match c {
+                        std::path::Component::Normal(s) => s.to_str().map(str::to_string),
+                        _ => None,
+                    })
+                    .collect();
+                let Some(segs) = segs else {
+                    continue;
+                };
+                if segs.is_empty() || segs[0].eq_ignore_ascii_case(".git") {
+                    continue;
+                }
+                out.push(WorkspacePackageLink {
+                    name: match scope {
+                        Some(s) => format!("{s}/{name}"),
+                        None => name,
+                    },
+                    worktree_rel: segs,
+                });
+            } else if scope.is_none() && meta.file_type().is_dir() && name.starts_with('@') {
+                scan(canon_wt, canon_src, &path, Some(&name), out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    scan(canon_wt, canon_src, canon_src, None, &mut out);
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Link one shared-cache entry into a workspace-local cache directory.
+fn link_cache_entry(src: &Path, dst: &Path, canon_cache_root: &Path) -> Result<(), KineticError> {
+    // Broken or escaping entries are skipped rather than linked.
+    let Ok(canon) = fs::canonicalize(src) else {
+        return Ok(());
+    };
+    if !canon.starts_with(canon_cache_root) {
+        return Ok(());
+    }
+    if canon.is_dir() {
+        let parent = dst.parent().unwrap_or(dst);
+        let rel = relative_path_from(parent, &canon).unwrap_or_else(|| canon.clone());
+        create_dir_symlink_checked(&rel, &canon, dst, canon_cache_root)
+    } else {
+        if fs::hard_link(&canon, dst).is_err() {
+            let _ = fs::copy(&canon, dst)?;
+        }
+        Ok(())
+    }
+}
+
+/// Bind a cache directory that holds workspace-package links as a real directory
+/// inside the workspace: every shared-cache entry is linked into it individually,
+/// and each workspace-package link is recreated against the workspace's own checkout.
+fn bind_split_cache_dir(
+    ws_target: &Path,
+    canon_ws_root: &Path,
+    canon_backing: &Path,
+    canon_cache_root: &Path,
+    package_links: &[WorkspacePackageLink],
+) -> Result<(), KineticError> {
+    fs::create_dir(ws_target)?;
+    let canon_target = fs::canonicalize(ws_target)?;
+    if !canon_target.starts_with(canon_ws_root) {
+        return Err(KineticError::InvalidOp(format!(
+            "workspace cache directory `{}` escaped workspace root `{}`",
+            canon_target.display(),
+            canon_ws_root.display()
+        )));
+    }
+    let scopes: BTreeSet<&str> = package_links
+        .iter()
+        .filter_map(|l| l.name.split_once('/').map(|(scope, _)| scope))
+        .collect();
+
+    for entry in fs::read_dir(canon_backing)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let src = entry.path();
+        let is_real_dir = fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_dir());
+        if is_real_dir && scopes.contains(name.as_str()) {
+            let scope_dir = canon_target.join(&name);
+            fs::create_dir(&scope_dir)?;
+            for child in fs::read_dir(&src)? {
+                let child = child?;
+                link_cache_entry(
+                    &child.path(),
+                    &scope_dir.join(child.file_name()),
+                    canon_cache_root,
+                )?;
+            }
+        } else {
+            link_cache_entry(&src, &canon_target.join(&name), canon_cache_root)?;
+        }
+    }
+
+    for link in package_links {
+        let link_path = link
+            .name
+            .split('/')
+            .fold(canon_target.clone(), |p, s| p.join(s));
+        if fs::symlink_metadata(&link_path).is_ok() {
+            continue;
+        }
+        // The package may be absent from this workspace's checkout (untracked in the
+        // primary worktree, or outside a sparse profile): leave it unresolved.
+        let pkg_dir = link
+            .worktree_rel
+            .iter()
+            .fold(canon_ws_root.to_path_buf(), |p, s| p.join(s));
+        let Ok(canon_pkg) = fs::canonicalize(&pkg_dir) else {
+            continue;
+        };
+        if !canon_pkg.is_dir() || !canon_pkg.starts_with(canon_ws_root) {
+            continue;
+        }
+        let Some(parent) = link_path.parent() else {
+            continue;
+        };
+        fs::create_dir_all(parent)?;
+        let rel = relative_path_from(parent, &canon_pkg).unwrap_or_else(|| canon_pkg.clone());
+        create_dir_symlink_checked(&rel, &canon_pkg, &link_path, canon_ws_root)?;
     }
     Ok(())
 }
