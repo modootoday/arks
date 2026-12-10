@@ -168,33 +168,71 @@ Full history rewrite not claimed (use rebase/filter carefully outside arks).
         return Ok(());
     }
     if args[0] == "reword" {
-        let mut target_rev = "HEAD".to_string();
-        let mut new_msg: Option<String> = None;
+        if args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
+            println!(
+                "Usage: arks history reword [<rev>] -m <message> [--allow-empty-message] [--json]"
+            );
+            return Ok(());
+        }
+        let mut target_rev: Option<String> = None;
+        let mut msg_parts: Vec<String> = Vec::new();
+        let mut allow_empty_message = false;
+        let mut json_out = false;
         let mut i = 1;
         while i < args.len() {
             if (args[i] == "-m" || args[i] == "--message") && i + 1 < args.len() {
-                new_msg = Some(args[i + 1].clone());
+                msg_parts.push(args[i + 1].clone());
                 i += 2;
             } else if let Some(m) = args[i].strip_prefix("--message=") {
-                new_msg = Some(m.to_string());
+                msg_parts.push(m.to_string());
                 i += 1;
-            } else if !args[i].starts_with('-') {
-                target_rev = args[i].clone();
+            } else if args[i] == "--allow-empty-message" {
+                allow_empty_message = true;
                 i += 1;
+            } else if args[i] == "--json" {
+                json_out = true;
+                i += 1;
+            } else if args[i] == "--" {
+                if let Some(next) = args.get(i + 1)
+                    && target_rev.is_none()
+                {
+                    target_rev = Some(next.clone());
+                }
+                break;
+            } else if !args[i].starts_with('-') && target_rev.is_none() {
+                target_rev = Some(args[i].clone());
+                i += 1;
+            } else if args[i].starts_with('-') {
+                return Err(CliError::Usage(format!(
+                    "history reword: unknown option `{}`",
+                    args[i]
+                )));
             } else {
                 i += 1;
             }
         }
-        let msg = new_msg
-            .ok_or_else(|| CliError::Usage("history reword: -m <message> is required".into()))?;
+        if msg_parts.is_empty() {
+            return Err(CliError::Usage(
+                "history reword: -m <message> is required".into(),
+            ));
+        }
+        let joined = msg_parts.join("\n\n");
+        if joined.trim().is_empty() && !allow_empty_message {
+            return Err(CliError::Msg(
+                "Aborting reword due to empty commit message (pass `--allow-empty-message` to allow)"
+                    .into(),
+            ));
+        }
+        let target_rev = target_rev.unwrap_or_else(|| "HEAD".to_string());
         let mut repo = open_repo()?;
         let old_oid = resolve_rev(&repo, &target_rev)?;
         let raw = repo.store().get(&old_oid)?;
         let mut commit = arks_object::Commit::decode(&raw.payload)?;
-        commit.message = if msg.ends_with('\n') {
-            msg
+        let trimmed = joined.trim_end_matches(['\r', '\n']);
+        commit.message = if trimmed.is_empty() {
+            String::new()
         } else {
-            format!("{msg}\n")
+            format!("{trimmed}\n")
         };
         let encoded = commit.encode()?;
         let fmt = repo.object_format();
@@ -205,6 +243,7 @@ Full history rewrite not claimed (use rebase/filter carefully outside arks).
                 payload: encoded,
             },
         )?;
+        let mut updated_ref: Option<String> = None;
         if let Ok(head_oid) = repo.head_oid()
             && head_oid == old_oid
         {
@@ -214,9 +253,32 @@ Full history rewrite not claimed (use rebase/filter carefully outside arks).
             };
             if let Some(refname) = sym_target {
                 repo.refs_mut().update(&refname, &new_oid, Some(&old_oid))?;
+                updated_ref = Some(refname);
             }
         }
-        println!("{}", new_oid.to_hex());
+        let new_hex = new_oid.to_hex();
+        let old_hex = old_oid.to_hex();
+        let subject = trimmed.lines().next().unwrap_or("");
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "old_oid": old_hex,
+                    "new_oid": new_hex,
+                    "updated_ref": updated_ref,
+                    "subject": subject
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!(
+                "Reworded {} -> {} ({})",
+                &old_hex[..8.min(old_hex.len())],
+                &new_hex[..8.min(new_hex.len())],
+                subject
+            );
+        }
         return Ok(());
     }
     Err(CliError::Usage(format!(

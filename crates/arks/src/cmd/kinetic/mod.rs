@@ -163,6 +163,31 @@ pub fn default_actor() -> String {
     sanitize_identity_field(&raw, "developer")
 }
 
+pub fn default_author_signature(repo: &Repository) -> Signature {
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    if let Ok(mut sig) = crate::cmd::shared::commit_signature() {
+        sig.name = sanitize_identity_field(&sig.name, "developer");
+        sig.email = sanitize_identity_field(&sig.email, "arks@local");
+        return sig;
+    }
+    let name = std::env::var("GIT_AUTHOR_NAME")
+        .or_else(|_| std::env::var("GIT_COMMITTER_NAME"))
+        .ok()
+        .or_else(|| cfg.get("user.name"))
+        .unwrap_or_else(default_actor);
+    let email = std::env::var("GIT_AUTHOR_EMAIL")
+        .or_else(|_| std::env::var("GIT_COMMITTER_EMAIL"))
+        .ok()
+        .or_else(|| cfg.get("user.email"))
+        .unwrap_or_else(|| "arks@local".to_string());
+    Signature {
+        name: sanitize_identity_field(&name, "developer"),
+        email: sanitize_identity_field(&email, "arks@local"),
+        timestamp: (arks_kinetic::atomic::now_ms() / 1000) as i64,
+        timezone: "+0000".to_string(),
+    }
+}
+
 pub fn default_signature(repo: &Repository) -> Signature {
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     if let Ok(mut sig) = committer_signature() {

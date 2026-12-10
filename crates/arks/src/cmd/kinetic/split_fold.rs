@@ -905,6 +905,10 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
+            "--" => {
+                first_paths.extend(args[i + 1..].iter().cloned());
+                break;
+            }
             s if !s.starts_with('-') => {
                 first_paths.push(s.to_string());
                 i += 1;
@@ -991,6 +995,17 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
     let mut normalized_paths: Vec<String> = Vec::with_capacity(first_paths.len());
     for raw in &first_paths {
         normalized_paths.push(normalize_split_path(raw)?);
+    }
+
+    let matched_any = normalized_paths
+        .iter()
+        .any(|norm| parent_flat.get(norm) != full_flat.get(norm));
+    if !matched_any {
+        return Err(CliError::Msg(format!(
+            "split path(s) [{}] matched zero changed files in revision {}",
+            normalized_paths.join(", "),
+            &rev_oid.to_hex()[..8]
+        )));
     }
 
     let mut first_flat = parent_flat;
