@@ -16,6 +16,7 @@ pub mod draft;
 pub mod fabric;
 pub mod history;
 pub mod lane;
+pub mod lane_rev;
 pub mod mode;
 pub mod push_onto;
 pub mod revset_cmd;
