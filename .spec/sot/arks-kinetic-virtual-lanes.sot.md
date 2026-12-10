@@ -109,7 +109,7 @@ Each virtual lane persists atomically (`write_atomic` / `write_atomic_nosync`) a
 }
 ```
 
-Required fields are `schema`, `name`, `base_commit_oid`, `head_commit_oid`, `applied`, `change_uid`, `owned_files`, and `owned_hunks`. Every entry in `owned_files` and `owned_hunks[*].path` MUST be a normalized repo-relative POSIX path without `..`, root prefixes, or NUL bytes.
+Required fields are `schema`, `name`, `base_commit_oid`, `head_commit_oid`, `applied`, `change_uid`, `owned_files`, and `owned_hunks`. The optional boolean `base_landed` (default `false`, omitted when `false`) records that `base_commit_oid` was advanced onto a commit observed in the checkout history (§2.8). Every entry in `owned_files` and `owned_hunks[*].path` MUST be a normalized repo-relative POSIX path without `..`, root prefixes, or NUL bytes.
 
 ### 2.4 Synthetic Composite Working-Tree Projection & Single-Lane Commit Invariants
 
@@ -137,6 +137,16 @@ Required fields are `schema`, `name`, `base_commit_oid`, `head_commit_oid`, `app
 
 1. **Fail-closed on `lane commit`:** If two applied lanes assert overlapping `owned_hunks` on the same `path` (overlapping base line intervals) or a modified hunk in the working tree overlaps another lane's already-owned hunk without disambiguation, `arks lane commit <name>` MUST fail closed (non-zero exit, zero partial commit or working-tree loss) and identify the conflicting lane, path, and line span.
 2. **Structured conflict manifests:** When algebraic `lane apply` or `compose` encounters a same-hunk conflict, `arks` MUST materialize a structured `ConflictManifest` under `.git/arks/kinetic/conflicts/` (inspectable via `arks conflict list|inspect`) while leaving standard `.git` `fsck`-clean and reversible via `arks undo --preview`.
+
+### 2.8 Lane Base Advancement onto Landed Commits & Checkout-Behind Guard (#899, #902)
+
+The composite projection of §2.4 is `HEAD + sum(lane.head - lane.base)`. Once part of a lane's chain is contained in `HEAD`, keeping the old base makes the next commit of that lane a three-way change against content `HEAD` already has, and a later edit to the same file is refused as a conflict although no other lane is involved.
+
+1. **Integration re-points the lane.** When `arks swarm integrate` lands cleanly (no conflicts) and an applied lane's `head_commit_oid` is one of the integrated source commits, the lane's `head_commit_oid` and `base_commit_oid` MUST both move to the corresponding integration commit, provided that commit is contained in the checkout's `HEAD` after the integration. `refs/arks/lanes/<name>` follows the lane head, and `base_landed` becomes `true`; `--json` lists the lanes under `repointed_lanes`. Undoing the integration restores the lane state recorded before it. A lane whose integration commit is not contained in `HEAD` (for example `--no-attach-head` with `HEAD` elsewhere) is left unchanged.
+2. **Lazy advancement.** Before `arks lane commit`, and during `arks lane status` when the worktree lock is free, each applied lane's `base_commit_oid` MUST advance to the newest commit of its own first-parent chain (`base..head`) that is contained in `HEAD`, setting `base_landed`. This covers lanes fast-forwarded into the checkout by stock Git and lanes integrated by earlier releases. Advancement never changes the projected working tree: the part of the chain it drops from the lane delta is, by definition, already in `HEAD`.
+3. **Checkout-behind guard.** When a lane has `base_landed` and the checkout's `HEAD` is a strict ancestor of the lane's `base_commit_oid` (a stock `git reset`, a sync script, or a checkout of an older commit moved the checkout back), `arks lane commit <name>` MUST refuse without creating a commit, naming the lane, its base, and the current `HEAD`, and `arks lane status` MUST report the same condition as a warning on that lane. The difference between the lane's landed work and the rewound checkout is never attributed to the lane as a pending change.
+4. **Bounded ancestry.** Containment checks walk commit ancestry bounded by commit time relative to the lane base and by a fixed commit budget; when the bound is exceeded the lane is treated as not landed and behaves as before this section.
+5. **Out of scope here.** A lane whose landed commit reached `HEAD` only as a replayed copy with a different object ID (#905) or as an upstream squash (#904), and a general command to move a lane base forward onto unrelated new history, are not covered by this section.
 
 ---
 
