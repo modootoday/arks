@@ -227,6 +227,23 @@ pub fn enforce_lane_lease_fencing(
     Ok(())
 }
 
+/// Object IDs staged for `paths` in the hook index at `index_path`.
+fn hook_index_oids(
+    repo: &Repository,
+    index_path: &Path,
+    paths: &[String],
+) -> std::collections::BTreeMap<String, Oid> {
+    let Ok(index) = arks_index::Index::read_path(index_path, repo.oid_kind()) else {
+        return Default::default();
+    };
+    index
+        .entries
+        .iter()
+        .filter(|e| paths.contains(&e.path))
+        .map(|e| (e.path.clone(), e.oid))
+        .collect()
+}
+
 /// Auto-attribute unassigned working-tree edits to `ARKS_LANE` and/or active
 /// lane-bound intent leases when Kinetic virtual lanes exist.
 fn lane_checkin_converter(
@@ -1302,12 +1319,35 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         let temp_idx =
             crate::cmd::hooks::build_temp_index_for_tree(&repo, Some(&wt), &preview_tree_oid)?;
         let hook_envs: Vec<(&str, OsString)> = vec![
-            ("GIT_INDEX_FILE", temp_idx.path().as_os_str().to_os_string()),
+            (
+                "GIT_INDEX_FILE",
+                OsString::from(crate::cmd::hooks::shell_path_arg(temp_idx.path())),
+            ),
             ("ARKS_LANE", OsString::from(&lane_name)),
             ("ARKS_LANE_PATHS", OsString::from(&lane_paths_joined)),
         ];
         let hook_env_refs: Vec<(&str, &OsStr)> =
             hook_envs.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+        // A hook may rewrite a lane file and stage it again (formatter + `git add`).
+        // Remember what was staged and which hunks existed, so the re-staged edits can
+        // follow the lane as they would follow `git commit` (#900).
+        let track_restage = !skip_hooks && !amend_msg_only && !preview_paths.is_empty();
+        let staged_before = if track_restage {
+            hook_index_oids(&repo, temp_idx.path(), &preview_paths)
+        } else {
+            Default::default()
+        };
+        let hunks_before = if track_restage {
+            arks_kinetic::working_tree_hunk_hashes(
+                &mut repo,
+                &wt,
+                &preview_paths,
+                Some(&lane_checkin_converter),
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?
+        } else {
+            Default::default()
+        };
         crate::cmd::hooks::run_sync_hook_with_env(
             &repo,
             skip_hooks,
@@ -1316,6 +1356,28 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
             None,
             &hook_env_refs,
         )?;
+        if track_restage {
+            let staged_after = hook_index_oids(&repo, temp_idx.path(), &preview_paths);
+            let restaged: Vec<String> = preview_paths
+                .iter()
+                .filter(|p| staged_before.get(*p) != staged_after.get(*p))
+                .cloned()
+                .collect();
+            if !restaged.is_empty() {
+                arks_kinetic::adopt_hook_restaged_hunks(
+                    &mut repo,
+                    &kstore,
+                    &wt,
+                    &lane_name,
+                    &restaged,
+                    &hunks_before,
+                    &actor,
+                    &ws_id,
+                    Some(&lane_checkin_converter),
+                )
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            }
+        }
         let (prep_source, prep_sha) = if can_amend_head {
             ("commit", Some(old_head_oid.to_hex()))
         } else {
