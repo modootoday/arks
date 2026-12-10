@@ -21,9 +21,9 @@ Maintainer notes for shipping **arks** binaries and language-registry packages. 
 
 | Layer | Rule |
 |-------|------|
-| Workspace / crate `version` | **`2.2.2`** on `v2.0` (`20` default crates + opt-in `arks-vfs` = `21` publishable crates, starting at [`v2.0.0`](https://github.com/modootoday/arks/releases/tag/v2.0.0)); **`1.3.x`** LTS maintenance continues on `v1.0` (`18` crates). |
+| Workspace / crate `version` | **`2.2.3`** on `v2.0` (`20` default crates + opt-in `arks-vfs` = `21` publishable crates, starting at [`v2.0.0`](https://github.com/modootoday/arks/releases/tag/v2.0.0)); **`1.3.x`** LTS maintenance continues on `v1.0` (`18` crates). |
 | Specification document versions | Internal spec revisions only; never a crates.io or git-tag product release |
-| Git tag | Push an annotated tag matching `v*` (for example `v2.2.2` from `v2.0`, or `v1.3.x` LTS patches from `v1.0`) when cutting a public release |
+| Git tag | Push an annotated tag matching `v*` (for example `v2.2.3` from `v2.0`, or `v1.3.x` LTS patches from `v1.0`) when cutting a public release |
 | Published artifact | **Single binary `arks` only** (no separate `arks-daemon`, `arks-hub`, `arks-agent`, or Node.js UI binaries) |
 
 Do **not** bump crate version or cut a `v*` tag from specification revisions alone. See [arks-dod-behavioral](https://github.com/modootoday/arks/blob/main/.spec/sot/arks-dod-behavioral.sot.md), [release-symmetry-precheck](https://github.com/modootoday/arks/blob/main/.spec/sot/release-symmetry-precheck.sot.md), and [external-distribution-and-registry-publishing](https://github.com/modootoday/arks/blob/main/.spec/sot/external-distribution-and-registry-publishing.sot.md).
