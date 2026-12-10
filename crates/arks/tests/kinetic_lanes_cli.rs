@@ -753,10 +753,11 @@ fn e2e_ws_spawn_cow_share_cache_and_traversal_rejection() {
                 .any(|p| p == "target")
         );
     } else {
-        let stderr = String::from_utf8_lossy(&spawn.stderr);
+        // `--json` failures are reported once, as the stdout envelope (#898).
+        let report = String::from_utf8_lossy(&spawn.stdout);
         assert!(
-            cfg!(windows) && stderr.contains("1314"),
-            "unexpected ws spawn --share-cache failure: {stderr}"
+            cfg!(windows) && report.contains("1314"),
+            "unexpected ws spawn --share-cache failure: {report}"
         );
     }
 }
