@@ -1,0 +1,20 @@
+{
+  "gate": "v2.0-g40-cleanroom-ip-license",
+  "sot": "arks-v2-nextgen-kinetic-architecture",
+  "adr": "adr:root/20261129153000",
+  "status": "PASS",
+  "ip_license_violations": 0,
+  "cargo_metadata": {
+    "total_packages": 172,
+    "workspace_members": 21,
+    "forbidden_crates": 0,
+    "non_permissive_licenses": 0,
+    "bad_workspace_licenses": 0
+  },
+  "product_sources": {
+    "product_rs_files_scanned": 592,
+    "forbidden_spawns": 0,
+    "forbidden_provenance_hits": 0
+  },
+  "errors": []
+}

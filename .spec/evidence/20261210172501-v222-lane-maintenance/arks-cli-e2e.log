@@ -1,0 +1,139 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.56s
+     Running tests/git_index_file_env.rs (/cargo-target/debug/deps/git_index_file_env-ec6f4b9dc463ac66)
+
+running 3 tests
+test an_empty_value_means_the_default_index ... ok
+test a_relative_name_is_resolved_against_the_work_tree_root ... ok
+test staging_goes_to_the_named_index_and_leaves_the_default_alone ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/history_trailer_off.rs (/cargo-target/debug/deps/history_trailer_off-0da5bc5491b443c2)
+
+running 3 tests
+test trailer_default_still_emits_on_lane_commit ... ok
+test trailer_off_omits_trailer_on_draft_sandbox_and_swarm_integrate ... ok
+test trailer_off_synonyms_omit_trailer_on_lane_commit ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+     Running tests/kinetic_lanes_cli.rs (/cargo-target/debug/deps/kinetic_lanes_cli-aa8234f35f289586)
+
+running 10 tests
+test e2e_git_and_gh_personalities_reject_lane_and_bookmark ... ok
+test e2e_ws_spawn_cow_share_cache_and_traversal_rejection ... ok
+test e2e_arks_lane_env_and_lease_acquire_lane_auto_attribution ... ok
+test e2e_worktree_ws_unification_and_classic_zero_sidecar_noop ... ok
+test e2e_bookmark_create_amend_auto_advance_and_git_ref_sync ... ok
+test issue_898_lane_refusal_wording_and_single_json_error ... ok
+test e2e_two_lane_disjoint_edits_independent_commits_undo_push_and_fsck ... ok
+test issue_871_kinetic_commands_accept_git_revision_syntax ... ok
+test issue_859_868_869_870_safety_guards_and_op_restore ... ok
+test issue_860_862_877_879_lane_commit_assign_split_reword_compose ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+     Running tests/kinetic_lanes_concurrent_and_swarm.rs (/cargo-target/debug/deps/kinetic_lanes_concurrent_and_swarm-4f8680fce0d074d7)
+
+running 26 tests
+test issue_773_nested_gitignored_ws_spawn_root_config_and_unknown_remove ... ok
+test issue_769_immutable_pushed_commit_not_amended_and_push_onto_prechecks ... ok
+test issue_770_concurrent_lanes_lease_gating_ref_pinning_gc_and_clean_index ... ok
+test issue_795_swarm_integrate_runs_hooks_and_policy_blocks_bypass ... ok
+test issue_795_lane_commit_runs_hooks_and_policy_blocks_bypass ... ok
+test issue_771_swarm_integrate_linear_squash_message_skipped_and_valid_trailers ... ok
+test issue_798_ignored_node_modules_fast_initial_sl_revset_and_cow_share_cache ... ok
+test issue_797_ws_spawn_recurse_submodules_and_policy_share ... ok
+test issue_797_submodule_gitlink_lane_status_assign_lease_commit_and_conflict ... ok
+test issue_786_draft_policy_swarm_reattach_head_abandon_drafts_and_visibility ... ok
+test issue_801_linked_worktree_lanes_serial_isolation_and_cross_worktree_refusal ... ok
+test issue_803_swarm_integrate_onto_non_checked_out_branch_preserves_head_and_worktree ... ok
+test issue_801_linked_worktree_lanes_parallel_commits ... ok
+test issue_804_swarm_conflict_exit_code_3_and_unknown_lane_lease_rejection ... ok
+test issue_832_sandbox_fork_share_cache_overlay_and_eval_output_retention ... ok
+test issue_851_crashed_holder_releases_lock_immediately ... ok
+test issue_834_nested_worktrees_never_swallowed_by_arks_lane_or_commit ... ok
+test issue_855_sandbox_promote_keeps_attached_head_by_default_and_supports_detach ... ok
+test issue_802_lane_commit_and_swarm_honor_gitattributes_clean_filters_and_gpgsign ... ok
+test issue_852_share_cache_excludes_symlinks_seeds_cache_and_protects_main_dirs ... ok
+test issue_851_parallel_disjoint_lane_commits_and_separate_worktrees ... ok
+test issue_806_kinetic_compaction_active_leases_pack_refs_and_lane_delete ... ok
+test issue_794_concurrent_four_lanes_commit_amend_and_repair ... ok
+test issue_805_require_lease_fences_expired_holder_and_supports_renew ... ok
+test issue_851_long_pre_commit_hook_does_not_block_disjoint_lane_or_status ... ok
+test issue_857_lease_takeover_transfers_hunks_and_blocks_expired_holder_without_require_lease ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.02s
+
+     Running tests/lane_commit_hook_restage.rs (/cargo-target/debug/deps/lane_commit_hook_restage-1ef503e6f1513b37)
+
+running 2 tests
+test issue_900_pre_commit_hook_restaged_edits_follow_the_lane ... ok
+test issue_928_pre_commit_hook_staging_with_arks_uses_the_hook_index ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/lane_landed_base.rs (/cargo-target/debug/deps/lane_landed_base-dfceabad8c8b152a)
+
+running 4 tests
+test issue_899_lane_fast_forwarded_by_stock_git_keeps_committing ... ok
+test issue_902_reset_behind_lane_refuses_commit_instead_of_reverting ... ok
+test issue_899_lane_keeps_committing_after_its_commit_was_integrated ... ok
+test integrate_delete_lane_removes_a_lane_it_re_pointed ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.17s
+
+     Running tests/lane_landed_marker.rs (/cargo-target/debug/deps/lane_landed_marker-c3dc03e9f592f481)
+
+running 5 tests
+test lane_without_own_commits_is_not_marked ... ok
+test unlanded_lane_has_no_marker ... ok
+test landed_lane_with_pending_edits_is_marked_without_retire_hint ... ok
+test lane_landed_by_ancestry_is_marked_and_retire_agrees ... ok
+test lane_landed_by_content_is_marked_and_retire_agrees ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running tests/lane_retire.rs (/cargo-target/debug/deps/lane_retire-bdfdfc018988e4ed)
+
+running 8 tests
+test retire_refuses_lane_that_has_not_landed ... ok
+test delete_force_on_unlanded_lane_has_no_notice ... ok
+test delete_force_on_landed_lane_points_at_retire ... ok
+test retire_refuses_lane_with_pending_owned_changes ... ok
+test retire_after_linear_integrate_removes_lane_by_ancestry ... ok
+test retire_after_squash_integrate_removes_lane ... ok
+test retire_detects_hand_made_squash_by_content ... ok
+test retire_can_be_undone ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/lane_revset_spelling.rs (/cargo-target/debug/deps/lane_revset_spelling-846f1681e63e654a)
+
+running 1 test
+test issue_906_lane_head_has_a_revision_spelling ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running tests/share_cache_workspace_links.rs (/cargo-target/debug/deps/share_cache_workspace_links-96a0d172385c872a)
+
+running 1 test
+test issue_903_share_cache_keeps_workspace_package_links_per_workspace ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/stash_reflog_selector.rs (/cargo-target/debug/deps/stash_reflog_selector-076cba096199fe0f)
+
+running 2 tests
+test branch_selector_still_reads_the_branch_log ... ok
+test stash_selector_resolves_as_a_revision ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/swarm_integrate_skip_landed.rs (/cargo-target/debug/deps/swarm_integrate_skip_landed-6b73bd5d3023c5fb)
+
+running 1 test
+test issue_905_integrate_skips_change_already_landed_as_a_replayed_copy ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+

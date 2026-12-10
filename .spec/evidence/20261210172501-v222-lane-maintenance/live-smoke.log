@@ -1,0 +1,166 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.30s
++ local bin=/cargo-target/debug/arks
++ test -x /cargo-target/debug/arks
++ local work
+++ mktemp -d /tmp/lane-maint-smoke-XXXXXX
++ work=/tmp/lane-maint-smoke-DZfb1C
++ export GIT_AUTHOR_NAME=Smoke GIT_AUTHOR_EMAIL=smoke@example.com
++ GIT_AUTHOR_NAME=Smoke
++ GIT_AUTHOR_EMAIL=smoke@example.com
++ export GIT_COMMITTER_NAME=Smoke GIT_COMMITTER_EMAIL=smoke@example.com
++ GIT_COMMITTER_NAME=Smoke
++ GIT_COMMITTER_EMAIL=smoke@example.com
++ export ARKS_ACTOR=smoke
++ ARKS_ACTOR=smoke
++ mkdir -p /tmp/lane-maint-smoke-DZfb1C/repo/pkg-a /tmp/lane-maint-smoke-DZfb1C/repo/pkg-b
++ cd /tmp/lane-maint-smoke-DZfb1C/repo
++ seq 1 40
++ seq 1 40
++ a init -b main
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks init -b main
+Initialized empty Git repository in /tmp/lane-maint-smoke-DZfb1C/repo/.git/
++ a add -A
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks add -A
++ a commit -m init
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks commit -m init
+[main (root-commit) 66403eb] init
+ 2 files changed, 80 insertions(+)
+ create mode 100644 pkg-a/x
+ create mode 100644 pkg-b/x
++ a kinetic enable
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks kinetic enable
+Kinetic mode enabled (common_dir=/tmp/lane-maint-smoke-DZfb1C/repo/.git, imported_refs=2, imported_notes=0)
++ a config arks.history.trailer off
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks config arks.history.trailer off
++ a lane create la
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks lane create la
+Created virtual lane `la` at 66403eb8 (applied=true, change=2kd161tb)
++ a lane create lb
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks lane create lb
+Created virtual lane `lb` at 66403eb8 (applied=true, change=9pxbqnzc)
++ echo a2
++ a lane assign pkg-a/x --lane la
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks lane assign pkg-a/x --lane la
+Assigned 1 selector(s) to lane `la` (1 file(s), 0 hunk(s))
++ a lane commit la -m 'feat: lane a'
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks lane commit la -m 'feat: lane a'
+Committed lane `la` -> 1525c723 (change=2kd161tb)
++ echo b2
++ a lane assign pkg-b/x --lane lb
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks lane assign pkg-b/x --lane lb
+Assigned 1 selector(s) to lane `lb` (1 file(s), 0 hunk(s))
++ a lane commit lb -m 'feat: lane b'
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks lane commit lb -m 'feat: lane b'
+Committed lane `lb` -> 8968db1d (change=9pxbqnzc)
++ local la_head
+++ a lane list --json
+++ python3 -I -c 'import json,sys; print(next(l["head_commit_oid"] for l in json.load(sys.stdin) if l["name"]=="la"))'
+++ ARKS_PERSONALITY=arks
+++ /cargo-target/debug/arks lane list --json
++ la_head=1525c7233e8c8de673de2c12973bf893e6b99935
++ test 40 -ge 40
+++ a revset 'lane(la)' --json
+++ grep -c 1525c7233e8c8de673de2c12973bf893e6b99935
+++ ARKS_PERSONALITY=arks
+++ /cargo-target/debug/arks revset 'lane(la)' --json
++ test 1 -ge 1
++ a revset 'lanes()' --json
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks revset 'lanes()' --json
+[
+  {
+    "commit_oid": "1525c7233e8c8de673de2c12973bf893e6b99935",
+    "change_uid": "2kd161tbh6edktbe02sfpxvpzw",
+    "subject": "feat: lane a"
+  },
+  {
+    "commit_oid": "8968db1d89a09f2a1a37d9dc477849748112f11e",
+    "change_uid": "9pxbqnzc3ccrt2jtfsb5eet6hg",
+    "subject": "feat: lane b"
+  }
+]
++ g log -1 --format=%B 1525c7233e8c8de673de2c12973bf893e6b99935
++ grep -qi '^Change-Id:'
++ ARKS_PERSONALITY=git
++ /cargo-target/debug/arks log -1 --format=%B 1525c7233e8c8de673de2c12973bf893e6b99935
++ git -c 'safe.directory=*' fsck --full --strict
++ '[' -f /workspace/crates/arks/tests/stash_reflog_selector.rs ']'
++ echo scratch
++ g add scratch.txt
++ ARKS_PERSONALITY=git
++ /cargo-target/debug/arks add scratch.txt
++ g stash push -m smoke
++ ARKS_PERSONALITY=git
++ /cargo-target/debug/arks stash push -m smoke
+Saved working directory and index state On main: smoke
+++ g log -1 --format=%H 'stash@{0}'
+++ ARKS_PERSONALITY=git
+++ /cargo-target/debug/arks log -1 --format=%H 'stash@{0}'
+++ g rev-parse refs/stash
+++ ARKS_PERSONALITY=git
+++ /cargo-target/debug/arks rev-parse refs/stash
++ test 92100ef8e2ae8fa5a4b004f2f0335fc80719bb9d = 92100ef8e2ae8fa5a4b004f2f0335fc80719bb9d
++ g stash drop
++ ARKS_PERSONALITY=git
++ /cargo-target/debug/arks stash drop
+Dropped refs/stash@{0} (92100ef8e2ae8fa5a4b004f2f0335fc80719bb9d)
++ '[' -f /workspace/crates/arks/tests/git_index_file_env.rs ']'
++ echo alt
++ GIT_INDEX_FILE=/tmp/lane-maint-smoke-DZfb1C/alt-index
++ g add alt.txt
++ ARKS_PERSONALITY=git
++ /cargo-target/debug/arks add alt.txt
+++ GIT_INDEX_FILE=/tmp/lane-maint-smoke-DZfb1C/alt-index
+++ g ls-files
+++ ARKS_PERSONALITY=git
+++ /cargo-target/debug/arks ls-files
++ test alt.txt = alt.txt
++ g ls-files
++ grep -qx alt.txt
++ ARKS_PERSONALITY=git
++ /cargo-target/debug/arks ls-files
++ rm alt.txt
++ g reset --mixed 1525c7233e8c8de673de2c12973bf893e6b99935
++ ARKS_PERSONALITY=git
++ /cargo-target/debug/arks reset --mixed 1525c7233e8c8de673de2c12973bf893e6b99935
+Unstaged changes after reset:
+M	pkg-a/x
++ a lane status
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks lane status
+lane la [applied worktree=default] head=1525c723 files=0 hunks=0 conflicts=0 [landed: ancestry]
+  retire with: arks lane retire la
+lane lb [applied worktree=default] head=8968db1d files=0 hunks=0 conflicts=0
+unassigned: 0 file(s), 2 hunk(s)
+  ? pkg-a/x:41-41
+  ? pkg-b/x:41-41
++ a lane retire la --json
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks lane retire la --json
+{
+  "deleted_ref": "refs/arks/lanes/la",
+  "landed_by": "ancestry",
+  "ok": true,
+  "op_id": "cd44b4561dc776c1cca495992a19b19a5edd2808c011c67299c2d1570aaf8139",
+  "retired": "la"
+}
++ a lane list --json
++ grep -q '"name": *"la"'
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks lane list --json
++ git -c 'safe.directory=*' fsck --full --strict
+dangling commit 92100ef8e2ae8fa5a4b004f2f0335fc80719bb9d
+dangling blob f0d0f63dce1521a39cd85b11ed460cbe257e2fbe
++ echo LIVE_SMOKE=PASS
+LIVE_SMOKE=PASS
