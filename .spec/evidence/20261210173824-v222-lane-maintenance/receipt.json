@@ -1,0 +1,86 @@
+{
+  "gate": "Lane-Maintenance-v2.2.2",
+  "program": "arks v2.0 Kinetic lane maintenance: issues #898-#908 and #927-#929",
+  "status": "PASS",
+  "in_docker": true,
+  "docker_image": "arks-verify-m1:0.1.0",
+  "docker_image_id": "sha256:635f8a292f43d7950d3835c65babb12cb1d1986331982195adf5164a725984d7",
+  "docker_image_lock_digest": "sha256:f32b272a1cb97db03d442fbecc16044b2691337cb1cc2e474c191af636fa0512",
+  "docker_image_matches_lock": false,
+  "started_at": "2026-12-10T17:38:31Z",
+  "finished_at": "2026-12-10T17:39:03Z",
+  "git_version": "git version 2.47.3",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "head_sha": "d0a00710",
+  "dirty_source_paths": 0,
+  "workspace_version": "2.2.2",
+  "tmp_filesystem": "tmpfs",
+  "cli_suites_run": [
+    "kinetic_lanes_cli",
+    "kinetic_lanes_concurrent_and_swarm",
+    "lane_landed_base",
+    "lane_revset_spelling",
+    "lane_commit_hook_restage",
+    "swarm_integrate_skip_landed",
+    "history_trailer_off",
+    "lane_retire",
+    "share_cache_workspace_links",
+    "stash_reflog_selector",
+    "git_index_file_env",
+    "lane_landed_marker",
+    "lane_stale_state",
+    "lane_keeps_user_staging"
+  ],
+  "suites": {
+    "arks_kinetic_unit": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "cargo test -p arks-kinetic --lib",
+      "log_file": "arks-kinetic-unit.log",
+      "tests_passed": 144,
+      "tests_failed": 0,
+      "tests_ignored": 0
+    },
+    "arks_revset": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "cargo test -p arks-revset",
+      "log_file": "arks-revset.log",
+      "tests_passed": 37,
+      "tests_failed": 0,
+      "tests_ignored": 0
+    },
+    "arks_cli_e2e": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "cargo test -p arks --test kinetic_lanes_cli --test kinetic_lanes_concurrent_and_swarm --test lane_landed_base --test lane_revset_spelling --test lane_commit_hook_restage --test swarm_integrate_skip_landed --test history_trailer_off --test lane_retire --test share_cache_workspace_links --test stash_reflog_selector --test git_index_file_env --test lane_landed_marker --test lane_stale_state --test lane_keeps_user_staging",
+      "log_file": "arks-cli-e2e.log",
+      "tests_passed": 78,
+      "tests_failed": 0,
+      "tests_ignored": 0
+    },
+    "live_linux_smoke": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "Linux arks binary: disjoint lane commits, lane()/lanes() revisions, trailer off, stash selector and alternate index when present, lane base advance and retire, stock git fsck --full --strict",
+      "log_file": "live-smoke.log"
+    },
+    "g40_cleanroom_ip": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "verify/scripts/check-v2-cleanroom-license.py",
+      "log_file": "g40-check.log"
+    }
+  },
+  "totals": {
+    "cleanroom_tests_passed": 259,
+    "total_failed": 0
+  },
+  "honesty_notes": [
+    "Scoped receipt: it covers the suites listed here, not the full workspace test matrix or gates G40-G70.",
+    "A run with in_docker=false or dirty_source_paths>0 is advisory and is not a clean-room verification.",
+    "Windows and macOS behavior is covered by host CI only, not by this receipt.",
+    "docker_image_matches_lock=false means the local image was rebuilt after verify/images.lock.json was last refreshed; the toolchain versions actually used are the ones recorded in this receipt.",
+    "Test repositories live under the temp directory. On the container overlay filesystem the timing-sensitive lock and lease tests in kinetic_lanes_concurrent_and_swarm exceed their wait bounds, so the run mounts the temp directory as tmpfs (see tmp_filesystem)."
+  ]
+}
