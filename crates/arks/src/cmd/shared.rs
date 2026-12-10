@@ -757,6 +757,10 @@ fn resolve_rev_base(repo: &Repository, rev: &str) -> CliResult<Oid> {
     if let Some(oid) = resolve_abbrev(repo, rev)? {
         return Ok(oid);
     }
+    // Kinetic-only last resort: `lane(<name>)` names a lane head (never in a classic repo).
+    if let Some(oid) = crate::cmd::kinetic::lane_rev::lane_head_for_git_rev(repo, rev) {
+        return Ok(oid);
+    }
     Err(CliError::Msg(format!("unknown revision: {rev}")))
 }
 
