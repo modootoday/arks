@@ -68,6 +68,7 @@ Pass `--keep-files` to `arks workspace remove` (`arks ws rm`) to unregister a wo
 
 - **Classic-repo no-op safety:** When Kinetic mode is disabled (or under `git` personality), `arks worktree add|remove|prune` behaves purely like stock Git and never creates `.git/arks/kinetic/` sidecars. When Kinetic mode is enabled, `arks worktree` and `arks ws spawn --colocate` share the same workspace registry so `arks sl` displays virtual lanes, linked worktrees, and CoW / in-memory workspaces together.
 - **Opt-in `--share-cache` isolation:** CoW workspaces keep build caches isolated by default. Passing `--share-cache` (or `--share-cache=<relpath,...>`) maps designated cache directories (such as `target`, `.cargo`, or `node_modules`) to a repo-scoped shared cache root while rejecting `..` traversal, absolute/drive prefixes, and symlink escapes.
+- **Package-manager workspaces under `--share-cache`:** When `node_modules` holds workspace-package links (for example `node_modules/@x/lib -> ../../packages/lib` in a bun, pnpm, yarn, or npm workspace), the spawned workspace gets a real `node_modules` directory. Third-party packages are linked from the shared cache, and each workspace package is linked to the spawned workspace's own checkout, so an edit made there is what that workspace loads. Packages installed into the shared cache later are picked up by workspaces spawned afterwards.
 
 ### Single-path lanes vs isolated workspaces
 

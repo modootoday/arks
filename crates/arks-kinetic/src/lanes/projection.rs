@@ -424,6 +424,10 @@ fn walk_dir_collect(
                 .range(dir_prefix.clone()..)
                 .next()
                 .is_some_and(|(k, _)| k.starts_with(&dir_prefix));
+            if managed_link_paths.contains(&rel) && !has_tracked_descendant {
+                // A bound cache directory materialized as a real directory of links.
+                continue;
+            }
             let dir_ignored = parent_ignored || is_ignored_path(&rel, true, ignore_rules);
             if dir_ignored && !has_tracked_descendant {
                 continue;
