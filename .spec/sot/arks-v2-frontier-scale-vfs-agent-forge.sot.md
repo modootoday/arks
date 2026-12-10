@@ -238,7 +238,7 @@ Building upon the `21/21` Docker clean-room verified `G40–G60` baseline on `v2
    - Fail closed cleanly with actionable hint when stdin/stdout is non-TTY unless driven by deterministic scripted-key test input (`ARKS_TUI_SCRIPT` / pseudo-terminal harness for clean-room testing).
 4. **CLI Core Phase 2 (`crates/arks`, `crates/arks-hub`):**
    - Replace ad-hoc argument parsing with a declarative `FlagSpec` + recursive `Subcommand` registry eliminating silent flag drops (unrecognized flags always fail closed with personality-accurate exit codes).
-   - Standardize `--json` error envelopes (`{"ok":false,"error":{"code":...,"message":...,"hint":...}}`) across JSON-capable commands.
+   - Standardize `--json` error envelopes (`{"ok":false,"error":{"code":...,"message":...,"hint":...}}`) across JSON-capable commands. When the envelope is emitted it is written exactly once, on stdout; the plain-text `error: ...` diagnostic MUST NOT be repeated on stderr for the same failure, so callers that capture stdout and stderr together still parse a single JSON document (#898).
    - Unify `git_dispatch` and `arks-hub` command registration into a single metadata registry powering help, dispatch, and multi-level shell completions (`bash`, `zsh`, `fish`, `powershell`).
    - Purge all remaining user-facing `"Partial"` wording from CLI help, error text, and public docs (every command is either Verified or explicitly fails closed as unsupported per rule `29-stub-vs-claimed`).
    - Decompose all remaining `2,000+` LOC Rust source files in product crates into cohesive SRP submodules (`<= 1,000` LOC per file target per [[sot:root/structural-conventions]]).
