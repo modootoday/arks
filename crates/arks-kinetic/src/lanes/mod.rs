@@ -129,6 +129,10 @@ pub struct LaneStatusEntry {
     pub conflicts: Vec<LaneConflictDetail>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Set when the checkout `HEAD` already holds the lane's commits, as decided by
+    /// [`lane_landed`] (the decision `arks lane retire` uses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<LaneLandedBy>,
 }
 
 /// Repository-wide gitlink OID transition `(old_oid -> new_oid)` for modified submodule paths.
