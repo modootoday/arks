@@ -170,7 +170,7 @@ fn g44_cli_ws_in_memory_cow_profile_and_clone_profile() {
         "ws remove bot-1",
     );
     ok(
-        &run_arks(root, &["ws", "remove", "bot-cow"]),
+        &run_arks(root, &["ws", "remove", "bot-cow", "--force"]),
         "ws remove bot-cow",
     );
     assert!(!cow_target.exists());
