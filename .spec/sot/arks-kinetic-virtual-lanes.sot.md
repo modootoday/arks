@@ -68,6 +68,7 @@ All subcommands below MUST accept `-h`/`--help` and `--json` for deterministic m
 | `arks lane commit <name> -m <msg> [--all] [--amend] [--json]` | Commit ONLY `<name>`'s `owned_files` and `owned_hunks` onto `<name>`'s `head_commit_oid` (anchored at `base_commit_oid`), preserving sibling applied lanes' uncommitted changes in the working directory and `.git/index`. |
 | `arks lane absorb [--lane <name>] [--dry-run] [--json]` | Route uncommitted working-tree hunks automatically to matching applied lanes (or ancestor lane commits via existing `absorb` logic when unambiguous); `--dry-run` reports planned attributions without mutating disk. |
 | `arks lane push <name> [--remote <name\|url>] [--onto <branch>] [--force-with-lease] [--json]` | Push `<name>`'s commit chain (`head_commit_oid`) cleanly to the target remote branch or `--onto <branch>` server-side integration endpoint without bundling sibling applied lanes. |
+| `arks lane retire <name> [--json]` | Remove a lane whose work has landed in the checkout `HEAD` (by ancestry or by content, including upstream squash merges) without `--force`; see §2.9. Refuses when the lane has not landed or still owns uncommitted files or hunks. |
 
 All subcommands MUST also be reachable via `arks kinetic lane <subcommand>`.
 
@@ -148,6 +149,18 @@ The composite projection of §2.4 is `HEAD + sum(lane.head - lane.base)`. Once p
 3. **Checkout-behind guard.** When a lane has `base_landed` and the checkout's `HEAD` is a strict ancestor of the lane's `base_commit_oid` (a stock `git reset`, a sync script, or a checkout of an older commit moved the checkout back), `arks lane commit <name>` MUST refuse without creating a commit, naming the lane, its base, and the current `HEAD`, and `arks lane status` MUST report the same condition as a warning on that lane. The difference between the lane's landed work and the rewound checkout is never attributed to the lane as a pending change.
 4. **Bounded ancestry.** Containment checks walk commit ancestry bounded by commit time relative to the lane base and by a fixed commit budget; when the bound is exceeded the lane is treated as not landed and behaves as before this section.
 5. **Out of scope here.** A lane whose landed commit reached `HEAD` only as a replayed copy with a different object ID (#905) or as an upstream squash (#904), and a general command to move a lane base forward onto unrelated new history, are not covered by this section.
+
+### 2.9 Retiring Landed Lanes (`arks lane retire`, #904)
+
+A lane whose work already reached `HEAD` (including by an upstream squash merge, where the lane commits are not ancestors of `HEAD`) otherwise needs `arks lane delete --force`, which also discards work that has not landed. `arks lane retire <name>` removes only lanes that have landed.
+
+1. **Landed criterion.** A lane is landed when at least one of the following holds against the current checkout `HEAD`:
+   - **Ancestry:** the lane's `head_commit_oid` is contained in `HEAD`, or `head_commit_oid == base_commit_oid` and `base_landed` is `true` (§2.8) and the checkout is not behind the lane base (§2.8 item 3).
+   - **Content:** for every path that differs between the tree of `base_commit_oid` and the tree of `head_commit_oid`, `HEAD`'s entry at that path (mode and object ID, or absence for a deleted path) equals the lane head's entry. A lane whose base and head trees are identical has no changed paths and is never landed by content.
+2. **Pending work blocks retirement.** A lane that still owns uncommitted files or hunks MUST NOT be retired, regardless of the criterion above. The refusal names the lane and tells the user to commit, unassign, or delete it with `--force`. A lane that is not landed is refused without mutation and the message names the `HEAD` it was compared with.
+3. **Effect.** Retirement runs under the worktree lock followed by the lane lock (§2.7), deletes `<lane>.json` and `refs/arks/lanes/<name>`, releases the lane's intent leases, and records a `K-Journal` operation together with a `LaneOpSnapshot` so `arks undo` restores the lane manifest and ref. It does not change the working tree, the index, or any branch: for a landed lane the projected delta of §2.4 is already part of `HEAD`. With `--json` the result carries `ok`, `retired`, `landed_by` (`"ancestry"` or `"content"`), `deleted_ref`, and `op_id`.
+4. **Delete notice.** When `arks lane delete <name> --force` removes a lane that satisfies item 1, it MUST print a notice naming `arks lane retire`, and with `--json` it MUST set `landed_by` to the matching value. Deletion behaviour is otherwise unchanged.
+5. **Known limits.** The content criterion compares only against `HEAD`; it does not fetch or consult remotes. It misses a squash whose result was edited afterwards on the same paths (the lane then reads as not landed) and treats a lane as landed when `HEAD` happens to hold identical bytes at every changed path for unrelated reasons. Ancestry checks keep the bounds of §2.8 item 4; when the bound is exceeded only the content criterion applies.
 
 ---
 
