@@ -21,7 +21,7 @@ pub fn cmd_revset(args: &[String]) -> CliResult<()> {
             "Usage: arks revset <expr> [--json]\n\n\
              Evaluate declarative Kinetic Revset expressions (also `arks kinetic revset` or `arks log -r <expr>`).\n\
              Predicates: trunk(), mutable(), draft(), immutable(), heads(x), roots(x), conflicts(), divergent(),\n\
-             mine(), author(p), description(p), file(f), bookmark(p), change(uid), agent(id), verified(), leased()."
+             mine(), author(p), description(p), file(f), bookmark(p), lane(name), lanes(), change(uid), agent(id), verified(), leased()."
         );
         return Ok(());
     }

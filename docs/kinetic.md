@@ -154,7 +154,11 @@ arks revset 'mutable() & ~conflicts()'
 arks revset 'ancestors(main) & author("alice")'
 arks revset 'agent("*") & verified()'
 arks revset 'mutable()' --json
+arks revset 'lane(auth)'            # head commit of lane `auth`
+arks ws spawn v1 --cow --from 'lane(auth)'
 ```
+
+`lane(<name>)` names a lane head anywhere a revision is expected, and `lanes()` names all lane heads. The `[lane:<name>]` label in `arks sl` is display-only.
 
 Coordinate parallel sessions with **`arks lease`** (unified resource leases + Kinetic path/`ChangeUid` intent leases; also reachable via `arks kinetic lease`):
 
