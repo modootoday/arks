@@ -188,6 +188,7 @@ fn run_git(leaf: &str, args: &[String]) -> LayerOutcome {
             eprintln!("error: {err}");
             LayerOutcome::Failed
         }
+        Err(CliError::Exit(0, ref m)) if m.is_empty() => LayerOutcome::Success,
         Err(ref err @ CliError::Exit(_, ref m)) => {
             if emit_json {
                 println!("{}", crate::error::format_json_error(err));

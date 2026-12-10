@@ -145,6 +145,49 @@ fn cmd_bookmark_create(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+fn find_checked_out_worktrees(
+    repo: &arks_repo::Repository,
+    branch_name: &str,
+) -> Vec<(String, std::path::PathBuf)> {
+    let target_head = format!("ref: refs/heads/{branch_name}");
+    let mut hits = Vec::new();
+    let common = repo.common_dir();
+
+    let main_head = common.join("HEAD");
+    if let Ok(content) = std::fs::read_to_string(&main_head)
+        && content.trim() == target_head
+    {
+        let label = common
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| common.display().to_string());
+        hits.push((label, common.to_path_buf()));
+    }
+
+    let wt_dir = common.join("worktrees");
+    if let Ok(entries) = std::fs::read_dir(&wt_dir) {
+        for entry in entries.flatten() {
+            let wt_admin = entry.path();
+            if !wt_admin.is_dir() {
+                continue;
+            }
+            if let Ok(head_raw) = std::fs::read_to_string(wt_admin.join("HEAD"))
+                && head_raw.trim() == target_head
+            {
+                let label = std::fs::read_to_string(wt_admin.join("gitdir"))
+                    .ok()
+                    .and_then(|s| {
+                        let p = std::path::PathBuf::from(s.trim());
+                        p.parent().map(|d| d.display().to_string())
+                    })
+                    .unwrap_or_else(|| wt_admin.display().to_string());
+                hits.push((label, wt_admin));
+            }
+        }
+    }
+    hits
+}
+
 fn cmd_bookmark_move(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!("Usage: arks bookmark move <name> [--to <rev>] [--allow-backwards] [--json]");
@@ -195,6 +238,15 @@ fn cmd_bookmark_move(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("bookmark move")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let checked = find_checked_out_worktrees(&repo, &valid_name);
+    if let Some((where_str, _)) = checked
+        .iter()
+        .find(|(_, git_dir)| *git_dir != repo.git_dir())
+    {
+        return Err(CliError::Msg(format!(
+            "cannot move bookmark `{valid_name}` checked out in another worktree at `{where_str}`"
+        )));
+    }
     let target_oid = resolve_target_commit(to_rev.as_deref(), &repo, &kstore)?;
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -246,6 +298,15 @@ fn cmd_bookmark_rename(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("bookmark rename")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let checked = find_checked_out_worktrees(&repo, &old_valid);
+    if let Some((where_str, _)) = checked
+        .iter()
+        .find(|(_, git_dir)| *git_dir != repo.git_dir())
+    {
+        return Err(CliError::Msg(format!(
+            "cannot rename bookmark `{old_valid}` checked out in another worktree at `{where_str}`"
+        )));
+    }
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let info = rename_bookmark(&mut repo, &kstore, &old_valid, &new_valid, &actor, &ws_id)
@@ -292,6 +353,12 @@ fn cmd_bookmark_delete(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("bookmark delete")?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let checked = find_checked_out_worktrees(&repo, &valid_name);
+    if let Some((where_str, _)) = checked.first() {
+        return Err(CliError::Msg(format!(
+            "cannot delete bookmark `{valid_name}` checked out at `{where_str}`"
+        )));
+    }
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
     delete_bookmark(&mut repo, &kstore, &valid_name, &actor, &ws_id)

@@ -434,6 +434,13 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
     sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
     colocated::record_colocated_head_in_view(&repo, &mut restored_view);
     sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
+    let (pre_lanes, post_lanes, _restored_lanes) =
+        arks_kinetic::restore_lanes_and_refs_at_op(&mut repo, &kstore, &target_op_id)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+    let surviving_lanes: BTreeSet<String> = post_lanes.keys().cloned().collect();
+    if let Ok(mut istore) = arks_lease::IntentLeaseStore::open(repo.common_dir()) {
+        let _ = istore.prune_to_op_state(&surviving_lanes, restored_view.lease_epoch);
+    }
     let op = kstore
         .journal()
         .commit_op(
@@ -448,6 +455,18 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    let _ = arks_kinetic::save_lane_op_snapshot(
+        repo.common_dir(),
+        &arks_kinetic::LaneOpSnapshot {
+            op_id: op.op_id.clone(),
+            pre_lanes,
+            post_lanes,
+            pre_wt_tree_oid: None,
+            post_wt_tree_oid: None,
+            pre_index_tree_oid: None,
+            post_index_tree_oid: None,
+        },
+    );
 
     if json_out {
         println!(
@@ -686,6 +705,18 @@ fn cmd_op_restore(args: &[String]) -> CliResult<()> {
     sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
     colocated::record_colocated_head_in_view(&repo, &mut restored_view);
     sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
+    let (pre_lanes, post_lanes, restored_lanes) =
+        arks_kinetic::restore_lanes_and_refs_at_op(&mut repo, &kstore, &target_op.op_id)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+    let surviving_lanes: BTreeSet<String> = post_lanes.keys().cloned().collect();
+    let pruned_leases = arks_lease::IntentLeaseStore::open(repo.common_dir())
+        .ok()
+        .and_then(|mut istore| {
+            istore
+                .prune_to_op_state(&surviving_lanes, restored_view.lease_epoch)
+                .ok()
+        })
+        .unwrap_or(0);
     let op = kstore
         .journal()
         .commit_op(
@@ -705,6 +736,18 @@ fn cmd_op_restore(args: &[String]) -> CliResult<()> {
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    let _ = arks_kinetic::save_lane_op_snapshot(
+        repo.common_dir(),
+        &arks_kinetic::LaneOpSnapshot {
+            op_id: op.op_id.clone(),
+            pre_lanes,
+            post_lanes,
+            pre_wt_tree_oid: None,
+            post_wt_tree_oid: None,
+            pre_index_tree_oid: None,
+            post_index_tree_oid: None,
+        },
+    );
     if json_out {
         println!(
             "{}",
@@ -712,6 +755,8 @@ fn cmd_op_restore(args: &[String]) -> CliResult<()> {
                 "ok": true,
                 "restored_target": target,
                 "op_id": op.op_id,
+                "restored_lanes": restored_lanes,
+                "pruned_leases": pruned_leases,
                 "working_copy_oid": colocated::current_wc_oid_for_repo(&repo, &restored_view).map(|o| o.to_hex())
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?

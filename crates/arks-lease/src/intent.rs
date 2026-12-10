@@ -553,6 +553,35 @@ impl IntentLeaseStore {
             .collect()
     }
 
+    /// Remove intent leases bound to lanes missing from `surviving_lanes` or whose
+    /// `journal_epoch` exceeds `max_epoch` (used during `op restore` / `undo` reconciliation).
+    pub fn prune_to_op_state(
+        &mut self,
+        surviving_lanes: &BTreeSet<String>,
+        max_epoch: u64,
+    ) -> Result<usize, LeaseError> {
+        let _lock = FileLockGuard::acquire(&self.path)?;
+        let mut disk = self.read_records_unlocked()?;
+        let before = disk.len();
+        disk.retain(|r| {
+            let lane_ok = r
+                .lane
+                .as_deref()
+                .is_none_or(|l| surviving_lanes.contains(l));
+            lane_ok && r.journal_epoch <= max_epoch
+        });
+        let removed = before - disk.len();
+        if removed > 0 {
+            self.write_records_unlocked(&disk)?;
+        }
+        self.records = disk;
+        self.dirty.store(false, Ordering::Release);
+        if let Ok(mut pending) = self.pending_expire_now.lock() {
+            *pending = None;
+        }
+        Ok(removed)
+    }
+
     /// Validate candidate paths/symbols and return structured conflict diagnostics if any
     /// active lease owned by another actor overlaps at `now`.
     pub fn diagnose_conflicts_at(

@@ -487,6 +487,11 @@ const WS_REMOVE_FLAGS: &[FlagSpec] = &[
         None,
         "Keep working tree files on disk after unregistering",
     ),
+    fl_bool(
+        "--force",
+        Some('f'),
+        "Delete workspace even when it contains modified or untracked files",
+    ),
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 

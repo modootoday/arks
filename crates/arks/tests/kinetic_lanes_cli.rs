@@ -921,3 +921,194 @@ fn issue_871_kinetic_commands_accept_git_revision_syntax() {
         "expected syntax hint, got: {bad_err}"
     );
 }
+
+#[test]
+fn issue_859_868_869_870_safety_guards_and_op_restore() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    assert_ok(&run_arks(root, &["init", "-b", "main"], &[]), "init");
+    fs::create_dir_all(root.join("pkg-a")).unwrap();
+    fs::write(root.join("pkg-a/x"), "1\n").unwrap();
+    fs::write(root.join("notes.txt"), "1\n").unwrap();
+    assert_ok(&run_arks(root, &["add", "-A"], &[]), "add");
+    assert_ok(&run_arks(root, &["commit", "-m", "init"], &[]), "commit");
+    assert_ok(&run_arks(root, &["kinetic", "enable"], &[]), "enable");
+
+    let op_log: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(root, &["op", "log", "--json"], &[]),
+        "op log",
+    ))
+    .unwrap();
+    let before_op = op_log[0]["op_id"].as_str().unwrap().to_string();
+
+    // #869: cannot delete checked-out bookmark `main`.
+    let del_bm = run_arks(root, &["bookmark", "delete", "main"], &[]);
+    assert!(
+        !del_bm.status.success(),
+        "must refuse deleting checked-out main"
+    );
+    let sym = assert_ok(&run_arks(root, &["symbolic-ref", "HEAD"], &[]), "sym head");
+    assert_eq!(sym.trim(), "refs/heads/main");
+
+    // Create lane `la`, acquire lease, commit `pkg-a/x = "2\n"`.
+    assert_ok(
+        &run_arks(root, &["lane", "create", "la"], &[]),
+        "lane create",
+    );
+    assert_ok(
+        &run_arks(
+            root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease acquire",
+    );
+    fs::write(root.join("pkg-a/x"), "2\n").unwrap();
+    assert_ok(
+        &run_arks(root, &["lane", "commit", "la", "-m", "two"], &[]),
+        "lane commit la",
+    );
+    let la_rev = assert_ok(
+        &run_arks(root, &["rev-parse", "refs/arks/lanes/la"], &[]),
+        "rev-parse la",
+    );
+    let la_rev = la_rev.trim().to_string();
+
+    // #859 part A: unrelated uncommitted tracked file + untracked file survive swarm integrate!
+    fs::write(root.join("notes.txt"), "unsaved human work\n").unwrap();
+    fs::write(root.join("draft.md"), "untracked draft\n").unwrap();
+    let sw_ok = assert_ok(
+        &run_arks(
+            root,
+            &[
+                "swarm",
+                "integrate",
+                &la_rev,
+                "--onto",
+                "main",
+                "--linear",
+                "--json",
+            ],
+            &[],
+        ),
+        "swarm integrate preserves unrelated dirty tree",
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&sw_ok).unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "unsaved human work\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("draft.md")).unwrap(),
+        "untracked draft\n"
+    );
+    assert_eq!(fs::read_to_string(root.join("pkg-a/x")).unwrap(), "2\n");
+
+    // #859 part B: colliding dirty tracked file on target path refuses cleanly!
+    fs::create_dir_all(root.join("pkg-b")).unwrap();
+    fs::write(root.join("pkg-b/y"), "1\n").unwrap();
+    assert_ok(&run_arks(root, &["add", "pkg-b/y"], &[]), "add pkg-b");
+    assert_ok(
+        &run_arks(root, &["commit", "-m", "add pkg-b"], &[]),
+        "commit pkg-b",
+    );
+    assert_ok(
+        &run_arks(root, &["lane", "create", "lb"], &[]),
+        "lane create lb",
+    );
+    assert_ok(
+        &run_arks(
+            root,
+            &[
+                "lease", "acquire", "--path", "pkg-b", "--lane", "lb", "--holder", "b", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "lease acquire lb",
+    );
+    fs::write(root.join("pkg-b/y"), "2\n").unwrap();
+    assert_ok(
+        &run_arks(root, &["lane", "commit", "lb", "-m", "three"], &[]),
+        "lane commit three",
+    );
+    let lb_rev3 = assert_ok(
+        &run_arks(root, &["rev-parse", "refs/arks/lanes/lb"], &[]),
+        "rev-parse lb 3",
+    )
+    .trim()
+    .to_string();
+    fs::write(root.join("pkg-b/y"), "unsaved local conflict\n").unwrap();
+    let sw_fail = run_arks(
+        root,
+        &["swarm", "integrate", &lb_rev3, "--onto", "main", "--linear"],
+        &[],
+    );
+    assert!(!sw_fail.status.success());
+    assert_eq!(
+        fs::read_to_string(root.join("pkg-b/y")).unwrap(),
+        "unsaved local conflict\n"
+    );
+
+    // #868: ws remove refuses dirty/untracked workspace without --force, ws exec --delete rejects missing path.
+    assert_ok(
+        &run_arks(root, &["ws", "spawn", "w1", "--cow"], &[]),
+        "ws spawn w1",
+    );
+    let ws_list: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(root, &["ws", "list", "--json"], &[]),
+        "ws list",
+    ))
+    .unwrap();
+    let ws_arr = ws_list
+        .as_array()
+        .or_else(|| ws_list.get("workspaces").and_then(|v| v.as_array()))
+        .unwrap();
+    let w1_root = std::path::PathBuf::from(
+        ws_arr.iter().find(|w| w["workspace_id"] == "w1").unwrap()["root_path"]
+            .as_str()
+            .unwrap(),
+    );
+    fs::write(w1_root.join("pkg-a/x"), "unsaved ws work\n").unwrap();
+    fs::write(w1_root.join("newfile.txt"), "new\n").unwrap();
+
+    let rm_refused = run_arks(root, &["ws", "remove", "w1"], &[]);
+    assert!(!rm_refused.status.success());
+    assert!(w1_root.exists());
+
+    let exec_del_missing = run_arks(root, &["ws", "exec", "w1", "--delete", "no/such/file"], &[]);
+    assert!(!exec_del_missing.status.success());
+
+    assert_ok(
+        &run_arks(root, &["ws", "remove", "w1", "--force"], &[]),
+        "ws remove --force",
+    );
+    assert!(!w1_root.exists());
+
+    // #870: op restore before lane existed cleans lanes, refs/arks/lanes/*, and lane leases!
+    assert_ok(
+        &run_arks(root, &["op", "restore", &before_op], &[]),
+        "op restore",
+    );
+    let lanes_after: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(root, &["lane", "list", "--json"], &[]),
+        "lane list after restore",
+    ))
+    .unwrap();
+    assert_eq!(lanes_after.as_array().unwrap().len(), 0);
+    let ref_after = run_arks(root, &["rev-parse", "--verify", "refs/arks/lanes/la"], &[]);
+    assert!(!ref_after.status.success());
+    let leases_after: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(root, &["lease", "list", "--intent-only", "--json"], &[]),
+        "leases after restore",
+    ))
+    .unwrap();
+    assert_eq!(leases_after.as_array().unwrap().len(), 0);
+}
