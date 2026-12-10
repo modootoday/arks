@@ -312,9 +312,16 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
             "`--recurse-submodules` / `--submodules` require a materialized `--cow` or `--physical` workspace".into(),
         ));
     }
-    if load_workspace_record(repo.common_dir(), &ws_id).is_ok()
-        || colocated::linked_worktree_admin_dir(&repo, &ws_id).exists()
+    let existing_rec = load_workspace_record(repo.common_dir(), &ws_id).ok();
+    if let Some(rec) = existing_rec.as_ref()
+        && workspace_worktree_missing(&repo, rec)
     {
+        // Stale entry (#951): keep it, and name the command that clears it.
+        return Err(CliError::Msg(format!(
+            "workspace `{ws_id}` already exists but its worktree is missing (stale entry, e.g. after `git worktree remove`); clear it with `arks ws remove {ws_id}`, then spawn again, or choose a different workspace id"
+        )));
+    }
+    if existing_rec.is_some() || colocated::linked_worktree_admin_dir(&repo, &ws_id).exists() {
         return Err(CliError::Msg(format!(
             "workspace `{ws_id}` already exists; remove it first (`arks ws remove {ws_id}`) or choose a different workspace id"
         )));
@@ -834,6 +841,25 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+/// Whether a record without a live linked worktree was materialized on disk and its
+/// recorded directory no longer holds a `.git` entry. In-memory and VFS workspaces
+/// never have a worktree, so they are never reported.
+fn record_worktree_gone(rec: &WorkspaceRecord) -> bool {
+    matches!(rec.tier, WorkspaceTier::Cow | WorkspaceTier::Physical)
+        && rec.in_memory.is_none()
+        && rec
+            .root_path
+            .as_deref()
+            .is_some_and(|root| !Path::new(root).join(".git").exists())
+}
+
+/// Whether `rec` is a stale registry entry: a materialized workspace whose linked
+/// worktree is no longer registered and whose directory is gone (#951).
+fn workspace_worktree_missing(repo: &Repository, rec: &WorkspaceRecord) -> bool {
+    colocated::linked_worktree_info_for_workspace(repo, &rec.workspace_id).is_none()
+        && record_worktree_gone(rec)
+}
+
 fn cmd_ws_list(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!("Usage: arks ws list [--json]");
@@ -874,7 +900,7 @@ fn cmd_ws_list(args: &[String]) -> CliResult<()> {
                 .flatten()
                 .map(|m| m.shared_cache_paths)
                 .unwrap_or_default();
-                serde_json::json!({
+                let mut item = serde_json::json!({
                     "workspace_id": r.workspace_id,
                     "tier": r.tier,
                     "colocated": is_colocated,
@@ -884,7 +910,12 @@ fn cmd_ws_list(args: &[String]) -> CliResult<()> {
                     "git_worktree_path": git_worktree_path,
                     "shared_cache_paths": shared_cache_paths,
                     "dirty_overlay_paths": r.in_memory.as_ref().map(|m| m.overlay.len()).unwrap_or(0),
-                })
+                });
+                // `worktree_missing` is additive and only present on a stale entry (#951).
+                if !is_colocated && record_worktree_gone(r) {
+                    item["worktree_missing"] = serde_json::Value::Bool(true);
+                }
+                item
             })
             .collect();
         println!(
@@ -910,8 +941,13 @@ fn cmd_ws_list(args: &[String]) -> CliResult<()> {
                     colocated::normalize_git_path(&info.worktree_path),
                 );
             } else {
+                let missing_tag = if record_worktree_gone(&r) {
+                    "\t[worktree missing]"
+                } else {
+                    ""
+                };
                 println!(
-                    "{}\ttier={:?}\thead={}\tprofile={}\tcolocated=false",
+                    "{}\ttier={:?}\thead={}\tprofile={}\tcolocated=false{missing_tag}",
                     r.workspace_id,
                     r.tier,
                     &live_head[..8.min(live_head.len())],
