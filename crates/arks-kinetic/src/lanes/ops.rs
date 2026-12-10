@@ -507,9 +507,15 @@ pub fn assign_file_with_options(
             if other.name == lane_name || !other.is_applied_in(&cur_wt) {
                 continue;
             }
+            if other.owned_files.contains(&clean_path) {
+                return Err(KineticError::InvalidConflict(format!(
+                    "path `{clean_path}` is already assigned to lane `{}`; unassign it first or pass `--force`",
+                    other.name
+                )));
+            }
             if other.owned_hunks.iter().any(|h| h.path == clean_path) {
                 return Err(KineticError::InvalidConflict(format!(
-                    "cannot assign whole file `{clean_path}` to `{lane_name}`: lane `{}` owns hunks on `{clean_path}` (pass `--force` to take over)",
+                    "cannot assign whole file `{clean_path}` to `{lane_name}`: lane `{}` owns hunks on `{clean_path}` (unassign it first or pass `--force`)",
                     other.name
                 )));
             }

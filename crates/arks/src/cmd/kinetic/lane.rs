@@ -7,8 +7,8 @@
 //! Spec: `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §2.
 
 use crate::cmd::kinetic::{
-    colocated, current_at_op, default_actor, default_signature, emit_kinetic_disabled_notice,
-    open_kinetic_and_sync, open_kinetic_if_enabled, wants_help_flag,
+    colocated, current_at_op, default_actor, default_author_signature, default_signature,
+    emit_kinetic_disabled_notice, open_kinetic_and_sync, open_kinetic_if_enabled, wants_help_flag,
 };
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -45,7 +45,7 @@ Subcommands:
   unapply  <name> [--force] [--json]
   assign   [<path-or-hunk-spec>...] [--lane <name>] [--all-unassigned] [--force] [--json]
   unassign <path-or-hunk-spec>... [--lane <name>] [--json]
-  commit   [<name>] -m <msg> [--lane <name>] [--all] [--amend] [--no-verify|-n] [--json]
+  commit   [<name>] (-m <msg> | -F <file>) [--lane <name>] [--author <author>] [--allow-empty-message] [--all] [--amend] [--no-verify|-n] [--json]
   absorb   [--lane <name>] [-n|--dry-run] [--json]
   repair   [<name>] [--lane <name>] [--json]
   delete   <name> [--force] [--json]
@@ -364,6 +364,18 @@ fn cmd_lane_create(args: &[String]) -> CliResult<()> {
             "--json" => {
                 json_out = true;
                 i += 1;
+            }
+            "--" => {
+                for s in &args[i + 1..] {
+                    if name.is_none() {
+                        name = Some(s.to_string());
+                    } else {
+                        return Err(CliError::Usage(format!(
+                            "unexpected argument `{s}` for `arks lane create`"
+                        )));
+                    }
+                }
+                break;
             }
             s if !s.starts_with('-') && name.is_none() => {
                 name = Some(s.to_string());
@@ -886,29 +898,40 @@ fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
     }
 
     let lane_name = lane_resolved.expect("checked non-none above");
-    let active_leases = if force {
-        Some(
-            IntentLeaseStore::open(repo.common_dir())
-                .map_err(|e| CliError::Msg(e.to_string()))?
-                .list_active(),
-        )
-    } else {
-        None
-    };
+    let active_leases = IntentLeaseStore::open(repo.common_dir())
+        .map_err(|e| CliError::Msg(e.to_string()))?
+        .list_active();
+    let pre_lanes = list_lanes(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let cur_wt = arks_kinetic::worktree_id_for_repo(&repo);
+    let mut previous_owners: BTreeSet<String> = BTreeSet::new();
     let mut last_rec: Option<LaneRecord> = None;
     for spec in &specs {
-        if let Some(ref active) = active_leases {
-            let rel_path = spec
-                .split_once(':')
-                .map(|(p, _)| p)
-                .unwrap_or(spec.as_str())
-                .trim_start_matches("./")
-                .replace('\\', "/");
-            if let Some(other) = active
-                .iter()
-                .find(|r| lease_covers_path(r, &rel_path) && !lease_matches_lane(r, &lane_name))
-            {
-                return Err(CliError::Msg(format_lease_held_error(other)));
+        let rel_path = spec
+            .split_once(':')
+            .map(|(p, _)| p)
+            .unwrap_or(spec.as_str())
+            .trim_start_matches("./")
+            .replace('\\', "/");
+        if let Some(other) = active_leases
+            .iter()
+            .find(|r| lease_covers_path(r, &rel_path) && !lease_matches_lane(r, &lane_name))
+        {
+            return Err(CliError::Msg(format_lease_held_error(other)));
+        }
+        for other in &pre_lanes {
+            if other.name == lane_name || !other.is_applied_in(&cur_wt) {
+                continue;
+            }
+            let owns_file = other.owned_files.contains(&rel_path);
+            let owns_hunks = other.owned_hunks.iter().any(|h| h.path == rel_path);
+            if spec.contains(':') && !force && owns_file {
+                return Err(CliError::Msg(format!(
+                    "path `{rel_path}` is already assigned to lane `{}`; unassign it first or pass `--force`",
+                    other.name
+                )));
+            }
+            if owns_file || (owns_hunks && !spec.contains(':')) {
+                previous_owners.insert(other.name.clone());
             }
         }
         let rec = if spec.contains(':') {
@@ -939,15 +962,38 @@ fn cmd_lane_assign(args: &[String]) -> CliResult<()> {
         last_rec = Some(rec);
     }
     let rec = last_rec.ok_or_else(|| CliError::Msg("no paths or hunks assigned".into()))?;
+    let prev_list: Vec<String> = previous_owners.into_iter().collect();
     if json_out {
+        let mut val = serde_json::to_value(&rec).map_err(|e| CliError::Msg(e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "previous_owners".into(),
+                serde_json::Value::Array(
+                    prev_list
+                        .iter()
+                        .cloned()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&rec).map_err(|e| CliError::Msg(e.to_string()))?
+            serde_json::to_string_pretty(&val).map_err(|e| CliError::Msg(e.to_string()))?
         );
-    } else {
+    } else if prev_list.is_empty() {
         println!(
             "Assigned {} selector(s) to lane `{}` ({} file(s), {} hunk(s))",
             specs.len(),
+            rec.name,
+            rec.owned_files.len(),
+            rec.owned_hunks.len()
+        );
+    } else {
+        println!(
+            "Moved {} selector(s) from [{}] to lane `{}` ({} file(s), {} hunk(s))",
+            specs.len(),
+            prev_list.join(", "),
             rec.name,
             rec.owned_files.len(),
             rec.owned_hunks.len()
@@ -1026,16 +1072,30 @@ fn cmd_lane_unassign(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+fn read_commit_msg_file(path: &str) -> CliResult<String> {
+    if path == "-" {
+        use std::io::Read as _;
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        Ok(buf)
+    } else {
+        std::fs::read_to_string(path)
+            .map_err(|e| CliError::Msg(format!("could not read `{path}`: {e}")))
+    }
+}
+
 fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
-            "Usage: arks lane commit [<name>] -m <msg> [--lane <name>] [--all] [--amend] [--no-verify|-n] [--json]"
+            "Usage: arks lane commit [<name>] (-m <msg> | -F <file>) [--lane <name>] [--author <author>] [--allow-empty-message] [--all] [--amend] [--no-verify|-n] [--json]"
         );
         return Ok(());
     }
     let mut pos_name: Option<String> = None;
     let mut lane_flag: Option<String> = None;
-    let mut message: Option<String> = None;
+    let mut msg_parts: Vec<String> = Vec::new();
+    let mut author_flag: Option<String> = None;
+    let mut allow_empty_message = false;
     let mut include_all = false;
     let mut amend = false;
     let mut no_verify = false;
@@ -1053,14 +1113,35 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
                 i += 1;
             }
             "-m" | "--message" if i + 1 < args.len() => {
-                message = Some(format!("{}\n", args[i + 1].trim_end_matches('\n')));
+                msg_parts.push(args[i + 1].clone());
                 i += 2;
             }
             s if s.starts_with("--message=") => {
-                message = Some(format!(
-                    "{}\n",
-                    s["--message=".len()..].trim_end_matches('\n')
-                ));
+                msg_parts.push(s["--message=".len()..].to_string());
+                i += 1;
+            }
+            "-F" | "--file" if i + 1 < args.len() => {
+                msg_parts.push(read_commit_msg_file(&args[i + 1])?);
+                i += 2;
+            }
+            s if s.starts_with("--file=") => {
+                msg_parts.push(read_commit_msg_file(&s["--file=".len()..])?);
+                i += 1;
+            }
+            s if s.starts_with("-F") && s.len() > 2 => {
+                msg_parts.push(read_commit_msg_file(&s[2..])?);
+                i += 1;
+            }
+            "--author" if i + 1 < args.len() => {
+                author_flag = Some(args[i + 1].clone());
+                i += 2;
+            }
+            s if s.starts_with("--author=") => {
+                author_flag = Some(s["--author=".len()..].to_string());
+                i += 1;
+            }
+            "--allow-empty-message" => {
+                allow_empty_message = true;
                 i += 1;
             }
             "--all" | "-a" => {
@@ -1079,6 +1160,18 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
                 json_out = true;
                 i += 1;
             }
+            "--" => {
+                for s in &args[i + 1..] {
+                    if pos_name.is_none() {
+                        pos_name = Some(s.clone());
+                    } else {
+                        return Err(CliError::Usage(format!(
+                            "unexpected argument `{s}` for `arks lane commit`"
+                        )));
+                    }
+                }
+                break;
+            }
             s if !s.starts_with('-') && pos_name.is_none() => {
                 pos_name = Some(s.to_string());
                 i += 1;
@@ -1091,12 +1184,32 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         }
     }
 
+    let message = if msg_parts.is_empty() {
+        None
+    } else {
+        let cleaned_parts: Vec<String> = msg_parts
+            .iter()
+            .map(|p| p.trim_end_matches(['\r', '\n']).to_string())
+            .collect();
+        let joined = cleaned_parts.join("\n\n");
+        if joined.trim().is_empty() && !allow_empty_message {
+            return Err(CliError::Msg(
+                "Aborting commit due to empty commit message.".into(),
+            ));
+        }
+        Some(if joined.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{joined}\n")
+        })
+    };
+
     let lane_name = lane_flag
         .or(pos_name)
         .or_else(env_lane_name)
         .ok_or_else(|| {
             CliError::Usage(
-                "usage: arks lane commit <name> -m <msg> [--all] [--amend] [--no-verify|-n] [--json]"
+                "usage: arks lane commit <name> (-m <msg> | -F <file>) [--author <author>] [--allow-empty-message] [--all] [--amend] [--no-verify|-n] [--json]"
                     .into(),
             )
         })?;
@@ -1215,6 +1328,17 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         ("ARKS_LANE_PATHS", OsStr::new(lane_paths_joined.as_str())),
     ];
 
+    let mut author_sig = default_author_signature(&repo);
+    let author_explicit = if let Some(ref spec) = author_flag {
+        let (n, e) = crate::cmd::commit::author_from_arg(&repo, spec)?;
+        author_sig.name = n;
+        author_sig.email = e;
+        true
+    } else {
+        false
+    };
+    let committer_sig = default_signature(&repo);
+
     if amend_msg_only {
         amend_lane_head_in_place(
             &mut repo,
@@ -1222,6 +1346,7 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
             pre_lane,
             old_head_oid,
             effective_msg,
+            author_explicit.then_some(&author_sig),
             &actor,
             &ws_id,
             json_out,
@@ -1234,7 +1359,6 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         enforce_lane_lease_fencing(&repo, &wt, &lane_name, &preview_paths)?;
     }
 
-    let sig = default_signature(&repo);
     let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
     let mut outcome = commit_lane_with_hooks(
         &mut repo,
@@ -1242,8 +1366,8 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         &wt,
         &lane_name,
         &effective_msg,
-        sig.clone(),
-        sig,
+        author_sig,
+        committer_sig,
         include_all,
         emit_trailer,
         &actor,
@@ -1299,6 +1423,7 @@ fn amend_lane_head_in_place(
     mut lane: LaneRecord,
     old_head_oid: Oid,
     new_message: String,
+    author_override: Option<&arks_object::Signature>,
     actor: &str,
     ws_id: &str,
     json_out: bool,
@@ -1323,7 +1448,7 @@ fn amend_lane_head_in_place(
         KineticCommitSpec {
             tree_oid: old_commit.tree,
             parents: old_commit.parents,
-            author: old_commit.author,
+            author: author_override.cloned().unwrap_or(old_commit.author),
             committer: sig,
             message: new_message,
             change_uid: old_env.change_uid,
