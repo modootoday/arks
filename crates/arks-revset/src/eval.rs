@@ -515,6 +515,7 @@ fn eval_set_depth(
             }
             Ok(out)
         }
+        RevsetExpr::Lane(name_opt) => lane_heads(name_opt.as_deref(), ctx, universe),
         RevsetExpr::Change(prefix) => {
             if universe.is_empty() {
                 return Ok(BTreeSet::new());
@@ -922,6 +923,29 @@ fn diff_paths_rec(
             _ => out.push(full),
         }
     }
+}
+
+/// Head commits of the named lane, or of every lane when `name` is `None`.
+///
+/// Kept out of line so the recursive evaluator's stack frame stays small.
+#[inline(never)]
+fn lane_heads(
+    name: Option<&str>,
+    ctx: &RevsetContext<'_>,
+    universe: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, RevsetError> {
+    let lanes = arks_kinetic::list_lanes(ctx.repo.common_dir()).unwrap_or_default();
+    if let Some(name) = name
+        && !lanes.iter().any(|l| l.name == name)
+    {
+        return Err(RevsetError::UnknownSymbol(format!("lane({name})")));
+    }
+    Ok(lanes
+        .into_iter()
+        .filter(|l| name.is_none_or(|n| l.name == n))
+        .map(|l| l.head_commit_oid)
+        .filter(|head| universe.contains(head))
+        .collect())
 }
 
 fn resolve_symbol(

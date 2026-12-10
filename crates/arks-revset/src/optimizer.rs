@@ -103,6 +103,7 @@ fn estimated_cost_depth(expr: &RevsetExpr, depth: usize) -> u32 {
         | RevsetExpr::Trunk
         | RevsetExpr::Symbol(_)
         | RevsetExpr::Bookmark(_)
+        | RevsetExpr::Lane(_)
         | RevsetExpr::Change(_) => 1,
         RevsetExpr::Conflicts
         | RevsetExpr::Divergent
@@ -159,6 +160,7 @@ fn expr_eq_bounded(a: &RevsetExpr, b: &RevsetExpr, depth: usize) -> bool {
         | (RevsetExpr::Change(x), RevsetExpr::Change(y))
         | (RevsetExpr::Agent(x), RevsetExpr::Agent(y)) => x == y,
         (RevsetExpr::Bookmark(x), RevsetExpr::Bookmark(y)) => x == y,
+        (RevsetExpr::Lane(x), RevsetExpr::Lane(y)) => x == y,
         (RevsetExpr::File(x), RevsetExpr::File(y)) => fileset_eq_bounded(x, y, next),
         (RevsetExpr::Parents(x), RevsetExpr::Parents(y))
         | (RevsetExpr::Children(x), RevsetExpr::Children(y))
@@ -203,9 +205,13 @@ pub(crate) fn is_infallible(expr: &RevsetExpr, depth: usize) -> bool {
     }
     let next = depth + 1;
     match expr {
-        // Symbols can fail with UnknownSymbol / AmbiguousPrefix, and Verified/Unverified
-        // read & decode attestation JSON from disk (KineticError); never drop or bypass them.
-        RevsetExpr::Symbol(_) | RevsetExpr::Verified | RevsetExpr::Unverified => false,
+        // Symbols can fail with UnknownSymbol / AmbiguousPrefix, `lane(name)` fails for an
+        // unknown lane, and Verified/Unverified read & decode attestation JSON from disk
+        // (KineticError); never drop or bypass them.
+        RevsetExpr::Symbol(_)
+        | RevsetExpr::Lane(_)
+        | RevsetExpr::Verified
+        | RevsetExpr::Unverified => false,
         RevsetExpr::File(fs) => crate::fileset::validate_fileset_depth(fs).is_ok(),
         RevsetExpr::WorkingCopy
         | RevsetExpr::All
