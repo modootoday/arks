@@ -11,6 +11,7 @@
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §9.4,
 //! `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §3.5.
 
+use crate::cmd::kinetic::user_staging::UserStaging;
 use crate::cmd::kinetic::{
     build_revset_ctx, colocated, default_actor, default_author_signature, default_signature,
     flatten_tree_local, load_view_and_dag, materialize_commit_to_worktree_diff,
@@ -1004,12 +1005,14 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                     .ok()
                     .or_else(|| colocated::current_wc_oid_for_repo(&repo, &view));
                 check_and_preserve_worktree_for_integrate(&repo, prev_wc.as_ref(), &final_oid)?;
+                let staging = UserStaging::capture(&repo, repo.head_oid().ok().as_ref())?;
                 materialize_commit_to_worktree_diff(&repo, &final_oid, prev_wc.as_ref())?;
                 colocated::sync_colocated_head_and_index(
                     &mut repo,
                     &final_oid,
                     Some(&candidate_ref),
                 )?;
+                warn_staged_overlap(staging.restore(&repo, &final_oid)?);
                 worktree_updated = true;
                 if !is_checked_out {
                     head_attached = Some(
@@ -1050,8 +1053,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 .ok()
                 .or_else(|| colocated::current_wc_oid_for_repo(&repo, &view));
             check_and_preserve_worktree_for_integrate(&repo, prev_wc.as_ref(), &final_oid)?;
+            let staging = UserStaging::capture(&repo, repo.head_oid().ok().as_ref())?;
             materialize_commit_to_worktree_diff(&repo, &final_oid, prev_wc.as_ref())?;
             colocated::sync_colocated_head_and_index(&mut repo, &final_oid, None)?;
+            warn_staged_overlap(staging.restore(&repo, &final_oid)?);
             worktree_updated = true;
         }
 
@@ -1410,6 +1415,15 @@ fn abandon_integrated_drafts(
 }
 
 /// Tree of commit `oid`, when it can be read.
+/// Name the staged paths an integration also changed; their entries were kept.
+fn warn_staged_overlap(paths: Vec<String>) {
+    for path in paths {
+        eprintln!(
+            "warning: `{path}` was staged before the integration and the integration also changed it; the staged entry was kept, review it before committing"
+        );
+    }
+}
+
 fn commit_tree_of(repo: &Repository, oid: &Oid) -> Option<Oid> {
     let raw = repo.get_object(oid).ok()?;
     Commit::decode(&raw.payload).ok().map(|c| c.tree)

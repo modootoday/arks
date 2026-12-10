@@ -1105,6 +1105,11 @@ fn disk_matches_blob(repo: &Repository, full: &Path, mode: TreeMode, oid: &Oid) 
 /// Synchronize `.git/index` atomically to `tree_oid` using `arks_index::Index`
 /// while marking modified working-tree entries dirty (`0` stat cache) so sibling
 /// applied lanes' uncommitted changes remain visible to `git`/`arks status`.
+///
+/// When `tree_oid` is the `HEAD` tree, an existing entry that differs from it
+/// is the user's staging and is kept: a staged modification or new file stays
+/// in the index and a staged deletion stays absent (#907). Any other target
+/// (unborn `HEAD`, `undo` restoring a recorded index tree) is synced exactly.
 pub(crate) fn sync_index_to_tree(
     repo: &Repository,
     work_tree: Option<&Path>,
@@ -1135,10 +1140,37 @@ pub(crate) fn sync_index_to_tree(
         }
     }
 
+    let keep_staging = existing_index.is_some()
+        && repo
+            .head_oid()
+            .ok()
+            .and_then(|h| commit_tree_oid(repo, &h).ok())
+            == Some(tree_oid);
     let mut entries = Vec::with_capacity(flat.len());
+    let mut staged_new: Vec<IndexEntry> = Vec::new();
+    if keep_staging && let Some(ref idx) = existing_index {
+        staged_new.extend(
+            idx.entries
+                .iter()
+                .filter(|e| e.stage() == 0 && !flat.contains_key(e.path.as_str()))
+                .cloned(),
+        );
+    }
 
     for (rel, (mode, oid)) in flat {
         let mode_u32 = tree_mode_u32(mode);
+        if keep_staging {
+            match existing_by_path.get(rel.as_str()) {
+                // Staged deletion: the path stays out of the index.
+                None => continue,
+                // Staged content: keep the user's entry as it is.
+                Some(ex) if ex.mode != mode_u32 || ex.oid != oid => {
+                    entries.push((*ex).clone());
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
         let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, dev, ino, uid, gid, size) =
             if mode == TreeMode::Gitlink {
                 (0, 0, 0, 0, 0, 0, 0, 0, 0)
@@ -1179,8 +1211,12 @@ pub(crate) fn sync_index_to_tree(
         });
     }
 
+    entries.append(&mut staged_new);
     sort_entries(&mut entries);
-    let version = if entries.iter().any(|e| e.path.len() >= 0x0fff) {
+    let version = if entries
+        .iter()
+        .any(|e| e.path.len() >= 0x0fff || e.flags_extended.is_some())
+    {
         3
     } else {
         2
