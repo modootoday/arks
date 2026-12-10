@@ -60,6 +60,17 @@ fn issue_900_pre_commit_hook_restaged_edits_follow_the_lane() {
         eprintln!("skipping: stock git is not available for the hook");
         return;
     }
+    restaged_edits_follow_the_lane("git");
+}
+
+/// The same hook staging through `arks`, which reads the hook `GIT_INDEX_FILE` (#928).
+#[test]
+fn issue_928_pre_commit_hook_staging_with_arks_uses_the_hook_index() {
+    let arks = env!("CARGO_BIN_EXE_arks").replace('\\', "/");
+    restaged_edits_follow_the_lane(&format!("ARKS_PERSONALITY=git \"{arks}\""));
+}
+
+fn restaged_edits_follow_the_lane(git: &str) {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("ws");
     for d in ["pkg-a", "pkg-b"] {
@@ -77,14 +88,16 @@ fn issue_900_pre_commit_hook_restaged_edits_follow_the_lane() {
     // A formatter-style hook: append to every staged file and stage it again.
     write_hook(
         &root,
-        concat!(
-            "#!/bin/sh\n",
-            "set -e\n",
-            "for f in $(git diff --cached --name-only); do\n",
-            "  echo formatted >> \"$f\"\n",
-            "  git add \"$f\"\n",
-            "done\n",
-        ),
+        &[
+            "#!/bin/sh".to_string(),
+            "set -e".to_string(),
+            format!("for f in $({git} diff --cached --name-only); do"),
+            "  echo formatted >> \"$f\"".to_string(),
+            format!("  {git} add \"$f\""),
+            "done".to_string(),
+            String::new(),
+        ]
+        .join("\n"),
     );
 
     ok(

@@ -1117,7 +1117,7 @@ fn set_index(repo: &mut Repository, work: &Path, path: &str, side: &Side) -> Cli
     // is not older than the index file it was read from may hide a change
     // made in the same second; when its file no longer matches, smudge the
     // size so that readers compare content again.
-    let read_at = fs::metadata(repo.git_dir().join("index"))
+    let read_at = fs::metadata(repo.index_path())
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
