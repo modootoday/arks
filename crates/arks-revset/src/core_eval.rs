@@ -493,6 +493,29 @@ fn eval_pure_depth(
             }
             Ok(out)
         }
+        RevsetExpr::Lane(name_opt) => {
+            // The pure index only knows lanes through their pinning refs.
+            let mut out = BTreeSet::new();
+            let mut found = false;
+            for (name, target) in &idx.graph.bookmarks {
+                let Some(lane) = name.strip_prefix("refs/arks/lanes/") else {
+                    continue;
+                };
+                if name_opt.as_ref().is_some_and(|n| n != lane) {
+                    continue;
+                }
+                found = true;
+                if universe.contains(target) {
+                    out.insert(target.clone());
+                }
+            }
+            if let Some(name) = name_opt
+                && !found
+            {
+                return Err(RevsetError::UnknownSymbol(format!("lane({name})")));
+            }
+            Ok(out)
+        }
         RevsetExpr::Bookmark(pat_opt) => {
             let mut out = BTreeSet::new();
             for (name, target) in &idx.graph.bookmarks {

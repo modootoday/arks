@@ -415,6 +415,21 @@ impl Parser<'_> {
                 self.expect_rparen(&name, fn_pos)?;
                 Ok((RevsetExpr::Bookmark(pat), 0))
             }
+            "lane" => {
+                let lane = self.expect_string_arg(&name, fn_pos)?;
+                self.expect_rparen(&name, fn_pos)?;
+                Ok((RevsetExpr::Lane(Some(lane)), 0))
+            }
+            "lanes" => {
+                if !zero_arg {
+                    return Err(RevsetError::InvalidArgs {
+                        func: name,
+                        message: "expects 0 arguments".into(),
+                    });
+                }
+                self.next();
+                Ok((RevsetExpr::Lane(None), 0))
+            }
             "author" => {
                 let pat = self.expect_string_arg(&name, fn_pos)?;
                 self.expect_rparen(&name, fn_pos)?;
@@ -674,6 +689,21 @@ mod tests {
             ")".repeat(MAX_FILESET_DEPTH)
         );
         assert!(parse_revset(&ok_file_fn).is_ok());
+    }
+
+    #[test]
+    fn lane_functions_parse() {
+        assert_eq!(
+            parse_revset("lane(la)").unwrap(),
+            RevsetExpr::Lane(Some("la".into()))
+        );
+        assert_eq!(
+            parse_revset("lane(\"feat/x\")").unwrap(),
+            RevsetExpr::Lane(Some("feat/x".into()))
+        );
+        assert_eq!(parse_revset("lanes()").unwrap(), RevsetExpr::Lane(None));
+        assert!(parse_revset("lane()").is_err());
+        assert!(parse_revset("lanes(la)").is_err());
     }
 
     #[test]
