@@ -137,6 +137,28 @@ fn qualify_target_ref(target: &str) -> String {
     }
 }
 
+/// Advice appended to every "plain Git remote" refusal of `arks push --onto`.
+///
+/// `--fallback` belongs to `arks push --onto` alone: callers that reach this verb through
+/// another one (`arks lane push --onto` passes the lane head as `-r <rev>`) do not accept
+/// it. The advice therefore spells the complete command, with the caller's own target,
+/// remote, and revision, instead of telling the user to pass a flag to the verb they ran.
+fn plain_remote_advice(target: &str, remote_arg: Option<&str>, rev_arg: Option<&str>) -> String {
+    let mut cmd = format!("arks push --onto {target}");
+    if let Some(remote) = remote_arg {
+        cmd.push(' ');
+        cmd.push_str(remote);
+    }
+    if let Some(rev) = rev_arg {
+        cmd.push_str(" -r ");
+        cmd.push_str(rev);
+    }
+    cmd.push_str(" --fallback");
+    format!(
+        "use standard `arks push` (or `arks fetch && arks rebase && arks push --force-with-lease`), or run `{cmd}` to push that revision with a standard `arks push` (no server-side rebase)"
+    )
+}
+
 fn run_standard_push_fallback(
     remote_name: Option<&str>,
     remote_url: &str,
@@ -236,7 +258,12 @@ pub fn cmd_push_onto(args: &[String]) -> CliResult<()> {
         pre_remote_url.starts_with("http://") || pre_remote_url.starts_with("https://");
     if !pre_is_http && !fallback {
         return Err(CliError::Msg(format!(
-            "remote `{pre_remote_url}` is a plain Git (SSH/local/git://) remote without the `arks serve` `/api/v1/kinetic/push-onto` endpoint; use standard `arks push` (or `arks fetch && arks rebase && arks push --force-with-lease`), or pass `--fallback`"
+            "remote `{pre_remote_url}` is a plain Git (SSH/local/git://) remote without the `arks serve` `/api/v1/kinetic/push-onto` endpoint; {}",
+            plain_remote_advice(
+                &target,
+                positional.first().map(String::as_str),
+                rev_arg.as_deref()
+            )
         )));
     }
     let _ = pre_remote_name;
@@ -275,7 +302,12 @@ pub fn cmd_push_onto(args: &[String]) -> CliResult<()> {
             );
         }
         return Err(CliError::Msg(format!(
-            "remote `{remote_url}` is a plain Git (SSH/local/git://) remote without the `arks serve` `/api/v1/kinetic/push-onto` endpoint; use standard `arks push` (or `arks fetch && arks rebase && arks push --force-with-lease`), or pass `--fallback`"
+            "remote `{remote_url}` is a plain Git (SSH/local/git://) remote without the `arks serve` `/api/v1/kinetic/push-onto` endpoint; {}",
+            plain_remote_advice(
+                &target,
+                positional.first().map(String::as_str),
+                rev_arg.as_deref()
+            )
         )));
     }
 
@@ -365,7 +397,12 @@ pub fn cmd_push_onto(args: &[String]) -> CliResult<()> {
                     );
                 }
                 return Err(CliError::Msg(format!(
-                    "remote `{remote_url}` appears to be a plain Git server that does not support `arks serve` push-rebase ({msg}); use standard `arks push` (or `arks fetch && arks rebase && arks push --force-with-lease`), or pass `--fallback`"
+                    "remote `{remote_url}` appears to be a plain Git server that does not support `arks serve` push-rebase ({msg}); {}",
+                    plain_remote_advice(
+                        &target,
+                        positional.first().map(String::as_str),
+                        rev_arg.as_deref()
+                    )
                 )));
             }
             return Err(CliError::Msg(msg));
@@ -386,7 +423,12 @@ pub fn cmd_push_onto(args: &[String]) -> CliResult<()> {
             );
         }
         return Err(CliError::Msg(format!(
-            "remote `{remote_url}` appears to be a plain Git server without `arks serve` push-rebase (HTTP {status}); use standard `arks push` (or `arks fetch && arks rebase && arks push --force-with-lease`), or pass `--fallback`"
+            "remote `{remote_url}` appears to be a plain Git server without `arks serve` push-rebase (HTTP {status}); {}",
+            plain_remote_advice(
+                &target,
+                positional.first().map(String::as_str),
+                rev_arg.as_deref()
+            )
         )));
     }
 
