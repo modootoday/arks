@@ -407,7 +407,47 @@ pub(crate) fn run_commit_msg_hook(
     Ok(())
 }
 
-fn format_hook_arg_path(work: Option<&Path>, msg_path: &Path) -> String {
+/// `post-rewrite <command>` with one `<old> <new>` line per rewritten
+/// commit on stdin. Runs after the fact and cannot change the outcome
+/// (githooks(5)).
+pub(crate) fn run_post_rewrite_best_effort(
+    repo: &Repository,
+    command: &str,
+    pairs: &[(arks_oid::Oid, arks_oid::Oid)],
+) {
+    if pairs.is_empty() {
+        return;
+    }
+    let stdin: String = pairs
+        .iter()
+        .map(|(old, new)| format!("{} {}\n", old.to_hex(), new.to_hex()))
+        .collect();
+    let _ = run_sync_hook_with_args(
+        repo,
+        false,
+        "post-rewrite",
+        &[command],
+        Some(stdin.as_bytes()),
+    );
+}
+
+/// `post-checkout <old> <new> 1` after a command moved `HEAD` to another
+/// commit as a branch checkout. Cannot change the outcome.
+pub(crate) fn run_post_checkout_best_effort(
+    repo: &Repository,
+    old: &arks_oid::Oid,
+    new: &arks_oid::Oid,
+) {
+    let _ = run_sync_hook_with_args(
+        repo,
+        false,
+        "post-checkout",
+        &[old.to_hex().as_str(), new.to_hex().as_str(), "1"],
+        None,
+    );
+}
+
+pub(crate) fn format_hook_arg_path(work: Option<&Path>, msg_path: &Path) -> String {
     let arg_path = match work {
         Some(wt) => msg_path
             .strip_prefix(wt)
