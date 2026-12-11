@@ -145,7 +145,7 @@ fn cmd_bookmark_create(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-fn find_checked_out_worktrees(
+pub(crate) fn find_checked_out_worktrees(
     repo: &arks_repo::Repository,
     branch_name: &str,
 ) -> Vec<(String, std::path::PathBuf)> {

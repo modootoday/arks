@@ -285,6 +285,38 @@ fn check_and_preserve_worktree_for_integrate(
     Ok(())
 }
 
+/// Refuse to move a branch that another worktree has checked out (#979).
+///
+/// `integrate` updates the index and files of the worktree it runs in. A
+/// different worktree holding the target branch would keep its old index and
+/// files under the moved ref, so its next commit would revert the integrated
+/// change. Stock Git refuses the same move (`git branch -f`, `git fetch . x:y`:
+/// <https://git-scm.com/docs/git-branch>, <https://git-scm.com/docs/git-worktree>).
+fn refuse_onto_branch_checked_out_elsewhere(
+    repo: &arks_repo::Repository,
+    onto: &str,
+) -> CliResult<()> {
+    let branch = onto.strip_prefix("refs/heads/").unwrap_or(onto);
+    if repo.refs().read(&format!("refs/heads/{branch}")).is_err() {
+        return Ok(());
+    }
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    };
+    let elsewhere = crate::cmd::kinetic::bookmark::find_checked_out_worktrees(repo, branch)
+        .into_iter()
+        .find(|(_, admin_dir)| !same(admin_dir, repo.git_dir()));
+    match elsewhere {
+        Some((path, _)) => {
+            let path = path.trim_start_matches(r"\\?\");
+            Err(CliError::Msg(format!(
+                "refusing to integrate onto `{branch}`: it is checked out at `{path}`, whose index and files would be left behind the moved branch; run `arks swarm integrate ... --onto {branch}` from that worktree, or check out another branch there first"
+            )))
+        }
+        None => Ok(()),
+    }
+}
+
 fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("swarm integrate")?;
 
@@ -471,6 +503,8 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         policy_integrate.as_deref() == Some("linear")
     };
     let mode_label = if use_linear { "linear" } else { "squash" };
+
+    refuse_onto_branch_checked_out_elsewhere(&repo, &onto)?;
 
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
