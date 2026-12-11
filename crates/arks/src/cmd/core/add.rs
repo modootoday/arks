@@ -140,6 +140,14 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let work = work_tree(&repo)?;
     let trust_fm = trust_filemode(&repo);
     let cwd_is_work = cwd().ok().as_deref() == Some(work.as_path());
+    // The lock is taken before the index is read and kept until it is written,
+    // so two `add` runs cannot start from the same index and drop each other's
+    // entry (#1015). A dry run writes nothing and takes no lock.
+    let _index_lock = if dry_run {
+        None
+    } else {
+        Some(arks_index::hold_index_lock(&repo.index_path())?)
+    };
     let mut index = read_index_raw(&repo)?;
 
     if sparse && index.has_sparse_dirs() && (all || update || positional.is_empty()) {
