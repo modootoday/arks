@@ -11,7 +11,7 @@ use crate::error::{CliError, CliResult};
 use arks_repo::Repository;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 /// How the content of one path is merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +104,7 @@ pub(crate) fn run_custom(
         }
     }
     let expanded = expand(command, &names, path, labels);
-    let status = Command::new("sh")
+    let status = crate::cmd::hooks::shell_command()
         .arg("-c")
         .arg(&expanded)
         .current_dir(work)
