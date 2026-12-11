@@ -1261,7 +1261,37 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
         .current_view()
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let prev_wc = colocated::current_wc_oid_for_repo(&repo, &view);
-    materialize_commit_to_worktree(&repo, &commit_oid, prev_wc.as_ref())?;
+    // Write only what the promoted commit changes relative to the checkout, so
+    // uncommitted edits and applied lane content elsewhere stay in place (#995).
+    let commit_tree = |oid: &Oid| -> Option<Oid> {
+        let raw = repo.get_object(oid).ok()?;
+        arks_object::Commit::decode(&raw.payload)
+            .ok()
+            .map(|c| c.tree)
+    };
+    match (
+        prev_wc.as_ref().and_then(commit_tree),
+        commit_tree(&commit_oid),
+    ) {
+        (Some(prev_tree), Some(target_tree)) => {
+            let blocking = crate::cmd::kinetic::worktree_paths_blocking_tree_change(
+                &repo,
+                prev_tree,
+                target_tree,
+            )?;
+            if !blocking.is_empty() {
+                return Err(CliError::Msg(format!(
+                    "Your local changes to the following files would be overwritten by sandbox promote:
+  {}
+Please commit your changes or stash them before you promote.",
+                    blocking.join("
+  ")
+                )));
+            }
+            crate::cmd::kinetic::materialize_tree_difference(&repo, prev_tree, target_tree)?;
+        }
+        _ => materialize_commit_to_worktree(&repo, &commit_oid, prev_wc.as_ref())?,
+    }
 
     if let Some(ref br) = effective_onto {
         let full_ref = if br.starts_with("refs/") {
