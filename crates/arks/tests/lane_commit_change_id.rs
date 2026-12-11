@@ -147,7 +147,11 @@ fn each_new_lane_commit_gets_its_own_change_id() {
 
     for uid in [&one, &two, &three] {
         let commits = commits_of_change(&root, uid);
-        assert_eq!(commits.len(), 1, "k-{uid} names one commit: {commits:?}");
+        assert_eq!(
+            commits.len(),
+            1,
+            "a change id names one commit: {commits:?}"
+        );
     }
     assert!(commits_of_change(&root, &three)[0].starts_with(&three_oid[..12]));
 
