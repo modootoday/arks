@@ -1240,6 +1240,10 @@ pub(crate) fn collect_untracked_sorted(
         .ok()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
+    // A submodule's files belong to the submodule, never to this index.
+    if !rel_buf.is_empty() && index_entry_is_gitlink(entries, &rel_buf) {
+        return Ok(());
+    }
     let slice = if rel_buf.is_empty() {
         entries
     } else {
