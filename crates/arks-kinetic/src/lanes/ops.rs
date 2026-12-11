@@ -2154,10 +2154,41 @@ pub fn commit_lane_with_trailer(
         workspace_id,
         None,
         None,
+        false,
     )
 }
 
-/// Variant of [`commit_lane_with_trailer`] supporting checkin byte conversion and commit signing.
+/// `ChangeUid` for a new commit of `lane` on top of `old_head`.
+///
+/// A rewrite of the lane head (`reuse_head_change`) keeps that commit's identity. A
+/// new commit takes the lane's `change_uid` while no active commit carries it, and a
+/// fresh one afterwards, so one `ChangeUid` never names two commits of the chain (#952).
+fn lane_commit_change_uid(
+    repo: &Repository,
+    kstore: &KineticStore,
+    lane: &LaneRecord,
+    old_head: &Oid,
+    reuse_head_change: bool,
+) -> Result<ChangeUid, KineticError> {
+    if reuse_head_change {
+        return Ok(kstore.get_or_synth_envelope(repo, old_head)?.change_uid);
+    }
+    let lane_uid = ChangeUid::parse_flexible(&lane.change_uid)?;
+    let (_, view) = kstore.journal().current_view()?;
+    let taken = view
+        .change_index
+        .get(&lane_uid.to_base32())
+        .is_some_and(|commits| !commits.is_empty());
+    Ok(if taken {
+        ChangeUid::generate()
+    } else {
+        lane_uid
+    })
+}
+
+/// Variant of [`commit_lane_with_trailer`] supporting checkin byte conversion and commit
+/// signing. `reuse_head_change` marks the commit as a rewrite of the lane head
+/// (`--amend`), which keeps that commit's `ChangeUid`.
 #[allow(clippy::too_many_arguments)]
 pub fn commit_lane_with_hooks(
     repo: &mut Repository,
@@ -2173,6 +2204,7 @@ pub fn commit_lane_with_hooks(
     workspace_id: &str,
     checkin_convert: Option<&CheckinConvertFn<'_>>,
     commit_sign: Option<&CommitSignFn<'_>>,
+    reuse_head_change: bool,
 ) -> Result<LaneCommitOutcome, KineticError> {
     validate_lane_name(lane_name)?;
     let cur_wt = worktree_id_for_repo(repo);
@@ -2245,7 +2277,13 @@ pub fn commit_lane_with_hooks(
     let commit_tree =
         build_lane_commit_tree(repo, &phase_a_target, &phase_a_comp_flat, &phase_a_wt)?;
     let old_head_oid = Oid::from_hex(&expected_head_oid)?;
-    let change_uid = ChangeUid::parse_flexible(&phase_a_target.change_uid)?;
+    let change_uid = lane_commit_change_uid(
+        repo,
+        kstore,
+        &phase_a_target,
+        &old_head_oid,
+        reuse_head_change,
+    )?;
 
     let spec = KineticCommitSpec {
         tree_oid: commit_tree,
