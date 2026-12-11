@@ -200,23 +200,12 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
 }
 
 pub fn cmd_reflog(args: &[String]) -> CliResult<()> {
-    if args.iter().any(|a| a == "expire") {
-        // MISC-014 (M20 Cx-4): reflog expire under contention refuse-closed.
-        // Cite: https://git-scm.com/docs/git-reflog
-        let repo = open_repo()?;
-        if let Err(CliError::Msg(m)) = crate::reflog::refuse_if_reflog_locked(&repo, "HEAD") {
-            return Err(CliError::Msg(format!(
-                "{m}; MISC-014 — reflog expire under logs lock refuse (no concurrent expire dialect)"
-            )));
-        }
-        return Err(CliError::Msg(
-            "reflog expire refused (MISC-014 — concurrent expire vs append contention; coordinate single maintainer; lease ≠ skip)".into(),
-        ));
-    }
-    if args.iter().any(|a| a == "delete" || a == "exists") {
-        return Err(CliError::NotImplemented(
-            "reflog delete/exists not claimed".into(),
-        ));
+    // Cite: https://git-scm.com/docs/git-reflog
+    match args.first().map(String::as_str) {
+        Some("expire") => return crate::cmd::reflog_expire::cmd_expire(&args[1..]),
+        Some("delete") => return crate::cmd::reflog_expire::cmd_delete(&args[1..]),
+        Some("exists") => return crate::cmd::reflog_expire::cmd_exists(&args[1..]),
+        _ => {}
     }
     // `reflog [show] [-n <n>|-<n>] [<ref>]`: newest first,
     // `<abbrev> <ref>@{<i>}: <message>` (git reflog show = log -g --oneline).

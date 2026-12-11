@@ -18,7 +18,7 @@ fn zero_oid_hex(len: usize) -> String {
 
 /// `$GIT_DIR/logs/<refname>` per gitrepository-layout: `logs/HEAD` is
 /// per-worktree, `logs/refs/...` lives in the common directory.
-fn log_path_for_ref(repo: &Repository, refname: &str) -> PathBuf {
+pub(crate) fn log_path_for_ref(repo: &Repository, refname: &str) -> PathBuf {
     if refname.starts_with("refs/") {
         repo.common_dir().join("logs").join(refname)
     } else {
