@@ -153,6 +153,30 @@ pub struct GitlinkChange {
 }
 
 /// Repository-wide virtual lane status report including unassigned working-tree changes.
+/// One-line text naming the paths a lane cannot carry, or `None` when there are none.
+///
+/// Lane manifests store repo-relative paths that hold no backslash, colon or
+/// control character (tab and newline included), so that a manifest written on
+/// one host reads the same on every other. Such a file stays out of
+/// `arks lane status` and `arks lane commit`; this says so instead of leaving
+/// it out silently (#987).
+pub fn unsupported_paths_message(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = paths.iter().take(8).map(|p| format!("{p:?}")).collect();
+    let more = if paths.len() > shown.len() {
+        format!(", ... (+{} more)", paths.len() - shown.len())
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} path(s) cannot be carried by a lane and are left out (the name holds a tab, newline or other control character, a backslash or a colon): {}{more}; rename them, or commit them with `arks add` and `arks commit`",
+        paths.len(),
+        shown.join(", ")
+    ))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneStatusReport {
     pub lanes: Vec<LaneStatusEntry>,
@@ -161,6 +185,9 @@ pub struct LaneStatusReport {
     pub conflicts: Vec<LaneConflictDetail>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gitlink_changes: BTreeMap<String, GitlinkChange>,
+    /// Paths on disk that lanes cannot carry: neither owned nor unassigned (#987).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_paths: Vec<String>,
 }
 
 /// Result of committing a single virtual lane independently onto its `head_commit_oid`.

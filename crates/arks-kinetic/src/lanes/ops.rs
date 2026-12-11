@@ -433,6 +433,7 @@ pub fn lane_status_with_converter(
         unassigned_hunks: unassigned.hunks,
         conflicts: all_conflicts,
         gitlink_changes,
+        unsupported_paths: wt.unsupported_paths,
     })
 }
 
@@ -2585,6 +2586,9 @@ pub fn commit_lane_with_hooks(
     let pre_head_index_tree = head_or_fallback_index_tree(repo, old_comp_tree);
     let post_head_index_tree = head_or_fallback_index_tree(repo, new_comp_tree);
     let mut warnings = Vec::new();
+    if let Some(msg) = crate::lanes::unsupported_paths_message(&wt.unsupported_paths) {
+        warnings.push(msg);
+    }
     let synced_index_oid = match sync_index_to_tree(repo, Some(work_tree), post_head_index_tree) {
         Ok(()) => Some(post_head_index_tree.to_hex()),
         Err(err) => {
