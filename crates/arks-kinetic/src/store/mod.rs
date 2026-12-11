@@ -839,6 +839,28 @@ impl KineticStore {
         repo: &Repository,
         workspace_id: &str,
     ) -> Result<ExternalReconcileReport, KineticError> {
+        self.reconcile_git_refs(repo, workspace_id, None)
+    }
+
+    /// Record the ref changes a Git-shaped `arks` verb just made (`arks commit`,
+    /// `arks merge`, ...) as an operation of that verb and actor, so that it is
+    /// not taken for a change made with Git outside arks.
+    pub fn reconcile_arks_git_verb(
+        &self,
+        repo: &Repository,
+        workspace_id: &str,
+        actor: &str,
+        command: Vec<String>,
+    ) -> Result<ExternalReconcileReport, KineticError> {
+        self.reconcile_git_refs(repo, workspace_id, Some((actor, command)))
+    }
+
+    fn reconcile_git_refs(
+        &self,
+        repo: &Repository,
+        workspace_id: &str,
+        origin: Option<(&str, Vec<String>)>,
+    ) -> Result<ExternalReconcileReport, KineticError> {
         let (heads, mut view) = self.journal.current_view()?;
         let live_refs = snapshot_git_refs(repo)?;
         let (live_head_ref, live_head_oid) = snapshot_git_head(repo);
@@ -1000,19 +1022,31 @@ impl KineticStore {
             });
         }
 
-        let desc = if heads.is_empty() {
-            "initial kinetic import from git".to_string()
-        } else {
-            format!("external git import ({} ref change(s))", changed_refs.len())
+        let (actor, command, desc) = match origin {
+            Some((actor, command)) if !heads.is_empty() => {
+                let desc = format!(
+                    "{} ({} ref change(s))",
+                    command.join(" "),
+                    changed_refs.len()
+                );
+                (actor.to_string(), command, desc)
+            }
+            _ => {
+                let desc = if heads.is_empty() {
+                    "initial kinetic import from git".to_string()
+                } else {
+                    format!("external git import ({} ref change(s))", changed_refs.len())
+                };
+                (
+                    "external-git".to_string(),
+                    vec!["git".into(), "external-import".into()],
+                    desc,
+                )
+            }
         };
-        let op = self.journal.commit_op(
-            heads,
-            &view,
-            "external-git",
-            workspace_id,
-            vec!["git".into(), "external-import".into()],
-            desc,
-        )?;
+        let op = self
+            .journal
+            .commit_op(heads, &view, actor, workspace_id, command, desc)?;
         Ok(ExternalReconcileReport {
             imported: true,
             changed_refs,

@@ -730,7 +730,12 @@ fn step_kinetic_undo_redo(
         let _ = step_kinetic_draft_edit_amend(root, rng, shadow, step);
     }
 
-    let undo_raw = ok(run_arks(root, &["undo", "--json"]), "arks undo");
+    // The chaos mix interleaves stock Git steps, so the latest operation may be an
+    // external import; undoing that needs the explicit flag (#976).
+    let undo_raw = ok(
+        run_arks(root, &["undo", "--include-external", "--json"]),
+        "arks undo",
+    );
     let undo_v: serde_json::Value = serde_json::from_str(&undo_raw).expect("parse undo json");
     assert_eq!(undo_v["ok"], true);
 

@@ -1247,7 +1247,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         }
     } else {
         println!(
-            "Cleanly integrated ({mode_label}) {integrated_count} commit(s) onto {onto} -> {} (1-command rollback: `arks undo`)",
+            "Cleanly integrated ({mode_label}) {integrated_count} commit(s) onto {onto} -> {} (roll back with `arks undo` while this is the latest operation)",
             &final_oid.to_hex()[..10]
         );
     }
