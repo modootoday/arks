@@ -345,7 +345,7 @@ pub use ops::{
     commit_lane_with_hooks, commit_lane_with_trailer, create_lane, delete_lane_op, lane_status,
     lane_status_with_converter, list_lanes_filtered, preview_lane_commit_tree,
     preview_lane_commit_tree_with_converter, repair_lanes, restore_lanes_and_refs_at_op,
-    takeover_lane_scope, unapply_lane, unassign, undo_lane_op,
+    restore_projection_trees, takeover_lane_scope, unapply_lane, unassign, undo_lane_op,
 };
 pub use retire::{LaneLandedBy, LaneRetireOutcome, lane_landed, retire_lane_op};
 pub use reverted::restore_reverted_lane_content;
