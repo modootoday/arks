@@ -778,6 +778,7 @@ pub(crate) fn ensure_clean(repo: &Repository) -> CliResult<HashMap<String, Oid>>
     }
     if repo.head_oid().is_ok() {
         let work = work_tree(repo)?;
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
         let by_path: HashMap<&str, &IndexEntry> = index
             .entries
             .iter()
@@ -811,7 +812,14 @@ pub(crate) fn ensure_clean(repo: &Repository) -> CliResult<HashMap<String, Oid>>
                 fs::read(&abs)
                     .map_err(|_| CliError::Msg(format!("worktree missing tracked path '{path}'")))?
             };
-            if bytes != blob.payload {
+            // Compare in the canonical (check-in) form, so a file checked
+            // out with CRLF under `core.autocrlf` is not taken for a change.
+            let canonical = if is_link {
+                std::borrow::Cow::Borrowed(bytes.as_slice())
+            } else {
+                eol_cfg.normalize_checkin_for_entry(repo, &work, path, Some(oid), &bytes)
+            };
+            if canonical.as_ref() != blob.payload.as_slice() {
                 return Err(CliError::Msg(format!(
                     "worktree path '{path}' is dirty; clean apply refused"
                 )));
