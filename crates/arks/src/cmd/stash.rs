@@ -914,6 +914,9 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         .collect();
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let (check_filemode, check_symlinks) = stash_repo_flags(&repo);
+    // Paths that changed in HEAD since the stash was made and are clean
+    // locally: their content is merged three-way (base = the stash's HEAD).
+    let mut merges: Vec<(String, ContentMerge)> = Vec::new();
     // Refuse instead of merging when a touched path has local changes.
     for p in &changed {
         let local_dirty = idx.get(*p) != head.get(*p)
@@ -938,19 +941,34 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
                 check_filemode,
                 check_symlinks,
             )?;
-        if (local_dirty && !kept_index_state) || head_moved {
-            return Err(CliError::Exit(
+        let refuse = || {
+            CliError::Exit(
                 1,
                 format!(
                     "error: Your local changes to the following files would be overwritten by merge:\n\t{p}\n\
                      Please commit your changes or stash them before you merge.\nAborting"
                 ),
-            ));
+            )
+        };
+        if local_dirty && !kept_index_state {
+            return Err(refuse());
+        }
+        if head_moved {
+            // Git applies a stash as a three-way merge, so a change elsewhere
+            // in the file merges (#1001). Shapes other than three regular
+            // files (a deletion, a symlink) are still refused.
+            match content_merge(&repo, base_map.get(*p), head.get(*p), w_map.get(*p))? {
+                Some(m) => merges.push(((*p).clone(), m)),
+                None => return Err(refuse()),
+            }
         }
     }
     // Remove deleted entries before materializing writes so replaced symlinks are unlinked first.
     let mut to_write: Vec<(&String, (Oid, u32))> = Vec::new();
     for p in &changed {
+        if merges.iter().any(|(m, _)| m == *p) {
+            continue;
+        }
         match w_map.get(*p).copied() {
             Some(entry_val) => to_write.push((*p, entry_val)),
             None => {
@@ -969,6 +987,28 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         {
             index.entries.retain(|x| &x.path != p);
             index.entries.push(e);
+        }
+    }
+    // Merged paths: the result goes to the work tree. A clean merge leaves
+    // the index at HEAD; a conflict records the three stages.
+    let mut conflicted: Vec<&str> = Vec::new();
+    for (p, m) in &merges {
+        crate::cmd::switch_tree::verify_no_symlink_ancestors(&work, p)?;
+        let abs = work.join(p);
+        let out = eol_cfg.normalize_checkout(&work, repo.common_dir(), p, &m.bytes);
+        fs::write(&abs, out.as_ref())?;
+        if !quiet {
+            println!("Auto-merging {p}");
+        }
+        if m.conflict {
+            if !quiet {
+                println!("CONFLICT (content): Merge conflict in {p}");
+            }
+            conflicted.push(p);
+            index.entries.retain(|e| &e.path != p);
+            for (stage, (oid, mode)) in [(1u16, m.base), (2, m.ours), (3, m.theirs)] {
+                index.entries.push(stage_entry(p, oid, mode, stage));
+            }
         }
     }
     if with_index {
@@ -1027,10 +1067,82 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
     if !quiet {
         crate::cmd::status_report::print_long_status(&repo)?;
     }
+    if !conflicted.is_empty() {
+        // Git keeps the entry when applying it left conflicts.
+        if drop_after {
+            eprintln!("The stash entry is kept in case you need it again.");
+        }
+        return Err(CliError::silent(1));
+    }
     if drop_after {
         stash_drop(&repo, &sel, quiet)?;
     }
     Ok(())
+}
+
+/// Result of merging one path of a stash onto a HEAD that changed it.
+struct ContentMerge {
+    bytes: Vec<u8>,
+    conflict: bool,
+    base: (Oid, u32),
+    ours: (Oid, u32),
+    theirs: (Oid, u32),
+}
+
+/// Three-way content merge of one path: `base` is the stash's HEAD, `ours`
+/// the current HEAD, `theirs` the stashed work tree. `None` unless all three
+/// are regular files.
+fn content_merge(
+    repo: &Repository,
+    base: Option<&(Oid, u32)>,
+    ours: Option<&(Oid, u32)>,
+    theirs: Option<&(Oid, u32)>,
+) -> CliResult<Option<ContentMerge>> {
+    let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
+        return Ok(None);
+    };
+    let regular = |mode: u32| mode & 0o170000 == 0o100000;
+    if !(regular(base.1) && regular(ours.1) && regular(theirs.1)) {
+        return Ok(None);
+    }
+    let labels = crate::cmd::merge_engine::MergeLabels {
+        ours: "Updated upstream".into(),
+        theirs: "Stashed changes".into(),
+        ..Default::default()
+    };
+    let (bytes, conflict) = crate::cmd::merge_engine::merge_text(
+        &repo.get_object(&base.0)?.payload,
+        &repo.get_object(&ours.0)?.payload,
+        &repo.get_object(&theirs.0)?.payload,
+        &labels,
+    );
+    Ok(Some(ContentMerge {
+        bytes,
+        conflict,
+        base: *base,
+        ours: *ours,
+        theirs: *theirs,
+    }))
+}
+
+/// An unmerged index entry (`stage` 1 to 3) without stat data.
+fn stage_entry(path: &str, oid: Oid, mode: u32, stage: u16) -> IndexEntry {
+    IndexEntry {
+        ctime_sec: 0,
+        ctime_nsec: 0,
+        mtime_sec: 0,
+        mtime_nsec: 0,
+        dev: 0,
+        ino: 0,
+        mode,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        oid,
+        flags: ((stage & 3) << 12) | (path.len().min(0x0fff) as u16),
+        flags_extended: None,
+        path: path.to_owned(),
+    }
 }
 
 fn worktree_differs(

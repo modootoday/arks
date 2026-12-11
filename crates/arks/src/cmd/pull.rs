@@ -213,9 +213,13 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         || cfg.get("pull.rebase").is_some()
         || cfg.get("pull.ff").is_some();
 
+    // `--autostash`, else `rebase.autoStash`, for the rebase path.
+    let rebase_autostash = p
+        .flag("autostash")
+        .unwrap_or_else(|| cfg.get_bool("rebase.autostash").unwrap_or(false));
     if rebase {
         // git-pull --rebase refuses a dirty tree before fetching.
-        refuse_dirty_for_rebase(&repo, p.on("autostash"))?;
+        refuse_dirty_for_rebase(&repo, rebase_autostash)?;
     }
 
     // Fetch.
@@ -267,8 +271,22 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
             );
             return Ok(());
         }
+        // Local changes are stashed around the rebase and merged back
+        // afterwards (#1001). When the rebase stops, the entry stays in the
+        // stash list.
+        let stashed =
+            rebase_autostash && worktree_dirty(&repo)? && crate::cmd::stash::autostash_push()?;
         drop(repo);
-        return crate::cmd::replay::rebase_onto(&onto.to_hex());
+        let res = crate::cmd::replay::rebase_onto(&onto.to_hex());
+        if stashed {
+            match &res {
+                Ok(()) => crate::cmd::stash::autostash_pop()?,
+                Err(_) => eprintln!(
+                    "The rebase did not finish; your local changes are kept in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
+                ),
+            }
+        }
+        return res;
     }
 
     // Divergent history needs an explicit choice (git >= 2.33 default).
