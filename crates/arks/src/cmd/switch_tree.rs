@@ -134,6 +134,7 @@ pub(crate) fn two_way_switch(
     let mut conflicts = Vec::new();
     let mut untracked = Vec::new();
     let mut updates: Vec<(String, Option<TreeFile>)> = Vec::with_capacity(pairs.len());
+    let mut gitlinks: Vec<(String, Option<TreeFile>)> = Vec::new();
     let mut index_matches_to = index_matched_from;
 
     for pair in &pairs {
@@ -159,6 +160,22 @@ pub(crate) fn two_way_switch(
             (Some(e), Some(f)) => e.oid == f.oid && e.mode == f.mode,
             _ => false,
         };
+        // Gitlinks: only the index entry moves. The submodule's own work
+        // tree is left to `submodule update`, as in Git, so it is neither
+        // read for local changes nor rewritten.
+        let other_than_gitlink = |f: Option<TreeFile>| f.is_some_and(|f| f.mode != 0o160000);
+        if !other_than_gitlink(hv) && !other_than_gitlink(tv) {
+            if index_matches(tv) {
+                continue;
+            }
+            if !index_matches(hv) {
+                index_matches_to = false;
+                conflicts.push(p.to_owned());
+                continue;
+            }
+            gitlinks.push((p.to_owned(), tv));
+            continue;
+        }
         if !index_matches(hv) {
             if index_matches(tv) && worktree_clean(repo, work, &eol_cfg, p, iv)? {
                 continue; // index already holds the target content
@@ -315,6 +332,49 @@ pub(crate) fn two_way_switch(
             replaced_existing = true;
         } else {
             inserts.push(new_entry);
+        }
+    }
+    for (p, tv) in gitlinks {
+        let abs = work.join(&p);
+        match tv {
+            None => {
+                // Only an empty directory goes away; a populated submodule
+                // stays on disk, as in Git.
+                if fs::remove_dir(&abs).is_ok() {
+                    remove_empty_parents(work, &abs);
+                }
+                removals.insert(p);
+            }
+            Some(f) => {
+                if fs::symlink_metadata(&abs).is_err() {
+                    ensure_safe_parent_dir(work, &p)?;
+                    fs::create_dir_all(&abs)?;
+                }
+                let entry = IndexEntry {
+                    ctime_sec: 0,
+                    ctime_nsec: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    dev: 0,
+                    ino: 0,
+                    mode: 0o160000,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                    oid: f.oid,
+                    flags: (p.len().min(0x0fff)) as u16,
+                    flags_extended: None,
+                    path: p.clone(),
+                };
+                if let Ok(pos) = index
+                    .entries
+                    .binary_search_by(|e| e.path.as_bytes().cmp(p.as_bytes()))
+                {
+                    index.entries[pos] = entry;
+                } else {
+                    inserts.push(entry);
+                }
+            }
         }
     }
     let _ = replaced_existing;

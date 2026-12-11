@@ -864,14 +864,17 @@ pub(crate) fn print_merge_diffstat(
         if x == y {
             continue;
         }
-        let xp = match x {
-            Some(f) => Some(repo.get_object(&f.oid)?.payload),
-            None => None,
+        // A gitlink is shown as git-diff shows it: one line naming the
+        // submodule commit, which this object store does not hold.
+        let payload = |f: &crate::cmd::switch_tree::TreeFile| -> CliResult<Vec<u8>> {
+            if f.mode == 0o160000 {
+                Ok(format!("Subproject commit {}\n", f.oid.to_hex()).into_bytes())
+            } else {
+                Ok(repo.get_object(&f.oid)?.payload)
+            }
         };
-        let yp = match y {
-            Some(f) => Some(repo.get_object(&f.oid)?.payload),
-            None => None,
-        };
+        let xp = x.map(payload).transpose()?;
+        let yp = y.map(payload).transpose()?;
         rows.push(StatRow {
             path: k.clone(),
             change: stat_change(xp.as_deref(), yp.as_deref()),
