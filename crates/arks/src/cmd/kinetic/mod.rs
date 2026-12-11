@@ -14,6 +14,7 @@ pub mod conflict;
 pub mod converge;
 pub mod draft;
 pub mod fabric;
+pub mod git_verb_journal;
 pub mod history;
 pub mod lane;
 pub mod lane_rev;

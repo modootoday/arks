@@ -3,7 +3,7 @@ id: sot:root/arks-v2-nextgen-kinetic-architecture
 title: arks v2.0 Next-Generation Kinetic Architecture (Design SoT)
 status: active
 created: 2026-11-29T15:30:00Z
-updated: 2026-12-01T05:55:00Z
+updated: 2026-12-11T02:00:00Z
 tags: [sot, v2, kinetic, verified, clean-room, dual-plane, algebraic-conflicts, mvcc, journal, revset, vfs, stacked-pr, commit-fabric, multi-agent, zero-coercion, interop]
 verify: manual
 rel:
@@ -433,6 +433,10 @@ When security-regulated environments that mandate stock `git` coexist with exter
 1. **Zero wire leakage:** `refs/arks/*` (`refs/arks/keep/*`, `refs/arks/fabric/*`) MUST NOT be advertised by `arks serve` (Smart HTTP v1/v2, SSH, `arks daemon`, dumb HTTP) and MUST NOT be pushed by `arks push --mirror`. `arks serve` `receive-pack` MUST reject external writes/deletes under `refs/arks/*`. `arks kinetic enable` sets `transfer.hideRefs = refs/arks/`, `log.excludeDecoration = refs/arks/`, `notes.rewriteRef = refs/notes/arks/*`, `notes.rewrite.amend = true`, and `notes.rewrite.rebase = true` in repo-local `.git/config`.
 2. **Commit-backed GC reachability & pruning:** Conflict input trees MUST NOT be pinned as raw tree OIDs directly under `refs/arks/keep/*` (use commit-backed GC pin objects so every Git ref targets a valid commit). Every Kinetic rewrite (`stack sync`, `ui rebase`, `swarm integrate`, `resolve_and_propagate`, predecessor commits) MUST remain GC-reachable until pruned by `arks maintenance gc-journal` (alias `arks kinetic gc-journal`), which respects active leases and `arks.journal.retain`, creates an immutable checkpoint op (never mutating existing `ops/<id>.json`), and prunes unreachable `ops/`, `views/`, `meta/`, `conflicts/`, and obsolete `refs/arks/keep/*`.
 3. **Safe undo:** `arks undo` / `op restore` / `op revert` MUST verify commit object existence before moving Git refs (never writing dangling refs) and MUST delete branches/tags created after the restored operation.
+   - **Named undo (#976):** `arks undo` MUST list each operation it reversed (`undone: <op> <description>`; `undone` with `--json`).
+   - **External Git changes (#976):** an operation that records ref changes made with Git outside arks (`external git import`) MUST NOT be reversed by `arks undo` unless `--include-external` is passed; the refusal names the operation and changes nothing. Ref changes made by a Git-shaped verb under the `arks` personality (`arks commit`, `arks merge`, `arks reset`, ...) in a Kinetic repository are recorded as an operation of that verb (`arks <verb> (N ref change(s))`) when the verb succeeds, after changes that were already pending have been imported as external, so `arks commit` followed by `arks undo` needs no flag. Verbs run under the `git` personality stay external.
+   - **Workspaces (#977):** `arks undo` restores the journal view only; it does not delete or recreate workspace directories. When an undone operation is `ws spawn` and the workspace still exists, or `ws remove` and it does not, `arks undo` MUST say so and name `arks ws remove <id>` / `arks ws spawn <id>` (`notes` with `--json`).
+   - `swarm integrate` MUST describe its rollback as `arks undo` while the integrate is the latest operation.
 
 ### 14.4 Worktree ↔ Workspace Unification (`BS-4`)
 
