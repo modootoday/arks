@@ -11,14 +11,16 @@ use crate::cmd::kinetic::{
 };
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
+use arks_hash::ObjectFormat;
 use arks_kinetic::{
     DirstateV2, InMemoryWorkspace, KineticStore, SparseProfile, WorkspaceRecord, WorkspaceTier,
     WorkspaceView, list_workspace_records, load_workspace_record, materialize_sparse_cone,
     remove_workspace_record, save_workspace_record, spawn_in_memory_workspace,
 };
 use arks_object::TreeMode;
-use arks_oid::Oid;
+use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -34,8 +36,8 @@ a stock-Git linked worktree (`colocated: true`, visible in `git worktree list`).
 
 Subcommands:
   spawn     <id> [--colocate] [--in-memory|--cow|--vfs|--physical] [--from <rev>] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--recurse-submodules] [--submodules <none|init|share>] [--json]
-  exec      <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]
-  list      [--json]
+  exec      <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg> [--allow-empty-message] [--no-verify|-n]] [--json]
+  list     [--json]
   remove    <id> [--keep-files] [--force|-f] [--json] (alias: rm)
   scan      <id> [--dirty <dir1,dir2>] [--json]
   mount     <id> <mountpoint> [--backend auto|fuse|nfs] [--probe-only] [--json]
@@ -75,8 +77,9 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
         "exec" => {
             if wants_help_flag(rest) {
                 println!(
-                    "Usage: arks workspace exec <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg>] [--json]\n\n\
-                     Read, write, diff, or commit files inside a spawned workspace."
+                    "Usage: arks workspace exec <id> [--read <p> | --write <p> --content <s> | --delete <p> | --diff | --commit -m <msg> [--allow-empty-message] [--no-verify|-n]] [--json]\n\n\
+                     Read, write, diff, or commit files inside a spawned workspace.\n\
+                     `--commit` runs the `pre-commit`, `prepare-commit-msg`, `commit-msg`, and `post-commit` hooks as `arks lane commit` does (`--no-verify` skips them) and refuses an empty `-m` message unless `--allow-empty-message` is given."
                 );
                 return Ok(());
             }
@@ -623,11 +626,22 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
     let mut show_diff = false;
     let mut do_commit = false;
     let mut commit_msg = String::from("ws: workspace commit\n");
+    let mut empty_msg = false;
+    let mut allow_empty_message = false;
+    let mut no_verify = false;
     let mut json_out = false;
 
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
+            "--allow-empty-message" => {
+                allow_empty_message = true;
+                i += 1;
+            }
+            "--no-verify" | "-n" => {
+                no_verify = true;
+                i += 1;
+            }
             "--read" if i + 1 < rest.len() => {
                 read_path = Some(rest[i + 1].clone());
                 i += 2;
@@ -653,7 +667,13 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
                 i += 1;
             }
             "-m" | "--message" if i + 1 < rest.len() => {
-                commit_msg = format!("{}\n", rest[i + 1].trim_end_matches('\n'));
+                let given = rest[i + 1].trim_end_matches(['\r', '\n']);
+                empty_msg = given.trim().is_empty();
+                commit_msg = if empty_msg {
+                    String::new()
+                } else {
+                    format!("{given}\n")
+                };
                 i += 2;
             }
             "--json" => {
@@ -668,6 +688,14 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
         }
     }
 
+    // An empty `-m` message is refused before anything is changed, as `git commit`
+    // and `arks lane commit` refuse it (#989).
+    if do_commit && empty_msg && !allow_empty_message {
+        return Err(CliError::Msg(
+            "Aborting commit due to empty commit message.".into(),
+        ));
+    }
+
     if write_path.is_some() || delete_path.is_some() || do_commit {
         colocated::reject_at_op_on_mutation("workspace exec")?;
     }
@@ -676,6 +704,21 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let mut rec = load_workspace_record(repo.common_dir(), &ws_id)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    // `--commit` is a commit boundary: hooks run as they do for `arks lane commit` (#989).
+    let skip_hooks = if do_commit {
+        let hooks_disabled = !crate::cmd::hooks::hooks_enabled_in_config(&repo);
+        if let Ok(wt) = work_tree(&repo) {
+            crate::cmd::policy::enforce_require_hooks_runtime(
+                &wt,
+                "workspace exec --commit",
+                hooks_disabled,
+            )?;
+        }
+        no_verify || hooks_disabled
+    } else {
+        true
+    };
 
     let mut mem = match rec.in_memory.take() {
         Some(m) => m,
@@ -766,6 +809,15 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
     }
 
     if do_commit {
+        if !skip_hooks
+            && let Err(hook_err) = run_ws_commit_hooks(&mut repo, &ws_id, &mem, &mut commit_msg)
+        {
+            // No commit is written; the pending changes stay for a later commit.
+            rec.in_memory = Some(mem);
+            save_workspace_record(repo.common_dir(), &rec)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            return Err(hook_err);
+        }
         let sig = default_signature(&repo);
         let actor = default_actor();
         let (new_oid, env) = mem
@@ -813,6 +865,14 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
         rec.current_commit_oid = new_oid.to_hex();
         rec.in_memory = Some(mem);
         save_workspace_record(repo.common_dir(), &rec).map_err(|e| CliError::Msg(e.to_string()))?;
+        if !skip_hooks {
+            let hook_repo = ws_commit_hook_repo(&repo, &ws_id);
+            crate::cmd::hooks::run_post_commit_hook_best_effort(
+                hook_repo.as_ref().unwrap_or(&repo),
+                false,
+                &[("ARKS_WORKSPACE", OsStr::new(ws_id.as_str()))],
+            );
+        }
         if json_out {
             println!(
                 "{}",
@@ -839,6 +899,67 @@ fn cmd_ws_exec(args: &[String]) -> CliResult<()> {
         println!("Updated workspace `{ws_id}`");
     }
     Ok(())
+}
+
+/// The repository view hooks of a workspace commit run in: the workspace's linked
+/// worktree when it has one and it belongs to this repository, otherwise `None`
+/// (the caller then uses the repository the command runs in).
+fn ws_commit_hook_repo(repo: &Repository, ws_id: &str) -> Option<Repository> {
+    let info = colocated::linked_worktree_info_for_workspace(repo, ws_id)?;
+    let linked = Repository::discover(&info.worktree_path).ok()?;
+    let same_repo =
+        fs::canonicalize(linked.common_dir()).ok()? == fs::canonicalize(repo.common_dir()).ok()?;
+    same_repo.then_some(linked)
+}
+
+/// Run `pre-commit`, `prepare-commit-msg` and `commit-msg` for `arks ws exec --commit`
+/// through the shared hook runner (`crate::cmd::hooks`), as `arks lane commit` does (#989).
+/// `GIT_INDEX_FILE` names a temporary index holding the tree about to be committed;
+/// `message` takes the edits the message hooks make.
+///
+/// Cite: <https://git-scm.com/docs/githooks>.
+fn run_ws_commit_hooks(
+    repo: &mut Repository,
+    ws_id: &str,
+    mem: &InMemoryWorkspace,
+    message: &mut String,
+) -> CliResult<()> {
+    let format = repo.object_format();
+    let oid_kind = match format {
+        ObjectFormat::Sha1 => OidKind::Sha1,
+        ObjectFormat::Sha256 => OidKind::Sha256,
+    };
+    let base_tree = Oid::from_hex(&mem.base_tree_oid)?;
+    let tree_oid =
+        arks_kinetic::apply_overlay_to_tree(repo, format, oid_kind, base_tree, &mem.overlay)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+
+    let linked = ws_commit_hook_repo(repo, ws_id);
+    let hook_repo: &Repository = linked.as_ref().unwrap_or(repo);
+    let hook_wt = work_tree(hook_repo).ok();
+    let temp_idx =
+        crate::cmd::hooks::build_temp_index_for_tree(hook_repo, hook_wt.as_deref(), &tree_oid)?;
+    let envs: Vec<(&str, OsString)> = vec![
+        (
+            "GIT_INDEX_FILE",
+            OsString::from(crate::cmd::hooks::shell_path_arg(temp_idx.path())),
+        ),
+        ("ARKS_WORKSPACE", OsString::from(ws_id)),
+    ];
+    let env_refs: Vec<(&str, &OsStr)> = envs.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+
+    crate::cmd::hooks::run_sync_hook_with_env(
+        hook_repo,
+        false,
+        "pre-commit",
+        &[],
+        None,
+        &env_refs,
+    )?;
+    crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
+        hook_repo, false, message, "message", None, &env_refs,
+    )?;
+    crate::cmd::hooks::run_commit_msg_hook_with_env(hook_repo, false, message, &env_refs)
 }
 
 /// Whether a record without a live linked worktree was materialized on disk and its
