@@ -1195,7 +1195,13 @@ fn issue_786_draft_policy_swarm_reattach_head_abandon_drafts_and_visibility() {
         "--no-attach-head must keep HEAD detached"
     );
 
-    assert_ok(&run_arks(&root, &["switch", "main"], &[]), "switch main");
+    // After the undo above the lanes stay applied (#991), so the working tree holds
+    // their content over the detached `HEAD`; it equals `main`, which now contains
+    // both lanes. `switch` reads applied lane content as local changes, hence `-f`.
+    assert_ok(
+        &run_arks(&root, &["switch", "-f", "main"], &[]),
+        "switch -f main",
+    );
     fs::write(
         root.join(".arks/policy.toml"),
         "[kinetic]\ndraft_in_main_checkout = \"warn\"\n\n[trunk]\nattach_head = false\n",

@@ -883,6 +883,67 @@ fn materialize_subtree_to_worktree(
     Ok(())
 }
 
+/// Paths whose working-tree content would be lost by moving the working tree
+/// from `prev_tree` to `target_tree`: the two trees differ there and the file
+/// on disk matches neither.
+pub fn worktree_paths_blocking_tree_change(
+    repo: &Repository,
+    prev_tree: Oid,
+    target_tree: Oid,
+) -> CliResult<Vec<String>> {
+    let Ok(wt) = work_tree(repo) else {
+        return Ok(Vec::new());
+    };
+    if !wt.is_dir() || prev_tree == target_tree {
+        return Ok(Vec::new());
+    }
+    let oid_kind = repo.oid_kind();
+    let prev = flatten_tree_local(repo, oid_kind, prev_tree)?;
+    let target = flatten_tree_local(repo, oid_kind, target_tree)?;
+    let matches = |rel: &str, mode: TreeMode, oid: &Oid| -> CliResult<bool> {
+        if mode == TreeMode::Gitlink {
+            return Ok(true);
+        }
+        let payload = repo.get_object(oid)?.payload;
+        Ok(on_disk_entry_matches(&wt.join(rel), mode, &payload))
+    };
+    let mut blocking = Vec::new();
+    let paths: BTreeSet<&String> = prev.keys().chain(target.keys()).collect();
+    for rel in paths {
+        let (p, t) = (prev.get(rel), target.get(rel));
+        if p == t {
+            continue;
+        }
+        let on_disk = fs::symlink_metadata(wt.join(rel)).is_ok();
+        let same_as = |entry: Option<&(TreeMode, Oid)>| -> CliResult<bool> {
+            match entry {
+                Some((mode, oid)) => Ok(on_disk && matches(rel, *mode, oid)?),
+                None => Ok(!on_disk),
+            }
+        };
+        if !same_as(p)? && !same_as(t)? {
+            blocking.push(rel.clone());
+        }
+    }
+    Ok(blocking)
+}
+
+/// Write only the difference between `prev_tree` and `target_tree` into the
+/// working tree; every other path is left as it is.
+pub fn materialize_tree_difference(
+    repo: &Repository,
+    prev_tree: Oid,
+    target_tree: Oid,
+) -> CliResult<()> {
+    let Ok(wt) = work_tree(repo) else {
+        return Ok(());
+    };
+    if !wt.is_dir() {
+        return Ok(());
+    }
+    diff_and_materialize_trees(repo, repo.oid_kind(), &wt, prev_tree, target_tree, "")
+}
+
 fn diff_and_materialize_trees(
     repo: &Repository,
     oid_kind: OidKind,
