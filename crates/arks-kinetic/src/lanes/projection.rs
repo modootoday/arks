@@ -712,7 +712,7 @@ pub(crate) fn compute_unassigned_changes(
     UnassignedChanges { files, hunks }
 }
 
-fn put_wt_entry_into_flat(
+pub(crate) fn put_wt_entry_into_flat(
     repo: &mut Repository,
     format: ObjectFormat,
     flat: &mut BTreeMap<String, (TreeMode, Oid)>,
@@ -1182,6 +1182,20 @@ pub(crate) fn sync_index_to_tree(
         }
     }
 
+    // Paths a lane applied with conflicts holds as unmerged entries (#982).
+    let conflict_stages = crate::lanes::apply_conflict::recorded_conflict_stages(repo)?;
+    // Unmerged-only paths of the current index: no stage-0 entry, not staging.
+    let unmerged_only: std::collections::HashSet<&str> = existing_index
+        .as_ref()
+        .map(|idx| {
+            idx.entries
+                .iter()
+                .filter(|e| e.stage() != 0 && !existing_by_path.contains_key(e.path.as_str()))
+                .map(|e| e.path.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let keep_staging = existing_index.is_some()
         && repo
             .head_oid()
@@ -1194,15 +1208,25 @@ pub(crate) fn sync_index_to_tree(
         staged_new.extend(
             idx.entries
                 .iter()
-                .filter(|e| e.stage() == 0 && !flat.contains_key(e.path.as_str()))
+                .filter(|e| {
+                    e.stage() == 0
+                        && !flat.contains_key(e.path.as_str())
+                        && !conflict_stages.contains_key(e.path.as_str())
+                })
                 .cloned(),
         );
     }
 
     for (rel, (mode, oid)) in flat {
         let mode_u32 = tree_mode_u32(mode);
+        if conflict_stages.contains_key(rel.as_str()) {
+            continue;
+        }
         if keep_staging {
             match existing_by_path.get(rel.as_str()) {
+                // A path left unmerged by a finished or aborted lane conflict
+                // goes back to the target entry.
+                None if unmerged_only.contains(rel.as_str()) => {}
                 // Staged deletion: the path stays out of the index.
                 None => continue,
                 // Staged content: keep the user's entry as it is.
@@ -1264,6 +1288,26 @@ pub(crate) fn sync_index_to_tree(
     }
 
     entries.append(&mut staged_new);
+    for (rel, stages) in &conflict_stages {
+        for (stage, mode, oid) in stages {
+            entries.push(IndexEntry {
+                ctime_sec: 0,
+                ctime_nsec: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                dev: 0,
+                ino: 0,
+                mode: tree_mode_u32(*mode),
+                uid: 0,
+                gid: 0,
+                size: 0,
+                oid: *oid,
+                flags: (rel.len().min(0x0fff)) as u16 | (stage << 12),
+                flags_extended: None,
+                path: rel.clone(),
+            });
+        }
+    }
     sort_entries(&mut entries);
     let version = if entries
         .iter()
