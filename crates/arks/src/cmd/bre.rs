@@ -37,6 +37,8 @@ pub struct Bre {
     root: Node,
     groups: usize,
     icase: bool,
+    /// Newline-sensitive matching (POSIX `REG_NEWLINE`); see [`Bre::whole_buffer`].
+    newline: bool,
 }
 
 fn class_ranges(name: &str) -> Vec<(u8, u8)> {
@@ -339,6 +341,8 @@ type Caps = Vec<Option<(usize, usize)>>;
 struct Matcher<'h> {
     hay: &'h [u8],
     steps: usize,
+    /// Newline-sensitive: `.` stops at a newline, anchors match at lines.
+    nl: bool,
 }
 
 /// Exhaustive (longest-match) searches give up after this many steps and
@@ -357,14 +361,16 @@ impl Matcher<'_> {
         let hay = self.hay;
         match n {
             Node::Lit(c) => pos < hay.len() && hay[pos] == *c && k(self, pos + 1, caps),
-            Node::Any => pos < hay.len() && hay[pos] != b'\n' && k(self, pos + 1, caps),
+            Node::Any => {
+                pos < hay.len() && (!self.nl || hay[pos] != b'\n') && k(self, pos + 1, caps)
+            }
             Node::Set(r, neg) => {
                 pos < hay.len()
                     && r.iter().any(|(lo, hi)| (*lo..=*hi).contains(&hay[pos])) != *neg
                     && k(self, pos + 1, caps)
             }
-            Node::Bol => (pos == 0 || hay[pos - 1] == b'\n') && k(self, pos, caps),
-            Node::Eol => (pos == hay.len() || hay[pos] == b'\n') && k(self, pos, caps),
+            Node::Bol => (pos == 0 || (self.nl && hay[pos - 1] == b'\n')) && k(self, pos, caps),
+            Node::Eol => (pos == hay.len() || (self.nl && hay[pos] == b'\n')) && k(self, pos, caps),
             Node::WordBoundary(want) => {
                 let before = pos > 0 && is_word(hay[pos - 1]);
                 let after = pos < hay.len() && is_word(hay[pos]);
@@ -483,7 +489,16 @@ impl Bre {
             root,
             groups: p.groups,
             icase,
+            newline: true,
         }
+    }
+
+    /// Match the haystack as one buffer (POSIX `regcomp` without
+    /// `REG_NEWLINE`): `.` also matches a newline and `^` / `$` anchor only
+    /// the start and end of the haystack.
+    pub fn whole_buffer(mut self) -> Self {
+        self.newline = false;
+        self
     }
 
     fn folded<'a>(&self, hay: &'a [u8], buf: &'a mut Vec<u8>) -> &'a [u8] {
@@ -499,7 +514,11 @@ impl Bre {
     pub fn is_match(&self, hay: &[u8]) -> bool {
         let mut buf = Vec::new();
         let hay = self.folded(hay, &mut buf);
-        let mut me = Matcher { hay, steps: 0 };
+        let mut me = Matcher {
+            hay,
+            steps: 0,
+            nl: self.newline,
+        };
         let mut caps: Caps = vec![None; self.groups + 1];
         (0..=hay.len()).any(|s| me.m(&self.root, s, &mut caps, &mut |_, _, _| true))
     }
@@ -508,7 +527,11 @@ impl Bre {
     pub fn find_from(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> {
         let mut buf = Vec::new();
         let hay = self.folded(hay, &mut buf);
-        let mut me = Matcher { hay, steps: 0 };
+        let mut me = Matcher {
+            hay,
+            steps: 0,
+            nl: self.newline,
+        };
         let mut caps: Caps = vec![None; self.groups + 1];
         for s in from..=hay.len() {
             let mut best: Option<usize> = None;
@@ -545,6 +568,19 @@ mod tests {
         assert!(!Bre::new("a+", false).is_match(b"aa"));
         assert!(Bre::new("*a", false).is_match(b"x*a"));
         assert!(Bre::new("a$b", false).is_match(b"a$b"));
+    }
+
+    #[test]
+    fn whole_buffer_ignores_line_structure() {
+        let hay = b"one\n\ntwo\n";
+        let ere = |p: &str| Bre::with_mode(p, false, true);
+        assert!(ere("^two").is_match(hay));
+        assert!(!ere("^two").whole_buffer().is_match(hay));
+        assert!(!ere("one$").whole_buffer().is_match(hay));
+        assert!(!ere("two$").whole_buffer().is_match(hay));
+        assert!(!ere("one..two").is_match(hay));
+        assert!(ere("one..two").whole_buffer().is_match(hay));
+        assert!(ere("^one").whole_buffer().is_match(hay));
     }
 
     #[test]

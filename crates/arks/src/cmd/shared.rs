@@ -48,8 +48,14 @@ pub(crate) fn is_ancestor_set(
 /// `<rev>@{u}` / `@{upstream}`, any chain of `~N`, `^N`, `^`, `^{<type>}`,
 /// `^{}` suffixes, `<rev>:<path>` (tree entry) and `:<path>` / `:<n>:<path>`
 /// (index entry). `~`/`^N` peel annotated tags to their commit first.
+/// `:/<text>`, `<rev>^{/<text>}` and `<refname>@{<date>}` are resolved by
+/// `cmd::rev_spellings`.
 /// Cite: <https://git-scm.com/docs/gitrevisions#_specifying_revisions>.
 pub(crate) fn resolve_rev(repo: &Repository, rev: &str) -> CliResult<Oid> {
+    if let Some(text) = rev.strip_prefix(":/").filter(|t| !t.is_empty()) {
+        return crate::cmd::rev_spellings::search_all_refs(repo, text)?
+            .ok_or_else(|| CliError::Msg(format!("unknown revision: {rev}")));
+    }
     if let Some(rest) = rev.strip_prefix(':') {
         return resolve_index_path(repo, rev, rest);
     }
@@ -68,6 +74,18 @@ pub(crate) fn resolve_rev(repo: &Repository, rev: &str) -> CliResult<Oid> {
     let mut oid = resolve_rev_base(repo, base)?;
     while !ops.is_empty() {
         let op = ops.as_bytes()[0];
+        if op == b'^' && ops[1..].starts_with("{/") {
+            let unknown = || CliError::Msg(format!("unknown revision: {rev}"));
+            let close = crate::cmd::rev_spellings::search_close(ops).ok_or_else(unknown)?;
+            let text = &ops[3..close];
+            ops = &ops[close + 1..];
+            oid = peel_to_kind(repo, &oid, ObjKind::Commit, rev)?;
+            if !text.is_empty() {
+                oid =
+                    crate::cmd::rev_spellings::search_from(repo, oid, text).ok_or_else(unknown)?;
+            }
+            continue;
+        }
         if op == b'^' && ops[1..].starts_with('{') {
             let close = ops
                 .find('}')
@@ -738,20 +756,12 @@ fn resolve_rev_base(repo: &Repository, rev: &str) -> CliResult<Oid> {
         let hex = text.split_whitespace().next().unwrap_or("");
         return Oid::from_hex(hex).map_err(|_| CliError::Msg("bad FETCH_HEAD".into()));
     }
-    // Try as ref name; also refs/heads/<name> and refs/remotes/<name>.
+    // `<refname>`: the name itself, then the gitrevisions lookup order below
+    // `refs/` (so `heads/side` and a remote's `HEAD` resolve).
     if let Ok(oid) = repo.refs().resolve(rev) {
         return Ok(oid);
     }
-    let as_heads = format!("refs/heads/{rev}");
-    if let Ok(oid) = repo.refs().resolve(&as_heads) {
-        return Ok(oid);
-    }
-    let as_remotes = format!("refs/remotes/{rev}");
-    if let Ok(oid) = repo.refs().resolve(&as_remotes) {
-        return Ok(oid);
-    }
-    let as_tags = format!("refs/tags/{rev}");
-    if let Ok(oid) = repo.refs().resolve(&as_tags) {
+    if let Some((_, oid)) = crate::cmd::rev_spellings::lookup_ref(repo, rev) {
         return Ok(oid);
     }
     if let Some(oid) = resolve_abbrev(repo, rev)? {
@@ -798,17 +808,32 @@ fn resolve_reflog_spec(repo: &Repository, rev: &str) -> CliResult<Option<Oid>> {
             "{rev}: not enough branch switches"
         )));
     }
-    let Ok(n) = inner.parse::<usize>() else {
+    let at_time = crate::cmd::rev_spellings::selector_time(inner);
+    let nth = inner.parse::<usize>().ok();
+    if at_time.is_none() && nth.is_none() {
         return Ok(None);
-    };
+    }
     let refname = match base {
         "" => match repo.head_target()? {
             RefTarget::Symbolic(s) => s,
             RefTarget::Direct(_) => "HEAD".to_string(),
         },
-        "HEAD" => "HEAD".to_string(),
+        "HEAD" | "@" => "HEAD".to_string(),
         b if b.starts_with("refs/") => b.to_string(),
         b => reflog_base_refname(repo, b),
+    };
+    if let Some(time) = at_time {
+        // `<refname>@{<date>}`; with no reflog the spelling names nothing.
+        let shown = match base {
+            "" => refname.strip_prefix("refs/heads/").unwrap_or("HEAD"),
+            b => b,
+        };
+        return Ok(crate::cmd::rev_spellings::reflog_value_at(
+            repo, &refname, shown, time,
+        ));
+    }
+    let Some(n) = nth else {
+        return Ok(None);
     };
     let entries = crate::reflog::read_entries(repo, &refname);
     if n < entries.len() {
@@ -833,11 +858,8 @@ fn resolve_reflog_spec(repo: &Repository, rev: &str) -> CliResult<Option<Oid>> {
 /// spelling for the error message.
 /// Cite: <https://git-scm.com/docs/gitrevisions> (`<refname>`).
 fn reflog_base_refname(repo: &Repository, base: &str) -> String {
-    ["refs/", "refs/tags/", "refs/heads/", "refs/remotes/"]
-        .iter()
-        .map(|prefix| format!("{prefix}{base}"))
-        .find(|name| repo.refs().resolve(name).is_ok())
-        .unwrap_or_else(|| format!("refs/heads/{base}"))
+    crate::cmd::rev_spellings::lookup_ref(repo, base)
+        .map_or_else(|| format!("refs/heads/{base}"), |(name, _)| name)
 }
 
 /// `<branch>@{upstream}` → `refs/remotes/<remote>/<merge-branch>` from

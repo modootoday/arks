@@ -3,7 +3,7 @@ id: sot:root/cli-surface
 title: CLI surface
 status: active
 created: 2026-11-08T08:21:48Z
-updated: 2026-11-19T23:00:00Z
+updated: 2026-12-11T00:00:00Z
 tags: [cli, porcelain, ux, arks, parity, git-cli, alias, drop-in, server, worktree, submodule, m15, m16, full-symmetric, complete-symmetry, credential, personality]
 verify: manual
 rel:
@@ -64,6 +64,19 @@ Primary command taxonomy: [git(1)](https://git-scm.com/docs/git) — porcelain v
 | **Flag / option parity** | For each claimed command, every option documented on that command’s man page for the pin is classified: **implement** or **N/A exclusion** (active M16). Historical M9/M15 **refuse** rows are frozen history only. Silent ignore of a documented option is forbidden |
 | **Version pin** | Parity is judged against the **in-image stock Git version** locked with the clean-room — not against the developer host’s `git`, and not against an unpinned “latest Git on the internet.” When the pin advances, a gap audit + plan amendment is required before claiming production still holds |
 | **Peer oracle** | Stock `git` in clean-room is the behavioral/on-disk oracle; arks remains the system under test ([[adr:root/20261108083507]]) |
+
+### Revision spellings (gitrevisions)
+
+Primary: [gitrevisions(7)](https://git-scm.com/docs/gitrevisions) §Specifying revisions. Every verb that takes a revision resolves it through one shared resolver, so the spellings below mean the same object in `rev-parse`, `show`, `log`, and `diff` as in stock Git (#973):
+
+| Spelling | Normative meaning |
+|----------|-------------------|
+| `<refname>` | First match of `$GIT_DIR/<refname>`, `refs/<refname>`, `refs/tags/<refname>`, `refs/heads/<refname>`, `refs/remotes/<refname>`, `refs/remotes/<refname>/HEAD`; so `heads/side` names `refs/heads/side` and `origin` names `refs/remotes/origin/HEAD`. The `warning: refname '<name>' is ambiguous.` diagnostic is not yet emitted. |
+| `:/<text>` | Youngest commit (by committer date) reachable from any ref, including `HEAD`, whose message matches the regular expression `<text>`. `:/!-<text>` selects a commit that does not match; `:/!!<text>` matches a literal leading `!`; any other `:/!<char>` is reserved and resolves to nothing. The text runs to the end of the argument. |
+| `<rev>^{/<text>}` | The same search restricted to commits reachable from `<rev>`. `<rev>^{/}` (empty text) matches `<rev>` itself as a commit, as the peer oracle does. |
+| `<refname>@{<date>}`, `@{<date>}` | Value recorded in the reflog of `<refname>` (current branch when omitted) at that time: the newest entry not later than `<date>`. When the reflog starts later, resolve to the oldest recorded value, print `warning: log for '<refname>' only goes back to <RFC 2822 date>` on stderr and exit 0. A selector of at least 100000000 is a Unix timestamp, not an entry index. |
+
+Dialect and date limits (do not claim beyond them): the `<text>` pattern is matched by the in-engine POSIX extended matcher against the whole message, where `.` matches a newline and `^` / `$` anchor only the start and end of the message — the behaviour observed from the pinned-Git oracle, which is authoritative where the manual page is silent; commit `encoding` headers are not re-coded before matching, and an unparsable pattern is not diagnosed. `<date>` accepts the same date forms as `--since` (`now`, `yesterday`, `<n> <unit> ago` and dotted forms, ISO 8601 date or date-time with optional zone, Unix timestamp); a date without a zone is read as UTC, where stock Git uses the local zone.
 
 ### Alias drop-in (`git` → `arks`) — normative
 
