@@ -577,15 +577,17 @@ fn diff_text(
     };
     let new = crate::cmd::shared::tree_blob_map(repo, oid)?;
     let changes = changes_between(&old, &new, None);
+    // format-patch writes binary contents unless `--no-binary` is given
+    // (<https://git-scm.com/docs/git-format-patch>), so `git am` can apply.
     let fmt = DiffFormat {
         stat,
         patch,
+        binary: !no_binary,
         ..Default::default()
     };
     let mut buf = Vec::new();
     render(&mut buf, repo, &fmt, &changes)?;
     let mut text = String::from_utf8_lossy(&buf).to_string();
-    let _ = no_binary;
     if stat {
         // `--summary` lines follow the stat in a mail.
         let before = match c.parents.first() {

@@ -154,6 +154,8 @@ Main local branching / worktree / diff / integrate foundations from git(1) main 
 
 History-editing and patch workflows from git(1). **Frozen** implement/refuse/exclude checklist: [[plan:root/20261108183811]] (M8); matrix `verify/matrices/matrix-m008-clean-room-porcelain-pb.md`. Implement (claimed subset): `rebase` (non-interactive), `cherry-pick`, `revert`, `bisect` (start/bad/good/reset), `am`, `format-patch`, `bundle`, `pull --rebase`. **Refuse** to Pc (omit from help): `range-diff`, `notes`, `filter-branch`, interactive rebase. Conflicted applies refuse non-zero (no 3-way merge engine in M8).
 
+**`format-patch` binary files.** The patch `format-patch` writes for a binary file carries the full (unabbreviated) blob ids on its `index` line and a `GIT binary patch` section, as `diff --binary` does, so that the patch applies with `git am` / `git apply`; `--no-binary` writes the `Binary files ... differ` line instead. Primary: <https://git-scm.com/docs/git-format-patch> (`--no-binary`, the option that turns the binary contents off), <https://git-scm.com/docs/git-diff> (`--binary`, `--full-index`). Partial: each side is written as a `literal`; stock Git may choose a smaller `delta` for a modified file (both forms apply).
+
 #### Wave Pc — Porcelain parity C + inventory closure (milestone M9) — **production**
 
 1. Close remaining main-porcelain and required ancillary/plumbing inventory rows against the pin (including sparse-checkout / maintenance / archive / backfill / etc. **unless** moved to exclusions by SoT amendment). **Post-M9 residual:** `worktree` + `submodule` claimed implement matrix in [[plan:root/20261109022956]] (does not reopen the M9 exit bar).
