@@ -848,10 +848,17 @@ fn stage_blob_entry(
         // honoring has_cr_in_index unless `--renormalize` cleared `existing_oid`.
         let norm = eol_cfg.normalize_checkin_eol_for_entry(repo, work, rel, existing_oid, &payload);
         // `core.safecrlf=true`: an irreversible conversion is refused.
-        if let Some(why) =
+        if let Some((mode, from, to)) =
             eol_cfg.safecrlf_violation(work, repo.common_dir(), rel, &payload, norm.as_ref())
         {
-            return Err(CliError::fatal(why));
+            if mode == crate::cmd::attr::SafeCrlf::Fail {
+                return Err(CliError::fatal(format!(
+                    "{from} would be replaced by {to} in {rel}"
+                )));
+            }
+            eprintln!(
+                "warning: in the working copy of '{rel}', {from} will be replaced by {to} the next time Git touches it"
+            );
         }
         if let std::borrow::Cow::Owned(norm) = norm {
             payload = norm;
