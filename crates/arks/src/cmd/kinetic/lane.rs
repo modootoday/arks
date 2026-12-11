@@ -246,8 +246,67 @@ fn hook_index_oids(
         .collect()
 }
 
-/// Auto-attribute unassigned working-tree edits to `ARKS_LANE` and/or active
-/// lane-bound intent leases when Kinetic virtual lanes exist.
+/// Every stage-0 path of the hook index at `index_path`.
+fn hook_index_paths(repo: &Repository, index_path: &Path) -> BTreeSet<String> {
+    let Ok(index) = arks_index::Index::read_path(index_path, repo.oid_kind()) else {
+        return Default::default();
+    };
+    index
+        .entries
+        .iter()
+        .filter(|e| e.stage() == 0)
+        .map(|e| e.path.clone())
+        .collect()
+}
+
+/// Give `lane_name` the new files a `pre-commit` hook created and staged (#954).
+///
+/// `added` are the paths the hook index gained. A path that is gone from the working
+/// tree again is skipped. A path the lane cannot take fails the commit, naming it.
+fn adopt_hook_staged_new_files(
+    repo: &mut Repository,
+    kstore: &arks_kinetic::KineticStore,
+    wt: &Path,
+    lane_name: &str,
+    added: &[String],
+    actor: &str,
+    ws_id: &str,
+) -> CliResult<Vec<String>> {
+    let mut adopted = Vec::new();
+    for path in added {
+        if !wt.join(path).is_file() {
+            continue;
+        }
+        let refuse = |why: String| {
+            CliError::Msg(format!(
+                "pre-commit hook staged new file `{path}`, which lane `{lane_name}` cannot commit: {why}"
+            ))
+        };
+        if let Some(owner) = list_lanes(repo.common_dir())
+            .map_err(|e| CliError::Msg(e.to_string()))?
+            .into_iter()
+            .find(|l| l.name != lane_name && l.is_applied_in(ws_id) && l.owned_files.contains(path))
+        {
+            return Err(refuse(format!("lane `{}` owns it", owner.name)));
+        }
+        enforce_lane_lease_fencing(repo, wt, lane_name, std::slice::from_ref(path))
+            .map_err(|e| refuse(e.to_string()))?;
+        arks_kinetic::assign_file_with_converter(
+            repo,
+            kstore,
+            wt,
+            lane_name,
+            path,
+            actor,
+            ws_id,
+            Some(&lane_checkin_converter),
+        )
+        .map_err(|e| refuse(e.to_string()))?;
+        adopted.push(path.clone());
+    }
+    Ok(adopted)
+}
+
 fn lane_checkin_converter(
     repo: &Repository,
     work_tree: &Path,
@@ -1377,6 +1436,12 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         } else {
             Default::default()
         };
+        let track_new_files = !skip_hooks && !amend_msg_only;
+        let index_paths_before = if track_new_files {
+            hook_index_paths(&repo, temp_idx.path())
+        } else {
+            Default::default()
+        };
         let hunks_before = if track_restage {
             arks_kinetic::working_tree_hunk_hashes(
                 &mut repo,
@@ -1417,6 +1482,15 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
                 )
                 .map_err(|e| CliError::Msg(e.to_string()))?;
             }
+        }
+        if track_new_files {
+            let added: Vec<String> = hook_index_paths(&repo, temp_idx.path())
+                .difference(&index_paths_before)
+                .cloned()
+                .collect();
+            adopt_hook_staged_new_files(
+                &mut repo, &kstore, &wt, &lane_name, &added, &actor, &ws_id,
+            )?;
         }
         let (prep_source, prep_sha) = if can_amend_head {
             ("commit", Some(old_head_oid.to_hex()))
