@@ -255,14 +255,14 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
         if unfiltered {
             select_all_tracked = true;
-            if !update {
-                let mut prev_unmerged = "";
-                for e in &index.entries {
-                    if e.stage() != 0 && e.path != prev_unmerged {
-                        prev_unmerged = &e.path;
-                        if stage0_exact(&index.entries, &e.path).is_none() {
-                            new_paths.push(e.path.clone());
-                        }
+            // Unmerged paths have no stage-0 entry; `-u` resolves them from the
+            // working tree like `-A` does (git-add(1) `-u`; #1003).
+            let mut prev_unmerged = "";
+            for e in &index.entries {
+                if e.stage() != 0 && e.path != prev_unmerged {
+                    prev_unmerged = &e.path;
+                    if stage0_exact(&index.entries, &e.path).is_none() {
+                        new_paths.push(e.path.clone());
                     }
                 }
             }
@@ -273,7 +273,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 }
                 if e.stage() == 0 {
                     tracked_idxs.push(idx);
-                } else if !update && stage0_exact(&index.entries, &e.path).is_none() {
+                } else if stage0_exact(&index.entries, &e.path).is_none() {
                     new_paths.push(e.path.clone());
                 }
             }
@@ -483,8 +483,9 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
     }
 
-    // Classify untracked / unmerged candidate paths (skip on `-u`).
-    if !update && !new_paths.is_empty() {
+    // Classify untracked / unmerged candidate paths (on `-u` only unmerged
+    // paths reach this list).
+    if !new_paths.is_empty() {
         let workers = parallel_workers(new_paths.len());
         let classify_new = |slice: &[String]| -> Vec<String> {
             let mut keep = Vec::new();
