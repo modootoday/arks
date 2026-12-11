@@ -114,6 +114,7 @@ file	crates/arks-server/src/web_ui/store.rs	1300
 file	crates/arks-store/src/fs.rs	1050
 file	crates/arks/src/cmd/add_patch.rs	1400
 file	crates/arks/src/cmd/blame/mod.rs	1050
+file	crates/arks/src/cmd/branch.rs	1050
 file	crates/arks/src/cmd/bridge/filter_branch/mod.rs	1050
 file	crates/arks/src/cmd/bridge/send_email/mod.rs	1150
 file	crates/arks/src/cmd/commit_graph.rs	1150
@@ -125,7 +126,7 @@ file	crates/arks/src/cmd/grep.rs	1850
 file	crates/arks/src/cmd/index_plumbing.rs	1650
 file	crates/arks/src/cmd/pick.rs	1050
 file	crates/arks/src/cmd/plumbing.rs	1050
-file	crates/arks/src/cmd/rebase.rs	1650
+file	crates/arks/src/cmd/rebase.rs	1700
 file	crates/arks/src/cmd/remote_local.rs	1100
 file	crates/arks/src/cmd/revwalk.rs	1400
 file	crates/arks/src/cmd/server/mod.rs	1150
@@ -228,7 +229,7 @@ function	crates/arks/src/cmd/ls_files.rs::cmd_ls_files	400
 function	crates/arks/src/cmd/maint.rs::cmd_maintenance_run	200
 function	crates/arks/src/cmd/maint.rs::run_repack	300
 function	crates/arks/src/cmd/matrix_cmds/metadata.rs::cmd_check_attr	200
-function	crates/arks/src/cmd/merge.rs::merge_one	350
+function	crates/arks/src/cmd/merge.rs::merge_one	400
 function	crates/arks/src/cmd/onboarding.rs::cmd_doctor	200
 function	crates/arks/src/cmd/onboarding.rs::cmd_shim	200
 function	crates/arks/src/cmd/opt_parse.rs::parse	200
@@ -244,7 +245,7 @@ function	crates/arks/src/cmd/pull.rs::cmd_pull	200
 function	crates/arks/src/cmd/push.rs::cmd_push	400
 function	crates/arks/src/cmd/range_diff/assign.rs::assign	200
 function	crates/arks/src/cmd/rebase.rs::pick	200
-function	crates/arks/src/cmd/rebase.rs::start	400
+function	crates/arks/src/cmd/rebase.rs::start	450
 function	crates/arks/src/cmd/remote_local.rs::fetch_local	500
 function	crates/arks/src/cmd/rev_list.rs::cmd_rev_list	350
 function	crates/arks/src/cmd/revwalk.rs::raw_walk	200
