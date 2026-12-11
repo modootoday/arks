@@ -277,11 +277,41 @@ pub fn cmd_status(args_in: &[String]) -> CliResult<()> {
         // v1 porcelain: optional `## branch` then XY PATH (git-status §Short Format):
         // X = index vs HEAD (A/M/D/R), Y = worktree vs index (M/D), sorted by path,
         // untracked (`??`) last.
+        // Colours of the short format (`color.status`, then `color.ui`;
+        // `auto` colours a terminal). `--porcelain` and `-z` are never
+        // coloured. Cite: git-status(1) "Short Format", git-config(1).
+        let color = format == Fmt::Short && !nul && {
+            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+            match cfg
+                .get("color.status")
+                .or_else(|| cfg.get("color.ui"))
+                .as_deref()
+            {
+                Some("always") => true,
+                Some("never" | "false" | "no" | "off" | "0") => false,
+                _ => std::io::IsTerminal::is_terminal(&std::io::stdout()),
+            }
+        };
+        let (green, red, reset) = if color {
+            ("\x1b[32m", "\x1b[31m", "\x1b[m")
+        } else {
+            ("", "", "")
+        };
         if show_branch {
             match (&d.branch, d.initial) {
-                (Some(b), true) => writeln!(out, "## No commits yet on {b}")?,
-                (Some(b), false) => writeln!(out, "## {b}")?,
-                (None, _) => writeln!(out, "## HEAD (no branch)")?,
+                (Some(b), true) => writeln!(out, "## No commits yet on {green}{b}{reset}")?,
+                (Some(b), false) => match b.split_once("...") {
+                    Some((local, rest)) if color => {
+                        let (upstream, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+                        let sep = if tail.is_empty() { "" } else { " " };
+                        writeln!(
+                            out,
+                            "## {green}{local}{reset}...{red}{upstream}{reset}{sep}{tail}"
+                        )?
+                    }
+                    _ => writeln!(out, "## {green}{b}{reset}")?,
+                },
+                (None, _) => writeln!(out, "## {red}HEAD (no branch){reset}")?,
             }
         }
         let mut tracked: std::collections::BTreeMap<&String, (char, char)> =
@@ -324,23 +354,38 @@ pub fn cmd_status(args_in: &[String]) -> CliResult<()> {
             }
         };
         for (p, (x, y)) in &tracked {
+            // Index column green, work-tree column red, unmerged codes red.
+            let xy = if !color {
+                format!("{x}{y}")
+            } else if d.unmerged.iter().any(|(u, _)| u == *p) {
+                format!("{red}{x}{y}{reset}")
+            } else {
+                let paint = |c: char, on: &str| {
+                    if c == ' ' {
+                        " ".to_string()
+                    } else {
+                        format!("{on}{c}{reset}")
+                    }
+                };
+                format!("{}{}", paint(*x, green), paint(*y, red))
+            };
             if *x == 'R'
                 && let Some((old, _)) = d.staged_renames.get(*p)
             {
                 if nul {
-                    writeln!(out, "{x}{y} {}\0{}", show(p), show(old))?;
+                    writeln!(out, "{xy} {}\0{}", show(p), show(old))?;
                 } else {
-                    writeln!(out, "{x}{y} {} -> {}", show(old), show(p))?;
+                    writeln!(out, "{xy} {} -> {}", show(old), show(p))?;
                 }
             } else {
-                writeln!(out, "{x}{y} {}", show(p))?;
+                writeln!(out, "{xy} {}", show(p))?;
             }
         }
         for p in &d.untracked {
-            writeln!(out, "?? {}", show(p))?;
+            writeln!(out, "{red}??{reset} {}", show(p))?;
         }
         for p in &d.ignored {
-            writeln!(out, "!! {}", show(p))?;
+            writeln!(out, "{red}!!{reset} {}", show(p))?;
         }
     } else {
         let mut long = Vec::new();
