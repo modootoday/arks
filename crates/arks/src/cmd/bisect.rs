@@ -50,6 +50,9 @@ pub fn cmd_bisect(args: &[String]) -> CliResult<()> {
         "skip" => bisect_skip(&args[1..]),
         "reset" => bisect_reset(&args[1..]),
         "run" => bisect_run(&args[1..]),
+        "log" if !bisect_dir(&open_repo()?).is_dir() => {
+            Err(CliError::Msg("We are not bisecting.".into()))
+        }
         other => Err(CliError::NotImplemented(format!(
             "bisect {other} is not claimed (Sy-5: start/bad/good/skip/reset/run; visualize N/A)"
         ))),

@@ -210,7 +210,16 @@ pub fn worktree_side_if_changed_at_with_ctx(
         oid: None,
         work: Some(abs.clone()),
     };
-    if refresh {
+    // A racily clean entry (stat data equal, but written in the same instant as
+    // the index) cannot be trusted either way, so its content decides even for
+    // the plumbing callers that do not refresh. Git does the same in
+    // `ie_match_stat` (Documentation/technical/racy-git; #1007).
+    let racily_clean = !refresh && {
+        let (_, _, mtime_sec, mtime_nsec) = crate::cmd::shared::file_times(&meta);
+        let size = meta.len().min(u64::from(u32::MAX)) as u32;
+        e.size == size && e.mtime_sec == mtime_sec && e.mtime_nsec == mtime_nsec
+    };
+    if refresh || racily_clean {
         let read_path = if cwd_is_work {
             Path::new(&e.path)
         } else {
