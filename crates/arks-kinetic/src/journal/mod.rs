@@ -1085,7 +1085,17 @@ impl OperationJournal {
                     cur.op_id
                 )));
             };
-            cur = self.load_op(&parent_id)?;
+            cur = match self.load_op(&parent_id) {
+                Ok(op) => op,
+                // The parent is named but no longer stored: the journal was compacted.
+                Err(KineticError::NotFound(_)) => {
+                    return Err(KineticError::InvalidOp(format!(
+                        "nothing left to undo: the operation before {} is no longer in the journal (it was compacted, for example by `arks kinetic gc-journal`)",
+                        &cur.op_id[..cur.op_id.len().min(12)]
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
         }
         Ok((heads, cur))
     }
