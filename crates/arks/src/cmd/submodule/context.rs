@@ -6,6 +6,7 @@ use crate::util::{open_repo, read_index, work_tree};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
+use arks_store::ObjectStore;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -413,6 +414,64 @@ pub(super) fn edit_file(path: &Path, f: impl FnOnce(&str) -> String) -> CliResul
     }
     res?;
     Ok(())
+}
+
+// ------------------------------------------------- rm / mv of a submodule --
+
+/// The git directory a populated submodule at `sub_dir` points to through a
+/// `.git` file (`gitdir: <path>`), canonical. `None` when `.git` is a
+/// directory or missing.
+pub(crate) fn absorbed_gitdir(sub_dir: &Path) -> Option<PathBuf> {
+    let dot_git = sub_dir.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&dot_git).ok()?;
+    let raw = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    let abs = if raw.is_absolute() {
+        raw
+    } else {
+        sub_dir.join(raw)
+    };
+    abs.is_dir().then(|| canonical(&abs))
+}
+
+/// After `rm` (`new` = `None`) or `mv` of the submodule at `path`: drop or
+/// re-point its `.gitmodules` section and stage the file into `index`, as
+/// git-rm(1) and git-mv(1) do. Returns `false` when `.gitmodules` has no
+/// section for `path`.
+pub(crate) fn restage_gitmodules(
+    repo: &mut Repository,
+    work: &Path,
+    index: &mut arks_index::Index,
+    path: &str,
+    new: Option<&str>,
+) -> CliResult<bool> {
+    let gm = work.join(".gitmodules");
+    let Ok(text) = fs::read_to_string(&gm) else {
+        return Ok(false);
+    };
+    let Some(module) = parse_gitmodules(&text).into_iter().find(|m| m.path == path) else {
+        return Ok(false);
+    };
+    let section = format!("submodule.{}", module.name);
+    edit_file(&gm, |t| match new {
+        Some(n) => cfg_set(t, &section, "path", n),
+        None => cfg_remove_section(t, &section),
+    })?;
+    let bytes = fs::read(&gm)?;
+    let format = repo.object_format();
+    let oid = repo.store_mut().put(
+        format,
+        &arks_object::RawObject::new(arks_object::ObjectKind::Blob, bytes),
+    )?;
+    let meta = fs::metadata(&gm)?;
+    let mut entry = crate::cmd::working_tree::stat_entry(".gitmodules", oid, &meta);
+    entry.mode = 0o100644;
+    index.entries.retain(|e| e.path != ".gitmodules");
+    index.entries.push(entry);
+    arks_index::sort_entries(&mut index.entries);
+    Ok(true)
 }
 
 // ----------------------------------------------------------- module list --

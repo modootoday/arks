@@ -424,6 +424,28 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
 
     let mut updates: HashMap<String, IndexEntry> = HashMap::new();
     let mut removals: HashSet<String> = HashSet::new();
+    // Gitlinks: a populated submodule is recorded as the commit it has
+    // checked out, never as its files (git-add, gitsubmodules(7)). A gitlink
+    // whose directory is gone still goes through the removal path below.
+    tracked_idxs.retain(|&idx| {
+        let e = &index.entries[idx];
+        if e.mode != 0o160000 {
+            return true;
+        }
+        let abs = work.join(&e.path);
+        if !fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
+            return true;
+        }
+        if let Some(head) = crate::cmd::submodule_state::open_submodule_repo(&abs)
+            .and_then(|sub| sub.head_oid().ok())
+            && head != e.oid
+        {
+            let mut bumped = e.clone();
+            bumped.oid = head;
+            updates.insert(bumped.path.clone(), bumped);
+        }
+        false
+    });
     let mut dirty: Vec<String> = Vec::new();
     let mut intents: Vec<String> = Vec::new();
 
