@@ -660,6 +660,9 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
             return Err(CliError::fatal("Needed a single revision"));
         }
         let rev = &pending[0];
+        if quiet {
+            crate::cmd::rev_spellings::silence_warnings();
+        }
         let oid = match resolve_rev(&repo, rev) {
             Ok(o) => o,
             Err(_) if quiet => return Err(CliError::silent(1)),
@@ -693,22 +696,27 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
 /// an unresolvable argument is echoed and must name a working-tree path.
 fn print_rev_arg(repo: &Repository, rev: &str, work: Option<&Path>) -> CliResult<()> {
     let res = |r: &str| resolve_rev(repo, if r.is_empty() { "HEAD" } else { r });
-    if let Some((l, r)) = rev.split_once("...") {
-        if let (Ok(a), Ok(b)) = (res(l), res(r)) {
-            println!("{}", b.to_hex());
+    let range = match rev.split_once("...") {
+        Some((l, r)) => Some((l, r, true)),
+        None => rev.split_once("..").map(|(l, r)| (l, r, false)),
+    };
+    if let Some((l, r, symmetric)) = range
+        && let (Ok(a), Ok(b)) = (res(l), res(r))
+    {
+        println!("{}", b.to_hex());
+        if !symmetric {
+            println!("^{}", a.to_hex());
+        } else {
             println!("{}", a.to_hex());
             if let Some(base) = arks_repo::merge_base_oid(repo, &a, &b)? {
                 println!("^{}", base.to_hex());
             }
-            return Ok(());
         }
-    } else if let Some((l, r)) = rev.split_once("..") {
-        if let (Ok(a), Ok(b)) = (res(l), res(r)) {
-            println!("{}", b.to_hex());
-            println!("^{}", a.to_hex());
-            return Ok(());
-        }
-    } else if let Some(x) = rev.strip_prefix('^') {
+        return Ok(());
+    }
+    // A range that does not resolve is still tried whole: the dots may sit
+    // inside a `:/<text>` or `^{/<text>}` search text (gitrevisions).
+    if let Some(x) = rev.strip_prefix('^') {
         if let Ok(o) = resolve_rev(repo, x) {
             println!("^{}", o.to_hex());
             return Ok(());
