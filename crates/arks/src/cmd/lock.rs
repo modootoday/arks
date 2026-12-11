@@ -686,7 +686,7 @@ fn parse_lock_pid(contents: &str) -> Option<u32> {
     None
 }
 
-fn pid_is_alive(pid: u32) -> bool {
+pub(crate) fn pid_is_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }

@@ -62,6 +62,56 @@ impl Drop for TempMsgFileGuard {
     }
 }
 
+const HOOK_INDEX_PREFIX: &str = "arks-hook-index-";
+/// Age after which a leftover hook index is removed when the host gives no
+/// way to tell whether its owning process is still running.
+const HOOK_INDEX_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove hook index files left behind by a process that died while a hook
+/// ran (SIGKILL, OOM, host restart), so each crash does not leave a file the
+/// size of the index forever (#980).
+///
+/// A file is removed when its owning process is gone. Where that cannot be
+/// decided (no `/proc` on this Unix), only files older than a day are removed,
+/// so a hook that is still running never loses its index.
+pub(crate) fn sweep_stale_hook_indexes(git_dir: &Path) -> usize {
+    let liveness_known = cfg!(windows) || Path::new("/proc/self").exists();
+    let own_pid = std::process::id();
+    let Ok(entries) = fs::read_dir(git_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(HOOK_INDEX_PREFIX))
+        else {
+            continue;
+        };
+        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+        let stale = if liveness_known {
+            !crate::cmd::lock::pid_is_alive(pid)
+        } else {
+            entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > HOOK_INDEX_MAX_AGE)
+        };
+        if stale && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Build a temporary Git index file under `repo.git_dir()` holding `tree_oid`
 /// for hook inspection (`GIT_INDEX_FILE`), removed automatically on drop.
 pub(crate) fn build_temp_index_for_tree(
@@ -69,10 +119,11 @@ pub(crate) fn build_temp_index_for_tree(
     wt: Option<&Path>,
     tree_oid: &arks_oid::Oid,
 ) -> CliResult<TempIndexGuard> {
+    sweep_stale_hook_indexes(repo.git_dir());
     let nonce = TEMP_HOOK_NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp_path = repo
         .git_dir()
-        .join(format!("arks-hook-index-{}-{nonce}", std::process::id()));
+        .join(format!("{HOOK_INDEX_PREFIX}{}-{nonce}", std::process::id()));
     let guard = TempIndexGuard {
         path: tmp_path.clone(),
     };
