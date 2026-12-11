@@ -688,7 +688,38 @@ fn scan_staged_commit_secrets(
     )))
 }
 
+/// The index as it was before `commit -a` / `commit <paths>` staged anything.
+struct IndexBeforeStaging {
+    path: std::path::PathBuf,
+    bytes: Vec<u8>,
+    head: Option<Oid>,
+}
+
 pub fn cmd_commit(args: &[String]) -> CliResult<()> {
+    let mut before = None;
+    let res = commit_with_index_snapshot(args, &mut before);
+    // A commit that fails after `-a` or paths staged content (a rejecting
+    // hook, a signing failure) leaves the index as it was: Git stages into a
+    // temporary index and discards it (#1017). Nothing is restored once a
+    // commit exists, whatever failed afterwards.
+    if res.is_err()
+        && let Some(b) = before
+        && open_repo().is_ok_and(|repo| repo.head_oid().ok() == b.head)
+    {
+        let mut tmp = b.path.clone().into_os_string();
+        tmp.push(".restore");
+        let tmp = std::path::PathBuf::from(tmp);
+        if fs::write(&tmp, &b.bytes).is_ok() && fs::rename(&tmp, &b.path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    res
+}
+
+fn commit_with_index_snapshot(
+    args: &[String],
+    before: &mut Option<IndexBeforeStaging>,
+) -> CliResult<()> {
     let p = parse(
         "commit",
         args,
@@ -718,6 +749,17 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
         }
         (v, None)
     } else {
+        if (o.all || !o.pathspecs.is_empty()) && !o.patch && !o.interactive {
+            let repo = open_repo()?;
+            let path = repo.index_path();
+            if let Ok(bytes) = fs::read(&path) {
+                *before = Some(IndexBeforeStaging {
+                    path,
+                    bytes,
+                    head: repo.head_oid().ok(),
+                });
+            }
+        }
         prepare_index(&o)?
     };
     let mut repo = open_repo()?;

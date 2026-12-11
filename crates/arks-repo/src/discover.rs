@@ -121,6 +121,17 @@ pub fn discover(start: impl AsRef<Path>) -> Result<Discovery, RepoError> {
         start.to_path_buf()
     };
     cur = fs::canonicalize(&cur).unwrap_or(cur);
+    // `GIT_CEILING_DIRECTORIES`: discovery does not go up into a listed
+    // directory; the starting directory itself is always examined.
+    // Cite: <https://git-scm.com/docs/git#Documentation/git.txt-GITCEILINGDIRECTORIES>
+    let ceilings: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES")
+        .map(|v| {
+            std::env::split_paths(&v)
+                .filter(|p| p.is_absolute())
+                .map(|p| fs::canonicalize(&p).unwrap_or(p))
+                .collect()
+        })
+        .unwrap_or_default();
 
     loop {
         if looks_like_git_dir(&cur) {
@@ -161,7 +172,9 @@ pub fn discover(start: impl AsRef<Path>) -> Result<Discovery, RepoError> {
             )));
         }
         match cur.parent() {
-            Some(parent) if parent != cur => cur = parent.to_path_buf(),
+            Some(parent) if parent != cur && !ceilings.iter().any(|c| c == parent) => {
+                cur = parent.to_path_buf();
+            }
             _ => {
                 return Err(RepoError::NotFound(start.display().to_string()));
             }
