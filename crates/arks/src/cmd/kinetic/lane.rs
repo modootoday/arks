@@ -45,9 +45,9 @@ Subcommands:
   unapply  <name> [--force] [--json]
   assign   [<path-or-hunk-spec>...] [--lane <name>] [--all-unassigned] [--force] [--json]
   unassign <path-or-hunk-spec>... [--lane <name>] [--json]
-  commit   [<name>] (-m <msg> | -F <file>) [--lane <name>] [--author <author>] [--allow-empty-message] [--all] [--amend] [--no-verify|-n] [--json]
+  commit   [<name>] (-m <msg> | -F <file>) [--lane <name>] [--author <author>] [--allow-empty-message] [--all] [--amend] [--allow-revert] [--no-verify|-n] [--json]
   absorb   [--lane <name>] [-n|--dry-run] [--json]
-  repair   [<name>] [--lane <name>] [--json]
+  repair   [<name>] [--lane <name>] [--restore-content] [--json]
   delete   <name> [--force] [--json]
   retire   <name> [--json]     Remove a lane whose work already landed in HEAD (no --force)
   push     <name> [--remote <name|url>] [--onto <branch>] [--force-with-lease] [--json]
@@ -1142,7 +1142,7 @@ fn read_commit_msg_file(path: &str) -> CliResult<String> {
 fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
-            "Usage: arks lane commit [<name>] (-m <msg> | -F <file>) [--lane <name>] [--author <author>] [--allow-empty-message] [--all] [--amend] [--no-verify|-n] [--json]"
+            "Usage: arks lane commit [<name>] (-m <msg> | -F <file>) [--lane <name>] [--author <author>] [--allow-empty-message] [--all] [--amend] [--allow-revert] [--no-verify|-n] [--json]"
         );
         return Ok(());
     }
@@ -1153,6 +1153,7 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     let mut allow_empty_message = false;
     let mut include_all = false;
     let mut amend = false;
+    let mut allow_revert = false;
     let mut no_verify = false;
     let mut json_out = false;
 
@@ -1205,6 +1206,10 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
             }
             "--amend" => {
                 amend = true;
+                i += 1;
+            }
+            "--allow-revert" => {
+                allow_revert = true;
                 i += 1;
             }
             "--no-verify" | "-n" => {
@@ -1342,6 +1347,7 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
             &lane_name,
             include_all,
             Some(&lane_checkin_converter),
+            allow_revert,
         )
         .map_err(|e| CliError::Msg(e.to_string()))?
     };
@@ -1895,15 +1901,20 @@ fn cmd_lane_absorb(args: &[String]) -> CliResult<()> {
 
 fn cmd_lane_repair(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
-        println!("Usage: arks lane repair [<name>] [--lane <name>] [--json]");
+        println!("Usage: arks lane repair [<name>] [--lane <name>] [--restore-content] [--json]");
         return Ok(());
     }
     let mut pos_name: Option<String> = None;
     let mut lane_flag: Option<String> = None;
+    let mut restore_content = false;
     let mut json_out = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--restore-content" => {
+                restore_content = true;
+                i += 1;
+            }
             "--lane" if i + 1 < args.len() => {
                 lane_flag = Some(args[i + 1].clone());
                 i += 2;
@@ -1938,7 +1949,20 @@ fn cmd_lane_repair(args: &[String]) -> CliResult<()> {
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let scopes = collect_lease_lane_scopes(repo.common_dir(), &ws_id);
-    let outcome = repair_lanes(
+    // Put reverted lane content back first, so the repair below drops the hunk records
+    // that described its removal (#950).
+    let restored_content = if restore_content {
+        arks_kinetic::restore_reverted_lane_content(
+            &mut repo,
+            &wt,
+            target_lane.as_deref(),
+            Some(&lane_checkin_converter),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?
+    } else {
+        Vec::new()
+    };
+    let mut outcome = repair_lanes(
         &mut repo,
         &kstore,
         &wt,
@@ -1949,6 +1973,7 @@ fn cmd_lane_repair(args: &[String]) -> CliResult<()> {
         &ws_id,
     )
     .map_err(|e| CliError::Msg(e.to_string()))?;
+    outcome.restored_content = restored_content;
 
     if json_out {
         println!(
@@ -1956,6 +1981,9 @@ fn cmd_lane_repair(args: &[String]) -> CliResult<()> {
             serde_json::to_string_pretty(&outcome).map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else {
+        for path in &outcome.restored_content {
+            println!("restored {path}");
+        }
         println!(
             "Repaired {} lane(s) ({} conflict warning(s))",
             outcome.repaired_lanes.len(),
