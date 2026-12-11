@@ -248,6 +248,22 @@ fn cmd_bookmark_move(args: &[String]) -> CliResult<()> {
         )));
     }
     let target_oid = resolve_target_commit(to_rev.as_deref(), &repo, &kstore)?;
+    // Moving the branch this worktree has checked out would leave its index and
+    // files behind the ref: the difference then shows up as staged changes and
+    // the next commit reverts it. Stock `git branch -f` refuses the same (#996).
+    let checked_out_here = checked
+        .iter()
+        .any(|(_, git_dir)| *git_dir == repo.git_dir());
+    let current = repo
+        .refs()
+        .resolve(&format!("refs/heads/{valid_name}"))
+        .ok();
+    if checked_out_here && current.is_some_and(|cur| cur != target_oid) {
+        return Err(CliError::Msg(format!(
+            "cannot move bookmark `{valid_name}`: it is checked out in this worktree, and moving it would leave the index and files behind; use `arks reset --hard {target}` (or `--soft` / `--mixed`) to move the checked-out branch, or check out another branch first",
+            target = &target_oid.to_hex()[..12]
+        )));
+    }
     let actor = default_actor();
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let info = move_bookmark(
