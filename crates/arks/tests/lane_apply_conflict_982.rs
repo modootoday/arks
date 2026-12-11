@@ -1,7 +1,7 @@
 //! A lane applied with conflicts against `HEAD` is recorded, shown, held as
 //! unmerged index entries, and finished by a merge onto `HEAD` or aborted (#982).
 //!
-//! Spec: `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §2.13.
+//! Spec: `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §2.14.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -370,4 +370,91 @@ fn committed_overlap_with_another_lane_is_refused_before_any_change() {
     assert_eq!(x(&root), before);
     let la = lane_json(&root);
     assert_eq!(la["lanes"][0]["lane"]["applied"], false, "{la}");
+}
+
+#[test]
+fn commit_hooks_run_when_a_conflict_is_finished() {
+    let (_dir, root) = conflicted_repo(false);
+    apply_la(&root);
+    keep_lane_line(&root);
+    let hook = root.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let refused = run(&root, &["lane", "commit", "la", "-m", "fin"], "arks");
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("pre-commit"), "{}", text(&refused));
+    assert!(lane_json(&root)["lanes"][0]["lane"]["apply_conflict"].is_object());
+
+    arks(&root, &["lane", "commit", "la", "-m", "fin", "--no-verify"]);
+    assert!(
+        lane_json(&root)["lanes"][0]["lane"]
+            .get("apply_conflict")
+            .is_none()
+    );
+}
+
+#[test]
+fn abort_keeps_the_lanes_earlier_uncommitted_edits() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("ws");
+    fs::create_dir_all(root.join("pkg-a")).unwrap();
+    fs::write(root.join("pkg-a/x"), numbered()).unwrap();
+    arks(&root, &["init", "-b", "main"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
+    arks(&root, &["add", "pkg-a/x"]);
+    arks(&root, &["commit", "-m", "init"]);
+    arks(&root, &["kinetic", "enable"]);
+    arks(&root, &["lane", "create", "la"]);
+    arks(
+        &root,
+        &[
+            "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl", "600",
+        ],
+    );
+    set_line(&root.join("pkg-a/x"), 5, "lane-5");
+    arks(&root, &["lane", "commit", "la", "-m", "la five"]);
+    set_line(&root.join("pkg-a/x"), 20, "wip-20");
+    arks(&root, &["lane", "status", "la"]);
+    arks(&root, &["lane", "unapply", "la"]);
+    set_line(&root.join("pkg-a/x"), 5, "human-5");
+    git(&root, &["commit", "-q", "-a", "-m", "human: five"]);
+
+    apply_la(&root);
+    assert!(x(&root).contains("wip-20"));
+    let mut edited = x(&root);
+    edited.push_str("hand\n");
+    fs::write(root.join("pkg-a/x"), edited).unwrap();
+
+    arks(&root, &["lane", "unapply", "la"]);
+    assert_eq!(status(&root), "");
+    apply_la(&root);
+    let again = x(&root);
+    assert!(again.contains("wip-20"), "{again}");
+    assert!(!again.contains("hand\n"), "{again}");
+}
+
+#[test]
+fn sibling_lanes_work_and_delete_is_refused_while_a_conflict_is_open() {
+    let (_dir, root) = conflicted_repo(false);
+    apply_la(&root);
+    let mut y = fs::read_to_string(root.join("pkg-b/y")).unwrap();
+    y.push_str("b1\n");
+    fs::write(root.join("pkg-b/y"), y).unwrap();
+    arks(&root, &["lane", "commit", "lb", "-m", "lb one"]);
+    arks(&root, &["lane", "create", "lc"]);
+    arks(&root, &["lane", "unapply", "lc"]);
+    assert!(status(&root).contains("UU pkg-a/x"));
+
+    let delete = run(&root, &["lane", "delete", "la", "--force"], "arks");
+    assert!(!delete.status.success());
+    assert!(
+        text(&delete).contains("apply conflict"),
+        "{}",
+        text(&delete)
+    );
 }

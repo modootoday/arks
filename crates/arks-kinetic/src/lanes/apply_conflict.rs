@@ -5,7 +5,7 @@
 //! finished by a merge commit `[HEAD, lane head]` (`arks lane commit`, or
 //! `arks conflict resolve --lane`) or aborted by `arks lane unapply`.
 //!
-//! Spec: `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §2.13.
+//! Spec: `.spec/sot/arks-kinetic-virtual-lanes.sot.md` §2.14.
 
 use crate::absorb::{flatten_tree_with_mode, write_flat_tree};
 use crate::atomic::now_ms;
@@ -14,7 +14,7 @@ use crate::envelope::{Visibility, upsert_change_id_trailer};
 use crate::error::KineticError;
 use crate::lanes::ops::ensure_lane_owned_by_worktree;
 use crate::lanes::projection::{
-    commit_tree_oid, composite_committed_tree, composite_committed_tree_at,
+    WorkingTreeState, commit_tree_oid, composite_committed_tree, composite_committed_tree_at,
     materialize_tree_to_work_tree_against, oid_kind_for, put_wt_entry_into_flat,
     scan_working_tree_with_converter, snapshot_composite_wt_tree, sync_index_to_tree,
 };
@@ -56,10 +56,12 @@ pub(crate) fn conflict_record(
     manifest: &ConflictManifest,
     manifest_id: String,
     onto: &Oid,
+    pending_tree_oid: Option<String>,
 ) -> LaneApplyConflict {
     LaneApplyConflict {
         manifest_id,
         onto_commit_oid: onto.to_hex(),
+        pending_tree_oid,
         paths: manifest
             .paths
             .iter()
@@ -168,14 +170,15 @@ pub fn has_conflict_markers(bytes: &[u8]) -> bool {
 /// Drop the recorded conflict of `lane_name` before `lane unapply`: the
 /// recorded paths go back to what `lane apply` wrote (their hand edits are
 /// dropped, as `git merge --abort`), their ownership is released, and the
-/// record is cleared in `lanes`. Returns the work-tree snapshot taken before.
+/// record is cleared in `lanes`. Returns the work-tree snapshot taken before
+/// and the cleared record.
 pub(crate) fn abort_apply_conflict(
     repo: &mut Repository,
     work_tree: &Path,
     lanes: &mut BTreeMap<String, LaneRecord>,
     lane_name: &str,
     cur_wt: &str,
-) -> Result<Option<Oid>, KineticError> {
+) -> Result<Option<(Oid, LaneApplyConflict)>, KineticError> {
     let Some(rec) = lanes.get(lane_name).and_then(|l| l.apply_conflict.clone()) else {
         return Ok(None);
     };
@@ -195,7 +198,61 @@ pub(crate) fn abort_apply_conflict(
         release_paths(lane, &paths);
         lane.apply_conflict = None;
     }
-    Ok(Some(pre_wt_tree))
+    Ok(Some((pre_wt_tree, rec)))
+}
+
+/// After an aborting `lane unapply`: the lane's unapplied snapshot takes back,
+/// for the recorded paths, what it held before `lane apply` (its own earlier
+/// uncommitted edits); hand edits made since are dropped. `snapshot` is the
+/// snapshot unapply computed (`None` = no edits), `lane_head_tree` the lane head.
+pub(crate) fn restore_pre_apply_snapshot(
+    repo: &mut Repository,
+    rec: &LaneApplyConflict,
+    snapshot: Option<Oid>,
+    lane_head_tree: Oid,
+) -> Result<Option<Oid>, KineticError> {
+    let oid_kind = oid_kind_for(repo);
+    let base = snapshot.unwrap_or(lane_head_tree);
+    let mut flat = flatten_tree_with_mode(repo, oid_kind, base)?;
+    let source_tree = match rec.pending_tree_oid.as_deref() {
+        Some(hex) => Oid::from_hex(hex)?,
+        None => lane_head_tree,
+    };
+    let source = flatten_tree_with_mode(repo, oid_kind, source_tree)?;
+    for p in &rec.paths {
+        match source.get(&p.path) {
+            Some(entry) => {
+                flat.insert(p.path.clone(), *entry);
+            }
+            None => {
+                flat.remove(&p.path);
+            }
+        }
+    }
+    let format = repo.object_format();
+    let tree = write_flat_tree(repo, format, &flat)?;
+    Ok((tree != lane_head_tree).then_some(tree))
+}
+
+/// The first path of `manifest` that is not held by a lane applied in
+/// `cur_wt` with an unfinished apply conflict; those conflicts are expected in
+/// the composite while the record exists.
+pub(crate) fn unexpected_composite_conflict<'a>(
+    manifest: &'a ConflictManifest,
+    lanes: &BTreeMap<String, LaneRecord>,
+    cur_wt: &str,
+) -> Option<&'a str> {
+    let recorded: BTreeSet<&str> = lanes
+        .values()
+        .filter(|l| l.is_applied_in(cur_wt))
+        .filter_map(|l| l.apply_conflict.as_ref())
+        .flat_map(|rec| rec.paths.iter().map(|p| p.path.as_str()))
+        .collect();
+    manifest
+        .paths
+        .iter()
+        .map(|p| p.path.as_str())
+        .find(|p| !recorded.contains(p))
 }
 
 /// Write `source`'s entry (or its absence) of every path in `paths` into the
@@ -229,7 +286,88 @@ fn release_paths(lane: &mut LaneRecord, paths: &BTreeSet<String>) {
     lane.owned_hunks.retain(|h| !paths.contains(&h.path));
 }
 
-/// Finish the apply conflict of `lane_name` (§2.13 item 4): optionally write
+/// Tree of the merge that finishes `lane`'s conflict: the lane's committed
+/// changes merged onto `onto`, with the recorded `paths` taken from the work
+/// tree. Refuses while a recorded path still holds conflict markers.
+fn resolution_tree(
+    repo: &mut Repository,
+    lane: &LaneRecord,
+    onto: Oid,
+    paths: &BTreeSet<String>,
+    wt: &WorkingTreeState,
+) -> Result<Oid, KineticError> {
+    let marked: Vec<&str> = paths
+        .iter()
+        .filter(|p| {
+            wt.wt_files
+                .get(p.as_str())
+                .is_some_and(|e| e.mode != TreeMode::Gitlink && has_conflict_markers(&e.bytes))
+        })
+        .map(String::as_str)
+        .collect();
+    if !marked.is_empty() {
+        let name = &lane.name;
+        return Err(KineticError::LaneConflict(format!(
+            "lane `{name}` still has conflict markers in {}; resolve them, then run `arks lane commit {name} -m <msg>` again (or `arks conflict resolve --lane {name} --ours|--theirs`)",
+            marked.join(", ")
+        )));
+    }
+    let oid_kind = oid_kind_for(repo);
+    let format = repo.object_format();
+    let merged_tree = composite_committed_tree_at(repo, Some(onto), &[lane])?.0;
+    let mut flat = flatten_tree_with_mode(repo, oid_kind, merged_tree)?;
+    for path in paths {
+        match wt.wt_files.get(path) {
+            Some(entry) => put_wt_entry_into_flat(repo, format, &mut flat, path, entry)?,
+            None => {
+                flat.remove(path);
+            }
+        }
+    }
+    write_flat_tree(repo, format, &flat)
+}
+
+/// The tree `arks lane commit` would record to finish `lane_name`'s apply
+/// conflict from the work tree as it is, and the recorded paths; for the
+/// commit hooks. Refuses as the finish does (markers left, `HEAD` moved).
+pub fn preview_apply_conflict_resolution(
+    repo: &mut Repository,
+    work_tree: &Path,
+    lane_name: &str,
+    checkin_convert: Option<&CheckinConvertFn<'_>>,
+) -> Result<(Oid, Vec<String>), KineticError> {
+    validate_lane_name(lane_name)?;
+    let cur_wt = worktree_id_for_repo(repo);
+    let lanes = load_lanes_map(repo.common_dir())?;
+    let Some(target) = lanes.get(lane_name) else {
+        return Err(KineticError::NotFound(format!("lane `{lane_name}`")));
+    };
+    let Some(rec) = target.apply_conflict.as_ref() else {
+        return Err(KineticError::InvalidOp(format!(
+            "lane `{lane_name}` has no unfinished apply conflict"
+        )));
+    };
+    let onto = Oid::from_hex(&rec.onto_commit_oid)?;
+    if repo.head_oid().ok() != Some(onto) {
+        return Err(KineticError::LaneConflict(format!(
+            "lane `{lane_name}` was applied with conflicts onto {} but `HEAD` moved since; run `arks lane unapply {lane_name}` and `arks lane apply {lane_name}` to apply it again on the current `HEAD`",
+            &rec.onto_commit_oid[..8.min(rec.onto_commit_oid.len())]
+        )));
+    }
+    let paths: BTreeSet<String> = rec.paths.iter().map(|p| p.path.clone()).collect();
+    let oid_kind = oid_kind_for(repo);
+    let applied: Vec<&LaneRecord> = lanes
+        .values()
+        .filter(|l| l.is_applied_in(&cur_wt))
+        .collect();
+    let comp_tree = composite_committed_tree(repo, &applied)?;
+    let comp_flat = flatten_tree_with_mode(repo, oid_kind, comp_tree)?;
+    let wt = scan_working_tree_with_converter(repo, work_tree, &comp_flat, checkin_convert)?;
+    let tree = resolution_tree(repo, target, onto, &paths, &wt)?;
+    Ok((tree, paths.into_iter().collect()))
+}
+
+/// Finish the apply conflict of `lane_name` (§2.14 item 4): optionally write
 /// `side` into every recorded path, refuse while markers remain, then commit
 /// the resolution as a merge `[onto, lane head]` and re-base the lane on `onto`.
 #[allow(clippy::too_many_arguments)]
@@ -251,7 +389,6 @@ pub fn finish_apply_conflict(
     validate_lane_name(lane_name)?;
     let cur_wt = worktree_id_for_repo(repo);
     let oid_kind = oid_kind_for(repo);
-    let format = repo.object_format();
     let _wt_lock = acquire_worktree_lock(repo.common_dir(), &cur_wt, "lane commit")?;
 
     let mut lanes = load_lanes_map(repo.common_dir())?;
@@ -308,33 +445,7 @@ pub fn finish_apply_conflict(
         wt = scan_working_tree_with_converter(repo, work_tree, &old_comp_flat, checkin_convert)?;
     }
 
-    let marked: Vec<&str> = paths
-        .iter()
-        .filter(|p| {
-            wt.wt_files
-                .get(p.as_str())
-                .is_some_and(|e| e.mode != TreeMode::Gitlink && has_conflict_markers(&e.bytes))
-        })
-        .map(String::as_str)
-        .collect();
-    if !marked.is_empty() {
-        return Err(KineticError::LaneConflict(format!(
-            "lane `{lane_name}` still has conflict markers in {}; resolve them, then run `arks lane commit {lane_name} -m <msg>` again (or `arks conflict resolve --lane {lane_name} --ours|--theirs`)",
-            marked.join(", ")
-        )));
-    }
-
-    let merged_tree = composite_committed_tree_at(repo, Some(onto), &[&target])?.0;
-    let mut flat = flatten_tree_with_mode(repo, oid_kind, merged_tree)?;
-    for path in &paths {
-        match wt.wt_files.get(path) {
-            Some(entry) => put_wt_entry_into_flat(repo, format, &mut flat, path, entry)?,
-            None => {
-                flat.remove(path);
-            }
-        }
-    }
-    let commit_tree = write_flat_tree(repo, format, &flat)?;
+    let commit_tree = resolution_tree(repo, &target, onto, &paths, &wt)?;
 
     let change_uid =
         crate::lanes::ops::lane_commit_change_uid(repo, kstore, &target, &old_head, false)?;

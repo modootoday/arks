@@ -1535,7 +1535,7 @@ pub fn unapply_lane(
         repo, work_tree, &mut lanes, lane_name, &cur_wt,
     )?;
     let existing = lanes.get(lane_name).cloned().unwrap_or(existing);
-    if let Some(ref t) = aborted_pre_wt {
+    if let Some((ref t, _)) = aborted_pre_wt {
         kstore.pin_gc_tree(repo, t)?;
     }
 
@@ -1630,6 +1630,25 @@ pub fn unapply_lane(
         &unassigned.hunks,
     )?;
 
+    // An aborted apply conflict gives the lane back its own earlier edits of
+    // the recorded paths (#982).
+    let unapplied_tree_oid = match aborted_pre_wt {
+        Some((_, ref rec)) => {
+            let head_tree = commit_tree_oid(repo, &Oid::from_hex(&existing.head_commit_oid)?)?;
+            let restored = crate::lanes::apply_conflict::restore_pre_apply_snapshot(
+                repo,
+                rec,
+                unapplied_tree_oid,
+                head_tree,
+            )?;
+            if let Some(ref t) = restored {
+                kstore.pin_gc_tree(repo, t)?;
+            }
+            restored
+        }
+        None => unapplied_tree_oid,
+    };
+
     // Mark target lane unapplied and compute new composite committed tree.
     if let Some(target) = lanes.get_mut(lane_name) {
         target.applied = false;
@@ -1642,15 +1661,13 @@ pub fn unapply_lane(
         .collect();
     let (new_comp_tree, comp_conflicts) =
         composite_committed_tree_with_conflicts(repo, &applied_after)?;
-    if let Some(manifest) = comp_conflicts {
+    if let Some(manifest) = comp_conflicts
+        && let Some(path) =
+            crate::lanes::apply_conflict::unexpected_composite_conflict(&manifest, &lanes, &cur_wt)
+    {
         let _ = kstore.put_conflict_manifest(&manifest)?;
         return Err(KineticError::LaneConflict(format!(
-            "committing lane `{lane_name}` conflicts with another applied lane on `{}`",
-            manifest
-                .paths
-                .first()
-                .map(|p| p.path.as_str())
-                .unwrap_or("<unknown>")
+            "committing lane `{lane_name}` conflicts with another applied lane on `{path}`"
         )));
     }
     kstore.pin_gc_tree(repo, &new_comp_tree)?;
@@ -1711,7 +1728,7 @@ pub fn unapply_lane(
         // The record is gone from disk now: drop its unmerged stages.
         sync_index_to_tree(repo, Some(work_tree), head_index_tree)?;
     }
-    let pre_wt_tree = aborted_pre_wt.unwrap_or(pre_wt_tree);
+    let pre_wt_tree = aborted_pre_wt.map_or(pre_wt_tree, |(t, _)| t);
     let post_lanes = load_lanes_map(repo.common_dir())?;
 
     let (heads, view) = kstore.journal().current_view()?;
@@ -1887,7 +1904,12 @@ pub fn apply_lane(
         }
         if let (Some(h), Some(m)) = (head, lane_only) {
             let mid = kstore.put_conflict_manifest(&m)?;
-            apply_record = Some(crate::lanes::apply_conflict::conflict_record(&m, mid, &h));
+            let pending = lanes
+                .get(lane_name)
+                .and_then(|l| l.unapplied_tree_oid.clone());
+            apply_record = Some(crate::lanes::apply_conflict::conflict_record(
+                &m, mid, &h, pending,
+            ));
         }
     }
     kstore.pin_gc_tree(repo, &new_comp_tree)?;
@@ -2325,7 +2347,7 @@ pub fn commit_lane_with_hooks(
     }
     if phase_a_target.apply_conflict.is_some() {
         // The resolution of a lane applied with conflicts is a merge onto
-        // `HEAD` (#982, §2.13 item 4).
+        // `HEAD` (#982, §2.14 item 4).
         if reuse_head_change {
             return Err(KineticError::InvalidOp(format!(
                 "cannot amend lane `{lane_name}` while its apply conflict is unfinished; run `arks lane commit {lane_name} -m <msg>` to finish it"
@@ -2620,15 +2642,13 @@ pub fn commit_lane_with_hooks(
         .collect();
     let (new_comp_tree, comp_conflicts) =
         composite_committed_tree_with_conflicts(repo, &applied_after)?;
-    if let Some(manifest) = comp_conflicts {
+    if let Some(manifest) = comp_conflicts
+        && let Some(path) =
+            crate::lanes::apply_conflict::unexpected_composite_conflict(&manifest, &lanes, &cur_wt)
+    {
         let _ = kstore.put_conflict_manifest(&manifest)?;
         return Err(KineticError::LaneConflict(format!(
-            "committing lane `{lane_name}` conflicts with another applied lane on `{}`",
-            manifest
-                .paths
-                .first()
-                .map(|p| p.path.as_str())
-                .unwrap_or("<unknown>")
+            "committing lane `{lane_name}` conflicts with another applied lane on `{path}`"
         )));
     }
     kstore.pin_gc_tree(repo, &new_comp_tree)?;
@@ -3789,6 +3809,11 @@ pub fn delete_lane_op(
     };
     if target.applied {
         ensure_lane_owned_by_worktree(&target, &cur_wt, "delete")?;
+    }
+    if target.apply_conflict.is_some() {
+        return Err(KineticError::InvalidOp(format!(
+            "cannot delete lane `{lane_name}` while its apply conflict is unfinished; abort it with `arks lane unapply {lane_name}` first"
+        )));
     }
 
     let (heads, mut view) = kstore.journal().current_view()?;

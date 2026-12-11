@@ -1459,11 +1459,61 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
                 "cannot amend lane `{lane_name}` while its apply conflict is unfinished; run `arks lane commit {lane_name} -m <msg>` to finish it"
             )));
         }
-        let Some(msg) = message else {
+        let Some(mut msg) = message else {
             return Err(CliError::Usage(
                 "`arks lane commit` requires `-m <msg>` to finish an apply conflict".into(),
             ));
         };
+        // The commit hooks run as for any lane commit, with an index of the
+        // merge being recorded, and can refuse it (as `git commit` concluding a merge).
+        let hooks_disabled = !crate::cmd::hooks::hooks_enabled_in_config(&repo);
+        crate::cmd::policy::enforce_require_hooks_runtime(&wt, "lane commit", hooks_disabled)?;
+        let skip_hooks = no_verify || hooks_disabled;
+        let (merge_tree, merge_paths) =
+            arks_kinetic::lanes::apply_conflict::preview_apply_conflict_resolution(
+                &mut repo,
+                &wt,
+                &lane_name,
+                Some(&lane_checkin_converter),
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let paths_joined = merge_paths.join("\n");
+        {
+            let temp_idx =
+                crate::cmd::hooks::build_temp_index_for_tree(&repo, Some(&wt), &merge_tree)?;
+            let hook_envs: Vec<(&str, OsString)> = vec![
+                (
+                    "GIT_INDEX_FILE",
+                    OsString::from(crate::cmd::hooks::shell_path_arg(temp_idx.path())),
+                ),
+                ("ARKS_LANE", OsString::from(&lane_name)),
+                ("ARKS_LANE_PATHS", OsString::from(&paths_joined)),
+            ];
+            let hook_env_refs: Vec<(&str, &OsStr)> =
+                hook_envs.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+            crate::cmd::hooks::run_sync_hook_with_env(
+                &repo,
+                skip_hooks,
+                "pre-commit",
+                &[],
+                None,
+                &hook_env_refs,
+            )?;
+            crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
+                &repo,
+                skip_hooks,
+                &mut msg,
+                "merge",
+                None,
+                &hook_env_refs,
+            )?;
+            crate::cmd::hooks::run_commit_msg_hook_with_env(
+                &repo,
+                skip_hooks,
+                &mut msg,
+                &hook_env_refs,
+            )?;
+        }
         let mut author_sig = default_author_signature(&repo);
         if let Some(ref spec) = author_flag {
             let (n, e) = crate::cmd::commit::author_from_arg(&repo, spec)?;
@@ -1488,7 +1538,13 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
             Some(&lane_commit_signer),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
-        return print_apply_conflict_finish(&outcome, json_out);
+        print_apply_conflict_finish(&outcome, json_out)?;
+        let post_envs = [
+            ("ARKS_LANE", OsStr::new(lane_name.as_str())),
+            ("ARKS_LANE_PATHS", OsStr::new(paths_joined.as_str())),
+        ];
+        crate::cmd::hooks::run_post_commit_hook_best_effort(&repo, skip_hooks, &post_envs);
+        return Ok(());
     }
 
     let can_amend_head = amend && pre_lane.head_commit_oid != pre_lane.base_commit_oid;
