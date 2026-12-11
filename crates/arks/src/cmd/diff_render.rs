@@ -11,7 +11,7 @@
 //! Partial: rename/copy detection is not done; file modes print as `100644`.
 
 use crate::cmd::unified_diff::{
-    StatChange, StatRow, shortstat_line, stat_change, write_file_patch_ctx, write_stat,
+    StatChange, StatRow, shortstat_line, stat_change, write_file_patch_binary, write_stat,
 };
 use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
@@ -32,6 +32,9 @@ pub struct DiffFormat {
     /// `-s` / `--no-patch`: suppress all diff output.
     pub no_output: bool,
     pub context: usize,
+    /// `--binary`: a binary file gets a `GIT binary patch` section and full
+    /// blob ids on its `index` line (what `format-patch` writes).
+    pub binary: bool,
 }
 
 impl Default for DiffFormat {
@@ -45,6 +48,7 @@ impl Default for DiffFormat {
             name_status: false,
             no_output: false,
             context: 3,
+            binary: false,
         }
     }
 }
@@ -284,13 +288,14 @@ pub fn render(
         }
         for c in changes {
             let (a, b) = (old_bytes(repo, c)?, new_bytes(repo, wt_ctx.as_ref(), c)?);
-            write_file_patch_ctx(
+            write_file_patch_binary(
                 out,
                 repo.object_format(),
-                &c.path,
+                (&c.path, &c.path),
                 a.as_deref(),
                 b.as_deref(),
                 fmt.context,
+                fmt.binary,
             )?;
         }
     }

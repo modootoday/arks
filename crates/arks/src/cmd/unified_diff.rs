@@ -42,21 +42,45 @@ pub fn write_file_patch_ctx(
 pub fn write_file_patch_paths(
     out: &mut impl Write,
     format: ObjectFormat,
-    (old_path, path): (&str, &str),
+    paths: (&str, &str),
     old: Option<&[u8]>,
     new: Option<&[u8]>,
     context: usize,
 ) -> CliResult<()> {
-    let abbrev = |b: Option<&[u8]>| -> CliResult<String> {
-        Ok(match b {
-            Some(bytes) => RawObject::new(ObjectKind::Blob, bytes.to_vec())
-                .oid(format)?
-                .to_hex()[..7]
-                .to_string(),
-            None => "0000000".to_string(),
+    write_file_patch_binary(out, format, paths, old, new, context, false)
+}
+
+/// [`write_file_patch_paths`] with git's `--binary` switch: when `binary` is
+/// set, a binary file gets the full blob ids on its `index` line and the
+/// `GIT binary patch` section that `diff --binary` writes, instead of the
+/// `Binary files ... differ` notice.
+///
+/// Primary: <https://git-scm.com/docs/git-diff> (`--binary`, `--full-index`).
+pub fn write_file_patch_binary(
+    out: &mut impl Write,
+    format: ObjectFormat,
+    (old_path, path): (&str, &str),
+    old: Option<&[u8]>,
+    new: Option<&[u8]>,
+    context: usize,
+    binary: bool,
+) -> CliResult<()> {
+    let is_bin = is_binary(old.unwrap_or(b"")) || is_binary(new.unwrap_or(b""));
+    let full = binary && is_bin;
+    let blob_hex = |bytes: &[u8]| -> CliResult<String> {
+        Ok(RawObject::new(ObjectKind::Blob, bytes.to_vec())
+            .oid(format)?
+            .to_hex())
+    };
+    let index_hex = |b: Option<&[u8]>| -> CliResult<String> {
+        Ok(match (b, full) {
+            (Some(bytes), true) => blob_hex(bytes)?,
+            (Some(bytes), false) => blob_hex(bytes)?[..7].to_string(),
+            (None, true) => "0".repeat(blob_hex(b"")?.len()),
+            (None, false) => "0000000".to_string(),
         })
     };
-    let (ao, bo) = (abbrev(old)?, abbrev(new)?);
+    let (ao, bo) = (index_hex(old)?, index_hex(new)?);
     writeln!(out, "diff --git a/{old_path} b/{path}")?;
     match (old, new) {
         (None, Some(_)) => {
@@ -81,7 +105,10 @@ pub fn write_file_patch_paths(
     };
     let a = old.unwrap_or(b"");
     let b = new.unwrap_or(b"");
-    if is_binary(a) || is_binary(b) {
+    if full {
+        return crate::cmd::diffcore::emit::write_binary_section(out, a, b);
+    }
+    if is_bin {
         writeln!(out, "Binary files {a_name} and {b_name} differ")?;
         return Ok(());
     }
