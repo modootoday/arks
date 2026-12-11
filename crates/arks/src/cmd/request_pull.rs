@@ -50,23 +50,11 @@ fn iso_date(ts: i64, tz: &str) -> String {
 }
 
 fn merge_base(repo: &Repository, a: &Oid, b: &Oid) -> CliResult<Option<Oid>> {
-    let anc = crate::cmd::shared::is_ancestor_set(repo, *a)?;
-    // Newest common commit reachable from `b`.
-    let mut best: Option<(i64, Oid)> = None;
-    for c in crate::cmd::shared::is_ancestor_set(repo, *b)? {
-        if anc.contains(&c) {
-            let t: i64 = Commit::decode(&repo.get_object(&c)?.payload)?
-                .committer
-                .timestamp
-                .to_string()
-                .parse()
-                .unwrap_or(0);
-            if best.is_none_or(|(bt, _)| t > bt) {
-                best = Some((t, c));
-            }
-        }
-    }
-    Ok(best.map(|b| b.1))
+    // Commit dates do not order ancestors (they tie, or go backwards), so
+    // this is the real merge base, as `git merge-base` gives it.
+    Ok(crate::cmd::revwalk::merge_bases(repo, a, b)?
+        .into_iter()
+        .next())
 }
 
 pub fn cmd_request_pull(args: &[String]) -> CliResult<()> {
@@ -162,7 +150,15 @@ pub fn cmd_request_pull(args: &[String]) -> CliResult<()> {
     use std::io::Write;
     std::io::stdout().flush()?;
     crate::cmd::cmd_shortlog(&[format!("^{}", base.to_hex()), end.to_hex()])?;
-    crate::cmd::pull::print_diffstat(&repo, &base, &end)?;
+    // git-request-pull runs `git diff -M --stat --summary <base> <head>`.
+    drop(repo);
+    crate::cmd::cmd_diff(&[
+        "-M".into(),
+        "--stat".into(),
+        "--summary".into(),
+        base.to_hex(),
+        end.to_hex(),
+    ])?;
     if p.on("-p") {
         println!();
         std::io::stdout().flush()?;
