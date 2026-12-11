@@ -670,6 +670,15 @@ fn switch_orphan(name: &str) -> CliResult<()> {
         let abs = work.join(p);
         if abs.is_file() || abs.is_symlink() {
             let _ = fs::remove_file(&abs);
+            // Directories emptied by the removal go as well, as in Git;
+            // `remove_dir` leaves one that still holds other files (#1014).
+            let mut dir = abs.parent();
+            while let Some(d) = dir {
+                if d == work || fs::remove_dir(d).is_err() {
+                    break;
+                }
+                dir = d.parent();
+            }
         }
     }
     index.entries.retain(|e| !head_files.contains_key(&e.path));
