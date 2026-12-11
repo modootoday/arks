@@ -374,7 +374,8 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         );
     }
     check_kinetic_push_fence(&repo, &updates, &remote_refs)?;
-    if !p.on("no-verify") && !p.on("dry-run") {
+    // `--dry-run` still asks the hook (git-push(1): everything but sending).
+    if !p.on("no-verify") {
         run_pre_push(&repo, &remote_name, &url, &updates, &remote_refs)?;
     }
     let opts = LocalPushOpts {
@@ -736,11 +737,13 @@ fn run_pre_push(
     let mut cmd = crate::cmd::hooks::hook_command(&hook);
     cmd.arg(name)
         .arg(url)
-        .env("GIT_DIR", repo.git_dir())
+        // Stock Git, which hooks commonly call, rejects Windows verbatim paths.
+        .env("GIT_DIR", crate::cmd::hooks::shell_path_arg(repo.git_dir()))
         .stdin(std::process::Stdio::piped());
     match crate::util::work_tree(repo) {
         Ok(wt) => {
-            cmd.current_dir(&wt).env("GIT_WORK_TREE", &wt);
+            cmd.current_dir(&wt)
+                .env("GIT_WORK_TREE", crate::cmd::hooks::shell_path_arg(&wt));
         }
         Err(_) => {
             cmd.current_dir(repo.git_dir());
