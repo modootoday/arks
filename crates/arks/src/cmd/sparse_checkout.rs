@@ -275,18 +275,53 @@ pub(crate) fn restore_sparsity() -> CliResult<()> {
     let Ok(repo) = open_repo() else {
         return Ok(());
     };
-    if !is_sparse(&repo) || !repo.index_path().is_file() {
+    restore_sparsity_in(&repo)
+}
+
+/// A new workspace of a sparse checkout follows its sparse patterns (#981), as
+/// `git worktree add` does: the patterns file and the worktree's sparse settings
+/// are copied, and the entries outside them get the skip-worktree bit and leave
+/// the work tree. Nothing happens when `src` is not sparse.
+pub(crate) fn inherit_sparsity(src: &arks_repo::Repository, new_work_tree: &Path) -> CliResult<()> {
+    if !is_sparse(src) {
         return Ok(());
     }
-    let Ok(work) = work_tree(&repo) else {
+    let Ok(patterns) = fs::read(src.git_dir().join("info/sparse-checkout")) else {
+        return Ok(());
+    };
+    let new_repo = arks_repo::Repository::discover(new_work_tree)?;
+    let info = new_repo.git_dir().join("info");
+    fs::create_dir_all(&info)?;
+    fs::write(info.join("sparse-checkout"), patterns)?;
+    if new_repo.git_dir() != new_repo.common_dir() {
+        // Per-worktree settings, as `git sparse-checkout` writes them.
+        let cone = config_bool(src, "core.sparseCheckoutCone").unwrap_or(true);
+        let cfg = new_repo.git_dir().join("config.worktree");
+        let mut text = fs::read_to_string(&cfg).unwrap_or_default();
+        text = config_set_simple(&text, "core.sparseCheckout", "true")?;
+        text = config_set_simple(
+            &text,
+            "core.sparseCheckoutCone",
+            if cone { "true" } else { "false" },
+        )?;
+        fs::write(&cfg, text)?;
+    }
+    restore_sparsity_in(&new_repo)
+}
+
+fn restore_sparsity_in(repo: &arks_repo::Repository) -> CliResult<()> {
+    if !is_sparse(repo) || !repo.index_path().is_file() {
+        return Ok(());
+    }
+    let Ok(work) = work_tree(repo) else {
         return Ok(());
     };
     let text = fs::read_to_string(repo.git_dir().join("info/sparse-checkout")).unwrap_or_default();
-    let cone = config_bool(&repo, "core.sparseCheckoutCone").unwrap_or(true);
+    let cone = config_bool(repo, "core.sparseCheckoutCone").unwrap_or(true);
     let dirs = cone_dirs_from_patterns(&text);
     let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
     let lines: Vec<String> = text.lines().map(String::from).collect();
-    let mut index = read_index_raw(&repo)?;
+    let mut index = read_index_raw(repo)?;
     let unmerged: HashSet<String> = index
         .entries
         .iter()
@@ -315,7 +350,7 @@ pub(crate) fn restore_sparsity() -> CliResult<()> {
         let abs = work.join(&entry.path);
         let present = fs::symlink_metadata(&abs)
             .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink());
-        if present && is_worktree_entry_dirty(&repo, &work, &eol_cfg, entry, &abs) {
+        if present && is_worktree_entry_dirty(repo, &work, &eol_cfg, entry, &abs) {
             continue;
         }
         set_skip_worktree(entry, true);
@@ -333,7 +368,7 @@ pub(crate) fn restore_sparsity() -> CliResult<()> {
     if index.version < 3 {
         index.version = 3;
     }
-    write_index(&repo, &index)
+    write_index(repo, &index)
 }
 
 /// Run `verb` and put the sparsity of a sparse checkout back afterwards,
