@@ -455,10 +455,21 @@ fn merge_path_sides(
                 .iter()
                 .any(|v| v[..v.len().min(8000)].contains(&0));
             plan.auto_merged.push(path.to_string());
-            let (merged, conflicted) = if binary {
-                (yb.clone(), true)
-            } else {
-                merge_text(&bb, &yb, &zb, labels)
+            // The `merge` attribute picks the driver (gitattributes(5)).
+            use crate::cmd::merge_driver::Driver;
+            let (merged, conflicted) = match crate::cmd::merge_driver::driver_for(repo, path) {
+                Driver::Binary => (yb.clone(), true),
+                Driver::Union if !binary => {
+                    crate::cmd::merge_driver::merge_union(&bb, &yb, &zb, labels)
+                }
+                Driver::Custom(command) => match repo.work_tree() {
+                    Some(work) => crate::cmd::merge_driver::run_custom(
+                        work, &command, path, &bb, &yb, &zb, labels,
+                    )?,
+                    None => merge_text(&bb, &yb, &zb, labels),
+                },
+                _ if binary => (yb.clone(), true),
+                _ => merge_text(&bb, &yb, &zb, labels),
             };
             // Mode: the side that changed it wins.
             let mode = match b {

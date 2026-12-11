@@ -64,6 +64,7 @@ pub mod matrix_rest;
 pub mod mcp;
 pub mod merge;
 pub mod merge_base;
+pub mod merge_driver;
 pub mod merge_engine;
 pub mod merge_helpers;
 pub mod merge_many;

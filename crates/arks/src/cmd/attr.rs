@@ -156,10 +156,44 @@ impl Attributes {
         &self.order
     }
 
+    /// Attributes read from `.gitattributes` texts instead of the work
+    /// tree: `files` holds `(directory, text)` pairs (`""` for the root), as
+    /// found in a tree. `info` is `$GIT_DIR/info/attributes`, which wins.
+    pub fn from_texts(files: &[(String, String)], info: Option<&Path>) -> Self {
+        let mut a = Attributes {
+            lines: Vec::new(),
+            macros: BTreeMap::new(),
+            order: Vec::new(),
+        };
+        a.macros.insert(
+            "binary".into(),
+            vec![
+                ("diff".into(), AttrValue::Unset),
+                ("merge".into(), AttrValue::Unset),
+                ("text".into(), AttrValue::Unset),
+            ],
+        );
+        let mut files: Vec<&(String, String)> = files.iter().collect();
+        // Shallower directories first, so deeper files take precedence.
+        files
+            .sort_by_key(|(dir, _)| (dir.matches('/').count() + usize::from(!dir.is_empty()), dir));
+        for (dir, text) in files {
+            a.add_text(text, dir, dir.is_empty());
+        }
+        if let Some(info) = info {
+            a.add_file(info, "", true);
+        }
+        a
+    }
+
     fn add_file(&mut self, path: &Path, base: &str, macros_ok: bool) {
         let Ok(text) = fs::read_to_string(path) else {
             return;
         };
+        self.add_text(&text, base, macros_ok);
+    }
+
+    fn add_text(&mut self, text: &str, base: &str, macros_ok: bool) {
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
