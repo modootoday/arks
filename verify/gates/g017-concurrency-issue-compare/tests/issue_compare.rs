@@ -2971,11 +2971,30 @@ fn cx4_misc014_reflog_expire() {
     fs::remove_file(&lock).ok();
 
     let arks_repo = init_repo("arks", root, "arks-misc014");
-    let out = run_in("arks", &arks_repo, &["reflog", "expire"]);
+    fs::create_dir_all(arks_repo.join(".git/logs")).unwrap();
+    let lock = arks_repo.join(".git/logs/HEAD.lock");
+    fs::write(&lock, b"1\n").unwrap();
+    let out = run_in(
+        "arks",
+        &arks_repo,
+        &["reflog", "expire", "--expire=all", "--all"],
+    );
     let err = stderr_str(&out);
     assert!(
         !ok(&out) && err.contains("MISC-014"),
-        "arks reflog expire must refuse MISC-014; stderr={err}"
+        "arks reflog expire must refuse MISC-014 under logs lock; stderr={err}"
+    );
+    // Without the lock the same command runs, as in git.
+    fs::remove_file(&lock).ok();
+    let out = run_in(
+        "arks",
+        &arks_repo,
+        &["reflog", "expire", "--expire=all", "--all"],
+    );
+    assert!(
+        ok(&out),
+        "arks reflog expire must run once the logs lock is gone; stderr={}",
+        stderr_str(&out)
     );
 
     record(
