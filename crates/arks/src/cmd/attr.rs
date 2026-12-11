@@ -251,6 +251,38 @@ impl Attributes {
     }
 }
 
+/// `ident` on check-in: `$Id: <object name> $` is stored as `$Id$`
+/// (gitattributes(5)).
+pub(crate) fn collapse_ident_keywords(data: &[u8]) -> Vec<u8> {
+    if is_binary_bytes(data) || !data.windows(4).any(|w| w == b"$Id:") {
+        return data.to_vec();
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0usize;
+    while i < data.len() {
+        if data[i..].starts_with(b"$Id:")
+            && let Some(rel_end) = data[i + 4..].iter().position(|&b| b == b'$' || b == b'\n')
+        {
+            let inner = &data[i + 4..i + 4 + rel_end];
+            if data[i + 4 + rel_end] == b'$'
+                && let Ok(s) = std::str::from_utf8(inner)
+            {
+                let trimmed = s.trim();
+                if (trimmed.len() == 40 || trimmed.len() == 64)
+                    && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    out.extend_from_slice(b"$Id$");
+                    i += 4 + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Git's `buffer_is_binary` heuristic: NUL byte in the first 8000 bytes.
 pub fn is_binary_bytes(data: &[u8]) -> bool {
     data[..data.len().min(8000)].contains(&0)
@@ -275,6 +307,9 @@ fn has_bare_cr(data: &[u8]) -> bool {
 pub struct EolConfig {
     autocrlf: Option<String>,
     core_eol: Option<String>,
+    /// `core.safecrlf=true`: refuse a line-ending conversion on check-in
+    /// that a checkout would not undo.
+    safecrlf: bool,
 }
 
 impl EolConfig {
@@ -283,7 +318,34 @@ impl EolConfig {
         Self {
             autocrlf: cfg.get("core.autocrlf").map(|s| s.to_ascii_lowercase()),
             core_eol: cfg.get("core.eol").map(|s| s.to_ascii_lowercase()),
+            safecrlf: cfg.get_bool("core.safecrlf") == Some(true),
         }
+    }
+
+    /// `core.safecrlf=true`: Git's refusal when checking `raw` in (giving
+    /// `stored`) and out again would not give `raw` back. `None` when the
+    /// conversion is reversible or the check is off.
+    pub fn safecrlf_violation(
+        &self,
+        work: &Path,
+        git_dir: &Path,
+        rel: &str,
+        raw: &[u8],
+        stored: &[u8],
+    ) -> Option<String> {
+        if !self.safecrlf {
+            return None;
+        }
+        let back = self.normalize_checkout_eol(work, git_dir, rel, stored);
+        if back.as_ref() == raw {
+            return None;
+        }
+        let crlf = |b: &[u8]| b.windows(2).filter(|w| *w == b"\r\n").count();
+        Some(if crlf(raw) > crlf(&back) {
+            format!("CRLF would be replaced by LF in {rel}")
+        } else {
+            format!("LF would be replaced by CRLF in {rel}")
+        })
     }
 
     /// Normalize worktree bytes into Git's canonical LF blob representation on checkin
@@ -346,6 +408,54 @@ impl EolConfig {
     where
         F: FnOnce() -> bool,
     {
+        let eol = self.normalize_checkin_eol_with(work, git_dir, rel, payload, has_cr_in_index);
+        // `ident`: the expanded keyword is not part of the stored content.
+        if eol.windows(4).any(|w| w == b"$Id:")
+            && matches!(
+                Attributes::load(work, git_dir, rel)
+                    .for_path(rel)
+                    .get("ident"),
+                Some(AttrValue::Set)
+            )
+        {
+            let collapsed = collapse_ident_keywords(&eol);
+            if collapsed.as_slice() != eol.as_ref() {
+                return std::borrow::Cow::Owned(collapsed);
+            }
+        }
+        eol
+    }
+
+    /// The line-ending part of [`Self::normalize_checkin_for_entry`], without
+    /// the `ident` step.
+    pub fn normalize_checkin_eol_for_entry<'a>(
+        &self,
+        repo: &arks_repo::Repository,
+        work: &Path,
+        rel: &str,
+        entry_oid: Option<&arks_oid::Oid>,
+        payload: &'a [u8],
+    ) -> std::borrow::Cow<'a, [u8]> {
+        self.normalize_checkin_eol_with(work, repo.common_dir(), rel, payload, || {
+            entry_oid.is_some_and(|oid| {
+                repo.store()
+                    .get_shared(oid)
+                    .is_ok_and(|obj| obj.payload.contains(&b'\r'))
+            })
+        })
+    }
+
+    fn normalize_checkin_eol_with<'a, F>(
+        &self,
+        work: &Path,
+        git_dir: &Path,
+        rel: &str,
+        payload: &'a [u8],
+        has_cr_in_index: F,
+    ) -> std::borrow::Cow<'a, [u8]>
+    where
+        F: FnOnce() -> bool,
+    {
         if !payload.windows(2).any(|w| w == b"\r\n") {
             return std::borrow::Cow::Borrowed(payload);
         }
@@ -390,6 +500,59 @@ impl EolConfig {
     /// Convert canonical LF blob bytes into worktree EOL representation on checkout
     /// per gitattributes(5) (`-text`/`binary`, `eol=crlf|lf`, `text`/`text=auto`, `core.autocrlf`, `core.eol`).
     pub fn normalize_checkout<'a>(
+        &self,
+        work: &Path,
+        git_dir: &Path,
+        rel: &str,
+        payload: &'a [u8],
+    ) -> std::borrow::Cow<'a, [u8]> {
+        const KEYWORD: &[u8] = b"$Id$";
+        let has_keyword = payload.windows(KEYWORD.len()).any(|w| w == KEYWORD);
+        if !has_keyword
+            || is_binary_bytes(payload)
+            || !matches!(
+                Attributes::load(work, git_dir, rel)
+                    .for_path(rel)
+                    .get("ident"),
+                Some(AttrValue::Set)
+            )
+        {
+            return self.normalize_checkout_eol(work, git_dir, rel, payload);
+        }
+        // `ident`: `$Id$` becomes `$Id: <blob object name> $` before the
+        // line-ending conversion (gitattributes(5)).
+        let format = match arks_config::ConfigSet::load(Some(git_dir))
+            .get("extensions.objectformat")
+            .as_deref()
+        {
+            Some("sha256") => arks_store::ObjectFormat::Sha256,
+            _ => arks_store::ObjectFormat::Sha1,
+        };
+        let Ok(oid) = arks_object::RawObject::new(arks_object::ObjectKind::Blob, payload.to_vec())
+            .oid(format)
+        else {
+            return self.normalize_checkout_eol(work, git_dir, rel, payload);
+        };
+        let expanded_keyword = format!("$Id: {} $", oid.to_hex()).into_bytes();
+        let mut expanded = Vec::with_capacity(payload.len() + 64);
+        let mut i = 0;
+        while i < payload.len() {
+            if payload[i..].starts_with(KEYWORD) {
+                expanded.extend_from_slice(&expanded_keyword);
+                i += KEYWORD.len();
+            } else {
+                expanded.push(payload[i]);
+                i += 1;
+            }
+        }
+        std::borrow::Cow::Owned(
+            self.normalize_checkout_eol(work, git_dir, rel, &expanded)
+                .into_owned(),
+        )
+    }
+
+    /// The line-ending part of [`Self::normalize_checkout`].
+    fn normalize_checkout_eol<'a>(
         &self,
         work: &Path,
         git_dir: &Path,
@@ -460,6 +623,7 @@ mod tests {
         let eol = EolConfig {
             autocrlf: Some("false".into()),
             core_eol: None,
+            safecrlf: false,
         };
 
         assert_eq!(
@@ -510,6 +674,7 @@ mod tests {
         let eol = EolConfig {
             autocrlf: Some("true".into()),
             core_eol: None,
+            safecrlf: false,
         };
 
         let bare_cr = b"Updating files:  25%\rUpdating files: 100%\nline\r\n";

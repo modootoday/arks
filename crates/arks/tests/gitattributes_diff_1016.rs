@@ -1,0 +1,170 @@
+//! End-to-end CLI tests for the `diff` attribute in the classic verbs
+//! (#1016): `binary` / `-diff` / `diff` / `diff.<name>.binary` decide
+//! whether a path is shown as text, and `diff.<name>.textconv` converts both
+//! sides for the patch of the porcelain commands.
+//!
+//! Git behaviour: gitattributes(5)
+//! <https://git-scm.com/docs/gitattributes#_generating_diff_text>.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+fn arks(cwd: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_arks"))
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "Attr Tester")
+        .env("GIT_AUTHOR_EMAIL", "attr@example.com")
+        .env("GIT_COMMITTER_NAME", "Attr Tester")
+        .env("GIT_COMMITTER_EMAIL", "attr@example.com")
+        .env("ARKS_PERSONALITY", "git")
+        .env_remove("GIT_EDITOR")
+        .env_remove("EDITOR")
+        .output()
+        .expect("spawn arks")
+}
+
+fn out(root: &Path, args: &[&str]) -> String {
+    let o = arks(root, args);
+    assert!(
+        o.status.success(),
+        "{args:?} failed (status={:?}): {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// `a` (20 numbered lines) and `d/t.txt` (`hello`) committed, with
+/// `attributes` written (uncommitted) as `.gitattributes`.
+fn repo(attributes: &str) -> (TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("r");
+    fs::create_dir_all(root.join("d")).unwrap();
+    out(&root, &["init", "-q", "-b", "main"]);
+    out(&root, &["config", "core.autocrlf", "false"]);
+    let a: String = (1..=20).map(|n| format!("{n}\n")).collect();
+    fs::write(root.join("a"), a).unwrap();
+    fs::write(root.join("d/t.txt"), "hello\n").unwrap();
+    out(&root, &["add", "a", "d/t.txt"]);
+    out(&root, &["commit", "-qm", "init"]);
+    fs::write(root.join(".gitattributes"), attributes).unwrap();
+    (dir, root)
+}
+
+fn append(root: &Path, path: &str, text: &str) {
+    let mut s = fs::read_to_string(root.join(path)).unwrap();
+    s.push_str(text);
+    fs::write(root.join(path), s).unwrap();
+}
+
+#[test]
+fn binary_attribute_hides_the_text_diff() {
+    for attributes in ["a binary\n", "a -diff\n"] {
+        let (_dir, root) = repo(attributes);
+        append(&root, "a", "x\n");
+        let patch = out(&root, &["diff", "--", "a"]);
+        assert!(
+            patch.ends_with("Binary files a/a and b/a differ\n"),
+            "{attributes}: {patch}"
+        );
+        assert_eq!(
+            out(&root, &["diff", "--stat", "--", "a"]),
+            " a | Bin 51 -> 53 bytes\n 1 file changed, 0 insertions(+), 0 deletions(-)\n",
+            "{attributes}"
+        );
+        assert_eq!(
+            out(&root, &["diff", "--numstat", "--", "a"]),
+            "-\t-\ta\n",
+            "{attributes}"
+        );
+        // `-a` still shows the text.
+        assert!(
+            out(&root, &["diff", "-a", "--", "a"]).ends_with(" 20\n+x\n"),
+            "{attributes}"
+        );
+    }
+
+    // A named driver marked binary in the configuration.
+    let (_dir, root) = repo("a diff=bin\n");
+    out(&root, &["config", "diff.bin.binary", "true"]);
+    append(&root, "a", "x\n");
+    assert!(out(&root, &["diff", "--stat", "--", "a"]).starts_with(" a | Bin 51 -> 53 bytes\n"));
+}
+
+#[test]
+fn diff_attribute_forces_text_for_content_with_nul() {
+    let (_dir, root) = repo("b diff\n");
+    fs::write(root.join("b"), b"x\0y\n").unwrap();
+    out(&root, &["add", "b"]);
+    out(&root, &["commit", "-qm", "b"]);
+    fs::write(root.join("b"), b"x\0z\n").unwrap();
+    let patch = arks(&root, &["diff", "--", "b"]).stdout;
+    assert!(
+        patch.ends_with(b"@@ -1 +1 @@\n-x\0y\n+x\0z\n"),
+        "{}",
+        String::from_utf8_lossy(&patch)
+    );
+}
+
+#[test]
+fn textconv_converts_the_patch_of_porcelain_commands() {
+    let (_dir, root) = repo("*.txt diff=up\n");
+    out(&root, &["config", "diff.up.textconv", "tr a-z A-Z <"]);
+    append(&root, "d/t.txt", "more\n");
+
+    assert!(out(&root, &["diff", "--", "d/t.txt"]).ends_with("@@ -1 +1,2 @@\n HELLO\n+MORE\n"));
+    // `--no-textconv`, the diffstat and plumbing show the stored content.
+    assert!(
+        out(&root, &["diff", "--no-textconv", "--", "d/t.txt"])
+            .ends_with("@@ -1 +1,2 @@\n hello\n+more\n")
+    );
+    assert!(out(&root, &["diff", "--stat", "--", "d/t.txt"]).starts_with(" d/t.txt | 1 +\n"));
+    assert!(
+        out(&root, &["diff-files", "-p", "--", "d/t.txt"])
+            .ends_with("@@ -1 +1,2 @@\n hello\n+more\n")
+    );
+    assert!(
+        out(&root, &["diff-files", "-p", "--textconv", "--", "d/t.txt"])
+            .ends_with("@@ -1 +1,2 @@\n HELLO\n+MORE\n")
+    );
+
+    out(&root, &["add", ".gitattributes", "d/t.txt"]);
+    out(&root, &["commit", "-qm", "more"]);
+    assert!(
+        out(&root, &["show", "--format=", "HEAD", "--", "d/t.txt"])
+            .ends_with("@@ -1 +1,2 @@\n HELLO\n+MORE\n")
+    );
+    assert!(
+        out(&root, &["log", "-1", "-p", "--format=", "--", "d/t.txt"])
+            .ends_with("@@ -1 +1,2 @@\n HELLO\n+MORE\n")
+    );
+    // A patch meant to be applied never carries converted text.
+    let mail = out(&root, &["format-patch", "-1", "--stdout", "--", "d/t.txt"]);
+    assert!(mail.contains("\n hello\n+more\n"), "{mail}");
+    assert!(!mail.contains("+MORE"), "{mail}");
+}
+
+#[test]
+fn failing_textconv_is_an_error() {
+    let (_dir, root) = repo("*.txt diff=bad\n");
+    out(&root, &["config", "diff.bad.textconv", "exit 3; cat"]);
+    append(&root, "d/t.txt", "more\n");
+    let diff = arks(&root, &["diff", "--", "d/t.txt"]);
+    assert_eq!(diff.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&diff.stderr).contains("unable to read files to diff"),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    // No temporary file is left in the git directory.
+    let left: Vec<String> = fs::read_dir(root.join(".git"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("arks-textconv"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}

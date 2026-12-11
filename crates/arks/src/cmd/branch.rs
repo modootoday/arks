@@ -929,6 +929,9 @@ pub(crate) fn restore_paths_mode(
     let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.common_dir()))
         .get_bool("core.symlinks")
         .unwrap_or(true);
+    // Regular files written to the work tree; their index entries get the
+    // stat data of the new file below.
+    let mut written: Vec<String> = Vec::new();
     for rel in matched {
         let abs = work.join(&rel);
         match src_map.get(&rel) {
@@ -979,6 +982,7 @@ pub(crate) fn restore_paths_mode(
                         let payload =
                             eol_cfg.normalize_checkout(&work, repo.common_dir(), &rel, &payload);
                         fs::write(&abs, payload.as_ref())?;
+                        written.push(rel.clone());
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
@@ -1018,7 +1022,33 @@ pub(crate) fn restore_paths_mode(
             }
         }
     }
-    if staged {
+    // Git refreshes the entry of every file it checks out. Without that the
+    // recorded size is the one of the previous work tree file (or of the
+    // blob), and a file written with other line endings counts as modified.
+    let mut refreshed = false;
+    for rel in &written {
+        let Ok(meta) = fs::symlink_metadata(work.join(rel)) else {
+            continue;
+        };
+        if let Some(e) = index
+            .entries
+            .iter_mut()
+            .find(|e| e.path == *rel && e.stage() == 0 && e.mode & 0o170000 == 0o100000)
+        {
+            let fresh = crate::cmd::working_tree::stat_entry(rel, e.oid, &meta);
+            e.ctime_sec = fresh.ctime_sec;
+            e.ctime_nsec = fresh.ctime_nsec;
+            e.mtime_sec = fresh.mtime_sec;
+            e.mtime_nsec = fresh.mtime_nsec;
+            e.dev = fresh.dev;
+            e.ino = fresh.ino;
+            e.uid = fresh.uid;
+            e.gid = fresh.gid;
+            e.size = fresh.size;
+            refreshed = true;
+        }
+    }
+    if staged || refreshed {
         sort_entries(&mut index.entries);
         write_index(&repo, &index)?;
     }
