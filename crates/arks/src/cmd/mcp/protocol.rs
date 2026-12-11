@@ -224,6 +224,16 @@ fn handle_tools_call(id: Value, params: Option<&Value>, ctx: &McpContext) -> Jso
             );
         }
     };
+    // Every tool schema says `additionalProperties: false`; hold calls to it, so
+    // a mistyped argument name is an error and not a silent default (#994).
+    if let Some(unknown) = unknown_tool_argument(name, arguments) {
+        return JsonRpcResponse::err(
+            id,
+            ERR_INVALID_PARAMS,
+            format!("invalid params: unknown argument `{unknown}` for tool `{name}`"),
+            None,
+        );
+    }
     match tools::call_tool(ctx, name, arguments) {
         Ok(structured) => {
             let text = serde_json::to_string_pretty(&structured)
@@ -304,7 +314,8 @@ pub fn list_resources(ctx: &McpContext) -> Result<Value, ToolError> {
             resources.push(json!({"uri": format!("arks://repo/file/{rel}"), "name": rel, "mimeType": "text/plain"}));
         }
     }
-    Ok(json!({ "resources": resources, "resourceTemplates": resource_template_definitions() }))
+    // Templates are served by `resources/templates/list` only (#994).
+    Ok(json!({ "resources": resources }))
 }
 
 pub fn read_resource(ctx: &McpContext, uri: &str) -> Result<Value, ToolError> {
@@ -772,6 +783,19 @@ const TOOL_SPECS: &[&str] = &[
 #[allow(dead_code)]
 pub fn tool_definitions() -> Value {
     tool_definitions_for_mode(true)
+}
+
+/// First argument name that the schema of tool `name` does not declare; `None`
+/// when all are declared or the tool is unknown (the call reports that itself).
+fn unknown_tool_argument(name: &str, arguments: &Map<String, Value>) -> Option<String> {
+    let defs = tool_definitions();
+    let props = defs
+        .as_array()?
+        .iter()
+        .find(|t| t["name"].as_str() == Some(name))?["inputSchema"]["properties"]
+        .as_object()?
+        .clone();
+    arguments.keys().find(|k| !props.contains_key(*k)).cloned()
 }
 
 /// MCP tool catalog filtered to read-only tools when `allow_write` is `false`.
