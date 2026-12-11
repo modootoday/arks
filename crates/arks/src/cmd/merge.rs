@@ -801,6 +801,8 @@ fn refuse_dirty_tracked(
         seen.insert(e.path.clone());
         let abs = work.join(&e.path);
         let wt_same = match std::fs::symlink_metadata(&abs) {
+            // No file by design (sparse checkout): nothing local to lose.
+            _ if e.is_skip_worktree() => true,
             Ok(m) if crate::cmd::shared::index_stat_matches(e, &m) => true,
             Ok(m) if m.file_type().is_symlink() => {
                 crate::cmd::shared::read_link_git_bytes(&abs)
