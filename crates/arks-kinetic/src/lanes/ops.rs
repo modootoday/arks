@@ -289,6 +289,7 @@ pub fn create_lane(
         bookmark: None,
         worktree_id: Some(cur_wt),
         base_landed: false,
+        follows_checkout: repo.head_oid().is_ok_and(|head| head == base_oid),
         updated_at_ms: now_ms(),
     };
 

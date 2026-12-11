@@ -75,6 +75,11 @@ pub struct LaneRecord {
     /// (an integrated or fast-forwarded lane commit). Enables the checkout-behind guard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_landed: bool,
+    /// The lane was created on the checked-out `HEAD`. While it has no commits its
+    /// base follows `HEAD` forward (#986). `false` for a lane created from another
+    /// revision (`--from`) and for manifests written before this field existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follows_checkout: bool,
     pub updated_at_ms: u64,
 }
 
@@ -330,8 +335,8 @@ pub type CommitSignFn<'a> = dyn Fn(
     + 'a;
 
 pub use anchor::{
-    CheckoutBehindLane, RepointedLanes, lane_checkout_behind, reanchor_landed_lanes,
-    reanchor_landed_lanes_locked, repoint_integrated_lanes,
+    CheckoutBehindLane, RepointedLanes, lane_checkout_behind, lane_commit_hook_tree,
+    reanchor_landed_lanes, reanchor_landed_lanes_locked, repoint_integrated_lanes,
 };
 pub use hook_restage::{HunkHashesByPath, adopt_hook_restaged_hunks, working_tree_hunk_hashes};
 pub use hunk::{
