@@ -319,6 +319,13 @@ fn refuse_onto_branch_checked_out_elsewhere(
 
 fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     colocated::preflight_mutation("swarm integrate")?;
+    if !args.iter().any(|a| a == "-h" || a == "--help")
+        && let Ok(repo) = crate::util::open_repo()
+        && let Some(msg) =
+            arks_kinetic::lanes::apply_conflict::apply_conflict_refusal(&repo, "integrate")
+    {
+        return Err(CliError::Msg(msg));
+    }
 
     let mut spec_tokens: Vec<String> = Vec::new();
     let mut onto_target: Option<String> = None;
@@ -1301,6 +1308,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         }
         println!(
             "Next steps: inspect with `arks conflict list` or `arks conflict inspect {}`, resolve and re-integrate, roll back with `arks undo`, or re-run with `--allow-conflicts`.",
+            &final_oid.to_hex()[..10]
+        );
+        println!(
+            "To resolve: `arks conflict resolve {} --ours|--theirs` (or edit the files and run it without a side), then `arks swarm integrate <resolved commit> --onto {onto}`.",
             &final_oid.to_hex()[..10]
         );
     } else if has_conflicts {
