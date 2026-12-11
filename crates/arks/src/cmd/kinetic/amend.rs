@@ -73,6 +73,13 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         }
     }
 
+    if let Ok(mut guard_repo) = crate::util::open_repo()
+        && let Some(msg) =
+            crate::cmd::kinetic::lane::applied_lane_work_blocking_snapshot(&mut guard_repo, "amend")
+    {
+        return Err(CliError::Msg(msg));
+    }
+
     let (mut repo, kstore, snap_report) = open_kinetic_and_sync(true)?;
     colocated::run_kinetic_hook(&repo, "pre-commit", &[], None)?;
 

@@ -421,15 +421,33 @@ fn e2e_arks_lane_env_and_lease_acquire_lane_auto_attribution() {
         "src/y/mod.rs must auto-attribute to leased lane-y: {status_y}"
     );
 
-    // New file created + `arks draft` under ARKS_LANE=lane-x binds to lane-x too.
+    // `arks draft` refuses while applied lanes hold work (#993): it would take
+    // both lanes' edits into one anonymous commit.
     fs::write(root.join("src/x/extra.rs"), "pub fn extra() {}\n").unwrap();
+    let draft = run_arks(
+        root,
+        &["draft", "-m", "draft with lane", "--json"],
+        &[("ARKS_LANE", "lane-x")],
+    );
+    assert!(!draft.status.success(), "draft must refuse");
+    let draft_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&draft.stdout),
+        String::from_utf8_lossy(&draft.stderr)
+    );
+    assert!(
+        draft_err.contains("lane-x") && draft_err.contains("lane-y"),
+        "refusal must name the lanes: {draft_err}"
+    );
+
+    // A new file under ARKS_LANE=lane-x still binds to lane-x through `lane status`.
     assert_ok(
         &run_arks(
             root,
-            &["draft", "-m", "draft with lane", "--json"],
+            &["lane", "status", "--json"],
             &[("ARKS_LANE", "lane-x")],
         ),
-        "draft with ARKS_LANE",
+        "status with ARKS_LANE after new file",
     );
     let list_after_draft: serde_json::Value = serde_json::from_str(&assert_ok(
         &run_arks(root, &["lane", "list", "--json"], &[]),
@@ -448,7 +466,7 @@ fn e2e_arks_lane_env_and_lease_acquire_lane_auto_attribution() {
             .unwrap()
             .iter()
             .any(|p| p == "src/x/extra.rs"),
-        "draft must trigger ARKS_LANE auto-attribution"
+        "lane status must trigger ARKS_LANE auto-attribution"
     );
 }
 

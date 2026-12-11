@@ -330,6 +330,56 @@ fn lane_commit_signer(repo: &Repository, commit: &Commit) -> Result<Option<Strin
     Ok(signed.gpgsig)
 }
 
+/// Refusal text for a whole-working-tree snapshot (`draft`, `amend`) while lanes
+/// applied in this worktree hold work in it (#993).
+///
+/// Such a snapshot takes every lane's applied commits and every uncommitted lane
+/// edit into one anonymous commit and detaches `HEAD`; the lane holders are left
+/// with nothing to commit. Returns `None` when no applied lane holds work.
+pub(crate) fn applied_lane_work_blocking_snapshot(
+    repo: &mut Repository,
+    verb: &str,
+) -> Option<String> {
+    if !arks_kinetic::is_kinetic_enabled(repo.common_dir()) {
+        return None;
+    }
+    let cur_wt = arks_kinetic::worktree_id_for_repo(repo);
+    let lanes = arks_kinetic::list_lanes(repo.common_dir()).ok()?;
+    if !lanes.iter().any(|l| l.is_applied_in(&cur_wt)) {
+        return None;
+    }
+    let wt = crate::util::work_tree(repo).ok()?;
+    let report =
+        arks_kinetic::lane_status_with_converter(repo, &wt, None, Some(&lane_checkin_converter))
+            .ok()?;
+    let mut holding: Vec<String> = Vec::new();
+    for entry in &report.lanes {
+        if !entry.lane.is_applied_in(&cur_wt) {
+            continue;
+        }
+        let committed =
+            entry.lane.head_commit_oid != entry.lane.base_commit_oid && entry.landed.is_none();
+        let pending = entry.pending_files + entry.pending_hunks;
+        if committed || pending > 0 {
+            holding.push(match (committed, pending) {
+                (true, 0) => format!("{} (applied commits)", entry.lane.name),
+                (true, n) => format!(
+                    "{} (applied commits, {n} uncommitted change(s))",
+                    entry.lane.name
+                ),
+                (false, n) => format!("{} ({n} uncommitted change(s))", entry.lane.name),
+            });
+        }
+    }
+    if holding.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "refusing `arks {verb}`: it snapshots the whole working tree, which holds the work of applied lane(s): {}. Commit lane work with `arks lane commit <lane>`, or take the lanes out of the checkout with `arks lane unapply <lane>` first",
+        holding.join(", ")
+    ))
+}
+
 pub fn auto_attribute_for_env_and_leases(
     repo: &mut Repository,
     kstore: &KineticStore,
