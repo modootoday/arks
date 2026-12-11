@@ -184,7 +184,6 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         keep_or_merge_check(&repo, &work, &target, mode == "keep", &rev)?;
     }
     let prior_index = read_index(&repo).map(|i| i.entries).unwrap_or_default();
-    let prior_paths: Vec<String> = prior_index.iter().map(|e| e.path.clone()).collect();
     let old = repo.head_oid().ok();
     // Apply worktree/index transitions BEFORE advancing HEAD so a refused checkout
     // (e.g. symlink directory escape or conflict) never leaves HEAD silently moved.
@@ -196,7 +195,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             merge_reset_tree(&repo, &work, &target)?;
         }
         "hard" => {
-            reset_tree_paths(&repo, &work, &target, &prior_paths)?;
+            reset_tree_paths(&repo, &work, &target, &prior_index, &rev)?;
         }
         _ => {}
     }
@@ -256,6 +255,21 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     }
     if intent {
         entries.extend(intent_entries(&repo, &prior_index, &target_files)?);
+    }
+    // An entry the reset leaves as it was keeps its skip-worktree and
+    // assume-unchanged bits, as Git (#1013).
+    let prior_bits: HashMap<&str, &IndexEntry> = prior_index
+        .iter()
+        .filter(|e| e.stage() == 0 && (e.is_skip_worktree() || e.is_assume_unchanged()))
+        .map(|e| (e.path.as_str(), e))
+        .collect();
+    for e in &mut entries {
+        if let Some(old) = prior_bits.get(e.path.as_str())
+            && old.oid == e.oid
+            && old.mode == e.mode
+        {
+            *e = (*old).clone();
+        }
     }
     sort_entries(&mut entries);
     let version = if entries.iter().any(|e| e.flags_extended.is_some()) {
@@ -495,19 +509,56 @@ pub(crate) fn merge_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> 
 /// `reset --hard`): tracked paths absent from `target` are removed, every
 /// tracked file is rewritten, untracked files are left alone.
 pub(crate) fn hard_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> CliResult<()> {
-    let prior_paths: Vec<String> = read_index(repo)
-        .map(|i| i.entries.into_iter().map(|e| e.path).collect())
-        .unwrap_or_default();
-    reset_tree_paths(repo, work, target, &prior_paths)
+    let prior = read_index(repo).map(|i| i.entries).unwrap_or_default();
+    reset_tree_paths(repo, work, target, &prior, &target.to_hex())
+}
+
+/// Stage-0 entries that carry the skip-worktree or assume-unchanged bit
+/// outside a sparse checkout (a sparse checkout puts its own bits back).
+fn protected_entries<'a>(repo: &Repository, prior: &'a [IndexEntry]) -> Vec<&'a IndexEntry> {
+    if crate::cmd::sparse_checkout::is_sparse(repo) {
+        return Vec::new();
+    }
+    prior
+        .iter()
+        .filter(|e| e.stage() == 0 && (e.is_skip_worktree() || e.is_assume_unchanged()))
+        .collect()
 }
 
 fn reset_tree_paths(
     repo: &Repository,
     work: &Path,
     target: &Oid,
-    prior_paths: &[String],
+    prior: &[IndexEntry],
+    rev: &str,
 ) -> CliResult<()> {
+    let prior_paths: Vec<String> = prior.iter().map(|e| e.path.clone()).collect();
+    let prior_paths = prior_paths.as_slice();
     let target_files = crate::cmd::switch_tree::commit_files(repo, target)?;
+    // Git leaves an entry with the skip-worktree or assume-unchanged bit to the
+    // user: a reset that would change its content refuses, otherwise the bit
+    // stays and a skip-worktree file is not touched (#1013).
+    let protected = protected_entries(repo, prior);
+    for e in &protected {
+        if target_files
+            .get(&e.path)
+            .is_none_or(|f| f.oid != e.oid || f.mode != e.mode)
+        {
+            return Err(CliError::Exit(
+                128,
+                format!(
+                    "error: Entry '{}' not uptodate. Cannot merge.
+fatal: Could not reset index file to revision '{rev}'.",
+                    e.path
+                ),
+            ));
+        }
+    }
+    let kept_files: Vec<(String, Option<Vec<u8>>)> = protected
+        .iter()
+        .filter(|e| e.is_skip_worktree())
+        .map(|e| (e.path.clone(), fs::read(work.join(&e.path)).ok()))
+        .collect();
     let prior_set: HashSet<&str> = prior_paths.iter().map(String::as_str).collect();
     // Fail closed BEFORE removing prior paths or writing index if any target path
     // would traverse an untracked symlink ancestor inside the worktree.
@@ -562,6 +613,36 @@ fn reset_tree_paths(
         },
     )?;
     arks_remote::checkout_commit(repo, work, target)?;
+    if !protected.is_empty() {
+        for (path, bytes) in &kept_files {
+            let abs = work.join(path);
+            match bytes {
+                Some(b) => fs::write(&abs, b)?,
+                None => {
+                    let _ = fs::remove_file(&abs);
+                }
+            }
+        }
+        let bits: HashMap<&str, &IndexEntry> =
+            protected.iter().map(|e| (e.path.as_str(), *e)).collect();
+        let mut index = read_index(repo)?;
+        for e in &mut index.entries {
+            let Some(old) = bits.get(e.path.as_str()) else {
+                continue;
+            };
+            if old.is_assume_unchanged() {
+                e.flags |= arks_index::CE_VALID;
+            }
+            if old.is_skip_worktree() {
+                // The file is the user's: keep the old entry, bit and stat included.
+                *e = (*old).clone();
+            }
+        }
+        if index.version < 3 && index.entries.iter().any(|e| e.flags_extended.is_some()) {
+            index.version = 3;
+        }
+        write_index(repo, &index)?;
+    }
     Ok(())
 }
 
