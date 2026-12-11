@@ -45,6 +45,12 @@ impl IndexEntry {
             .is_some_and(|ext| ext & CE_SKIP_WORKTREE != 0)
     }
 
+    /// Returns `true` when the `CE_VALID` ("assume unchanged") bit is set: the
+    /// work tree file is taken to match the entry without looking at it.
+    pub fn is_assume_unchanged(&self) -> bool {
+        self.flags & CE_VALID != 0
+    }
+
     /// Returns `true` when this entry represents a sparse-directory tree entry
     /// (`mode == MODE_SPARSE_DIR` and trailing `/`).
     pub fn is_sparse_dir(&self) -> bool {

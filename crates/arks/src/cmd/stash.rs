@@ -286,8 +286,9 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             continue;
         }
         // A skip-worktree entry has no file by design (sparse checkout):
-        // its work tree state is the index state, not a deletion.
-        if e.is_skip_worktree() {
+        // its work tree state is the index state, not a deletion. An
+        // assume-unchanged entry is taken as clean in the same way (#1013).
+        if e.is_skip_worktree() || e.is_assume_unchanged() {
             if staged_change {
                 tracked.push(e.path.clone());
             }

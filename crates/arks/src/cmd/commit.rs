@@ -452,6 +452,32 @@ fn check_pathspecs_known(specs: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+/// Paths named to `commit` are taken from the work tree even when marked
+/// assume-unchanged, and lose the bit, as Git (#1013).
+fn clear_assume_unchanged(pathspecs: &[String]) -> CliResult<()> {
+    let repo = open_repo()?;
+    let mut index = read_index_raw(&repo)?;
+    if !index.entries.iter().any(|e| e.is_assume_unchanged()) {
+        return Ok(());
+    }
+    let work = work_tree(&repo)?;
+    let specs = pathspecs
+        .iter()
+        .map(|p| pathspec_rel(&work, p))
+        .collect::<CliResult<Vec<_>>>()?;
+    let mut changed = false;
+    for e in &mut index.entries {
+        if e.is_assume_unchanged() && crate::cmd::log_format::path_in_specs(&e.path, &specs) {
+            e.flags &= !arks_index::CE_VALID;
+            changed = true;
+        }
+    }
+    if changed {
+        crate::util::write_index(&repo, &index)?;
+    }
+    Ok(())
+}
+
 /// Stage what the commit takes and return the index entries to commit (plus the
 /// original `Index` when committing the full stage-0 index cleanly for `TREE` stamping).
 fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<arks_index::Index>)> {
@@ -472,6 +498,7 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
         a.extend(o.pathspecs.iter().cloned());
         cmd_add(&a)?;
     } else if !o.pathspecs.is_empty() {
+        clear_assume_unchanged(&o.pathspecs)?;
         cmd_add(&o.pathspecs)?;
     }
     let repo = open_repo()?;
