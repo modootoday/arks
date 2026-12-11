@@ -150,6 +150,16 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     };
     let mut index = read_index_raw(&repo)?;
 
+    // Globs and pathspec magic are resolved to the literal paths they select
+    // (#1014, #1017); everything below works on literal paths.
+    let resolved =
+        super::add_pathspec::resolve(&work, &index.entries, &positional, !force, ignore_missing)?;
+    let positional: Vec<&String> = match &resolved {
+        Some(paths) if paths.is_empty() => return Ok(()),
+        Some(paths) => paths.iter().collect(),
+        None => positional,
+    };
+
     if sparse && index.has_sparse_dirs() && (all || update || positional.is_empty()) {
         let _ = crate::util::expand_index_if_sparse(&repo, &mut index)?;
     } else if !positional.is_empty()
