@@ -826,15 +826,26 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
         o,
         mut toks,
         rest,
-        paths,
+        mut paths,
         dashdash,
     } = parse(args)?;
     let mut rest = rest.into_iter();
     if !toks.iter().any(|t| matches!(t, Tok::Pat(_))) {
-        toks.push(Tok::Pat(
-            rest.next()
-                .ok_or_else(|| CliError::fatal("no pattern given"))?,
-        ));
+        // Without `-e`, the pattern is the first non-option argument, also
+        // when it follows `--` (`git grep -F -- -x`; git-grep(1)).
+        let pattern = match rest.next() {
+            Some(p) => p,
+            None if dashdash && !paths.is_empty() => {
+                let p = paths.remove(0);
+                // A second `--` separates the pattern from the pathspecs.
+                if paths.first().is_some_and(|x| x == "--") {
+                    paths.remove(0);
+                }
+                p
+            }
+            None => return Err(CliError::fatal("no pattern given")),
+        };
+        toks.push(Tok::Pat(pattern));
     }
     let mut ep = ExprParser {
         toks: &toks,
