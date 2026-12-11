@@ -827,6 +827,7 @@ fn cmd_lane_apply(args: &[String]) -> CliResult<()> {
         println!("Usage: arks lane apply <name> [--json]");
         return Ok(());
     }
+    crate::cmd::kinetic::reject_undeclared_args("lane apply", args, &["--json"], 1)?;
     let json_out = args.iter().any(|a| a == "--json");
     let name = args
         .iter()
@@ -866,6 +867,12 @@ fn cmd_lane_unapply(args: &[String]) -> CliResult<()> {
         println!("Usage: arks lane unapply <name> [--force] [--json]");
         return Ok(());
     }
+    crate::cmd::kinetic::reject_undeclared_args(
+        "lane unapply",
+        args,
+        &["--force", "-f", "--json"],
+        1,
+    )?;
     let _force = args.iter().any(|a| a == "--force" || a == "-f");
     let json_out = args.iter().any(|a| a == "--json");
     let name = args
