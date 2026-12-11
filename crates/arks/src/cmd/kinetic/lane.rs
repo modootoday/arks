@@ -1490,6 +1490,7 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         &ws_id,
         Some(&lane_checkin_converter),
         Some(&lane_commit_signer),
+        can_amend_head,
     )
     .map_err(|e| CliError::Msg(e.to_string()))?;
 
@@ -1748,6 +1749,13 @@ fn squash_amended_lane_commit(
         &amended_env.change_uid.to_base32(),
         &amended_oid.to_hex(),
         Some(&intermediate_oid.to_hex()),
+    );
+    // The amended commit also replaces the old lane head under the same `ChangeUid`;
+    // leaving it indexed would make the change read as two commits (#952).
+    view.record_change_commit(
+        &amended_env.change_uid.to_base32(),
+        &amended_oid.to_hex(),
+        Some(&old_head_oid.to_hex()),
     );
     let lref = lane_ref_name(&outcome.lane.name);
     repo.refs_mut().update(&lref, &amended_oid, None)?;
