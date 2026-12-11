@@ -163,7 +163,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
             "skip" => {
                 let repo = open_repo()?;
                 let work = work_tree(&repo)?;
-                crate::cmd::working_tree::hard_reset_tree(&repo, &work, &repo.head_oid()?)?;
+                crate::cmd::working_tree::merge_reset_tree(&repo, &work, &repo.head_oid()?)?;
                 bump(&dir)?;
                 drop(repo);
                 resume(&dir, false)
@@ -173,7 +173,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
                 let orig = fs::read_to_string(dir.join("orig-head"))?;
                 let orig = crate::cmd::shared::resolve_rev(&repo, orig.trim())?;
                 let work = work_tree(&repo)?;
-                crate::cmd::working_tree::hard_reset_tree(&repo, &work, &orig)?;
+                crate::cmd::working_tree::merge_reset_tree(&repo, &work, &orig)?;
                 let head = repo.head_oid()?;
                 if head != orig {
                     let mut r = open_repo()?;
@@ -598,6 +598,30 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             "{out}Patch failed at {n:04} {subject}\nWhen you have resolved this problem, run \"git am --continue\".\nIf you prefer to skip this patch, run \"git am --skip\" instead.\nTo restore the original branch and stop patching, run \"git am --abort\"."
         )
     };
+    // A file the patch touches must match the index: the patched result is
+    // written over the working-tree file, so a local edit there would be lost
+    // (#1000). Git stops the same way (git-am(1), git-apply(1) `--index`).
+    let unstaged =
+        crate::cmd::status_report::collect(&repo, crate::cmd::status_report::Untracked::No)?
+            .unstaged;
+    let mut mismatched: Vec<&String> = files
+        .iter()
+        .flat_map(|fp| [fp.old_path.as_ref(), fp.new_path.as_ref()])
+        .flatten()
+        .filter(|p| unstaged.contains_key(*p))
+        .collect();
+    mismatched.sort();
+    mismatched.dedup();
+    if !mismatched.is_empty() {
+        for p in &mismatched {
+            eprintln!("error: {p}: does not match index");
+        }
+        println!("{}", stop_hints(""));
+        return Err(CliError::Exit(
+            128,
+            "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
+        ));
+    }
     if files.is_empty() && !had_files {
         match o.empty.as_str() {
             "drop" => return Ok(()),
