@@ -1093,6 +1093,23 @@ fn issue_859_868_869_870_safety_guards_and_op_restore() {
     );
     assert!(!w1_root.exists());
 
+    // `op restore` refuses to overwrite the unsaved edit in a path it rewrites (#975);
+    // put the lane's committed content back first.
+    let restore_refused = run_arks(root, &["op", "restore", &before_op], &[]);
+    assert!(!restore_refused.status.success());
+    assert!(String::from_utf8_lossy(&restore_refused.stderr).contains("pkg-b/y"));
+    assert_eq!(
+        fs::read_to_string(root.join("pkg-b/y")).unwrap(),
+        "unsaved local conflict
+"
+    );
+    fs::write(
+        root.join("pkg-b/y"),
+        "2
+",
+    )
+    .unwrap();
+
     // #870: op restore before lane existed cleans lanes, refs/arks/lanes/*, and lane leases!
     assert_ok(
         &run_arks(root, &["op", "restore", &before_op], &[]),
