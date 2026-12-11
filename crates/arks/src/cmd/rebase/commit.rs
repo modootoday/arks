@@ -1,4 +1,5 @@
-//! The commits a rebase makes: message, editor and signature.
+//! The commits a rebase makes: message, hook, editor, signature, and the list
+//! for `post-rewrite`.
 
 use super::squash::{Run, end_run, melds};
 use super::state::{read_lines, record_stopped};
@@ -103,7 +104,8 @@ pub(super) fn commit_step(
         head.into_iter().collect()
     };
     let more = at == At::Step { more: true };
-    // `git commit` makes these: the message goes through the editor.
+    // `git commit` makes these: the message goes through the editor, and what
+    // a failing hook prints is all that is said about it.
     let edited =
         !o.apply && (resumed || (run.as_ref().is_some_and(|r| r.edit) && !more && o.interactive));
     if at != At::Continue && !o.apply {
@@ -119,6 +121,9 @@ pub(super) fn commit_step(
     }
     if o.signoff {
         message = add_signoff_line(&message).map_err(fail)?;
+    }
+    if !o.apply {
+        prepare_message(repo, &mut message, "message", !edited).map_err(fail)?;
     }
     if edited {
         edit_message(repo, o, &mut message).map_err(fail)?;
@@ -157,9 +162,15 @@ pub(super) fn commit_step(
         Some(run) if more => run.save(dir).map_err(Stop::Fail)?,
         _ => end_run(dir),
     }
+    record_rewritten(dir, head.filter(|_| squashing), oid, &new);
+    crate::cmd::hooks::run_post_commit_hook_best_effort(repo, false, &[]);
+    if let (true, Some(melded)) = (squashing, head) {
+        // A squash or fixup amends the commit before it.
+        crate::cmd::hooks::run_post_rewrite_best_effort(repo, "amend", &[(melded, new)]);
+    }
     if kind == Kind::Reword && !resumed {
         // git makes the commit first, then edits it with `git commit --amend`.
-        return amend(repo, o, new, tree, "reword").map_err(|e| {
+        return amend(repo, dir, o, new, tree, "reword").map_err(|e| {
             // As git: what the user stages now becomes a commit of its own.
             record_stopped(repo.git_dir(), dir, oid, c, Kind::Pick);
             let at = stopped_at(repo, oid, c);
@@ -245,6 +256,31 @@ pub(super) fn remove_commit_files(repo: &Repository) {
     }
 }
 
+/// Run `prepare-commit-msg`; `named` says that git names the failing hook.
+fn prepare_message(
+    repo: &Repository,
+    message: &mut String,
+    source: &str,
+    named: bool,
+) -> CliResult<()> {
+    crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
+        repo,
+        false,
+        message,
+        source,
+        (source == "commit").then_some("HEAD"),
+        &[],
+    )
+    .map_err(|_| {
+        let text = if named {
+            "error: 'prepare-commit-msg' hook failed"
+        } else {
+            ""
+        };
+        CliError::Exit(1, text.into())
+    })
+}
+
 /// Let the user edit the message, as `git commit` does.
 fn edit_message(repo: &Repository, o: &Opts, message: &mut String) -> CliResult<()> {
     let Some(ed) = sequence_editor_plain() else {
@@ -308,6 +344,7 @@ pub(super) fn settle_run(
     } else {
         run.plain()
     };
+    prepare_message(repo, &mut message, "message", !run.edit)?;
     if run.edit {
         edit_message(repo, o, &mut message)?;
     }
@@ -319,6 +356,9 @@ pub(super) fn settle_run(
     };
     let new = create_commit(repo, draft, "continue", o)?;
     end_run(dir);
+    follow_rewritten(dir, &head, &new);
+    crate::cmd::hooks::run_post_commit_hook_best_effort(repo, false, &[]);
+    crate::cmd::hooks::run_post_rewrite_best_effort(repo, "amend", &[(head, new)]);
     if run.edit && !o.quiet {
         crate::cmd::core::print_commit_summary_dated(repo, &new, Some(true))?;
     }
@@ -328,6 +368,7 @@ pub(super) fn settle_run(
 /// `git commit --amend` of HEAD with `tree`; the author stays.
 pub(super) fn amend(
     repo: &mut Repository,
+    dir: &Path,
     o: &Opts,
     head: Oid,
     tree: Oid,
@@ -335,6 +376,7 @@ pub(super) fn amend(
 ) -> CliResult<()> {
     let c = read_commit(repo, &head)?;
     let mut message = c.message.clone();
+    prepare_message(repo, &mut message, "commit", false)?;
     edit_message(repo, o, &mut message)?;
     let mut new = head;
     if message != c.message || tree != c.tree {
@@ -345,9 +387,40 @@ pub(super) fn amend(
             message,
         };
         new = create_commit(repo, draft, verb, o)?;
+        follow_rewritten(dir, &head, &new);
+        crate::cmd::hooks::run_post_commit_hook_best_effort(repo, false, &[]);
+        crate::cmd::hooks::run_post_rewrite_best_effort(repo, "amend", &[(head, new)]);
     }
     if !o.quiet {
         crate::cmd::core::print_commit_summary_dated(repo, &new, Some(true))?;
     }
     Ok(())
+}
+
+/// Note `old -> new` for `post-rewrite`. A squash or fixup replaces the
+/// commit it melds into (`melded`), so the entries that pointed there follow.
+fn record_rewritten(dir: &Path, melded: Option<Oid>, old: &Oid, new: &Oid) {
+    if let Some(m) = melded {
+        follow_rewritten(dir, &m, new);
+    }
+    let path = dir.join("rewritten-list");
+    let mut lines = read_lines(&path);
+    lines.push(format!("{} {}", old.to_hex(), new.to_hex()));
+    let _ = fs::write(&path, lines.join("\n") + "\n");
+}
+
+/// The rewritten commit `from` was replaced by `to`.
+pub(super) fn follow_rewritten(dir: &Path, from: &Oid, to: &Oid) {
+    let suffix = format!(" {}", from.to_hex());
+    let path = dir.join("rewritten-list");
+    let text: String = read_lines(&path)
+        .iter()
+        .map(|l| match l.strip_suffix(&suffix) {
+            Some(first) => format!("{first} {}\n", to.to_hex()),
+            None => format!("{l}\n"),
+        })
+        .collect();
+    if !text.is_empty() {
+        let _ = fs::write(&path, text);
+    }
 }

@@ -358,7 +358,8 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
             "warning: not sending a push certificate since the receiving end does not support --signed push"
         );
     }
-    if !p.on("no-verify") && !p.on("dry-run") {
+    // `--dry-run` still asks the hook (git-push(1): everything but sending).
+    if !p.on("no-verify") {
         run_pre_push(&repo, &remote_name, &url, &updates, &remote_refs)?;
     }
     let opts = LocalPushOpts {

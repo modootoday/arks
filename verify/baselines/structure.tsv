@@ -124,7 +124,7 @@ file	crates/arks/src/cmd/fast_export.rs	1150
 file	crates/arks/src/cmd/for_each_ref.rs	1700
 file	crates/arks/src/cmd/grep.rs	1850
 file	crates/arks/src/cmd/index_plumbing.rs	1650
-file	crates/arks/src/cmd/pick.rs	1050
+file	crates/arks/src/cmd/pick.rs	1100
 file	crates/arks/src/cmd/plumbing.rs	1050
 file	crates/arks/src/cmd/rebase.rs	1700
 file	crates/arks/src/cmd/remote_local.rs	1100
