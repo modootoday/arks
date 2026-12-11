@@ -72,6 +72,12 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     {
         return Ok(());
     }
+    if source.is_none()
+        && let Some(diff3) = crate::cmd::branch::remerge_request(&p, &open_repo()?)
+        && crate::cmd::branch::checkout_merge_paths(&refs, diff3)? > 0
+    {
+        return Ok(());
+    }
     // `--overlay` keeps paths missing from the source; restore defaults to no overlay.
     let overlay = p.on("overlay");
     restore_paths_mode(&refs, staged, worktree, source.as_deref(), overlay)
@@ -385,6 +391,14 @@ fn strict_stat_matches(e: &IndexEntry, meta: &fs::Metadata) -> bool {
 pub(crate) fn merge_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> CliResult<()> {
     let tgt = crate::cmd::switch_tree::commit_files(repo, target)?;
     let index = read_index(repo)?;
+    // Unmerged paths are known to the index too: one the target does not
+    // have (deleted by us, their version left in the tree) is removed.
+    let unmerged: Vec<String> = index
+        .entries
+        .iter()
+        .filter(|e| e.stage() != 0)
+        .map(|e| e.path.clone())
+        .collect();
     let idx: HashMap<String, IndexEntry> = index
         .entries
         .into_iter()
@@ -416,7 +430,7 @@ pub(crate) fn merge_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> 
         }
     }
     let mut entries = Vec::new();
-    for p in idx.keys() {
+    for p in idx.keys().chain(unmerged.iter()) {
         if !tgt.contains_key(p) {
             let abs = work.join(p);
             if fs::symlink_metadata(&abs)
