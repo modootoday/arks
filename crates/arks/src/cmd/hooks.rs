@@ -451,9 +451,14 @@ pub(crate) fn run_prepare_commit_msg_hook_with_env(
     fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
     let work = work_tree(repo).ok();
     let arg_str = format_hook_arg_path(work.as_deref(), &msg_path);
-    let mut hook_args = vec![arg_str.as_str(), source];
-    if let Some(s) = sha {
-        hook_args.push(s);
+    // Without a source (a plain `commit` that opens the editor) Git passes
+    // the message file only.
+    let mut hook_args = vec![arg_str.as_str()];
+    if !source.is_empty() {
+        hook_args.push(source);
+        if let Some(s) = sha {
+            hook_args.push(s);
+        }
     }
     exec_hook_file(
         repo,
