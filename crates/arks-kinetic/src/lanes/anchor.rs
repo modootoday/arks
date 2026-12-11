@@ -112,6 +112,29 @@ fn landed_base_for(repo: &Repository, lane: &LaneRecord, head: &Oid) -> Option<O
     chain.into_iter().find(|c| reachable.contains(c))
 }
 
+/// `HEAD`, when `lane` was created on the checkout, has no commits of its own and
+/// its base is an ancestor of `HEAD` that `HEAD` has moved past.
+///
+/// A lane created from another revision (`arks lane create --from <rev>`) keeps
+/// the base it was given.
+///
+/// Such a lane contributes nothing to the projection (`head - base` is empty), so
+/// its anchor can follow the checkout. Left behind, the lane's first commit is
+/// projected onto the old base and an edit next to lines a newer commit added is
+/// reported as a conflict with the lane base (#986).
+fn empty_lane_anchor_for(repo: &Repository, lane: &LaneRecord, head: &Oid) -> Option<Oid> {
+    if !lane.follows_checkout || lane.base_commit_oid != lane.head_commit_oid {
+        return None;
+    }
+    let base = Oid::from_hex(&lane.base_commit_oid).ok()?;
+    if base == *head {
+        return None;
+    }
+    let base_time = decode_commit(repo, &base)?.committer.timestamp;
+    let reachable = reachable_since(repo, head, base_time.saturating_sub(CLOCK_SKEW_SECS))?;
+    reachable.contains(&base).then_some(*head)
+}
+
 fn advance_lanes(repo: &Repository, cur_wt: &str) -> Result<Vec<String>, KineticError> {
     let Ok(head) = repo.head_oid() else {
         return Ok(Vec::new());
@@ -122,7 +145,8 @@ fn advance_lanes(repo: &Repository, cur_wt: &str) -> Result<Vec<String>, Kinetic
         if !lane.is_applied_in(cur_wt) {
             continue;
         }
-        let Some(new_base) = landed_base_for(repo, lane, &head) else {
+        let empty_anchor = empty_lane_anchor_for(repo, lane, &head);
+        let Some(new_base) = empty_anchor.or_else(|| landed_base_for(repo, lane, &head)) else {
             continue;
         };
         let _lane_lock = acquire_lane_scoped_lock(repo.common_dir(), &lane.name, "lane anchor")?;
@@ -134,7 +158,12 @@ fn advance_lanes(repo: &Repository, cur_wt: &str) -> Result<Vec<String>, Kinetic
             continue;
         }
         live.base_commit_oid = new_base.to_hex();
-        live.base_landed = true;
+        if empty_anchor.is_some() {
+            // Still a lane without commits: base and head move together.
+            live.head_commit_oid = new_base.to_hex();
+        } else {
+            live.base_landed = true;
+        }
         save_lane(repo.common_dir(), &live)?;
         advanced.push(live.name);
     }
@@ -242,4 +271,50 @@ pub fn repoint_integrated_lanes(
         post.insert(live.name.clone(), live);
     }
     Ok((pre, post, repointed))
+}
+
+/// Tree handed to commit hooks as the index of a lane commit: the checked-out
+/// `HEAD` tree with only the paths this commit changes taken from `preview_tree`.
+///
+/// A lane commit is built on the lane head, which lags `HEAD` once the branch has
+/// moved on. An index holding the lane's own tree would make `git diff --cached`
+/// inside a hook list every path that differs between the lane head and `HEAD`,
+/// reversed. With this tree the staged set a hook computes is the commit's own
+/// change (#978). Falls back to `preview_tree` on an unborn `HEAD`.
+pub fn lane_commit_hook_tree(
+    repo: &mut Repository,
+    lane_head: &Oid,
+    preview_tree: Oid,
+) -> Result<Oid, KineticError> {
+    let Ok(head) = repo.head_oid() else {
+        return Ok(preview_tree);
+    };
+    let (Some(head_commit), Some(lane_commit)) =
+        (decode_commit(repo, &head), decode_commit(repo, lane_head))
+    else {
+        return Ok(preview_tree);
+    };
+    if head_commit.tree == lane_commit.tree {
+        return Ok(preview_tree);
+    }
+    let oid_kind = crate::lanes::projection::oid_kind_for(repo);
+    let lane_flat = crate::absorb::flatten_tree_with_mode(repo, oid_kind, lane_commit.tree)?;
+    let preview_flat = crate::absorb::flatten_tree_with_mode(repo, oid_kind, preview_tree)?;
+    let mut hook_flat = crate::absorb::flatten_tree_with_mode(repo, oid_kind, head_commit.tree)?;
+    let changed: Vec<&String> = lane_flat
+        .keys()
+        .chain(preview_flat.keys())
+        .filter(|path| lane_flat.get(*path) != preview_flat.get(*path))
+        .collect();
+    for path in changed {
+        match preview_flat.get(path) {
+            Some(entry) => {
+                hook_flat.insert(path.clone(), *entry);
+            }
+            None => {
+                hook_flat.remove(path);
+            }
+        }
+    }
+    crate::absorb::write_flat_tree(repo, repo.object_format(), &hook_flat)
 }

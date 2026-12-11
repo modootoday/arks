@@ -1425,8 +1425,12 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     }
     let lane_paths_joined = preview_paths.join("\n");
     {
+        // Hooks see the checked-out `HEAD` plus this commit's own change (#978).
+        let hook_tree_oid =
+            arks_kinetic::lane_commit_hook_tree(&mut repo, &old_head_oid, preview_tree_oid)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
         let temp_idx =
-            crate::cmd::hooks::build_temp_index_for_tree(&repo, Some(&wt), &preview_tree_oid)?;
+            crate::cmd::hooks::build_temp_index_for_tree(&repo, Some(&wt), &hook_tree_oid)?;
         let hook_envs: Vec<(&str, OsString)> = vec![
             (
                 "GIT_INDEX_FILE",
