@@ -160,3 +160,39 @@ fn integrate_warns_when_it_changes_a_staged_path() {
     assert_eq!(git(&root, &["rev-parse", ":pkg-b/y"]), staged_blob);
     assert!(staged(&root).contains("M\tpkg-b/y\n"));
 }
+
+/// A staged entry the integration made stale is dropped (#996): `git mv` stages
+/// the old content under the new name, the lane commits the rename with an
+/// edit, and after the integration the work tree already has that content.
+#[test]
+fn integrate_drops_a_staged_rename_the_lane_committed() {
+    let (_dir, root) = repo_with_user_staging();
+    git(&root, &["mv", "pkg-b/y", "pkg-b/y2"]);
+    append(&root.join("pkg-b/y2"), "more");
+    arks(&root, &["lane", "commit", "lb", "-m", "lb rename"]);
+
+    let out = run(
+        &root,
+        &[
+            "swarm",
+            "integrate",
+            "lane(lb)",
+            "--onto",
+            "main",
+            "--linear",
+        ],
+        "arks",
+    );
+    ok(&out, "swarm integrate");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("pkg-b/y2"), "unexpected warning: {err}");
+
+    // The index follows the integrated rename; the user's own staging stays.
+    assert_eq!(
+        git(&root, &["rev-parse", ":pkg-b/y2"]),
+        git(&root, &["rev-parse", "HEAD:pkg-b/y2"])
+    );
+    assert_eq!(staged(&root), STAGED);
+    let status = git(&root, &["status", "--porcelain", "--", "pkg-b"]);
+    assert_eq!(status, "", "{status}");
+}

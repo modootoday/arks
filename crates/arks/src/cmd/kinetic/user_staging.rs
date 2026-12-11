@@ -89,10 +89,42 @@ impl UserStaging {
         let new_tree = flat_tree_of_commit(repo, new_head)?;
         let moved = |path: &str| self.old_tree.get(path) != new_tree.get(path);
 
+        // Blobs the old `HEAD` tree had at any path: a staged entry holding
+        // one of them (as after `git mv`) carries nothing of the user's own.
+        let old_blobs: std::collections::HashSet<&Oid> =
+            self.old_tree.values().map(|(_, oid)| oid).collect();
+        let work = crate::util::work_tree(repo).ok();
+        let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+        // #996: the work tree already has the new `HEAD` content for `path`.
+        let worktree_is = |path: &str, want: Option<&TreeEntry>| -> bool {
+            let (Some(work), Some((mode, oid))) = (work.as_ref(), want) else {
+                return false;
+            };
+            let abs = work.join(path);
+            let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+                return false;
+            };
+            if !meta.is_file() || *mode == 0o120000 {
+                return false;
+            }
+            std::fs::read(&abs).ok().and_then(|raw| {
+                eol_cfg
+                    .worktree_blob_oid(repo, work, path, Some(oid), &raw)
+                    .ok()
+            }) == Some(*oid)
+        };
+
         let mut overlapped: Vec<String> = Vec::new();
         let mut restored: Vec<IndexEntry> = Vec::new();
         for entry in &self.entries {
             if new_tree.get(&entry.path) == Some(&(entry.mode, entry.oid)) {
+                continue;
+            }
+            if moved(&entry.path)
+                && old_blobs.contains(&entry.oid)
+                && worktree_is(&entry.path, new_tree.get(&entry.path))
+            {
+                // Stale: the index follows the new `HEAD`.
                 continue;
             }
             let mut entry = entry.clone();
