@@ -271,6 +271,8 @@ fn header_matches(sp: &Span, k: &Key) -> bool {
 struct Target {
     path: PathBuf,
     lock: PathBuf,
+    /// Whether this process holds `lock` (taken before the file is read).
+    held: std::cell::Cell<bool>,
 }
 
 fn write_target(loc: &Loc) -> CliResult<Target> {
@@ -303,10 +305,25 @@ fn write_target(loc: &Loc) -> CliResult<Target> {
             ));
         }
     }
-    Ok(Target { path, lock })
+    Ok(Target {
+        path,
+        lock,
+        held: std::cell::Cell::new(false),
+    })
 }
 
-fn commit_text(t: &Target, text: &str) -> CliResult<()> {
+impl Drop for Target {
+    fn drop(&mut self) {
+        if self.held.get() {
+            let _ = fs::remove_file(&self.lock);
+        }
+    }
+}
+
+/// Take `<file>.lock` before the file is read, so two writers cannot both
+/// start from the same text and drop each other's key (#1015). Git locks the
+/// file first as well (`git_config_set_multivar_in_file_gently`).
+fn lock_target(t: &Target) -> CliResult<()> {
     if let Some(parent) = t.path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -323,36 +340,46 @@ fn commit_text(t: &Target, text: &str) -> CliResult<()> {
             ),
         ));
     }
-    let mut f = match fs::OpenOptions::new()
+    match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&t.lock)
     {
-        Ok(f) => f,
+        Ok(_) => {
+            t.held.set(true);
+            Ok(())
+        }
         Err(e) => {
             let why = if e.kind() == std::io::ErrorKind::AlreadyExists {
                 "File exists"
             } else {
                 io_reason(&e)
             };
-            return Err(CliError::Exit(
+            Err(CliError::Exit(
                 255,
                 format!(
                     "error: could not lock config file {}: {why}",
                     shown(&t.path)
                 ),
-            ));
+            ))
         }
-    };
-    let res = f.write_all(text.as_bytes()).and_then(|_| f.flush());
-    drop(f);
-    if let Err(e) = res {
-        let _ = fs::remove_file(&t.lock);
-        return Err(e.into());
     }
-    fs::rename(&t.lock, &t.path).inspect_err(|_| {
-        let _ = fs::remove_file(&t.lock);
-    })?;
+}
+
+fn commit_text(t: &Target, text: &str) -> CliResult<()> {
+    if !t.held.get() {
+        lock_target(t)?;
+    }
+    // On any failure the lock stays marked as held and `Drop` removes it.
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&t.lock)?;
+    f.write_all(text.as_bytes())?;
+    f.flush()?;
+    drop(f);
+    fs::rename(&t.lock, &t.path)?;
+    t.held.set(false);
     Ok(())
 }
 
@@ -503,6 +530,7 @@ fn insert_entry(text: &str, sp: &[Span], k: &Key, value: &str) -> String {
 
 pub(super) fn write_action(loc: &Loc, action: &str, pos: &[String], ctx: &Ctx) -> CliResult<()> {
     let t = write_target(loc)?;
+    lock_target(&t)?;
     let text = read_target(&t)?;
     let sp = spans(&text);
     match action {
