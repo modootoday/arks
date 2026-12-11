@@ -439,6 +439,11 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
                 &base_oid,
                 profile.as_ref(),
             )?;
+            // Without a profile, the workspace follows the sparse patterns of
+            // the checkout it is spawned from, as `git worktree add` (#981).
+            if profile.is_none() {
+                crate::cmd::sparse_checkout::inherit_sparsity(&repo, &target_dir)?;
+            }
 
             if sub_mode != SubmoduleSpawnMode::None {
                 sub_outcome = ws_submodules::materialize_workspace_submodules(
