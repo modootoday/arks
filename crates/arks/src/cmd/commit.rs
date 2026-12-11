@@ -851,6 +851,32 @@ fn commit_with_index_snapshot(
             .collect::<CliResult<Vec<_>>>()?;
         text = trailers::process(&text, &new, &trailers::Opts::default());
     }
+    // prepare-commit-msg <file> [<source> [<commit>]]: runs before the editor
+    // and is not skipped by --no-verify (githooks(5)).
+    {
+        let (source, sha): (&str, Option<&str>) =
+            if !o.messages.is_empty() || o.file.is_some() || o.fixup.is_some() {
+                ("message", None)
+            } else if seed.template.is_some() {
+                ("template", None)
+            } else if !merge_heads.is_empty() {
+                ("merge", None)
+            } else if let Some((rev, _)) = &o.reuse {
+                ("commit", Some(rev.as_str()))
+            } else if prev.is_some() {
+                ("commit", Some("HEAD"))
+            } else {
+                ("", None)
+            };
+        crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
+            &repo,
+            false,
+            &mut text,
+            source,
+            sha,
+            &[],
+        )?;
+    }
     let edited = seed.editor && editor_command().is_some();
     if seed.editor {
         let raw = run_editor(&repo, &text, o.cleanup)?;
@@ -954,6 +980,19 @@ fn commit_with_index_snapshot(
     }
     if !o.quiet {
         print_commit_summary(&repo, &coid)?;
+    }
+    // post-commit and post-rewrite cannot affect the commit and are not
+    // skipped by --no-verify (githooks(5)).
+    crate::cmd::hooks::run_post_commit_hook_best_effort(&repo, false, &[]);
+    if let (Some(_), Some(old)) = (&prev, &head) {
+        let rewritten = format!("{} {}\n", old.to_hex(), coid.to_hex());
+        let _ = crate::cmd::hooks::run_sync_hook_with_args(
+            &repo,
+            false,
+            "post-rewrite",
+            &["amend"],
+            Some(rewritten.as_bytes()),
+        );
     }
     Ok(())
 }
