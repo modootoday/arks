@@ -443,6 +443,7 @@ fn cmd_status(args: &[String]) -> CliResult<()> {
         );
         return Ok(());
     }
+    crate::cmd::kinetic::reject_undeclared_args("kinetic status", args, &["--json"], 0)?;
     let json_out = args.iter().any(|a| a == "--json");
     let repo = open_repo()?;
     let enabled = is_kinetic_enabled(repo.common_dir());
@@ -586,7 +587,12 @@ fn cmd_gc_journal(args: &[String]) -> CliResult<()> {
             json_out = true;
             i += 1;
         } else {
-            i += 1;
+            // Compaction is not reversible: an argument this verb does not know,
+            // `--dry-run` included, must stop it (#983).
+            return Err(CliError::Usage(format!(
+                "unexpected argument `{}` for `arks kinetic gc-journal`",
+                args[i]
+            )));
         }
     }
     let mut repo = open_repo()?;

@@ -65,6 +65,7 @@ fn cmd_conflict_list(args: &[String]) -> CliResult<()> {
         println!("Usage: arks conflict list [--json]");
         return Ok(());
     }
+    crate::cmd::kinetic::reject_undeclared_args("conflict list", args, &["--json"], 0)?;
     let json_out = args.iter().any(|a| a == "--json");
     let pre_repo = open_repo()?;
     let classic_paths = colocated::list_classic_unmerged_paths(&pre_repo);

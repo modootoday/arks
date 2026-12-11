@@ -158,6 +158,31 @@ fn sanitize_identity_field(raw: &str, fallback: &str) -> String {
     }
 }
 
+/// Reject every argument a verb does not declare: an unknown flag (so that
+/// `--dry-run` is never read as "run it"), or more positionals than `max_positional` (#983).
+pub fn reject_undeclared_args(
+    verb: &str,
+    args: &[String],
+    flags: &[&str],
+    max_positional: usize,
+) -> CliResult<()> {
+    let mut positional = 0usize;
+    for arg in args {
+        let known = if arg.starts_with('-') && arg.len() > 1 {
+            flags.contains(&arg.as_str())
+        } else {
+            positional += 1;
+            positional <= max_positional
+        };
+        if !known {
+            return Err(CliError::Usage(format!(
+                "unexpected argument `{arg}` for `arks {verb}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn default_actor() -> String {
     let raw = std::env::var("ARKS_ACTOR")
         .or_else(|_| std::env::var("GIT_AUTHOR_NAME"))
