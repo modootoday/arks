@@ -480,6 +480,18 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     } else {
         read_index(&repo)?
     };
+    // An unmerged path has no stage-0 entry, so committing now would record
+    // it as deleted (#1003). Git refuses the same way (git-commit(1)).
+    if index.entries.iter().any(|e| e.stage() != 0) {
+        return Err(CliError::Exit(
+            128,
+            "error: Committing is not possible because you have unmerged files.
+             hint: Fix them up in the work tree, and then use 'git add/rm <file>'
+             hint: as appropriate to mark resolution and make a commit.
+             fatal: Exiting because of an unresolved conflict."
+                .into(),
+        ));
+    }
     if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
         // `--only` (the default with paths): HEAD plus the named paths.
         let work = work_tree(&repo)?;
