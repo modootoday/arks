@@ -4,6 +4,8 @@
 //! - Squash mode (default): folds all non-ancestor revisions into one converged commit.
 //! - Linear mode (`--linear` / `--preserve`, or `.arks/policy.toml` `[trunk] integrate = "linear"`):
 //!   replays each revision onto `<target>` in order, preserving subject, body, author, and `ChangeUid`.
+//!   `--preserve` is a second spelling of `--linear`, not a third mode: both report `linear`, and
+//!   neither keeps object IDs or merge structure (every source commit is re-created with one parent).
 //! - Genuine overlapping edits produce a non-blocking Clean-Git-projected conflicted
 //!   commit (`git fsck --full --strict` pure) PLUS structured Conflict Delegation Tickets,
 //!   and the entire wave is reversible in one command via `arks undo`.
@@ -68,6 +70,20 @@ Atomically fold or replay N parallel agent revisions onto `<target>` via algebra
 
 Subcommands:
   integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--delete-lane] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--no-verify|-n] [--json]
+
+Integration modes (pick at most one; `--squash` is the default unless `.arks/policy.toml`
+sets `[trunk] integrate = \"linear\"`):
+  --squash    Fold all integrated revisions into one new commit on `<target>`; `-m` or
+              `--message-from <rev>` sets its message (default: a summary listing the
+              integrated commit subjects).
+  --linear    Replay each integrated commit onto `<target>` in order, one commit per
+              source commit, keeping its subject, body, author, and change id. Each is
+              re-created with a single parent (no merge commits), so source object IDs
+              are not kept; `--json` lists the results under `integrated_commits` with
+              their `source_commit_oid`.
+  --preserve  Same mode as `--linear` (a second spelling). It preserves the per-commit
+              metadata listed above, not object IDs or merge structure, and the result
+              is reported as `linear`.
 
 Exit codes:
   0  Target `<target>` updated cleanly (or landed with `--allow-conflicts`)
