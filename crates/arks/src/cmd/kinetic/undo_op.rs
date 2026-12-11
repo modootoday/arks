@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! `arks undo [N] [--preview|-i] [--json]`, `arks redo [--json]`, and `arks op log|restore|revert [--json]`.
 
+use crate::cmd::kinetic::user_staging::UserStaging;
 use crate::cmd::kinetic::{
     colocated, commit_subject, default_actor, emit_kinetic_disabled_notice,
     materialize_commit_to_worktree, open_kinetic_and_sync, open_kinetic_if_enabled, tui,
@@ -15,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_UNDO_TUI_STEPS: usize = 30;
 const MAX_SMARTLOG_PREVIEW_COMMITS: usize = 12;
+const MAX_REDO_BOOKKEEPING_OPS: usize = 16;
 
 const OP_HELP: &str = "\
 Usage: arks op <log|restore|revert> [<args>]
@@ -448,7 +450,14 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         .journal()
         .load_at_op(&target_op_id)
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
+    sync_git_refs_and_worktree(
+        &mut repo,
+        &kstore,
+        &restored_view,
+        Some(target_op_id.as_str()),
+        prev_wc.as_ref(),
+        "undo",
+    )?;
     colocated::record_colocated_head_in_view(&repo, &mut restored_view);
     sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
     let (pre_lanes, post_lanes, _restored_lanes) =
@@ -528,6 +537,14 @@ fn undone_operations(
         out.push(op);
     }
     out
+}
+
+/// `arks lane auto-attribute`: ownership bookkeeping recorded by lane commands that read.
+fn is_lane_bookkeeping(op: &arks_kinetic::Operation) -> bool {
+    op.command.len() == 3
+        && op.command[0] == "arks"
+        && op.command[1] == "lane"
+        && op.command[2] == "auto-attribute"
 }
 
 fn is_external_import(op: &arks_kinetic::Operation) -> bool {
@@ -616,27 +633,44 @@ pub fn cmd_redo(args: &[String]) -> CliResult<()> {
     let prev_wc = colocated::current_wc_oid_for_repo(&repo, &cur_view);
     let log = kstore
         .journal()
-        .op_log(2)
+        .op_log(MAX_REDO_BOOKKEEPING_OPS + 1)
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    let Some(latest) = log.first() else {
+    if log.is_empty() {
         return Err(CliError::Msg("nothing to redo".into()));
+    }
+    // Lane bookkeeping that a read command such as `arks lane status` records
+    // after the undo does not end the redo window (#991).
+    let bookkeeping = log.iter().take_while(|op| is_lane_bookkeeping(op)).count();
+    let is_undo = |op: &arks_kinetic::Operation| {
+        op.description.starts_with("undo") || op.command.iter().any(|a| a == "undo")
     };
-    if !latest.description.starts_with("undo") && !latest.command.iter().any(|a| a == "undo") {
+    if !log.get(bookkeeping).is_some_and(is_undo) {
         return Err(CliError::Msg(
             "latest operation is not an `undo`; use `arks op restore <op>` instead".into(),
         ));
     }
     let p = kstore
         .journal()
-        .preview_undo(1)
+        .preview_undo(bookkeeping + 1)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let (_, mut restored_view) = kstore
         .journal()
         .load_at_op(&p.target_op_id)
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
+    sync_git_refs_and_worktree(
+        &mut repo,
+        &kstore,
+        &restored_view,
+        Some(p.target_op_id.as_str()),
+        prev_wc.as_ref(),
+        "redo",
+    )?;
     colocated::record_colocated_head_in_view(&repo, &mut restored_view);
     sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
+    // Lane manifests and `refs/arks/lanes/*` follow the journal as they do on undo (#990).
+    let (pre_lanes, post_lanes, _) =
+        arks_kinetic::restore_lanes_and_refs_at_op(&mut repo, &kstore, &p.target_op_id)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
     let op = kstore
         .journal()
         .commit_op(
@@ -651,6 +685,18 @@ pub fn cmd_redo(args: &[String]) -> CliResult<()> {
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    let _ = arks_kinetic::save_lane_op_snapshot(
+        repo.common_dir(),
+        &arks_kinetic::LaneOpSnapshot {
+            op_id: op.op_id.clone(),
+            pre_lanes,
+            post_lanes,
+            pre_wt_tree_oid: None,
+            post_wt_tree_oid: None,
+            pre_index_tree_oid: None,
+            post_index_tree_oid: None,
+        },
+    );
     if json_out {
         println!(
             "{}",
@@ -799,7 +845,14 @@ fn cmd_op_restore(args: &[String]) -> CliResult<()> {
         .journal()
         .load_at_op(target)
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    sync_git_refs_and_worktree(&mut repo, &restored_view, prev_wc.as_ref())?;
+    sync_git_refs_and_worktree(
+        &mut repo,
+        &kstore,
+        &restored_view,
+        Some(target_op.op_id.as_str()),
+        prev_wc.as_ref(),
+        "op restore",
+    )?;
     colocated::record_colocated_head_in_view(&repo, &mut restored_view);
     sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
     let (pre_lanes, post_lanes, restored_lanes) =
@@ -919,7 +972,14 @@ fn cmd_op_revert(args: &[String]) -> CliResult<()> {
     };
     let mut reverted_view =
         arks_kinetic::RepoView::merge_three_way(&target_view, &cur_view, &parent_view);
-    sync_git_refs_and_worktree(&mut repo, &reverted_view, prev_wc.as_ref())?;
+    sync_git_refs_and_worktree(
+        &mut repo,
+        &kstore,
+        &reverted_view,
+        None,
+        prev_wc.as_ref(),
+        "op revert",
+    )?;
     colocated::record_colocated_head_in_view(&repo, &mut reverted_view);
     sync_unmanaged_refs_in_view(&repo, &mut reverted_view)?;
     let op = kstore
@@ -1004,12 +1064,49 @@ fn verify_view_objects_exist(
     Ok(())
 }
 
+/// Move refs, `HEAD`, the index and the working tree to `target_view`.
+///
+/// The working tree receives only the difference between what it projects now
+/// and what it projects at the target (`HEAD` plus applied lanes on each
+/// side), so uncommitted edits elsewhere, applied lane content and untracked
+/// files stay. The user's staged entries are carried over. A path in that
+/// difference whose content on disk matches neither side stops the restore
+/// before anything is changed (#975, #991).
 fn sync_git_refs_and_worktree(
     repo: &mut arks_repo::Repository,
+    kstore: &KineticStore,
     target_view: &arks_kinetic::RepoView,
+    target_lanes_op: Option<&str>,
     prev_wc: Option<&Oid>,
+    verb: &str,
 ) -> CliResult<()> {
     verify_view_objects_exist(repo, target_view)?;
+
+    let target_wc = colocated::current_wc_oid_for_repo(repo, target_view).or_else(|| {
+        target_view
+            .head_oid
+            .as_deref()
+            .and_then(|h| Oid::from_hex(h).ok())
+    });
+    let projection = arks_kinetic::restore_projection_trees(
+        repo,
+        kstore,
+        target_lanes_op,
+        prev_wc,
+        target_wc.as_ref(),
+    )
+    .ok();
+    if let Some((cur_tree, target_tree)) = projection {
+        let blocking =
+            crate::cmd::kinetic::worktree_paths_blocking_tree_change(repo, cur_tree, target_tree)?;
+        if !blocking.is_empty() {
+            return Err(CliError::Msg(format!(
+                "Your local changes to the following files would be overwritten by {verb}:\n  {}\nPlease commit your changes or stash them before you {verb}; nothing was changed.",
+                blocking.join("\n  ")
+            )));
+        }
+    }
+    let staging = UserStaging::capture(repo, repo.head_oid().ok().as_ref())?;
 
     for (ref_name, state) in &target_view.refs {
         if !(ref_name.starts_with("refs/heads/") || ref_name.starts_with("refs/tags/")) {
@@ -1054,8 +1151,18 @@ fn sync_git_refs_and_worktree(
 
     let mat_oid = new_wc.or_else(|| repo.head_oid().ok());
     if let Some(oid) = mat_oid {
-        materialize_commit_to_worktree(repo, &oid, prev_wc)?;
+        match projection {
+            Some((cur_tree, target_tree)) => {
+                crate::cmd::kinetic::materialize_tree_difference(repo, cur_tree, target_tree)?;
+            }
+            None => materialize_commit_to_worktree(repo, &oid, prev_wc)?,
+        }
         colocated::sync_index_to_tree(repo, &oid)?;
+        for path in staging.restore(repo, &oid)? {
+            eprintln!(
+                "warning: `{path}` was staged before the {verb} and the {verb} also changed it; the staged entry was kept, review it before committing"
+            );
+        }
     }
     Ok(())
 }

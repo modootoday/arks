@@ -3040,6 +3040,60 @@ pub fn undo_lane_op(
     kstore.pin_gc_tree(repo, &cur_wt_tree)?;
     kstore.pin_gc_tree(repo, &cur_comp_tree)?;
 
+    // The working tree gets back only the paths the undone operations wrote:
+    // those that differ between the tree recorded before them and the tree
+    // recorded after the latest one. Everything else, such as another lane's
+    // uncommitted edit, stays as it is on disk (#1019).
+    let tip_post_wt = load_lane_op_snapshot(repo.common_dir(), &tip_id)?
+        .and_then(|snap| snap.post_wt_tree_oid)
+        .and_then(|hex| Oid::from_hex(&hex).ok());
+    let target_wt_oid = match target_wt_tree {
+        Some(ref hex) => Some(Oid::from_hex(hex)?),
+        None => None,
+    };
+    let scoped_restore = match (tip_post_wt, target_wt_oid) {
+        (Some(post), Some(target)) => {
+            let post_flat = flatten_tree_with_mode(repo, oid_kind, post)?;
+            let target_flat = flatten_tree_with_mode(repo, oid_kind, target)?;
+            let cur_flat = flatten_tree_with_mode(repo, oid_kind, cur_wt_tree)?;
+            let changed: BTreeSet<String> = post_flat
+                .keys()
+                .chain(target_flat.keys())
+                .filter(|path| post_flat.get(*path) != target_flat.get(*path))
+                .cloned()
+                .collect();
+            let blocking: Vec<&str> = changed
+                .iter()
+                .filter(|path| {
+                    let cur = cur_flat.get(*path);
+                    cur != post_flat.get(*path) && cur != target_flat.get(*path)
+                })
+                .map(String::as_str)
+                .collect();
+            if !blocking.is_empty() {
+                return Err(KineticError::InvalidOp(format!(
+                    "Your local changes to the following files would be overwritten by undo:\n  {}\nPlease commit your changes or stash them before you undo; nothing was changed.",
+                    blocking.join("\n  ")
+                )));
+            }
+            let mut scoped_flat = cur_flat;
+            for path in &changed {
+                match target_flat.get(path) {
+                    Some(entry) => {
+                        scoped_flat.insert(path.clone(), *entry);
+                    }
+                    None => {
+                        scoped_flat.remove(path);
+                    }
+                }
+            }
+            let scoped_tree =
+                crate::absorb::write_flat_tree(repo, repo.object_format(), &scoped_flat)?;
+            Some((scoped_tree, changed))
+        }
+        _ => None,
+    };
+
     let (undo_op, restored_view) = kstore.journal().undo(steps, actor, workspace_id)?;
     let restored_lanes = restore_lanes_map(repo.common_dir(), &restored_lanes_map)?;
 
@@ -3070,8 +3124,15 @@ pub fn undo_lane_op(
         }
     }
 
-    if let Some(ref wt_hex) = target_wt_tree {
-        let wt_oid = Oid::from_hex(wt_hex)?;
+    if let Some((scoped_tree, changed)) = scoped_restore {
+        crate::lanes::projection::materialize_tree_to_work_tree_against(
+            repo,
+            work_tree,
+            scoped_tree,
+            Some(cur_wt_tree),
+            &changed,
+        )?;
+    } else if let Some(wt_oid) = target_wt_oid {
         let managed_prev = collect_managed_paths(&cur_comp_flat, &cur_lanes, &cur_wt);
         materialize_tree_to_work_tree(repo, work_tree, wt_oid, &managed_prev)?;
     }
@@ -3130,6 +3191,46 @@ fn resolve_lanes_at_op(
         }
     }
     Ok(BTreeMap::new())
+}
+
+/// The trees the working tree projects now and after the journal is restored
+/// to `target_op_id` with `target_head` checked out: the commit plus the
+/// difference of every lane applied in this worktree.
+///
+/// A restore that writes only the difference between the two leaves every
+/// other path, and so every uncommitted edit outside that difference, alone.
+/// `target_op_id` of `None` keeps the current lanes on the target side.
+pub fn restore_projection_trees(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    target_op_id: Option<&str>,
+    current_head: Option<&Oid>,
+    target_head: Option<&Oid>,
+) -> Result<(Oid, Oid), KineticError> {
+    let cur_wt = worktree_id_for_repo(repo);
+    let cur_lanes = load_lanes_map(repo.common_dir())?;
+    let cur_applied: Vec<&LaneRecord> = cur_lanes
+        .values()
+        .filter(|l| l.is_applied_in(&cur_wt))
+        .collect();
+    // The working-copy commit of the journal view when the caller knows it (a
+    // snapshot draft may be ahead of nothing but itself), else the checked-out `HEAD`.
+    let cur_head = current_head.copied().or_else(|| repo.head_oid().ok());
+    let (cur_tree, _) =
+        crate::lanes::projection::composite_committed_tree_at(repo, cur_head, &cur_applied)?;
+
+    let target_lanes = match target_op_id {
+        Some(op) => resolve_lanes_at_op(kstore, repo.common_dir(), op)?,
+        None => cur_lanes.clone(),
+    };
+    let target_applied: Vec<&LaneRecord> = target_lanes
+        .values()
+        .filter(|l| l.is_applied_in(&cur_wt))
+        .collect();
+    let anchor = target_head.copied().or(cur_head);
+    let (target_tree, _) =
+        crate::lanes::projection::composite_committed_tree_at(repo, anchor, &target_applied)?;
+    Ok((cur_tree, target_tree))
 }
 
 /// Before/after lane maps and restored lane names produced by [`restore_lanes_and_refs_at_op`].

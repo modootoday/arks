@@ -78,7 +78,16 @@ pub(crate) fn composite_committed_tree_with_conflicts(
             .first()
             .and_then(|l| Oid::from_hex(&l.base_commit_oid).ok()),
     };
+    composite_committed_tree_at(repo, anchor_commit, applied_lanes)
+}
 
+/// [`composite_committed_tree_with_conflicts`] on top of `anchor_commit`
+/// instead of the checked-out `HEAD`.
+pub(crate) fn composite_committed_tree_at(
+    repo: &mut Repository,
+    anchor_commit: Option<Oid>,
+    applied_lanes: &[&LaneRecord],
+) -> Result<(Oid, Option<ConflictManifest>), KineticError> {
     let base_tree = match anchor_commit {
         Some(coid) => Some(commit_tree_oid(repo, &coid)?),
         None => None,
