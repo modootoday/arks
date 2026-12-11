@@ -817,6 +817,16 @@ fn commit_result(
     o: &Opts,
 ) -> CliResult<()> {
     let git_dir = repo.git_dir().to_path_buf();
+    // The sequencer commits with a given message: prepare-commit-msg sees
+    // the source `message`, and neither pre-commit nor commit-msg runs.
+    crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
+        repo,
+        false,
+        &mut msg,
+        "message",
+        None,
+        &[],
+    )?;
     if o.edit {
         msg = edit_message(&git_dir, &msg)?;
     }
@@ -865,6 +875,7 @@ fn commit_result(
     for f in [op.head_file(), "MERGE_MSG", "AUTO_MERGE"] {
         let _ = fs::remove_file(git_dir.join(f));
     }
+    crate::cmd::hooks::run_post_commit_hook_best_effort(repo, false, &[]);
     if !crate::util::quiet() {
         // An edited message goes through `git commit`, which shows the date
         // only when it differs; otherwise the sequencer always shows it.
