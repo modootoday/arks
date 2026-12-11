@@ -596,6 +596,7 @@ fn cmd_gc_journal(args: &[String]) -> CliResult<()> {
         }
     }
     let mut repo = open_repo()?;
+    crate::cmd::hooks::sweep_stale_hook_indexes(repo.git_dir());
     if !is_kinetic_enabled(repo.common_dir()) {
         if json_out {
             println!(
