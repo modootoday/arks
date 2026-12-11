@@ -586,7 +586,13 @@ pub(crate) fn stat_entry(path: &str, oid: Oid, meta: &fs::Metadata) -> IndexEntr
 
 /// Zero-stat index entry for a tree blob (stat refresh happens on later reads).
 fn index_entry_for(repo: &Repository, path: &str, oid: Oid, mode: u32) -> CliResult<IndexEntry> {
-    let size = repo.get_object(&oid)?.payload.len().min(u32::MAX as usize) as u32;
+    // A gitlink names a commit of the submodule, which this object store
+    // does not hold.
+    let size = if mode == 0o160000 {
+        0
+    } else {
+        repo.get_object(&oid)?.payload.len().min(u32::MAX as usize) as u32
+    };
     Ok(IndexEntry {
         ctime_sec: 0,
         ctime_nsec: 0,
@@ -677,7 +683,7 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
             "No pathspec was given. Which files should I remove?",
         ));
     }
-    let repo = open_repo()?;
+    let mut repo = open_repo()?;
     let work = work_tree(&repo)?;
     let mut index = read_index(&repo)?;
     let mut targets: Vec<String> = Vec::new();
@@ -738,11 +744,28 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
                 continue;
             };
             let abs = work.join(t);
-            let wt_differs = abs.is_file() && {
-                let meta = fs::metadata(&abs)?;
-                !crate::cmd::shared::index_stat_matches(e, &meta)
-                    && eol_cfg.worktree_blob_oid(&repo, &work, t, Some(&e.oid), &fs::read(&abs)?)?
-                        != e.oid
+            let wt_differs = if e.mode == 0o160000 {
+                // A submodule with another commit checked out, modified or
+                // untracked files is not removed without -f.
+                crate::cmd::submodule_state::inspect_submodule(
+                    &abs,
+                    e.oid,
+                    crate::cmd::submodule_state::IgnoreSubmodules::None,
+                    0,
+                )
+                .is_dirty()
+            } else {
+                abs.is_file() && {
+                    let meta = fs::metadata(&abs)?;
+                    !crate::cmd::shared::index_stat_matches(e, &meta)
+                        && eol_cfg.worktree_blob_oid(
+                            &repo,
+                            &work,
+                            t,
+                            Some(&e.oid),
+                            &fs::read(&abs)?,
+                        )? != e.oid
+                }
             };
             let idx_differs = head.get(t) != Some(&e.oid);
             if idx_differs && wt_differs {
@@ -805,6 +828,24 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
             return Err(CliError::Exit(1, msgs.join("\n")));
         }
     }
+    // Submodules among the targets. Their work tree is removed only when
+    // the git directory lives outside it (under `.git/modules`), so no
+    // history can be lost.
+    let submodules: Vec<String> = index
+        .entries
+        .iter()
+        .filter(|e| e.mode == 0o160000 && targets.contains(&e.path))
+        .map(|e| e.path.clone())
+        .collect();
+    if !cached {
+        for t in &submodules {
+            if work.join(t).join(".git").is_dir() {
+                return Err(CliError::fatal(format!(
+                    "could not remove '{t}': the submodule keeps its git directory in its work tree; run 'git submodule absorbgitdirs' first"
+                )));
+            }
+        }
+    }
     for t in &targets {
         if !quiet {
             println!("rm '{t}'");
@@ -814,9 +855,24 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     index.entries.retain(|e| !targets.contains(&e.path));
+    if !cached {
+        for t in &submodules {
+            let abs = work.join(t);
+            if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
+                fs::remove_dir_all(&abs)?;
+            }
+            crate::cmd::submodule::context::restage_gitmodules(
+                &mut repo, &work, &mut index, t, None,
+            )?;
+        }
+    }
     write_index(&repo, &index)?;
     if !cached {
         for t in &targets {
+            // A removed submodule leaves its parent directory, as in Git.
+            if submodules.contains(t) {
+                continue;
+            }
             let abs = work.join(t);
             if abs.is_file() || abs.is_symlink() {
                 fs::remove_file(&abs)?;
@@ -852,9 +908,18 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
             "usage: git mv [<options>] <source>... <destination>".into(),
         ));
     }
-    let repo = open_repo()?;
+    let mut repo = open_repo()?;
     let work = work_tree(&repo)?;
     let mut index = read_index(&repo)?;
+    // Submodules move as one entry: the gitlink, the work tree, the link to
+    // the git directory and the `.gitmodules` path (git-mv).
+    let gitlinks: HashSet<String> = index
+        .entries
+        .iter()
+        .filter(|e| e.mode == 0o160000)
+        .map(|e| e.path.clone())
+        .collect();
+    let mut moved_submodules: Vec<(String, String)> = Vec::new();
     let dest_arg = argv.pop().unwrap_or_default();
     let rel_of = |a: &str| -> CliResult<String> {
         let path = Path::new(a);
@@ -899,7 +964,8 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
             && src.eq_ignore_ascii_case(&dst)
             && paths_refer_to_same_entry(&abs_src, &abs_dst);
         let prefix = format!("{src}/");
-        let tracked_dir = index.entries.iter().any(|e| e.path.starts_with(&prefix));
+        let is_submodule = gitlinks.contains(&src);
+        let tracked_dir = is_submodule || index.entries.iter().any(|e| e.path.starts_with(&prefix));
         let err = if fs::symlink_metadata(&abs_src).is_err() {
             Some("bad source")
         } else if abs_src.is_dir() && !tracked_dir {
@@ -921,7 +987,7 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
                 "{why}, source={src}, destination={dst}"
             )));
         }
-        moves.push((src, dst, abs_src.is_dir(), same_entry));
+        moves.push((src, dst, abs_src.is_dir() && !is_submodule, same_entry));
     }
     for (src, dst, is_dir, _) in &moves {
         if dry_run {
@@ -949,6 +1015,10 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
         if !*is_dir && !*same_entry && abs_dst.is_file() {
             fs::remove_file(&abs_dst)?;
         }
+        let submodule_gitdir = gitlinks
+            .contains(src)
+            .then(|| crate::cmd::submodule::context::absorbed_gitdir(&abs_src))
+            .flatten();
         if let Err(e) = fs::rename(&abs_src, &abs_dst) {
             if *same_entry
                 && matches!(
@@ -970,6 +1040,12 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
                 return Err(e.into());
             }
         }
+        if gitlinks.contains(src) {
+            if let Some(gitdir) = &submodule_gitdir {
+                crate::cmd::submodule::lifecycle::link_worktree(&abs_dst, gitdir)?;
+            }
+            moved_submodules.push((src.clone(), dst.clone()));
+        }
         if *is_dir {
             let prefix = format!("{src}/");
             for e in index
@@ -990,6 +1066,15 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
                 e.flags = (e.flags & !0x0fff) | (dst.len().min(0x0fff)) as u16;
             }
         }
+    }
+    for (src, dst) in &moved_submodules {
+        crate::cmd::submodule::context::restage_gitmodules(
+            &mut repo,
+            &work,
+            &mut index,
+            src,
+            Some(dst),
+        )?;
     }
     sort_entries(&mut index.entries);
     write_index(&repo, &index)?;
@@ -1092,6 +1177,22 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
             let kept: HashSet<String> = kept.into_iter().collect();
             untracked.retain(|p| !kept.contains(p));
         }
+    }
+    // Never descend into a submodule: its files are tracked by the
+    // submodule, not untracked files of this repository (git-clean).
+    let gitlinks: Vec<&str> = index
+        .entries
+        .iter()
+        .filter(|e| e.mode == 0o160000)
+        .map(|e| e.path.as_str())
+        .collect();
+    if !gitlinks.is_empty() {
+        untracked.retain(|p| {
+            let p = p.trim_end_matches('/');
+            !gitlinks
+                .iter()
+                .any(|g| p == *g || p.strip_prefix(g).is_some_and(|rest| rest.starts_with('/')))
+        });
     }
     let shown = crate::cmd::core::collapse_untracked_dirs(&untracked, &indexed);
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
