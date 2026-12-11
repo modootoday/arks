@@ -497,7 +497,12 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             say(format!("Auto-merging {p}"));
         }
         if !result.conflicts.is_empty() {
-            let mut msg = default_merge_message(&repo, name, &head, &theirs, o)?;
+            // `-m <msg>` is what `merge --continue` / `commit` later use.
+            let mut msg = match &o.message {
+                Some(m) if m.ends_with('\n') => m.clone(),
+                Some(m) => format!("{m}\n"),
+                None => default_merge_message(&repo, name, &head, &theirs, o)?,
+            };
             msg.push_str("\n# Conflicts:\n");
             for c in &result.conflicts {
                 msg.push_str(&format!("#\t{c}\n"));
@@ -550,8 +555,15 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                         say(format!("CONFLICT (content): Merge conflict in {c}"));
                     }
                 } else {
+                    // The side that still has the path (stage 2: ours).
+                    let ours_kept = index.entries.iter().any(|e| e.path == *c && e.stage() == 2);
+                    let (gone, kept) = if ours_kept {
+                        (name, "HEAD")
+                    } else {
+                        ("HEAD", name)
+                    };
                     say(format!(
-                        "CONFLICT (modify/delete): {c} deleted in one side and modified in the other."
+                        "CONFLICT (modify/delete): {c} deleted in {gone} and modified in {kept}.  Version {kept} of {c} left in tree."
                     ));
                 }
             }

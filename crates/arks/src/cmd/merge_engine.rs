@@ -818,6 +818,26 @@ fn write_conflict_file(
     ours: Option<&Side>,
     theirs: Option<&Side>,
 ) -> CliResult<()> {
+    // Modify/delete: the surviving version is left in the tree as it is,
+    // without markers (git-merge(1), "deleted in ... Version ... left in tree").
+    if let (Some(kept), None) | (None, Some(kept)) = (ours, theirs)
+        && kept.mode != 0o160000
+    {
+        crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
+        let abs = work.join(path);
+        if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = fs::remove_file(&abs);
+        }
+        let blob = repo.get_object(&kept.oid)?;
+        let out = crate::cmd::attr::EolConfig::load(repo.common_dir()).normalize_checkout(
+            work,
+            repo.common_dir(),
+            path,
+            &blob.payload,
+        );
+        fs::write(abs, out.as_ref())?;
+        return Ok(());
+    }
     let mut body = String::new();
     body.push_str("<<<<<<< ours\n");
     if let Some(o) = ours
