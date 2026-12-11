@@ -299,6 +299,8 @@ fn checkout_paths(
     source: Option<&str>,
     overlay: bool,
     stage: Option<u16>,
+    remerge: Option<bool>,
+    report: bool,
 ) -> CliResult<()> {
     CHECKOUT_PATH_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
     let refs: Vec<&String> = paths.iter().collect();
@@ -306,6 +308,19 @@ fn checkout_paths(
         && checkout_stage_paths(&refs, st)?
     {
         return Ok(());
+    }
+    if let Some(diff3) = remerge
+        && source.is_none()
+    {
+        let n = checkout_merge_paths(&refs, diff3)?;
+        if n > 0 {
+            // Observed with Git 2.55: only the form without `--` says so.
+            if report {
+                let s = if n == 1 { "" } else { "s" };
+                eprintln!("Recreated {n} merge conflict{s}");
+            }
+            return Ok(());
+        }
     }
     match source {
         Some(rev) => restore_paths_mode(&refs, true, true, Some(rev), overlay),
@@ -336,6 +351,89 @@ pub(crate) fn checkout_stage_paths(paths: &[&String], stage: u16) -> CliResult<b
         }
     }
     Ok(any)
+}
+
+/// What `--merge` / `--conflict=<style>` ask of a path checkout: `None`
+/// when neither is given, else whether the base is shown as well (`diff3`,
+/// `zdiff3`; `merge.conflictStyle` decides for a bare `--merge`).
+pub(crate) fn remerge_request(p: &Parsed, repo: &arks_repo::Repository) -> Option<bool> {
+    let with_base = |s: &str| matches!(s, "diff3" | "zdiff3");
+    match p.value("conflict") {
+        Some(style) => Some(with_base(&style)),
+        None if p.on("merge") => Some(
+            arks_config::ConfigSet::load(Some(repo.common_dir()))
+                .get("merge.conflictStyle")
+                .is_some_and(|s| with_base(&s.to_ascii_lowercase())),
+        ),
+        None => None,
+    }
+}
+
+/// `--merge` / `--conflict=<style>` on paths: write the three-way merge of
+/// the stages of each unmerged path back to the work tree, conflict markers
+/// included (git-checkout(1), git-restore(1)). The index is left alone.
+/// Returns how many paths were written; `0` when no path is unmerged.
+pub(crate) fn checkout_merge_paths(paths: &[&String], diff3: bool) -> CliResult<usize> {
+    CHECKOUT_PATH_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+    let repo = open_repo()?;
+    let work = work_tree(&repo)?;
+    let index = read_index(&repo)?;
+    let mut unmerged: std::collections::BTreeMap<String, [Option<arks_oid::Oid>; 3]> =
+        Default::default();
+    for p in paths {
+        let rel = crate::cmd::core::pathspec_rel(&work, p)?;
+        let prefix = format!("{rel}/");
+        for e in index.entries.iter().filter(|e| {
+            (1..=3).contains(&e.stage())
+                && (rel.is_empty() || e.path == rel || e.path.starts_with(&prefix))
+        }) {
+            unmerged.entry(e.path.clone()).or_default()[usize::from(e.stage()) - 1] = Some(e.oid);
+        }
+    }
+    if unmerged.is_empty() {
+        return Ok(0);
+    }
+    let labels = crate::cmd::merge_engine::MergeLabels {
+        ours: "ours".into(),
+        base: "base".into(),
+        theirs: "theirs".into(),
+        diff3,
+        favor: Default::default(),
+    };
+    let eol = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    // Nothing is written when one of the paths cannot be merged.
+    let mut failed = false;
+    for (path, stages) in &unmerged {
+        if stages[1].is_none() || stages[2].is_none() {
+            eprintln!("error: path '{path}' does not have all necessary versions");
+            failed = true;
+        }
+    }
+    if failed {
+        return Err(CliError::silent(1));
+    }
+    for (path, stages) in &unmerged {
+        let (Some(ours), Some(theirs)) = (stages[1], stages[2]) else {
+            continue;
+        };
+        let base = match stages[0] {
+            Some(oid) => repo.get_object(&oid)?.payload,
+            None => Vec::new(),
+        };
+        let (merged, _) = crate::cmd::merge_engine::merge_text(
+            &base,
+            &repo.get_object(&ours)?.payload,
+            &repo.get_object(&theirs)?.payload,
+            &labels,
+        );
+        let abs = work.join(path);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let out = eol.normalize_checkout(&work, repo.common_dir(), path, &merged);
+        fs::write(&abs, out.as_ref())?;
+    }
+    Ok(unmerged.len())
 }
 
 fn pathspecs_from(p: &Parsed, mut paths: Vec<String>) -> CliResult<Vec<String>> {
@@ -442,7 +540,8 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         if paths.is_empty() {
             return Err(CliError::fatal("you must specify path(s) to restore"));
         }
-        return checkout_paths(&paths, source.as_deref(), overlay, stage);
+        let remerge = remerge_request(&p, &open_repo()?);
+        return checkout_paths(&paths, source.as_deref(), overlay, stage, remerge, false);
     }
     if let Some(name) = p.value("orphan") {
         return checkout_orphan(&name, positional.first().map(String::as_str));
@@ -522,7 +621,8 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
             .iter()
             .any(|e| e.path == rel || e.path.starts_with(&format!("{rel}/")));
         if tracked {
-            return checkout_paths(&positional, None, overlay, None);
+            let remerge = remerge_request(&p, &repo);
+            return checkout_paths(&positional, None, overlay, None, remerge, true);
         }
         if o.guess
             && positional.len() == 1
@@ -536,7 +636,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
             format!("error: pathspec '{first}' did not match any file(s) known to git"),
         ));
     } else if positional.len() > 1 {
-        return checkout_paths(&positional[1..], Some(&first), overlay, None);
+        return checkout_paths(&positional[1..], Some(&first), overlay, None, None, false);
     }
     let is_branch = repo.refs().resolve(&branch_ref(&first)).is_ok();
     drop(repo);
