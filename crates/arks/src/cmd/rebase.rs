@@ -466,21 +466,23 @@ fn start(p: &Parsed) -> CliResult<()> {
     } else {
         todo_commits = order;
     }
-    // Nothing to do: the branch already sits on onto.
+    // Nothing to do: the branch already sits on onto. git's test is that onto
+    // is the merge base of both (onto, HEAD) and (upstream, HEAD); an upstream
+    // that is merely an ancestor of HEAD is not enough, because
+    // `--onto <newbase> <upstream>` with <newbase> behind <upstream> must still
+    // move the branch (git-rebase(1): `git rebase --onto topicA~5 topicA~3 topicA`).
     let mb = if root_onto {
         None
     } else {
         arks_repo::merge_base_oid(&repo, &onto, &head)?
     };
+    let upstream_base = match upstream {
+        Some(u) if u != onto && !root_onto => arks_repo::merge_base_oid(&repo, &u, &head)?,
+        other => other,
+    };
     let up_to_date = !root_onto
         && mb == Some(onto)
-        && upstream.is_some_and(|u| {
-            u == onto
-                || p.on("keep-base")
-                || arks_repo::ancestor_set(&repo, head)
-                    .map(|s| s.contains(&u))
-                    .unwrap_or(false)
-        })
+        && upstream_base == Some(onto)
         && todo_commits.iter().all(|c| {
             read_commit(&repo, c)
                 .map(|cc| cc.parents.len() == 1)
@@ -490,6 +492,12 @@ fn start(p: &Parsed) -> CliResult<()> {
         && o.exec.is_empty()
         && !o.interactive
         && skipped.is_empty();
+    // git names a detached HEAD plainly: "HEAD is up to date."
+    let up_to_date_subject = if head_name.starts_with("refs/") {
+        format!("Current branch {branch_label}")
+    } else {
+        "HEAD".to_string()
+    };
     if up_to_date
         && !o.force
         && !o.signoff
@@ -497,12 +505,12 @@ fn start(p: &Parsed) -> CliResult<()> {
         && !o.reset_author_date
     {
         if !o.quiet {
-            println!("Current branch {branch_label} is up to date.");
+            println!("{up_to_date_subject} is up to date.");
         }
         return Ok(());
     }
     if up_to_date && o.force && !o.quiet {
-        println!("Current branch {branch_label} is up to date, rebase forced.");
+        println!("{up_to_date_subject} is up to date, rebase forced.");
     }
     if o.stat
         && !root_onto
