@@ -10,7 +10,7 @@
 
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::patch::{parse_rfc2822_date, three_way_tip};
-use crate::cmd::replay::{PathDelta, apply_checked, put_blob};
+use crate::cmd::replay::{PathDelta, put_blob};
 use crate::cmd::shared::{commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -811,15 +811,60 @@ fn commit_message(
         committer.timestamp = author.timestamp;
         committer.timezone = author.timezone.clone();
     }
-    let message = full_message(msg, o)?;
+    let mut message = full_message(msg, o)?;
     let repo = open_repo()?;
-    crate::cmd::core::run_claimed_hooks(
+    // applypatch-msg <file>: may edit the proposed message; a failure stops
+    // the patch (githooks(5)).
+    let dir = state_dir(&repo);
+    let msg_file = if dir.is_dir() {
+        dir.join("final-commit")
+    } else {
+        repo.git_dir().join("AM_FINAL_COMMIT")
+    };
+    fs::write(&msg_file, &message)?;
+    let work = crate::util::work_tree(&repo).ok();
+    let msg_arg = crate::cmd::hooks::format_hook_arg_path(work.as_deref(), &msg_file);
+    let checked = crate::cmd::hooks::run_sync_hook_with_args(
         &repo,
         o.no_verify,
-        &["applypatch-msg"],
-        Some(message.as_bytes()),
-    )?;
+        "applypatch-msg",
+        &[msg_arg.as_str()],
+        None,
+    );
+    if checked.is_ok()
+        && let Ok(edited) = fs::read_to_string(&msg_file)
+    {
+        message = edited;
+    }
+    if !dir.is_dir() {
+        let _ = fs::remove_file(&msg_file);
+    }
+    // git am stops without a message of its own; the hook has spoken.
+    checked.map_err(|_| CliError::silent(1))?;
     drop(repo);
+    // pre-applypatch: after the patch is applied, before the commit.
+    let no_verify = o.no_verify;
+    let pre_applypatch = move || -> CliResult<()> {
+        crate::cmd::hooks::run_sync_hook_with_args(
+            &open_repo()?,
+            no_verify,
+            "pre-applypatch",
+            &[],
+            None,
+        )
+        .map_err(|_| CliError::silent(1))
+    };
+    let post_applypatch = || {
+        if let Ok(repo) = open_repo() {
+            let _ = crate::cmd::hooks::run_sync_hook_with_args(
+                &repo,
+                false,
+                "post-applypatch",
+                &[],
+                None,
+            );
+        }
+    };
     // git am reports `Applying: <subject>` instead of a commit summary.
     crate::util::set_quiet_from(&["-q".to_string()]);
     if !o.sign_args.is_empty() {
@@ -833,10 +878,20 @@ fn commit_message(
     }
     if deltas.is_empty() {
         // Every file was filtered out (--include / --exclude): an empty commit.
+        pre_applypatch()?;
         crate::cmd::replay::commit_tree(head_map, message, author, committer)?;
+        post_applypatch();
         return Ok(());
     }
-    apply_checked(head_map, deltas, message, author, committer)?;
+    crate::cmd::replay::apply_checked_before_commit(
+        head_map,
+        deltas,
+        message,
+        author,
+        committer,
+        Some(&pre_applypatch),
+    )?;
+    post_applypatch();
     Ok(())
 }
 

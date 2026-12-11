@@ -333,30 +333,6 @@ fn start(p: &Parsed) -> CliResult<()> {
             }
         }
     };
-    // pre-rebase <upstream> [<branch>] gates the rebase before anything is
-    // touched; `--no-verify` skips it (githooks(5)).
-    {
-        let upstream_name = match (&upstream_arg, root) {
-            (Some(u), _) => u.as_str(),
-            (None, true) => "--root",
-            (None, false) => "@{upstream}",
-        };
-        let mut hook_args = vec![upstream_name];
-        if let Some(b) = &branch_arg {
-            hook_args.push(b.as_str());
-        }
-        if crate::cmd::hooks::run_sync_hook_with_args(
-            &repo,
-            p.on("no-verify"),
-            "pre-rebase",
-            &hook_args,
-            None,
-        )
-        .is_err()
-        {
-            return Err(CliError::fatal("The pre-rebase hook refused to rebase."));
-        }
-    }
     let onto_arg = p.value("onto");
     if onto_arg.is_some() && p.on("keep-base") {
         return Err(CliError::fatal(
@@ -381,6 +357,9 @@ fn start(p: &Parsed) -> CliResult<()> {
         stashed = crate::cmd::stash::autostash_push()?;
         repo = open_repo()?;
     }
+    // Where HEAD was before `rebase <upstream> <branch>` switched, so a
+    // refusing pre-rebase hook can put it back.
+    let mut switched_from: Option<String> = None;
     if let Some(b) = &branch_arg {
         drop(repo);
         let r = open_repo()?;
@@ -389,8 +368,12 @@ fn start(p: &Parsed) -> CliResult<()> {
             RefTarget::Direct(_) => String::new(),
         };
         if head_name != format!("refs/heads/{b}") {
+            switched_from = Some(match head_name.strip_prefix("refs/heads/") {
+                Some(short) => short.to_string(),
+                None => r.head_oid()?.to_hex(),
+            });
             drop(r);
-            crate::cmd::cmd_checkout(&["-q".into(), b.clone()])?;
+            crate::cmd::branch::checkout_inner(&["-q".into(), b.clone()])?;
         }
     } else {
         drop(repo);
@@ -533,6 +516,38 @@ fn start(p: &Parsed) -> CliResult<()> {
         }
         return Ok(());
     }
+    // pre-rebase <upstream> [<branch>] gates the rebase before anything is
+    // touched; `--no-verify` skips it (githooks(5)).
+    {
+        let upstream_name = match (&upstream_arg, root) {
+            (Some(u), _) => u.as_str(),
+            (None, true) => "--root",
+            (None, false) => "@{upstream}",
+        };
+        let mut hook_args = vec![upstream_name];
+        if let Some(b) = &branch_arg {
+            hook_args.push(b.as_str());
+        }
+        if crate::cmd::hooks::run_sync_hook_with_args(
+            &repo,
+            p.on("no-verify"),
+            "pre-rebase",
+            &hook_args,
+            None,
+        )
+        .is_err()
+        {
+            // Nothing may have changed when the hook says no.
+            if let Some(from) = switched_from {
+                drop(repo);
+                crate::cmd::branch::checkout_inner(&["-q".into(), from])?;
+                if stashed {
+                    crate::cmd::stash::autostash_pop()?;
+                }
+            }
+            return Err(CliError::fatal("The pre-rebase hook refused to rebase."));
+        }
+    }
     if up_to_date && o.force && !o.quiet {
         println!("{up_to_date_subject} is up to date, rebase forced.");
     }
@@ -659,6 +674,7 @@ fn start(p: &Parsed) -> CliResult<()> {
     } else {
         crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), &onto)?;
         repo.refs_mut().update("HEAD", &onto, None)?;
+        crate::cmd::hooks::run_post_checkout_best_effort(&repo, &head, &onto);
         let _ = crate::reflog::append_reflog(
             &repo,
             "HEAD",
@@ -1492,6 +1508,15 @@ fn commit_step(
     if o.signoff {
         message = add_signoff_line(&message).map_err(fail)?;
     }
+    crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
+        repo,
+        false,
+        &mut message,
+        "message",
+        None,
+        &[],
+    )
+    .map_err(fail)?;
     let needs_edit = matches!(kind, Kind::Reword)
         || (matches!(kind, Kind::Squash | Kind::FixupReword) && o.interactive);
     if needs_edit && let Some(ed) = sequence_editor_plain() {
@@ -1559,6 +1584,12 @@ fn commit_step(
     )
     .map_err(fail)?;
     let _ = fs::remove_file(repo.git_dir().join("MERGE_MSG"));
+    record_rewritten(dir, head.filter(|_| squashing), oid, &new);
+    crate::cmd::hooks::run_post_commit_hook_best_effort(repo, false, &[]);
+    if let (true, Some(melded)) = (squashing, head) {
+        // A squash or fixup amends the commit before it.
+        crate::cmd::hooks::run_post_rewrite_best_effort(repo, "amend", &[(melded, new)]);
+    }
     if dir.join("resumed").exists() {
         // Committing a resolved stop goes through `git commit`, which reports it.
         let _ = fs::remove_file(dir.join("resumed"));
@@ -1574,6 +1605,23 @@ fn commit_step(
         return Err(edit_stop(repo, oid, c));
     }
     Ok(())
+}
+
+/// Note `old -> new` for `post-rewrite`. A squash or fixup replaces the
+/// commit it melds into (`melded`), so the entries that pointed there follow.
+fn record_rewritten(dir: &Path, melded: Option<Oid>, old: &Oid, new: &Oid) {
+    let path = dir.join("rewritten-list");
+    let mut lines: Vec<String> = read_lines(&path);
+    if let Some(m) = melded {
+        let suffix = format!(" {}", m.to_hex());
+        for l in &mut lines {
+            if let Some(first) = l.strip_suffix(&suffix) {
+                *l = format!("{first} {}", new.to_hex());
+            }
+        }
+    }
+    lines.push(format!("{} {}", old.to_hex(), new.to_hex()));
+    let _ = fs::write(&path, lines.join("\n") + "\n");
 }
 
 fn sequence_editor_plain() -> Option<String> {
@@ -1624,7 +1672,15 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
         }
     }
     let autostash = dir.join("autostash").exists();
+    let rewritten: Vec<(Oid, Oid)> = read_lines(&dir.join("rewritten-list"))
+        .iter()
+        .filter_map(|l| {
+            let (old, new) = l.split_once(' ')?;
+            Some((Oid::from_hex(old).ok()?, Oid::from_hex(new).ok()?))
+        })
+        .collect();
     fs::remove_dir_all(dir)?;
+    crate::cmd::hooks::run_post_rewrite_best_effort(&repo, "rebase", &rewritten);
     let _ = fs::write(
         repo.git_dir().join("ORIG_HEAD"),
         format!("{}\n", orig.to_hex()),

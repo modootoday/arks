@@ -397,7 +397,7 @@ pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
     with_post_checkout(|| checkout_inner(args))
 }
 
-fn checkout_inner(args: &[String]) -> CliResult<()> {
+pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
     // Every option of `git checkout -h`; branch switching shares the two-way
     // switch with `switch`, path mode shares `restore`.
     // Cite: https://git-scm.com/docs/git-checkout
