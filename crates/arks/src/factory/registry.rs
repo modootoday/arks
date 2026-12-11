@@ -606,12 +606,19 @@ pub fn dispatch_argv() -> ExitCode {
         }
         GlobalParseAction::Exit(code) => code,
         GlobalParseAction::Dispatch { cmd, args, opts } => {
+            let git_verb = crate::cmd::kinetic::git_verb_journal::GitVerbJournal::begin(
+                personality == Personality::Arks && opts.at_op.is_none(),
+                &cmd,
+            );
             let code =
                 if opts.at_op.is_none() && can_fast_path_git_invocation(personality, &cmd, &args) {
                     run_fast_git_leaf(personality, &cmd, &args)
                 } else {
                     default_registry().dispatch_command(personality, &cmd, &args, &opts)
                 };
+            if code == ExitCode::SUCCESS {
+                git_verb.finish();
+            }
             crate::gap_log::maybe_record_failure(&cmd, &args, code);
             code
         }
