@@ -333,6 +333,30 @@ fn start(p: &Parsed) -> CliResult<()> {
             }
         }
     };
+    // pre-rebase <upstream> [<branch>] gates the rebase before anything is
+    // touched; `--no-verify` skips it (githooks(5)).
+    {
+        let upstream_name = match (&upstream_arg, root) {
+            (Some(u), _) => u.as_str(),
+            (None, true) => "--root",
+            (None, false) => "@{upstream}",
+        };
+        let mut hook_args = vec![upstream_name];
+        if let Some(b) = &branch_arg {
+            hook_args.push(b.as_str());
+        }
+        if crate::cmd::hooks::run_sync_hook_with_args(
+            &repo,
+            p.on("no-verify"),
+            "pre-rebase",
+            &hook_args,
+            None,
+        )
+        .is_err()
+        {
+            return Err(CliError::fatal("The pre-rebase hook refused to rebase."));
+        }
+    }
     let onto_arg = p.value("onto");
     if onto_arg.is_some() && p.on("keep-base") {
         return Err(CliError::fatal(
