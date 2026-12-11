@@ -607,7 +607,13 @@ pub(crate) fn scan_working_tree_with_converter(
 
     for (path, &(base_mode, base_oid)) in base_flat {
         let Some(wt_entry) = state.wt_files.get(path) else {
-            state.deleted_paths.insert(path.clone());
+            // Outside the sparse cone the file is absent on purpose, not deleted (#981).
+            let outside_cone = cached_by_path
+                .get(path.as_str())
+                .is_some_and(|entry| entry.is_skip_worktree());
+            if !outside_cone {
+                state.deleted_paths.insert(path.clone());
+            }
             continue;
         };
         if base_mode == TreeMode::Gitlink {
@@ -930,6 +936,16 @@ pub(crate) fn materialize_tree_to_work_tree_against(
     };
     let respect_filemode = read_respect_filemode(repo);
     let respect_symlinks = crate::snapshot::resolve_core_symlinks(repo);
+    // Paths a sparse checkout keeps out of the working tree stay out (#981).
+    let outside_cone: BTreeSet<String> = Index::read_path(&repo.index_path(), oid_kind)
+        .map(|idx| {
+            idx.entries
+                .iter()
+                .filter(|e| e.stage() == 0 && e.is_skip_worktree())
+                .map(|e| e.path.clone())
+                .collect()
+        })
+        .unwrap_or_default();
 
     for prev_path in managed_prev_paths {
         if !target_flat.contains_key(prev_path) {
@@ -946,6 +962,9 @@ pub(crate) fn materialize_tree_to_work_tree_against(
             && pf.get(rel).copied() == Some((*mode, *oid))
             && fs::symlink_metadata(&dst).is_ok()
         {
+            continue;
+        }
+        if outside_cone.contains(rel) && fs::symlink_metadata(&dst).is_err() {
             continue;
         }
         if *mode == TreeMode::Gitlink {
@@ -1215,7 +1234,17 @@ pub(crate) fn sync_index_to_tree(
                 (0, 0, 0, 0, 0, 0, 0, 0, 0)
             };
 
-        let flags = (rel.len().min(0x0fff)) as u16;
+        let mut flags = (rel.len().min(0x0fff)) as u16;
+        // A sparse checkout marks the entries outside its cone with the
+        // skip-worktree bit; a rewritten index keeps it, or those paths show
+        // up as deleted in `git status` (#981).
+        let flags_extended = existing_by_path
+            .get(rel.as_str())
+            .filter(|ex| ex.is_skip_worktree())
+            .and_then(|ex| ex.flags_extended);
+        if flags_extended.is_some() {
+            flags |= arks_index::CE_EXTENDED;
+        }
         entries.push(IndexEntry {
             ctime_sec,
             ctime_nsec,
@@ -1229,7 +1258,7 @@ pub(crate) fn sync_index_to_tree(
             size,
             oid,
             flags,
-            flags_extended: None,
+            flags_extended,
             path: rel,
         });
     }
