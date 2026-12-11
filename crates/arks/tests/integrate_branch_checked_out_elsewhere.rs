@@ -137,7 +137,11 @@ fn integrate_from_the_worktree_that_holds_the_branch_still_works() {
         ),
         "integrate from the primary checkout",
     );
-    assert_eq!(rev(&ws, "refs/heads/main"), lane_head);
+    // The replayed commit may get a new id (committer time); compare the tree.
+    assert_eq!(
+        rev(&ws, "refs/heads/main^{tree}"),
+        rev(&ws, &format!("{lane_head}^{{tree}}"))
+    );
     assert_eq!(
         fs::read_to_string(ws.join("pkg-c/z"))
             .unwrap()
@@ -170,5 +174,8 @@ fn integrate_onto_the_current_worktrees_own_branch_still_works() {
         ),
         "integrate onto the linked worktree's own branch",
     );
-    assert_eq!(rev(&desk, "refs/heads/desk"), lane_head);
+    assert_eq!(
+        rev(&desk, "refs/heads/desk^{tree}"),
+        rev(&desk, &format!("{lane_head}^{{tree}}"))
+    );
 }
