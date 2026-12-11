@@ -373,19 +373,20 @@ fn bisect_reset(args: &[String]) -> CliResult<()> {
             }
         }
     }
+    // Move the tree first: a refused switch leaves the bisect state in place.
+    let target_oid = if start.starts_with("refs/") {
+        repo.refs().resolve(start)?
+    } else {
+        Oid::from_hex(start)?
+    };
+    switch_tree_keeping_local_edits(&repo, &target_oid)?;
     for (name, oid) in repo.refs().list_refs("refs/bisect/")? {
         let _ = repo.refs_mut().delete(&name, Some(&oid));
     }
     if start.starts_with("refs/") {
         repo.refs_mut().set_symbolic("HEAD", start)?;
-        let oid = repo.refs().resolve(start)?;
-        let work = work_tree(&repo)?;
-        arks_remote::checkout_commit(&repo, &work, &oid)?;
     } else {
-        let oid = Oid::from_hex(start)?;
-        repo.refs_mut().update("HEAD", &oid, None)?;
-        let work = work_tree(&repo)?;
-        arks_remote::checkout_commit(&repo, &work, &oid)?;
+        repo.refs_mut().update("HEAD", &target_oid, None)?;
     }
     fs::remove_dir_all(&dir)?;
     Ok(())
@@ -596,9 +597,23 @@ fn detach_at(repo: &mut Repository, oid: &Oid) -> CliResult<()> {
         repo.refs_mut().update("BISECT_HEAD", oid, None)?;
         return Ok(());
     }
+    switch_tree_keeping_local_edits(repo, oid)?;
     repo.refs_mut().update("HEAD", oid, None)?;
+    Ok(())
+}
+
+/// Move the index and working tree from `HEAD` to `oid` the way a branch
+/// switch does: local changes are carried over, and the move is refused before
+/// anything changes when it would overwrite one (#997; git-bisect(1) checks
+/// out each candidate with `git checkout`). Call before `HEAD` is moved.
+fn switch_tree_keeping_local_edits(repo: &Repository, oid: &Oid) -> CliResult<()> {
     let work = work_tree(repo)?;
-    arks_remote::checkout_commit(repo, &work, oid)?;
+    match repo.head_oid().ok() {
+        Some(head) => {
+            crate::cmd::switch_tree::two_way_switch(repo, &work, Some(&head), oid)?;
+        }
+        None => arks_remote::checkout_commit(repo, &work, oid)?,
+    }
     Ok(())
 }
 
