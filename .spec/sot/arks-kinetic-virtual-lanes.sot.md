@@ -134,6 +134,7 @@ Required fields are `schema`, `name`, `base_commit_oid`, `head_commit_oid`, `app
    - **Lock-free:** `lane list`, `lane status` (non-blocking `try_lock` fallback when contended), `preview_lane_commit_tree`, `pre-commit`/`prepare-commit-msg`/`commit-msg`/`post-commit` hooks, GPG/SSH commit signing, and content-addressed ODB blob/tree/commit construction.
    - **Per-lane (`lane-<name>.lock`):** single-lane manifest and `refs/arks/lanes/<name>` CAS updates.
    - **Per-worktree (`wt-<worktree_id>.lock`):** short-lived critical sections mutating shared working-tree projection, `.git/index` sync, or cross-lane ownership maps within one worktree (zero contention across separate linked worktrees; strict lock order `wt-*` before `lane-*` to prevent deadlocks).
+   - **`arks swarm integrate` holds the per-worktree lock for the whole command (#1018):** integrate reads the target branch, replays onto it and writes the result back, so two integrates of one checkout that both read the old target would each report success while the later ref write dropped the earlier one. The lock is taken before any ref or view is read, which serialises them; each later integrate then replays onto the target the earlier one wrote. This is an exception to the short critical sections above (hooks run by integrate execute while it is held). Integrates started from different worktrees are not serialised by this lock.
 
 ### 2.6 Same-Hunk Overlap & Conflict Handling
 
