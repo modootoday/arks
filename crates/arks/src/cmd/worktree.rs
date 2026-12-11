@@ -702,6 +702,29 @@ struct WorktreeInfo {
     admin: Option<PathBuf>,
 }
 
+/// Path of a worktree other than the current one that has `full_ref`
+/// (`refs/heads/<name>`) checked out, if any.
+///
+/// Git refuses to check out or delete a branch another worktree holds
+/// (<https://git-scm.com/docs/git-worktree>, <https://git-scm.com/docs/git-branch>).
+pub(crate) fn branch_held_by_other_worktree(
+    repo: &Repository,
+    full_ref: &str,
+) -> CliResult<Option<PathBuf>> {
+    let same = |a: &Path, b: &Path| {
+        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    };
+    let here = repo.git_dir();
+    Ok(list_worktrees(repo)?
+        .into_iter()
+        .filter(|wt| wt.branch.as_deref() == Some(full_ref))
+        .find(|wt| match &wt.admin {
+            Some(admin) => !same(admin, here),
+            None => !same(repo.common_dir(), here),
+        })
+        .map(|wt| wt.path))
+}
+
 fn list_worktrees(repo: &Repository) -> CliResult<Vec<WorktreeInfo>> {
     let mut out = Vec::new();
     let common = repo.common_dir();
