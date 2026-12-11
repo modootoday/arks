@@ -92,6 +92,13 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
         }
     }
 
+    if let Ok(mut guard_repo) = crate::util::open_repo()
+        && let Some(msg) =
+            crate::cmd::kinetic::lane::applied_lane_work_blocking_snapshot(&mut guard_repo, "draft")
+    {
+        return Err(CliError::Msg(msg));
+    }
+
     let (mut repo, kstore, snap_report) = open_kinetic_and_sync(true)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);

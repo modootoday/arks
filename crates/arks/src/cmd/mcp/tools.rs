@@ -229,6 +229,16 @@ fn rewrite_commit_and_restack(
     Ok((new_oid, uid_str, restacked))
 }
 
+/// `arks_draft` / `arks_amend` snapshot the whole working tree; refuse while
+/// applied lanes hold work in it (#993), as the CLI verbs do.
+fn refuse_snapshot_over_applied_lane_work(ctx: &McpContext, verb: &str) -> Result<(), ToolError> {
+    let mut repo = open_repo_at(&ctx.repo_path)?;
+    match crate::cmd::kinetic::lane::applied_lane_work_blocking_snapshot(&mut repo, verb) {
+        Some(msg) => Err(ToolError::Exec(msg)),
+        None => Ok(()),
+    }
+}
+
 fn tool_draft(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
     require_write(ctx, "arks_draft")?;
     let actor = opt_str(args, "actor")?
@@ -240,6 +250,7 @@ fn tool_draft(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, Tool
             .unwrap_or("wip: kinetic draft")
             .trim_end_matches('\n')
     );
+    refuse_snapshot_over_applied_lane_work(ctx, "draft")?;
     let (mut repo, kstore, snap) = open_kinetic_for_write(&ctx.repo_path, true, &actor)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore).map_err(exec_err)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -327,6 +338,7 @@ fn tool_amend(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, Tool
         .map(str::to_string)
         .unwrap_or_else(default_actor);
     let new_msg = opt_str(args, "message")?.map(|m| format!("{}\n", m.trim_end_matches('\n')));
+    refuse_snapshot_over_applied_lane_work(ctx, "amend")?;
     let (mut repo, kstore, snap) = open_kinetic_for_write(&ctx.repo_path, true, &actor)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore).map_err(exec_err)?;
     let wc_oid = colocated::current_wc_oid_for_repo(&repo, &view)
