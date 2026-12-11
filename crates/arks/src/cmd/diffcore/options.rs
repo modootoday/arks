@@ -129,6 +129,9 @@ pub struct DiffOptions {
     // Other.
     pub relative: Option<String>,
     pub text: bool,
+    /// Run `diff.<driver>.textconv` for patch output. On for the porcelain
+    /// commands (`diff`, `log -p`, `show`), off for plumbing, as in Git.
+    pub textconv: bool,
     pub reverse: bool,
     pub exit_code: bool,
     pub quiet: bool,
@@ -218,6 +221,7 @@ impl Default for DiffOptions {
             ignore_regex_src: Vec::new(),
             relative: None,
             text: false,
+            textconv: false,
             reverse: false,
             exit_code: false,
             quiet: false,
@@ -509,9 +513,11 @@ impl DiffOptions {
                 self.exit_code = true;
             }
             "--no-quiet" => self.quiet = false,
-            // No external diff driver or textconv filter is ever run by
-            // arks; without configured drivers git's output is the same.
-            "--ext-diff" | "--no-ext-diff" | "--textconv" | "--no-textconv" => {}
+            "--textconv" => self.textconv = true,
+            "--no-textconv" => self.textconv = false,
+            // No external diff driver is ever run by arks; without one
+            // configured git's output is the same.
+            "--ext-diff" | "--no-ext-diff" => {}
             "--ita-invisible-in-index" => self.ita_invisible = true,
             "--ita-visible-in-index" => self.ita_invisible = false,
             "--pickaxe-all" => self.pickaxe_all = true,
