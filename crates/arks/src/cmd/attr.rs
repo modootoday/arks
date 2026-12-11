@@ -307,9 +307,18 @@ fn has_bare_cr(data: &[u8]) -> bool {
 pub struct EolConfig {
     autocrlf: Option<String>,
     core_eol: Option<String>,
-    /// `core.safecrlf=true`: refuse a line-ending conversion on check-in
-    /// that a checkout would not undo.
-    safecrlf: bool,
+    /// `core.safecrlf`: what to do about a line-ending conversion on
+    /// check-in that a checkout would not undo.
+    safecrlf: SafeCrlf,
+}
+
+/// `core.safecrlf`: `true` refuses, `warn` (the default) warns, `false`
+/// says nothing (git-config(1)).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SafeCrlf {
+    Off,
+    Warn,
+    Fail,
 }
 
 impl EolConfig {
@@ -318,13 +327,26 @@ impl EolConfig {
         Self {
             autocrlf: cfg.get("core.autocrlf").map(|s| s.to_ascii_lowercase()),
             core_eol: cfg.get("core.eol").map(|s| s.to_ascii_lowercase()),
-            safecrlf: cfg.get_bool("core.safecrlf") == Some(true),
+            safecrlf: match cfg.get("core.safecrlf").as_deref() {
+                Some(v) if v.eq_ignore_ascii_case("warn") => SafeCrlf::Warn,
+                Some(_) => match cfg.get_bool("core.safecrlf") {
+                    Some(true) => SafeCrlf::Fail,
+                    Some(false) => SafeCrlf::Off,
+                    None => SafeCrlf::Warn,
+                },
+                None => SafeCrlf::Warn,
+            },
         }
     }
 
-    /// `core.safecrlf=true`: Git's refusal when checking `raw` in (giving
-    /// `stored`) and out again would not give `raw` back. `None` when the
+    /// `core.safecrlf`: checking `raw` in (giving `stored`) and out again
+    /// would not give `raw` back. Returns the mode and the line endings that
+    /// get replaced (`("CRLF", "LF")` or `("LF", "CRLF")`); `None` when the
     /// conversion is reversible or the check is off.
+    ///
+    /// In `warn` mode the round trip is only worked out when check-in
+    /// converted the file or `core.autocrlf` is `true`; a file that only an
+    /// `eol=crlf` attribute would change on checkout is not reported.
     pub fn safecrlf_violation(
         &self,
         work: &Path,
@@ -332,9 +354,13 @@ impl EolConfig {
         rel: &str,
         raw: &[u8],
         stored: &[u8],
-    ) -> Option<String> {
-        if !self.safecrlf {
-            return None;
+    ) -> Option<(SafeCrlf, &'static str, &'static str)> {
+        match self.safecrlf {
+            SafeCrlf::Off => return None,
+            SafeCrlf::Warn if stored == raw && self.autocrlf.as_deref() != Some("true") => {
+                return None;
+            }
+            _ => {}
         }
         let back = self.normalize_checkout_eol(work, git_dir, rel, stored);
         if back.as_ref() == raw {
@@ -342,9 +368,9 @@ impl EolConfig {
         }
         let crlf = |b: &[u8]| b.windows(2).filter(|w| *w == b"\r\n").count();
         Some(if crlf(raw) > crlf(&back) {
-            format!("CRLF would be replaced by LF in {rel}")
+            (self.safecrlf, "CRLF", "LF")
         } else {
-            format!("LF would be replaced by CRLF in {rel}")
+            (self.safecrlf, "LF", "CRLF")
         })
     }
 
@@ -623,7 +649,7 @@ mod tests {
         let eol = EolConfig {
             autocrlf: Some("false".into()),
             core_eol: None,
-            safecrlf: false,
+            safecrlf: SafeCrlf::Off,
         };
 
         assert_eq!(
@@ -674,7 +700,7 @@ mod tests {
         let eol = EolConfig {
             autocrlf: Some("true".into()),
             core_eol: None,
-            safecrlf: false,
+            safecrlf: SafeCrlf::Off,
         };
 
         let bare_cr = b"Updating files:  25%\rUpdating files: 100%\nline\r\n";
