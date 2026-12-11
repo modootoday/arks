@@ -153,7 +153,8 @@ pub fn worktree_side_if_changed_at_with_ctx(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
-    if e.is_skip_worktree() || e.is_sparse_dir() {
+    // Assume-unchanged entries are taken as clean, as Git's `ie_match_stat` (#1013).
+    if e.is_skip_worktree() || e.is_sparse_dir() || e.is_assume_unchanged() {
         return Ok(None);
     }
     let meta = if cwd_is_work {

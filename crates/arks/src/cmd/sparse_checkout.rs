@@ -634,7 +634,7 @@ fn config_bool(repo: &arks_repo::Repository, key: &str) -> Option<bool> {
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
 }
 
-fn is_sparse(repo: &arks_repo::Repository) -> bool {
+pub(crate) fn is_sparse(repo: &arks_repo::Repository) -> bool {
     config_bool(repo, "core.sparseCheckout") == Some(true)
 }
 
