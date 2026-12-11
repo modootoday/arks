@@ -235,8 +235,11 @@ fn build_undo_candidates(
 pub fn cmd_undo(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
-            "Usage: arks undo [<N>] [--preview|-n|--dry-run] [-i|--interactive] [--json]\n\n\
-             Atomically undo the last N K-Journal operations (default: 1; also `arks kinetic undo`)."
+            "Usage: arks undo [<N>] [--preview|-n|--dry-run] [-i|--interactive] [--include-external] [--json]\n\n\
+             Atomically undo the last N K-Journal operations (default: 1; also `arks kinetic undo`).\n\
+             The operations that were undone are listed. An operation that records changes made\n\
+             with Git outside arks is undone only with --include-external. Workspace directories\n\
+             are not created or removed by undo; use `arks ws remove` / `arks ws spawn`."
         );
         return Ok(());
     }
@@ -245,9 +248,11 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
     let mut preview = false;
     let mut interactive = false;
     let mut json_out = false;
+    let mut include_external = false;
 
     for a in args {
         match a.as_str() {
+            "--include-external" => include_external = true,
             "--preview" | "--dry-run" | "-n" => preview = true,
             "-i" | "--interactive" => interactive = true,
             "--json" => json_out = true,
@@ -365,6 +370,15 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
     };
 
     let heads_now = kstore.journal().head_op_ids().unwrap_or_default();
+    let undone = undone_operations(&kstore, heads_now.last(), &target_op_id);
+    if !include_external {
+        refuse_external_import(&undone)?;
+    }
+    let undone_json: Vec<serde_json::Value> = undone
+        .iter()
+        .map(|op| serde_json::json!({ "op_id": op.op_id, "description": op.description }))
+        .collect();
+    let workspace_notes = workspace_notes(&repo, &undone);
     let mut is_lane_op = false;
     if !explicit_target
         && let Some(tip_id) = heads_now.last()
@@ -407,6 +421,8 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
                     "op_id": outcome.undo_op_id,
                     "target_op_id": outcome.restored_target_op_id,
                     "restored_lanes": outcome.restored_lanes,
+                    "undone": undone_json,
+                    "notes": workspace_notes,
                 }))
                 .map_err(|e| CliError::Msg(e.to_string()))?
             );
@@ -416,6 +432,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
                 &outcome.undo_op_id[..12.min(outcome.undo_op_id.len())],
                 outcome.restored_lanes.join(", ")
             );
+            print_undone(&undone, &workspace_notes);
         }
         return Ok(());
     }
@@ -476,7 +493,9 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
                 "steps": steps,
                 "op_id": op.op_id,
                 "target_op_id": target_op_id,
-                "working_copy_oid": colocated::current_wc_oid_for_repo(&repo, &restored_view).map(|o| o.to_hex())
+                "working_copy_oid": colocated::current_wc_oid_for_repo(&repo, &restored_view).map(|o| o.to_hex()),
+                "undone": undone_json,
+                "notes": workspace_notes,
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
@@ -485,8 +504,86 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
             "Undid {steps} operation(s) -> op {}",
             &op.op_id[..12.min(op.op_id.len())]
         );
+        print_undone(&undone, &workspace_notes);
     }
     Ok(())
+}
+
+/// The operations an undo to `target_op_id` reverses, newest first.
+fn undone_operations(
+    kstore: &KineticStore,
+    tip: Option<&String>,
+    target_op_id: &str,
+) -> Vec<arks_kinetic::Operation> {
+    let mut out = Vec::new();
+    let mut cur = tip.cloned();
+    while let Some(id) = cur.take() {
+        if id == target_op_id || out.len() >= 4096 {
+            break;
+        }
+        let Ok(op) = kstore.journal().load_op(&id) else {
+            break;
+        };
+        cur = op.parent_ops.first().cloned();
+        out.push(op);
+    }
+    out
+}
+
+fn is_external_import(op: &arks_kinetic::Operation) -> bool {
+    op.command.len() == 2 && op.command[0] == "git" && op.command[1] == "external-import"
+}
+
+/// Refuse when the undo would reverse changes made with Git outside arks (#976).
+fn refuse_external_import(undone: &[arks_kinetic::Operation]) -> CliResult<()> {
+    let Some(op) = undone.iter().find(|op| is_external_import(op)) else {
+        return Ok(());
+    };
+    Err(CliError::Msg(format!(
+        "refusing to undo op {} ({}): it records changes made with Git outside arks, such as a commit, and undoing it moves those refs back and takes the files out of the working tree\n\
+         hint: `arks undo --preview` shows the refs that would move; pass `--include-external` to undo it as well (the commits stay in the reflog)\n\
+         hint: `arks undo` goes back in order, so an arks operation recorded before this one is reached only by undoing this one too",
+        &op.op_id[..12.min(op.op_id.len())],
+        op.description
+    )))
+}
+
+/// Notes for undone `ws spawn` / `ws remove` operations: undo restores the journal view
+/// and leaves the workspace directory and its registration as they are (#977).
+fn workspace_notes(repo: &Repository, undone: &[arks_kinetic::Operation]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for op in undone {
+        let [arks, ws, verb, id] = op.command.as_slice() else {
+            continue;
+        };
+        if arks != "arks" || ws != "ws" {
+            continue;
+        }
+        let exists = arks_kinetic::load_workspace_record(repo.common_dir(), id).is_ok();
+        match (verb.as_str(), exists) {
+            ("spawn", true) => notes.push(format!(
+                "workspace `{id}` was not removed: undo does not delete workspace directories; remove it with `arks ws remove {id}`"
+            )),
+            ("remove", false) => notes.push(format!(
+                "workspace `{id}` was not created again: undo does not restore workspace directories; create it with `arks ws spawn {id}`"
+            )),
+            _ => {}
+        }
+    }
+    notes
+}
+
+fn print_undone(undone: &[arks_kinetic::Operation], notes: &[String]) {
+    for op in undone {
+        println!(
+            "  undone: {} {}",
+            &op.op_id[..12.min(op.op_id.len())],
+            op.description
+        );
+    }
+    for note in notes {
+        println!("note: {note}");
+    }
 }
 
 pub fn cmd_redo(args: &[String]) -> CliResult<()> {

@@ -46,7 +46,8 @@ arks amend --to <change-uid>           # Amend an earlier commit and auto-restac
 arks absorb --dry-run                  # Preview automatic hunk routing across your stack
 arks absorb                            # Route working-copy hunks into owning commits
 arks undo --preview                    # Inspect exact ref and head restoration before undoing
-arks undo                              # Atomically roll back the previous operation
+arks undo                              # Atomically roll back the previous operation and list what was undone
+arks undo --include-external           # Also undo a change made with Git outside arks (refused by default)
 ```
 
 ## Dual-plane `.git` architecture
