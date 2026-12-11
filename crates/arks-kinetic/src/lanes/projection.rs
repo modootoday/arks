@@ -40,6 +40,9 @@ pub(crate) struct WorkingTreeState {
     pub(crate) binary_or_mode_only_paths: BTreeSet<String>,
     pub(crate) gitlink_changes: BTreeMap<String, (Oid, Oid)>,
     pub(crate) file_hunks: BTreeMap<String, Vec<HunkOwnership>>,
+    /// Paths on disk that lanes cannot carry (see `validate_repo_rel_path`) and
+    /// that no ignore rule covers; the scan leaves them out (#987).
+    pub(crate) unsupported_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -337,6 +340,7 @@ fn walk_dir_collect(
     managed_link_paths: &BTreeSet<String>,
     checkin_convert: Option<&CheckinConvertFn<'_>>,
     out: &mut BTreeMap<String, WtFileEntry>,
+    unsupported: &mut Vec<String>,
 ) -> Result<(), KineticError> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(fs::DirEntry::file_name);
@@ -356,6 +360,9 @@ fn walk_dir_collect(
         let ft = meta.file_type();
         if ft.is_symlink() {
             if validate_repo_rel_path(&rel).is_err() {
+                if !(parent_ignored || is_ignored_path(&rel, false, ignore_rules)) {
+                    unsupported.push(rel);
+                }
                 continue;
             }
             if !base_flat.contains_key(&rel)
@@ -462,10 +469,14 @@ fn walk_dir_collect(
                 managed_link_paths,
                 checkin_convert,
                 out,
+                unsupported,
             )?;
             ignore_rules.truncate(saved_len);
         } else if ft.is_file() {
             if validate_repo_rel_path(&rel).is_err() {
+                if !(parent_ignored || is_ignored_path(&rel, false, ignore_rules)) {
+                    unsupported.push(rel);
+                }
                 continue;
             }
             if !base_flat.contains_key(&rel)
@@ -565,6 +576,7 @@ pub(crate) fn scan_working_tree_with_converter(
     let managed_link_paths =
         crate::cow_ws::collect_managed_link_paths_for_worktree(repo.common_dir(), work_tree, None);
     let mut wt_files = BTreeMap::new();
+    let mut unsupported_paths = Vec::new();
     if work_tree.is_dir() {
         walk_dir_collect(
             repo,
@@ -583,11 +595,13 @@ pub(crate) fn scan_working_tree_with_converter(
             &managed_link_paths,
             checkin_convert,
             &mut wt_files,
+            &mut unsupported_paths,
         )?;
     }
 
     let mut state = WorkingTreeState {
         wt_files,
+        unsupported_paths,
         ..WorkingTreeState::default()
     };
 
