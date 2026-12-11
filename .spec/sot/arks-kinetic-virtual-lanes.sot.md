@@ -122,7 +122,7 @@ Required fields are `schema`, `name`, `base_commit_oid`, `head_commit_oid`, `app
 
 ### 2.5 Auto-Attribution (`ARKS_LANE` and `arks lease`) & Strict Lease Mode (#770, #857)
 
-1. **`ARKS_LANE=<name>` environment binding:** When `ARKS_LANE` is set to a valid existing lane name and strict lease mode is disabled, Kinetic working-copy attribution (`draft`, `snapshot`, `lane status`, `lane assign --all-unassigned`, and `lane commit <name> --all`) binds newly created untracked files and unassigned modified hunks to `<name>` unless already owned by another applied lane, and emits a stderr warning whenever hunks outside active lease scopes are claimed by `ARKS_LANE`.
+1. **`ARKS_LANE=<name>` environment binding:** When `ARKS_LANE` is set to a valid existing lane name and strict lease mode is disabled, Kinetic working-copy attribution (`snapshot`, `lane status`, `lane assign --all-unassigned`, and `lane commit <name> --all`) binds newly created untracked files and unassigned modified hunks to `<name>` unless already owned by another applied lane, and emits a stderr warning whenever hunks outside active lease scopes are claimed by `ARKS_LANE`.
 2. **Strict lease mode (`[kinetic] require_lease = true` / `arks.lane.requireLease = true`):** When configured, auto-attribution via ambient `ARKS_LANE` is suppressed so unleased edits remain unassigned until covered by an active lane-bound lease or an explicit `arks lane assign`. Concurrent multi-session shared checkouts require lane-bound leases or explicit assignment for deterministic correctness.
 3. **Unconditional live-lease fencing (#857):** Even when `require_lease` is `false`, `arks lane commit` MUST refuse committing any touched path covered by another lane's active non-expired intent lease (`epoch` fencing).
 4. **Lease-coupled attribution & takeover (#857):** `arks lease acquire (--path <prefix> | --symbol <file#kind:name> | --change <uid>) --lane <name> [--take-hunks]` MUST validate `<name>`, record `lane: Some(<name>)` on the scoped intent lease in `.git/arks/leases/intent.json`, enforce lease conflict rules against sibling holders/lanes, and auto-attribute uncommitted edits matching that leased scope to `<name>`. Passing `--take-hunks` (or `arks lane assign --force <path> --lane <name>`) transfers expired/superseded lanes' `owned_files` and `owned_hunks` under that scope cleanly within a `K-Journal` operation; `arks lane unassign <path> --lane <name>` releases both file-level and hunk-level ownership on `<path>`.
@@ -198,6 +198,15 @@ A `ChangeUid` names one change: the commits that carry it are successive rewrite
 4. **Existing history.** Lane commits created before this section keep the shared `ChangeUid` they were written with; no command rewrites them.
 
 ---
+
+### 2.13 Whole-Working-Tree Snapshots While Lanes Are Applied (#993)
+
+`arks draft` and `arks amend` (and the MCP tools `arks_draft`, `arks_amend`) snapshot the whole working tree into the working-copy commit. In a checkout with applied lanes that snapshot would take every lane's applied commits and every uncommitted lane edit into one anonymous commit and detach `HEAD`, leaving the lane holders with nothing to commit.
+
+1. **Refusal.** While a lane applied in the current worktree holds work there, these verbs MUST refuse before they snapshot or move anything, and name the lanes. A lane holds work when it owns uncommitted files or hunks, or when `head_commit_oid` differs from `base_commit_oid` and the lane is not landed (§2.9).
+2. **No lane work, no refusal.** Applied lanes without commits and without owned changes do not block; neither do lanes applied only in another worktree, nor unapplied lanes.
+3. **Not covered.** Classic `arks commit -a` over a path leased to another holder is not checked by this rule.
+4. **Auto-attribution.** Because `draft` refuses while applied lanes hold work, it is not an attribution point of §2.5 item 1: a lane takes the edits that `ARKS_LANE` names through `snapshot`, `lane status`, `lane assign --all-unassigned` or `lane commit <name> --all`.
 
 ## 3. Layer 2 (P1) — First-Class `arks bookmark` & `worktree` / `ws` Unification
 
