@@ -117,7 +117,8 @@ fn check_worktree_entry(
     ctx: WorktreeCheckCtx<'_>,
     e: &arks_index::IndexEntry,
 ) -> CliResult<WorktreeEntryOutcome> {
-    if e.is_skip_worktree() || e.is_sparse_dir() {
+    // Assume-unchanged entries are taken as clean, as Git's `ie_match_stat` (#1013).
+    if e.is_skip_worktree() || e.is_sparse_dir() || e.is_assume_unchanged() {
         return Ok((None, None));
     }
     let abs_owned = (!ctx.cwd_is_work).then(|| ctx.work.join(&e.path));

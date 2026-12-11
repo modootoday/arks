@@ -460,7 +460,12 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             let mut local_removals = Vec::new();
             for &idx in slice {
                 let existing = &entries[idx];
-                if existing.is_sparse_dir() || (existing.is_skip_worktree() && !sparse) {
+                // Assume-unchanged entries are taken as clean, as Git's
+                // `ie_match_stat`; neither staged nor removed (#1013).
+                if existing.is_sparse_dir()
+                    || (existing.is_skip_worktree() && !sparse)
+                    || existing.is_assume_unchanged()
+                {
                     continue;
                 }
                 let meta_res = if cwd_is_work {
