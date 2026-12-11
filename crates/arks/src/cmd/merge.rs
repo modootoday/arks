@@ -231,7 +231,7 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
         "abort" => {
             let head = repo.head_oid()?;
             let work = work_tree(&repo)?;
-            crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head)?;
+            crate::cmd::working_tree::merge_reset_tree(&repo, &work, &head)?;
             clear();
             Ok(())
         }
