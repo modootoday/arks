@@ -755,6 +755,66 @@ fn inspect_remote_readiness(repo: Option<&arks_repo::Repository>) -> RemoteReadi
 }
 
 /// `arks doctor [--json] [--fix] [--self-host <url>]` — diagnose & auto-remediate environment health.
+/// Per-lane findings for `arks doctor`: a missing lane ref, a base or head
+/// commit that is not in the object store, and applied lane content that is
+/// absent from the working tree (#998). Read-only; a repository without a
+/// working tree reports the ref and object checks only.
+fn kinetic_lane_health_warnings() -> Vec<String> {
+    let Ok(mut repo) = open_repo() else {
+        return Vec::new();
+    };
+    let Ok(lanes) = arks_kinetic::list_lanes(repo.common_dir()) else {
+        return vec!["lane manifests could not be read".into()];
+    };
+    let mut warns = Vec::new();
+    for lane in &lanes {
+        for (label, hex) in [
+            ("base", &lane.base_commit_oid),
+            ("head", &lane.head_commit_oid),
+        ] {
+            let present = arks_oid::Oid::from_hex(hex)
+                .ok()
+                .is_some_and(|oid| repo.get_object(&oid).is_ok());
+            if !present {
+                warns.push(format!(
+                    "lane `{}`: {label} commit {} is not in the object store",
+                    lane.name,
+                    &hex[..hex.len().min(12)]
+                ));
+            }
+        }
+    }
+    let status = repo.work_tree().map(Path::to_path_buf).map(|wt| {
+        arks_kinetic::lane_status_with_converter(
+            &mut repo,
+            &wt,
+            None,
+            Some(&crate::cmd::kinetic::lane::lane_checkin_converter),
+        )
+    });
+    match status {
+        Some(Err(e)) => warns.push(format!("lane status could not be computed: {e}")),
+        Some(Ok(report)) => {
+            for entry in &report.lanes {
+                for w in &entry.warnings {
+                    warns.push(format!("lane `{}`: {w}", entry.lane.name));
+                }
+            }
+        }
+        None => {
+            for lane in &lanes {
+                if arks_kinetic::lane_ref_missing(&repo, lane) {
+                    warns.push(format!(
+                        "lane `{}`: lane ref is missing; run `arks lane repair {}` to restore it",
+                        lane.name, lane.name
+                    ));
+                }
+            }
+        }
+    }
+    warns
+}
+
 pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
     let mut json_mode = false;
     let mut fix_mode = false;
@@ -858,8 +918,9 @@ pub fn cmd_doctor(args: &[String]) -> CliResult<()> {
                         Some(count)
                     })
                     .unwrap_or(0);
-                let warns =
+                let mut warns =
                     crate::cmd::kinetic::colocated::collect_mirror_or_wildcard_push_warnings(repo);
+                warns.extend(kinetic_lane_health_warnings());
                 (heads, ws_n, conf_n, warns)
             } else {
                 (0, 0, 0, Vec::new())
