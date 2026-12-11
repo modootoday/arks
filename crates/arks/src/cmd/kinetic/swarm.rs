@@ -445,6 +445,23 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         ));
     }
 
+    // Serialise integrates of one checkout (#1018): the target is read, replayed
+    // onto and written back below, so two integrates that both read the old
+    // target would each write their own result and the later write would drop
+    // the other one. The lock is taken before any state is read and is
+    // re-entrant for the lane re-anchoring further down.
+    let _integrate_lock = match crate::util::open_repo() {
+        Ok(lock_repo) => Some(
+            arks_kinetic::acquire_worktree_lock(
+                lock_repo.common_dir(),
+                &arks_kinetic::worktree_id_for_repo(&lock_repo),
+                "swarm integrate",
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?,
+        ),
+        Err(_) => None,
+    };
+
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let wt_opt = work_tree(&repo).ok();
     let hooks_cfg_enabled = crate::cmd::hooks::hooks_enabled_in_config(&repo);
