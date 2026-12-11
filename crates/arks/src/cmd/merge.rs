@@ -60,7 +60,17 @@ pub fn cmd_merge(args: &[String]) -> CliResult<()> {
             return merge_sequencer_op(op);
         }
     }
-    let mut ff = Ff::Allow;
+    // `merge.ff` sets the default; the command line overrides it.
+    // Cite: https://git-scm.com/docs/git-merge#Documentation/git-merge.txt-mergeff
+    let mut ff = match std::env::current_dir()
+        .ok()
+        .and_then(|cwd| arks_config::ConfigSet::load_discovered(&cwd).get("merge.ff"))
+        .as_deref()
+    {
+        Some("only") => Ff::Only,
+        Some("false" | "no" | "off" | "0") => Ff::Never,
+        _ => Ff::Allow,
+    };
     for it in &p.items {
         if let Item::Opt { key, neg, .. } = it {
             match (*key, *neg) {
