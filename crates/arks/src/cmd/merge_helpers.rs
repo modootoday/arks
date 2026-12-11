@@ -598,7 +598,8 @@ pub(crate) fn worktree_matches_index(
     match (entry, fs::symlink_metadata(&abs)) {
         (None, Err(_)) => true,
         (None, Ok(_)) => false,
-        (Some(_), Err(_)) => false,
+        // No file by design (sparse checkout): nothing local to lose.
+        (Some(e), Err(_)) => e.is_skip_worktree(),
         (Some(e), Ok(meta)) => {
             if meta.is_file() && crate::cmd::shared::index_stat_matches(e, &meta) {
                 return true;

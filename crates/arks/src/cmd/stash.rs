@@ -285,6 +285,15 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             w_entries.push(e.clone());
             continue;
         }
+        // A skip-worktree entry has no file by design (sparse checkout):
+        // its work tree state is the index state, not a deletion.
+        if e.is_skip_worktree() {
+            if staged_change {
+                tracked.push(e.path.clone());
+            }
+            w_entries.push(e.clone());
+            continue;
+        }
         let abs = work.join(&e.path);
         let Ok(meta) = fs::symlink_metadata(&abs) else {
             tracked.push(e.path.clone());

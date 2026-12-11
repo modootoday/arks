@@ -637,7 +637,10 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             }
             _ => None,
         };
-        let worktree_dirty = wt != entry.map(|e| e.oid) && !(wt.is_none() && entry.is_none());
+        // A skip-worktree entry has no file by design (sparse checkout).
+        let absent_by_design = wt.is_none() && entry.is_some_and(|e| e.is_skip_worktree());
+        let worktree_dirty =
+            wt != entry.map(|e| e.oid) && !(wt.is_none() && entry.is_none()) && !absent_by_design;
         let index_dirty = o.no_commit && entry.map(|e| e.oid) != head_map.get(*p).copied();
         if worktree_dirty || index_dirty {
             dirty.push((*p).clone());
