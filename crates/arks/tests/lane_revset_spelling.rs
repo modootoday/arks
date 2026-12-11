@@ -1,4 +1,4 @@
-//! End-to-end CLI tests for the `lane(<name>)` / `lanes()` revision spelling (#906).
+//! End-to-end CLI tests for the `lane(<name>)` / `lanes()` revision spelling (#906, #953).
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` (Lane Head Spelling).
 
@@ -189,4 +189,131 @@ fn issue_906_lane_head_has_a_revision_spelling() {
     );
     let log = ok(&run_arks(&root, &["log", "--format=%s", "main"]), "log");
     assert_eq!(log.lines().collect::<Vec<_>>(), vec!["one-a", "init"]);
+}
+
+const AMBIGUOUS_TAIL: &str = "unknown revision or path not in the working tree.\n\
+     Use '--' to separate paths from revisions, like this:\n\
+     'git <command> [<revision>...] -- [<file>...]'";
+
+fn init_repo(root: &Path) {
+    fs::create_dir_all(root.join("pkg-a")).unwrap();
+    fs::write(root.join("pkg-a").join("x"), "1\n").unwrap();
+    ok(&run_arks(root, &["init", "-b", "main"]), "init");
+    ok(&run_arks(root, &["add", "-A"]), "add");
+    ok(&run_arks(root, &["commit", "-m", "init"]), "commit");
+}
+
+/// Exit code and stderr (CRLF-normalised, trimmed) of a failing invocation.
+fn failure(root: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = run_arks(root, args);
+    assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+    let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
+    (out.status.code(), stderr.trim().to_string())
+}
+
+/// The four Git-shaped verbs keep their stock error for `spelling`.
+fn assert_stock_errors(root: &Path, spelling: &str) {
+    for verb in ["show", "log"] {
+        assert_eq!(
+            failure(root, &[verb, spelling]),
+            (Some(1), format!("error: unknown revision: {spelling}")),
+            "{verb} {spelling}"
+        );
+    }
+    let ambiguous = format!("fatal: ambiguous argument '{spelling}': {AMBIGUOUS_TAIL}");
+    assert_eq!(
+        failure(root, &["diff", "main", spelling]),
+        (Some(128), ambiguous.clone()),
+        "diff main {spelling}"
+    );
+    let out = run_arks(root, &["rev-parse", spelling]);
+    assert_eq!(out.status.code(), Some(128), "rev-parse {spelling}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        spelling,
+        "rev-parse echoes the unresolved argument"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr)
+            .replace("\r\n", "\n")
+            .trim(),
+        ambiguous,
+        "rev-parse {spelling}"
+    );
+}
+
+#[test]
+fn issue_953_git_shaped_verbs_resolve_lane_head() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("ws");
+    init_repo(&root);
+    ok(&run_arks(&root, &["kinetic", "enable"]), "enable");
+    let init = ok(&run_arks(&root, &["rev-parse", "main"]), "rev-parse main");
+    let la = lane_commit(&root, "la", "pkg-a", "one-a");
+
+    let rev_parse = ok(&run_arks(&root, &["rev-parse", "lane(la)"]), "rev-parse");
+    assert_eq!(rev_parse.trim(), la);
+    let lane_ref = ok(
+        &run_arks(&root, &["rev-parse", "refs/arks/lanes/la"]),
+        "rev-parse lane ref",
+    );
+    assert_eq!(lane_ref.trim(), la);
+    // Git suffix operators apply to the resolved lane head.
+    let parent = ok(&run_arks(&root, &["rev-parse", "lane(la)~1"]), "lane(la)~1");
+    assert_eq!(parent.trim(), init.trim());
+
+    let show = ok(
+        &run_arks(&root, &["show", "lane(la)", "--no-patch", "--format=%H %s"]),
+        "show lane(la)",
+    );
+    assert_eq!(show.trim(), format!("{la} one-a"));
+
+    let log = ok(
+        &run_arks(&root, &["log", "lane(la)", "--format=%s"]),
+        "log lane(la)",
+    );
+    assert_eq!(log.lines().collect::<Vec<_>>(), vec!["one-a", "init"]);
+    let range = ok(
+        &run_arks(&root, &["log", "main..lane(la)", "--format=%s"]),
+        "log main..lane(la)",
+    );
+    assert_eq!(range.lines().collect::<Vec<_>>(), vec!["one-a"]);
+
+    let diff = ok(
+        &run_arks(&root, &["diff", "main", "lane(la)", "--name-only"]),
+        "diff main lane(la)",
+    );
+    assert_eq!(diff.trim(), "pkg-a/x");
+
+    // An unknown lane keeps each verb's stock error.
+    assert_stock_errors(&root, "lane(nope)");
+    // `lanes()` is a set, not a single revision: revset-only.
+    assert_stock_errors(&root, "lanes()");
+
+    // A path with that literal name wins, as it does for stock Git path arguments.
+    fs::write(root.join("lane(la)"), "file\n").unwrap();
+    let as_path = ok(&run_arks(&root, &["rev-parse", "lane(la)"]), "path wins");
+    assert_eq!(as_path.trim(), "lane(la)");
+    let diff_path = ok(
+        &run_arks(&root, &["diff", "main", "lane(la)", "--name-only"]),
+        "diff main -- path",
+    );
+    assert_eq!(diff_path.trim(), "", "argument read as a pathspec");
+    fs::remove_file(root.join("lane(la)")).unwrap();
+
+    // A real ref with that literal name wins over the lane spelling.
+    ok(
+        &run_arks(&root, &["update-ref", "refs/heads/lane(la)", init.trim()]),
+        "update-ref",
+    );
+    let as_ref = ok(&run_arks(&root, &["rev-parse", "lane(la)"]), "ref wins");
+    assert_eq!(as_ref.trim(), init.trim());
+}
+
+#[test]
+fn issue_953_classic_repo_keeps_stock_errors_for_lane_spelling() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("ws");
+    init_repo(&root);
+    assert_stock_errors(&root, "lane(la)");
 }

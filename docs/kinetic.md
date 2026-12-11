@@ -163,7 +163,7 @@ arks revset 'lane(auth)'            # head commit of lane `auth`
 arks ws spawn v1 --cow --from 'lane(auth)'
 ```
 
-`lane(<name>)` names a lane head anywhere a revision is expected, and `lanes()` names all lane heads. The `[lane:<name>]` label in `arks sl` is display-only.
+`lane(<name>)` names a lane head anywhere a revision is expected, and `lanes()` names all lane heads wherever a revset is accepted. In a Kinetic repository, Git-shaped verbs such as `arks show 'lane(auth)'`, `arks log 'lane(auth)'`, `arks diff main 'lane(auth)'`, and `arks rev-parse 'lane(auth)'` also resolve `lane(<name>)`; a ref or a file with that literal name still wins, and repositories without Kinetic Mode are unaffected. The `[lane:<name>]` label in `arks sl` is display-only.
 
 Coordinate parallel sessions with **`arks lease`** (unified resource leases + Kinetic path/`ChangeUid` intent leases; also reachable via `arks kinetic lease`):
 
