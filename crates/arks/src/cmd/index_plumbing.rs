@@ -885,6 +885,37 @@ fn tree_files(repo: &Repository, rev: &str) -> CliResult<BTreeMap<String, Blob>>
         .collect())
 }
 
+/// [`write_worktree_file`] for a tracked path of the work tree: regular
+/// files go through the checkout conversion (`filter.<name>.smudge`,
+/// `ident`, line endings), as `git checkout-index` and `git read-tree -u`
+/// write them.
+fn write_converted_worktree_file(
+    repo: &Repository,
+    work: &Path,
+    rel: &str,
+    abs: &Path,
+    oid: &Oid,
+    mode: u32,
+) -> CliResult<()> {
+    write_worktree_file(repo, abs, oid, mode)?;
+    if mode & 0o170000 != 0o100000 {
+        return Ok(());
+    }
+    let blob = repo.get_object(oid)?;
+    let smudged = arks_remote::smudge_worktree_blob(repo, work, rel, &blob.payload)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let out = crate::cmd::attr::EolConfig::load(repo.common_dir()).normalize_checkout(
+        work,
+        repo.common_dir(),
+        rel,
+        &smudged,
+    );
+    if out.as_ref() != blob.payload.as_slice() {
+        fs::write(abs, out.as_ref())?;
+    }
+    Ok(())
+}
+
 /// Write a blob to the work tree (files, executables, symlinks).
 pub(crate) fn write_worktree_file(
     repo: &Repository,
@@ -1338,7 +1369,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             let abs = w.join(p);
             match v {
                 Some(b) => {
-                    write_worktree_file(&repo, &abs, &b.oid, b.mode)?;
+                    write_converted_worktree_file(&repo, w, p, &abs, &b.oid, b.mode)?;
                     if let Ok(meta) = fs::symlink_metadata(&abs)
                         && let Some(e) = result.iter_mut().find(|e| e.path == *p && e.stage() == 0)
                     {
@@ -1599,7 +1630,7 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         } else if !create {
             continue;
         }
-        write_worktree_file(&repo, &abs, &e.oid, e.mode)?;
+        write_converted_worktree_file(&repo, &work, &e.path, &abs, &e.oid, e.mode)?;
         if update_stat
             && prefix.is_empty()
             && let Ok(meta) = fs::symlink_metadata(&abs)
