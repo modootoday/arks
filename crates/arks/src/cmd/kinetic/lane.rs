@@ -786,6 +786,9 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
                 }
             }
         }
+        if let Some(msg) = arks_kinetic::unsupported_paths_message(&report.unsupported_paths) {
+            println!("warning: {msg}");
+        }
         if !report.unassigned_files.is_empty() || !report.unassigned_hunks.is_empty() {
             println!(
                 "unassigned: {} file(s), {} hunk(s)",
