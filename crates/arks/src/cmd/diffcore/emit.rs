@@ -1840,6 +1840,17 @@ fn base85_line(chunk: &[u8]) -> String {
     s
 }
 
+/// The `GIT binary patch` section of `--binary` for the change `a` -> `b`,
+/// for callers outside this emitter (`format-patch`).
+pub(crate) fn write_binary_section<W: Write>(w: &mut W, a: &[u8], b: &[u8]) -> CliResult<()> {
+    let mut out = Out {
+        w,
+        prefix: "",
+        color: false,
+    };
+    write_binary(&mut out, a, b)
+}
+
 fn write_binary<W: Write>(out: &mut Out<'_, W>, a: &[u8], b: &[u8]) -> CliResult<()> {
     out.line("", "GIT binary patch")?;
     for data in [b, a] {
