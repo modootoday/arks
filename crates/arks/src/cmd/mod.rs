@@ -99,6 +99,7 @@ pub mod replay;
 pub mod request_pull;
 pub mod rerere;
 pub mod rev_list;
+pub(crate) mod rev_spellings;
 pub mod revwalk;
 mod serve_rulesets;
 pub mod server;

@@ -116,6 +116,39 @@ pub fn read_entries(repo: &Repository, refname: &str) -> Vec<(Option<Oid>, Oid, 
         .collect()
 }
 
+/// One reflog entry with the time it was recorded.
+pub struct TimedEntry {
+    /// Previous value (`None` for the all-zero id of a creation).
+    pub old: Option<Oid>,
+    pub new: Oid,
+    /// Unix seconds and `+hhmm` zone of the identity on the line.
+    pub time: i64,
+    pub tz: String,
+}
+
+/// Entries of `refname`'s reflog with their timestamps, oldest first. Lines
+/// whose identity carries no parsable timestamp are skipped.
+pub fn read_timed_entries(repo: &Repository, refname: &str) -> Vec<TimedEntry> {
+    let Ok(text) = fs::read_to_string(log_path_for_ref(repo, refname)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let head = l.split_once('\t').map_or(l, |(head, _)| head);
+            let mut it = head.splitn(3, ' ');
+            let old = Oid::from_hex(it.next()?)
+                .ok()
+                .filter(|o| o.to_hex() != zero_oid_hex(o.to_hex().len()));
+            let new = Oid::from_hex(it.next()?).ok()?;
+            let ident = it.next()?;
+            let mut stamp = ident[ident.rfind('>')? + 1..].split_whitespace();
+            let time = stamp.next()?.parse().ok()?;
+            let tz = stamp.next().unwrap_or("+0000").to_string();
+            Some(TimedEntry { old, new, time, tz })
+        })
+        .collect()
+}
+
 /// After a branch tip update that also moves HEAD, append both logs.
 pub fn append_head_and_branch(
     repo: &Repository,
