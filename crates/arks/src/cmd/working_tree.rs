@@ -216,6 +216,21 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             }
         };
     }
+    // A reset that rewrites the index ends a merge, cherry-pick or revert in
+    // progress; a `MERGE_HEAD` left behind would turn the next ordinary commit
+    // into a merge commit (#1003; git-reset(1), git-merge(1) `--abort`).
+    if mode != "soft" {
+        for f in [
+            "MERGE_HEAD",
+            "MERGE_MSG",
+            "MERGE_MODE",
+            "AUTO_MERGE",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+        ] {
+            let _ = fs::remove_file(repo.git_dir().join(f));
+        }
+    }
     if mode == "soft" || mode == "keep" || mode == "merge" {
         return Ok(());
     }
