@@ -266,6 +266,128 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
     Ok(())
 }
 
+/// Put the sparsity back after a verb that rebuilt the index or rewrote the
+/// work tree (`reset`, `stash`, the sequencer, `merge`): in a sparse checkout
+/// an entry outside the patterns gets its skip-worktree bit again and its
+/// unmodified file is removed. Files with local changes and unmerged paths
+/// stay as they are (git-sparse-checkout(1), "reapply").
+pub(crate) fn restore_sparsity() -> CliResult<()> {
+    let Ok(repo) = open_repo() else {
+        return Ok(());
+    };
+    if !is_sparse(&repo) || !repo.index_path().is_file() {
+        return Ok(());
+    }
+    let Ok(work) = work_tree(&repo) else {
+        return Ok(());
+    };
+    let text = fs::read_to_string(repo.git_dir().join("info/sparse-checkout")).unwrap_or_default();
+    let cone = config_bool(&repo, "core.sparseCheckoutCone").unwrap_or(true);
+    let dirs = cone_dirs_from_patterns(&text);
+    let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    let lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut index = read_index_raw(&repo)?;
+    let unmerged: HashSet<String> = index
+        .entries
+        .iter()
+        .filter(|e| e.stage() != 0)
+        .map(|e| e.path.clone())
+        .collect();
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let mut changed = false;
+    for entry in &mut index.entries {
+        if entry.stage() != 0
+            || entry.is_sparse_dir()
+            || entry.is_skip_worktree()
+            || entry.mode == 0o160000
+            || unmerged.contains(&entry.path)
+        {
+            continue;
+        }
+        let included = if cone {
+            path_in_cone(&entry.path, &dirs)
+        } else {
+            matches_patterns(&entry.path, &lines)
+        };
+        if included {
+            continue;
+        }
+        let abs = work.join(&entry.path);
+        let present = fs::symlink_metadata(&abs)
+            .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink());
+        if present && is_worktree_entry_dirty(&repo, &work, &eol_cfg, entry, &abs) {
+            continue;
+        }
+        set_skip_worktree(entry, true);
+        changed = true;
+        if present {
+            let _ = fs::remove_file(&abs);
+            if let Some(parent) = abs.parent() {
+                let _ = remove_empty_parents(parent, &work);
+            }
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    if index.version < 3 {
+        index.version = 3;
+    }
+    write_index(&repo, &index)
+}
+
+/// Run `verb` and put the sparsity of a sparse checkout back afterwards,
+/// whether it succeeded or stopped (a conflict leaves the rest of the tree
+/// sparse as well).
+fn keeping_sparsity(verb: fn(&[String]) -> CliResult<()>, args: &[String]) -> CliResult<()> {
+    let result = verb(args);
+    let restored = restore_sparsity();
+    result.and(restored)
+}
+
+/// `am` rewrites the whole tree here, so the sparsity is put back in full.
+/// Git 2.55 leaves a file that a patch changed outside the patterns in the
+/// work tree; here it goes back to skip-worktree like the rest.
+pub fn cmd_am(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_am, args)
+}
+
+pub fn cmd_reset(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_reset, args)
+}
+
+pub fn cmd_stash(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_stash, args)
+}
+
+pub fn cmd_cherry_pick(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_cherry_pick, args)
+}
+
+pub fn cmd_revert(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_revert, args)
+}
+
+pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_rebase, args)
+}
+
+pub fn cmd_merge(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_merge, args)
+}
+
+pub fn cmd_pull(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_pull, args)
+}
+
+pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_checkout, args)
+}
+
+pub fn cmd_switch(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_switch, args)
+}
+
 fn build_tree_object(
     repo: &mut arks_repo::Repository,
     format: arks_store::ObjectFormat,

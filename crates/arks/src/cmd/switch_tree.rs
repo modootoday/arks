@@ -512,6 +512,16 @@ fn worktree_clean_at(
         };
         return Ok(probe.is_err());
     };
+    // A skip-worktree entry has no file by design (sparse checkout): there
+    // is no local change to protect.
+    let probe_skip = if cwd_is_work {
+        fs::symlink_metadata(Path::new(p))
+    } else {
+        fs::symlink_metadata(work.join(p))
+    };
+    if e.is_skip_worktree() && probe_skip.is_err() {
+        return Ok(true);
+    }
     let meta = if cwd_is_work {
         fs::symlink_metadata(Path::new(p))
     } else {

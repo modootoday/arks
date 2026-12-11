@@ -341,9 +341,10 @@ fn keep_or_merge_check(
             continue;
         }
         if let Some(e) = idx.get(p.as_str()) {
+            // A skip-worktree entry has no file by design (sparse checkout).
             let clean = fs::symlink_metadata(work.join(p))
                 .map(|m| strict_stat_matches(e, &m))
-                .unwrap_or(false);
+                .unwrap_or(e.is_skip_worktree());
             if !clean {
                 return Err(fail(p, "not uptodate"));
             }
