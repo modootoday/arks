@@ -139,6 +139,27 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
     }
 }
 
+/// Refuse a materialized workspace target that exists and is not empty (#984), as
+/// `git worktree add <path>` does (`fatal: '<path>' already exists`). A directory that
+/// cannot be listed counts as not empty, so nothing is written into it.
+///
+/// Cite: <https://git-scm.com/docs/git-worktree>.
+fn refuse_non_empty_target_dir(target_dir: &Path) -> CliResult<()> {
+    if !target_dir.exists() {
+        return Ok(());
+    }
+    let is_empty = fs::read_dir(target_dir)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false);
+    if is_empty {
+        return Ok(());
+    }
+    Err(CliError::Msg(format!(
+        "workspace directory `{}` already exists and is not empty; choose a new or empty directory (nothing was written)",
+        target_dir.display()
+    )))
+}
+
 fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
     let mut ws_id: Option<String> = None;
     let mut tier_override: Option<WorkspaceTier> = None;
@@ -332,6 +353,7 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
             None => colocated::resolve_default_workspace_dir(&repo, &ws_id)?,
         };
         colocated::validate_external_workspace_dir(&repo, &dir)?;
+        refuse_non_empty_target_dir(&dir)?;
         Some(dir)
     } else {
         if let Some(ref dir) = dir_override {
