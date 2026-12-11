@@ -318,7 +318,10 @@ pub(crate) fn lane_checkin_converter(
         .map_err(|e| KineticError::InvalidOp(e.to_string()))
 }
 
-fn lane_commit_signer(repo: &Repository, commit: &Commit) -> Result<Option<String>, KineticError> {
+pub(crate) fn lane_commit_signer(
+    repo: &Repository,
+    commit: &Commit,
+) -> Result<Option<String>, KineticError> {
     let (want_sign, key_override) = crate::cmd::sign::want_sign_commit(&[], repo)
         .map_err(|e| KineticError::InvalidOp(e.to_string()))?;
     if !want_sign {
@@ -800,6 +803,16 @@ fn cmd_lane_status(args: &[String]) -> CliResult<()> {
                     entry.pending_hunks,
                     entry.conflicts.len()
                 );
+                if let Some(rec) = entry.lane.apply_conflict.as_ref() {
+                    for p in &rec.paths {
+                        println!(
+                            "  conflict  {} [{}] (applied onto {})",
+                            p.path,
+                            p.kind,
+                            &rec.onto_commit_oid[..8.min(rec.onto_commit_oid.len())]
+                        );
+                    }
+                }
                 if entry.landed.is_some()
                     && entry.lane.owned_files.is_empty()
                     && entry.lane.owned_hunks.is_empty()
@@ -911,6 +924,12 @@ fn cmd_lane_apply(args: &[String]) -> CliResult<()> {
             outcome.lane.name,
             outcome.conflicted_paths.join(", ")
         );
+        if outcome.lane.apply_conflict.is_some() {
+            let n = &outcome.lane.name;
+            println!(
+                "hint: resolve the conflicts, then run `arks lane commit {n} -m <msg>`; or take one side with `arks conflict resolve --lane {n} --ours|--theirs`; or abort with `arks lane unapply {n}`"
+            );
+        }
     }
     Ok(())
 }
@@ -1433,6 +1452,45 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     let old_head_oid =
         Oid::from_hex(&pre_lane.head_commit_oid).map_err(|e| CliError::Msg(e.to_string()))?;
 
+    if pre_lane.apply_conflict.is_some() {
+        // A lane applied with conflicts is finished by a merge onto `HEAD` (#982).
+        if amend {
+            return Err(CliError::Msg(format!(
+                "cannot amend lane `{lane_name}` while its apply conflict is unfinished; run `arks lane commit {lane_name} -m <msg>` to finish it"
+            )));
+        }
+        let Some(msg) = message else {
+            return Err(CliError::Usage(
+                "`arks lane commit` requires `-m <msg>` to finish an apply conflict".into(),
+            ));
+        };
+        let mut author_sig = default_author_signature(&repo);
+        if let Some(ref spec) = author_flag {
+            let (n, e) = crate::cmd::commit::author_from_arg(&repo, spec)?;
+            author_sig.name = n;
+            author_sig.email = e;
+        }
+        let committer_sig = default_signature(&repo);
+        let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
+        let outcome = arks_kinetic::lanes::apply_conflict::finish_apply_conflict(
+            &mut repo,
+            &kstore,
+            &wt,
+            &lane_name,
+            &msg,
+            None,
+            author_sig,
+            committer_sig,
+            emit_trailer,
+            &actor,
+            &ws_id,
+            Some(&lane_checkin_converter),
+            Some(&lane_commit_signer),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+        return print_apply_conflict_finish(&outcome, json_out);
+    }
+
     let can_amend_head = amend && pre_lane.head_commit_oid != pre_lane.base_commit_oid;
     let mut effective_msg = match message {
         Some(m) => m,
@@ -1668,6 +1726,31 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         );
     }
     crate::cmd::hooks::run_post_commit_hook_best_effort(&repo, skip_hooks, &post_envs);
+    Ok(())
+}
+
+/// Output of a finished apply conflict (#982): the merge commit and the new base.
+pub(crate) fn print_apply_conflict_finish(
+    outcome: &arks_kinetic::LaneCommitOutcome,
+    json_out: bool,
+) -> CliResult<()> {
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(outcome).map_err(|e| CliError::Msg(e.to_string()))?
+        );
+        return Ok(());
+    }
+    for w in &outcome.warnings {
+        eprintln!("warning: {w}");
+    }
+    let base = &outcome.lane.base_commit_oid;
+    println!(
+        "Committed lane `{}` -> {} (merge onto {}; the lane continues from there)",
+        outcome.lane.name,
+        &outcome.commit_oid[..8.min(outcome.commit_oid.len())],
+        &base[..8.min(base.len())]
+    );
     Ok(())
 }
 

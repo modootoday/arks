@@ -102,6 +102,7 @@ fn cmd_conflict_list(args: &[String]) -> CliResult<()> {
     let (_heads, view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
     let oids = evaluate("conflicts()", &ctx).map_err(|e| CliError::Msg(e.to_string()))?;
+    let lane_items = lane_conflict_items(&repo);
 
     let mut items = Vec::new();
     for oid in oids {
@@ -128,13 +129,24 @@ fn cmd_conflict_list(args: &[String]) -> CliResult<()> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "kinetic_enabled": true,
                 "kinetic_conflicts": items,
+                "lane_conflicts": lane_items,
                 "classic_index_conflicts": classic_paths,
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
-    } else if items.is_empty() && classic_paths.is_empty() {
+    } else if items.is_empty() && classic_paths.is_empty() && lane_items.is_empty() {
         println!("No unresolved conflicts.");
     } else {
+        for it in &lane_items {
+            let paths: Vec<&str> = it.paths.iter().map(|p| p.path.as_str()).collect();
+            println!(
+                "lane {} (applied onto {}): {} path(s): {}",
+                it.lane,
+                &it.onto_commit_oid[..8.min(it.onto_commit_oid.len())],
+                paths.len(),
+                paths.join(", ")
+            );
+        }
         for it in &items {
             println!(
                 "k-{} ({}): {} path(s): {}",
@@ -237,12 +249,81 @@ enum ResolveSide {
     Theirs,
 }
 
+/// A lane applied with conflicts in this worktree (#982).
+#[derive(Debug, Serialize)]
+struct LaneConflictItem {
+    lane: String,
+    worktree: String,
+    manifest_id: String,
+    onto_commit_oid: String,
+    paths: Vec<arks_kinetic::LaneApplyConflictPath>,
+}
+
+fn lane_conflict_items(repo: &arks_repo::Repository) -> Vec<LaneConflictItem> {
+    let cur_wt = arks_kinetic::worktree_id_for_repo(repo);
+    arks_kinetic::list_lanes(repo.common_dir())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| l.is_applied_in(&cur_wt))
+        .filter_map(|l| {
+            let rec = l.apply_conflict?;
+            Some(LaneConflictItem {
+                lane: l.name,
+                worktree: cur_wt.clone(),
+                manifest_id: rec.manifest_id,
+                onto_commit_oid: rec.onto_commit_oid,
+                paths: rec.paths,
+            })
+        })
+        .collect()
+}
+
+/// `arks conflict resolve --lane <lane>`: finish the apply conflict of `lane`
+/// with `side` (`None` = the work tree as it is) (#982).
+fn resolve_lane_conflict(
+    lane: &str,
+    side: Option<arks_kinetic::lanes::apply_conflict::LaneConflictSide>,
+    message: Option<String>,
+    json_out: bool,
+) -> CliResult<()> {
+    let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
+    let wt = work_tree(&repo)?;
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let message = message.unwrap_or_else(|| {
+        let into =
+            crate::cmd::shared::current_branch_name(&repo).unwrap_or_else(|_| "HEAD".to_string());
+        format!("Merge lane '{lane}' into {into}\n")
+    });
+    let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
+    let author = crate::cmd::kinetic::default_author_signature(&repo);
+    let committer = default_signature(&repo);
+    let outcome = arks_kinetic::lanes::apply_conflict::finish_apply_conflict(
+        &mut repo,
+        &kstore,
+        &wt,
+        lane,
+        &message,
+        side,
+        author,
+        committer,
+        emit_trailer,
+        &default_actor(),
+        &ws_id,
+        Some(&crate::cmd::kinetic::lane::lane_checkin_converter),
+        Some(&crate::cmd::kinetic::lane::lane_commit_signer),
+    )
+    .map_err(|e| CliError::Msg(e.to_string()))?;
+    crate::cmd::kinetic::lane::print_apply_conflict_finish(&outcome, json_out)
+}
+
 fn cmd_conflict_resolve(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
-            "Usage: arks conflict resolve [<rev>] [--ours|--theirs] [-m|--message <msg>] [--json]\n\n\
+            "Usage: arks conflict resolve [<rev> | --lane <lane>] [--ours|--theirs] [-m|--message <msg>] [--json]\n\n\
              Resolve conflicts in `<rev>` (default `@`) from the working tree or a chosen side,\n\
-             record a clean commit, and propagate resolution across mutable descendants."
+             record a clean commit, and propagate resolution across mutable descendants.\n\
+             With `--lane` (or without `<rev>` while one lane of this worktree was applied\n\
+             with conflicts), finish that lane's apply conflict as a merge onto `HEAD`."
         );
         return Ok(());
     }
@@ -254,10 +335,15 @@ fn cmd_conflict_resolve(args: &[String]) -> CliResult<()> {
     let mut pick_theirs = false;
     let mut msg_override: Option<String> = None;
     let mut json_out = false;
+    let mut lane: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--lane" if i + 1 < args.len() => {
+                lane = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--ours" => {
                 pick_ours = true;
                 i += 1;
@@ -291,6 +377,30 @@ fn cmd_conflict_resolve(args: &[String]) -> CliResult<()> {
         return Err(CliError::Usage(
             "`--ours` and `--theirs` cannot be combined".into(),
         ));
+    }
+    // Without a revision, the one lane of this worktree applied with
+    // conflicts is the conflict to resolve (#982).
+    if lane.is_none() && !rev_set {
+        let items = lane_conflict_items(&open_repo()?);
+        if items.len() == 1 {
+            lane = Some(items[0].lane.clone());
+        }
+    }
+    if let Some(lane) = lane {
+        if rev_set {
+            return Err(CliError::Usage(
+                "`--lane` and a revision cannot be combined".into(),
+            ));
+        }
+        use arks_kinetic::lanes::apply_conflict::LaneConflictSide;
+        let side = if pick_ours {
+            Some(LaneConflictSide::Ours)
+        } else if pick_theirs {
+            Some(LaneConflictSide::Theirs)
+        } else {
+            None
+        };
+        return resolve_lane_conflict(&lane, side, msg_override, json_out);
     }
     let side = if pick_ours {
         ResolveSide::Ours
@@ -578,6 +688,21 @@ fn cmd_conflict_resolve(args: &[String]) -> CliResult<()> {
             &resolved_oid.to_hex()[..8],
             propagated
         );
+        // A commit left by a stopped `swarm integrate` is on no branch: name it
+        // and the command that lands it (#982).
+        let on_branch = repo
+            .refs()
+            .list_refs("refs/heads/")
+            .map(|refs| refs.iter().any(|(_, oid)| *oid == resolved_oid))
+            .unwrap_or(true)
+            || repo.head_oid().ok() == Some(resolved_oid);
+        if !on_branch {
+            println!(
+                "The resolved commit {} is on no branch; land it with `arks swarm integrate {} --onto <branch>`",
+                resolved_oid.to_hex(),
+                resolved_oid.to_hex()
+            );
+        }
     }
     Ok(())
 }

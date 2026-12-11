@@ -525,14 +525,16 @@ pub fn guard_no_modal_git_state(repo: &Repository) -> CliResult<()> {
     Ok(())
 }
 
-/// Return sorted unique paths in `.git/index` carrying unmerged stages (`stage() != 0`).
+/// Return sorted unique paths in `.git/index` carrying unmerged stages (`stage() != 0`),
+/// leaving out the paths a lane applied with conflicts holds there (#982).
 pub fn list_classic_unmerged_paths(repo: &Repository) -> Vec<String> {
     let Ok(index) = read_index(repo) else {
         return Vec::new();
     };
+    let lane_paths = arks_kinetic::lanes::apply_conflict::recorded_conflict_paths(repo);
     let mut paths = BTreeSet::new();
     for entry in &index.entries {
-        if entry.stage() != 0 {
+        if entry.stage() != 0 && !lane_paths.contains(&entry.path) {
             paths.insert(entry.path.clone());
         }
     }

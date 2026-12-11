@@ -6,6 +6,7 @@
 //! zero `git`/`gh` spawns, zero CELIR.
 
 pub mod anchor;
+pub mod apply_conflict;
 pub mod hook_restage;
 pub mod hunk;
 pub mod ops;
@@ -80,7 +81,29 @@ pub struct LaneRecord {
     /// revision (`--from`) and for manifests written before this field existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follows_checkout: bool,
+    /// The lane was applied with conflicts against the checked-out `HEAD` and the
+    /// conflict is not finished yet (#982); see [`apply_conflict`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_conflict: Option<LaneApplyConflict>,
     pub updated_at_ms: u64,
+}
+
+/// An unfinished conflict of `arks lane apply` (#982).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneApplyConflict {
+    /// Lane-only `ConflictManifest`: lane base, `HEAD` (ours), lane head (theirs).
+    pub manifest_id: String,
+    /// The `HEAD` the lane was applied onto.
+    pub onto_commit_oid: String,
+    pub paths: Vec<LaneApplyConflictPath>,
+}
+
+/// One conflicted path of a [`LaneApplyConflict`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneApplyConflictPath {
+    pub path: String,
+    /// Conflict class as in the manifest (`content`, `modify/delete`, ...).
+    pub kind: String,
 }
 
 /// Canonical worktree identifier derived from `repo.git_dir()` vs `repo.common_dir()`.
