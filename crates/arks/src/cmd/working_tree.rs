@@ -363,7 +363,11 @@ fn strict_stat_matches(e: &IndexEntry, meta: &fs::Metadata) -> bool {
 
 /// The tree half of `reset --merge`: the index becomes `target`; working-tree
 /// files are rewritten only where the index and `target` differ.
-fn merge_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> CliResult<()> {
+///
+/// Also what aborting or skipping a stopped merge / cherry-pick / revert uses,
+/// so uncommitted edits in paths the operation never touched survive (#1002;
+/// git-merge(1) `--abort`, git-reset(1) `--merge`).
+pub(crate) fn merge_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> CliResult<()> {
     let tgt = crate::cmd::switch_tree::commit_files(repo, target)?;
     let index = read_index(repo)?;
     let idx: HashMap<String, IndexEntry> = index
