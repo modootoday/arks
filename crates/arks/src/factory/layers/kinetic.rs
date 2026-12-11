@@ -481,6 +481,16 @@ const WS_EXEC_FLAGS: &[FlagSpec] = &[
     fl_bool("--diff", None, "Show workspace diff"),
     fl_bool("--commit", None, "Commit pending workspace changes"),
     fl_val("--message", Some('m'), "msg", "Commit message for --commit"),
+    fl_bool(
+        "--allow-empty-message",
+        None,
+        "Allow --commit to record an empty commit message",
+    ),
+    fl_bool(
+        "--no-verify",
+        Some('n'),
+        "Bypass pre-commit, prepare-commit-msg, commit-msg, and post-commit hooks on --commit",
+    ),
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 
