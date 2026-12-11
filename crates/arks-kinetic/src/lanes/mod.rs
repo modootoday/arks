@@ -96,6 +96,10 @@ pub struct LaneApplyConflict {
     /// The `HEAD` the lane was applied onto.
     pub onto_commit_oid: String,
     pub paths: Vec<LaneApplyConflictPath>,
+    /// The lane's unapplied snapshot before the apply (its own uncommitted
+    /// edits); an aborting `lane unapply` gives it back for the recorded paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_tree_oid: Option<String>,
 }
 
 /// One conflicted path of a [`LaneApplyConflict`].

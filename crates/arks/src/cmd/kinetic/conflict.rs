@@ -289,6 +289,11 @@ fn resolve_lane_conflict(
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let wt = work_tree(&repo)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
+    // As for a revision: a custom message goes through the `commit-msg` hook.
+    let message = match message {
+        Some(custom) => Some(colocated::run_commit_msg_hook(&repo, &custom)?),
+        None => None,
+    };
     let message = message.unwrap_or_else(|| {
         let into =
             crate::cmd::shared::current_branch_name(&repo).unwrap_or_else(|_| "HEAD".to_string());
