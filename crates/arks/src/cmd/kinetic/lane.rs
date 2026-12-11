@@ -307,7 +307,7 @@ fn adopt_hook_staged_new_files(
     Ok(adopted)
 }
 
-fn lane_checkin_converter(
+pub(crate) fn lane_checkin_converter(
     repo: &Repository,
     work_tree: &Path,
     rel: &str,
