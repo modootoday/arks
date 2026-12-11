@@ -116,6 +116,8 @@ Version **0.5.0**. Unit SoT for Ring 7 primary package + binary `arks` ([[sot:ro
 
 Apply rule: path-level clean apply only (HEAD blob must match base); else refuse non-zero.
 
+**`rebase --onto` with an empty replay range (#974).** `rebase --onto <newbase> <upstream> [<branch>]` replays `<upstream>..<branch>` onto `<newbase>`; when that range is empty the branch MUST still be reset to `<newbase>` (the documented way to drop top commits, e.g. `git rebase --onto main~1 main`), with `ORIG_HEAD` set to the old tip and the `rebase (start)` / `rebase (finish)` reflog entries written as for any rebase. The "is up to date" short-circuit applies only when the branch already sits on the new base: `<newbase>` is the merge base of `<newbase>` and the branch tip, **and** of `<upstream>` and the branch tip. An `<upstream>` that is merely an ancestor of the branch tip MUST NOT trigger it. On a detached `HEAD` the message is `HEAD is up to date.`. Primary source: [git-rebase](https://git-scm.com/docs/git-rebase) (description of `--onto <newbase>`, and the removal example `git rebase --onto topicA~5 topicA~3 topicA`); observable shape confirmed against the stock-Git oracle.
+
 ### Wave Pc command → library map (M9 — production tier)
 
 | Command | Owning libs / APIs | Claimed subset (M9) | Refuse |
