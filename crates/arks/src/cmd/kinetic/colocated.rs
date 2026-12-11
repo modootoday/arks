@@ -475,11 +475,16 @@ pub fn update_local_branches_pointing_at(
 
 /// Fail closed if a classic modal Git state (merge, rebase, cherry-pick, revert, bisect)
 /// or unmerged index stages (`1`/`2`/`3`) are active in `repo`.
+///
+/// Rebase detection follows Git's `wt-status.c` (`wt_status_get_state`), which
+/// keys on the `rebase-apply` and `rebase-merge` directories.
 pub fn guard_no_modal_git_state(repo: &Repository) -> CliResult<()> {
     let git_dir = repo.git_dir();
     let modal_checks: &[(&str, &str, &str, bool)] = &[
         ("MERGE_HEAD", "merge", "merge --abort", true),
-        ("REBASE_HEAD", "rebase", "rebase --abort", true),
+        // A rebase is in progress while its state directory exists, as Git's own
+        // status decides it. `REBASE_HEAD` alone is no sign: Git leaves that
+        // pseudoref behind after a conflicted rebase has finished (#1020).
         ("rebase-merge", "rebase", "rebase --abort", false),
         ("rebase-apply", "rebase/am", "rebase --abort", false),
         (
