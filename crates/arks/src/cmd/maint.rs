@@ -97,6 +97,8 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
             ));
         }
     }
+    // `gc` starts with `reflog expire --all` (git-gc(1)).
+    crate::cmd::reflog_expire::expire_for_gc(&repo)?;
     drop(repo);
     if let Ok(mut repo_k) = open_repo() {
         let _ = crate::cmd::kinetic::mode::compact_kinetic_if_enabled(&mut repo_k);
