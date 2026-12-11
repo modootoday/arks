@@ -1,6 +1,7 @@
 //! Core porcelain: init / objects / index / commit / log / show.
 
 mod add;
+mod add_pathspec;
 mod status;
 
 pub use add::cmd_add;
