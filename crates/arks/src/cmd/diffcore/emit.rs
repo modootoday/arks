@@ -159,7 +159,41 @@ pub(super) fn pair_lines(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResul
         Some(s) if !s.is_tree() => c.bytes(s)?,
         _ => empty(),
     };
-    let binary = !o.text && (xdiff::is_binary(&a) || xdiff::is_binary(&b));
+    let binary = !o.text && pair_is_binary(c, p, &a, &b);
+    Ok((a, b, binary))
+}
+
+/// Whether a pair is shown as binary: the `diff` attribute decides, else
+/// the content (a NUL byte near the start).
+fn pair_is_binary(c: &Content<'_>, p: &Pair, a: &[u8], b: &[u8]) -> bool {
+    match c.diff_driver(p.path()) {
+        super::DiffDriver::Binary => true,
+        super::DiffDriver::Text => false,
+        _ => xdiff::is_binary(a) || xdiff::is_binary(b),
+    }
+}
+
+/// The two sides as the patch body shows them: with `diff.<name>.textconv`
+/// (and `--textconv` in effect) both sides are converted and diffed as text.
+fn pair_patch_text(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<PairBytes> {
+    let (a, b, binary) = pair_lines(c, o, p)?;
+    if o.textconv
+        && let super::DiffDriver::Textconv(command) = c.diff_driver(p.path())
+    {
+        let conv = |side: bool, bytes: &std::rc::Rc<Vec<u8>>| -> CliResult<std::rc::Rc<Vec<u8>>> {
+            if side {
+                Ok(std::rc::Rc::new(c.textconv(&command, bytes)?))
+            } else {
+                Ok(std::rc::Rc::new(Vec::new()))
+            }
+        };
+        let present = |s: &Option<Side>| s.as_ref().is_some_and(|s| !s.is_tree());
+        return Ok((
+            conv(present(&p.old), &a)?,
+            conv(present(&p.new), &b)?,
+            false,
+        ));
+    }
     Ok((a, b, binary))
 }
 
@@ -238,7 +272,7 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
         (None, None) => Ok(Stat::Lines(0, 0)),
         (None, Some(ns)) => {
             let b = c.bytes(ns)?;
-            if xdiff::is_binary(&b) {
+            if pair_is_binary(c, p, &[], &b) {
                 return Ok(Stat::Binary(0, b.len()));
             }
             if o.line.is_plain_raw() {
@@ -251,7 +285,7 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
         }
         (Some(os), None) => {
             let a = c.bytes(os)?;
-            if xdiff::is_binary(&a) {
+            if pair_is_binary(c, p, &a, &[]) {
                 return Ok(Stat::Binary(a.len(), 0));
             }
             if o.irreversible_delete || o.line.is_plain_raw() {
@@ -265,8 +299,9 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
         (Some(os), Some(ns)) => {
             let a = c.bytes(os)?;
             let b = c.bytes(ns)?;
-            // Diffstat decides binary-ness from the content alone (`-a` is ignored).
-            if xdiff::is_binary(&a) || xdiff::is_binary(&b) {
+            // Diffstat decides binary-ness from the attribute and the
+            // content (`-a` is ignored).
+            if pair_is_binary(c, p, &a, &b) {
                 return Ok(Stat::Binary(a.len(), b.len()));
             }
             if a.as_slice() == b.as_slice() {
@@ -1279,7 +1314,7 @@ fn write_patch<W: Write>(
     }
     let is_bin = {
         let (a, b, _) = pair_lines(c, o, p)?;
-        xdiff::is_binary(&a) || xdiff::is_binary(&b)
+        pair_is_binary(c, p, &a, &b)
     };
     if p.new.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)
         || p.old.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)
@@ -1365,7 +1400,7 @@ fn write_patch<W: Write>(
     } else {
         "/dev/null".into()
     };
-    let (a, b, binary) = pair_lines(c, o, p)?;
+    let (a, b, binary) = pair_patch_text(c, o, p)?;
     if o.irreversible_delete && p.new.is_none() {
         return Ok(());
     }

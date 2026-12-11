@@ -36,6 +36,7 @@ pub fn porcelain_defaults(repo: Option<&Repository>, o: &mut DiffOptions) {
 
 /// Apply diff porcelain defaults from an already-loaded [`arks_config::ConfigSet`].
 pub fn porcelain_defaults_from_config(cfg: &arks_config::ConfigSet, o: &mut DiffOptions) {
+    o.textconv = true;
     match cfg.get("diff.renames").map(|v| v.to_ascii_lowercase()) {
         Some(v) if v == "copies" || v == "copy" => o.detect = Detect::Copies,
         Some(v) if matches!(v.as_str(), "false" | "no" | "off" | "0") => o.detect = Detect::Off,

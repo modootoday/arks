@@ -1079,36 +1079,6 @@ fn decode_utf16_bytes(bytes: &[u8], big_endian: bool, rel: &str, enc: &str) -> C
     Ok(s.strip_prefix('\u{feff}').unwrap_or(&s).as_bytes().to_vec())
 }
 
-fn collapse_ident_keywords(data: &[u8]) -> Vec<u8> {
-    if crate::cmd::attr::is_binary_bytes(data) || !data.windows(4).any(|w| w == b"$Id:") {
-        return data.to_vec();
-    }
-    let mut out = Vec::with_capacity(data.len());
-    let mut i = 0usize;
-    while i < data.len() {
-        if data[i..].starts_with(b"$Id:")
-            && let Some(rel_end) = data[i + 4..].iter().position(|&b| b == b'$' || b == b'\n')
-        {
-            let inner = &data[i + 4..i + 4 + rel_end];
-            if data[i + 4 + rel_end] == b'$'
-                && let Ok(s) = std::str::from_utf8(inner)
-            {
-                let trimmed = s.trim();
-                if (trimmed.len() == 40 || trimmed.len() == 64)
-                    && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    out.extend_from_slice(b"$Id$");
-                    i += 4 + rel_end + 1;
-                    continue;
-                }
-            }
-        }
-        out.push(data[i]);
-        i += 1;
-    }
-    out
-}
-
 /// Normalize working-tree bytes to canonical Git object bytes on checkin:
 /// `filter.<name>.clean` (incl. `filter.lfs`) -> `working-tree-encoding` ->
 /// `.gitattributes` / `core.autocrlf` EOL normalization -> `ident`.
@@ -1159,7 +1129,7 @@ pub(crate) fn normalize_checkin_bytes(
         .normalize_checkin_for_entry(repo, work, rel, entry_oid, &bytes)
         .into_owned();
     if matches!(attrs.get("ident"), Some(crate::cmd::attr::AttrValue::Set)) {
-        bytes = collapse_ident_keywords(&bytes);
+        bytes = crate::cmd::attr::collapse_ident_keywords(&bytes);
     }
     Ok(bytes)
 }

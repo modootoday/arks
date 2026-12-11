@@ -846,10 +846,26 @@ fn stage_blob_entry(
         }
         // Apply gitattributes(5) checkin EOL normalization (CRLF -> LF for text files),
         // honoring has_cr_in_index unless `--renormalize` cleared `existing_oid`.
-        if let std::borrow::Cow::Owned(norm) =
-            eol_cfg.normalize_checkin_for_entry(repo, work, rel, existing_oid, &payload)
+        let norm = eol_cfg.normalize_checkin_eol_for_entry(repo, work, rel, existing_oid, &payload);
+        // `core.safecrlf=true`: an irreversible conversion is refused.
+        if let Some(why) =
+            eol_cfg.safecrlf_violation(work, repo.common_dir(), rel, &payload, norm.as_ref())
         {
+            return Err(CliError::fatal(why));
+        }
+        if let std::borrow::Cow::Owned(norm) = norm {
             payload = norm;
+        }
+        // `ident`: `$Id: <object name> $` is stored as `$Id$`.
+        if payload.windows(4).any(|w| w == b"$Id:")
+            && matches!(
+                crate::cmd::attr::Attributes::load(work, repo.common_dir(), rel)
+                    .for_path(rel)
+                    .get("ident"),
+                Some(crate::cmd::attr::AttrValue::Set)
+            )
+        {
+            payload = crate::cmd::attr::collapse_ident_keywords(&payload);
         }
         (
             payload,
