@@ -324,6 +324,7 @@ Elevates `arks` from "Git compatible with agents" to **the native revision fabri
    - `arks sandbox fork --count N [--from <rev>] [--in-memory|--cow]` spawns N isolated candidate sandboxes in milliseconds.
    - `arks sandbox eval <id> -- <cmd>` runs tests/linters inside the sandbox and writes an immutable, SHA-256-chained **Verification Attestation** (`exit_code`, `stdout_digest`, `tree_oid`, `change_uid`, `policy_id`) into `.git/arks/kinetic/attestations/`.
    - `arks sandbox promote <id>` atomically promotes the winning sandbox revision into the active stack/branch via `K-Journal` and archives discarded candidates (still auditable via `op log`).
+   - **Promote keeps local work (#995):** `arks sandbox promote` writes into the working tree only the paths that differ between the checkout's commit and the promoted commit. Uncommitted edits and applied virtual-lane content on other paths MUST stay in place. When a path the promote changes holds working-tree content that matches neither side, the promote MUST refuse before it moves a ref and name the paths (the same rule `arks swarm integrate` follows since #859).
 2. **Structured Intent & Provenance Envelopes:**
    - Agents pass `--intent <json|text>` and `--task <id>` (or `ARKS_AGENT_*` env vars) so every revision records *why* it changed and *what proofs passed*, queryable via `arks log -r 'agent("*") & verified()'`.
 3. **Headless Server Commit API (`arks serve` `/api/v1/repos/{owner}/{repo}/kinetic/*`):**
