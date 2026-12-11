@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- `lane(<name>)` now resolves to the lane head in Git-shaped verbs that take a revision, such as `arks show`, positional `arks log`, `arks diff`, and `arks rev-parse`, when Kinetic Mode is enabled; a ref or path of that literal name still wins and repositories without Kinetic Mode are unchanged (`#953`).
+
 ## [2.2.3] - 2026-12-10
 
 `2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override`): fixes the virtual-lane life cycle after a lane lands (base advancement, checkout-behind guard, `arks lane retire`, landed marker), keeps the user's staging across lane commits and integrations, stops `swarm integrate` from re-landing changes the target already holds, honors `GIT_INDEX_FILE` and `arks.history.trailer off`, and adds `lane(<name>)` / `lanes()` revisions.
