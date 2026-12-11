@@ -292,6 +292,20 @@ pub fn cmd_status(args_in: &[String]) -> CliResult<()> {
         for (p, c) in &d.unstaged {
             tracked.entry(p).or_insert((' ', ' ')).1 = *c;
         }
+        // Unmerged paths carry the two-letter conflict code (git-status(1),
+        // "Short Format"); without it a stopped merge looked resolved (#1003).
+        for (p, what) in &d.unmerged {
+            let xy = match *what {
+                "both modified" => ('U', 'U'),
+                "both added" => ('A', 'A'),
+                "deleted by them" => ('U', 'D'),
+                "deleted by us" => ('D', 'U'),
+                "added by us" => ('A', 'U'),
+                "added by them" => ('U', 'A'),
+                _ => ('D', 'D'),
+            };
+            tracked.insert(p, xy);
+        }
         let quote_utf8 = arks_config::ConfigSet::load(Some(repo.common_dir()))
             .get_bool("core.quotepath")
             .unwrap_or(true);
