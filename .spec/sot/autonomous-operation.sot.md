@@ -306,7 +306,9 @@ The tracked `.claude/settings.json` is the baseline for every agent session in t
 3. **Ask** for the release steps the owner approves in the session: pushing a tag
    (`git push --tags`, `git push <remote> refs/tags/…`) and `gh release`. They stay level **A2**:
    the agent runs one only after the owner approves it in the session and confirms the prompt,
-   and never runs one unattended.
+   and never runs one unattended. The `playpilot guard` hook (item 4) still applies on top: it
+   lets an agent push a tag only while the owner's `playpilot permit release <tag>` is valid,
+   and it refuses `gh release`.
 4. The `playpilot guard` PreToolUse hook stays in front of every shell call; it enforces the
    protected branches independently of the allow list.
 5. Permission changes follow §6: narrowing is level **A1**, widening is level **A2**; files
