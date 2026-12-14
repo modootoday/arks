@@ -8,9 +8,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Changes slated for future `2.x` maintenance releases will be recorded here.
 
+## [2.2.4] - 2026-12-14
+
+`2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV): fixes classic verbs and Kinetic lanes that lost, staged, or committed the user's uncommitted work (`reset`, `stash`, `am`, `bisect`, `rebase`/`cherry-pick` abort, `sandbox promote`, `undo`, `draft`, `amend`), records a lane applied with conflicts so it can be finished or aborted like a Git merge, keeps sparse checkouts and the `skip-worktree` / `assume-unchanged` bits intact, runs the missing commit, merge, checkout, sequencer, and `am` hooks, and honors more Git configuration (aliases, `merge.ff`, merge drivers, `export-ignore`, diff/ident/`safecrlf` conversion, ceiling directories).
+
 ### Fixed
 
-- `lane(<name>)` now resolves to the lane head in Git-shaped verbs that take a revision, such as `arks show`, positional `arks log`, `arks diff`, and `arks rev-parse`, when Kinetic Mode is enabled; a ref or path of that literal name still wins and repositories without Kinetic Mode are unchanged (`#953`).
+- **Kinetic Virtual Lanes & Swarm (`crates/arks-kinetic/`, `crates/arks/`):**
+  - Recorded a lane applied with conflicts on the lane, with unmerged index stages, `lane status` / `arks conflict list` reporting, a finish by `arks lane commit` (a merge onto `HEAD`, commit hooks included) or `arks conflict resolve --lane <lane> --ours|--theirs`, and an abort by `arks lane unapply` that keeps the lane's earlier edits; other lanes, `swarm integrate`, and `lane delete` wait for it (PR `#1111`; `#982`).
+  - Refused `arks draft` and `arks amend` (CLI and MCP) while an applied lane holds work, instead of sweeping every lane's commits and leased edits into one anonymous commit (PR `#1109`; `#993`).
+  - Dropped a staged entry that only holds old `HEAD` content under a path the lane committed, so a staged rename no longer reverts the lane's edit after `arks swarm integrate` (PR `#1107`; `#996`).
+  - Kept lanes working after the branch moved on, warned about paths a lane cannot carry, and kept sparse checkouts sparse across lane operations (PR `#1046`, `#1045`, `#1048`; `#986`, `#987`, `#981`).
+  - Serialised concurrent `swarm integrate` runs and refused an integration onto a branch checked out in another worktree (PR `#1055`, `#1050`; `#1018`, `#979`).
+  - Refused `arks bookmark move` of the checked-out branch (PR `#1052`; `#996`).
+  - Gave each new lane commit its own change id, committed hook-staged new files with the lane, and refused a lane commit of content reverted to `HEAD` (PR `#968`, `#967`, `#961`; `#952`, `#954`, `#950`).
+  - Resolved `lane(<name>)` in `arks show`, `log`, `diff`, and `rev-parse` when Kinetic Mode is enabled; a ref or path of that literal name still wins (PR `#963`; `#953`).
+- **Kinetic Undo, Workspaces & Sandboxes (`crates/arks-kinetic/`, `crates/arks/`):**
+  - Kept uncommitted work and external Git work across `arks undo` / `redo`, listed undo operations, swept stale hook indexes, and explained an undo past a garbage collection (PR `#1033`, `#1025`, `#1041`; `#975`, `#976`, `#980`).
+  - Kept uncommitted and lane work across `arks sandbox promote` (PR `#1053`; `#995`).
+  - Made a workspace spawned from a sparse checkout follow its sparse patterns, as `git worktree add` does; refused `ws spawn` into a non-empty directory; ran commit hooks on `ws exec --commit`; and marked workspaces whose worktree is missing in `ws list` (PR `#1113`, `#1023`, `#1028`, `#962`; `#981`, `#984`, `#989`, `#951`).
+  - Ignored a stale `REBASE_HEAD` in the modal guard, reported broken lane state in `arks doctor`, rejected undeclared arguments on five Kinetic verbs, documented `--preserve` as the linear integrate mode, and named a working command in the `push --onto` hint (PR `#1035`, `#1039`, `#1034`, `#1026`, `#1024`; `#1020`, `#998`, `#983`, `#985`, `#988`).
+- **Classic Git Parity (`crates/arks/`, `crates/arks-index/`, `crates/arks-repo/`, `crates/arks-store/`):**
+  - Kept edits to paths marked `skip-worktree` or `assume-unchanged` out of `status`, `diff`, `add`, `commit -a`, and `stash`, kept both bits across `reset`, and refused a `reset --hard` that would change such a path, as Git (PR `#1115`; `#1013`).
+  - Kept a sparse checkout sparse across `stash`, `reset`, `merge`, `pull`, `cherry-pick`, `revert`, `rebase`, `am`, `checkout`, and `switch` (PR `#1105`; `#981`).
+  - Kept unrelated uncommitted edits across `am`, `bisect` checkouts, and sequencer `--abort` / `--skip`; left no bisect state after a failed `bisect start`; restored `--autostash` and merged `stash apply` three-way (PR `#1066`, `#1062`, `#1102`, `#1060`, `#1084`; `#1000`, `#997`, `#1002`, `#1001`).
+  - Refused `commit` while paths are unmerged, ended a merge on `reset`, kept `merge -m`, recreated conflicts, and fixed modify/delete merges (PR `#1064`, `#1100`; `#1003`).
+  - Ran the missing commit, merge, checkout, sequencer, `am`, and dry-run push hooks (PR `#1082`, `#1094`; `#1004`).
+  - Honored merge drivers, `export-ignore`, diff and ident conversion, `core.safecrlf`, and conversion on clone and `checkout-index` (PR `#1088`, `#1091`, `#1097`; `#1016`).
+  - Expanded aliases, honored `merge.ff` and `GIT_CEILING_DIRECTORIES`, and unstaged after a failed `commit -a` (PR `#1074`, `#1076`; `#1017`).
+  - Expanded glob pathspecs and pathspec magic in `add`, pruned directories on an orphan `switch`, coloured short `status`, and implemented `reflog expire`, `delete`, and `exists` with reflog expiry in `gc` (PR `#1078`, `#1080`, `#1092`; `#1014`).
+  - Kept submodule gitlinks intact across classic verbs, and refused checkout or deletion of a branch checked out in another worktree (PR `#1086`, `#1057`; `#1005`, `#1006`).
+  - Took `add` and `config` locks before reading (PR `#1070`; `#1015`).
+  - Trusted content over racy stat data in `diff-files` / `diff-index`, and detected renames from the merge base in `request-pull` (PR `#1068`, `#1098`; `#1007`).
+  - Resolved `:/text`, `^{/text}`, `@{date}`, and partial refs; reset to the new base when a `rebase --onto` range is empty; wrote the binary section of `format-patch` for binary files; and re-scanned `objects/pack` after an object lookup miss (PR `#1021`, `#1010`, `#999`, `#992`; `#973`, `#974`, `#972`, `#957`).
+- **Agent & MCP (`crates/arks/`):**
+  - Refused undeclared tool arguments in `arks mcp serve` (PR `#1071`; `#994`).
+
+### Changed
+
+- Bumped the `cargo-minor-patch` dependency group (PR `#1120`).
 
 ## [2.2.3] - 2026-12-10
 
