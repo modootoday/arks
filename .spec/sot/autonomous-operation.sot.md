@@ -3,7 +3,7 @@ id: sot:root/autonomous-operation
 title: Autonomous operation — unattended agent governance until final completion
 status: active
 created: 2026-11-24T00:00:00Z
-updated: 2026-11-28T03:50:00Z
+updated: 2026-12-15T00:00:00Z
 tags: [agents, governance, autonomy, unattended, permissions, merge, escalation, honesty, completion, agy, parallelism]
 verify: manual
 rel:
@@ -28,7 +28,7 @@ rel:
 
 # Autonomous operation
 
-Version **2.1.0**. This SoT defines how AI agents run arks **without a human in the loop** until
+Version **2.2.0**. This SoT defines how AI agents run arks **without a human in the loop** until
 the program reaches final completion (§11), and which decisions stay with the owner. It owns the
 *process* of unattended work. Product meaning stays with the domain SoTs; this SoT never makes a
 product claim.
@@ -297,17 +297,21 @@ The tracked `.claude/settings.json` is the baseline for every agent session in t
    for the clean room, `playpilot`, the `arks` binary built here, read-only shell tools, and
    non-destructive git (status, log, diff, show, fetch, add, commit, cherry-pick, rebase of the
    topic branch, worktree, push of `claude/*`).
-2. **Deny** what no unattended agent may do: push to `main` or tags; force-push without lease;
+2. **Deny** what no unattended agent may do: push to `main`; force-push without lease;
    history rewrites of shared refs (`git filter-branch`, `git update-ref` on `main`);
    `git config` writes to identity or global scope; reading `.env*`, key files or credential
    stores; recursive deletes outside the repository and scratch space; `sudo`; piping network
    downloads into a shell; publishing (`cargo publish`); and editing the permission files
    themselves (`.claude/settings*.json`, `.cursor/hooks*`).
-3. The `playpilot guard` PreToolUse hook stays in front of every shell call; it enforces the
+3. **Ask** for the release steps the owner approves in the session: pushing a tag
+   (`git push --tags`, `git push <remote> refs/tags/…`) and `gh release`. They stay level **A2**:
+   the agent runs one only after the owner approves it in the session and confirms the prompt,
+   and never runs one unattended.
+4. The `playpilot guard` PreToolUse hook stays in front of every shell call; it enforces the
    protected branches independently of the allow list.
-4. Permission changes follow §6: narrowing is level **A1**, widening is level **A2**; files
+5. Permission changes follow §6: narrowing is level **A1**, widening is level **A2**; files
    rendered by `playpilot sync` are A0.
-5. The baseline is generated, not hand-edited: the fleet configuration renders it with
+6. The baseline is generated, not hand-edited: the fleet configuration renders it with
    `playpilot render settings --project arks` and `playpilot render roles --project arks`
    (role files under `.claude/agents/`). A session that finds them stale runs
    `playpilot sync --project arks` and opens one PR with the result. Layering follows the
