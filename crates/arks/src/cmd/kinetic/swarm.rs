@@ -28,8 +28,9 @@ use arks_kinetic::{
 };
 use arks_object::{Commit, TreeMode};
 use arks_oid::{Oid, OidKind};
+use arks_refs::RefTarget;
 use arks_repo::Repository;
-use arks_revset::evaluate;
+use arks_revset::{RevsetError, evaluate};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -292,6 +293,28 @@ fn check_and_preserve_worktree_for_integrate(
 /// files under the moved ref, so its next commit would revert the integrated
 /// change. Stock Git refuses the same move (`git branch -f`, `git fetch . x:y`:
 /// <https://git-scm.com/docs/git-branch>, <https://git-scm.com/docs/git-worktree>).
+fn canonicalize_onto_target(repo: &Repository, onto: &str) -> (String, Option<String>) {
+    if onto == "HEAD" || onto == "@" {
+        return match repo.head_target() {
+            Ok(RefTarget::Symbolic(sym)) => (sym.clone(), Some(sym)),
+            _ => ("detached:HEAD".to_string(), None),
+        };
+    }
+    if onto.starts_with("refs/") {
+        return (onto.to_string(), Some(onto.to_string()));
+    }
+    if onto.starts_with("heads/") || onto.starts_with("tags/") || onto.starts_with("remotes/") {
+        let canonical = format!("refs/{onto}");
+        return (canonical.clone(), Some(canonical));
+    }
+    let branch_ref = format!("refs/heads/{onto}");
+    if repo.refs().read(&branch_ref).is_ok() {
+        (branch_ref.clone(), Some(branch_ref))
+    } else {
+        (branch_ref, None)
+    }
+}
+
 fn refuse_onto_branch_checked_out_elsewhere(
     repo: &arks_repo::Repository,
     onto: &str,
@@ -484,22 +507,22 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         ));
     }
 
-    // Serialise integrates of one checkout (#1018): the target is read, replayed
-    // onto and written back below, so two integrates that both read the old
-    // target would each write their own result and the later write would drop
-    // the other one. The lock is taken before any state is read and is
-    // re-entrant for the lane re-anchoring further down.
-    let _integrate_lock = match crate::util::open_repo() {
-        Ok(lock_repo) => Some(
-            arks_kinetic::acquire_worktree_lock(
-                lock_repo.common_dir(),
-                &arks_kinetic::worktree_id_for_repo(&lock_repo),
-                "swarm integrate",
-            )
-            .map_err(|e| CliError::Msg(e.to_string()))?,
-        ),
-        Err(_) => None,
-    };
+    // Serialise integrates sharing the same target ref across sibling worktrees AND
+    // integrates sharing this checkout (#1018). Strict lock order: `RefTarget` before `Worktree`.
+    let lock_repo = crate::util::open_repo()?;
+    let (target_lock_ref, canonical_branch_ref) = canonicalize_onto_target(&lock_repo, &onto);
+    let _ref_target_lock = arks_kinetic::acquire_ref_target_lock(
+        lock_repo.common_dir(),
+        &target_lock_ref,
+        "swarm integrate",
+    )
+    .map_err(|e| CliError::Msg(e.to_string()))?;
+    let _integrate_lock = arks_kinetic::acquire_worktree_lock(
+        lock_repo.common_dir(),
+        &arks_kinetic::worktree_id_for_repo(&lock_repo),
+        "swarm integrate",
+    )
+    .map_err(|e| CliError::Msg(e.to_string()))?;
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let wt_opt = work_tree(&repo).ok();
@@ -528,7 +551,8 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     };
     let mode_label = if use_linear { "linear" } else { "squash" };
 
-    refuse_onto_branch_checked_out_elsewhere(&repo, &onto)?;
+    let onto_check_target = canonical_branch_ref.as_deref().unwrap_or(&onto);
+    refuse_onto_branch_checked_out_elsewhere(&repo, onto_check_target)?;
 
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -541,14 +565,19 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
 
     let joined = spec_tokens.join(" ");
     let ctx = build_revset_ctx(&repo, &kstore, &dag, &view);
-    if spec_tokens.len() == 1
-        && !joined.contains(',')
-        && let Ok(eval_oids) = evaluate(&joined, &ctx)
-    {
-        for oid in eval_oids {
-            if seen_hex.insert(oid.to_hex()) {
-                raw_candidates.push((None, oid));
+    if spec_tokens.len() == 1 && !joined.contains(',') {
+        match evaluate(&joined, &ctx) {
+            Ok(eval_oids) => {
+                for oid in eval_oids {
+                    if seen_hex.insert(oid.to_hex()) {
+                        raw_candidates.push((None, oid));
+                    }
+                }
             }
+            Err(e @ RevsetError::AmbiguousPrefix(_)) => {
+                return Err(CliError::Msg(e.to_string()));
+            }
+            Err(_) => {}
         }
     }
     if raw_candidates.is_empty() {
@@ -560,6 +589,13 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         {
             let resolved = if let Ok(ws) = load_workspace_record(kstore.common_dir(), raw) {
                 Oid::from_hex(&ws.current_commit_oid).map_err(|e| CliError::Msg(e.to_string()))?
+            } else if let Ok(lane) = arks_kinetic::load_lane(kstore.common_dir(), raw) {
+                if lane.head_commit_oid == lane.base_commit_oid {
+                    return Err(CliError::Msg(format!(
+                        "lane `{raw}` has no committed changes yet (head == base); run `arks lane commit {raw}` before integrating"
+                    )));
+                }
+                Oid::from_hex(&lane.head_commit_oid).map_err(|e| CliError::Msg(e.to_string()))?
             } else {
                 resolve_single_rev(raw, &repo, &kstore, &dag, &view)?
             };
@@ -783,8 +819,11 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                         wt_opt.as_deref(),
                         &outcome.git_tree_oid,
                     )?;
+                    let idx_arg = std::ffi::OsString::from(crate::cmd::hooks::shell_path_arg(
+                        temp_idx.path(),
+                    ));
                     let envs = [
-                        ("GIT_INDEX_FILE", temp_idx.path().as_os_str()),
+                        ("GIT_INDEX_FILE", idx_arg.as_os_str()),
                         ("ARKS_SWARM_ONTO", std::ffi::OsStr::new(&onto)),
                     ];
                     crate::cmd::hooks::run_sync_hook_with_env(
@@ -965,8 +1004,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 wt_opt.as_deref(),
                 &outcome.git_tree_oid,
             )?;
+            let idx_arg =
+                std::ffi::OsString::from(crate::cmd::hooks::shell_path_arg(temp_idx.path()));
             let envs = [
-                ("GIT_INDEX_FILE", temp_idx.path().as_os_str()),
+                ("GIT_INDEX_FILE", idx_arg.as_os_str()),
                 ("ARKS_SWARM_ONTO", std::ffi::OsStr::new(&onto)),
             ];
             crate::cmd::hooks::run_sync_hook_with_env(
@@ -1066,13 +1107,11 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         was_detached
     };
     if landed {
-        let candidate_ref = if onto.starts_with("refs/") {
-            onto.clone()
-        } else {
-            format!("refs/heads/{onto}")
-        };
-        if repo.refs().resolve(&candidate_ref).is_ok() {
-            let is_checked_out = current_sym.as_deref() == Some(candidate_ref.as_str());
+        let candidate_ref = canonical_branch_ref.as_deref();
+        if let Some(candidate_ref) = candidate_ref
+            && repo.refs().resolve(candidate_ref).is_ok()
+        {
+            let is_checked_out = current_sym.as_deref() == Some(candidate_ref);
             if is_checked_out || should_attach_head {
                 let prev_wc = repo
                     .head_oid()
@@ -1084,7 +1123,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 colocated::sync_colocated_head_and_index(
                     &mut repo,
                     &final_oid,
-                    Some(&candidate_ref),
+                    Some(candidate_ref),
                 )?;
                 warn_staged_overlap(staging.restore(&repo, &final_oid)?);
                 worktree_updated = true;
@@ -1092,24 +1131,24 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                     head_attached = Some(
                         candidate_ref
                             .strip_prefix("refs/heads/")
-                            .unwrap_or(candidate_ref.as_str())
+                            .unwrap_or(candidate_ref)
                             .to_string(),
                     );
                 }
             } else {
-                let old_target_oid = repo.refs().resolve(&candidate_ref).ok();
-                repo.refs_mut().update(&candidate_ref, &final_oid, None)?;
-                if old_target_oid.as_ref() != Some(&final_oid) {
+                repo.refs_mut()
+                    .update(candidate_ref, &final_oid, Some(&target_oid))?;
+                if target_oid != final_oid {
                     let sig = default_signature(&repo);
                     let short_ref = candidate_ref
                         .strip_prefix("refs/heads/")
-                        .unwrap_or(candidate_ref.as_str());
+                        .unwrap_or(candidate_ref);
                     let new_hex = final_oid.to_hex();
                     let short8 = &new_hex[..8.min(new_hex.len())];
                     let _ = crate::reflog::append_reflog_with_sig(
                         &repo,
-                        &candidate_ref,
-                        old_target_oid.as_ref(),
+                        candidate_ref,
+                        Some(&target_oid),
                         &final_oid,
                         &sig,
                         &format!("arks swarm integrate: update {short_ref} to {short8}"),
@@ -1117,10 +1156,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                 }
             }
             view.refs.insert(
-                candidate_ref.clone(),
+                candidate_ref.to_string(),
                 RefState::Resolved(final_oid.to_hex()),
             );
-            updated_ref = Some(candidate_ref.clone());
+            updated_ref = Some(candidate_ref.to_string());
         } else if was_detached || attach_head_flag {
             let prev_wc = repo
                 .head_oid()
@@ -1137,7 +1176,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         reconcile_integrated_bookmarks(
             &mut repo,
             &mut view,
-            &candidate_ref,
+            candidate_ref.unwrap_or(""),
             &source_to_integrated,
             delete_bookmarks,
             &mut updated_bookmarks,
@@ -1175,9 +1214,6 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         && let Ok(all_lanes) = arks_kinetic::list_lanes(repo.common_dir())
     {
         for lane in all_lanes {
-            if !lane.owned_files.is_empty() || !lane.owned_hunks.is_empty() {
-                continue;
-            }
             let Ok(head_oid) = Oid::from_hex(&lane.head_commit_oid) else {
                 continue;
             };
@@ -1189,17 +1225,35 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             {
                 continue;
             }
-            let lref = arks_kinetic::lane_ref_name(&lane.name);
+            let _lane_lock = arks_kinetic::acquire_lane_scoped_lock(
+                repo.common_dir(),
+                &lane.name,
+                "swarm integrate --delete-lane",
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+            let Ok(live_lane) = arks_kinetic::load_lane(repo.common_dir(), &lane.name) else {
+                continue;
+            };
+            if !live_lane.owned_files.is_empty() || !live_lane.owned_hunks.is_empty() {
+                continue;
+            }
+            if live_lane.applied && live_lane.effective_worktree_id() != ws_id {
+                continue;
+            }
+            let Ok(live_head_oid) = Oid::from_hex(&live_lane.head_commit_oid) else {
+                continue;
+            };
+            let lref = arks_kinetic::lane_ref_name(&live_lane.name);
             if repo.refs().resolve(&lref).is_ok() {
-                let _ = repo.refs_mut().delete(&lref, None);
+                let _ = repo.refs_mut().delete(&lref, Some(&live_head_oid));
             }
             view.refs.remove(&lref);
-            if arks_kinetic::delete_lane(repo.common_dir(), &lane.name).is_ok() {
+            if arks_kinetic::delete_lane(repo.common_dir(), &live_lane.name).is_ok() {
                 if let Ok(mut lstore) = arks_lease::IntentLeaseStore::open(repo.common_dir()) {
                     let to_release: Vec<(String, String)> = lstore
                         .list_active()
                         .into_iter()
-                        .filter(|r| r.lane.as_deref() == Some(lane.name.as_str()))
+                        .filter(|r| r.lane.as_deref() == Some(live_lane.name.as_str()))
                         .map(|r| (r.resource_id, r.holder))
                         .collect();
                     if !to_release.is_empty() {
@@ -1209,7 +1263,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                         let _ = lstore.save();
                     }
                 }
-                deleted_lanes.push(lane.name);
+                deleted_lanes.push(live_lane.name);
             }
         }
     }
@@ -1344,6 +1398,11 @@ fn reconcile_integrated_bookmarks(
     updated_bookmarks: &mut Vec<String>,
     deleted_bookmarks: &mut Vec<String>,
 ) -> CliResult<()> {
+    let _bm_lock = arks_kinetic::acquire_bookmarks_lock(
+        repo.common_dir(),
+        "swarm integrate reconcile bookmarks",
+    )
+    .map_err(|e| CliError::Msg(e.to_string()))?;
     let current_sym = colocated::current_symbolic_head(repo);
     let mut branch_targets: std::collections::BTreeMap<String, Option<Oid>> =
         std::collections::BTreeMap::new();
@@ -1366,6 +1425,9 @@ fn reconcile_integrated_bookmarks(
         let Some(short) = refname.strip_prefix("refs/heads/") else {
             continue;
         };
+        if !crate::cmd::kinetic::bookmark::find_checked_out_worktrees(repo, short).is_empty() {
+            continue;
+        }
         let Some(cur_oid) = maybe_oid else {
             continue;
         };
@@ -1373,17 +1435,27 @@ fn reconcile_integrated_bookmarks(
             continue;
         };
         if delete_bookmarks {
-            if let Ok(git_oid) = repo.refs().resolve(&refname) {
-                repo.refs_mut().delete(&refname, Some(&git_oid))?;
+            if repo.refs().resolve(&refname).ok().as_ref() != Some(&cur_oid) {
+                continue;
+            }
+            if repo.refs_mut().delete(&refname, Some(&cur_oid)).is_err() {
+                continue;
             }
             view.refs.remove(&refname);
             view.bookmark_changes.remove(short);
             view.bookmark_tracking.remove(short);
             deleted_bookmarks.push(short.to_string());
         } else {
-            let old_git = repo.refs().resolve(&refname).ok();
-            repo.refs_mut()
-                .update(&refname, new_oid, old_git.as_ref())?;
+            if repo.refs().resolve(&refname).ok().as_ref() != Some(&cur_oid) {
+                continue;
+            }
+            if repo
+                .refs_mut()
+                .update(&refname, new_oid, Some(&cur_oid))
+                .is_err()
+            {
+                continue;
+            }
             view.refs
                 .insert(refname.clone(), RefState::Resolved(new_oid.to_hex()));
             view.bookmark_changes

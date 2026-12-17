@@ -410,9 +410,10 @@ pub use retire::{LaneLandedBy, LaneRetireOutcome, lane_landed, retire_lane_op};
 pub use reverted::restore_reverted_lane_content;
 pub use stale::lane_ref_missing;
 pub use store::{
-    LaneLockGuard, LaneLockScope, acquire_lane_lock, acquire_lane_scoped_lock,
-    acquire_scoped_lane_lock, acquire_worktree_lock, cleanup_legacy_lane_lock, delete_lane,
-    lane_manifest_path, list_lanes, load_lane, load_lane_op_snapshot, save_lane,
-    save_lane_op_snapshot, try_acquire_scoped_lane_lock, try_acquire_worktree_lock,
-    validate_lane_name, validate_repo_rel_path,
+    LaneLockGuard, LaneLockScope, acquire_bookmarks_lock, acquire_lane_lock,
+    acquire_lane_scoped_lock, acquire_ref_target_lock, acquire_scoped_lane_lock,
+    acquire_workspace_lock, acquire_worktree_lock, active_lock_slugs, check_active_locks_env,
+    cleanup_legacy_lane_lock, delete_lane, lane_manifest_path, list_lanes, load_lane,
+    load_lane_op_snapshot, save_lane, save_lane_op_snapshot, try_acquire_scoped_lane_lock,
+    try_acquire_worktree_lock, validate_lane_name, validate_repo_rel_path,
 };
