@@ -305,6 +305,21 @@ fn exec_hook_file(
     for &(k, v) in extra_envs {
         cmd.env(k, v);
     }
+    let mut active_slugs: std::collections::BTreeSet<String> =
+        arks_kinetic::active_lock_slugs().into_iter().collect();
+    if let Ok(inherited) = std::env::var("ARKS_ACTIVE_LOCKS") {
+        for tok in inherited
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            active_slugs.insert(tok.to_string());
+        }
+    }
+    if !active_slugs.is_empty() {
+        let joined = active_slugs.into_iter().collect::<Vec<_>>().join(",");
+        cmd.env("ARKS_ACTIVE_LOCKS", joined);
+    }
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
     } else {

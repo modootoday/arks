@@ -9,9 +9,12 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 fn run_arks(cwd: &Path, args: &[&str]) -> Output {
+    let global_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
     Command::new(env!("CARGO_BIN_EXE_arks"))
         .args(args)
         .current_dir(cwd)
+        .env("GIT_CONFIG_GLOBAL", global_cfg)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Ws Tester")
         .env("GIT_AUTHOR_EMAIL", "ws@example.com")
         .env("GIT_COMMITTER_NAME", "Ws Tester")
