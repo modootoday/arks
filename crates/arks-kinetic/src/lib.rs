@@ -49,11 +49,12 @@ pub use absorb::{
 pub use ast_merge::{AstLanguage, SymbolSpan, extract_symbols, merge_ast_semantic};
 pub use atomic::{clean_orphan_tmp_files, sync_parent_dir, write_content_addressed_sharded};
 pub use attest::{
-    AttestationSpec, MAX_ATTESTATION_LOG_BYTES, VerificationAttestation, attestation_logs_dir,
-    format_bounded_output_bytes, has_valid_signed_attestation, list_attestations, load_attestation,
-    record_attestation, record_attestation_with_dsse, record_attestation_with_log,
-    record_signed_attestation, save_attestation_log, verified_commit_and_change_sets,
-    verify_attestation_chain,
+    AttestationSpec, ConfinementAttestation, MAX_ATTESTATION_LOG_BYTES, VerificationAttestation,
+    attestation_logs_dir, format_bounded_output_bytes, has_valid_confined_attestation,
+    has_valid_signed_attestation, list_attestations, load_attestation, record_attestation,
+    record_attestation_with_dsse, record_attestation_with_log,
+    record_attestation_with_log_and_confinement, record_signed_attestation, save_attestation_log,
+    verified_commit_and_change_sets, verify_attestation_chain,
 };
 pub use bookmark::*;
 pub use conflict::{
