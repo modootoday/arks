@@ -22,6 +22,7 @@ pub mod mode;
 pub mod push_onto;
 pub mod revset_cmd;
 pub mod sandbox;
+pub mod sandbox_confinement;
 pub mod sl;
 pub mod split_fold;
 pub mod stack;
