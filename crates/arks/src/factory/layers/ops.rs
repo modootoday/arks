@@ -90,6 +90,33 @@ const HELP_FLAGS: &[FlagSpec] = &[FlagSpec {
     summary: "Emit machine-readable command catalog JSON",
 }];
 
+const HELP_COMMAND_FLAGS: &[FlagSpec] = &[
+    FlagSpec {
+        long: "--json",
+        short: None,
+        arity: FlagArity::Bool,
+        summary: "Emit machine-readable command catalog JSON",
+    },
+    FlagSpec {
+        long: "--all",
+        short: Some('a'),
+        arity: FlagArity::Bool,
+        summary: "List all available commands",
+    },
+    FlagSpec {
+        long: "--guides",
+        short: Some('g'),
+        arity: FlagArity::Bool,
+        summary: "List concept guides",
+    },
+    FlagSpec {
+        long: "--config",
+        short: Some('c'),
+        arity: FlagArity::Bool,
+        summary: "List configuration variables",
+    },
+];
+
 const COMPLETION_FLAGS: &[FlagSpec] = &[
     FlagSpec {
         long: "--install",
@@ -419,7 +446,7 @@ impl CommandLayer for OpsLayer {
                 help_mode: HelpMode::Delegated,
                 preserve_short_h: false,
                 subcommands: &[],
-                flags: HELP_FLAGS,
+                flags: HELP_COMMAND_FLAGS,
                 completion_flags: &[],
                 subcommand_tree: &[],
                 strict_flags: true,
@@ -435,6 +462,17 @@ impl CommandLayer for OpsLayer {
                         help_render::print_help_json(ctx.registry, ctx.personality)
                             .map_err(CliError::Msg),
                     );
+                }
+                if args.iter().any(|a| matches!(a.as_str(), "--all" | "-a")) {
+                    help_render::print_all_commands(ctx.registry, ctx.personality);
+                    return ExitCode::SUCCESS;
+                }
+                if args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "--guides" | "-g" | "--config" | "-c"))
+                {
+                    help_render::print_top_help(ctx.registry, ctx.personality);
+                    return ExitCode::SUCCESS;
                 }
                 if let Some(target) = args.iter().find(|a| !a.starts_with('-')) {
                     if let Some(cmd) = ctx.registry.resolve(ctx.personality, target) {
