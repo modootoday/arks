@@ -97,6 +97,13 @@ fn classify_msg_error(raw: &str) -> &'static str {
         || (lower.contains("lease ") && lower.contains("is held by"))
     {
         "lease_held"
+    } else if lower.contains("policy denied")
+        || lower.contains(".arks/policy.toml")
+        || lower.contains("--read-only")
+    {
+        "policy_denied"
+    } else if lower.contains("--confinement strict") {
+        "confinement_failed"
     } else if lower.contains("timed out")
         || lower.contains("lock timeout")
         || lower.contains("unable to create")
@@ -135,6 +142,16 @@ fn default_hint_for_code(code: &str) -> Option<String> {
         "not_a_repo" => Some("run inside a Git repository or pass `-C <path>`".to_string()),
         _ => None,
     }
+}
+
+/// Classify a raw CLI or MCP error message into a stable machine-readable error code.
+pub fn classify_error_code(raw: &str) -> &'static str {
+    classify_msg_error(raw)
+}
+
+/// Extract an actionable hint from `raw` or fall back to a default hint for `code`.
+pub fn error_hint_for(raw: &str, code: &str) -> Option<String> {
+    extract_error_hint(raw).or_else(|| default_hint_for_code(code))
 }
 
 /// Serialize a [`CliError`] as a single-line JSON error envelope using `serde_json`.
