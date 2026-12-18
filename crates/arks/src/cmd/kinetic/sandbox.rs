@@ -1,7 +1,7 @@
 //! `arks sandbox`: Speculative Ephemeral Sandboxes & SHA-256-Chained Attestations (`K-Agent`).
 //!
 //! Subcommands (native `arks` personality only; OD-1 auto-enables Kinetic mode):
-//! - `arks sandbox fork --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--overlay-ignored <paths>] [--json]`
+//! - `arks sandbox fork --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--overlay-ignored <paths>] [--recurse-submodules | --submodules <none|init|share>] [--json]`
 //! - `arks sandbox write <id> <path> --content <text> [--json]`
 //! - `arks sandbox commit <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]`
 //! - `arks sandbox eval <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--confinement <auto|strict|none>] [--allow-network] [--pass-env <NAME>] [--timeout-secs <N>] [--max-memory-mb <N>] [--log <file>] [--json] -- <cmd...>`
@@ -14,6 +14,7 @@
 use crate::cmd::kinetic::sandbox_confinement::{
     ConfinementMode, ConfinementOptions, DEFAULT_EVAL_TIMEOUT_SECS, execute_confined,
 };
+use crate::cmd::kinetic::ws_submodules::{self, SubmoduleSpawnMode, SubmoduleSpawnOutcome};
 use crate::cmd::kinetic::{
     colocated, default_actor, default_signature, emit_kinetic_disabled_notice, flatten_tree_local,
     load_view_and_dag, materialize_commit_to_worktree, open_kinetic_and_sync,
@@ -72,7 +73,7 @@ Manage speculative ephemeral sandboxes and SHA-256-chained verification attestat
 for autonomous coding agents (also `arks kinetic sandbox`; distinct from `arks agent` LLM bot).
 
 Subcommands:
-  fork    --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--overlay-ignored <paths>] [--json]
+  fork    --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--overlay-ignored <paths>] [--recurse-submodules] [--submodules <none|init|share>] [--json]
   write   <id> <path> --content <text> [--json]
   commit  <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]
   eval    <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--confinement <auto|strict|none>] [--allow-network] [--pass-env <NAME>] [--timeout-secs <N>] [--max-memory-mb <N>] [--log <file>] [--json] -- <cmd...>
@@ -178,7 +179,7 @@ pub fn cmd_sandbox(args: &[String]) -> CliResult<()> {
         "fork" => {
             if wants_help_flag(rest) {
                 println!(
-                    "Usage: arks sandbox fork --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--overlay-ignored <paths>] [--json]"
+                    "Usage: arks sandbox fork --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--overlay-ignored <paths>] [--recurse-submodules] [--submodules <none|init|share>] [--json]"
                 );
                 return Ok(());
             }
@@ -253,6 +254,7 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
     let mut dir_override: Option<PathBuf> = None;
     let mut share_cache_cfg: Option<ShareCacheConfig> = None;
     let mut overlay_paths: Vec<String> = Vec::new();
+    let mut sub_mode = SubmoduleSpawnMode::None;
     let mut json_out = false;
 
     let mut i = 0;
@@ -303,6 +305,23 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
                 append_unique_paths(&mut overlay_paths, paths);
                 i += 1;
             }
+            "--recurse-submodules" => {
+                sub_mode = SubmoduleSpawnMode::Init;
+                i += 1;
+            }
+            "--submodules" => {
+                let raw = args.get(i + 1).ok_or_else(|| {
+                    CliError::Usage(
+                        "option `--submodules` requires `none`, `init`, or `share`".into(),
+                    )
+                })?;
+                sub_mode = SubmoduleSpawnMode::parse(raw)?;
+                i += 2;
+            }
+            other if other.starts_with("--submodules=") => {
+                sub_mode = SubmoduleSpawnMode::parse(other.trim_start_matches("--submodules="))?;
+                i += 1;
+            }
             "--cow" => {
                 use_cow = true;
                 i += 1;
@@ -332,6 +351,11 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
     }
     if dir_override.is_some() && count != 1 {
         return Err(CliError::Usage("`--dir` requires `--count 1`".into()));
+    }
+    if sub_mode != SubmoduleSpawnMode::None && !use_cow {
+        return Err(CliError::Usage(
+            "`--recurse-submodules` / `--submodules` require `--cow` sandbox storage".into(),
+        ));
     }
 
     // OD-1: `arks sandbox` enables Kinetic mode automatically.
@@ -387,6 +411,9 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
         record: WorkspaceRecord,
         shared_cache_paths: Vec<String>,
         overlay_ignored_paths: Vec<String>,
+        submodules_mode: SubmoduleSpawnMode,
+        submodules_populated: Vec<String>,
+        submodules_skipped: Vec<String>,
     }
 
     let mut spawned: Vec<ForkedSandboxRow> = Vec::with_capacity(count);
@@ -419,6 +446,21 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
             } else {
                 colocated::register_linked_worktree_for_workspace(&repo, &id, &wt_dir, &base_oid)?;
             }
+
+            let sub_outcome = if sub_mode != SubmoduleSpawnMode::None {
+                ws_submodules::materialize_workspace_submodules(
+                    &repo,
+                    &id,
+                    &base_oid,
+                    &wt_dir,
+                    profile.as_ref(),
+                    WorkspaceTier::Cow,
+                    sub_mode,
+                    super::ws::clone_cow_helper,
+                )?
+            } else {
+                SubmoduleSpawnOutcome::default()
+            };
 
             let mut bound_sc = Vec::new();
             if let Some(ref cache_root) = share_cache_root {
@@ -488,6 +530,9 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
                 record: rec,
                 shared_cache_paths: bound_sc,
                 overlay_ignored_paths: bound_ov,
+                submodules_mode: sub_mode,
+                submodules_populated: sub_outcome.populated,
+                submodules_skipped: sub_outcome.skipped,
             });
         } else {
             let mut rec = spawn_in_memory_workspace(&repo, &id, base_oid)
@@ -524,6 +569,9 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
                 record: rec,
                 shared_cache_paths: effective_share_paths.clone(),
                 overlay_ignored_paths: overlay_paths.clone(),
+                submodules_mode: SubmoduleSpawnMode::None,
+                submodules_populated: Vec::new(),
+                submodules_skipped: Vec::new(),
             });
         }
     }
@@ -555,15 +603,23 @@ fn cmd_sandbox_fork(args: &[String]) -> CliResult<()> {
                 "ok": true,
                 "count": spawned.len(),
                 "base_commit_oid": base_oid.to_hex(),
-                "sandboxes": spawned.iter().map(|s| serde_json::json!({
-                    "id": s.record.workspace_id,
-                    "tier": format!("{:?}", s.record.tier).to_ascii_lowercase(),
-                    "commit_oid": s.record.current_commit_oid,
-                    "root_path": s.record.root_path,
-                    "profile": s.record.profile,
-                    "shared_cache_paths": s.shared_cache_paths,
-                    "overlay_ignored_paths": s.overlay_ignored_paths,
-                })).collect::<Vec<_>>()
+                "sandboxes": spawned.iter().map(|s| {
+                    let mut row = serde_json::json!({
+                        "id": s.record.workspace_id,
+                        "tier": format!("{:?}", s.record.tier).to_ascii_lowercase(),
+                        "commit_oid": s.record.current_commit_oid,
+                        "root_path": s.record.root_path,
+                        "profile": s.record.profile,
+                        "shared_cache_paths": s.shared_cache_paths,
+                        "overlay_ignored_paths": s.overlay_ignored_paths,
+                    });
+                    if s.submodules_mode != SubmoduleSpawnMode::None {
+                        row["submodules_mode"] = serde_json::json!(s.submodules_mode.as_str());
+                        row["submodules_populated"] = serde_json::json!(s.submodules_populated);
+                        row["submodules_skipped"] = serde_json::json!(s.submodules_skipped);
+                    }
+                    row
+                }).collect::<Vec<_>>()
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
@@ -1446,6 +1502,7 @@ Please commit your changes or stash them before you promote.",
         },
     );
 
+    ws_submodules::cleanup_workspace_submodule_keeps(&repo, id);
     colocated::unregister_linked_worktree_for_workspace(&repo, id)?;
     if let Some(ref root) = rec.root_path {
         let _ = fs::remove_dir_all(root);
@@ -1559,6 +1616,7 @@ fn cmd_sandbox_discard(args: &[String]) -> CliResult<()> {
                 unlink_overlay_links(root_path, &ov);
             }
         }
+        ws_submodules::cleanup_workspace_submodule_keeps(&repo, &rec.workspace_id);
         colocated::unregister_linked_worktree_for_workspace(&repo, &rec.workspace_id)?;
         if let Some(ref root) = rec.root_path {
             let _ = fs::remove_dir_all(root);
@@ -1818,8 +1876,18 @@ fn collect_dir_blobs(
                     continue;
                 }
             }
-            if let Some(&(TreeMode::Gitlink, gitlink_oid)) = base_flat.and_then(|bf| bf.get(&rel)) {
-                out.insert(rel, (TreeMode::Gitlink, gitlink_oid));
+            let base_gitlink = match base_flat.and_then(|bf| bf.get(&rel)) {
+                Some(&(TreeMode::Gitlink, oid)) => Some(oid),
+                _ => None,
+            };
+            let has_dot_git = fs::symlink_metadata(path.join(".git")).is_ok();
+            if base_gitlink.is_some() || has_dot_git {
+                if let Some(head_oid) = arks_kinetic::resolve_submodule_head(&path, repo.oid_kind())
+                {
+                    out.insert(rel, (TreeMode::Gitlink, head_oid));
+                } else if let Some(gitlink_oid) = base_gitlink {
+                    out.insert(rel, (TreeMode::Gitlink, gitlink_oid));
+                }
             } else {
                 collect_dir_blobs(repo, &path, &rel, base_flat, managed_links, out)?;
             }

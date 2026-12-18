@@ -1260,6 +1260,7 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
             }
         }
     }
+    ws_submodules::cleanup_workspace_submodule_keeps(&repo, &ws_id);
     colocated::unregister_linked_worktree_for_workspace(&repo, &ws_id)?;
     remove_workspace_record(repo.common_dir(), &ws_id, !keep_files)
         .map_err(|e| CliError::Msg(e.to_string()))?;

@@ -584,3 +584,84 @@ fn criss_cross_diamond_find_all_lcas_and_recursive_virtual_base_merge() {
     assert!(read_blob_at(&store, disjoint.git_tree_oid, "solo.txt").is_some());
     assert!(read_blob_at(&store, disjoint.git_tree_oid, "x.txt").is_some());
 }
+
+#[test]
+fn gitlink_merge_policy_fail_closed_vs_ancestor_fast_forward() {
+    let mut store = MemoryObjectStore::new();
+    let resolvers = ResolverRegistry::default();
+    let oid = |b: u8| Oid::from_hex(&format!("{b:02x}").repeat(20)).unwrap();
+    let g1 = oid(0x01);
+    let g2 = oid(0x02);
+    let g3 = oid(0x03);
+    let g2_div = oid(0x04);
+
+    let t1 = put_flat_tree(&mut store, &[("apps/sub", TreeMode::Gitlink, g1)]);
+    let t2 = put_flat_tree(&mut store, &[("apps/sub", TreeMode::Gitlink, g2)]);
+    let t3 = put_flat_tree(&mut store, &[("apps/sub", TreeMode::Gitlink, g3)]);
+    let t2_div = put_flat_tree(&mut store, &[("apps/sub", TreeMode::Gitlink, g2_div)]);
+
+    let expr_linear = ConflictExpr::three_way(Some(t1), Some(t2), Some(t3));
+
+    // Default policy fails closed with a structured conflict (`kind == "content"`).
+    let fail_closed = merge_trees_algebraic(
+        &mut store,
+        ObjectFormat::Sha1,
+        &expr_linear,
+        SameChangePolicy::Accept,
+        &resolvers,
+    )
+    .expect("fail-closed gitlink merge");
+    let m = fail_closed
+        .conflict_manifest
+        .as_ref()
+        .expect("fail-closed must conflict");
+    assert_eq!(m.paths[0].path, "apps/sub");
+    assert_eq!(m.paths[0].kind, "content");
+
+    // Ancestor fast-forward resolves `g1 -> g2 -> g3` cleanly to `g3`.
+    let anc = |path: &str, older: &Oid, newer: &Oid| -> bool {
+        if path != "apps/sub" {
+            return false;
+        }
+        matches!(
+            (*older, *newer),
+            (a, b) if a == b
+                || (a == g1 && (b == g2 || b == g3 || b == g2_div))
+                || (a == g2 && b == g3)
+        )
+    };
+    let ff = merge_trees_algebraic_with_gitlink_policy(
+        &mut store,
+        ObjectFormat::Sha1,
+        &expr_linear,
+        SameChangePolicy::Accept,
+        &resolvers,
+        GitlinkMergePolicy::AncestorFastForward,
+        Some(&anc),
+    )
+    .expect("ff gitlink merge");
+    assert!(ff.conflict_manifest.is_none());
+    assert_eq!(
+        lookup_leaf_in_tree(&store, OidKind::Sha1, Some(ff.git_tree_oid), "apps/sub").unwrap(),
+        Some((TreeMode::Gitlink, g3))
+    );
+
+    // Divergent `g2` vs `g2_div` still fails closed under `AncestorFastForward`.
+    let expr_div = ConflictExpr::three_way(Some(t1), Some(t2), Some(t2_div));
+    let div_out = merge_trees_algebraic_with_gitlink_policy(
+        &mut store,
+        ObjectFormat::Sha1,
+        &expr_div,
+        SameChangePolicy::Accept,
+        &resolvers,
+        GitlinkMergePolicy::AncestorFastForward,
+        Some(&anc),
+    )
+    .expect("divergent gitlink merge");
+    let dm = div_out
+        .conflict_manifest
+        .as_ref()
+        .expect("divergent gitlinks must fail closed");
+    assert_eq!(dm.paths[0].path, "apps/sub");
+    assert_eq!(dm.paths[0].kind, "content");
+}

@@ -438,7 +438,14 @@ fn walk_worktree_readonly(
         let ftype = meta.file_type();
         if ftype.is_dir() {
             if let Some(&(TreeMode::Gitlink, oid)) = commit_flat.get(&rel) {
-                out.insert(rel, RoBlobEntry::Tree(TreeMode::Gitlink, oid));
+                if let Some(head) = arks_kinetic::resolve_submodule_head(&full, repo.oid_kind())
+                    && head != oid
+                {
+                    out.insert(rel, RoBlobEntry::Tree(TreeMode::Gitlink, head));
+                    *dirty = true;
+                } else {
+                    out.insert(rel, RoBlobEntry::Tree(TreeMode::Gitlink, oid));
+                }
                 continue;
             }
             if full.join(".git").exists() {

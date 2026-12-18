@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Default Size Fence threshold: 10 MiB.
 pub const DEFAULT_MAX_AUTO_TRACK_BYTES: u64 = 10 * 1024 * 1024;
@@ -935,7 +935,9 @@ fn has_diff3_markers(bytes: &[u8]) -> bool {
     false
 }
 
-pub(crate) fn resolve_submodule_head(sub_dir: &Path, expected_oid_kind: OidKind) -> Option<Oid> {
+/// Resolve the checked-out `HEAD` commit OID of an initialized submodule directory,
+/// supporting both embedded `.git/` directories and `.git` gitdir pointer files.
+pub fn resolve_submodule_head(sub_dir: &Path, expected_oid_kind: OidKind) -> Option<Oid> {
     let dot_git = sub_dir.join(".git");
     let git_dir = if dot_git.is_dir() {
         dot_git
@@ -950,6 +952,89 @@ pub(crate) fn resolve_submodule_head(sub_dir: &Path, expected_oid_kind: OidKind)
         return None;
     }
     Some(head)
+}
+
+fn is_valid_submodule_gitdir(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("HEAD").is_file() && dir.join("objects").is_dir()
+}
+
+/// Resolve the submodule's Git repository directory from an active worktree entry or
+/// `.git/modules/<subpath>` storage (including nested submodule paths).
+pub fn resolve_submodule_gitdir(
+    common_dir: &Path,
+    work_tree: Option<&Path>,
+    subpath: &str,
+) -> Option<PathBuf> {
+    if let Some(wt) = work_tree {
+        let sub_wt = wt.join(subpath);
+        let dot_git = sub_wt.join(".git");
+        if is_valid_submodule_gitdir(&dot_git) {
+            return Some(dot_git);
+        }
+        if dot_git.is_file()
+            && let Ok(content) = fs::read_to_string(&dot_git)
+            && let Ok(resolved) = arks_repo::parse_gitdir_file(&content, &sub_wt)
+            && is_valid_submodule_gitdir(&resolved)
+        {
+            return Some(resolved);
+        }
+    }
+
+    let direct_module = common_dir.join("modules").join(subpath);
+    if is_valid_submodule_gitdir(&direct_module) {
+        return Some(direct_module);
+    }
+
+    // Fallback for nested submodules stored under `<common>/modules/<a>/modules/<b>`.
+    let mut nested = common_dir.to_path_buf();
+    for seg in subpath.split('/').filter(|s| !s.is_empty()) {
+        nested = nested.join("modules").join(seg);
+    }
+    is_valid_submodule_gitdir(&nested).then_some(nested)
+}
+
+/// Return `true` iff `older` is reachable as an ancestor of (or equal to) `newer`
+/// inside the initialized submodule at `subpath`. Fails closed (`false`) if the
+/// submodule is uninitialized or either commit cannot be traversed.
+pub fn is_submodule_commit_ancestor(
+    common_dir: &Path,
+    work_tree: Option<&Path>,
+    subpath: &str,
+    older: &Oid,
+    newer: &Oid,
+) -> bool {
+    if older == newer {
+        return true;
+    }
+    let Some(sub_gitdir) = resolve_submodule_gitdir(common_dir, work_tree, subpath) else {
+        return false;
+    };
+    let Ok(sub_repo) = Repository::open(&sub_gitdir) else {
+        return false;
+    };
+    const MAX_VISITED: usize = 100_000;
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    queue.push_back(*newer);
+    visited.insert(*newer);
+
+    while let Some(cur) = queue.pop_front() {
+        let Ok(raw) = sub_repo.get_object(&cur) else {
+            return false;
+        };
+        let Ok(commit) = Commit::decode(&raw.payload) else {
+            return false;
+        };
+        for parent in commit.parents {
+            if &parent == older {
+                return true;
+            }
+            if visited.len() < MAX_VISITED && visited.insert(parent) {
+                queue.push_back(parent);
+            }
+        }
+    }
+    false
 }
 
 struct WalkCtx<'a> {

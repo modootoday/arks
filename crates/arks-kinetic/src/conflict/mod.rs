@@ -243,6 +243,21 @@ pub struct AlgebraicMergeOutcome {
 
 const MAX_VIRTUAL_BASE_DEPTH: usize = 8;
 
+/// Policy controlling how concurrent `160000` submodule gitlink advances
+/// are resolved in algebraic tree merging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitlinkMergePolicy {
+    /// Default: fail closed with a structured `"gitlink"` conflict when distinct OIDs meet.
+    #[default]
+    FailClosed,
+    /// Automatically fast-forward linear submodule advances (`A -> B -> C` -> `C`) while
+    /// failing closed on divergent submodule histories.
+    AncestorFastForward,
+}
+
+/// Callback checking whether submodule commit `older` is an ancestor of `newer` at `subpath`.
+pub type GitlinkAncestorFn<'a> = &'a dyn Fn(&str, &Oid, &Oid) -> bool;
+
 /// Perform an algebraic N-way tree merge over `root_expr`, writing all merged
 /// blobs and trees into `store` and returning a 100% standard Git Tree OID plus
 /// an optional lossless `ConflictManifest`.
@@ -258,6 +273,31 @@ pub fn merge_trees_algebraic<S>(
 where
     S: ObjectStore<Error = arks_store::StoreError>,
 {
+    merge_trees_algebraic_with_gitlink_policy(
+        store,
+        format,
+        root_expr,
+        policy,
+        resolvers,
+        GitlinkMergePolicy::FailClosed,
+        None,
+    )
+}
+
+/// Variant of [`merge_trees_algebraic`] allowing callers to opt into ancestry-verified
+/// gitlink fast-forwarding via [`GitlinkMergePolicy::AncestorFastForward`].
+pub fn merge_trees_algebraic_with_gitlink_policy<'a, S>(
+    store: &'a mut S,
+    format: ObjectFormat,
+    root_expr: &ConflictExpr<Option<Oid>>,
+    policy: SameChangePolicy,
+    resolvers: &'a ResolverRegistry,
+    gitlink_policy: GitlinkMergePolicy,
+    gitlink_is_ancestor: Option<GitlinkAncestorFn<'a>>,
+) -> Result<AlgebraicMergeOutcome, KineticError>
+where
+    S: ObjectStore<Error = arks_store::StoreError>,
+{
     let simplified_root = root_expr.simplified(policy);
     let mut ctx = MergeCtx {
         store,
@@ -268,6 +308,8 @@ where
         },
         policy,
         resolvers,
+        gitlink_policy,
+        gitlink_is_ancestor,
         conflicts: Vec::new(),
         auto_merged_paths: Vec::new(),
         resolver_merged_paths: Vec::new(),
@@ -563,6 +605,8 @@ struct MergeCtx<'a, S> {
     oid_kind: OidKind,
     policy: SameChangePolicy,
     resolvers: &'a ResolverRegistry,
+    gitlink_policy: GitlinkMergePolicy,
+    gitlink_is_ancestor: Option<GitlinkAncestorFn<'a>>,
     conflicts: Vec<PathConflict>,
     auto_merged_paths: Vec<String>,
     resolver_merged_paths: Vec<String>,
@@ -889,6 +933,47 @@ where
             .chain(expr.removes.iter())
             .flatten()
             .all(|(m, _)| matches!(m, TreeMode::File | TreeMode::Executable));
+        let all_gitlink = expr
+            .adds
+            .iter()
+            .chain(expr.removes.iter())
+            .flatten()
+            .all(|(m, _)| *m == TreeMode::Gitlink);
+
+        if all_gitlink
+            && expr.adds.iter().all(Option::is_some)
+            && self.gitlink_policy == GitlinkMergePolicy::AncestorFastForward
+            && let Some(is_anc) = self.gitlink_is_ancestor
+        {
+            let mut unique_adds: Vec<Oid> = Vec::new();
+            for (_, oid) in expr.adds.iter().flatten() {
+                if !unique_adds.contains(oid) {
+                    unique_adds.push(*oid);
+                }
+            }
+            let winners: Vec<Oid> = unique_adds
+                .iter()
+                .copied()
+                .filter(|cand| {
+                    unique_adds
+                        .iter()
+                        .all(|other| other == cand || is_anc(full_path, other, cand))
+                        && expr
+                            .removes
+                            .iter()
+                            .flatten()
+                            .all(|(_, rem)| rem == cand || is_anc(full_path, rem, cand))
+                })
+                .collect();
+            if winners.len() == 1 {
+                self.auto_merged_paths.push(full_path.to_string());
+                return Ok(Some(TreeEntry {
+                    mode: TreeMode::Gitlink,
+                    name: name.to_string(),
+                    oid: winners[0],
+                }));
+            }
+        }
 
         let strict_same_change = self.policy == SameChangePolicy::Strict
             && expr.adds.len() > 1
