@@ -8,6 +8,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Changes slated for future `2.x` maintenance releases will be recorded here.
 
+## [2.2.5] - 2026-12-18
+
+`2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override`): adds OS sandbox confinement and confinement attestation, submodule gitlink fidelity across Kinetic operations, MCP policy and lease enforcement with 8 new Kinetic MCP tools and structured error parity, and `help --all/-a` discoverability flags, while hardening Kinetic lane lock ordering, lease reclaim, strict undo, and CAS guarantees.
+
+### Added
+
+- **Sandbox OS Confinement (`crates/arks-kinetic/`, `crates/arks/`):**
+  - Enforced OS-level process confinement (`linux-bwrap`), sensitive environment scrubbing, wall-clock command timeouts, and verifiable confinement attestation across `arks sandbox` execution paths (PR `#1133`).
+- **Kinetic Submodule Fidelity (`crates/arks-kinetic/`, `crates/arks/`):**
+  - Preserved submodule gitlink entries and dirty/staged submodule state fidelity across `sandbox`, `absorb`, `ws`, and `swarm` operations (PR `#1135`).
+- **Agent & MCP Parity (`crates/arks/`):**
+  - Added policy and lease enforcement, structured error codes, effects parity (`--effects`), and 8 Kinetic MCP tools (`lane_*`, `lease_*`, `sandbox_*`, `swarm_*`) in `arks mcp serve` (PR `#1137`).
+- **CLI Help Discoverability (`crates/arks/`):**
+  - Added `--all` / `-a`, `--guides` / `-g`, and `--config` / `-c` flags to `arks help` output rendering (PR `#1139`).
+
+### Fixed
+
+- **Kinetic Concurrency, Locks & CAS (`crates/arks-kinetic/`, `crates/arks-lease/`, `crates/arks-refs/`, `crates/arks/`):**
+  - Serialized concurrent Kinetic lane operations and hardened lock acquisition across parallel lane and swarm workflows (PR `#1127`).
+  - Hardened `RefLock` and lease stale-owner reclaim and symref update handling (PR `#1129`).
+  - Enforced deterministic lock acquisition order, strict undo semantics, single-op bookmark atomicity, and compare-and-swap (CAS) precondition checks (PR `#1131`).
+
 ## [2.2.4] - 2026-12-14
 
 `2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV): fixes classic verbs and Kinetic lanes that lost, staged, or committed the user's uncommitted work (`reset`, `stash`, `am`, `bisect`, `rebase`/`cherry-pick` abort, `sandbox promote`, `undo`, `draft`, `amend`), records a lane applied with conflicts so it can be finished or aborted like a Git merge, keeps sparse checkouts and the `skip-worktree` / `assume-unchanged` bits intact, runs the missing commit, merge, checkout, sequencer, and `am` hooks, and honors more Git configuration (aliases, `merge.ff`, merge drivers, `export-ignore`, diff/ident/`safecrlf` conversion, ceiling directories).
