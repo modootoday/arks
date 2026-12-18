@@ -10,15 +10,25 @@ use crate::cmd::submodule::lifecycle::link_worktree;
 use crate::error::{CliError, CliResult};
 use crate::util::work_tree;
 use arks_hash::ObjectFormat;
-use arks_kinetic::{SparseProfile, WorkspaceTier, materialize_sparse_cone};
+use arks_kinetic::{SparseProfile, WorkspaceTier, atomic::write_atomic, materialize_sparse_cone};
 use arks_object::{Commit, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
+use arks_refs::FilesystemRefStore;
 use arks_repo::Repository;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Submodule population strategy for `arks ws spawn`.
+const SUBMODULE_KEEP_MANIFEST: &str = "arks-submodule-keeps.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SubmoduleKeepEntry {
+    main_gitdir: String,
+    ref_name: String,
+}
+
+/// Submodule population strategy for `arks ws spawn` and `arks sandbox fork --cow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SubmoduleSpawnMode {
     #[default]
@@ -74,9 +84,11 @@ pub(crate) fn materialize_workspace_submodules(
 
     let ws_admin_dir = colocated::linked_worktree_admin_dir(repo, ws_id);
     let main_wt = work_tree(repo).ok();
+    let mut keeps = Vec::new();
     materialize_submodules_rec(
         repo,
         main_wt.as_deref(),
+        ws_id,
         &ws_admin_dir,
         ws_root,
         base_oid,
@@ -87,14 +99,38 @@ pub(crate) fn materialize_workspace_submodules(
         "",
         0,
         &mut outcome,
+        &mut keeps,
     )?;
+    if !keeps.is_empty() {
+        let bytes = serde_json::to_vec_pretty(&keeps).map_err(|e| CliError::Msg(e.to_string()))?;
+        write_atomic(&ws_admin_dir.join(SUBMODULE_KEEP_MANIFEST), &bytes)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+    }
     Ok(outcome)
+}
+
+/// Delete submodule GC keep-refs recorded under `--submodules=share` when removing
+/// or discarding a workspace/sandbox. Best-effort for already-missing submodules/refs.
+pub(crate) fn cleanup_workspace_submodule_keeps(repo: &Repository, ws_id: &str) {
+    let ws_admin_dir = colocated::linked_worktree_admin_dir(repo, ws_id);
+    let manifest_path = ws_admin_dir.join(SUBMODULE_KEEP_MANIFEST);
+    if let Ok(bytes) = fs::read(&manifest_path)
+        && let Ok(entries) = serde_json::from_slice::<Vec<SubmoduleKeepEntry>>(&bytes)
+    {
+        for entry in entries {
+            if let Ok(mut refs) = FilesystemRefStore::open(&entry.main_gitdir) {
+                let _ = refs.delete(&entry.ref_name, None);
+            }
+        }
+    }
+    let _ = fs::remove_file(manifest_path);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn materialize_submodules_rec(
     parent_repo: &Repository,
     main_parent_wt: Option<&Path>,
+    ws_id: &str,
     ws_parent_gitdir: &Path,
     ws_parent_wt: &Path,
     base_oid: &Oid,
@@ -105,6 +141,7 @@ fn materialize_submodules_rec(
     display_prefix: &str,
     depth: usize,
     out: &mut SubmoduleSpawnOutcome,
+    keeps: &mut Vec<SubmoduleKeepEntry>,
 ) -> CliResult<()> {
     if depth >= 8 {
         return Ok(());
@@ -161,7 +198,11 @@ fn materialize_submodules_rec(
         }
 
         let ws_sub_gitdir = ws_parent_gitdir.join("modules").join(&safe_mod_rel);
-        prepare_submodule_gitdir(&main_sub_gitdir, &ws_sub_gitdir, &gitlink_oid, mode)?;
+        if let Some(keep) =
+            prepare_submodule_gitdir(&main_sub_gitdir, &ws_sub_gitdir, ws_id, &gitlink_oid, mode)?
+        {
+            keeps.push(keep);
+        }
 
         let ws_sub_wt = ws_parent_wt.join(&subpath);
         fs::create_dir_all(&ws_sub_wt)?;
@@ -200,6 +241,7 @@ fn materialize_submodules_rec(
         materialize_submodules_rec(
             &sub_repo,
             next_main_wt.as_deref(),
+            ws_id,
             &ws_sub_gitdir,
             &ws_sub_wt,
             &gitlink_oid,
@@ -210,6 +252,7 @@ fn materialize_submodules_rec(
             &full_rel,
             depth + 1,
             out,
+            keeps,
         )?;
     }
     Ok(())
@@ -300,9 +343,10 @@ fn find_main_submodule_gitdir(
 fn prepare_submodule_gitdir(
     main_sub_gitdir: &Path,
     ws_sub_gitdir: &Path,
+    ws_id: &str,
     head_oid: &Oid,
     mode: SubmoduleSpawnMode,
-) -> CliResult<()> {
+) -> CliResult<Option<SubmoduleKeepEntry>> {
     fs::create_dir_all(ws_sub_gitdir.join("objects/info"))?;
     fs::create_dir_all(ws_sub_gitdir.join("refs/heads"))?;
     fs::create_dir_all(ws_sub_gitdir.join("refs/tags"))?;
@@ -331,8 +375,25 @@ fn prepare_submodule_gitdir(
         copy_dir_recursive(&src_refs, &ws_sub_gitdir.join("refs"))?;
     }
 
+    let mut keep_entry = None;
     match mode {
         SubmoduleSpawnMode::Share => {
+            let keep_ref = format!("refs/arks/ws-keep/{ws_id}");
+            if !arks_refs::is_valid_refname(&keep_ref) {
+                return Err(CliError::Msg(format!(
+                    "invalid submodule keep ref name `{keep_ref}`"
+                )));
+            }
+            let mut main_refs = FilesystemRefStore::open(main_sub_gitdir)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            main_refs
+                .update(&keep_ref, head_oid, None)
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            keep_entry = Some(SubmoduleKeepEntry {
+                main_gitdir: canonical(main_sub_gitdir).to_string_lossy().into_owned(),
+                ref_name: keep_ref,
+            });
+
             let main_objs = canonical(&main_sub_gitdir.join("objects"))
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -362,7 +423,7 @@ fn prepare_submodule_gitdir(
         ws_sub_gitdir.join("HEAD"),
         format!("{}\n", head_oid.to_hex()),
     )?;
-    Ok(())
+    Ok(keep_entry)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
