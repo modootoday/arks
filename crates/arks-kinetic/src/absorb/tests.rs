@@ -853,3 +853,112 @@ fn absorb_tracks_lines_through_renamed_file_in_stack() {
         );
     }
 }
+
+#[test]
+fn absorb_folds_mutable_gitlink_and_flags_immutable_base_gitlink() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_repo(dir.path());
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+
+    let foreign_oid = |byte: u8| -> Oid {
+        let hex = format!("{byte:02x}").repeat(20);
+        Oid::from_hex(&hex).unwrap()
+    };
+    let mk_gitlink_commit =
+        |repo: &mut Repository, parents: Vec<Oid>, entries: &[(&str, Oid)], ts: i64| -> Oid {
+            let mut flat = BTreeMap::new();
+            for &(path, oid) in entries {
+                flat.insert(path.to_string(), (TreeMode::Gitlink, oid));
+            }
+            let tree = write_flat_tree(repo, ObjectFormat::Sha1, &flat).unwrap();
+            let (oid, _) = kstore
+                .create_kinetic_commit(
+                    repo,
+                    KineticCommitSpec {
+                        tree_oid: tree,
+                        parents,
+                        author: sig(ts),
+                        committer: sig(ts),
+                        message: format!("commit-{ts}\n"),
+                        change_uid: ChangeUid::generate(),
+                        predecessors: vec![],
+                        conflict_manifest: None,
+                        provenance: None,
+                        visibility: Visibility::Draft,
+                        emit_change_id_trailer: true,
+                    },
+                )
+                .unwrap();
+            oid
+        };
+
+    let pin_base_fixed = foreign_oid(0x11);
+    let pin_mut_v1 = foreign_oid(0x21);
+    let pin_mut_v2 = foreign_oid(0x22);
+    let pin_base_bumped = foreign_oid(0x12);
+
+    let base = mk_gitlink_commit(
+        &mut repo,
+        vec![],
+        &[("libs/imm", pin_base_fixed), ("apps/mut", pin_mut_v1)],
+        1,
+    );
+    let c0 = mk_gitlink_commit(
+        &mut repo,
+        vec![base],
+        &[("libs/imm", pin_base_fixed), ("apps/mut", pin_mut_v1)],
+        2,
+    );
+    // `c1` bumps `apps/mut` while `libs/imm` stays from `base`.
+    let c1 = mk_gitlink_commit(
+        &mut repo,
+        vec![c0],
+        &[
+            ("libs/imm", pin_base_fixed),
+            ("apps/mut", foreign_oid(0x20)),
+        ],
+        3,
+    );
+    // Working draft bumps both `apps/mut` (owned by `c1`) and `libs/imm` (immutable base).
+    let draft = mk_gitlink_commit(
+        &mut repo,
+        vec![c1],
+        &[("libs/imm", pin_base_bumped), ("apps/mut", pin_mut_v2)],
+        4,
+    );
+
+    let outcome = apply_absorb(
+        &mut repo,
+        &kstore,
+        Some(base),
+        &[c0, c1],
+        draft,
+        "dev",
+        SameChangePolicy::Accept,
+        &ResolverRegistry::default(),
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(outcome.plan.absorbed.len(), 1);
+    assert_eq!(outcome.plan.absorbed[0].path, "apps/mut");
+    assert_eq!(outcome.plan.absorbed[0].target_commit_oid, c1.to_hex());
+
+    assert_eq!(outcome.plan.unattributed.len(), 1);
+    assert_eq!(outcome.plan.unattributed[0].path, "libs/imm");
+
+    let new_c1 = outcome
+        .rewritten
+        .iter()
+        .find(|(old, _, _)| *old == c1)
+        .unwrap()
+        .1;
+    let c1_tree = Commit::decode(&repo.get_object(&new_c1).unwrap().payload)
+        .unwrap()
+        .tree;
+    let c1_flat = flatten_tree_with_mode(&repo, OidKind::Sha1, c1_tree).unwrap();
+    assert_eq!(
+        c1_flat.get("apps/mut"),
+        Some(&(TreeMode::Gitlink, pin_mut_v2))
+    );
+}

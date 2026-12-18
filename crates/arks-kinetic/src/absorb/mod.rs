@@ -69,6 +69,7 @@ enum PlannedEditKind {
     Line(LineReplacement),
     SetMode(TreeMode),
     ReplaceEntry { mode: TreeMode, bytes: Vec<u8> },
+    ReplaceGitlink(Oid),
     DeleteFile,
 }
 
@@ -187,6 +188,7 @@ pub fn apply_absorb(
             for (path, edits) in path_edits {
                 let mut delete_file = false;
                 let mut replace_entry: Option<(TreeMode, Vec<u8>)> = None;
+                let mut replace_gitlink: Option<Oid> = None;
                 let mut set_mode: Option<TreeMode> = None;
                 let mut line_edits: Vec<LineReplacement> = Vec::new();
 
@@ -196,6 +198,7 @@ pub fn apply_absorb(
                         PlannedEditKind::ReplaceEntry { mode, bytes } => {
                             replace_entry = Some((*mode, bytes.clone()));
                         }
+                        PlannedEditKind::ReplaceGitlink(oid) => replace_gitlink = Some(*oid),
                         PlannedEditKind::SetMode(m) => set_mode = Some(*m),
                         PlannedEditKind::Line(lr) => line_edits.push(lr.clone()),
                     }
@@ -203,6 +206,10 @@ pub fn apply_absorb(
 
                 if delete_file {
                     flat.remove(path);
+                    continue;
+                }
+                if let Some(gitlink_oid) = replace_gitlink {
+                    flat.insert(path.clone(), (TreeMode::Gitlink, gitlink_oid));
                     continue;
                 }
                 if let Some((mode, bytes)) = replace_entry {
@@ -410,9 +417,9 @@ fn compute_absorb_internal(
     let mut planned: Vec<(String, PlannedFileEdit)> = Vec::new();
     let mut plan = AbsorbPlan::default();
 
-    // 1. Detect deleted files (present in `top_files`, absent in `draft_files`).
+    // 1. Detect deleted files and deleted submodule gitlinks (present in `top_files`, absent in `draft_files`).
     for (path, &(top_mode, top_blob_oid)) in &top_files {
-        if draft_files.contains_key(path) || top_mode == TreeMode::Gitlink {
+        if draft_files.contains_key(path) {
             continue;
         }
         if base_files.contains_key(path) {
@@ -477,24 +484,73 @@ fn compute_absorb_internal(
         }
     }
 
-    // 2. Inspect modified files, mode changes, and symlink updates in `draft_files`.
+    // 2. Inspect modified files, submodule gitlinks, mode changes, and symlink updates in `draft_files`.
     for (path, &(draft_mode, draft_blob_oid)) in &draft_files {
-        if draft_mode == TreeMode::Gitlink {
-            continue;
-        }
         let Some(&(top_mode, top_blob_oid)) = top_files.get(path) else {
             plan.unattributed.push(UnattributedHunk {
                 path: path.clone(),
                 base_start_line: 0,
                 base_end_line: 0,
-                reason: "new file has no mutable ancestor line origin".into(),
+                reason: if draft_mode == TreeMode::Gitlink {
+                    "new submodule gitlink has no mutable ancestor origin".into()
+                } else {
+                    "new file has no mutable ancestor line origin".into()
+                },
             });
             continue;
         };
-        if top_mode == TreeMode::Gitlink {
+        if top_mode == draft_mode && top_blob_oid == draft_blob_oid {
             continue;
         }
-        if top_mode == draft_mode && top_blob_oid == draft_blob_oid {
+        if draft_mode == TreeMode::Gitlink || top_mode == TreeMode::Gitlink {
+            if draft_mode != top_mode {
+                plan.unattributed.push(UnattributedHunk {
+                    path: path.clone(),
+                    base_start_line: 0,
+                    base_end_line: 0,
+                    reason: "submodule gitlink mode transition cannot be absorbed".into(),
+                });
+                continue;
+            }
+            let touchers = entry_touching_commits(path, &base_files, &stack_trees);
+            let Some(&target_idx) = touchers.last() else {
+                plan.unattributed.push(UnattributedHunk {
+                    path: path.clone(),
+                    base_start_line: 0,
+                    base_end_line: 1,
+                    reason: "submodule gitlink originates in immutable trunk/base".into(),
+                });
+                continue;
+            };
+            if let Some(reason) = check_target_blocked_reason(
+                target_idx,
+                &[path.as_str()],
+                &stack_is_merge,
+                &stack_conflicted_paths,
+            ) {
+                plan.unattributed.push(UnattributedHunk {
+                    path: path.clone(),
+                    base_start_line: 0,
+                    base_end_line: 1,
+                    reason: reason.into(),
+                });
+                continue;
+            }
+            plan.absorbed.push(AbsorbedHunk {
+                path: path.clone(),
+                target_commit_oid: mutable_stack[target_idx].to_hex(),
+                target_change_uid: stack_uids[target_idx].clone(),
+                base_start_line: 0,
+                base_end_line: 1,
+                added_lines: 1,
+            });
+            planned.push((
+                path.clone(),
+                PlannedFileEdit {
+                    target_idx,
+                    kind: PlannedEditKind::ReplaceGitlink(draft_blob_oid),
+                },
+            ));
             continue;
         }
 
