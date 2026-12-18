@@ -181,6 +181,25 @@ pub fn print_top_help(registry: &CommandRegistry, personality: Personality) {
     print!("{}", render_top_help(registry, personality));
 }
 
+/// Render an alphabetical listing of all commands visible under `personality`.
+pub fn render_all_commands(registry: &CommandRegistry, personality: Personality) -> String {
+    let mut cmds: Vec<_> = registry.commands_for(personality).collect();
+    cmds.sort_by_key(|m| m.name);
+    let mut out = String::from("Available commands:\n");
+    for m in cmds {
+        out.push_str(&format!(
+            "  {:<20}{}\n",
+            m.name,
+            m.effective_summary(personality)
+        ));
+    }
+    out
+}
+
+pub fn print_all_commands(registry: &CommandRegistry, personality: Personality) {
+    print!("{}", render_all_commands(registry, personality));
+}
+
 fn render_arks_top_help(registry: &CommandRegistry) -> String {
     let mut out = String::from(
         "arks — Git-compatible CLI, Kinetic VCS engine, forge client, and self-hosted Git server\n\
