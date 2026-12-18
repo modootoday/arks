@@ -268,6 +268,20 @@ fn u1_top_help_kinetic_help_and_all_subcommand_help_never_fallback_to_git_manpag
         );
         assert_clean_user_text(&text, &label);
     }
+
+    for (label, flag, personality) in [
+        ("arks help --all", "--all", "arks"),
+        ("arks help -a", "-a", "arks"),
+        ("git help --all", "--all", "git"),
+    ] {
+        let out = assert_ok(
+            &run_arks(root, &["help", flag], &[("ARKS_PERSONALITY", personality)]),
+            label,
+        );
+        assert!(out.contains("status"), "{label} missing status:\n{out}");
+        assert!(out.contains("commit"), "{label} missing commit:\n{out}");
+        assert_clean_user_text(&out, label);
+    }
 }
 
 #[test]
