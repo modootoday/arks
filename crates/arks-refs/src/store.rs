@@ -1232,7 +1232,6 @@ mod tests {
 
     #[test]
     fn ref_lock_linux_dead_pid_reclaim_live_pid_and_foreign_host_preserved() {
-        use std::sync::{Arc, Barrier};
         use std::time::Duration;
 
         let tmp = TempDir::new().unwrap();
@@ -1278,6 +1277,7 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
+            use std::sync::{Arc, Barrier};
             // Dead local PID is reclaimed immediately (<50ms) even with huge stale_age, and 6 concurrent reclaimers yield 1 clean lock lifecycle.
             std::fs::write(
                 &lock_path,
