@@ -39,6 +39,20 @@ pub struct AttestationSpec {
     pub prev_attest_oid: Option<String>,
 }
 
+/// Cryptographically bound OS-level confinement metadata captured during `arks sandbox eval`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfinementAttestation {
+    pub requested_mode: String,
+    pub backend: String,
+    pub enforced: bool,
+    pub network_isolated: bool,
+    pub git_dir_protected: bool,
+    pub env_scrubbed: bool,
+    pub scrubbed_env_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Content-addressed immutable verification receipt stored in `.git/arks/kinetic/attestations/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationAttestation {
@@ -57,6 +71,8 @@ pub struct VerificationAttestation {
     pub dsse_envelope: Option<crate::dsse::DsseEnvelope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confinement: Option<ConfinementAttestation>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +87,8 @@ struct AttestationBody<'a> {
     actor: &'a str,
     timestamp_ms: u64,
     prev_attest_oid: Option<&'a str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confinement: Option<&'a ConfinementAttestation>,
 }
 
 impl VerificationAttestation {
@@ -92,6 +110,7 @@ impl VerificationAttestation {
             actor: &self.actor,
             timestamp_ms: self.timestamp_ms,
             prev_attest_oid: self.prev_attest_oid.as_deref(),
+            confinement: self.confinement.as_ref(),
         };
         let canonical = serde_json::to_vec(&body)?;
         Ok(sha256_hex(&canonical) == self.attest_oid)
@@ -102,6 +121,7 @@ fn build_attestation(
     spec: AttestationSpec,
     dsse_envelope: Option<crate::dsse::DsseEnvelope>,
     log_ref: Option<String>,
+    confinement: Option<ConfinementAttestation>,
 ) -> Result<VerificationAttestation, KineticError> {
     let ts = now_ms();
     let body = AttestationBody {
@@ -115,6 +135,7 @@ fn build_attestation(
         actor: &spec.actor,
         timestamp_ms: ts,
         prev_attest_oid: spec.prev_attest_oid.as_deref(),
+        confinement: confinement.as_ref(),
     };
     let canonical = serde_json::to_vec(&body)?;
     let attest_oid = sha256_hex(&canonical);
@@ -132,6 +153,7 @@ fn build_attestation(
         prev_attest_oid: spec.prev_attest_oid,
         dsse_envelope,
         log_ref,
+        confinement,
     })
 }
 
@@ -197,7 +219,7 @@ pub fn record_attestation_with_dsse(
             )));
         }
     }
-    let rec = build_attestation(spec, dsse_envelope, None)?;
+    let rec = build_attestation(spec, dsse_envelope, None, None)?;
     let bytes = serde_json::to_vec(&rec)?;
     write_content_addressed_sharded(
         &attestations_dir(common_dir),
@@ -214,8 +236,19 @@ pub fn record_attestation_with_log(
     spec: AttestationSpec,
     log_bytes: Option<&[u8]>,
 ) -> Result<(VerificationAttestation, Option<PathBuf>, bool), KineticError> {
+    record_attestation_with_log_and_confinement(common_dir, spec, log_bytes, None)
+}
+
+/// Persist a new SHA-256-chained `VerificationAttestation` alongside optional bounded log bytes
+/// and cryptographically committed [`ConfinementAttestation`].
+pub fn record_attestation_with_log_and_confinement(
+    common_dir: &Path,
+    spec: AttestationSpec,
+    log_bytes: Option<&[u8]>,
+    confinement: Option<ConfinementAttestation>,
+) -> Result<(VerificationAttestation, Option<PathBuf>, bool), KineticError> {
     ensure_kinetic_layout(common_dir)?;
-    let mut rec = build_attestation(spec, None, None)?;
+    let mut rec = build_attestation(spec, None, None, confinement)?;
     let (log_path, truncated) = if let Some(raw) = log_bytes {
         let (path, trunc) = save_attestation_log(common_dir, &rec.attest_oid, raw)?;
         rec.log_ref = Some(format!("logs/{}.log", rec.attest_oid));
@@ -249,7 +282,7 @@ pub fn record_signed_attestation(
     signing_key: &ed25519_dalek::SigningKey,
 ) -> Result<VerificationAttestation, KineticError> {
     ensure_kinetic_layout(common_dir)?;
-    let mut rec = build_attestation(spec, None, None)?;
+    let mut rec = build_attestation(spec, None, None, None)?;
     let envelope = crate::dsse::sign_attestation_dsse(&rec, signing_key)?;
     rec.dsse_envelope = Some(envelope);
     let bytes = serde_json::to_vec(&rec)?;
@@ -371,6 +404,30 @@ pub fn has_valid_signed_attestation(
     Ok(false)
 }
 
+/// Return `Ok(true)` iff at least one integrity-valid passing attestation matches
+/// `commit_oid` + `tree_oid` and recorded enforced OS-level confinement (plus network
+/// isolation when `require_network_isolation` is `true`).
+pub fn has_valid_confined_attestation(
+    common_dir: &Path,
+    commit_oid: &str,
+    tree_oid: &str,
+    require_network_isolation: bool,
+) -> Result<bool, KineticError> {
+    for rec in list_attestations(common_dir)? {
+        if rec.commit_oid == commit_oid
+            && rec.tree_oid == tree_oid
+            && rec.passed()
+            && rec.verify_integrity().unwrap_or(false)
+            && let Some(ref conf) = rec.confinement
+            && conf.enforced
+            && (!require_network_isolation || conf.network_isolated)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,6 +508,7 @@ mod tests {
             actor: "legacy-bot",
             timestamp_ms: 42,
             prev_attest_oid: None,
+            confinement: None,
         };
         let legacy_oid = sha256_hex(&serde_json::to_vec(&legacy_body).unwrap());
         let legacy_rec = VerificationAttestation {
@@ -467,6 +525,7 @@ mod tests {
             prev_attest_oid: None,
             dsse_envelope: None,
             log_ref: None,
+            confinement: None,
         };
         let flat_path = attestations_dir(common).join(format!("{legacy_oid}.json"));
         fs::write(&flat_path, serde_json::to_vec(&legacy_rec).unwrap()).unwrap();
@@ -598,5 +657,89 @@ mod tests {
         stripped_rec.dsse_envelope = None;
         fs::write(&path, serde_json::to_vec(&stripped_rec).unwrap()).unwrap();
         assert!(!has_valid_signed_attestation(common, &commit, &tree, &[vk]).unwrap());
+    }
+
+    #[test]
+    fn confinement_attestation_binds_to_oid_and_fails_closed() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path();
+        let commit = "1".repeat(40);
+        let tree = "2".repeat(40);
+
+        let mk_spec = |exit_code: i32| AttestationSpec {
+            change_uid: "01jfh2k3m4n5p6q7r8s9t0abcd".into(),
+            commit_oid: commit.clone(),
+            tree_oid: tree.clone(),
+            command: vec!["true".into()],
+            exit_code,
+            stdout_digest: "e3b0c44298fc1c14".into(),
+            policy_id: "sandbox-eval".into(),
+            actor: "agent".into(),
+            prev_attest_oid: None,
+        };
+
+        // 1. Degraded confinement (`enforced: false`) fails closed.
+        let degraded = ConfinementAttestation {
+            requested_mode: "auto".into(),
+            backend: "env-only".into(),
+            enforced: false,
+            network_isolated: false,
+            git_dir_protected: false,
+            env_scrubbed: true,
+            scrubbed_env_count: 2,
+            reason: Some("no OS container available".into()),
+        };
+        record_attestation_with_log_and_confinement(common, mk_spec(0), None, Some(degraded))
+            .unwrap();
+        assert!(!has_valid_confined_attestation(common, &commit, &tree, false).unwrap());
+
+        // 2. Enforced without network isolation satisfies non-net check, rejects net check.
+        let landlock = ConfinementAttestation {
+            requested_mode: "strict".into(),
+            backend: "linux-landlock".into(),
+            enforced: true,
+            network_isolated: false,
+            git_dir_protected: true,
+            env_scrubbed: true,
+            scrubbed_env_count: 1,
+            reason: None,
+        };
+        record_attestation_with_log_and_confinement(
+            common,
+            mk_spec(1),
+            None,
+            Some(landlock.clone()),
+        )
+        .unwrap();
+        assert!(!has_valid_confined_attestation(common, &commit, &tree, false).unwrap());
+
+        let (ll_pass, _, _) =
+            record_attestation_with_log_and_confinement(common, mk_spec(0), None, Some(landlock))
+                .unwrap();
+        assert!(has_valid_confined_attestation(common, &commit, &tree, false).unwrap());
+        assert!(!has_valid_confined_attestation(common, &commit, &tree, true).unwrap());
+
+        // Tampering with `confinement.network_isolated` invalidates `verify_integrity()`.
+        let ll_path =
+            sharded_object_path(&attestations_dir(common), &ll_pass.attest_oid, "json").unwrap();
+        let mut tampered = load_attestation(common, &ll_pass.attest_oid).unwrap();
+        tampered.confinement.as_mut().unwrap().network_isolated = true;
+        assert!(!tampered.verify_integrity().unwrap());
+        fs::write(&ll_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        assert!(!has_valid_confined_attestation(common, &commit, &tree, true).unwrap());
+
+        // 3. Enforced with network isolation satisfies both checks.
+        let bwrap = ConfinementAttestation {
+            requested_mode: "strict".into(),
+            backend: "linux-bwrap".into(),
+            enforced: true,
+            network_isolated: true,
+            git_dir_protected: true,
+            env_scrubbed: true,
+            scrubbed_env_count: 3,
+            reason: None,
+        };
+        record_attestation_with_log_and_confinement(common, mk_spec(0), None, Some(bwrap)).unwrap();
+        assert!(has_valid_confined_attestation(common, &commit, &tree, true).unwrap());
     }
 }
