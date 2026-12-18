@@ -4,13 +4,16 @@
 //! - `arks sandbox fork --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--overlay-ignored <paths>] [--json]`
 //! - `arks sandbox write <id> <path> --content <text> [--json]`
 //! - `arks sandbox commit <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]`
-//! - `arks sandbox eval <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--log <file>] [--json] -- <cmd...>`
+//! - `arks sandbox eval <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--confinement <auto|strict|none>] [--allow-network] [--pass-env <NAME>] [--timeout-secs <N>] [--max-memory-mb <N>] [--log <file>] [--json] -- <cmd...>`
 //! - `arks sandbox promote <id> [--onto <branch> | --detach] [--actor <id>] [--json]`
 //! - `arks sandbox discard <id> [--all] [--json]`
 //! - `arks sandbox list [--json]`
 //!
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §9.1, §9.2.
 
+use crate::cmd::kinetic::sandbox_confinement::{
+    ConfinementMode, ConfinementOptions, DEFAULT_EVAL_TIMEOUT_SECS, execute_confined,
+};
 use crate::cmd::kinetic::{
     colocated, default_actor, default_signature, emit_kinetic_disabled_notice, flatten_tree_local,
     load_view_and_dag, materialize_commit_to_worktree, open_kinetic_and_sync,
@@ -25,11 +28,11 @@ use arks_kinetic::{
     atomic::now_ms, atomic::sha256_hex, bind_shared_cache, bind_worktree_ignored_overlay,
     collect_managed_link_paths_for_worktree, format_bounded_output_bytes, list_attestations,
     list_workspace_records, load_workspace_overlay_paths, load_workspace_record,
-    load_workspace_share_cache, materialize_sparse_cone, record_attestation_with_log,
-    register_managed_info_excludes, remove_workspace_record, save_workspace_overlay_paths,
-    save_workspace_record, save_workspace_share_cache, shared_cache_root_for_repo,
-    spawn_in_memory_workspace, unlink_overlay_links, validate_share_cache_rel_path,
-    verify_attestation_chain, workspaces_dir,
+    load_workspace_share_cache, materialize_sparse_cone,
+    record_attestation_with_log_and_confinement, register_managed_info_excludes,
+    remove_workspace_record, save_workspace_overlay_paths, save_workspace_record,
+    save_workspace_share_cache, shared_cache_root_for_repo, spawn_in_memory_workspace,
+    unlink_overlay_links, validate_share_cache_rel_path, verify_attestation_chain, workspaces_dir,
 };
 use arks_object::{Commit, ObjectKind, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
@@ -38,7 +41,6 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static EVAL_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -73,7 +75,7 @@ Subcommands:
   fork    --count <N> [--from <rev>] [--prefix <p>] [--in-memory|--cow] [--profile <name>] [--dir <path>] [--share-cache[=<paths>]] [--overlay-ignored <paths>] [--json]
   write   <id> <path> --content <text> [--json]
   commit  <id> -m <msg> [--intent <txt>] [--task <id>] [--actor <id>] [--json]
-  eval    <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--log <file>] [--json] -- <cmd...>
+  eval    <id> [--policy <id>] [--actor <id>] [--overlay-ignored <paths>] [--confinement <auto|strict|none>] [--allow-network] [--pass-env <NAME>] [--timeout-secs <N>] [--max-memory-mb <N>] [--log <file>] [--json] -- <cmd...>
   promote <id> [--onto <branch> | --detach] [--actor <id>] [--json]
   discard (<id> | --all) [--json]       (alias: rm)
   list    [--json]                      (alias: ls)
@@ -871,14 +873,40 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
     colocated::reject_at_op_on_mutation("sandbox eval")?;
 
     let id = args.first().ok_or_else(|| {
-        CliError::Usage("`arks sandbox eval <id> [--policy <p>] [--overlay-ignored <paths>] [--log <file>] -- <cmd...>`".into())
+        CliError::Usage("`arks sandbox eval <id> [--policy <p>] [--overlay-ignored <paths>] [--confinement <auto|strict|none>] [--allow-network] [--pass-env <NAME>] [--timeout-secs <N>] [--max-memory-mb <N>] [--log <file>] -- <cmd...>`".into())
     })?;
     let mut policy_id = "sandbox-eval".to_string();
     let mut actor_arg: Option<String> = None;
     let mut eval_overlay_paths: Vec<String> = Vec::new();
+    let mut confinement_mode = match std::env::var("ARKS_SANDBOX_CONFINEMENT") {
+        Ok(raw) if !raw.trim().is_empty() => ConfinementMode::parse(&raw)?,
+        _ => ConfinementMode::Auto,
+    };
+    let mut allow_network = false;
+    let mut pass_env: BTreeSet<String> = BTreeSet::new();
+    let mut timeout_secs = DEFAULT_EVAL_TIMEOUT_SECS;
+    let mut max_memory_mb: Option<u64> = None;
     let mut log_file: Option<PathBuf> = None;
     let mut json_out = false;
     let mut cmd_vec: Vec<String> = Vec::new();
+
+    let parse_positive_u64 = |raw: &str, flag: &str| -> CliResult<u64> {
+        let v: u64 = raw
+            .trim()
+            .parse()
+            .map_err(|_| CliError::Usage(format!("invalid `{flag}` value `{raw}`")))?;
+        if v == 0 {
+            return Err(CliError::Usage(format!(
+                "`{flag}` must be greater than zero"
+            )));
+        }
+        Ok(v)
+    };
+    let append_pass_env = |set: &mut BTreeSet<String>, raw: &str| {
+        for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            set.insert(item.to_string());
+        }
+    };
 
     let mut i = 1;
     while i < args.len() {
@@ -904,6 +932,49 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
                 let raw = other.trim_start_matches("--overlay-ignored=");
                 let paths = parse_rel_path_list(raw, "--overlay-ignored")?;
                 append_unique_paths(&mut eval_overlay_paths, paths);
+                i += 1;
+            }
+            "--confinement" if i + 1 < args.len() => {
+                confinement_mode = ConfinementMode::parse(&args[i + 1])?;
+                i += 2;
+            }
+            other if other.starts_with("--confinement=") => {
+                confinement_mode =
+                    ConfinementMode::parse(other.trim_start_matches("--confinement="))?;
+                i += 1;
+            }
+            "--allow-network" => {
+                allow_network = true;
+                i += 1;
+            }
+            "--pass-env" if i + 1 < args.len() => {
+                append_pass_env(&mut pass_env, &args[i + 1]);
+                i += 2;
+            }
+            other if other.starts_with("--pass-env=") => {
+                append_pass_env(&mut pass_env, other.trim_start_matches("--pass-env="));
+                i += 1;
+            }
+            "--timeout-secs" if i + 1 < args.len() => {
+                timeout_secs = parse_positive_u64(&args[i + 1], "--timeout-secs")?;
+                i += 2;
+            }
+            other if other.starts_with("--timeout-secs=") => {
+                timeout_secs = parse_positive_u64(
+                    other.trim_start_matches("--timeout-secs="),
+                    "--timeout-secs",
+                )?;
+                i += 1;
+            }
+            "--max-memory-mb" if i + 1 < args.len() => {
+                max_memory_mb = Some(parse_positive_u64(&args[i + 1], "--max-memory-mb")?);
+                i += 2;
+            }
+            other if other.starts_with("--max-memory-mb=") => {
+                max_memory_mb = Some(parse_positive_u64(
+                    other.trim_start_matches("--max-memory-mb="),
+                    "--max-memory-mb",
+                )?);
                 i += 1;
             }
             "--log" if i + 1 < args.len() => {
@@ -1041,32 +1112,66 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
         p
     };
 
-    // Execute caller-supplied verification command inside the isolated sandbox directory.
-    let output = Command::new(&cmd_vec[0])
-        .args(&cmd_vec[1..])
-        .current_dir(&run_dir)
-        .output()
-        .map_err(|e| CliError::Msg(format!("failed to execute `{}`: {e}", cmd_vec[0])))?;
+    let mut extra_rw_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(ref sc) = saved_share_cache {
+        for rel in &sc.shared_cache_paths {
+            let link_path = run_dir.join(rel);
+            if let Ok(target) = fs::canonicalize(&link_path) {
+                extra_rw_dirs.push(target);
+            }
+        }
+    }
+    let mut extra_ro_dirs: Vec<PathBuf> = Vec::new();
+    for rel in &combined_overlays {
+        let link_path = run_dir.join(rel);
+        if let Ok(target) = fs::canonicalize(&link_path) {
+            extra_ro_dirs.push(target);
+        }
+    }
+    let cmd_candidate = Path::new(&cmd_vec[0]);
+    if (cmd_candidate.is_absolute() || cmd_vec[0].contains('/'))
+        && let Ok(canon_cmd) = fs::canonicalize(cmd_candidate)
+        && !canon_cmd.starts_with(fs::canonicalize(&run_dir).unwrap_or_else(|_| run_dir.clone()))
+    {
+        extra_ro_dirs.push(canon_cmd);
+    }
+
+    let confinement_opts = ConfinementOptions {
+        mode: confinement_mode,
+        allow_network,
+        pass_env,
+        timeout_secs,
+        max_memory_mb,
+        sandbox_id: id.to_string(),
+        run_dir: run_dir.clone(),
+        common_dir: kstore.common_dir().to_path_buf(),
+        git_dir: repo.git_dir().to_path_buf(),
+        extra_rw_dirs,
+        extra_ro_dirs,
+    };
+
+    // Execute caller-supplied verification command inside the confined sandbox directory.
+    let exec_res = execute_confined(&cmd_vec, &confinement_opts)?;
     drop(eval_overlay_guard);
     drop(temp_guard);
 
-    let exit_code = output.status.code().unwrap_or(1);
-    let mut combined = output.stdout.clone();
-    combined.extend_from_slice(&output.stderr);
+    let exit_code = exec_res.exit_code;
+    let mut combined = exec_res.stdout.clone();
+    combined.extend_from_slice(&exec_res.stderr);
     let stdout_digest = sha256_hex(&combined);
 
     let mut formatted_log = Vec::with_capacity(combined.len().min(MAX_ATTESTATION_LOG_BYTES + 64));
-    if output.stderr.is_empty() {
-        formatted_log.extend_from_slice(&output.stdout);
-    } else if output.stdout.is_empty() {
-        formatted_log.extend_from_slice(&output.stderr);
+    if exec_res.stderr.is_empty() {
+        formatted_log.extend_from_slice(&exec_res.stdout);
+    } else if exec_res.stdout.is_empty() {
+        formatted_log.extend_from_slice(&exec_res.stderr);
     } else {
-        formatted_log.extend_from_slice(&output.stdout);
+        formatted_log.extend_from_slice(&exec_res.stdout);
         if !formatted_log.ends_with(b"\n") {
             formatted_log.push(b'\n');
         }
         formatted_log.extend_from_slice(b"--- stderr ---\n");
-        formatted_log.extend_from_slice(&output.stderr);
+        formatted_log.extend_from_slice(&exec_res.stderr);
     }
 
     // `list_attestations` returns newest-first; pick the first match to build a linear chain.
@@ -1078,7 +1183,7 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
                 .map(|a| a.attest_oid)
         });
 
-    let (att, saved_log_path, log_truncated) = record_attestation_with_log(
+    let (att, saved_log_path, log_truncated) = record_attestation_with_log_and_confinement(
         kstore.common_dir(),
         AttestationSpec {
             change_uid: change_uid.clone(),
@@ -1092,6 +1197,7 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
             prev_attest_oid: prev,
         },
         Some(&formatted_log),
+        Some(exec_res.confinement.clone()),
     )
     .map_err(|e| CliError::Msg(e.to_string()))?;
 
@@ -1110,8 +1216,8 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
         .unwrap_or(0);
 
     let stream_cap = MAX_ATTESTATION_LOG_BYTES / 2;
-    let (stdout_str, out_trunc) = format_bounded_output_bytes(&output.stdout, stream_cap);
-    let (stderr_str, err_trunc) = format_bounded_output_bytes(&output.stderr, stream_cap);
+    let (stdout_str, out_trunc) = format_bounded_output_bytes(&exec_res.stdout, stream_cap);
+    let (stderr_str, err_trunc) = format_bounded_output_bytes(&exec_res.stderr, stream_cap);
     let output_truncated = log_truncated || out_trunc || err_trunc;
     let log_path_str = saved_log_path
         .as_ref()
@@ -1124,6 +1230,8 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
                 "ok": exit_code == 0,
                 "sandbox_id": id,
                 "attestation": att,
+                "confinement": exec_res.confinement,
+                "timed_out": exec_res.timed_out,
                 "chain_length": chain_len,
                 "log_path": log_path_str,
                 "stdout": stdout_str,
@@ -1134,11 +1242,17 @@ fn cmd_sandbox_eval(args: &[String]) -> CliResult<()> {
         );
     } else {
         println!(
-            "Sandbox `{id}` eval {}: attest={} chain={} policy={} log={}",
+            "Sandbox `{id}` eval {}: attest={} chain={} policy={} conf={}({}) log={}",
             if exit_code == 0 { "PASS" } else { "FAIL" },
             &att.attest_oid[..12],
             chain_len,
             att.policy_id,
+            exec_res.confinement.backend,
+            if exec_res.confinement.enforced {
+                "enforced"
+            } else {
+                "unconfined"
+            },
             log_path_str.as_deref().unwrap_or("<none>")
         );
     }
