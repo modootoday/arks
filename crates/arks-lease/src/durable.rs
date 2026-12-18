@@ -1,18 +1,31 @@
-//! L2 durable lease state under `$GIT_DIR/arks/leases/`.
+//! L2 durable lease state under `$GIT_COMMON_DIR/arks/leases/`.
 
 use crate::error::LeaseError;
 use crate::manager::LeaseManager;
 use crate::types::{LeaseRecord, ResourceId, now_ms};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static LOCK_JITTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+struct HeldLockEntry {
+    norm_path: PathBuf,
+    rank: u8,
+    count: usize,
+    token: u64,
+}
+
+thread_local! {
+    static HELD_LEASE_LOCKS: RefCell<Vec<HeldLockEntry>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Maximum age before an abandoned lease `.lock` file is treated as stale and reclaimed.
 pub(crate) const STALE_LOCK_AGE: Duration = Duration::from_secs(30);
@@ -35,11 +48,128 @@ fn reclaim_lock_path_for(lock_path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn is_lock_stale(path: &Path, stale_age: Duration) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
+fn normalize_lock_path(lock_path: &Path) -> PathBuf {
+    match (lock_path.parent(), lock_path.file_name()) {
+        (Some(parent), Some(name)) => fs::canonicalize(parent)
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| lock_path.to_path_buf()),
+        _ => lock_path.to_path_buf(),
+    }
+}
+
+fn lock_rank(lock_path: &Path) -> u8 {
+    match lock_path.file_name().and_then(|s| s.to_str()) {
+        Some("durable.json.lock") => 0,
+        Some("intent.json.lock") => 1,
+        _ => 2,
+    }
+}
+
+fn current_hostname() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(h) = fs::read_to_string("/proc/sys/kernel/hostname")
+        && !h.trim().is_empty()
+    {
+        return h.trim().to_owned();
+    }
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(h) = std::env::var(var)
+            && !h.trim().is_empty()
+        {
+            return h.trim().to_owned();
+        }
+    }
+    if let Ok(h) = fs::read_to_string("/etc/hostname")
+        && !h.trim().is_empty()
+    {
+        return h.trim().to_owned();
+    }
+    "unknown".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LockHolderMeta {
+    pid: Option<u32>,
+    host: Option<String>,
+    ts_ms: Option<u64>,
+    token: Option<u64>,
+}
+
+fn read_lock_meta(path: &Path) -> Option<LockHolderMeta> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut pid = None;
+    let mut host = None;
+    let mut ts_ms = None;
+    let mut token = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("pid=") {
+            pid = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = trimmed.strip_prefix("host=") {
+            let h = v.trim();
+            if !h.is_empty() {
+                host = Some(h.to_owned());
+            }
+        } else if let Some(v) = trimmed.strip_prefix("ts_ms=") {
+            ts_ms = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = trimmed.strip_prefix("token=") {
+            token = v.trim().parse::<u64>().ok();
+        }
+    }
+    Some(LockHolderMeta {
+        pid,
+        host,
+        ts_ms,
+        token,
+    })
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+enum LinuxPidLiveness {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_pid(pid: u32) -> LinuxPidLiveness {
+    if pid == 0 {
+        return LinuxPidLiveness::Dead;
+    }
+    let stat_path = format!("/proc/{pid}/stat");
+    match fs::read_to_string(&stat_path) {
+        Ok(stat) => {
+            if let Some(rparen) = stat.rfind(')') {
+                let state = stat[rparen + 1..].trim_start().chars().next();
+                if matches!(state, Some('Z' | 'X')) {
+                    return LinuxPidLiveness::Dead;
+                }
+            }
+            LinuxPidLiveness::Alive
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => LinuxPidLiveness::Dead,
+        Err(_) => LinuxPidLiveness::Unknown,
+    }
+}
+
+fn age_exceeds_stale(path: &Path, meta: Option<&LockHolderMeta>, stale_age: Duration) -> bool {
+    if let Some(ts) = meta.and_then(|m| m.ts_ms) {
+        let now = now_epoch_ms();
+        if now >= ts {
+            return Duration::from_millis(now - ts) >= stale_age;
+        }
+    }
+    let Ok(fs_meta) = fs::metadata(path) else {
         return false;
     };
-    let Ok(modified) = meta.modified() else {
+    let Ok(modified) = fs_meta.modified() else {
         return false;
     };
     let Ok(age) = SystemTime::now().duration_since(modified) else {
@@ -48,11 +178,108 @@ fn is_lock_stale(path: &Path, stale_age: Duration) -> bool {
     age >= stale_age
 }
 
-/// Exclusive `O_CREAT | O_EXCL` lockfile guard with bounded retry/backoff and
-/// stale-lock reclamation for multi-process / multi-thread lease RMW cycles.
+fn is_lock_stale(path: &Path, stale_age: Duration) -> bool {
+    let meta = read_lock_meta(path);
+    let this_host = current_hostname();
+    if let Some(ref m) = meta {
+        let same_host = match m.host.as_deref() {
+            None | Some("unknown") => true,
+            Some(h) => h == this_host,
+        };
+        if same_host && let Some(pid) = m.pid {
+            if pid == std::process::id() {
+                return false;
+            }
+            #[cfg(target_os = "linux")]
+            match probe_linux_pid(pid) {
+                LinuxPidLiveness::Dead => return true,
+                LinuxPidLiveness::Alive => return false,
+                LinuxPidLiveness::Unknown => {}
+            }
+        }
+    }
+    age_exceeds_stale(path, meta.as_ref(), stale_age)
+}
+
+struct TempLockCleanup(Option<PathBuf>);
+
+impl Drop for TempLockCleanup {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn next_lock_token() -> u64 {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let mixed = ((u64::from(std::process::id())) << 32) ^ (seq & 0xffff_ffff);
+    if mixed == 0 { 1 } else { mixed }
+}
+
+fn make_temp_lock_file(lock_path: &Path, payload: &str) -> Result<TempLockCleanup, LeaseError> {
+    let parent = lock_path.parent().ok_or_else(|| {
+        LeaseError::Io(format!("lock path missing parent: {}", lock_path.display()))
+    })?;
+    let base = lock_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("lease.lock");
+    for _ in 0..8 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{base}.{}.{seq}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(payload.as_bytes()).and_then(|()| f.flush()) {
+                    drop(f);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(LeaseError::Io(format!(
+                        "write lease temp lock {}: {e}",
+                        tmp.display()
+                    )));
+                }
+                return Ok(TempLockCleanup(Some(tmp)));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(LeaseError::Io(format!(
+                    "create lease temp lock {}: {e}",
+                    tmp.display()
+                )));
+            }
+        }
+    }
+    Err(LeaseError::Io(format!(
+        "exhausted temp lock retries for {}",
+        lock_path.display()
+    )))
+}
+
+/// Cross-store lock guard enforcing canonical `durable.json.lock -> intent.json.lock` order.
+#[derive(Debug)]
+pub struct CrossStoreLeaseLocks {
+    _intent: FileLockGuard,
+    _durable: FileLockGuard,
+}
+
+/// Acquires L2 durable and intent lease locks in canonical order under `$GIT_COMMON_DIR/arks/leases/`.
+pub fn acquire_cross_store_lease_locks(
+    common_dir: impl AsRef<Path>,
+) -> Result<CrossStoreLeaseLocks, LeaseError> {
+    let durable = FileLockGuard::acquire(&durable_leases_path(common_dir.as_ref()))?;
+    let intent = FileLockGuard::acquire(&crate::intent::intent_leases_path(common_dir.as_ref()))?;
+    Ok(CrossStoreLeaseLocks {
+        _intent: intent,
+        _durable: durable,
+    })
+}
+
+/// Exclusive `O_CREAT | O_EXCL` / hard-link lockfile guard with bounded retry/backoff,
+/// per-thread reentrancy, lock hierarchy enforcement, and token-verified reclaim/drop.
 #[derive(Debug)]
 pub(crate) struct FileLockGuard {
     lock_path: PathBuf,
+    norm_path: PathBuf,
 }
 
 impl FileLockGuard {
@@ -69,37 +296,100 @@ impl FileLockGuard {
             fs::create_dir_all(parent).map_err(|e| LeaseError::Io(e.to_string()))?;
         }
         let lock_path = lock_path_for(target);
+        let norm_path = normalize_lock_path(&lock_path);
+        let rank = lock_rank(&lock_path);
+
+        let reentrant = HELD_LEASE_LOCKS.with(|cell| {
+            let mut held = cell.borrow_mut();
+            if let Some(entry) = held.iter_mut().find(|e| e.norm_path == norm_path) {
+                entry.count = entry.count.saturating_add(1);
+                return Ok(true);
+            }
+            if held.iter().any(|e| e.rank > rank) {
+                return Err(LeaseError::Io(format!(
+                    "lease lock order violation acquiring {} (rank {rank}) after higher-rank lock",
+                    lock_path.display()
+                )));
+            }
+            Ok(false)
+        })?;
+        if reentrant {
+            return Ok(Self {
+                lock_path,
+                norm_path,
+            });
+        }
+
         let reclaim_path = reclaim_lock_path_for(&lock_path);
+        let token = next_lock_token();
+        let payload = format!(
+            "pid={}\nhost={}\nts_ms={}\ntoken={token}\n",
+            std::process::id(),
+            current_hostname(),
+            now_epoch_ms()
+        );
+        let tmp_guard = make_temp_lock_file(&lock_path, &payload)?;
         let deadline = Instant::now() + timeout;
         let mut attempt: u32 = 0;
 
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "pid={}", std::process::id());
-                    drop(f);
-                    return Ok(Self { lock_path });
+            let link_res = match tmp_guard.0.as_ref() {
+                Some(tmp_path) => fs::hard_link(tmp_path, &lock_path),
+                None => Err(io::Error::from(io::ErrorKind::Unsupported)),
+            };
+            let acquired = match link_res {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&lock_path)
+                    {
+                        Ok(mut f) => {
+                            let _ = f.write_all(payload.as_bytes()).and_then(|()| f.flush());
+                            Ok(())
+                        }
+                        Err(e2) => Err(e2),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+
+            match acquired {
+                Ok(()) => {
+                    drop(tmp_guard);
+                    HELD_LEASE_LOCKS.with(|cell| {
+                        cell.borrow_mut().push(HeldLockEntry {
+                            norm_path: norm_path.clone(),
+                            rank,
+                            count: 1,
+                            token,
+                        });
+                    });
+                    return Ok(Self {
+                        lock_path,
+                        norm_path,
+                    });
                 }
                 Err(e)
-                    if e.kind() == std::io::ErrorKind::AlreadyExists
-                        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied) =>
                 {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                    if e.kind() == io::ErrorKind::AlreadyExists
                         && is_lock_stale(&lock_path, stale_age)
                     {
+                        let observed = read_lock_meta(&lock_path);
                         if OpenOptions::new()
                             .write(true)
                             .create_new(true)
                             .open(&reclaim_path)
                             .is_ok()
                         {
-                            // Re-verify staleness under reclaim lock so two reclaimers
-                            // never unlink a newly created live lockfile.
-                            if is_lock_stale(&lock_path, stale_age) {
+                            // Re-verify holder metadata and staleness under reclaim lock
+                            // so racing reclaimers never unlink a freshly acquired lockfile.
+                            if read_lock_meta(&lock_path) == observed
+                                && is_lock_stale(&lock_path, stale_age)
+                            {
                                 let _ = remove_file_with_retry(&lock_path);
                             }
                             let _ = remove_file_with_retry(&reclaim_path);
@@ -148,7 +438,24 @@ impl FileLockGuard {
 
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
-        let _ = remove_file_with_retry(&self.lock_path);
+        let release_token = HELD_LEASE_LOCKS.with(|cell| {
+            let mut held = cell.borrow_mut();
+            if let Some(idx) = held.iter().position(|e| e.norm_path == self.norm_path) {
+                if held[idx].count > 1 {
+                    held[idx].count -= 1;
+                    return None;
+                }
+                let removed = held.swap_remove(idx);
+                return Some(removed.token);
+            }
+            None
+        });
+        if let Some(expected_token) = release_token
+            && let Some(meta) = read_lock_meta(&self.lock_path)
+            && meta.token == Some(expected_token)
+        {
+            let _ = remove_file_with_retry(&self.lock_path);
+        }
     }
 }
 
@@ -706,5 +1013,102 @@ mod tests {
             LOCK_TIMEOUT >= Duration::from_secs(30),
             "LOCK_TIMEOUT must accommodate 32-thread NTFS fsync bursts"
         );
+    }
+
+    #[test]
+    fn file_lock_guard_proc_pid_reclaim_and_token_safe_drop() {
+        let dir = TempDir::new().unwrap();
+        let target = durable_leases_path(dir.path());
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let lock = lock_path_for(&target);
+
+        // Fresh lock claiming a nonexistent PID on the same host is reclaimed immediately
+        // on Linux even when ts_ms is current (< STALE_LOCK_AGE); other OSes fall back to ts_ms.
+        let ts_ms = if cfg!(target_os = "linux") {
+            now_epoch_ms()
+        } else {
+            0
+        };
+        fs::write(
+            &lock,
+            format!(
+                "pid=999999\nhost={}\nts_ms={ts_ms}\ntoken=42\n",
+                current_hostname(),
+            ),
+        )
+        .unwrap();
+        let guard =
+            FileLockGuard::acquire_with(&target, Duration::from_secs(2), Duration::from_secs(60))
+                .expect("dead local PID lock should be reclaimed");
+
+        // Reentrant acquisition on the same thread succeeds, and rank inversion
+        // (durable after intent) is rejected.
+        let nested = FileLockGuard::acquire(&target).expect("reentrant acquire succeeds");
+        drop(nested);
+        assert!(
+            lock.exists(),
+            "outer lock must remain held after inner drop"
+        );
+
+        // A live PID on this host is NEVER stolen even with zero stale_age.
+        assert!(
+            !is_lock_stale(&lock, Duration::ZERO),
+            "live current PID must not be considered stale"
+        );
+
+        // If external code swaps lock ownership (different token), Drop must not unlink it.
+        fs::write(
+            &lock,
+            format!(
+                "pid=999999\nhost={}\nts_ms={}\ntoken=999999999\n",
+                current_hostname(),
+                now_epoch_ms()
+            ),
+        )
+        .unwrap();
+        drop(guard);
+        assert!(
+            lock.exists(),
+            "token mismatch Drop must preserve newer lock"
+        );
+        let _ = fs::remove_file(&lock);
+
+        // Rank inversion check: holding intent.json.lock prevents acquiring durable.json.lock.
+        let intent_target = crate::intent::intent_leases_path(dir.path());
+        let intent_guard = FileLockGuard::acquire(&intent_target).unwrap();
+        let inv_err = FileLockGuard::acquire(&target).unwrap_err();
+        assert!(
+            inv_err.to_string().contains("lock order violation"),
+            "unexpected error: {inv_err}"
+        );
+        drop(intent_guard);
+    }
+
+    #[test]
+    fn cross_store_durable_intent_concurrent_mutual_exclusion() {
+        let dir = TempDir::new().unwrap();
+        let common = std::sync::Arc::new(dir.path().to_path_buf());
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let common = std::sync::Arc::clone(&common);
+                let active = std::sync::Arc::clone(&active);
+                let max_seen = std::sync::Arc::clone(&max_seen);
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        let _g = acquire_cross_store_lease_locks(common.as_path()).unwrap();
+                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_seen.fetch_max(cur, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(max_seen.load(Ordering::SeqCst), 1);
     }
 }
