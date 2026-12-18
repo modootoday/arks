@@ -10,15 +10,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Default bounded wait for loose ref `.lock` contention (matches stock Git
-/// `core.filesRefLockTimeout` default of 100 ms).
+/// Default bounded wait for loose ref `.lock` contention (100 ms on Unix per stock
+/// Git `core.filesRefLockTimeout`; relaxed on Windows to accommodate ~15.6 ms timer ticks).
 /// Cite: <https://git-scm.com/docs/git-config#Documentation/git-config.txt-corefilesRefLockTimeout>
-const LOOSE_LOCK_TIMEOUT: Duration = Duration::from_millis(100);
+const LOOSE_LOCK_TIMEOUT: Duration = if cfg!(windows) {
+    Duration::from_millis(1000)
+} else {
+    Duration::from_millis(100)
+};
 
 /// Default bounded wait for `packed-refs.lock` contention (bounded subset of
 /// stock Git `core.packedRefsTimeout`).
 /// Cite: <https://git-scm.com/docs/git-config#Documentation/git-config.txt-corepackedRefsTimeout>
-const PACKED_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+const PACKED_LOCK_TIMEOUT: Duration = if cfg!(windows) {
+    Duration::from_millis(1500)
+} else {
+    Duration::from_millis(500)
+};
 
 /// Default age after which non-Linux, foreign-host, or PID-less stale locks may be reclaimed.
 pub(crate) const STALE_LOCK_AGE: Duration = Duration::from_secs(30);
@@ -223,8 +231,20 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn try_create_lock_populated(lock_path: &Path, token: u64) -> std::io::Result<()> {
-    let payload = format_lock_payload(token);
+struct TempRefLockCleanup(Option<PathBuf>);
+
+impl Drop for TempRefLockCleanup {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = remove_file_with_retry(&p);
+        }
+    }
+}
+
+fn create_temp_lock_populated(
+    lock_path: &Path,
+    payload: &str,
+) -> std::io::Result<TempRefLockCleanup> {
     let tmp = hidden_temp_lock_path(lock_path, "tmp");
     let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     if let Err(e) = f.write_all(payload.as_bytes()).and_then(|()| f.flush()) {
@@ -232,11 +252,11 @@ fn try_create_lock_populated(lock_path: &Path, token: u64) -> std::io::Result<()
         let _ = remove_file_with_retry(&tmp);
         return Err(e);
     }
-    drop(f);
+    Ok(TempRefLockCleanup(Some(tmp)))
+}
 
-    let link_res = std::fs::hard_link(&tmp, lock_path);
-    let _ = remove_file_with_retry(&tmp);
-    match link_res {
+fn link_temp_lock(tmp_path: &Path, lock_path: &Path, payload: &str) -> std::io::Result<()> {
+    match std::fs::hard_link(tmp_path, lock_path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::Unsupported => {
             let mut f = OpenOptions::new()
@@ -251,12 +271,19 @@ fn try_create_lock_populated(lock_path: &Path, token: u64) -> std::io::Result<()
     }
 }
 
+fn try_create_lock_populated(lock_path: &Path, token: u64) -> std::io::Result<()> {
+    let payload = format_lock_payload(token);
+    let tmp_guard = create_temp_lock_populated(lock_path, &payload)?;
+    let tmp_path = tmp_guard.0.as_ref().expect("temp lock path present");
+    link_temp_lock(tmp_path, lock_path, &payload)
+}
+
 fn is_contended_io_err(e: &std::io::Error) -> bool {
     e.kind() == ErrorKind::AlreadyExists
         || (cfg!(windows) && e.kind() == ErrorKind::PermissionDenied)
 }
 
-fn reclaim_stale_lock(ref_path: &Path, lock_path: &Path, stale_age: Duration) {
+fn reclaim_stale_lock(ref_path: &Path, lock_path: &Path, stale_age: Duration) -> bool {
     let reclaim_path = reclaim_lock_path(ref_path);
     let reclaim_token = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
     match try_create_lock_populated(&reclaim_path, reclaim_token) {
@@ -268,16 +295,18 @@ fn reclaim_stale_lock(ref_path: &Path, lock_path: &Path, stale_age: Duration) {
                     let _ = remove_file_with_retry(&dead_reclaim);
                 }
             }
-            return;
+            return false;
         }
-        Err(_) => return,
+        Err(_) => return false,
     }
 
+    let mut reclaimed = false;
     if is_lock_stale(lock_path, stale_age) {
         let dead = hidden_temp_lock_path(lock_path, "dead");
         if rename_with_retry(lock_path, &dead).is_ok() {
             if is_lock_stale(&dead, stale_age) {
                 let _ = remove_file_with_retry(&dead);
+                reclaimed = true;
             } else {
                 // Only put it back if somehow observed live right before unlink and lock slot still empty.
                 let _ = std::fs::hard_link(&dead, lock_path);
@@ -291,6 +320,7 @@ fn reclaim_stale_lock(ref_path: &Path, lock_path: &Path, stale_age: Duration) {
     {
         let _ = remove_file_with_retry(&reclaim_path);
     }
+    reclaimed
 }
 
 /// Exclusive RAII lockfile (`<ref_path>.lock`) populated via atomic hard-link
@@ -367,13 +397,18 @@ impl RefLock {
             std::fs::create_dir_all(parent).map_err(|e| RefsError::Io(e.to_string()))?;
         }
         let lock = lock_path(ref_path);
+        let token = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let payload = format_lock_payload(token);
+        let tmp_guard = create_temp_lock_populated(&lock, &payload)
+            .map_err(|e| RefsError::Io(e.to_string()))?;
         let deadline = Instant::now() + timeout;
         let mut attempt: u32 = 0;
 
         loop {
-            let token = LOCK_SEQ.fetch_add(1, Ordering::Relaxed);
-            match try_create_lock_populated(&lock, token) {
+            let tmp_path = tmp_guard.0.as_ref().expect("temp lock path present");
+            match link_temp_lock(tmp_path, &lock, &payload) {
                 Ok(()) => {
+                    drop(tmp_guard);
                     return Ok(Self {
                         ref_path: ref_path.to_path_buf(),
                         lock_path: lock,
@@ -382,9 +417,14 @@ impl RefLock {
                     });
                 }
                 Err(e) if is_contended_io_err(&e) => {
-                    if is_lock_stale(&lock, stale_age) {
-                        reclaim_stale_lock(ref_path, &lock, stale_age);
-                        continue;
+                    if attempt.trailing_zeros() >= 2
+                        && is_lock_stale(&lock, stale_age)
+                        && reclaim_stale_lock(ref_path, &lock, stale_age)
+                    {
+                        attempt = attempt.saturating_add(1);
+                        if Instant::now() < deadline {
+                            continue;
+                        }
                     }
                     let now = Instant::now();
                     if now >= deadline {
