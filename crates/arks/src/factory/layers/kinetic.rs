@@ -55,6 +55,16 @@ const KINETIC_DISABLE_FLAGS: &[FlagSpec] = &[
         "Remove .git/arks/kinetic/ sidecar directory",
     ),
     fl_bool(
+        "--abandon-drafts",
+        None,
+        "Abandon integrated draft commits after landing",
+    ),
+    fl_bool(
+        "--gitlink-ff",
+        None,
+        "Fast-forward linear submodule gitlink advances using submodule commit ancestry",
+    ),
+    fl_bool(
         "--allow-conflicts",
         None,
         "Allow disabling with unresolved conflicts",
@@ -616,6 +626,17 @@ const SANDBOX_FORK_FLAGS: &[FlagSpec] = &[
         "paths",
         "Comma-separated ignored dependency paths symlinked from the main worktree",
     ),
+    fl_bool(
+        "--recurse-submodules",
+        None,
+        "Populate initialized submodules inside `--cow` sandbox (shorthand for --submodules=init)",
+    ),
+    fl_val(
+        "--submodules",
+        None,
+        "mode",
+        "Submodule population mode for `--cow` sandboxes: `none`, `init`, or `share`",
+    ),
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 
@@ -645,6 +666,35 @@ const SANDBOX_EVAL_FLAGS: &[FlagSpec] = &[
         None,
         "paths",
         "Comma-separated ignored dependency paths symlinked from the main worktree",
+    ),
+    fl_val(
+        "--confinement",
+        None,
+        "mode",
+        "OS confinement posture (`auto`, `strict`, or `none`)",
+    ),
+    fl_bool(
+        "--allow-network",
+        None,
+        "Allow outbound network access inside confined sandbox",
+    ),
+    fl_val(
+        "--pass-env",
+        None,
+        "name",
+        "Allowlist sensitive environment variable name to pass through",
+    ),
+    fl_val(
+        "--timeout-secs",
+        None,
+        "secs",
+        "Wall-clock timeout in seconds before killing sandbox process group",
+    ),
+    fl_val(
+        "--max-memory-mb",
+        None,
+        "mb",
+        "Optional virtual memory cap in MiB on Unix hosts",
     ),
     fl_val(
         "--log",
@@ -746,6 +796,16 @@ const SWARM_INTEGRATE_FLAGS: &[FlagSpec] = &[
         "--delete-lane",
         None,
         "Delete clean source virtual lanes whose commits were integrated",
+    ),
+    fl_bool(
+        "--abandon-drafts",
+        None,
+        "Abandon integrated draft commits after landing",
+    ),
+    fl_bool(
+        "--gitlink-ff",
+        None,
+        "Fast-forward linear submodule gitlink advances using submodule commit ancestry",
     ),
     fl_bool(
         "--allow-conflicts",

@@ -58,9 +58,10 @@ pub use attest::{
 };
 pub use bookmark::*;
 pub use conflict::{
-    AlgebraicMergeOutcome, ConflictExpr, ConflictManifest, DetectedRename, EntryTerm, PathConflict,
-    SameChangePolicy, TextMergeResult, find_all_lcas, merge_commits_with_lcas,
-    merge_text_algebraic, merge_text_three_way, merge_trees_algebraic, similarity_percent,
+    AlgebraicMergeOutcome, ConflictExpr, ConflictManifest, DetectedRename, EntryTerm,
+    GitlinkAncestorFn, GitlinkMergePolicy, PathConflict, SameChangePolicy, TextMergeResult,
+    find_all_lcas, merge_commits_with_lcas, merge_text_algebraic, merge_text_three_way,
+    merge_trees_algebraic, merge_trees_algebraic_with_gitlink_policy, similarity_percent,
 };
 pub use cow_ws::{
     ShareCacheConfig, SparseProfile, WorkspaceOverlayMetadata, WorkspaceRecord,
@@ -118,7 +119,8 @@ pub use notes_history::{
 pub use resolvers::{ResolverKind, ResolverRegistry, ResolverRule, glob_match};
 pub use snapshot::{
     DEFAULT_MAX_AUTO_TRACK_BYTES, OversizedFile, SecretFinding, SecretGuardMode, SnapshotPolicy,
-    SnapshotReport, detect_secret, is_path_gitignored, snapshot_working_copy,
+    SnapshotReport, detect_secret, is_path_gitignored, is_submodule_commit_ancestor,
+    resolve_submodule_gitdir, resolve_submodule_head, snapshot_working_copy,
     write_incremental_tree,
 };
 pub use store::{
