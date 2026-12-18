@@ -1304,7 +1304,7 @@ Please commit your changes or stash them before you promote.",
         if is_checked_out {
             colocated::sync_colocated_head_and_index(&mut repo, &commit_oid, Some(&full_ref))?;
         } else {
-            repo.refs_mut().update(&full_ref, &commit_oid, None)?;
+            colocated::cas_update_ref(&mut repo, &full_ref, &commit_oid)?;
             colocated::sync_colocated_head_and_index(&mut repo, &commit_oid, None)?;
         }
         view.refs

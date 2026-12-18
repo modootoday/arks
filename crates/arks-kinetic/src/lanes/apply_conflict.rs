@@ -499,7 +499,7 @@ pub fn finish_apply_conflict(
         None,
     );
     let lane_ref = crate::lanes::lane_ref_name(lane_name);
-    repo.refs_mut().update(&lane_ref, &new_commit_oid, None)?;
+    crate::lanes::cas_update_ref(repo, &lane_ref, &new_commit_oid)?;
     view.refs.insert(
         lane_ref,
         crate::journal::RefState::Resolved(new_commit_oid.to_hex()),
@@ -511,7 +511,7 @@ pub fn finish_apply_conflict(
         } else {
             format!("refs/heads/{bm}")
         };
-        repo.refs_mut().update(&ref_name, &new_commit_oid, None)?;
+        crate::lanes::cas_update_ref(repo, &ref_name, &new_commit_oid)?;
         view.refs.insert(
             ref_name,
             crate::journal::RefState::Resolved(new_commit_oid.to_hex()),

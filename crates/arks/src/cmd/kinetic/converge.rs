@@ -48,6 +48,32 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
             .ok_or_else(|| CliError::Msg(format!("no divergent change matching `{prefix}`")))?
     } else if let Some(first) = divergent.into_iter().next() {
         first
+    } else if heads.len() > 1 {
+        let actor = default_actor();
+        let (op, _) = kstore
+            .journal()
+            .converge_heads(&actor, &ws_id)
+            .map_err(|e| CliError::Msg(e.to_string()))?
+            .ok_or_else(|| CliError::Msg("expected multiple journal heads to converge".into()))?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "converged": true,
+                    "journal_heads_converged": heads.len(),
+                    "op_id": op.op_id
+                }))
+                .map_err(|e| CliError::Msg(e.to_string()))?
+            );
+        } else {
+            println!(
+                "Converged {} journal head(s) -> op {}",
+                heads.len(),
+                &op.op_id[..12.min(op.op_id.len())]
+            );
+        }
+        return Ok(());
     } else {
         if json_out {
             println!(

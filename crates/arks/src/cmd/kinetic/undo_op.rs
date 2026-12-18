@@ -322,7 +322,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         };
         let p = kstore
             .journal()
-            .preview_undo(steps)
+            .preview_undo_strict(steps)
             .map_err(|e| CliError::Msg(e.to_string()))?;
         if json_out {
             println!(
@@ -365,7 +365,7 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
         None => {
             kstore
                 .journal()
-                .preview_undo(steps)
+                .preview_undo_strict(steps)
                 .map_err(|e| CliError::Msg(e.to_string()))?
                 .target_op_id
         }
@@ -1114,7 +1114,7 @@ fn sync_git_refs_and_worktree(
         }
         if let arks_kinetic::RefState::Resolved(hex) = state {
             let oid = Oid::from_hex(hex)?;
-            repo.refs_mut().update(ref_name, &oid, None)?;
+            colocated::cas_update_ref(repo, ref_name, &oid)?;
         }
     }
 
@@ -1135,18 +1135,18 @@ fn sync_git_refs_and_worktree(
     if let Some(ref head_ref) = target_view.head_ref {
         let branch_oid = repo.refs().resolve(head_ref).ok();
         if branch_oid.is_some() && (new_wc.is_none() || branch_oid == new_wc) {
-            repo.refs_mut().set_symbolic("HEAD", head_ref)?;
+            colocated::cas_set_symbolic_ref(repo, "HEAD", head_ref)?;
         } else if let Some(wc) = new_wc {
-            repo.refs_mut().update("HEAD", &wc, None)?;
+            colocated::cas_update_ref(repo, "HEAD", &wc)?;
         } else if let Some(ref h_hex) = target_view.head_oid {
             let h_oid = Oid::from_hex(h_hex)?;
-            repo.refs_mut().update("HEAD", &h_oid, None)?;
+            colocated::cas_update_ref(repo, "HEAD", &h_oid)?;
         }
     } else if let Some(wc) = new_wc {
-        repo.refs_mut().update("HEAD", &wc, None)?;
+        colocated::cas_update_ref(repo, "HEAD", &wc)?;
     } else if let Some(ref h_hex) = target_view.head_oid {
         let h_oid = Oid::from_hex(h_hex)?;
-        repo.refs_mut().update("HEAD", &h_oid, None)?;
+        colocated::cas_update_ref(repo, "HEAD", &h_oid)?;
     }
 
     let mat_oid = new_wc.or_else(|| repo.head_oid().ok());
