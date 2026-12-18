@@ -105,9 +105,29 @@ pub fn active_lock_slugs() -> Vec<String> {
     })
 }
 
-/// Fail fast if `active_csv` (from `ARKS_ACTIVE_LOCKS`) already holds `scope` or `repo`.
+fn rank_from_slug(slug: &str) -> Option<u8> {
+    if slug == "repo" {
+        Some(0)
+    } else if slug.starts_with("ref-") {
+        Some(1)
+    } else if slug.starts_with("wt-") {
+        Some(2)
+    } else if slug.starts_with("ws-") {
+        Some(3)
+    } else if slug == "bookmarks" {
+        Some(4)
+    } else if slug.starts_with("lane-") {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+/// Fail fast if `active_csv` (from `ARKS_ACTIVE_LOCKS`) already holds `scope`, `repo`,
+/// or a higher `(rank, slug)` lock in the global hierarchy.
 pub fn check_active_locks_env(active_csv: &str, scope: &LaneLockScope) -> Result<(), KineticError> {
     let target_slug = scope.slug();
+    let target_rank = scope.rank();
     for raw in active_csv.split(',') {
         let token = raw.trim();
         if token.is_empty() {
@@ -119,15 +139,28 @@ pub fn check_active_locks_env(active_csv: &str, scope: &LaneLockScope) -> Result
                 scope.label()
             )));
         }
+        if let Some(active_rank) = rank_from_slug(token)
+            && (active_rank > target_rank
+                || (active_rank == target_rank && token > target_slug.as_str()))
+        {
+            return Err(KineticError::InvalidOp(format!(
+                "cross-process lock order inversion via `ARKS_ACTIVE_LOCKS`: cannot acquire `{}` while ancestor holds `{token}`",
+                scope.label()
+            )));
+        }
     }
     Ok(())
 }
 
 fn validate_non_reentrant_lock_order(scope: &LaneLockScope) -> Result<(), KineticError> {
     let target_rank = scope.rank();
+    let target_slug = scope.slug();
     HELD_LANE_LOCKS.with(|map| {
         let m = map.borrow();
-        if let Some(higher) = m.values().find(|entry| entry.rank > target_rank) {
+        if let Some(higher) = m.values().find(|entry| {
+            entry.rank > target_rank
+                || (entry.rank == target_rank && entry.slug.as_str() > target_slug.as_str())
+        }) {
             return Err(KineticError::InvalidOp(format!(
                 "lock order inversion: cannot acquire `{}` while holding `{}`",
                 scope.label(),
@@ -913,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn check_active_locks_env_fails_fast_on_matching_or_repo_slug() {
+    fn check_active_locks_env_enforces_reentrancy_and_cross_process_lock_order() {
         let ws = LaneLockScope::Workspace("w1".into());
         let wt = LaneLockScope::Worktree("default".into());
         assert!(matches!(
@@ -924,7 +957,31 @@ mod tests {
             check_active_locks_env("repo", &wt),
             Err(KineticError::InvalidOp(msg)) if msg.contains("ARKS_ACTIVE_LOCKS")
         ));
-        assert!(check_active_locks_env("ws-w2,lane-a", &ws).is_ok());
+        assert!(matches!(
+            check_active_locks_env("lane-a", &ws),
+            Err(KineticError::InvalidOp(msg)) if msg.contains("ARKS_ACTIVE_LOCKS")
+        ));
+        assert!(matches!(
+            check_active_locks_env("ws-w2", &ws),
+            Err(KineticError::InvalidOp(msg)) if msg.contains("ARKS_ACTIVE_LOCKS")
+        ));
+        assert!(check_active_locks_env("ref-deadbeef,wt-default,ws-w0", &ws).is_ok());
+    }
+
+    #[test]
+    fn intra_thread_same_rank_slug_order_enforced() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path();
+        ensure_kinetic_layout(common).unwrap();
+
+        let _la = acquire_lane_scoped_lock(common, "a", "t1").unwrap();
+        let _lb = acquire_lane_scoped_lock(common, "b", "t1").unwrap();
+        drop(_lb);
+        drop(_la);
+
+        let _lb2 = acquire_lane_scoped_lock(common, "b", "t1").unwrap();
+        let err = acquire_lane_scoped_lock(common, "a", "t1").unwrap_err();
+        assert!(err.to_string().contains("lock order inversion"));
     }
 
     #[test]

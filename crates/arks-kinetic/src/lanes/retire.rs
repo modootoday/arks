@@ -140,8 +140,7 @@ pub fn retire_lane_op(
 
     let (heads, mut view) = kstore.journal().current_view()?;
     let lref = lane_ref_name(lane_name);
-    let deleted_ref = if repo.refs().resolve(&lref).is_ok() {
-        repo.refs_mut().delete(&lref, None)?;
+    let deleted_ref = if crate::lanes::cas_delete_ref_if_present(repo, &lref)? {
         Some(lref.clone())
     } else {
         None

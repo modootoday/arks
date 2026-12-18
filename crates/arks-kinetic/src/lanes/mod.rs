@@ -130,6 +130,30 @@ pub fn worktree_id_for_repo(repo: &arks_repo::Repository) -> String {
     }
 }
 
+pub(crate) fn cas_update_ref(
+    repo: &mut arks_repo::Repository,
+    refname: &str,
+    target: &arks_oid::Oid,
+) -> Result<(), crate::KineticError> {
+    match repo.refs().read(refname) {
+        Ok(cur) => repo.refs_mut().update_cas(refname, target, Some(&cur))?,
+        Err(_) => repo.refs_mut().update_if_absent(refname, target)?,
+    }
+    Ok(())
+}
+
+pub(crate) fn cas_delete_ref_if_present(
+    repo: &mut arks_repo::Repository,
+    refname: &str,
+) -> Result<bool, crate::KineticError> {
+    if let Ok(cur) = repo.refs().read(refname) {
+        repo.refs_mut().delete_cas(refname, Some(&cur))?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 impl LaneRecord {
     /// Effective owning worktree ID (`"default"` for legacy records without `worktree_id`).
     pub fn effective_worktree_id(&self) -> &str {

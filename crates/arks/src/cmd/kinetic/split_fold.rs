@@ -1129,6 +1129,10 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
         }
     }
 
+    crate::cmd::kinetic::apply_bookmarks_after_rewrites_in_view(
+        &mut repo, &kstore, &mut view, &rewrites,
+    )?;
+
     kstore
         .journal()
         .commit_op(
@@ -1144,10 +1148,6 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
-
-    crate::cmd::kinetic::sync_bookmarks_after_rewrites(
-        &mut repo, &kstore, &rewrites, &actor, &ws_id,
-    )?;
 
     if json_out {
         println!(
@@ -1510,6 +1510,10 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
         Some(new_wc_env.change_uid.to_base32()),
     );
 
+    crate::cmd::kinetic::apply_bookmarks_after_rewrites_in_view(
+        &mut repo, &kstore, &mut view, &rewrites,
+    )?;
+
     kstore
         .journal()
         .commit_op(
@@ -1524,10 +1528,6 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
-
-    crate::cmd::kinetic::sync_bookmarks_after_rewrites(
-        &mut repo, &kstore, &rewrites, &actor, &ws_id,
-    )?;
 
     if json_out {
         println!(

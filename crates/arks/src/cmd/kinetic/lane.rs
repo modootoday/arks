@@ -13,10 +13,10 @@ use crate::cmd::kinetic::{
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_kinetic::{
-    AutoAttributeOutcome, ChangeUid, KineticCommitSpec, KineticError, KineticStore, LaneOpSnapshot,
+    AutoAttributeOutcome, KineticCommitSpec, KineticError, KineticStore, LaneOpSnapshot,
     LaneRecord, LeaseLaneScope, MutationCause, MutationEdge, RefState, Visibility,
-    absorb_into_lanes, acquire_lane_scoped_lock, acquire_worktree_lock,
-    advance_bookmarks_for_change_rewrite, apply_lane, assign_all_unassigned,
+    absorb_into_lanes, acquire_bookmarks_lock, acquire_lane_scoped_lock, acquire_worktree_lock,
+    apply_bookmarks_for_change_rewrite_in_view, apply_lane, assign_all_unassigned,
     assign_file_with_options, assign_hunk_spec_with_converter,
     auto_attribute_unassigned_with_converter, commit_lane_with_hooks, create_lane, delete_lane_op,
     is_kinetic_enabled, lane_landed, lane_ref_name, lane_status_with_converter, list_lanes,
@@ -1749,20 +1749,6 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
     if can_amend_head {
         outcome =
             squash_amended_lane_commit(&mut repo, &kstore, outcome, old_head_oid, &actor, &ws_id)?;
-        let new_oid =
-            Oid::from_hex(&outcome.commit_oid).map_err(|e| CliError::Msg(e.to_string()))?;
-        let uid = ChangeUid::parse_flexible(&outcome.change_uid)
-            .map_err(|e| CliError::Msg(e.to_string()))?;
-        let _ = advance_bookmarks_for_change_rewrite(
-            &mut repo,
-            &kstore,
-            uid,
-            &old_head_oid,
-            &new_oid,
-            &actor,
-            &ws_id,
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
     }
 
     if json_out {
@@ -1861,6 +1847,8 @@ fn amend_lane_head_in_place(
     let op = {
         let _wt_lock = acquire_worktree_lock(repo.common_dir(), ws_id, "lane commit --amend")
             .map_err(|e| CliError::Msg(e.to_string()))?;
+        let _bm_lock = acquire_bookmarks_lock(repo.common_dir(), "lane commit --amend")
+            .map_err(|e| CliError::Msg(e.to_string()))?;
         let _lane_lock =
             acquire_lane_scoped_lock(repo.common_dir(), &lane.name, "lane commit --amend")
                 .map_err(|e| CliError::Msg(e.to_string()))?;
@@ -1879,7 +1867,7 @@ fn amend_lane_head_in_place(
             Some(&old_head_oid.to_hex()),
         );
         let lref = lane_ref_name(&lane.name);
-        repo.refs_mut().update(&lref, &new_oid, None)?;
+        colocated::cas_update_ref(repo, &lref, &new_oid)?;
         view.refs.insert(lref, RefState::Resolved(new_oid.to_hex()));
         if let Some(ref bm) = lane.bookmark {
             let refname = if bm.starts_with("refs/") {
@@ -1887,10 +1875,19 @@ fn amend_lane_head_in_place(
             } else {
                 format!("refs/heads/{bm}")
             };
-            repo.refs_mut().update(&refname, &new_oid, None)?;
+            colocated::cas_update_ref(repo, &refname, &new_oid)?;
             view.refs
                 .insert(refname, RefState::Resolved(new_oid.to_hex()));
         }
+        apply_bookmarks_for_change_rewrite_in_view(
+            repo,
+            kstore,
+            &mut view,
+            new_env.change_uid,
+            &old_head_oid,
+            &new_oid,
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
         lane.head_commit_oid = new_oid.to_hex();
         lane.updated_at_ms = arks_kinetic::atomic::now_ms();
         save_lane(repo.common_dir(), &lane).map_err(|e| CliError::Msg(e.to_string()))?;
@@ -1927,17 +1924,6 @@ fn amend_lane_head_in_place(
                 pre_index_tree_oid: None,
                 post_index_tree_oid: None,
             },
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-
-        let _ = advance_bookmarks_for_change_rewrite(
-            repo,
-            kstore,
-            new_env.change_uid,
-            &old_head_oid,
-            &new_oid,
-            actor,
-            ws_id,
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
         op
@@ -2016,6 +2002,8 @@ fn squash_amended_lane_commit(
         .pin_gc_keep_ref(repo, &amended_oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
+    let _bm_lock = acquire_bookmarks_lock(repo.common_dir(), "lane commit --amend")
+        .map_err(|e| CliError::Msg(e.to_string()))?;
     let prev_snap = load_lane_op_snapshot(repo.common_dir(), &outcome.op_id)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let (heads, mut view) = kstore
@@ -2035,7 +2023,7 @@ fn squash_amended_lane_commit(
         Some(&old_head_oid.to_hex()),
     );
     let lref = lane_ref_name(&outcome.lane.name);
-    repo.refs_mut().update(&lref, &amended_oid, None)?;
+    colocated::cas_update_ref(repo, &lref, &amended_oid)?;
     view.refs
         .insert(lref, RefState::Resolved(amended_oid.to_hex()));
     if let Some(ref bm) = outcome.lane.bookmark {
@@ -2044,10 +2032,19 @@ fn squash_amended_lane_commit(
         } else {
             format!("refs/heads/{bm}")
         };
-        repo.refs_mut().update(&refname, &amended_oid, None)?;
+        colocated::cas_update_ref(repo, &refname, &amended_oid)?;
         view.refs
             .insert(refname, RefState::Resolved(amended_oid.to_hex()));
     }
+    apply_bookmarks_for_change_rewrite_in_view(
+        repo,
+        kstore,
+        &mut view,
+        amended_env.change_uid,
+        &old_head_oid,
+        &amended_oid,
+    )
+    .map_err(|e| CliError::Msg(e.to_string()))?;
 
     outcome.lane.head_commit_oid = amended_oid.to_hex();
     outcome.lane.updated_at_ms = arks_kinetic::atomic::now_ms();
