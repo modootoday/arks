@@ -245,6 +245,9 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
         }
         colocated::sync_colocated_head_and_index(&mut repo, &new_wc, head_branch_at_wc.as_deref())?;
         colocated::record_colocated_head_in_view(&repo, &mut view);
+        crate::cmd::kinetic::apply_bookmarks_after_rewrites_in_view(
+            &mut repo, &kstore, &mut view, &rewrites,
+        )?;
 
         kstore
             .journal()
@@ -260,10 +263,6 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
                 ),
             )
             .map_err(|e| CliError::Msg(e.to_string()))?;
-
-        crate::cmd::kinetic::sync_bookmarks_after_rewrites(
-            &mut repo, &kstore, &rewrites, &actor, &ws_id,
-        )?;
 
         if json_out {
             println!(
@@ -407,6 +406,7 @@ fn amend_in_place(
     }
     colocated::sync_colocated_head_and_index(repo, &new_oid, head_branch_at_wc.as_deref())?;
     colocated::record_colocated_head_in_view(repo, view);
+    crate::cmd::kinetic::apply_bookmarks_after_rewrites_in_view(repo, kstore, view, &rewrites)?;
 
     kstore
         .journal()
@@ -422,8 +422,6 @@ fn amend_in_place(
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
-
-    crate::cmd::kinetic::sync_bookmarks_after_rewrites(repo, kstore, &rewrites, actor, ws_id)?;
     if json_out {
         println!(
             "{}",

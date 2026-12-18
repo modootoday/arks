@@ -7,9 +7,9 @@
 //! Spec: `.spec/sot/arks-v2-nextgen-kinetic-architecture.sot.md` §8.2.
 
 use crate::cmd::kinetic::colocated::{
-    checked_out_branch_if_at, current_symbolic_head, current_wc_oid_for_repo, preflight_mutation,
-    record_colocated_head_in_view, should_emit_change_id_trailer, sync_colocated_head_and_index,
-    workspace_id_for_repo,
+    self, checked_out_branch_if_at, current_symbolic_head, current_wc_oid_for_repo,
+    preflight_mutation, record_colocated_head_in_view, should_emit_change_id_trailer,
+    sync_colocated_head_and_index, workspace_id_for_repo,
 };
 use crate::cmd::kinetic::push_onto::resolve_remote_url;
 use crate::cmd::kinetic::{
@@ -285,10 +285,10 @@ fn push_stack_branches(
     if let Some(rn) = remote_name {
         for upd in &updates {
             if let Some(short) = upd.refname.strip_prefix("refs/heads/") {
-                let _ = repo.refs_mut().update(
+                let _ = colocated::cas_update_ref(
+                    repo,
                     &format!("refs/remotes/{rn}/{short}"),
                     &upd.new_oid,
-                    None,
                 );
             }
         }
@@ -1319,11 +1319,11 @@ fn cmd_stack_sync(args: &[String]) -> CliResult<()> {
         let origin_ref = format!("refs/remotes/origin/{branch}");
         let skip_local_delete = checked_out_ref.as_deref() == Some(local_ref.as_str());
         if !skip_local_delete {
-            let _ = repo.refs_mut().delete(&local_ref, None);
+            let _ = colocated::cas_delete_ref_if_present(&mut repo, &local_ref);
         }
-        let _ = repo.refs_mut().delete(&remote_ref, None);
+        let _ = colocated::cas_delete_ref_if_present(&mut repo, &remote_ref);
         if origin_ref != remote_ref {
-            let _ = repo.refs_mut().delete(&origin_ref, None);
+            let _ = colocated::cas_delete_ref_if_present(&mut repo, &origin_ref);
         }
         let removed_local = !skip_local_delete && view.refs.remove(&local_ref).is_some();
         let removed_remote = view.refs.remove(&remote_ref).is_some();

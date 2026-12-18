@@ -422,6 +422,9 @@ pub fn open_kinetic_and_sync(
                             colocated::update_local_branches_pointing_at(
                                 &mut repo, &mut view, &rewrites,
                             )?;
+                            apply_bookmarks_after_rewrites_in_view(
+                                &mut repo, &kstore, &mut view, &rewrites,
+                            )?;
                             kstore
                                 .journal()
                                 .commit_op(
@@ -435,9 +438,6 @@ pub fn open_kinetic_and_sync(
                                     ),
                                 )
                                 .map_err(|e| CliError::Msg(e.to_string()))?;
-                            let _ = sync_bookmarks_after_rewrites(
-                                &mut repo, &kstore, &rewrites, &actor, &ws,
-                            );
                         }
                     }
                 }
@@ -1349,10 +1349,38 @@ pub(crate) fn restack_mutable_descendants(
     Ok((rewrites, new_wc, restacked))
 }
 
+/// Fold bookmark advancement across `(old_oid, new_oid)` commit rewrites directly into
+/// `view` and Git `refs/heads/*` before committing the parent `K-Journal` operation.
+pub(crate) fn apply_bookmarks_after_rewrites_in_view(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    view: &mut RepoView,
+    rewrites: &[(Oid, Oid)],
+) -> CliResult<()> {
+    for &(old_oid, new_oid) in rewrites {
+        if old_oid == new_oid {
+            continue;
+        }
+        if let Ok(env) = kstore.get_or_synth_envelope(repo, &new_oid) {
+            arks_kinetic::apply_bookmarks_for_change_rewrite_in_view(
+                repo,
+                kstore,
+                view,
+                env.change_uid,
+                &old_oid,
+                &new_oid,
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Advance Kinetic bookmarks across `(old_oid, new_oid)` commit rewrites so
 /// `RepoView.refs`, `RepoView.bookmark_changes`, and `refs/heads/*` stay
 /// synchronized across `ChangeUid` evolution (detecting `RefState::Conflicted`
 /// on external Git divergence or ambiguous splits).
+#[allow(dead_code)]
 pub(crate) fn sync_bookmarks_after_rewrites(
     repo: &mut Repository,
     kstore: &KineticStore,

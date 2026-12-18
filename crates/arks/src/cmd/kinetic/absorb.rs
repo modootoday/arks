@@ -155,6 +155,9 @@ pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
         &outcome.new_tip_oid,
         Some(tip_env.change_uid.to_base32()),
     );
+    crate::cmd::kinetic::apply_bookmarks_after_rewrites_in_view(
+        &mut repo, &kstore, &mut view, &rewrites,
+    )?;
     kstore
         .journal()
         .commit_op(
@@ -170,10 +173,6 @@ pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
             ),
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
-
-    crate::cmd::kinetic::sync_bookmarks_after_rewrites(
-        &mut repo, &kstore, &rewrites, &actor, &ws_id,
-    )?;
 
     if json_out {
         println!(

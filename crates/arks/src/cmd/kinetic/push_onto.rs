@@ -457,10 +457,10 @@ pub fn cmd_push_onto(args: &[String]) -> CliResult<()> {
                 && repo.get_object(&new_oid).is_ok()
             {
                 let short_target = target.strip_prefix("refs/heads/").unwrap_or(&target);
-                let _ = repo.refs_mut().update(
+                let _ = colocated::cas_update_ref(
+                    &mut repo,
                     &format!("refs/remotes/{rn}/{short_target}"),
                     &new_oid,
-                    None,
                 );
             }
         }
