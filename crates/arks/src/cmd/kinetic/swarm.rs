@@ -22,9 +22,10 @@ use crate::cmd::kinetic::{
 use crate::error::{CliError, CliResult};
 use crate::util::work_tree;
 use arks_kinetic::{
-    ActorKind, ChangeUid, ConflictExpr, KineticCommitSpec, ProvenanceHeader, RefState,
-    ResolverRegistry, SameChangePolicy, Visibility, WorkspaceView, atomic::sha256_hex,
-    load_workspace_record, merge_trees_algebraic, strip_change_id_trailers,
+    ActorKind, ChangeUid, ConflictExpr, GitlinkAncestorFn, GitlinkMergePolicy, KineticCommitSpec,
+    ProvenanceHeader, RefState, ResolverRegistry, SameChangePolicy, Visibility, WorkspaceView,
+    atomic::sha256_hex, load_workspace_record, merge_trees_algebraic_with_gitlink_policy,
+    strip_change_id_trailers,
 };
 use arks_object::{Commit, TreeMode};
 use arks_oid::{Oid, OidKind};
@@ -64,7 +65,7 @@ pub struct IntegratedCommitSummary {
 }
 
 const SWARM_HELP: &str = "\
-Usage: arks swarm integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--delete-lane] [--abandon-drafts] [--actor <id>] [--allow-conflicts] [--no-verify|-n] [--json]
+Usage: arks swarm integrate <revset|ids...> --onto <target> [--linear|--preserve|--squash] [-m <msg> | --message-from <rev>] [--attach-head|--no-attach-head] [--delete-bookmarks] [--delete-lane] [--abandon-drafts] [--gitlink-ff] [--actor <id>] [--allow-conflicts] [--no-verify|-n] [--json]
 
 Atomically fold or replay N parallel agent revisions onto `<target>` via algebraic K-Merge
 (also `arks kinetic swarm`; distinct from `arks agent` LLM review bot).
@@ -364,6 +365,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     let mut attach_head_flag = false;
     let mut no_attach_head_flag = false;
     let mut abandon_drafts = false;
+    let mut gitlink_ff = false;
     let mut no_verify = false;
     let mut json_out = false;
 
@@ -436,6 +438,10 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             }
             "--abandon-drafts" => {
                 abandon_drafts = true;
+                i += 1;
+            }
+            "--gitlink-ff" => {
+                gitlink_ff = true;
                 i += 1;
             }
             "--no-verify" | "-n" => {
@@ -733,6 +739,24 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
     let mut has_conflicts = false;
     let integrated_count: usize;
 
+    let common_dir_for_gitlink = repo.common_dir().to_path_buf();
+    let wt_for_gitlink = work_tree(&repo).ok();
+    let gitlink_policy = if gitlink_ff {
+        GitlinkMergePolicy::AncestorFastForward
+    } else {
+        GitlinkMergePolicy::FailClosed
+    };
+    let gitlink_anc = |subpath: &str, older: &Oid, newer: &Oid| {
+        arks_kinetic::is_submodule_commit_ancestor(
+            &common_dir_for_gitlink,
+            wt_for_gitlink.as_deref(),
+            subpath,
+            older,
+            newer,
+        )
+    };
+    let gitlink_anc_opt = gitlink_ff.then_some(&gitlink_anc as GitlinkAncestorFn<'_>);
+
     if use_linear {
         let mut current_tip = target_oid;
         let mut last_uid = kstore
@@ -766,12 +790,14 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
                     .commit_tree_expr(&repo, &src_oid)
                     .map_err(|e| CliError::Msg(e.to_string()))?;
                 let merged_expr = ConflictExpr::merge(&base_expr, &cur_tip_expr, &src_expr);
-                let outcome = merge_trees_algebraic(
+                let outcome = merge_trees_algebraic_with_gitlink_policy(
                     repo.store_mut(),
                     format,
                     &merged_expr,
                     SameChangePolicy::Accept,
                     &resolvers,
+                    gitlink_policy,
+                    gitlink_anc_opt,
                 )
                 .map_err(|e| CliError::Msg(e.to_string()))?;
 
@@ -961,12 +987,14 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
             });
         }
 
-        let outcome = merge_trees_algebraic(
+        let outcome = merge_trees_algebraic_with_gitlink_policy(
             repo.store_mut(),
             format,
             &acc_expr,
             SameChangePolicy::Accept,
             &resolvers,
+            gitlink_policy,
+            gitlink_anc_opt,
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;
 
@@ -1341,6 +1369,7 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
         });
         if landed {
             payload["integrated_commit_oid"] = serde_json::json!(final_oid.to_hex());
+
             if use_linear {
                 payload["integrated_commits"] = serde_json::json!(integrated_commits);
             }
