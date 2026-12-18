@@ -12,9 +12,14 @@ use crate::cmd::mcp::{
     exec_err, flatten_commit_blobs, open_repo_at, repo_work_tree, resolve_any_commit,
     resolve_confined_path, tools, validate_rel_segments,
 };
+use crate::cmd::policy::policy_show_value;
 use crate::cmd::status_report::{self, Untracked};
 use crate::cmd::unified_diff::{StatChange, stat_change, write_file_patch_ctx};
-use arks_kinetic::{KineticStore, is_kinetic_enabled, lane_status, list_lanes};
+use crate::error::{classify_error_code, error_hint_for};
+use arks_kinetic::{
+    KineticStore, is_kinetic_enabled, lane_status, list_lanes, list_workspace_records,
+    workspaces_dir,
+};
 use arks_lease::{IntentLeaseStore, validate_rel_prefix};
 use arks_object::Commit;
 use arks_oid::Oid;
@@ -247,18 +252,41 @@ fn handle_tools_call(id: Value, params: Option<&Value>, ctx: &McpContext) -> Jso
                 }),
             )
         }
-        Err(ToolError::PolicyDenied(msg)) => JsonRpcResponse::err(id, ERR_UNAUTHORIZED, msg, None),
-        Err(ToolError::InvalidParams(msg)) => {
-            JsonRpcResponse::err(id, ERR_INVALID_PARAMS, msg, None)
+        Err(ToolError::PolicyDenied(msg)) => {
+            let classified = classify_error_code(&msg);
+            let code = if classified == "error" {
+                "policy_denied"
+            } else {
+                classified
+            };
+            let mut data = Map::new();
+            data.insert("code".into(), json!(code));
+            if let Some(hint) = error_hint_for(&msg, code) {
+                data.insert("hint".into(), json!(hint));
+            }
+            JsonRpcResponse::err(id, ERR_UNAUTHORIZED, msg, Some(Value::Object(data)))
         }
-        Err(ToolError::Exec(msg)) => JsonRpcResponse::ok(
+        Err(ToolError::InvalidParams(msg)) => JsonRpcResponse::err(
             id,
-            json!({
-                "content": [{ "type": "text", "text": msg }],
-                "structuredContent": { "ok": false, "error": msg },
-                "isError": true
-            }),
+            ERR_INVALID_PARAMS,
+            msg,
+            Some(json!({ "code": "invalid_params" })),
         ),
+        Err(ToolError::Exec(msg)) => {
+            let code = classify_error_code(&msg);
+            let mut sc = json!({ "ok": false, "error": msg, "error_code": code });
+            if let Some(hint) = error_hint_for(&msg, code) {
+                sc["hint"] = json!(hint);
+            }
+            JsonRpcResponse::ok(
+                id,
+                json!({
+                    "content": [{ "type": "text", "text": msg }],
+                    "structuredContent": sc,
+                    "isError": true
+                }),
+            )
+        }
     }
 }
 
@@ -284,9 +312,25 @@ fn handle_resources_read(id: Value, params: Option<&Value>, ctx: &McpContext) ->
 
 fn map_tool_error(id: Value, err: ToolError) -> JsonRpcResponse {
     match err {
-        ToolError::PolicyDenied(msg) => JsonRpcResponse::err(id, ERR_UNAUTHORIZED, msg, None),
-        ToolError::InvalidParams(msg) => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, msg, None),
-        ToolError::Exec(msg) => JsonRpcResponse::err(id, ERR_INTERNAL, msg, None),
+        ToolError::PolicyDenied(msg) => {
+            let classified = classify_error_code(&msg);
+            let code = if classified == "error" {
+                "policy_denied"
+            } else {
+                classified
+            };
+            JsonRpcResponse::err(id, ERR_UNAUTHORIZED, msg, Some(json!({ "code": code })))
+        }
+        ToolError::InvalidParams(msg) => JsonRpcResponse::err(
+            id,
+            ERR_INVALID_PARAMS,
+            msg,
+            Some(json!({ "code": "invalid_params" })),
+        ),
+        ToolError::Exec(msg) => {
+            let code = classify_error_code(&msg);
+            JsonRpcResponse::err(id, ERR_INTERNAL, msg, Some(json!({ "code": code })))
+        }
     }
 }
 
@@ -761,6 +805,101 @@ pub(crate) fn query_lane_status(ctx: &McpContext, lane: Option<&str>) -> Result<
     }))
 }
 
+pub(crate) fn query_op_log(ctx: &McpContext, limit: usize) -> Result<Value, ToolError> {
+    let repo = open_repo_at(&ctx.repo_path)?;
+    if !is_kinetic_enabled(repo.common_dir()) {
+        return Ok(json!({
+            "ok": true,
+            "kinetic_enabled": false,
+            "count": 0,
+            "ops": [],
+        }));
+    }
+    let Some(kstore) = KineticStore::open_readonly(repo.common_dir()).map_err(exec_err)? else {
+        return Ok(json!({
+            "ok": true,
+            "kinetic_enabled": false,
+            "count": 0,
+            "ops": [],
+        }));
+    };
+    let ops = kstore.journal().op_log(limit).map_err(exec_err)?;
+    Ok(json!({
+        "ok": true,
+        "kinetic_enabled": true,
+        "count": ops.len(),
+        "ops": ops,
+    }))
+}
+
+pub(crate) fn query_lease_list(
+    ctx: &McpContext,
+    holder_filter: Option<&str>,
+) -> Result<Value, ToolError> {
+    let repo = open_repo_at(&ctx.repo_path)?;
+    let store = IntentLeaseStore::open(repo.common_dir()).map_err(exec_err)?;
+    let leases: Vec<_> = store
+        .list_active()
+        .into_iter()
+        .filter(|rec| holder_filter.is_none_or(|h| rec.holder == h))
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "holder": holder_filter,
+        "count": leases.len(),
+        "leases": leases,
+    }))
+}
+
+pub(crate) fn query_sandbox_list(ctx: &McpContext) -> Result<Value, ToolError> {
+    let repo = open_repo_at(&ctx.repo_path)?;
+    if !is_kinetic_enabled(repo.common_dir()) {
+        return Ok(json!({
+            "ok": true,
+            "kinetic_enabled": false,
+            "count": 0,
+            "sandboxes": [],
+        }));
+    }
+    let common_dir = repo.common_dir();
+    let ws_root = workspaces_dir(common_dir);
+    let records = list_workspace_records(common_dir).map_err(exec_err)?;
+    let sandboxes: Vec<Value> = records
+        .into_iter()
+        .filter(|rec| {
+            ws_root
+                .join(format!("{}.sandbox", rec.workspace_id))
+                .is_file()
+                || rec.workspace_id.starts_with("sbx-")
+        })
+        .map(|rec| {
+            json!({
+                "id": rec.workspace_id,
+                "tier": format!("{:?}", rec.tier).to_ascii_lowercase(),
+                "base_commit_oid": rec.base_commit_oid,
+                "commit_oid": rec.current_commit_oid,
+                "root_path": rec.root_path,
+                "profile": rec.profile,
+                "pending_overlay_files": rec.in_memory.as_ref().map_or(0, |m| m.overlay.len()),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "kinetic_enabled": true,
+        "count": sandboxes.len(),
+        "sandboxes": sandboxes,
+    }))
+}
+
+pub(crate) fn query_policy_show(ctx: &McpContext) -> Result<Value, ToolError> {
+    let mut val = policy_show_value(&ctx.repo_path).map_err(|e| ToolError::Exec(e.to_string()))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+    }
+    Ok(val)
+}
+
 const TOOL_SPECS: &[&str] = &[
     "arks_status|ro|Return repository/Kinetic status, HEAD, changes, conflicts, and leases.||",
     "arks_smartlog|ro|Return Kinetic DAG or commit graph entries.|revset:string,all:boolean,limit:integer|",
@@ -770,13 +909,21 @@ const TOOL_SPECS: &[&str] = &[
     "arks_lease_check|ro|Check scoped intent lease conflicts for paths or a ChangeUid.|holder:string,paths:str_arr,path:string,change:string|",
     "arks_lane_list|ro|List Kinetic virtual lanes with applied worktree, base/head OIDs, ChangeUid, bookmarks, and owned paths.||",
     "arks_lane_status|ro|Inspect Kinetic virtual lane status including owned files/hunks, unassigned changes, conflicts, and HEAD.|lane:string|",
+    "arks_op_log|ro|List recent Kinetic operation log entries (read-only).|limit:integer|",
+    "arks_lease_list|ro|List active scoped intent leases, optionally filtered by holder.|holder:string|",
+    "arks_sandbox_list|ro|List active ephemeral speculative sandboxes (read-only).||",
+    "arks_policy_show|ro|Inspect active .arks/policy.toml workflow policy rules.||",
     "arks_draft|rw|Create a Kinetic draft revision with a stable ChangeUid (requires --allow-write).|message:string,base:string,intent:string,task:string,actor:string|",
     "arks_amend|rw|Amend the current `@` Kinetic change and restack descendants (requires --allow-write).|message:string,actor:string|",
     "arks_conflict_resolve|rw|Resolve conflicted path(s) via confined `content` or `side` (requires --allow-write).|path:string,content:string,side:side,rev:string,message:string|",
     "arks_sandbox_spawn|rw|Spawn a lightweight Kinetic in-memory sandbox workspace record (requires --allow-write).|name:string,profile:string,from:string|name",
+    "arks_sandbox_write|rw|Write file content into a sandbox overlay or worktree (requires --allow-write).|name:string,path:string,content:string|name,path,content",
     "arks_sandbox_promote|rw|Validate and promote a Kinetic sandbox workspace record (requires --allow-write).|name:string,onto:string,actor:string|name",
+    "arks_sandbox_discard|rw|Discard one or all ephemeral sandboxes and clean submodule keep-refs (requires --allow-write).|name:string,all:boolean|",
     "arks_lease_acquire|rw|Acquire a scoped intent lease on a path prefix or ChangeUid (requires --allow-write).|path:string,change:string,holder:string,ttl_secs:integer,intent:string|holder",
+    "arks_lease_renew|rw|Renew TTL on an active scoped intent lease (requires --allow-write).|resource_id:string,path:string,change:string,holder:string,ttl_secs:integer|holder",
     "arks_lease_release|rw|Release an active scoped intent lease (requires --allow-write).|resource_id:string,path:string,change:string,holder:string|holder",
+    "arks_undo|rw|Atomically undo the latest Kinetic operation(s) (requires --allow-write).|steps:integer,actor:string|",
 ];
 
 /// Complete MCP tool catalog (all read and write tools).
