@@ -300,6 +300,37 @@ pub fn sync_index_to_tree_oid_at_with_trust(
     Ok(())
 }
 
+/// Compare-and-swap update a Git ref to `target` using its currently observed target
+/// (or `update_if_absent` when currently unborn).
+pub fn cas_update_ref(repo: &mut Repository, refname: &str, target: &Oid) -> CliResult<()> {
+    match repo.refs().read(refname) {
+        Ok(cur) => repo.refs_mut().update_cas(refname, target, Some(&cur))?,
+        Err(_) => repo.refs_mut().update_if_absent(refname, target)?,
+    }
+    Ok(())
+}
+
+/// Compare-and-swap symbolic ref update to `target` using its currently observed target.
+pub fn cas_set_symbolic_ref(repo: &mut Repository, refname: &str, target: &str) -> CliResult<()> {
+    match repo.refs().read(refname) {
+        Ok(cur) => repo
+            .refs_mut()
+            .set_symbolic_cas(refname, target, Some(&cur))?,
+        Err(_) => repo.refs_mut().set_symbolic_if_absent(refname, target)?,
+    }
+    Ok(())
+}
+
+/// Compare-and-swap delete a Git ref if present using its currently observed target.
+pub fn cas_delete_ref_if_present(repo: &mut Repository, refname: &str) -> CliResult<bool> {
+    if let Ok(cur) = repo.refs().read(refname) {
+        repo.refs_mut().delete_cas(refname, Some(&cur))?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Synchronize colocated Git `HEAD` (and optional branch ref) together with `.git/index`.
 ///
 /// - When `branch_to_advance` is `Some(ref_name)`: advances `ref_name` to `target_commit`,
@@ -321,13 +352,16 @@ pub fn sync_colocated_head_and_index(
 
     if let Some(ref_name) = branch_to_advance {
         let old_branch_oid = repo.refs().resolve(ref_name).ok();
-        repo.refs_mut().update(ref_name, target_commit, None)?;
+        match old_branch_oid {
+            Some(ref old) => repo.refs_mut().update(ref_name, target_commit, Some(old))?,
+            None => repo.refs_mut().update_if_absent(ref_name, target_commit)?,
+        }
         let already_sym = matches!(
             repo.head_target(),
             Ok(RefTarget::Symbolic(ref cur)) if cur == ref_name
         );
         if !already_sym {
-            repo.refs_mut().set_symbolic("HEAD", ref_name)?;
+            cas_set_symbolic_ref(repo, "HEAD", ref_name)?;
         }
         let short_ref = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
         if old_branch_oid.as_ref() != Some(target_commit) {
@@ -360,7 +394,7 @@ pub fn sync_colocated_head_and_index(
             );
         }
     } else {
-        repo.refs_mut().update("HEAD", target_commit, None)?;
+        cas_update_ref(repo, "HEAD", target_commit)?;
         if old_head_sym.is_some() || old_head_oid.as_ref() != Some(target_commit) {
             let msg = if old_head_sym.is_some() {
                 format!("arks kinetic: detaching HEAD from {old_head_label} to {short8}")
@@ -464,7 +498,8 @@ pub fn update_local_branches_pointing_at(
             .iter()
             .find(|&&(old, new)| old == cur_oid && old != new)
         {
-            repo.refs_mut().update(&ref_name, &new_oid, None)?;
+            repo.refs_mut()
+                .update(&ref_name, &new_oid, Some(&cur_oid))?;
             view.refs
                 .insert(ref_name.clone(), RefState::Resolved(new_oid.to_hex()));
             moved.push(ref_name);
