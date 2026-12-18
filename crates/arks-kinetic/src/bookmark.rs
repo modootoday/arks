@@ -289,7 +289,7 @@ pub fn create_bookmark(
     let env = kstore.get_or_synth_envelope(repo, &commit_oid)?;
     let uid_b32 = env.change_uid.to_base32();
 
-    repo.refs_mut().update(&refname, &commit_oid, None)?;
+    repo.refs_mut().update_if_absent(&refname, &commit_oid)?;
     view.refs
         .insert(refname.clone(), RefState::Resolved(commit_hex.clone()));
     view.bookmark_changes
@@ -471,16 +471,20 @@ pub fn rename_bookmark(
         .ok_or_else(|| KineticError::NotFound(format!("bookmark `{old_valid}`")))?;
 
     if let Some(oid) = git_old_oid {
-        repo.refs_mut().update(&new_ref, &oid, None)?;
+        repo.refs_mut().update_if_absent(&new_ref, &oid)?;
         if matches!(repo.head_target(), Ok(RefTarget::Symbolic(ref sym)) if sym == &old_ref) {
-            repo.refs_mut().set_symbolic("HEAD", &new_ref)?;
+            repo.refs_mut().set_symbolic_cas(
+                "HEAD",
+                &new_ref,
+                Some(&RefTarget::Symbolic(old_ref.clone())),
+            )?;
             view.head_ref = Some(new_ref.clone());
         }
         repo.refs_mut().delete(&old_ref, Some(&oid))?;
     } else if let RefState::Resolved(ref hex) = old_state
         && let Ok(oid) = Oid::from_hex(hex)
     {
-        repo.refs_mut().update(&new_ref, &oid, None)?;
+        repo.refs_mut().update_if_absent(&new_ref, &oid)?;
     }
 
     view.refs.insert(new_ref.clone(), old_state.clone());
@@ -568,7 +572,11 @@ pub fn delete_bookmark(
     if let Some(oid) = git_oid {
         // Keep `HEAD` valid if it symbolically points to the deleted branch.
         if matches!(repo.head_target(), Ok(RefTarget::Symbolic(ref sym)) if sym == &refname) {
-            repo.refs_mut().update("HEAD", &oid, None)?;
+            repo.refs_mut().update_cas(
+                "HEAD",
+                &oid,
+                Some(&RefTarget::Symbolic(refname.clone())),
+            )?;
             view.head_ref = None;
             view.head_oid = Some(oid.to_hex());
         }
@@ -894,7 +902,7 @@ pub fn reconcile_bookmarks_with_refs(
                     && let RefState::Resolved(ref oid_hex) = old_state
                     && let Ok(oid) = Oid::from_hex(oid_hex)
                 {
-                    repo.refs_mut().update(&refname, &oid, None)?;
+                    repo.refs_mut().update_if_absent(&refname, &oid)?;
                     report.updated.push(name);
                     changed = true;
                 } else {
@@ -950,28 +958,24 @@ pub fn reconcile_bookmarks_with_refs(
     Ok(report)
 }
 
-/// Automatically advance all bookmarks pointing to `old_oid` (or bound to `change_uid` at
-/// `old_oid`) onto `new_oid` after a Kinetic commit rewrite (`amend`, `absorb`, `split`,
-/// `fold`, `stack sync`, or `lane commit`).
+/// Fold bookmark advancement for a rewritten `ChangeUid` directly into `view` (and mirror
+/// `refs/heads/<name>` via CAS) without committing a separate `K-Journal` operation.
 ///
-/// Updates both `RepoView.refs` and Git `refs/heads/<name>`. If external stock `git` has
-/// diverged `refs/heads/<name>` away from `RepoView.refs`, or if the `ChangeUid` has
-/// multiple divergent active commits (ambiguous split), transitions the bookmark to
-/// `RefState::Conflicted` preserving all candidate targets rather than silently overwriting!
-pub fn advance_bookmarks_for_change_rewrite(
+/// Acquires `Bookmarks` lock cleanly; callers holding higher-rank locks (e.g. `Lane`) MUST
+/// acquire `Bookmarks` first or release `Lane` before calling.
+pub fn apply_bookmarks_for_change_rewrite_in_view(
     repo: &mut Repository,
-    kstore: &KineticStore,
+    _kstore: &KineticStore,
+    view: &mut RepoView,
     change_uid: ChangeUid,
     old_oid: &Oid,
     new_oid: &Oid,
-    actor: &str,
-    workspace_id: &str,
 ) -> Result<BookmarkRewriteReport, KineticError> {
+    let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark advance")?;
     let old_hex = old_oid.to_hex();
     let new_hex = new_oid.to_hex();
     let uid_b32 = change_uid.to_base32();
 
-    let (heads, mut view) = kstore.journal().current_view()?;
     let mut git_heads: BTreeMap<String, String> = BTreeMap::new();
     for (refname, oid) in repo.refs().list_refs(HEADS_PREFIX)? {
         if let Some(short) = refname.strip_prefix(HEADS_PREFIX) {
@@ -1021,7 +1025,6 @@ pub fn advance_bookmarks_for_change_rewrite(
 
     let mut report = BookmarkRewriteReport::default();
     let mut potentially_unreferenced: Vec<String> = Vec::new();
-    let mut changed = false;
 
     for name in candidate_names {
         let refname = format!("{HEADS_PREFIX}{name}");
@@ -1047,7 +1050,6 @@ pub fn advance_bookmarks_for_change_rewrite(
                 view.visible_heads.insert(g_hex.clone());
                 view.visible_heads.insert(new_hex.clone());
                 report.conflicted.push(name);
-                changed = true;
             }
             (Some(RefState::Conflicted(existing_targets)), g_opt) => {
                 let mut targets: BTreeSet<String> = existing_targets
@@ -1067,7 +1069,6 @@ pub fn advance_bookmarks_for_change_rewrite(
                 view.record_change_commit(&uid_b32, &new_hex, Some(&old_hex));
                 potentially_unreferenced.push(old_hex.clone());
                 report.conflicted.push(name);
-                changed = true;
             }
             _ => {
                 if !extra_uid_commits.is_empty() {
@@ -1079,31 +1080,55 @@ pub fn advance_bookmarks_for_change_rewrite(
                     view.record_change_commit(&uid_b32, &new_hex, Some(&old_hex));
                     potentially_unreferenced.push(old_hex.clone());
                     report.conflicted.push(name);
-                    changed = true;
                 } else {
-                    let expected_git = git_heads
-                        .get(&name)
-                        .and_then(|h| Oid::from_hex(h).ok())
-                        .filter(|o| *o == *old_oid);
-                    repo.refs_mut()
-                        .update(&refname, new_oid, expected_git.as_ref())?;
+                    match git_heads.get(&name).and_then(|h| Oid::from_hex(h).ok()) {
+                        Some(expected) => {
+                            repo.refs_mut().update(&refname, new_oid, Some(&expected))?
+                        }
+                        None => repo.refs_mut().update_if_absent(&refname, new_oid)?,
+                    }
                     view.refs
                         .insert(refname, RefState::Resolved(new_hex.clone()));
                     view.bookmark_changes.insert(name.clone(), uid_b32.clone());
                     view.record_change_commit(&uid_b32, &new_hex, Some(&old_hex));
                     potentially_unreferenced.push(old_hex.clone());
                     report.advanced.push(name);
-                    changed = true;
                 }
             }
         }
     }
 
     if !potentially_unreferenced.is_empty() {
-        gc_unused_visible_heads(&mut view, potentially_unreferenced);
+        gc_unused_visible_heads(view, potentially_unreferenced);
     }
 
-    if changed {
+    Ok(report)
+}
+
+/// Automatically advance all bookmarks pointing to `old_oid` (or bound to `change_uid` at
+/// `old_oid`) onto `new_oid` after a Kinetic commit rewrite (`amend`, `absorb`, `split`,
+/// `fold`, `stack sync`, or `lane commit`).
+///
+/// Updates both `RepoView.refs` and Git `refs/heads/<name>`. If external stock `git` has
+/// diverged `refs/heads/<name>` away from `RepoView.refs`, or if the `ChangeUid` has
+/// multiple divergent active commits (ambiguous split), transitions the bookmark to
+/// `RefState::Conflicted` preserving all candidate targets rather than silently overwriting!
+pub fn advance_bookmarks_for_change_rewrite(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    change_uid: ChangeUid,
+    old_oid: &Oid,
+    new_oid: &Oid,
+    actor: &str,
+    workspace_id: &str,
+) -> Result<BookmarkRewriteReport, KineticError> {
+    let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark advance")?;
+    let (heads, mut view) = kstore.journal().current_view()?;
+    let mut report = apply_bookmarks_for_change_rewrite_in_view(
+        repo, kstore, &mut view, change_uid, old_oid, new_oid,
+    )?;
+
+    if !report.advanced.is_empty() || !report.conflicted.is_empty() {
         let op = kstore.journal().commit_op(
             heads,
             &view,

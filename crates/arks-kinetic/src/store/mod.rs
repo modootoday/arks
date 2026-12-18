@@ -310,7 +310,21 @@ impl KineticStore {
     /// prunes commits referenced by Kinetic conflict manifests or op-logs.
     pub fn pin_gc_keep_ref(&self, repo: &mut Repository, oid: &Oid) -> Result<(), KineticError> {
         let refname = format!("{KEEP_REF_PREFIX}{}", oid.to_hex());
-        repo.refs_mut().update(&refname, oid, None)?;
+        match repo.refs().resolve(&refname) {
+            Ok(cur) if cur == *oid => return Ok(()),
+            Ok(cur) => {
+                repo.refs_mut().update(&refname, oid, Some(&cur))?;
+            }
+            Err(_) => match repo.refs_mut().update_if_absent(&refname, oid) {
+                Ok(()) => {}
+                Err(e @ arks_refs::RefsError::UpdateRejected { .. }) => {
+                    if repo.refs().resolve(&refname).ok().as_ref() != Some(oid) {
+                        return Err(KineticError::Refs(e));
+                    }
+                }
+                Err(e) => return Err(KineticError::Refs(e)),
+            },
+        }
         Ok(())
     }
 
@@ -344,8 +358,8 @@ impl KineticStore {
     pub fn unpin_all_keep_refs(&self, repo: &mut Repository) -> Result<usize, KineticError> {
         let keep_refs = repo.refs().list_refs(KEEP_REF_PREFIX)?;
         let mut deleted = 0usize;
-        for (name, _) in keep_refs {
-            repo.refs_mut().delete(&name, None)?;
+        for (name, target_oid) in keep_refs {
+            repo.refs_mut().delete(&name, Some(&target_oid))?;
             deleted += 1;
         }
         Ok(deleted)
@@ -433,7 +447,7 @@ impl KineticStore {
                 false
             };
             if !keep_for_conflict_tree {
-                repo.refs_mut().delete(&refname, None)?;
+                repo.refs_mut().delete(&refname, Some(&target_oid))?;
                 pruned_keep_refs += 1;
             }
         }

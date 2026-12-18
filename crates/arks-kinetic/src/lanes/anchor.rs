@@ -265,8 +265,7 @@ pub fn repoint_integrated_lanes(
         live.base_commit_oid = landed_hex;
         live.base_landed = true;
         save_lane(repo.common_dir(), &live)?;
-        repo.refs_mut()
-            .update(&lane_ref_name(&live.name), &landed, None)?;
+        crate::lanes::cas_update_ref(repo, &lane_ref_name(&live.name), &landed)?;
         repointed.push(live.name.clone());
         post.insert(live.name.clone(), live);
     }

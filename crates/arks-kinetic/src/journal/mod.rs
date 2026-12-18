@@ -1068,12 +1068,23 @@ impl OperationJournal {
         Ok(ops)
     }
 
-    /// Compute the target operation `steps` hops back along first-parent chain.
-    fn ancestor_by_steps(&self, steps: usize) -> Result<(Vec<String>, Operation), KineticError> {
+    fn ancestor_by_steps_checked(
+        &self,
+        steps: usize,
+        reject_diverged_heads: bool,
+    ) -> Result<(Vec<String>, Operation), KineticError> {
         if steps == 0 {
             return Err(KineticError::InvalidOp("undo steps must be >= 1".into()));
         }
         let heads = self.head_op_ids()?;
+        if reject_diverged_heads && heads.len() > 1 {
+            let prefixes: Vec<&str> = heads.iter().map(|h| &h[..12.min(h.len())]).collect();
+            return Err(KineticError::InvalidOp(format!(
+                "operation journal has {} unconverged heads ({}); run `arks converge` first or restore an explicit op via `arks op restore <op-id>`",
+                heads.len(),
+                prefixes.join(", ")
+            )));
+        }
         let Some(tip_id) = heads.last().cloned() else {
             return Err(KineticError::NotFound("operation journal is empty".into()));
         };
@@ -1101,14 +1112,25 @@ impl OperationJournal {
         Ok((heads, cur))
     }
 
-    /// Preview what `undo(steps)` would change without mutating repository state.
-    pub fn preview_undo(&self, steps: usize) -> Result<UndoPreview, KineticError> {
+    fn preview_undo_checked(
+        &self,
+        steps: usize,
+        reject_diverged_heads: bool,
+    ) -> Result<UndoPreview, KineticError> {
+        let (_, target_op) = self.ancestor_by_steps_checked(steps, reject_diverged_heads)?;
         let (heads, cur_view) = self.current_view()?;
+        if reject_diverged_heads && heads.len() > 1 {
+            let prefixes: Vec<&str> = heads.iter().map(|h| &h[..12.min(h.len())]).collect();
+            return Err(KineticError::InvalidOp(format!(
+                "operation journal has {} unconverged heads ({}); run `arks converge` first or restore an explicit op via `arks op restore <op-id>`",
+                heads.len(),
+                prefixes.join(", ")
+            )));
+        }
         let current_op_id = heads
             .last()
             .cloned()
             .ok_or_else(|| KineticError::NotFound("operation journal is empty".into()))?;
-        let (_, target_op) = self.ancestor_by_steps(steps)?;
         let target_view = self.load_view(&target_op.view_id)?;
 
         let mut refs_changed = Vec::new();
@@ -1143,14 +1165,24 @@ impl OperationJournal {
         })
     }
 
-    /// Undo `steps` operations by appending a new operation restoring that view.
-    pub fn undo(
+    /// Preview what `undo(steps)` would change without mutating repository state.
+    pub fn preview_undo(&self, steps: usize) -> Result<UndoPreview, KineticError> {
+        self.preview_undo_checked(steps, false)
+    }
+
+    /// Preview what `undo_strict(steps)` would change, rejecting unconverged `heads.len() > 1`.
+    pub fn preview_undo_strict(&self, steps: usize) -> Result<UndoPreview, KineticError> {
+        self.preview_undo_checked(steps, true)
+    }
+
+    fn undo_checked(
         &self,
         steps: usize,
         actor: impl Into<String>,
         workspace_id: impl Into<String>,
+        reject_diverged_heads: bool,
     ) -> Result<(Operation, RepoView), KineticError> {
-        let (heads, target_op) = self.ancestor_by_steps(steps)?;
+        let (heads, target_op) = self.ancestor_by_steps_checked(steps, reject_diverged_heads)?;
         let target_view = self.load_view(&target_op.view_id)?;
         let op = self.commit_op(
             heads,
@@ -1164,6 +1196,26 @@ impl OperationJournal {
             ),
         )?;
         Ok((op, target_view))
+    }
+
+    /// Undo `steps` operations by appending a new operation restoring that view.
+    pub fn undo(
+        &self,
+        steps: usize,
+        actor: impl Into<String>,
+        workspace_id: impl Into<String>,
+    ) -> Result<(Operation, RepoView), KineticError> {
+        self.undo_checked(steps, actor, workspace_id, false)
+    }
+
+    /// Strictly undo `steps` operations, failing closed whenever >1 unconverged journal head exists.
+    pub fn undo_strict(
+        &self,
+        steps: usize,
+        actor: impl Into<String>,
+        workspace_id: impl Into<String>,
+    ) -> Result<(Operation, RepoView), KineticError> {
+        self.undo_checked(steps, actor, workspace_id, true)
     }
 
     /// Restore the repository view to an explicit historical operation (`arks op restore`).
@@ -1421,6 +1473,43 @@ mod invariant_proof_tests {
             u64::MAX,
             1,
         ));
+    }
+
+    #[test]
+    fn undo_strict_rejects_unconverged_heads_until_converged() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let journal = OperationJournal::open(tmp.path()).unwrap();
+        let base_view = RepoView::default();
+        let root = journal
+            .commit_op(Vec::new(), &base_view, "a", "ws", vec![], "root")
+            .unwrap();
+
+        let v1 = RepoView {
+            lease_epoch: 2,
+            ..Default::default()
+        };
+        journal
+            .commit_op(vec![root.op_id.clone()], &v1, "a", "ws1", vec![], "op1")
+            .unwrap();
+
+        let v2 = RepoView {
+            lease_epoch: 3,
+            ..Default::default()
+        };
+        journal
+            .commit_op(vec![root.op_id.clone()], &v2, "b", "ws2", vec![], "op2")
+            .unwrap();
+
+        assert_eq!(journal.head_op_ids().unwrap().len(), 2);
+        let prev_err = journal.preview_undo_strict(1).unwrap_err();
+        assert!(prev_err.to_string().contains("unconverged heads"));
+        let undo_err = journal.undo_strict(1, "a", "ws").unwrap_err();
+        assert!(undo_err.to_string().contains("unconverged heads"));
+
+        journal.converge_heads("a", "ws").unwrap().unwrap();
+        assert_eq!(journal.head_op_ids().unwrap().len(), 1);
+        journal.preview_undo_strict(1).unwrap();
+        journal.undo_strict(1, "a", "ws").unwrap();
     }
 }
 

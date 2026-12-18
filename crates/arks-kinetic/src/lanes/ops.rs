@@ -2699,7 +2699,7 @@ pub fn commit_lane_with_hooks(
         None,
     );
     let lane_ref = crate::lanes::lane_ref_name(lane_name);
-    repo.refs_mut().update(&lane_ref, &new_commit_oid, None)?;
+    crate::lanes::cas_update_ref(repo, &lane_ref, &new_commit_oid)?;
     view.refs.insert(
         lane_ref,
         crate::journal::RefState::Resolved(new_commit_oid.to_hex()),
@@ -2711,7 +2711,7 @@ pub fn commit_lane_with_hooks(
         } else {
             format!("refs/heads/{bm}")
         };
-        repo.refs_mut().update(&ref_name, &new_commit_oid, None)?;
+        crate::lanes::cas_update_ref(repo, &ref_name, &new_commit_oid)?;
         view.refs.insert(
             ref_name,
             crate::journal::RefState::Resolved(new_commit_oid.to_hex()),
@@ -3261,11 +3261,11 @@ pub fn undo_lane_op(
         match restored_view.refs.get(&ref_name) {
             Some(crate::journal::RefState::Resolved(hex)) => {
                 if let Ok(oid) = Oid::from_hex(hex) {
-                    repo.refs_mut().update(&ref_name, &oid, None)?;
+                    crate::lanes::cas_update_ref(repo, &ref_name, &oid)?;
                 }
             }
             None => {
-                let _ = repo.refs_mut().delete(&ref_name, None);
+                let _ = crate::lanes::cas_delete_ref_if_present(repo, &ref_name);
             }
             Some(crate::journal::RefState::Conflicted(_)) => {}
         }
@@ -3417,11 +3417,11 @@ pub fn restore_lanes_and_refs_at_op(
                 if let Ok(oid) = Oid::from_hex(&rec.head_commit_oid)
                     && repo.get_object(&oid).is_ok()
                 {
-                    repo.refs_mut().update(&ref_name, &oid, None)?;
+                    crate::lanes::cas_update_ref(repo, &ref_name, &oid)?;
                 }
             }
             _ => {
-                let _ = repo.refs_mut().delete(&ref_name, None);
+                let _ = crate::lanes::cas_delete_ref_if_present(repo, &ref_name);
             }
         }
     }
@@ -3868,8 +3868,7 @@ pub fn delete_lane_op(
     }
 
     let lref = crate::lanes::lane_ref_name(lane_name);
-    let deleted_ref = if repo.refs().resolve(&lref).is_ok() {
-        repo.refs_mut().delete(&lref, None)?;
+    let deleted_ref = if crate::lanes::cas_delete_ref_if_present(repo, &lref)? {
         view.refs.remove(&lref);
         Some(lref)
     } else {

@@ -534,7 +534,7 @@ pub fn merge_history_notes_refs(
                 }
             }
         } else {
-            match repo.refs_mut().update(target_ref, &incoming_tip, None) {
+            match repo.refs_mut().update_if_absent(target_ref, &incoming_tip) {
                 Ok(()) => {
                     return Ok(HistoryMergeReport {
                         merged_entries: incoming_map.len(),
