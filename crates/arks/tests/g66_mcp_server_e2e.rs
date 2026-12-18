@@ -245,10 +245,10 @@ fn g66_mcp_stdio_lifecycle_read_and_write_tools_e2e() {
     assert_eq!(ping_resp["id"], 2);
     assert_eq!(ping_resp["result"], json!({}));
 
-    // 2. tools/list in --allow-write mode verifies all 15 tools (8 ro + 7 rw).
+    // 2. tools/list in --allow-write mode verifies all 23 tools (12 ro + 11 rw).
     let tools_resp = rpc_ndjson(&mut stdin, &mut stdout, 3, "tools/list", None);
     let tools_arr = tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools_arr.len(), 15);
+    assert_eq!(tools_arr.len(), 23);
     for expected in [
         "arks_status",
         "arks_smartlog",
@@ -258,13 +258,21 @@ fn g66_mcp_stdio_lifecycle_read_and_write_tools_e2e() {
         "arks_lease_check",
         "arks_lane_list",
         "arks_lane_status",
+        "arks_op_log",
+        "arks_lease_list",
+        "arks_sandbox_list",
+        "arks_policy_show",
         "arks_draft",
         "arks_amend",
         "arks_conflict_resolve",
         "arks_sandbox_spawn",
+        "arks_sandbox_write",
         "arks_sandbox_promote",
+        "arks_sandbox_discard",
         "arks_lease_acquire",
+        "arks_lease_renew",
         "arks_lease_release",
+        "arks_undo",
     ] {
         assert!(
             tools_arr.iter().any(|t| t["name"] == expected),
@@ -466,22 +474,29 @@ fn g66_mcp_read_only_policy_and_path_confinement_fail_closed() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&secret_path, repo_dir.join("escape_link.txt")).unwrap();
 
-    // Read-only server MUST advertise ONLY read-only tools in tools/list (8 ro, 0 rw),
-    // allow lane read tools, and reject all 7 write tools with -32001.
+    // Read-only server MUST advertise ONLY read-only tools in tools/list (12 ro, 0 rw),
+    // allow read tools, and reject all 11 write tools with -32001.
     let mut ro = spawn_stdio_server(&repo_dir, &["--read-only"]);
     let mut ro_in = ro.stdin.take().unwrap();
     let mut ro_out = BufReader::new(ro.stdout.take().unwrap());
 
     let ro_tools_resp = rpc_ndjson(&mut ro_in, &mut ro_out, 50, "tools/list", None);
     let ro_tools = ro_tools_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(ro_tools.len(), 8, "ro tools/list={ro_tools:?}");
+    assert_eq!(ro_tools.len(), 12, "ro tools/list={ro_tools:?}");
     for t in ro_tools {
         assert_eq!(
             t["annotations"]["readOnlyHint"], true,
             "write tool leaked into --read-only tools/list: {t}"
         );
     }
-    for expected_ro in ["arks_lane_list", "arks_lane_status"] {
+    for expected_ro in [
+        "arks_lane_list",
+        "arks_lane_status",
+        "arks_op_log",
+        "arks_lease_list",
+        "arks_sandbox_list",
+        "arks_policy_show",
+    ] {
         assert!(
             ro_tools.iter().any(|t| t["name"] == expected_ro),
             "missing {expected_ro} in --read-only tools/list"
@@ -502,9 +517,18 @@ fn g66_mcp_read_only_policy_and_path_confinement_fail_closed() {
         ("arks_draft", json!({ "message": "blocked" })),
         ("arks_amend", json!({ "message": "blocked" })),
         ("arks_sandbox_spawn", json!({ "name": "blocked-sbx" })),
+        (
+            "arks_sandbox_write",
+            json!({ "name": "blocked-sbx", "path": "a.txt", "content": "x" }),
+        ),
         ("arks_sandbox_promote", json!({ "name": "blocked-sbx" })),
+        ("arks_sandbox_discard", json!({ "name": "blocked-sbx" })),
         (
             "arks_lease_acquire",
+            json!({ "path": "src/app.txt", "holder": "agent-ro" }),
+        ),
+        (
+            "arks_lease_renew",
             json!({ "path": "src/app.txt", "holder": "agent-ro" }),
         ),
         (
@@ -515,6 +539,7 @@ fn g66_mcp_read_only_policy_and_path_confinement_fail_closed() {
             "arks_conflict_resolve",
             json!({ "path": "src/app.txt", "content": "x" }),
         ),
+        ("arks_undo", json!({ "steps": 1 })),
     ]
     .into_iter()
     .enumerate()
