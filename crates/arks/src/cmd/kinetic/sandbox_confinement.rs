@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::OnceLock;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "linux")]
@@ -63,6 +65,7 @@ impl ConfinementMode {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct ConfinementOptions {
     pub mode: ConfinementMode,
     pub allow_network: bool,
@@ -86,8 +89,10 @@ pub struct ConfinementExecResult {
     pub confinement: ConfinementAttestation,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct PrivateTempDir(PathBuf);
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl PrivateTempDir {
     fn create() -> CliResult<Self> {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -106,6 +111,7 @@ impl PrivateTempDir {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for PrivateTempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -217,6 +223,7 @@ where
     (out, scrubbed_count)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn is_protected_git_subpath(candidate: &Path, canon_common: &Path, canon_git: &Path) -> bool {
     let protected_subdirs = ["refs", "objects", "hooks", "info", "logs", "worktrees"];
     let protected_files = ["config", "HEAD", "index", "packed-refs"];
@@ -796,7 +803,7 @@ pub fn execute_confined(
         {
             let git_protected = !canon_common.starts_with(&canon_run)
                 && !canon_git.starts_with(&canon_run)
-                && !canon_run.join(".git").exists();
+                && !canon_run.join(".git").is_dir();
             let (env_pairs, scrubbed_env_count) =
                 build_scrubbed_env_from(std::env::vars_os(), opts, true, Some(private_tmp.path()));
             let mut cmd = Command::new(&cmd_vec[0]);
