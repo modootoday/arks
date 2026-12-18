@@ -234,6 +234,165 @@ fn build_undo_candidates(
     Ok((candidates, target_op_ids))
 }
 
+pub(crate) struct UndoExecOutcome {
+    pub op_id: String,
+    pub target_op_id: String,
+    pub working_copy_oid: Option<String>,
+    pub restored_lanes: Option<Vec<String>>,
+    pub undone: Vec<serde_json::Value>,
+    pub undone_ops: Vec<arks_kinetic::Operation>,
+    pub notes: Vec<String>,
+}
+
+/// Undo `steps` latest K-Journal operations on an explicit `repo` and `kstore`.
+pub(crate) fn undo_steps_in_repo(
+    repo: &mut Repository,
+    kstore: &KineticStore,
+    steps: usize,
+    chosen_target_op_id: Option<String>,
+    include_external: bool,
+    actor: &str,
+    ws_id: &str,
+) -> CliResult<UndoExecOutcome> {
+    let (_, cur_view) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let prev_wc = colocated::current_wc_oid_for_repo(repo, &cur_view);
+
+    let explicit_target = chosen_target_op_id.is_some();
+    let target_op_id = match chosen_target_op_id {
+        Some(id) => id,
+        None => {
+            kstore
+                .journal()
+                .preview_undo_strict(steps)
+                .map_err(|e| CliError::Msg(e.to_string()))?
+                .target_op_id
+        }
+    };
+
+    let heads_now = kstore.journal().head_op_ids().unwrap_or_default();
+    let undone = undone_operations(kstore, heads_now.last(), &target_op_id);
+    if !include_external {
+        refuse_external_import(&undone)?;
+    }
+    let undone_json: Vec<serde_json::Value> = undone
+        .iter()
+        .map(|op| serde_json::json!({ "op_id": op.op_id, "description": op.description }))
+        .collect();
+    let workspace_notes = workspace_notes(repo, &undone);
+
+    let mut is_lane_op = false;
+    if !explicit_target
+        && let Some(tip_id) = heads_now.last()
+        && let Ok(mut cur) = kstore.journal().load_op(tip_id)
+    {
+        let mut walk_ok = true;
+        let mut all_undone_are_lane = steps > 0;
+        for _ in 0..steps {
+            if arks_kinetic::load_lane_op_snapshot(repo.common_dir(), &cur.op_id)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                all_undone_are_lane = false;
+            }
+            if let Some(pid) = cur.parent_ops.first().cloned()
+                && let Ok(parent) = kstore.journal().load_op(&pid)
+            {
+                cur = parent;
+            } else {
+                walk_ok = false;
+                break;
+            }
+        }
+        if walk_ok && all_undone_are_lane {
+            is_lane_op = true;
+        }
+    }
+
+    if is_lane_op && let Ok(wt) = crate::util::work_tree(repo) {
+        let outcome = arks_kinetic::undo_lane_op(repo, kstore, &wt, steps, actor, ws_id)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+        return Ok(UndoExecOutcome {
+            op_id: outcome.undo_op_id,
+            target_op_id: outcome.restored_target_op_id,
+            working_copy_oid: None,
+            restored_lanes: Some(outcome.restored_lanes),
+            undone: undone_json,
+            undone_ops: undone,
+            notes: workspace_notes,
+        });
+    }
+
+    // Load and verify target view, sync Git refs/HEAD/index/worktree, record the exact
+    // colocated HEAD state, and commit the undo op atomically so the next command sees
+    // zero HEAD mismatch (preserving `arks undo` -> `arks redo`).
+    let (heads, _) = kstore
+        .journal()
+        .current_view()
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let (_, mut restored_view) = kstore
+        .journal()
+        .load_at_op(&target_op_id)
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    sync_git_refs_and_worktree(
+        repo,
+        kstore,
+        &restored_view,
+        Some(target_op_id.as_str()),
+        prev_wc.as_ref(),
+        "undo",
+    )?;
+    colocated::record_colocated_head_in_view(repo, &mut restored_view);
+    sync_unmanaged_refs_in_view(repo, &mut restored_view)?;
+    let (pre_lanes, post_lanes, _restored_lanes) =
+        arks_kinetic::restore_lanes_and_refs_at_op(repo, kstore, &target_op_id)
+            .map_err(|e| CliError::Msg(e.to_string()))?;
+    let surviving_lanes: BTreeSet<String> = post_lanes.keys().cloned().collect();
+    if let Ok(mut istore) = arks_lease::IntentLeaseStore::open(repo.common_dir()) {
+        let _ = istore.prune_to_op_state(&surviving_lanes, restored_view.lease_epoch);
+    }
+    let op = kstore
+        .journal()
+        .commit_op(
+            heads,
+            &restored_view,
+            actor,
+            ws_id,
+            vec!["arks".into(), "undo".into(), steps.to_string()],
+            format!(
+                "undo {steps} op(s) -> {}",
+                &target_op_id[..12.min(target_op_id.len())]
+            ),
+        )
+        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let _ = arks_kinetic::save_lane_op_snapshot(
+        repo.common_dir(),
+        &arks_kinetic::LaneOpSnapshot {
+            op_id: op.op_id.clone(),
+            pre_lanes,
+            post_lanes,
+            pre_wt_tree_oid: None,
+            post_wt_tree_oid: None,
+            pre_index_tree_oid: None,
+            post_index_tree_oid: None,
+        },
+    );
+
+    Ok(UndoExecOutcome {
+        op_id: op.op_id,
+        target_op_id,
+        working_copy_oid: colocated::current_wc_oid_for_repo(repo, &restored_view)
+            .map(|o| o.to_hex()),
+        restored_lanes: None,
+        undone: undone_json,
+        undone_ops: undone,
+        notes: workspace_notes,
+    })
+}
+
 pub fn cmd_undo(args: &[String]) -> CliResult<()> {
     if wants_help_flag(args) {
         println!(
@@ -353,146 +512,42 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
 
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
-    let (_, cur_view) = kstore
-        .journal()
-        .current_view()
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    let prev_wc = colocated::current_wc_oid_for_repo(&repo, &cur_view);
+    let actor = default_actor();
+    let res = undo_steps_in_repo(
+        &mut repo,
+        &kstore,
+        steps,
+        chosen_target_op_id,
+        include_external,
+        &actor,
+        &ws_id,
+    )?;
 
-    let explicit_target = chosen_target_op_id.is_some();
-    let target_op_id = match chosen_target_op_id {
-        Some(id) => id,
-        None => {
-            kstore
-                .journal()
-                .preview_undo_strict(steps)
-                .map_err(|e| CliError::Msg(e.to_string()))?
-                .target_op_id
-        }
-    };
-
-    let heads_now = kstore.journal().head_op_ids().unwrap_or_default();
-    let undone = undone_operations(&kstore, heads_now.last(), &target_op_id);
-    if !include_external {
-        refuse_external_import(&undone)?;
-    }
-    let undone_json: Vec<serde_json::Value> = undone
-        .iter()
-        .map(|op| serde_json::json!({ "op_id": op.op_id, "description": op.description }))
-        .collect();
-    let workspace_notes = workspace_notes(&repo, &undone);
-    let mut is_lane_op = false;
-    if !explicit_target
-        && let Some(tip_id) = heads_now.last()
-        && let Ok(mut cur) = kstore.journal().load_op(tip_id)
-    {
-        let mut walk_ok = true;
-        let mut all_undone_are_lane = steps > 0;
-        for _ in 0..steps {
-            if arks_kinetic::load_lane_op_snapshot(repo.common_dir(), &cur.op_id)
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                all_undone_are_lane = false;
-            }
-            if let Some(pid) = cur.parent_ops.first().cloned()
-                && let Ok(parent) = kstore.journal().load_op(&pid)
-            {
-                cur = parent;
-            } else {
-                walk_ok = false;
-                break;
-            }
-        }
-        if walk_ok && all_undone_are_lane {
-            is_lane_op = true;
-        }
-    }
-
-    if is_lane_op && let Ok(wt) = crate::util::work_tree(&repo) {
-        let outcome =
-            arks_kinetic::undo_lane_op(&mut repo, &kstore, &wt, steps, &default_actor(), &ws_id)
-                .map_err(|e| CliError::Msg(e.to_string()))?;
+    if let Some(ref lanes) = res.restored_lanes {
         if json_out {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "ok": true,
                     "steps": steps,
-                    "op_id": outcome.undo_op_id,
-                    "target_op_id": outcome.restored_target_op_id,
-                    "restored_lanes": outcome.restored_lanes,
-                    "undone": undone_json,
-                    "notes": workspace_notes,
+                    "op_id": res.op_id,
+                    "target_op_id": res.target_op_id,
+                    "restored_lanes": lanes,
+                    "undone": res.undone,
+                    "notes": res.notes,
                 }))
                 .map_err(|e| CliError::Msg(e.to_string()))?
             );
         } else {
             println!(
                 "Undid {steps} lane operation(s) -> op {} (restored lanes: {})",
-                &outcome.undo_op_id[..12.min(outcome.undo_op_id.len())],
-                outcome.restored_lanes.join(", ")
+                &res.op_id[..12.min(res.op_id.len())],
+                lanes.join(", ")
             );
-            print_undone(&undone, &workspace_notes);
+            print_undone(&res.undone_ops, &res.notes);
         }
         return Ok(());
     }
-
-    // Load and verify target view, sync Git refs/HEAD/index/worktree, record the exact
-    // colocated HEAD state, and commit the undo op atomically so the next command sees
-    // zero HEAD mismatch (preserving `arks undo` -> `arks redo`).
-    let (heads, _) = kstore
-        .journal()
-        .current_view()
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    let (_, mut restored_view) = kstore
-        .journal()
-        .load_at_op(&target_op_id)
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    sync_git_refs_and_worktree(
-        &mut repo,
-        &kstore,
-        &restored_view,
-        Some(target_op_id.as_str()),
-        prev_wc.as_ref(),
-        "undo",
-    )?;
-    colocated::record_colocated_head_in_view(&repo, &mut restored_view);
-    sync_unmanaged_refs_in_view(&repo, &mut restored_view)?;
-    let (pre_lanes, post_lanes, _restored_lanes) =
-        arks_kinetic::restore_lanes_and_refs_at_op(&mut repo, &kstore, &target_op_id)
-            .map_err(|e| CliError::Msg(e.to_string()))?;
-    let surviving_lanes: BTreeSet<String> = post_lanes.keys().cloned().collect();
-    if let Ok(mut istore) = arks_lease::IntentLeaseStore::open(repo.common_dir()) {
-        let _ = istore.prune_to_op_state(&surviving_lanes, restored_view.lease_epoch);
-    }
-    let op = kstore
-        .journal()
-        .commit_op(
-            heads,
-            &restored_view,
-            default_actor(),
-            &ws_id,
-            vec!["arks".into(), "undo".into(), steps.to_string()],
-            format!(
-                "undo {steps} op(s) -> {}",
-                &target_op_id[..12.min(target_op_id.len())]
-            ),
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    let _ = arks_kinetic::save_lane_op_snapshot(
-        repo.common_dir(),
-        &arks_kinetic::LaneOpSnapshot {
-            op_id: op.op_id.clone(),
-            pre_lanes,
-            post_lanes,
-            pre_wt_tree_oid: None,
-            post_wt_tree_oid: None,
-            pre_index_tree_oid: None,
-            post_index_tree_oid: None,
-        },
-    );
 
     if json_out {
         println!(
@@ -500,20 +555,20 @@ pub fn cmd_undo(args: &[String]) -> CliResult<()> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "ok": true,
                 "steps": steps,
-                "op_id": op.op_id,
-                "target_op_id": target_op_id,
-                "working_copy_oid": colocated::current_wc_oid_for_repo(&repo, &restored_view).map(|o| o.to_hex()),
-                "undone": undone_json,
-                "notes": workspace_notes,
+                "op_id": res.op_id,
+                "target_op_id": res.target_op_id,
+                "working_copy_oid": res.working_copy_oid,
+                "undone": res.undone,
+                "notes": res.notes,
             }))
             .map_err(|e| CliError::Msg(e.to_string()))?
         );
     } else {
         println!(
             "Undid {steps} operation(s) -> op {}",
-            &op.op_id[..12.min(op.op_id.len())]
+            &res.op_id[..12.min(res.op_id.len())]
         );
-        print_undone(&undone, &workspace_notes);
+        print_undone(&res.undone_ops, &res.notes);
     }
     Ok(())
 }

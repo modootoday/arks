@@ -775,6 +775,78 @@ pub fn cmd_policy(args: &[String]) -> CliResult<()> {
     }
 }
 
+/// Build the machine-readable JSON representation of `.arks/policy.toml` (`arks-policy/v1`).
+pub fn policy_show_value(repo_dir: &Path) -> CliResult<serde_json::Value> {
+    let policy = RepoPolicy::discover(repo_dir).map_err(CliError::fatal)?;
+    let payload = match &policy {
+        Some(p) => PolicyShowJson {
+            schema: "arks-policy/v1",
+            found: true,
+            path: p.path.as_ref().map(|path| path.display().to_string()),
+            trunk: Some(TrunkJson {
+                branch: p.trunk.branch.as_deref(),
+                mode: p.trunk.mode.map(TrunkMode::as_str),
+                integrate: p.trunk.integrate.as_deref(),
+                attach_head: p.trunk.attach_head,
+                land_command: p.trunk.land_command.as_deref(),
+            }),
+            refs: Some(RefsJson {
+                protected: &p.refs.protected,
+                forbid_force: p.refs.forbid_force,
+                forbid_new_branches: p.refs.forbid_new_branches,
+            }),
+            kinetic: Some(KineticJson {
+                allow: p.kinetic.allow.as_deref(),
+                deny: &p.kinetic.deny,
+                main_checkout: KineticScopeJson::from_rules(&p.kinetic.main_checkout),
+                workspace: KineticScopeJson::from_rules(&p.kinetic.workspace),
+                publish: p.kinetic.publish,
+                require_lease: p.kinetic.require_lease,
+                draft_in_main_checkout: p
+                    .kinetic
+                    .draft_in_main_checkout
+                    .map(DraftInMainCheckoutPolicy::as_str),
+            }),
+            workspace: Some(WorkspaceJson {
+                root: p.workspace.root.as_deref(),
+            }),
+            worktree: (p.worktree.forbid_discard
+                || p.worktree.forbid_stage_all
+                || p.worktree.forbid_no_verify)
+                .then_some(WorktreeJson {
+                    forbid_discard: p.worktree.forbid_discard,
+                    forbid_stage_all: p.worktree.forbid_stage_all,
+                    forbid_no_verify: p.worktree.forbid_no_verify,
+                }),
+            override_policy: (p.override_policy.enabled.is_some()
+                || p.override_policy.allow_non_tty)
+                .then_some(OverrideJson {
+                    enabled: p.override_policy.enabled,
+                    allow_non_tty: p.override_policy.allow_non_tty,
+                }),
+            agent: p
+                .agent
+                .rewrite_git_reads
+                .map(|rewrite_git_reads| AgentJson {
+                    rewrite_git_reads: Some(rewrite_git_reads),
+                }),
+        },
+        None => PolicyShowJson {
+            schema: "arks-policy/v1",
+            found: false,
+            path: None,
+            trunk: None,
+            refs: None,
+            kinetic: None,
+            workspace: None,
+            worktree: None,
+            override_policy: None,
+            agent: None,
+        },
+    };
+    serde_json::to_value(&payload).map_err(|e| CliError::Msg(format!("policy show json: {e}")))
+}
+
 fn cmd_policy_show(args: &[String]) -> CliResult<()> {
     let mut as_json = false;
     for a in args {
@@ -792,80 +864,15 @@ fn cmd_policy_show(args: &[String]) -> CliResult<()> {
         }
     }
     let cwd = std::env::current_dir().map_err(|e| CliError::Msg(e.to_string()))?;
-    let policy = RepoPolicy::discover(&cwd).map_err(CliError::fatal)?;
 
     if as_json {
-        let payload = match &policy {
-            Some(p) => PolicyShowJson {
-                schema: "arks-policy/v1",
-                found: true,
-                path: p.path.as_ref().map(|path| path.display().to_string()),
-                trunk: Some(TrunkJson {
-                    branch: p.trunk.branch.as_deref(),
-                    mode: p.trunk.mode.map(TrunkMode::as_str),
-                    integrate: p.trunk.integrate.as_deref(),
-                    attach_head: p.trunk.attach_head,
-                    land_command: p.trunk.land_command.as_deref(),
-                }),
-                refs: Some(RefsJson {
-                    protected: &p.refs.protected,
-                    forbid_force: p.refs.forbid_force,
-                    forbid_new_branches: p.refs.forbid_new_branches,
-                }),
-                kinetic: Some(KineticJson {
-                    allow: p.kinetic.allow.as_deref(),
-                    deny: &p.kinetic.deny,
-                    main_checkout: KineticScopeJson::from_rules(&p.kinetic.main_checkout),
-                    workspace: KineticScopeJson::from_rules(&p.kinetic.workspace),
-                    publish: p.kinetic.publish,
-                    require_lease: p.kinetic.require_lease,
-                    draft_in_main_checkout: p
-                        .kinetic
-                        .draft_in_main_checkout
-                        .map(DraftInMainCheckoutPolicy::as_str),
-                }),
-                workspace: Some(WorkspaceJson {
-                    root: p.workspace.root.as_deref(),
-                }),
-                worktree: (p.worktree.forbid_discard
-                    || p.worktree.forbid_stage_all
-                    || p.worktree.forbid_no_verify)
-                    .then_some(WorktreeJson {
-                        forbid_discard: p.worktree.forbid_discard,
-                        forbid_stage_all: p.worktree.forbid_stage_all,
-                        forbid_no_verify: p.worktree.forbid_no_verify,
-                    }),
-                override_policy: (p.override_policy.enabled.is_some()
-                    || p.override_policy.allow_non_tty)
-                    .then_some(OverrideJson {
-                        enabled: p.override_policy.enabled,
-                        allow_non_tty: p.override_policy.allow_non_tty,
-                    }),
-                agent: p
-                    .agent
-                    .rewrite_git_reads
-                    .map(|rewrite_git_reads| AgentJson {
-                        rewrite_git_reads: Some(rewrite_git_reads),
-                    }),
-            },
-            None => PolicyShowJson {
-                schema: "arks-policy/v1",
-                found: false,
-                path: None,
-                trunk: None,
-                refs: None,
-                kinetic: None,
-                workspace: None,
-                worktree: None,
-                override_policy: None,
-                agent: None,
-            },
-        };
+        let payload = policy_show_value(&cwd)?;
         let out = serde_json::to_string_pretty(&payload)
             .map_err(|e| CliError::Msg(format!("policy show json: {e}")))?;
         println!("{out}");
         return Ok(());
     }
+    let policy = RepoPolicy::discover(&cwd).map_err(CliError::fatal)?;
 
     match policy {
         Some(p) => {

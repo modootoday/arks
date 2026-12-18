@@ -366,7 +366,8 @@ pub fn subcommand_effects(parent: &str, sub: &str) -> &'static [&'static str] {
         ("workspace" | "ws", "exec" | "scan" | "mount" | "unmount") => &[EFF_WORKTREE, EFF_SIDECAR],
         ("workspace" | "ws", "remove") => &[EFF_WORKTREE, EFF_DISCARD, EFF_SIDECAR],
 
-        ("sandbox", "list" | "eval") => &[EFF_READ],
+        ("sandbox", "list") => &[EFF_READ],
+        ("sandbox", "eval") => &[EFF_SIDECAR],
         ("sandbox", "fork") => &[EFF_WORKTREE, EFF_SIDECAR, EFF_CONFIG],
         ("sandbox", "write") => &[EFF_WORKTREE, EFF_SIDECAR],
         ("sandbox", "commit") => &[EFF_HISTORY_REWRITE, EFF_SIDECAR],
@@ -390,7 +391,7 @@ pub fn subcommand_effects(parent: &str, sub: &str) -> &'static [&'static str] {
         ],
 
         ("lease", "list" | "check" | "inspect") => &[EFF_READ],
-        ("lease", "acquire" | "grant" | "release" | "expire") => &[EFF_SIDECAR],
+        ("lease", "acquire" | "grant" | "renew" | "release" | "expire") => &[EFF_SIDECAR],
 
         ("fabric", "list") => &[EFF_READ],
         ("fabric", "sync") => &[EFF_REMOTE_PUBLISH, EFF_REF_MOVE, EFF_SIDECAR],
@@ -767,6 +768,20 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
                 }
             }
         }
+        "sandbox" => {
+            if subcommand.as_deref() == Some("promote")
+                && let Some(target) = &onto
+            {
+                refs.push(RepoPolicy::normalize_ref(target));
+            }
+        }
+        "swarm" => {
+            if subcommand.as_deref() == Some("integrate")
+                && let Some(target) = &onto
+            {
+                refs.push(RepoPolicy::normalize_ref(target));
+            }
+        }
         "stack" => {
             if subcommand.as_deref() == Some("submit") {
                 creates_branch = true;
@@ -931,6 +946,18 @@ pub fn explain_argv(argv: &[String]) -> ExplainedEffects {
         "history" => {
             if subcommand.as_deref() == Some("sync") && fetch_only_flag {
                 effects = vec![EFF_REF_MOVE.into(), EFF_SIDECAR.into()];
+            }
+        }
+        "mcp" if subcommand.as_deref() == Some("serve") => {
+            if flags.iter().any(|f| f == "--allow-write") {
+                effects = vec![
+                    EFF_WORKTREE.into(),
+                    EFF_SIDECAR.into(),
+                    EFF_REF_MOVE.into(),
+                    EFF_HISTORY_REWRITE.into(),
+                ];
+            } else {
+                effects = vec![EFF_READ.into()];
             }
         }
         "config" | "remote"
@@ -1187,6 +1214,30 @@ mod tests {
         assert!(sbx_fork.effects.contains(&"worktree".to_string()));
         assert!(sbx_fork.effects.contains(&"sidecar".to_string()));
         assert!(sbx_fork.effects.contains(&"config".to_string()));
+
+        let sbx_eval = explain_argv(&vecs(&["sandbox", "eval", "sbx-00", "--", "true"]));
+        assert!(!sbx_eval.read_only);
+        assert!(sbx_eval.effects.contains(&"sidecar".to_string()));
+
+        let sbx_promote = explain_argv(&vecs(&["sandbox", "promote", "sbx-00", "--onto", "main"]));
+        assert!(sbx_promote.refs.contains(&"refs/heads/main".to_string()));
+
+        let swarm_integrate = explain_argv(&vecs(&["swarm", "integrate", "--onto", "main"]));
+        assert!(
+            swarm_integrate
+                .refs
+                .contains(&"refs/heads/main".to_string())
+        );
+
+        let lease_renew = explain_argv(&vecs(&["lease", "renew", "--path", "src"]));
+        assert!(!lease_renew.read_only);
+        assert!(lease_renew.effects.contains(&"sidecar".to_string()));
+
+        let mcp_ro = explain_argv(&vecs(&["mcp", "serve", "--read-only"]));
+        assert!(mcp_ro.read_only);
+        let mcp_rw = explain_argv(&vecs(&["mcp", "serve", "--allow-write"]));
+        assert!(!mcp_rw.read_only);
+        assert!(mcp_rw.effects.contains(&"sidecar".to_string()));
 
         for args in [
             &["draft", "-m", "x"][..],
