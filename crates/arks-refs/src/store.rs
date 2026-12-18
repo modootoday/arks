@@ -1,7 +1,7 @@
 //! Filesystem ref store under a Git directory.
 
 use crate::RefsError;
-use crate::lock::{RefLock, ref_lock_path, write_ref_locked};
+use crate::lock::{RefLock, ref_lock_path};
 use crate::loose::{format_direct, format_symbolic, read_loose_at, ref_file_path};
 use crate::packed::{filter_out_packed_ref, parse_packed_refs, read_packed_refs};
 use crate::refname::{is_valid_refname, is_valid_refname_allow_onelevel};
@@ -218,17 +218,135 @@ impl FilesystemRefStore {
         }
     }
 
+    fn format_target(target: &RefTarget) -> String {
+        match target {
+            RefTarget::Direct(oid) => oid.to_hex(),
+            RefTarget::Symbolic(sym) => format!("ref: {sym}"),
+        }
+    }
+
+    fn check_old_target(actual: &RefTarget, old: Option<&RefTarget>) -> Result<(), RefsError> {
+        let Some(expected) = old else {
+            return Ok(());
+        };
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(RefsError::UpdateRejected {
+                expected: Self::format_target(expected),
+                actual: Self::format_target(actual),
+            })
+        }
+    }
+
+    fn dir_has_non_lock_entries(dir: &Path) -> Result<bool, RefsError> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(RefsError::Io(e.to_string())),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| RefsError::Io(e.to_string()))?;
+            let fname = entry.file_name();
+            let lossy = fname.to_string_lossy();
+            if lossy.ends_with(".lock") || lossy.starts_with(".reflock.") {
+                continue;
+            }
+            let ft = entry
+                .file_type()
+                .map_err(|e| RefsError::Io(e.to_string()))?;
+            if ft.is_dir() {
+                if Self::dir_has_non_lock_entries(&entry.path())? {
+                    return Ok(true);
+                }
+            } else {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn check_df_conflict(&self, name: &str) -> Result<(), RefsError> {
+        if name == "HEAD" || self.reftable_stack_for(name).is_some() {
+            return Ok(());
+        }
+        let check_packed = !Self::is_per_worktree_ref(name) && !self.is_reftable();
+        let packed = if check_packed {
+            self.read_packed_map()?
+        } else {
+            HashMap::new()
+        };
+
+        for (idx, ch) in name.char_indices() {
+            if ch == '/' {
+                let prefix = &name[..idx];
+                if !prefix.contains('/') {
+                    continue;
+                }
+                let anc_path = self.ref_path(prefix);
+                if let Ok(meta) = std::fs::symlink_metadata(&anc_path)
+                    && !meta.is_dir()
+                {
+                    return Err(RefsError::LockFailed(format!(
+                        "directory/file conflict: `{prefix}` already exists and blocks `{name}`"
+                    )));
+                }
+                if packed.contains_key(prefix) {
+                    return Err(RefsError::LockFailed(format!(
+                        "directory/file conflict: packed ref `{prefix}` blocks `{name}`"
+                    )));
+                }
+            }
+        }
+
+        let self_path = self.ref_path(name);
+        if self_path.is_dir() && Self::dir_has_non_lock_entries(&self_path)? {
+            return Err(RefsError::LockFailed(format!(
+                "directory/file conflict: descendants under `{name}/` block `{name}`"
+            )));
+        }
+        let child_prefix = format!("{name}/");
+        if packed.keys().any(|k| k.starts_with(&child_prefix)) {
+            return Err(RefsError::LockFailed(format!(
+                "directory/file conflict: packed refs under `{child_prefix}` block `{name}`"
+            )));
+        }
+        Ok(())
+    }
+
+    fn prune_empty_ref_parents(&self, name: &str, path: &Path) {
+        let stop_root = self.ref_root_for(name).join("refs");
+        let keep_heads = stop_root.join("heads");
+        let keep_tags = stop_root.join("tags");
+        let mut cur = path.parent();
+        while let Some(dir) = cur {
+            if dir == stop_root
+                || dir == keep_heads
+                || dir == keep_tags
+                || !dir.starts_with(&stop_root)
+            {
+                break;
+            }
+            if std::fs::remove_dir(dir).is_err() {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+
     pub fn update(&mut self, name: &str, new: &Oid, old: Option<&Oid>) -> Result<(), RefsError> {
         Self::require_valid(name)?;
         if let Some(stack) = self.reftable_stack_for(name) {
             stack.update_checked(name, *new, old)?;
             return Ok(());
         }
+        self.check_df_conflict(name)?;
         // Acquire `.lock` FIRST, then re-read current value (loose or packed) and
         // run CAS check while holding `.lock` to prevent TOCTOU lost updates.
         // Durability matches stock Git 2.39 when `core.fsync` is unset (sync = false).
         let path = self.ref_path(name);
         let lock = RefLock::acquire(&path)?;
+        self.check_df_conflict(name)?;
         match self.read_loose_or_packed(name, &path) {
             Ok(current) => Self::check_old(&current, old)?,
             Err(RefsError::NotFound(_)) => {
@@ -245,10 +363,77 @@ impl FilesystemRefStore {
         lock.commit(payload.as_bytes(), false)
     }
 
-    pub fn delete(&mut self, name: &str, old: Option<&Oid>) -> Result<(), RefsError> {
+    /// Create direct ref `name` only if absent (`expect_missing` CAS).
+    pub fn update_if_absent(&mut self, name: &str, new: &Oid) -> Result<(), RefsError> {
         Self::require_valid(name)?;
         if let Some(stack) = self.reftable_stack_for(name) {
-            stack.delete_checked(name, old)?;
+            stack.update_if_absent(name, *new)?;
+            return Ok(());
+        }
+        self.check_df_conflict(name)?;
+        let path = self.ref_path(name);
+        let lock = RefLock::acquire(&path)?;
+        self.check_df_conflict(name)?;
+        match self.read_loose_or_packed(name, &path) {
+            Ok(current) => {
+                return Err(RefsError::UpdateRejected {
+                    expected: "(missing)".into(),
+                    actual: Self::format_target(&current),
+                });
+            }
+            Err(RefsError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let payload = format_direct(new);
+        lock.commit(payload.as_bytes(), false)
+    }
+
+    /// Update direct ref `name` checking optional `old_target` (`Direct` or `Symbolic`).
+    pub fn update_cas(
+        &mut self,
+        name: &str,
+        new: &Oid,
+        old_target: Option<&RefTarget>,
+    ) -> Result<(), RefsError> {
+        Self::require_valid(name)?;
+        if let Some(stack) = self.reftable_stack_for(name) {
+            stack.update_cas(name, *new, old_target)?;
+            return Ok(());
+        }
+        self.check_df_conflict(name)?;
+        let path = self.ref_path(name);
+        let lock = RefLock::acquire(&path)?;
+        self.check_df_conflict(name)?;
+        match self.read_loose_or_packed(name, &path) {
+            Ok(current) => Self::check_old_target(&current, old_target)?,
+            Err(RefsError::NotFound(_)) => {
+                if let Some(expected) = old_target {
+                    return Err(RefsError::UpdateRejected {
+                        expected: Self::format_target(expected),
+                        actual: "(missing)".into(),
+                    });
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        let payload = format_direct(new);
+        lock.commit(payload.as_bytes(), false)
+    }
+
+    pub fn delete(&mut self, name: &str, old: Option<&Oid>) -> Result<(), RefsError> {
+        let old_target = old.copied().map(RefTarget::Direct);
+        self.delete_cas(name, old_target.as_ref())
+    }
+
+    /// Delete `name` verifying optional `old_target` (`Direct` or `Symbolic`).
+    pub fn delete_cas(
+        &mut self,
+        name: &str,
+        old_target: Option<&RefTarget>,
+    ) -> Result<(), RefsError> {
+        Self::require_valid(name)?;
+        if let Some(stack) = self.reftable_stack_for(name) {
+            stack.delete_cas(name, old_target)?;
             return Ok(());
         }
 
@@ -288,14 +473,19 @@ impl FilesystemRefStore {
             .or_else(|| packed_oid.map(RefTarget::Direct));
 
         let Some(current_target) = current else {
-            return if old.is_some() {
+            if let Some(packed_lock) = packed_lock_opt {
+                packed_lock.release()?;
+            }
+            loose_lock.release()?;
+            self.prune_empty_ref_parents(name, &path);
+            return if old_target.is_some() {
                 Err(RefsError::NotFound(name.to_string()))
             } else {
                 Ok(())
             };
         };
 
-        Self::check_old(&current_target, old)?;
+        Self::check_old_target(&current_target, old_target)?;
 
         // Rewrite `packed-refs` atomically FIRST so removing the loose file can
         // never resurrect the older packed OID for concurrent readers.
@@ -323,27 +513,76 @@ impl FilesystemRefStore {
         if let Some(packed_lock) = packed_lock_opt {
             packed_lock.release()?;
         }
-        loose_lock.release()
+        loose_lock.release()?;
+        self.prune_empty_ref_parents(name, &path);
+        Ok(())
     }
 
     pub fn set_symbolic(&mut self, name: &str, target: &str) -> Result<(), RefsError> {
+        self.set_symbolic_cas(name, target, None)
+    }
+
+    /// Set symbolic ref `name` -> `target` with optional `old_target` CAS check.
+    pub fn set_symbolic_cas(
+        &mut self,
+        name: &str,
+        target: &str,
+        old_target: Option<&RefTarget>,
+    ) -> Result<(), RefsError> {
         Self::require_valid(name)?;
         if !is_valid_refname(target) && target != "HEAD" {
             return Err(RefsError::InvalidRefname(target.to_string()));
         }
         if let Some(stack) = self.reftable_stack_for(name) {
-            stack.append_transaction(
-                vec![(
-                    name.to_string(),
-                    crate::reftable::RefValue::Symbolic(target.to_string()),
-                )],
-                vec![],
-            )?;
+            stack.set_symbolic_checked(name, target, old_target)?;
             return Ok(());
         }
+        self.check_df_conflict(name)?;
         let path = self.ref_path(name);
+        let lock = RefLock::acquire(&path)?;
+        self.check_df_conflict(name)?;
+        match self.read_loose_or_packed(name, &path) {
+            Ok(current) => Self::check_old_target(&current, old_target)?,
+            Err(RefsError::NotFound(_)) => {
+                if let Some(expected) = old_target {
+                    return Err(RefsError::UpdateRejected {
+                        expected: Self::format_target(expected),
+                        actual: "(missing)".into(),
+                    });
+                }
+            }
+            Err(e) => return Err(e),
+        }
         let payload = format_symbolic(target);
-        write_ref_locked(&path, payload.as_bytes())
+        lock.commit(payload.as_bytes(), false)
+    }
+
+    /// Create symbolic ref `name` -> `target` only if absent (`expect_missing` CAS).
+    pub fn set_symbolic_if_absent(&mut self, name: &str, target: &str) -> Result<(), RefsError> {
+        Self::require_valid(name)?;
+        if !is_valid_refname(target) && target != "HEAD" {
+            return Err(RefsError::InvalidRefname(target.to_string()));
+        }
+        if let Some(stack) = self.reftable_stack_for(name) {
+            stack.set_symbolic_if_absent(name, target)?;
+            return Ok(());
+        }
+        self.check_df_conflict(name)?;
+        let path = self.ref_path(name);
+        let lock = RefLock::acquire(&path)?;
+        self.check_df_conflict(name)?;
+        match self.read_loose_or_packed(name, &path) {
+            Ok(current) => {
+                return Err(RefsError::UpdateRejected {
+                    expected: "(missing)".into(),
+                    actual: Self::format_target(&current),
+                });
+            }
+            Err(RefsError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let payload = format_symbolic(target);
+        lock.commit(payload.as_bytes(), false)
     }
 
     fn list_loose_under(
@@ -365,7 +604,7 @@ impl FilesystemRefStore {
                 .map_err(|e| RefsError::Io(e.to_string()))?;
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
-            if name.ends_with(".lock") {
+            if name.ends_with(".lock") || name.starts_with(".reflock.") {
                 continue;
             }
             let full = if rel.is_empty() {
@@ -969,5 +1208,250 @@ mod tests {
             main_store.resolve("refs/heads/from-wt2").unwrap(),
             o_shared_new
         );
+    }
+
+    #[test]
+    fn ref_lock_metadata_isolation_and_clean_commit() {
+        let tmp = TempDir::new().unwrap();
+        let ref_path = tmp.path().join("refs/heads/meta");
+        std::fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
+
+        let lock = RefLock::acquire(&ref_path).unwrap();
+        let lock_bytes = std::fs::read(ref_lock_path(&ref_path)).unwrap();
+        let (pid, host, ts_ms, token) = crate::lock::parse_lock_meta(&lock_bytes);
+        assert_eq!(pid, Some(std::process::id()));
+        assert!(host.is_some());
+        assert!(ts_ms.is_some());
+        assert!(token.is_some());
+
+        let payload = format!("{}\n", oid(3).to_hex());
+        lock.commit(payload.as_bytes(), false).unwrap();
+        assert!(!ref_lock_path(&ref_path).exists());
+        assert_eq!(std::fs::read_to_string(&ref_path).unwrap(), payload);
+    }
+
+    #[test]
+    fn ref_lock_linux_dead_pid_reclaim_live_pid_and_foreign_host_preserved() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let tmp = TempDir::new().unwrap();
+        let ref_path = tmp.path().join("refs/heads/stale");
+        std::fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
+        let lock_path = ref_lock_path(&ref_path);
+        let cur_host = crate::lock::lock_hostname();
+
+        // Live local PID with ts_ms=0 must NEVER be stolen even if timeout is tiny.
+        std::fs::write(
+            &lock_path,
+            format!(
+                "pid={}\nhost={cur_host}\nts_ms=0\ntoken=11\n",
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            RefLock::acquire_with_timeout_and_stale(
+                &ref_path,
+                Duration::from_millis(20),
+                Duration::from_millis(1)
+            ),
+            Err(RefsError::LockFailed(_))
+        ));
+        let _ = std::fs::remove_file(&lock_path);
+
+        // Fresh foreign-host lock must NOT be reclaimed before stale_age.
+        std::fs::write(
+            &lock_path,
+            "pid=999999999\nhost=foreign.example.invalid\ntoken=12\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            RefLock::acquire_with_timeout_and_stale(
+                &ref_path,
+                Duration::from_millis(15),
+                Duration::from_secs(30)
+            ),
+            Err(RefsError::LockFailed(_))
+        ));
+        let _ = std::fs::remove_file(&lock_path);
+
+        #[cfg(target_os = "linux")]
+        {
+            // Dead local PID is reclaimed immediately (<50ms) even with huge stale_age, and 6 concurrent reclaimers yield 1 clean lock lifecycle.
+            std::fs::write(
+                &lock_path,
+                format!("pid=999999999\nhost={cur_host}\nts_ms=9999999999999\ntoken=13\n"),
+            )
+            .unwrap();
+            let guard = RefLock::acquire_with_timeout_and_stale(
+                &ref_path,
+                Duration::from_millis(80),
+                Duration::from_secs(300),
+            )
+            .unwrap();
+            guard.release().unwrap();
+
+            std::fs::write(
+                &lock_path,
+                format!("pid=999999999\nhost={cur_host}\nts_ms=9999999999999\ntoken=14\n"),
+            )
+            .unwrap();
+            let shared = Arc::new(ref_path.clone());
+            let barrier = Arc::new(Barrier::new(6));
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let p = Arc::clone(&shared);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    match RefLock::acquire_with_timeout_and_stale(
+                        &p,
+                        Duration::from_millis(150),
+                        Duration::from_secs(300),
+                    ) {
+                        Ok(g) => {
+                            let _ = g.release();
+                            1usize
+                        }
+                        Err(_) => 0usize,
+                    }
+                }));
+            }
+            let wins: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+            assert!(wins >= 1);
+            assert!(!lock_path.exists());
+            let mut reclaim_s = ref_path.as_os_str().to_os_string();
+            reclaim_s.push(".reclaim.lock");
+            assert!(!PathBuf::from(reclaim_s).exists());
+        }
+    }
+
+    #[test]
+    fn update_if_absent_and_set_symbolic_cas_concurrent() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = TempDir::new().unwrap();
+        let path = Arc::new(tmp.path().to_path_buf());
+        let _init = init_repo(&path);
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for i in 0..8u8 {
+            let p = Arc::clone(&path);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut st = FilesystemRefStore::open(&*p).unwrap();
+                b.wait();
+                st.update_if_absent("refs/heads/once", &oid(i + 1))
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut rejected = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(()) => ok_count += 1,
+                Err(RefsError::UpdateRejected { .. }) => rejected += 1,
+                Err(e) => panic!("unexpected update_if_absent err: {e:?}"),
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert_eq!(rejected, 7);
+
+        let mut store = FilesystemRefStore::open(&*path).unwrap();
+        store.update_if_absent("refs/heads/main", &oid(1)).unwrap();
+        store
+            .set_symbolic_if_absent("refs/heads/sym", "refs/heads/main")
+            .unwrap();
+        assert!(matches!(
+            store.set_symbolic_if_absent("refs/heads/sym", "refs/heads/once"),
+            Err(RefsError::UpdateRejected { .. })
+        ));
+        assert!(matches!(
+            store.set_symbolic_cas(
+                "refs/heads/sym",
+                "refs/heads/once",
+                Some(&RefTarget::Symbolic("refs/heads/wrong".into()))
+            ),
+            Err(RefsError::UpdateRejected { .. })
+        ));
+        store
+            .set_symbolic_cas(
+                "refs/heads/sym",
+                "refs/heads/once",
+                Some(&RefTarget::Symbolic("refs/heads/main".into())),
+            )
+            .unwrap();
+        assert!(matches!(
+            store.update_cas("refs/heads/sym", &oid(2), Some(&RefTarget::Direct(oid(1)))),
+            Err(RefsError::UpdateRejected { .. })
+        ));
+        store
+            .update_cas(
+                "refs/heads/sym",
+                &oid(2),
+                Some(&RefTarget::Symbolic("refs/heads/once".into())),
+            )
+            .unwrap();
+        assert_eq!(
+            store.read("refs/heads/sym").unwrap(),
+            RefTarget::Direct(oid(2))
+        );
+    }
+
+    #[test]
+    fn df_conflict_precheck_blocks_loose_packed_and_reftable() {
+        // 1. Loose refs
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        store.update("refs/heads/a", &oid(1), None).unwrap();
+        assert!(matches!(
+            store.update("refs/heads/a/b", &oid(2), None),
+            Err(RefsError::LockFailed(_))
+        ));
+        store.delete("refs/heads/a", Some(&oid(1))).unwrap();
+
+        store.update("refs/heads/x/y", &oid(3), None).unwrap();
+        assert!(matches!(
+            store.update("refs/heads/x", &oid(4), None),
+            Err(RefsError::LockFailed(_))
+        ));
+        // Deleting child prunes empty dir `refs/heads/x/` so parent branch `x` can now be created.
+        store.delete("refs/heads/x/y", Some(&oid(3))).unwrap();
+        store.update("refs/heads/x", &oid(5), None).unwrap();
+
+        // 2. Packed-refs only D/F check
+        let tmp_p = TempDir::new().unwrap();
+        let mut pstore = init_repo(tmp_p.path());
+        std::fs::write(
+            tmp_p.path().join("packed-refs"),
+            format!("{} refs/heads/p\n", oid(6).to_hex()),
+        )
+        .unwrap();
+        assert!(matches!(
+            pstore.update("refs/heads/p/sub", &oid(7), None),
+            Err(RefsError::LockFailed(_))
+        ));
+
+        // 3. Reftable D/F check + CAS
+        let tmp_r = TempDir::new().unwrap();
+        let rdir = tmp_r.path();
+        std::fs::create_dir_all(rdir.join("refs/heads")).unwrap();
+        std::fs::write(rdir.join("HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        let stack =
+            crate::reftable::ReftableStack::open(rdir.join("reftable"), arks_oid::OidKind::Sha1);
+        stack.init().unwrap();
+        std::fs::write(
+            rdir.join("config"),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefstorage = reftable\n",
+        )
+        .unwrap();
+        let mut rstore = FilesystemRefStore::open(rdir).unwrap();
+        assert!(rstore.is_reftable());
+        rstore.update_if_absent("refs/heads/r", &oid(8)).unwrap();
+        assert!(matches!(
+            rstore.update_if_absent("refs/heads/r/child", &oid(9)),
+            Err(RefsError::LockFailed(_))
+        ));
     }
 }
