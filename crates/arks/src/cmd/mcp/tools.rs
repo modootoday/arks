@@ -5,13 +5,19 @@
 
 #![forbid(unsafe_code)]
 
+use crate::cmd::kinetic::lane::{
+    format_lease_held_error, is_lane_lease_required, lease_covers_path,
+};
+use crate::cmd::kinetic::undo_op::undo_steps_in_repo;
+use crate::cmd::kinetic::ws_submodules::cleanup_workspace_submodule_keeps;
 use crate::cmd::kinetic::{
     build_revset_ctx, colocated, default_actor, flatten_tree_local, load_view_and_dag,
     resolve_single_rev, restack_mutable_descendants,
 };
 use crate::cmd::mcp::protocol::{
     query_conflict_list, query_diff, query_lane_list, query_lane_status, query_lease_check,
-    query_revset, query_smartlog, query_status,
+    query_lease_list, query_op_log, query_policy_show, query_revset, query_sandbox_list,
+    query_smartlog, query_status,
 };
 use crate::cmd::mcp::{
     McpContext, ToolError, commit_and_pin_kinetic, exec_err, finalize_kinetic_wc_update,
@@ -19,14 +25,20 @@ use crate::cmd::mcp::{
     repo_work_tree, req_str, resolve_confined_path, short_prefix, validate_identifier,
     validate_onto_branch_ref, validate_rel_segments,
 };
+use crate::cmd::policy::enforce_active_policy;
+use crate::cmd::status_report::{self, Untracked};
 use arks_kinetic::{
-    ActorKind, ChangeUid, ConflictManifest, KineticCommitSpec, KineticDag, KineticStore,
-    MutationCause, MutationEdge, PathConflict, ProvenanceHeader, RefState, RepoView,
-    ResolverRegistry, SparseProfile, Visibility, WorkspaceView, apply_overlay_to_tree,
-    is_kinetic_enabled, load_workspace_record, remove_workspace_record, save_workspace_record,
-    spawn_in_memory_workspace, workspaces_dir, write_flat_tree,
+    ActorKind, ChangeUid, ConflictManifest, InMemoryWorkspace, KineticCommitSpec, KineticDag,
+    KineticStore, MutationCause, MutationEdge, PathConflict, ProvenanceHeader, RefState, RepoView,
+    ResolverRegistry, SparseProfile, Visibility, WorkspaceRecord, WorkspaceView,
+    apply_overlay_to_tree, is_kinetic_enabled, list_workspace_records,
+    load_workspace_overlay_paths, load_workspace_record, load_workspace_share_cache,
+    remove_workspace_record, save_workspace_record, spawn_in_memory_workspace,
+    unlink_overlay_links, workspaces_dir, write_flat_tree,
 };
-use arks_lease::{IntentLeaseStore, intent_change, intent_path, validate_rel_prefix};
+use arks_lease::{
+    IntentLeaseStore, intent_change, intent_path, intent_symbol, validate_rel_prefix,
+};
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
@@ -45,6 +57,91 @@ fn require_write(ctx: &McpContext, tool_name: &str) -> Result<(), ToolError> {
         return Err(ToolError::PolicyDenied(format!(
             "write tool `{tool_name}` denied: server running in --read-only mode (pass --allow-write to enable)"
         )));
+    }
+    Ok(())
+}
+
+fn enforce_mcp_policy(ctx: &McpContext, argv: &[&str]) -> Result<(), ToolError> {
+    let Some((&cmd, rest)) = argv.split_first() else {
+        return Ok(());
+    };
+    let rest_owned: Vec<String> = rest.iter().map(|s| (*s).to_string()).collect();
+    enforce_active_policy(cmd, &rest_owned, &ctx.repo_path)
+        .map_err(|e| ToolError::PolicyDenied(e.to_string()))
+}
+
+fn collect_dirty_worktree_paths(repo: &Repository) -> Vec<String> {
+    let Ok(data) = status_report::collect(repo, Untracked::All) else {
+        return Vec::new();
+    };
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    for p in data
+        .staged
+        .keys()
+        .chain(data.unstaged.keys())
+        .chain(data.unmerged.keys())
+        .chain(data.untracked.iter())
+    {
+        set.insert(p.clone());
+    }
+    set.into_iter().collect()
+}
+
+fn collect_commit_diff_paths(
+    repo: &Repository,
+    base_tree: Option<Oid>,
+    target_tree: Oid,
+) -> Result<Vec<String>, ToolError> {
+    let oid_kind = repo.oid_kind();
+    let target_flat = flatten_tree_local(repo, oid_kind, target_tree).map_err(exec_err)?;
+    let base_flat = match base_tree {
+        Some(bt) => flatten_tree_local(repo, oid_kind, bt).map_err(exec_err)?,
+        None => std::collections::BTreeMap::new(),
+    };
+    let paths: BTreeSet<String> = base_flat
+        .keys()
+        .chain(target_flat.keys())
+        .filter(|p| base_flat.get(*p) != target_flat.get(*p))
+        .cloned()
+        .collect();
+    Ok(paths.into_iter().collect())
+}
+
+fn enforce_mcp_lease(
+    repo: &Repository,
+    actor: &str,
+    changed_paths: &[String],
+    change_uid: Option<&str>,
+) -> Result<(), ToolError> {
+    let store = IntentLeaseStore::open(repo.common_dir()).map_err(exec_err)?;
+    let now = arks_lease::now_ms();
+    if let Err(err) = store.check_conflicts_at(actor, &[], change_uid, now) {
+        return Err(ToolError::PolicyDenied(err.to_string()));
+    }
+    let active = store.list_active();
+    let require_lease = repo_work_tree(repo)
+        .ok()
+        .is_some_and(|wt| is_lane_lease_required(repo, &wt));
+    let actor_holds_change = change_uid.is_some_and(|uid| {
+        let rid = intent_change(uid);
+        active
+            .iter()
+            .any(|r| r.holder == actor && r.resource_id == rid)
+    });
+
+    for path in changed_paths {
+        let covering: Vec<_> = active
+            .iter()
+            .filter(|r| lease_covers_path(r, path))
+            .collect();
+        if let Some(other) = covering.iter().find(|r| r.holder != actor) {
+            return Err(ToolError::PolicyDenied(format_lease_held_error(other)));
+        }
+        if require_lease && !actor_holds_change && !covering.iter().any(|r| r.holder == actor) {
+            return Err(ToolError::PolicyDenied(format!(
+                "require_lease denied: actor `{actor}` does not hold an active lease for `{path}` (acquire via `arks_lease_acquire`)"
+            )));
+        }
     }
     Ok(())
 }
@@ -74,6 +171,13 @@ pub fn call_tool(
         "arks_conflict_list" => query_conflict_list(ctx),
         "arks_lane_list" => query_lane_list(ctx),
         "arks_lane_status" => query_lane_status(ctx, opt_str(args, "lane")?),
+        "arks_op_log" => query_op_log(
+            ctx,
+            opt_u64(args, "limit")?.unwrap_or(50).clamp(1, 500) as usize,
+        ),
+        "arks_lease_list" => query_lease_list(ctx, opt_str(args, "holder")?),
+        "arks_sandbox_list" => query_sandbox_list(ctx),
+        "arks_policy_show" => query_policy_show(ctx),
         "arks_lease_check" => {
             let holder = opt_str(args, "holder")?.unwrap_or("arks-mcp");
             let mut raw_paths: Vec<&str> = opt_str(args, "path")?.into_iter().collect();
@@ -93,9 +197,13 @@ pub fn call_tool(
         "arks_amend" => tool_amend(ctx, args),
         "arks_conflict_resolve" => tool_conflict_resolve(ctx, args),
         "arks_sandbox_spawn" => tool_sandbox_spawn(ctx, args),
+        "arks_sandbox_write" => tool_sandbox_write(ctx, args),
         "arks_sandbox_promote" => tool_sandbox_promote(ctx, args),
+        "arks_sandbox_discard" => tool_sandbox_discard(ctx, args),
         "arks_lease_acquire" => tool_lease_acquire(ctx, args),
+        "arks_lease_renew" => tool_lease_renew(ctx, args),
         "arks_lease_release" => tool_lease_release(ctx, args),
+        "arks_undo" => tool_undo(ctx, args),
         other => Err(ToolError::InvalidParams(format!("unknown tool `{other}`"))),
     }
 }
@@ -241,6 +349,7 @@ fn refuse_snapshot_over_applied_lane_work(ctx: &McpContext, verb: &str) -> Resul
 
 fn tool_draft(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
     require_write(ctx, "arks_draft")?;
+    enforce_mcp_policy(ctx, &["draft"])?;
     let actor = opt_str(args, "actor")?
         .map(str::to_string)
         .unwrap_or_else(default_actor);
@@ -251,6 +360,11 @@ fn tool_draft(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, Tool
             .trim_end_matches('\n')
     );
     refuse_snapshot_over_applied_lane_work(ctx, "draft")?;
+    {
+        let pre_repo = open_repo_at(&ctx.repo_path)?;
+        let dirty_paths = collect_dirty_worktree_paths(&pre_repo);
+        enforce_mcp_lease(&pre_repo, &actor, &dirty_paths, None)?;
+    }
     let (mut repo, kstore, snap) = open_kinetic_for_write(&ctx.repo_path, true, &actor)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore).map_err(exec_err)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
@@ -334,11 +448,19 @@ fn tool_draft(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, Tool
 
 fn tool_amend(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
     require_write(ctx, "arks_amend")?;
+    enforce_mcp_policy(ctx, &["amend"])?;
     let actor = opt_str(args, "actor")?
         .map(str::to_string)
         .unwrap_or_else(default_actor);
     let new_msg = opt_str(args, "message")?.map(|m| format!("{}\n", m.trim_end_matches('\n')));
     refuse_snapshot_over_applied_lane_work(ctx, "amend")?;
+    {
+        let pre_repo = open_repo_at(&ctx.repo_path)?;
+        let dirty_paths = collect_dirty_worktree_paths(&pre_repo);
+        if !dirty_paths.is_empty() {
+            enforce_mcp_lease(&pre_repo, &actor, &dirty_paths, None)?;
+        }
+    }
     let (mut repo, kstore, snap) = open_kinetic_for_write(&ctx.repo_path, true, &actor)?;
     let (heads, mut view, dag) = load_view_and_dag(&repo, &kstore).map_err(exec_err)?;
     let wc_oid = colocated::current_wc_oid_for_repo(&repo, &view)
@@ -348,6 +470,14 @@ fn tool_amend(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, Tool
     let env = kstore
         .get_or_synth_envelope(&repo, &wc_oid)
         .map_err(exec_err)?;
+    let parent_tree = commit
+        .parents
+        .first()
+        .and_then(|p| repo.get_object(p).ok())
+        .and_then(|raw| Commit::decode(&raw.payload).ok())
+        .map(|c| c.tree);
+    let touched = collect_commit_diff_paths(&repo, parent_tree, commit.tree)?;
+    enforce_mcp_lease(&repo, &actor, &touched, Some(&env.change_uid.to_base32()))?;
     let conflict_manifest = match env.conflict_ref.as_deref() {
         Some(cid) => match kstore.get_conflict_manifest(cid) {
             Ok(m) => colocated::retain_unresolved_conflict_manifest(
@@ -386,6 +516,7 @@ fn tool_amend(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, Tool
 
 fn tool_conflict_resolve(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
     require_write(ctx, "arks_conflict_resolve")?;
+    enforce_mcp_policy(ctx, &["conflict", "resolve"])?;
     let (path_arg, content_arg, side_arg) = (
         opt_str(args, "path")?,
         opt_str(args, "content")?,
@@ -532,6 +663,13 @@ fn resolve_kinetic_conflict(
             "path is not in the active Kinetic conflict manifest".into(),
         ));
     }
+    let actor = default_actor();
+    enforce_mcp_lease(
+        repo,
+        &actor,
+        &resolved_paths,
+        Some(&env.change_uid.to_base32()),
+    )?;
 
     let resolved_tree = write_flat_tree(repo, fmt, &flat).map_err(exec_err)?;
     let next_manifest = (!remaining.is_empty()).then(|| ConflictManifest {
@@ -562,6 +700,7 @@ fn resolve_kinetic_conflict(
 
 fn tool_sandbox_spawn(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
     require_write(ctx, "arks_sandbox_spawn")?;
+    enforce_mcp_policy(ctx, &["sandbox", "fork", "--count", "1"])?;
     let name = req_str(args, "name")?;
     validate_identifier("sandbox name", name)?;
     let profile = opt_str(args, "profile")?;
@@ -627,6 +766,43 @@ fn tool_sandbox_spawn(ctx: &McpContext, args: &Map<String, Value>) -> Result<Val
     }))
 }
 
+fn tool_sandbox_write(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
+    require_write(ctx, "arks_sandbox_write")?;
+    let name = req_str(args, "name")?;
+    validate_identifier("sandbox name", name)?;
+    enforce_mcp_policy(ctx, &["sandbox", "write", name])?;
+    let rel_path = req_str(args, "path")?;
+    let content = req_str(args, "content")?;
+    let norm = InMemoryWorkspace::normalize_path(rel_path).map_err(exec_err)?;
+
+    let (repo, kstore, _) = open_kinetic_for_write(&ctx.repo_path, false, &default_actor())?;
+    let mut rec = load_workspace_record(kstore.common_dir(), name)
+        .map_err(|_| ToolError::Exec(format!("sandbox `{name}` not found")))?;
+    let _ = repo;
+    if let Some(ref mut mem) = rec.in_memory {
+        mem.write_file(&norm, content.as_bytes().to_vec(), TreeMode::File)
+            .map_err(exec_err)?;
+        save_workspace_record(kstore.common_dir(), &rec).map_err(exec_err)?;
+    } else if let Some(ref root) = rec.root_path {
+        let root_path = PathBuf::from(root);
+        let full = resolve_confined_path(&root_path, &norm, true)?;
+        if let Some(p) = full.parent() {
+            fs::create_dir_all(p).map_err(exec_err)?;
+        }
+        fs::write(&full, content.as_bytes()).map_err(exec_err)?;
+    } else {
+        return Err(ToolError::Exec(format!(
+            "sandbox `{name}` has no storage backing"
+        )));
+    }
+    Ok(json!({
+        "ok": true,
+        "sandbox_id": name,
+        "path": norm,
+        "bytes": content.len(),
+    }))
+}
+
 fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
     require_write(ctx, "arks_sandbox_promote")?;
     let name = req_str(args, "name")?;
@@ -636,6 +812,11 @@ fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
         Some(br) => Some(validate_onto_branch_ref(br)?),
         None => None,
     };
+    if let Some(br) = onto_branch {
+        enforce_mcp_policy(ctx, &["sandbox", "promote", name, "--onto", br])?;
+    } else {
+        enforce_mcp_policy(ctx, &["sandbox", "promote", name])?;
+    }
     let actor = opt_str(args, "actor")?
         .map(str::to_string)
         .unwrap_or_else(default_actor);
@@ -644,16 +825,35 @@ fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     let cur_ws = colocated::workspace_id_for_repo(&repo);
     let rec = load_workspace_record(kstore.common_dir(), name)
         .map_err(|_| ToolError::Exec(format!("sandbox `{name}` not found")))?;
-    let mut commit_oid = Oid::from_hex(&rec.current_commit_oid).map_err(exec_err)?;
+    let base_commit_oid = Oid::from_hex(&rec.current_commit_oid).map_err(exec_err)?;
+    let base_c = Commit::decode(&repo.get_object(&base_commit_oid).map_err(exec_err)?.payload)
+        .map_err(exec_err)?;
+    let preview_tree = if let Some(ref mem) = rec.in_memory
+        && !mem.overlay.is_empty()
+    {
+        let (fmt, oid_kind) = (repo.object_format(), repo.oid_kind());
+        apply_overlay_to_tree(&mut repo, fmt, oid_kind, base_c.tree, &mem.overlay)
+            .map_err(exec_err)?
+    } else {
+        base_c.tree
+    };
+    let (_, initial_view) = kstore.journal().current_view().map_err(exec_err)?;
+    let prev_wc_tree = colocated::current_wc_oid_for_repo(&repo, &initial_view)
+        .and_then(|o| repo.get_object(&o).ok())
+        .and_then(|r| Commit::decode(&r.payload).ok())
+        .map(|c| c.tree);
+    let promote_paths = collect_commit_diff_paths(&repo, prev_wc_tree, preview_tree)?;
+    let base_change_uid = kstore
+        .get_or_synth_envelope(&repo, &base_commit_oid)
+        .map_err(exec_err)?
+        .change_uid
+        .to_base32();
+    enforce_mcp_lease(&repo, &actor, &promote_paths, Some(&base_change_uid))?;
 
+    let mut commit_oid = base_commit_oid;
     if let Some(ref mem) = rec.in_memory
         && !mem.overlay.is_empty()
     {
-        let base_c = Commit::decode(&repo.get_object(&commit_oid).map_err(exec_err)?.payload)
-            .map_err(exec_err)?;
-        let (fmt, oid_kind) = (repo.object_format(), repo.oid_kind());
-        let tree_oid = apply_overlay_to_tree(&mut repo, fmt, oid_kind, base_c.tree, &mem.overlay)
-            .map_err(exec_err)?;
         let sig = mcp_signature(&repo, Some(&actor));
         let emit_trailer = colocated::should_emit_change_id_trailer(&repo);
         let uid =
@@ -662,7 +862,7 @@ fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
             &mut repo,
             &kstore,
             KineticCommitSpec {
-                tree_oid,
+                tree_oid: preview_tree,
                 parents: vec![commit_oid],
                 author: sig.clone(),
                 committer: sig,
@@ -708,6 +908,7 @@ fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
 
     view.visible_heads.insert(commit_oid.to_hex());
     view.workspaces.remove(name);
+    cleanup_workspace_submodule_keeps(&repo, name);
     let _ = colocated::unregister_linked_worktree_for_workspace(&repo, name);
     let _ = remove_workspace_record(kstore.common_dir(), name, true);
     let _ = fs::remove_file(workspaces_dir(kstore.common_dir()).join(format!("{name}.sandbox")));
@@ -729,6 +930,93 @@ fn tool_sandbox_promote(ctx: &McpContext, args: &Map<String, Value>) -> Result<V
     Ok(json!({
         "ok": true, "promoted_sandbox": name, "commit_oid": commit_oid.to_hex(),
         "change_uid": change_uid, "onto": onto_branch, "op_id": op_id
+    }))
+}
+
+fn tool_sandbox_discard(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
+    require_write(ctx, "arks_sandbox_discard")?;
+    let discard_all = opt_bool(args, "all")?.unwrap_or(false);
+    let name = opt_str(args, "name")?;
+    if discard_all == name.is_some() {
+        return Err(ToolError::InvalidParams(
+            "specify either `name` or `all: true`".into(),
+        ));
+    }
+    if let Some(id) = name {
+        validate_identifier("sandbox name", id)?;
+        enforce_mcp_policy(ctx, &["sandbox", "discard", id])?;
+    } else {
+        enforce_mcp_policy(ctx, &["sandbox", "discard", "--all"])?;
+    }
+
+    let (repo, kstore, _) = open_kinetic_for_write(&ctx.repo_path, false, &default_actor())?;
+    let cur_ws = colocated::workspace_id_for_repo(&repo);
+    let (heads, mut view) = kstore.journal().current_view().map_err(exec_err)?;
+    let ws_root = workspaces_dir(kstore.common_dir());
+    let is_sbx = |rec: &WorkspaceRecord| {
+        ws_root
+            .join(format!("{}.sandbox", rec.workspace_id))
+            .is_file()
+            || rec.workspace_id.starts_with("sbx-")
+    };
+    let targets: Vec<WorkspaceRecord> = if discard_all {
+        list_workspace_records(kstore.common_dir())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(&is_sbx)
+            .collect()
+    } else if let Some(id) = name {
+        let rec = load_workspace_record(kstore.common_dir(), id)
+            .map_err(|_| ToolError::Exec(format!("sandbox `{id}` not found")))?;
+        if !is_sbx(&rec) {
+            return Err(ToolError::Exec(format!(
+                "`{id}` is a user workspace, not an ephemeral sandbox"
+            )));
+        }
+        vec![rec]
+    } else {
+        Vec::new()
+    };
+
+    let mut removed = Vec::with_capacity(targets.len());
+    for rec in targets {
+        if let Some(ref root) = rec.root_path {
+            let root_path = PathBuf::from(root);
+            if let Ok(Some(sc)) = load_workspace_share_cache(kstore.common_dir(), &rec.workspace_id)
+            {
+                unlink_overlay_links(&root_path, &sc.shared_cache_paths);
+            }
+            if let Ok(ov) = load_workspace_overlay_paths(kstore.common_dir(), &rec.workspace_id) {
+                unlink_overlay_links(&root_path, &ov);
+            }
+        }
+        cleanup_workspace_submodule_keeps(&repo, &rec.workspace_id);
+        colocated::unregister_linked_worktree_for_workspace(&repo, &rec.workspace_id)
+            .map_err(exec_err)?;
+        if let Some(ref root) = rec.root_path {
+            let _ = fs::remove_dir_all(root);
+        }
+        let _ = remove_workspace_record(kstore.common_dir(), &rec.workspace_id, true);
+        let _ = fs::remove_file(ws_root.join(format!("{}.sandbox", rec.workspace_id)));
+        view.workspaces.remove(&rec.workspace_id);
+        removed.push(rec.workspace_id);
+    }
+
+    let op = kstore
+        .journal()
+        .commit_op(
+            heads,
+            &view,
+            default_actor(),
+            &cur_ws,
+            vec!["arks".into(), "mcp".into(), "sandbox-discard".into()],
+            format!("mcp discard {} sandbox(es)", removed.len()),
+        )
+        .map_err(exec_err)?;
+    Ok(json!({
+        "ok": true,
+        "discarded": removed,
+        "op_id": op.op_id,
     }))
 }
 
@@ -791,27 +1079,90 @@ fn tool_lease_acquire(ctx: &McpContext, args: &Map<String, Value>) -> Result<Val
     }))
 }
 
-fn tool_lease_release(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
-    require_write(ctx, "arks_lease_release")?;
-    let holder = req_str(args, "holder")?;
-    let resource_id = if let Some(rid) = opt_str(args, "resource_id")? {
+fn resolve_lease_resource_id(args: &Map<String, Value>) -> Result<String, ToolError> {
+    if let Some(rid) = opt_str(args, "resource_id")? {
         if let Some(raw_p) = rid.strip_prefix("path:") {
             let _ = validate_rel_segments(raw_p, true)?;
         }
-        rid.to_string()
+        Ok(rid.to_string())
     } else if let Some(p) = opt_str(args, "path")? {
         let _ = validate_rel_segments(p, true)?;
-        intent_path(p)
+        Ok(intent_path(p))
     } else if let Some(c) = opt_str(args, "change")? {
-        intent_change(c)
+        Ok(intent_change(c))
     } else {
-        return Err(ToolError::InvalidParams(
+        Err(ToolError::InvalidParams(
             "specify `resource_id`, `path`, or `change`".into(),
-        ));
+        ))
+    }
+}
+
+fn tool_lease_renew(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
+    require_write(ctx, "arks_lease_renew")?;
+    let holder = req_str(args, "holder")?;
+    let ttl = Duration::from_secs(
+        opt_u64(args, "ttl_secs")?
+            .unwrap_or(DEFAULT_INTENT_TTL_SECS)
+            .clamp(1, 86_400),
+    );
+    let resource_id = resolve_lease_resource_id(args)?;
+    let repo = open_repo_at(&ctx.repo_path)?;
+    let mut store = IntentLeaseStore::open(repo.common_dir()).map_err(exec_err)?;
+    let updated = if let Some(p) = resource_id.strip_prefix("path:") {
+        store.renew_path(p, holder, None, ttl).map_err(exec_err)?
+    } else if let Some(c) = resource_id.strip_prefix("change:") {
+        store.renew_change(c, holder, None, ttl).map_err(exec_err)?
+    } else if let Some(sym) = resource_id.strip_prefix("symbol:") {
+        let canonical = intent_symbol(sym).map_err(exec_err)?;
+        store
+            .renew_at(canonical, holder.into(), None, ttl, arks_lease::now_ms())
+            .map_err(exec_err)?
+    } else {
+        return Err(ToolError::InvalidParams(format!(
+            "unsupported lease resource id `{resource_id}`"
+        )));
     };
+    store.save().map_err(exec_err)?;
+    Ok(json!({
+        "ok": true,
+        "resource_id": updated.resource_id,
+        "holder": updated.holder,
+        "workspace_id": updated.workspace_id,
+        "journal_epoch": updated.journal_epoch,
+        "expires_at_ms": updated.expires_at_ms,
+    }))
+}
+
+fn tool_lease_release(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
+    require_write(ctx, "arks_lease_release")?;
+    let holder = req_str(args, "holder")?;
+    let resource_id = resolve_lease_resource_id(args)?;
     let repo = open_repo_at(&ctx.repo_path)?;
     let mut store = IntentLeaseStore::open(repo.common_dir()).map_err(exec_err)?;
     store.release(&resource_id, holder).map_err(exec_err)?;
     store.save().map_err(exec_err)?;
     Ok(json!({ "ok": true, "released": resource_id, "holder": holder }))
+}
+
+fn tool_undo(ctx: &McpContext, args: &Map<String, Value>) -> Result<Value, ToolError> {
+    require_write(ctx, "arks_undo")?;
+    enforce_mcp_policy(ctx, &["undo"])?;
+    let steps = opt_u64(args, "steps")?.unwrap_or(1).clamp(1, 256) as usize;
+    let actor = opt_str(args, "actor")?
+        .map(str::to_string)
+        .unwrap_or_else(default_actor);
+    let (mut repo, kstore, _) = open_kinetic_for_write(&ctx.repo_path, false, &actor)?;
+    let ws_id = colocated::workspace_id_for_repo(&repo);
+    let outcome = undo_steps_in_repo(&mut repo, &kstore, steps, None, false, &actor, &ws_id)
+        .map_err(exec_err)?;
+    Ok(json!({
+        "ok": true,
+        "steps": steps,
+        "op_id": outcome.op_id,
+        "target_op_id": outcome.target_op_id,
+        "working_copy_oid": outcome.working_copy_oid,
+        "restored_lanes": outcome.restored_lanes,
+        "undone": outcome.undone,
+        "notes": outcome.notes,
+    }))
 }
