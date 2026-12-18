@@ -10,7 +10,7 @@ use crate::format::{ensure_kinetic_layout, is_kinetic_enabled, lanes_dir};
 use crate::lanes::{LANE_SCHEMA_VERSION, LaneOpSnapshot, LaneRecord};
 use arks_oid::Oid;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -19,6 +19,9 @@ struct HeldLaneLockEntry {
     file: File,
     meta_path: PathBuf,
     depth: usize,
+    rank: u8,
+    slug: String,
+    label: String,
 }
 
 thread_local! {
@@ -29,36 +32,114 @@ const LANE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Scope for OS-kernel-backed advisory virtual-lane locks.
 ///
-/// Lock acquisition order when holding multiple locks MUST be `Worktree` before `Lane`
+/// Lock acquisition order when holding multiple locks MUST follow:
+/// `Repo` -> `RefTarget` -> `Worktree` -> `Workspace` -> `Bookmarks` -> `Lane`
 /// to guarantee deadlock freedom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaneLockScope {
     /// Repository-wide fallback scope (`.locks/repo.lock`).
     Repo,
+    /// Per-target-ref scope (`.locks/ref-<hash>.lock`) serializing cross-worktree
+    /// `swarm integrate --onto <target>` ref reads and updates.
+    RefTarget(String),
     /// Per-worktree scope (`.locks/wt-<slug>.lock`) protecting shared `.git/index` and
     /// working-tree re-projection inside one checkout without blocking sibling worktrees.
     Worktree(String),
+    /// Per-workspace scope (`.locks/ws-<slug>.lock`) protecting workspace record,
+    /// commit chain, and symbolic branch ref updates in `ws exec` and `ws remove`.
+    Workspace(String),
+    /// Repository-wide bookmark mutation scope (`.locks/bookmarks.lock`).
+    Bookmarks,
     /// Per-lane scope (`.locks/lane-<slug>.lock`) protecting a single lane's manifest and
     /// `refs/arks/lanes/<name>` ref updates.
     Lane(String),
 }
 
 impl LaneLockScope {
-    fn slug(&self) -> String {
+    /// Strict monotonic acquisition rank (`Repo < RefTarget < Worktree < Workspace < Bookmarks < Lane`).
+    pub fn rank(&self) -> u8 {
+        match self {
+            Self::Repo => 0,
+            Self::RefTarget(_) => 1,
+            Self::Worktree(_) => 2,
+            Self::Workspace(_) => 3,
+            Self::Bookmarks => 4,
+            Self::Lane(_) => 5,
+        }
+    }
+
+    pub fn slug(&self) -> String {
         match self {
             Self::Repo => "repo".to_string(),
+            Self::RefTarget(target) => {
+                format!(
+                    "ref-{}",
+                    &crate::atomic::sha256_hex(target.as_bytes())[..24]
+                )
+            }
             Self::Worktree(id) => format!("wt-{}", encode_scope_slug(id)),
+            Self::Workspace(id) => format!("ws-{}", encode_scope_slug(id)),
+            Self::Bookmarks => "bookmarks".to_string(),
             Self::Lane(name) => format!("lane-{}", encode_scope_slug(name)),
         }
     }
 
-    fn label(&self) -> String {
+    pub fn label(&self) -> String {
         match self {
             Self::Repo => "repo".to_string(),
+            Self::RefTarget(target) => format!("ref:{target}"),
             Self::Worktree(id) => format!("worktree:{id}"),
+            Self::Workspace(id) => format!("workspace:{id}"),
+            Self::Bookmarks => "bookmarks".to_string(),
             Self::Lane(name) => format!("lane:{name}"),
         }
     }
+}
+
+/// Return sorted unique lock slugs currently held by this thread.
+pub fn active_lock_slugs() -> Vec<String> {
+    HELD_LANE_LOCKS.with(|map| {
+        let m = map.borrow();
+        let slugs: BTreeSet<String> = m.values().map(|e| e.slug.clone()).collect();
+        slugs.into_iter().collect()
+    })
+}
+
+/// Fail fast if `active_csv` (from `ARKS_ACTIVE_LOCKS`) already holds `scope` or `repo`.
+pub fn check_active_locks_env(active_csv: &str, scope: &LaneLockScope) -> Result<(), KineticError> {
+    let target_slug = scope.slug();
+    for raw in active_csv.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if token == target_slug || token == "repo" {
+            return Err(KineticError::InvalidOp(format!(
+                "reentrant lock `{}` is already held by ancestor process (`ARKS_ACTIVE_LOCKS`); refusing to deadlock across hook boundary",
+                scope.label()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_non_reentrant_lock_order(scope: &LaneLockScope) -> Result<(), KineticError> {
+    let target_rank = scope.rank();
+    HELD_LANE_LOCKS.with(|map| {
+        let m = map.borrow();
+        if let Some(higher) = m.values().find(|entry| entry.rank > target_rank) {
+            return Err(KineticError::InvalidOp(format!(
+                "lock order inversion: cannot acquire `{}` while holding `{}`",
+                scope.label(),
+                higher.label
+            )));
+        }
+        Ok(())
+    })?;
+    if let Ok(active_csv) = std::env::var("ARKS_ACTIVE_LOCKS") {
+        check_active_locks_env(&active_csv, scope)?;
+    }
+    Ok(())
 }
 
 fn encode_scope_slug(raw: &str) -> String {
@@ -113,24 +194,23 @@ impl Drop for LaneLockGuard {
     }
 }
 
-fn lock_paths(
-    common_dir: &Path,
-    scope: &LaneLockScope,
-) -> Result<(PathBuf, PathBuf), KineticError> {
-    let dir = lanes_dir(common_dir);
-    if !is_kinetic_enabled(common_dir) || !dir.is_dir() {
-        ensure_kinetic_layout(common_dir)?;
-    }
-    let canon_dir = fs::canonicalize(&dir).unwrap_or(dir);
-    let locks_dir = canon_dir.join(".locks");
-    if !locks_dir.is_dir() {
-        fs::create_dir_all(&locks_dir)?;
-    }
+fn compute_lock_paths(common_dir: &Path, scope: &LaneLockScope) -> (PathBuf, PathBuf) {
+    let canon_common = fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
+    let locks_dir = lanes_dir(&canon_common).join(".locks");
     let slug = scope.slug();
-    Ok((
+    (
         locks_dir.join(format!("{slug}.lock")),
         locks_dir.join(format!("{slug}.meta")),
-    ))
+    )
+}
+
+fn ensure_locks_dir(lock_path: &Path) -> Result<(), KineticError> {
+    if let Some(parent) = lock_path.parent()
+        && !parent.is_dir()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
 }
 
 fn write_lock_meta(meta_path: &Path, scope: &LaneLockScope, cmd: &str) {
@@ -188,7 +268,7 @@ pub fn try_acquire_scoped_lane_lock(
     scope: &LaneLockScope,
     cmd: &str,
 ) -> Result<Option<LaneLockGuard>, KineticError> {
-    let (lock_path, meta_path) = lock_paths(common_dir, scope)?;
+    let (lock_path, meta_path) = compute_lock_paths(common_dir, scope);
     let reentered = HELD_LANE_LOCKS.with(|map| {
         let mut m = map.borrow_mut();
         if let Some(entry) = m.get_mut(&lock_path) {
@@ -204,6 +284,8 @@ pub fn try_acquire_scoped_lane_lock(
             released: false,
         }));
     }
+    validate_non_reentrant_lock_order(scope)?;
+    ensure_locks_dir(&lock_path)?;
 
     let file = OpenOptions::new()
         .read(true)
@@ -222,6 +304,9 @@ pub fn try_acquire_scoped_lane_lock(
                         file,
                         meta_path,
                         depth: 1,
+                        rank: scope.rank(),
+                        slug: scope.slug(),
+                        label: scope.label(),
                     },
                 );
             });
@@ -242,7 +327,7 @@ pub fn acquire_scoped_lane_lock(
     scope: &LaneLockScope,
     cmd: &str,
 ) -> Result<LaneLockGuard, KineticError> {
-    let (lock_path, meta_path) = lock_paths(common_dir, scope)?;
+    let (lock_path, meta_path) = compute_lock_paths(common_dir, scope);
     let reentered = HELD_LANE_LOCKS.with(|map| {
         let mut m = map.borrow_mut();
         if let Some(entry) = m.get_mut(&lock_path) {
@@ -258,6 +343,8 @@ pub fn acquire_scoped_lane_lock(
             released: false,
         });
     }
+    validate_non_reentrant_lock_order(scope)?;
+    ensure_locks_dir(&lock_path)?;
 
     let file = OpenOptions::new()
         .read(true)
@@ -280,6 +367,9 @@ pub fn acquire_scoped_lane_lock(
                             file,
                             meta_path,
                             depth: 1,
+                            rank: scope.rank(),
+                            slug: scope.slug(),
+                            label: scope.label(),
                         },
                     );
                 });
@@ -318,6 +408,39 @@ pub fn acquire_worktree_lock(
         &LaneLockScope::Worktree(worktree_id.to_string()),
         cmd,
     )
+}
+
+/// Acquire the per-target-ref OS advisory lock serializing cross-worktree
+/// `swarm integrate --onto <target>` updates.
+pub fn acquire_ref_target_lock(
+    common_dir: &Path,
+    target_ref: &str,
+    cmd: &str,
+) -> Result<LaneLockGuard, KineticError> {
+    acquire_scoped_lane_lock(
+        common_dir,
+        &LaneLockScope::RefTarget(target_ref.to_string()),
+        cmd,
+    )
+}
+
+/// Acquire the per-workspace OS advisory lock serializing `workspace exec` and
+/// `workspace remove` state mutations.
+pub fn acquire_workspace_lock(
+    common_dir: &Path,
+    ws_id: &str,
+    cmd: &str,
+) -> Result<LaneLockGuard, KineticError> {
+    acquire_scoped_lane_lock(
+        common_dir,
+        &LaneLockScope::Workspace(ws_id.to_string()),
+        cmd,
+    )
+}
+
+/// Acquire the repository-wide bookmark OS advisory lock serializing bookmark mutations.
+pub fn acquire_bookmarks_lock(common_dir: &Path, cmd: &str) -> Result<LaneLockGuard, KineticError> {
+    acquire_scoped_lane_lock(common_dir, &LaneLockScope::Bookmarks, cmd)
 }
 
 /// Try once (non-blocking) to acquire the per-worktree OS advisory lock.
@@ -701,4 +824,159 @@ pub(crate) fn restore_lanes_map(
         restored.push(name.clone());
     }
     Ok(restored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use tempfile::TempDir;
+
+    #[test]
+    fn scoped_lock_order_rejects_inversion() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path();
+        ensure_kinetic_layout(common).unwrap();
+
+        let _wt = acquire_worktree_lock(common, "default", "test").unwrap();
+        assert!(
+            matches!(
+                acquire_ref_target_lock(common, "refs/heads/main", "test"),
+                Err(KineticError::InvalidOp(msg)) if msg.contains("lock order inversion")
+            ),
+            "Worktree -> RefTarget must fail fast"
+        );
+        let _bm = acquire_bookmarks_lock(common, "test").unwrap();
+        assert!(
+            matches!(
+                acquire_workspace_lock(common, "w1", "test"),
+                Err(KineticError::InvalidOp(msg)) if msg.contains("lock order inversion")
+            ),
+            "Bookmarks -> Workspace must fail fast"
+        );
+        let _lane = acquire_lane_scoped_lock(common, "l1", "test").unwrap();
+        drop(_bm);
+        assert!(
+            matches!(
+                acquire_bookmarks_lock(common, "test"),
+                Err(KineticError::InvalidOp(msg)) if msg.contains("lock order inversion")
+            ),
+            "Lane -> Bookmarks must fail fast"
+        );
+        drop(_wt);
+        assert!(
+            matches!(
+                acquire_worktree_lock(common, "default", "test"),
+                Err(KineticError::InvalidOp(msg)) if msg.contains("lock order inversion")
+            ),
+            "Lane -> Worktree must fail fast"
+        );
+    }
+
+    #[test]
+    fn scoped_lock_ref_target_slug_canonical_and_reentrant() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path();
+        ensure_kinetic_layout(common).unwrap();
+
+        let s1 = LaneLockScope::RefTarget("refs/heads/main".into());
+        let s2 = LaneLockScope::RefTarget("refs/heads/main".into());
+        assert_eq!(s1.slug(), s2.slug());
+        assert!(active_lock_slugs().is_empty());
+
+        let g_repo = acquire_scoped_lane_lock(common, &LaneLockScope::Repo, "t1").unwrap();
+        let g_ref1 = acquire_ref_target_lock(common, "refs/heads/main", "t1").unwrap();
+        let g_ref2 = acquire_ref_target_lock(common, "refs/heads/main", "t2").unwrap();
+        let g_wt = acquire_worktree_lock(common, "default", "t1").unwrap();
+        let g_ws = acquire_workspace_lock(common, "w1", "t1").unwrap();
+        let g_bm = acquire_bookmarks_lock(common, "t1").unwrap();
+        let g_lane = acquire_lane_scoped_lock(common, "l1", "t1").unwrap();
+
+        let live = active_lock_slugs();
+        assert!(live.contains(&"repo".to_string()));
+        assert!(live.contains(&s1.slug()));
+        assert!(live.contains(&"wt-default".to_string()));
+        assert!(live.contains(&"ws-w1".to_string()));
+        assert!(live.contains(&"bookmarks".to_string()));
+        assert!(live.contains(&"lane-l1".to_string()));
+
+        drop(g_lane);
+        drop(g_bm);
+        drop(g_ws);
+        drop(g_wt);
+        drop(g_ref2);
+        assert!(active_lock_slugs().contains(&s1.slug()));
+        drop(g_ref1);
+        assert!(!active_lock_slugs().contains(&s1.slug()));
+        drop(g_repo);
+        assert!(active_lock_slugs().is_empty());
+    }
+
+    #[test]
+    fn check_active_locks_env_fails_fast_on_matching_or_repo_slug() {
+        let ws = LaneLockScope::Workspace("w1".into());
+        let wt = LaneLockScope::Worktree("default".into());
+        assert!(matches!(
+            check_active_locks_env("ws-w1,bookmarks", &ws),
+            Err(KineticError::InvalidOp(msg)) if msg.contains("ARKS_ACTIVE_LOCKS")
+        ));
+        assert!(matches!(
+            check_active_locks_env("repo", &wt),
+            Err(KineticError::InvalidOp(msg)) if msg.contains("ARKS_ACTIVE_LOCKS")
+        ));
+        assert!(check_active_locks_env("ws-w2,lane-a", &ws).is_ok());
+    }
+
+    #[test]
+    fn try_acquire_scoped_lane_lock_contends_across_fds() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path().to_path_buf();
+        ensure_kinetic_layout(&common).unwrap();
+
+        let scope = LaneLockScope::RefTarget("refs/heads/trunk".into());
+        let guard = try_acquire_scoped_lane_lock(&common, &scope, "holder")
+            .unwrap()
+            .expect("initial lock succeeds");
+
+        let (tx, rx) = mpsc::channel();
+        let common_c = common.clone();
+        let scope_c = scope.clone();
+        let h1 = std::thread::spawn(move || {
+            let res = try_acquire_scoped_lane_lock(&common_c, &scope_c, "contender").unwrap();
+            tx.send(res.is_none()).unwrap();
+        });
+        assert!(
+            rx.recv().unwrap(),
+            "second opener must observe WouldBlock / None"
+        );
+        h1.join().unwrap();
+
+        drop(guard);
+
+        let common_c2 = common;
+        let scope_c2 = scope;
+        let h2 = std::thread::spawn(move || {
+            try_acquire_scoped_lane_lock(&common_c2, &scope_c2, "after-drop")
+                .unwrap()
+                .is_some()
+        });
+        assert!(h2.join().unwrap(), "lock must be acquirable after drop");
+    }
+
+    #[test]
+    fn acquiring_scoped_lock_does_not_enable_kinetic_format_marker() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path();
+        assert!(!is_kinetic_enabled(common));
+
+        let g_ref = acquire_ref_target_lock(common, "refs/heads/main", "test").unwrap();
+        let g_ws = acquire_workspace_lock(common, "w1", "test").unwrap();
+        assert!(
+            !is_kinetic_enabled(common),
+            "acquiring scoped locks must not create or enable .git/arks/kinetic/format"
+        );
+        drop(g_ws);
+        drop(g_ref);
+        assert!(!is_kinetic_enabled(common));
+    }
 }

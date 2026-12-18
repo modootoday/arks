@@ -278,6 +278,7 @@ pub fn create_bookmark(
     let commit_oid = resolve_commit_oid(repo, target_oid)?;
     let commit_hex = commit_oid.to_hex();
 
+    let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark create")?;
     let (heads, mut view) = kstore.journal().current_view()?;
     if view.refs.contains_key(&refname) || repo.refs().read(&refname).is_ok() {
         return Err(KineticError::InvalidOp(format!(
@@ -342,6 +343,7 @@ pub fn move_bookmark(
     let commit_oid = resolve_commit_oid(repo, target_oid)?;
     let commit_hex = commit_oid.to_hex();
 
+    let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark move")?;
     let (heads, mut view) = kstore.journal().current_view()?;
     let git_current = repo.refs().resolve(&refname).ok();
     let existing_state = view
@@ -453,6 +455,7 @@ pub fn rename_bookmark(
     let old_ref = format!("{HEADS_PREFIX}{old_valid}");
     let new_ref = format!("{HEADS_PREFIX}{new_valid}");
 
+    let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark rename")?;
     let (heads, mut view) = kstore.journal().current_view()?;
     if view.refs.contains_key(&new_ref) || repo.refs().read(&new_ref).is_ok() {
         return Err(KineticError::InvalidOp(format!(
@@ -554,6 +557,7 @@ pub fn delete_bookmark(
     let valid_name = validate_bookmark_name(name)?;
     let refname = format!("{HEADS_PREFIX}{valid_name}");
 
+    let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark delete")?;
     let (heads, mut view) = kstore.journal().current_view()?;
     let git_oid = repo.refs().resolve(&refname).ok();
     let old_state = view.refs.remove(&refname);
@@ -613,6 +617,7 @@ pub fn track_bookmark(
     let valid_remote = validate_remote_name(remote)?;
     let refname = format!("{HEADS_PREFIX}{valid_name}");
 
+    let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark track")?;
     let (heads, mut view) = kstore.journal().current_view()?;
     let git_oid = repo.refs().resolve(&refname).ok();
     let state = view
@@ -677,6 +682,7 @@ pub fn untrack_bookmark(
     let valid_name = validate_bookmark_name(name)?;
     let refname = format!("{HEADS_PREFIX}{valid_name}");
 
+    let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark untrack")?;
     let (heads, mut view) = kstore.journal().current_view()?;
     let git_oid = repo.refs().resolve(&refname).ok();
     let state = view
