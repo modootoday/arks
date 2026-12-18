@@ -9,14 +9,14 @@
 //! Under `ARKS_PERSONALITY=git`, classic v1 durable resource lease subcommands
 //! (`grant|release|inspect|list|expire`) remain unchanged.
 
-use crate::cmd::kinetic::{default_actor, default_workspace_id};
+use crate::cmd::kinetic::default_actor;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_config::ConfigSet;
 use arks_kinetic::KineticStore;
 use arks_lease::{
-    DurableLeaseStore, IntentLeaseStore, LeaseError, LeaseRecord, intent_change, intent_symbol,
-    validate_rel_prefix,
+    DurableLeaseStore, IntentLeaseStore, LeaseError, LeaseRecord, acquire_cross_store_lease_locks,
+    intent_change, intent_symbol, validate_rel_prefix,
 };
 use std::io::Read as _;
 use std::time::Duration;
@@ -371,6 +371,7 @@ fn lease_grant(args: &[String]) -> CliResult<()> {
         DEFAULT_TTL_SECS
     };
     let repo = open_repo()?;
+    let _cross_locks = acquire_cross_store_lease_locks(repo.common_dir()).map_err(lease_err)?;
     let istore = IntentLeaseStore::open(repo.common_dir()).map_err(lease_err)?;
     check_intent_overlap_for_resource(&istore, resource, holder)?;
 
@@ -982,6 +983,21 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
             ))
         })?;
     }
+    let ws_id = crate::cmd::kinetic::colocated::workspace_id_for_repo(&repo);
+    let _wt_lock = if take_hunks && lane_arg.is_some() {
+        Some(
+            arks_kinetic::acquire_worktree_lock(
+                repo.common_dir(),
+                &arks_kinetic::worktree_id_for_repo(&repo),
+                "lease acquire",
+            )
+            .map_err(|e| CliError::Msg(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    let cross_locks = acquire_cross_store_lease_locks(repo.common_dir()).map_err(lease_err)?;
     let mut dstore = DurableLeaseStore::open(repo.common_dir()).map_err(lease_err)?;
     dstore.manager_mut().expire_due();
     let _ = dstore.save();
@@ -989,7 +1005,7 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
         IntentLeaseStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
 
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
-    let (heads, mut view) = kstore
+    let (mut heads, mut view) = kstore
         .journal()
         .current_view()
         .map_err(|e| CliError::Msg(e.to_string()))?;
@@ -1002,7 +1018,7 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
             .acquire_path_with_lane(
                 &p,
                 &holder,
-                default_workspace_id(),
+                &ws_id,
                 next_epoch,
                 Duration::from_secs(ttl_secs),
                 summary,
@@ -1017,7 +1033,7 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
             .acquire_symbol_with_lane(
                 &sym,
                 &holder,
-                default_workspace_id(),
+                &ws_id,
                 next_epoch,
                 Duration::from_secs(ttl_secs),
                 summary,
@@ -1030,7 +1046,7 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
             .acquire_change_with_lane(
                 &c,
                 &holder,
-                default_workspace_id(),
+                &ws_id,
                 next_epoch,
                 Duration::from_secs(ttl_secs),
                 summary,
@@ -1045,31 +1061,61 @@ fn intent_acquire(args: &[String]) -> CliResult<()> {
     };
 
     store.save().map_err(|e| CliError::Msg(e.to_string()))?;
+    drop(cross_locks);
+
+    let rollback_intent = || {
+        let _ = IntentLeaseStore::open(repo.common_dir()).and_then(|mut s| {
+            s.release(&rec.resource_id, &holder)?;
+            s.save()
+        });
+    };
+
     let mut taken_files: usize = 0;
     let mut taken_hunks: usize = 0;
     if take_hunks && let Some(ref lane) = rec.lane {
-        let (tf, th) = arks_kinetic::takeover_lane_scope(
+        match arks_kinetic::takeover_lane_scope(
             &repo,
             &kstore,
             lane,
             &rec.resource_id,
             &holder,
-            default_workspace_id(),
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-        taken_files = tf;
-        taken_hunks = th;
+            &ws_id,
+        ) {
+            Ok((tf, th)) => {
+                taken_files = tf;
+                taken_hunks = th;
+            }
+            Err(e) => {
+                rollback_intent();
+                return Err(CliError::Msg(e.to_string()));
+            }
+        }
+        if taken_files > 0 || taken_hunks > 0 {
+            match kstore.journal().current_view() {
+                Ok((fresh_heads, fresh_view)) => {
+                    heads = fresh_heads;
+                    view = fresh_view;
+                }
+                Err(e) => {
+                    rollback_intent();
+                    return Err(CliError::Msg(e.to_string()));
+                }
+            }
+        }
     }
 
-    view.lease_epoch = next_epoch;
-    let _ = kstore.journal().commit_op(
+    view.lease_epoch = view.lease_epoch.max(next_epoch);
+    if let Err(e) = kstore.journal().commit_op(
         heads,
         &view,
         &holder,
-        default_workspace_id(),
+        &ws_id,
         vec!["arks".into(), "lease".into(), "acquire".into()],
         format!("acquire intent lease {}", rec.resource_id),
-    );
+    ) {
+        rollback_intent();
+        return Err(CliError::Msg(e.to_string()));
+    }
 
     if json_out {
         println!(
@@ -1959,7 +2005,7 @@ fn unified_list(args: &[String], intent_list_default: bool) -> CliResult<()> {
         return Ok(());
     }
 
-    let mut dstore = DurableLeaseStore::open(repo.git_dir()).map_err(lease_err)?;
+    let mut dstore = DurableLeaseStore::open(repo.common_dir()).map_err(lease_err)?;
     dstore.manager_mut().expire_due();
     let _ = dstore.save();
     let res_active: Vec<serde_json::Value> = dstore

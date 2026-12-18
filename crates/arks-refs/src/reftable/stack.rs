@@ -4,12 +4,13 @@
 //! (§Update transactions, §Compaction) and `reftable/stack.c`.
 
 use crate::RefsError;
+use crate::lock::RefLock;
 use crate::reftable::block::{LogRecord, RefRecord, RefValue};
 use crate::reftable::table::{DEFAULT_BLOCK_SIZE, TableReader, write_table};
 use crate::target::RefTarget;
 use arks_oid::{Oid, OidKind};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -26,13 +27,6 @@ pub struct StackVerifyReport {
 pub struct ReftableStack {
     dir: PathBuf,
     oid_kind: OidKind,
-}
-
-struct LockFileGuard(PathBuf);
-impl Drop for LockFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 impl ReftableStack {
@@ -67,16 +61,10 @@ impl ReftableStack {
         Ok(())
     }
 
-    fn acquire_lock(&self) -> Result<LockFileGuard, RefsError> {
+    fn acquire_lock(&self) -> Result<RefLock, RefsError> {
         fs::create_dir_all(&self.dir)
             .map_err(|e| RefsError::Io(format!("create {}: {e}", self.dir.display())))?;
-        let lock_path = self.dir.join("tables.list.lock");
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-            .map_err(|_| RefsError::LockFailed(lock_path.display().to_string()))?;
-        Ok(LockFileGuard(lock_path))
+        RefLock::acquire_packed(&self.tables_list_path())
     }
 
     pub fn table_names(&self) -> Result<Vec<String>, RefsError> {
@@ -193,6 +181,76 @@ impl ReftableStack {
         }
     }
 
+    fn format_target(target: &RefTarget) -> String {
+        match target {
+            RefTarget::Direct(oid) => oid.to_hex(),
+            RefTarget::Symbolic(sym) => format!("ref: {sym}"),
+        }
+    }
+
+    fn check_expected_target(
+        current: &RefTarget,
+        old_target: Option<&RefTarget>,
+    ) -> Result<(), RefsError> {
+        let Some(expected) = old_target else {
+            return Ok(());
+        };
+        if current == expected {
+            Ok(())
+        } else {
+            Err(RefsError::UpdateRejected {
+                expected: Self::format_target(expected),
+                actual: Self::format_target(current),
+            })
+        }
+    }
+
+    fn merged_live_from_tables(
+        tables: &[(String, TableReader)],
+    ) -> Result<BTreeMap<String, RefValue>, RefsError> {
+        let mut map: BTreeMap<String, RefValue> = BTreeMap::new();
+        for (_tname, reader) in tables {
+            for rec in reader.all_refs()? {
+                match rec.value {
+                    RefValue::Deletion => {
+                        map.remove(&rec.refname);
+                    }
+                    other => {
+                        map.insert(rec.refname, other);
+                    }
+                }
+            }
+        }
+        Ok(map)
+    }
+
+    fn check_df_conflict_tables(
+        tables: &[(String, TableReader)],
+        name: &str,
+    ) -> Result<(), RefsError> {
+        if name == "HEAD" {
+            return Ok(());
+        }
+        let merged = Self::merged_live_from_tables(tables)?;
+        for (idx, ch) in name.char_indices() {
+            if ch == '/' {
+                let prefix = &name[..idx];
+                if prefix.contains('/') && merged.contains_key(prefix) {
+                    return Err(RefsError::LockFailed(format!(
+                        "directory/file conflict: `{prefix}` already exists and blocks `{name}`"
+                    )));
+                }
+            }
+        }
+        let child_prefix = format!("{name}/");
+        if merged.keys().any(|k| k.starts_with(&child_prefix)) {
+            return Err(RefsError::LockFailed(format!(
+                "directory/file conflict: descendants under `{child_prefix}` block `{name}`"
+            )));
+        }
+        Ok(())
+    }
+
     /// Atomically verify optional `old` CAS expectation under `tables.list.lock`
     /// and append a direct ref update transaction.
     pub fn update_checked(
@@ -203,6 +261,7 @@ impl ReftableStack {
     ) -> Result<u64, RefsError> {
         let _lock = self.acquire_lock()?;
         let mut tables = self.load_tables()?;
+        Self::check_df_conflict_tables(&tables, name)?;
         match Self::read_ref_from_tables(&tables, name) {
             Ok(current) => Self::check_expected_old(&current, old)?,
             Err(RefsError::NotFound(_)) => {
@@ -220,6 +279,132 @@ impl ReftableStack {
             vec![(name.to_string(), RefValue::Direct(new))],
             vec![],
         )
+    }
+
+    /// Atomically create direct ref `name` only if absent under `tables.list.lock`.
+    pub fn update_if_absent(&self, name: &str, new: Oid) -> Result<u64, RefsError> {
+        let _lock = self.acquire_lock()?;
+        let mut tables = self.load_tables()?;
+        Self::check_df_conflict_tables(&tables, name)?;
+        match Self::read_ref_from_tables(&tables, name) {
+            Ok(current) => {
+                return Err(RefsError::UpdateRejected {
+                    expected: "(missing)".into(),
+                    actual: Self::format_target(&current),
+                });
+            }
+            Err(RefsError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        self.append_transaction_locked(
+            &mut tables,
+            vec![(name.to_string(), RefValue::Direct(new))],
+            vec![],
+        )
+    }
+
+    /// Atomically update direct ref `name` validating optional `old_target` (`Direct` or `Symbolic`).
+    pub fn update_cas(
+        &self,
+        name: &str,
+        new: Oid,
+        old_target: Option<&RefTarget>,
+    ) -> Result<u64, RefsError> {
+        let _lock = self.acquire_lock()?;
+        let mut tables = self.load_tables()?;
+        Self::check_df_conflict_tables(&tables, name)?;
+        match Self::read_ref_from_tables(&tables, name) {
+            Ok(current) => Self::check_expected_target(&current, old_target)?,
+            Err(RefsError::NotFound(_)) => {
+                if let Some(expected) = old_target {
+                    return Err(RefsError::UpdateRejected {
+                        expected: Self::format_target(expected),
+                        actual: "(missing)".into(),
+                    });
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        self.append_transaction_locked(
+            &mut tables,
+            vec![(name.to_string(), RefValue::Direct(new))],
+            vec![],
+        )
+    }
+
+    /// Atomically set symbolic ref `name` -> `target` with optional `old_target` CAS check.
+    pub fn set_symbolic_checked(
+        &self,
+        name: &str,
+        target: &str,
+        old_target: Option<&RefTarget>,
+    ) -> Result<u64, RefsError> {
+        let _lock = self.acquire_lock()?;
+        let mut tables = self.load_tables()?;
+        Self::check_df_conflict_tables(&tables, name)?;
+        match Self::read_ref_from_tables(&tables, name) {
+            Ok(current) => Self::check_expected_target(&current, old_target)?,
+            Err(RefsError::NotFound(_)) => {
+                if let Some(expected) = old_target {
+                    return Err(RefsError::UpdateRejected {
+                        expected: Self::format_target(expected),
+                        actual: "(missing)".into(),
+                    });
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        self.append_transaction_locked(
+            &mut tables,
+            vec![(name.to_string(), RefValue::Symbolic(target.to_string()))],
+            vec![],
+        )
+    }
+
+    /// Atomically create symbolic ref `name` -> `target` only if absent.
+    pub fn set_symbolic_if_absent(&self, name: &str, target: &str) -> Result<u64, RefsError> {
+        let _lock = self.acquire_lock()?;
+        let mut tables = self.load_tables()?;
+        Self::check_df_conflict_tables(&tables, name)?;
+        match Self::read_ref_from_tables(&tables, name) {
+            Ok(current) => {
+                return Err(RefsError::UpdateRejected {
+                    expected: "(missing)".into(),
+                    actual: Self::format_target(&current),
+                });
+            }
+            Err(RefsError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        self.append_transaction_locked(
+            &mut tables,
+            vec![(name.to_string(), RefValue::Symbolic(target.to_string()))],
+            vec![],
+        )
+    }
+
+    /// Atomically delete `name` checking optional `old_target` (`Direct` or `Symbolic`).
+    pub fn delete_cas(&self, name: &str, old_target: Option<&RefTarget>) -> Result<u64, RefsError> {
+        let _lock = self.acquire_lock()?;
+        let mut tables = self.load_tables()?;
+        match Self::read_ref_from_tables(&tables, name) {
+            Ok(current) => {
+                Self::check_expected_target(&current, old_target)?;
+                self.append_transaction_locked(
+                    &mut tables,
+                    vec![(name.to_string(), RefValue::Deletion)],
+                    vec![],
+                )
+            }
+            Err(RefsError::NotFound(_)) => {
+                if old_target.is_some() {
+                    Err(RefsError::NotFound(name.to_string()))
+                } else {
+                    Ok(0)
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Atomically verify optional `old` CAS expectation under `tables.list.lock`
