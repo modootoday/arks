@@ -43,8 +43,8 @@ pub mod wasm_api;
 
 #[cfg(feature = "fs")]
 pub use durable::{
-    DurableLeaseStore, LEASES_REL, LEGACY_V1_LEASES_REL, durable_leases_path, leases_dir,
-    legacy_v1_leases_path,
+    CrossStoreLeaseLocks, DurableLeaseStore, LEASES_REL, LEGACY_V1_LEASES_REL,
+    acquire_cross_store_lease_locks, durable_leases_path, leases_dir, legacy_v1_leases_path,
 };
 pub use error::LeaseError;
 #[cfg(feature = "fs")]
