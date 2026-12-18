@@ -51,7 +51,7 @@ Version **0.1.0**. Unit SoT for Ring 6 **default product lease** runtime (`crate
 | Layer | Claim | Notes |
 |-------|-------|-------|
 | **L1** | In-process `LeaseManager`: grant / release / expire / inspect | Resource id = opaque string (ref namespace or explicit id); TTL fencing |
-| **L2** | Durable store under `.git/arks/leases/` (product-private beside Git layout) | JSON lines or single lease table file; stock Git ignores unknown paths |
+| **L2** | Durable & intent stores under `$GIT_COMMON_DIR/arks/leases/` (`durable.json`, `intent.json`, shared across linked worktrees) | Atomic `FileLockGuard` (`pid`/`host`/`ts_ms`/`token` via hard-link, same-host Linux `/proc/<pid>` stale reclaim, token-verified `Drop`, per-thread reentrancy) with strict cross-store order `durable.json.lock` -> `intent.json.lock`; CLI records active `workspace_id` and propagates `K-Journal` errors |
 | **L3** | Feature `high-concurrency` + `WriterMode::{GitCompat, HighConcurrency}` + lease/batch-apply/worktree-ref-shard pipeline | **Claimed** [[evidence:root/20261109194858]] |
 | **Shared-index N-way (M26)** | Exclusive `index:shared` lease + `arks-index` `index.lock` write path | **Claimed + G34 Verified** [[evidence:root/20261110074100]] / [[evidence:root/20261110074200]] |
 | Git locks | Unchanged requirement | Callers / pipeline still use `arks-refs` / `arks-index` lock APIs; lease crate MUST NOT wrap-away locks |
