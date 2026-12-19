@@ -2875,26 +2875,50 @@ fn issue_805_require_lease_fences_expired_holder_and_supports_renew() {
         "create lb",
     );
 
-    // 1. Holder `a` acquires `pkg-a` for `la` with TTL=1s, edits `pkg-a/index.ts`, runs status.
-    assert_ok(
+    // 1. Holder `a` acquires `pkg-a` for `la` with TTL=5s, edits `pkg-a/index.ts`, verifies active ownership.
+    let acq_out = assert_ok(
         &run_arks(
             &root,
             &[
                 "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
-                "1", "--json",
+                "5", "--json",
             ],
             &[],
         ),
-        "acquire la ttl=1",
+        "acquire la ttl=5",
     );
+    let acq_json: serde_json::Value = serde_json::from_str(&acq_out).unwrap();
+    let expires_at_ms = acq_json["expires_at_ms"].as_u64().expect("expires_at_ms");
     fs::write(root.join("pkg-a/index.ts"), "export const a = 1001;\n").unwrap();
-    assert_ok(
-        &run_arks(&root, &["lane", "status", "la"], &[]),
+    let active_status: serde_json::Value = serde_json::from_str(&assert_ok(
+        &run_arks(&root, &["lane", "status", "la", "--json"], &[]),
         "lane status la while lease active",
+    ))
+    .unwrap();
+    let owned_files = active_status["lanes"][0]["lane"]["owned_files"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let owned_hunks = active_status["lanes"][0]["lane"]["owned_hunks"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert!(
+        owned_files + owned_hunks > 0,
+        "expected la to attribute pkg-a/index.ts before ttl=5 expiry: {active_status}"
     );
 
-    // Wait for `a`'s TTL to expire cleanly.
-    std::thread::sleep(std::time::Duration::from_millis(1200));
+    // Wait dynamically past `expires_at_ms` without hardcoded wall-clock race.
+    loop {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        if now_ms >= expires_at_ms + 250 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(
+            (expires_at_ms + 250 - now_ms).min(200),
+        ));
+    }
 
     let expired_status: serde_json::Value = serde_json::from_str(&assert_ok(
         &run_arks(&root, &["lane", "status", "la", "--json"], &[]),
@@ -4552,7 +4576,30 @@ fn issue_851_crashed_holder_releases_lock_immediately() {
     child.kill().unwrap();
     let _ = child.wait();
 
-    // OS kernel releases `wt-default.lock` immediately upon process termination -> no 120s delay!
+    // Probe kernel OS lock release directly first so Defender/subprocess latency cannot mask it.
+    let t_os_unlock = Instant::now();
+    let probe_file = loop {
+        match fs::OpenOptions::new().read(true).write(true).open(&wt_lock) {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => break f,
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => {
+                    panic!("unexpected try_lock error on {wt_lock:?}: {e}");
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => panic!("unexpected error opening {wt_lock:?}: {e}"),
+        }
+        assert!(
+            t_os_unlock.elapsed() < Duration::from_secs(2),
+            "OS lock remained held {:?} after child exit",
+            t_os_unlock.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    drop(probe_file);
+
+    // OS kernel releases `wt-default.lock` immediately upon process termination -> no 30s/120s delay!
     let t_commit = Instant::now();
     let commit_out = assert_ok(
         &run_arks(
@@ -4570,7 +4617,7 @@ fn issue_851_crashed_holder_releases_lock_immediately() {
         "commit immediately after holder crash",
     );
     assert!(
-        t_commit.elapsed() < Duration::from_secs(5),
+        t_commit.elapsed() < Duration::from_secs(20),
         "commit after crash waited {:?} (expected immediate OS release)",
         t_commit.elapsed()
     );
@@ -5369,4 +5416,43 @@ fn issue_855_sandbox_promote_keeps_attached_head_by_default_and_supports_detach(
         assert_ok(&run_git(&root, &["rev-parse", "main"]), "main unchanged").trim(),
         commit_oid
     );
+}
+
+#[test]
+fn issue_980_empty_lane_commit_message_keeps_empty_git_subject() {
+    let tmp = TempDir::new().unwrap();
+    let (root, _remote) = setup_repo_with_origin(&tmp);
+    assert_ok(
+        &run_arks(&root, &["lane", "create", "la"], &[]),
+        "create la",
+    );
+    assert_ok(
+        &run_arks(
+            &root,
+            &[
+                "lease", "acquire", "--path", "pkg-a", "--lane", "la", "--holder", "a", "--ttl",
+                "600",
+            ],
+            &[],
+        ),
+        "acquire lease",
+    );
+    fs::create_dir_all(root.join("pkg-a")).unwrap();
+    fs::write(root.join("pkg-a/index.ts"), "export const emptyMsg = 1;\n").unwrap();
+    assert_ok(
+        &run_arks(
+            &root,
+            &["lane", "commit", "la", "-m", "", "--allow-empty-message"],
+            &[],
+        ),
+        "empty message lane commit",
+    );
+    let subj = assert_ok(
+        &run_git(
+            &root,
+            &["log", "-1", "--format=subject=[%s]", "refs/arks/lanes/la"],
+        ),
+        "git log subject on empty lane commit",
+    );
+    assert_eq!(subj.trim(), "subject=[]");
 }
