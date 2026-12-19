@@ -1666,9 +1666,16 @@ pub fn unapply_lane(
             crate::lanes::apply_conflict::unexpected_composite_conflict(&manifest, &lanes, &cur_wt)
     {
         let _ = kstore.put_conflict_manifest(&manifest)?;
-        return Err(KineticError::LaneConflict(format!(
-            "committing lane `{lane_name}` conflicts with another applied lane on `{path}`"
-        )));
+        let detail = if applied_after.len() > 1 {
+            format!(
+                "unapplying lane `{lane_name}` conflicts with another applied lane or the checked-out HEAD baseline on `{path}`"
+            )
+        } else {
+            format!(
+                "unapplying lane `{lane_name}` conflicts with the checked-out HEAD baseline on `{path}`"
+            )
+        };
+        return Err(KineticError::LaneConflict(detail));
     }
     kstore.pin_gc_tree(repo, &new_comp_tree)?;
     let new_comp_flat = flatten_tree_with_mode(repo, oid_kind, new_comp_tree)?;
@@ -2567,6 +2574,14 @@ pub fn commit_lane_with_hooks(
         );
         let pending = match pending_res {
             Ok(tree) => tree,
+            Err(
+                err @ (KineticError::Repo(_)
+                | KineticError::Store(_)
+                | KineticError::Io(_)
+                | KineticError::Refs(_)
+                | KineticError::Object(_)
+                | KineticError::Oid(_)),
+            ) => return Err(err),
             Err(_) => {
                 // Cross-lane isolation: an unrelated sibling's stale/broken hunks on disjoint
                 // paths must NEVER block this lane's commit. Extract strict hunks only for shared
@@ -2647,9 +2662,16 @@ pub fn commit_lane_with_hooks(
             crate::lanes::apply_conflict::unexpected_composite_conflict(&manifest, &lanes, &cur_wt)
     {
         let _ = kstore.put_conflict_manifest(&manifest)?;
-        return Err(KineticError::LaneConflict(format!(
-            "committing lane `{lane_name}` conflicts with another applied lane on `{path}`"
-        )));
+        let detail = if applied_after.len() > 1 {
+            format!(
+                "committing lane `{lane_name}` conflicts with another applied lane or the checked-out HEAD baseline on `{path}`"
+            )
+        } else {
+            format!(
+                "committing lane `{lane_name}` conflicts with the checked-out HEAD baseline on `{path}`"
+            )
+        };
+        return Err(KineticError::LaneConflict(detail));
     }
     kstore.pin_gc_tree(repo, &new_comp_tree)?;
     let new_comp_flat = flatten_tree_with_mode(repo, oid_kind, new_comp_tree)?;

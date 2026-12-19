@@ -490,10 +490,12 @@ pub fn upsert_change_id_trailer(message: &str, uid: ChangeUid) -> String {
         return out;
     }
 
-    let trimmed_end = message.trim_end_matches('\n');
-    if trimmed_end.is_empty() {
-        return format!("{trailer_line}\n");
+    // Empty or whitespace-only messages must keep an empty commit subject in stock `git log`
+    // (#980): prepending a `Arks-Change-Id:` line turns the trailer into line 1 (subject).
+    if message.trim().is_empty() {
+        return message.to_string();
     }
+    let trimmed_end = message.trim_end_matches('\n');
 
     // Only append directly into the final paragraph when it is a genuine Git trailer block
     // preceded by at least one blank line per git-interpret-trailers(1). A single-line
@@ -943,5 +945,8 @@ Change-Id: Icafebabecafebabecafebabecafebabecafebabe
             strip_change_id_trailers(&upsert_change_id_trailer(with_body, uid)),
             "feat: add policy check\n\nFirst body paragraph.\n"
         );
+
+        assert_eq!(upsert_change_id_trailer("", uid), "");
+        assert_eq!(upsert_change_id_trailer("   \n", uid), "   \n");
     }
 }

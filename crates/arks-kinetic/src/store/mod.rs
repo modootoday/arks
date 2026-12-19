@@ -309,9 +309,10 @@ impl KineticStore {
     /// Write a hidden GC keep-ref (`refs/arks/keep/<oid>`) so `git gc` never
     /// prunes commits referenced by Kinetic conflict manifests or op-logs.
     pub fn pin_gc_keep_ref(&self, repo: &mut Repository, oid: &Oid) -> Result<(), KineticError> {
+        repo.store().restore_reachable_recent_writes(oid)?;
         let refname = format!("{KEEP_REF_PREFIX}{}", oid.to_hex());
         match repo.refs().resolve(&refname) {
-            Ok(cur) if cur == *oid => return Ok(()),
+            Ok(cur) if cur == *oid => {}
             Ok(cur) => {
                 repo.refs_mut().update(&refname, oid, Some(&cur))?;
             }
@@ -325,6 +326,7 @@ impl KineticStore {
                 Err(e) => return Err(KineticError::Refs(e)),
             },
         }
+        repo.store().restore_reachable_recent_writes(oid)?;
         Ok(())
     }
 
@@ -616,12 +618,14 @@ impl KineticStore {
             .store_mut()
             .put(format, &RawObject::new(ObjectKind::Commit, payload))?;
 
+        // Always pin the newly written commit before later ref/index steps run so concurrent
+        // `git gc --prune=now` cannot sweep unreferenced commit/tree/blob objects mid-flight (#957).
+        self.pin_gc_keep_ref(repo, &commit_oid)?;
         let conflict_ref = match spec.conflict_manifest {
             Some(manifest) if !manifest.is_empty() => {
-                // Pin both the commit and every conflict-input tree (wrapped in a synthetic commit)
-                // so `git gc --prune=now` can never collect algebraic base/side inputs before resolution.
+                // Pin every conflict-input tree (wrapped in a synthetic commit) so
+                // `git gc --prune=now` can never collect algebraic base/side inputs before resolution.
                 let cid = self.put_conflict_manifest(&manifest)?;
-                self.pin_gc_keep_ref(repo, &commit_oid)?;
                 for hex in manifest
                     .root_tree_expr
                     .adds

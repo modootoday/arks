@@ -77,9 +77,10 @@ pub(crate) fn composite_committed_tree_with_conflicts(
 ) -> Result<(Oid, Option<ConflictManifest>), KineticError> {
     let anchor_commit = match repo.head_oid() {
         Ok(oid) => Some(oid),
-        Err(_) => applied_lanes
+        Err(arks_repo::RepoError::Refs(arks_refs::RefsError::NotFound(_))) => applied_lanes
             .first()
             .and_then(|l| Oid::from_hex(&l.base_commit_oid).ok()),
+        Err(err) => return Err(err.into()),
     };
     composite_committed_tree_at(repo, anchor_commit, applied_lanes)
 }
