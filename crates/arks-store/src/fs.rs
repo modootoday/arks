@@ -6,15 +6,17 @@
 
 use crate::{ObjectStore, StoreError};
 use arks_hash::ObjectFormat;
-use arks_object::{ObjectError, RawObject, loose_rel_path, read_loose_hot, write_loose};
-use arks_oid::Oid;
+use arks_object::{
+    ObjectError, ObjectKind, RawObject, Tree, loose_rel_path, read_loose_hot, write_loose,
+};
+use arks_oid::{Oid, OidKind};
 use arks_pack::{
     DecodedPack, MultiPackIndex, PackIndex, PackIndexEntry, PackReader, ResolvedObject,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// Deferred pack+idx disk write (RAM cache already live). Clone overlaps this
@@ -103,8 +105,10 @@ pub struct FilesystemGitStore {
     /// Random-access `.pack` + `.idx` v2 readers opened lazily on first packed lookup.
     pack_readers: RwLock<Vec<Arc<PackReader>>>,
     packs_loaded: RwLock<bool>,
-    /// Lock-free fast check mirroring `packs_loaded` so hot lookups skip `RwLock`.
+    /// Lock-free fast check: true iff `packs_loaded` is set.
     packs_loaded_fast: AtomicBool,
+    /// Monotonic counter bumped whenever loaded pack state changes (#957).
+    pack_generation: AtomicU64,
     /// Names of the `.pack` files (with a sibling `.idx`) seen by the last pack load,
     /// sorted. Compared with the directory on a lookup miss to notice a concurrent
     /// `git gc` / `git repack` (#957).
@@ -119,6 +123,55 @@ pub struct FilesystemGitStore {
     pending_pack: Option<PendingPackPersist>,
     /// Stores named by `objects/info/alternates`, opened on the first miss.
     alternates: OnceLock<Vec<FilesystemGitStore>>,
+    /// Bounded recent loose-write cache shielding ephemeral conflict/tree objects
+    /// against concurrent `git gc --prune=now` within a process (#957).
+    recent_writes: RwLock<RecentWriteCache>,
+    /// Lock-free fast check: true iff `recent_writes` holds any entry.
+    has_recent_writes: AtomicBool,
+}
+
+const MAX_RECENT_WRITE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RECENT_WRITE_ENTRIES: usize = 512;
+const MAX_SINGLE_RECENT_OBJECT_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Default)]
+struct RecentWriteCache {
+    entries: HashMap<Oid, (ObjectFormat, Arc<RawObject>)>,
+    order: VecDeque<Oid>,
+    total_bytes: usize,
+}
+
+impl RecentWriteCache {
+    fn insert(&mut self, oid: Oid, format: ObjectFormat, obj: &RawObject) {
+        let payload_len = obj.payload.len();
+        if payload_len > MAX_SINGLE_RECENT_OBJECT_BYTES {
+            return;
+        }
+        if self.entries.contains_key(&oid) {
+            self.order.retain(|existing| existing != &oid);
+            self.order.push_back(oid);
+            return;
+        }
+        while self.entries.len() >= MAX_RECENT_WRITE_ENTRIES
+            || self.total_bytes + payload_len > MAX_RECENT_WRITE_BYTES
+        {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, old)) = self.entries.remove(&evicted) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.payload.len());
+            }
+        }
+        self.entries.insert(oid, (format, Arc::new(obj.clone())));
+        self.order.push_back(oid);
+        self.total_bytes += payload_len;
+    }
+
+    fn get(&self, oid: &Oid) -> Option<(ObjectFormat, Arc<RawObject>)> {
+        self.entries
+            .get(oid)
+            .map(|(format, obj)| (*format, Arc::clone(obj)))
+    }
 }
 
 /// Alternate object stores nest at most this deep (git uses the same bound).
@@ -140,6 +193,12 @@ impl Clone for FilesystemGitStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let recent_writes = self
+            .recent_writes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let has_recent_writes = !recent_writes.entries.is_empty();
         Self {
             mark_next_promisor: false,
             objects_dir: self.objects_dir.clone(),
@@ -150,6 +209,7 @@ impl Clone for FilesystemGitStore {
             pack_readers: RwLock::new(pack_readers),
             packs_loaded: RwLock::new(loaded),
             packs_loaded_fast: AtomicBool::new(loaded),
+            pack_generation: AtomicU64::new(self.pack_generation.load(Ordering::Acquire)),
             loaded_pack_names: RwLock::new(
                 self.loaded_pack_names
                     .read()
@@ -161,6 +221,8 @@ impl Clone for FilesystemGitStore {
             // Pending disk bytes stay with the owning store (clone is for readers).
             pending_pack: None,
             alternates: OnceLock::new(),
+            recent_writes: RwLock::new(recent_writes),
+            has_recent_writes: AtomicBool::new(has_recent_writes),
         }
     }
 }
@@ -185,11 +247,14 @@ impl FilesystemGitStore {
             pack_readers: RwLock::new(Vec::new()),
             packs_loaded: RwLock::new(false),
             packs_loaded_fast: AtomicBool::new(false),
+            pack_generation: AtomicU64::new(0),
             loaded_pack_names: RwLock::new(Vec::new()),
             loose_buckets: RwLock::new(HashMap::new()),
             loose_dir_mask: RwLock::new(None),
             pending_pack: None,
             alternates: OnceLock::new(),
+            recent_writes: RwLock::new(RecentWriteCache::default()),
+            has_recent_writes: AtomicBool::new(false),
         }
     }
 
@@ -469,14 +534,27 @@ impl FilesystemGitStore {
     /// packfiles).
     pub fn release_pack_readers(&self) {
         let mut flag = self.packs_loaded.write().unwrap_or_else(|e| e.into_inner());
+        self.clear_pack_and_loose_caches(&mut flag);
+    }
+
+    fn clear_pack_and_loose_caches(&self, loaded_flag: &mut bool) {
         *self.midx.write().unwrap_or_else(|e| e.into_inner()) = None;
         self.has_midx.store(false, Ordering::Release);
         self.pack_readers
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        *flag = false;
+        *self
+            .loose_dir_mask
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.loose_buckets
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *loaded_flag = false;
         self.packs_loaded_fast.store(false, Ordering::Release);
+        self.pack_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Look up `(reader, offset)` for `oid`, routing through `LoadedMidx` first
@@ -549,10 +627,14 @@ impl FilesystemGitStore {
 
     /// Shared object handle (cheap `Arc` clone). Prefer for parallel checkout.
     pub fn get_shared(&self, oid: &Oid) -> Result<Arc<RawObject>, StoreError> {
-        self.get_shared_impl(oid, true)
+        self.get_shared_impl(oid, 3)
     }
 
-    fn get_shared_impl(&self, oid: &Oid, rescan: bool) -> Result<Arc<RawObject>, StoreError> {
+    fn get_shared_impl(
+        &self,
+        oid: &Oid,
+        retries_left: usize,
+    ) -> Result<Arc<RawObject>, StoreError> {
         if self.has_pack_objects.load(Ordering::Acquire) {
             let pack = self.pack_objects.read().unwrap_or_else(|e| e.into_inner());
             if let Some(obj) = pack.get(oid) {
@@ -562,12 +644,22 @@ impl FilesystemGitStore {
         if !self.packs_loaded_fast.load(Ordering::Acquire) {
             self.load_packs_if_needed()?;
         }
+        let observed_gen = self.pack_generation.load(Ordering::Acquire);
         // Find matching (reader, offset) under read lock, then drop lock before
         // positional disk I/O and recursive REF_DELTA resolution.
         if let Some((reader, offset)) = self.find_in_packs(oid) {
-            return reader
-                .read_at_offset(offset, &|base| self.get_shared(base).ok())
-                .map_err(|e| StoreError::Io(e.to_string()));
+            match reader.read_at_offset(offset, &|base| {
+                self.get_shared_impl(base, retries_left.saturating_sub(1))
+                    .ok()
+            }) {
+                Ok(obj) => return Ok(obj),
+                Err(e) => {
+                    if retries_left > 0 && self.reprepare_after_change(observed_gen) {
+                        return self.get_shared_impl(oid, retries_left - 1);
+                    }
+                    return Err(StoreError::Io(e.to_string()));
+                }
+            }
         }
         if self.has_pack_objects.load(Ordering::Acquire) {
             let pack = self.pack_objects.read().unwrap_or_else(|e| e.into_inner());
@@ -583,21 +675,149 @@ impl FilesystemGitStore {
             },
         }
         for alt in self.alternate_stores() {
-            if let Ok(obj) = alt.get_shared(oid) {
-                return Ok(obj);
+            match alt.get_shared(oid) {
+                Ok(obj) => return Ok(obj),
+                Err(StoreError::NotFound(_)) => {}
+                Err(other) => return Err(other),
             }
         }
-        if rescan && self.reprepare_after_miss() {
-            return self.get_shared_impl(oid, false);
+        if retries_left > 0 && self.reprepare_after_change(observed_gen) {
+            return self.get_shared_impl(oid, retries_left - 1);
+        }
+        if let Some(obj) = self.fallback_recent_write(oid) {
+            return Ok(obj);
         }
         Err(StoreError::NotFound(oid.to_hex()))
     }
 
+    fn record_loose_object_presence(&self, oid: &Oid) {
+        if let Some(mask) = self
+            .loose_dir_mask
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            mask[oid.as_bytes()[0] as usize] = true;
+        }
+        if !self
+            .loose_buckets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            let key = oid_bucket_key(oid);
+            self.loose_buckets
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        }
+    }
+
+    fn fallback_recent_write(&self, oid: &Oid) -> Option<Arc<RawObject>> {
+        if !self.has_recent_writes.load(Ordering::Acquire) {
+            return None;
+        }
+        let hit = self
+            .recent_writes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(oid);
+        let (format, obj) = hit?;
+        if write_loose(&self.objects_dir, format, &obj).is_ok() {
+            self.record_loose_object_presence(oid);
+        }
+        Some(obj)
+    }
+
+    /// Re-materialize any recently written objects reachable from `root`
+    /// that a concurrent `git gc --prune=now` pruned before a ref pinned `root`.
+    pub fn restore_reachable_recent_writes(&self, root: &Oid) -> Result<(), StoreError> {
+        if !self.has_recent_writes.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let snapshot = {
+            let cache = self.recent_writes.read().unwrap_or_else(|e| e.into_inner());
+            if !cache.entries.contains_key(root) {
+                return Ok(());
+            }
+            cache.entries.clone()
+        };
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        let mut ordered = Vec::new();
+        seen.insert(*root);
+        queue.push_back(*root);
+        let push_if_cached = |hex_bytes: &[u8], seen: &mut HashSet<Oid>, q: &mut VecDeque<Oid>| {
+            if let Ok(hex) = std::str::from_utf8(hex_bytes)
+                && let Ok(dep_oid) = Oid::from_hex(hex.trim())
+                && snapshot.contains_key(&dep_oid)
+                && seen.insert(dep_oid)
+            {
+                q.push_back(dep_oid);
+            }
+        };
+        while let Some(oid) = queue.pop_front() {
+            let Some((format, obj)) = snapshot.get(&oid) else {
+                continue;
+            };
+            ordered.push((oid, *format, Arc::clone(obj)));
+            match obj.kind {
+                ObjectKind::Commit => {
+                    for line in obj.payload.split(|&b| b == b'\n') {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some(rest) = line.strip_prefix(b"tree ") {
+                            push_if_cached(rest, &mut seen, &mut queue);
+                        } else if let Some(rest) = line.strip_prefix(b"parent ") {
+                            push_if_cached(rest, &mut seen, &mut queue);
+                        }
+                    }
+                }
+                ObjectKind::Tag => {
+                    for line in obj.payload.split(|&b| b == b'\n') {
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some(rest) = line.strip_prefix(b"object ") {
+                            push_if_cached(rest, &mut seen, &mut queue);
+                            break;
+                        }
+                    }
+                }
+                ObjectKind::Tree => {
+                    let oid_kind = match format {
+                        ObjectFormat::Sha1 => OidKind::Sha1,
+                        ObjectFormat::Sha256 => OidKind::Sha256,
+                    };
+                    if let Ok(tree) = Tree::decode(&obj.payload, oid_kind) {
+                        for entry in tree.entries {
+                            if snapshot.contains_key(&entry.oid) && seen.insert(entry.oid) {
+                                queue.push_back(entry.oid);
+                            }
+                        }
+                    }
+                }
+                ObjectKind::Blob => {}
+            }
+        }
+        for (oid, format, obj) in ordered.into_iter().rev() {
+            if !self.loose_path(&oid).is_file() {
+                write_loose(&self.objects_dir, format, &obj)?;
+                self.record_loose_object_presence(&oid);
+            }
+        }
+        Ok(())
+    }
+
     /// Current `.pack` files of `objects/pack` that have a sibling `.idx`, sorted.
-    fn pack_names_on_disk(&self) -> Vec<String> {
+    /// Returns `None` on unexpected `read_dir` I/O failures so callers keep live readers.
+    fn pack_names_on_disk(&self) -> Option<Vec<String>> {
         let pack_dir = self.objects_dir.join("pack");
-        let Ok(rd) = fs::read_dir(&pack_dir) else {
-            return Vec::new();
+        let rd = match fs::read_dir(&pack_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+            Err(_) => return None,
         };
         let mut names: Vec<String> = rd
             .flatten()
@@ -605,18 +825,22 @@ impl FilesystemGitStore {
             .filter(|n| n.ends_with(".pack") && pack_dir.join(n).with_extension("idx").is_file())
             .collect();
         names.sort();
-        names
+        Some(names)
     }
 
-    /// After a lookup miss: when the packs on disk differ from the loaded set (another
-    /// process ran `git gc` / `git repack`, or wrote a new pack), drop the pack readers
-    /// and loose-directory caches and load again. Returns whether a reload happened, so
-    /// the caller repeats the lookup once (#957; Git `reprepare_packed_git`).
-    fn reprepare_after_miss(&self) -> bool {
-        if !self.packs_loaded_fast.load(Ordering::Acquire) {
-            return false;
+    /// Reload packs in place without dropping live readers when the on-disk pack
+    /// set changed since `observed_gen`, serialized under `packs_loaded` (#957).
+    fn reprepare_after_change(&self, observed_gen: u64) -> bool {
+        let mut loaded_flag = self.packs_loaded.write().unwrap_or_else(|e| e.into_inner());
+        if self.pack_generation.load(Ordering::Acquire) != observed_gen && *loaded_flag {
+            return true;
         }
-        let on_disk = self.pack_names_on_disk();
+        if !*loaded_flag {
+            return self.load_packs_locked(&mut loaded_flag).is_ok();
+        }
+        let Some(on_disk) = self.pack_names_on_disk() else {
+            return false;
+        };
         if *self
             .loaded_pack_names
             .read()
@@ -625,16 +849,7 @@ impl FilesystemGitStore {
         {
             return false;
         }
-        self.release_pack_readers();
-        *self
-            .loose_dir_mask
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.loose_buckets
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.load_packs_if_needed().is_ok()
+        self.load_packs_locked(&mut loaded_flag).is_ok()
     }
 
     /// Visit an object's `(kind, payload)` without allocating a `Vec<u8>` or
@@ -644,14 +859,14 @@ impl FilesystemGitStore {
         oid: &Oid,
         f: impl FnOnce(arks_object::ObjectKind, &[u8]) -> R,
     ) -> Result<R, StoreError> {
-        self.visit_object_impl(oid, f, true)
+        self.visit_object_retry(oid, f, 3)
     }
 
-    fn visit_object_impl<R>(
+    fn visit_object_retry<R>(
         &self,
         oid: &Oid,
         f: impl FnOnce(arks_object::ObjectKind, &[u8]) -> R,
-        rescan: bool,
+        retries_left: usize,
     ) -> Result<R, StoreError> {
         if self.has_pack_objects.load(Ordering::Acquire) {
             let pack = self.pack_objects.read().unwrap_or_else(|e| e.into_inner());
@@ -662,10 +877,31 @@ impl FilesystemGitStore {
         if !self.packs_loaded_fast.load(Ordering::Acquire) {
             self.load_packs_if_needed()?;
         }
+        let observed_gen = self.pack_generation.load(Ordering::Acquire);
         if let Some((reader, offset)) = self.find_in_packs(oid) {
-            return reader
-                .visit_at_offset(offset, &|base| self.get_shared(base).ok(), f)
-                .map_err(|e| StoreError::Io(e.to_string()));
+            let mut slot = Some(f);
+            let res = {
+                reader.visit_at_offset(
+                    offset,
+                    &|base| {
+                        self.get_shared_impl(base, retries_left.saturating_sub(1))
+                            .ok()
+                    },
+                    |kind, payload| slot.take().expect("visit once")(kind, payload),
+                )
+            };
+            match res {
+                Ok(val) => return Ok(val),
+                Err(e) => {
+                    if let Some(rem) = slot
+                        && retries_left > 0
+                        && self.reprepare_after_change(observed_gen)
+                    {
+                        return self.visit_object_retry(oid, rem, retries_left - 1);
+                    }
+                    return Err(StoreError::Io(e.to_string()));
+                }
+            }
         }
         if self.has_pack_objects.load(Ordering::Acquire) {
             let pack = self.pack_objects.read().unwrap_or_else(|e| e.into_inner());
@@ -682,17 +918,26 @@ impl FilesystemGitStore {
         }
         let mut f_opt = Some(f);
         for alt in self.alternate_stores() {
-            if let Ok(obj) = alt.get_shared(oid)
-                && let Some(func) = f_opt.take()
-            {
-                return Ok(func(obj.kind, &obj.payload));
+            match alt.get_shared(oid) {
+                Ok(obj) => {
+                    if let Some(func) = f_opt.take() {
+                        return Ok(func(obj.kind, &obj.payload));
+                    }
+                }
+                Err(StoreError::NotFound(_)) => {}
+                Err(other) => return Err(other),
             }
         }
-        if rescan
-            && self.reprepare_after_miss()
+        if retries_left > 0
+            && self.reprepare_after_change(observed_gen)
             && let Some(func) = f_opt.take()
         {
-            return self.visit_object_impl(oid, func, false);
+            return self.visit_object_retry(oid, func, retries_left - 1);
+        }
+        if let Some(func) = f_opt.take()
+            && let Some(obj) = self.fallback_recent_write(oid)
+        {
+            return Ok(func(obj.kind, &obj.payload));
         }
         Err(StoreError::NotFound(oid.to_hex()))
     }
@@ -710,12 +955,13 @@ impl FilesystemGitStore {
         if !self.packs_loaded_fast.load(Ordering::Acquire) {
             self.load_packs_if_needed()?;
         }
-        let midx_snap = if self.has_midx.load(Ordering::Acquire) {
+        let mut snap_gen = self.pack_generation.load(Ordering::Acquire);
+        let mut midx_snap = if self.has_midx.load(Ordering::Acquire) {
             self.midx.read().unwrap_or_else(|e| e.into_inner()).clone()
         } else {
             None
         };
-        let readers_snap: Vec<Arc<PackReader>> = if midx_snap.is_none() {
+        let mut readers_snap: Vec<Arc<PackReader>> = if midx_snap.is_none() {
             self.pack_readers
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
@@ -726,6 +972,23 @@ impl FilesystemGitStore {
 
         let mut cur = start;
         for _ in 0..steps {
+            let cur_gen = self.pack_generation.load(Ordering::Acquire);
+            if cur_gen != snap_gen {
+                snap_gen = cur_gen;
+                midx_snap = if self.has_midx.load(Ordering::Acquire) {
+                    self.midx.read().unwrap_or_else(|e| e.into_inner()).clone()
+                } else {
+                    None
+                };
+                readers_snap = if midx_snap.is_none() {
+                    self.pack_readers
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                } else {
+                    Vec::new()
+                };
+            }
             let next = if self.has_pack_objects.load(Ordering::Acquire) {
                 let cached = {
                     let pack = self.pack_objects.read().unwrap_or_else(|e| e.into_inner());
@@ -734,10 +997,15 @@ impl FilesystemGitStore {
                 if let Some(obj) = cached {
                     parse_first_parent(&cur, obj.kind, &obj.payload)?
                 } else {
-                    self.first_parent_from_disk(&cur, midx_snap.as_deref(), &readers_snap)?
+                    self.first_parent_from_disk(
+                        &cur,
+                        snap_gen,
+                        midx_snap.as_deref(),
+                        &readers_snap,
+                    )?
                 }
             } else {
-                self.first_parent_from_disk(&cur, midx_snap.as_deref(), &readers_snap)?
+                self.first_parent_from_disk(&cur, snap_gen, midx_snap.as_deref(), &readers_snap)?
             };
             match next {
                 Some(parent) => cur = parent,
@@ -750,6 +1018,7 @@ impl FilesystemGitStore {
     fn first_parent_from_disk(
         &self,
         oid: &Oid,
+        snap_gen: u64,
         midx: Option<&LoadedMidx>,
         readers: &[Arc<PackReader>],
     ) -> Result<Option<Oid>, StoreError> {
@@ -769,13 +1038,21 @@ impl FilesystemGitStore {
                 .find_map(|r| r.index().find_offset(oid).map(|off| (r.as_ref(), off)))
         };
         if let Some((reader, offset)) = hit {
-            return reader
-                .visit_at_offset(
-                    offset,
-                    &|base| self.get_shared(base).ok(),
-                    |kind, payload| parse_first_parent(oid, kind, payload),
-                )
-                .map_err(|e| StoreError::Io(e.to_string()))?;
+            match reader.visit_at_offset(
+                offset,
+                &|base| self.get_shared_impl(base, 2).ok(),
+                |kind, payload| parse_first_parent(oid, kind, payload),
+            ) {
+                Ok(res) => return res,
+                Err(_) if self.reprepare_after_change(snap_gen) => {
+                    return self.visit_object_retry(
+                        oid,
+                        |kind, payload| parse_first_parent(oid, kind, payload),
+                        2,
+                    )?;
+                }
+                Err(e) => return Err(StoreError::Io(e.to_string())),
+            }
         }
         match read_loose_hot(&self.objects_dir, oid) {
             Ok(obj) => return parse_first_parent(oid, obj.kind, &obj.payload),
@@ -792,12 +1069,15 @@ impl FilesystemGitStore {
             }
         }
         // The pack snapshot of this walk may be stale; the store lookup re-scans (#957).
-        if self.reprepare_after_miss() {
-            return self.visit_object_impl(
+        if self.reprepare_after_change(snap_gen) {
+            return self.visit_object_retry(
                 oid,
                 |kind, payload| parse_first_parent(oid, kind, payload),
-                false,
+                2,
             )?;
+        }
+        if let Some(obj) = self.fallback_recent_write(oid) {
+            return parse_first_parent(oid, obj.kind, &obj.payload);
         }
         Err(StoreError::NotFound(oid.to_hex()))
     }
@@ -809,6 +1089,7 @@ impl FilesystemGitStore {
         if !self.packs_loaded_fast.load(Ordering::Acquire) {
             self.load_packs_if_needed()?;
         }
+        let generation = self.pack_generation.load(Ordering::Acquire);
         let midx = if self.has_midx.load(Ordering::Acquire) {
             self.midx.read().unwrap_or_else(|e| e.into_inner()).clone()
         } else {
@@ -827,6 +1108,7 @@ impl FilesystemGitStore {
         let has_alternates = !self.alternate_stores().is_empty();
         Ok(PackSession {
             store: self,
+            generation,
             midx,
             readers,
             has_pack_objects,
@@ -879,7 +1161,22 @@ impl FilesystemGitStore {
         let Some(prefix) = HexPrefix::parse(prefix_hex) else {
             return;
         };
+        let initial = hits.len();
+        let _ = self.load_packs_if_needed();
+        let observed_gen = self.pack_generation.load(Ordering::Acquire);
+        self.find_oid_prefix_once(prefix_hex, &prefix, limit, hits);
+        if hits.len() == initial && self.reprepare_after_change(observed_gen) {
+            self.find_oid_prefix_once(prefix_hex, &prefix, limit, hits);
+        }
+    }
 
+    fn find_oid_prefix_once(
+        &self,
+        prefix_hex: &str,
+        prefix: &HexPrefix,
+        limit: usize,
+        hits: &mut Vec<Oid>,
+    ) {
         let _ = self.load_packs_if_needed();
         let searched_midx = if self.has_midx.load(Ordering::Acquire) {
             let midx_guard = self.midx.read().unwrap_or_else(|e| e.into_inner());
@@ -1051,23 +1348,44 @@ impl FilesystemGitStore {
             self.packs_loaded_fast.store(true, Ordering::Release);
             return Ok(());
         }
+        self.load_packs_locked(&mut loaded_flag)
+    }
+
+    fn load_packs_locked(&self, loaded_flag: &mut bool) -> Result<(), StoreError> {
         let pack_dir = self.objects_dir.join("pack");
-        if !pack_dir.is_dir() {
-            *self.midx.write().unwrap_or_else(|e| e.into_inner()) = None;
-            self.has_midx.store(false, Ordering::Release);
-            self.loaded_pack_names
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            *loaded_flag = true;
-            self.packs_loaded_fast.store(true, Ordering::Release);
-            return Ok(());
-        }
+        let dir_entries = match fs::read_dir(&pack_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.pack_readers
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                *self.midx.write().unwrap_or_else(|e| e.into_inner()) = None;
+                self.has_midx.store(false, Ordering::Release);
+                *self
+                    .loose_dir_mask
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                self.loose_buckets
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                self.loaded_pack_names
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                *loaded_flag = true;
+                self.packs_loaded_fast.store(true, Ordering::Release);
+                self.pack_generation.fetch_add(1, Ordering::AcqRel);
+                return Ok(());
+            }
+            Err(e) => return Err(StoreError::Io(e.to_string())),
+        };
         let mut readers: Vec<Arc<PackReader>> = Vec::new();
         let mut readers_by_idx: HashMap<String, Arc<PackReader>> = HashMap::new();
         let mut orphan_objects: HashMap<Oid, Arc<RawObject>> = HashMap::new();
         let mut seen_pack_names: Vec<String> = Vec::new();
-        for entry in fs::read_dir(&pack_dir).map_err(|e| StoreError::Io(e.to_string()))? {
+        for entry in dir_entries {
             let entry = entry.map_err(|e| StoreError::Io(e.to_string()))?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -1077,21 +1395,47 @@ impl FilesystemGitStore {
             let pack_path = entry.path();
             let idx_path = pack_path.with_extension("idx");
             if idx_path.is_file() {
-                seen_pack_names.push(name.to_string());
-            }
-            if idx_path.is_file()
-                && let Ok(reader) = PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha1)
+                match PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha1)
                     .or_else(|_| PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha256))
-            {
-                let reader = Arc::new(reader);
-                if let Some(idx_name) = idx_path.file_name().and_then(|n| n.to_str()) {
-                    readers_by_idx.insert(idx_name.to_owned(), Arc::clone(&reader));
+                {
+                    Ok(reader) => {
+                        let reader = Arc::new(reader);
+                        seen_pack_names.push(name.to_string());
+                        if let Some(idx_name) = idx_path.file_name().and_then(|n| n.to_str()) {
+                            readers_by_idx.insert(idx_name.to_owned(), Arc::clone(&reader));
+                        }
+                        readers.push(reader);
+                        continue;
+                    }
+                    Err(_) if !pack_path.exists() || !idx_path.exists() => {
+                        // Retiring pack or index unlinked mid-scan by concurrent `git gc` (#957).
+                        continue;
+                    }
+                    Err(_) => {
+                        // Both files still exist (e.g. `.idx` v1 or corrupt `.idx`); record name
+                        // so `reprepare_after_change` does not thrash, and attempt orphan decode.
+                        seen_pack_names.push(name.to_string());
+                        if let Ok(bytes) = fs::read(&pack_path)
+                            && let Ok(decoded) = DecodedPack::decode(&bytes, ObjectFormat::Sha1)
+                                .or_else(|_| DecodedPack::decode(&bytes, ObjectFormat::Sha256))
+                        {
+                            for resolved in decoded.objects {
+                                orphan_objects.insert(resolved.oid, Arc::new(resolved.object));
+                            }
+                        }
+                        continue;
+                    }
                 }
-                readers.push(reader);
+            }
+            // Fallback for orphan `.pack` files lacking a sibling `.idx`.
+            if idx_path.exists() {
                 continue;
             }
-            // Fallback for orphan `.pack` files lacking a valid `.idx` v2 sibling.
-            let bytes = fs::read(&pack_path).map_err(|e| StoreError::Io(e.to_string()))?;
+            let bytes = match fs::read(&pack_path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(StoreError::Io(e.to_string())),
+            };
             let decoded = match DecodedPack::decode(&bytes, ObjectFormat::Sha1) {
                 Ok(d) => d,
                 Err(_) => DecodedPack::decode(&bytes, ObjectFormat::Sha256)
@@ -1101,20 +1445,14 @@ impl FilesystemGitStore {
                 orphan_objects.insert(resolved.oid, Arc::new(resolved.object));
             }
         }
-        // Record exactly the packs this listing saw, so a pack that appears while the
-        // readers are being opened is noticed by the next miss.
-        seen_pack_names.sort();
-        *self
-            .loaded_pack_names
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = seen_pack_names;
         // Largest pack first so the main pack hits on iteration 0.
         readers.sort_by_key(|r| std::cmp::Reverse(r.index().len()));
         let loaded_midx = try_build_loaded_midx(&pack_dir, &readers_by_idx);
         let has_midx = loaded_midx.is_some();
+        // Publish in reader-safe order: pack_readers before clearing has_midx, caches before gen.
+        *self.pack_readers.write().unwrap_or_else(|e| e.into_inner()) = readers;
         *self.midx.write().unwrap_or_else(|e| e.into_inner()) = loaded_midx;
         self.has_midx.store(has_midx, Ordering::Release);
-        *self.pack_readers.write().unwrap_or_else(|e| e.into_inner()) = readers;
         if !orphan_objects.is_empty() {
             self.pack_objects
                 .write()
@@ -1122,8 +1460,22 @@ impl FilesystemGitStore {
                 .extend(orphan_objects);
             self.has_pack_objects.store(true, Ordering::Release);
         }
+        *self
+            .loose_dir_mask
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.loose_buckets
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        seen_pack_names.sort();
+        *self
+            .loaded_pack_names
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = seen_pack_names;
         *loaded_flag = true;
         self.packs_loaded_fast.store(true, Ordering::Release);
+        self.pack_generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 }
@@ -1133,6 +1485,7 @@ impl FilesystemGitStore {
 #[derive(Debug)]
 pub struct PackSession<'a> {
     store: &'a FilesystemGitStore,
+    generation: u64,
     midx: Option<Arc<LoadedMidx>>,
     readers: Vec<Arc<PackReader>>,
     has_pack_objects: bool,
@@ -1147,7 +1500,9 @@ impl PackSession<'_> {
         oid: &Oid,
         f: impl FnOnce(arks_object::ObjectKind, &[u8]) -> R,
     ) -> Result<R, StoreError> {
-        if self.has_pack_objects {
+        if self.has_pack_objects
+            || self.generation != self.store.pack_generation.load(Ordering::Acquire)
+        {
             return self.store.visit_object(oid, f);
         }
         let hit: Option<(&PackReader, u64)> = if let Some(m) = self.midx.as_deref() {
@@ -1166,9 +1521,22 @@ impl PackSession<'_> {
                 .find_map(|r| r.index().find_offset(oid).map(|off| (r.as_ref(), off)))
         };
         if let Some((reader, offset)) = hit {
-            return reader
-                .visit_at_offset(offset, &|base| self.store.get_shared(base).ok(), f)
-                .map_err(|e| StoreError::Io(e.to_string()));
+            let mut slot = Some(f);
+            match reader.visit_at_offset(
+                offset,
+                &|base| self.store.get_shared_impl(base, 2).ok(),
+                |kind, payload| slot.take().expect("visit once")(kind, payload),
+            ) {
+                Ok(val) => return Ok(val),
+                Err(e) => {
+                    if let Some(rem) = slot
+                        && self.store.reprepare_after_change(self.generation)
+                    {
+                        return self.store.visit_object(oid, rem);
+                    }
+                    return Err(StoreError::Io(e.to_string()));
+                }
+            }
         }
         if self.loose_mask[oid.as_bytes()[0] as usize] {
             match read_loose_hot(&self.store.objects_dir, oid) {
@@ -1203,8 +1571,10 @@ impl PackSession<'_> {
         }
         let mut n = min.clamp(4, hex_len);
         let first_byte = raw[0] as usize;
-        let need_fallback =
-            self.has_pack_objects || self.loose_mask[first_byte] || self.has_alternates;
+        let need_fallback = self.has_pack_objects
+            || self.loose_mask[first_byte]
+            || self.has_alternates
+            || self.generation != self.store.pack_generation.load(Ordering::Acquire);
         while n < hex_len {
             scratch.clear();
             let prefix_str = std::str::from_utf8(&hex_buf[..n]).unwrap_or("");
@@ -1391,8 +1761,8 @@ fn io_msg_is_not_found(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("not found")
         || lower.contains("no such file")
-        || lower.contains("os error 2")
-        || lower.contains("os error 3")
+        || lower.contains("(os error 2)")
+        || lower.contains("(os error 3)")
 }
 
 impl ObjectStore for FilesystemGitStore {
@@ -1402,25 +1772,13 @@ impl ObjectStore for FilesystemGitStore {
         // Disk is source of truth after write_loose. Skipping overlay insert
         // avoids cloning every blob into RAM on bulk `add` (M17 Pf3-2).
         let oid = write_loose(&self.objects_dir, format, obj)?;
-        if let Some(mask) = self
-            .loose_dir_mask
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-        {
-            mask[oid.as_bytes()[0] as usize] = true;
-        }
-        if !self
-            .loose_buckets
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-        {
-            let key = oid_bucket_key(&oid);
-            self.loose_buckets
+        self.record_loose_object_presence(&oid);
+        if obj.payload.len() <= MAX_SINGLE_RECENT_OBJECT_BYTES {
+            self.recent_writes
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
+                .insert(oid, format, obj);
+            self.has_recent_writes.store(true, Ordering::Release);
         }
         Ok(oid)
     }
@@ -1430,42 +1788,50 @@ impl ObjectStore for FilesystemGitStore {
     }
 
     fn exists(&self, oid: &Oid) -> Result<bool, Self::Error> {
-        if self.has_pack_objects.load(Ordering::Acquire)
-            && self
-                .pack_objects
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(oid)
-        {
+        for attempt in 0..=3 {
+            if self.has_pack_objects.load(Ordering::Acquire)
+                && self
+                    .pack_objects
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(oid)
+            {
+                return Ok(true);
+            }
+            if !self.packs_loaded_fast.load(Ordering::Acquire) {
+                self.load_packs_if_needed()?;
+            }
+            let observed_gen = self.pack_generation.load(Ordering::Acquire);
+            if self.exists_in_packs(oid) {
+                return Ok(true);
+            }
+            if self.has_pack_objects.load(Ordering::Acquire)
+                && self
+                    .pack_objects
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(oid)
+            {
+                return Ok(true);
+            }
+            if self.loose_path(oid).is_file() {
+                return Ok(true);
+            }
+            if self
+                .alternate_stores()
+                .iter()
+                .any(|alt| alt.exists(oid).unwrap_or(false))
+            {
+                return Ok(true);
+            }
+            if attempt == 3 || !self.reprepare_after_change(observed_gen) {
+                break;
+            }
+        }
+        if self.fallback_recent_write(oid).is_some() {
             return Ok(true);
         }
-        if !self.packs_loaded_fast.load(Ordering::Acquire) {
-            self.load_packs_if_needed()?;
-        }
-        if self.exists_in_packs(oid) {
-            return Ok(true);
-        }
-        if self.has_pack_objects.load(Ordering::Acquire)
-            && self
-                .pack_objects
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(oid)
-        {
-            return Ok(true);
-        }
-        if self.loose_path(oid).is_file() {
-            return Ok(true);
-        }
-        if self
-            .alternate_stores()
-            .iter()
-            .any(|alt| alt.exists(oid).unwrap_or(false))
-        {
-            return Ok(true);
-        }
-        Ok(self.reprepare_after_miss()
-            && (self.exists_in_packs(oid) || self.loose_path(oid).is_file()))
+        Ok(false)
     }
 }
 
@@ -1872,7 +2238,8 @@ mod tests {
             .unwrap();
         assert!(matches!(store.get(&absent), Err(StoreError::NotFound(_))));
         assert!(!store.exists(&absent).unwrap());
-        assert!(!store.reprepare_after_miss());
+        let observed_gen = store.pack_generation.load(Ordering::Acquire);
+        assert!(!store.reprepare_after_change(observed_gen));
         let readers_after = Arc::as_ptr(&store.pack_readers.read().unwrap()[0]);
         assert_eq!(readers_before, readers_after, "pack readers were kept");
     }
@@ -1941,5 +2308,301 @@ mod tests {
             reopened.walk_first_parent_n(missing, 1),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn reprepare_handles_orphan_and_repacked_pack_swap() {
+        let (_dir, store) = store_in_temp();
+        let pack_dir = store.objects_dir().join("pack");
+        let b1 = RawObject::new(ObjectKind::Blob, b"pack-swap-one");
+        let b2 = RawObject::new(ObjectKind::Blob, b"pack-swap-two");
+        let o1 = b1.oid(ObjectFormat::Sha1).unwrap();
+        let o2 = b2.oid(ObjectFormat::Sha1).unwrap();
+
+        let (p1_name, _) =
+            write_pack_pair(&pack_dir, ObjectFormat::Sha1, std::slice::from_ref(&b1));
+        assert_eq!(store.get(&o1).unwrap(), b1);
+
+        // Simulate `git repack -ad`: write combined new pack and remove old pack+idx.
+        write_pack_pair(&pack_dir, ObjectFormat::Sha1, &[b1.clone(), b2.clone()]);
+        let old_idx = pack_dir.join(&p1_name);
+        let old_pack = old_idx.with_extension("pack");
+        fs::remove_file(&old_idx).unwrap();
+        fs::remove_file(&old_pack).unwrap();
+
+        assert_eq!(store.get(&o2).unwrap(), b2);
+        assert_eq!(store.get(&o1).unwrap(), b1);
+        assert!(store.exists(&o2).unwrap());
+        assert_eq!(store.find_oid_prefix(&o2.to_hex()[..8], 4), vec![o2]);
+    }
+
+    #[test]
+    fn concurrent_readers_survive_multi_generation_pack_swaps() {
+        let (_dir, store) = store_in_temp();
+        let pack_dir = store.objects_dir().join("pack");
+        let blobs: Vec<(Oid, RawObject)> = (0..6)
+            .map(|i| {
+                let obj = RawObject::new(
+                    ObjectKind::Blob,
+                    format!("concurrent-swap-{i}").into_bytes(),
+                );
+                let oid = obj.oid(ObjectFormat::Sha1).unwrap();
+                (oid, obj)
+            })
+            .collect();
+        let objs: Vec<RawObject> = blobs.iter().map(|(_, o)| o.clone()).collect();
+        let (mut prev_idx, _) = write_pack_pair(&pack_dir, ObjectFormat::Sha1, &objs);
+        assert_eq!(store.get(&blobs[0].0).unwrap(), blobs[0].1);
+
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                for round in 0..8 {
+                    let mut next_objs = objs.clone();
+                    for i in 0..4 {
+                        next_objs.push(RawObject::new(
+                            ObjectKind::Blob,
+                            format!("concurrent-swap-extra-{i}-{round}").into_bytes(),
+                        ));
+                    }
+                    let (next_idx, _) = write_pack_pair(&pack_dir, ObjectFormat::Sha1, &next_objs);
+                    let old_idx_path = pack_dir.join(&prev_idx);
+                    let old_pack_path = old_idx_path.with_extension("pack");
+                    let _ = fs::remove_file(&old_idx_path);
+                    let _ = fs::remove_file(&old_pack_path);
+                    prev_idx = next_idx;
+                }
+            });
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..40 {
+                        for (oid, obj) in &blobs {
+                            assert_eq!(&store.get(oid).unwrap(), obj);
+                        }
+                    }
+                });
+            }
+            writer.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn recent_write_cache_survives_external_loose_prune_and_restores_reachable() {
+        use arks_object::{Commit, Signature, TreeEntry, TreeMode};
+        let (_dir, mut store) = store_in_temp();
+        let parent_blob = RawObject::new(ObjectKind::Blob, b"ephemeral-parent-blob".to_vec());
+        let parent_blob_oid = store.put(ObjectFormat::Sha1, &parent_blob).unwrap();
+        let parent_tree = Tree {
+            entries: vec![TreeEntry {
+                mode: TreeMode::File,
+                name: "parent.txt".to_string(),
+                oid: parent_blob_oid,
+            }],
+        };
+        let parent_tree_oid = store
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tree, parent_tree.encode().unwrap()),
+            )
+            .unwrap();
+
+        let sig = Signature {
+            name: "test".to_string(),
+            email: "test@example.invalid".to_string(),
+            timestamp: 0,
+            timezone: "+0000".to_string(),
+        };
+        let parent_commit = Commit {
+            tree: parent_tree_oid,
+            parents: Vec::new(),
+            author: sig.clone(),
+            committer: sig.clone(),
+            gpgsig: None,
+            message: "parent-commit\n".to_string(),
+        };
+        let parent_commit_oid = store
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Commit, parent_commit.encode().unwrap()),
+            )
+            .unwrap();
+
+        let blob = RawObject::new(ObjectKind::Blob, b"ephemeral-conflict-blob".to_vec());
+        let blob_oid = store.put(ObjectFormat::Sha1, &blob).unwrap();
+
+        let tree = Tree {
+            entries: vec![TreeEntry {
+                mode: TreeMode::File,
+                name: "conflict.txt".to_string(),
+                oid: blob_oid,
+            }],
+        };
+        let tree_oid = store
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Tree, tree.encode().unwrap()),
+            )
+            .unwrap();
+
+        let commit = Commit {
+            tree: tree_oid,
+            parents: vec![parent_commit_oid],
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "pin-target\n".to_string(),
+        };
+        let commit_oid = store
+            .put(
+                ObjectFormat::Sha1,
+                &RawObject::new(ObjectKind::Commit, commit.encode().unwrap()),
+            )
+            .unwrap();
+
+        // Simulate concurrent `git gc --prune=now` sweeping unreachable loose objects.
+        let all_oids = [
+            &parent_blob_oid,
+            &parent_tree_oid,
+            &parent_commit_oid,
+            &blob_oid,
+            &tree_oid,
+            &commit_oid,
+        ];
+        for oid in all_oids {
+            let p = store.loose_path(oid);
+            if p.is_file() {
+                fs::remove_file(p).unwrap();
+            }
+        }
+        // Prime loose_buckets with a miss so we verify restoration invalidates the bucket cache.
+        assert!(store.find_oid_prefix(&blob_oid.to_hex()[..8], 2).is_empty());
+
+        assert!(store.exists(&blob_oid).unwrap());
+        assert_eq!(store.get(&blob_oid).unwrap(), blob);
+        assert_eq!(
+            store.find_oid_prefix(&blob_oid.to_hex()[..8], 2),
+            vec![blob_oid]
+        );
+        let visited = store
+            .visit_object(&tree_oid, |kind, bytes| (kind, bytes.len()))
+            .unwrap();
+        assert_eq!(visited.0, ObjectKind::Tree);
+        let sess_visited = store
+            .pack_session()
+            .unwrap()
+            .visit_object(&commit_oid, |kind, bytes| (kind, bytes.len()))
+            .unwrap();
+        assert_eq!(sess_visited.0, ObjectKind::Commit);
+
+        // Re-delete all loose files, prime bucket miss, then restore closure including parent chain.
+        for oid in all_oids {
+            let p = store.loose_path(oid);
+            if p.is_file() {
+                fs::remove_file(p).unwrap();
+            }
+        }
+        assert!(
+            store
+                .find_oid_prefix(&parent_blob_oid.to_hex()[..8], 2)
+                .is_empty()
+        );
+        store.restore_reachable_recent_writes(&commit_oid).unwrap();
+        assert_eq!(
+            store.find_oid_prefix(&parent_blob_oid.to_hex()[..8], 2),
+            vec![parent_blob_oid]
+        );
+
+        let fresh = FilesystemGitStore::open(store.objects_dir());
+        assert_eq!(fresh.get(&parent_blob_oid).unwrap(), parent_blob);
+        assert_eq!(fresh.get(&parent_tree_oid).unwrap().kind, ObjectKind::Tree);
+        assert_eq!(
+            fresh.get(&parent_commit_oid).unwrap().kind,
+            ObjectKind::Commit
+        );
+        assert_eq!(fresh.get(&blob_oid).unwrap(), blob);
+        assert_eq!(fresh.get(&tree_oid).unwrap().kind, ObjectKind::Tree);
+        assert_eq!(fresh.get(&commit_oid).unwrap().kind, ObjectKind::Commit);
+    }
+
+    #[test]
+    fn recent_write_cache_enforces_size_and_entry_bounds() {
+        let (_dir, mut store) = store_in_temp();
+        let oversized = RawObject::new(
+            ObjectKind::Blob,
+            vec![b'x'; MAX_SINGLE_RECENT_OBJECT_BYTES + 1],
+        );
+        let oversized_oid = store.put(ObjectFormat::Sha1, &oversized).unwrap();
+        fs::remove_file(store.loose_path(&oversized_oid)).unwrap();
+        assert!(matches!(
+            store.get(&oversized_oid),
+            Err(StoreError::NotFound(_))
+        ));
+
+        for i in 0..(MAX_RECENT_WRITE_ENTRIES + 32) {
+            let obj = RawObject::new(ObjectKind::Blob, format!("small-{i}").into_bytes());
+            store.put(ObjectFormat::Sha1, &obj).unwrap();
+        }
+        {
+            let cache = store.recent_writes.read().unwrap();
+            assert!(cache.entries.len() <= MAX_RECENT_WRITE_ENTRIES);
+            assert!(cache.total_bytes <= MAX_RECENT_WRITE_BYTES);
+        }
+
+        // Verify byte-cap eviction (> 8 MiB via 1 MiB blobs) and FIFO refresh on duplicate put.
+        let mut large_oids = Vec::new();
+        for i in 0..10u8 {
+            let mut data = vec![b'a' + i; MAX_SINGLE_RECENT_OBJECT_BYTES];
+            data[0] = i;
+            let obj = RawObject::new(ObjectKind::Blob, data);
+            large_oids.push((store.put(ObjectFormat::Sha1, &obj).unwrap(), obj));
+            if i == 5 {
+                // Re-insert large_oids[0] so it refreshes to back of FIFO queue.
+                let _ = store.put(ObjectFormat::Sha1, &large_oids[0].1).unwrap();
+            }
+        }
+        let cache = store.recent_writes.read().unwrap();
+        assert!(cache.total_bytes <= MAX_RECENT_WRITE_BYTES);
+        assert!(cache.entries.contains_key(&large_oids[0].0));
+    }
+
+    #[test]
+    fn io_msg_is_not_found_does_not_collide_with_other_os_errors() {
+        assert!(io_msg_is_not_found(
+            "No such file or directory (os error 2)"
+        ));
+        assert!(io_msg_is_not_found(
+            "The system cannot find the path specified. (os error 3)"
+        ));
+        for code in [20, 21, 22, 24, 28, 30, 32, 33, 35, 36] {
+            let msg = format!("transient error (os error {code})");
+            assert!(!io_msg_is_not_found(&msg), "false positive on {msg}");
+        }
+    }
+
+    #[test]
+    fn corrupt_idx_does_not_thrash_reprepare() {
+        let (_dir, store) = store_in_temp();
+        let pack_dir = store.objects_dir().join("pack");
+        let blob = RawObject::new(ObjectKind::Blob, b"thrash-guard-blob".to_vec());
+        let oid = blob.oid(ObjectFormat::Sha1).unwrap();
+        let encoded =
+            EncodedPack::from_undeltified(ObjectFormat::Sha1, std::slice::from_ref(&blob)).unwrap();
+        let idx_name = "pack-corruptidx.idx";
+        let pack_name = "pack-corruptidx.pack";
+        fs::create_dir_all(&pack_dir).unwrap();
+        fs::write(pack_dir.join(pack_name), &encoded.pack).unwrap();
+        fs::write(pack_dir.join(idx_name), b"not-a-valid-idx").unwrap();
+
+        let _ = store.exists(&oid).unwrap();
+        let gen_after_first = store.pack_generation.load(Ordering::Acquire);
+        let absent = Oid::from_hex("ffffffffffffffffffffffffffffffffffffffff").unwrap();
+        assert!(!store.exists(&absent).unwrap());
+        assert_eq!(
+            store.pack_generation.load(Ordering::Acquire),
+            gen_after_first
+        );
+        assert_eq!(
+            store.loaded_pack_names.read().unwrap().as_slice(),
+            &[pack_name.to_string()]
+        );
     }
 }

@@ -1005,7 +1005,11 @@ fn cmd_swarm_integrate(args: &[String]) -> CliResult<()> {
 
         let mut commit_message = if let Some(msg) = custom_message {
             let trimmed = msg.trim_end_matches(['\r', '\n']);
-            format!("{trimmed}\n")
+            if trimmed.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{trimmed}\n")
+            }
         } else if let Some(ref src_rev) = message_from {
             let msg_oid = resolve_single_rev(src_rev, &repo, &kstore, &dag, &view)?;
             let raw = repo.get_object(&msg_oid)?;
