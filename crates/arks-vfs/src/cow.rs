@@ -399,13 +399,48 @@ fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
         Ok(()) => ReflinkProbe::Supported {
             method: CowMethod::WindowsRefsDuplicateExtents,
         },
-        Err(windows_refs::DuplicateExtentsError::Refused(err)) => ReflinkProbe::Unsupported {
-            reason: format!("FSCTL_DUPLICATE_EXTENTS_TO_FILE refused: {err}"),
+        Err(windows_refs::DuplicateExtentsError::Refused(err))
+            if is_windows_duplicate_extents_unsupported(&err) =>
+        {
+            ReflinkProbe::Unsupported {
+                reason: format!("FSCTL_DUPLICATE_EXTENTS_TO_FILE refused: {err}"),
+            }
+        }
+        Err(windows_refs::DuplicateExtentsError::Refused(err)) => ReflinkProbe::Indeterminate {
+            reason: format!("FSCTL_DUPLICATE_EXTENTS_TO_FILE failed: {err}"),
         },
         Err(windows_refs::DuplicateExtentsError::Prepare(err)) => ReflinkProbe::Indeterminate {
             reason: format!("cannot size probe destination file: {err}"),
         },
     }
+}
+
+/// Win32 errors from `FSCTL_DUPLICATE_EXTENTS_TO_FILE` that mean this volume or this
+/// source/destination pair cannot clone. Other failures (access denied, disk full,
+/// write-protected media, ...) say nothing about clone support and stay indeterminate.
+///
+/// Source: [MS-FSCC] 2.3.8 "FSCTL_DUPLICATE_EXTENTS_TO_FILE Reply"
+/// (<https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/1f7ddf4d-9302-42b9-8374-0aecb0f2569a>):
+/// `STATUS_INVALID_DEVICE_REQUEST` (Win32 `ERROR_INVALID_FUNCTION`, 1) "the file system does
+/// not support duplicating extents"; `STATUS_NOT_SUPPORTED` (`ERROR_NOT_SUPPORTED`, 50);
+/// `STATUS_INVALID_PARAMETER` (`ERROR_INVALID_PARAMETER`, 87) when the source handle is not
+/// on the same volume. `ERROR_NOT_SAME_DEVICE` (17, `STATUS_NOT_SAME_DEVICE`) is not in that
+/// table but is the generic cross-volume refusal, so it is treated the same way.
+#[cfg(target_os = "windows")]
+fn is_windows_duplicate_extents_unsupported(err: &io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SAME_DEVICE: i32 = 17;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    matches!(
+        err.raw_os_error(),
+        Some(
+            ERROR_INVALID_FUNCTION
+                | ERROR_NOT_SAME_DEVICE
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_PARAMETER
+        )
+    )
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
