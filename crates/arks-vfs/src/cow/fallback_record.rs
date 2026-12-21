@@ -19,7 +19,7 @@ type DeviceRepr = ();
 /// Opaque identity of the volume holding a path: `st_dev` on Unix, the volume mount
 /// point reported by `GetVolumePathNameW` on Windows.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ReflinkDeviceId(DeviceRepr);
+pub struct ReflinkDeviceId(pub(super) DeviceRepr);
 
 /// Thread-safe set of (source device, destination device) pairs on which the OS
 /// refused a reflink clone for a reason that describes the volume or the pair.
@@ -28,7 +28,9 @@ pub struct ReflinkDeviceId(DeviceRepr);
 /// identities are not stable across a remount, so in a long-lived process a pair can
 /// outlive the volumes it described (for example after a reflink-capable filesystem is
 /// mounted where an ext4 one used to be); files on such a pair are then copied instead
-/// of cloned until the process restarts.
+/// of cloned until the process restarts. On Windows the key is the volume mount point
+/// (for example `D:\\`), so reassigning a drive letter to another volume has the same
+/// effect as a remount.
 #[derive(Debug, Default)]
 pub struct ReflinkFallbackRecord {
     pairs: Mutex<Vec<(ReflinkDeviceId, ReflinkDeviceId)>>,
@@ -57,10 +59,7 @@ impl ReflinkFallbackRecord {
         self.lock().is_empty()
     }
 
-    pub(super) fn contains_pair(&self, pair: &(ReflinkDeviceId, ReflinkDeviceId)) -> bool {
-        self.contains(&pair.0, &pair.1)
-    }
-
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(super) fn insert(&self, pair: (ReflinkDeviceId, ReflinkDeviceId)) {
         let mut pairs = self.lock();
         if !pairs.contains(&pair) {

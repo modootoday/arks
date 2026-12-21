@@ -14,26 +14,30 @@ fn disk_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
 }
 
-/// True when the OS refuses to clone between `src_dir` and `dst_dir` with an error that
-/// marks the device pair (the probe uses the same primitive and error codes).
+/// Whether a refused clone within these directories should record its pair, derived
+/// from the refusal code the probe reports (it uses the same primitive): `Some(true)`
+/// for volume-level codes, `Some(false)` when the probe does not report a refusal or the
+/// code is per-file (Linux `EINVAL`/`EPERM`, Windows 87), and `None` for Windows 50
+/// (`ERROR_NOT_SUPPORTED`), which is recorded only when the volume does not advertise
+/// block refcounting, a flag this test does not read. Callers probe one directory, so
+/// `EXDEV` (recorded only across different device ids) does not apply.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn pair_refusal_expected(src_dir: &Path, dst_dir: &Path) -> bool {
-    match probe_reflink(src_dir, dst_dir) {
-        ReflinkProbe::Unsupported { reason } => {
-            // Linux EOPNOTSUPP 95, EXDEV 18, ENOTTY 25, ENOSYS 38; Windows 1, 17, 50.
-            let codes: &[&str] = if cfg!(windows) {
-                &["(os error 1)", "(os error 17)", "(os error 50)"]
-            } else {
-                &[
-                    "(os error 95)",
-                    "(os error 18)",
-                    "(os error 25)",
-                    "(os error 38)",
-                ]
-            };
-            codes.iter().any(|c| reason.contains(c))
+fn pair_refusal_expected(src_dir: &Path, dst_dir: &Path) -> Option<bool> {
+    let ReflinkProbe::Unsupported { reason } = probe_reflink(src_dir, dst_dir) else {
+        return Some(false);
+    };
+    let has = |codes: &[&str]| codes.iter().any(|c| reason.contains(c));
+    if cfg!(windows) {
+        if has(&["(os error 1)", "(os error 17)"]) {
+            Some(true)
+        } else if has(&["(os error 50)"]) {
+            None
+        } else {
+            Some(false)
         }
-        _ => false,
+    } else {
+        // EOPNOTSUPP 95, ENOTTY 25, ENOSYS 38.
+        Some(has(&["(os error 95)", "(os error 25)", "(os error 38)"]))
     }
 }
 
@@ -76,7 +80,7 @@ fn linux_refused_clone_records_exactly_the_pair_and_keeps_copying_correctly() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = disk_tempdir();
-    if !pair_refusal_expected(dir.path(), dir.path()) {
+    if pair_refusal_expected(dir.path(), dir.path()) != Some(true) {
         eprintln!("skipping: the test volume clones files or refuses per file");
         return;
     }
@@ -141,7 +145,7 @@ fn linux_recorded_pair_does_not_suppress_another_pair() {
     let disk_dst = disk.path().join("disk-copy.bin");
     clone_file_cow_recorded(&src, &disk_dst, &record).unwrap();
     let disk_pair = reflink_device_pair(&src, &disk_dst).unwrap();
-    let disk_recorded = pair_refusal_expected(disk.path(), disk.path());
+    let disk_recorded = pair_refusal_expected(disk.path(), disk.path()) == Some(true);
     assert_eq!(record.contains(&disk_pair.0, &disk_pair.1), disk_recorded);
 
     // The cross-device pair is new: a clone must still be attempted (and refused with
@@ -233,7 +237,8 @@ fn windows_empty_file_records_nothing_and_refused_volume_records_pair() {
     clone_file_cow_recorded(&empty, &dir.path().join("empty-copy.bin"), &record).unwrap();
     assert!(record.is_empty(), "no clone is attempted for an empty file");
 
-    if !pair_refusal_expected(dir.path(), dir.path()) {
+    let expected = pair_refusal_expected(dir.path(), dir.path());
+    if expected == Some(false) {
         eprintln!("skipping: the test volume clones files (ReFS) or refuses per file");
         return;
     }
@@ -243,6 +248,16 @@ fn windows_empty_file_records_nothing_and_refused_volume_records_pair() {
     clone_file_cow_recorded(&src, &dst, &record).unwrap();
     assert_eq!(fs::read(&dst).unwrap(), vec![9u8; 64 * 1024]);
     let (s, d) = reflink_device_pair(&src, &dst).unwrap();
-    assert_eq!(record.len(), 1);
-    assert!(record.contains(&s, &d));
+    match expected {
+        // Error 50: recorded only without block refcounting, so 0 or exactly this pair.
+        None => assert!(
+            record.is_empty() || (record.len() == 1 && record.contains(&s, &d)),
+            "unexpected pairs: {}",
+            record.len()
+        ),
+        _ => {
+            assert_eq!(record.len(), 1);
+            assert!(record.contains(&s, &d));
+        }
+    }
 }
