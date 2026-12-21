@@ -42,7 +42,7 @@ Subcommands:
   scan      <id> [--dirty <dir1,dir2>] [--json]
   mount     <id> <mountpoint> [--backend auto|fuse|nfs] [--probe-only] [--json]
   unmount   <mountpoint> [--json]              (alias: umount)
-  vfs-probe [--path <dir>] [--json]
+  vfs-probe [--path <dir>] [--json]          (creates and removes one transient probe file in the source worktree and one in the destination)
 
 Configuration:
   `workspace.root` / `arks.workspace.root` (Git config) or `[workspace] root` (`.arks/policy.toml`)
@@ -132,9 +132,12 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
                     "Usage: arks workspace vfs-probe [--path <dir>] [--json]\n\n\
                      Report honest host OS CoW, VFS mount, and native FS-watcher capabilities.\n\
                      `cow_reflink_supported` comes from a real clone of a temporary file from the\n\
-                     primary worktree (or the current directory outside a repository) into the\n\
+                     current worktree (or the current directory outside a repository) into the\n\
                      directory `ws spawn --cow` uses by default, or into `--path <dir>`; a missing\n\
-                     directory is probed at its nearest existing ancestor."
+                     directory is probed at its nearest existing ancestor. The probe creates and\n\
+                     removes one transient file in the source worktree and one in the destination\n\
+                     directory; it changes no tracked content, index, ref, or object. When the probe\n\
+                     cannot run, the field is false and a `warning:` line on stderr gives the reason."
                 );
                 return Ok(());
             }
@@ -1469,15 +1472,16 @@ fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Source and destination directories for the `vfs-probe` reflink probe: the primary
-/// worktree root and the parent directory `ws spawn --cow` uses by default when `--dir`
-/// is omitted (or `dst_override`), each falling back to the current directory.
+/// Source and destination directories for the `vfs-probe` reflink probe: the current
+/// worktree (what `ws spawn --cow` clones from) and the parent directory `ws spawn --cow`
+/// uses by default when `--dir` is omitted (or `dst_override`), each falling back to the
+/// current directory.
 fn vfs_probe_dirs(dst_override: Option<&Path>) -> CliResult<(PathBuf, PathBuf)> {
     let cwd = crate::util::cwd()?;
     let repo = open_repo().ok();
     let src = repo
         .as_ref()
-        .and_then(colocated::main_worktree_base)
+        .and_then(|repo| work_tree(repo).ok())
         .and_then(|p| nearest_existing_dir(&p))
         .unwrap_or_else(|| cwd.clone());
     let dst_target = match dst_override {
@@ -1492,6 +1496,15 @@ fn vfs_probe_dirs(dst_override: Option<&Path>) -> CliResult<(PathBuf, PathBuf)> 
         .and_then(|p| nearest_existing_dir(&p))
         .unwrap_or(cwd);
     Ok((src, dst))
+}
+
+/// One-line summary of a reflink probe result for the text output.
+fn describe_reflink_probe(probe: &arks_vfs::ReflinkProbe) -> String {
+    match probe {
+        arks_vfs::ReflinkProbe::Supported { method } => format!("supported: {method:?}"),
+        arks_vfs::ReflinkProbe::Unsupported { reason } => format!("unsupported: {reason}"),
+        arks_vfs::ReflinkProbe::Indeterminate { reason } => format!("indeterminate: {reason}"),
+    }
 }
 
 fn cmd_ws_vfs_probe(args: &[String]) -> CliResult<()> {
@@ -1529,7 +1542,15 @@ fn cmd_ws_vfs_probe(args: &[String]) -> CliResult<()> {
         }
     }
     let (probe_src, probe_dst) = vfs_probe_dirs(dst_override.as_deref())?;
-    let mut caps = arks_vfs::probe_platform_vfs_capabilities_at(&probe_src, &probe_dst);
+    let reflink = arks_vfs::probe_reflink(&probe_src, &probe_dst);
+    if let arks_vfs::ReflinkProbe::Indeterminate { reason } = &reflink {
+        eprintln!(
+            "warning: reflink probe indeterminate ({} -> {}): {reason}; reporting cow_reflink_supported as false",
+            probe_src.display(),
+            probe_dst.display()
+        );
+    }
+    let mut caps = arks_vfs::probe_platform_vfs_capabilities_with_reflink(&reflink);
     if !cfg!(feature = "vfs") {
         // Cargo workspace feature unification can activate `arks-vfs/vfs` when testing
         // the entire workspace even though the `arks` binary itself omits `--features vfs`.
@@ -1549,8 +1570,9 @@ fn cmd_ws_vfs_probe(args: &[String]) -> CliResult<()> {
         println!("Primary VFS backend: {}", caps.primary_backend);
         println!("Host mount status: {}", caps.host_mount_status);
         println!(
-            "CoW reflink supported: {} (probed {} -> {})",
+            "CoW reflink supported: {} ({}; probed {} -> {})",
             caps.cow_reflink_supported,
+            describe_reflink_probe(&reflink),
             probe_src.display(),
             probe_dst.display()
         );
