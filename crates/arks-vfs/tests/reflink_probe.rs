@@ -3,8 +3,8 @@
 //! and fail closed when it cannot run.
 
 use arks_vfs::{
-    CowMethod, ReflinkProbe, clone_file_cow, probe_platform_vfs_capabilities,
-    probe_platform_vfs_capabilities_at, probe_reflink,
+    CowMethod, ReflinkProbe, clone_file_cow, probe_platform_vfs_capabilities_at,
+    probe_platform_vfs_capabilities_with_reflink, probe_reflink,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,13 +64,23 @@ fn probe_agrees_with_clone_file_cow_and_leaves_no_files() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[test]
-fn zero_argument_probe_uses_the_current_directory() {
-    let cwd = Path::new(".");
-    assert_eq!(
-        probe_platform_vfs_capabilities().cow_reflink_supported,
-        probe_reflink(cwd, cwd).is_supported()
-    );
+fn capabilities_take_reflink_from_the_given_probe_and_fail_closed() {
+    let supported = ReflinkProbe::Supported {
+        method: CowMethod::LinuxFiclone,
+    };
+    assert!(probe_platform_vfs_capabilities_with_reflink(&supported).cow_reflink_supported);
+    for probe in [
+        ReflinkProbe::Unsupported {
+            reason: "refused".into(),
+        },
+        ReflinkProbe::Indeterminate {
+            reason: "cannot run".into(),
+        },
+    ] {
+        assert!(!probe_platform_vfs_capabilities_with_reflink(&probe).cow_reflink_supported);
+    }
 }
 
 #[test]
@@ -199,7 +209,10 @@ fn linux_tmpfs_and_cross_device_report_unsupported() {
     let disk = disk_tempdir();
     let disk_dev = fs::metadata(disk.path()).unwrap().dev();
     let shm_dev = fs::metadata(shm.path()).unwrap().dev();
-    assert_ne!(disk_dev, shm_dev, "target dir unexpectedly on /dev/shm");
+    if disk_dev == shm_dev {
+        eprintln!("skipping cross-device part: target dir shares a device with /dev/shm");
+        return;
+    }
     for (a, b) in [(disk.path(), shm.path()), (shm.path(), disk.path())] {
         let probe = probe_reflink(a, b);
         assert!(
