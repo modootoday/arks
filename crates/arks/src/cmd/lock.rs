@@ -631,13 +631,34 @@ fn is_skipped_arks_dir(root: &Path, path: &Path) -> bool {
 
 /// Refuses an explicit `lock clear <path>` that names an arks-owned lock the
 /// scan skips: anything under `arks/views/` or `arks/cache/`, or a view lock
-/// in the lanes lock directory.
+/// in the lanes lock directory. The path is judged both where its name sits
+/// (its parent resolved, the name kept, so a symlink named `view-*.lock` is
+/// judged by its name) and where it resolves to.
 fn refuse_arks_owned_lock(common_dir: &Path, path: &Path) -> CliResult<()> {
     let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let common = canon(common_dir);
+    let named = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            canon(parent).join(name)
+        }
+        _ => canon(path),
+    };
+    let name = named.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let lane_locks = canon(&lane_locks_dir(&common));
+    if named.parent() == Some(lane_locks.as_path()) && is_view_lock_file_name(name) {
+        return Err(CliError::Msg(format!(
+            "refusing to clear view lock {}: it holds no pid and may be held; use `arks view discard <id>`",
+            path.display()
+        )));
+    }
     let target = canon(path);
     let views = canon(&views_root(&common));
-    if target.starts_with(&views) {
+    if named.starts_with(&views) || target.starts_with(&views) {
         return Err(CliError::Msg(format!(
             "refusing to clear {}: `{}` belongs to materialized views; use `arks view discard <id>`",
             path.display(),
@@ -645,16 +666,15 @@ fn refuse_arks_owned_lock(common_dir: &Path, path: &Path) -> CliResult<()> {
         )));
     }
     let cache = canon(&share_cache_store_parent(&common));
-    if target.starts_with(&cache) {
+    if named.starts_with(&cache) || target.starts_with(&cache) {
         return Err(CliError::Msg(format!(
             "refusing to clear {}: `{}` is the `ws spawn --share-cache` store, not a Git lock",
             path.display(),
             cache.display()
         )));
     }
-    let in_lane_locks = target.parent() == Some(canon(&lane_locks_dir(&common)).as_path());
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if in_lane_locks && is_view_lock_file_name(name) {
+    if target.parent() == Some(lane_locks.as_path()) && is_view_lock_file_name(name) {
         return Err(CliError::Msg(format!(
             "refusing to clear view lock {}: it holds no pid and may be held; use `arks view discard <id>`",
             path.display()
