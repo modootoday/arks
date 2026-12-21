@@ -41,6 +41,89 @@ fn seed_repo(dir: &Path) {
     assert!(commit.status.success());
 }
 
+/// `arks ws vfs-probe --path <dir>` probes the volume holding `<dir>`.
+fn assert_vfs_probe_path_override(repo_dir: &Path, repo_root: &Path) {
+    let target = TempDir::new().unwrap();
+    let probe = run_arks(
+        repo_dir,
+        "arks",
+        &[
+            "ws",
+            "vfs-probe",
+            "--path",
+            target.path().to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(
+        probe.status.success(),
+        "vfs-probe --path failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    let caps: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(
+        caps["cow_reflink_supported"],
+        arks_vfs::probe_reflink(repo_root, target.path()).is_supported()
+    );
+    assert_eq!(fs::read_dir(target.path()).unwrap().count(), 0);
+
+    // A destination that does not exist yet is probed at its nearest existing ancestor
+    // and is not created.
+    let missing = target.path().join("not/yet");
+    let probe = run_arks(
+        repo_dir,
+        "arks",
+        &[
+            "ws",
+            "vfs-probe",
+            &format!("--path={}", missing.display()),
+            "--json",
+        ],
+    );
+    assert!(probe.status.success());
+    let caps: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    assert_eq!(
+        caps["cow_reflink_supported"],
+        arks_vfs::probe_reflink(repo_root, target.path()).is_supported()
+    );
+    assert!(!target.path().join("not").exists());
+
+    // tmpfs cannot clone, and neither can a clone across volumes.
+    #[cfg(target_os = "linux")]
+    if fs::read_to_string("/proc/self/mounts").is_ok_and(|m| {
+        m.lines().any(|l| {
+            l.split_whitespace().nth(1) == Some("/dev/shm")
+                && l.split_whitespace().nth(2) == Some("tmpfs")
+        })
+    }) {
+        let probe = run_arks(
+            repo_dir,
+            "arks",
+            &["ws", "vfs-probe", "--path", "/dev/shm", "--json"],
+        );
+        assert!(probe.status.success());
+        let caps: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert_eq!(caps["cow_reflink_supported"], false);
+    }
+
+    let text = run_arks(
+        repo_dir,
+        "arks",
+        &["ws", "vfs-probe", "--path", target.path().to_str().unwrap()],
+    );
+    assert!(text.status.success());
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("CoW reflink supported:") && stdout.contains("probed "),
+        "{stdout}"
+    );
+
+    let no_value = run_arks(repo_dir, "arks", &["ws", "vfs-probe", "--path"]);
+    assert!(!no_value.status.success());
+    let unknown = run_arks(repo_dir, "arks", &["ws", "vfs-probe", "--bogus"]);
+    assert!(!unknown.status.success());
+}
+
 #[test]
 fn g64_cli_vfs_probe_default_cow_and_mount_lifecycle() {
     let dir = TempDir::new().unwrap();
@@ -54,11 +137,28 @@ fn g64_cli_vfs_probe_default_cow_and_mount_lifecycle() {
         String::from_utf8_lossy(&probe.stderr)
     );
     let caps: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
-    // Issue #1149: the field comes from a real clone attempt, never a per-OS constant.
+    // Issue #1149: the field comes from a real clone attempt from the primary worktree
+    // into the default `ws spawn --cow` parent (sibling `.arks-workspaces/<repo>`, probed
+    // at its nearest existing ancestor), never from a per-OS constant.
+    let repo_root = fs::canonicalize(dir.path()).unwrap();
+    let default_parent = repo_root
+        .parent()
+        .unwrap()
+        .join(".arks-workspaces")
+        .join(repo_root.file_name().unwrap());
+    let default_dst = default_parent
+        .ancestors()
+        .find(|p| p.is_dir())
+        .unwrap()
+        .to_path_buf();
     assert_eq!(
         caps["cow_reflink_supported"],
-        arks_vfs::probe_reflink(dir.path(), dir.path()).is_supported()
+        arks_vfs::probe_reflink(&repo_root, &default_dst).is_supported(),
+        "vfs-probe disagrees with a real clone from {} into {}",
+        repo_root.display(),
+        default_dst.display()
     );
+    assert_vfs_probe_path_override(dir.path(), &repo_root);
     assert_eq!(caps["fskit_signed_extension_available"], false);
     assert_eq!(caps["projfs_driver_available"], false);
     assert_eq!(caps["vfs_feature_enabled"], cfg!(feature = "vfs"));
