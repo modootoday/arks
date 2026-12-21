@@ -104,7 +104,23 @@ fn assert_vfs_probe_path_override(repo_dir: &Path, repo_root: &Path) {
         assert!(probe.status.success());
         let caps: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
         assert_eq!(caps["cow_reflink_supported"], false);
+        assert!(
+            !String::from_utf8_lossy(&probe.stderr).contains("warning:"),
+            "an unsupported volume is not indeterminate: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+
+        let text = run_arks(repo_dir, "arks", &["ws", "vfs-probe", "--path", "/dev/shm"]);
+        assert!(text.status.success());
+        let stdout = String::from_utf8_lossy(&text.stdout);
+        assert!(
+            stdout.contains("CoW reflink supported: false (unsupported: "),
+            "{stdout}"
+        );
+        assert!(!String::from_utf8_lossy(&text.stderr).contains("warning:"));
     }
+
+    assert_vfs_probe_unwritable_destination_warns(repo_dir);
 
     let text = run_arks(
         repo_dir,
@@ -124,6 +140,114 @@ fn assert_vfs_probe_path_override(repo_dir: &Path, repo_root: &Path) {
     assert!(!unknown.status.success());
 }
 
+/// A destination the probe cannot write to is reported as false with a stderr warning
+/// naming the indeterminate result, and the command still exits 0.
+#[cfg(unix)]
+fn assert_vfs_probe_unwritable_destination_warns(repo_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = TempDir::new().unwrap();
+    let ro = parent.path().join("ro");
+    fs::create_dir(&ro).unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(ro.join("writable-check"), b"").is_ok() {
+        // Running with CAP_DAC_OVERRIDE (root): permissions cannot make it unwritable.
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let ro_arg = ro.to_str().unwrap();
+    let json = run_arks(
+        repo_dir,
+        "arks",
+        &["ws", "vfs-probe", "--path", ro_arg, "--json"],
+    );
+    let text = run_arks(repo_dir, "arks", &["ws", "vfs-probe", "--path", ro_arg]);
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(json.status.success());
+    let caps: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(caps["cow_reflink_supported"], false);
+    let stderr = String::from_utf8_lossy(&json.stderr);
+    assert_eq!(
+        stderr.lines().filter(|l| l.starts_with("warning:")).count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("indeterminate"), "{stderr}");
+
+    assert!(text.status.success());
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("CoW reflink supported: false (indeterminate: "),
+        "{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert!(
+        stderr.contains("warning:") && stderr.contains("indeterminate"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_dir(&ro).unwrap().count(), 0);
+}
+
+#[cfg(not(unix))]
+fn assert_vfs_probe_unwritable_destination_warns(_repo_dir: &Path) {}
+
+/// Source directory named by the text output's `probed <src> -> <dst>`.
+fn probed_source(stdout: &str) -> std::path::PathBuf {
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("CoW reflink supported:"))
+        .unwrap_or_else(|| panic!("no reflink line in {stdout}"));
+    let rest = line.split("probed ").nth(1).unwrap();
+    let src = rest.split(" -> ").next().unwrap();
+    fs::canonicalize(src).unwrap()
+}
+
+#[test]
+fn g64_cli_vfs_probe_sources_from_the_current_linked_worktree() {
+    let dir = TempDir::new().unwrap();
+    seed_repo(dir.path());
+    let branch = run_arks(dir.path(), "arks", &["branch", "feature"]);
+    assert!(
+        branch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&branch.stderr)
+    );
+    let wt_parent = TempDir::new().unwrap();
+    let wt = wt_parent.path().join("linked");
+    let add = run_arks(
+        dir.path(),
+        "arks",
+        &["worktree", "add", wt.to_str().unwrap(), "feature"],
+    );
+    assert!(
+        add.status.success(),
+        "worktree add failed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    let from_linked = run_arks(&wt, "arks", &["ws", "vfs-probe"]);
+    assert!(
+        from_linked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_linked.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&from_linked.stdout);
+    assert_eq!(
+        probed_source(&stdout),
+        fs::canonicalize(&wt).unwrap(),
+        "{stdout}"
+    );
+
+    let from_primary = run_arks(dir.path(), "arks", &["ws", "vfs-probe"]);
+    let stdout = String::from_utf8_lossy(&from_primary.stdout);
+    assert_eq!(
+        probed_source(&stdout),
+        fs::canonicalize(dir.path()).unwrap(),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn g64_cli_vfs_probe_default_cow_and_mount_lifecycle() {
     let dir = TempDir::new().unwrap();
@@ -137,7 +261,7 @@ fn g64_cli_vfs_probe_default_cow_and_mount_lifecycle() {
         String::from_utf8_lossy(&probe.stderr)
     );
     let caps: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
-    // Issue #1149: the field comes from a real clone attempt from the primary worktree
+    // Issue #1149: the field comes from a real clone attempt from the current worktree
     // into the default `ws spawn --cow` parent (sibling `.arks-workspaces/<repo>`, probed
     // at its nearest existing ancestor), never from a per-OS constant.
     let repo_root = fs::canonicalize(dir.path()).unwrap();

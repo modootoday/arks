@@ -1521,8 +1521,7 @@ fn worktree_has_tracked_under(repo: &Repository, rel_posix: &str) -> bool {
     false
 }
 
-/// Root of the primary (main) worktree, derived from the common directory when standard.
-pub fn main_worktree_base(repo: &Repository) -> Option<PathBuf> {
+fn main_worktree_base(repo: &Repository) -> Option<PathBuf> {
     let common_abs = canonicalize_abs(repo.common_dir());
     if common_abs
         .file_name()

@@ -601,7 +601,7 @@ const WS_SUBCOMMANDS: &[SubcommandMeta] = &[
     SubcommandMeta {
         name: "vfs-probe",
         aliases: &[],
-        summary: "Probe available kernel/userland VFS backends",
+        summary: "Probe VFS backends and reflink support (creates/removes transient probe files in source worktree and destination dir)",
         flags: WS_VFS_PROBE_FLAGS,
         subcommands: &[],
     },
