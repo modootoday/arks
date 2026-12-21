@@ -12,8 +12,13 @@ use std::process::{Command, Output};
 const VIEW_ID: &str = "0190a1b2c3d4e5f60718293a4b5c";
 
 fn run_arks(dir: &Path, args: &[&str]) -> Output {
+    run_arks_env(dir, &[], args)
+}
+
+fn run_arks_env(dir: &Path, envs: &[(&str, &Path)], args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_arks"))
         .current_dir(dir)
+        .envs(envs.iter().map(|(k, v)| (*k, *v)))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("ARKS_PERSONALITY", "arks")
         .env("GIT_AUTHOR_NAME", "Lock Test")
@@ -203,21 +208,80 @@ fn purge_refuses_while_a_view_record_exists() {
     assert!(!repo.join(".git/arks/kinetic").exists());
 }
 
+/// The two windows of Decision 12 in which a view lock is held with no record:
+/// `view create` has made `arks/views/<id>/` but not yet written the record,
+/// and `view discard` has removed the record but not yet unlinked the lock.
 #[test]
-fn purge_without_view_records_works_as_before() {
+fn purge_refuses_while_a_view_may_be_in_progress() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = init_repo(tmp.path());
     ok_arks(&repo, &["kinetic", "enable"]);
-    // Non-record directories under arks/views/ do not block the purge and survive it.
+    let view_dir = repo.join(".git/arks/views").join(VIEW_ID);
+    let view_lock = lane_locks(&repo).join(format!("view-{VIEW_ID}.lock"));
+    let args = ["kinetic", "disable", "--purge"];
+    let refused = |what: &str| {
+        let out = run_arks(&repo, &args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{what}: {}", describe(&args, &out));
+        assert!(
+            err.contains("in progress or left over") && !err.contains("view record"),
+            "{what}: {}",
+            describe(&args, &out)
+        );
+        assert!(
+            err.contains(&format!("arks view discard {VIEW_ID}")),
+            "{what}: {}",
+            describe(&args, &out)
+        );
+        assert!(
+            repo.join(".git/arks/kinetic/format").is_file(),
+            "{what}: refusal must leave Kinetic state as it was"
+        );
+    };
+
+    // `view create`: the lock is held and the directory exists, no record yet.
+    let held = hold(&view_lock);
+    fs::create_dir_all(view_dir.join("git")).unwrap();
+    refused("create window");
+    assert!(view_lock.is_file() && !second_holder_gets(&view_lock));
+
+    // `view discard`: the record and directory are gone, the lock is still held.
+    fs::remove_dir_all(&view_dir).unwrap();
+    refused("discard window");
+    assert!(view_lock.is_file() && !second_holder_gets(&view_lock));
+
+    // Left over: an id directory without a record and no lock.
+    drop(held);
+    fs::remove_file(&view_lock).unwrap();
+    fs::create_dir_all(&view_dir).unwrap();
+    refused("left-over directory");
+
+    fs::remove_dir(&view_dir).unwrap();
+    ok_arks(&repo, &args);
+    assert!(!repo.join(".git/arks/kinetic").exists());
+}
+
+#[test]
+fn purge_without_views_works_as_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_repo(tmp.path());
+    ok_arks(&repo, &["kinetic", "enable"]);
+    // Non-view directories under arks/views/ and look-alike lock names do not
+    // block the purge; the directories survive it.
     let blob = repo.join(".git/arks/views/.blobs/ab/cdef");
     write(&blob, "x");
-    let no_record = repo.join(".git/arks/views").join(VIEW_ID);
-    fs::create_dir_all(&no_record).unwrap();
+    let not_a_view = repo.join(".git/arks/views/not-a-view");
+    fs::create_dir_all(&not_a_view).unwrap();
+    write(&lane_locks(&repo).join("lane-view-x.lock"), "");
+    write(
+        &lane_locks(&repo).join(format!("view-{VIEW_ID}.meta")),
+        "{}\n",
+    );
     let out = ok_arks(&repo, &["kinetic", "disable", "--purge", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["purged"], true, "{out}");
     assert!(!repo.join(".git/arks/kinetic").exists());
-    assert!(blob.is_file());
+    assert!(blob.is_file() && not_a_view.is_dir());
 }
 
 #[test]

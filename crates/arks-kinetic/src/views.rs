@@ -78,21 +78,105 @@ pub fn list_view_record_dirs(common_dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Fails while `arks/views/` holds a view record, naming `arks view discard`;
-/// `kinetic disable --purge` calls it before it changes anything.
-pub fn refuse_purge_while_views_exist(common_dir: &Path) -> Result<(), KineticError> {
-    let records = list_view_record_dirs(common_dir)?;
-    let Some(first) = records.first() else {
-        return Ok(());
+/// Id-named directories under `arks/views/` that hold no record: a view whose
+/// `view create` has not written its record yet, or one left over. Sorted; a
+/// missing `arks/views/` is an empty list.
+pub fn list_view_dirs_without_record(common_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let root = views_root(common_dir);
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
-    let first_id = first
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let id_named = entry.file_name().to_str().is_some_and(is_view_id);
+        if id_named && entry.file_type()?.is_dir() && !is_view_record_dir(&path) {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// `view-*.lock` files in the lanes lock directory, sorted. A view lock is held
+/// by `view create` before its record exists and by `view discard` after the
+/// record is gone (Decision 12). A missing directory is an empty list.
+pub fn list_view_lock_files(common_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let dir = crate::lanes::lane_locks_dir(common_dir);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(VIEW_LOCK_SLUG_PREFIX)
+            && name.ends_with(".lock")
+            && !entry.file_type()?.is_dir()
+        {
+            out.push(entry.path());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The id a view lock file names: `view-<id>.lock` gives `<id>`.
+fn view_lock_id(path: &Path) -> String {
+    let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    name.strip_prefix(VIEW_LOCK_SLUG_PREFIX)
+        .and_then(|n| n.strip_suffix(".lock"))
+        .unwrap_or(&name)
+        .to_string()
+}
+
+fn dir_id(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Fails while a materialized view exists or may be in progress, naming
+/// `arks view discard <id>`; `kinetic disable --purge` calls it before it
+/// changes anything, because the purge removes the lanes lock directory that
+/// holds the view locks. It refuses over a view record, over an id-named
+/// directory under `arks/views/` without a record, and over a `view-*.lock`
+/// in the lanes lock directory (Decisions 10 (4) and 12).
+pub fn refuse_purge_while_views_exist(common_dir: &Path) -> Result<(), KineticError> {
+    let records = list_view_record_dirs(common_dir)?;
+    if let Some(first) = records.first() {
+        let id = dir_id(first);
+        return Err(KineticError::InvalidOp(format!(
+            "refusing to purge Kinetic state: {} materialized view record(s) under `{}` (first: `{id}`); remove each with `arks view discard {id}` first",
+            records.len(),
+            views_root(common_dir).display(),
+        )));
+    }
+    let mut pending: Vec<(String, PathBuf)> = list_view_dirs_without_record(common_dir)?
+        .into_iter()
+        .map(|p| (dir_id(&p), p))
+        .collect();
+    pending.extend(
+        list_view_lock_files(common_dir)?
+            .into_iter()
+            .map(|p| (view_lock_id(&p), p)),
+    );
+    let Some((id, evidence)) = pending.first() else {
+        return Ok(());
+    };
     Err(KineticError::InvalidOp(format!(
-        "refusing to purge Kinetic state: {} materialized view record(s) under `{}` (first: `{first_id}`); remove each with `arks view discard <id>` first",
-        records.len(),
-        views_root(common_dir).display(),
+        "refusing to purge Kinetic state: {} materialized view(s) in progress or left over (first: `{id}`, `{}`); wait for it to finish, or remove it with `arks view discard {id}` first",
+        pending.len(),
+        evidence.display(),
     )))
 }
 
@@ -142,6 +226,48 @@ mod tests {
         fs::write(root.join(ID).join(VIEW_RECORD_FILE_NAME), b"{}").unwrap();
         assert_eq!(list_view_record_dirs(common).unwrap(), vec![root.join(ID)]);
         assert_eq!(view_blobs_dir(common), root.join(".blobs"));
+    }
+
+    #[test]
+    fn purge_refusal_covers_records_pending_dirs_and_view_locks() {
+        let t = TempDir::new().unwrap();
+        let common = t.path();
+        let root = views_root(common);
+        refuse_purge_while_views_exist(common).unwrap();
+
+        // Non-record names and look-alikes do not block.
+        fs::create_dir_all(root.join(".blobs")).unwrap();
+        fs::create_dir_all(root.join("not-a-view")).unwrap();
+        let locks = crate::lanes::lane_locks_dir(common);
+        fs::create_dir_all(&locks).unwrap();
+        fs::write(locks.join("lane-view-x.lock"), b"").unwrap();
+        fs::write(locks.join(format!("view-{ID}.meta")), b"{}").unwrap();
+        refuse_purge_while_views_exist(common).unwrap();
+
+        // A view lock alone: `view discard` after removing the record.
+        fs::write(locks.join(format!("view-{ID}.lock")), b"").unwrap();
+        let e = refuse_purge_while_views_exist(common)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("in progress or left over"), "{e}");
+        assert!(e.contains(&format!("arks view discard {ID}")), "{e}");
+        fs::remove_file(locks.join(format!("view-{ID}.lock"))).unwrap();
+
+        // An id directory alone: `view create` before the record.
+        fs::create_dir_all(root.join(ID)).unwrap();
+        let e = refuse_purge_while_views_exist(common)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("in progress or left over"), "{e}");
+        assert!(e.contains(&format!("arks view discard {ID}")), "{e}");
+
+        // With the record it is a view record.
+        fs::write(root.join(ID).join(VIEW_RECORD_FILE_NAME), b"{}").unwrap();
+        let e = refuse_purge_while_views_exist(common)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("view record"), "{e}");
+        assert!(e.contains(&format!("arks view discard {ID}")), "{e}");
     }
 
     #[test]
