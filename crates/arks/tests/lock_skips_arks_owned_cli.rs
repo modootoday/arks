@@ -320,3 +320,92 @@ fn lock_skips_the_share_cache_store() {
     assert!(!out.status.success(), "{}", describe(&args, &out));
     assert!(yarn_lock.is_file());
 }
+
+/// Lock files that `lock inspect` must report, wherever it is run from, and the
+/// ones it must skip. Paths are relative to the common directory.
+const LISTED: [&str; 5] = [
+    "refs/heads/arks/views/x.lock",
+    "worktrees/lw/index.lock",
+    "worktrees/lw/arks/views/y.lock",
+    "arksx/views/z.lock",
+    "arks/kinetic/lanes/.locks/lane-view-x.lock",
+];
+const SKIPPED: [&str; 3] = [
+    "arks/views/0190a1b2c3d4e5f60718293a4b5c/index.lock",
+    "arks/cache/k/Cargo.lock",
+    "arks/kinetic/lanes/.locks/view-0190a1b2c3d4e5f60718293a4b5c.lock",
+];
+
+/// A repository with a linked worktree `lw` and the lock files above.
+fn repo_with_linked_worktree(root: &Path) -> (PathBuf, PathBuf) {
+    let repo = init_repo(root);
+    ok_arks(&repo, &["worktree", "add", "../lw", "-b", "lwb"]);
+    let common = repo.join(".git");
+    for rel in LISTED.iter().chain(SKIPPED.iter()) {
+        write(&common.join(rel), "");
+    }
+    (repo, root.join("lw"))
+}
+
+fn assert_inspect(what: &str, out: &Output) {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{what}: {}",
+        describe(&["lock", "inspect"], out)
+    );
+    for rel in LISTED {
+        assert!(
+            stdout.contains(rel),
+            "{what}: `{rel}` not listed:\n{stdout}"
+        );
+    }
+    for rel in SKIPPED {
+        assert!(!stdout.contains(rel), "{what}: `{rel}` listed:\n{stdout}");
+    }
+}
+
+#[test]
+fn lock_skips_from_linked_worktree_and_git_dir_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (repo, lw) = repo_with_linked_worktree(&root);
+    assert_inspect("main worktree", &run_arks(&repo, &["lock", "inspect"]));
+    assert_inspect("linked worktree", &run_arks(&lw, &["lock", "inspect"]));
+    let common = repo.join(".git");
+    let git_dir = common.join("worktrees/lw");
+    let out = run_arks_env(
+        &lw,
+        &[
+            ("GIT_DIR", git_dir.as_path()),
+            ("GIT_COMMON_DIR", common.as_path()),
+            ("GIT_WORK_TREE", lw.as_path()),
+        ],
+        &["lock", "inspect"],
+    );
+    assert_inspect("GIT_DIR + GIT_COMMON_DIR", &out);
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_skips_through_a_symlinked_git_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (repo, _lw) = repo_with_linked_worktree(&root);
+    let real = root.join("realgit");
+    fs::rename(repo.join(".git"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, repo.join(".git")).unwrap();
+    let out = run_arks(&repo, &["lock", "inspect"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        describe(&["lock", "inspect"], &out)
+    );
+    for rel in LISTED {
+        assert!(stdout.contains(rel), "`{rel}` not listed:\n{stdout}");
+    }
+    for rel in SKIPPED {
+        assert!(!stdout.contains(rel), "`{rel}` listed:\n{stdout}");
+    }
+}
