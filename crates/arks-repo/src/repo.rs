@@ -2,6 +2,9 @@
 
 use crate::RepoError;
 use crate::discover::{GitDirKind, discover, resolve_common_dir};
+use crate::work_tree::{
+    CoreLayout, GitDirReached, WorkTreeRequest, is_bare, read_core_layout, resolve_work_tree,
+};
 use arks_object::RawObject;
 use arks_oid::{Oid, OidKind};
 use arks_refs::{FilesystemRefStore, RefTarget};
@@ -30,6 +33,10 @@ struct RepoConfigMeta {
     format_version: u32,
     unknown_extensions: Vec<String>,
     config_text: Option<String>,
+    /// `core.bare` / `core.worktree` from `$GIT_COMMON_DIR/config`.
+    core: CoreLayout,
+    /// `extensions.worktreeConfig` is set: `$GIT_DIR/config.worktree` is read too.
+    worktree_config: bool,
 }
 
 /// Open repository: filesystem object store + ref store under `$GIT_DIR` /
@@ -40,6 +47,8 @@ pub struct Repository {
     common_dir: PathBuf,
     work_tree: Option<PathBuf>,
     kind: GitDirKind,
+    core_bare: Option<bool>,
+    bare_and_worktree_conflict: bool,
     object_format: ObjectFormat,
     compat_object_format: Option<ObjectFormat>,
     repository_format_version: u32,
@@ -51,41 +60,64 @@ pub struct Repository {
 }
 
 impl Repository {
-    /// Discover from `start` and open store + refs.
+    /// Discover from `start` and open store + refs. The work tree is the directory that
+    /// holds `.git`, unless `core.worktree` names another or `core.bare` is true; a git
+    /// directory found as itself has none unless `core.worktree` names one.
     pub fn discover(start: impl AsRef<Path>) -> Result<Self, RepoError> {
-        let d = discover(start)?;
-        // Prefer discovery-walk worktree (covers absorbed submodule `.git` files
-        // that lack a linked-worktree `gitdir` reverse pointer). Fall back to
-        // inferring from `$GIT_DIR/gitdir` for open-by-git-dir callers.
-        let work_tree = match d.work_tree {
-            Some(wt) => Some(wt),
-            None => infer_work_tree(&d.git_dir, d.kind)?,
-        };
-        Self::open_git_dir(d.git_dir, d.kind, work_tree, true)
+        let start = start.as_ref();
+        Self::discover_with(start, &WorkTreeRequest::discovery_only(start.to_path_buf()))
     }
 
-    /// Open a known `$GIT_DIR` (must look like a Git directory).
+    fn discover_with(start: &Path, request: &WorkTreeRequest) -> Result<Self, RepoError> {
+        let d = discover(start)?;
+        let reached = match (d.kind, d.work_tree) {
+            (GitDirKind::Bare, _) | (_, None) => GitDirReached::DiscoveredGitDir,
+            (_, Some(dir)) => GitDirReached::DiscoveredIn(dir),
+        };
+        Self::open_git_dir(d.git_dir, d.kind, true, Some((reached, request)))
+    }
+
+    /// Open a known `$GIT_DIR` by path (must look like a Git directory), for callers
+    /// without a current directory or environment of their own (servers, libraries).
+    /// The work tree is inferred from the layout: the parent of a directory named `.git`,
+    /// the checkout a linked worktree's `gitdir` file names, else none. Commands that
+    /// honour `GIT_DIR` use [`Self::open_for_command`].
     pub fn open(git_dir: impl AsRef<Path>) -> Result<Self, RepoError> {
         let git_dir = git_dir.as_ref().to_path_buf();
-        let kind = if git_dir
-            .file_name()
-            .is_some_and(|n| n == std::ffi::OsStr::new(".git"))
-        {
-            GitDirKind::DotGitDir
-        } else if git_dir.join("commondir").is_file() {
-            GitDirKind::DotGitFile
-        } else {
-            GitDirKind::Bare
+        let kind = kind_of_named_git_dir(&git_dir);
+        Self::open_git_dir(git_dir, kind, false, None)
+    }
+
+    /// Open the repository a command runs in, resolving the work tree as git(1) does.
+    ///
+    /// `git_dir` is `--git-dir` or `GIT_DIR` (relative to `request.cwd`); without it the
+    /// repository is discovered from `request.cwd`. See [`crate::resolve_work_tree`].
+    pub fn open_for_command(
+        git_dir: Option<&Path>,
+        request: &WorkTreeRequest,
+    ) -> Result<Self, RepoError> {
+        let Some(git_dir) = git_dir else {
+            return Self::discover_with(&request.cwd, request);
         };
-        let work_tree = infer_work_tree(&git_dir, kind)?;
-        Self::open_git_dir(git_dir, kind, work_tree, false)
+        let git_dir = if git_dir.is_absolute() {
+            git_dir.to_path_buf()
+        } else {
+            request.cwd.join(git_dir)
+        };
+        let kind = kind_of_named_git_dir(&git_dir);
+        Self::open_git_dir(
+            git_dir,
+            kind,
+            false,
+            Some((GitDirReached::Explicit, request)),
+        )
     }
 
     fn open_git_dir(
         git_dir: PathBuf,
         kind: GitDirKind,
-        work_tree: Option<PathBuf>,
         already_discovered: bool,
+        resolve: Option<(GitDirReached, &WorkTreeRequest)>,
     ) -> Result<Self, RepoError> {
         if !already_discovered && !git_dir.join("HEAD").is_file() {
             return Err(RepoError::NotFound(git_dir.display().to_string()));
@@ -104,11 +136,21 @@ impl Repository {
             FilesystemRefStore::open_with_common(&git_dir, Some(&common_dir))?
         };
         let meta = read_repo_config_meta(&common_dir.join("config"))?;
+        let core = core_layout(&git_dir, &common_dir, &meta);
+        let (work_tree, core_bare, bare_and_worktree_conflict) = match resolve {
+            Some((reached, request)) => {
+                let r = resolve_work_tree(&git_dir, &reached, &core, request);
+                (r.work_tree, r.core.bare, r.bare_and_worktree_conflict)
+            }
+            None => (infer_work_tree(&git_dir, kind)?, core.bare, false),
+        };
         Ok(Self {
             git_dir,
             common_dir,
             work_tree,
             kind,
+            core_bare,
+            bare_and_worktree_conflict,
             object_format: meta.object_format,
             compat_object_format: meta.compat_object_format,
             repository_format_version: meta.format_version,
@@ -132,6 +174,17 @@ impl Repository {
     /// Working tree path when known (None for bare).
     pub fn work_tree(&self) -> Option<&Path> {
         self.work_tree.as_deref()
+    }
+
+    /// git(1) bareness: `core.bare` is not `false` and there is no work tree.
+    pub fn is_bare(&self) -> bool {
+        is_bare(self.core_bare, self.work_tree.as_deref())
+    }
+
+    /// The configuration sets both `core.bare = true` and `core.worktree`; stock git
+    /// warns "core.bare and core.worktree do not make sense" and treats it as bare.
+    pub fn bare_and_worktree_conflict(&self) -> bool {
+        self.bare_and_worktree_conflict
     }
 
     pub fn kind(&self) -> GitDirKind {
@@ -281,7 +334,7 @@ fn read_shallow_commits(path: &Path) -> HashSet<Oid> {
 
 /// Strip an unquoted inline `#` or `;` comment from a Git config line
 /// (`git-config(1)` §SYNTAX).
-fn strip_config_inline_comment(input: &str) -> &str {
+pub(crate) fn strip_config_inline_comment(input: &str) -> &str {
     let bytes = input.as_bytes();
     let mut in_quotes = false;
     let mut escaped = false;
@@ -313,12 +366,15 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
             format_version: 0,
             unknown_extensions: Vec::new(),
             config_text: None,
+            core: CoreLayout::default(),
+            worktree_config: false,
         });
     };
     let mut object_format = ObjectFormat::Sha1;
     let mut raw_compat_object_format: Option<String> = None;
     let mut format_version: u32 = 0;
     let mut unknown_extensions = Vec::new();
+    let mut worktree_config = false;
     let mut in_core = false;
     let mut in_extensions = false;
     for raw in text.lines() {
@@ -351,6 +407,9 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
                     }
                 } else if key.eq_ignore_ascii_case("compatobjectformat") {
                     raw_compat_object_format = Some(val.to_string());
+                } else if key.eq_ignore_ascii_case("worktreeconfig") {
+                    worktree_config =
+                        crate::work_tree::parse_config_bool(Some(val)).unwrap_or(false);
                 } else if !KNOWN_EXTENSIONS
                     .iter()
                     .any(|known| key.eq_ignore_ascii_case(known))
@@ -358,6 +417,8 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
                     unknown_extensions.push(key.to_ascii_lowercase());
                 }
             }
+        } else if in_extensions && line.eq_ignore_ascii_case("worktreeconfig") {
+            worktree_config = true;
         } else if in_extensions && line.eq_ignore_ascii_case("compatobjectformat") {
             // Bare key without a hash-algorithm value is invalid under v1+.
             raw_compat_object_format = Some(String::new());
@@ -371,13 +432,51 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
     } else {
         None
     };
+    let mut core = CoreLayout::default();
+    read_core_layout(&text, &mut core);
     Ok(RepoConfigMeta {
         object_format,
         compat_object_format,
         format_version,
         unknown_extensions,
         config_text: Some(text),
+        core,
+        worktree_config,
     })
+}
+
+/// `core.bare` and `core.worktree` for `git_dir`. The repository config's values are
+/// ignored when the git directory shares a common directory (a `commondir` file, or
+/// `GIT_COMMON_DIR`; git-config(1) `core.worktree`); `$GIT_DIR/config.worktree` is read
+/// under `extensions.worktreeConfig` and wins (measured: stock git 2.43.0, host, advisory).
+fn core_layout(git_dir: &Path, common_dir: &Path, meta: &RepoConfigMeta) -> CoreLayout {
+    let has_common = git_dir != common_dir || std::env::var_os("GIT_COMMON_DIR").is_some();
+    let mut core = if has_common {
+        CoreLayout::default()
+    } else {
+        meta.core.clone()
+    };
+    if meta.worktree_config
+        && let Ok(text) = fs::read_to_string(git_dir.join("config.worktree"))
+    {
+        read_core_layout(&text, &mut core);
+    }
+    core
+}
+
+/// Kind of a git directory named by path: `.git` (a work tree's), one with a
+/// `commondir` file (a linked worktree's), else bare-shaped.
+fn kind_of_named_git_dir(git_dir: &Path) -> GitDirKind {
+    if git_dir
+        .file_name()
+        .is_some_and(|n| n == std::ffi::OsStr::new(".git"))
+    {
+        GitDirKind::DotGitDir
+    } else if git_dir.join("commondir").is_file() {
+        GitDirKind::DotGitFile
+    } else {
+        GitDirKind::Bare
+    }
 }
 
 fn infer_work_tree(git_dir: &Path, kind: GitDirKind) -> Result<Option<PathBuf>, RepoError> {
@@ -727,5 +826,167 @@ mod tests {
                 "must fail closed for {bad:?}"
             );
         }
+    }
+
+    /// `<root>/v.git` (not named `.git`, no `commondir`) with the given `[core]` lines.
+    fn seed_standalone(root: &Path, core: &str) -> PathBuf {
+        let gd = root.join("v.git");
+        fs::create_dir_all(gd.join("objects")).unwrap();
+        fs::create_dir_all(gd.join("refs/heads")).unwrap();
+        fs::write(gd.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(
+            gd.join("config"),
+            format!("[core]\n\trepositoryformatversion = 0\n{core}"),
+        )
+        .unwrap();
+        gd
+    }
+
+    fn request(cwd: &Path, work_tree: Option<&Path>) -> WorkTreeRequest {
+        WorkTreeRequest {
+            work_tree: work_tree.map(Path::to_path_buf),
+            implicit_work_tree: true,
+            bare_option: false,
+            cwd: cwd.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn explicit_git_dir_takes_env_then_core_worktree_then_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let cwd = root.join("cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        let gd = seed_standalone(root, "\tbare = false\n");
+        // `Repository::open` by path keeps its layout inference: bare-shaped, no work tree.
+        let by_path = Repository::open(&gd).unwrap();
+        assert_eq!(by_path.kind(), GitDirKind::Bare);
+        assert_eq!(by_path.work_tree(), None);
+        assert!(!by_path.is_bare(), "core.bare = false");
+
+        let r = Repository::open_for_command(Some(&gd), &request(&cwd, None)).unwrap();
+        assert_eq!(r.work_tree(), Some(cwd.as_path()));
+        assert!(!r.is_bare());
+        // A relative GIT_DIR is relative to the current directory.
+        let r = Repository::open_for_command(Some(Path::new("../v.git")), &request(&cwd, None))
+            .unwrap();
+        assert_eq!(r.work_tree(), Some(cwd.as_path()));
+
+        let gd = seed_standalone(&root.join("w"), "\tbare = false\n\tworktree = ../tree\n");
+        let r = Repository::open_for_command(Some(&gd), &request(&cwd, None)).unwrap();
+        assert_eq!(r.work_tree(), Some(root.join("w/tree").as_path()));
+        let env_wt = root.join("env");
+        let r = Repository::open_for_command(Some(&gd), &request(&cwd, Some(&env_wt))).unwrap();
+        assert_eq!(r.work_tree(), Some(env_wt.as_path()));
+    }
+
+    #[test]
+    fn core_bare_true_is_bare_through_git_dir_and_discovery() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let gd = seed_standalone(root, "\tbare = true\n");
+        let r = Repository::open_for_command(Some(&gd), &request(root, None)).unwrap();
+        assert_eq!(r.work_tree(), None);
+        assert!(r.is_bare());
+        assert!(!r.bare_and_worktree_conflict());
+
+        let gd = seed_standalone(&root.join("c"), "\tbare = true\n\tworktree = /elsewhere\n");
+        let r = Repository::open_for_command(Some(&gd), &request(root, None)).unwrap();
+        assert_eq!(r.work_tree(), None);
+        assert!(r.bare_and_worktree_conflict());
+
+        // A `.git` directory whose config says bare = true has no work tree.
+        let checkout = root.join("checkout");
+        let dot_git = seed_worktree(&checkout);
+        fs::write(dot_git.join("config"), "[core]\n\tbare = true\n").unwrap();
+        let r = Repository::discover(&checkout).unwrap();
+        assert_eq!(r.work_tree(), None);
+        assert!(r.is_bare());
+    }
+
+    #[test]
+    fn discovery_honours_core_worktree() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let checkout = root.join("checkout");
+        let dot_git = seed_worktree(&checkout);
+        let elsewhere = root.join("elsewhere");
+        fs::write(
+            dot_git.join("config"),
+            format!("[core]\n\tworktree = {}\n", elsewhere.display()),
+        )
+        .unwrap();
+        let r = Repository::discover(&checkout).unwrap();
+        assert_eq!(r.work_tree(), Some(elsewhere.as_path()));
+        // Found as a git directory itself: no work tree unless configured.
+        fs::write(dot_git.join("config"), "[core]\n\tbare = false\n").unwrap();
+        let r = Repository::discover(&dot_git).unwrap();
+        assert_eq!(r.work_tree(), None);
+        assert!(!r.is_bare(), "core.bare = false");
+    }
+
+    #[test]
+    fn linked_worktree_ignores_common_core_worktree_but_reads_config_worktree() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let main = root.join("main");
+        let common = seed_worktree(&main);
+        let admin = common.join("worktrees/lw");
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(admin.join("commondir"), b"../..\n").unwrap();
+        fs::write(admin.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let lw = root.join("lw");
+        fs::create_dir_all(&lw).unwrap();
+        fs::write(lw.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", lw.join(".git").display()),
+        )
+        .unwrap();
+        let out = root.join("out");
+        fs::write(
+            common.join("config"),
+            format!("[core]\n\tbare = true\n\tworktree = {}\n", out.display()),
+        )
+        .unwrap();
+        let r = Repository::discover(&lw).unwrap();
+        assert_eq!(r.work_tree(), Some(lw.as_path()));
+        assert!(!r.is_bare());
+        // Through GIT_DIR: the current directory, not the gitdir pointer.
+        let r = Repository::open_for_command(Some(&admin), &request(&main, None)).unwrap();
+        assert_eq!(r.work_tree(), Some(main.as_path()));
+
+        // `config.worktree` applies under extensions.worktreeConfig, and wins.
+        fs::write(
+            common.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 1\n\tworktree = {}\n[extensions]\n\tworktreeConfig = true\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            admin.join("config.worktree"),
+            format!("[core]\n\tworktree = {}\n", out.display()),
+        )
+        .unwrap();
+        let r = Repository::discover(&lw).unwrap();
+        assert_eq!(r.work_tree(), Some(out.as_path()));
+        let main_wt = root.join("main-wt");
+        fs::write(
+            common.join("config.worktree"),
+            format!("[core]\n\tworktree = {}\n", main_wt.display()),
+        )
+        .unwrap();
+        let r = Repository::discover(&main).unwrap();
+        assert_eq!(r.work_tree(), Some(main_wt.as_path()));
+        // Without the extension `config.worktree` is not read.
+        fs::write(
+            common.join("config"),
+            format!("[core]\n\tworktree = {}\n", out.display()),
+        )
+        .unwrap();
+        let r = Repository::discover(&main).unwrap();
+        assert_eq!(r.work_tree(), Some(out.as_path()));
     }
 }
