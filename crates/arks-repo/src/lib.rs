@@ -28,6 +28,7 @@ mod discover;
 mod error;
 mod repo;
 mod tree;
+mod work_tree;
 
 pub use ancestry::{ancestor_set, first_parent_set, is_ancestor_first_parent, merge_base_oid};
 pub use discover::{
@@ -37,3 +38,6 @@ pub use discover::{
 pub use error::RepoError;
 pub use repo::Repository;
 pub use tree::{commit_tree_map, flatten_tree, flatten_tree_entries, head_blob_map, tree_blob_map};
+pub use work_tree::{
+    CoreLayout, GitDirReached, ResolvedWorkTree, WorkTreeRequest, is_bare, resolve_work_tree,
+};
