@@ -137,10 +137,12 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
                      directory `ws spawn --cow` uses by default, or into `--path <dir>`; a missing\n\
                      directory is probed at its nearest existing ancestor.\n\n\
                      The probe changes no tracked content, index, ref, or object. Its two temporary\n\
-                     files (one per directory) are unnamed on Linux, so nothing appears there unless\n\
-                     the filesystem lacks O_TMPFILE; on Windows they are named and deleted by the OS\n\
-                     when closed, even if the process is killed; on macOS they are named, removed\n\
-                     afterwards, and can be left behind if the process is killed mid-probe.\n\
+                     files (one per directory) are unnamed on Linux, so nothing appears there; where\n\
+                     the filesystem lacks O_TMPFILE they are named instead and removed afterwards,\n\
+                     and can be left behind if the process is killed mid-probe. On Windows they are\n\
+                     named and deleted by the OS when closed, even if the process is killed. On\n\
+                     macOS they are named, removed afterwards, and can be left behind if the process\n\
+                     is killed mid-probe.\n\
                      When the probe cannot run, the field is false and a `warning:` line on stderr\n\
                      gives the reason."
                 );
