@@ -159,15 +159,26 @@ fn clone_file_cow_with(
                 bytes: src_meta.len(),
             });
         }
-    } else if fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
-        remove_existing_symlink_dst(dst);
-    } else if let (Ok(src_can), Ok(dst_can)) = (fs::canonicalize(src), fs::canonicalize(dst))
-        && src_can == dst_can
-    {
-        return Ok(CowOutcome {
-            method: CowMethod::StandardCopy,
-            bytes: src_meta.len(),
-        });
+    } else {
+        let dst_lstat = fs::symlink_metadata(dst);
+        if dst_lstat.as_ref().is_ok_and(|m| m.file_type().is_symlink()) {
+            remove_existing_symlink_dst(dst);
+        } else if !dst_lstat
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && let (Ok(src_can), Ok(dst_can)) = (fs::canonicalize(src), fs::canonicalize(dst))
+            && src_can == dst_can
+        {
+            // The same-file check is skipped only when `lstat(dst)` said NotFound: then
+            // no entry exists at `dst`, so `canonicalize(dst)` (realpath on Unix, which
+            // needs the final component; an open of the path on Windows) fails as well
+            // and the check could not return early. Any other lstat error (EACCES,
+            // ENOTDIR, ENAMETOOLONG, ...) still runs both calls exactly as before.
+            return Ok(CowOutcome {
+                method: CowMethod::StandardCopy,
+                bytes: src_meta.len(),
+            });
+        }
     }
 
     if let Some(parent) = dst.parent()
