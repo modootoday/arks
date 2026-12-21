@@ -1870,30 +1870,76 @@ fn cmd_ws_unmount(args: &[String]) -> CliResult<()> {
 /// remount, so a long-lived process can keep copying on a pair that became clonable.
 static REFLINK_FALLBACK: arks_vfs::ReflinkFallbackRecord = arks_vfs::ReflinkFallbackRecord::new();
 
+/// `fn(&Path, &Path)` clone callback for workspace, sandbox, and submodule
+/// materialization; shares [`REFLINK_FALLBACK`] across the process.
 pub(super) fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
-    arks_vfs::clone_file_cow_recorded(src, dst, &REFLINK_FALLBACK).map(|_| ())
+    clone_cow_recorded(src, dst, &REFLINK_FALLBACK)
+}
+
+fn clone_cow_recorded(
+    src: &Path,
+    dst: &Path,
+    record: &arks_vfs::ReflinkFallbackRecord,
+) -> std::io::Result<()> {
+    arks_vfs::clone_file_cow_recorded(src, dst, record).map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clone_cow_helper, describe_reflink_probe};
-    use arks_vfs::{CowMethod, ReflinkProbe};
+    use super::{clone_cow_helper, clone_cow_recorded, describe_reflink_probe};
+    use arks_vfs::{CowMethod, ReflinkFallbackRecord, ReflinkProbe};
     use std::fs;
 
     /// A same-file call (no clone attempted) must not stop later files from being
-    /// cloned or copied correctly (#1150).
+    /// cloned or copied correctly, and must not mark the pair (#1150). Uses a local
+    /// record so the result does not depend on other tests sharing the static one.
     #[test]
     fn clone_cow_helper_same_path_then_real_destination_copies() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("a.txt");
         fs::write(&src, b"payload-1150\n").unwrap();
+        let record = ReflinkFallbackRecord::new();
 
-        clone_cow_helper(&src, &src).unwrap();
+        clone_cow_recorded(&src, &src, &record).unwrap();
         assert_eq!(fs::read(&src).unwrap(), b"payload-1150\n");
+        assert!(record.is_empty(), "a same-path call must not record a pair");
 
         let dst = dir.path().join("out/b.txt");
-        clone_cow_helper(&src, &dst).unwrap();
+        clone_cow_recorded(&src, &dst, &record).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"payload-1150\n");
+
+        // The probe uses the same primitive; its refusal code says whether the record
+        // keys on it. Volume-level codes record exactly this pair (Linux EOPNOTSUPP 95,
+        // ENOTTY 25, ENOSYS 38; macOS ENOTSUP 45, EOPNOTSUPP 102, ENOSYS 78; Windows 1,
+        // 17). Windows 50 records it only on a volume without block refcounting, so 0
+        // or this pair. Anything else (per-file refusals, clones) records nothing.
+        let probe = arks_vfs::probe_reflink(dir.path(), dir.path());
+        let reason = match &probe {
+            ReflinkProbe::Unsupported { reason } => reason.as_str(),
+            _ => "",
+        };
+        let has = |codes: &[&str]| codes.iter().any(|c| reason.contains(c));
+        let (volume, maybe): (&[&str], &[&str]) = if cfg!(windows) {
+            (&["(os error 1)", "(os error 17)"], &["(os error 50)"])
+        } else if cfg!(target_os = "macos") {
+            (&["(os error 45)", "(os error 102)", "(os error 78)"], &[])
+        } else {
+            (&["(os error 95)", "(os error 25)", "(os error 38)"], &[])
+        };
+        let (src_dev, dst_dev) = arks_vfs::reflink_device_pair(&src, &dst).expect("device pair");
+        let has_pair = record.len() == 1 && record.contains(&src_dev, &dst_dev);
+        if has(volume) {
+            assert!(has_pair, "{probe:?}: expected exactly this pair");
+        } else if has(maybe) {
+            assert!(record.is_empty() || has_pair, "{probe:?}");
+        } else {
+            assert!(record.is_empty(), "{probe:?}: nothing to record");
+        }
+
+        // The static wrapper still copies correctly.
+        let dst2 = dir.path().join("out/c.txt");
+        clone_cow_helper(&src, &dst2).unwrap();
+        assert_eq!(fs::read(&dst2).unwrap(), b"payload-1150\n");
     }
 
     #[test]
