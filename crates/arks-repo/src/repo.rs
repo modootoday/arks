@@ -859,7 +859,9 @@ mod tests {
     #[test]
     fn explicit_git_dir_takes_env_then_core_worktree_then_cwd() {
         let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
+        // Canonical: an absolute work tree is resolved physically on Unix, and a macOS
+        // temporary directory under `/var` resolves to `/private/var`.
+        let root = &fs::canonicalize(tmp.path()).unwrap();
         let cwd = root.join("cwd");
         fs::create_dir_all(&cwd).unwrap();
         let gd = seed_standalone(root, "\tbare = false\n");
