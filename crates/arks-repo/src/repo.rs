@@ -3,7 +3,8 @@
 use crate::RepoError;
 use crate::discover::{GitDirKind, discover, resolve_common_dir};
 use crate::work_tree::{
-    CoreLayout, GitDirReached, WorkTreeRequest, is_bare, read_core_layout, resolve_work_tree,
+    CoreLayout, GitDirReached, WorkTreeRequest, is_bare, read_core_layout, realize_work_tree,
+    resolve_work_tree,
 };
 use arks_object::RawObject;
 use arks_oid::{Oid, OidKind};
@@ -104,6 +105,13 @@ impl Repository {
         } else {
             request.cwd.join(git_dir)
         };
+        // A `GIT_DIR` that names a `.git` file is followed, as git(1)'s
+        // `setup_explicit_git_dir` does with `read_gitfile`.
+        let git_dir = if git_dir.is_file() {
+            follow_git_file(&git_dir)?
+        } else {
+            git_dir
+        };
         let kind = kind_of_named_git_dir(&git_dir);
         Self::open_git_dir(
             git_dir,
@@ -136,11 +144,13 @@ impl Repository {
             FilesystemRefStore::open_with_common(&git_dir, Some(&common_dir))?
         };
         let meta = read_repo_config_meta(&common_dir.join("config"))?;
-        let core = core_layout(&git_dir, &common_dir, &meta);
+        let core = core_layout(&git_dir, &common_dir, &meta)?;
         let (work_tree, core_bare, bare_and_worktree_conflict) = match resolve {
             Some((reached, request)) => {
-                let r = resolve_work_tree(&git_dir, &reached, &core, request);
-                (r.work_tree, r.core.bare, r.bare_and_worktree_conflict)
+                let r = resolve_work_tree(&git_dir, &reached, &core, request)
+                    .map_err(RepoError::Fatal)?;
+                let work_tree = realize_work_tree(&git_dir, &r).map_err(RepoError::Fatal)?;
+                (work_tree, r.core.bare, r.bare_and_worktree_conflict)
             }
             None => (infer_work_tree(&git_dir, kind)?, core.bare, false),
         };
@@ -433,7 +443,7 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
         None
     };
     let mut core = CoreLayout::default();
-    read_core_layout(&text, &mut core);
+    read_core_layout(&text, &mut core).map_err(RepoError::Fatal)?;
     Ok(RepoConfigMeta {
         object_format,
         compat_object_format,
@@ -445,13 +455,19 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
     })
 }
 
-/// `core.bare` and `core.worktree` for `git_dir`. The repository config's values are
-/// ignored when the git directory shares a common directory (a `commondir` file, or
-/// `GIT_COMMON_DIR`; git-config(1) `core.worktree`); `$GIT_DIR/config.worktree` is read
-/// under `extensions.worktreeConfig` and wins (measured: stock git 2.43.0, host, advisory).
-fn core_layout(git_dir: &Path, common_dir: &Path, meta: &RepoConfigMeta) -> CoreLayout {
+/// `core.bare` and `core.worktree` for `git_dir`, as git's
+/// `check_repository_format_gently` takes them. Without `extensions.worktreeConfig` the
+/// repository config's values are ignored when the git directory shares a common
+/// directory (a `commondir` file, or `GIT_COMMON_DIR`; git-config(1) `core.worktree`).
+/// With it they apply to every git directory and `$GIT_DIR/config.worktree` overrides
+/// them (measured: stock git 2.43.0, host, advisory, in the main and a linked worktree).
+fn core_layout(
+    git_dir: &Path,
+    common_dir: &Path,
+    meta: &RepoConfigMeta,
+) -> Result<CoreLayout, RepoError> {
     let has_common = git_dir != common_dir || std::env::var_os("GIT_COMMON_DIR").is_some();
-    let mut core = if has_common {
+    let mut core = if has_common && !meta.worktree_config {
         CoreLayout::default()
     } else {
         meta.core.clone()
@@ -459,9 +475,28 @@ fn core_layout(git_dir: &Path, common_dir: &Path, meta: &RepoConfigMeta) -> Core
     if meta.worktree_config
         && let Ok(text) = fs::read_to_string(git_dir.join("config.worktree"))
     {
-        read_core_layout(&text, &mut core);
+        read_core_layout(&text, &mut core).map_err(RepoError::Fatal)?;
     }
-    core
+    Ok(core)
+}
+
+/// The git directory a `.git` file names, with stock git's fatal messages
+/// (`read_gitfile_gently`: "invalid gitfile format", "no path in gitfile").
+fn follow_git_file(path: &Path) -> Result<PathBuf, RepoError> {
+    let text = fs::read_to_string(path)
+        .map_err(|_| RepoError::Fatal(format!("invalid gitfile format: {}", path.display())))?;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    match crate::discover::parse_gitdir_file(&text, parent) {
+        Ok(p) => Ok(p),
+        Err(_) if text.trim() == "gitdir:" => Err(RepoError::Fatal(format!(
+            "no path in gitfile: {}",
+            path.display()
+        ))),
+        Err(_) => Err(RepoError::Fatal(format!(
+            "invalid gitfile format: {}",
+            path.display()
+        ))),
+    }
 }
 
 /// Kind of a git directory named by path: `.git` (a work tree's), one with a
@@ -845,7 +880,7 @@ mod tests {
     fn request(cwd: &Path, work_tree: Option<&Path>) -> WorkTreeRequest {
         WorkTreeRequest {
             work_tree: work_tree.map(Path::to_path_buf),
-            implicit_work_tree: true,
+            implicit_work_tree: Ok(true),
             bare_option: false,
             cwd: cwd.to_path_buf(),
         }
@@ -873,8 +908,16 @@ mod tests {
         assert_eq!(r.work_tree(), Some(cwd.as_path()));
 
         let gd = seed_standalone(&root.join("w"), "\tbare = false\n\tworktree = ../tree\n");
+        // A relative core.worktree is resolved physically and must exist.
+        let err = Repository::open_for_command(Some(&gd), &request(&cwd, None)).unwrap_err();
+        assert!(
+            matches!(&err, RepoError::Fatal(m) if m == "cannot chdir to '../tree': No such file or directory"),
+            "{err}"
+        );
+        fs::create_dir_all(root.join("w/tree")).unwrap();
         let r = Repository::open_for_command(Some(&gd), &request(&cwd, None)).unwrap();
-        assert_eq!(r.work_tree(), Some(root.join("w/tree").as_path()));
+        let tree = crate::without_verbatim_prefix(fs::canonicalize(root.join("w/tree")).unwrap());
+        assert_eq!(r.work_tree(), Some(tree.as_path()));
         let env_wt = root.join("env");
         let r = Repository::open_for_command(Some(&gd), &request(&cwd, Some(&env_wt))).unwrap();
         assert_eq!(r.work_tree(), Some(env_wt.as_path()));
@@ -956,23 +999,54 @@ mod tests {
         let r = Repository::open_for_command(Some(&admin), &request(&main, None)).unwrap();
         assert_eq!(r.work_tree(), Some(main.as_path()));
 
-        // `config.worktree` applies under extensions.worktreeConfig, and wins.
+        // Under extensions.worktreeConfig the shared core.bare and core.worktree apply to
+        // the linked worktree too, and its own config.worktree overrides them
+        // (git's check_repository_format_gently; measured: stock git 2.43.0).
+        let shared_wt = root.join("shared-wt");
+        let own_wt = root.join("own-wt");
         fs::write(
             common.join("config"),
             format!(
                 "[core]\n\trepositoryformatversion = 1\n\tworktree = {}\n[extensions]\n\tworktreeConfig = true\n",
-                out.display()
+                shared_wt.display()
             ),
         )
         .unwrap();
+        let r = Repository::discover(&lw).unwrap();
+        assert_eq!(r.work_tree(), Some(shared_wt.as_path()));
         fs::write(
             admin.join("config.worktree"),
-            format!("[core]\n\tworktree = {}\n", out.display()),
+            format!("[core]\n\tworktree = {}\n", own_wt.display()),
         )
         .unwrap();
         let r = Repository::discover(&lw).unwrap();
-        assert_eq!(r.work_tree(), Some(out.as_path()));
+        assert_eq!(r.work_tree(), Some(own_wt.as_path()));
+        fs::write(
+            common.join("config"),
+            "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tworktreeConfig = true\n",
+        )
+        .unwrap();
+        fs::write(admin.join("config.worktree"), "[core]\n\tbare = false\n").unwrap();
+        let r = Repository::discover(&lw).unwrap();
+        assert_eq!(
+            r.work_tree(),
+            Some(lw.as_path()),
+            "config.worktree bare = false"
+        );
+        fs::remove_file(admin.join("config.worktree")).unwrap();
+        let r = Repository::discover(&lw).unwrap();
+        assert_eq!(r.work_tree(), None, "shared bare = true");
+        assert!(r.is_bare());
+        // The main worktree reads its own config.worktree the same way.
         let main_wt = root.join("main-wt");
+        fs::write(
+            common.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 1\n\tworktree = {}\n[extensions]\n\tworktreeConfig = true\n",
+                shared_wt.display()
+            ),
+        )
+        .unwrap();
         fs::write(
             common.join("config.worktree"),
             format!("[core]\n\tworktree = {}\n", main_wt.display()),
@@ -988,5 +1062,35 @@ mod tests {
         .unwrap();
         let r = Repository::discover(&main).unwrap();
         assert_eq!(r.work_tree(), Some(out.as_path()));
+        // Nor in the linked worktree, which then ignores the shared core.worktree.
+        let r = Repository::discover(&lw).unwrap();
+        assert_eq!(r.work_tree(), Some(lw.as_path()));
+    }
+
+    #[test]
+    fn invalid_core_bare_and_git_dir_naming_a_git_file() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let gd = seed_standalone(&root, "\tbare = maybe\n");
+        let err = Repository::open_for_command(Some(&gd), &request(&root, None)).unwrap_err();
+        assert_eq!(
+            err,
+            RepoError::Fatal("bad boolean config value 'maybe' for 'core.bare'".into())
+        );
+        let gd = seed_standalone(&root.join("g"), "\tbare = false\n");
+        let file = root.join("dotgit");
+        fs::write(&file, "gitdir: g/v.git\n").unwrap();
+        let r = Repository::open_for_command(Some(&file), &request(&root, None)).unwrap();
+        assert_eq!(
+            fs::canonicalize(r.git_dir()).unwrap(),
+            fs::canonicalize(&gd).unwrap()
+        );
+        assert_eq!(r.work_tree(), Some(root.as_path()));
+        fs::write(&file, "nonsense\n").unwrap();
+        let err = Repository::open_for_command(Some(&file), &request(&root, None)).unwrap_err();
+        assert_eq!(
+            err,
+            RepoError::Fatal(format!("invalid gitfile format: {}", file.display()))
+        );
     }
 }

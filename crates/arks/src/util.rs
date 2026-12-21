@@ -82,7 +82,11 @@ pub fn open_repo() -> CliResult<Repository> {
     let bare_option = CLI_BARE.load(std::sync::atomic::Ordering::Relaxed);
     let request = arks_repo::WorkTreeRequest {
         work_tree: effective_work_tree().map(|wt| if wt.is_absolute() { wt } else { cwd.join(wt) }),
-        implicit_work_tree: !bare_option && implicit_work_tree_env(),
+        implicit_work_tree: if bare_option {
+            Ok(false)
+        } else {
+            implicit_work_tree_env()
+        },
         bare_option,
         cwd,
     };
@@ -98,14 +102,14 @@ pub fn open_repo() -> CliResult<Repository> {
 }
 
 /// `GIT_IMPLICIT_WORK_TREE`, which stock git exports as `0` to the commands it runs under
-/// `--bare`; unset means true.
-fn implicit_work_tree_env() -> bool {
+/// `--bare`; unset means true. A value that is not a boolean is stock git's fatal error,
+/// reported only when the work tree would be the current directory.
+fn implicit_work_tree_env() -> Result<bool, String> {
     match env::var("GIT_IMPLICIT_WORK_TREE") {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off" | ""
-        ),
-        Err(_) => true,
+        Ok(v) => arks_repo::parse_config_bool(Some(&v)).ok_or_else(|| {
+            format!("bad boolean environment value '{v}' for 'GIT_IMPLICIT_WORK_TREE'")
+        }),
+        Err(_) => Ok(true),
     }
 }
 
