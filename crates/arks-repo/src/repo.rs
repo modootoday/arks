@@ -828,6 +828,11 @@ mod tests {
         }
     }
 
+    /// A path written as a config value, as `git config` writes it: `\` escaped.
+    fn config_value(p: &Path) -> String {
+        p.display().to_string().replace('\\', "\\\\")
+    }
+
     /// `<root>/v.git` (not named `.git`, no `commondir`) with the given `[core]` lines.
     fn seed_standalone(root: &Path, core: &str) -> PathBuf {
         let gd = root.join("v.git");
@@ -921,7 +926,7 @@ mod tests {
         let elsewhere = root.join("elsewhere");
         fs::write(
             dot_git.join("config"),
-            format!("[core]\n\tworktree = {}\n", elsewhere.display()),
+            format!("[core]\n\tworktree = {}\n", config_value(&elsewhere)),
         )
         .unwrap();
         let r = Repository::discover(&checkout).unwrap();
@@ -977,7 +982,10 @@ mod tests {
         let out = root.join("out");
         fs::write(
             common.join("config"),
-            format!("[core]\n\tbare = true\n\tworktree = {}\n", out.display()),
+            format!(
+                "[core]\n\tbare = true\n\tworktree = {}\n",
+                config_value(&out)
+            ),
         )
         .unwrap();
         let r = Repository::discover(&lw).unwrap();
@@ -996,7 +1004,7 @@ mod tests {
             common.join("config"),
             format!(
                 "[core]\n\trepositoryformatversion = 1\n\tworktree = {}\n[extensions]\n\tworktreeConfig = true\n",
-                shared_wt.display()
+                config_value(&shared_wt)
             ),
         )
         .unwrap();
@@ -1004,7 +1012,7 @@ mod tests {
         assert_eq!(r.work_tree(), Some(shared_wt.as_path()));
         fs::write(
             admin.join("config.worktree"),
-            format!("[core]\n\tworktree = {}\n", own_wt.display()),
+            format!("[core]\n\tworktree = {}\n", config_value(&own_wt)),
         )
         .unwrap();
         let r = Repository::discover(&lw).unwrap();
@@ -1031,13 +1039,13 @@ mod tests {
             common.join("config"),
             format!(
                 "[core]\n\trepositoryformatversion = 1\n\tworktree = {}\n[extensions]\n\tworktreeConfig = true\n",
-                shared_wt.display()
+                config_value(&shared_wt)
             ),
         )
         .unwrap();
         fs::write(
             common.join("config.worktree"),
-            format!("[core]\n\tworktree = {}\n", main_wt.display()),
+            format!("[core]\n\tworktree = {}\n", config_value(&main_wt)),
         )
         .unwrap();
         let r = Repository::discover(&main).unwrap();
@@ -1045,7 +1053,7 @@ mod tests {
         // Without the extension `config.worktree` is not read.
         fs::write(
             common.join("config"),
-            format!("[core]\n\tworktree = {}\n", out.display()),
+            format!("[core]\n\tworktree = {}\n", config_value(&out)),
         )
         .unwrap();
         let r = Repository::discover(&main).unwrap();
