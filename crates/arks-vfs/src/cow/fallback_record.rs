@@ -77,8 +77,21 @@ impl ReflinkFallbackRecord {
 }
 
 /// Device pair that [`super::clone_file_cow_recorded`] keys on for cloning `src` to
-/// `dst`: the device of `src` itself (not following a symlink) and the device of the
-/// directory that will hold `dst`. `None` when either cannot be determined.
+/// `dst`. The destination side is always the directory that will hold `dst`
+/// (`dst.parent()`, or `.` for a bare file name), never `dst` itself, which may not exist
+/// yet.
+///
+/// - Unix: `st_dev` of `lstat(src)` (the source entry itself; a symlink is not followed)
+///   and `st_dev` of `stat(dst.parent())` (followed, so a symlinked parent directory
+///   counts as the device it points to).
+/// - Windows: the volume mount point that `GetVolumePathNameW` returns for `src` and for
+///   `dst.parent()` (for example `C:\` or a mounted-folder path), compared as strings;
+///   `lstat(src)` must still succeed. A volume reached through two mount points therefore
+///   gives two different ids.
+///
+/// `None` when the source entry cannot be read or either id cannot be determined
+/// (for example a destination parent that does not exist yet on Unix); no pair is then
+/// recorded or checked.
 pub fn reflink_device_pair(src: &Path, dst: &Path) -> Option<(ReflinkDeviceId, ReflinkDeviceId)> {
     let src_meta = fs::symlink_metadata(src).ok()?;
     device_pair_with_src_meta(src, &src_meta, dst)
