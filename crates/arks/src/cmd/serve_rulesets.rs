@@ -32,7 +32,7 @@ impl PushPolicy for ForgeRulesetPolicy {
         push_verdicts(
             &self.data_dir,
             self.git_root.as_deref(),
-            repo.git_dir(),
+            repo,
             pusher.verified_user.as_deref(),
             pusher.authorization.as_deref(),
             &ups,

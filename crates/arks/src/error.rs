@@ -225,7 +225,10 @@ impl std::error::Error for CliError {}
 
 impl From<arks_repo::RepoError> for CliError {
     fn from(e: arks_repo::RepoError) -> Self {
-        Self::Msg(e.to_string())
+        match e {
+            arks_repo::RepoError::Fatal(m) => Self::fatal(m),
+            other => Self::Msg(other.to_string()),
+        }
     }
 }
 

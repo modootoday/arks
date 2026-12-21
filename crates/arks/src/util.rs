@@ -6,6 +6,7 @@ use arks_repo::Repository;
 use arks_store::ObjectFormat;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Default object format for non-repo contexts (e.g. standalone index-pack).
 pub const FORMAT: ObjectFormat = ObjectFormat::Sha1;
@@ -31,6 +32,7 @@ pub fn cwd() -> CliResult<PathBuf> {
 /// Safe process-wide overrides set by global CLI flags (`--git-dir`, `--work-tree`, `--bare`).
 static CLI_GIT_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 static CLI_WORK_TREE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static CLI_BARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_cli_git_dir(path: PathBuf) {
     if let Ok(mut g) = CLI_GIT_DIR.lock() {
@@ -42,6 +44,12 @@ pub fn set_cli_work_tree(path: PathBuf) {
     if let Ok(mut g) = CLI_WORK_TREE.lock() {
         *g = Some(path);
     }
+}
+
+/// `--bare`: git(1) "Treat the repository as a bare repository": `core.bare` defaults to
+/// true and an explicit git directory gets no implicit work tree.
+pub fn set_cli_bare() {
+    CLI_BARE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn effective_git_dir() -> Option<PathBuf> {
@@ -66,21 +74,163 @@ fn effective_work_tree() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Open the repository the command runs in. The work tree is resolved once, here, as
+/// git(1) and git-config(1) describe it (`--work-tree` / `GIT_WORK_TREE`, else
+/// `core.worktree`, else the current directory for an explicit `--git-dir` / `GIT_DIR`,
+/// unless `core.bare` is true); every caller reads it from [`Repository::work_tree`].
 pub fn open_repo() -> CliResult<Repository> {
-    let repo = if let Some(gd) = effective_git_dir() {
-        let abs = if gd.is_absolute() {
-            gd
-        } else {
-            cwd()?.join(gd)
-        };
-        Repository::open(abs)?
-    } else {
-        Repository::discover(cwd()?)?
-    };
+    let repo = open_repo_unchecked()?;
     // CFG-004 (M20 Cx-3): format v1 + unknown extensions.* MUST NOT proceed.
     // Cite: https://git-scm.com/docs/gitrepository-layout (Version 1)
     refuse_unknown_repo_extensions(&repo)?;
     Ok(repo)
+}
+
+/// [`open_repo`] without the refusal of unknown `extensions.*`.
+fn open_repo_unchecked() -> CliResult<Repository> {
+    let cwd = cwd()?;
+    let bare_option = CLI_BARE.load(std::sync::atomic::Ordering::Relaxed);
+    let request = arks_repo::WorkTreeRequest {
+        work_tree: effective_work_tree().map(|wt| if wt.is_absolute() { wt } else { cwd.join(wt) }),
+        implicit_work_tree: if bare_option {
+            Ok(false)
+        } else {
+            implicit_work_tree_env()
+        },
+        bare_option,
+        cwd,
+    };
+    let repo = Repository::open_for_command(effective_git_dir().as_deref(), &request)?;
+    if repo.bare_and_worktree_conflict() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| eprintln!("warning: core.bare and core.worktree do not make sense"));
+    }
+    Ok(repo)
+}
+
+/// [`open_repo`] for a command that also runs outside a repository (`diff` falls back to
+/// `--no-index`): `Ok(None)` when no repository is found. A fatal error while setting the
+/// repository up (an invalid `core.bare`, a missing `core.worktree`, a bad `.git` file) is
+/// returned, since stock git dies there (status 128) before choosing that fallback.
+///
+/// A repository with unknown `extensions.*` is not one here: stock git warns
+/// (`warning: unknown repository extension found:`, plural for more than one, and one
+/// tab-indented line per key)
+/// and goes on as outside a repository (setup.c `check_repository_format_gently` with
+/// `nongit_ok`; measured: 2.43.0, host, advisory, for `diff`). So is one whose
+/// `core.repositoryformatversion` is above 1 (`warning: Expected git repo version <= 1,
+/// found <n>`); a version git cannot parse as a number stays fatal.
+///
+/// A discovered repository (no `--git-dir`/`GIT_DIR`) ignored this way is also kept for
+/// [`ignored_git_dir_warning`]: stock git reports it a second time when it goes on to
+/// compare two paths.
+pub fn open_repo_optional() -> CliResult<Option<Repository>> {
+    match open_repo_unchecked() {
+        Ok(repo) if repo.validate_extensions().is_err() => {
+            let keys = repo.unknown_extensions();
+            let mut report = format!(
+                "unknown repository {} found:",
+                if keys.len() == 1 {
+                    "extension"
+                } else {
+                    "extensions"
+                }
+            );
+            for key in keys {
+                report.push_str("\n\t");
+                report.push_str(key);
+            }
+            eprintln!("warning: {report}");
+            remember_ignored_git_dir(&report);
+            Ok(None)
+        }
+        Ok(repo) => Ok(Some(repo)),
+        Err(CliError::Exit(128, m))
+            if m.starts_with(&format!("fatal: {}", arks_repo::NEWER_FORMAT_VERSION)) =>
+        {
+            let report = &m["fatal: ".len()..];
+            eprintln!("warning: {report}");
+            remember_ignored_git_dir(report);
+            Ok(None)
+        }
+        Err(CliError::Exit(128, m)) if m.starts_with("fatal: ") => Err(CliError::Exit(128, m)),
+        Err(_) => Ok(None),
+    }
+}
+
+static IGNORED_GIT_DIR: OnceLock<String> = OnceLock::new();
+
+/// Keeps `warning: ignoring git dir '<dir>': <report>` for a discovered repository that
+/// [`open_repo_optional`] set aside. `<dir>` is spelled as stock git spells it: `.` when
+/// the current directory is the git directory, `.git` for a `.git` directory, and the
+/// git directory's full path for a `.git` file (measured: stock git 2.43.0, host,
+/// advisory). Nothing is kept with `--git-dir` or `GIT_DIR`; git prints no second
+/// warning then.
+fn remember_ignored_git_dir(report: &str) {
+    if effective_git_dir().is_some() {
+        return;
+    }
+    let Some(found) = cwd().ok().and_then(|c| arks_repo::discover(&c).ok()) else {
+        return;
+    };
+    let shown = match found.kind {
+        arks_repo::GitDirKind::Bare => ".".to_string(),
+        arks_repo::GitDirKind::DotGitDir => ".git".to_string(),
+        arks_repo::GitDirKind::DotGitFile => {
+            let p = arks_repo::without_verbatim_prefix(found.git_dir)
+                .to_string_lossy()
+                .into_owned();
+            if cfg!(windows) {
+                p.replace('\\', "/")
+            } else {
+                p
+            }
+        }
+    };
+    let _ = IGNORED_GIT_DIR.set(format!("warning: ignoring git dir '{shown}': {report}"));
+}
+
+/// The second warning stock git prints for a repository [`open_repo_optional`] set
+/// aside, when the command goes on (`diff` comparing two paths; git prints it while it
+/// reads the early configuration for the pager, setup.c `discover_git_directory`).
+pub fn ignored_git_dir_warning() -> Option<&'static str> {
+    IGNORED_GIT_DIR.get().map(String::as_str)
+}
+
+/// `GIT_IMPLICIT_WORK_TREE`, which stock git exports as `0` to the commands it runs under
+/// `--bare`; unset means true. A value that is not a boolean is stock git's fatal error,
+/// reported only when the work tree would be the current directory.
+fn implicit_work_tree_env() -> Result<bool, String> {
+    match env::var("GIT_IMPLICIT_WORK_TREE") {
+        Ok(v) => arks_repo::parse_config_bool(Some(&v)).ok_or_else(|| {
+            format!("bad boolean environment value '{v}' for 'GIT_IMPLICIT_WORK_TREE'")
+        }),
+        Err(_) => Ok(true),
+    }
+}
+
+/// Environment stock git exports to every program it starts: `GIT_IMPLICIT_WORK_TREE=0`
+/// under `--bare` (git.c `handle_options`), and when the repository was found as a git
+/// directory by discovery, a bare repository or the inside of a `.git` directory
+/// (setup.c `setup_bare_git_dir`; measured with stock git 2.43.0, host, advisory, for a
+/// `!` alias and a hook). A hook or a `!` alias that runs git or arks with `GIT_DIR` then
+/// does not take its current directory as the work tree.
+pub fn apply_global_child_env(cmd: &mut std::process::Command) {
+    if CLI_BARE.load(std::sync::atomic::Ordering::Relaxed) || discovered_as_git_dir() {
+        cmd.env("GIT_IMPLICIT_WORK_TREE", "0");
+    }
+}
+
+/// No `--git-dir`/`GIT_DIR`, and discovery from the current directory found a git
+/// directory as itself. A work tree given as well (`--work-tree`, `GIT_WORK_TREE`) does
+/// not change that: `setup_bare_git_dir` exports the variable before it takes the work
+/// tree (measured: stock git 2.43.0, host, advisory).
+fn discovered_as_git_dir() -> bool {
+    effective_git_dir().is_none()
+        && cwd()
+            .ok()
+            .and_then(|c| arks_repo::discover(&c).ok())
+            .is_some_and(|d| d.kind == arks_repo::GitDirKind::Bare)
 }
 
 fn refuse_unknown_repo_extensions(repo: &Repository) -> CliResult<()> {
@@ -88,32 +238,28 @@ fn refuse_unknown_repo_extensions(repo: &Repository) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))
 }
 
+/// The work tree [`open_repo`] resolved, or an error for a repository without one. A
+/// work tree whose directory is missing (a `core.worktree` naming one) is stock git's
+/// `setup_work_tree` failure: `fatal: this operation must be run in a work tree`.
 pub fn work_tree(repo: &Repository) -> CliResult<PathBuf> {
-    if let Some(wt) = effective_work_tree() {
-        let abs = if wt.is_absolute() {
-            wt
-        } else {
-            cwd()?.join(wt)
-        };
-        return Ok(abs);
-    }
     if let Some(wt) = repo.work_tree() {
+        if !wt.is_dir() {
+            return Err(CliError::fatal("this operation must be run in a work tree"));
+        }
         return Ok(wt.to_path_buf());
     }
+    if repo.bare_and_worktree_conflict() {
+        return Err(CliError::fatal(
+            "unable to set up work tree using invalid config",
+        ));
+    }
     match repo.kind() {
-        arks_repo::GitDirKind::DotGitDir => {
-            let git_dir = repo.git_dir();
-            Ok(git_dir
-                .parent()
-                .ok_or_else(|| CliError::Msg("`.git` has no parent work tree".into()))?
-                .to_path_buf())
-        }
-        arks_repo::GitDirKind::Bare => Err(CliError::Msg(
-            "work tree commands require a non-bare repository".into(),
-        )),
-        arks_repo::        GitDirKind::DotGitFile => Err(CliError::Msg(
+        arks_repo::GitDirKind::DotGitFile if !repo.is_bare() => Err(CliError::Msg(
             "worktree path could not be resolved for .git file checkout (linked worktree or submodule)"
                 .into(),
+        )),
+        _ => Err(CliError::Msg(
+            "work tree commands require a non-bare repository".into(),
         )),
     }
 }
