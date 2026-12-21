@@ -1388,27 +1388,35 @@ impl CtimeCheck {
     pub(crate) const TRUSTED: Self = Self { trust: true };
 
     /// Read `core.trustctime` through the repository's config resolution
-    /// (system, global, local, worktree, `GIT_CONFIG_*`, `-c`), from one load. This
-    /// worktree's `config.worktree` counts only under `extensions.worktreeConfig`, as
-    /// git-config(1) says ("only searched when extensions.worktreeConfig is present"), and
-    /// the extension counts only from the repository's own `config` file, as git reads
-    /// extensions (`read_repository_format`): not from the global file, `-c` or
-    /// `GIT_CONFIG_*`. `ConfigSet::load` reads that file on looser terms, so its entries
-    /// are dropped here when the repository does not enable the extension.
+    /// (system, global, local, worktree, `GIT_CONFIG_*`, `-c`). This worktree's
+    /// `config.worktree` counts only under `extensions.worktreeConfig`, as git-config(1)
+    /// says ("only searched when extensions.worktreeConfig is present"), and the
+    /// extension counts only from the repository's own `config` file, as git reads
+    /// extensions (`read_repository_format`): not from the global file, `-c`,
+    /// `GIT_CONFIG_*` or an included file. `ConfigSet::load` reads `config.worktree` on
+    /// looser terms, so without the extension the repository scope is rebuilt from the
+    /// repository `config` alone; that also leaves out whatever `config.worktree`
+    /// includes, which carries the included file as its origin.
     pub(crate) fn load(repo: &Repository) -> CliResult<Self> {
         let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
         if repository_worktree_config(&cfg, repo.common_dir()) {
             return Self::from_config(&cfg);
         }
-        let worktree_file = canonical_or_same(&repo.git_dir().join("config.worktree"));
-        let mut without = arks_config::ConfigSet::default();
-        for e in cfg.entries() {
-            if e.origin
-                .as_deref()
-                .is_some_and(|o| canonical_or_same(o) == worktree_file)
-            {
-                continue;
-            }
+        let mut repo_scope = arks_config::ConfigSet::new();
+        let _ = repo_scope.add_file_with_git_dir(
+            &repo.common_dir().join("config"),
+            arks_config::ConfigScope::Local,
+            Some(repo.git_dir()),
+        );
+        let local = arks_config::ConfigScope::Local;
+        let mut without = arks_config::ConfigSet::new();
+        let entries = cfg
+            .entries()
+            .iter()
+            .filter(|e| e.scope < local)
+            .chain(repo_scope.entries())
+            .chain(cfg.entries().iter().filter(|e| e.scope > local));
+        for e in entries {
             without.push(e.key.clone(), e.value.clone(), e.scope);
         }
         Self::from_config(&without)
