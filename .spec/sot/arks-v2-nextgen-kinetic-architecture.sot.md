@@ -3,7 +3,7 @@ id: sot:root/arks-v2-nextgen-kinetic-architecture
 title: arks v2.0 Next-Generation Kinetic Architecture (Design SoT)
 status: active
 created: 2026-11-29T15:30:00Z
-updated: 2026-12-21T15:52:49Z
+updated: 2026-12-22T03:10:00Z
 tags: [sot, v2, kinetic, verified, clean-room, dual-plane, algebraic-conflicts, mvcc, journal, revset, vfs, stacked-pr, commit-fabric, multi-agent, zero-coercion, interop]
 verify: manual
 rel:
@@ -39,7 +39,7 @@ rel:
 
 # `arks v2.0` Next-Generation Kinetic Architecture
 
-Version **0.6.1** (SoT document revision — **not** a Cargo or product release tag).
+Version **0.6.2** (SoT document revision — **not** a Cargo or product release tag).
 
 **Honesty class: VERIFIED ON `v2.0` R&D BRANCH (`21/21` CLEAN-ROOM GATES `G40–G60` PASS); `main` FROZEN ON `v1.x` GA (NON-RELEASE R&D PENDING LEVEL A2 OWNER DECISION).** All 7 Kinetic pillars (`K-Store`, `K-Merge`, `K-Journal + Lease v2`, `K-Scale`, `K-Flow`, `K-Forge`, `K-Agent`), Zero-Coercion cross-mode interop (`G40–G54`), and exhaustive engine completeness & adversarial integrity verification (`G55–G60`, governed by [[sot:root/arks-v2-kinetic-completeness-and-integrity-verification]]) are verified in Docker clean-room (`arks-verify-m1:0.1.0` `git version 2.39.5` + cgroup-isolated `arks-stress:latest` `--memory=1g --cpus=2`; latest receipt `.spec/evidence/20261130210013-v200-g55-g60-kinetic-integrity/receipt.json`). Per owner directive, `v2.0` remains an ongoing R&D line (`Cargo.toml` frozen at `1.3.0`) and MUST NOT be promoted to `main`, tagged, or published until explicit Level A2 owner approval. Container runners lack `/dev/fuse` kernel mount capability (`dev_fuse_kernel_mount_available: false`); all 19 POSIX FUSE v7 opcodes, `VirtualTreeFs`, dynamic OS watchers, and `--features vfs` compilation are verified in clean-room while live kernel FUSE mounts remain host-privileged (`OD-3`).
 
@@ -269,7 +269,7 @@ To serve classic Git drop-in adopters, daily stacked-diff developers, and autono
    - **Tier 1 (Daily Flow & Stacks):** `sl`, `draft`, `next`, `prev`, `amend`, `absorb`, `split`, `fold`, `undo`, `redo`, `op`, `conflict` (`list|inspect|resolve`), `revset`, `stack`, `history`, `ui` remain first-class two-token commands in `arks --help`.
    - **Undeclared arguments (#983):** a Kinetic verb MUST reject an argument it does not declare with a usage error (exit 2, `unexpected argument`) before it changes anything. In particular `--dry-run` on a verb that has no preview (`lane apply`, `lane unapply`, `kinetic gc-journal`) MUST NOT run the action; `kinetic status` and `conflict list` reject unknown flags as the other verbs do.
    - **Tier 1 (Multi-Agent & Coordination):** `workspace` (canonical full noun; `ws` preserved as first-class shorthand alias), `sandbox`, `swarm`, and unified `lease`.
-   - **`view` (Design, [[adr:root/20261221071212]]):** `arks view create|run|list|discard`, `Personality::Arks` only, each with `--json`, joins this tier. Step (b) of that ADR ships `create --rev`, `list` and `discard`; `view run` is present from step (b) and MUST refuse with a message naming step (d) until step (d) ships. A view is not a workspace tier and `ws spawn` keeps its meaning. `arks kinetic view` forwards to it (item 1). `view create` enables Kinetic Mode as `workspace spawn` does; `view list` is a read-only inspection command under item 5 and creates nothing; with Kinetic Mode disabled, `view list` still lists existing views and `view discard` still removes one, as `workspace list` still lists workspace records. Verb counts in `AGENTS.md` and `docs/` change only in the ADR's final phase.
+   - **`view` (Design, [[adr:root/20261221071212]]):** `arks view create|run|list|discard`, and `arks view store freeze` from step (c) of that ADR, `Personality::Arks` only, each with `--json`, join this tier. Step (b) of that ADR ships `create --rev`, `list` and `discard`; `view run` is present from step (b) and MUST refuse with a message naming step (d) until step (d) ships. A view is not a workspace tier and `ws spawn` keeps its meaning. `arks kinetic view` forwards to it (item 1). `view create` enables Kinetic Mode as `workspace spawn` does; `view list` is a read-only inspection command under item 5 and creates nothing; with Kinetic Mode disabled, `view list` still lists existing views and `view discard` still removes one, as `workspace list` still lists workspace records. Verb counts in `AGENTS.md` and `docs/` change only in the ADR's final phase.
    - **Tier 2 (Umbrella-Primary in `--help`, Flat Aliases Preserved):** `enable`, `disable`, `status`, `gc-journal` (also exposed as `arks maintenance gc-journal`), `compose`, `converge`, `fabric` are taught canonically under `arks kinetic <cmd>` while keeping flat `arks compose` / `arks converge` / `arks fabric` working for backward compatibility.
 3. **Unified `arks lease` Surface:**
    - Unifies `v1.x` durable resource leases (`grant|inspect|expire`) and `v2.0` Scoped Intent Leases (`acquire|check|release|list`, `--path`, `--change`, `--ttl`, `--intent`, `--json`) under one `arks lease` noun (`arks kinetic lease` forwards transparently). `ARKS_PERSONALITY=git` preserves `v1.x` durable lease behavior unchanged.
