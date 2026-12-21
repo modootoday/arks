@@ -1340,12 +1340,20 @@ pub fn validate_share_cache_rel_path(raw: &str) -> Result<String, KineticError> 
     Ok(segments.join("/"))
 }
 
+/// Directory under `<common_dir>/arks/` that holds the `ws spawn --share-cache` stores.
+pub const SHARE_CACHE_DIR_NAME: &str = "cache";
+
+/// `<common_dir>/arks/cache/`: parent of every repository-keyed share-cache store.
+pub fn share_cache_store_parent(repo_common_dir: &Path) -> PathBuf {
+    repo_common_dir.join("arks").join(SHARE_CACHE_DIR_NAME)
+}
+
 /// Derive the repository-scoped shared cache root under `<common_dir>/arks/cache/<repo-key>/`.
 pub fn shared_cache_root_for_repo(repo_common_dir: &Path) -> Result<PathBuf, KineticError> {
     let canon_common = fs::canonicalize(repo_common_dir)?;
     let norm = normalize_git_path(&canon_common);
     let key = &sha256_hex(norm.as_bytes())[..16];
-    Ok(repo_common_dir.join("arks").join("cache").join(key))
+    Ok(share_cache_store_parent(repo_common_dir).join(key))
 }
 
 fn ensure_no_symlink_in_ancestors(root: &Path, rel_segments: &[&str]) -> Result<(), KineticError> {
@@ -1422,7 +1430,7 @@ pub fn bind_shared_cache(
     }
 
     let arks_dir = repo_common_dir.join("arks");
-    let cache_parent = arks_dir.join("cache");
+    let cache_parent = share_cache_store_parent(repo_common_dir);
     for ancestor in [&arks_dir, &cache_parent] {
         if let Ok(meta) = fs::symlink_metadata(ancestor)
             && meta.file_type().is_symlink()

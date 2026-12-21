@@ -401,7 +401,13 @@ pub fn disable_kinetic_marker(common_dir: &Path) -> Result<(), KineticError> {
 
 /// Completely remove the Kinetic sidecar directory (`.git/arks/kinetic`) and
 /// semantic intent leases (`.git/arks/leases/intent.json` + lockfile) if they exist.
+///
+/// Refuses while a view exists or may be in progress
+/// ([`crate::views::refuse_purge_while_views_exist`]): the lanes lock directory
+/// inside the sidecar holds the view locks, and from step (b) `arks view discard`
+/// owns everything under `arks/views/` (views ADR `20261221071212`, Decision 10 (4)).
 pub fn purge_kinetic_sidecar(common_dir: &Path) -> Result<(), KineticError> {
+    crate::views::refuse_purge_while_views_exist(common_dir)?;
     let root = kinetic_root(common_dir);
     if root.exists() {
         fs::remove_dir_all(&root)?;
@@ -478,6 +484,31 @@ mod tests {
         assert!(!intent_lock.exists());
         assert!(durable_lease.is_file());
         assert!(!is_kinetic_enabled(common));
+    }
+
+    #[test]
+    fn purge_refuses_while_a_view_record_exists_and_never_touches_views() {
+        let dir = TempDir::new().unwrap();
+        let common = dir.path();
+        ensure_kinetic_layout(common).unwrap();
+        let views = crate::views::views_root(common);
+        // Non-record directories alone do not block the purge, and survive it.
+        let blobs = views.join(".blobs");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::write(blobs.join("x"), b"x").unwrap();
+        purge_kinetic_sidecar(common).unwrap();
+        assert!(!kinetic_root(common).exists());
+        assert!(blobs.join("x").is_file());
+
+        ensure_kinetic_layout(common).unwrap();
+        let record = views.join("0190a1b2c3d4e5f60718293a4b5c");
+        fs::create_dir_all(&record).unwrap();
+        fs::write(record.join("view.json"), b"{}").unwrap();
+        let err = purge_kinetic_sidecar(common).unwrap_err().to_string();
+        assert!(err.contains("remove `") && err.contains("by hand"), "{err}");
+        assert!(err.contains("0190a1b2c3d4e5f60718293a4b5c"), "{err}");
+        assert!(kinetic_root(common).is_dir(), "refusal must not purge");
+        assert!(is_kinetic_enabled(common));
     }
 
     #[test]

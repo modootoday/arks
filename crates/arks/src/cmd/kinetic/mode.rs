@@ -14,7 +14,7 @@ use crate::factory::help_render;
 use crate::util::open_repo;
 use arks_kinetic::{
     KEEP_REF_PREFIX, KineticStore, disable_kinetic_marker, is_kinetic_enabled,
-    purge_kinetic_sidecar,
+    purge_kinetic_sidecar, refuse_purge_while_views_exist,
 };
 use arks_lease::IntentLeaseStore;
 use std::process::ExitCode;
@@ -222,6 +222,12 @@ fn cmd_disable(args: &[String]) -> CliResult<()> {
     let mut repo = open_repo()?;
     let common_dir = repo.common_dir().to_path_buf();
     let enabled = is_kinetic_enabled(&common_dir);
+
+    if purge {
+        // Before any change: `arks view discard` owns `arks/views/` and the view
+        // locks inside the sidecar (views ADR, Decision 10 (4)).
+        refuse_purge_while_views_exist(&common_dir).map_err(|e| CliError::Msg(e.to_string()))?;
+    }
 
     if !enabled && !purge {
         if json_out {

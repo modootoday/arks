@@ -15,10 +15,23 @@
 //! AGENT-007: worktree + submodule composition multiplies lock domains.
 //! M19 Cx-1: REF-007 (HEAD.lock), LOCK-001 (exclusive O_CREAT), TOCTOU-005
 //! (never poll-then-skip locks).
+//!
+//! Skipped trees: arks-owned state whose `*.lock` files are not Git locks.
+//! `arks/views/` (materialized views; owner: `arks view discard`, from step (b)) is skipped
+//! whole, and `view-*.lock` / `view-*.meta` in the lanes lock directory are
+//! never listed or cleared: they hold no pid, so `--force-stale` would delete
+//! a held view lock (views ADR `20261221071212`, Decision 10 (4)).
+//! `arks/cache/` (the `ws spawn --share-cache` store of shared `target`,
+//! `.cargo` and `node_modules` trees) is skipped whole: package `Cargo.lock`
+//! and `yarn.lock` files there are data, not locks.
 
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_index::index_lock_path;
+use arks_kinetic::{
+    is_view_id, is_view_lock_file_name, lane_locks_dir, share_cache_store_parent,
+    view_path_refusal_note, views_root,
+};
 use arks_refs::ref_lock_path;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -550,6 +563,7 @@ fn lock_clear(args: &[String]) -> CliResult<()> {
         if !pb.exists() {
             return Err(CliError::Msg(format!("lock not found: {}", pb.display())));
         }
+        refuse_arks_owned_lock(repo.common_dir(), &pb)?;
         vec![pb]
     } else {
         let mut roots = vec![repo.git_dir().to_path_buf()];
@@ -613,16 +627,95 @@ fn lock_clear(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-#[allow(clippy::only_used_in_recursion)]
+/// `true` for a directory under `root` that `arks lock` never walks.
+fn is_skipped_arks_dir(root: &Path, path: &Path) -> bool {
+    path == views_root(root) || path == share_cache_store_parent(root)
+}
+
+/// Refuses an explicit `lock clear <path>` that names an arks-owned lock the
+/// scan skips: anything under `arks/views/` or `arks/cache/`, or a view lock
+/// in the lanes lock directory. The path is judged both where its name sits
+/// (its parent resolved, the name kept, so a symlink named `view-*.lock` is
+/// judged by its name) and where it resolves to.
+fn refuse_arks_owned_lock(common_dir: &Path, path: &Path) -> CliResult<()> {
+    let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let common = canon(common_dir);
+    let named = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            canon(parent).join(name)
+        }
+        _ => canon(path),
+    };
+    let name = named.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let lane_locks = canon(&lane_locks_dir(&common));
+    if named.parent() == Some(lane_locks.as_path()) && is_view_lock_file_name(name) {
+        return Err(view_lock_refusal(path, name));
+    }
+    let target = canon(path);
+    let views = canon(&views_root(&common));
+    if let Some(under) = [&named, &target]
+        .into_iter()
+        .find_map(|p| p.strip_prefix(&views).ok())
+    {
+        // A path inside `arks/views/<id>/` names that view; remove the whole view.
+        let id = under
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .filter(|c| is_view_id(c));
+        let remove = id.map_or_else(|| path.to_path_buf(), |id| views.join(id));
+        return Err(CliError::Msg(format!(
+            "refusing to clear {}: it belongs to materialized views under `{}`; {}",
+            path.display(),
+            views.display(),
+            view_path_refusal_note(&remove, id)
+        )));
+    }
+    let cache = canon(&share_cache_store_parent(&common));
+    if named.starts_with(&cache) || target.starts_with(&cache) {
+        return Err(CliError::Msg(format!(
+            "refusing to clear {}: `{}` is the `ws spawn --share-cache` store, not a Git lock",
+            path.display(),
+            cache.display()
+        )));
+    }
+    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if target.parent() == Some(lane_locks.as_path()) && is_view_lock_file_name(name) {
+        return Err(view_lock_refusal(path, name));
+    }
+    Ok(())
+}
+
+/// The refusal for a `view-<id>.lock` / `.meta` in the lanes lock directory.
+fn view_lock_refusal(path: &Path, name: &str) -> CliError {
+    let id = name
+        .strip_prefix("view-")
+        .and_then(|n| n.strip_suffix(".lock").or_else(|| n.strip_suffix(".meta")));
+    CliError::Msg(format!(
+        "refusing to clear view lock {}: it holds no pid; {}",
+        path.display(),
+        view_path_refusal_note(path, id)
+    ))
+}
+
 fn collect_locks(root: &Path, dir: &Path, out: &mut Vec<LockReport>) -> CliResult<()> {
     if !dir.is_dir() {
         return Ok(());
     }
+    let in_lane_locks = dir == lane_locks_dir(root);
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let ft = entry.file_type()?;
         if ft.is_dir() {
+            if is_skipped_arks_dir(root, &path) {
+                continue;
+            }
             // Skip objects fan-out noise except well-known lock homes.
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -640,6 +733,9 @@ fn collect_locks(root: &Path, dir: &Path, out: &mut Vec<LockReport>) -> CliResul
         } else if ft.is_file() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
+            if in_lane_locks && is_view_lock_file_name(&name) {
+                continue;
+            }
             if name.ends_with(".lock") {
                 out.push(classify_lock(&path)?);
             }
