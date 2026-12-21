@@ -1501,7 +1501,14 @@ fn vfs_probe_dirs(dst_override: Option<&Path>) -> CliResult<(PathBuf, PathBuf)> 
 /// One-line summary of a reflink probe result for the text output.
 fn describe_reflink_probe(probe: &arks_vfs::ReflinkProbe) -> String {
     match probe {
-        arks_vfs::ReflinkProbe::Supported { method } => format!("supported: {method:?}"),
+        arks_vfs::ReflinkProbe::Supported { method } => {
+            // Same spelling as the JSON / serde form (`linux-ficlone`), not the Rust name.
+            let name = serde_json::to_value(method)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{method:?}"));
+            format!("supported: {name}")
+        }
         arks_vfs::ReflinkProbe::Unsupported { reason } => format!("unsupported: {reason}"),
         arks_vfs::ReflinkProbe::Indeterminate { reason } => format!("indeterminate: {reason}"),
     }
@@ -1866,4 +1873,39 @@ pub(super) fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
         REFLINK_UNSUPPORTED.store(true, Ordering::Relaxed);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::describe_reflink_probe;
+    use arks_vfs::{CowMethod, ReflinkProbe};
+
+    #[test]
+    fn reflink_probe_text_uses_the_serde_method_spelling() {
+        let cases = [
+            (CowMethod::LinuxFiclone, "supported: linux-ficlone"),
+            (CowMethod::MacosClonefile, "supported: macos-clonefile"),
+            (
+                CowMethod::WindowsRefsDuplicateExtents,
+                "supported: windows-refs-duplicate-extents",
+            ),
+            (CowMethod::StandardCopy, "supported: standard-copy"),
+        ];
+        let texts: Vec<String> = cases
+            .iter()
+            .map(|(method, _)| describe_reflink_probe(&ReflinkProbe::Supported { method: *method }))
+            .collect();
+        for ((method, expected), text) in cases.iter().zip(&texts) {
+            eprintln!("{method:?} -> {text}");
+            assert_eq!(text, expected);
+        }
+        assert_eq!(
+            describe_reflink_probe(&ReflinkProbe::Unsupported { reason: "r".into() }),
+            "unsupported: r"
+        );
+        assert_eq!(
+            describe_reflink_probe(&ReflinkProbe::Indeterminate { reason: "r".into() }),
+            "indeterminate: r"
+        );
+    }
 }
