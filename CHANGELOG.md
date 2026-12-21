@@ -20,6 +20,12 @@ Changes slated for future `2.x` maintenance releases will be recorded here.
   - `ws spawn --cow`, sandbox materialization, and submodule workspaces no longer stop attempting reflink clones for the rest of the process after one plain copy; the fallback is remembered per (source device, destination device) pair and only after the OS refused a real clone for a reason that describes the volume or the pair, so a same-file early return or a per-file refusal no longer disables cloning (issue `#1150`).
   - New `arks_vfs::clone_file_cow_recorded` with `ReflinkFallbackRecord` and `reflink_device_pair`; `clone_file_cow` is unchanged.
   - Known limit: the record lives for the process, and a device identity can be reused after a volume is remounted, so a long-lived process (daemon, MCP server) can keep copying on a pair that became clonable until it restarts.
+- **Work tree of a git directory reached through `GIT_DIR` (`crates/arks-repo/`, `crates/arks/`, `crates/arks-kinetic/`):**
+  - With `GIT_DIR` or `--git-dir`, the work tree is now `GIT_WORK_TREE` or `--work-tree`, else `core.worktree` (absolute or relative to the git directory), else the current directory, unless `core.bare` is true, as git(1) and git-config(1) describe. A git directory not named `.git` was treated as bare and every work-tree command failed, including arks commands in a hook that stock `git commit` starts (issue `#1160`).
+  - `core.bare` is read when bareness is decided: a repository is bare when `core.bare` is not `false` and it has no work tree. `rev-parse --is-bare-repository` and the index sync of Kinetic operations use that.
+  - `core.worktree` is honoured for a discovered `.git` directory or `.git` file too, and `core.bare = true` leaves a discovered `.git` directory without a work tree. For a linked worktree, `core.worktree` and `core.bare` in the shared config are ignored and `config.worktree` (under `extensions.worktreeConfig`) is read, as stock git does.
+  - `rev-parse --show-toplevel`, `--is-inside-work-tree`, `--show-prefix` and `--show-cdup` use the same work tree; outside it `--show-cdup` prints the work tree's path, and nothing when there is none. On Windows these paths drop the `\\?\` prefix and use forward slashes, as Git for Windows prints them.
+  - `--bare` with a git directory leaves it without an implicit work tree, and `core.bare = true` with `core.worktree` prints `warning: core.bare and core.worktree do not make sense` and stays bare, as stock git does.
 
 ## [2.2.5] - 2026-12-18
 
