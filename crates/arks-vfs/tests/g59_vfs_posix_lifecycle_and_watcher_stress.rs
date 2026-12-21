@@ -1934,7 +1934,19 @@ fn g59_fuse_stream_session_loop_and_dev_fuse_fail_closed() {
     let host_caps: PlatformVfsCapabilities = probe_host_vfs();
     assert_eq!(caps.os, std::env::consts::OS);
     assert_eq!(host_caps.os, std::env::consts::OS);
-    assert_eq!(caps, host_caps);
+    // `cow_reflink_supported` is the only field that comes from a live operation: each
+    // call clones a temporary file in the current directory, and a transient failure
+    // (for example a full disk) makes that one probe indeterminate and report `false`.
+    // `probe_host_vfs` is the same function, so the field can only differ by such noise;
+    // take it from one side so the equality stays exact for every other field and cannot
+    // fail on a transient probe. `reflink_probe.rs` tests the field itself.
+    assert_eq!(
+        PlatformVfsCapabilities {
+            cow_reflink_supported: host_caps.cow_reflink_supported,
+            ..caps.clone()
+        },
+        host_caps
+    );
     assert!(!host_caps.primary_backend.is_empty());
     assert!(!host_caps.host_mount_status.is_empty());
     assert!(!host_caps.fs_watcher_backend.is_empty());
