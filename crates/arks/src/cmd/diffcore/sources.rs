@@ -55,8 +55,10 @@ pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata, ctime: CtimeCheck)
             && e.uid == meta.uid()
             && e.gid == meta.gid()
     }
+    // Not compared on Windows, where git records the creation time as ctime.
     #[cfg(not(unix))]
     {
+        let _ = ctime;
         true
     }
 }
