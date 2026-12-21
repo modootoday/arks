@@ -1441,7 +1441,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn resolve_lexical_abs(p: &Path) -> PathBuf {
+pub fn resolve_lexical_abs(p: &Path) -> PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {

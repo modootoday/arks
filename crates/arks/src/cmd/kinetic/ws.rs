@@ -42,7 +42,8 @@ Subcommands:
   scan      <id> [--dirty <dir1,dir2>] [--json]
   mount     <id> <mountpoint> [--backend auto|fuse|nfs] [--probe-only] [--json]
   unmount   <mountpoint> [--json]              (alias: umount)
-  vfs-probe [--json]
+  vfs-probe [--path <dir>] [--json]
+            (clones a transient probe file; see `arks ws vfs-probe -h`)
 
 Configuration:
   `workspace.root` / `arks.workspace.root` (Git config) or `[workspace] root` (`.arks/policy.toml`)
@@ -129,8 +130,21 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
         "vfs-probe" => {
             if wants_help_flag(rest) {
                 println!(
-                    "Usage: arks workspace vfs-probe [--json]\n\n\
-                     Report honest host OS CoW, VFS mount, and native FS-watcher capabilities."
+                    "Usage: arks workspace vfs-probe [--path <dir>] [--json]\n\n\
+                     Report honest host OS CoW, VFS mount, and native FS-watcher capabilities.\n\
+                     `cow_reflink_supported` comes from a real clone of a temporary file from the\n\
+                     current worktree (or the current directory outside a repository) into the\n\
+                     directory `ws spawn --cow` uses by default, or into `--path <dir>`; a missing\n\
+                     directory is probed at its nearest existing ancestor.\n\n\
+                     The probe changes no tracked content, index, ref, or object. Its two temporary\n\
+                     files (one per directory) are unnamed on Linux, so nothing appears there; where\n\
+                     the filesystem lacks O_TMPFILE they are named instead and removed afterwards,\n\
+                     and can be left behind if the process is killed mid-probe. On Windows they are\n\
+                     named and deleted by the OS when closed, even if the process is killed. On\n\
+                     macOS they are named, removed afterwards, and can be left behind if the process\n\
+                     is killed mid-probe.\n\
+                     When the probe cannot run, the field is false and a `warning:` line on stderr\n\
+                     gives the reason."
                 );
                 return Ok(());
             }
@@ -529,16 +543,6 @@ fn cmd_ws_spawn(args: &[String]) -> CliResult<()> {
             (rec, written)
         }
         WorkspaceTier::Vfs => {
-            #[cfg(feature = "vfs")]
-            let vfs_note = {
-                let caps = arks_vfs::probe_platform_vfs_capabilities();
-                let _ = caps;
-                true
-            };
-            #[cfg(not(feature = "vfs"))]
-            let vfs_note = false;
-            let _ = vfs_note;
-
             // Virtual lazy projection backed by InMemoryWorkspace overlay (zero upfront checkout!).
             let mem = InMemoryWorkspace::spawn(&repo, &ws_id, base_oid)
                 .map_err(|e| CliError::Msg(e.to_string()))?;
@@ -1466,9 +1470,101 @@ pub fn cmd_clone_with_profile(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+/// Nearest existing directory at or above `path` (made absolute against the current
+/// directory). Never creates anything.
+fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
+    let abs = colocated::resolve_lexical_abs(path);
+    abs.ancestors()
+        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_dir()))
+        .map(Path::to_path_buf)
+}
+
+/// Source and destination directories for the `vfs-probe` reflink probe: the current
+/// worktree (what `ws spawn --cow` clones from) and the parent directory `ws spawn --cow`
+/// uses by default when `--dir` is omitted (or `dst_override`), each falling back to the
+/// current directory.
+fn vfs_probe_dirs(dst_override: Option<&Path>) -> CliResult<(PathBuf, PathBuf)> {
+    let cwd = crate::util::cwd()?;
+    let repo = open_repo().ok();
+    let src = repo
+        .as_ref()
+        .and_then(|repo| work_tree(repo).ok())
+        .and_then(|p| nearest_existing_dir(&p))
+        .unwrap_or_else(|| cwd.clone());
+    let dst_target = match dst_override {
+        Some(dir) => Some(dir.to_path_buf()),
+        None => repo.as_ref().and_then(|repo| {
+            colocated::resolve_default_workspace_dir(repo, "vfs-probe")
+                .ok()
+                .and_then(|dir| dir.parent().map(Path::to_path_buf))
+        }),
+    };
+    let dst = dst_target
+        .and_then(|p| nearest_existing_dir(&p))
+        .unwrap_or(cwd);
+    Ok((src, dst))
+}
+
+/// One-line summary of a reflink probe result for the text output.
+fn describe_reflink_probe(probe: &arks_vfs::ReflinkProbe) -> String {
+    match probe {
+        arks_vfs::ReflinkProbe::Supported { method } => {
+            // Same spelling as the JSON / serde form (`linux-ficlone`), not the Rust name.
+            let name = serde_json::to_value(method)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("{method:?}"));
+            format!("supported: {name}")
+        }
+        arks_vfs::ReflinkProbe::Unsupported { reason } => format!("unsupported: {reason}"),
+        arks_vfs::ReflinkProbe::Indeterminate { reason } => format!("indeterminate: {reason}"),
+    }
+}
+
 fn cmd_ws_vfs_probe(args: &[String]) -> CliResult<()> {
-    let json_out = args.iter().any(|a| a == "--json");
-    let mut caps = arks_vfs::probe_platform_vfs_capabilities();
+    let mut json_out = false;
+    let mut dst_override: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            "--path" => {
+                let dir = args.get(i + 1).filter(|v| !v.is_empty()).ok_or_else(|| {
+                    CliError::Usage("option `--path` requires a directory path".into())
+                })?;
+                dst_override = Some(PathBuf::from(dir));
+                i += 2;
+            }
+            other if other.starts_with("--path=") => {
+                let dir = other.trim_start_matches("--path=");
+                if dir.is_empty() {
+                    return Err(CliError::Usage(
+                        "option `--path` requires a directory path".into(),
+                    ));
+                }
+                dst_override = Some(PathBuf::from(dir));
+                i += 1;
+            }
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown argument `{other}` for `arks workspace vfs-probe`"
+                )));
+            }
+        }
+    }
+    let (probe_src, probe_dst) = vfs_probe_dirs(dst_override.as_deref())?;
+    let reflink = arks_vfs::probe_reflink(&probe_src, &probe_dst);
+    if let arks_vfs::ReflinkProbe::Indeterminate { reason } = &reflink {
+        eprintln!(
+            "warning: reflink probe indeterminate ({} -> {}): {reason}; reporting cow_reflink_supported as false",
+            probe_src.display(),
+            probe_dst.display()
+        );
+    }
+    let mut caps = arks_vfs::probe_platform_vfs_capabilities_with_reflink(&reflink);
     if !cfg!(feature = "vfs") {
         // Cargo workspace feature unification can activate `arks-vfs/vfs` when testing
         // the entire workspace even though the `arks` binary itself omits `--features vfs`.
@@ -1487,7 +1583,13 @@ fn cmd_ws_vfs_probe(args: &[String]) -> CliResult<()> {
         println!("OS: {}", caps.os);
         println!("Primary VFS backend: {}", caps.primary_backend);
         println!("Host mount status: {}", caps.host_mount_status);
-        println!("CoW reflink supported: {}", caps.cow_reflink_supported);
+        println!(
+            "CoW reflink supported: {} ({}; probed {} -> {})",
+            caps.cow_reflink_supported,
+            describe_reflink_probe(&reflink),
+            probe_src.display(),
+            probe_dst.display()
+        );
         println!("FS watcher backend: {}", caps.fs_watcher_backend);
         println!("vfs feature enabled: {}", caps.vfs_feature_enabled);
         println!(
@@ -1778,4 +1880,39 @@ pub(super) fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
         REFLINK_UNSUPPORTED.store(true, Ordering::Relaxed);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::describe_reflink_probe;
+    use arks_vfs::{CowMethod, ReflinkProbe};
+
+    #[test]
+    fn reflink_probe_text_uses_the_serde_method_spelling() {
+        let cases = [
+            (CowMethod::LinuxFiclone, "supported: linux-ficlone"),
+            (CowMethod::MacosClonefile, "supported: macos-clonefile"),
+            (
+                CowMethod::WindowsRefsDuplicateExtents,
+                "supported: windows-refs-duplicate-extents",
+            ),
+            (CowMethod::StandardCopy, "supported: standard-copy"),
+        ];
+        let texts: Vec<String> = cases
+            .iter()
+            .map(|(method, _)| describe_reflink_probe(&ReflinkProbe::Supported { method: *method }))
+            .collect();
+        for ((method, expected), text) in cases.iter().zip(&texts) {
+            eprintln!("{method:?} -> {text}");
+            assert_eq!(text, expected);
+        }
+        assert_eq!(
+            describe_reflink_probe(&ReflinkProbe::Unsupported { reason: "r".into() }),
+            "unsupported: r"
+        );
+        assert_eq!(
+            describe_reflink_probe(&ReflinkProbe::Indeterminate { reason: "r".into() }),
+            "indeterminate: r"
+        );
+    }
 }
