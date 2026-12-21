@@ -1362,26 +1362,56 @@ pub(crate) struct CtimeCheck {
     trust: bool,
 }
 
+/// `extensions.worktreeConfig` as the repository's own `$GIT_COMMON_DIR/config` sets it,
+/// ignoring the same key from other scopes and from included files.
+fn repository_worktree_config(cfg: &arks_config::ConfigSet, common_dir: &std::path::Path) -> bool {
+    let repo_config = canonical_or_same(&common_dir.join("config"));
+    let mut own = arks_config::ConfigSet::default();
+    for e in cfg.entries() {
+        if e.scope == arks_config::ConfigScope::Local
+            && e.origin
+                .as_deref()
+                .is_some_and(|o| canonical_or_same(o) == repo_config)
+        {
+            own.push(e.key.clone(), e.value.clone(), e.scope);
+        }
+    }
+    own.get_bool("extensions.worktreeconfig").unwrap_or(false)
+}
+
+fn canonical_or_same(p: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 impl CtimeCheck {
     /// The default: ctime differences count.
     pub(crate) const TRUSTED: Self = Self { trust: true };
 
     /// Read `core.trustctime` through the repository's config resolution
-    /// (system, global, local, worktree, `GIT_CONFIG_*`, `-c`). This worktree's
-    /// `config.worktree` counts only under `extensions.worktreeConfig`, as git-config(1)
-    /// says ("only searched when extensions.worktreeConfig is present"): without it the
-    /// load goes through the common directory, where `ConfigSet::load` reads no
-    /// `config.worktree`; with it, through this worktree's git directory.
+    /// (system, global, local, worktree, `GIT_CONFIG_*`, `-c`), from one load. This
+    /// worktree's `config.worktree` counts only under `extensions.worktreeConfig`, as
+    /// git-config(1) says ("only searched when extensions.worktreeConfig is present"), and
+    /// the extension counts only from the repository's own `config` file, as git reads
+    /// extensions (`read_repository_format`): not from the global file, `-c` or
+    /// `GIT_CONFIG_*`. `ConfigSet::load` reads that file on looser terms, so its entries
+    /// are dropped here when the repository does not enable the extension.
     pub(crate) fn load(repo: &Repository) -> CliResult<Self> {
-        let common = arks_config::ConfigSet::load(Some(repo.common_dir()));
-        if repo.git_dir() == repo.common_dir()
-            || !common
-                .get_bool("extensions.worktreeconfig")
-                .unwrap_or(false)
-        {
-            return Self::from_config(&common);
+        let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
+        if repository_worktree_config(&cfg, repo.common_dir()) {
+            return Self::from_config(&cfg);
         }
-        Self::from_config(&arks_config::ConfigSet::load(Some(repo.git_dir())))
+        let worktree_file = canonical_or_same(&repo.git_dir().join("config.worktree"));
+        let mut without = arks_config::ConfigSet::default();
+        for e in cfg.entries() {
+            if e.origin
+                .as_deref()
+                .is_some_and(|o| canonical_or_same(o) == worktree_file)
+            {
+                continue;
+            }
+            without.push(e.key.clone(), e.value.clone(), e.scope);
+        }
+        Self::from_config(&without)
     }
 
     /// A value git does not accept as a boolean is fatal, as in git
