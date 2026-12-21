@@ -1367,8 +1367,20 @@ impl CtimeCheck {
     pub(crate) const TRUSTED: Self = Self { trust: true };
 
     /// Read `core.trustctime` through the repository's config resolution
-    /// (system, global, local, worktree, `GIT_CONFIG_*`, `-c`).
+    /// (system, global, local, worktree, `GIT_CONFIG_*`, `-c`). This worktree's
+    /// `config.worktree` counts only under `extensions.worktreeConfig`, as git-config(1)
+    /// says ("only searched when extensions.worktreeConfig is present"): without it the
+    /// load goes through the common directory, where `ConfigSet::load` reads no
+    /// `config.worktree`; with it, through this worktree's git directory.
     pub(crate) fn load(repo: &Repository) -> CliResult<Self> {
+        let common = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        if repo.git_dir() == repo.common_dir()
+            || !common
+                .get_bool("extensions.worktreeconfig")
+                .unwrap_or(false)
+        {
+            return Self::from_config(&common);
+        }
         Self::from_config(&arks_config::ConfigSet::load(Some(repo.git_dir())))
     }
 

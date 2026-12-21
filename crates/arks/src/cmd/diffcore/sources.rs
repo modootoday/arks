@@ -104,16 +104,17 @@ impl DiffWorktreeCtx {
         work: &Path,
         cli_ignore_submodules: Option<IgnoreSubmodules>,
     ) -> CliResult<Self> {
-        // One load, from the git directory: the common config and, in a linked worktree
-        // or under `extensions.worktreeConfig`, this worktree's `config.worktree`, as git
-        // reads them. Loading from the common directory read the main worktree's
-        // `config.worktree` in a linked worktree.
-        let repo_cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
+        // The end-of-line, file mode, symlink and submodule settings are read from the
+        // common directory, as before #1161; which `config.worktree` files a linked
+        // worktree should see is a separate issue (`ConfigSet::load` reads one without
+        // `extensions.worktreeConfig`). `core.trustctime` is read as `CtimeCheck::load`
+        // reads it everywhere (this worktree's `config.worktree` only under the extension).
+        let repo_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
         let eol_cfg = crate::cmd::attr::EolConfig::from_config(&repo_cfg);
         let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
         let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
         let index_mtime = crate::cmd::shared::index_file_mtime(repo);
-        let ctime = CtimeCheck::from_config(&repo_cfg)?;
+        let ctime = CtimeCheck::load(repo)?;
         let sub_ignore = SubmoduleIgnoreConfig::load(work, &repo_cfg);
         Ok(Self {
             eol_cfg,
