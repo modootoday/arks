@@ -24,7 +24,7 @@ use arks_kinetic::{
 };
 use arks_object::Signature;
 use arks_oid::Oid;
-use arks_repo::{GitDirKind, Repository};
+use arks_repo::Repository;
 use serde_json::{Map, Value};
 use std::fmt::Display;
 use std::fs;
@@ -121,11 +121,6 @@ pub fn open_repo_at(repo_path: &Path) -> Result<Repository, ToolError> {
 pub(crate) fn repo_work_tree(repo: &Repository) -> Result<PathBuf, ToolError> {
     if let Some(wt) = repo.work_tree() {
         return Ok(wt.to_path_buf());
-    }
-    if repo.kind() == GitDirKind::DotGitDir
-        && let Some(parent) = repo.git_dir().parent()
-    {
-        return Ok(parent.to_path_buf());
     }
     Err(ToolError::Exec(
         "operation requires a non-bare repository working tree".into(),

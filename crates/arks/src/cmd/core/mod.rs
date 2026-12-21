@@ -547,17 +547,26 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
     let mut pending: Vec<String> = Vec::new();
     let repo = open_repo()?;
     let cwd = crate::util::cwd()?;
-    let work = repo.work_tree().map(Path::to_path_buf).or_else(|| {
-        (repo.kind() == arks_repo::GitDirKind::DotGitDir)
-            .then(|| repo.git_dir().parent().map(Path::to_path_buf))
-            .flatten()
-    });
+    // The work tree `open_repo` resolved (GIT_WORK_TREE / --work-tree, core.worktree,
+    // the current directory for an explicit GIT_DIR, or discovery), never a guess here.
+    let work = repo.work_tree().map(Path::to_path_buf);
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    // A work-tree path as stock git prints it: on Windows without the `\\?\` prefix
+    // and with forward slashes (Git for Windows prints `C:/...`).
+    let shown = |p: &Path| -> String {
+        let s = canon(p).display().to_string();
+        if cfg!(windows) {
+            crate::cmd::shared::normalize_windows_symlink_target(&s)
+        } else {
+            s
+        }
+    };
     let inside_work = work.as_ref().is_some_and(|w| {
         canon(&cwd).starts_with(canon(w)) && !canon(&cwd).starts_with(canon(repo.git_dir()))
     });
     let prefix = work
         .as_ref()
+        .filter(|_| inside_work)
         .and_then(|w| {
             canon(&cwd)
                 .strip_prefix(canon(w))
@@ -588,7 +597,7 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
                 verify = true;
             }
             "--show-toplevel" => match &work {
-                Some(w) => println!("{}", canon(w).display()),
+                Some(w) => println!("{}", shown(w)),
                 None => {
                     return Err(CliError::fatal("this operation must be run in a work tree"));
                 }
@@ -604,16 +613,20 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
                     println!("{p}/");
                 }
             }
-            "--show-cdup" => {
-                println!("{}", "../".repeat(prefix.components().count()));
-            }
+            // Outside the work tree stock git prints the work tree's path, or nothing
+            // when there is none (git-rev-parse(1); measured: stock git 2.43.0).
+            "--show-cdup" => match &work {
+                Some(_) if inside_work => {
+                    println!("{}", "../".repeat(prefix.components().count()))
+                }
+                Some(w) => println!("{}", shown(w)),
+                None => {}
+            },
             "--is-inside-work-tree" => println!("{inside_work}"),
             "--is-inside-git-dir" => {
                 println!("{}", canon(&cwd).starts_with(canon(repo.git_dir())))
             }
-            "--is-bare-repository" => {
-                println!("{}", repo.kind() == arks_repo::GitDirKind::Bare)
-            }
+            "--is-bare-repository" => println!("{}", repo.is_bare()),
             // Object names of every ref under refs/ (or one namespace), by name.
             "--all" | "--branches" | "--tags" | "--remotes" => {
                 let prefix = match a.as_str() {
