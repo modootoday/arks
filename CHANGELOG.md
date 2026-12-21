@@ -22,6 +22,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - `ws spawn --cow`, sandbox materialization, and submodule workspaces no longer stop attempting reflink clones for the rest of the process after one plain copy; the fallback is remembered per (source device, destination device) pair and only after the OS refused a real clone for a reason that describes the volume or the pair, so a same-file early return or a per-file refusal no longer disables cloning (issue `#1150`).
   - New `arks_vfs::clone_file_cow_recorded` with `ReflinkFallbackRecord` and `reflink_device_pair`; `clone_file_cow` is unchanged.
   - Known limit: the record lives for the process, and a device identity can be reused after a volume is remounted, so a long-lived process (daemon, MCP server) can keep copying on a pair that became clonable until it restarts.
+- **`arks lock` skips arks-owned state (`crates/arks/`, `crates/arks-kinetic/`):**
+  - `arks lock inspect` and `arks lock clear --stale` no longer walk `.git/arks/views/` (materialized views) or the `ws spawn --share-cache` store `.git/arks/cache/`, and never list or clear `view-*.lock` / `view-*.meta` in the lanes lock directory. Before, `lock clear --stale --force-stale` deleted a held view lock, which holds no pid, so a second process could take it, and deleted package `Cargo.lock` / `yarn.lock` files in the share-cache store.
+  - `arks lock clear <path>` refuses a path under those directories or a view lock file.
+  - `arks kinetic disable --purge` refuses while `.git/arks/views/` holds a view record and names `arks view discard`; with no view record it behaves as before (issue `#1163`).
+  - New `arks_kinetic::views` layout names and helpers (`views_root`, `is_view_id`, `list_view_record_dirs`, `refuse_purge_while_views_exist`, ...), `lane_locks_dir` and `share_cache_store_parent`; `purge_kinetic_sidecar` performs the same refusal.
 
 ## [2.2.5] - 2026-12-18
 
