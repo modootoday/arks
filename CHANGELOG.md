@@ -42,6 +42,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - A relative `core.worktree` is resolved as stock git resolves it, from the git directory's real location (a `GIT_DIR` reached through a symlink resolves `..` against its target), and a missing directory is fatal (`fatal: cannot chdir to '<value>'`, status 128). Any other work tree may lack its last component only (`fatal: Invalid path '<prefix>'`).
   - An invalid boolean in `core.bare` or in `GIT_IMPLICIT_WORK_TREE` is fatal with stock git's message, and `core.bare` accepts the integer spellings stock git accepts (`2`, `-1`, `1k`).
   - A `GIT_DIR` or `--git-dir` that names a `.git` file is followed to the git directory it names; an unreadable one is `fatal: invalid gitfile format`.
+  - Under `--bare`, hooks and `!` aliases are started with `GIT_IMPLICIT_WORK_TREE=0`, as stock git exports it, so a git or arks command they run with `GIT_DIR` does not take its current directory as the work tree.
   - `rev-parse --show-toplevel`, `--is-inside-work-tree`, `--show-prefix` and `--show-cdup` use the same work tree; outside it `--show-cdup` prints the work tree's path, and nothing when there is none. On Windows these paths drop the `\\?\` prefix and use forward slashes, as Git for Windows prints them.
   - `--bare` with a git directory leaves it without an implicit work tree, and `core.bare = true` with `core.worktree` prints `warning: core.bare and core.worktree do not make sense` and stays bare, as stock git does.
 
