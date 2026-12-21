@@ -113,6 +113,16 @@ fn implicit_work_tree_env() -> Result<bool, String> {
     }
 }
 
+/// Environment stock git exports to every program it starts under the global options:
+/// `--bare` sets `GIT_IMPLICIT_WORK_TREE=0` (git.c `handle_options`), so a hook or a `!`
+/// alias that runs git or arks with `GIT_DIR` does not take its current directory as the
+/// work tree.
+pub fn apply_global_child_env(cmd: &mut std::process::Command) {
+    if CLI_BARE.load(std::sync::atomic::Ordering::Relaxed) {
+        cmd.env("GIT_IMPLICIT_WORK_TREE", "0");
+    }
+}
+
 fn refuse_unknown_repo_extensions(repo: &Repository) -> CliResult<()> {
     repo.validate_extensions()
         .map_err(|e| CliError::Msg(e.to_string()))

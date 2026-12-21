@@ -977,3 +977,24 @@ fn pre_commit_hook_under_stock_git() {
         );
     }
 }
+
+/// Under `--bare` stock git exports `GIT_IMPLICIT_WORK_TREE=0` to the programs it starts
+/// (git.c `handle_options`); a `!` alias sees it.
+#[cfg(unix)]
+#[test]
+fn bare_option_exports_implicit_work_tree_to_children() {
+    let l = Layout::new();
+    let b = l.git_dir("eb", Some(true));
+    let alias = "alias.e=!echo IMPLICIT=${GIT_IMPLICIT_WORK_TREE-unset}";
+    let got = arks(&b, &["--bare", "-c", alias, "e"]);
+    assert_eq!(got, "IMPLICIT=0\n");
+    let got = arks(&b, &["-c", alias, "e"]);
+    assert_eq!(got, "IMPLICIT=unset\n");
+    if stock_git_available() {
+        let out = stock_git_cmd(&b)
+            .args(["--bare", "-c", alias, "e"])
+            .output()
+            .unwrap();
+        assert_eq!(ok(out, "git --bare alias"), "IMPLICIT=0\n");
+    }
+}
