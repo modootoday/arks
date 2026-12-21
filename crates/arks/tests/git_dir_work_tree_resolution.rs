@@ -13,6 +13,12 @@
 //! matrix with stock git and compares it case by case, and `pre_commit_hook_under_stock_git`
 //! runs arks inside a pre-commit hook that stock `git commit` starts (`GIT_DIR` set,
 //! `GIT_WORK_TREE` unset). Both skip when git is not installed.
+//!
+//! The rows beyond the documents follow stock git 2.43.0 (host, advisory): a relative
+//! `core.worktree` resolved physically and fatal when missing, `extensions.worktreeConfig`
+//! applying the shared `core.bare` to a linked worktree, a submodule's git directory under
+//! `modules/<name>`, `GIT_IMPLICIT_WORK_TREE`, an invalid `core.bare`, and `GIT_DIR` naming
+//! a `.git` file.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -189,14 +195,24 @@ const QUERIES: &[&[&str]] = &[
     &["status", "--porcelain"],
 ];
 
-/// (stdout, success) of one query, with paths redacted.
-fn run(make: fn(&Path) -> Command, case: &Case, query: &[&str], root: &Path) -> (String, bool) {
+/// One query's result with paths redacted: stdout, exit code and stderr.
+struct Ran {
+    stdout: String,
+    code: Option<i32>,
+    stderr: String,
+}
+
+fn run(make: fn(&Path) -> Command, case: &Case, query: &[&str], root: &Path) -> Ran {
     let mut cmd = make(&case.cwd);
     for (k, v) in &case.env {
         cmd.env(k, v);
     }
     let out = cmd.args(&case.opts).args(query).output().unwrap();
-    (redact(&text(&out.stdout), root), out.status.success())
+    Ran {
+        stdout: redact(&text(&out.stdout), root),
+        code: out.status.code(),
+        stderr: redact(&text(&out.stderr), root),
+    }
 }
 
 /// The matrix, with the expected arks result of each query (`None` = must fail).
@@ -599,6 +615,231 @@ fn matrix(l: &Layout) -> Vec<(Case, [Option<String>; 6])> {
             Some(" D a.txt\n D d/b.txt\n".into()),
         ],
     ));
+
+    // GIT_IMPLICIT_WORK_TREE, which stock git exports as 0 under --bare.
+    rows.push((
+        Case {
+            name: "GIT_DIR + GIT_IMPLICIT_WORK_TREE=0",
+            cwd: l.p("v"),
+            env: vec![
+                ("GIT_DIR", gd.clone()),
+                ("GIT_IMPLICIT_WORK_TREE", "0".into()),
+            ],
+            opts: vec![],
+        },
+        [
+            None,
+            s("false"),
+            s("false"),
+            s(""),
+            Some(String::new()),
+            None,
+        ],
+    ));
+    rows.push((
+        Case {
+            name: "GIT_DIR + GIT_IMPLICIT_WORK_TREE=maybe",
+            cwd: l.p("v"),
+            env: vec![
+                ("GIT_DIR", gd.clone()),
+                ("GIT_IMPLICIT_WORK_TREE", "maybe".into()),
+            ],
+            opts: vec![],
+        },
+        [None, None, None, None, None, None],
+    ));
+
+    // A relative core.worktree naming a missing directory, and an invalid core.bare.
+    let m = l.git_dir("m", Some(false));
+    l.set_core(&m, "worktree", "../missing");
+    rows.push((
+        Case {
+            name: "relative core.worktree naming a missing directory",
+            cwd: l.p("m"),
+            env: vec![("GIT_DIR", m.display().to_string())],
+            opts: vec![],
+        },
+        [None, None, None, None, None, None],
+    ));
+    let i = l.git_dir("i", None);
+    l.set_core(&i, "bare", "maybe");
+    rows.push((
+        Case {
+            name: "core.bare = maybe",
+            cwd: l.p("i"),
+            env: vec![("GIT_DIR", i.display().to_string())],
+            opts: vec![],
+        },
+        [None, None, None, None, None, None],
+    ));
+
+    // GIT_DIR naming a `.git` file: it is followed.
+    rows.push((
+        Case {
+            name: "GIT_DIR names a .git file",
+            cwd: l.p("f/d"),
+            env: vec![("GIT_DIR", l.p("f/.git").display().to_string())],
+            opts: vec![],
+        },
+        [
+            s(&t("f")),
+            s("false"),
+            s("true"),
+            s("d/"),
+            s("../"),
+            Some(String::new()),
+        ],
+    ));
+
+    // A submodule's git directory under the superproject's `modules/<name>`, laid out as
+    // `git submodule` lays it out: a relative core.worktree and a relative `.git` file.
+    let sup = l.p("sup");
+    arks(&l.root, &["clone", "-q", "src", "sup"]);
+    let modules = sup.join(".git/modules");
+    fs::create_dir_all(&modules).unwrap();
+    arks(&modules, &["clone", "-q", "--bare", "../../../src", "sub"]);
+    let sub_gd = modules.join("sub");
+    let cfg = fs::read_to_string(sub_gd.join("config")).unwrap();
+    fs::write(
+        sub_gd.join("config"),
+        cfg.replace("bare = true", "bare = false\n\tworktree = ../../../sub"),
+    )
+    .unwrap();
+    fs::create_dir_all(sup.join("sub/d")).unwrap();
+    fs::write(sup.join("sub/.git"), "gitdir: ../.git/modules/sub\n").unwrap();
+    fs::write(sup.join("sub/a.txt"), "a\n").unwrap();
+    fs::write(sup.join("sub/d/b.txt"), "b\n").unwrap();
+    ok(
+        arks_cmd(&sup.join("sub"))
+            .args(["read-tree", "HEAD"])
+            .output()
+            .unwrap(),
+        "read-tree in sub",
+    );
+    rows.push((
+        Case {
+            name: "submodule, inside it",
+            cwd: sup.join("sub/d"),
+            env: vec![],
+            opts: vec![],
+        },
+        [
+            s(&t("sup/sub")),
+            s("false"),
+            s("true"),
+            s("d/"),
+            s("../"),
+            Some(String::new()),
+        ],
+    ));
+    rows.push((
+        Case {
+            name: "submodule, cwd is modules/sub",
+            cwd: sub_gd.clone(),
+            env: vec![],
+            opts: vec![],
+        },
+        [
+            s(&t("sup/sub")),
+            s("false"),
+            s("false"),
+            s(""),
+            s(&t("sup/sub")),
+            Some(String::new()),
+        ],
+    ));
+    rows.push((
+        Case {
+            name: "submodule, GIT_DIR=.git/modules/sub from the superproject",
+            cwd: sup.clone(),
+            env: vec![("GIT_DIR", ".git/modules/sub".into())],
+            opts: vec![],
+        },
+        [
+            s(&t("sup/sub")),
+            s("false"),
+            s("false"),
+            s(""),
+            s(&t("sup/sub")),
+            Some(String::new()),
+        ],
+    ));
+
+    // A linked worktree under extensions.worktreeConfig: the shared core.bare applies,
+    // and its own config.worktree overrides it.
+    arks(&l.root, &["clone", "-q", "src", "lm"]);
+    arks(&l.p("lm"), &["worktree", "add", "-q", "../lw1", "-b", "b1"]);
+    arks(&l.p("lm"), &["worktree", "add", "-q", "../lw2", "-b", "b2"]);
+    let lm_cfg = l.p("lm/.git/config");
+    let body = fs::read_to_string(&lm_cfg).unwrap();
+    let body = body
+        .replace("repositoryformatversion = 0", "repositoryformatversion = 1")
+        .replace("bare = false", "bare = true")
+        + "[extensions]\n\tworktreeConfig = true\n";
+    fs::write(&lm_cfg, body).unwrap();
+    fs::write(
+        l.p("lm/.git/worktrees/lw2/config.worktree"),
+        "[core]\n\tbare = false\n",
+    )
+    .unwrap();
+    rows.push((
+        Case {
+            name: "linked worktree, worktreeConfig, shared core.bare = true",
+            cwd: l.p("lw1"),
+            env: vec![],
+            opts: vec![],
+        },
+        [
+            None,
+            s("true"),
+            s("false"),
+            s(""),
+            Some(String::new()),
+            None,
+        ],
+    ));
+    rows.push((
+        Case {
+            name: "linked worktree, worktreeConfig, config.worktree core.bare = false",
+            cwd: l.p("lw2"),
+            env: vec![],
+            opts: vec![],
+        },
+        [
+            s(&t("lw2")),
+            s("false"),
+            s("true"),
+            s(""),
+            s(""),
+            Some(String::new()),
+        ],
+    ));
+
+    // A git directory reached through a symlink, with a relative core.worktree: `..` is
+    // taken from the symlink's target, as git's chdir and getcwd take it.
+    #[cfg(unix)]
+    {
+        let y = l.git_dir("y", Some(false));
+        l.set_core(&y, "worktree", "../y");
+        fs::create_dir_all(l.p("lnk")).unwrap();
+        std::os::unix::fs::symlink(&y, l.p("lnk/y.git")).unwrap();
+        rows.push((
+            Case {
+                name: "GIT_DIR through a symlink + relative core.worktree",
+                cwd: l.p("y/d"),
+                env: vec![("GIT_DIR", l.p("lnk/y.git").display().to_string())],
+                opts: vec![],
+            },
+            [
+                s(&t("y")),
+                s("false"),
+                s("true"),
+                s("d/"),
+                s("../"),
+                Some(String::new()),
+            ],
+        ));
+    }
     rows
 }
 
@@ -608,8 +849,9 @@ fn work_tree_resolution_fixed_expectations() {
     let mut failures = Vec::new();
     for (case, expected) in matrix(&l) {
         for (query, want) in QUERIES.iter().zip(expected.iter()) {
-            let (out, success) = run(arks_cmd, &case, query, &l.root);
-            let got = success.then_some(out.clone());
+            let r = run(arks_cmd, &case, query, &l.root);
+            let out = r.stdout;
+            let got = (r.code == Some(0)).then_some(out.clone());
             let matches = match (want, &got) {
                 (None, None) => true,
                 (Some(w), Some(g)) => w == g,
@@ -640,8 +882,21 @@ fn matches_stock_git_oracle() {
             let a = run(arks_cmd, &case, query, &l.root);
             let g = run(stock_git_cmd, &case, query, &l.root);
             compared += 1;
-            if a != g {
-                failures.push(format!("{}: {query:?}: git {g:?}, arks {a:?}", case.name));
+            // rev-parse: stdout, exit code and stderr. status: stdout and success only;
+            // its exit code and message for a repository without a work tree differ
+            // (arks: "error: work tree commands require a non-bare repository", 1; git:
+            // "fatal: this operation must be run in a work tree", 128), which predates
+            // #1160 and is tracked on its own.
+            let same = if query[0] == "rev-parse" {
+                (&a.stdout, a.code, &a.stderr) == (&g.stdout, g.code, &g.stderr)
+            } else {
+                (&a.stdout, a.code == Some(0)) == (&g.stdout, g.code == Some(0))
+            };
+            if !same {
+                failures.push(format!(
+                    "{}: {query:?}: git ({:?}, {:?}, {:?}), arks ({:?}, {:?}, {:?})",
+                    case.name, g.stdout, g.code, g.stderr, a.stdout, a.code, a.stderr
+                ));
             }
         }
     }
