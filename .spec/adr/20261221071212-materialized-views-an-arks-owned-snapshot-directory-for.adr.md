@@ -1,9 +1,9 @@
 ---
 id: adr:root/20261221071212
 title: "Materialized views: an arks-owned snapshot directory for running tools on a base plus a lane delta"
-status: draft
+status: active
 created: 2026-12-21T07:12:12Z
-updated: 2026-12-21T09:00:00Z
+updated: 2026-12-21T07:40:47Z
 tags: [adr, v2, kinetic, workspace, view, materialize, sandbox, confinement]
 rel:
   depends_on: [adr:root/20261208090000, adr:root/20261129153000, sot:root/arks-v2-frontier-scale-vfs-agent-forge]
