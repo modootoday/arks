@@ -323,7 +323,17 @@ pub fn parse_config_bool(value: Option<&str>) -> Option<bool> {
 /// optional unit `k`, `m` or `g` (case-insensitive) and nothing after it; the scaled value
 /// must lie within `-INT_MAX..=INT_MAX`.
 pub fn parse_config_int(value: &str) -> Option<i64> {
+    config_int(value).ok()
+}
+
+/// [`parse_config_int`] with git's reason for a value it rejects, as `die_bad_number`
+/// words it: `invalid unit` (`EINVAL`: no digits, or a unit other than `k`, `m`, `g`) or
+/// `out of range` (`ERANGE`: past `strtoimax`, checked before the unit, or past `INT_MAX`
+/// once scaled).
+pub fn config_int(value: &str) -> Result<i64, &'static str> {
     const INT_MAX: i128 = i32::MAX as i128;
+    const INVALID: &str = "invalid unit";
+    const RANGE: &str = "out of range";
     let s = value.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
     let (negative, s) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),
@@ -343,25 +353,25 @@ pub fn parse_config_int(value: &str) -> Option<i64> {
         .find(|c: char| !c.is_digit(radix))
         .unwrap_or(body.len());
     if len == 0 {
-        return None;
+        return Err(INVALID);
     }
     // Past `strtoimax`'s range is ERANGE in git; longer digit strings overflow here too.
-    let magnitude = i128::from_str_radix(&body[..len], radix).ok()?;
+    let magnitude = i128::from_str_radix(&body[..len], radix).map_err(|_| RANGE)?;
     if magnitude > i128::from(i64::MAX) + i128::from(negative) {
-        return None;
+        return Err(RANGE);
     }
     let factor: i128 = match body[len..].to_ascii_lowercase().as_str() {
         "" => 1,
         "k" => 1 << 10,
         "m" => 1 << 20,
         "g" => 1 << 30,
-        _ => return None,
+        _ => return Err(INVALID),
     };
-    let scaled = magnitude.checked_mul(factor)?;
+    let scaled = magnitude.checked_mul(factor).ok_or(RANGE)?;
     if scaled > INT_MAX {
-        return None;
+        return Err(RANGE);
     }
-    Some(if negative { -scaled } else { scaled } as i64)
+    Ok(if negative { -scaled } else { scaled } as i64)
 }
 
 /// Apply the `[core]` `bare` and `worktree` keys of a config file's text to `core`
@@ -369,7 +379,7 @@ pub fn parse_config_int(value: &str) -> Option<i64> {
 /// ([`crate::config_text`]). An error is stock git's fatal message: a line git cannot
 /// parse, a `core.worktree` with no value, or a `core.bare` that is not a boolean.
 pub(crate) fn read_core_layout(
-    text: &str,
+    text: &[u8],
     file: &Path,
     core: &mut CoreLayout,
 ) -> Result<(), String> {
@@ -523,6 +533,27 @@ mod tests {
         );
     }
 
+    /// Stock git 2.43.0 (measured, host, advisory) on `core.repositoryformatversion`:
+    /// `0x1` and `010` are read, `1k` is 1024, junk and an empty value are
+    /// `invalid unit`, past `INT_MAX` is `out of range`.
+    #[test]
+    fn config_int_gives_git_s_reasons() {
+        assert_eq!(config_int("0x1"), Ok(1));
+        assert_eq!(config_int("010"), Ok(8));
+        assert_eq!(config_int("1k"), Ok(1024));
+        assert_eq!(config_int(" 1"), Ok(1));
+        assert_eq!(config_int("-1"), Ok(-1));
+        assert_eq!(config_int("one"), Err("invalid unit"));
+        assert_eq!(config_int("1x"), Err("invalid unit"));
+        assert_eq!(config_int("1 "), Err("invalid unit"));
+        assert_eq!(config_int(""), Err("invalid unit"));
+        assert_eq!(config_int("2147483648"), Err("out of range"));
+        assert_eq!(config_int("99999999999"), Err("out of range"));
+        assert_eq!(config_int("99999999999999999999x"), Err("out of range"));
+        assert_eq!(config_int("3g"), Err("out of range"));
+        assert_eq!(parse_config_int("1x"), None);
+    }
+
     #[test]
     fn bareness_follows_core_bare_and_the_work_tree() {
         assert!(is_bare(None, None));
@@ -536,18 +567,18 @@ mod tests {
     fn core_layout_reads_bare_and_worktree() {
         let mut c = CoreLayout::default();
         read_core_layout(
-            "[core]\n\tbare = false\n\tworktree = \"/v\" ; note\n[other]\n\tbare = true\n",
+            b"[core]\n\tbare = false\n\tworktree = \"/v\" ; note\n[other]\n\tbare = true\n",
             Path::new("config"),
             &mut c,
         )
         .unwrap();
         assert_eq!(c, core(Some(false), Some("/v")));
-        read_core_layout("[Core]\n\tBare\n", Path::new("config"), &mut c).unwrap();
+        read_core_layout(b"[Core]\n\tBare\n", Path::new("config"), &mut c).unwrap();
         assert_eq!(c.bare, Some(true));
-        read_core_layout("[core]\nbare = off\n", Path::new("config"), &mut c).unwrap();
+        read_core_layout(b"[core]\nbare = off\n", Path::new("config"), &mut c).unwrap();
         assert_eq!(c.bare, Some(false));
         assert_eq!(
-            read_core_layout("[core]\n\tbare = maybe\n", Path::new("config"), &mut c),
+            read_core_layout(b"[core]\n\tbare = maybe\n", Path::new("config"), &mut c),
             Err("bad boolean config value 'maybe' for 'core.bare'".into())
         );
         // Spellings stock git 2.43.0 accepts (measured, host, advisory).

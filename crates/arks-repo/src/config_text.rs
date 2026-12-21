@@ -8,6 +8,11 @@
 //! escapes `\\`, `\"`, `\n`, `\t`, `\b`, and a backslash before a newline continuing the
 //! value. A value outside quotes keeps one space for each white-space character between
 //! words and drops leading and trailing white space.
+//!
+//! The text is bytes, as git reads it: a value that is not UTF-8 is decoded lossily and
+//! does not hide the other keys. A UTF-8 byte order mark at the start is skipped (a
+//! partial one is a bad line 1). White space is git's `isspace` (`sane_ctype`): space,
+//! tab, LF and CR; a form feed or a vertical tab is an ordinary byte.
 
 /// One `key = value` line. `section` and `key` are lowercase; `subsection` keeps its case;
 /// `value` is `None` for a key with no `=`.
@@ -21,12 +26,18 @@ pub(crate) struct Entry {
     pub line: usize,
 }
 
-/// Parse a config file's text. `Err(n)` is the line git names in
+/// git's `isspace` (`sane_ctype` `GIT_SPACE`): space, tab, LF and CR only.
+fn is_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Parse a config file's bytes. `Err(n)` is the line git names in
 /// `bad config line <n> in file <path>`.
-pub(crate) fn parse(text: &str) -> Result<Vec<Entry>, usize> {
+pub(crate) fn parse(text: &[u8]) -> Result<Vec<Entry>, usize> {
+    const BOM: &[u8] = b"\xef\xbb\xbf";
     let mut p = Parser {
-        bytes: text.as_bytes(),
-        pos: 0,
+        bytes: text,
+        pos: if text.starts_with(BOM) { BOM.len() } else { 0 },
         line: 1,
         last_line: 1,
         eof: false,
@@ -44,7 +55,7 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Entry>, usize> {
             comment = false;
             continue;
         }
-        if comment || c.is_ascii_whitespace() {
+        if comment || is_space(c) {
             continue;
         }
         if c == b'#' || c == b';' {
@@ -115,7 +126,7 @@ impl Parser<'_> {
             if c == b']' {
                 return Ok((name, None));
             }
-            if c.is_ascii_whitespace() {
+            if is_space(c) {
                 return self.extended_base_var(name);
             }
             if !c.is_ascii_alphanumeric() && c != b'-' && c != b'.' {
@@ -196,7 +207,7 @@ impl Parser<'_> {
             if comment {
                 continue;
             }
-            if c.is_ascii_whitespace() && !quote {
+            if is_space(c) && !quote {
                 if !out.is_empty() {
                     space += 1;
                 }
@@ -235,7 +246,7 @@ mod tests {
     use super::*;
 
     fn core(text: &str, key: &str) -> Result<Option<Option<String>>, usize> {
-        Ok(parse(text)?
+        Ok(parse(text.as_bytes())?
             .into_iter()
             .rfind(|e| e.section == "core" && e.subsection.is_none() && e.key == key)
             .map(|e| e.value))
@@ -267,11 +278,53 @@ mod tests {
 
     #[test]
     fn bad_lines_are_numbered_as_git_numbers_them() {
-        assert_eq!(parse("[core]\n\tx = 1\n\tworktree = ../w\\q\n"), Err(3));
-        assert_eq!(parse("[core]\n\tx = 1\n\tworktree = \"../w\n"), Err(3));
-        assert_eq!(parse("[core]\n\tx = 1\n\tworktree = \"../w"), Err(3));
-        assert_eq!(parse("[core\n"), Err(1));
-        assert_eq!(parse("[core]\n\t1x = 2\n"), Err(2));
-        assert_eq!(parse("[core]\n\tx y = 2\n"), Err(2));
+        assert_eq!(parse(b"[core]\n\tx = 1\n\tworktree = ../w\\q\n"), Err(3));
+        assert_eq!(parse(b"[core]\n\tx = 1\n\tworktree = \"../w\n"), Err(3));
+        assert_eq!(parse(b"[core]\n\tx = 1\n\tworktree = \"../w"), Err(3));
+        assert_eq!(parse(b"[core\n"), Err(1));
+        assert_eq!(parse(b"[core]\n\t1x = 2\n"), Err(2));
+        assert_eq!(parse(b"[core]\n\tx y = 2\n"), Err(2));
+    }
+
+    /// Stock git 2.43.0 (measured, host, advisory): a BOM is skipped, a partial one is
+    /// line 1; a form feed is not white space (bad line 2) and a vertical tab stays in
+    /// the value (`bad boolean config value '\vtrue'`).
+    #[test]
+    fn bom_and_white_space_are_read_as_git_reads_them() {
+        let bare = |t: &[u8]| {
+            parse(t).map(|es| {
+                es.into_iter()
+                    .find(|e| e.key == "bare")
+                    .and_then(|e| e.value)
+            })
+        };
+        assert_eq!(
+            bare(b"\xef\xbb\xbf[core]\n\tbare = false\n"),
+            Ok(Some("false".into()))
+        );
+        assert_eq!(bare(b"\xef\xbb[core]\n\tbare = false\n"), Err(1));
+        assert_eq!(bare(b"\xef[core]\n"), Err(1));
+        assert_eq!(bare(b"[core]\n\xef\xbb\xbf\tbare = false\n"), Err(2));
+        assert_eq!(bare(b"[core]\n\x0c\tbare = false\n"), Err(2));
+        assert_eq!(
+            bare(b"[core]\n\tbare =\x0btrue\n"),
+            Ok(Some("\x0btrue".into()))
+        );
+        assert_eq!(
+            bare(b"[core]\n\tbare = true\x0c\n"),
+            Ok(Some("true\x0c".into()))
+        );
+        assert_eq!(
+            bare(b"[core]\r\n\tbare = true\r\n"),
+            Ok(Some("true".into()))
+        );
+    }
+
+    /// A value that is not UTF-8 is decoded lossily; the keys around it still count.
+    #[test]
+    fn a_value_that_is_not_utf8_keeps_the_other_keys() {
+        let es = parse(b"[core]\n\tbare = false\n[user]\n\tname = \xff\n").unwrap();
+        assert_eq!(es[0].value.as_deref(), Some("false"));
+        assert_eq!(es[1].value.as_deref(), Some("\u{fffd}"));
     }
 }
