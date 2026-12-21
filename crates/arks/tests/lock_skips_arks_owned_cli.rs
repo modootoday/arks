@@ -409,3 +409,30 @@ fn lock_skips_through_a_symlinked_git_dir() {
         assert!(!stdout.contains(rel), "`{rel}` listed:\n{stdout}");
     }
 }
+
+/// A `view-*.lock` that is a symlink resolves outside the lanes lock directory;
+/// `lock clear <path>` judges it by its name there and refuses.
+#[cfg(unix)]
+#[test]
+fn lock_clear_refuses_a_symlinked_view_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = init_repo(tmp.path());
+    let outside = tmp.path().join("elsewhere.lock");
+    write(&outside, "");
+    let link = lane_locks(&repo).join(format!("view-{VIEW_ID}.lock"));
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let rel = format!(".git/arks/kinetic/lanes/.locks/view-{VIEW_ID}.lock");
+    for target in [link.to_str().unwrap(), rel.as_str()] {
+        let args = ["lock", "clear", "--stale", "--force-stale", target];
+        let out = run_arks(&repo, &args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{}", describe(&args, &out));
+        assert!(
+            err.contains("arks view discard"),
+            "{}",
+            describe(&args, &out)
+        );
+    }
+    assert!(link.symlink_metadata().is_ok() && outside.is_file());
+}
