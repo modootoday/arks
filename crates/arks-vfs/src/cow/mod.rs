@@ -181,12 +181,6 @@ fn clone_file_cow_with(
         }
     }
 
-    if let Some(parent) = dst.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
     // Symlink sources are never keyed: no clone of file data is attempted for them on
     // Linux and Windows, and a macOS `clonefile` refusal for a link says nothing about
     // regular files on the pair.
@@ -194,11 +188,37 @@ fn clone_file_cow_with(
     // The device pair costs a `stat` (Unix) or two `GetVolumePathNameW` calls (Windows),
     // so it is computed only when a non-empty record must be checked, or after a refusal.
     let mut known_pair: Option<Option<(ReflinkDeviceId, ReflinkDeviceId)>> = None;
+    let checks_record = keyed.is_some_and(|rec| !rec.is_empty());
+
+    // On Unix the pair's `stat` of the destination parent also shows whether that parent
+    // is already a directory (following symlinks); `create_dir_all` would then only fail
+    // `mkdir` with EEXIST and confirm `is_dir`, changing nothing, so it is skipped. A
+    // missing parent, a parent that is not a directory, or a failed `stat` goes through
+    // `create_dir_all` exactly as before, and the pair is then computed after it as
+    // before. Paths that do not check a record make no extra call.
+    #[cfg(unix)]
+    if checks_record
+        && let Some((pair, true)) = fallback_record::unix_device_pair_and_parent_kind(
+            &src_meta,
+            fallback_record::destination_key_dir(dst),
+        )
+    {
+        known_pair = Some(Some(pair));
+    }
+    if known_pair.is_none()
+        && let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
     let mut skip_clone = false;
     if let Some(rec) = keyed
-        && !rec.is_empty()
+        && checks_record
     {
-        let pair = fallback_record::device_pair_with_src_meta(src, &src_meta, dst);
+        let pair = known_pair
+            .take()
+            .unwrap_or_else(|| fallback_record::device_pair_with_src_meta(src, &src_meta, dst));
         skip_clone = pair.as_ref().is_some_and(|(s, d)| rec.contains(s, d));
         known_pair = Some(pair);
     }

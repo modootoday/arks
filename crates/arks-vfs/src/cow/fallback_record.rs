@@ -97,6 +97,34 @@ pub fn reflink_device_pair(src: &Path, dst: &Path) -> Option<(ReflinkDeviceId, R
     device_pair_with_src_meta(src, &src_meta, dst)
 }
 
+/// Directory that keys the destination side of the pair: `dst.parent()`, or `.` for a
+/// bare file name.
+pub(super) fn destination_key_dir(dst: &Path) -> &Path {
+    match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Unix device pair from one `stat` of `dst_parent`, plus whether that `stat` showed a
+/// directory (following symlinks), so the caller can skip creating the parent.
+#[cfg(unix)]
+pub(super) fn unix_device_pair_and_parent_kind(
+    src_meta: &fs::Metadata,
+    dst_parent: &Path,
+) -> Option<((ReflinkDeviceId, ReflinkDeviceId), bool)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let parent_meta = fs::metadata(dst_parent).ok()?;
+    Some((
+        (
+            ReflinkDeviceId(src_meta.dev()),
+            ReflinkDeviceId(parent_meta.dev()),
+        ),
+        parent_meta.is_dir(),
+    ))
+}
+
 /// [`reflink_device_pair`] reusing an `lstat` of `src` the caller already holds, so the
 /// recorded path costs one extra `stat` (of the destination's parent) per file on Unix.
 pub(super) fn device_pair_with_src_meta(
@@ -104,18 +132,12 @@ pub(super) fn device_pair_with_src_meta(
     src_meta: &fs::Metadata,
     dst: &Path,
 ) -> Option<(ReflinkDeviceId, ReflinkDeviceId)> {
-    let dst_parent = match dst.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let dst_parent = destination_key_dir(dst);
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-
         let _ = src;
-        let dst_dev = fs::metadata(dst_parent).ok()?.dev();
-        Some((ReflinkDeviceId(src_meta.dev()), ReflinkDeviceId(dst_dev)))
+        unix_device_pair_and_parent_kind(src_meta, dst_parent).map(|(pair, _)| pair)
     }
 
     #[cfg(windows)]
