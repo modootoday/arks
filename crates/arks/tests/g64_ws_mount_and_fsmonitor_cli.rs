@@ -149,6 +149,8 @@ fn assert_vfs_probe_unwritable_destination_warns(repo_dir: &Path) {
     let parent = TempDir::new().unwrap();
     let ro = parent.path().join("ro");
     fs::create_dir(&ro).unwrap();
+    // Canonical form (macOS temp dirs live under a `/var` -> `/private/var` symlink).
+    let ro_canonical = fs::canonicalize(&ro).unwrap();
     fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
     if fs::write(ro.join("writable-check"), b"").is_ok() {
         // Running with CAP_DAC_OVERRIDE (root): permissions cannot make it unwritable.
@@ -173,7 +175,17 @@ fn assert_vfs_probe_unwritable_destination_warns(repo_dir: &Path) {
         .filter(|l| l.starts_with("warning: reflink probe indeterminate ("))
         .collect();
     assert_eq!(reflink_warnings.len(), 1, "{stderr}");
-    assert!(reflink_warnings[0].contains(ro_arg), "{stderr}");
+    // `warning: reflink probe indeterminate (<src> -> <dst>): <reason>`
+    let printed_dst = reflink_warnings[0]
+        .split(" -> ")
+        .nth(1)
+        .and_then(|rest| rest.split("): ").next())
+        .unwrap_or_else(|| panic!("no destination in {stderr}"));
+    assert_eq!(
+        fs::canonicalize(printed_dst).unwrap(),
+        ro_canonical,
+        "{stderr}"
+    );
 
     assert!(text.status.success());
     let stdout = String::from_utf8_lossy(&text.stdout);
