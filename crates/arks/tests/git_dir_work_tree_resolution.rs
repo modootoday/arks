@@ -39,6 +39,8 @@ fn with_env(cmd: &mut Command, dir: &Path) {
         .env("GIT_COMMITTER_EMAIL", "p@example.invalid")
         .env("GIT_AUTHOR_DATE", FIXED_DATE)
         .env("GIT_COMMITTER_DATE", FIXED_DATE)
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
@@ -67,6 +69,27 @@ fn stock_git_available() -> bool {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// Whether stock git's messages can be compared with arks: the expected messages were
+/// measured with stock git 2.43.0, and other versions word some of them differently
+/// (2.34.1: "bad boolean config value" for `GIT_IMPLICIT_WORK_TREE`). With another
+/// version, stdout and the exit status are still compared, and one line says so.
+fn stderr_comparable() -> bool {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let v = VERSION.get_or_init(|| {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| text(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    });
+    let same = v.starts_with("git version 2.43.");
+    if !same {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("stderr not compared with {v}"));
+    }
+    same
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -673,6 +696,100 @@ fn matrix(l: &Layout) -> Vec<(Case, [Option<String>; 6])> {
         [None, None, None, None, None, None],
     ));
 
+    // Integer spellings of core.bare and GIT_IMPLICIT_WORK_TREE, read as git_parse_int
+    // reads them: base 0 (hex, leading-0 octal), a unit, within -INT_MAX..=INT_MAX.
+    for (name, value, bare) in [
+        ("core.bare = 0x10", "0x10", Some(true)),
+        ("core.bare = 0X0", "0X0", Some(false)),
+        ("core.bare = 08", "08", None),
+        ("core.bare = 3000000000", "3000000000", None),
+        ("core.bare = 2097152k", "2097152k", None),
+    ] {
+        let dir = l.git_dir(&format!("int{}", rows.len()), None);
+        l.set_core(&dir, "bare", value);
+        let cwd = dir.with_extension("");
+        let want = match bare {
+            Some(true) => [
+                None,
+                s("true"),
+                s("false"),
+                s(""),
+                Some(String::new()),
+                None,
+            ],
+            Some(false) => [
+                s(&t(&cwd.file_name().unwrap().to_string_lossy())),
+                s("false"),
+                s("true"),
+                s(""),
+                s(""),
+                Some(String::new()),
+            ],
+            None => [None, None, None, None, None, None],
+        };
+        rows.push((
+            Case {
+                name,
+                cwd,
+                env: vec![("GIT_DIR", dir.display().to_string())],
+                opts: vec![],
+            },
+            want,
+        ));
+    }
+    for (name, value, valid) in [
+        ("GIT_DIR + GIT_IMPLICIT_WORK_TREE=0x0", "0x0", true),
+        (
+            "GIT_DIR + GIT_IMPLICIT_WORK_TREE=2147483648",
+            "2147483648",
+            false,
+        ),
+    ] {
+        rows.push((
+            Case {
+                name,
+                cwd: l.p("v"),
+                env: vec![
+                    ("GIT_DIR", gd.clone()),
+                    ("GIT_IMPLICIT_WORK_TREE", value.into()),
+                ],
+                opts: vec![],
+            },
+            if valid {
+                [
+                    None,
+                    s("false"),
+                    s("false"),
+                    s(""),
+                    Some(String::new()),
+                    None,
+                ]
+            } else {
+                [None, None, None, None, None, None]
+            },
+        ));
+    }
+
+    // GIT_DIR naming a `.git` file that is not in git's format: `gitdir: ` exactly, then
+    // a path (read_gitfile_gently).
+    for (name, body) in [
+        (".git file `gitdir:` with no space", "gitdir:f.git\n"),
+        (".git file `gitdir: ` with no path", "gitdir: \n"),
+        (".git file path with a trailing space", "gitdir: f.git \n"),
+    ] {
+        let file = l.p(&format!("gitfile{}", rows.len()));
+        fs::write(&file, body).unwrap();
+        rows.push((
+            Case {
+                name,
+                cwd: l.p("f"),
+                env: vec![("GIT_DIR", file.display().to_string())],
+                opts: vec![],
+            },
+            [None, None, None, None, None, None],
+        ));
+    }
+
     // GIT_DIR naming a `.git` file: it is followed.
     rows.push((
         Case {
@@ -888,7 +1005,8 @@ fn matches_stock_git_oracle() {
             // "fatal: this operation must be run in a work tree", 128), which predates
             // #1160 and is tracked on its own.
             let same = if query[0] == "rev-parse" {
-                (&a.stdout, a.code, &a.stderr) == (&g.stdout, g.code, &g.stderr)
+                (&a.stdout, a.code) == (&g.stdout, g.code)
+                    && (!stderr_comparable() || a.stderr == g.stderr)
             } else {
                 (&a.stdout, a.code == Some(0)) == (&g.stdout, g.code == Some(0))
             };
@@ -934,8 +1052,8 @@ fn pre_commit_hook_under_stock_git() {
                  echo \"git $q: $(git rev-parse $q 2>&1)\"\n\
                  echo \"arks $q: $(ARKS_PERSONALITY=git '{arks_bin}' rev-parse $q 2>&1)\"\n\
                  done\n\
-                 echo \"git status: $(git status --porcelain 2>&1)\"\n\
-                 echo \"arks status: $(ARKS_PERSONALITY=git '{arks_bin}' status --porcelain 2>&1)\"\n\
+                 echo \"git status: $(git status --porcelain 2>&1 | tr '\\n' '|')\"\n\
+                 echo \"arks status: $(ARKS_PERSONALITY=git '{arks_bin}' status --porcelain 2>&1 | tr '\\n' '|')\"\n\
                  }} > '{}'\nexit 1\n",
                 report.display()
             ),
@@ -978,23 +1096,223 @@ fn pre_commit_hook_under_stock_git() {
     }
 }
 
-/// Under `--bare` stock git exports `GIT_IMPLICIT_WORK_TREE=0` to the programs it starts
-/// (git.c `handle_options`); a `!` alias sees it.
+/// Stock git exports `GIT_IMPLICIT_WORK_TREE=0` to the programs it starts under `--bare`
+/// (git.c `handle_options`) and when it found the repository as a git directory by
+/// discovery (setup.c `setup_bare_git_dir`): in a bare repository and inside a `.git`
+/// directory, not in a work tree. A `!` alias sees it.
 #[cfg(unix)]
 #[test]
-fn bare_option_exports_implicit_work_tree_to_children() {
+fn implicit_work_tree_exported_to_children_as_git_does() {
     let l = Layout::new();
     let b = l.git_dir("eb", Some(true));
+    arks(&l.root, &["clone", "-q", "src", "ew"]);
     let alias = "alias.e=!echo IMPLICIT=${GIT_IMPLICIT_WORK_TREE-unset}";
-    let got = arks(&b, &["--bare", "-c", alias, "e"]);
-    assert_eq!(got, "IMPLICIT=0\n");
-    let got = arks(&b, &["-c", alias, "e"]);
-    assert_eq!(got, "IMPLICIT=unset\n");
-    if stock_git_available() {
-        let out = stock_git_cmd(&b)
-            .args(["--bare", "-c", alias, "e"])
+    let cases: [(&Path, &[&str], &str); 4] = [
+        (&b, &["--bare"], "IMPLICIT=0\n"),
+        (&b, &[], "IMPLICIT=0\n"),
+        (&l.p("ew/.git"), &[], "IMPLICIT=0\n"),
+        (&l.p("ew"), &[], "IMPLICIT=unset\n"),
+    ];
+    for (dir, opts, want) in cases {
+        let mut args: Vec<&str> = opts.to_vec();
+        args.extend(["-c", alias, "e"]);
+        assert_eq!(arks(dir, &args), want, "arks {args:?} in {}", dir.display());
+        if stock_git_available() {
+            let out = stock_git_cmd(dir).args(&args).output().unwrap();
+            assert_eq!(
+                ok(out, "git alias"),
+                want,
+                "git {args:?} in {}",
+                dir.display()
+            );
+        }
+    }
+}
+
+/// A fatal error while setting up the repository is not swallowed by a fallback: `diff`
+/// does not fall back to `--no-index` (stock git dies with status 128), and
+/// `init --kinetic <dir>` does not retry the directory as a git directory.
+#[test]
+fn fatal_setup_error_is_not_swallowed_by_a_fallback() {
+    let l = Layout::new();
+    arks(&l.root, &["clone", "-q", "src", "dm"]);
+    let cfg = l.p("dm/.git/config");
+    let body = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, body.replace("bare = false", "bare = maybe")).unwrap();
+    let want = "fatal: bad boolean config value 'maybe' for 'core.bare'\n";
+    for args in [&["diff"][..], &["diff", "a.txt"], &["diff", "--stat"]] {
+        let a = arks_cmd(&l.p("dm")).args(args).output().unwrap();
+        assert_eq!(
+            (a.status.code(), text(&a.stderr).as_str()),
+            (Some(128), want),
+            "arks {args:?}"
+        );
+        if stock_git_available() {
+            let g = stock_git_cmd(&l.p("dm")).args(args).output().unwrap();
+            assert_eq!(g.status.code(), a.status.code(), "git {args:?}");
+            if stderr_comparable() {
+                assert_eq!(text(&g.stderr), text(&a.stderr), "git {args:?}");
+            }
+        }
+    }
+    // Outside any repository `diff <a> <b>` still compares the two files.
+    let a = arks_cmd(&l.p("outside"))
+        .env("GIT_CEILING_DIRECTORIES", &l.root)
+        .args(["diff", "../src/a.txt", "../src/d/b.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(a.status.code(), Some(1), "{}", text(&a.stderr));
+    assert!(text(&a.stdout).contains("-a\n+b\n"), "{}", text(&a.stdout));
+
+    let k = arks_cmd(&l.root)
+        .env("ARKS_PERSONALITY", "arks")
+        .args(["init", "--kinetic", "dm"])
+        .output()
+        .unwrap();
+    assert_eq!(k.status.code(), Some(128), "{}", text(&k.stderr));
+    assert!(text(&k.stderr).ends_with(want), "{}", text(&k.stderr));
+}
+
+/// A non-bare repository whose git directory is not named `.git` has a checked-out branch:
+/// a push into it is refused (`receive.denyCurrentBranch`), and so is a fetch into it, as
+/// stock git refuses them. Bare (`core.bare` true or unset) still takes the push.
+#[test]
+fn checked_out_branch_of_a_git_dir_not_named_dot_git() {
+    let l = Layout::new();
+    let have_git = stock_git_available();
+    let rejected = " ! [remote rejected] HEAD -> main (branch is currently checked out)";
+    for (name, bare) in [("pf", Some(false)), ("pu", None), ("pt", Some(true))] {
+        for tool in ["arks", "git"] {
+            if tool == "git" && !have_git {
+                continue;
+            }
+            let dst = l.git_dir(&format!("{name}-{tool}"), bare);
+            let src = l.p(&format!("push-{name}-{tool}"));
+            arks(&l.root, &["clone", "-q", "src", &src.display().to_string()]);
+            fs::write(src.join("a.txt"), "a2\n").unwrap();
+            arks(&src, &["commit", "-q", "-a", "-m", "two"]);
+            let make = if tool == "arks" {
+                arks_cmd
+            } else {
+                stock_git_cmd
+            };
+            let out = make(&src)
+                .args(["push", &dst.display().to_string(), "HEAD:main"])
+                .output()
+                .unwrap();
+            let refused = bare == Some(false);
+            assert_eq!(
+                out.status.code(),
+                Some(if refused { 1 } else { 0 }),
+                "{tool} push into {name}: {}",
+                text(&out.stderr)
+            );
+            assert_eq!(
+                text(&out.stderr).lines().any(|l| l == rejected),
+                refused,
+                "{tool} push into {name}: {}",
+                text(&out.stderr)
+            );
+        }
+    }
+    // Fetch into the branch checked out in a git directory reached through GIT_DIR.
+    let mut results = Vec::new();
+    for tool in ["arks", "git"] {
+        if tool == "git" && !have_git {
+            continue;
+        }
+        let gd = l.git_dir(&format!("fe-{tool}"), Some(false));
+        let make = if tool == "arks" {
+            arks_cmd
+        } else {
+            stock_git_cmd
+        };
+        let out = make(&l.p(&format!("fe-{tool}")))
+            .env("GIT_DIR", &gd)
+            .args(["fetch", &l.p("src").display().to_string(), "main:main"])
             .output()
             .unwrap();
-        assert_eq!(ok(out, "git --bare alias"), "IMPLICIT=0\n");
+        let stderr = redact(&text(&out.stderr), &l.root).replace(&format!("fe-{tool}"), "fe");
+        results.push((out.status.code(), stderr));
+    }
+    assert_eq!(results[0].0, Some(128), "{}", results[0].1);
+    assert_eq!(
+        results[0].1,
+        "fatal: refusing to fetch into branch 'refs/heads/main' checked out at '$T/fe.git'\n"
+    );
+    if results.len() == 2 {
+        assert_eq!(results[0].0, results[1].0);
+        if stderr_comparable() {
+            assert_eq!(results[0].1, results[1].1);
+        }
+    }
+}
+
+/// `core.worktree` read with git's config syntax (escapes, quotes, comments, continuation
+/// lines), and an absolute work tree resolved physically as stock git resolves it (its
+/// symlinks and `..`; a missing last component kept after its resolved parent).
+#[cfg(unix)]
+#[test]
+fn core_worktree_config_syntax_and_physical_paths() {
+    let l = Layout::new();
+    let gd = l.git_dir("cs", Some(false));
+    for d in [
+        "w\\x",
+        "w y",
+        "w#x",
+        "wx",
+        "w\tt",
+        "w\"q",
+        "real/x/wt",
+        "real/wt2",
+    ] {
+        fs::create_dir_all(l.p(d)).unwrap();
+    }
+    std::os::unix::fs::symlink(l.p("real/x"), l.p("lnk")).unwrap();
+    let root = shown(&l.root);
+    let ok_top = |d: &str| Some(format!("{root}/{d}\n"));
+    let cases: Vec<(String, Option<String>)> = vec![
+        ("\tworktree = ../w\\\\x\n".into(), ok_top("w\\x")),
+        ("\tworktree = \"../w y\"\n".into(), ok_top("w y")),
+        ("\tworktree = ../\"w\" y ; c\n".into(), ok_top("w y")),
+        ("\tworktree = \"../w#x\" # c\n".into(), ok_top("w#x")),
+        ("\tworktree = ../w\\\nx\n".into(), ok_top("wx")),
+        ("\tworktree = ../w\\tt\n".into(), ok_top("w\tt")),
+        ("\tworktree = \"../w\\\"q\"\n".into(), ok_top("w\"q")),
+        ("\tworktree = ../w\\q\n".into(), None),
+        ("\tworktree = \"../w\n".into(), None),
+        ("\tworktree\n".into(), None),
+        (format!("\tworktree = {root}/lnk/wt\n"), ok_top("real/x/wt")),
+        (
+            format!("\tworktree = {root}/lnk/../wt2\n"),
+            ok_top("real/wt2"),
+        ),
+        (
+            format!("\tworktree = {root}/lnk/missing\n"),
+            ok_top("real/x/missing"),
+        ),
+        (format!("\tworktree = {root}/lnk/no/such\n"), None),
+    ];
+    let base = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+    for (line, want) in cases {
+        fs::write(gd.join("config"), format!("{base}{line}")).unwrap();
+        let run = |make: fn(&Path) -> Command| {
+            let out = make(&l.root)
+                .env("GIT_DIR", &gd)
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .unwrap();
+            let stdout = out.status.success().then(|| text(&out.stdout));
+            (stdout, out.status.code(), text(&out.stderr))
+        };
+        let a = run(arks_cmd);
+        assert_eq!(a.0, want, "arks, config line {line:?}: {}", a.2);
+        if stock_git_available() {
+            let g = run(stock_git_cmd);
+            assert_eq!((&a.0, a.1), (&g.0, g.1), "git, config line {line:?}");
+            if stderr_comparable() {
+                assert_eq!(a.2, g.2, "git stderr, config line {line:?}");
+            }
+        }
     }
 }
