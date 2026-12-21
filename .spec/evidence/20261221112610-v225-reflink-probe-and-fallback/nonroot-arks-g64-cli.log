@@ -1,0 +1,107 @@
+   Compiling jobserver v0.1.35
+   Compiling cc v1.12.0
+   Compiling zeroize v1.9.2
+   Compiling generic-array v0.14.7
+   Compiling crypto-common v0.1.7
+   Compiling ring v0.17.14
+   Compiling cmov v0.5.4
+   Compiling ctutils v0.4.8
+   Compiling getrandom v0.4.3
+   Compiling pkg-config v0.3.34
+   Compiling hybrid-array v0.4.15
+   Compiling rand_core v0.10.1
+   Compiling block-buffer v0.10.4
+   Compiling digest v0.10.7
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling cmake v0.1.58
+   Compiling dunce v1.0.5
+   Compiling aws-lc-sys v0.48.0
+   Compiling digest v0.11.3
+   Compiling sha1collisiondetection v0.3.4
+   Compiling sha2 v0.10.9
+   Compiling arks-hash v2.2.5 (/workspace/crates/arks-hash)
+   Compiling rustls-pki-types v1.16.0
+   Compiling aws-lc-rs v1.20.0
+   Compiling arks-object v2.2.5 (/workspace/crates/arks-object)
+   Compiling arks-pack v2.2.5 (/workspace/crates/arks-pack)
+   Compiling httparse v1.10.1
+   Compiling curve25519-dalek v5.1.0
+   Compiling arks-store v2.2.5 (/workspace/crates/arks-store)
+   Compiling log v0.4.35
+   Compiling bytes v1.12.2
+   Compiling rustls v0.23.48
+   Compiling http v1.5.0
+   Compiling rustls-webpki v0.103.17
+   Compiling tree-sitter v0.26.13
+   Compiling webpki-roots v1.0.12
+   Compiling arks-index v2.2.5 (/workspace/crates/arks-index)
+   Compiling tree-sitter-rust v0.24.2
+   Compiling tree-sitter-python v0.25.0
+   Compiling tree-sitter-json v0.24.8
+   Compiling tree-sitter-go v0.25.0
+   Compiling tree-sitter-typescript v0.23.2
+   Compiling base64 v0.23.1
+   Compiling ureq-proto v0.7.2
+   Compiling arks-lease v2.2.5 (/workspace/crates/arks-lease)
+   Compiling arks-repo v2.2.5 (/workspace/crates/arks-repo)
+   Compiling sha2 v0.11.3
+   Compiling sqlite3-src v0.7.2
+   Compiling inout v0.1.4
+   Compiling utf8-zero v0.8.1
+   Compiling percent-encoding v2.3.2
+   Compiling autocfg v1.5.1
+   Compiling num-traits v0.2.19
+   Compiling ureq v3.6.0
+   Compiling cipher v0.4.4
+   Compiling ed25519-dalek v3.0.0
+   Compiling webpki-roots v0.26.11
+   Compiling arks-config v2.2.5 (/workspace/crates/arks-config)
+   Compiling arks-net v2.2.5 (/workspace/crates/arks-net)
+   Compiling arks-kinetic v2.2.5 (/workspace/crates/arks-kinetic)
+   Compiling universal-hash v0.5.1
+   Compiling keccak v0.2.2
+   Compiling sponge-cursor v0.1.0
+   Compiling opaque-debug v0.3.1
+   Compiling poly1305 v0.8.0
+   Compiling sqlite3-sys v0.18.2
+   Compiling sqlite v0.37.4
+   Compiling module-lattice v0.2.7
+   Compiling shake v0.1.0
+   Compiling sha3 v0.12.0
+   Compiling salsa20 v0.10.2
+   Compiling x25519-dalek v3.0.0
+   Compiling kem v0.3.0
+   Compiling arks-protocol v2.2.5 (/workspace/crates/arks-protocol)
+   Compiling aead v0.5.2
+   Compiling deranged v0.5.9
+   Compiling arks-agent v2.2.5 (/workspace/crates/arks-agent)
+   Compiling num-conv v0.2.2
+   Compiling powerfmt v0.2.1
+   Compiling time-core v0.1.9
+   Compiling time v0.3.55
+   Compiling crypto_secretbox v0.1.1
+   Compiling ml-kem v0.3.7
+   Compiling chacha20 v0.9.1
+   Compiling blake2 v0.10.6
+   Compiling arks-hub v2.2.5 (/workspace/crates/arks-hub)
+   Compiling arks-server v2.2.5 (/workspace/crates/arks-server)
+   Compiling yasna v0.5.2
+   Compiling arks-remote v2.2.5 (/workspace/crates/arks-remote)
+   Compiling arks-revset v2.2.5 (/workspace/crates/arks-revset)
+   Compiling arks-vfs v2.2.5 (/workspace/crates/arks-vfs)
+   Compiling pem v3.0.6
+   Compiling tempfile v3.27.0
+   Compiling rcgen v0.13.2
+   Compiling arks v2.2.5 (/workspace/crates/arks)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 42s
+     Running tests/g64_ws_mount_and_fsmonitor_cli.rs (/tmp/arks-rp-nonroot-AnuxfD/target/debug/deps/g64_ws_mount_and_fsmonitor_cli-a63e900dfefb1171)
+
+running 3 tests
+test g64_cli_fsmonitor_daemon_lifecycle_and_linux_git_oracle_guard ... ok
+test g64_cli_vfs_probe_default_cow_and_mount_lifecycle ... ran: unwritable --path check
+ok
+test g64_cli_vfs_probe_sources_from_the_current_linked_worktree ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+

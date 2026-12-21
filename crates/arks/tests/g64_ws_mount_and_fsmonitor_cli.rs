@@ -155,8 +155,13 @@ fn assert_vfs_probe_unwritable_destination_warns(repo_dir: &Path) {
     if fs::write(ro.join("writable-check"), b"").is_ok() {
         // Running with CAP_DAC_OVERRIDE (root): permissions cannot make it unwritable.
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!(
+            "skipping unwritable --path check: a 0555 directory is still writable \
+             (running as root or with CAP_DAC_OVERRIDE)"
+        );
         return;
     }
+    eprintln!("ran: unwritable --path check");
     let ro_arg = ro.to_str().unwrap();
     let json = run_arks(
         repo_dir,

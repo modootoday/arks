@@ -1,0 +1,36 @@
+=== Reflink Probe And Fallback Clean-Room Environment ===
+in_docker=true (source: /.dockerenv)
+git=git version 2.47.3
+rustc=rustc 1.99.1 (58cf8f9c3 2026-10-13)
+head=9fa9f835
+dirty_source_paths=0
+workspace_version=2.2.5
+uid=0
+tmp_filesystem=tmpfs
+target_filesystem=ext4
+target_preexisting=true
+workspace_filesystem=ext4
+dev_shm_filesystem=tmpfs
+cargo_build_jobs=1
+=== 1. arks-vfs tests (all targets) ===
+arks_vfs exit=0
+=== 2. arks ws vfs-probe CLI test (g64_ws_mount_and_fsmonitor_cli) ===
+arks_g64_cli exit=0
+=== 3. arks binary unit tests (clone_cow_helper, vfs-probe text) ===
+arks_bin_unit exit=0
+=== 4. arks integration suites through clone_cow_helper (g44_ws_cli ws_spawn_nonempty_dir ws_spawn_sparse_981 submodule_kinetic_fidelity sandbox_os_confinement share_cache_workspace_links) ===
+arks_cli_e2e exit=0
+=== 5. Build Linux arks binary & run live smoke ===
+cargo build -p arks exit=0
+live_linux_smoke exit=0
+=== 6. Permission-dependent targets as uid 65534 ===
+=== 6a. prepare uid 65534 home, cargo home, and target ===
+nonroot_prepare exit=0
+=== 6b. arks-vfs reflink_probe + clone_precheck_equivalence as uid 65534 ===
+nonroot_arks_vfs exit=0
+=== 6c. g64_ws_mount_and_fsmonitor_cli as uid 65534 ===
+nonroot_arks_g64_cli exit=0
+nonroot_base_removed=yes
+=== 7. G40 clean-room IP & subprocess check ===
+g40_cleanroom_ip exit=0
+=== 8. Receipt ===
