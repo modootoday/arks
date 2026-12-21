@@ -138,6 +138,7 @@ fn unwritable_destination_is_indeterminate_and_leaves_no_files() {
         );
         return;
     }
+    eprintln!("ran: unwritable destination check");
 
     let probe = probe_reflink(&src_dir, &dst_dir);
     fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o755)).unwrap();
