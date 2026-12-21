@@ -15,6 +15,8 @@ mod query;
 mod types;
 mod writer;
 
+pub(crate) use types::bool_value;
+
 #[cfg(test)]
 mod tests;
 
