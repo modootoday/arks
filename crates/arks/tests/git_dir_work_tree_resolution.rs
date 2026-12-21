@@ -1541,3 +1541,79 @@ fn diff_outside_a_repository_it_cannot_read_warns_as_git_does() {
         }
     }
 }
+
+/// A work tree whose path holds a byte that is not UTF-8 (`\xff`): stock git uses the
+/// bytes of `core.worktree` (absolute and relative) and of `GIT_WORK_TREE` unchanged
+/// (2.43.0, host, advisory). A lossy reading would name `w\u{fffd}` instead, so a
+/// directory of that name exists too and must not be picked. Unix only: a Windows path
+/// is UTF-16 and git for Windows reads config values as UTF-8.
+#[cfg(unix)]
+#[test]
+fn work_tree_path_bytes_that_are_not_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let l = Layout::new();
+    arks(&l.root, &["clone", "-q", "src", "nu"]);
+    let ff = l.root.join(OsStr::from_bytes(b"w\xff"));
+    let lossy = l.root.join("w\u{fffd}");
+    fs::create_dir_all(&ff).unwrap();
+    fs::create_dir_all(&lossy).unwrap();
+    fs::write(ff.join("in-ff"), "x\n").unwrap();
+    fs::write(lossy.join("in-lossy"), "y\n").unwrap();
+    let cfg = l.p("nu/.git/config");
+    let with_worktree = |value: &[u8]| {
+        let mut body =
+            b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = ".to_vec();
+        body.extend_from_slice(value);
+        body.push(b'\n');
+        fs::write(&cfg, body).unwrap();
+    };
+    let mut want_top = ff.as_os_str().as_bytes().to_vec();
+    want_top.push(b'\n');
+    // (config core.worktree, GIT_DIR + GIT_WORK_TREE)
+    let mut abs_value = l.root.as_os_str().as_bytes().to_vec();
+    abs_value.extend_from_slice(b"/w\xff");
+    let cases: [(Option<Vec<u8>>, bool); 3] = [
+        (Some(abs_value), false),
+        (Some(b"../../w\xff".to_vec()), false),
+        (None, true),
+    ];
+    for (value, env) in &cases {
+        match value {
+            Some(v) => with_worktree(v),
+            None => fs::write(
+                &cfg,
+                "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+            )
+            .unwrap(),
+        }
+        let run = |make: fn(&Path) -> Command, args: &[&str]| {
+            let mut cmd = make(&if *env { l.root.clone() } else { l.p("nu") });
+            if *env {
+                cmd.env("GIT_DIR", l.p("nu/.git")).env("GIT_WORK_TREE", &ff);
+            }
+            cmd.args(args).output().unwrap()
+        };
+        let ctx = format!("core.worktree {value:?}, GIT_WORK_TREE {env}");
+        let top = run(arks_cmd, &["rev-parse", "--show-toplevel"]);
+        assert_eq!(
+            top.stdout,
+            want_top,
+            "arks toplevel, {ctx}: {}",
+            text(&top.stderr)
+        );
+        let st = run(arks_cmd, &["status", "--porcelain"]);
+        let st_out = text(&st.stdout);
+        assert!(
+            st_out.contains("?? in-ff\n"),
+            "arks status, {ctx}: {st_out}"
+        );
+        assert!(!st_out.contains("in-lossy"), "arks status, {ctx}: {st_out}");
+        if stock_git_available() {
+            let g_top = run(stock_git_cmd, &["rev-parse", "--show-toplevel"]);
+            assert_eq!(top.stdout, g_top.stdout, "git toplevel, {ctx}");
+            let g_st = run(stock_git_cmd, &["status", "--porcelain"]);
+            assert_eq!(st.stdout, g_st.stdout, "git status, {ctx}");
+        }
+    }
+}

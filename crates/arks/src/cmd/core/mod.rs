@@ -597,6 +597,16 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
                 verify = true;
             }
             "--show-toplevel" => match &work {
+                // The path's bytes on Unix, as stock git prints them (a `\xff` stays).
+                #[cfg(unix)]
+                Some(w) => {
+                    use std::io::Write;
+                    use std::os::unix::ffi::OsStrExt;
+                    let mut line = canon(w).as_os_str().as_bytes().to_vec();
+                    line.push(b'\n');
+                    std::io::stdout().write_all(&line)?;
+                }
+                #[cfg(not(unix))]
                 Some(w) => println!("{}", shown(w)),
                 None => {
                     return Err(CliError::fatal("this operation must be run in a work tree"));
