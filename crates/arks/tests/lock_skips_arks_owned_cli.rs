@@ -348,7 +348,8 @@ fn repo_with_linked_worktree(root: &Path) -> (PathBuf, PathBuf) {
 }
 
 fn assert_inspect(what: &str, out: &Output) {
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Windows prints `\` separators; the expected names use `/`.
+    let stdout = String::from_utf8_lossy(&out.stdout).replace('\\', "/");
     assert!(
         out.status.success(),
         "{what}: {}",
