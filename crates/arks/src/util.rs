@@ -78,6 +78,15 @@ fn effective_work_tree() -> Option<PathBuf> {
 /// `core.worktree`, else the current directory for an explicit `--git-dir` / `GIT_DIR`,
 /// unless `core.bare` is true); every caller reads it from [`Repository::work_tree`].
 pub fn open_repo() -> CliResult<Repository> {
+    let repo = open_repo_unchecked()?;
+    // CFG-004 (M20 Cx-3): format v1 + unknown extensions.* MUST NOT proceed.
+    // Cite: https://git-scm.com/docs/gitrepository-layout (Version 1)
+    refuse_unknown_repo_extensions(&repo)?;
+    Ok(repo)
+}
+
+/// [`open_repo`] without the refusal of unknown `extensions.*`.
+fn open_repo_unchecked() -> CliResult<Repository> {
     let cwd = cwd()?;
     let bare_option = CLI_BARE.load(std::sync::atomic::Ordering::Relaxed);
     let request = arks_repo::WorkTreeRequest {
@@ -95,9 +104,6 @@ pub fn open_repo() -> CliResult<Repository> {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| eprintln!("warning: core.bare and core.worktree do not make sense"));
     }
-    // CFG-004 (M20 Cx-3): format v1 + unknown extensions.* MUST NOT proceed.
-    // Cite: https://git-scm.com/docs/gitrepository-layout (Version 1)
-    refuse_unknown_repo_extensions(&repo)?;
     Ok(repo)
 }
 
@@ -105,9 +111,38 @@ pub fn open_repo() -> CliResult<Repository> {
 /// `--no-index`): `Ok(None)` when no repository is found. A fatal error while setting the
 /// repository up (an invalid `core.bare`, a missing `core.worktree`, a bad `.git` file) is
 /// returned, since stock git dies there (status 128) before choosing that fallback.
+///
+/// A repository with unknown `extensions.*` is not one here: stock git warns
+/// (`warning: unknown repository extension found:`, plural for more than one, and one
+/// tab-indented line per key)
+/// and goes on as outside a repository (setup.c `check_repository_format_gently` with
+/// `nongit_ok`; measured: 2.43.0, host, advisory, for `diff`). So is one whose
+/// `core.repositoryformatversion` is above 1 (`warning: Expected git repo version <= 1,
+/// found <n>`); a version git cannot parse as a number stays fatal.
 pub fn open_repo_optional() -> CliResult<Option<Repository>> {
-    match open_repo() {
+    match open_repo_unchecked() {
+        Ok(repo) if repo.validate_extensions().is_err() => {
+            let keys = repo.unknown_extensions();
+            eprintln!(
+                "warning: unknown repository {} found:",
+                if keys.len() == 1 {
+                    "extension"
+                } else {
+                    "extensions"
+                }
+            );
+            for key in keys {
+                eprintln!("\t{key}");
+            }
+            Ok(None)
+        }
         Ok(repo) => Ok(Some(repo)),
+        Err(CliError::Exit(128, m))
+            if m.starts_with(&format!("fatal: {}", arks_repo::NEWER_FORMAT_VERSION)) =>
+        {
+            eprintln!("warning: {}", &m["fatal: ".len()..]);
+            Ok(None)
+        }
         Err(CliError::Exit(128, m)) if m.starts_with("fatal: ") => Err(CliError::Exit(128, m)),
         Err(_) => Ok(None),
     }
@@ -137,11 +172,12 @@ pub fn apply_global_child_env(cmd: &mut std::process::Command) {
     }
 }
 
-/// No `--git-dir`/`GIT_DIR` and no `--work-tree`/`GIT_WORK_TREE`, and discovery from the
-/// current directory found a git directory as itself.
+/// No `--git-dir`/`GIT_DIR`, and discovery from the current directory found a git
+/// directory as itself. A work tree given as well (`--work-tree`, `GIT_WORK_TREE`) does
+/// not change that: `setup_bare_git_dir` exports the variable before it takes the work
+/// tree (measured: stock git 2.43.0, host, advisory).
 fn discovered_as_git_dir() -> bool {
     effective_git_dir().is_none()
-        && effective_work_tree().is_none()
         && cwd()
             .ok()
             .and_then(|c| arks_repo::discover(&c).ok())
