@@ -265,15 +265,15 @@ pub(crate) use arks_remote::win_shell::{normalize_shell_path, resolve_windows_pr
 
 pub(crate) fn hook_command(path: &Path) -> Command {
     #[cfg(windows)]
-    {
+    let mut c = {
         let mut c = shell_command();
         c.arg(normalize_shell_path(path));
         c
-    }
+    };
     #[cfg(not(windows))]
-    {
-        Command::new(path)
-    }
+    let mut c = Command::new(path);
+    crate::util::apply_global_child_env(&mut c);
+    c
 }
 
 fn exec_hook_file(
