@@ -206,6 +206,11 @@ pub fn cmd_diff(args: &[String]) -> CliResult<()> {
     // Cite: https://git-scm.com/docs/git-diff
     match diff_queue(args)? {
         Queue::NoIndex(files, mut o) => {
+            if files.len() == 2
+                && let Some(w) = crate::util::ignored_git_dir_warning()
+            {
+                eprintln!("{w}");
+            }
             if o.color.is_none() {
                 o.color = Some(crate::cmd::ergonomics::should_use_color(None));
             }

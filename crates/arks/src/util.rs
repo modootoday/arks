@@ -6,6 +6,7 @@ use arks_repo::Repository;
 use arks_store::ObjectFormat;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Default object format for non-repo contexts (e.g. standalone index-pack).
 pub const FORMAT: ObjectFormat = ObjectFormat::Sha1;
@@ -119,12 +120,16 @@ fn open_repo_unchecked() -> CliResult<Repository> {
 /// `nongit_ok`; measured: 2.43.0, host, advisory, for `diff`). So is one whose
 /// `core.repositoryformatversion` is above 1 (`warning: Expected git repo version <= 1,
 /// found <n>`); a version git cannot parse as a number stays fatal.
+///
+/// A discovered repository (no `--git-dir`/`GIT_DIR`) ignored this way is also kept for
+/// [`ignored_git_dir_warning`]: stock git reports it a second time when it goes on to
+/// compare two paths.
 pub fn open_repo_optional() -> CliResult<Option<Repository>> {
     match open_repo_unchecked() {
         Ok(repo) if repo.validate_extensions().is_err() => {
             let keys = repo.unknown_extensions();
-            eprintln!(
-                "warning: unknown repository {} found:",
+            let mut report = format!(
+                "unknown repository {} found:",
                 if keys.len() == 1 {
                     "extension"
                 } else {
@@ -132,20 +137,62 @@ pub fn open_repo_optional() -> CliResult<Option<Repository>> {
                 }
             );
             for key in keys {
-                eprintln!("\t{key}");
+                report.push_str("\n\t");
+                report.push_str(&key);
             }
+            eprintln!("warning: {report}");
+            remember_ignored_git_dir(&report);
             Ok(None)
         }
         Ok(repo) => Ok(Some(repo)),
         Err(CliError::Exit(128, m))
             if m.starts_with(&format!("fatal: {}", arks_repo::NEWER_FORMAT_VERSION)) =>
         {
-            eprintln!("warning: {}", &m["fatal: ".len()..]);
+            let report = &m["fatal: ".len()..];
+            eprintln!("warning: {report}");
+            remember_ignored_git_dir(report);
             Ok(None)
         }
         Err(CliError::Exit(128, m)) if m.starts_with("fatal: ") => Err(CliError::Exit(128, m)),
         Err(_) => Ok(None),
     }
+}
+
+static IGNORED_GIT_DIR: OnceLock<String> = OnceLock::new();
+
+/// Keeps `warning: ignoring git dir '<dir>': <report>` for a discovered repository that
+/// [`open_repo_optional`] set aside. `<dir>` is spelled as stock git spells it: `.` when
+/// the current directory is the git directory, `.git` for a `.git` directory, and the
+/// git directory's full path for a `.git` file (measured: stock git 2.43.0, host,
+/// advisory). Nothing is kept with `--git-dir` or `GIT_DIR`; git prints no second
+/// warning then.
+fn remember_ignored_git_dir(report: &str) {
+    if effective_git_dir().is_some() {
+        return;
+    }
+    let Some(found) = cwd().ok().and_then(|c| arks_repo::discover(&c).ok()) else {
+        return;
+    };
+    let shown = match found.kind {
+        arks_repo::GitDirKind::Bare => ".".to_string(),
+        arks_repo::GitDirKind::DotGitDir => ".git".to_string(),
+        arks_repo::GitDirKind::DotGitFile => {
+            let p = found.git_dir.to_string_lossy().into_owned();
+            if cfg!(windows) {
+                p.replace('\\', "/")
+            } else {
+                p
+            }
+        }
+    };
+    let _ = IGNORED_GIT_DIR.set(format!("warning: ignoring git dir '{shown}': {report}"));
+}
+
+/// The second warning stock git prints for a repository [`open_repo_optional`] set
+/// aside, when the command goes on (`diff` comparing two paths; git prints it while it
+/// reads the early configuration for the pager, setup.c `discover_git_directory`).
+pub fn ignored_git_dir_warning() -> Option<&'static str> {
+    IGNORED_GIT_DIR.get().map(String::as_str)
 }
 
 /// `GIT_IMPLICIT_WORK_TREE`, which stock git exports as `0` to the commands it runs under

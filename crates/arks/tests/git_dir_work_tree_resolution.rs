@@ -1454,45 +1454,90 @@ fn repository_config_bytes_as_git_reads_them() {
     }
 }
 
-/// `diff` in a repository git does not accept as one goes on outside it, as stock git
+/// `diff a b` in a repository git does not accept goes on outside it, as stock git
 /// does (2.43.0, host, advisory): unknown extensions and a format version above 1 are a
-/// warning, not a fatal error.
+/// warning, not a fatal error, and git repeats it as `ignoring git dir '<dir>': ...` when
+/// it goes on to compare the two paths. `<dir>` is `.git` from the top of the work tree,
+/// `.` from inside the git directory, and the git directory's path for a `.git` file;
+/// with `GIT_DIR` there is no second warning. The whole stderr is compared.
 #[test]
 fn diff_outside_a_repository_it_cannot_read_warns_as_git_does() {
     let l = Layout::new();
     arks(&l.root, &["clone", "-q", "src", "dx"]);
+    fs::write(l.p("dx/a"), "a\n").unwrap();
+    fs::write(l.p("dx/b"), "b\n").unwrap();
+    // A `.git` file checkout: `dy/.git` names `dy.git`.
+    arks(&l.root, &["clone", "-q", "src", "dy"]);
+    fs::rename(l.p("dy/.git"), l.p("dy.git")).unwrap();
+    fs::write(
+        l.p("dy/.git"),
+        format!("gitdir: {}\n", l.p("dy.git").display()),
+    )
+    .unwrap();
+    fs::write(l.p("dy/a"), "a\n").unwrap();
+    fs::write(l.p("dy/b"), "b\n").unwrap();
+    let gitfile_dir = fs::canonicalize(l.p("dy.git"))
+        .unwrap()
+        .to_string_lossy()
+        .replace('\\', "/");
+    let gitfile_dir = gitfile_dir.trim_start_matches("//?/").to_string();
     let cfg = l.p("dx/.git/config");
     let cases = [
         (
             "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunknownext = x\n",
-            "warning: unknown repository extension found:\n\tunknownext\n",
+            "unknown repository extension found:\n\tunknownext\n",
         ),
         (
             "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunknownext = x\n\tOtherExt = y\n",
-            "warning: unknown repository extensions found:\n\tunknownext\n\totherext\n",
+            "unknown repository extensions found:\n\tunknownext\n\totherext\n",
         ),
         (
             "[core]\n\trepositoryformatversion = 2\n",
-            "warning: Expected git repo version <= 1, found 2\n",
+            "Expected git repo version <= 1, found 2\n",
         ),
     ];
-    for (body, want) in cases {
+    for (body, report) in cases {
         fs::write(&cfg, body).unwrap();
-        let a = arks_cmd(&l.p("dx"))
-            .env("GIT_CEILING_DIRECTORIES", &l.root)
-            .args(["diff", "--stat"])
-            .output()
-            .unwrap();
-        let err = text(&a.stderr);
-        assert!(err.starts_with(want), "arks, config {body:?}: {err}");
-        assert_ne!(a.status.code(), Some(128), "arks, config {body:?}: {err}");
-        if stock_git_available() && stderr_comparable() {
-            let g = stock_git_cmd(&l.p("dx"))
-                .env("GIT_CEILING_DIRECTORIES", &l.root)
-                .args(["diff", "--stat"])
-                .output()
-                .unwrap();
-            assert!(text(&g.stderr).starts_with(want), "git, config {body:?}");
+        fs::write(l.p("dy.git/config"), body).unwrap();
+        // (cwd, args, GIT_DIR, the directory the second warning names)
+        let runs: [(PathBuf, [&str; 3], Option<PathBuf>, Option<&str>); 4] = [
+            (l.p("dx"), ["diff", "a", "b"], None, Some(".git")),
+            (l.p("dx/.git"), ["diff", "../a", "../b"], None, Some(".")),
+            (l.p("dx"), ["diff", "a", "b"], Some(l.p("dx/.git")), None),
+            (
+                l.p("dy"),
+                ["diff", "a", "b"],
+                None,
+                Some(gitfile_dir.as_str()),
+            ),
+        ];
+        for (cwd, args, git_dir, shown) in &runs {
+            let want = match shown {
+                Some(d) => format!("warning: {report}warning: ignoring git dir '{d}': {report}"),
+                None => format!("warning: {report}"),
+            };
+            let run = |make: fn(&Path) -> Command| {
+                let mut cmd = make(cwd);
+                cmd.env("GIT_CEILING_DIRECTORIES", &l.root).args(args);
+                if let Some(gd) = git_dir {
+                    cmd.env("GIT_DIR", gd);
+                }
+                let out = cmd.output().unwrap();
+                (out.status.code(), text(&out.stdout), text(&out.stderr))
+            };
+            let a = run(arks_cmd);
+            let ctx = format!("config {body:?}, {args:?} in {}", cwd.display());
+            assert_eq!(a.2, want, "arks stderr, {ctx}");
+            assert_eq!(a.0, Some(1), "arks status, {ctx}: {}", a.2);
+            assert!(a.1.contains("-a\n+b\n"), "arks stdout, {ctx}: {}", a.1);
+            if stock_git_available() {
+                let g = run(stock_git_cmd);
+                assert_eq!(a.0, g.0, "git status, {ctx}: {}", g.2);
+                assert_eq!(a.1, g.1, "git stdout, {ctx}");
+                if stderr_comparable() {
+                    assert_eq!(a.2, g.2, "git stderr, {ctx}");
+                }
+            }
         }
     }
 }
