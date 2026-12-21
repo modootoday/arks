@@ -145,6 +145,7 @@ fn destination_lstat_permission_error_fails_and_keeps_the_source() {
         eprintln!("skipping: running as root");
         return;
     }
+    eprintln!("ran: destination lstat permission check");
     each_path(|root, clone| {
         let src = root.join("a.txt");
         fs::write(&src, PAYLOAD).unwrap();

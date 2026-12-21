@@ -161,6 +161,7 @@ fn assert_vfs_probe_unwritable_destination_warns(repo_dir: &Path) {
         );
         return;
     }
+    eprintln!("ran: unwritable --path check");
     let ro_arg = ro.to_str().unwrap();
     let json = run_arks(
         repo_dir,
