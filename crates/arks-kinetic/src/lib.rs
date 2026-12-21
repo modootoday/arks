@@ -132,6 +132,7 @@ pub use store::{
 pub use views::{
     VIEW_BLOBS_DIR_NAME, VIEW_ID_LEN, VIEW_LOCK_SLUG_PREFIX, VIEW_NON_RECORD_DIR_NAMES,
     VIEW_RECORD_FILE_NAME, VIEW_SHARED_DIR_NAME, VIEW_STORE_DIR_NAME, VIEWS_DIR_NAME, is_view_id,
-    is_view_lock_file_name, is_view_record_dir, list_view_record_dirs,
-    refuse_purge_while_views_exist, view_blobs_dir, views_root,
+    is_view_lock_file_name, is_view_record_dir, list_view_dirs_without_record,
+    list_view_lock_files, list_view_record_dirs, refuse_purge_while_views_exist, view_blobs_dir,
+    views_root,
 };
