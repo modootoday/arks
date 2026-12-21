@@ -17,7 +17,7 @@
 //! (never poll-then-skip locks).
 //!
 //! Skipped trees: arks-owned state whose `*.lock` files are not Git locks.
-//! `arks/views/` (materialized views; owner `arks view discard`) is skipped
+//! `arks/views/` (materialized views; owner: `arks view discard`, from step (b)) is skipped
 //! whole, and `view-*.lock` / `view-*.meta` in the lanes lock directory are
 //! never listed or cleared: they hold no pid, so `--force-stale` would delete
 //! a held view lock (views ADR `20261221071212`, Decision 10 (4)).
@@ -28,7 +28,10 @@
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_index::index_lock_path;
-use arks_kinetic::{is_view_lock_file_name, lane_locks_dir, share_cache_store_parent, views_root};
+use arks_kinetic::{
+    is_view_id, is_view_lock_file_name, lane_locks_dir, share_cache_store_parent,
+    view_path_refusal_note, views_root,
+};
 use arks_refs::ref_lock_path;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -651,18 +654,26 @@ fn refuse_arks_owned_lock(common_dir: &Path, path: &Path) -> CliResult<()> {
     let name = named.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let lane_locks = canon(&lane_locks_dir(&common));
     if named.parent() == Some(lane_locks.as_path()) && is_view_lock_file_name(name) {
-        return Err(CliError::Msg(format!(
-            "refusing to clear view lock {}: it holds no pid and may be held; use `arks view discard <id>`",
-            path.display()
-        )));
+        return Err(view_lock_refusal(path, name));
     }
     let target = canon(path);
     let views = canon(&views_root(&common));
-    if named.starts_with(&views) || target.starts_with(&views) {
+    if let Some(under) = [&named, &target]
+        .into_iter()
+        .find_map(|p| p.strip_prefix(&views).ok())
+    {
+        // A path inside `arks/views/<id>/` names that view; remove the whole view.
+        let id = under
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .filter(|c| is_view_id(c));
+        let remove = id.map_or_else(|| path.to_path_buf(), |id| views.join(id));
         return Err(CliError::Msg(format!(
-            "refusing to clear {}: `{}` belongs to materialized views; use `arks view discard <id>`",
+            "refusing to clear {}: it belongs to materialized views under `{}`; {}",
             path.display(),
-            views.display()
+            views.display(),
+            view_path_refusal_note(&remove, id)
         )));
     }
     let cache = canon(&share_cache_store_parent(&common));
@@ -675,12 +686,21 @@ fn refuse_arks_owned_lock(common_dir: &Path, path: &Path) -> CliResult<()> {
     }
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if target.parent() == Some(lane_locks.as_path()) && is_view_lock_file_name(name) {
-        return Err(CliError::Msg(format!(
-            "refusing to clear view lock {}: it holds no pid and may be held; use `arks view discard <id>`",
-            path.display()
-        )));
+        return Err(view_lock_refusal(path, name));
     }
     Ok(())
+}
+
+/// The refusal for a `view-<id>.lock` / `.meta` in the lanes lock directory.
+fn view_lock_refusal(path: &Path, name: &str) -> CliError {
+    let id = name
+        .strip_prefix("view-")
+        .and_then(|n| n.strip_suffix(".lock").or_else(|| n.strip_suffix(".meta")));
+    CliError::Msg(format!(
+        "refusing to clear view lock {}: it holds no pid; {}",
+        path.display(),
+        view_path_refusal_note(path, id)
+    ))
 }
 
 fn collect_locks(root: &Path, dir: &Path, out: &mut Vec<LockReport>) -> CliResult<()> {

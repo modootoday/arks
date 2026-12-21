@@ -100,6 +100,31 @@ fn view_record(repo: &Path) -> PathBuf {
     rec
 }
 
+/// The whole refusal note for a view path, as this arks prints it. It is spelled
+/// out here on purpose: step (b) of the views ADR adds `arks view` and must
+/// change this text (`arks_kinetic::view_path_refusal_note`) and this test.
+fn view_note(remove: &Path) -> String {
+    format!(
+        "this arks has no `view` command, so no view can be running from it; remove `{}` by hand (a later arks: `arks view discard {VIEW_ID}`)",
+        remove.display()
+    )
+}
+
+/// Paths as compared: without the Windows verbatim prefix, with `/` separators.
+fn norm(s: &str) -> String {
+    s.trim_end().replace(r"\\?\", "").replace('\\', "/")
+}
+
+fn assert_refusal(args: &[&str], out: &Output, expected: &str) {
+    assert!(!out.status.success(), "{}", describe(args, out));
+    assert_eq!(
+        norm(&String::from_utf8_lossy(&out.stderr)),
+        norm(expected),
+        "{}",
+        describe(args, out)
+    );
+}
+
 #[test]
 fn lock_skips_views_tree_and_view_lock_files() {
     let tmp = tempfile::tempdir().unwrap();
@@ -147,7 +172,7 @@ fn lock_skips_views_tree_and_view_lock_files() {
 #[test]
 fn lock_clear_refuses_explicit_view_paths() {
     let tmp = tempfile::tempdir().unwrap();
-    let repo = init_repo(tmp.path());
+    let repo = init_repo(&tmp.path().canonicalize().unwrap());
     let view_index = repo
         .join(".git/arks/views")
         .join(VIEW_ID)
@@ -156,16 +181,28 @@ fn lock_clear_refuses_explicit_view_paths() {
     let view_lock = lane_locks(&repo).join(format!("view-{VIEW_ID}.lock"));
     let _held = hold(&view_lock);
     let rel_view_lock = format!(".git/arks/kinetic/lanes/.locks/view-{VIEW_ID}.lock");
-    for target in [view_index.to_str().unwrap(), rel_view_lock.as_str()] {
+    let views = repo.join(".git/arks/views");
+    let cases = [
+        (
+            view_index.to_str().unwrap(),
+            format!(
+                "error: refusing to clear {}: it belongs to materialized views under `{}`; {}",
+                view_index.display(),
+                views.display(),
+                view_note(&views.join(VIEW_ID))
+            ),
+        ),
+        (
+            rel_view_lock.as_str(),
+            format!(
+                "error: refusing to clear view lock {rel_view_lock}: it holds no pid; {}",
+                view_note(Path::new(&rel_view_lock))
+            ),
+        ),
+    ];
+    for (target, expected) in cases {
         let args = ["lock", "clear", "--stale", "--force-stale", target];
-        let out = run_arks(&repo, &args);
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{}", describe(&args, &out));
-        assert!(
-            err.contains("arks view discard"),
-            "{}",
-            describe(&args, &out)
-        );
+        assert_refusal(&args, &run_arks(&repo, &args), &expected);
     }
     assert!(view_index.is_file() && view_lock.is_file());
     assert!(!second_holder_gets(&view_lock));
@@ -174,22 +211,23 @@ fn lock_clear_refuses_explicit_view_paths() {
 #[test]
 fn purge_refuses_while_a_view_record_exists() {
     let tmp = tempfile::tempdir().unwrap();
-    let repo = init_repo(tmp.path());
+    let repo = init_repo(&tmp.path().canonicalize().unwrap());
     ok_arks(&repo, &["kinetic", "enable"]);
     let rec = view_record(&repo);
     let view_lock = lane_locks(&repo).join(format!("view-{VIEW_ID}.lock"));
     let held = hold(&view_lock);
 
     let args = ["kinetic", "disable", "--purge"];
-    let out = run_arks(&repo, &args);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{}", describe(&args, &out));
-    assert!(
-        err.contains("arks view discard"),
-        "{}",
-        describe(&args, &out)
+    let dir = repo.join(".git/arks/views").join(VIEW_ID);
+    assert_refusal(
+        &args,
+        &run_arks(&repo, &args),
+        &format!(
+            "error: invalid operation: refusing to purge Kinetic state: `{}` is a materialized view record (1 in all); {}",
+            dir.display(),
+            view_note(&dir)
+        ),
     );
-    assert!(err.contains(VIEW_ID), "{}", describe(&args, &out));
     assert!(rec.is_file());
     assert!(view_lock.is_file(), "refusal must not purge the lock dir");
     assert!(!second_holder_gets(&view_lock));
@@ -214,24 +252,20 @@ fn purge_refuses_while_a_view_record_exists() {
 #[test]
 fn purge_refuses_while_a_view_may_be_in_progress() {
     let tmp = tempfile::tempdir().unwrap();
-    let repo = init_repo(tmp.path());
+    let repo = init_repo(&tmp.path().canonicalize().unwrap());
     ok_arks(&repo, &["kinetic", "enable"]);
     let view_dir = repo.join(".git/arks/views").join(VIEW_ID);
     let view_lock = lane_locks(&repo).join(format!("view-{VIEW_ID}.lock"));
     let args = ["kinetic", "disable", "--purge"];
-    let refused = |what: &str| {
-        let out = run_arks(&repo, &args);
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{what}: {}", describe(&args, &out));
-        assert!(
-            err.contains("in progress or left over") && !err.contains("view record"),
-            "{what}: {}",
-            describe(&args, &out)
-        );
-        assert!(
-            err.contains(&format!("arks view discard {VIEW_ID}")),
-            "{what}: {}",
-            describe(&args, &out)
+    let refused = |what: &str, evidence: &Path, all: usize| {
+        assert_refusal(
+            &args,
+            &run_arks(&repo, &args),
+            &format!(
+                "error: invalid operation: refusing to purge Kinetic state: `{}` is a materialized view in progress or left over ({all} in all); {}",
+                evidence.display(),
+                view_note(evidence)
+            ),
         );
         assert!(
             repo.join(".git/arks/kinetic/format").is_file(),
@@ -242,19 +276,19 @@ fn purge_refuses_while_a_view_may_be_in_progress() {
     // `view create`: the lock is held and the directory exists, no record yet.
     let held = hold(&view_lock);
     fs::create_dir_all(view_dir.join("git")).unwrap();
-    refused("create window");
+    refused("create window", &view_dir, 2);
     assert!(view_lock.is_file() && !second_holder_gets(&view_lock));
 
     // `view discard`: the record and directory are gone, the lock is still held.
     fs::remove_dir_all(&view_dir).unwrap();
-    refused("discard window");
+    refused("discard window", &view_lock, 1);
     assert!(view_lock.is_file() && !second_holder_gets(&view_lock));
 
     // Left over: an id directory without a record and no lock.
     drop(held);
     fs::remove_file(&view_lock).unwrap();
     fs::create_dir_all(&view_dir).unwrap();
-    refused("left-over directory");
+    refused("left-over directory", &view_dir, 1);
 
     fs::remove_dir(&view_dir).unwrap();
     ok_arks(&repo, &args);
@@ -417,7 +451,7 @@ fn lock_skips_through_a_symlinked_git_dir() {
 #[test]
 fn lock_clear_refuses_a_symlinked_view_lock() {
     let tmp = tempfile::tempdir().unwrap();
-    let repo = init_repo(tmp.path());
+    let repo = init_repo(&tmp.path().canonicalize().unwrap());
     let outside = tmp.path().join("elsewhere.lock");
     write(&outside, "");
     let link = lane_locks(&repo).join(format!("view-{VIEW_ID}.lock"));
@@ -426,14 +460,11 @@ fn lock_clear_refuses_a_symlinked_view_lock() {
     let rel = format!(".git/arks/kinetic/lanes/.locks/view-{VIEW_ID}.lock");
     for target in [link.to_str().unwrap(), rel.as_str()] {
         let args = ["lock", "clear", "--stale", "--force-stale", target];
-        let out = run_arks(&repo, &args);
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{}", describe(&args, &out));
-        assert!(
-            err.contains("arks view discard"),
-            "{}",
-            describe(&args, &out)
+        let expected = format!(
+            "error: refusing to clear view lock {target}: it holds no pid; {}",
+            view_note(Path::new(target))
         );
+        assert_refusal(&args, &run_arks(&repo, &args), &expected);
     }
     assert!(link.symlink_metadata().is_ok() && outside.is_file());
 }

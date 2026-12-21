@@ -402,8 +402,9 @@ pub fn disable_kinetic_marker(common_dir: &Path) -> Result<(), KineticError> {
 /// Completely remove the Kinetic sidecar directory (`.git/arks/kinetic`) and
 /// semantic intent leases (`.git/arks/leases/intent.json` + lockfile) if they exist.
 ///
-/// Refuses while `.git/arks/views/` holds a view record: the lanes lock
-/// directory inside the sidecar holds the view locks, and `arks view discard`
+/// Refuses while a view exists or may be in progress
+/// ([`crate::views::refuse_purge_while_views_exist`]): the lanes lock directory
+/// inside the sidecar holds the view locks, and from step (b) `arks view discard`
 /// owns everything under `arks/views/` (views ADR `20261221071212`, Decision 10 (4)).
 pub fn purge_kinetic_sidecar(common_dir: &Path) -> Result<(), KineticError> {
     crate::views::refuse_purge_while_views_exist(common_dir)?;
@@ -504,7 +505,7 @@ mod tests {
         fs::create_dir_all(&record).unwrap();
         fs::write(record.join("view.json"), b"{}").unwrap();
         let err = purge_kinetic_sidecar(common).unwrap_err().to_string();
-        assert!(err.contains("arks view discard"), "{err}");
+        assert!(err.contains("remove `") && err.contains("by hand"), "{err}");
         assert!(err.contains("0190a1b2c3d4e5f60718293a4b5c"), "{err}");
         assert!(kinetic_root(common).is_dir(), "refusal must not purge");
         assert!(is_kinetic_enabled(common));

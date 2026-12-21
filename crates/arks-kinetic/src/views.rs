@@ -145,8 +145,23 @@ fn dir_id(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Fails while a materialized view exists or may be in progress, naming
-/// `arks view discard <id>`; `kinetic disable --purge` calls it before it
+/// What a refusal over a view path tells the user to do, for the arks of today.
+///
+/// This arks has no `arks view` command yet, so no view can be running from it,
+/// and `lock clear` refuses these paths: removing them by hand is the only way
+/// out. Step (b) of Decision 10 adds `arks view` and replaces this text.
+pub fn view_path_refusal_note(remove: &Path, id: Option<&str>) -> String {
+    let later = id
+        .map(|id| format!(" (a later arks: `arks view discard {id}`)"))
+        .unwrap_or_default();
+    format!(
+        "this arks has no `view` command, so no view can be running from it; remove `{}` by hand{later}",
+        remove.display()
+    )
+}
+
+/// Fails while a materialized view exists or may be in progress, with
+/// [`view_path_refusal_note`]; `kinetic disable --purge` calls it before it
 /// changes anything, because the purge removes the lanes lock directory that
 /// holds the view locks. It refuses over a view record, over an id-named
 /// directory under `arks/views/` without a record, and over a `view-*.lock`
@@ -156,9 +171,10 @@ pub fn refuse_purge_while_views_exist(common_dir: &Path) -> Result<(), KineticEr
     if let Some(first) = records.first() {
         let id = dir_id(first);
         return Err(KineticError::InvalidOp(format!(
-            "refusing to purge Kinetic state: {} materialized view record(s) under `{}` (first: `{id}`); remove each with `arks view discard {id}` first",
+            "refusing to purge Kinetic state: `{}` is a materialized view record ({} in all); {}",
+            first.display(),
             records.len(),
-            views_root(common_dir).display(),
+            view_path_refusal_note(first, Some(&id)),
         )));
     }
     let mut pending: Vec<(String, PathBuf)> = list_view_dirs_without_record(common_dir)?
@@ -174,9 +190,10 @@ pub fn refuse_purge_while_views_exist(common_dir: &Path) -> Result<(), KineticEr
         return Ok(());
     };
     Err(KineticError::InvalidOp(format!(
-        "refusing to purge Kinetic state: {} materialized view(s) in progress or left over (first: `{id}`, `{}`); wait for it to finish, or remove it with `arks view discard {id}` first",
-        pending.len(),
+        "refusing to purge Kinetic state: `{}` is a materialized view in progress or left over ({} in all); {}",
         evidence.display(),
+        pending.len(),
+        view_path_refusal_note(evidence, Some(id)),
     )))
 }
 
@@ -250,7 +267,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("in progress or left over"), "{e}");
-        assert!(e.contains(&format!("arks view discard {ID}")), "{e}");
+        assert!(
+            e.contains(&format!("(a later arks: `arks view discard {ID}`)")),
+            "{e}"
+        );
         fs::remove_file(locks.join(format!("view-{ID}.lock"))).unwrap();
 
         // An id directory alone: `view create` before the record.
@@ -259,7 +279,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("in progress or left over"), "{e}");
-        assert!(e.contains(&format!("arks view discard {ID}")), "{e}");
+        assert!(
+            e.contains(&format!("(a later arks: `arks view discard {ID}`)")),
+            "{e}"
+        );
 
         // With the record it is a view record.
         fs::write(root.join(ID).join(VIEW_RECORD_FILE_NAME), b"{}").unwrap();
@@ -267,7 +290,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("view record"), "{e}");
-        assert!(e.contains(&format!("arks view discard {ID}")), "{e}");
+        assert!(
+            e.contains(&format!("(a later arks: `arks view discard {ID}`)")),
+            "{e}"
+        );
     }
 
     #[test]
