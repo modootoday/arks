@@ -1500,7 +1500,8 @@ fn diff_outside_a_repository_it_cannot_read_warns_as_git_does() {
         fs::write(&cfg, body).unwrap();
         fs::write(l.p("dy.git/config"), body).unwrap();
         // (cwd, args, GIT_DIR, the directory the second warning names)
-        let runs: [(PathBuf, [&str; 3], Option<PathBuf>, Option<&str>); 4] = [
+        type Run<'a> = (PathBuf, [&'a str; 3], Option<PathBuf>, Option<&'a str>);
+        let runs: [Run; 4] = [
             (l.p("dx"), ["diff", "a", "b"], None, Some(".git")),
             (l.p("dx/.git"), ["diff", "../a", "../b"], None, Some(".")),
             (l.p("dx"), ["diff", "a", "b"], Some(l.p("dx/.git")), None),
