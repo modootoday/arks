@@ -1030,6 +1030,11 @@ pub(crate) fn abbrev_hex(repo: &Repository, oid: &Oid, min: usize) -> String {
 /// Git for Windows `mingw_readlink` (`\\?\` prefix stripped, `\` -> `/`).
 /// Also used for the paths `rev-parse` prints.
 pub(crate) fn normalize_windows_symlink_target(s: &str) -> String {
+    // `\\?\UNC\server\share\x` is the verbatim form of `\\server\share\x`, which Git for
+    // Windows prints as `//server/share/x`.
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!("//{}", rest.replace('\\', "/"));
+    }
     let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
     stripped.replace('\\', "/")
 }
@@ -1792,6 +1797,15 @@ mod symlink_norm_tests {
         assert_eq!(
             normalize_windows_symlink_target("../../skills"),
             "../../skills"
+        );
+        // A UNC path keeps both leading separators, as Git for Windows prints it.
+        assert_eq!(
+            normalize_windows_symlink_target(r"\\?\UNC\server\share\repo\wt"),
+            "//server/share/repo/wt"
+        );
+        assert_eq!(
+            normalize_windows_symlink_target(r"\\server\share\repo"),
+            "//server/share/repo"
         );
     }
 }
