@@ -427,7 +427,7 @@ pub fn cmd_diff_index(args: &[String]) -> CliResult<()> {
     let work = if o.cached {
         None
     } else {
-        Some((work_tree(&repo)?, DiffWorktreeCtx::load(&repo)))
+        Some((work_tree(&repo)?, DiffWorktreeCtx::load(&repo)?))
     };
     for (p, e) in &index {
         match &work {
@@ -495,7 +495,7 @@ pub fn cmd_diff_files(args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
     resolve_cwd_context(&repo, &mut o);
     let work = work_tree(&repo)?;
-    let wt_ctx = DiffWorktreeCtx::load(&repo);
+    let wt_ctx = DiffWorktreeCtx::load(&repo)?;
     let (index, unmerged) = index_entries(&repo)?;
     let mut pairs = Vec::new();
     for (p, e) in &index {

@@ -9,6 +9,7 @@
 //! <https://git-scm.com/docs/git-diff-index>.
 
 use super::{MODE_GITLINK, MODE_LINK, Side};
+use crate::cmd::shared::CtimeCheck;
 use crate::cmd::submodule_state::{IgnoreSubmodules, SubmoduleIgnoreConfig, inspect_submodule};
 use crate::error::CliResult;
 use crate::util::read_index;
@@ -39,22 +40,25 @@ pub fn index_side(e: &IndexEntry) -> Side {
     Side::blob(&e.path, e.mode, e.oid)
 }
 
-/// git `ie_match_stat` (core.checkStat=default).
-pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata) -> bool {
+/// git `ie_match_stat` (core.checkStat=default); ctime as `ctime` says.
+pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata, ctime: CtimeCheck) -> bool {
     if !crate::cmd::shared::index_stat_matches(e, meta) {
         return false;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        e.ctime_sec == meta.ctime() as u32
-            && e.ctime_nsec == meta.ctime_nsec() as u32
-            && e.ino == meta.ino() as u32
+        ctime.matches(
+            (e.ctime_sec, e.ctime_nsec),
+            (meta.ctime() as u32, meta.ctime_nsec() as u32),
+        ) && e.ino == meta.ino() as u32
             && e.uid == meta.uid()
             && e.gid == meta.gid()
     }
+    // Not compared on Windows, where git records the creation time as ctime.
     #[cfg(not(unix))]
     {
+        let _ = ctime;
         true
     }
 }
@@ -64,8 +68,9 @@ pub(crate) fn stat_clean_with_mtime(
     e: &IndexEntry,
     meta: &fs::Metadata,
     index_mtime: Option<(u32, u32)>,
+    ctime: CtimeCheck,
 ) -> bool {
-    if !stat_clean(e, meta) {
+    if !stat_clean(e, meta, ctime) {
         return false;
     }
     if let Some((idx_s, idx_ns)) = index_mtime
@@ -83,12 +88,13 @@ pub struct DiffWorktreeCtx {
     pub check_filemode: bool,
     pub check_symlinks: bool,
     pub index_mtime: Option<(u32, u32)>,
+    pub ctime: CtimeCheck,
     pub sub_ignore: SubmoduleIgnoreConfig,
     pub cli_ignore_submodules: Option<IgnoreSubmodules>,
 }
 
 impl DiffWorktreeCtx {
-    pub fn load(repo: &Repository) -> Self {
+    pub fn load(repo: &Repository) -> CliResult<Self> {
         let work = repo.work_tree().unwrap_or_else(|| Path::new("."));
         Self::load_with_opts(repo, work, None)
     }
@@ -97,22 +103,28 @@ impl DiffWorktreeCtx {
         repo: &Repository,
         work: &Path,
         cli_ignore_submodules: Option<IgnoreSubmodules>,
-    ) -> Self {
-        let common_dir = repo.common_dir();
-        let repo_cfg = arks_config::ConfigSet::load(Some(common_dir));
-        let eol_cfg = crate::cmd::attr::EolConfig::load(common_dir);
+    ) -> CliResult<Self> {
+        // The end-of-line, file mode, symlink and submodule settings are read from the
+        // common directory, as before #1161; which `config.worktree` files a linked
+        // worktree should see is a separate issue (`ConfigSet::load` reads one without
+        // `extensions.worktreeConfig`). `core.trustctime` is read as `CtimeCheck::load`
+        // reads it everywhere (this worktree's `config.worktree` only under the extension).
+        let repo_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let eol_cfg = crate::cmd::attr::EolConfig::from_config(&repo_cfg);
         let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
         let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
         let index_mtime = crate::cmd::shared::index_file_mtime(repo);
+        let ctime = CtimeCheck::load(repo)?;
         let sub_ignore = SubmoduleIgnoreConfig::load(work, &repo_cfg);
-        Self {
+        Ok(Self {
             eol_cfg,
             check_filemode,
             check_symlinks,
             index_mtime,
+            ctime,
             sub_ignore,
             cli_ignore_submodules,
-        }
+        })
     }
 }
 
@@ -126,7 +138,7 @@ pub fn worktree_side_if_changed(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
-    let ctx = DiffWorktreeCtx::load(repo);
+    let ctx = DiffWorktreeCtx::load(repo)?;
     worktree_side_if_changed_at_with_ctx(repo, work, &ctx, false, e, refresh)
 }
 
@@ -140,7 +152,7 @@ pub fn worktree_side_if_changed_at(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
-    let ctx = DiffWorktreeCtx::load(repo);
+    let ctx = DiffWorktreeCtx::load(repo)?;
     worktree_side_if_changed_at_with_ctx(repo, work, &ctx, cwd_is_work, e, refresh)
 }
 
@@ -201,7 +213,7 @@ pub fn worktree_side_if_changed_at_with_ctx(
     } else {
         crate::cmd::shared::file_mode(&meta)
     };
-    if stat_clean_with_mtime(e, &meta, ctx.index_mtime) && mode == e.mode {
+    if stat_clean_with_mtime(e, &meta, ctx.index_mtime, ctx.ctime) && mode == e.mode {
         return Ok(None);
     }
     let abs = work.join(&e.path);
@@ -256,7 +268,7 @@ pub fn worktree_side(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Side>> {
-    let ctx = DiffWorktreeCtx::load(repo);
+    let ctx = DiffWorktreeCtx::load(repo)?;
     worktree_side_with_ctx(repo, work, &ctx, e, refresh)
 }
 
@@ -330,6 +342,63 @@ mod tests {
         }
     }
 
+    /// `core.trustctime` (git-config(1)): unset and `true` count a ctime-only
+    /// difference, `false` ignores it; the other stat fields still count.
+    #[cfg(unix)]
+    #[test]
+    fn trustctime_decides_whether_a_ctime_only_difference_is_stat_dirty() {
+        for (cfg, ctime_counts) in [
+            ("", true),
+            ("\ttrustctime = true\n", true),
+            ("\ttrustctime = 2\n", true),
+            ("\ttrustctime\n", true),
+            ("\ttrustctime = false\n", false),
+            ("\ttrustctime = 0\n", false),
+            ("\ttrustctime =\n", false),
+        ] {
+            let (tmp, mut repo) = init_repo(cfg);
+            let data = b"a\n";
+            let oid = put_blob(&mut repo, data);
+            let path = tmp.path().join("a.txt");
+            fs::write(&path, data).unwrap();
+            // Out of the current second, which `status` treats as racy.
+            let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(hour_ago)
+                .unwrap();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let ctx = DiffWorktreeCtx::load(&repo).unwrap();
+            let clean = crate::cmd::working_tree::stat_entry("a.txt", oid, &meta);
+            assert!(stat_clean(&clean, &meta, ctx.ctime), "{cfg:?}");
+            let mut ctime_only = clean.clone();
+            ctime_only.ctime_sec ^= 1;
+            assert_eq!(
+                !stat_clean(&ctime_only, &meta, ctx.ctime),
+                ctime_counts,
+                "{cfg:?}"
+            );
+            let mut mtime_too = ctime_only.clone();
+            mtime_too.mtime_sec ^= 1;
+            assert!(!stat_clean(&mtime_too, &meta, ctx.ctime), "{cfg:?}");
+        }
+    }
+
+    /// An invalid boolean is fatal, with git's message (`git_config_bool`).
+    #[test]
+    fn invalid_trustctime_is_fatal_as_in_git() {
+        let (_tmp, repo) = init_repo("\ttrustctime = maybe\n");
+        match DiffWorktreeCtx::load(&repo) {
+            Err(crate::error::CliError::Exit(128, m)) => assert_eq!(
+                m,
+                "fatal: bad boolean config value 'maybe' for 'core.trustctime'"
+            ),
+            other => panic!("expected fatal, got {other:?}"),
+        }
+    }
+
     #[test]
     fn filemode_false_preserves_executable_mode_on_stat_dirty_entry() {
         let (tmp, mut repo) = init_repo("\tfilemode = false\n");
@@ -343,6 +412,7 @@ mod tests {
             check_filemode: false,
             check_symlinks: true,
             index_mtime: None,
+            ctime: CtimeCheck::TRUSTED,
             sub_ignore: SubmoduleIgnoreConfig::default(),
             cli_ignore_submodules: None,
         };
@@ -373,7 +443,7 @@ mod tests {
         fs::write(&path, data).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let entry = make_entry("run.sh", 0o100755, oid, data.len() as u32);
-        let ctx = DiffWorktreeCtx::load(&repo);
+        let ctx = DiffWorktreeCtx::load(&repo).unwrap();
         assert!(ctx.check_filemode);
 
         let side = worktree_side_if_changed_at_with_ctx(&repo, work, &ctx, false, &entry, true)
@@ -396,7 +466,7 @@ mod tests {
         let oid = put_blob(&mut repo, target);
         fs::write(work.join("skills"), target).unwrap();
         let entry = make_entry("skills", MODE_LINK, oid, target.len() as u32);
-        let ctx = DiffWorktreeCtx::load(&repo);
+        let ctx = DiffWorktreeCtx::load(&repo).unwrap();
         assert!(!ctx.check_symlinks);
 
         let res =
@@ -414,7 +484,7 @@ mod tests {
         let lf_oid = put_blob(&mut repo, lf_bytes);
         fs::write(work.join("lf.txt"), b"line1\r\nline2\r\n").unwrap();
         let lf_entry = make_entry("lf.txt", 0o100644, lf_oid, lf_bytes.len() as u32);
-        let ctx = DiffWorktreeCtx::load(&repo);
+        let ctx = DiffWorktreeCtx::load(&repo).unwrap();
         assert!(
             worktree_side_if_changed_at_with_ctx(&repo, work, &ctx, false, &lf_entry, true)
                 .unwrap()

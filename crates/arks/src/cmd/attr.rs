@@ -323,7 +323,11 @@ pub enum SafeCrlf {
 
 impl EolConfig {
     pub fn load(git_dir: &Path) -> Self {
-        let cfg = arks_config::ConfigSet::load(Some(git_dir));
+        Self::from_config(&arks_config::ConfigSet::load(Some(git_dir)))
+    }
+
+    /// The settings from a configuration already loaded.
+    pub fn from_config(cfg: &arks_config::ConfigSet) -> Self {
         Self {
             autocrlf: cfg.get("core.autocrlf").map(|s| s.to_ascii_lowercase()),
             core_eol: cfg.get("core.eol").map(|s| s.to_ascii_lowercase()),

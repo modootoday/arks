@@ -186,6 +186,7 @@ struct Worktree<'r> {
     index: std::collections::HashMap<String, arks_index::IndexEntry>,
     /// The comparison involves the work tree, so the index was refreshed.
     refreshed: bool,
+    ctime: crate::cmd::shared::CtimeCheck,
 }
 
 impl<'r> Worktree<'r> {
@@ -201,6 +202,7 @@ impl<'r> Worktree<'r> {
             top: top.to_path_buf(),
             index,
             refreshed,
+            ctime: crate::cmd::shared::CtimeCheck::load(repo)?,
         })
     }
 
@@ -215,7 +217,7 @@ impl<'r> Worktree<'r> {
         let Ok(meta) = fs::symlink_metadata(&abs) else {
             return false;
         };
-        if !self.refreshed && !crate::cmd::diffcore::sources::stat_clean(e, &meta) {
+        if !self.refreshed && !crate::cmd::diffcore::sources::stat_clean(e, &meta, self.ctime) {
             return false;
         }
         worktree_oid(self.repo, &abs).is_some_and(|o| o == oid)
