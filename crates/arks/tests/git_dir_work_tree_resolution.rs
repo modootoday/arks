@@ -1107,22 +1107,42 @@ fn implicit_work_tree_exported_to_children_as_git_does() {
     let b = l.git_dir("eb", Some(true));
     arks(&l.root, &["clone", "-q", "src", "ew"]);
     let alias = "alias.e=!echo IMPLICIT=${GIT_IMPLICIT_WORK_TREE-unset}";
-    let cases: [(&Path, &[&str], &str); 4] = [
-        (&b, &["--bare"], "IMPLICIT=0\n"),
-        (&b, &[], "IMPLICIT=0\n"),
-        (&l.p("ew/.git"), &[], "IMPLICIT=0\n"),
-        (&l.p("ew"), &[], "IMPLICIT=unset\n"),
+    let w = l.p("ew").display().to_string();
+    let work_tree_opt = format!("--work-tree={w}");
+    // A work tree given as well does not change it: setup_bare_git_dir exports the
+    // variable before it takes the work tree.
+    let cases: [(&Path, &[&str], Option<&str>, &str); 7] = [
+        (&b, &["--bare"], None, "IMPLICIT=0\n"),
+        (&b, &[], None, "IMPLICIT=0\n"),
+        (&b, &[], Some(&w), "IMPLICIT=0\n"),
+        (&b, &[&work_tree_opt], None, "IMPLICIT=0\n"),
+        (&l.p("ew/.git"), &[], None, "IMPLICIT=0\n"),
+        (&l.p("ew/.git"), &[], Some(&w), "IMPLICIT=0\n"),
+        (&l.p("ew"), &[], None, "IMPLICIT=unset\n"),
     ];
-    for (dir, opts, want) in cases {
+    for (dir, opts, env_wt, want) in cases {
         let mut args: Vec<&str> = opts.to_vec();
         args.extend(["-c", alias, "e"]);
-        assert_eq!(arks(dir, &args), want, "arks {args:?} in {}", dir.display());
+        let mut a = arks_cmd(dir);
+        if let Some(wt) = env_wt {
+            a.env("GIT_WORK_TREE", wt);
+        }
+        assert_eq!(
+            ok(a.args(&args).output().unwrap(), "arks alias"),
+            want,
+            "arks {args:?} GIT_WORK_TREE={env_wt:?} in {}",
+            dir.display()
+        );
         if stock_git_available() {
-            let out = stock_git_cmd(dir).args(&args).output().unwrap();
+            let mut g = stock_git_cmd(dir);
+            if let Some(wt) = env_wt {
+                g.env("GIT_WORK_TREE", wt);
+            }
+            let out = g.args(&args).output().unwrap();
             assert_eq!(
                 ok(out, "git alias"),
                 want,
-                "git {args:?} in {}",
+                "git {args:?} GIT_WORK_TREE={env_wt:?} in {}",
                 dir.display()
             );
         }
@@ -1313,6 +1333,166 @@ fn core_worktree_config_syntax_and_physical_paths() {
             if stderr_comparable() {
                 assert_eq!(a.2, g.2, "git stderr, config line {line:?}");
             }
+        }
+    }
+}
+
+/// The repository config is read as bytes, as stock git reads it (2.43.0, host, advisory):
+/// a UTF-8 BOM is skipped and a partial one is a bad line 1; a form feed is not white
+/// space; a key before any section is reported and skipped; a value that is not UTF-8
+/// hides neither `core.bare` nor an unknown extension; `core.repositoryformatversion` is
+/// git's integer, above 1 is refused, and without it (or with `-1`) setup ignores
+/// `core.bare`.
+#[test]
+fn repository_config_bytes_as_git_reads_them() {
+    let l = Layout::new();
+    let gd = l.git_dir("cb", Some(true));
+    let cfg = shown(&gd.join("config"));
+    let line = |n: u32| format!("fatal: bad config line {n} in file {cfg}\n");
+    let ext = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunknownext = x\n";
+    // (config bytes, stdout of `rev-parse --is-bare-repository`, stderr; None: compare
+    // only that both fail)
+    let cases: Vec<(Vec<u8>, Option<&str>, Option<String>)> = vec![
+        (
+            b"\xef\xbb\xbf[core]\n\trepositoryformatversion = 0\n\tbare = true\n".to_vec(),
+            Some("true\n"),
+            Some(String::new()),
+        ),
+        (
+            b"\xef\xbb[core]\n\tbare = true\n".to_vec(),
+            None,
+            Some(line(1)),
+        ),
+        (b"[core]\n\x0c\tbare = true\n".to_vec(), None, Some(line(2))),
+        // No repository format version: setup ignores core.bare (and core.worktree),
+        // so GIT_DIR takes the current directory as the work tree.
+        (
+            b"[core]\n\tbare = true\n".to_vec(),
+            Some("false\n"),
+            Some(String::new()),
+        ),
+        (
+            b"[core]\n\trepositoryformatversion = -1\n\tbare = true\n".to_vec(),
+            Some("false\n"),
+            Some(String::new()),
+        ),
+        // git prints the vertical tab as `?`; the value is refused either way.
+        (b"[core]\n\tbare =\x0btrue\n".to_vec(), None, None),
+        (
+            b"bare = false\n[core]\n\trepositoryformatversion = 0\n\tbare = true\n".to_vec(),
+            Some("true\n"),
+            Some("error: key does not contain a section: bare\n".into()),
+        ),
+        (
+            b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n[user]\n\tname = \xff\n"
+                .to_vec(),
+            Some("true\n"),
+            Some(String::new()),
+        ),
+        // arks words the refusal as CFG-004 (status 1); git: status 128.
+        (
+            [ext.as_bytes(), b"[user]\n\tname = \xff\n"].concat(),
+            None,
+            None,
+        ),
+        (ext.replace("= 1", "= 0x1").into_bytes(), None, None),
+        (
+            ext.replace("= 1\n", "= -1\n\tbare = true\n").into_bytes(),
+            Some("false\n"),
+            Some(String::new()),
+        ),
+        (
+            ext.replace("= 1", "= 1k").into_bytes(),
+            None,
+            Some("fatal: Expected git repo version <= 1, found 1024\n".into()),
+        ),
+        (
+            ext.replace("= 1", "= one").into_bytes(),
+            None,
+            Some(format!(
+                "fatal: bad numeric config value 'one' for 'core.repositoryformatversion' in file {cfg}: invalid unit\n"
+            )),
+        ),
+    ];
+    for (bytes, want_out, want_err) in cases {
+        fs::write(gd.join("config"), &bytes).unwrap();
+        let shown_cfg = String::from_utf8_lossy(&bytes).into_owned();
+        let run = |make: fn(&Path) -> Command| {
+            let out = make(&l.root)
+                .env("GIT_DIR", &gd)
+                .args(["rev-parse", "--is-bare-repository"])
+                .output()
+                .unwrap();
+            let stdout = out.status.success().then(|| text(&out.stdout));
+            // The config path as each prints it, with `/` (Windows).
+            (
+                stdout,
+                out.status.code(),
+                text(&out.stderr).replace('\\', "/"),
+            )
+        };
+        let a = run(arks_cmd);
+        assert_eq!(
+            a.0.as_deref(),
+            want_out,
+            "arks, config {shown_cfg:?}: {}",
+            a.2
+        );
+        if let Some(err) = &want_err {
+            assert_eq!(&a.2, err, "arks stderr, config {shown_cfg:?}");
+        }
+        if stock_git_available() {
+            let g = run(stock_git_cmd);
+            assert_eq!(a.0, g.0, "git, config {shown_cfg:?}: {}", g.2);
+            if want_err.is_some() {
+                assert_eq!(a.1, g.1, "git status, config {shown_cfg:?}");
+                if stderr_comparable() {
+                    assert_eq!(a.2, g.2, "git stderr, config {shown_cfg:?}");
+                }
+            }
+        }
+    }
+}
+
+/// `diff` in a repository git does not accept as one goes on outside it, as stock git
+/// does (2.43.0, host, advisory): unknown extensions and a format version above 1 are a
+/// warning, not a fatal error.
+#[test]
+fn diff_outside_a_repository_it_cannot_read_warns_as_git_does() {
+    let l = Layout::new();
+    arks(&l.root, &["clone", "-q", "src", "dx"]);
+    let cfg = l.p("dx/.git/config");
+    let cases = [
+        (
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunknownext = x\n",
+            "warning: unknown repository extension found:\n\tunknownext\n",
+        ),
+        (
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunknownext = x\n\tOtherExt = y\n",
+            "warning: unknown repository extensions found:\n\tunknownext\n\totherext\n",
+        ),
+        (
+            "[core]\n\trepositoryformatversion = 2\n",
+            "warning: Expected git repo version <= 1, found 2\n",
+        ),
+    ];
+    for (body, want) in cases {
+        fs::write(&cfg, body).unwrap();
+        let a = arks_cmd(&l.p("dx"))
+            .env("GIT_CEILING_DIRECTORIES", &l.root)
+            .args(["diff", "--stat"])
+            .output()
+            .unwrap();
+        let err = text(&a.stderr);
+        assert!(err.starts_with(want), "arks, config {body:?}: {err}");
+        assert_ne!(a.status.code(), Some(128), "arks, config {body:?}: {err}");
+        if stock_git_available() && stderr_comparable() {
+            let g = stock_git_cmd(&l.p("dx"))
+                .env("GIT_CEILING_DIRECTORIES", &l.root)
+                .args(["diff", "--stat"])
+                .output()
+                .unwrap();
+            assert!(text(&g.stderr).starts_with(want), "git, config {body:?}");
         }
     }
 }
