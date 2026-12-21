@@ -108,7 +108,7 @@ impl Repository {
         // A `GIT_DIR` that names a `.git` file is followed, as git(1)'s
         // `setup_explicit_git_dir` does with `read_gitfile`.
         let git_dir = if git_dir.is_file() {
-            follow_git_file(&git_dir)?
+            crate::discover::read_git_file(&git_dir)?
         } else {
             git_dir
         };
@@ -144,7 +144,7 @@ impl Repository {
             FilesystemRefStore::open_with_common(&git_dir, Some(&common_dir))?
         };
         let meta = read_repo_config_meta(&common_dir.join("config"))?;
-        let core = core_layout(&git_dir, &common_dir, &meta)?;
+        let core = core_layout(&git_dir, &common_dir, &meta, resolve.is_some())?;
         let (work_tree, core_bare, bare_and_worktree_conflict) = match resolve {
             Some((reached, request)) => {
                 let r = resolve_work_tree(&git_dir, &reached, &core, request)
@@ -342,32 +342,6 @@ fn read_shallow_commits(path: &Path) -> HashSet<Oid> {
     set
 }
 
-/// Strip an unquoted inline `#` or `;` comment from a Git config line
-/// (`git-config(1)` §SYNTAX).
-pub(crate) fn strip_config_inline_comment(input: &str) -> &str {
-    let bytes = input.as_bytes();
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            continue;
-        }
-        if b == b'"' {
-            in_quotes = !in_quotes;
-            continue;
-        }
-        if !in_quotes && (b == b'#' || b == b';') {
-            return &input[..i];
-        }
-    }
-    input
-}
-
 fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError> {
     let Ok(text) = fs::read_to_string(config_path) else {
         return Ok(RepoConfigMeta {
@@ -385,53 +359,40 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
     let mut format_version: u32 = 0;
     let mut unknown_extensions = Vec::new();
     let mut worktree_config = false;
-    let mut in_core = false;
-    let mut in_extensions = false;
-    for raw in text.lines() {
-        let line = strip_config_inline_comment(raw).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let sect = line[1..line.len() - 1].trim();
-            in_core = sect.eq_ignore_ascii_case("core");
-            in_extensions = sect.eq_ignore_ascii_case("extensions");
-            continue;
-        }
-        if !in_core && !in_extensions {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim();
-            let val = v.trim().trim_matches('"');
-            if in_core && key.eq_ignore_ascii_case("repositoryformatversion") {
-                if let Ok(ver) = val.parse::<u32>() {
+    let entries = crate::config_text::parse(&text).map_err(|n| {
+        RepoError::Fatal(format!(
+            "bad config line {n} in file {}",
+            config_path.display()
+        ))
+    })?;
+    for e in entries.iter().filter(|e| e.subsection.is_none()) {
+        let val = e.value.as_deref();
+        match (e.section.as_str(), e.key.as_str()) {
+            ("core", "repositoryformatversion") => {
+                if let Some(ver) = val.and_then(|v| v.trim().parse::<u32>().ok()) {
                     format_version = ver;
                 }
-            } else if in_extensions {
-                if key.eq_ignore_ascii_case("objectformat") {
-                    if val.eq_ignore_ascii_case("sha256") {
-                        object_format = ObjectFormat::Sha256;
-                    } else if val.eq_ignore_ascii_case("sha1") {
-                        object_format = ObjectFormat::Sha1;
-                    }
-                } else if key.eq_ignore_ascii_case("compatobjectformat") {
-                    raw_compat_object_format = Some(val.to_string());
-                } else if key.eq_ignore_ascii_case("worktreeconfig") {
-                    worktree_config =
-                        crate::work_tree::parse_config_bool(Some(val)).unwrap_or(false);
-                } else if !KNOWN_EXTENSIONS
-                    .iter()
-                    .any(|known| key.eq_ignore_ascii_case(known))
-                {
-                    unknown_extensions.push(key.to_ascii_lowercase());
-                }
             }
-        } else if in_extensions && line.eq_ignore_ascii_case("worktreeconfig") {
-            worktree_config = true;
-        } else if in_extensions && line.eq_ignore_ascii_case("compatobjectformat") {
-            // Bare key without a hash-algorithm value is invalid under v1+.
-            raw_compat_object_format = Some(String::new());
+            ("extensions", "objectformat") => match val {
+                Some(v) if v.eq_ignore_ascii_case("sha256") => object_format = ObjectFormat::Sha256,
+                Some(v) if v.eq_ignore_ascii_case("sha1") => object_format = ObjectFormat::Sha1,
+                _ => {}
+            },
+            // A bare key without a hash-algorithm value is invalid under v1+.
+            ("extensions", "compatobjectformat") => {
+                raw_compat_object_format = Some(val.unwrap_or_default().to_string());
+            }
+            ("extensions", "worktreeconfig") => {
+                worktree_config = crate::work_tree::parse_config_bool(val).unwrap_or(false);
+            }
+            ("extensions", key)
+                if !KNOWN_EXTENSIONS
+                    .iter()
+                    .any(|known| key.eq_ignore_ascii_case(known)) =>
+            {
+                unknown_extensions.push(key.to_string());
+            }
+            _ => {}
         }
     }
     let compat_object_format = if format_version >= 1 {
@@ -443,7 +404,7 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
         None
     };
     let mut core = CoreLayout::default();
-    read_core_layout(&text, &mut core).map_err(RepoError::Fatal)?;
+    read_core_layout(&text, config_path, &mut core).map_err(RepoError::Fatal)?;
     Ok(RepoConfigMeta {
         object_format,
         compat_object_format,
@@ -461,42 +422,32 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
 /// directory (a `commondir` file, or `GIT_COMMON_DIR`; git-config(1) `core.worktree`).
 /// With it they apply to every git directory and `$GIT_DIR/config.worktree` overrides
 /// them (measured: stock git 2.43.0, host, advisory, in the main and a linked worktree).
+///
+/// `for_command` is the command path ([`Repository::open_for_command`], discovery). The
+/// plain [`Repository::open`] that servers, the daemon, LFS and backups use reads only
+/// the repository config: neither the `GIT_COMMON_DIR` variable nor `config.worktree`
+/// changes its `core.bare` there.
 fn core_layout(
     git_dir: &Path,
     common_dir: &Path,
     meta: &RepoConfigMeta,
+    for_command: bool,
 ) -> Result<CoreLayout, RepoError> {
-    let has_common = git_dir != common_dir || std::env::var_os("GIT_COMMON_DIR").is_some();
+    let has_common =
+        git_dir != common_dir || (for_command && std::env::var_os("GIT_COMMON_DIR").is_some());
     let mut core = if has_common && !meta.worktree_config {
         CoreLayout::default()
     } else {
         meta.core.clone()
     };
-    if meta.worktree_config
+    if for_command
+        && meta.worktree_config
         && let Ok(text) = fs::read_to_string(git_dir.join("config.worktree"))
     {
-        read_core_layout(&text, &mut core).map_err(RepoError::Fatal)?;
+        read_core_layout(&text, &git_dir.join("config.worktree"), &mut core)
+            .map_err(RepoError::Fatal)?;
     }
     Ok(core)
-}
-
-/// The git directory a `.git` file names, with stock git's fatal messages
-/// (`read_gitfile_gently`: "invalid gitfile format", "no path in gitfile").
-fn follow_git_file(path: &Path) -> Result<PathBuf, RepoError> {
-    let text = fs::read_to_string(path)
-        .map_err(|_| RepoError::Fatal(format!("invalid gitfile format: {}", path.display())))?;
-    let parent = path.parent().unwrap_or(Path::new("."));
-    match crate::discover::parse_gitdir_file(&text, parent) {
-        Ok(p) => Ok(p),
-        Err(_) if text.trim() == "gitdir:" => Err(RepoError::Fatal(format!(
-            "no path in gitfile: {}",
-            path.display()
-        ))),
-        Err(_) => Err(RepoError::Fatal(format!(
-            "invalid gitfile format: {}",
-            path.display()
-        ))),
-    }
 }
 
 /// Kind of a git directory named by path: `.git` (a work tree's), one with a
@@ -846,10 +797,24 @@ mod tests {
             Some(ObjectFormat::Sha256)
         );
 
-        // Empty value with inline comment, bare key with inline comment, and quoted `#` fail closed.
+        // A key followed by a comment and no `=` is not a config line git accepts
+        // (stock git 2.43.0: `fatal: bad config line 4 in file <config>`).
+        fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat ; bare\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Repository::open(&git_dir).unwrap_err(),
+            RepoError::Fatal(format!(
+                "bad config line 4 in file {}",
+                git_dir.join("config").display()
+            ))
+        );
+
+        // Empty value with inline comment and quoted `#` fail closed.
         for bad in [
             "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat = # empty\n",
-            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat ; bare\n",
             "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tcompatObjectFormat = \"sha256#bad\"\n",
         ] {
             fs::write(git_dir.join("config"), bad).unwrap();
@@ -966,6 +931,29 @@ mod tests {
         let r = Repository::discover(&dot_git).unwrap();
         assert_eq!(r.work_tree(), None);
         assert!(!r.is_bare(), "core.bare = false");
+    }
+
+    /// The plain `open` (servers, daemon, LFS, backups) takes `core.bare` from the
+    /// repository config only; `config.worktree` applies on the command path. An invalid
+    /// `core.bare` fails both, as it fails stock `git upload-pack`, `receive-pack` and
+    /// `http-backend` (measured: 2.43.0, host, advisory).
+    #[test]
+    fn plain_open_reads_core_bare_from_the_repository_config_only() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let gd = seed_standalone(
+            root,
+            "\tbare = true\n[extensions]\n\tworktreeConfig = true\n",
+        );
+        fs::write(gd.join("config.worktree"), "[core]\n\tbare = false\n").unwrap();
+        assert!(Repository::open(&gd).unwrap().is_bare());
+        let r = Repository::open_for_command(Some(&gd), &request(root, None)).unwrap();
+        assert!(!r.is_bare());
+        fs::write(gd.join("config"), "[core]\n\tbare = maybe\n").unwrap();
+        assert_eq!(
+            Repository::open(&gd).unwrap_err(),
+            RepoError::Fatal("bad boolean config value 'maybe' for 'core.bare'".into())
+        );
     }
 
     #[test]
@@ -1092,5 +1080,40 @@ mod tests {
             err,
             RepoError::Fatal(format!("invalid gitfile format: {}", file.display()))
         );
+        // Stock git 2.43.0 (measured, host, advisory): `gitdir:` with no space is not the
+        // format; `gitdir: ` with nothing after it has no path; the rest of the line,
+        // spaces included, is the path.
+        for (text, want) in [
+            (
+                "gitdir:",
+                format!("invalid gitfile format: {}", file.display()),
+            ),
+            (
+                "gitdir:g/v.git\n",
+                format!("invalid gitfile format: {}", file.display()),
+            ),
+            (
+                "\ngitdir: g/v.git\n",
+                format!("invalid gitfile format: {}", file.display()),
+            ),
+            (
+                "gitdir: \r\n",
+                format!("no path in gitfile: {}", file.display()),
+            ),
+            (
+                "gitdir:  g/v.git\n",
+                format!("not a git repository: {}", root.join(" g/v.git").display()),
+            ),
+            (
+                "gitdir: g/v.git \n",
+                format!("not a git repository: {}", root.join("g/v.git ").display()),
+            ),
+        ] {
+            fs::write(&file, text).unwrap();
+            let err = Repository::open_for_command(Some(&file), &request(&root, None)).unwrap_err();
+            assert_eq!(err, RepoError::Fatal(want), "{text:?}");
+        }
+        fs::write(&file, "gitdir: g/v.git\r\n").unwrap();
+        assert!(Repository::open_for_command(Some(&file), &request(&root, None)).is_ok());
     }
 }
