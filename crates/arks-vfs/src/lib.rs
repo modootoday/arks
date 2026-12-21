@@ -32,8 +32,8 @@ pub mod projection;
 pub mod projfs;
 
 pub use cow::{
-    CowDirOutcome, CowMethod, CowOutcome, ReflinkProbe, clone_dir_cow, clone_file_cow,
-    probe_reflink,
+    CowDirOutcome, CowMethod, CowOutcome, ReflinkDeviceId, ReflinkFallbackRecord, ReflinkProbe,
+    clone_dir_cow, clone_file_cow, clone_file_cow_recorded, probe_reflink, reflink_device_pair,
 };
 pub use error::VfsError;
 pub use fsmonitor::{

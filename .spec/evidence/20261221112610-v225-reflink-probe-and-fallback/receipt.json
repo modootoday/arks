@@ -1,0 +1,202 @@
+{
+  "gate": "Reflink-Probe-And-Fallback-v2.2.5",
+  "program": "arks v2.0 ADR 20261221071212 Decision 10 step (a): issues #1149 (real reflink probe) and #1150 (per-device-pair reflink fallback record)",
+  "status": "PASS",
+  "in_docker": true,
+  "in_docker_source": "/.dockerenv",
+  "docker_image": "arks-verify-m1:0.1.0",
+  "docker_image_id": "sha256:7dac540d21fdcb0ffc12fafa778bb46f12b9e5ad2393d7b605d208a53d6bca9b",
+  "docker_image_source": "local build: docker compose -f verify/docker-compose.yml build toolchain (verify/Dockerfile, base rust:1.99.1-trixie pinned by digest)",
+  "docker_image_lock_digest": "sha256:f32b272a1cb97db03d442fbecc16044b2691337cb1cc2e474c191af636fa0512",
+  "docker_image_matches_lock": false,
+  "started_at": "2026-12-21T11:26:11Z",
+  "finished_at": "2026-12-21T11:28:37Z",
+  "git_version": "git version 2.47.3",
+  "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "head_sha": "9fa9f835",
+  "dirty_source_paths": 0,
+  "workspace_version": "2.2.5",
+  "uid": 0,
+  "cargo_build_jobs": "1",
+  "cargo_target_preexisting": true,
+  "filesystems": {
+    "tmp": "tmpfs",
+    "cargo_target": "ext4",
+    "workspace": "ext4",
+    "dev_shm": "tmpfs",
+    "smoke_probe_source": "tmpfs",
+    "smoke_probe_destination": "tmpfs",
+    "smoke_probe_same_device": true,
+    "smoke_dev_shm_cross_device": "exercised"
+  },
+  "smoke_cow_reflink_supported": false,
+  "cli_suites_run": [
+    "g44_ws_cli",
+    "ws_spawn_nonempty_dir",
+    "ws_spawn_sparse_981",
+    "submodule_kinetic_fidelity",
+    "sandbox_os_confinement",
+    "share_cache_workspace_links"
+  ],
+  "nonroot_stage": "ran as uid 65534 via setpriv",
+  "nonroot_ran_previously_skipped": [
+    {
+      "test": "destination_lstat_permission_error_fails_and_keeps_the_source",
+      "skipped_as_root": "skipping: running as root",
+      "ran_in": "nonroot_arks_vfs",
+      "marker": "ran: destination lstat permission check"
+    },
+    {
+      "test": "unwritable_destination_is_indeterminate_and_leaves_no_files",
+      "skipped_as_root": "skipping: a 0555 directory is still writable (running as root or with CAP_DAC_OVERRIDE)",
+      "ran_in": "nonroot_arks_vfs",
+      "marker": "ran: unwritable destination check"
+    },
+    {
+      "test": "g64_cli_vfs_probe_default_cow_and_mount_lifecycle",
+      "skipped_as_root": "skipping unwritable --path check: a 0555 directory is still writable (running as root or with CAP_DAC_OVERRIDE)",
+      "ran_in": "nonroot_arks_g64_cli",
+      "marker": "ran: unwritable --path check"
+    }
+  ],
+  "suites": {
+    "arks_vfs": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "cargo test -p arks-vfs -- --nocapture --test-threads=1",
+      "log_file": "arks-vfs.log",
+      "tests_passed": 79,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "required_targets": [
+        "reflink_probe",
+        "reflink_fallback_record",
+        "clone_precheck_equivalence"
+      ]
+    },
+    "arks_g64_cli": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "cargo test -p arks --test g64_ws_mount_and_fsmonitor_cli -- --nocapture --test-threads=1",
+      "log_file": "arks-g64-cli.log",
+      "tests_passed": 3,
+      "tests_failed": 0,
+      "tests_ignored": 0
+    },
+    "arks_bin_unit": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "cargo test -p arks --bin arks -- --nocapture --test-threads=1 clone_cow_helper reflink_probe_text",
+      "log_file": "arks-bin-unit.log",
+      "tests_passed": 2,
+      "tests_failed": 0,
+      "tests_ignored": 0
+    },
+    "arks_cli_e2e": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "cargo test -p arks --test g44_ws_cli --test ws_spawn_nonempty_dir --test ws_spawn_sparse_981 --test submodule_kinetic_fidelity --test sandbox_os_confinement --test share_cache_workspace_links -- --nocapture --test-threads=1",
+      "log_file": "arks-cli-e2e.log",
+      "tests_passed": 18,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "required_suites": [
+        "g44_ws_cli",
+        "ws_spawn_nonempty_dir",
+        "ws_spawn_sparse_981",
+        "submodule_kinetic_fidelity",
+        "sandbox_os_confinement",
+        "share_cache_workspace_links"
+      ]
+    },
+    "live_linux_smoke": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "cargo build -p arks, then the Linux arks binary in a fresh repository: `arks ws vfs-probe --json` and text mode must agree; the default probe is a same-filesystem probe of the temp directory (its filesystem and refusal recorded); `--path /dev/shm` probes a destination on another device than the worktree and must report unsupported with EXDEV (os error 18) and no warning; no `.arks-reflink-probe-*` file may remain in the probed directories, the repository, or /dev/shm, and a directory find cannot read fails the check",
+      "log_file": "live-smoke.log",
+      "build_exit_code": 0
+    },
+    "g40_cleanroom_ip": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "verify/scripts/check-v2-cleanroom-license.py",
+      "log_file": "g40-check.log"
+    },
+    "nonroot_prepare": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "mktemp -d home, cargo home (registry copied), and target for uid 65534",
+      "log_file": "nonroot-prepare.log"
+    },
+    "nonroot_arks_vfs": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "as uid 65534 (setpriv): cargo test -p arks-vfs --test reflink_probe --test clone_precheck_equivalence -- --nocapture --test-threads=1",
+      "log_file": "nonroot-arks-vfs.log",
+      "tests_passed": 15,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "required_run_markers": [
+        "ran: destination lstat permission check",
+        "ran: unwritable destination check"
+      ]
+    },
+    "nonroot_arks_g64_cli": {
+      "status": "PASS",
+      "exit_code": 0,
+      "scope": "as uid 65534 (setpriv): cargo test -p arks --test g64_ws_mount_and_fsmonitor_cli -- --nocapture --test-threads=1",
+      "log_file": "nonroot-arks-g64-cli.log",
+      "tests_passed": 3,
+      "tests_failed": 0,
+      "tests_ignored": 0,
+      "required_run_markers": [
+        "ran: unwritable --path check"
+      ]
+    }
+  },
+  "self_skips": [
+    {
+      "suite": "arks_vfs",
+      "test": "destination_lstat_permission_error_fails_and_keeps_the_source",
+      "kind": "whole",
+      "message": "skipping: running as root"
+    },
+    {
+      "suite": "arks_vfs",
+      "test": "g59_fuse_stream_session_loop_and_dev_fuse_fail_closed",
+      "kind": "partial",
+      "message": "SKIP: host-gated /dev/fuse unavailable (os=linux, backend=linux-fuse3-abi-v7)"
+    },
+    {
+      "suite": "arks_vfs",
+      "test": "unwritable_destination_is_indeterminate_and_leaves_no_files",
+      "kind": "whole",
+      "message": "skipping: a 0555 directory is still writable (running as root or with CAP_DAC_OVERRIDE)"
+    },
+    {
+      "suite": "arks_g64_cli",
+      "test": "g64_cli_vfs_probe_default_cow_and_mount_lifecycle",
+      "kind": "partial",
+      "message": "skipping unwritable --path check: a 0555 directory is still writable (running as root or with CAP_DAC_OVERRIDE)"
+    }
+  ],
+  "totals": {
+    "root_tests_passed": 102,
+    "nonroot_reruns_passed": 18,
+    "distinct_tests_passed": 102,
+    "test_executions_passed": 120,
+    "total_failed": 0,
+    "self_skipped": 4
+  },
+  "honesty_notes": [
+    "Scoped receipt: it covers the suites listed here, not the full workspace test matrix or gates G40-G70.",
+    "A run with in_docker=false or dirty_source_paths>0 is advisory and is not a clean-room verification; in_docker_source=env means only ARKS_IN_DOCKER=1 claimed a container and the run is advisory as well.",
+    "head_sha is the commit the run tested. The receipt is committed afterwards in a commit that only adds .spec/evidence/ files.",
+    "tests_passed counts tests that skipped themselves; for nonroot_* suites it counts re-runs of root targets. self_skips lists every skip message with its test and whether the whole test or only a part of it was skipped. When the run is uid 0, the permission-dependent targets run again as an unprivileged user (nonroot_stage); nonroot_ran_previously_skipped lists only the skipped checks whose `ran:` marker that stage printed.",
+    "The non-root stage re-runs targets the root stages already ran; it is not additional coverage. distinct_tests_passed counts each test once (the root stages); test_executions_passed adds the re-runs.",
+    "Linux only. The filesystems recorded here decide which reflink branch runs: on a volume that refuses FICLONE (for example ext4, overlay, tmpfs) only the Unsupported and Indeterminate branches and the copy fallback are exercised; the Supported branch (Btrfs, XFS with reflink) is not covered by this receipt unless smoke_cow_reflink_supported is true.",
+    "macOS (clonefile) and Windows (ReFS duplicate extents, NTFS refusals) are not covered by this receipt; results for them come from host runs and CI and are advisory.",
+    "docker_image_matches_lock=false means the local image differs from the digest in verify/images.lock.json; the toolchain versions actually used are the ones recorded in this receipt.",
+    "The cargo target directory already held build output when the run started (a persistent volume); cargo rebuilt what changed, and the smoke fails if `cargo build -p arks` fails."
+  ]
+}

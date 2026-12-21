@@ -1,0 +1,214 @@
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded block-buffer v0.10.4
+  Downloaded base64ct v1.8.3
+  Downloaded base64 v0.22.1
+  Downloaded bitflags v2.13.2
+  Downloaded aho-corasick v1.1.5
+  Downloaded generic-array v1.4.5
+  Downloaded block-buffer v0.12.1
+  Downloaded itoa v1.0.19
+  Downloaded crypto-common v0.1.7
+  Downloaded sha2 v0.10.9
+  Downloaded indexmap v2.14.2
+  Downloaded zeroize v1.9.2
+  Downloaded crc32fast v1.5.6
+  Downloaded digest v0.10.7
+  Downloaded getrandom v0.2.17
+  Downloaded ed25519 v3.0.0
+  Downloaded getrandom v0.4.3
+  Downloaded signature v3.0.0
+  Downloaded hashbrown v0.17.2
+  Downloaded equivalent v1.0.3
+  Downloaded cc v1.12.0
+  Downloaded generic-array v0.14.7
+  Downloaded foldhash v0.2.0
+  Downloaded unicode-ident v1.0.27
+  Downloaded fastrand v2.5.0
+  Downloaded spki v0.8.1
+  Downloaded digest v0.11.3
+  Downloaded pkcs8 v0.11.0
+  Downloaded proc-macro2 v1.0.107
+  Downloaded hybrid-array v0.4.15
+  Downloaded shlex v2.0.1
+  Downloaded cpufeatures v0.2.17
+  Downloaded version_check v0.9.5
+  Downloaded untrusted v0.9.0
+  Downloaded cpufeatures v0.3.1
+  Downloaded tree-sitter-language v0.1.7
+  Downloaded cfg-if v1.0.5
+  Downloaded crypto-common v0.2.2
+  Downloaded rustversion v1.0.23
+  Downloaded curve25519-dalek-derive v0.1.1
+  Downloaded errno v0.3.15
+  Downloaded subtle v2.6.1
+  Downloaded rustc_version v0.4.1
+  Downloaded tempfile v3.27.0
+  Downloaded thiserror-impl v2.0.21
+  Downloaded once_cell v1.21.4
+  Downloaded zmij v1.0.23
+  Downloaded tree-sitter-json v0.24.8
+  Downloaded quote v1.0.47
+  Downloaded streaming-iterator v0.1.9
+  Downloaded thiserror v2.0.21
+  Downloaded find-msvc-tools v0.1.16
+  Downloaded der v0.8.3
+  Downloaded semver v1.0.28
+  Downloaded const-oid v0.10.3
+  Downloaded sha2 v0.11.3
+  Downloaded serde_derive v1.0.230
+  Downloaded serde_core v1.0.230
+  Downloaded serde v1.0.230
+  Downloaded flate2 v1.1.11
+  Downloaded rustix v1.1.6
+  Downloaded tree-sitter-go v0.25.0
+  Downloaded ed25519-dalek v3.0.0
+  Downloaded memchr v2.8.3
+  Downloaded typenum v1.20.1
+  Downloaded regex v1.13.2
+  Downloaded serde_json v1.0.157
+  Downloaded tree-sitter-python v0.25.0
+  Downloaded zlib-rs v0.6.9
+  Downloaded tree-sitter v0.26.13
+  Downloaded syn v3.0.10
+  Downloaded syn v2.0.119
+  Downloaded tree-sitter-rust v0.24.2
+  Downloaded regex-syntax v0.8.12
+  Downloaded curve25519-dalek v5.1.0
+  Downloaded regex-automata v0.4.19
+  Downloaded sha1collisiondetection v0.3.4
+  Downloaded libc v0.2.191
+  Downloaded tree-sitter-typescript v0.23.2
+  Downloaded ring v0.17.14
+  Downloaded linux-raw-sys v0.12.1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.23s
+     Running unittests src/lib.rs (/cargo-target/debug/deps/arks_vfs-696c7ef431ef4187)
+
+running 51 tests
+test cow::tests::clone_dir_cow_clones_nested_tree_and_empty_dirs ... ok
+test cow::tests::clone_dir_cow_preserves_valid_and_dangling_symlinks_without_following ... ok
+test cow::tests::clone_file_cow_handles_non_empty_empty_and_overwrite ... ok
+test cow::tests::clone_file_cow_preserves_permissions_and_symlinks ... ok
+test cow::tests::clone_file_cow_symlink_onto_target_and_reverse_non_truncation ... ok
+test cow::tests::cow_method_kebab_case_variants ... ok
+test cow::tests::linux_ficlone_refusals_mark_pairs_only_for_volume_causes ... ok
+test cow::tests::linux_named_probe_fallback_matches_and_cleans_up ... ok
+test cow::tests::linux_o_tmpfile_rejections_fall_back_and_others_do_not ... ok
+test cow::tests::linux_probe_files_are_unnamed_when_o_tmpfile_is_supported ... ok
+test cow::tests::refusal_with_undeterminable_device_pair_records_nothing ... ok
+test cow::tests::windows_duplicate_extents_refusals_mark_pairs_only_for_volume_causes ... ok
+test cow::tests::windows_duplicate_extents_unsupported_codes ... ok
+test cow::tests::windows_symlink_fallback_bytes_normalizes_verbatim_and_backslashes ... ok
+test fskit::tests::fskit_capability_reports_honest_host_gate ... ok
+test fskit::tests::fskit_volume_adapter_full_operations ... ok
+test fsmonitor::tests::endpoint_hashing_respects_unix_sun_path_limit_and_windows_pipe_format ... ok
+test fsmonitor::tests::live_daemon_round_trip_status_mutation_query_and_stop ... ok
+test fsmonitor::tests::pkt_line_framing_round_trips_small_empty_and_multichunk_payloads ... ok
+test fsmonitor::tests::request_and_response_wire_codecs_round_trip ... ok
+test fsmonitor::tests::state_journal_handles_incremental_stale_unknown_and_overflow_tokens ... ok
+test fsmonitor::tests::windows_command_line_quoting_and_env_block_preserve_escaping_and_overrides ... ok
+test fuse_proto::tests::fuse_init_negotiates_readdirplus_and_passthrough_flags2 ... ok
+test fuse_proto::tests::fuse_v7_extended_seven_opcodes_dispatch_and_errnos ... ok
+test fuse_proto::tests::passthrough_backing_table_and_fail_closed_mount_probe ... ok
+test miri_tests::miri_ub_fsmonitor_pktline_and_utf16_path_helpers ... ok
+test miri_tests::miri_ub_fuse_v7_frame_marshaling_and_alignment ... ok
+test miri_tests::miri_ub_watcher_event_record_parsing ... ok
+test nfs_v3::tests::loopback_nfsv3_full_mount_and_posix_rpc_lifecycle ... ok
+test nfs_v3::tests::rpc_record_marking_multi_fragment_and_dispatch_error_paths ... ok
+test projection::tests::bounded_lru_evicts_least_recently_used_and_respects_cap ... ok
+test projection::tests::extended_posix_ops_fallocate_fsync_xattr_access_lseek ... ok
+test projection::tests::lazy_blob_hydrator_verifies_oid_and_fails_closed_on_corruption ... ok
+test projfs::tests::projfs_adapter_callbacks_enumeration_hydration_and_notifications ... ok
+test projfs::tests::projfs_capability_probe_is_honestly_host_gated ... ok
+test watcher::tests::cross_batch_in_move_self_keeps_rebound_dir_watched_and_prunes_moved_out_dir ... ok
+test watcher::tests::dynamic_nested_dir_creation_catches_initial_and_subsequent_edits ... ok
+test watcher::tests::join_rel_pushes_individual_components_safely ... ok
+test watcher::tests::overflow_event_triggers_full_rescan_on_all_oses ... ok
+test watcher::tests::parse_inotify_events_rejects_truncated_and_oversized_buffers_safely ... ok
+test watcher::tests::poll_fallback_detects_same_tick_same_size_in_place_overwrite ... ok
+test watcher::tests::synthetic_create_dir_skips_git_symlinks_and_handles_watch_removal ... ok
+test watcher::tests::windows_symlink_target_normalization_matches_posix ... ok
+test watcher_fanotify::tests::encode_and_parse_fanotify_normal_dfid_name_and_overflow_events ... ok
+test watcher_fanotify::tests::parse_fanotify_events_safely_rejects_truncated_and_malformed_buffers ... ok
+test watcher_fanotify::tests::parse_fanotify_events_skips_non_dfid_info_record_before_dfid_name ... ok
+test watcher_fanotify::tests::probe_and_watch_honest_host_gated_behavior ... ok
+test watcher_macos::tests::fsevents_state_normalizes_nested_paths_and_skips_git ... ok
+test watcher_macos::tests::fsevents_state_sets_overflow_full_rescan_on_drop_and_must_scan_flags ... ok
+test watcher_windows::tests::file_notify_information_roundtrip_nested_unicode_and_malformed_safety ... ok
+test watcher_windows::tests::usn_journal_capability_probe_does_not_panic ... ok
+
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.52s
+
+     Running tests/clone_precheck_equivalence.rs (/cargo-target/debug/deps/clone_precheck_equivalence-48045dee13783aa1)
+
+running 9 tests
+test dangling_symlink_destination_is_replaced_by_a_regular_file ... ok
+test destination_lstat_permission_error_fails_and_keeps_the_source ... skipping: running as root
+ok
+test hard_link_destination_outcome_is_pinned ... ok
+test missing_parent_is_created ... ok
+test over_long_destination_name_fails_and_keeps_the_source ... ok
+test parent_symlink_to_a_directory_is_followed_and_kept ... ok
+test parent_that_is_a_file_fails_and_keeps_the_file ... ok
+test same_file_through_another_spelling_returns_early_without_truncating ... ok
+test symlink_source_is_copied_as_a_symlink ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/g59_vfs_posix_lifecycle_and_watcher_stress.rs (/cargo-target/debug/deps/g59_vfs_posix_lifecycle_and_watcher_stress-0ffc10b341552bc5)
+
+running 3 tests
+test g59_dynamic_nested_dir_watcher_stress_and_overflow_recovery ... ok
+test g59_fuse_stream_session_loop_and_dev_fuse_fail_closed ... SKIP: host-gated /dev/fuse unavailable (os=linux, backend=linux-fuse3-abi-v7)
+ok
+test g59_fuse_v7_all_19_opcodes_posix_lifecycle_and_errnos ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/g64_cross_os_vfs_cow_and_fsmonitor.rs (/cargo-target/debug/deps/g64_cross_os_vfs_cow_and_fsmonitor-ba1244860ebb7b66)
+
+running 3 tests
+test g64_cross_os_watcher_codecs_and_live_fsmonitor_daemon_ipc ... ok
+test g64_extended_fuse_v7_bounded_lru_and_lazy_promisor_hydration ... ok
+test g64_loopback_nfsv3_fskit_projfs_cow_and_honest_capabilities ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running tests/reflink_fallback_record.rs (/cargo-target/debug/deps/reflink_fallback_record-863bc9f60a693e95)
+
+running 5 tests
+test linux_recorded_pair_does_not_suppress_another_pair ... ok
+test linux_refused_clone_records_exactly_the_pair_and_keeps_copying_correctly ... ok
+test recorded_and_plain_clone_agree ... ok
+test same_source_and_destination_records_nothing ... ok
+test symlink_source_records_nothing ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/reflink_probe.rs (/cargo-target/debug/deps/reflink_probe-7c4883634c212253)
+
+running 6 tests
+test capabilities_take_reflink_from_the_given_probe_and_fail_closed ... ok
+test concurrent_probes_do_not_collide ... ok
+test linux_tmpfs_and_cross_device_report_unsupported ... ok
+test missing_destination_is_indeterminate_and_leaves_no_files ... ok
+test probe_agrees_with_clone_file_cow_and_leaves_no_files ... ok
+test unwritable_destination_is_indeterminate_and_leaves_no_files ... skipping: a 0555 directory is still writable (running as root or with CAP_DAC_OVERRIDE)
+ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/vfs_projection_and_watcher.rs (/cargo-target/debug/deps/vfs_projection_and_watcher-9b65c1c17ba800de)
+
+running 2 tests
+test cow_clone_and_dirty_dir_watcher_feed_dirstate_v2 ... ok
+test virtual_tree_fs_lazy_projection_and_fuse_v7_frame_dispatch ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+   Doc-tests arks_vfs
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

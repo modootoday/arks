@@ -1,0 +1,5 @@
++ mkdir -p /tmp/arks-rp-nonroot-AnuxfD/home /tmp/arks-rp-nonroot-AnuxfD/cargo-home /tmp/arks-rp-nonroot-AnuxfD/target
++ cargo_home=/usr/local/cargo
++ '[' -d /usr/local/cargo/registry ']'
++ cp -a /usr/local/cargo/registry /tmp/arks-rp-nonroot-AnuxfD/cargo-home/
++ chown -R 65534:65534 /tmp/arks-rp-nonroot-AnuxfD

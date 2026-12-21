@@ -7,6 +7,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+mod fallback_record;
+
+pub use fallback_record::{ReflinkDeviceId, ReflinkFallbackRecord, reflink_device_pair};
+
 /// Mechanism actually used to clone a file or directory tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -40,6 +44,105 @@ pub struct CowDirOutcome {
 ///
 /// Symlinks are recreated as symlinks without dereferencing their target.
 pub fn clone_file_cow(src: &Path, dst: &Path) -> io::Result<CowOutcome> {
+    clone_file_cow_with(src, dst, None)
+}
+
+/// [`clone_file_cow`] that remembers refused clones per (source device, destination
+/// device) pair in `record`.
+///
+/// When the pair of `src` and the directory holding `dst` is already in `record`, the
+/// clone attempt is skipped and the file is copied; otherwise the result is the same as
+/// [`clone_file_cow`]. A pair is added only after a real clone attempt that the OS
+/// refused for a reason describing the volume or the pair: Linux `EOPNOTSUPP`, `ENOTTY`,
+/// `ENOSYS`; macOS `ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`; Windows `ERROR_INVALID_FUNCTION`,
+/// `ERROR_NOT_SAME_DEVICE`, and `ERROR_NOT_SUPPORTED` only when the destination volume
+/// does not advertise `FILE_SUPPORTS_BLOCK_REFCOUNTING`. `EXDEV` (Linux, macOS) is
+/// recorded only when the two device ids differ, since two mounts of one filesystem can
+/// share an id and still refuse. Per-file
+/// refusals, early returns without a clone attempt (same file, symlink sources, empty
+/// files on Windows), successful clones, and hard errors never add a pair, and a pair is
+/// never added when either device cannot be determined.
+///
+/// See [`ReflinkFallbackRecord`] for the remount limit of a long-lived record.
+pub fn clone_file_cow_recorded(
+    src: &Path,
+    dst: &Path,
+    record: &ReflinkFallbackRecord,
+) -> io::Result<CowOutcome> {
+    clone_file_cow_with(src, dst, Some(record))
+}
+
+/// Outcome of one OS clone attempt that did not hit a hard error.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+enum CloneAttempt {
+    /// The OS cloned `bytes` bytes.
+    Cloned(u64),
+    /// No clone happened; copy instead. `refusal` is set when the OS refused for a reason
+    /// that may describe the volume or the device pair rather than this file.
+    Fallback { refusal: Option<PairRefusal> },
+}
+
+/// Why a refused clone may mark its (source device, destination device) pair.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairRefusal {
+    /// The volume (or the pair) cannot clone at all: always record.
+    Volume,
+    /// The OS reported different filesystems (`EXDEV`). Record only when the two device
+    /// ids differ: before Linux 5.18, two mounts of one filesystem share `st_dev` but
+    /// still refuse with `EXDEV`, and recording `(X, X)` would suppress clones inside
+    /// either mount.
+    #[cfg_attr(
+        target_os = "windows",
+        allow(
+            dead_code,
+            reason = "Windows reports a different volume as ERROR_NOT_SAME_DEVICE, a volume-level refusal"
+        )
+    )]
+    CrossDevice,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+impl PairRefusal {
+    /// Whether this refusal marks the pair `(src, dst)`.
+    fn records(self, src: &ReflinkDeviceId, dst: &ReflinkDeviceId) -> bool {
+        match self {
+            Self::Volume => true,
+            Self::CrossDevice => src != dst,
+        }
+    }
+}
+
+/// Add the pair for a refused clone to `record` when `refusal` says so. The device pair
+/// is computed here only, after a refusal, unless the caller already computed it.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn note_pair_refusal(
+    record: Option<&ReflinkFallbackRecord>,
+    refusal: Option<PairRefusal>,
+    known_pair: Option<Option<(ReflinkDeviceId, ReflinkDeviceId)>>,
+    src: &Path,
+    src_meta: &fs::Metadata,
+    dst: &Path,
+) {
+    let (Some(record), Some(refusal)) = (record, refusal) else {
+        return;
+    };
+    let pair = match known_pair {
+        Some(pair) => pair,
+        None => fallback_record::device_pair_with_src_meta(src, src_meta, dst),
+    };
+    if let Some((src_dev, dst_dev)) = pair
+        && refusal.records(&src_dev, &dst_dev)
+    {
+        record.insert((src_dev, dst_dev));
+    }
+}
+
+fn clone_file_cow_with(
+    src: &Path,
+    dst: &Path,
+    record: Option<&ReflinkFallbackRecord>,
+) -> io::Result<CowOutcome> {
     let src_meta = fs::symlink_metadata(src)?;
     let ft = src_meta.file_type();
     if ft.is_dir() {
@@ -56,30 +159,86 @@ pub fn clone_file_cow(src: &Path, dst: &Path) -> io::Result<CowOutcome> {
                 bytes: src_meta.len(),
             });
         }
-    } else if fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
-        remove_existing_symlink_dst(dst);
-    } else if let (Ok(src_can), Ok(dst_can)) = (fs::canonicalize(src), fs::canonicalize(dst))
-        && src_can == dst_can
-    {
-        return Ok(CowOutcome {
-            method: CowMethod::StandardCopy,
-            bytes: src_meta.len(),
-        });
+    } else {
+        let dst_lstat = fs::symlink_metadata(dst);
+        if dst_lstat.as_ref().is_ok_and(|m| m.file_type().is_symlink()) {
+            remove_existing_symlink_dst(dst);
+        } else if !dst_lstat
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && let (Ok(src_can), Ok(dst_can)) = (fs::canonicalize(src), fs::canonicalize(dst))
+            && src_can == dst_can
+        {
+            // The same-file check is skipped only when `lstat(dst)` said NotFound: then
+            // no entry exists at `dst`, so `canonicalize(dst)` (realpath on Unix, which
+            // needs the final component; an open of the path on Windows) fails as well
+            // and the check could not return early. Any other lstat error (EACCES,
+            // ENOTDIR, ENAMETOOLONG, ...) still runs both calls exactly as before.
+            return Ok(CowOutcome {
+                method: CowMethod::StandardCopy,
+                bytes: src_meta.len(),
+            });
+        }
     }
 
-    if let Some(parent) = dst.parent()
+    // Symlink sources are never keyed: no clone of file data is attempted for them on
+    // Linux and Windows, and a macOS `clonefile` refusal for a link says nothing about
+    // regular files on the pair.
+    let keyed = record.filter(|_| !ft.is_symlink());
+    // The device pair costs a `stat` (Unix) or two `GetVolumePathNameW` calls (Windows),
+    // so it is computed only when a non-empty record must be checked, or after a refusal.
+    let mut known_pair: Option<Option<(ReflinkDeviceId, ReflinkDeviceId)>> = None;
+    let checks_record = keyed.is_some_and(|rec| !rec.is_empty());
+
+    // On Unix the pair's `stat` of the destination parent also shows whether that parent
+    // is already a directory (following symlinks); `create_dir_all` would then only fail
+    // `mkdir` with EEXIST and confirm `is_dir`, changing nothing, so it is skipped. A
+    // missing parent, a parent that is not a directory, or a failed `stat` goes through
+    // `create_dir_all` exactly as before, and the pair is then computed after it as
+    // before. Paths that do not check a record make no extra call.
+    #[cfg(unix)]
+    if checks_record
+        && let Some((pair, true)) = fallback_record::unix_device_pair_and_parent_kind(
+            &src_meta,
+            fallback_record::destination_key_dir(dst),
+        )
+    {
+        known_pair = Some(Some(pair));
+    }
+    if known_pair.is_none()
+        && let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
 
+    let mut skip_clone = false;
+    if let Some(rec) = keyed
+        && checks_record
+    {
+        let pair = known_pair
+            .take()
+            .unwrap_or_else(|| fallback_record::device_pair_with_src_meta(src, &src_meta, dst));
+        skip_clone = pair.as_ref().is_some_and(|(s, d)| rec.contains(s, d));
+        known_pair = Some(pair);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let _ = (&mut known_pair, &mut skip_clone);
+
     #[cfg(target_os = "macos")]
     {
-        if let Some(bytes) = try_macos_clonefile(src, dst)? {
-            return Ok(CowOutcome {
-                method: CowMethod::MacosClonefile,
-                bytes,
-            });
+        if !skip_clone {
+            match try_macos_clonefile(src, dst)? {
+                CloneAttempt::Cloned(bytes) => {
+                    return Ok(CowOutcome {
+                        method: CowMethod::MacosClonefile,
+                        bytes,
+                    });
+                }
+                CloneAttempt::Fallback { refusal } => {
+                    note_pair_refusal(keyed, refusal, known_pair, src, &src_meta, dst);
+                }
+            }
         }
     }
 
@@ -93,21 +252,35 @@ pub fn clone_file_cow(src: &Path, dst: &Path) -> io::Result<CowOutcome> {
 
     #[cfg(target_os = "linux")]
     {
-        if let Some(bytes) = try_linux_ficlone(src, dst)? {
-            return Ok(CowOutcome {
-                method: CowMethod::LinuxFiclone,
-                bytes,
-            });
+        if !skip_clone {
+            match try_linux_ficlone(src, dst)? {
+                CloneAttempt::Cloned(bytes) => {
+                    return Ok(CowOutcome {
+                        method: CowMethod::LinuxFiclone,
+                        bytes,
+                    });
+                }
+                CloneAttempt::Fallback { refusal } => {
+                    note_pair_refusal(keyed, refusal, known_pair, src, &src_meta, dst);
+                }
+            }
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(bytes) = try_windows_refs_clone(src, dst) {
-            return Ok(CowOutcome {
-                method: CowMethod::WindowsRefsDuplicateExtents,
-                bytes,
-            });
+        if !skip_clone {
+            match try_windows_refs_clone(src, dst, keyed.is_some()) {
+                CloneAttempt::Cloned(bytes) => {
+                    return Ok(CowOutcome {
+                        method: CowMethod::WindowsRefsDuplicateExtents,
+                        bytes,
+                    });
+                }
+                CloneAttempt::Fallback { refusal } => {
+                    note_pair_refusal(keyed, refusal, known_pair, src, &src_meta, dst);
+                }
+            }
         }
     }
 
@@ -772,7 +945,7 @@ fn linux_ficlone_fd(src_file: &fs::File, dst_file: &fs::File) -> io::Result<()> 
 }
 
 #[cfg(target_os = "linux")]
-fn try_linux_ficlone(src: &Path, dst: &Path) -> io::Result<Option<u64>> {
+fn try_linux_ficlone(src: &Path, dst: &Path) -> io::Result<CloneAttempt> {
     use std::fs::File;
 
     let src_file = File::open(src)?;
@@ -783,13 +956,15 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> io::Result<Option<u64>> {
     match linux_ficlone_fd(&src_file, &dst_file) {
         Ok(()) => {
             let _ = dst_file.set_permissions(meta.permissions());
-            Ok(Some(len))
+            Ok(CloneAttempt::Cloned(len))
         }
         Err(err) => {
             drop(dst_file);
             let _ = fs::remove_file(dst);
             if is_linux_ficlone_fallback(&err) {
-                Ok(None)
+                Ok(CloneAttempt::Fallback {
+                    refusal: err.raw_os_error().and_then(linux_ficlone_pair_refusal),
+                })
             } else {
                 Err(err)
             }
@@ -810,6 +985,22 @@ fn is_linux_ficlone_fallback(err: &io::Error) -> bool {
                 | libc::EPERM
         )
     )
+}
+
+/// Pair-level reading of a `FICLONE` refusal, per ioctl_ficlone(2)
+/// (<https://man7.org/linux/man-pages/man2/ioctl_ficlone.2.html>): `EOPNOTSUPP` "the
+/// filesystem does not support reflinking"; `ENOTTY` and `ENOSYS` mean the filesystem or
+/// kernel has no `FICLONE` ioctl at all; `EXDEV` "not on the same mounted filesystem" is
+/// a cross-device refusal (see [`PairRefusal::CrossDevice`]). `EINVAL` (ranges,
+/// alignment, or `NOCOW` mismatches on Btrfs) and `EPERM` ("dest_fd is immutable") are
+/// per-file, so those files are copied without marking the pair.
+#[cfg(target_os = "linux")]
+fn linux_ficlone_pair_refusal(errno: i32) -> Option<PairRefusal> {
+    match errno {
+        libc::EOPNOTSUPP | libc::ENOTTY | libc::ENOSYS => Some(PairRefusal::Volume),
+        libc::EXDEV => Some(PairRefusal::CrossDevice),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -856,14 +1047,31 @@ fn is_macos_clonefile_fallback(err: &io::Error) -> bool {
     )
 }
 
+/// Pair-level reading of a `clonefile(2)` refusal
+/// (<https://opensource.apple.com/source/xnu/xnu-7195.81.3/bsd/man/man2/clonefile.2.auto.html>):
+/// `ENOTSUP` "the underlying filesystem does not support this call" and `ENOSYS` (no
+/// syscall) mark the volume; `EXDEV` "src and dst are not on the same filesystem" is a
+/// cross-device refusal (see [`PairRefusal::CrossDevice`]). `EINVAL` and `EPERM` can be
+/// caused by the individual file and do not mark the pair.
 #[cfg(target_os = "macos")]
-fn try_macos_clonefile(src: &Path, dst: &Path) -> io::Result<Option<u64>> {
+fn macos_clonefile_pair_refusal(errno: i32) -> Option<PairRefusal> {
+    match errno {
+        libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS => Some(PairRefusal::Volume),
+        libc::EXDEV => Some(PairRefusal::CrossDevice),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_macos_clonefile(src: &Path, dst: &Path) -> io::Result<CloneAttempt> {
     if src != dst && fs::symlink_metadata(dst).is_ok() {
         let _ = fs::remove_file(dst);
     }
     match macos_clonefile_raw(src, dst) {
-        Ok(()) => Ok(Some(fs::symlink_metadata(dst)?.len())),
-        Err(err) if is_macos_clonefile_fallback(&err) => Ok(None),
+        Ok(()) => Ok(CloneAttempt::Cloned(fs::symlink_metadata(dst)?.len())),
+        Err(err) if is_macos_clonefile_fallback(&err) => Ok(CloneAttempt::Fallback {
+            refusal: err.raw_os_error().and_then(macos_clonefile_pair_refusal),
+        }),
         Err(err) => Err(err),
     }
 }
@@ -961,6 +1169,17 @@ mod windows_refs {
 
         fn SetEndOfFile(h_file: Handle) -> Bool;
 
+        fn GetVolumeInformationByHandleW(
+            h_file: Handle,
+            lp_volume_name_buffer: *mut u16,
+            n_volume_name_size: u32,
+            lp_volume_serial_number: *mut u32,
+            lp_maximum_component_length: *mut u32,
+            lp_file_system_flags: *mut u32,
+            lp_file_system_name_buffer: *mut u16,
+            n_file_system_name_size: u32,
+        ) -> Bool;
+
         fn DeviceIoControl(
             h_device: Handle,
             dw_io_control_code: u32,
@@ -981,6 +1200,55 @@ mod windows_refs {
         Refused(io::Error),
     }
 
+    /// `GetVolumePathNameW` for `path`: the NUL-terminated UTF-16 mount point of the
+    /// volume that holds it (for example `C:\\` or a mounted-folder path).
+    fn volume_path_name_wide(path: &Path) -> Option<Vec<u16>> {
+        let path_wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut vol_buf: Vec<u16> = vec![0u16; path_wide.len().max(260).saturating_add(16)];
+        let vol_buf_len = u32::try_from(vol_buf.len()).ok()?;
+        // SAFETY: `path_wide` is NUL-terminated UTF-16 and `vol_buf` is a writable buffer of `vol_buf_len` UTF-16 code units.
+        let got_vol =
+            unsafe { GetVolumePathNameW(path_wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf_len) };
+        if got_vol == 0 {
+            return None;
+        }
+        Some(vol_buf)
+    }
+
+    /// File-system flags of the volume holding the open `file`
+    /// (`GetVolumeInformationByHandleW`); `None` if the query fails.
+    pub(super) fn volume_file_system_flags(file: &File) -> Option<u32> {
+        let mut flags: u32 = 0;
+        // SAFETY: `file` is a valid open handle; every optional out-buffer is NULL with a
+        // zero length (documented as allowed), and `flags` is a valid `u32` out-pointer.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut flags,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (ok != 0).then_some(flags)
+    }
+
+    /// Mount point of the volume holding `path`, without the trailing NUL.
+    pub(super) fn volume_path_name(path: &Path) -> Option<std::ffi::OsString> {
+        use std::os::windows::ffi::OsStringExt;
+
+        let wide = volume_path_name_wide(path)?;
+        let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        Some(std::ffi::OsString::from_wide(&wide[..end]))
+    }
+
     /// Cluster size of the volume holding `dst`, queried via `GetVolumePathNameW` (on the
     /// guaranteed-existing parent directory) + `GetDiskFreeSpaceW`. Never falls back to
     /// NULL (process CWD volume).
@@ -989,19 +1257,7 @@ mod windows_refs {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let dst_wide: Vec<u16> = vol_probe_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut vol_buf: Vec<u16> = vec![0u16; dst_wide.len().max(260).saturating_add(16)];
-        let vol_buf_len = u32::try_from(vol_buf.len()).ok()?;
-        // SAFETY: `dst_wide` is NUL-terminated UTF-16 and `vol_buf` is a writable buffer of `vol_buf_len` UTF-16 code units.
-        let got_vol =
-            unsafe { GetVolumePathNameW(dst_wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf_len) };
-        if got_vol == 0 {
-            return None;
-        }
+        let vol_buf = volume_path_name_wide(vol_probe_path)?;
 
         let mut sectors_per_cluster: u32 = 0;
         let mut bytes_per_sector: u32 = 0;
@@ -1107,44 +1363,240 @@ mod windows_refs {
     }
 }
 
+/// Attempt a ReFS block clone. `classify` asks for a pair-level reading of a refusal,
+/// which may cost one `GetVolumeInformationByHandleW` call on `ERROR_NOT_SUPPORTED`;
+/// without it no call is added to the plain [`clone_file_cow`] path.
 #[cfg(target_os = "windows")]
-fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
+fn try_windows_refs_clone(src: &Path, dst: &Path, classify: bool) -> CloneAttempt {
     use std::fs::{File, OpenOptions};
 
-    let src_file = File::open(src).ok()?;
-    let meta = src_file.metadata().ok()?;
+    const NOT_ATTEMPTED: CloneAttempt = CloneAttempt::Fallback { refusal: None };
+
+    let Ok(src_file) = File::open(src) else {
+        return NOT_ATTEMPTED;
+    };
+    let Ok(meta) = src_file.metadata() else {
+        return NOT_ATTEMPTED;
+    };
     let len = meta.len();
     if len == 0 {
         // Empty files have no data extents to duplicate; let `std::fs::copy` handle cleanly.
-        return None;
+        return NOT_ATTEMPTED;
     }
-    i64::try_from(len).ok()?;
-    let cluster_size = windows_refs::volume_cluster_size(dst)?;
+    if i64::try_from(len).is_err() {
+        return NOT_ATTEMPTED;
+    }
+    let Some(cluster_size) = windows_refs::volume_cluster_size(dst) else {
+        return NOT_ATTEMPTED;
+    };
 
-    let dst_file = OpenOptions::new()
+    let Ok(dst_file) = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(dst)
-        .ok()?;
+    else {
+        return NOT_ATTEMPTED;
+    };
 
     match windows_refs::duplicate_extents(&src_file, &dst_file, len, cluster_size) {
         Ok(()) => {
             let _ = dst_file.set_permissions(meta.permissions());
-            Some(len)
+            CloneAttempt::Cloned(len)
         }
-        Err(_) => {
+        Err(err) => {
+            let refusal = match err {
+                windows_refs::DuplicateExtentsError::Refused(e) if classify => {
+                    e.raw_os_error().and_then(|code| {
+                        let block_refcounting = || {
+                            windows_refs::volume_file_system_flags(&dst_file)
+                                .map(|flags| flags & FILE_SUPPORTS_BLOCK_REFCOUNTING != 0)
+                        };
+                        windows_duplicate_extents_pair_refusal(code, block_refcounting)
+                    })
+                }
+                _ => None,
+            };
             // Close handle before deleting partial destination file on Windows.
             drop(dst_file);
             let _ = fs::remove_file(dst);
-            None
+            CloneAttempt::Fallback { refusal }
         }
+    }
+}
+
+/// `GetVolumeInformationByHandleW` file-system flag: "the specified volume supports
+/// sharing logical clusters between files on the same volume ... Indicates that
+/// FSCTL_DUPLICATE_EXTENTS_TO_FILE is a supported operation"
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getvolumeinformationbyhandlew>).
+#[cfg(any(target_os = "windows", test))]
+const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
+
+/// Pair-level reading of a `FSCTL_DUPLICATE_EXTENTS_TO_FILE` refusal with Win32 `code`.
+///
+/// `ERROR_INVALID_FUNCTION` (1, the file system does not support duplicating extents)
+/// and `ERROR_NOT_SAME_DEVICE` (17) mark the pair. `ERROR_NOT_SUPPORTED` (50) is also
+/// returned for per-file causes (sparse source with a non-sparse target, overlapping
+/// ranges; MS-FSCC 2.3.8), so it marks the pair only when the destination volume does
+/// not advertise `FILE_SUPPORTS_BLOCK_REFCOUNTING`; `block_refcounting` is queried only
+/// for that code, and a failed query (`None`) marks nothing. `ERROR_INVALID_PARAMETER`
+/// (87, possibly an invalid handle) and every other code mark nothing.
+#[cfg(any(target_os = "windows", test))]
+fn windows_duplicate_extents_pair_refusal(
+    code: i32,
+    block_refcounting: impl FnOnce() -> Option<bool>,
+) -> Option<PairRefusal> {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SAME_DEVICE: i32 = 17;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    match code {
+        ERROR_INVALID_FUNCTION | ERROR_NOT_SAME_DEVICE => Some(PairRefusal::Volume),
+        ERROR_NOT_SUPPORTED if block_refcounting() == Some(false) => Some(PairRefusal::Volume),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn dev(id: u64) -> ReflinkDeviceId {
+        ReflinkDeviceId(id)
+    }
+
+    #[cfg(windows)]
+    fn dev(id: u64) -> ReflinkDeviceId {
+        ReflinkDeviceId(format!("{id}:\\").into())
+    }
+
+    #[cfg(any(unix, windows))]
+    fn records(refusal: Option<PairRefusal>, src: u64, dst: u64) -> bool {
+        refusal.is_some_and(|r| r.records(&dev(src), &dev(dst)))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ficlone_refusals_mark_pairs_only_for_volume_causes() {
+        let decide =
+            |errno: i32, src: u64, dst: u64| records(linux_ficlone_pair_refusal(errno), src, dst);
+        for errno in [libc::EOPNOTSUPP, libc::ENOTTY, libc::ENOSYS] {
+            assert!(decide(errno, 7, 7), "errno {errno} on one device");
+            assert!(decide(errno, 7, 8), "errno {errno} across devices");
+        }
+        // EXDEV with equal ids: two mounts of one filesystem (kernels before 5.18).
+        assert!(!decide(libc::EXDEV, 7, 7));
+        assert!(decide(libc::EXDEV, 7, 8));
+        for errno in [libc::EINVAL, libc::EPERM, libc::EBADF] {
+            assert!(!decide(errno, 7, 8), "errno {errno} is per-file");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn windows_duplicate_extents_refusals_mark_pairs_only_for_volume_causes() {
+        let decide = |code: i32, flag: Option<bool>| {
+            let mut queried = false;
+            let refusal = windows_duplicate_extents_pair_refusal(code, || {
+                queried = true;
+                flag
+            });
+            (records(refusal, 1, 1), queried)
+        };
+        // ERROR_INVALID_FUNCTION and ERROR_NOT_SAME_DEVICE: always, without a query.
+        assert_eq!(decide(1, Some(true)), (true, false));
+        assert_eq!(decide(17, Some(true)), (true, false));
+        // ERROR_NOT_SUPPORTED: only when the volume lacks block refcounting.
+        assert_eq!(decide(50, Some(false)), (true, true));
+        assert_eq!(decide(50, Some(true)), (false, true));
+        assert_eq!(decide(50, None), (false, true));
+        // ERROR_INVALID_PARAMETER and ERROR_ACCESS_DENIED: never.
+        assert_eq!(decide(87, Some(false)), (false, false));
+        assert_eq!(decide(5, Some(false)), (false, false));
+        assert_eq!(FILE_SUPPORTS_BLOCK_REFCOUNTING, 0x0800_0000);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_clonefile_refusals_mark_pairs_only_for_volume_causes() {
+        let decide =
+            |errno: i32, src: u64, dst: u64| records(macos_clonefile_pair_refusal(errno), src, dst);
+        for errno in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS] {
+            assert!(decide(errno, 7, 7), "errno {errno} on one device");
+            assert!(decide(errno, 7, 8), "errno {errno} across devices");
+        }
+        assert!(!decide(libc::EXDEV, 7, 7));
+        assert!(decide(libc::EXDEV, 7, 8));
+        for errno in [libc::EINVAL, libc::EPERM, libc::EEXIST] {
+            assert!(!decide(errno, 7, 8), "errno {errno} is per-file");
+        }
+    }
+
+    /// A refusal whose device pair cannot be determined records nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn refusal_with_undeterminable_device_pair_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        fs::write(&src, b"x").unwrap();
+        let src_meta = fs::symlink_metadata(&src).unwrap();
+        let dst = dir.path().join("dst.bin");
+        let record = ReflinkFallbackRecord::new();
+
+        // The caller already tried and could not determine the pair.
+        note_pair_refusal(
+            Some(&record),
+            Some(PairRefusal::Volume),
+            Some(None),
+            &src,
+            &src_meta,
+            &dst,
+        );
+        assert!(record.is_empty());
+
+        // Computed here: on Unix the destination parent cannot be stat'ed.
+        #[cfg(unix)]
+        {
+            let missing = dir.path().join("missing/dst.bin");
+            note_pair_refusal(
+                Some(&record),
+                Some(PairRefusal::Volume),
+                None,
+                &src,
+                &src_meta,
+                &missing,
+            );
+            assert!(record.is_empty());
+        }
+
+        // Control: a determinable pair is recorded.
+        note_pair_refusal(
+            Some(&record),
+            Some(PairRefusal::Volume),
+            None,
+            &src,
+            &src_meta,
+            &dst,
+        );
+        assert_eq!(record.len(), 1);
+    }
+
+    /// Prints the file-system flags of the test volume (for diagnostics) and checks that
+    /// the advertised block-refcounting bit agrees with what a real clone does.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_volume_flags_agree_with_a_real_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = fs::File::create(dir.path().join("flags.bin")).unwrap();
+        let flags = windows_refs::volume_file_system_flags(&file).expect("volume flags");
+        drop(file);
+        eprintln!("volume file-system flags: {flags:#010x}");
+        let advertised = flags & FILE_SUPPORTS_BLOCK_REFCOUNTING != 0;
+        let probe = probe_reflink(dir.path(), dir.path());
+        if probe.is_supported() {
+            assert!(advertised, "clone succeeded on a volume without the flag");
+        }
+    }
 
     #[test]
     fn windows_duplicate_extents_unsupported_codes() {

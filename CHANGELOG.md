@@ -18,6 +18,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - When the probe cannot run (for example an unwritable or missing directory), `arks ws vfs-probe` reports `false`, prints the status and reason in text mode, and writes one `warning:` line to stderr in both text and `--json` modes; the exit code stays `0`.
   - Unknown arguments to `arks ws vfs-probe` are now a usage error instead of being ignored.
   - `arks_vfs::probe_platform_vfs_capabilities()`, and therefore the `cow_reflink_supported` reported by `arks ws mount`, now reflect a real probe of the current directory, using the same temporary files there.
+- **Reflink fallback per device pair (`crates/arks-vfs/`, `crates/arks/`):**
+  - `ws spawn --cow`, sandbox materialization, and submodule workspaces no longer stop attempting reflink clones for the rest of the process after one plain copy; the fallback is remembered per (source device, destination device) pair and only after the OS refused a real clone for a reason that describes the volume or the pair, so a same-file early return or a per-file refusal no longer disables cloning (issue `#1150`).
+  - New `arks_vfs::clone_file_cow_recorded` with `ReflinkFallbackRecord` and `reflink_device_pair`; `clone_file_cow` is unchanged.
+  - Known limit: the record lives for the process, and a device identity can be reused after a volume is remounted, so a long-lived process (daemon, MCP server) can keep copying on a pair that became clonable until it restarts.
 
 ## [2.2.5] - 2026-12-18
 
