@@ -138,15 +138,37 @@ pub(crate) fn qualify_dst(dst: &str, src_full: &str) -> String {
     }
 }
 
-/// Branch `HEAD` of a non-bare repository points at, if any.
+/// Branch `HEAD` of a non-bare repository points at, if any. Bareness is `core.bare`
+/// and the work tree ([`Repository::is_bare`]), not the git directory's name: a
+/// non-bare git directory not named `.git` (an absorbed module's, one reached through
+/// `GIT_DIR`) has a checked-out branch too, and stock git refuses a push or a fetch into it.
 pub(crate) fn checked_out_branch(repo: &Repository) -> Option<String> {
-    if repo.kind() == arks_repo::GitDirKind::Bare {
+    if repo.is_bare() {
         return None;
     }
     match repo.head_target() {
         Ok(RefTarget::Symbolic(s)) => Some(s),
         _ => None,
     }
+}
+
+/// The path stock git names for the worktree that has a branch checked out
+/// (`worktree.c`): a linked worktree's own path; for the main worktree the real path of
+/// the common git directory without a trailing `/.git`, which for a git directory not
+/// named `.git` is that directory itself.
+fn checkout_path(repo: &Repository) -> CliResult<std::path::PathBuf> {
+    let common = fs::canonicalize(repo.common_dir())?;
+    let git_dir = fs::canonicalize(repo.git_dir())?;
+    if git_dir != common {
+        return crate::util::work_tree(repo);
+    }
+    Ok(
+        if common.file_name() == Some(std::ffi::OsStr::new(".git")) {
+            common.parent().map(|p| p.to_path_buf()).unwrap_or(common)
+        } else {
+            common
+        },
+    )
 }
 
 /// `HEAD` plus every ref under `refs/`, as a peer advertises them.
@@ -424,10 +446,11 @@ pub(crate) fn fetch_local(
         && !o.update_head_ok
         && plan.iter().any(|p| p.dst.as_deref() == Some(cur.as_str()))
     {
-        let work = crate::util::work_tree(&repo)?;
         return Err(CliError::fatal(format!(
             "refusing to fetch into branch '{cur}' checked out at '{}'",
-            work.display()
+            crate::cmd::shared::normalize_windows_symlink_target(
+                &checkout_path(&repo)?.display().to_string()
+            )
         )));
     }
 
