@@ -1,7 +1,7 @@
 //! Working-tree / index path ops: restore, reset, diff, rm, mv, clean.
 
 use crate::cmd::branch::restore_paths_mode;
-use crate::cmd::shared::{head_blob_map, resolve_rev};
+use crate::cmd::shared::{CtimeCheck, head_blob_map, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, rel_path_from_worktree, work_tree, write_index};
 use arks_index::{Index, IndexEntry, sort_entries};
@@ -324,6 +324,7 @@ fn keep_or_merge_check(
     keep: bool,
     rev: &str,
 ) -> CliResult<()> {
+    let ctime = CtimeCheck::load(repo)?;
     let head = match repo.head_oid() {
         Ok(h) => crate::cmd::switch_tree::commit_files(repo, &h)?,
         Err(_) => HashMap::new(),
@@ -357,7 +358,7 @@ fn keep_or_merge_check(
         if let Some(e) = idx.get(p.as_str()) {
             // A skip-worktree entry has no file by design (sparse checkout).
             let clean = fs::symlink_metadata(work.join(p))
-                .map(|m| strict_stat_matches(e, &m))
+                .map(|m| strict_stat_matches(e, &m, ctime))
                 .unwrap_or(e.is_skip_worktree());
             if !clean {
                 return Err(fail(p, "not uptodate"));
@@ -370,16 +371,17 @@ fn keep_or_merge_check(
     Ok(())
 }
 
-/// git's default stat comparison (core.trustctime, core.checkStat=default):
-/// size, mtime, ctime, inode, device, owner and file mode.
-fn strict_stat_matches(e: &IndexEntry, meta: &fs::Metadata) -> bool {
+/// git's default stat comparison (core.checkStat=default): size, mtime,
+/// ctime as `core.trustctime` says, inode, device, owner and file mode.
+fn strict_stat_matches(e: &IndexEntry, meta: &fs::Metadata, ctime: CtimeCheck) -> bool {
     let fresh = stat_entry(&e.path, e.oid, meta);
-    (
+    ctime.matches(
+        (e.ctime_sec, e.ctime_nsec),
+        (fresh.ctime_sec, fresh.ctime_nsec),
+    ) && (
         fresh.size,
         fresh.mtime_sec,
         fresh.mtime_nsec,
-        fresh.ctime_sec,
-        fresh.ctime_nsec,
         fresh.ino,
         fresh.dev,
         fresh.uid,
@@ -388,8 +390,6 @@ fn strict_stat_matches(e: &IndexEntry, meta: &fs::Metadata) -> bool {
         e.size,
         e.mtime_sec,
         e.mtime_nsec,
-        e.ctime_sec,
-        e.ctime_nsec,
         e.ino,
         e.dev,
         e.uid,

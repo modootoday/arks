@@ -126,6 +126,7 @@ pub fn sync_index_to_tree_oid_at_with_trust(
         .ok()
         .map(|m| file_times(&m).2)
         .unwrap_or(0);
+    let ctime = crate::cmd::shared::CtimeCheck::load(repo)?;
 
     let mut existing_skip_worktree: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -222,8 +223,7 @@ pub fn sync_index_to_tree_oid_at_with_trust(
                             && ex.mtime_sec != 0
                             && index_mtime_sec != 0
                             && ms < index_mtime_sec
-                            && ex.ctime_sec == cs
-                            && ex.ctime_nsec == cn
+                            && ctime.matches((ex.ctime_sec, ex.ctime_nsec), (cs, cn))
                             && ex.mtime_sec == ms
                             && ex.mtime_nsec == mn
                             && ex.dev == d

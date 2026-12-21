@@ -215,6 +215,7 @@ fn require_clean(repo: &Repository, top: &Path) -> CliResult<()> {
         staged = true;
     }
     let mut unstaged = false;
+    let ctime = crate::cmd::shared::CtimeCheck::load(repo)?;
     for e in &stage0 {
         if e.mode == 0o160000 {
             continue;
@@ -224,7 +225,7 @@ fn require_clean(repo: &Repository, top: &Path) -> CliResult<()> {
             unstaged = true;
             break;
         };
-        if crate::cmd::diffcore::sources::stat_clean(e, &meta) {
+        if crate::cmd::diffcore::sources::stat_clean(e, &meta, ctime) {
             continue;
         }
         let bytes = if meta.file_type().is_symlink() {

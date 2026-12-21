@@ -9,7 +9,7 @@
 //! <https://git-scm.com/docs/git-checkout-index>.
 
 use crate::cmd::opt_parse::{self, Item, OptDef, Takes::*, o};
-use crate::cmd::shared::{index_stat_matches, resolve_rev};
+use crate::cmd::shared::{CtimeCheck, index_stat_matches, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_index::{CE_EXTENDED, CE_VALID, Index, IndexEntry, sort_entries};
@@ -998,14 +998,15 @@ fn worktree_matches(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
 }
 
 /// `verify_uptodate` (unpack-trees): a missing file is fine; otherwise the
-/// full stat data (mtime, ctime, inode, owner, size, mode) must match the
-/// entry, and a racily clean entry (mtime not older than the index file) is
-/// confirmed by content.
+/// full stat data (mtime, ctime as `core.trustctime` says, inode, owner,
+/// size, mode) must match the entry, and a racily clean entry (mtime not
+/// older than the index file) is confirmed by content.
 fn stat_uptodate(
     repo: &Repository,
     work: &Path,
     e: &IndexEntry,
     index_mtime: Option<(u32, u32)>,
+    ctime: CtimeCheck,
 ) -> bool {
     let abs = work.join(&e.path);
     let Ok(meta) = fs::symlink_metadata(&abs) else {
@@ -1033,8 +1034,7 @@ fn stat_uptodate(
     }
     let same = e.mtime_sec == ms
         && e.mtime_nsec == mn
-        && e.ctime_sec == cs
-        && e.ctime_nsec == cn
+        && ctime.matches((e.ctime_sec, e.ctime_nsec), (cs, cn))
         && e.ino == ino
         && e.uid == uid
         && e.gid == gid
@@ -1150,6 +1150,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     // Paths whose work-tree file must be (re)written or removed with -u.
     let mut writes: Vec<(String, Option<Blob>)> = Vec::new();
     let idx_mtime = index_file_mtime(&repo);
+    let ctime = CtimeCheck::load(&repo)?;
     // unpack-trees `verify_uptodate` / `verify_absent` for a changed path.
     let check_clean = |p: &str, repo: &Repository| -> CliResult<()> {
         if index_only {
@@ -1159,7 +1160,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             return Ok(());
         };
         if let Some(e) = cur.get(p) {
-            if !stat_uptodate(repo, w, e, idx_mtime) {
+            if !stat_uptodate(repo, w, e, idx_mtime, ctime) {
                 return Err(CliError::Exit(
                     128,
                     format!("error: Entry '{p}' not uptodate. Cannot merge."),
@@ -1533,6 +1534,7 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
     let mut out = String::new();
     let mut changed = false;
     let idx_mtime = index_file_mtime(&repo);
+    let ctime = CtimeCheck::load(&repo)?;
     let base = if prefix.is_empty() {
         work.clone()
     } else {
@@ -1617,7 +1619,10 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         };
         let exists = fs::symlink_metadata(&abs).is_ok();
         if exists {
-            if prefix.is_empty() && e.stage() == 0 && stat_uptodate(&repo, &work, &e, idx_mtime) {
+            if prefix.is_empty()
+                && e.stage() == 0
+                && stat_uptodate(&repo, &work, &e, idx_mtime, ctime)
+            {
                 continue;
             }
             if !force {

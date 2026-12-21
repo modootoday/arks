@@ -161,7 +161,9 @@ struct WorktreeRenderCtx {
 impl WorktreeRenderCtx {
     fn load(repo: &Repository) -> Option<Self> {
         let work = crate::util::work_tree(repo).ok()?;
-        let wt_ctx = crate::cmd::diffcore::sources::DiffWorktreeCtx::load(repo);
+        // Only the conversion settings are used here; an invalid
+        // `core.trustctime` has already failed the diff that made `changes`.
+        let wt_ctx = crate::cmd::diffcore::sources::DiffWorktreeCtx::load(repo).ok()?;
         let link_paths = if wt_ctx.check_symlinks {
             std::collections::HashSet::new()
         } else {
