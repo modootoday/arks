@@ -1,0 +1,115 @@
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.16
+   Compiling cc v1.12.0
+   Compiling typenum v1.20.1
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling cfg-if v1.0.5
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling tree-sitter-language v0.1.7
+   Compiling syn v3.0.10
+   Compiling libc v0.2.191
+   Compiling thiserror v2.0.21
+   Compiling rustversion v1.0.23
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling thiserror-impl v2.0.21
+   Compiling digest v0.10.7
+   Compiling ring v0.17.14
+   Compiling sha1collisiondetection v0.3.4
+   Compiling memchr v2.8.3
+   Compiling generic-array v1.4.5
+   Compiling getrandom v0.2.17
+   Compiling zmij v1.0.23
+   Compiling untrusted v0.9.0
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling arks-oid v2.2.5 (/workspace/crates/arks-oid)
+   Compiling zlib-rs v0.6.9
+   Compiling crc32fast v1.5.6
+   Compiling flate2 v1.1.11
+   Compiling arks-hash v2.2.5 (/workspace/crates/arks-hash)
+   Compiling hybrid-array v0.4.15
+   Compiling serde_core v1.0.230
+   Compiling itoa v1.0.19
+   Compiling hashbrown v0.17.2
+   Compiling serde_json v1.0.157
+   Compiling equivalent v1.0.3
+   Compiling semver v1.0.28
+   Compiling rustc_version v0.4.1
+   Compiling indexmap v2.14.2
+   Compiling block-buffer v0.12.1
+   Compiling crypto-common v0.2.2
+   Compiling arks-object v2.2.5 (/workspace/crates/arks-object)
+   Compiling foldhash v0.2.0
+   Compiling arks-pack v2.2.5 (/workspace/crates/arks-pack)
+   Compiling digest v0.11.3
+   Compiling curve25519-dalek v5.1.0
+   Compiling aho-corasick v1.1.5
+   Compiling syn v2.0.119
+   Compiling regex-syntax v0.8.12
+   Compiling serde v1.0.230
+   Compiling cpufeatures v0.3.1
+   Compiling regex-automata v0.4.19
+   Compiling curve25519-dalek-derive v0.1.1
+   Compiling arks-store v2.2.5 (/workspace/crates/arks-store)
+   Compiling tree-sitter v0.26.13
+   Compiling arks-refs v2.2.5 (/workspace/crates/arks-refs)
+   Compiling serde_derive v1.0.230
+   Compiling tree-sitter-python v0.25.0
+   Compiling tree-sitter-json v0.24.8
+   Compiling tree-sitter-rust v0.24.2
+   Compiling tree-sitter-typescript v0.23.2
+   Compiling tree-sitter-go v0.25.0
+   Compiling signature v3.0.0
+   Compiling subtle v2.6.1
+   Compiling ed25519 v3.0.0
+   Compiling regex v1.13.2
+   Compiling sha2 v0.11.3
+   Compiling arks-index v2.2.5 (/workspace/crates/arks-index)
+   Compiling rustix v1.1.6
+   Compiling getrandom v0.4.3
+   Compiling streaming-iterator v0.1.9
+   Compiling arks-lease v2.2.5 (/workspace/crates/arks-lease)
+   Compiling ed25519-dalek v3.0.0
+   Compiling arks-repo v2.2.5 (/workspace/crates/arks-repo)
+   Compiling bitflags v2.13.2
+   Compiling base64 v0.22.1
+   Compiling linux-raw-sys v0.12.1
+   Compiling arks-kinetic v2.2.5 (/workspace/crates/arks-kinetic)
+   Compiling once_cell v1.21.4
+   Compiling fastrand v2.5.0
+   Compiling tempfile v3.27.0
+   Compiling arks-vfs v2.2.5 (/workspace/crates/arks-vfs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 36.27s
+     Running tests/clone_precheck_equivalence.rs (/tmp/arks-rp-nonroot-AnuxfD/target/debug/deps/clone_precheck_equivalence-48045dee13783aa1)
+
+running 9 tests
+test dangling_symlink_destination_is_replaced_by_a_regular_file ... ok
+test destination_lstat_permission_error_fails_and_keeps_the_source ... ran: destination lstat permission check
+ok
+test hard_link_destination_outcome_is_pinned ... ok
+test missing_parent_is_created ... ok
+test over_long_destination_name_fails_and_keeps_the_source ... ok
+test parent_symlink_to_a_directory_is_followed_and_kept ... ok
+test parent_that_is_a_file_fails_and_keeps_the_file ... ok
+test same_file_through_another_spelling_returns_early_without_truncating ... ok
+test symlink_source_is_copied_as_a_symlink ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/reflink_probe.rs (/tmp/arks-rp-nonroot-AnuxfD/target/debug/deps/reflink_probe-7c4883634c212253)
+
+running 6 tests
+test capabilities_take_reflink_from_the_given_probe_and_fail_closed ... ok
+test concurrent_probes_do_not_collide ... ok
+test linux_tmpfs_and_cross_device_report_unsupported ... ok
+test missing_destination_is_indeterminate_and_leaves_no_files ... ok
+test probe_agrees_with_clone_file_cow_and_leaves_no_files ... ok
+test unwritable_destination_is_indeterminate_and_leaves_no_files ... ran: unwritable destination check
+ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

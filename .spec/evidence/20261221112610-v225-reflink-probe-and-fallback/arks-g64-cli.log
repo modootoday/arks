@@ -1,0 +1,66 @@
+ Downloading crates ...
+  Downloaded base64 v0.23.1
+  Downloaded autocfg v1.5.1
+  Downloaded aead v0.5.2
+  Downloaded aws-lc-rs v1.20.0
+  Downloaded pem v3.0.6
+  Downloaded log v0.4.35
+  Downloaded percent-encoding v2.3.2
+  Downloaded dunce v1.0.5
+  Downloaded utf8-zero v0.8.1
+  Downloaded webpki-roots v0.26.11
+  Downloaded pkg-config v0.3.34
+  Downloaded salsa20 v0.10.2
+  Downloaded rand_core v0.10.1
+  Downloaded sponge-cursor v0.1.0
+  Downloaded powerfmt v0.2.1
+  Downloaded kem v0.3.0
+  Downloaded inout v0.1.4
+  Downloaded crypto_secretbox v0.1.1
+  Downloaded time-core v0.1.9
+  Downloaded jobserver v0.1.35
+  Downloaded keccak v0.2.2
+  Downloaded opaque-debug v0.3.1
+  Downloaded chacha20 v0.9.1
+  Downloaded httparse v1.10.1
+  Downloaded universal-hash v0.5.1
+  Downloaded num-conv v0.2.2
+  Downloaded sqlite v0.37.4
+  Downloaded sqlite3-sys v0.18.2
+  Downloaded cmake v0.1.58
+  Downloaded deranged v0.5.9
+  Downloaded yasna v0.5.2
+  Downloaded cipher v0.4.4
+  Downloaded cmov v0.5.4
+  Downloaded poly1305 v0.8.0
+  Downloaded module-lattice v0.2.7
+  Downloaded ctutils v0.4.8
+  Downloaded blake2 v0.10.6
+  Downloaded rustls-pki-types v1.16.0
+  Downloaded num-traits v0.2.19
+  Downloaded ml-kem v0.3.7
+  Downloaded bytes v1.12.2
+  Downloaded rustls-webpki v0.103.17
+  Downloaded http v1.5.0
+  Downloaded ureq-proto v0.7.2
+  Downloaded x25519-dalek v3.0.0
+  Downloaded rcgen v0.13.2
+  Downloaded sha3 v0.12.0
+  Downloaded ureq v3.6.0
+  Downloaded webpki-roots v1.0.12
+  Downloaded time v0.3.55
+  Downloaded shake v0.1.0
+  Downloaded rustls v0.23.48
+  Downloaded sqlite3-src v0.7.2
+  Downloaded aws-lc-sys v0.48.0
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.35s
+     Running tests/g64_ws_mount_and_fsmonitor_cli.rs (/cargo-target/debug/deps/g64_ws_mount_and_fsmonitor_cli-a63e900dfefb1171)
+
+running 3 tests
+test g64_cli_fsmonitor_daemon_lifecycle_and_linux_git_oracle_guard ... ok
+test g64_cli_vfs_probe_default_cow_and_mount_lifecycle ... skipping unwritable --path check: a 0555 directory is still writable (running as root or with CAP_DAC_OVERRIDE)
+ok
+test g64_cli_vfs_probe_sources_from_the_current_linked_worktree ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+

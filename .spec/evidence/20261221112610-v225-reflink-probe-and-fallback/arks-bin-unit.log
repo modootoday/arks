@@ -1,0 +1,13 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running unittests src/main.rs (/cargo-target/debug/deps/arks-9ded7f735ece7b5d)
+
+running 2 tests
+test cmd::kinetic::ws::tests::clone_cow_helper_same_path_then_real_destination_copies ... ok
+test cmd::kinetic::ws::tests::reflink_probe_text_uses_the_serde_method_spelling ... LinuxFiclone -> supported: linux-ficlone
+MacosClonefile -> supported: macos-clonefile
+WindowsRefsDuplicateExtents -> supported: windows-refs-duplicate-extents
+StandardCopy -> supported: standard-copy
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 257 filtered out; finished in 0.00s
+

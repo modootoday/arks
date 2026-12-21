@@ -1,0 +1,55 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running tests/g44_ws_cli.rs (/cargo-target/debug/deps/g44_ws_cli-ee6553255efd8198)
+
+running 1 test
+test g44_cli_ws_in_memory_cow_profile_and_clone_profile ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/sandbox_os_confinement.rs (/cargo-target/debug/deps/sandbox_os_confinement-c4750f5443e7a2f0)
+
+running 4 tests
+test sandbox_eval_confinement_blocks_git_dir_and_outside_writes_on_linux ... ok
+test sandbox_eval_confinement_none_records_unconfined_attestation ... ok
+test sandbox_eval_scrubs_secrets_and_honors_pass_env ... ok
+test sandbox_eval_timeout_kills_runaway_process_and_fails_closed ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s
+
+     Running tests/share_cache_workspace_links.rs (/cargo-target/debug/deps/share_cache_workspace_links-c51a5e54939173d4)
+
+running 1 test
+test issue_903_share_cache_keeps_workspace_package_links_per_workspace ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/submodule_kinetic_fidelity.rs (/cargo-target/debug/deps/submodule_kinetic_fidelity-501cbd55fa4e0c12)
+
+running 4 tests
+test absorb_folds_bumped_submodule_gitlink_into_owning_mutable_commit ... ok
+test sandbox_fork_cow_submodules_share_commit_captures_bumped_gitlink_and_cleans_keep_ref ... ok
+test swarm_integrate_gitlink_ff_resolves_linear_and_blocks_divergent ... ok
+test ws_spawn_share_writes_and_cleans_submodule_keep_refs ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+     Running tests/ws_spawn_nonempty_dir.rs (/cargo-target/debug/deps/ws_spawn_nonempty_dir-ca3695d65a2df1b5)
+
+running 6 tests
+test refused_spawn_does_not_enable_kinetic ... ok
+test spawn_into_absent_dir_is_accepted ... ok
+test spawn_into_empty_existing_dir_is_accepted ... ok
+test spawn_into_non_empty_default_dir_is_refused ... ok
+test spawn_into_non_empty_dir_is_refused_and_changes_nothing ... ok
+test spawn_into_non_empty_dir_is_refused_with_dir_equals_form ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/ws_spawn_sparse_981.rs (/cargo-target/debug/deps/ws_spawn_sparse_981-eb1059c81e80b09d)
+
+running 2 tests
+test spawned_workspace_keeps_the_sparse_cone ... ok
+test workspace_of_a_full_checkout_stays_full ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
