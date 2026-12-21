@@ -39,5 +39,6 @@ pub use error::RepoError;
 pub use repo::Repository;
 pub use tree::{commit_tree_map, flatten_tree, flatten_tree_entries, head_blob_map, tree_blob_map};
 pub use work_tree::{
-    CoreLayout, GitDirReached, ResolvedWorkTree, WorkTreeRequest, is_bare, resolve_work_tree,
+    CoreLayout, GitDirReached, ResolvedWorkTree, WorkTreeRequest, is_bare, parse_config_bool,
+    realize_work_tree, resolve_work_tree, without_verbatim_prefix,
 };
