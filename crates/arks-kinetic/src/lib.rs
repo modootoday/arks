@@ -41,6 +41,7 @@ pub mod notes_history;
 pub mod resolvers;
 pub mod snapshot;
 pub mod store;
+pub mod views;
 
 pub use absorb::{
     AbsorbOutcome, AbsorbPlan, AbsorbedHunk, UnattributedHunk, apply_absorb, plan_absorb,
@@ -64,13 +65,14 @@ pub use conflict::{
     merge_trees_algebraic, merge_trees_algebraic_with_gitlink_policy, similarity_percent,
 };
 pub use cow_ws::{
-    ShareCacheConfig, SparseProfile, WorkspaceOverlayMetadata, WorkspaceRecord,
-    WorkspaceShareCacheMetadata, WorkspaceTier, bind_shared_cache, bind_worktree_ignored_overlay,
-    collect_managed_link_paths_for_worktree, default_share_cache_dirs, list_workspace_records,
-    load_workspace_overlay_paths, load_workspace_record, load_workspace_share_cache,
-    materialize_sparse_cone, materialize_sparse_cone_with_symlinks, register_managed_info_excludes,
-    remove_workspace_record, save_workspace_overlay_paths, save_workspace_record,
-    save_workspace_share_cache, shared_cache_root_for_repo, spawn_in_memory_workspace,
+    SHARE_CACHE_DIR_NAME, ShareCacheConfig, SparseProfile, WorkspaceOverlayMetadata,
+    WorkspaceRecord, WorkspaceShareCacheMetadata, WorkspaceTier, bind_shared_cache,
+    bind_worktree_ignored_overlay, collect_managed_link_paths_for_worktree,
+    default_share_cache_dirs, list_workspace_records, load_workspace_overlay_paths,
+    load_workspace_record, load_workspace_share_cache, materialize_sparse_cone,
+    materialize_sparse_cone_with_symlinks, register_managed_info_excludes, remove_workspace_record,
+    save_workspace_overlay_paths, save_workspace_record, save_workspace_share_cache,
+    share_cache_store_parent, shared_cache_root_for_repo, spawn_in_memory_workspace,
     unlink_overlay_links, validate_share_cache_rel_path,
 };
 pub use dag::{DagNode, DagSegmentHeader, KineticDag, KineticDagView, PathBloom};
@@ -126,4 +128,11 @@ pub use snapshot::{
 pub use store::{
     ExternalReconcileReport, IntegrityFinding, KEEP_REF_PREFIX, KineticCommitSpec, KineticStore,
     StoreIntegrityReport, list_remote_head_refs, resolve_symbolic_ref_target,
+};
+pub use views::{
+    VIEW_BLOBS_DIR_NAME, VIEW_ID_LEN, VIEW_LOCK_SLUG_PREFIX, VIEW_NON_RECORD_DIR_NAMES,
+    VIEW_RECORD_FILE_NAME, VIEW_SHARED_DIR_NAME, VIEW_STORE_DIR_NAME, VIEWS_DIR_NAME, is_view_id,
+    is_view_lock_file_name, is_view_record_dir, list_view_dirs_without_record,
+    list_view_lock_files, list_view_record_dirs, refuse_purge_while_views_exist, view_blobs_dir,
+    view_path_refusal_note, views_root,
 };
