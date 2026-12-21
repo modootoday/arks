@@ -13,7 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - **Workspace VFS probe (`crates/arks-vfs/`, `crates/arks/`):**
-  - `arks ws vfs-probe` now derives `cow_reflink_supported` from a real clone of a temporary file from the current worktree into the default `ws spawn --cow` parent directory (or `--path <dir>`) instead of reporting `true` on every Linux, macOS, and Windows volume; the probe uses one temporary file per directory: unnamed `O_TMPFILE` files on Linux (named files only where the filesystem rejects `O_TMPFILE`), delete-on-close files on Windows, and named files on macOS that can be left behind if the process is killed mid-probe (issue `#1149`).
+  - `arks ws vfs-probe` now derives `cow_reflink_supported` from a real clone of a temporary file from the current worktree into the default `ws spawn --cow` parent directory (or `--path <dir>`) instead of reporting `true` on every Linux, macOS, and Windows volume; the probe uses one temporary file per directory: unnamed `O_TMPFILE` files on Linux (named files only where the filesystem rejects `O_TMPFILE`; those can be left behind if the process is killed mid-probe), delete-on-close files on Windows, and named files on macOS that can be left behind if the process is killed mid-probe (issue `#1149`).
   - Text mode names a supported clone method with the JSON spelling (for example `linux-ficlone`).
   - When the probe cannot run (for example an unwritable or missing directory), `arks ws vfs-probe` reports `false`, prints the status and reason in text mode, and writes one `warning:` line to stderr in both text and `--json` modes; the exit code stays `0`.
   - Unknown arguments to `arks ws vfs-probe` are now a usage error instead of being ignored.
