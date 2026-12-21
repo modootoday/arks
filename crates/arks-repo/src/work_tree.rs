@@ -43,7 +43,8 @@ pub enum GitDirReached {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoreLayout {
     pub bare: Option<bool>,
-    pub worktree: Option<String>,
+    /// The value's bytes as a path: unchanged on Unix, as stock git uses them.
+    pub worktree: Option<PathBuf>,
 }
 
 /// What the command line and the environment say about the work tree.
@@ -81,7 +82,7 @@ impl WorkTreeRequest {
 pub struct ResolvedWorkTree {
     pub work_tree: Option<PathBuf>,
     /// The `core.worktree` value when the work tree came from it.
-    pub from_core_worktree: Option<String>,
+    pub from_core_worktree: Option<PathBuf>,
     pub core: CoreLayout,
     pub bare_and_worktree_conflict: bool,
 }
@@ -148,16 +149,17 @@ pub fn realize_work_tree(
         return Ok(None);
     };
     if let Some(value) = &resolved.from_core_worktree
-        && !Path::new(value).is_absolute()
+        && !value.is_absolute()
     {
-        let chdir = |shown: &str, target: &Path| -> Result<PathBuf, String> {
+        let chdir = |shown: &Path, target: &Path| -> Result<PathBuf, String> {
+            let shown = shown.display();
             match std::fs::canonicalize(target) {
                 Ok(p) if p.is_dir() => Ok(p),
                 Ok(_) => Err(format!("cannot chdir to '{shown}': Not a directory")),
                 Err(e) => Err(format!("cannot chdir to '{shown}': {}", os_message(&e))),
             }
         };
-        let git_dir_real = chdir(&git_dir.display().to_string(), git_dir)?;
+        let git_dir_real = chdir(git_dir, git_dir)?;
         return Ok(Some(without_verbatim_prefix(chdir(
             value,
             &git_dir_real.join(value),
@@ -276,12 +278,26 @@ pub fn is_bare(core_bare: Option<bool>, work_tree: Option<&Path>) -> bool {
 }
 
 /// `core.worktree` is absolute or relative to the git directory.
-fn join_config_path(git_dir: &Path, value: &str) -> PathBuf {
-    let p = Path::new(value);
+fn join_config_path(git_dir: &Path, p: &Path) -> PathBuf {
     if p.is_absolute() {
         return p.to_path_buf();
     }
     normalize_lexically(&git_dir.join(p))
+}
+
+/// A config value's bytes as a path. On Unix the bytes are the path, as stock git uses
+/// them (`\xff` stays one byte). On Windows a path is UTF-16 and git for Windows reads
+/// config values as UTF-8, so bytes that are not UTF-8 are replaced (U+FFFD).
+pub(crate) fn path_from_config_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 /// Remove `.` and resolve `..` without touching the filesystem, so a relative
@@ -399,7 +415,9 @@ pub(crate) fn read_core_layout(
                     ));
                 }
             },
-            ("worktree", Some(v)) => core.worktree = Some(v),
+            ("worktree", Some(_)) => {
+                core.worktree = Some(path_from_config_bytes(e.raw.as_deref().unwrap_or_default()));
+            }
             ("worktree", None) => {
                 // git reports the key with error() and then dies on the line.
                 eprintln!("error: missing value for 'core.worktree'");
@@ -435,7 +453,7 @@ mod tests {
     fn core(bare: Option<bool>, worktree: Option<&str>) -> CoreLayout {
         CoreLayout {
             bare,
-            worktree: worktree.map(str::to_string),
+            worktree: worktree.map(PathBuf::from),
         }
     }
 
@@ -573,6 +591,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c, core(Some(false), Some("/v")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            read_core_layout(
+                b"[core]\n\tworktree = /w\xff\n",
+                Path::new("config"),
+                &mut c,
+            )
+            .unwrap();
+            assert_eq!(
+                c.worktree.as_deref().map(|p| p.as_os_str().as_bytes()),
+                Some(&b"/w\xff"[..])
+            );
+        }
         read_core_layout(b"[Core]\n\tBare\n", Path::new("config"), &mut c).unwrap();
         assert_eq!(c.bare, Some(true));
         read_core_layout(b"[core]\nbare = off\n", Path::new("config"), &mut c).unwrap();
