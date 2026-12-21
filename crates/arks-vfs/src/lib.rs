@@ -159,8 +159,10 @@ fn probe_dev_fuse_openable() -> bool {
 /// Probe current host OS capabilities for Tier 1B CoW, Tier 2 VFS, and Tier 3 FS-Watcher,
 /// with the reflink probe run on the current directory as both source and destination.
 ///
-/// Use [`probe_platform_vfs_capabilities_at`] to probe the volumes that will actually
-/// hold the source tree and the workspace.
+/// The reflink probe creates and removes one transient file in the current directory
+/// (see [`probe_reflink`]). `cow_reflink_supported` therefore describes the volume of
+/// the current directory only; callers that care about a specific volume must use
+/// [`probe_platform_vfs_capabilities_at`].
 pub fn probe_platform_vfs_capabilities() -> PlatformVfsCapabilities {
     let cwd = Path::new(".");
     probe_platform_vfs_capabilities_at(cwd, cwd)
@@ -172,12 +174,21 @@ pub fn probe_platform_vfs_capabilities_at(
     src_dir: &Path,
     dst_dir: &Path,
 ) -> PlatformVfsCapabilities {
+    probe_platform_vfs_capabilities_with_reflink(&probe_reflink(src_dir, dst_dir))
+}
+
+/// Probe current host OS capabilities, taking `cow_reflink_supported` from an existing
+/// [`probe_reflink`] result (true only for [`ReflinkProbe::Supported`]) so callers that
+/// also need the probe's status and reason do not probe twice.
+pub fn probe_platform_vfs_capabilities_with_reflink(
+    reflink: &ReflinkProbe,
+) -> PlatformVfsCapabilities {
     let dev_fuse_kernel_mount_available = probe_dev_fuse_openable();
     let fanotify_available = probe_fanotify_available();
     let vfs_feature_enabled = cfg!(feature = "vfs");
     let loopback_nfsv3_available = vfs_feature_enabled;
     let usn_journal_available = probe_usn_journal_capability(Path::new(".")).usn_journal_available;
-    let reflink_supported = probe_reflink(src_dir, dst_dir).is_supported();
+    let reflink_supported = reflink.is_supported();
 
     #[cfg(feature = "vfs")]
     let fskit_signed_extension_available =
