@@ -191,7 +191,8 @@ const REFLINK_PROBE_LEN: usize = 64 * 1024;
 /// - Linux: both files are unnamed `O_TMPFILE` files, so nothing appears in either
 ///   directory and nothing is left behind even if the process is killed. Only on a
 ///   filesystem that rejects `O_TMPFILE` does the probe fall back to uniquely named
-///   files that are removed afterwards.
+///   files that are removed afterwards and, as on macOS, left behind if the process is
+///   killed mid-probe.
 /// - Windows: uniquely named files opened with `FILE_FLAG_DELETE_ON_CLOSE`; they are
 ///   visible while the probe runs and the OS deletes them when the handles close, also
 ///   when the process is killed.
@@ -406,7 +407,8 @@ fn create_probe_source(
     Ok(probe)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+/// Linux and Windows only: on macOS `clonefile(2)` creates the destination itself.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn create_probe_destination(
     dst_dir: &Path,
     stem: &str,
