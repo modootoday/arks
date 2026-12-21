@@ -168,12 +168,12 @@ fn assert_vfs_probe_unwritable_destination_warns(repo_dir: &Path) {
     let caps: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(caps["cow_reflink_supported"], false);
     let stderr = String::from_utf8_lossy(&json.stderr);
-    assert_eq!(
-        stderr.lines().filter(|l| l.starts_with("warning:")).count(),
-        1,
-        "{stderr}"
-    );
-    assert!(stderr.contains("indeterminate"), "{stderr}");
+    let reflink_warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("warning: reflink probe indeterminate ("))
+        .collect();
+    assert_eq!(reflink_warnings.len(), 1, "{stderr}");
+    assert!(reflink_warnings[0].contains(ro_arg), "{stderr}");
 
     assert!(text.status.success());
     let stdout = String::from_utf8_lossy(&text.stdout);
@@ -182,8 +182,12 @@ fn assert_vfs_probe_unwritable_destination_warns(repo_dir: &Path) {
         "{stdout}"
     );
     let stderr = String::from_utf8_lossy(&text.stderr);
-    assert!(
-        stderr.contains("warning:") && stderr.contains("indeterminate"),
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| l.starts_with("warning: reflink probe indeterminate ("))
+            .count(),
+        1,
         "{stderr}"
     );
     assert_eq!(fs::read_dir(&ro).unwrap().count(), 0);
