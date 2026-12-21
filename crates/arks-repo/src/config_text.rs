@@ -9,8 +9,9 @@
 //! value. A value outside quotes keeps one space for each white-space character between
 //! words and drops leading and trailing white space.
 //!
-//! The text is bytes, as git reads it: a value that is not UTF-8 is decoded lossily and
-//! does not hide the other keys. A UTF-8 byte order mark at the start is skipped (a
+//! The text is bytes, as git reads it: a value that is not UTF-8 is decoded lossily in
+//! `value` and does not hide the other keys; `raw` keeps its bytes for a value that names
+//! a path (`core.worktree`), which git uses unchanged. A UTF-8 byte order mark at the start is skipped (a
 //! partial one is a bad line 1). White space is git's `isspace` (`sane_ctype`): space,
 //! tab, LF and CR; a form feed or a vertical tab is an ordinary byte.
 
@@ -22,6 +23,8 @@ pub(crate) struct Entry {
     pub subsection: Option<String>,
     pub key: String,
     pub value: Option<String>,
+    /// The value's bytes, before any decoding.
+    pub raw: Option<Vec<u8>>,
     /// 1-based line of the key.
     pub line: usize,
 }
@@ -72,12 +75,15 @@ pub(crate) fn parse(text: &[u8]) -> Result<Vec<Entry>, usize> {
             return Err(p.last_line);
         }
         let line = p.line;
-        let (key, value) = p.key_value(c)?;
+        let (key, raw) = p.key_value(c)?;
         entries.push(Entry {
             section: section.clone(),
             subsection: subsection.clone(),
             key,
-            value,
+            value: raw
+                .as_deref()
+                .map(|b| String::from_utf8_lossy(b).into_owned()),
+            raw,
             line,
         });
     }
@@ -169,7 +175,7 @@ impl Parser<'_> {
     }
 
     /// `get_value`: the rest of the key name, then nothing (no value) or `=` and a value.
-    fn key_value(&mut self, first: u8) -> Result<(String, Option<String>), usize> {
+    fn key_value(&mut self, first: u8) -> Result<(String, Option<Vec<u8>>), usize> {
         let mut key = String::from(first.to_ascii_lowercase() as char);
         let mut c;
         loop {
@@ -193,7 +199,7 @@ impl Parser<'_> {
     }
 
     /// `parse_value`.
-    fn value(&mut self) -> Result<String, usize> {
+    fn value(&mut self) -> Result<Vec<u8>, usize> {
         let (mut quote, mut comment, mut space) = (false, false, 0usize);
         let mut out = Vec::new();
         loop {
@@ -202,7 +208,7 @@ impl Parser<'_> {
                 if quote {
                     return Err(self.last_line);
                 }
-                return Ok(String::from_utf8_lossy(&out).into_owned());
+                return Ok(out);
             }
             if comment {
                 continue;
@@ -326,5 +332,6 @@ mod tests {
         let es = parse(b"[core]\n\tbare = false\n[user]\n\tname = \xff\n").unwrap();
         assert_eq!(es[0].value.as_deref(), Some("false"));
         assert_eq!(es[1].value.as_deref(), Some("\u{fffd}"));
+        assert_eq!(es[1].raw.as_deref(), Some(&b"\xff"[..]));
     }
 }
