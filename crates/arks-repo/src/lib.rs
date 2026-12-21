@@ -37,7 +37,7 @@ pub use discover::{
     resolve_common_dir,
 };
 pub use error::RepoError;
-pub use repo::Repository;
+pub use repo::{NEWER_FORMAT_VERSION, Repository};
 pub use tree::{commit_tree_map, flatten_tree, flatten_tree_entries, head_blob_map, tree_blob_map};
 pub use work_tree::{
     CoreLayout, GitDirReached, ResolvedWorkTree, WorkTreeRequest, is_bare, parse_config_bool,

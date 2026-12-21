@@ -38,6 +38,10 @@ struct RepoConfigMeta {
     core: CoreLayout,
     /// `extensions.worktreeConfig` is set: `$GIT_DIR/config.worktree` is read too.
     worktree_config: bool,
+    /// `core.repositoryformatversion` is set and not `-1`. Otherwise git's
+    /// `read_repository_format` clears the format, and setup ignores `core.bare` and
+    /// `core.worktree` (measured: stock git 2.43.0, host, advisory).
+    layout_in_format: bool,
 }
 
 /// Open repository: filesystem object store + ref store under `$GIT_DIR` /
@@ -146,6 +150,15 @@ impl Repository {
         let meta = read_repo_config_meta(&common_dir.join("config"))?;
         let core = core_layout(&git_dir, &common_dir, &meta, resolve.is_some())?;
         let (work_tree, core_bare, bare_and_worktree_conflict) = match resolve {
+            // Without a repository format version setup takes neither `core.bare` nor
+            // `core.worktree`; `core.bare` still counts once the configuration is read
+            // (git_default_config), so a work tree it found makes the repository not bare.
+            Some((reached, request)) if !meta.layout_in_format => {
+                let r = resolve_work_tree(&git_dir, &reached, &CoreLayout::default(), request)
+                    .map_err(RepoError::Fatal)?;
+                let work_tree = realize_work_tree(&git_dir, &r).map_err(RepoError::Fatal)?;
+                (work_tree, core.bare.or(r.core.bare), false)
+            }
             Some((reached, request)) => {
                 let r = resolve_work_tree(&git_dir, &reached, &core, request)
                     .map_err(RepoError::Fatal)?;
@@ -342,8 +355,15 @@ fn read_shallow_commits(path: &Path) -> HashSet<Oid> {
     set
 }
 
+/// Start of stock git's message for a `core.repositoryformatversion` above 1
+/// (`verify_repository_format`): fatal for a command that needs a repository, a warning
+/// for one that also runs outside it.
+pub const NEWER_FORMAT_VERSION: &str = "Expected git repo version <= 1, found ";
+
 fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError> {
-    let Ok(text) = fs::read_to_string(config_path) else {
+    // Bytes, as git reads them: a value that is not UTF-8 must not hide `core.bare` or
+    // the `extensions.*` refusal.
+    let Ok(text) = fs::read(config_path) else {
         return Ok(RepoConfigMeta {
             object_format: ObjectFormat::Sha1,
             compat_object_format: None,
@@ -352,11 +372,13 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
             config_text: None,
             core: CoreLayout::default(),
             worktree_config: false,
+            layout_in_format: false,
         });
     };
     let mut object_format = ObjectFormat::Sha1;
     let mut raw_compat_object_format: Option<String> = None;
-    let mut format_version: u32 = 0;
+    let mut format_version: i64 = 0;
+    let mut version_seen = false;
     let mut unknown_extensions = Vec::new();
     let mut worktree_config = false;
     let entries = crate::config_text::parse(&text).map_err(|n| {
@@ -365,13 +387,20 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
             config_path.display()
         ))
     })?;
+    report_keys_without_section(config_path, &entries);
     for e in entries.iter().filter(|e| e.subsection.is_none()) {
         let val = e.value.as_deref();
         match (e.section.as_str(), e.key.as_str()) {
             ("core", "repositoryformatversion") => {
-                if let Some(ver) = val.and_then(|v| v.trim().parse::<u32>().ok()) {
-                    format_version = ver;
-                }
+                format_version = crate::work_tree::config_int(val.unwrap_or_default())
+                    .map_err(|why| {
+                        RepoError::Fatal(format!(
+                            "bad numeric config value '{}' for 'core.repositoryformatversion' in file {}: {why}",
+                            val.unwrap_or_default(),
+                            config_path.display()
+                        ))
+                    })?;
+                version_seen = true;
             }
             ("extensions", "objectformat") => match val {
                 Some(v) if v.eq_ignore_ascii_case("sha256") => object_format = ObjectFormat::Sha256,
@@ -395,6 +424,14 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
             _ => {}
         }
     }
+    // setup.c `verify_repository_format`; a negative version reads as version 0.
+    if format_version > 1 {
+        return Err(RepoError::Fatal(format!(
+            "{NEWER_FORMAT_VERSION}{format_version}"
+        )));
+    }
+    let layout_in_format = version_seen && format_version != -1;
+    let format_version = u32::try_from(format_version).unwrap_or(0);
     let compat_object_format = if format_version >= 1 {
         arks_store::validate_compat_object_format(
             object_format,
@@ -410,10 +447,32 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
         compat_object_format,
         format_version,
         unknown_extensions,
-        config_text: Some(text),
+        config_text: Some(String::from_utf8_lossy(&text).into_owned()),
         core,
         worktree_config,
+        layout_in_format,
     })
+}
+
+/// A key before any section header: stock git reports
+/// `error: key does not contain a section: <key>` and goes on (measured: 2.43.0, host,
+/// advisory, once per read of the file). Reported once per file and process here, since
+/// one command may open the repository more than once.
+fn report_keys_without_section(config_path: &Path, entries: &[crate::config_text::Entry]) {
+    static REPORTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    if !entries.iter().any(|e| e.section.is_empty()) {
+        return;
+    }
+    let Ok(mut reported) = REPORTED.lock() else {
+        return;
+    };
+    if reported.iter().any(|p| p == config_path) {
+        return;
+    }
+    reported.push(config_path.to_path_buf());
+    for e in entries.iter().filter(|e| e.section.is_empty()) {
+        eprintln!("error: key does not contain a section: {}", e.key);
+    }
 }
 
 /// `core.bare` and `core.worktree` for `git_dir`, as git's
@@ -442,7 +501,7 @@ fn core_layout(
     };
     if for_command
         && meta.worktree_config
-        && let Ok(text) = fs::read_to_string(git_dir.join("config.worktree"))
+        && let Ok(text) = fs::read(git_dir.join("config.worktree"))
     {
         read_core_layout(&text, &git_dir.join("config.worktree"), &mut core)
             .map_err(RepoError::Fatal)?;
@@ -913,10 +972,69 @@ mod tests {
         // A `.git` directory whose config says bare = true has no work tree.
         let checkout = root.join("checkout");
         let dot_git = seed_worktree(&checkout);
-        fs::write(dot_git.join("config"), "[core]\n\tbare = true\n").unwrap();
+        fs::write(
+            dot_git.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+        )
+        .unwrap();
         let r = Repository::discover(&checkout).unwrap();
         assert_eq!(r.work_tree(), None);
         assert!(r.is_bare());
+    }
+
+    /// Without `core.repositoryformatversion`, or with `-1`, stock git's setup ignores
+    /// `core.bare` and `core.worktree` (`read_repository_format` clears the format);
+    /// `core.bare` is read afterwards, so a repository without a work tree still answers
+    /// its value (measured: 2.43.0, host, advisory).
+    #[test]
+    fn layout_keys_need_a_repository_format_version() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        for version in ["", "\trepositoryformatversion = -1\n"] {
+            let checkout = root.join("checkout");
+            let dot_git = seed_worktree(&checkout);
+            fs::write(
+                dot_git.join("config"),
+                format!("[core]\n{version}\tbare = true\n"),
+            )
+            .unwrap();
+            let r = Repository::discover(&checkout).unwrap();
+            assert_eq!(r.work_tree(), Some(checkout.as_path()), "{version:?}");
+            assert!(!r.is_bare());
+            fs::write(
+                dot_git.join("config"),
+                format!(
+                    "[core]\n{version}\tworktree = {}\n",
+                    config_value(&elsewhere)
+                ),
+            )
+            .unwrap();
+            let r = Repository::discover(&checkout).unwrap();
+            assert_eq!(r.work_tree(), Some(checkout.as_path()), "{version:?}");
+
+            let gd = seed_standalone(&root.join(format!("s{}", version.len())), "");
+            let cwd = root.join("cwd");
+            fs::create_dir_all(&cwd).unwrap();
+            fs::write(
+                gd.join("config"),
+                format!("[core]\n{version}\tbare = true\n"),
+            )
+            .unwrap();
+            let r = Repository::open_for_command(Some(&gd), &request(&cwd, None)).unwrap();
+            assert_eq!(r.work_tree(), Some(cwd.as_path()), "{version:?}");
+            assert!(!r.is_bare());
+            fs::write(
+                gd.join("config"),
+                format!("[core]\n{version}\tbare = false\n"),
+            )
+            .unwrap();
+            let r = Repository::discover(&gd).unwrap();
+            assert_eq!(r.work_tree(), None, "{version:?}");
+            assert!(!r.is_bare(), "core.bare = false is read after setup");
+            fs::remove_dir_all(&checkout).unwrap();
+        }
     }
 
     #[test]
@@ -928,7 +1046,10 @@ mod tests {
         let elsewhere = root.join("elsewhere");
         fs::write(
             dot_git.join("config"),
-            format!("[core]\n\tworktree = {}\n", config_value(&elsewhere)),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n\tworktree = {}\n",
+                config_value(&elsewhere)
+            ),
         )
         .unwrap();
         let r = Repository::discover(&checkout).unwrap();
@@ -985,7 +1106,7 @@ mod tests {
         fs::write(
             common.join("config"),
             format!(
-                "[core]\n\tbare = true\n\tworktree = {}\n",
+                "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tworktree = {}\n",
                 config_value(&out)
             ),
         )
@@ -1055,7 +1176,10 @@ mod tests {
         // Without the extension `config.worktree` is not read.
         fs::write(
             common.join("config"),
-            format!("[core]\n\tworktree = {}\n", config_value(&out)),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n\tworktree = {}\n",
+                config_value(&out)
+            ),
         )
         .unwrap();
         let r = Repository::discover(&main).unwrap();
@@ -1063,6 +1187,79 @@ mod tests {
         // Nor in the linked worktree, which then ignores the shared core.worktree.
         let r = Repository::discover(&lw).unwrap();
         assert_eq!(r.work_tree(), Some(lw.as_path()));
+    }
+
+    /// Stock git 2.43.0 (measured, host, advisory): a UTF-8 BOM is skipped; a value that
+    /// is not UTF-8 hides neither `core.bare` nor the unknown-extension refusal.
+    #[test]
+    fn config_bytes_open_as_git_reads_them() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let gd = seed_standalone(&root, "\tbare = false\n");
+        let cfg = gd.join("config");
+        fs::write(
+            &cfg,
+            b"\xef\xbb\xbf[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let r = Repository::open_for_command(Some(&gd), &request(&root, None)).unwrap();
+        assert_eq!(r.work_tree(), Some(root.as_path()));
+        fs::write(&cfg, b"\xef\xbb[core]\n\tbare = false\n").unwrap();
+        assert_eq!(
+            Repository::open(&gd).unwrap_err(),
+            RepoError::Fatal(format!("bad config line 1 in file {}", cfg.display()))
+        );
+        fs::write(
+            &cfg,
+            b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n[user]\n\tname = \xff\n",
+        )
+        .unwrap();
+        let r = Repository::open_for_command(Some(&gd), &request(&root, None)).unwrap();
+        assert!(r.is_bare());
+        assert_eq!(r.work_tree(), None);
+        fs::write(
+            &cfg,
+            b"[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunknownext = x\n[user]\n\tname = \xff\n",
+        )
+        .unwrap();
+        let r = Repository::open(&gd).unwrap();
+        assert_eq!(r.unknown_extensions(), ["unknownext"]);
+        assert!(r.validate_extensions().is_err());
+    }
+
+    /// Stock git 2.43.0 (measured, host, advisory) on `core.repositoryformatversion`.
+    #[test]
+    fn repository_format_version_is_read_as_git_reads_it() {
+        let tmp = TempDir::new().unwrap();
+        let gd = seed_standalone(tmp.path(), "");
+        let cfg = gd.join("config");
+        let open = |v: &str| {
+            fs::write(
+                &cfg,
+                format!("[core]\n\trepositoryformatversion {v}\n[extensions]\n\tunknownext = x\n"),
+            )
+            .unwrap();
+            Repository::open(&gd).map(|r| r.validate_extensions().is_ok())
+        };
+        let bad = |v: &str, why: &str| {
+            RepoError::Fatal(format!(
+                "bad numeric config value '{v}' for 'core.repositoryformatversion' in file {}: {why}",
+                cfg.display()
+            ))
+        };
+        let newer = |n: u32| RepoError::Fatal(format!("Expected git repo version <= 1, found {n}"));
+        assert_eq!(open("= 0x1"), Ok(false));
+        assert_eq!(open("= \" 1\""), Ok(false));
+        assert_eq!(open("= 1 "), Ok(false));
+        assert_eq!(open("= -1"), Ok(true));
+        assert_eq!(open("= 0"), Ok(true));
+        assert_eq!(open("= 2"), Err(newer(2)));
+        assert_eq!(open("= 010"), Err(newer(8)));
+        assert_eq!(open("= 1k"), Err(newer(1024)));
+        assert_eq!(open("= one"), Err(bad("one", "invalid unit")));
+        assert_eq!(open("= "), Err(bad("", "invalid unit")));
+        assert_eq!(open(""), Err(bad("", "invalid unit")));
+        assert_eq!(open("= 2147483648"), Err(bad("2147483648", "out of range")));
     }
 
     #[test]
