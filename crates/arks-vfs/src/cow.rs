@@ -153,6 +153,268 @@ pub fn clone_dir_cow(src_dir: &Path, dst_dir: &Path) -> io::Result<CowDirOutcome
     clone_dir_recursive(src_dir, dst_dir, src_meta.permissions())
 }
 
+/// Result of [`probe_reflink`]: whether the OS clones a file from one directory into
+/// another without copying its data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum ReflinkProbe {
+    /// The OS cloned the probe file with `method`.
+    Supported { method: CowMethod },
+    /// A clone was attempted and the OS refused it (for example ext4, tmpfs, NTFS, or the
+    /// two directories are on different volumes), or this platform has no clone primitive.
+    Unsupported { reason: String },
+    /// The probe could not run (a directory is missing or not writable, or an unexpected
+    /// I/O error occurred), so support is unknown.
+    Indeterminate { reason: String },
+}
+
+impl ReflinkProbe {
+    /// True only when a clone was observed to succeed; unknown counts as unsupported.
+    pub fn is_supported(&self) -> bool {
+        matches!(self, Self::Supported { .. })
+    }
+}
+
+/// Size of the probe file: one 64 KiB block, a multiple of every ReFS cluster size
+/// (4 KiB and 64 KiB), so the ReFS path issues a real cluster-aligned clone request.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const REFLINK_PROBE_LEN: usize = 64 * 1024;
+
+/// Probe whether files in `src_dir` can be cloned (reflinked) into `dst_dir`.
+///
+/// Creates a uniquely named, non-empty temporary file in `src_dir` and attempts a real
+/// OS clone into a uniquely named file in `dst_dir` with the same primitive
+/// [`clone_file_cow`] uses (`FICLONE`, `clonefile(2)`, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`),
+/// without any copy fallback. Both files are removed on every path. Existing files are
+/// never opened, followed, or replaced: probe files are created exclusively.
+pub fn probe_reflink(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
+    for (label, dir) in [("source", src_dir), ("destination", dst_dir)] {
+        match fs::metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return ReflinkProbe::Indeterminate {
+                    reason: format!("{label} is not a directory: {}", dir.display()),
+                };
+            }
+            Err(err) => {
+                return ReflinkProbe::Indeterminate {
+                    reason: format!("cannot access {label} directory {}: {err}", dir.display()),
+                };
+            }
+        }
+    }
+    probe_reflink_os(src_dir, dst_dir)
+}
+
+/// A probe file created by this process; closed and removed on drop.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+struct ProbeFile {
+    path: PathBuf,
+    file: Option<fs::File>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl ProbeFile {
+    fn create_new(path: PathBuf) -> io::Result<Self> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+
+    /// Adopt a file that the OS created at `path` on our behalf (macOS `clonefile`).
+    #[cfg(target_os = "macos")]
+    fn adopt(path: PathBuf) -> Self {
+        Self { path, file: None }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn file(&self) -> &fs::File {
+        self.file
+            .as_ref()
+            .expect("probe file handle is open until drop")
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl Drop for ProbeFile {
+    fn drop(&mut self) {
+        // Close the handle first: Windows cannot finish deleting an open file.
+        drop(self.file.take());
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Unique probe file stem; process id, a process-wide counter, and the clock keep
+/// concurrent probes (threads and processes) from colliding.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn probe_file_stem() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(".arks-reflink-probe-{}-{seq}-{nanos}", std::process::id())
+}
+
+/// Create the non-empty source probe file in `src_dir`, flushed to disk.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn create_probe_source(src_dir: &Path, stem: &str) -> Result<ProbeFile, ReflinkProbe> {
+    use std::io::Write;
+
+    let path = src_dir.join(format!("{stem}.src"));
+    let mut probe = ProbeFile::create_new(path).map_err(|err| ReflinkProbe::Indeterminate {
+        reason: format!(
+            "cannot create probe file in source directory {}: {err}",
+            src_dir.display()
+        ),
+    })?;
+    let payload: Vec<u8> = (0..REFLINK_PROBE_LEN).map(|i| (i % 251) as u8).collect();
+    let written = match probe.file.as_mut() {
+        Some(file) => file.write_all(&payload).and_then(|()| file.sync_all()),
+        None => Err(io::Error::other("probe file handle closed")),
+    };
+    if let Err(err) = written {
+        return Err(ReflinkProbe::Indeterminate {
+            reason: format!("cannot write probe file in {}: {err}", src_dir.display()),
+        });
+    }
+    Ok(probe)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
+    let stem = probe_file_stem();
+    let src = match create_probe_source(src_dir, &stem) {
+        Ok(src) => src,
+        Err(probe) => return probe,
+    };
+    let src_read = match fs::File::open(&src.path) {
+        Ok(file) => file,
+        Err(err) => {
+            return ReflinkProbe::Indeterminate {
+                reason: format!("cannot reopen probe file: {err}"),
+            };
+        }
+    };
+    let dst = match ProbeFile::create_new(dst_dir.join(format!("{stem}.dst"))) {
+        Ok(dst) => dst,
+        Err(err) => {
+            return ReflinkProbe::Indeterminate {
+                reason: format!(
+                    "cannot create probe file in destination directory {}: {err}",
+                    dst_dir.display()
+                ),
+            };
+        }
+    };
+    let result = linux_ficlone_fd(&src_read, dst.file());
+    drop(src_read);
+    match result {
+        Ok(()) => ReflinkProbe::Supported {
+            method: CowMethod::LinuxFiclone,
+        },
+        Err(err) if is_linux_ficlone_fallback(&err) => ReflinkProbe::Unsupported {
+            reason: format!("FICLONE refused: {err}"),
+        },
+        Err(err) => ReflinkProbe::Indeterminate {
+            reason: format!("FICLONE failed: {err}"),
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
+    let stem = probe_file_stem();
+    let src = match create_probe_source(src_dir, &stem) {
+        Ok(src) => src,
+        Err(probe) => return probe,
+    };
+    let dst_path = dst_dir.join(format!("{stem}.dst"));
+    // `clonefile(2)` creates `dst_path` itself and fails with `EEXIST` rather than
+    // replacing an existing entry.
+    match macos_clonefile_raw(&src.path, &dst_path) {
+        Ok(()) => {
+            let _dst = ProbeFile::adopt(dst_path);
+            ReflinkProbe::Supported {
+                method: CowMethod::MacosClonefile,
+            }
+        }
+        Err(err) if is_macos_clonefile_fallback(&err) => ReflinkProbe::Unsupported {
+            reason: format!("clonefile refused: {err}"),
+        },
+        Err(err) => ReflinkProbe::Indeterminate {
+            reason: format!("clonefile failed: {err}"),
+        },
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
+    let stem = probe_file_stem();
+    let src = match create_probe_source(src_dir, &stem) {
+        Ok(src) => src,
+        Err(probe) => return probe,
+    };
+    let src_read = match fs::File::open(&src.path) {
+        Ok(file) => file,
+        Err(err) => {
+            return ReflinkProbe::Indeterminate {
+                reason: format!("cannot reopen probe file: {err}"),
+            };
+        }
+    };
+    let dst_path = dst_dir.join(format!("{stem}.dst"));
+    let Some(cluster_size) = windows_refs::volume_cluster_size(&dst_path) else {
+        return ReflinkProbe::Indeterminate {
+            reason: format!(
+                "cannot query the cluster size of the volume holding {}",
+                dst_dir.display()
+            ),
+        };
+    };
+    let dst = match ProbeFile::create_new(dst_path) {
+        Ok(dst) => dst,
+        Err(err) => {
+            return ReflinkProbe::Indeterminate {
+                reason: format!(
+                    "cannot create probe file in destination directory {}: {err}",
+                    dst_dir.display()
+                ),
+            };
+        }
+    };
+    let len = REFLINK_PROBE_LEN as u64;
+    let result = windows_refs::duplicate_extents(&src_read, dst.file(), len, cluster_size);
+    drop(src_read);
+    match result {
+        Ok(()) => ReflinkProbe::Supported {
+            method: CowMethod::WindowsRefsDuplicateExtents,
+        },
+        Err(windows_refs::DuplicateExtentsError::Refused(err)) => ReflinkProbe::Unsupported {
+            reason: format!("FSCTL_DUPLICATE_EXTENTS_TO_FILE refused: {err}"),
+        },
+        Err(windows_refs::DuplicateExtentsError::Prepare(err)) => ReflinkProbe::Indeterminate {
+            reason: format!("cannot size probe destination file: {err}"),
+        },
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn probe_reflink_os(_src_dir: &Path, _dst_dir: &Path) -> ReflinkProbe {
+    ReflinkProbe::Unsupported {
+        reason: format!("no reflink primitive on {}", std::env::consts::OS),
+    }
+}
+
 fn clone_dir_recursive(
     src_dir: &Path,
     dst_dir: &Path,
@@ -320,8 +582,7 @@ fn copy_symlink(src: &Path, dst: &Path, src_meta: &fs::Metadata) -> io::Result<u
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn try_linux_ficlone(src: &Path, dst: &Path) -> io::Result<Option<u64>> {
-    use std::fs::File;
+fn linux_ficlone_fd(src_file: &fs::File, dst_file: &fs::File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
     // Public Linux kernel uapi/linux/fs.h constant: `_IOW(0x94, 9, int)`.
@@ -352,25 +613,38 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> io::Result<Option<u64>> {
 
     const FICLONE: libc::Ioctl = FICLONE_RAW as libc::Ioctl;
 
+    // SAFETY: `dst_file` and `src_file` are valid owned open file descriptors for
+    // the duration of the syscall. `FICLONE` expects a single `c_int` source fd.
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_ficlone(src: &Path, dst: &Path) -> io::Result<Option<u64>> {
+    use std::fs::File;
+
     let src_file = File::open(src)?;
     let meta = src_file.metadata()?;
     let len = meta.len();
     let dst_file = File::create(dst)?;
 
-    // SAFETY: `dst_file` and `src_file` are valid owned open file descriptors for
-    // the duration of the syscall. `FICLONE` expects a single `c_int` source fd.
-    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
-    if rc == 0 {
-        let _ = dst_file.set_permissions(meta.permissions());
-        Ok(Some(len))
-    } else {
-        let err = io::Error::last_os_error();
-        drop(dst_file);
-        let _ = fs::remove_file(dst);
-        if is_linux_ficlone_fallback(&err) {
-            Ok(None)
-        } else {
-            Err(err)
+    match linux_ficlone_fd(&src_file, &dst_file) {
+        Ok(()) => {
+            let _ = dst_file.set_permissions(meta.permissions());
+            Ok(Some(len))
+        }
+        Err(err) => {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            if is_linux_ficlone_fallback(&err) {
+                Ok(None)
+            } else {
+                Err(err)
+            }
         }
     }
 }
@@ -489,11 +763,13 @@ fn count_cloned_tree(root: &Path) -> io::Result<(usize, u64)> {
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
+mod windows_refs {
     use std::ffi::c_void;
-    use std::fs::{File, OpenOptions};
+    use std::fs::File;
+    use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
 
     type Handle = *mut c_void;
     type Bool = i32;
@@ -549,6 +825,144 @@ fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
         ) -> Bool;
     }
 
+    /// Why [`duplicate_extents`] failed.
+    pub(super) enum DuplicateExtentsError {
+        /// Sizing the destination failed before any clone was attempted.
+        Prepare(io::Error),
+        /// The filesystem refused `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
+        Refused(io::Error),
+    }
+
+    /// Cluster size of the volume holding `dst`, queried via `GetVolumePathNameW` (on the
+    /// guaranteed-existing parent directory) + `GetDiskFreeSpaceW`. Never falls back to
+    /// NULL (process CWD volume).
+    pub(super) fn volume_cluster_size(dst: &Path) -> Option<u64> {
+        let vol_probe_path = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dst_wide: Vec<u16> = vol_probe_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut vol_buf: Vec<u16> = vec![0u16; dst_wide.len().max(260).saturating_add(16)];
+        let vol_buf_len = u32::try_from(vol_buf.len()).ok()?;
+        // SAFETY: `dst_wide` is NUL-terminated UTF-16 and `vol_buf` is a writable buffer of `vol_buf_len` UTF-16 code units.
+        let got_vol =
+            unsafe { GetVolumePathNameW(dst_wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf_len) };
+        if got_vol == 0 {
+            return None;
+        }
+
+        let mut sectors_per_cluster: u32 = 0;
+        let mut bytes_per_sector: u32 = 0;
+        let mut free_clusters: u32 = 0;
+        let mut total_clusters: u32 = 0;
+        // SAFETY: `vol_buf` is a NUL-terminated UTF-16 volume path populated by `GetVolumePathNameW`,
+        // and all out-pointers are valid stack variables.
+        let got_space = unsafe {
+            GetDiskFreeSpaceW(
+                vol_buf.as_ptr(),
+                &mut sectors_per_cluster,
+                &mut bytes_per_sector,
+                &mut free_clusters,
+                &mut total_clusters,
+            )
+        };
+        if got_space == 0 {
+            return None;
+        }
+        let cluster_size =
+            u64::from(sectors_per_cluster).checked_mul(u64::from(bytes_per_sector))?;
+        if cluster_size == 0 {
+            return None;
+        }
+        Some(cluster_size)
+    }
+
+    /// Size `dst_file` to `len` and duplicate the extents of `src_file` into it.
+    /// The caller owns cleanup of `dst_file` on error.
+    pub(super) fn duplicate_extents(
+        src_file: &File,
+        dst_file: &File,
+        len: u64,
+        cluster_size: u64,
+    ) -> Result<(), DuplicateExtentsError> {
+        let invalid = |msg: &str| {
+            DuplicateExtentsError::Prepare(io::Error::new(io::ErrorKind::InvalidInput, msg))
+        };
+        let len_i64 = i64::try_from(len).map_err(|_| invalid("file length exceeds i64"))?;
+
+        let mut new_pos: i64 = 0;
+        // SAFETY: `dst_file` is a valid owned Windows file handle opened for write access.
+        let seek_ok = unsafe {
+            SetFilePointerEx(dst_file.as_raw_handle(), len_i64, &mut new_pos, FILE_BEGIN)
+        };
+        if seek_ok == 0 {
+            return Err(DuplicateExtentsError::Prepare(io::Error::last_os_error()));
+        }
+
+        // SAFETY: `dst_file` is a valid owned Windows file handle positioned at `len`.
+        let eof_ok = unsafe { SetEndOfFile(dst_file.as_raw_handle()) };
+        if eof_ok == 0 {
+            return Err(DuplicateExtentsError::Prepare(io::Error::last_os_error()));
+        }
+
+        let max_aligned_chunk = (MAX_CHUNK_BYTES / cluster_size).max(1) * cluster_size;
+        let in_size = u32::try_from(std::mem::size_of::<DuplicateExtentsData>())
+            .map_err(|_| invalid("DUPLICATE_EXTENTS_DATA size exceeds u32"))?;
+
+        let mut offset: u64 = 0;
+        while offset < len {
+            let remaining = len - offset;
+            let raw_chunk = remaining.min(max_aligned_chunk);
+            // ReFS requires `ByteCount` to be a multiple of the volume cluster size,
+            // rounding the final partial cluster up while leaving EOF at `len`.
+            let aligned_chunk = raw_chunk
+                .checked_next_multiple_of(cluster_size)
+                .ok_or_else(|| invalid("cluster-aligned chunk overflows"))?;
+            let (Ok(off_i64), Ok(chunk_i64)) =
+                (i64::try_from(offset), i64::try_from(aligned_chunk))
+            else {
+                return Err(invalid("extent offset exceeds i64"));
+            };
+
+            let req = DuplicateExtentsData {
+                file_handle: src_file.as_raw_handle(),
+                source_file_offset: off_i64,
+                target_file_offset: off_i64,
+                byte_count: chunk_i64,
+            };
+            let mut bytes_returned: u32 = 0;
+            // SAFETY: Both `dst_file` and `src_file` handles remain open and valid during the
+            // synchronous `DeviceIoControl` call; `req` matches Win32 `DUPLICATE_EXTENTS_DATA`.
+            let ioctl_ok = unsafe {
+                DeviceIoControl(
+                    dst_file.as_raw_handle(),
+                    FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                    (&req as *const DuplicateExtentsData).cast::<c_void>(),
+                    in_size,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes_returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ioctl_ok == 0 {
+                return Err(DuplicateExtentsError::Refused(io::Error::last_os_error()));
+            }
+
+            offset = offset.saturating_add(raw_chunk);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
+    use std::fs::{File, OpenOptions};
+
     let src_file = File::open(src).ok()?;
     let meta = src_file.metadata().ok()?;
     let len = meta.len();
@@ -556,50 +970,8 @@ fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
         // Empty files have no data extents to duplicate; let `std::fs::copy` handle cleanly.
         return None;
     }
-    let len_i64 = i64::try_from(len).ok()?;
-
-    // Query volume cluster size via `GetVolumePathNameW` (on the guaranteed-existing parent
-    // directory) + `GetDiskFreeSpaceW`. Never fall back to NULL (process CWD volume).
-    let vol_probe_path = dst
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let dst_wide: Vec<u16> = vol_probe_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut vol_buf: Vec<u16> = vec![0u16; dst_wide.len().max(260).saturating_add(16)];
-    let vol_buf_len = u32::try_from(vol_buf.len()).ok()?;
-    // SAFETY: `dst_wide` is NUL-terminated UTF-16 and `vol_buf` is a writable buffer of `vol_buf_len` UTF-16 code units.
-    let got_vol =
-        unsafe { GetVolumePathNameW(dst_wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf_len) };
-    if got_vol == 0 {
-        return None;
-    }
-
-    let mut sectors_per_cluster: u32 = 0;
-    let mut bytes_per_sector: u32 = 0;
-    let mut free_clusters: u32 = 0;
-    let mut total_clusters: u32 = 0;
-    // SAFETY: `vol_buf` is a NUL-terminated UTF-16 volume path populated by `GetVolumePathNameW`,
-    // and all out-pointers are valid stack variables.
-    let got_space = unsafe {
-        GetDiskFreeSpaceW(
-            vol_buf.as_ptr(),
-            &mut sectors_per_cluster,
-            &mut bytes_per_sector,
-            &mut free_clusters,
-            &mut total_clusters,
-        )
-    };
-    if got_space == 0 {
-        return None;
-    }
-    let cluster_size = u64::from(sectors_per_cluster).checked_mul(u64::from(bytes_per_sector))?;
-    if cluster_size == 0 {
-        return None;
-    }
+    i64::try_from(len).ok()?;
+    let cluster_size = windows_refs::volume_cluster_size(dst)?;
 
     let dst_file = OpenOptions::new()
         .write(true)
@@ -608,87 +980,18 @@ fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
         .open(dst)
         .ok()?;
 
-    let cleanup = |file: File| {
-        // Close handle before deleting partial destination file on Windows.
-        drop(file);
-        let _ = fs::remove_file(dst);
-    };
-
-    let mut new_pos: i64 = 0;
-    // SAFETY: `dst_file` is a valid owned Windows file handle opened for write access.
-    let seek_ok =
-        unsafe { SetFilePointerEx(dst_file.as_raw_handle(), len_i64, &mut new_pos, FILE_BEGIN) };
-    if seek_ok == 0 {
-        cleanup(dst_file);
-        return None;
-    }
-
-    // SAFETY: `dst_file` is a valid owned Windows file handle positioned at `len`.
-    let eof_ok = unsafe { SetEndOfFile(dst_file.as_raw_handle()) };
-    if eof_ok == 0 {
-        cleanup(dst_file);
-        return None;
-    }
-
-    let max_aligned_chunk = (MAX_CHUNK_BYTES / cluster_size).max(1) * cluster_size;
-    let in_size = match u32::try_from(std::mem::size_of::<DuplicateExtentsData>()) {
-        Ok(sz) => sz,
+    match windows_refs::duplicate_extents(&src_file, &dst_file, len, cluster_size) {
+        Ok(()) => {
+            let _ = dst_file.set_permissions(meta.permissions());
+            Some(len)
+        }
         Err(_) => {
-            cleanup(dst_file);
-            return None;
+            // Close handle before deleting partial destination file on Windows.
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            None
         }
-    };
-
-    let mut offset: u64 = 0;
-    while offset < len {
-        let remaining = len - offset;
-        let raw_chunk = remaining.min(max_aligned_chunk);
-        // ReFS requires `ByteCount` to be a multiple of the volume cluster size,
-        // rounding the final partial cluster up while leaving EOF at `len`.
-        let aligned_chunk = match raw_chunk.checked_next_multiple_of(cluster_size) {
-            Some(v) => v,
-            None => {
-                cleanup(dst_file);
-                return None;
-            }
-        };
-        let (Ok(off_i64), Ok(chunk_i64)) = (i64::try_from(offset), i64::try_from(aligned_chunk))
-        else {
-            cleanup(dst_file);
-            return None;
-        };
-
-        let req = DuplicateExtentsData {
-            file_handle: src_file.as_raw_handle(),
-            source_file_offset: off_i64,
-            target_file_offset: off_i64,
-            byte_count: chunk_i64,
-        };
-        let mut bytes_returned: u32 = 0;
-        // SAFETY: Both `dst_file` and `src_file` handles remain open and valid during the
-        // synchronous `DeviceIoControl` call; `req` matches Win32 `DUPLICATE_EXTENTS_DATA`.
-        let ioctl_ok = unsafe {
-            DeviceIoControl(
-                dst_file.as_raw_handle(),
-                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-                (&req as *const DuplicateExtentsData).cast::<c_void>(),
-                in_size,
-                std::ptr::null_mut(),
-                0,
-                &mut bytes_returned,
-                std::ptr::null_mut(),
-            )
-        };
-        if ioctl_ok == 0 {
-            cleanup(dst_file);
-            return None;
-        }
-
-        offset = offset.saturating_add(raw_chunk);
     }
-
-    let _ = dst_file.set_permissions(meta.permissions());
-    Some(len)
 }
 
 #[cfg(test)]
