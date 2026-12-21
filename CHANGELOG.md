@@ -23,8 +23,9 @@ Changes slated for future `2.x` maintenance releases will be recorded here.
 - **`arks lock` skips arks-owned state (`crates/arks/`, `crates/arks-kinetic/`):**
   - `arks lock inspect` and `arks lock clear --stale` no longer walk `.git/arks/views/` (materialized views) or the `ws spawn --share-cache` store `.git/arks/cache/`, and never list or clear `view-*.lock` / `view-*.meta` in the lanes lock directory. Before, `lock clear --stale --force-stale` deleted a held view lock, which holds no pid, so a second process could take it, and deleted package `Cargo.lock` / `yarn.lock` files in the share-cache store.
   - `arks lock clear <path>` refuses a path under those directories or a view lock file, including a `view-*.lock` that is a symlink.
-  - `arks kinetic disable --purge` refuses while a view exists or may be in progress: while `.git/arks/views/` holds a view record or an id-named directory without one, or the lanes lock directory holds a `view-*.lock`. The message says which it found and names `arks view discard <id>`. With none of them it behaves as before (issue `#1163`).
-  - New `arks_kinetic::views` layout names and helpers (`views_root`, `is_view_id`, `list_view_record_dirs`, `list_view_dirs_without_record`, `list_view_lock_files`, `refuse_purge_while_views_exist`, ...), `lane_locks_dir` and `share_cache_store_parent`; `purge_kinetic_sidecar` performs the same refusal.
+  - Each refusal over a view path names the path and says that this arks has no `view` command, so no view can be running from it, and that the path is removed by hand. A later arks will name `arks view discard <id>`.
+  - `arks kinetic disable --purge` refuses while a view exists or may be in progress: while `.git/arks/views/` holds a view record or an id-named directory without one, or the lanes lock directory holds a `view-*.lock`. The message says which it found and names the path. With none of them it behaves as before (issue `#1163`).
+  - New `arks_kinetic::views` layout names and helpers (`views_root`, `is_view_id`, `list_view_record_dirs`, `list_view_dirs_without_record`, `list_view_lock_files`, `refuse_purge_while_views_exist`, `view_path_refusal_note`, ...), `lane_locks_dir` and `share_cache_store_parent`; `purge_kinetic_sidecar` performs the same refusal.
 
 ## [2.2.5] - 2026-12-18
 
