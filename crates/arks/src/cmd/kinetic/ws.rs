@@ -1864,28 +1864,37 @@ fn cmd_ws_unmount(args: &[String]) -> CliResult<()> {
     }
 }
 
-pub(super) fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static REFLINK_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+/// Process-wide record of (source device, destination device) pairs on which the OS
+/// refused a reflink clone; later files on those pairs are copied without a clone
+/// attempt, every other pair is still tried (#1150). Device ids are not stable across a
+/// remount, so a long-lived process can keep copying on a pair that became clonable.
+static REFLINK_FALLBACK: arks_vfs::ReflinkFallbackRecord = arks_vfs::ReflinkFallbackRecord::new();
 
-    if REFLINK_UNSUPPORTED.load(Ordering::Relaxed)
-        && !fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return fs::copy(src, dst).map(|_| ());
-    }
-    let out = arks_vfs::clone_file_cow(src, dst)?;
-    if out.method == arks_vfs::CowMethod::StandardCopy
-        && !fs::symlink_metadata(src).is_ok_and(|m| m.file_type().is_symlink())
-    {
-        REFLINK_UNSUPPORTED.store(true, Ordering::Relaxed);
-    }
-    Ok(())
+pub(super) fn clone_cow_helper(src: &Path, dst: &Path) -> std::io::Result<()> {
+    arks_vfs::clone_file_cow_recorded(src, dst, &REFLINK_FALLBACK).map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::describe_reflink_probe;
+    use super::{clone_cow_helper, describe_reflink_probe};
     use arks_vfs::{CowMethod, ReflinkProbe};
+    use std::fs;
+
+    /// A same-file call (no clone attempted) must not stop later files from being
+    /// cloned or copied correctly (#1150).
+    #[test]
+    fn clone_cow_helper_same_path_then_real_destination_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        fs::write(&src, b"payload-1150\n").unwrap();
+
+        clone_cow_helper(&src, &src).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"payload-1150\n");
+
+        let dst = dir.path().join("out/b.txt");
+        clone_cow_helper(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"payload-1150\n");
+    }
 
     #[test]
     fn reflink_probe_text_uses_the_serde_method_spelling() {
