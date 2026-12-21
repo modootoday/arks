@@ -538,6 +538,16 @@ const WS_MOUNT_FLAGS: &[FlagSpec] = &[
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
 
+const WS_VFS_PROBE_FLAGS: &[FlagSpec] = &[
+    fl_val(
+        "--path",
+        None,
+        "dir",
+        "Directory whose volume receives the reflink probe (default: ws spawn parent)",
+    ),
+    fl_bool("--json", None, "Emit structured JSON output"),
+];
+
 const WS_SUBCOMMANDS: &[SubcommandMeta] = &[
     SubcommandMeta {
         name: "spawn",
@@ -592,7 +602,7 @@ const WS_SUBCOMMANDS: &[SubcommandMeta] = &[
         name: "vfs-probe",
         aliases: &[],
         summary: "Probe available kernel/userland VFS backends",
-        flags: JSON_ONLY_FLAGS,
+        flags: WS_VFS_PROBE_FLAGS,
         subcommands: &[],
     },
 ];

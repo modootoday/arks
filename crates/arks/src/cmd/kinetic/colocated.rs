@@ -1441,7 +1441,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn resolve_lexical_abs(p: &Path) -> PathBuf {
+pub fn resolve_lexical_abs(p: &Path) -> PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -1521,7 +1521,8 @@ fn worktree_has_tracked_under(repo: &Repository, rel_posix: &str) -> bool {
     false
 }
 
-fn main_worktree_base(repo: &Repository) -> Option<PathBuf> {
+/// Root of the primary (main) worktree, derived from the common directory when standard.
+pub fn main_worktree_base(repo: &Repository) -> Option<PathBuf> {
     let common_abs = canonicalize_abs(repo.common_dir());
     if common_abs
         .file_name()

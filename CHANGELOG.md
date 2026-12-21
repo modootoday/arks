@@ -10,6 +10,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `lane(<name>)` now resolves to the lane head in Git-shaped verbs that take a revision, such as `arks show`, positional `arks log`, `arks diff`, and `arks rev-parse`, when Kinetic Mode is enabled; a ref or path of that literal name still wins and repositories without Kinetic Mode are unchanged (`#953`).
 
+### Fixed
+
+- **Workspace VFS probe (`crates/arks-vfs/`, `crates/arks/`):**
+  - `arks ws vfs-probe` now derives `cow_reflink_supported` from a real clone of a temporary file from the primary worktree into the default `ws spawn --cow` parent directory (or `--path <dir>`) instead of reporting `true` on every Linux, macOS, and Windows volume (issue `#1149`).
+
 ## [2.2.5] - 2026-12-18
 
 `2.x` GA maintenance patch release (`21` workspace crates / `20` default members + opt-in `arks-vfs`, Rust `1.89` MSRV; expedited under `owner-override`): adds OS sandbox confinement and confinement attestation, submodule gitlink fidelity across Kinetic operations, MCP policy and lease enforcement with 8 new Kinetic MCP tools and structured error parity, and `help --all/-a` discoverability flags, while hardening Kinetic lane lock ordering, lease reclaim, strict undo, and CAS guarantees.
