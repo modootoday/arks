@@ -365,11 +365,13 @@ fn linked_worktree_reads_its_own_config_worktree() {
     };
     // With `extensions.worktreeConfig` false no `config.worktree` is read, so ctime
     // counts everywhere (git-config(1): "only searched when extensions.worktreeConfig is
-    // present").
-    for (&tool, ext) in tools.iter().flat_map(|t| [(t, "true"), (t, "false")]) {
+    // present"). The extension counts only from the repository's own config: set only
+    // in the global file, by `-c` or by `GIT_CONFIG_COUNT`, git ignores it (measured).
+    let exts = ["true", "false", "global", "-c", "GIT_CONFIG_COUNT"];
+    for (&tool, ext) in tools.iter().flat_map(|t| exts.map(|e| (t, e))) {
         for (i, (holder, at, refused)) in scenarios.iter().enumerate() {
-            let refused = &(*refused || ext == "false");
-            let base = root.join(format!("{tool:?}{ext}{i}"));
+            let refused = &(*refused || ext != "true");
+            let base = root.join(format!("{tool:?}{}{i}", ext.trim_start_matches('-')));
             fs::create_dir_all(&base).unwrap();
             let m = base.join("m");
             run_ok(tool, &base, &["init", "-q", "-b", "main", "m"]);
@@ -381,7 +383,9 @@ fn linked_worktree_reads_its_own_config_worktree() {
             run_ok(tool, &m, &["commit", "-q", "-a", "-m", "two"]);
             run_ok(tool, &m, &["checkout", "-q", "--detach", "main"]);
             run_ok(tool, &m, &["config", "core.repositoryformatversion", "1"]);
-            run_ok(tool, &m, &["config", "extensions.worktreeConfig", ext]);
+            if ext == "true" || ext == "false" {
+                run_ok(tool, &m, &["config", "extensions.worktreeConfig", ext]);
+            }
             run_ok(
                 tool,
                 &m,
@@ -413,7 +417,21 @@ fn linked_worktree_reads_its_own_config_worktree() {
             }
             let dir = base.join(at);
             let what = format!("{tool:?}: extension {ext}, config.worktree of {holder}, in {at}");
-            let rt = tool_cmd(tool, &dir, None)
+            let global = base.join("global.gitconfig");
+            fs::write(&global, "[extensions]\n\tworktreeConfig = true\n").unwrap();
+            let mut cmd = tool_cmd(tool, &dir, (ext == "global").then_some(global.as_path()));
+            match ext {
+                "-c" => {
+                    cmd.args(["-c", "extensions.worktreeConfig=true"]);
+                }
+                "GIT_CONFIG_COUNT" => {
+                    cmd.env("GIT_CONFIG_COUNT", "1")
+                        .env("GIT_CONFIG_KEY_0", "extensions.worktreeConfig")
+                        .env("GIT_CONFIG_VALUE_0", "true");
+                }
+                _ => {}
+            }
+            let rt = cmd
                 .args(["read-tree", "-m", "-u", "main", "other"])
                 .output()
                 .unwrap();
