@@ -71,7 +71,15 @@ pub fn push_verdicts(
         return vec![None; updates.len()];
     };
     let login = pusher_login(&st, verified_user, authorization);
-    let history = RepoHistory::open(git_dir);
+    // Fail closed, as for an unreadable store: without the history a linear-history rule
+    // would pass every merge.
+    let history = match RepoHistory::open(git_dir) {
+        Ok(history) => history,
+        Err(e) => {
+            let why = format!("{DECLINED} (repository unreadable: {e})");
+            return vec![Some(why); updates.len()];
+        }
+    };
     updates
         .iter()
         .map(|u| refusal(&st, &owner, &repo, login.as_deref(), u, &history))
@@ -255,10 +263,10 @@ struct RepoHistory {
 }
 
 impl RepoHistory {
-    fn open(git_dir: &Path) -> Self {
-        Self {
-            repo: Repository::open(git_dir).ok(),
-        }
+    fn open(git_dir: &Path) -> Result<Self, arks_repo::RepoError> {
+        Ok(Self {
+            repo: Some(Repository::open(git_dir)?),
+        })
     }
 
     /// Peel tags down to a commit.
@@ -630,7 +638,7 @@ mod tests {
             .unwrap();
         g.set_branch("main", &b).unwrap();
 
-        let h = RepoHistory::open(&git);
+        let h = RepoHistory::open(&git).unwrap();
         assert!(h.is_fast_forward(&a, &b));
         assert!(!h.is_fast_forward(&b, &side));
         assert!(h.introduces_merge(Some(&b), &merge));
@@ -679,6 +687,30 @@ mod tests {
             push_verdicts(&data, None, &other, None, None, &ups[1..2]),
             vec![None]
         );
+        // A repository that does not open fails closed too: a linear-history rule must
+        // not pass a merge because the history cannot be read.
+        st.db.rulesets.clear();
+        ruleset(
+            &mut st,
+            "linear",
+            &["~DEFAULT_BRANCH"],
+            json!([{"type": "required_linear_history"}]),
+            json!([]),
+        );
+        st.save().unwrap();
+        let v = push_verdicts(&data, None, &git, None, None, &ups[2..3]);
+        assert!(v[0].as_deref().unwrap().contains("merge"), "{v:?}");
+        let cfg = git.join("config");
+        let body = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(&cfg, "[core]\n\tbare = maybe\n").unwrap();
+        let v = push_verdicts(&data, None, &git, None, None, &ups[2..3]);
+        assert!(
+            v[0].as_deref()
+                .unwrap_or_default()
+                .contains("repository unreadable: "),
+            "{v:?}"
+        );
+        std::fs::write(&cfg, body).unwrap();
         // An unreadable store fails closed.
         std::fs::write(data.join("db.json"), b"{not json").unwrap();
         let v = push_verdicts(&data, None, &git, None, None, &ups[2..3]);
