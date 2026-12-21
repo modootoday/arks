@@ -182,11 +182,22 @@ const REFLINK_PROBE_LEN: usize = 64 * 1024;
 
 /// Probe whether files in `src_dir` can be cloned (reflinked) into `dst_dir`.
 ///
-/// Creates a uniquely named, non-empty temporary file in `src_dir` and attempts a real
-/// OS clone into a uniquely named file in `dst_dir` with the same primitive
-/// [`clone_file_cow`] uses (`FICLONE`, `clonefile(2)`, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`),
-/// without any copy fallback. Both files are removed on every path. Existing files are
-/// never opened, followed, or replaced: probe files are created exclusively.
+/// Creates a non-empty temporary file in `src_dir` and attempts a real OS clone into a
+/// temporary file in `dst_dir` with the same primitive [`clone_file_cow`] uses
+/// (`FICLONE`, `clonefile(2)`, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`), without any copy
+/// fallback. Existing files are never opened, followed, or replaced.
+///
+/// How visible the probe files are depends on the OS:
+/// - Linux: both files are unnamed `O_TMPFILE` files, so nothing appears in either
+///   directory and nothing is left behind even if the process is killed. Only on a
+///   filesystem that rejects `O_TMPFILE` does the probe fall back to uniquely named
+///   files that are removed afterwards.
+/// - Windows: uniquely named files opened with `FILE_FLAG_DELETE_ON_CLOSE`; they are
+///   visible while the probe runs and the OS deletes them when the handles close, also
+///   when the process is killed.
+/// - macOS: `clonefile(2)` needs a destination name, so both files are uniquely named,
+///   visible while the probe runs, removed afterwards, and left behind if the process is
+///   killed mid-probe.
 pub fn probe_reflink(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
     for (label, dir) in [("source", src_dir), ("destination", dst_dir)] {
         match fs::metadata(dir) {
@@ -206,30 +217,25 @@ pub fn probe_reflink(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
     probe_reflink_os(src_dir, dst_dir)
 }
 
-/// A probe file created by this process; closed and removed on drop.
+/// A probe file created by this process, opened for reading and writing. On drop the
+/// handle is closed and, when `path` is set, the file is removed.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 struct ProbeFile {
-    path: PathBuf,
+    /// `None` when the OS removes the file itself: an unnamed Linux `O_TMPFILE` file, or
+    /// a Windows file opened with `FILE_FLAG_DELETE_ON_CLOSE`.
+    path: Option<PathBuf>,
     file: Option<fs::File>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl ProbeFile {
-    fn create_new(path: PathBuf) -> io::Result<Self> {
-        let file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        Ok(Self {
-            path,
-            file: Some(file),
-        })
-    }
-
     /// Adopt a file that the OS created at `path` on our behalf (macOS `clonefile`).
     #[cfg(target_os = "macos")]
     fn adopt(path: PathBuf) -> Self {
-        Self { path, file: None }
+        Self {
+            path: Some(path),
+            file: None,
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -245,8 +251,112 @@ impl Drop for ProbeFile {
     fn drop(&mut self) {
         // Close the handle first: Windows cannot finish deleting an open file.
         drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
+        if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+        }
     }
+}
+
+/// Create probe file `name` in `dir`, opened read-write. On Linux with
+/// `prefer_unnamed`, an unnamed `O_TMPFILE` file is created instead when the filesystem
+/// supports it.
+#[cfg(target_os = "linux")]
+fn create_probe_file(dir: &Path, name: &str, prefer_unnamed: bool) -> io::Result<ProbeFile> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if prefer_unnamed {
+        // `O_EXCL` keeps the unnamed file from ever being linked into the directory.
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
+            .open(dir)
+        {
+            Ok(file) => {
+                return Ok(ProbeFile {
+                    path: None,
+                    file: Some(file),
+                });
+            }
+            Err(err) if is_o_tmpfile_rejected(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let path = dir.join(name);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    Ok(ProbeFile {
+        path: Some(path),
+        file: Some(file),
+    })
+}
+
+/// Errors with which the kernel or filesystem rejects `O_TMPFILE` itself, so a named
+/// probe file is used instead. open(2)
+/// (<https://man7.org/linux/man-pages/man2/open.2.html>): `EOPNOTSUPP` "the filesystem
+/// containing path does not support O_TMPFILE"; `EISDIR` and `ENOENT` when "this kernel
+/// version does not provide the O_TMPFILE functionality". open(2) documents `EINVAL` for
+/// `O_TMPFILE` only without `O_WRONLY`/`O_RDWR`, which this call always passes; it is
+/// retried with a named file too, which is harmless because that path reports its own
+/// errors. Anything else (for example `EACCES` on an unwritable directory) is a real
+/// failure and makes the probe indeterminate.
+#[cfg(target_os = "linux")]
+fn is_o_tmpfile_rejected(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::EISDIR | libc::ENOENT | libc::EINVAL)
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn create_probe_file(dir: &Path, name: &str, _prefer_unnamed: bool) -> io::Result<ProbeFile> {
+    let path = dir.join(name);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    Ok(ProbeFile {
+        path: Some(path),
+        file: Some(file),
+    })
+}
+
+/// Windows probe files are named but opened with `FILE_FLAG_DELETE_ON_CLOSE`, so the OS
+/// deletes them when the last handle closes, including when the process is killed.
+/// The flag needs `DELETE` access, and every other open of the file would need
+/// `FILE_SHARE_DELETE`; the probe never opens the file a second time.
+#[cfg(target_os = "windows")]
+fn create_probe_file(dir: &Path, name: &str, _prefer_unnamed: bool) -> io::Result<ProbeFile> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // winnt.h / winbase.h constants.
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+    // `write(true)` is still required: std refuses `create_new` without write access,
+    // and `access_mode` then replaces the access mask it would derive.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .create_new(true)
+        .open(dir.join(name))?;
+    Ok(ProbeFile {
+        path: None,
+        file: Some(file),
+    })
 }
 
 /// Unique probe file stem; process id, a process-wide counter, and the clock keep
@@ -267,16 +377,22 @@ fn probe_file_stem() -> String {
 
 /// Create the non-empty source probe file in `src_dir`, flushed to disk.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn create_probe_source(src_dir: &Path, stem: &str) -> Result<ProbeFile, ReflinkProbe> {
+fn create_probe_source(
+    src_dir: &Path,
+    stem: &str,
+    prefer_unnamed: bool,
+) -> Result<ProbeFile, ReflinkProbe> {
     use std::io::Write;
 
-    let path = src_dir.join(format!("{stem}.src"));
-    let mut probe = ProbeFile::create_new(path).map_err(|err| ReflinkProbe::Indeterminate {
-        reason: format!(
-            "cannot create probe file in source directory {}: {err}",
-            src_dir.display()
-        ),
-    })?;
+    let mut probe =
+        create_probe_file(src_dir, &format!("{stem}.src"), prefer_unnamed).map_err(|err| {
+            ReflinkProbe::Indeterminate {
+                reason: format!(
+                    "cannot create probe file in source directory {}: {err}",
+                    src_dir.display()
+                ),
+            }
+        })?;
     let payload: Vec<u8> = (0..REFLINK_PROBE_LEN).map(|i| (i % 251) as u8).collect();
     let written = match probe.file.as_mut() {
         Some(file) => file.write_all(&payload).and_then(|()| file.sync_all()),
@@ -290,35 +406,41 @@ fn create_probe_source(src_dir: &Path, stem: &str) -> Result<ProbeFile, ReflinkP
     Ok(probe)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn create_probe_destination(
+    dst_dir: &Path,
+    stem: &str,
+    prefer_unnamed: bool,
+) -> Result<ProbeFile, ReflinkProbe> {
+    create_probe_file(dst_dir, &format!("{stem}.dst"), prefer_unnamed).map_err(|err| {
+        ReflinkProbe::Indeterminate {
+            reason: format!(
+                "cannot create probe file in destination directory {}: {err}",
+                dst_dir.display()
+            ),
+        }
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
+    probe_reflink_linux(src_dir, dst_dir, true)
+}
+
+/// Linux probe; `prefer_unnamed` false forces the named-file path that is otherwise
+/// used only where `O_TMPFILE` is rejected.
+#[cfg(target_os = "linux")]
+fn probe_reflink_linux(src_dir: &Path, dst_dir: &Path, prefer_unnamed: bool) -> ReflinkProbe {
     let stem = probe_file_stem();
-    let src = match create_probe_source(src_dir, &stem) {
+    let src = match create_probe_source(src_dir, &stem, prefer_unnamed) {
         Ok(src) => src,
         Err(probe) => return probe,
     };
-    let src_read = match fs::File::open(&src.path) {
-        Ok(file) => file,
-        Err(err) => {
-            return ReflinkProbe::Indeterminate {
-                reason: format!("cannot reopen probe file: {err}"),
-            };
-        }
-    };
-    let dst = match ProbeFile::create_new(dst_dir.join(format!("{stem}.dst"))) {
+    let dst = match create_probe_destination(dst_dir, &stem, prefer_unnamed) {
         Ok(dst) => dst,
-        Err(err) => {
-            return ReflinkProbe::Indeterminate {
-                reason: format!(
-                    "cannot create probe file in destination directory {}: {err}",
-                    dst_dir.display()
-                ),
-            };
-        }
+        Err(probe) => return probe,
     };
-    let result = linux_ficlone_fd(&src_read, dst.file());
-    drop(src_read);
-    match result {
+    match linux_ficlone_fd(src.file(), dst.file()) {
         Ok(()) => ReflinkProbe::Supported {
             method: CowMethod::LinuxFiclone,
         },
@@ -334,14 +456,19 @@ fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
 #[cfg(target_os = "macos")]
 fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
     let stem = probe_file_stem();
-    let src = match create_probe_source(src_dir, &stem) {
+    let src = match create_probe_source(src_dir, &stem, false) {
         Ok(src) => src,
         Err(probe) => return probe,
+    };
+    let Some(src_path) = src.path.as_deref() else {
+        return ReflinkProbe::Indeterminate {
+            reason: "probe source file has no name".to_string(),
+        };
     };
     let dst_path = dst_dir.join(format!("{stem}.dst"));
     // `clonefile(2)` creates `dst_path` itself and fails with `EEXIST` rather than
     // replacing an existing entry.
-    match macos_clonefile_raw(&src.path, &dst_path) {
+    match macos_clonefile_raw(src_path, &dst_path) {
         Ok(()) => {
             let _dst = ProbeFile::adopt(dst_path);
             ReflinkProbe::Supported {
@@ -360,20 +487,9 @@ fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
 #[cfg(target_os = "windows")]
 fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
     let stem = probe_file_stem();
-    let src = match create_probe_source(src_dir, &stem) {
-        Ok(src) => src,
-        Err(probe) => return probe,
-    };
-    let src_read = match fs::File::open(&src.path) {
-        Ok(file) => file,
-        Err(err) => {
-            return ReflinkProbe::Indeterminate {
-                reason: format!("cannot reopen probe file: {err}"),
-            };
-        }
-    };
-    let dst_path = dst_dir.join(format!("{stem}.dst"));
-    let Some(cluster_size) = windows_refs::volume_cluster_size(&dst_path) else {
+    let Some(cluster_size) =
+        windows_refs::volume_cluster_size(&dst_dir.join(format!("{stem}.dst")))
+    else {
         return ReflinkProbe::Indeterminate {
             reason: format!(
                 "cannot query the cluster size of the volume holding {}",
@@ -381,21 +497,16 @@ fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
             ),
         };
     };
-    let dst = match ProbeFile::create_new(dst_path) {
+    let src = match create_probe_source(src_dir, &stem, true) {
+        Ok(src) => src,
+        Err(probe) => return probe,
+    };
+    let dst = match create_probe_destination(dst_dir, &stem, true) {
         Ok(dst) => dst,
-        Err(err) => {
-            return ReflinkProbe::Indeterminate {
-                reason: format!(
-                    "cannot create probe file in destination directory {}: {err}",
-                    dst_dir.display()
-                ),
-            };
-        }
+        Err(probe) => return probe,
     };
     let len = REFLINK_PROBE_LEN as u64;
-    let result = windows_refs::duplicate_extents(&src_read, dst.file(), len, cluster_size);
-    drop(src_read);
-    match result {
+    match windows_refs::duplicate_extents(src.file(), dst.file(), len, cluster_size) {
         Ok(()) => ReflinkProbe::Supported {
             method: CowMethod::WindowsRefsDuplicateExtents,
         },
@@ -1050,6 +1161,68 @@ mod tests {
         ] {
             assert!(!is_windows_duplicate_extents_unsupported(&err), "{err}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_probe_files_are_unnamed_when_o_tmpfile_is_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = create_probe_file(dir.path(), "probe.src", true).unwrap();
+        if probe.path.is_some() {
+            eprintln!("skipping: this filesystem rejects O_TMPFILE");
+            return;
+        }
+        // While the probe file is open, nothing is visible in the directory.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(probe);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_named_probe_fallback_matches_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let unnamed = probe_reflink_linux(dir.path(), dir.path(), true);
+        let named = probe_reflink_linux(dir.path(), dir.path(), false);
+        assert!(
+            !matches!(named, ReflinkProbe::Indeterminate { .. }),
+            "{named:?}"
+        );
+        assert_eq!(unnamed.is_supported(), named.is_supported());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // The named path is still exclusive and visible while open, then removed.
+        let probe = create_probe_file(dir.path(), "probe.src", false).unwrap();
+        assert_eq!(
+            probe.path.as_deref(),
+            Some(dir.path().join("probe.src").as_path())
+        );
+        assert!(create_probe_file(dir.path(), "probe.src", false).is_err());
+        drop(probe);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_o_tmpfile_rejections_fall_back_and_others_do_not() {
+        for errno in [libc::EOPNOTSUPP, libc::EISDIR, libc::ENOENT, libc::EINVAL] {
+            assert!(is_o_tmpfile_rejected(&io::Error::from_raw_os_error(errno)));
+        }
+        for errno in [libc::EACCES, libc::EROFS, libc::ENOSPC] {
+            assert!(!is_o_tmpfile_rejected(&io::Error::from_raw_os_error(errno)));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_probe_files_are_deleted_by_the_os_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = create_probe_file(dir.path(), "probe.src", true).unwrap();
+        // Drop does not remove it by name: the OS deletes it when the handle closes.
+        assert!(probe.path.is_none());
+        assert!(dir.path().join("probe.src").exists());
+        drop(probe);
+        assert!(!dir.path().join("probe.src").exists());
     }
 
     #[test]
