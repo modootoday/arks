@@ -426,7 +426,7 @@ fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
 /// `STATUS_INVALID_PARAMETER` (`ERROR_INVALID_PARAMETER`, 87) when the source handle is not
 /// on the same volume. `ERROR_NOT_SAME_DEVICE` (17, `STATUS_NOT_SAME_DEVICE`) is not in that
 /// table but is the generic cross-volume refusal, so it is treated the same way.
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn is_windows_duplicate_extents_unsupported(err: &io::Error) -> bool {
     const ERROR_INVALID_FUNCTION: i32 = 1;
     const ERROR_NOT_SAME_DEVICE: i32 = 17;
@@ -1032,6 +1032,25 @@ fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_duplicate_extents_unsupported_codes() {
+        for code in [1, 17, 50, 87] {
+            assert!(
+                is_windows_duplicate_extents_unsupported(&io::Error::from_raw_os_error(code)),
+                "Win32 error {code} means the volume or pair cannot clone"
+            );
+        }
+        // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_DISK_FULL, non-OS error.
+        for err in [
+            io::Error::from_raw_os_error(5),
+            io::Error::from_raw_os_error(32),
+            io::Error::from_raw_os_error(112),
+            io::Error::other("not an OS error"),
+        ] {
+            assert!(!is_windows_duplicate_extents_unsupported(&err), "{err}");
+        }
+    }
 
     #[test]
     fn clone_file_cow_handles_non_empty_empty_and_overwrite() {
