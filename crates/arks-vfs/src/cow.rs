@@ -153,6 +153,416 @@ pub fn clone_dir_cow(src_dir: &Path, dst_dir: &Path) -> io::Result<CowDirOutcome
     clone_dir_recursive(src_dir, dst_dir, src_meta.permissions())
 }
 
+/// Result of [`probe_reflink`]: whether the OS clones a file from one directory into
+/// another without copying its data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum ReflinkProbe {
+    /// The OS cloned the probe file with `method`.
+    Supported { method: CowMethod },
+    /// A clone was attempted and the OS refused it (for example ext4, tmpfs, NTFS, or the
+    /// two directories are on different volumes), or this platform has no clone primitive.
+    Unsupported { reason: String },
+    /// The probe could not run (a directory is missing or not writable, or an unexpected
+    /// I/O error occurred), so support is unknown.
+    Indeterminate { reason: String },
+}
+
+impl ReflinkProbe {
+    /// True only when a clone was observed to succeed; unknown counts as unsupported.
+    pub fn is_supported(&self) -> bool {
+        matches!(self, Self::Supported { .. })
+    }
+}
+
+/// Size of the probe file: one 64 KiB block, a multiple of every ReFS cluster size
+/// (4 KiB and 64 KiB), so the ReFS path issues a real cluster-aligned clone request.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const REFLINK_PROBE_LEN: usize = 64 * 1024;
+
+/// Probe whether files in `src_dir` can be cloned (reflinked) into `dst_dir`.
+///
+/// Creates a non-empty temporary file in `src_dir` and attempts a real OS clone into a
+/// temporary file in `dst_dir` with the same primitive [`clone_file_cow`] uses
+/// (`FICLONE`, `clonefile(2)`, `FSCTL_DUPLICATE_EXTENTS_TO_FILE`), without any copy
+/// fallback. Existing files are never opened, followed, or replaced.
+///
+/// How visible the probe files are depends on the OS:
+/// - Linux: both files are unnamed `O_TMPFILE` files, so nothing appears in either
+///   directory and nothing is left behind even if the process is killed. Only on a
+///   filesystem that rejects `O_TMPFILE` does the probe fall back to uniquely named
+///   files that are removed afterwards and, as on macOS, left behind if the process is
+///   killed mid-probe.
+/// - Windows: uniquely named files opened with `FILE_FLAG_DELETE_ON_CLOSE`; they are
+///   visible while the probe runs and the OS deletes them when the handles close, also
+///   when the process is killed.
+/// - macOS: `clonefile(2)` needs a destination name, so both files are uniquely named,
+///   visible while the probe runs, removed afterwards, and left behind if the process is
+///   killed mid-probe.
+pub fn probe_reflink(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
+    for (label, dir) in [("source", src_dir), ("destination", dst_dir)] {
+        match fs::metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return ReflinkProbe::Indeterminate {
+                    reason: format!("{label} is not a directory: {}", dir.display()),
+                };
+            }
+            Err(err) => {
+                return ReflinkProbe::Indeterminate {
+                    reason: format!("cannot access {label} directory {}: {err}", dir.display()),
+                };
+            }
+        }
+    }
+    probe_reflink_os(src_dir, dst_dir)
+}
+
+/// A probe file created by this process, opened for reading and writing. On drop the
+/// handle is closed and, when `path` is set, the file is removed.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+struct ProbeFile {
+    /// `None` when the OS removes the file itself: an unnamed Linux `O_TMPFILE` file, or
+    /// a Windows file opened with `FILE_FLAG_DELETE_ON_CLOSE`.
+    path: Option<PathBuf>,
+    file: Option<fs::File>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl ProbeFile {
+    /// Adopt a file that the OS created at `path` on our behalf (macOS `clonefile`).
+    #[cfg(target_os = "macos")]
+    fn adopt(path: PathBuf) -> Self {
+        Self {
+            path: Some(path),
+            file: None,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn file(&self) -> &fs::File {
+        self.file
+            .as_ref()
+            .expect("probe file handle is open until drop")
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+impl Drop for ProbeFile {
+    fn drop(&mut self) {
+        // Close the handle first: Windows cannot finish deleting an open file.
+        drop(self.file.take());
+        if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Create probe file `name` in `dir`, opened read-write. On Linux with
+/// `prefer_unnamed`, an unnamed `O_TMPFILE` file is created instead when the filesystem
+/// supports it.
+#[cfg(target_os = "linux")]
+fn create_probe_file(dir: &Path, name: &str, prefer_unnamed: bool) -> io::Result<ProbeFile> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if prefer_unnamed {
+        // `O_EXCL` keeps the unnamed file from ever being linked into the directory.
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
+            .open(dir)
+        {
+            Ok(file) => {
+                return Ok(ProbeFile {
+                    path: None,
+                    file: Some(file),
+                });
+            }
+            Err(err) if is_o_tmpfile_rejected(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let path = dir.join(name);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    Ok(ProbeFile {
+        path: Some(path),
+        file: Some(file),
+    })
+}
+
+/// Errors with which the kernel or filesystem rejects `O_TMPFILE` itself, so a named
+/// probe file is used instead. open(2)
+/// (<https://man7.org/linux/man-pages/man2/open.2.html>): `EOPNOTSUPP` "the filesystem
+/// containing path does not support O_TMPFILE"; `EISDIR` and `ENOENT` when "this kernel
+/// version does not provide the O_TMPFILE functionality". open(2) documents `EINVAL` for
+/// `O_TMPFILE` only without `O_WRONLY`/`O_RDWR`, which this call always passes; it is
+/// retried with a named file too, which is harmless because that path reports its own
+/// errors. Anything else (for example `EACCES` on an unwritable directory) is a real
+/// failure and makes the probe indeterminate.
+#[cfg(target_os = "linux")]
+fn is_o_tmpfile_rejected(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::EISDIR | libc::ENOENT | libc::EINVAL)
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn create_probe_file(dir: &Path, name: &str, _prefer_unnamed: bool) -> io::Result<ProbeFile> {
+    let path = dir.join(name);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    Ok(ProbeFile {
+        path: Some(path),
+        file: Some(file),
+    })
+}
+
+/// Windows probe files are named but opened with `FILE_FLAG_DELETE_ON_CLOSE`, so the OS
+/// deletes them when the last handle closes, including when the process is killed.
+/// The flag needs `DELETE` access, and every other open of the file would need
+/// `FILE_SHARE_DELETE`; the probe never opens the file a second time.
+#[cfg(target_os = "windows")]
+fn create_probe_file(dir: &Path, name: &str, _prefer_unnamed: bool) -> io::Result<ProbeFile> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // winnt.h / winbase.h constants.
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+    // `write(true)` is still required: std refuses `create_new` without write access,
+    // and `access_mode` then replaces the access mask it would derive.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .create_new(true)
+        .open(dir.join(name))?;
+    Ok(ProbeFile {
+        path: None,
+        file: Some(file),
+    })
+}
+
+/// Unique probe file stem; process id, a process-wide counter, and the clock keep
+/// concurrent probes (threads and processes) from colliding.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn probe_file_stem() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(".arks-reflink-probe-{}-{seq}-{nanos}", std::process::id())
+}
+
+/// Create the non-empty source probe file in `src_dir`, flushed to disk.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn create_probe_source(
+    src_dir: &Path,
+    stem: &str,
+    prefer_unnamed: bool,
+) -> Result<ProbeFile, ReflinkProbe> {
+    use std::io::Write;
+
+    let mut probe =
+        create_probe_file(src_dir, &format!("{stem}.src"), prefer_unnamed).map_err(|err| {
+            ReflinkProbe::Indeterminate {
+                reason: format!(
+                    "cannot create probe file in source directory {}: {err}",
+                    src_dir.display()
+                ),
+            }
+        })?;
+    let payload: Vec<u8> = (0..REFLINK_PROBE_LEN).map(|i| (i % 251) as u8).collect();
+    let written = match probe.file.as_mut() {
+        Some(file) => file.write_all(&payload).and_then(|()| file.sync_all()),
+        None => Err(io::Error::other("probe file handle closed")),
+    };
+    if let Err(err) = written {
+        return Err(ReflinkProbe::Indeterminate {
+            reason: format!("cannot write probe file in {}: {err}", src_dir.display()),
+        });
+    }
+    Ok(probe)
+}
+
+/// Linux and Windows only: on macOS `clonefile(2)` creates the destination itself.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn create_probe_destination(
+    dst_dir: &Path,
+    stem: &str,
+    prefer_unnamed: bool,
+) -> Result<ProbeFile, ReflinkProbe> {
+    create_probe_file(dst_dir, &format!("{stem}.dst"), prefer_unnamed).map_err(|err| {
+        ReflinkProbe::Indeterminate {
+            reason: format!(
+                "cannot create probe file in destination directory {}: {err}",
+                dst_dir.display()
+            ),
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
+    probe_reflink_linux(src_dir, dst_dir, true)
+}
+
+/// Linux probe; `prefer_unnamed` false forces the named-file path that is otherwise
+/// used only where `O_TMPFILE` is rejected.
+#[cfg(target_os = "linux")]
+fn probe_reflink_linux(src_dir: &Path, dst_dir: &Path, prefer_unnamed: bool) -> ReflinkProbe {
+    let stem = probe_file_stem();
+    let src = match create_probe_source(src_dir, &stem, prefer_unnamed) {
+        Ok(src) => src,
+        Err(probe) => return probe,
+    };
+    let dst = match create_probe_destination(dst_dir, &stem, prefer_unnamed) {
+        Ok(dst) => dst,
+        Err(probe) => return probe,
+    };
+    match linux_ficlone_fd(src.file(), dst.file()) {
+        Ok(()) => ReflinkProbe::Supported {
+            method: CowMethod::LinuxFiclone,
+        },
+        Err(err) if is_linux_ficlone_fallback(&err) => ReflinkProbe::Unsupported {
+            reason: format!("FICLONE refused: {err}"),
+        },
+        Err(err) => ReflinkProbe::Indeterminate {
+            reason: format!("FICLONE failed: {err}"),
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
+    let stem = probe_file_stem();
+    let src = match create_probe_source(src_dir, &stem, false) {
+        Ok(src) => src,
+        Err(probe) => return probe,
+    };
+    let Some(src_path) = src.path.as_deref() else {
+        return ReflinkProbe::Indeterminate {
+            reason: "probe source file has no name".to_string(),
+        };
+    };
+    let dst_path = dst_dir.join(format!("{stem}.dst"));
+    // `clonefile(2)` creates `dst_path` itself and fails with `EEXIST` rather than
+    // replacing an existing entry.
+    match macos_clonefile_raw(src_path, &dst_path) {
+        Ok(()) => {
+            let _dst = ProbeFile::adopt(dst_path);
+            ReflinkProbe::Supported {
+                method: CowMethod::MacosClonefile,
+            }
+        }
+        Err(err) if is_macos_clonefile_fallback(&err) => ReflinkProbe::Unsupported {
+            reason: format!("clonefile refused: {err}"),
+        },
+        Err(err) => ReflinkProbe::Indeterminate {
+            reason: format!("clonefile failed: {err}"),
+        },
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_reflink_os(src_dir: &Path, dst_dir: &Path) -> ReflinkProbe {
+    let stem = probe_file_stem();
+    let Some(cluster_size) =
+        windows_refs::volume_cluster_size(&dst_dir.join(format!("{stem}.dst")))
+    else {
+        return ReflinkProbe::Indeterminate {
+            reason: format!(
+                "cannot query the cluster size of the volume holding {}",
+                dst_dir.display()
+            ),
+        };
+    };
+    let src = match create_probe_source(src_dir, &stem, true) {
+        Ok(src) => src,
+        Err(probe) => return probe,
+    };
+    let dst = match create_probe_destination(dst_dir, &stem, true) {
+        Ok(dst) => dst,
+        Err(probe) => return probe,
+    };
+    let len = REFLINK_PROBE_LEN as u64;
+    match windows_refs::duplicate_extents(src.file(), dst.file(), len, cluster_size) {
+        Ok(()) => ReflinkProbe::Supported {
+            method: CowMethod::WindowsRefsDuplicateExtents,
+        },
+        Err(windows_refs::DuplicateExtentsError::Refused(err))
+            if is_windows_duplicate_extents_unsupported(&err) =>
+        {
+            ReflinkProbe::Unsupported {
+                reason: format!("FSCTL_DUPLICATE_EXTENTS_TO_FILE refused: {err}"),
+            }
+        }
+        Err(windows_refs::DuplicateExtentsError::Refused(err)) => ReflinkProbe::Indeterminate {
+            reason: format!("FSCTL_DUPLICATE_EXTENTS_TO_FILE failed: {err}"),
+        },
+        Err(windows_refs::DuplicateExtentsError::Prepare(err)) => ReflinkProbe::Indeterminate {
+            reason: format!("cannot size probe destination file: {err}"),
+        },
+    }
+}
+
+/// Win32 errors from `FSCTL_DUPLICATE_EXTENTS_TO_FILE` that mean this volume or this
+/// source/destination pair cannot clone. Other failures (access denied, disk full,
+/// write-protected media, ...) say nothing about clone support and stay indeterminate.
+///
+/// Source: [MS-FSCC] 2.3.8 "FSCTL_DUPLICATE_EXTENTS_TO_FILE Reply"
+/// (<https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/1f7ddf4d-9302-42b9-8374-0aecb0f2569a>):
+/// `STATUS_INVALID_DEVICE_REQUEST` (Win32 `ERROR_INVALID_FUNCTION`, 1) "the file system does
+/// not support duplicating extents"; `STATUS_NOT_SUPPORTED` (`ERROR_NOT_SUPPORTED`, 50);
+/// `STATUS_INVALID_PARAMETER` (`ERROR_INVALID_PARAMETER`, 87) when the source handle is not
+/// on the same volume. `ERROR_NOT_SAME_DEVICE` (17, `STATUS_NOT_SAME_DEVICE`) is not in that
+/// table but is the generic cross-volume refusal, so it is treated the same way.
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_duplicate_extents_unsupported(err: &io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SAME_DEVICE: i32 = 17;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    matches!(
+        err.raw_os_error(),
+        Some(
+            ERROR_INVALID_FUNCTION
+                | ERROR_NOT_SAME_DEVICE
+                | ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_PARAMETER
+        )
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn probe_reflink_os(_src_dir: &Path, _dst_dir: &Path) -> ReflinkProbe {
+    ReflinkProbe::Unsupported {
+        reason: format!("no reflink primitive on {}", std::env::consts::OS),
+    }
+}
+
 fn clone_dir_recursive(
     src_dir: &Path,
     dst_dir: &Path,
@@ -320,8 +730,7 @@ fn copy_symlink(src: &Path, dst: &Path, src_meta: &fs::Metadata) -> io::Result<u
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-fn try_linux_ficlone(src: &Path, dst: &Path) -> io::Result<Option<u64>> {
-    use std::fs::File;
+fn linux_ficlone_fd(src_file: &fs::File, dst_file: &fs::File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
     // Public Linux kernel uapi/linux/fs.h constant: `_IOW(0x94, 9, int)`.
@@ -352,25 +761,38 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> io::Result<Option<u64>> {
 
     const FICLONE: libc::Ioctl = FICLONE_RAW as libc::Ioctl;
 
+    // SAFETY: `dst_file` and `src_file` are valid owned open file descriptors for
+    // the duration of the syscall. `FICLONE` expects a single `c_int` source fd.
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_ficlone(src: &Path, dst: &Path) -> io::Result<Option<u64>> {
+    use std::fs::File;
+
     let src_file = File::open(src)?;
     let meta = src_file.metadata()?;
     let len = meta.len();
     let dst_file = File::create(dst)?;
 
-    // SAFETY: `dst_file` and `src_file` are valid owned open file descriptors for
-    // the duration of the syscall. `FICLONE` expects a single `c_int` source fd.
-    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
-    if rc == 0 {
-        let _ = dst_file.set_permissions(meta.permissions());
-        Ok(Some(len))
-    } else {
-        let err = io::Error::last_os_error();
-        drop(dst_file);
-        let _ = fs::remove_file(dst);
-        if is_linux_ficlone_fallback(&err) {
-            Ok(None)
-        } else {
-            Err(err)
+    match linux_ficlone_fd(&src_file, &dst_file) {
+        Ok(()) => {
+            let _ = dst_file.set_permissions(meta.permissions());
+            Ok(Some(len))
+        }
+        Err(err) => {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            if is_linux_ficlone_fallback(&err) {
+                Ok(None)
+            } else {
+                Err(err)
+            }
         }
     }
 }
@@ -489,11 +911,13 @@ fn count_cloned_tree(root: &Path) -> io::Result<(usize, u64)> {
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
+mod windows_refs {
     use std::ffi::c_void;
-    use std::fs::{File, OpenOptions};
+    use std::fs::File;
+    use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
 
     type Handle = *mut c_void;
     type Bool = i32;
@@ -549,6 +973,144 @@ fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
         ) -> Bool;
     }
 
+    /// Why [`duplicate_extents`] failed.
+    pub(super) enum DuplicateExtentsError {
+        /// Sizing the destination failed before any clone was attempted.
+        Prepare(io::Error),
+        /// The filesystem refused `FSCTL_DUPLICATE_EXTENTS_TO_FILE`.
+        Refused(io::Error),
+    }
+
+    /// Cluster size of the volume holding `dst`, queried via `GetVolumePathNameW` (on the
+    /// guaranteed-existing parent directory) + `GetDiskFreeSpaceW`. Never falls back to
+    /// NULL (process CWD volume).
+    pub(super) fn volume_cluster_size(dst: &Path) -> Option<u64> {
+        let vol_probe_path = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dst_wide: Vec<u16> = vol_probe_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut vol_buf: Vec<u16> = vec![0u16; dst_wide.len().max(260).saturating_add(16)];
+        let vol_buf_len = u32::try_from(vol_buf.len()).ok()?;
+        // SAFETY: `dst_wide` is NUL-terminated UTF-16 and `vol_buf` is a writable buffer of `vol_buf_len` UTF-16 code units.
+        let got_vol =
+            unsafe { GetVolumePathNameW(dst_wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf_len) };
+        if got_vol == 0 {
+            return None;
+        }
+
+        let mut sectors_per_cluster: u32 = 0;
+        let mut bytes_per_sector: u32 = 0;
+        let mut free_clusters: u32 = 0;
+        let mut total_clusters: u32 = 0;
+        // SAFETY: `vol_buf` is a NUL-terminated UTF-16 volume path populated by `GetVolumePathNameW`,
+        // and all out-pointers are valid stack variables.
+        let got_space = unsafe {
+            GetDiskFreeSpaceW(
+                vol_buf.as_ptr(),
+                &mut sectors_per_cluster,
+                &mut bytes_per_sector,
+                &mut free_clusters,
+                &mut total_clusters,
+            )
+        };
+        if got_space == 0 {
+            return None;
+        }
+        let cluster_size =
+            u64::from(sectors_per_cluster).checked_mul(u64::from(bytes_per_sector))?;
+        if cluster_size == 0 {
+            return None;
+        }
+        Some(cluster_size)
+    }
+
+    /// Size `dst_file` to `len` and duplicate the extents of `src_file` into it.
+    /// The caller owns cleanup of `dst_file` on error.
+    pub(super) fn duplicate_extents(
+        src_file: &File,
+        dst_file: &File,
+        len: u64,
+        cluster_size: u64,
+    ) -> Result<(), DuplicateExtentsError> {
+        let invalid = |msg: &str| {
+            DuplicateExtentsError::Prepare(io::Error::new(io::ErrorKind::InvalidInput, msg))
+        };
+        let len_i64 = i64::try_from(len).map_err(|_| invalid("file length exceeds i64"))?;
+
+        let mut new_pos: i64 = 0;
+        // SAFETY: `dst_file` is a valid owned Windows file handle opened for write access.
+        let seek_ok = unsafe {
+            SetFilePointerEx(dst_file.as_raw_handle(), len_i64, &mut new_pos, FILE_BEGIN)
+        };
+        if seek_ok == 0 {
+            return Err(DuplicateExtentsError::Prepare(io::Error::last_os_error()));
+        }
+
+        // SAFETY: `dst_file` is a valid owned Windows file handle positioned at `len`.
+        let eof_ok = unsafe { SetEndOfFile(dst_file.as_raw_handle()) };
+        if eof_ok == 0 {
+            return Err(DuplicateExtentsError::Prepare(io::Error::last_os_error()));
+        }
+
+        let max_aligned_chunk = (MAX_CHUNK_BYTES / cluster_size).max(1) * cluster_size;
+        let in_size = u32::try_from(std::mem::size_of::<DuplicateExtentsData>())
+            .map_err(|_| invalid("DUPLICATE_EXTENTS_DATA size exceeds u32"))?;
+
+        let mut offset: u64 = 0;
+        while offset < len {
+            let remaining = len - offset;
+            let raw_chunk = remaining.min(max_aligned_chunk);
+            // ReFS requires `ByteCount` to be a multiple of the volume cluster size,
+            // rounding the final partial cluster up while leaving EOF at `len`.
+            let aligned_chunk = raw_chunk
+                .checked_next_multiple_of(cluster_size)
+                .ok_or_else(|| invalid("cluster-aligned chunk overflows"))?;
+            let (Ok(off_i64), Ok(chunk_i64)) =
+                (i64::try_from(offset), i64::try_from(aligned_chunk))
+            else {
+                return Err(invalid("extent offset exceeds i64"));
+            };
+
+            let req = DuplicateExtentsData {
+                file_handle: src_file.as_raw_handle(),
+                source_file_offset: off_i64,
+                target_file_offset: off_i64,
+                byte_count: chunk_i64,
+            };
+            let mut bytes_returned: u32 = 0;
+            // SAFETY: Both `dst_file` and `src_file` handles remain open and valid during the
+            // synchronous `DeviceIoControl` call; `req` matches Win32 `DUPLICATE_EXTENTS_DATA`.
+            let ioctl_ok = unsafe {
+                DeviceIoControl(
+                    dst_file.as_raw_handle(),
+                    FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                    (&req as *const DuplicateExtentsData).cast::<c_void>(),
+                    in_size,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes_returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ioctl_ok == 0 {
+                return Err(DuplicateExtentsError::Refused(io::Error::last_os_error()));
+            }
+
+            offset = offset.saturating_add(raw_chunk);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
+    use std::fs::{File, OpenOptions};
+
     let src_file = File::open(src).ok()?;
     let meta = src_file.metadata().ok()?;
     let len = meta.len();
@@ -556,50 +1118,8 @@ fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
         // Empty files have no data extents to duplicate; let `std::fs::copy` handle cleanly.
         return None;
     }
-    let len_i64 = i64::try_from(len).ok()?;
-
-    // Query volume cluster size via `GetVolumePathNameW` (on the guaranteed-existing parent
-    // directory) + `GetDiskFreeSpaceW`. Never fall back to NULL (process CWD volume).
-    let vol_probe_path = dst
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let dst_wide: Vec<u16> = vol_probe_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut vol_buf: Vec<u16> = vec![0u16; dst_wide.len().max(260).saturating_add(16)];
-    let vol_buf_len = u32::try_from(vol_buf.len()).ok()?;
-    // SAFETY: `dst_wide` is NUL-terminated UTF-16 and `vol_buf` is a writable buffer of `vol_buf_len` UTF-16 code units.
-    let got_vol =
-        unsafe { GetVolumePathNameW(dst_wide.as_ptr(), vol_buf.as_mut_ptr(), vol_buf_len) };
-    if got_vol == 0 {
-        return None;
-    }
-
-    let mut sectors_per_cluster: u32 = 0;
-    let mut bytes_per_sector: u32 = 0;
-    let mut free_clusters: u32 = 0;
-    let mut total_clusters: u32 = 0;
-    // SAFETY: `vol_buf` is a NUL-terminated UTF-16 volume path populated by `GetVolumePathNameW`,
-    // and all out-pointers are valid stack variables.
-    let got_space = unsafe {
-        GetDiskFreeSpaceW(
-            vol_buf.as_ptr(),
-            &mut sectors_per_cluster,
-            &mut bytes_per_sector,
-            &mut free_clusters,
-            &mut total_clusters,
-        )
-    };
-    if got_space == 0 {
-        return None;
-    }
-    let cluster_size = u64::from(sectors_per_cluster).checked_mul(u64::from(bytes_per_sector))?;
-    if cluster_size == 0 {
-        return None;
-    }
+    i64::try_from(len).ok()?;
+    let cluster_size = windows_refs::volume_cluster_size(dst)?;
 
     let dst_file = OpenOptions::new()
         .write(true)
@@ -608,92 +1128,104 @@ fn try_windows_refs_clone(src: &Path, dst: &Path) -> Option<u64> {
         .open(dst)
         .ok()?;
 
-    let cleanup = |file: File| {
-        // Close handle before deleting partial destination file on Windows.
-        drop(file);
-        let _ = fs::remove_file(dst);
-    };
-
-    let mut new_pos: i64 = 0;
-    // SAFETY: `dst_file` is a valid owned Windows file handle opened for write access.
-    let seek_ok =
-        unsafe { SetFilePointerEx(dst_file.as_raw_handle(), len_i64, &mut new_pos, FILE_BEGIN) };
-    if seek_ok == 0 {
-        cleanup(dst_file);
-        return None;
-    }
-
-    // SAFETY: `dst_file` is a valid owned Windows file handle positioned at `len`.
-    let eof_ok = unsafe { SetEndOfFile(dst_file.as_raw_handle()) };
-    if eof_ok == 0 {
-        cleanup(dst_file);
-        return None;
-    }
-
-    let max_aligned_chunk = (MAX_CHUNK_BYTES / cluster_size).max(1) * cluster_size;
-    let in_size = match u32::try_from(std::mem::size_of::<DuplicateExtentsData>()) {
-        Ok(sz) => sz,
+    match windows_refs::duplicate_extents(&src_file, &dst_file, len, cluster_size) {
+        Ok(()) => {
+            let _ = dst_file.set_permissions(meta.permissions());
+            Some(len)
+        }
         Err(_) => {
-            cleanup(dst_file);
-            return None;
+            // Close handle before deleting partial destination file on Windows.
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            None
         }
-    };
-
-    let mut offset: u64 = 0;
-    while offset < len {
-        let remaining = len - offset;
-        let raw_chunk = remaining.min(max_aligned_chunk);
-        // ReFS requires `ByteCount` to be a multiple of the volume cluster size,
-        // rounding the final partial cluster up while leaving EOF at `len`.
-        let aligned_chunk = match raw_chunk.checked_next_multiple_of(cluster_size) {
-            Some(v) => v,
-            None => {
-                cleanup(dst_file);
-                return None;
-            }
-        };
-        let (Ok(off_i64), Ok(chunk_i64)) = (i64::try_from(offset), i64::try_from(aligned_chunk))
-        else {
-            cleanup(dst_file);
-            return None;
-        };
-
-        let req = DuplicateExtentsData {
-            file_handle: src_file.as_raw_handle(),
-            source_file_offset: off_i64,
-            target_file_offset: off_i64,
-            byte_count: chunk_i64,
-        };
-        let mut bytes_returned: u32 = 0;
-        // SAFETY: Both `dst_file` and `src_file` handles remain open and valid during the
-        // synchronous `DeviceIoControl` call; `req` matches Win32 `DUPLICATE_EXTENTS_DATA`.
-        let ioctl_ok = unsafe {
-            DeviceIoControl(
-                dst_file.as_raw_handle(),
-                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-                (&req as *const DuplicateExtentsData).cast::<c_void>(),
-                in_size,
-                std::ptr::null_mut(),
-                0,
-                &mut bytes_returned,
-                std::ptr::null_mut(),
-            )
-        };
-        if ioctl_ok == 0 {
-            cleanup(dst_file);
-            return None;
-        }
-
-        offset = offset.saturating_add(raw_chunk);
     }
-
-    let _ = dst_file.set_permissions(meta.permissions());
-    Some(len)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_duplicate_extents_unsupported_codes() {
+        for code in [1, 17, 50, 87] {
+            assert!(
+                is_windows_duplicate_extents_unsupported(&io::Error::from_raw_os_error(code)),
+                "Win32 error {code} means the volume or pair cannot clone"
+            );
+        }
+        // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_DISK_FULL, non-OS error.
+        for err in [
+            io::Error::from_raw_os_error(5),
+            io::Error::from_raw_os_error(32),
+            io::Error::from_raw_os_error(112),
+            io::Error::other("not an OS error"),
+        ] {
+            assert!(!is_windows_duplicate_extents_unsupported(&err), "{err}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_probe_files_are_unnamed_when_o_tmpfile_is_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = create_probe_file(dir.path(), "probe.src", true).unwrap();
+        if probe.path.is_some() {
+            eprintln!("skipping: this filesystem rejects O_TMPFILE");
+            return;
+        }
+        // While the probe file is open, nothing is visible in the directory.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(probe);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_named_probe_fallback_matches_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let unnamed = probe_reflink_linux(dir.path(), dir.path(), true);
+        let named = probe_reflink_linux(dir.path(), dir.path(), false);
+        assert!(
+            !matches!(named, ReflinkProbe::Indeterminate { .. }),
+            "{named:?}"
+        );
+        assert_eq!(unnamed.is_supported(), named.is_supported());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // The named path is still exclusive and visible while open, then removed.
+        let probe = create_probe_file(dir.path(), "probe.src", false).unwrap();
+        assert_eq!(
+            probe.path.as_deref(),
+            Some(dir.path().join("probe.src").as_path())
+        );
+        assert!(create_probe_file(dir.path(), "probe.src", false).is_err());
+        drop(probe);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_o_tmpfile_rejections_fall_back_and_others_do_not() {
+        for errno in [libc::EOPNOTSUPP, libc::EISDIR, libc::ENOENT, libc::EINVAL] {
+            assert!(is_o_tmpfile_rejected(&io::Error::from_raw_os_error(errno)));
+        }
+        for errno in [libc::EACCES, libc::EROFS, libc::ENOSPC] {
+            assert!(!is_o_tmpfile_rejected(&io::Error::from_raw_os_error(errno)));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_probe_files_are_deleted_by_the_os_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = create_probe_file(dir.path(), "probe.src", true).unwrap();
+        // Drop does not remove it by name: the OS deletes it when the handle closes.
+        assert!(probe.path.is_none());
+        assert!(dir.path().join("probe.src").exists());
+        drop(probe);
+        assert!(!dir.path().join("probe.src").exists());
+    }
 
     #[test]
     fn clone_file_cow_handles_non_empty_empty_and_overwrite() {
