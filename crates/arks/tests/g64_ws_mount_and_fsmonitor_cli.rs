@@ -54,13 +54,10 @@ fn g64_cli_vfs_probe_default_cow_and_mount_lifecycle() {
         String::from_utf8_lossy(&probe.stderr)
     );
     let caps: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    // Issue #1149: the field comes from a real clone attempt, never a per-OS constant.
     assert_eq!(
         caps["cow_reflink_supported"],
-        cfg!(any(
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "windows"
-        ))
+        arks_vfs::probe_reflink(dir.path(), dir.path()).is_supported()
     );
     assert_eq!(caps["fskit_signed_extension_available"], false);
     assert_eq!(caps["projfs_driver_available"], false);
