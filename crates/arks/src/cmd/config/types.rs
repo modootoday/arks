@@ -64,7 +64,7 @@ pub(super) fn canonical_lookup(key: &str) -> String {
 }
 
 /// git boolean (`git_config_bool`): true/yes/on/1.., false/no/off/0/"".
-pub(super) fn bool_value(v: Option<&str>) -> Option<bool> {
+pub(crate) fn bool_value(v: Option<&str>) -> Option<bool> {
     let Some(v) = v else { return Some(true) };
     match v.to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" => Some(true),

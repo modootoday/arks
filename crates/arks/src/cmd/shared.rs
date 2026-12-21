@@ -1351,6 +1351,48 @@ pub(crate) fn collapse_untracked_dirs_sorted(
     out
 }
 
+/// Whether ctime takes part in a stat comparison between an index entry and
+/// its work-tree file: `core.trustctime`, "If false, the ctime differences
+/// between the index and the working tree are ignored ... True by default."
+/// (git-config(1), <https://git-scm.com/docs/git-config#Documentation/git-config.txt-coretrustctime>).
+/// Every comparison that includes ctime asks this; `status` and the other
+/// size-and-mtime comparisons over [`index_stat_matches`] never include it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CtimeCheck {
+    trust: bool,
+}
+
+impl CtimeCheck {
+    /// The default: ctime differences count.
+    pub(crate) const TRUSTED: Self = Self { trust: true };
+
+    /// Read `core.trustctime` through the repository's config resolution
+    /// (system, global, local, worktree, `GIT_CONFIG_*`, `-c`).
+    pub(crate) fn load(repo: &Repository) -> CliResult<Self> {
+        Self::from_config(&arks_config::ConfigSet::load(Some(repo.git_dir())))
+    }
+
+    /// A value git does not accept as a boolean is fatal, as in git
+    /// (`git_config_bool`): `fatal: bad boolean config value '<v>' for 'core.trustctime'`.
+    pub(crate) fn from_config(cfg: &arks_config::ConfigSet) -> CliResult<Self> {
+        let Some(v) = cfg.get("core.trustctime") else {
+            return Ok(Self::TRUSTED);
+        };
+        crate::cmd::config::bool_value(Some(&v))
+            .map(|trust| Self { trust })
+            .ok_or_else(|| {
+                CliError::fatal(format!(
+                    "bad boolean config value '{v}' for 'core.trustctime'"
+                ))
+            })
+    }
+
+    /// Whether the entry's recorded ctime `(sec, nsec)` agrees with the file's.
+    pub(crate) fn matches(self, entry: (u32, u32), file: (u32, u32)) -> bool {
+        !self.trust || entry == file
+    }
+}
+
 /// `(ctime_sec, ctime_nsec, mtime_sec, mtime_nsec)` for an index entry.
 /// ctime is the inode change time (`st_ctime`) git records, not the birth
 /// time. Cite: https://git-scm.com/docs/gitformat-index
