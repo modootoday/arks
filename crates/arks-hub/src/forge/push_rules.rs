@@ -41,7 +41,8 @@ pub(crate) trait History {
 /// Prefix of every refusal; the details follow in parentheses.
 pub(crate) const DECLINED: &str = "push declined due to repository rule violations";
 
-/// Verdict per update for a push into `git_dir` (`Some(reason)` refuses the ref).
+/// Verdict per update for a push into `repo`, the repository receive-pack holds open
+/// with the pushed objects already in it (`Some(reason)` refuses the ref).
 ///
 /// `data_dir` is the forge data directory and `git_root` the forge git root
 /// (default `<data_dir>/git`). The pusher is resolved from the forge token in
@@ -49,7 +50,7 @@ pub(crate) const DECLINED: &str = "push declined due to repository rule violatio
 pub fn push_verdicts(
     data_dir: &Path,
     git_root: Option<&Path>,
-    git_dir: &Path,
+    repo: &Repository,
     verified_user: Option<&str>,
     authorization: Option<&str>,
     updates: &[PushRefUpdate],
@@ -67,14 +68,14 @@ pub fn push_verdicts(
             return vec![Some(why); updates.len()];
         }
     };
-    let Some((owner, repo)) = forge_repo_for(&st, git_dir) else {
+    let Some((owner, name)) = forge_repo_for(&st, repo.git_dir()) else {
         return vec![None; updates.len()];
     };
     let login = pusher_login(&st, verified_user, authorization);
-    let history = RepoHistory::open(git_dir);
+    let history = RepoHistory { repo };
     updates
         .iter()
-        .map(|u| refusal(&st, &owner, &repo, login.as_deref(), u, &history))
+        .map(|u| refusal(&st, &owner, &name, login.as_deref(), u, &history))
         .collect()
 }
 
@@ -249,21 +250,17 @@ pub(crate) fn refusal(
     (!why.is_empty()).then(|| format!("{DECLINED} ({})", why.join("; ")))
 }
 
-/// [`History`] over the pushed repository (objects already unpacked).
-struct RepoHistory {
-    repo: Option<Repository>,
+/// [`History`] over the pushed repository (objects already unpacked). It borrows the
+/// repository receive-pack holds, so there is no second open that could fail and leave
+/// a rule without history.
+struct RepoHistory<'a> {
+    repo: &'a Repository,
 }
 
-impl RepoHistory {
-    fn open(git_dir: &Path) -> Self {
-        Self {
-            repo: Repository::open(git_dir).ok(),
-        }
-    }
-
+impl RepoHistory<'_> {
     /// Peel tags down to a commit.
     fn peel(&self, oid: &Oid) -> Option<Oid> {
-        let repo = self.repo.as_ref()?;
+        let repo = self.repo;
         let mut cur = *oid;
         for _ in 0..8 {
             let obj = repo.get_object(&cur).ok()?;
@@ -283,14 +280,14 @@ impl RepoHistory {
     }
 
     fn ancestors(&self, tip: &Oid) -> HashSet<Oid> {
-        match (self.repo.as_ref(), self.peel(tip)) {
-            (Some(repo), Some(c)) => arks_repo::ancestor_set(repo, c).unwrap_or_default(),
-            _ => HashSet::new(),
+        match self.peel(tip) {
+            Some(c) => arks_repo::ancestor_set(self.repo, c).unwrap_or_default(),
+            None => HashSet::new(),
         }
     }
 }
 
-impl History for RepoHistory {
+impl History for RepoHistory<'_> {
     fn is_fast_forward(&self, old: &Oid, new: &Oid) -> bool {
         if old == new {
             return true;
@@ -302,9 +299,7 @@ impl History for RepoHistory {
     }
 
     fn introduces_merge(&self, old: Option<&Oid>, new: &Oid) -> bool {
-        let Some(repo) = self.repo.as_ref() else {
-            return false;
-        };
+        let repo = self.repo;
         let Some(start) = self.peel(new) else {
             return false;
         };
@@ -630,7 +625,8 @@ mod tests {
             .unwrap();
         g.set_branch("main", &b).unwrap();
 
-        let h = RepoHistory::open(&git);
+        let opened = Repository::open(&git).unwrap();
+        let h = RepoHistory { repo: &opened };
         assert!(h.is_fast_forward(&a, &b));
         assert!(!h.is_fast_forward(&b, &side));
         assert!(h.introduces_merge(Some(&b), &merge));
@@ -668,20 +664,33 @@ mod tests {
                 new: Some(side),
             },
         ];
-        let v = push_verdicts(&data, None, &git, None, None, &ups);
+        let v = push_verdicts(&data, None, &opened, None, None, &ups);
         assert!(v[0].as_deref().unwrap().contains("force-push"), "{v:?}");
         assert!(v[1].as_deref().unwrap().contains("delete"), "{v:?}");
         assert_eq!(v[2], None);
         assert_eq!(v[3], None);
         // A Git directory that is no forge repository has no rulesets.
         let other = init_bare(&st.git_root, "elsewhere", "x", "main").unwrap();
+        let other = Repository::open(&other).unwrap();
         assert_eq!(
             push_verdicts(&data, None, &other, None, None, &ups[1..2]),
             vec![None]
         );
+        // A linear-history rule refuses a merge.
+        st.db.rulesets.clear();
+        ruleset(
+            &mut st,
+            "linear",
+            &["~DEFAULT_BRANCH"],
+            json!([{"type": "required_linear_history"}]),
+            json!([]),
+        );
+        st.save().unwrap();
+        let v = push_verdicts(&data, None, &opened, None, None, &ups[2..3]);
+        assert!(v[0].as_deref().unwrap().contains("merge"), "{v:?}");
         // An unreadable store fails closed.
         std::fs::write(data.join("db.json"), b"{not json").unwrap();
-        let v = push_verdicts(&data, None, &git, None, None, &ups[2..3]);
+        let v = push_verdicts(&data, None, &opened, None, None, &ups[2..3]);
         assert!(v[0].as_deref().unwrap().contains("unreadable"), "{v:?}");
         let _ = std::fs::remove_dir_all(&data);
     }

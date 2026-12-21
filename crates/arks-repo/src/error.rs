@@ -18,6 +18,10 @@ pub enum RepoError {
     Object(#[from] ObjectError),
     #[error("I/O: {0}")]
     Io(String),
+    /// A condition stock git reports with `fatal:` and exit status 128; the text is the
+    /// message without that prefix.
+    #[error("{0}")]
+    Fatal(String),
 }
 
 impl PartialEq for RepoError {

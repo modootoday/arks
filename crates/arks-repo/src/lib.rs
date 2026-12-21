@@ -24,10 +24,12 @@
 #![forbid(unsafe_code)]
 
 mod ancestry;
+mod config_text;
 mod discover;
 mod error;
 mod repo;
 mod tree;
+mod work_tree;
 
 pub use ancestry::{ancestor_set, first_parent_set, is_ancestor_first_parent, merge_base_oid};
 pub use discover::{
@@ -35,5 +37,9 @@ pub use discover::{
     resolve_common_dir,
 };
 pub use error::RepoError;
-pub use repo::Repository;
+pub use repo::{NEWER_FORMAT_VERSION, Repository};
 pub use tree::{commit_tree_map, flatten_tree, flatten_tree_entries, head_blob_map, tree_blob_map};
+pub use work_tree::{
+    CoreLayout, GitDirReached, ResolvedWorkTree, WorkTreeRequest, is_bare, parse_config_bool,
+    realize_work_tree, resolve_work_tree, without_verbatim_prefix,
+};

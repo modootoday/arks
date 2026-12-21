@@ -92,9 +92,14 @@ pub fn cmd_init_kinetic(args: &[String]) -> CliResult<()> {
     let target_dir = find_init_dir(&filtered);
     let repo = if let Some(d) = target_dir {
         let p = Path::new(&d);
-        Repository::discover(p)
-            .or_else(|_| Repository::open(p))
-            .map_err(|e| CliError::Msg(format!("kinetic enable failed: {e}")))?
+        // A fatal setup error from discovery is git's fatal, not a reason to retry the
+        // path as a git directory.
+        match Repository::discover(p) {
+            Err(arks_repo::RepoError::Fatal(m)) => return Err(CliError::fatal(m)),
+            Err(_) => Repository::open(p),
+            found => found,
+        }
+        .map_err(|e| CliError::Msg(format!("kinetic enable failed: {e}")))?
     } else {
         open_repo()?
     };
