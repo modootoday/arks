@@ -24,7 +24,7 @@ use arks_kinetic::{
 };
 use arks_object::Signature;
 use arks_oid::Oid;
-use arks_repo::Repository;
+use arks_repo::{RepoError, Repository};
 use serde_json::{Map, Value};
 use std::fmt::Display;
 use std::fs;
@@ -110,9 +110,13 @@ pub(crate) fn short_prefix(s: &str, max_chars: usize) -> &str {
 
 /// Open a repository from an explicit directory path (never relies on process CWD).
 pub fn open_repo_at(repo_path: &Path) -> Result<Repository, ToolError> {
-    let repo = Repository::discover(repo_path)
-        .or_else(|_| Repository::open(repo_path))
-        .map_err(|e| ToolError::Exec(format!("failed to open repository: {e}")))?;
+    // A fatal error while setting up the repository found from `repo_path` (an invalid
+    // `core.bare`, a missing `core.worktree`) is reported, not retried as a git directory.
+    let repo = match Repository::discover(repo_path) {
+        Err(e) if !matches!(e, RepoError::Fatal(_)) => Repository::open(repo_path),
+        found => found,
+    }
+    .map_err(|e| ToolError::Exec(format!("failed to open repository: {e}")))?;
     repo.validate_extensions()
         .map_err(|e| ToolError::Exec(format!("unsupported repository extension: {e}")))?;
     Ok(repo)
@@ -846,5 +850,32 @@ fn cmd_mcp_serve(args: &[String]) -> CliResult<()> {
         TransportMode::Http(addr) => {
             transport::serve_http(&ctx, addr, cfg.auth_token.as_deref(), cfg.once)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fatal setup error of the repository found from the path is reported; the path is
+    /// not retried as a git directory, which hid the error behind "repository not found".
+    #[test]
+    fn open_repo_at_reports_a_fatal_setup_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = tmp.path().join(".git");
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs/heads")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(git.join("config"), "[core]\n\tbare = maybe\n").unwrap();
+        let err = match open_repo_at(tmp.path()) {
+            Err(e) => e.message(),
+            Ok(_) => panic!("an invalid core.bare must not open"),
+        };
+        assert!(
+            err.contains("bad boolean config value 'maybe' for 'core.bare'"),
+            "{err}"
+        );
+        fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+        assert!(open_repo_at(tmp.path()).is_ok());
     }
 }
