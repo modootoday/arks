@@ -29,10 +29,10 @@ use arks_vfs::{
     FUSE_LOOKUP, FUSE_MKDIR, FUSE_OPEN, FUSE_READ, FUSE_READDIR, FUSE_READLINK, FUSE_RELEASE,
     FUSE_RENAME, FUSE_RMDIR, FUSE_SETATTR, FUSE_STATFS, FUSE_SYMLINK, FUSE_UNLINK, FUSE_WRITE,
     FuseInHeader, FuseOutHeader, INOTIFY_IN_CREATE, INOTIFY_IN_ISDIR, INOTIFY_IN_Q_OVERFLOW,
-    PlatformVfsCapabilities, ROOT_INODE, VfsEntry, VfsError, VfsNodeAttr, VfsNodeKind, VfsStatFs,
-    VirtualTreeFs, WatchBackend, WatcherDrainResult, dev_fuse_available, dispatch_fuse_frame,
-    encode_raw_inotify_event, probe_host_vfs, probe_platform_vfs_capabilities, serve_dev_fuse_fd,
-    serve_fuse_stream,
+    PlatformVfsCapabilities, ROOT_INODE, ReflinkProbe, VfsEntry, VfsError, VfsNodeAttr,
+    VfsNodeKind, VfsStatFs, VirtualTreeFs, WatchBackend, WatcherDrainResult, dev_fuse_available,
+    dispatch_fuse_frame, encode_raw_inotify_event, probe_host_vfs, probe_platform_vfs_capabilities,
+    probe_reflink, serve_dev_fuse_fd, serve_fuse_stream,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1937,9 +1937,9 @@ fn g59_fuse_stream_session_loop_and_dev_fuse_fail_closed() {
     // `cow_reflink_supported` is the only field that comes from a live operation: each
     // call clones a temporary file in the current directory, and a transient failure
     // (for example a full disk) makes that one probe indeterminate and report `false`.
-    // `probe_host_vfs` is the same function, so the field can only differ by such noise;
-    // take it from one side so the equality stays exact for every other field and cannot
-    // fail on a transient probe. `reflink_probe.rs` tests the field itself.
+    // Every other field is compared exactly; the reflink field must match a third,
+    // direct probe on at least one side whenever that probe is conclusive, so a single
+    // transient failure in any one of the three probes cannot fail the test.
     assert_eq!(
         PlatformVfsCapabilities {
             cow_reflink_supported: host_caps.cow_reflink_supported,
@@ -1947,6 +1947,15 @@ fn g59_fuse_stream_session_loop_and_dev_fuse_fail_closed() {
         },
         host_caps
     );
+    let direct = probe_reflink(Path::new("."), Path::new("."));
+    if !matches!(direct, ReflinkProbe::Indeterminate { .. }) {
+        assert!(
+            caps.cow_reflink_supported == direct.is_supported()
+                || host_caps.cow_reflink_supported == direct.is_supported(),
+            "neither zero-argument probe matches a conclusive direct probe: {direct:?}, \
+             {caps:?}, {host_caps:?}"
+        );
+    }
     assert!(!host_caps.primary_backend.is_empty());
     assert!(!host_caps.host_mount_status.is_empty());
     assert!(!host_caps.fs_watcher_backend.is_empty());
