@@ -42,7 +42,8 @@ Subcommands:
   scan      <id> [--dirty <dir1,dir2>] [--json]
   mount     <id> <mountpoint> [--backend auto|fuse|nfs] [--probe-only] [--json]
   unmount   <mountpoint> [--json]              (alias: umount)
-  vfs-probe [--path <dir>] [--json]          (creates and removes one transient probe file in the source worktree and one in the destination)
+  vfs-probe [--path <dir>] [--json]
+            (clones a transient probe file; see `arks ws vfs-probe -h`)
 
 Configuration:
   `workspace.root` / `arks.workspace.root` (Git config) or `[workspace] root` (`.arks/policy.toml`)
@@ -134,10 +135,14 @@ pub fn cmd_ws(args: &[String]) -> CliResult<()> {
                      `cow_reflink_supported` comes from a real clone of a temporary file from the\n\
                      current worktree (or the current directory outside a repository) into the\n\
                      directory `ws spawn --cow` uses by default, or into `--path <dir>`; a missing\n\
-                     directory is probed at its nearest existing ancestor. The probe creates and\n\
-                     removes one transient file in the source worktree and one in the destination\n\
-                     directory; it changes no tracked content, index, ref, or object. When the probe\n\
-                     cannot run, the field is false and a `warning:` line on stderr gives the reason."
+                     directory is probed at its nearest existing ancestor.\n\n\
+                     The probe changes no tracked content, index, ref, or object. Its two temporary\n\
+                     files (one per directory) are unnamed on Linux, so nothing appears there unless\n\
+                     the filesystem lacks O_TMPFILE; on Windows they are named and deleted by the OS\n\
+                     when closed, even if the process is killed; on macOS they are named, removed\n\
+                     afterwards, and can be left behind if the process is killed mid-probe.\n\
+                     When the probe cannot run, the field is false and a `warning:` line on stderr\n\
+                     gives the reason."
                 );
                 return Ok(());
             }

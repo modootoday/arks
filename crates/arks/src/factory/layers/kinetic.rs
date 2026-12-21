@@ -543,7 +543,7 @@ const WS_VFS_PROBE_FLAGS: &[FlagSpec] = &[
         "--path",
         None,
         "dir",
-        "Directory whose volume receives the reflink probe (default: ws spawn parent)",
+        "Destination directory for the reflink probe (default: ws spawn parent)",
     ),
     fl_bool("--json", None, "Emit structured JSON output"),
 ];
@@ -601,7 +601,7 @@ const WS_SUBCOMMANDS: &[SubcommandMeta] = &[
     SubcommandMeta {
         name: "vfs-probe",
         aliases: &[],
-        summary: "Probe VFS backends and reflink support (creates/removes transient probe files in source worktree and destination dir)",
+        summary: "Probe VFS backends and reflink support with transient files",
         flags: WS_VFS_PROBE_FLAGS,
         subcommands: &[],
     },
