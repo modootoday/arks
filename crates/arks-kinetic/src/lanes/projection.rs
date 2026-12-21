@@ -16,7 +16,7 @@ use arks_hash::ObjectFormat;
 use arks_index::{Index, IndexEntry, IndexError, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::{Oid, OidKind};
-use arks_repo::{GitDirKind, Repository};
+use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -1158,7 +1158,7 @@ pub(crate) fn sync_index_to_tree(
     work_tree: Option<&Path>,
     tree_oid: Oid,
 ) -> Result<(), KineticError> {
-    if repo.kind() == GitDirKind::Bare {
+    if repo.is_bare() {
         return Ok(());
     }
     let oid_kind = oid_kind_for(repo);

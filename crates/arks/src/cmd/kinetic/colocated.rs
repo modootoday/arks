@@ -14,7 +14,7 @@ use arks_kinetic::{ConflictManifest, RefState, RepoView, SparseProfile};
 use arks_object::{Commit, ObjectKind, TreeMode};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
-use arks_repo::{GitDirKind, Repository};
+use arks_repo::Repository;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ pub fn sync_index_to_tree_sparse(
     commit_oid: &Oid,
     profile: Option<&SparseProfile>,
 ) -> CliResult<()> {
-    if repo.kind() == GitDirKind::Bare {
+    if repo.is_bare() {
         return Ok(());
     }
     let wt = work_tree(repo).ok().filter(|p| p.is_dir());

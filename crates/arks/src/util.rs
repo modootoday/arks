@@ -31,6 +31,7 @@ pub fn cwd() -> CliResult<PathBuf> {
 /// Safe process-wide overrides set by global CLI flags (`--git-dir`, `--work-tree`, `--bare`).
 static CLI_GIT_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 static CLI_WORK_TREE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static CLI_BARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_cli_git_dir(path: PathBuf) {
     if let Ok(mut g) = CLI_GIT_DIR.lock() {
@@ -42,6 +43,12 @@ pub fn set_cli_work_tree(path: PathBuf) {
     if let Ok(mut g) = CLI_WORK_TREE.lock() {
         *g = Some(path);
     }
+}
+
+/// `--bare`: git(1) "Treat the repository as a bare repository": `core.bare` defaults to
+/// true and an explicit git directory gets no implicit work tree.
+pub fn set_cli_bare() {
+    CLI_BARE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn effective_git_dir() -> Option<PathBuf> {
@@ -66,21 +73,40 @@ fn effective_work_tree() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Open the repository the command runs in. The work tree is resolved once, here, as
+/// git(1) and git-config(1) describe it (`--work-tree` / `GIT_WORK_TREE`, else
+/// `core.worktree`, else the current directory for an explicit `--git-dir` / `GIT_DIR`,
+/// unless `core.bare` is true); every caller reads it from [`Repository::work_tree`].
 pub fn open_repo() -> CliResult<Repository> {
-    let repo = if let Some(gd) = effective_git_dir() {
-        let abs = if gd.is_absolute() {
-            gd
-        } else {
-            cwd()?.join(gd)
-        };
-        Repository::open(abs)?
-    } else {
-        Repository::discover(cwd()?)?
+    let cwd = cwd()?;
+    let bare_option = CLI_BARE.load(std::sync::atomic::Ordering::Relaxed);
+    let request = arks_repo::WorkTreeRequest {
+        work_tree: effective_work_tree().map(|wt| if wt.is_absolute() { wt } else { cwd.join(wt) }),
+        implicit_work_tree: !bare_option && implicit_work_tree_env(),
+        bare_option,
+        cwd,
     };
+    let repo = Repository::open_for_command(effective_git_dir().as_deref(), &request)?;
+    if repo.bare_and_worktree_conflict() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| eprintln!("warning: core.bare and core.worktree do not make sense"));
+    }
     // CFG-004 (M20 Cx-3): format v1 + unknown extensions.* MUST NOT proceed.
     // Cite: https://git-scm.com/docs/gitrepository-layout (Version 1)
     refuse_unknown_repo_extensions(&repo)?;
     Ok(repo)
+}
+
+/// `GIT_IMPLICIT_WORK_TREE`, which stock git exports as `0` to the commands it runs under
+/// `--bare`; unset means true.
+fn implicit_work_tree_env() -> bool {
+    match env::var("GIT_IMPLICIT_WORK_TREE") {
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off" | ""
+        ),
+        Err(_) => true,
+    }
 }
 
 fn refuse_unknown_repo_extensions(repo: &Repository) -> CliResult<()> {
@@ -88,32 +114,23 @@ fn refuse_unknown_repo_extensions(repo: &Repository) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))
 }
 
+/// The work tree [`open_repo`] resolved, or an error for a repository without one.
 pub fn work_tree(repo: &Repository) -> CliResult<PathBuf> {
-    if let Some(wt) = effective_work_tree() {
-        let abs = if wt.is_absolute() {
-            wt
-        } else {
-            cwd()?.join(wt)
-        };
-        return Ok(abs);
-    }
     if let Some(wt) = repo.work_tree() {
         return Ok(wt.to_path_buf());
     }
+    if repo.bare_and_worktree_conflict() {
+        return Err(CliError::fatal(
+            "unable to set up work tree using invalid config",
+        ));
+    }
     match repo.kind() {
-        arks_repo::GitDirKind::DotGitDir => {
-            let git_dir = repo.git_dir();
-            Ok(git_dir
-                .parent()
-                .ok_or_else(|| CliError::Msg("`.git` has no parent work tree".into()))?
-                .to_path_buf())
-        }
-        arks_repo::GitDirKind::Bare => Err(CliError::Msg(
-            "work tree commands require a non-bare repository".into(),
-        )),
-        arks_repo::        GitDirKind::DotGitFile => Err(CliError::Msg(
+        arks_repo::GitDirKind::DotGitFile if !repo.is_bare() => Err(CliError::Msg(
             "worktree path could not be resolved for .git file checkout (linked worktree or submodule)"
                 .into(),
+        )),
+        _ => Err(CliError::Msg(
+            "work tree commands require a non-bare repository".into(),
         )),
     }
 }
