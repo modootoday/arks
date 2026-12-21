@@ -80,6 +80,10 @@ enum CloneAttempt {
     /// No clone happened; copy instead. `refusal` is set when the OS refused for a reason
     /// that may describe the volume or the device pair rather than this file.
     Fallback { refusal: Option<PairRefusal> },
+    /// The destination opened for the clone is the source itself (it became a hard link
+    /// to the source after the same-file check). Nothing was written or truncated.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    SameFile,
 }
 
 /// Why a refused clone may mark its (source device, destination device) pair.
@@ -166,14 +170,13 @@ fn clone_file_cow_with(
         } else if !dst_lstat
             .as_ref()
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-            && let (Ok(src_can), Ok(dst_can)) = (fs::canonicalize(src), fs::canonicalize(dst))
-            && src_can == dst_can
+            && is_same_file(src, &src_meta, dst, dst_lstat.as_ref().ok())
         {
             // The same-file check is skipped only when `lstat(dst)` said NotFound: then
-            // no entry exists at `dst`, so `canonicalize(dst)` (realpath on Unix, which
-            // needs the final component; an open of the path on Windows) fails as well
-            // and the check could not return early. Any other lstat error (EACCES,
-            // ENOTDIR, ENAMETOOLONG, ...) still runs both calls exactly as before.
+            // no entry exists at `dst`, and no check could return early. Every later
+            // step opens `dst` for writing with truncation (or replaces it), so a `dst`
+            // that is the source under another name, including a hard link to it
+            // (#1156), must return here without touching either name.
             return Ok(CowOutcome {
                 method: CowMethod::StandardCopy,
                 bytes: src_meta.len(),
@@ -260,6 +263,12 @@ fn clone_file_cow_with(
                         bytes,
                     });
                 }
+                CloneAttempt::SameFile => {
+                    return Ok(CowOutcome {
+                        method: CowMethod::StandardCopy,
+                        bytes: src_meta.len(),
+                    });
+                }
                 CloneAttempt::Fallback { refusal } => {
                     note_pair_refusal(keyed, refusal, known_pair, src, &src_meta, dst);
                 }
@@ -277,6 +286,12 @@ fn clone_file_cow_with(
                         bytes,
                     });
                 }
+                CloneAttempt::SameFile => {
+                    return Ok(CowOutcome {
+                        method: CowMethod::StandardCopy,
+                        bytes: src_meta.len(),
+                    });
+                }
                 CloneAttempt::Fallback { refusal } => {
                     note_pair_refusal(keyed, refusal, known_pair, src, &src_meta, dst);
                 }
@@ -284,6 +299,9 @@ fn clone_file_cow_with(
         }
     }
 
+    // Known limit: `fs::copy` opens `dst` by path with truncation. A `dst` that becomes a
+    // hard link to `src` between the checks above and this call is truncated with the
+    // source; the clone paths compare open handles, this one does not.
     let bytes = fs::copy(src, dst)?;
     Ok(CowOutcome {
         method: CowMethod::StandardCopy,
@@ -824,6 +842,99 @@ fn is_same_symlink_entry(src: &Path, dst: &Path) -> bool {
     }
 }
 
+/// Whether the existing, non-symlink `dst` is the same file as the non-symlink `src`.
+///
+/// Compares file identity where the OS gives it: device and inode on Unix (taken from the
+/// two `lstat` results the caller already holds, so no call is added), and volume serial
+/// number with the 128-bit file id on Windows. Identity catches a hard link to the
+/// source, which has a different canonical path. When identity cannot be read, the
+/// canonical paths are compared as before.
+fn is_same_file(
+    src: &Path,
+    src_meta: &fs::Metadata,
+    dst: &Path,
+    dst_lstat: Option<&fs::Metadata>,
+) -> bool {
+    if let Some(same) = same_file_identity(src, src_meta, dst, dst_lstat) {
+        return same;
+    }
+    matches!(
+        (fs::canonicalize(src), fs::canonicalize(dst)),
+        (Ok(src_can), Ok(dst_can)) if src_can == dst_can
+    )
+}
+
+/// `Some(same)` when the identity of both files is known, `None` otherwise. `src_meta`
+/// and `dst_lstat` are `lstat` results of entries that are not symlinks, so they describe
+/// the files themselves.
+#[cfg(unix)]
+fn same_file_identity(
+    _src: &Path,
+    src_meta: &fs::Metadata,
+    _dst: &Path,
+    dst_lstat: Option<&fs::Metadata>,
+) -> Option<bool> {
+    compare_identity(Some(unix_identity(src_meta)), dst_lstat.map(unix_identity))
+}
+
+/// `(device, inode)` of `meta`, or `None` when the inode number is 0: some file systems
+/// (FUSE implementations among them) report 0 for every file, so it identifies nothing.
+#[cfg(unix)]
+fn unix_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    unix_identity_from(meta.dev(), meta.ino())
+}
+
+#[cfg(any(unix, test))]
+fn unix_identity_from(dev: u64, ino: u64) -> Option<(u64, u64)> {
+    (ino != 0).then_some((dev, ino))
+}
+
+/// Volume serial number and 128-bit file id, or `None` when the file id is all zero,
+/// which identifies nothing (a file system that does not supply ids).
+#[cfg(any(target_os = "windows", test))]
+fn windows_identity_from(volume_serial: u64, file_id: [u8; 16]) -> Option<(u64, [u8; 16])> {
+    (file_id != [0; 16]).then_some((volume_serial, file_id))
+}
+
+/// `Some(same)` when both identities are known, `None` when either is unknown, so the
+/// caller falls back to comparing canonical paths.
+#[cfg(any(unix, target_os = "windows", test))]
+fn compare_identity<T: PartialEq>(src: Option<Option<T>>, dst: Option<Option<T>>) -> Option<bool> {
+    match (src.flatten(), dst.flatten()) {
+        (Some(a), Some(b)) => Some(a == b),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn same_file_identity(
+    src: &Path,
+    _src_meta: &fs::Metadata,
+    dst: &Path,
+    _dst_lstat: Option<&fs::Metadata>,
+) -> Option<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // No data access is requested, as `std::fs::metadata` and `std::fs::canonicalize`
+    // open the path: attribute queries need none, and the open does not conflict with
+    // other handles under the default sharing mode.
+    let id = |p: &Path| {
+        let file = fs::OpenOptions::new().access_mode(0).open(p).ok()?;
+        windows_refs::file_id(&file)
+    };
+    compare_identity(Some(id(src)), Some(id(dst)))
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+fn same_file_identity(
+    _src: &Path,
+    _src_meta: &fs::Metadata,
+    _dst: &Path,
+    _dst_lstat: Option<&fs::Metadata>,
+) -> Option<bool> {
+    None
+}
+
 fn remove_existing_symlink_dst(dst: &Path) {
     #[cfg(windows)]
     {
@@ -951,7 +1062,22 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> io::Result<CloneAttempt> {
     let src_file = File::open(src)?;
     let meta = src_file.metadata()?;
     let len = meta.len();
-    let dst_file = File::create(dst)?;
+    // Open without truncation and compare the two open files before changing anything:
+    // `dst` may have become a hard link to `src` after the same-file check (#1156).
+    let dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dst)?;
+    let dst_meta = dst_file.metadata()?;
+    if compare_identity(Some(unix_identity(&meta)), Some(unix_identity(&dst_meta))) == Some(true) {
+        return Ok(CloneAttempt::SameFile);
+    }
+    // What `File::create` did with `O_TRUNC`; skipped when the file is already empty,
+    // which a newly created destination is.
+    if dst_meta.len() != 0 {
+        dst_file.set_len(0)?;
+    }
 
     match linux_ficlone_fd(&src_file, &dst_file) {
         Ok(()) => {
@@ -1064,6 +1190,10 @@ fn macos_clonefile_pair_refusal(errno: i32) -> Option<PairRefusal> {
 
 #[cfg(target_os = "macos")]
 fn try_macos_clonefile(src: &Path, dst: &Path) -> io::Result<CloneAttempt> {
+    // `clonefile` needs a destination that does not exist, so `dst` is unlinked first.
+    // Unlinking a name never changes the file behind it, so a `dst` that became a hard
+    // link to `src` after the same-file check loses only that name. The window that
+    // remains is the copy fallback after a refusal (see `clone_file_cow_with`).
     if src != dst && fs::symlink_metadata(dst).is_ok() {
         let _ = fs::remove_file(dst);
     }
@@ -1190,6 +1320,50 @@ mod windows_refs {
             lp_bytes_returned: *mut u32,
             lp_overlapped: *mut c_void,
         ) -> Bool;
+
+        fn GetFileInformationByHandleEx(
+            h_file: Handle,
+            file_information_class: i32,
+            lp_file_information: *mut c_void,
+            dw_buffer_size: u32,
+        ) -> Bool;
+    }
+
+    /// Win32 `FILE_INFO_BY_HANDLE_CLASS::FileIdInfo`.
+    const FILE_ID_INFO_CLASS: i32 = 18;
+
+    /// Win32 `FILE_ID_INFO`: the volume serial number and the 128-bit file id.
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+
+    /// Identity of the open `file`: its volume serial number and 128-bit file id
+    /// (`GetFileInformationByHandleEx` with `FileIdInfo`). The 64-bit index of
+    /// `GetFileInformationByHandle` is not unique on ReFS, the file system this module
+    /// clones on, so the 128-bit id is used. `None` if the query fails.
+    /// An all-zero file id is reported as `None` (unknown), like a failed query.
+    pub(super) fn file_id(file: &File) -> Option<(u64, [u8; 16])> {
+        let mut info = FileIdInfo {
+            volume_serial_number: 0,
+            file_id: [0; 16],
+        };
+        let size = u32::try_from(std::mem::size_of::<FileIdInfo>()).ok()?;
+        // SAFETY: `file` is a valid open handle and `info` is a writable `FILE_ID_INFO`
+        // of `size` bytes for the duration of the call.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO_CLASS,
+                (&mut info as *mut FileIdInfo).cast::<c_void>(),
+                size,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        super::windows_identity_from(info.volume_serial_number, info.file_id)
     }
 
     /// Why [`duplicate_extents`] failed.
@@ -1390,14 +1564,28 @@ fn try_windows_refs_clone(src: &Path, dst: &Path, classify: bool) -> CloneAttemp
         return NOT_ATTEMPTED;
     };
 
+    // Open without truncation and compare the two open handles before changing anything:
+    // `dst` may have become a hard link to `src` after the same-file check (#1156).
     let Ok(dst_file) = OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .open(dst)
     else {
         return NOT_ATTEMPTED;
     };
+    if compare_identity(
+        Some(windows_refs::file_id(&src_file)),
+        Some(windows_refs::file_id(&dst_file)),
+    ) == Some(true)
+    {
+        return CloneAttempt::SameFile;
+    }
+    // What the open with truncation did before. A failure here leaves `dst` as it was,
+    // and the copy below replaces it.
+    if dst_file.set_len(0).is_err() {
+        return NOT_ATTEMPTED;
+    }
 
     match windows_refs::duplicate_extents(&src_file, &dst_file, len, cluster_size) {
         Ok(()) => {
@@ -1459,6 +1647,64 @@ fn windows_duplicate_extents_pair_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_inode_is_unknown_identity() {
+        assert_eq!(unix_identity_from(7, 0), None);
+        assert_eq!(unix_identity_from(7, 42), Some((7, 42)));
+    }
+
+    #[test]
+    fn all_zero_file_id_is_unknown_identity() {
+        assert_eq!(windows_identity_from(0x1234, [0; 16]), None);
+        let mut id = [0u8; 16];
+        id[15] = 1;
+        assert_eq!(windows_identity_from(0x1234, id), Some((0x1234, id)));
+        // A zero volume serial number alone does not make the identity unknown.
+        assert_eq!(windows_identity_from(0, id), Some((0, id)));
+    }
+
+    /// The clone step itself, reached with a `dst` that is a hard link to `src` (as after a
+    /// race with the same-file check): it compares the open files and changes nothing.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn clone_step_onto_a_hard_link_to_the_source_changes_nothing() {
+        const PAYLOAD: &[u8] = b"clone step payload\n";
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        fs::write(&src, PAYLOAD).unwrap();
+        let dst = dir.path().join("hard.txt");
+        fs::hard_link(&src, &dst).unwrap();
+
+        #[cfg(target_os = "linux")]
+        let attempt = try_linux_ficlone(&src, &dst).unwrap();
+        #[cfg(target_os = "windows")]
+        let attempt = try_windows_refs_clone(&src, &dst, true);
+
+        assert_eq!(fs::read(&src).unwrap(), PAYLOAD);
+        assert_eq!(fs::read(&dst).unwrap(), PAYLOAD);
+        assert!(matches!(attempt, CloneAttempt::SameFile));
+    }
+
+    #[test]
+    fn identity_comparison_needs_both_sides_known() {
+        let known = |dev, ino| Some(unix_identity_from(dev, ino));
+        assert_eq!(compare_identity(known(1, 2), known(1, 2)), Some(true));
+        assert_eq!(compare_identity(known(1, 2), known(1, 3)), Some(false));
+        assert_eq!(compare_identity(known(1, 2), known(9, 2)), Some(false));
+        // An inode number of 0 on either side: unknown, so the caller compares paths.
+        assert_eq!(compare_identity(known(1, 0), known(1, 0)), None);
+        assert_eq!(compare_identity(known(1, 2), known(1, 0)), None);
+        assert_eq!(compare_identity(known(1, 0), known(1, 2)), None);
+        // Identity that could not be read at all.
+        assert_eq!(compare_identity(known(1, 2), None), None);
+        assert_eq!(compare_identity::<(u64, u64)>(None, None), None);
+        // Windows ids: all-zero ids compare as unknown, not as equal.
+        let win = |id: [u8; 16]| Some(windows_identity_from(5, id));
+        assert_eq!(compare_identity(win([0; 16]), win([0; 16])), None);
+        assert_eq!(compare_identity(win([3; 16]), win([3; 16])), Some(true));
+        assert_eq!(compare_identity(win([3; 16]), win([4; 16])), Some(false));
+    }
 
     #[cfg(unix)]
     fn dev(id: u64) -> ReflinkDeviceId {
