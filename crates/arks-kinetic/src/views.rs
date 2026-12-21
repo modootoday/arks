@@ -1,0 +1,155 @@
+//! Materialized-view layout names under `$GIT_COMMON_DIR/arks/views/`.
+//!
+//! Only the names other commands need before the `view` verbs exist: what
+//! `arks lock` skips and what `kinetic disable --purge` refuses over.
+//! ADR: `.spec/adr/20261221071212-materialized-views-an-arks-owned-snapshot-directory-for.adr.md`
+//! (Decision 3, blob cache; Decision 10 prerequisite (4); Decision 12, ids and lock names).
+
+use crate::error::KineticError;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Directory under `$GIT_COMMON_DIR/arks/` that holds every view and its stores.
+pub const VIEWS_DIR_NAME: &str = "views";
+/// Blob cache directory under `arks/views/` (Decision 3).
+pub const VIEW_BLOBS_DIR_NAME: &str = ".blobs";
+/// Named stores directory under `arks/views/` (Decision 5).
+pub const VIEW_STORE_DIR_NAME: &str = ".store";
+/// Frozen shared sets directory under `arks/views/` (Decision 5).
+pub const VIEW_SHARED_DIR_NAME: &str = ".shared";
+/// The directories under `arks/views/` that are not view records.
+pub const VIEW_NON_RECORD_DIR_NAMES: [&str; 3] = [
+    VIEW_BLOBS_DIR_NAME,
+    VIEW_STORE_DIR_NAME,
+    VIEW_SHARED_DIR_NAME,
+];
+/// A view's record file inside `arks/views/<id>/`.
+pub const VIEW_RECORD_FILE_NAME: &str = "view.json";
+/// Lock-file slug prefix of a view lock (`view-<id>.lock` / `.meta`, Decision 12).
+pub const VIEW_LOCK_SLUG_PREFIX: &str = "view-";
+/// Length of a view id: 12 hex digits of milliseconds plus 16 random hex digits.
+pub const VIEW_ID_LEN: usize = 28;
+
+/// `$GIT_COMMON_DIR/arks/views/`.
+pub fn views_root(common_dir: &Path) -> PathBuf {
+    common_dir.join("arks").join(VIEWS_DIR_NAME)
+}
+
+/// `$GIT_COMMON_DIR/arks/views/.blobs/`.
+pub fn view_blobs_dir(common_dir: &Path) -> PathBuf {
+    views_root(common_dir).join(VIEW_BLOBS_DIR_NAME)
+}
+
+/// `true` for a well-formed view id: exactly 28 lowercase hex digits.
+pub fn is_view_id(name: &str) -> bool {
+    name.len() == VIEW_ID_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `true` when `dir` is a view record: its name is a view id and it holds
+/// `view.json`. `.blobs`, `.store` and `.shared` are never records.
+pub fn is_view_record_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_view_id)
+        && dir.join(VIEW_RECORD_FILE_NAME).is_file()
+}
+
+/// View record directories under `arks/views/`, sorted. A missing
+/// `arks/views/` is an empty list.
+pub fn list_view_record_dirs(common_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let root = views_root(common_dir);
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && is_view_record_dir(&entry.path()) {
+            out.push(entry.path());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Fails while `arks/views/` holds a view record, naming `arks view discard`;
+/// `kinetic disable --purge` calls it before it changes anything.
+pub fn refuse_purge_while_views_exist(common_dir: &Path) -> Result<(), KineticError> {
+    let records = list_view_record_dirs(common_dir)?;
+    let Some(first) = records.first() else {
+        return Ok(());
+    };
+    let first_id = first
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Err(KineticError::InvalidOp(format!(
+        "refusing to purge Kinetic state: {} materialized view record(s) under `{}` (first: `{first_id}`); remove each with `arks view discard <id>` first",
+        records.len(),
+        views_root(common_dir).display(),
+    )))
+}
+
+/// `true` for a view lock file name in the lanes lock directory:
+/// `view-*.lock` or `view-*.meta`.
+pub fn is_view_lock_file_name(name: &str) -> bool {
+    name.starts_with(VIEW_LOCK_SLUG_PREFIX) && (name.ends_with(".lock") || name.ends_with(".meta"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    const ID: &str = "0190a1b2c3d4e5f60718293a4b5c";
+
+    #[test]
+    fn view_id_is_28_lowercase_hex() {
+        assert_eq!(ID.len(), VIEW_ID_LEN);
+        assert!(is_view_id(ID));
+        assert!(!is_view_id(&ID.to_uppercase()));
+        assert!(!is_view_id(&ID[..27]));
+        assert!(!is_view_id(&format!("{ID}0")));
+        assert!(!is_view_id("0190a1b2c3d4e5f60718293a4b5g"));
+        for name in VIEW_NON_RECORD_DIR_NAMES {
+            assert!(!is_view_id(name));
+        }
+    }
+
+    #[test]
+    fn records_need_an_id_name_and_view_json() {
+        let t = TempDir::new().unwrap();
+        let common = t.path();
+        assert!(list_view_record_dirs(common).unwrap().is_empty());
+        let root = views_root(common);
+        for name in VIEW_NON_RECORD_DIR_NAMES {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join(VIEW_RECORD_FILE_NAME), b"{}").unwrap();
+        }
+        // An id directory without a record, and a record under a non-id name.
+        fs::create_dir_all(root.join("0190a1b2c3d4e5f60718293a4b5d")).unwrap();
+        fs::create_dir_all(root.join("not-a-view")).unwrap();
+        fs::write(root.join("not-a-view").join(VIEW_RECORD_FILE_NAME), b"{}").unwrap();
+        assert!(list_view_record_dirs(common).unwrap().is_empty());
+
+        fs::create_dir_all(root.join(ID)).unwrap();
+        fs::write(root.join(ID).join(VIEW_RECORD_FILE_NAME), b"{}").unwrap();
+        assert_eq!(list_view_record_dirs(common).unwrap(), vec![root.join(ID)]);
+        assert_eq!(view_blobs_dir(common), root.join(".blobs"));
+    }
+
+    #[test]
+    fn view_lock_file_names() {
+        assert!(is_view_lock_file_name(&format!("view-{ID}.lock")));
+        assert!(is_view_lock_file_name(&format!("view-{ID}.meta")));
+        assert!(!is_view_lock_file_name("lane-feature.lock"));
+        assert!(!is_view_lock_file_name("ws-view-x.lock"));
+        assert!(!is_view_lock_file_name(&format!("view-{ID}.json")));
+    }
+}

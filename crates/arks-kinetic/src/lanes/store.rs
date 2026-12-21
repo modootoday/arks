@@ -227,9 +227,15 @@ impl Drop for LaneLockGuard {
     }
 }
 
+/// Lanes lock directory (`.git/arks/kinetic/lanes/.locks/`) holding every
+/// `<slug>.lock` and `<slug>.meta`, view locks included.
+pub fn lane_locks_dir(common_dir: &Path) -> PathBuf {
+    lanes_dir(common_dir).join(".locks")
+}
+
 fn compute_lock_paths(common_dir: &Path, scope: &LaneLockScope) -> (PathBuf, PathBuf) {
     let canon_common = fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
-    let locks_dir = lanes_dir(&canon_common).join(".locks");
+    let locks_dir = lane_locks_dir(&canon_common);
     let slug = scope.slug();
     (
         locks_dir.join(format!("{slug}.lock")),

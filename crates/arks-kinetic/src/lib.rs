@@ -41,6 +41,7 @@ pub mod notes_history;
 pub mod resolvers;
 pub mod snapshot;
 pub mod store;
+pub mod views;
 
 pub use absorb::{
     AbsorbOutcome, AbsorbPlan, AbsorbedHunk, UnattributedHunk, apply_absorb, plan_absorb,
@@ -126,4 +127,10 @@ pub use snapshot::{
 pub use store::{
     ExternalReconcileReport, IntegrityFinding, KEEP_REF_PREFIX, KineticCommitSpec, KineticStore,
     StoreIntegrityReport, list_remote_head_refs, resolve_symbolic_ref_target,
+};
+pub use views::{
+    VIEW_BLOBS_DIR_NAME, VIEW_ID_LEN, VIEW_LOCK_SLUG_PREFIX, VIEW_NON_RECORD_DIR_NAMES,
+    VIEW_RECORD_FILE_NAME, VIEW_SHARED_DIR_NAME, VIEW_STORE_DIR_NAME, VIEWS_DIR_NAME, is_view_id,
+    is_view_lock_file_name, is_view_record_dir, list_view_record_dirs,
+    refuse_purge_while_views_exist, view_blobs_dir, views_root,
 };
