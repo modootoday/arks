@@ -1,0 +1,179 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s
+cargo build -p arks exit=0
++ local bin=/cargo-target/debug/arks
++ test -x /cargo-target/debug/arks
++ local work
+++ mktemp -d /tmp/reflink-probe-smoke-XXXXXX
++ work=/tmp/reflink-probe-smoke-2lYW92
++ : /tmp/reflink-probe-smoke-2lYW92
+++ printf %q /tmp/reflink-probe-smoke-2lYW92
++ trap 'rm -rf -- /tmp/reflink-probe-smoke-2lYW92' EXIT
++ export GIT_AUTHOR_NAME=Smoke GIT_AUTHOR_EMAIL=smoke@example.com
++ GIT_AUTHOR_NAME=Smoke
++ GIT_AUTHOR_EMAIL=smoke@example.com
++ export GIT_COMMITTER_NAME=Smoke GIT_COMMITTER_EMAIL=smoke@example.com
++ GIT_COMMITTER_NAME=Smoke
++ GIT_COMMITTER_EMAIL=smoke@example.com
++ export ARKS_ACTOR=smoke
++ ARKS_ACTOR=smoke
++ mkdir -p /tmp/reflink-probe-smoke-2lYW92/repo
++ cd /tmp/reflink-probe-smoke-2lYW92/repo
++ echo smoke
++ a init -b main
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks init -b main
+Initialized empty Git repository in /tmp/reflink-probe-smoke-2lYW92/repo/.git/
++ a add README
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks add README
++ a commit -m init
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks commit -m init
+[main (root-commit) 15cd82f] init
+ 1 file changed, 1 insertion(+)
+ create mode 100644 README
++ a ws vfs-probe --json
++ cat /tmp/reflink-probe-smoke-2lYW92/probe.json
+{
+  "os": "linux",
+  "primary_backend": "linux-fuse3-abi-v7",
+  "kernel_mount_ready": false,
+  "host_mount_status": "feature-gated: rebuild with --features vfs for Tier 2 mounts",
+  "cow_reflink_supported": false,
+  "fs_watcher_backend": "inotify-dynamic",
+  "dev_fuse_kernel_mount_available": false,
+  "fanotify_available": false,
+  "loopback_nfsv3_available": false,
+  "fskit_signed_extension_available": false,
+  "projfs_driver_available": false,
+  "usn_journal_available": false,
+  "vfs_feature_enabled": false
+}
++ cat /tmp/reflink-probe-smoke-2lYW92/probe.json.err
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks ws vfs-probe --json
++ local json_bool
+++ python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); v=c["cow_reflink_supported"]; assert isinstance(v, bool), c; print(str(v).lower())' /tmp/reflink-probe-smoke-2lYW92/probe.json
++ json_bool=false
++ echo cow_reflink_supported=false
+cow_reflink_supported=false
++ a ws vfs-probe
++ cat /tmp/reflink-probe-smoke-2lYW92/probe.txt
+OS: linux
+Primary VFS backend: linux-fuse3-abi-v7
+Host mount status: feature-gated: rebuild with --features vfs for Tier 2 mounts
+CoW reflink supported: false (unsupported: FICLONE refused: Operation not supported (os error 95); probed /tmp/reflink-probe-smoke-2lYW92/repo -> /tmp/reflink-probe-smoke-2lYW92)
+FS watcher backend: inotify-dynamic
+vfs feature enabled: false
+/dev/fuse kernel mount available: false
+fanotify available: false
+loopback NFSv3 available: false
+FSKit signed extension available: false
+ProjFS driver available: false
+NTFS USN journal available: false
++ cat /tmp/reflink-probe-smoke-2lYW92/probe.txt.err
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks ws vfs-probe
++ local line src dst text_bool
+++ grep '^CoW reflink supported:' /tmp/reflink-probe-smoke-2lYW92/probe.txt
++ line='CoW reflink supported: false (unsupported: FICLONE refused: Operation not supported (os error 95); probed /tmp/reflink-probe-smoke-2lYW92/repo -> /tmp/reflink-probe-smoke-2lYW92)'
+++ printf '%s\n' 'CoW reflink supported: false (unsupported: FICLONE refused: Operation not supported (os error 95); probed /tmp/reflink-probe-smoke-2lYW92/repo -> /tmp/reflink-probe-smoke-2lYW92)'
+++ sed -n 's/^CoW reflink supported: \(true\|false\) .*/\1/p'
++ text_bool=false
++ '[' false '!=' false ']'
++ echo JSON_TEXT_AGREE=false
+JSON_TEXT_AGREE=false
+++ printf '%s\n' 'CoW reflink supported: false (unsupported: FICLONE refused: Operation not supported (os error 95); probed /tmp/reflink-probe-smoke-2lYW92/repo -> /tmp/reflink-probe-smoke-2lYW92)'
+++ sed -n 's/.*probed \(.*\) -> \(.*\))$/\1/p'
++ src=/tmp/reflink-probe-smoke-2lYW92/repo
+++ printf '%s\n' 'CoW reflink supported: false (unsupported: FICLONE refused: Operation not supported (os error 95); probed /tmp/reflink-probe-smoke-2lYW92/repo -> /tmp/reflink-probe-smoke-2lYW92)'
+++ sed -n 's/.*probed \(.*\) -> \(.*\))$/\2/p'
++ dst=/tmp/reflink-probe-smoke-2lYW92
++ test -n /tmp/reflink-probe-smoke-2lYW92/repo
++ test -n /tmp/reflink-probe-smoke-2lYW92
+++ fs_type /tmp/reflink-probe-smoke-2lYW92/repo
+++ df -T /tmp/reflink-probe-smoke-2lYW92/repo
+++ awk 'NR==2 {print $2}'
+++ fs_type /tmp/reflink-probe-smoke-2lYW92
+++ df -T /tmp/reflink-probe-smoke-2lYW92
+++ awk 'NR==2 {print $2}'
++ echo 'PROBE_SRC_FS=tmpfs PROBE_DST_FS=tmpfs'
+PROBE_SRC_FS=tmpfs PROBE_DST_FS=tmpfs
++++ stat -c %d /tmp/reflink-probe-smoke-2lYW92/repo
++++ stat -c %d /tmp/reflink-probe-smoke-2lYW92
+++ '[' 160 = 160 ']'
+++ echo yes
++ echo PROBE_SAME_DEVICE=yes
+PROBE_SAME_DEVICE=yes
++ leftover_dirs=('/tmp/reflink-probe-smoke-2lYW92/repo' '/tmp/reflink-probe-smoke-2lYW92' '/tmp/reflink-probe-smoke-2lYW92')
++ local leftover_dirs
++ '[' -d /dev/shm ']'
++ a ws vfs-probe --path /dev/shm
++ cat /tmp/reflink-probe-smoke-2lYW92/shm.txt
+OS: linux
+Primary VFS backend: linux-fuse3-abi-v7
+Host mount status: feature-gated: rebuild with --features vfs for Tier 2 mounts
+CoW reflink supported: false (unsupported: FICLONE refused: Invalid cross-device link (os error 18); probed /tmp/reflink-probe-smoke-2lYW92/repo -> /dev/shm)
+FS watcher backend: inotify-dynamic
+vfs feature enabled: false
+/dev/fuse kernel mount available: false
+fanotify available: false
+loopback NFSv3 available: false
+FSKit signed extension available: false
+ProjFS driver available: false
+NTFS USN journal available: false
++ cat /tmp/reflink-probe-smoke-2lYW92/shm.txt.err
++ ARKS_PERSONALITY=arks
++ /cargo-target/debug/arks ws vfs-probe --path /dev/shm
++ grep -q '^CoW reflink supported: false (unsupported: ' /tmp/reflink-probe-smoke-2lYW92/shm.txt
++ grep -q '^warning: reflink probe' /tmp/reflink-probe-smoke-2lYW92/shm.txt.err
+++ fs_type /dev/shm
+++ df -T /dev/shm
+++ awk 'NR==2 {print $2}'
++ echo SHM_FS=tmpfs
+SHM_FS=tmpfs
+++ stat -c %d /tmp/reflink-probe-smoke-2lYW92/repo
+++ stat -c %d /dev/shm
++ '[' 160 '!=' 159 ']'
++ grep -q '^CoW reflink supported: false (unsupported: .*(os error 18)' /tmp/reflink-probe-smoke-2lYW92/shm.txt
++ echo SHM_CROSS_DEVICE=exercised
+SHM_CROSS_DEVICE=exercised
++ leftover_dirs+=(/dev/shm)
++ seen_dir=()
++ local -A seen_dir
++ check_dirs=()
++ local check_dirs d key
++ for d in "${leftover_dirs[@]}"
+++ realpath -m -- /tmp/reflink-probe-smoke-2lYW92/repo
++ key=/tmp/reflink-probe-smoke-2lYW92/repo
++ '[' -n /tmp/reflink-probe-smoke-2lYW92/repo ']'
++ '[' -z '' ']'
++ seen_dir[$key]=1
++ check_dirs+=("$d")
++ for d in "${leftover_dirs[@]}"
+++ realpath -m -- /tmp/reflink-probe-smoke-2lYW92
++ key=/tmp/reflink-probe-smoke-2lYW92
++ '[' -n /tmp/reflink-probe-smoke-2lYW92 ']'
++ '[' -z '' ']'
++ seen_dir[$key]=1
++ check_dirs+=("$d")
++ for d in "${leftover_dirs[@]}"
+++ realpath -m -- /tmp/reflink-probe-smoke-2lYW92
++ key=/tmp/reflink-probe-smoke-2lYW92
++ '[' -n /tmp/reflink-probe-smoke-2lYW92 ']'
++ '[' -z 1 ']'
++ for d in "${leftover_dirs[@]}"
+++ realpath -m -- /dev/shm
++ key=/dev/shm
++ '[' -n /dev/shm ']'
++ '[' -z '' ']'
++ seen_dir[$key]=1
++ check_dirs+=("$d")
++ local left find_rc=0
+++ find /tmp/reflink-probe-smoke-2lYW92/repo /tmp/reflink-probe-smoke-2lYW92 /dev/shm -maxdepth 1 -name '.arks-reflink-probe-*' -print
++ left=
++ '[' -n '' ']'
++ '[' 0 -ne 0 ']'
++ echo LIVE_SMOKE=PASS
+LIVE_SMOKE=PASS
+++ rm -rf -- /tmp/reflink-probe-smoke-2lYW92
