@@ -159,8 +159,9 @@ fn probe_dev_fuse_openable() -> bool {
 /// Probe current host OS capabilities for Tier 1B CoW, Tier 2 VFS, and Tier 3 FS-Watcher,
 /// with the reflink probe run on the current directory as both source and destination.
 ///
-/// The reflink probe creates and removes one transient file in the current directory
-/// (see [`probe_reflink`]). `cow_reflink_supported` therefore describes the volume of
+/// The reflink probe creates two temporary files in the current directory (unnamed on
+/// Linux, delete-on-close on Windows, named on macOS; see [`probe_reflink`]).
+/// `cow_reflink_supported` therefore describes the volume of
 /// the current directory only; callers that care about a specific volume must use
 /// [`probe_platform_vfs_capabilities_at`].
 pub fn probe_platform_vfs_capabilities() -> PlatformVfsCapabilities {
