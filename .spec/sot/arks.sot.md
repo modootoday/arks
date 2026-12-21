@@ -3,7 +3,7 @@ id: sot:root/arks
 title: arks CLI Wave L+H+Pa+Pb+Pc
 status: active
 created: 2026-11-08T10:39:43Z
-updated: 2026-12-21T18:41:09Z
+updated: 2026-12-21T19:20:47Z
 tags: [m5, m6, m7, m8, m9, unit, cli, wave-l, wave-h, wave-pa, wave-pb, wave-pc, ring-7, phase-l, phase-h, phase-pa, phase-pb, phase-pc, production, alias]
 verify: manual
 rel:
@@ -43,7 +43,7 @@ rel:
 
 # arks CLI Wave L+H+Pa+Pb+Pc
 
-Version **0.6.0**. Unit SoT for Ring 7 primary package + binary `arks` ([[sot:root/product-naming]]) delivering [[sot:root/cli-surface]] **Wave L** (M5), **Wave H** (M6), **Wave Pa** (M7), **Wave Pb** (M8), and **Wave Pc** (M9) under roadmap Phases L/H/Pa/Pb/Pc. **M9 / Wave Pc is the CLI-parity production claim tier** (same `.git` + inventory closure + flag-parity + alias-ready) when clean-room **G14** is green with a new evidence receipt.
+Version **0.7.0**. Unit SoT for Ring 7 primary package + binary `arks` ([[sot:root/product-naming]]) delivering [[sot:root/cli-surface]] **Wave L** (M5), **Wave H** (M6), **Wave Pa** (M7), **Wave Pb** (M8), and **Wave Pc** (M9) under roadmap Phases L/H/Pa/Pb/Pc. **M9 / Wave Pc is the CLI-parity production claim tier** (same `.git` + inventory closure + flag-parity + alias-ready) when clean-room **G14** is green with a new evidence receipt.
 
 **Entry (Wave Pc):** M8 exit proven — [[evidence:root/20261108143000]]. Frozen checklist: [[plan:root/20261108183812]]. Matrix: `verify/matrices/matrix-m009-clean-room-cli-parity.md`. Flag-parity ledger: [[sot:root/cli-flag-parity-m9]]. Alias how-to: `docs/alias-git-arks.md`. Remote client lib: [[sot:root/arks-remote]].
 
@@ -67,7 +67,7 @@ Version **0.6.0**. Unit SoT for Ring 7 primary package + binary `arks` ([[sot:ro
 | `rev-parse` | refs/repo | `HEAD`, full refnames, full OID hex | Peel chains; `--parseopt` |
 | `add` | object/index/repo | Stage file paths into index v2 | `--all`/`-A`/`-u` |
 | `status` | index/repo/worktree | Short staged/unstaged/untracked; `--no-optional-locks` / agent profile (never takes optional index.lock) | porcelain v2 full |
-| `lock` | git_dir/common_dir `*.lock` | M12 Cm-1: `inspect` / `clear --stale` (refuse live PID; lease ≠ skip locks). The scan skips the object fan-out, `objects/pack`, `objects/info`, `arks/views/` as a whole (materialized views, [[adr:root/20261221071212]] Decision 10 (4)) and the `ws spawn --share-cache` store `arks/cache/`; it never lists or clears `view-*.lock` / `view-*.meta` in the lanes lock directory, and `lock clear <path>` refuses those paths. `kinetic disable --purge` refuses while `arks/views/` holds a view record and names `arks view discard` | auto-evict / dialect invention |
+| `lock` | git_dir/common_dir `*.lock` | M12 Cm-1: `inspect` / `clear --stale` (refuse live PID; lease ≠ skip locks). The scan skips the object fan-out, `objects/pack`, `objects/info`, `arks/views/` as a whole (materialized views, [[adr:root/20261221071212]] Decision 10 (4)) and the `ws spawn --share-cache` store `arks/cache/`; it never lists or clears `view-*.lock` / `view-*.meta` in the lanes lock directory, and `lock clear <path>` refuses those paths. `kinetic disable --purge` refuses while `arks/views/` holds a view record or an id-named directory without one, or the lanes lock directory holds a `view-*.lock`, and names `arks view discard` | auto-evict / dialect invention |
 | `commit` | object/store/index/refs + `ssh-keygen -Y` (SSH sign) | Tree+commit; `-m` required; append reflog; **`-S`/`--gpg-sign`** / `commit.gpgSign` when `gpg.format=ssh` (FW-GPGSIG) | OpenPGP/X.509 `-S`; empty without `--allow-empty` |
 | `verify-commit` | object + `ssh-keygen -Y verify` | Cryptographic verify for SSH `gpgsig` commits ([git-verify-commit](https://git-scm.com/docs/git-verify-commit)) | OpenPGP/X.509; `verify-tag` |
 | `log` | object/refs | First-parent from HEAD | `--graph`; full decorate |
