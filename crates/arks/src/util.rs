@@ -138,7 +138,7 @@ pub fn open_repo_optional() -> CliResult<Option<Repository>> {
             );
             for key in keys {
                 report.push_str("\n\t");
-                report.push_str(&key);
+                report.push_str(key);
             }
             eprintln!("warning: {report}");
             remember_ignored_git_dir(&report);
