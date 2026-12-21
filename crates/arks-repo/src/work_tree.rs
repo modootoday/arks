@@ -163,8 +163,50 @@ pub fn realize_work_tree(
             &git_dir_real.join(value),
         )?)));
     }
-    check_real_path(work_tree)?;
-    Ok(Some(work_tree.clone()))
+    #[cfg(unix)]
+    {
+        physical_path(work_tree).map(Some)
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows keeps the path as given: a `subst` or mapped drive letter stays.
+        check_real_path(work_tree)?;
+        Ok(Some(work_tree.clone()))
+    }
+}
+
+/// git's `strbuf_realpath` with the last component allowed to be missing, as stock git
+/// resolves an absolute `core.worktree`, `GIT_WORK_TREE` or `--work-tree` (it changes
+/// into the directory and reads it back): symlinks and `..` are resolved; a missing last
+/// component is kept after its resolved parent; a missing earlier component is
+/// `Invalid path '<resolved prefix>/<component>'` (measured: stock git 2.43.0, host,
+/// advisory).
+#[cfg(unix)]
+fn physical_path(path: &Path) -> Result<PathBuf, String> {
+    let invalid = |shown: &Path, e: &std::io::Error| {
+        format!("Invalid path '{}': {}", shown.display(), os_message(e))
+    };
+    match std::fs::canonicalize(path) {
+        Ok(p) => return Ok(p),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(invalid(path, &e)),
+        Err(_) => {}
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(p) = std::fs::canonicalize(parent)
+    {
+        return Ok(p.join(name));
+    }
+    // The deepest existing ancestor, resolved, and the component below it that is missing.
+    let mut missing = path;
+    for a in path.ancestors().skip(1) {
+        if let Ok(real) = std::fs::canonicalize(a) {
+            let next = missing.file_name().map(Path::new).unwrap_or(Path::new(""));
+            let e = std::io::Error::from(std::io::ErrorKind::NotFound);
+            return Err(invalid(&real.join(next), &e));
+        }
+        missing = a;
+    }
+    check_real_path(path).map(|()| path.to_path_buf())
 }
 
 /// git's `strbuf_realpath`: every component but the last must exist.
@@ -262,46 +304,83 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
-/// Parse a git-config boolean (git-config(1) "Values": `true`/`yes`/`on`/`1` and
-/// `false`/`no`/`off`/`0`/empty, case-insensitive, or an integer, which may carry a `k`,
-/// `m` or `g` unit, true when not zero). A key with no `=` is true.
+/// Parse a git-config boolean as stock git does (`git_parse_maybe_bool`): `true`/`yes`/`on`
+/// and `false`/`no`/`off`/empty, case-insensitive, or an integer (true when not zero) as
+/// [`parse_config_int`] reads it. A key with no `=` is true.
 pub fn parse_config_bool(value: Option<&str>) -> Option<bool> {
     let Some(v) = value else {
         return Some(true);
     };
-    match v.trim().to_ascii_lowercase().as_str() {
+    match v.to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" => Some(true),
         "false" | "no" | "off" | "" => Some(false),
-        other => {
-            let digits = other.strip_suffix(['k', 'm', 'g']).unwrap_or(other);
-            digits.parse::<i64>().ok().map(|n| n != 0)
-        }
+        _ => parse_config_int(v).map(|n| n != 0),
     }
 }
 
+/// Parse a git-config `int` as stock git does (`git_parse_int`): `strtoimax` with base 0
+/// (leading white space and a sign allowed; `0x` hex, a leading `0` octal), then an
+/// optional unit `k`, `m` or `g` (case-insensitive) and nothing after it; the scaled value
+/// must lie within `-INT_MAX..=INT_MAX`.
+pub fn parse_config_int(value: &str) -> Option<i64> {
+    const INT_MAX: i128 = i32::MAX as i128;
+    let s = value.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, s) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let hex_digits = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .filter(|h| h.starts_with(|c: char| c.is_ascii_hexdigit()));
+    let (radix, body) = match hex_digits {
+        Some(h) => (16, h),
+        None if s.starts_with('0') => (8, s),
+        None => (10, s),
+    };
+    let len = body
+        .find(|c: char| !c.is_digit(radix))
+        .unwrap_or(body.len());
+    if len == 0 {
+        return None;
+    }
+    // Past `strtoimax`'s range is ERANGE in git; longer digit strings overflow here too.
+    let magnitude = i128::from_str_radix(&body[..len], radix).ok()?;
+    if magnitude > i128::from(i64::MAX) + i128::from(negative) {
+        return None;
+    }
+    let factor: i128 = match body[len..].to_ascii_lowercase().as_str() {
+        "" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        _ => return None,
+    };
+    let scaled = magnitude.checked_mul(factor)?;
+    if scaled > INT_MAX {
+        return None;
+    }
+    Some(if negative { -scaled } else { scaled } as i64)
+}
+
 /// Apply the `[core]` `bare` and `worktree` keys of a config file's text to `core`
-/// (later values win, as for any single-valued key). An error is stock git's fatal
-/// message for a `core.bare` that is not a boolean.
-pub(crate) fn read_core_layout(text: &str, core: &mut CoreLayout) -> Result<(), String> {
-    let mut in_core = false;
-    for raw in text.lines() {
-        let line = crate::repo::strip_config_inline_comment(raw).trim();
-        if line.is_empty() {
+/// (later values win, as for any single-valued key), with git's config syntax
+/// ([`crate::config_text`]). An error is stock git's fatal message: a line git cannot
+/// parse, a `core.worktree` with no value, or a `core.bare` that is not a boolean.
+pub(crate) fn read_core_layout(
+    text: &str,
+    file: &Path,
+    core: &mut CoreLayout,
+) -> Result<(), String> {
+    let bad_line = |n: usize| format!("bad config line {n} in file {}", file.display());
+    let entries = crate::config_text::parse(text).map_err(bad_line)?;
+    for e in entries {
+        if e.section != "core" || e.subsection.is_some() {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_core = line[1..line.len() - 1].trim().eq_ignore_ascii_case("core");
-            continue;
-        }
-        if !in_core {
-            continue;
-        }
-        let (key, value) = match line.split_once('=') {
-            Some((k, v)) => (k.trim(), Some(v.trim().trim_matches('"'))),
-            None => (line, None),
-        };
-        if key.eq_ignore_ascii_case("bare") {
-            match parse_config_bool(value) {
+        match (e.key.as_str(), e.value) {
+            ("bare", value) => match parse_config_bool(value.as_deref()) {
                 Some(b) => core.bare = Some(b),
                 None => {
                     return Err(format!(
@@ -309,11 +388,14 @@ pub(crate) fn read_core_layout(text: &str, core: &mut CoreLayout) -> Result<(), 
                         value.unwrap_or_default()
                     ));
                 }
+            },
+            ("worktree", Some(v)) => core.worktree = Some(v),
+            ("worktree", None) => {
+                // git reports the key with error() and then dies on the line.
+                eprintln!("error: missing value for 'core.worktree'");
+                return Err(bad_line(e.line));
             }
-        } else if key.eq_ignore_ascii_case("worktree")
-            && let Some(v) = value
-        {
-            core.worktree = Some(v.to_string());
+            _ => {}
         }
     }
     Ok(())
@@ -455,16 +537,17 @@ mod tests {
         let mut c = CoreLayout::default();
         read_core_layout(
             "[core]\n\tbare = false\n\tworktree = \"/v\" ; note\n[other]\n\tbare = true\n",
+            Path::new("config"),
             &mut c,
         )
         .unwrap();
         assert_eq!(c, core(Some(false), Some("/v")));
-        read_core_layout("[Core]\n\tBare\n", &mut c).unwrap();
+        read_core_layout("[Core]\n\tBare\n", Path::new("config"), &mut c).unwrap();
         assert_eq!(c.bare, Some(true));
-        read_core_layout("[core]\nbare = off\n", &mut c).unwrap();
+        read_core_layout("[core]\nbare = off\n", Path::new("config"), &mut c).unwrap();
         assert_eq!(c.bare, Some(false));
         assert_eq!(
-            read_core_layout("[core]\n\tbare = maybe\n", &mut c),
+            read_core_layout("[core]\n\tbare = maybe\n", Path::new("config"), &mut c),
             Err("bad boolean config value 'maybe' for 'core.bare'".into())
         );
         // Spellings stock git 2.43.0 accepts (measured, host, advisory).
@@ -480,11 +563,39 @@ mod tests {
             ("off", false),
             ("0", false),
             ("", false),
+            ("0x10", true),
+            ("0X0", false),
+            ("0x1K", true),
+            ("010", true),
+            ("00", false),
+            ("+2", true),
+            (" 3", true),
+            ("2147483647", true),
+            ("2097151k", true),
         ] {
             assert_eq!(parse_config_bool(Some(v)), Some(want), "{v:?}");
         }
         assert_eq!(parse_config_bool(None), Some(true));
-        assert_eq!(parse_config_bool(Some("maybe")), None);
+        // Values stock git 2.43.0 refuses (measured, host, advisory): no digits after the
+        // hex prefix, a digit outside octal, outside -INT_MAX..=INT_MAX after the unit, an
+        // unknown unit, trailing text.
+        for v in [
+            "maybe",
+            "0x",
+            "08",
+            "2147483648",
+            "3000000000",
+            "2097152k",
+            "-2147483648",
+            "-2147483649",
+            "99999999999999999999",
+            "1kb",
+            "k",
+            "1.0",
+            "1 ",
+        ] {
+            assert_eq!(parse_config_bool(Some(v)), None, "{v:?}");
+        }
     }
 
     #[test]
