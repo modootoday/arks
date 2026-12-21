@@ -18,7 +18,7 @@ use crate::cmd::diffcore::sources::{
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, work_tree};
+use crate::util::{open_repo_optional, read_index, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
@@ -233,7 +233,7 @@ pub enum Queue {
 /// Parse `git diff` arguments and build the pair queue without emitting it
 /// (shared with `difftool`, which launches a tool per pair instead).
 pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
-    let repo = open_repo().ok();
+    let repo = open_repo_optional()?;
     let (mut o, rest) = parse_porcelain(repo.as_ref(), args)?;
     let mut cached = false;
     let mut no_index = false;
