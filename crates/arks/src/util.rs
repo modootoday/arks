@@ -177,7 +177,9 @@ fn remember_ignored_git_dir(report: &str) {
         arks_repo::GitDirKind::Bare => ".".to_string(),
         arks_repo::GitDirKind::DotGitDir => ".git".to_string(),
         arks_repo::GitDirKind::DotGitFile => {
-            let p = found.git_dir.to_string_lossy().into_owned();
+            let p = arks_repo::without_verbatim_prefix(found.git_dir)
+                .to_string_lossy()
+                .into_owned();
             if cfg!(windows) {
                 p.replace('\\', "/")
             } else {
