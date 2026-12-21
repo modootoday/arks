@@ -21,11 +21,14 @@
 //! whole, and `view-*.lock` / `view-*.meta` in the lanes lock directory are
 //! never listed or cleared: they hold no pid, so `--force-stale` would delete
 //! a held view lock (views ADR `20261221071212`, Decision 10 (4)).
+//! `arks/cache/` (the `ws spawn --share-cache` store of shared `target`,
+//! `.cargo` and `node_modules` trees) is skipped whole: package `Cargo.lock`
+//! and `yarn.lock` files there are data, not locks.
 
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_index::index_lock_path;
-use arks_kinetic::{is_view_lock_file_name, lane_locks_dir, views_root};
+use arks_kinetic::{is_view_lock_file_name, lane_locks_dir, share_cache_store_parent, views_root};
 use arks_refs::ref_lock_path;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -623,12 +626,12 @@ fn lock_clear(args: &[String]) -> CliResult<()> {
 
 /// `true` for a directory under `root` that `arks lock` never walks.
 fn is_skipped_arks_dir(root: &Path, path: &Path) -> bool {
-    path == views_root(root)
+    path == views_root(root) || path == share_cache_store_parent(root)
 }
 
 /// Refuses an explicit `lock clear <path>` that names an arks-owned lock the
-/// scan skips: anything under `arks/views/`, or a view lock in the lanes lock
-/// directory.
+/// scan skips: anything under `arks/views/` or `arks/cache/`, or a view lock
+/// in the lanes lock directory.
 fn refuse_arks_owned_lock(common_dir: &Path, path: &Path) -> CliResult<()> {
     let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let common = canon(common_dir);
@@ -639,6 +642,14 @@ fn refuse_arks_owned_lock(common_dir: &Path, path: &Path) -> CliResult<()> {
             "refusing to clear {}: `{}` belongs to materialized views; use `arks view discard <id>`",
             path.display(),
             views.display()
+        )));
+    }
+    let cache = canon(&share_cache_store_parent(&common));
+    if target.starts_with(&cache) {
+        return Err(CliError::Msg(format!(
+            "refusing to clear {}: `{}` is the `ws spawn --share-cache` store, not a Git lock",
+            path.display(),
+            cache.display()
         )));
     }
     let in_lane_locks = target.parent() == Some(canon(&lane_locks_dir(&common)).as_path());

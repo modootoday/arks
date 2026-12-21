@@ -65,13 +65,14 @@ pub use conflict::{
     merge_trees_algebraic, merge_trees_algebraic_with_gitlink_policy, similarity_percent,
 };
 pub use cow_ws::{
-    ShareCacheConfig, SparseProfile, WorkspaceOverlayMetadata, WorkspaceRecord,
-    WorkspaceShareCacheMetadata, WorkspaceTier, bind_shared_cache, bind_worktree_ignored_overlay,
-    collect_managed_link_paths_for_worktree, default_share_cache_dirs, list_workspace_records,
-    load_workspace_overlay_paths, load_workspace_record, load_workspace_share_cache,
-    materialize_sparse_cone, materialize_sparse_cone_with_symlinks, register_managed_info_excludes,
-    remove_workspace_record, save_workspace_overlay_paths, save_workspace_record,
-    save_workspace_share_cache, shared_cache_root_for_repo, spawn_in_memory_workspace,
+    SHARE_CACHE_DIR_NAME, ShareCacheConfig, SparseProfile, WorkspaceOverlayMetadata,
+    WorkspaceRecord, WorkspaceShareCacheMetadata, WorkspaceTier, bind_shared_cache,
+    bind_worktree_ignored_overlay, collect_managed_link_paths_for_worktree,
+    default_share_cache_dirs, list_workspace_records, load_workspace_overlay_paths,
+    load_workspace_record, load_workspace_share_cache, materialize_sparse_cone,
+    materialize_sparse_cone_with_symlinks, register_managed_info_excludes, remove_workspace_record,
+    save_workspace_overlay_paths, save_workspace_record, save_workspace_share_cache,
+    share_cache_store_parent, shared_cache_root_for_repo, spawn_in_memory_workspace,
     unlink_overlay_links, validate_share_cache_rel_path,
 };
 pub use dag::{DagNode, DagSegmentHeader, KineticDag, KineticDagView, PathBloom};
