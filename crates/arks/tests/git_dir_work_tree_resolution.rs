@@ -1548,6 +1548,11 @@ fn diff_outside_a_repository_it_cannot_read_warns_as_git_does() {
 /// (2.43.0, host, advisory). A lossy reading would name `w\u{fffd}` instead, so a
 /// directory of that name exists too and must not be picked. Unix only: a Windows path
 /// is UTF-16 and git for Windows reads config values as UTF-8.
+///
+/// A file system that refuses such a name (APFS: `EILSEQ`, "Illegal byte sequence")
+/// cannot hold the directory, so only the rows that need no directory run there: the
+/// same values name a missing directory. The `w\u{fffd}` decoy still exists then, so a
+/// lossy reading would find it and succeed where git fails.
 #[cfg(unix)]
 #[test]
 fn work_tree_path_bytes_that_are_not_utf8() {
@@ -1557,9 +1562,20 @@ fn work_tree_path_bytes_that_are_not_utf8() {
     arks(&l.root, &["clone", "-q", "src", "nu"]);
     let ff = l.root.join(OsStr::from_bytes(b"w\xff"));
     let lossy = l.root.join("w\u{fffd}");
-    fs::create_dir_all(&ff).unwrap();
+    let ff_exists = match fs::create_dir(&ff) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => {
+            eprintln!(
+                "note: this file system refuses a non-UTF-8 name ({e}); the rows with an existing `w\\xff` directory were not run, only those where it is missing"
+            );
+            false
+        }
+        Err(e) => panic!("create {}: {e}", ff.display()),
+    };
     fs::create_dir_all(&lossy).unwrap();
-    fs::write(ff.join("in-ff"), "x\n").unwrap();
+    if ff_exists {
+        fs::write(ff.join("in-ff"), "x\n").unwrap();
+    }
     fs::write(lossy.join("in-lossy"), "y\n").unwrap();
     let cfg = l.p("nu/.git/config");
     let with_worktree = |value: &[u8]| {
@@ -1596,6 +1612,15 @@ fn work_tree_path_bytes_that_are_not_utf8() {
             cmd.args(args).output().unwrap()
         };
         let ctx = format!("core.worktree {value:?}, GIT_WORK_TREE {env}");
+        if !ff_exists {
+            missing_non_utf8_work_tree(
+                &run,
+                value.as_ref().is_some_and(|v| !v.starts_with(b"/")),
+                &want_top,
+                &ctx,
+            );
+            continue;
+        }
         let top = run(arks_cmd, &["rev-parse", "--show-toplevel"]);
         assert_eq!(
             top.stdout,
@@ -1616,5 +1641,78 @@ fn work_tree_path_bytes_that_are_not_utf8() {
             let g_st = run(stock_git_cmd, &["status", "--porcelain"]);
             assert_eq!(st.stdout, g_st.stdout, "git status, {ctx}");
         }
+    }
+}
+
+/// Runs arks or stock git with a test's environment and the given arguments.
+#[cfg(unix)]
+type RunTool<'a> = dyn Fn(fn(&Path) -> Command, &[&str]) -> Output + 'a;
+
+/// The rows of [`work_tree_path_bytes_that_are_not_utf8`] when the `w\xff` directory
+/// is missing (stock git 2.43.0, host, advisory): an absolute value is still the top
+/// of the work tree and `status` dies as outside one; a relative `core.worktree` dies
+/// with `cannot chdir`. `status` exits 1 in arks and 128 in git (the overlap exit
+/// status, stated in the PR), so only its failure and message are compared.
+#[cfg(unix)]
+fn missing_non_utf8_work_tree(run: &RunTool, relative: bool, want_top: &[u8], ctx: &str) {
+    let top = run(arks_cmd, &["rev-parse", "--show-toplevel"]);
+    let st = run(arks_cmd, &["status", "--porcelain"]);
+    // The reason after the path is the system's `strerror` (ENOENT on Linux; APFS may
+    // answer EILSEQ); the whole line is compared with git's below.
+    let chdir = "fatal: cannot chdir to '../../w\u{fffd}': ";
+    if relative {
+        assert_eq!(
+            top.status.code(),
+            Some(128),
+            "arks toplevel, {ctx}: {}",
+            text(&top.stderr)
+        );
+        let (top_err, st_err) = (text(&top.stderr), text(&st.stderr));
+        assert!(
+            top_err.starts_with(chdir),
+            "arks toplevel, {ctx}: {top_err}"
+        );
+        assert!(st_err.starts_with(chdir), "arks status, {ctx}: {st_err}");
+    } else {
+        assert_eq!(
+            top.stdout,
+            want_top,
+            "arks toplevel, {ctx}: {}",
+            text(&top.stderr)
+        );
+        assert_eq!(
+            text(&st.stderr),
+            "fatal: this operation must be run in a work tree\n",
+            "arks status, {ctx}"
+        );
+    }
+    assert!(!st.status.success(), "arks status, {ctx}");
+    assert!(
+        st.stdout.is_empty(),
+        "arks status, {ctx}: {}",
+        text(&st.stdout)
+    );
+    if stock_git_available() {
+        let g_top = run(stock_git_cmd, &["rev-parse", "--show-toplevel"]);
+        assert_eq!(
+            top.status.code(),
+            g_top.status.code(),
+            "git toplevel status, {ctx}"
+        );
+        assert_eq!(top.stdout, g_top.stdout, "git toplevel, {ctx}");
+        // arks prints the path in a message lossily (stated in the PR).
+        assert_eq!(
+            text(&top.stderr),
+            text(&g_top.stderr),
+            "git toplevel stderr, {ctx}"
+        );
+        let g_st = run(stock_git_cmd, &["status", "--porcelain"]);
+        assert!(!g_st.status.success(), "git status, {ctx}");
+        assert_eq!(st.stdout, g_st.stdout, "git status, {ctx}");
+        assert_eq!(
+            text(&st.stderr),
+            text(&g_st.stderr),
+            "git status stderr, {ctx}"
+        );
     }
 }
