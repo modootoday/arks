@@ -289,6 +289,13 @@ fn expected_other_after_clone(kind: PathKind, method: CowMethod, other: &[u8]) -
         // Copied through the existing link (record holds the pair), or cloned into the
         // shared file (Btrfs/XFS reflink, ReFS): the other file holds the source.
         PAYLOAD.to_vec()
+    } else if cfg!(windows) {
+        // The clone was attempted and refused. On Windows the shared file was truncated
+        // and then extended to the source's length (`SetEndOfFile`, which
+        // `FSCTL_DUPLICATE_EXTENTS_TO_FILE` needs) before the refusal, then the `dst` name
+        // was removed and the copy created a new file: the other file is left holding that
+        // many zero bytes (measured on NTFS, before and after #1156).
+        vec![0; PAYLOAD.len()]
     } else {
         // The clone was attempted and refused: the shared file was truncated, the `dst`
         // name was removed, and the copy created a new file. The other file is left empty.
