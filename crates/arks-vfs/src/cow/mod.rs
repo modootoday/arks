@@ -1485,6 +1485,71 @@ mod tests {
         assert_eq!(FILE_SUPPORTS_BLOCK_REFCOUNTING, 0x0800_0000);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_clonefile_refusals_mark_pairs_only_for_volume_causes() {
+        let decide =
+            |errno: i32, src: u64, dst: u64| records(macos_clonefile_pair_refusal(errno), src, dst);
+        for errno in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS] {
+            assert!(decide(errno, 7, 7), "errno {errno} on one device");
+            assert!(decide(errno, 7, 8), "errno {errno} across devices");
+        }
+        assert!(!decide(libc::EXDEV, 7, 7));
+        assert!(decide(libc::EXDEV, 7, 8));
+        for errno in [libc::EINVAL, libc::EPERM, libc::EEXIST] {
+            assert!(!decide(errno, 7, 8), "errno {errno} is per-file");
+        }
+    }
+
+    /// A refusal whose device pair cannot be determined records nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn refusal_with_undeterminable_device_pair_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        fs::write(&src, b"x").unwrap();
+        let src_meta = fs::symlink_metadata(&src).unwrap();
+        let dst = dir.path().join("dst.bin");
+        let record = ReflinkFallbackRecord::new();
+
+        // The caller already tried and could not determine the pair.
+        note_pair_refusal(
+            Some(&record),
+            Some(PairRefusal::Volume),
+            Some(None),
+            &src,
+            &src_meta,
+            &dst,
+        );
+        assert!(record.is_empty());
+
+        // Computed here: on Unix the destination parent cannot be stat'ed.
+        #[cfg(unix)]
+        {
+            let missing = dir.path().join("missing/dst.bin");
+            note_pair_refusal(
+                Some(&record),
+                Some(PairRefusal::Volume),
+                None,
+                &src,
+                &src_meta,
+                &missing,
+            );
+            assert!(record.is_empty());
+        }
+
+        // Control: a determinable pair is recorded.
+        note_pair_refusal(
+            Some(&record),
+            Some(PairRefusal::Volume),
+            None,
+            &src,
+            &src_meta,
+            &dst,
+        );
+        assert_eq!(record.len(), 1);
+    }
+
     /// Prints the file-system flags of the test volume (for diagnostics) and checks that
     /// the advertised block-refcounting bit agrees with what a real clone does.
     #[cfg(target_os = "windows")]
