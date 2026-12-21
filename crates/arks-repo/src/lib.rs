@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 mod ancestry;
+mod config_text;
 mod discover;
 mod error;
 mod repo;
