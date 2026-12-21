@@ -367,7 +367,16 @@ fn linked_worktree_reads_its_own_config_worktree() {
     // counts everywhere (git-config(1): "only searched when extensions.worktreeConfig is
     // present"). The extension counts only from the repository's own config: set only
     // in the global file, by `-c` or by `GIT_CONFIG_COUNT`, git ignores it (measured).
-    let exts = ["true", "false", "global", "-c", "GIT_CONFIG_COUNT"];
+    // "include": no extension, and `config.worktree` only includes a file that sets the
+    // value; git reads neither (measured).
+    let exts = [
+        "true",
+        "false",
+        "global",
+        "-c",
+        "GIT_CONFIG_COUNT",
+        "include",
+    ];
     for (&tool, ext) in tools.iter().flat_map(|t| exts.map(|e| (t, e))) {
         for (i, (holder, at, refused)) in scenarios.iter().enumerate() {
             let refused = &(*refused || ext != "true");
@@ -403,11 +412,21 @@ fn linked_worktree_reads_its_own_config_worktree() {
             } else {
                 m.join(".git/worktrees/lw")
             };
-            fs::write(
-                admin.join("config.worktree"),
-                "[core]\n\ttrustctime = false\n",
-            )
-            .unwrap();
+            if ext == "include" {
+                let included = base.join("trustctime.inc");
+                fs::write(&included, "[core]\n\ttrustctime = false\n").unwrap();
+                fs::write(
+                    admin.join("config.worktree"),
+                    format!("[include]\n\tpath = {}\n", included.display()),
+                )
+                .unwrap();
+            } else {
+                fs::write(
+                    admin.join("config.worktree"),
+                    "[core]\n\ttrustctime = false\n",
+                )
+                .unwrap();
+            }
             std::thread::sleep(std::time::Duration::from_millis(1100));
             for w in ["m", "lw"] {
                 let shared = base.join(format!("{w}.shared"));
