@@ -490,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         baseline = parse_baseline(tree.baseline)
 
-    raised = {(m[1], m[2]) for m in RAISE_RE.finditer(os.environ.get("PR_BODY", ""))}
+    raised = {(m[1], m[2]) for m in RAISE_RE.finditer(rust.body_lines(os.environ.get("PR_BODY", "")))}
     failures, notices, update_is_enough = compare(
         head, baseline, base, base_baseline, None if args.merged else raised
     )

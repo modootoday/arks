@@ -29,12 +29,14 @@ Commands:
 
 `check` compares the working tree with its base, both against the head of the other line,
 so a merge over there does not change the result. An item that comes closer to the other
-line is not asked for a reason. It reads `Symmetry-Pair: #<number>`,
-`Symmetry-Pair: follows` and `Symmetry-Rename: <crate>: <old> -> <new>` from the pull
-request body in the environment variable PR_BODY.
+line is not asked for a reason. A reason counts while its row names the step that the item
+is on. The check reads `Symmetry-Pair: #<number>`, `Symmetry-Pair: follows` and
+`Symmetry-Rename: <crate>: <old> -> <new>` from the pull request body in the environment
+variable PR_BODY; the line for a renamed type covers the items in its name.
 
 `report` never fails. With --repo it asks GitHub (`gh`) for the pull requests of the last
-90 days; with --issue it keeps its text in one issue, which it finds by a marker.
+90 days, and it takes the line of a merged one from the history of the two branches. With
+--issue it keeps its text in one issue, which it finds by a marker and its author.
 
 Standard library only.
 """
@@ -73,7 +75,8 @@ NONE, ELSEWHERE, NAME, SIGNATURE, EQUAL = range(5)
 STEPS = {ELSEWHERE: "elsewhere", NAME: "name", SIGNATURE: "signature", EQUAL: "equal"}
 
 PAIR_RE = re.compile(r"(?mi)^\s*Symmetry-Pair:\s*(#\d+|follows)\s*$")
-RENAME_RE = re.compile(r"(?mi)^\s*Symmetry-Rename:\s*([\w-]+):\s*(\S+)\s*->\s*(\S+)\s*$")
+RENAME_RE = re.compile(r"(?mi)^\s*Symmetry-Rename:\s*([\w-]+):\s*(\S.*?) -> (\S.*?)\s*$")
+TYPES = ("struct", "enum", "union", "trait", "type")
 
 Key = tuple[str, str, str, str]  # crate, scope, kind, name
 
@@ -106,9 +109,16 @@ class Line:
             for p, s in self.sources.items()
             for name in s.test_modules
         }
+        self.test_roots = roots
         for p, t in files.items():
-            if not rust.is_test_path(p) and any(p == f"{r}.rs" or p.startswith(f"{r}/") for r in roots):
+            if not rust.is_test_path(p) and self.is_test_module(p):
                 self.sources[p] = rust.read(t, True)
+
+    def is_test_module(self, path: str) -> bool:
+        """Whether a `mod` line under `cfg(test)`, or an attribute of the file, makes it test code."""
+        if any(path == f"{r}.rs" or path.startswith(f"{r}/") for r in self.test_roots):
+            return True
+        return re.search(r"(?m)^#!\[cfg\(test\)\]", self.files[path]) is not None
 
     def has_module(self, directory: str, name: str) -> bool:
         return f"{directory}/{name}.rs" in self.files or f"{directory}/{name}/mod.rs" in self.files
@@ -375,6 +385,7 @@ class Body(NamedTuple):
 
 
 def read_body(text: str) -> Body:
+    text = rust.body_lines(text)
     pair = PAIR_RE.search(text)
     renames = {(m[1], m[2]): m[3] for m in RENAME_RE.finditer(text)}
     return Body(pair[1] if pair else None, renames)
@@ -390,14 +401,21 @@ def match_changes(
     unused = []
     for (crate, old), new in renames.items():
         hits = 0
+        is_type = any(
+            (before[i].crate, before[i].name) == (crate, old) and before[i].item.kind in TYPES
+            for i in old_left
+        )
+        inside = re.compile(rf"(?<!\w){re.escape(old)}(?!\w)")
         for i in sorted(old_left):
-            if (before[i].crate, before[i].name) != (crate, old):
+            name = before[i].name
+            if before[i].crate != crate or not (name == old or (is_type and inside.search(name))):
                 continue
+            wanted = new if name == old else inside.sub(lambda _: new, name)
             j = next(
                 (
                     j
                     for j in sorted(new_left)
-                    if (after[j].crate, after[j].name) == (crate, new)
+                    if (after[j].crate, after[j].name) == (crate, wanted)
                     and after[j].item.kind == before[i].item.kind
                 ),
                 None,
@@ -428,6 +446,19 @@ def check(line: str, before: Line, after: Line, other: Line, rows: Rows, body: B
     new_public = set(after.public_entries().values())
     either_public = set(after.public_entries()) | set(other.public_entries())
 
+    def covered(where: str) -> bool:
+        """Whether the pair line lets it pass; what it lets pass is always shown."""
+        if body.pair:
+            notices.append(f"{where}: passes with Symmetry-Pair: {body.pair}.")
+        return bool(body.pair)
+
+    def differs_by(entry: Entry, index: int) -> int | None:
+        """Words by which `entry` differs from the partner of the item `index`."""
+        mate = counterpart(index)
+        if mate is None:
+            return None
+        return changed_words(" ".join(entry.item.text), " ".join(new_other[mate].item.text))
+
     def counterpart(index: int) -> int | None:
         found = (new.of_one if side == 1 else new.of_two).get(index)
         return found[0] if found else None
@@ -438,9 +469,12 @@ def check(line: str, before: Line, after: Line, other: Line, rows: Rows, body: B
         mate = counterpart(index)
         if side == 2 and mate is not None:
             keys.insert(0, (new.one[mate].path, one_labels[mate]))
+        step = STEPS.get(new.step(side, index), f"only {side}.x")
         for key in keys:
             if key in rows and is_reason(rows[key].reason):
-                return rows[key].reason
+                if rows[key].step == step:
+                    return rows[key].reason
+                notices.append(f"{key[0]}: {key[1]}: the reason is stale, its row says {rows[key].step}, not {step}.")
         return CONNECTING if entry.path.endswith("/" + CONNECTING_FILE) else ""
 
     def explained(index: int, where: str) -> bool:
@@ -467,47 +501,63 @@ def check(line: str, before: Line, after: Line, other: Line, rows: Rows, body: B
         was, now = old.step(side, i), new.step(side, j)
         if now is None or now == EQUAL:
             continue
+        sizes = (differs_by(a, j), differs_by(b, j))
+        further = None not in sizes and sizes[1] > sizes[0]
+        if was is not None and now > was and further:
+            notices.append(f"{where}: climbs to {STEPS[now]}, but differs in {sizes[1]} words, before {sizes[0]}.")
+        if b.item.kind == "lines" and now == was and further:
+            notices.append(f"{where}: differed before and differs more now.")
         if was is None:  # from a path of 2.x into a shared file
             added.append(j)
         elif now < was:
-            if not (body.pair or explained(j, where)):
+            if not (explained(j, where) or covered(where)):
                 failures.append(f"{where}: was {STEPS[was]}, is now {STEPS.get(now, 'on this line only')}.")
         elif now == was and b.item.kind != "lines" and a.item.text != b.item.text:
-            mate = counterpart(j)
-            if mate is not None:
-                theirs = " ".join(new_other[mate].item.text)
-                sizes = [changed_words(" ".join(x.item.text), theirs) for x in (a, b)]
-                if sizes[1] < sizes[0]:
-                    continue  # closer to the other line
-            if not (body.pair or explained(j, where)):
+            if None not in sizes and sizes[1] < sizes[0]:
+                continue  # closer to the other line
+            if not (explained(j, where) or covered(where)):
                 failures.append(f"{where}: changed, differs from the other line ({STEPS.get(now, 'not there')}), and has no reason.")
 
     for j in added:
         now = new.step(side, j)
         entry = new_own[j]
         where = f"{entry.path}: {new_labels[j]}"
-        if now is None or now == EQUAL or body.pair or entry.path.endswith("/" + CONNECTING_FILE):
+        if now is None or now == EQUAL or entry.path.endswith("/" + CONNECTING_FILE):
+            continue
+        if entry.item.kind == "lines" or covered(where):
             continue
         if side == 2 and now == NONE:
             failures.append(f"{where}: new in a file that 1.x has too. Move it to the module of its feature, or name the pair.")
-        elif entry.item.kind != "lines" and not explained(j, where):
+        elif not explained(j, where):
             failures.append(f"{where}: new, and differs from the other line ({STEPS.get(now, 'not there')}).")
 
+    gone_files: collections.Counter = collections.Counter()
     for i in removed:
         a = old_own[i]
         where = f"{a.path}: {old_labels[i]}"
         if a in old_public and old_public[a] not in new_public:
             notices.append(f"{where}: a public item was removed (rule Y4).")
         found = (old.of_one if side == 1 else old.of_two).get(i)
-        if found is None or body.pair:
+        if found is None:
             continue
         mate = found[0]
         left = (new.of_two if side == 1 else new.of_one).get(mate)
-        relevant = side == 2 or new_other[mate].path in after.files
+        relevant = side == 2 or new_other[mate].path in before.files
         if left is None and relevant and a.item.kind != "lines":
             key = (new_other[mate].path, (labels(new.two) if side == 1 else one_labels)[mate])
-            if not (key in rows and is_reason(rows[key].reason)):
+            named = key in rows and is_reason(rows[key].reason) and rows[key].step == f"only {3 - side}.x"
+            if named or covered(where):
+                continue
+            if a.path in after.files:
                 failures.append(f"{where}: removed here, still on the other line.")
+            else:
+                gone_files[a.path] += 1
+    for path, number in gone_files.items():
+        failures.append(f"{path}: removed here, {number} of its items are still on the other line.")
+
+    for path in sorted(after.files.keys() - before.files.keys()):
+        if rust.is_test_path(path) and not after.is_test_module(path):
+            notices.append(f"{path}: named like a test file, but nothing puts it under cfg(test).")
     return sorted(set(failures)), sorted(set(notices))
 
 
@@ -620,27 +670,28 @@ class Pull(NamedTuple):
     number: int
     state: str  # open, merged or closed
     body: str
+    line: str = ""  # v1.0 or v2.0, for a merged one
 
 
 def open_pairs(pulls: list[Pull], rows: Rows) -> list[str]:
-    """Merged first halves whose second half is not merged."""
+    """Merged first halves whose second half is not merged on the other line."""
     by_number = {p.number: p for p in pulls}
     named = collections.defaultdict(list)  # number: the pull requests that name it as their pair
     for p in pulls:
-        for m in PAIR_RE.finditer(p.body):
+        for m in PAIR_RE.finditer(rust.body_lines(p.body)):
             if m[1] != "follows":
                 named[int(m[1][1:])].append(p)
     out = []
     for p in sorted(pulls):
         pair = read_body(p.body).pair
-        if p.state != "merged" or pair is None:
+        if p.state != "merged" or not p.line or pair is None:
             continue
         others = list(named[p.number])
         if pair != "follows" and int(pair[1:]) in by_number:
             others.append(by_number[int(pair[1:])])
-        if not any(o.state == "merged" for o in others):
-            waiting = ", ".join(f"#{o.number} ({o.state})" for o in others) or "no other half yet"
-            out.append(f"#{p.number}: {waiting}")
+        if not any(o.state == "merged" and o.line not in ("", p.line) for o in others):
+            waiting = ", ".join(f"#{o.number} ({o.state}{' on ' + o.line if o.line else ''})" for o in others)
+            out.append(f"#{p.number} on {p.line}: {waiting or 'no other half yet'}")
     for (path, item), row in sorted(rows.items()):
         if m := re.match(r"pending pair #(\d+)", row.reason):
             state = by_number[int(m[1])].state if int(m[1]) in by_number else "not seen"
@@ -676,20 +727,33 @@ def gh(*args: str, stdin: str | None = None) -> str:
     return subprocess.run(["gh", *args], input=stdin, stdout=subprocess.PIPE, text=True, check=True).stdout
 
 
-def recent_pulls(repo: str, today: datetime.date) -> list[Pull]:
+def merged_on(root: pathlib.Path, commit: str, since: str) -> set[int]:
+    """Numbers of the pull requests merged into a branch, from its merge commits."""
+    log = rust.git(root, "log", "--first-parent", f"--since={since}", "--format=%s", commit).decode()
+    return {int(n) for n in re.findall(r"(?m)^Merge pull request #(\d+) ", log)}
+
+
+def recent_pulls(root: pathlib.Path, repo: str, one: str, two: str) -> list[Pull]:
     """From the list of issues, which holds pull requests as well."""
-    since = (today - datetime.timedelta(days=REPORT_DAYS)).isoformat()
+    since = (datetime.date.today() - datetime.timedelta(days=REPORT_DAYS)).isoformat()
+    lines = {n: "v1.0" for n in merged_on(root, one, since)} | {n: "v2.0" for n in merged_on(root, two, since)}
     path = f"repos/{repo}/issues?state=all&per_page=100&since={since}T00:00:00Z"
     fields = "{number, state, body, pull: (.pull_request != null), merged: (.pull_request.merged_at != null)}"
     out = gh("api", "--paginate", path, "--jq", f".[] | {fields} | tojson")
     found = [json.loads(line) for line in out.splitlines() if line]
     return [
-        Pull(f["number"], "merged" if f["merged"] else f["state"], f["body"] or "") for f in found if f["pull"]
+        Pull(f["number"], "merged" if f["merged"] else f["state"], f["body"] or "", lines.get(f["number"], ""))
+        for f in found
+        if f["pull"]
     ]
 
 
-def keep_issue(repo: str, text: str) -> None:
-    query = f'.[] | select((.body // "") | startswith("{REPORT_MARKER}")) | .number'
+def keep_issue(repo: str, text: str, author: str) -> None:
+    """Edit the open issue with the marker that `author` has written, or create one."""
+    query = (
+        f'.[] | select(.user.login == "{author}" and .pull_request == null) '
+        f'| select((.body // "") | startswith("{REPORT_MARKER}")) | .number'
+    )
     numbers = gh("api", "--paginate", f"repos/{repo}/issues?state=open&per_page=100", "--jq", query).split()
     if numbers:
         gh("issue", "edit", numbers[0], "-R", repo, "--body-file", "-", stdin=text)
@@ -700,11 +764,11 @@ def keep_issue(repo: str, text: str) -> None:
 def run_report(args: argparse.Namespace) -> int:
     comparison = Comparison(line_at(args.root, args.one), line_at(args.root, args.two))
     rows = parse_list(rust.commit_files(args.root, args.two, list_path))
-    pulls = recent_pulls(args.repo, datetime.date.today()) if args.repo else None
+    pulls = recent_pulls(args.root, args.repo, args.one, args.two) if args.repo else None
     text = report_text(comparison, rows, pulls)
     print(text)
     if args.repo and args.issue:
-        keep_issue(args.repo, text)
+        keep_issue(args.repo, text, args.author)
     return 0
 
 
@@ -744,7 +808,8 @@ def run_check(args: argparse.Namespace) -> int:
             "Make the item equal to the other line. If its other half is another pull request, put the line\n"
             "`Symmetry-Pair: #<number>` (or `follows`) into the pull request body and push again. If the difference\n"
             f"lasts, write its reason into {LIST_DIR}/<crate>.tsv on v2.0; `python3 -I {SCRIPT} update\n"
-            "--base origin/v2.0 --other origin/v1.0` writes the row.",
+            "--base origin/v2.0 --other origin/v1.0` writes the row. For a change that only v1.0 needs: the pair line\n"
+            "with `follows` now, and the row with its reason in the next pull request on v2.0.",
             file=sys.stderr,
         )
         return 1
@@ -778,6 +843,7 @@ def main(argv: list[str] | None = None) -> int:
     reporting = commands.add_parser("report", help="open pairs, stale and missing rows")
     reporting.add_argument("--repo", help="owner/name on GitHub")
     reporting.add_argument("--issue", action="store_true", help="keep the report in one issue")
+    reporting.add_argument("--author", default="github-actions[bot]", help="who writes that issue")
     for command in (count, following, reporting):
         command.add_argument("one", help="1.x ref")
         command.add_argument("two", help="2.x ref")

@@ -40,8 +40,12 @@ def judge(which: str, before: "sym.Line", after: "sym.Line", other: "sym.Line", 
     return sym.check(which, before, after, other, rows or {}, sym.read_body(body))[0]
 
 
-def row(path: str, item: str, reason: str) -> dict:
-    return {(path, item): sym.Row(path.split("/src/")[1], item, "signature", reason)}
+def notes(which: str, before: "sym.Line", after: "sym.Line", other: "sym.Line", rows=None, body: str = "") -> str:
+    return "\n".join(sym.check(which, before, after, other, rows or {}, sym.read_body(body))[1])
+
+
+def row(path: str, item: str, reason: str, step: str = "signature") -> dict:
+    return {(path, item): sym.Row(path.split("/src/")[1], item, step, reason)}
 
 
 class Steps(unittest.TestCase):
@@ -109,6 +113,30 @@ class Check(unittest.TestCase):
         for reason in ("behaviour of 1.x: index v2", "pending pair #7", "deferred"):
             self.assertEqual(judge("v2.0", self.equal, self.changed, self.equal, row(A, "fn f", reason)), [])
 
+    def test_a_pair_line_has_to_be_visible(self) -> None:
+        for body in (
+            "<!--\nSymmetry-Pair: #1\n-->",
+            "<!-- a --> <!-- b\nSymmetry-Pair: #1",
+            "```\nSymmetry-Pair: #1\n```",
+            "~~~~text\n~~~\nSymmetry-Pair: #1\n~~~~",
+            "    Symmetry-Pair: #1",
+            "see Symmetry-Pair: #1",
+        ):
+            with self.subTest(body):
+                self.assertNotEqual(judge("v2.0", self.equal, self.changed, self.equal, body=body), [])
+        for body in ("<!-- a -->\r\nSymmetry-Pair: #1\r\n", "```\nx\n```\nSymmetry-Pair: #1", "`a` ```b``` c\nSymmetry-Pair: #1"):
+            with self.subTest(body):
+                self.assertEqual(judge("v2.0", self.equal, self.changed, self.equal, body=body), [])
+
+    def test_what_a_pair_line_lets_pass_is_shown(self) -> None:
+        text = notes("v2.0", self.equal, self.changed, self.equal, body="Symmetry-Pair: #1")
+        self.assertEqual(text, f"{A}: fn f: passes with Symmetry-Pair: #1.")
+
+    def test_a_reason_counts_for_the_step_of_its_row(self) -> None:
+        rows = row(A, "fn f", "deferred", "name")
+        self.assertNotEqual(judge("v2.0", self.equal, self.changed, self.equal, rows), [])
+        self.assertIn("reason is stale", notes("v2.0", self.equal, self.changed, self.equal, rows))
+
     def test_the_second_half_and_a_merge_over_there_pass(self) -> None:
         self.assertEqual(judge("v1.0", self.equal, self.changed, self.changed), [])
         other = line(a="fn f() { 1 } fn g() { 9 }")
@@ -150,6 +178,36 @@ class Check(unittest.TestCase):
         self.assertIn("removed here", judge("v2.0", self.equal, after, self.equal)[0])
         self.assertEqual(judge("v2.0", self.equal, after, self.equal, body="Symmetry-Pair: follows"), [])
         self.assertEqual(judge("v2.0", self.equal, after, after), [])
+        rows = row(A, "fn g", "behaviour of 1.x", "only 1.x")
+        self.assertEqual(judge("v2.0", self.equal, after, self.equal, rows), [])
+
+    def test_a_removed_file_fails_on_both_lines(self) -> None:
+        for which in ("v1.0", "v2.0"):
+            found = judge(which, self.equal, line(b=""), self.equal)
+            self.assertEqual(found, [f"{A}: removed here, 2 of its items are still on the other line."])
+
+    def test_a_climb_that_moves_away_is_noted(self) -> None:
+        other = line(a="fn f(x: u8) { a(); b(); c(); d(); e(); }")
+        before, after = line(a="fn f() { a(); b(); c(); d(); e(); }"), line(a="fn f(x: u8) { todo!() }")
+        self.assertEqual(judge("v1.0", before, after, other), [])
+        self.assertIn("climbs to signature, but differs in", notes("v1.0", before, after, other))
+
+    def test_more_lines_where_lines_differ_are_noted(self) -> None:
+        before, other = line(a="use a;"), line(a="use b;")
+        after = line(a="use a;\nm! { fn long() {} }")
+        self.assertEqual(judge("v1.0", before, after, other), [])
+        self.assertIn("differs more now", notes("v1.0", before, after, other))
+
+    def test_a_file_named_like_a_test_is_noted(self) -> None:
+        def with_test(declaration: str, text: str) -> "sym.Line":
+            files = dict(self.equal.files)
+            files["crates/arks-x/src/lib.rs"] = declaration
+            files["crates/arks-x/src/x_test.rs"] = text
+            return sym.Line(files)
+
+        self.assertIn("named like a test file", notes("v1.0", self.equal, with_test("mod x_test;", "fn a() {}"), self.equal))
+        for args in (("#[cfg(test)]\nmod x_test;", "fn a() {}"), ("mod x_test;", "#![cfg(test)]\nfn a() {}")):
+            self.assertNotIn("named like", notes("v1.0", self.equal, with_test(*args), self.equal))
 
     def test_a_rename_is_stated(self) -> None:
         before, other = line(a="fn old() { 1 }"), line(a="fn new() { 2 }")
@@ -158,6 +216,14 @@ class Check(unittest.TestCase):
         body = "Symmetry-Rename: arks-x: old -> new"
         self.assertEqual(judge("v1.0", before, after, other, body=body), [])
         self.assertIn("no such change", judge("v1.0", before, before, other, body=body)[0])
+
+    def test_a_renamed_type_takes_its_items_along(self) -> None:
+        text = "struct {0}; impl {0} {{ fn a() {{}} }} impl Drop for {0} {{ fn drop(&mut self) {{ 1 }} }} struct {0}Set;"
+        before, after = line(a=text.format("Old")), line(a=text.format("New").replace("NewSet", "OldSet"))
+        _, added, removed, unused = sym.match_changes(before.entries(), after.entries(), {("arks-x", "Old"): "New"})
+        self.assertEqual((added, removed, unused), ([], [], []))
+        body = sym.read_body("Symmetry-Rename: arks-x: Drop for Old::drop -> Drop for New::drop")
+        self.assertEqual(body.renames, {("arks-x", "Drop for Old::drop"): "Drop for New::drop"})
 
     def test_public_api_is_only_a_reason_for_a_reachable_item(self) -> None:
         def lib(value: int, public: str = "pub ") -> "sym.Line":
@@ -198,18 +264,27 @@ class List(unittest.TestCase):
 class Report(unittest.TestCase):
     def test_open_pairs(self) -> None:
         pulls = [
-            sym.Pull(1, "merged", "Symmetry-Pair: follows"),
-            sym.Pull(2, "merged", "Symmetry-Pair: follows"),
-            sym.Pull(3, "merged", "Symmetry-Pair: #2"),
-            sym.Pull(4, "merged", "Symmetry-Pair: #5"),
+            sym.Pull(1, "merged", "Symmetry-Pair: follows", "v2.0"),
+            sym.Pull(2, "merged", "Symmetry-Pair: follows", "v2.0"),
+            sym.Pull(3, "merged", "Symmetry-Pair: #2", "v1.0"),
+            sym.Pull(4, "merged", "Symmetry-Pair: #5", "v1.0"),
             sym.Pull(5, "open", ""),
             sym.Pull(6, "open", "Symmetry-Pair: #1"),
             sym.Pull(7, "closed", "Symmetry-Pair: follows"),
+            sym.Pull(8, "merged", "Symmetry-Pair: follows", "v2.0"),
+            sym.Pull(9, "merged", "Symmetry-Pair: #8", "v2.0"),
+            sym.Pull(10, "merged", "Symmetry-Pair: follows"),
         ]
         rows = {**row(A, "fn f", "pending pair #3"), **row(A, "fn g", "pending pair #5")}
         self.assertEqual(
             sym.open_pairs(pulls, rows),
-            ["#1: #6 (open)", "#4: #5 (open)", f"`{A}`: fn f: pending pair #3 is merged"],
+            [
+                "#1 on v2.0: #6 (open)",
+                "#4 on v1.0: #5 (open)",
+                "#8 on v2.0: #9 (merged on v2.0)",
+                "#9 on v2.0: #8 (merged on v2.0)",
+                f"`{A}`: fn f: pending pair #3 is merged",
+            ],
         )
 
     def test_stale_missing_and_changed_rows(self) -> None:
@@ -231,9 +306,10 @@ class Report(unittest.TestCase):
                 return numbers if args[0] == "api" else ""
 
             with mock.patch.object(sym, "gh", fake):
-                sym.keep_issue("o/r", "text")
+                sym.keep_issue("o/r", "text", "robot")
             self.assertEqual((calls[1][0][:2], calls[1][1]), (("issue", verb), "text"))
             self.assertEqual(calls[1][0][2], "7" if numbers else "-R")
+            self.assertIn('.user.login == "robot"', calls[0][0][-1])
 
 
 class Commands(unittest.TestCase):
@@ -285,11 +361,18 @@ class Commands(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("fn g: was equal, is now signature", out)
         self.assertIn("Symmetry-Pair: #<number>", out)
+        self.assertIn("For a change that only v1.0 needs", out)
         self.assertEqual(self.run_it(*check, body="Symmetry-Pair: #1")[0], 0)
         self.run_it("update", "--other", "v1", "--base", "HEAD")
         file.write_bytes(file.read_bytes().replace(b"fn g\tsignature\tnot classified yet", b"fn g\tsignature\tdeferred"))
         self.assertEqual(self.run_it(*check)[0], 0)
         self.assertEqual(self.run_it("check", "--line", "main", "--base", "HEAD", "--other", "v1")[0], 0)
+
+    def test_the_line_of_a_merged_pull_request(self) -> None:
+        self.git("commit", "-q", "--allow-empty", "-m", "Merge pull request #12 from o/b")
+        self.git("commit", "-q", "--allow-empty", "-m", "talk about Merge pull request #13 from o/b")
+        self.assertEqual(sym.merged_on(self.root, "v2", "2000-01-01"), {12})
+        self.assertEqual(sym.merged_on(self.root, "v1", "2000-01-01"), set())
 
     def test_numbers_and_next(self) -> None:
         _, out = self.run_it("count", "v1", "v2", "--crates", "--list")
