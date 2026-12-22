@@ -201,6 +201,57 @@ fn skip_after_a_refused_step() {
     }
 }
 
+/// A commit adds a link to a directory, the next one puts a directory in its
+/// place: the files behind the link are not in the way.
+#[cfg(unix)]
+#[test]
+fn a_link_that_becomes_a_directory() {
+    for args in [
+        &["rebase", "main"][..],
+        &["rebase", "-i", "main"],
+        &["rebase", "--apply", "main"],
+        &["cherry-pick", "main..topic"],
+        &["merge", "-m", "m", "topic"],
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ok = |args: &[&str]| {
+            let (code, out) = run(ARKS, dir, args);
+            assert_eq!(code, Some(0), "{args:?}: {out}");
+            out
+        };
+        ok(&["init", "-q", "-b", "main", "."]);
+        fs::create_dir(dir.join("d")).unwrap();
+        fs::write(dir.join("d/x"), "d\n").unwrap();
+        ok(&["add", "d/x"]);
+        ok(&["commit", "-q", "-m", "base"]);
+        ok(&["checkout", "-q", "-b", "topic"]);
+        std::os::unix::fs::symlink("d", dir.join("o")).unwrap();
+        ok(&["add", "o"]);
+        ok(&["commit", "-q", "-m", "link"]);
+        ok(&["rm", "-q", "o"]);
+        fs::create_dir(dir.join("o")).unwrap();
+        fs::write(dir.join("o/x"), "o\n").unwrap();
+        ok(&["add", "o/x"]);
+        ok(&["commit", "-q", "-m", "directory"]);
+        ok(&["checkout", "-q", "main"]);
+        fs::write(dir.join("m"), "m\n").unwrap();
+        ok(&["add", "m"]);
+        ok(&["commit", "-q", "-m", "main"]);
+        if args[0] == "rebase" {
+            ok(&["checkout", "-q", "topic"]);
+        }
+        ok(args);
+        assert!(
+            dir.join("o").symlink_metadata().unwrap().is_dir(),
+            "{args:?}"
+        );
+        assert_eq!(fs::read_to_string(dir.join("o/x")).unwrap(), "o\n");
+        assert_eq!(fs::read_to_string(dir.join("d/x")).unwrap(), "d\n");
+        assert_eq!(ok(&["status", "--porcelain"]), "", "{args:?}");
+    }
+}
+
 /// On Windows and macOS `D/x` is the tracked file `d/x`, not an untracked one.
 #[test]
 fn a_directory_renamed_in_case_only() {

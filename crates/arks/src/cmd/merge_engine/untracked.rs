@@ -22,6 +22,14 @@ fn is_tracked_by_other_case(work: &Path, path: &str, known: &HashSet<&str>) -> b
     !as_written && known.iter().any(|k| k.eq_ignore_ascii_case(path))
 }
 
+/// Is every directory on the way to `path` a directory? Behind a link, what
+/// `path` finds is not in its place: the link itself is, as a tracked path
+/// that goes or as one that stops the merge later.
+fn has_real_parents(work: &Path, path: &str) -> bool {
+    path.match_indices('/')
+        .all(|(end, _)| fs::symlink_metadata(work.join(&path[..end])).is_ok_and(|m| m.is_dir()))
+}
+
 /// Refuse, before anything is changed, to write over files that are in no
 /// index entry. As in git, an ignored file is no obstacle.
 /// Cite: <https://git-scm.com/docs/git-merge#_pre_merge_checks>
@@ -46,6 +54,7 @@ pub(super) fn refuse_untracked(
             | WorkOp::Write { path, .. } => path.as_str(),
         };
         if known.contains(path)
+            || !has_real_parents(work, path)
             || !fs::symlink_metadata(work.join(path)).is_ok_and(|m| !m.is_dir())
             || is_tracked_by_other_case(work, path, &known)
         {
