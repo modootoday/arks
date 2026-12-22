@@ -19,6 +19,7 @@ pub(crate) mod clean;
 pub mod clone;
 pub mod commit;
 pub mod commit_graph;
+mod commit_paths;
 pub mod config;
 pub mod core;
 pub mod credential;
