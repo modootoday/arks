@@ -1,10 +1,10 @@
 //! Changes of the user that a rebase must not write over.
 
-use crate::cmd::merge_engine::{untracked_in_the_way, would_be_overwritten};
+use crate::cmd::merge_engine::{edited, untracked_in_the_way, would_be_overwritten};
 use crate::cmd::merge_reset::make_room;
 use crate::cmd::status_report::{Untracked, collect};
 use crate::error::{CliError, CliResult};
-use crate::util::read_index;
+use crate::util::{read_index, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::HashSet;
@@ -41,8 +41,18 @@ pub(super) const UNSTAGED: &str =
 /// Unstaged changes to tracked files (an unmerged path counts), and staged ones.
 pub(super) fn local_changes(repo: &Repository) -> CliResult<(bool, bool)> {
     let d = collect(repo, Untracked::No)?;
-    Ok((
-        !d.unstaged.is_empty() || !d.unmerged.is_empty(),
-        !d.staged.is_empty(),
-    ))
+    let mut unstaged = !d.unmerged.is_empty();
+    if !unstaged && !d.unstaged.is_empty() {
+        let index = read_index(repo)?;
+        let work = work_tree(repo)?;
+        for (path, code) in &d.unstaged {
+            let entry = index.entries.iter().find(|e| &e.path == path);
+            // `status` compares without the clean filter.
+            if *code != 'M' || entry.is_none_or(|e| edited(repo, &work, e).unwrap_or(true)) {
+                unstaged = true;
+                break;
+            }
+        }
+    }
+    Ok((unstaged, !d.staged.is_empty()))
 }

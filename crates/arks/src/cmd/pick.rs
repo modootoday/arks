@@ -618,10 +618,8 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             .entries
             .iter()
             .find(|e| &e.path == *p && e.stage() == 0);
-        let worktree_dirty = match entry {
-            Some(_) => !worktree_clean(&repo, &work, &eol_cfg, p, entry)?,
-            None => fs::symlink_metadata(work.join(p)).is_ok_and(|meta| !meta.is_dir()),
-        };
+        // The merge itself refuses to write over a file without an entry.
+        let worktree_dirty = entry.is_some() && !worktree_clean(&repo, &work, &eol_cfg, p, entry)?;
         let index_dirty = o.no_commit && entry.map_or_else(|| head_map.contains_key(*p), staged);
         if worktree_dirty || index_dirty {
             dirty.push((*p).clone());
@@ -679,7 +677,13 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             &theirs_tree,
             true,
             &labels,
-        )?
+        )
+        .map_err(|e| match e {
+            CliError::Exit(1, text) => {
+                CliError::Exit(128, format!("{text}\nfatal: {} failed", op.name()))
+            }
+            other => other,
+        })?
     };
     if o.no_commit {
         // The merge rebuilt the index from trees; keep staged changes to
