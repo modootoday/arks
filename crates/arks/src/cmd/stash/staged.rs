@@ -1,0 +1,232 @@
+//! `--index`: the staged changes of a stash on top of the index as it is now.
+//!
+//! git takes the difference between the base of the stash and its index as a patch and
+//! applies it to the index, as `git apply --cached` does. The context of a hunk has to
+//! fit, and merge attributes do not count.
+//! Primary: <https://git-scm.com/docs/git-stash> (`--index`),
+//! <https://git-scm.com/docs/git-apply> (`--cached`).
+
+use super::put;
+use crate::cmd::attr::{AttrValue, Attributes};
+use crate::cmd::core::INTENT_TO_ADD;
+use crate::cmd::diffcore::xdiff;
+use crate::error::{CliError, CliResult};
+use arks_index::Index;
+use arks_object::{FilePatch, Hunk, HunkLine, ObjectKind, apply_hunks};
+use arks_oid::Oid;
+use arks_repo::Repository;
+use std::collections::HashMap;
+
+/// Object id and file mode of an entry.
+pub(super) type Blob = (Oid, u32);
+pub(super) type Entries = HashMap<String, Blob>;
+
+/// Path and new entry of every staged change, `None` for a path that leaves the index;
+/// or the refusal of git-stash(1), before anything changes.
+pub(super) fn staged_changes(
+    repo: &mut Repository,
+    base: &Entries,
+    stashed: &Entries,
+    head: &Entries,
+    index: &Index,
+) -> CliResult<Vec<(String, Option<Blob>)>> {
+    let mut out = Vec::new();
+    // A path that is only marked with `add -N` has nothing staged.
+    let index: &Entries = &index
+        .entries
+        .iter()
+        .filter(|e| e.stage() == 0 && e.flags_extended.unwrap_or(0) & INTENT_TO_ADD == 0)
+        .map(|e| (e.path.clone(), (e.oid, e.mode)))
+        .collect();
+    // The index holds exactly the staged changes already: git leaves it alone.
+    if index == stashed {
+        return Ok(out);
+    }
+    let mut paths: Vec<&String> = base.keys().chain(stashed.keys()).collect();
+    paths.sort();
+    paths.dedup();
+    let mut refused = String::new();
+    for p in paths {
+        let side = |map: &Entries| map.get(p).copied();
+        let (b, ours, theirs) = (side(base), side(index), side(stashed));
+        if b == theirs {
+            continue;
+        }
+        if ours == b {
+            out.push((p.clone(), theirs));
+            continue;
+        }
+        match apply_change(repo, p, b, ours, theirs)? {
+            Ok(entry) => out.push((p.clone(), entry)),
+            Err(reason) => refused.push_str(&reason),
+        }
+    }
+    if refused.is_empty() {
+        let others = if out.is_empty() {
+            Vec::new()
+        } else {
+            different(head, index)
+        };
+        if others.is_empty() {
+            return Ok(out);
+        }
+        // git takes a stash with staged changes only onto an index without any.
+        return Err(CliError::Exit(
+            1,
+            format!(
+                "error: Your local changes to the following files would be overwritten by merge:\n  {}\nIndex was not unstashed.",
+                others.join(" ")
+            ),
+        ));
+    }
+    Err(CliError::Exit(
+        1,
+        format!("{refused}error: conflicts in index. Try without --index."),
+    ))
+}
+
+/// The paths that differ between the two, sorted.
+fn different<'a>(head: &'a Entries, index: &'a Entries) -> Vec<&'a str> {
+    let mut paths: Vec<&str> = head
+        .keys()
+        .chain(index.keys())
+        .filter(|p| head.get(*p) != index.get(*p))
+        .map(String::as_str)
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+/// Apply the change from `b` to `t` to the entry `ours`, which is another one than `b`.
+/// The inner error is what git says when the change does not fit.
+fn apply_change(
+    repo: &mut Repository,
+    path: &str,
+    b: Option<Blob>,
+    ours: Option<Blob>,
+    t: Option<Blob>,
+) -> CliResult<Result<Option<Blob>, String>> {
+    let Some(b) = b else {
+        return Ok(Err(format!("error: {path}: already exists in index\n")));
+    };
+    let Some(ours) = ours else {
+        return Ok(Err(format!("error: {path}: does not exist in index\n")));
+    };
+    let kind = |mode: u32| mode & 0o170000;
+    if kind(ours.1) != kind(b.1) || t.is_some_and(|t| kind(t.1) != kind(b.1)) {
+        return Ok(Err(format!("error: {path}: wrong type\n")));
+    }
+    if ours.1 != b.1 {
+        eprintln!("warning: {path} has type {:o}, expected {:o}", ours.1, b.1);
+    }
+    // A change of the mode counts, otherwise the mode in the index stays.
+    let mode = t.map_or(ours.1, |t| if t.1 == b.1 { ours.1 } else { t.1 });
+    if ours.0 == b.0 {
+        return Ok(Ok(t.map(|t| (t.0, mode))));
+    }
+    if t.is_some_and(|t| t.0 == b.0) {
+        return Ok(Ok(Some((ours.0, mode))));
+    }
+    if kind(b.1) == 0o160000 {
+        return Ok(Err(does_not_fit(path, 1)));
+    }
+    let old = repo.get_object(&b.0)?.payload;
+    let new = match t {
+        Some(t) => repo.get_object(&t.0)?.payload,
+        None => Vec::new(),
+    };
+    if is_binary(repo, path, &old, &new) {
+        return Ok(Err(format!(
+            "error: the patch applies to '{path}' ({}), which does not match the current contents.\nerror: {path}: patch does not apply\n",
+            ours.0.to_hex()
+        )));
+    }
+    let current = repo.get_object(&ours.0)?.payload;
+    let applied = match apply_hunks(&current, &patch(path, &old, &new)) {
+        Ok(applied) => applied,
+        Err(line) => return Ok(Err(does_not_fit(path, line))),
+    };
+    if t.is_none() {
+        // A deletion covers the whole file, so only an empty file gets here with content.
+        return Ok(if applied.is_empty() {
+            Ok(None)
+        } else {
+            Err(format!(
+                "error: removal patch leaves file contents\nerror: {path}: patch does not apply\n"
+            ))
+        });
+    }
+    Ok(Ok(Some((put(repo, ObjectKind::Blob, applied)?, mode))))
+}
+
+fn does_not_fit(path: &str, line: usize) -> String {
+    format!("error: patch failed: {path}:{line}\nerror: {path}: patch does not apply\n")
+}
+
+fn is_binary(repo: &Repository, path: &str, old: &[u8], new: &[u8]) -> bool {
+    let content = || xdiff::is_binary(old) || xdiff::is_binary(new);
+    let Some(work) = repo.work_tree() else {
+        return content();
+    };
+    let attributes = Attributes::load(work, repo.common_dir(), path).for_path(path);
+    match attributes.get("diff") {
+        Some(AttrValue::Unset) => true,
+        Some(AttrValue::Set) => false,
+        Some(AttrValue::Value(name)) => {
+            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+            cfg.get_bool(&format!("diff.{name}.binary")) == Some(true) || content()
+        }
+        _ => content(),
+    }
+}
+
+/// The line difference as a patch with three lines of context.
+fn patch(path: &str, old: &[u8], new: &[u8]) -> FilePatch {
+    let (a, b) = (xdiff::split_lines(old), xdiff::split_lines(new));
+    let ops = xdiff::diff_lines(&a, &b, &xdiff::LineOpts::default());
+    let context = xdiff::HunkOpts {
+        context: 3,
+        inter: 0,
+        function_context: false,
+    };
+    let hunks = xdiff::hunks(&ops, &a, context, &|_, _| false, &|_| false)
+        .iter()
+        .map(|h| {
+            let (mut i, mut j) = (h.a0, h.b0);
+            let mut lines = Vec::with_capacity(h.end - h.start);
+            for op in &ops[h.start..h.end] {
+                match op {
+                    xdiff::Op::Eq => {
+                        lines.push(HunkLine::Context(a[i].to_vec()));
+                        (i, j) = (i + 1, j + 1);
+                    }
+                    xdiff::Op::Del => {
+                        lines.push(HunkLine::Del(a[i].to_vec()));
+                        i += 1;
+                    }
+                    xdiff::Op::Ins => {
+                        lines.push(HunkLine::Add(b[j].to_vec()));
+                        j += 1;
+                    }
+                }
+            }
+            // An empty side is numbered from the line before it.
+            Hunk {
+                old_start: h.a0 + usize::from(h.a_len > 0),
+                old_count: h.a_len,
+                new_start: h.b0 + usize::from(h.b_len > 0),
+                new_count: h.b_len,
+                lines,
+            }
+        })
+        .collect();
+    FilePatch {
+        old_path: Some(path.to_string()),
+        new_path: Some(path.to_string()),
+        new_mode: None,
+        hunks,
+        binary: false,
+        index_oids: None,
+    }
+}
