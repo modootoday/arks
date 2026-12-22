@@ -72,6 +72,7 @@ pub mod notes;
 pub mod opt_parse;
 pub mod pack_bitmap;
 pub mod pack_objects;
+pub mod pack_refs;
 pub mod pack_transport;
 pub mod patch;
 pub mod patch_id;
@@ -152,7 +153,7 @@ pub use host_skew::{
     cmd_diff_pairs, cmd_format_rev, cmd_history, cmd_last_modified, cmd_refs, cmd_repo, cmd_survey,
     cmd_url_parse,
 };
-pub use inspect::{cmd_count_objects, cmd_fsck, cmd_pack_refs};
+pub use inspect::{cmd_count_objects, cmd_fsck};
 pub use internal_helpers::{
     cmd_add_interactive_helper, cmd_bisect_helper, cmd_checkout_worker, cmd_env_helper,
     cmd_fsmonitor_daemon, cmd_pickaxe, cmd_sh_i18n_envsubst, cmd_submodule_helper, cmd_update,
@@ -187,6 +188,7 @@ pub use merge_strategies::{
     cmd_merge_recursive_theirs, cmd_merge_resolve, cmd_merge_subtree,
 };
 pub use notes::cmd_notes;
+pub use pack_refs::cmd_pack_refs;
 pub use pack_transport::{cmd_fetch_pack, cmd_send_pack};
 pub use patch_id::cmd_patch_id;
 pub use pick::{cmd_cherry_pick, cmd_revert};
