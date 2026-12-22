@@ -1,0 +1,22 @@
+//! Helpers for the plumbing family: ref transactions (`update-ref`) and
+//! object well-formedness checks (`hash-object -t`).
+//!
+//! Cite: <https://git-scm.com/docs/git-update-ref>,
+//! <https://git-scm.com/docs/git-hash-object>.
+
+mod diag_merge;
+mod objects_pack;
+mod refs_tx;
+mod text_format;
+
+pub(crate) use diag_merge::{
+    MergeFavor, MergeStyle, ReportOpts, ScratchDir, merge_three, unique_merge_file_name,
+    write_diagnostics,
+};
+pub(crate) use objects_pack::{
+    loose_fanout_dirs, loose_objects, reachable_all, reachable_with_name_hashes, verify_one_pack,
+};
+pub(crate) use refs_tx::{RefCheck, RefOp, RefUpdateOpts, update_ref_stdin, validate_object};
+pub(crate) use text_format::{
+    ColumnLayout, ColumnOpts, Mailmap, credential_store, expand_home, fmt_merge_msg, render_columns,
+};
