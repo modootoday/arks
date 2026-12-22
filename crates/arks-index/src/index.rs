@@ -266,6 +266,12 @@ impl Index {
         if !entries_sorted(&self.entries) {
             return Err(IndexError::UnsortedEntries);
         }
+        if let Some(e) = self.entries.iter().find(|e| e.oid.kind() != hash_kind) {
+            return Err(IndexError::Corrupt(format!(
+                "entry {:?} has an object name of another format",
+                e.path
+            )));
+        }
         for entry in &self.entries {
             if entry.mode == MODE_SPARSE_DIR {
                 validate_sparse_dir_entry(entry)?;

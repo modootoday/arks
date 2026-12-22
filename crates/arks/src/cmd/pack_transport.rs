@@ -120,6 +120,7 @@ pub fn cmd_fetch_pack(args: &[String]) -> CliResult<()> {
     if hits.is_empty() && !p.on("all") {
         return Err(CliError::silent(1));
     }
+    crate::cmd::other_format::refuse_fetch(&repo, &peer)?;
     if p.on("include-tag") {
         // Tags pointing at what we fetch come along (objects only).
         let tips: Vec<_> = hits.iter().map(|h| h.1).collect();

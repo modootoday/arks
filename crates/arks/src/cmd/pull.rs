@@ -230,11 +230,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         .collect();
     fetch_args.push("--update-head-ok".into());
     fetch_args.extend(operands.iter().cloned());
-    // git-pull ends with 1 when its fetch fails, also where git-fetch ends with 128.
-    crate::cmd::fetch::cmd_fetch(&fetch_args).map_err(|e| match e {
-        CliError::Exit(128, text) => CliError::Exit(1, text),
-        other => other,
-    })?;
+    crate::cmd::fetch::fetch_within(&fetch_args)?;
     if p.on("dry-run") {
         return Ok(());
     }
