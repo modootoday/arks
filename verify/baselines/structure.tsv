@@ -65,7 +65,6 @@ duplicate	crates/arks/src/cmd/ignore.rs	100
 duplicate	crates/arks/src/cmd/internal_helpers.rs	10
 duplicate	crates/arks/src/cmd/log_cmd/options.rs	20
 duplicate	crates/arks/src/cmd/log_format.rs	40
-duplicate	crates/arks/src/cmd/ls_files.rs	20
 duplicate	crates/arks/src/cmd/maint.rs	20
 duplicate	crates/arks/src/cmd/matrix_cmds/ops.rs	10
 duplicate	crates/arks/src/cmd/merge.rs	100
@@ -96,7 +95,7 @@ duplicate	crates/arks/src/cmd/subtree.rs	50
 duplicate	crates/arks/src/cmd/switch_tree.rs	10
 duplicate	crates/arks/src/cmd/tag.rs	20
 duplicate	crates/arks/src/cmd/unified_diff.rs	50
-duplicate	crates/arks/src/cmd/working_tree.rs	60
+duplicate	crates/arks/src/cmd/working_tree.rs	50
 file	crates/arks-agent/src/lib.rs	1850
 file	crates/arks-hub/src/forge/repos.rs	1050
 file	crates/arks-hub/src/leaves/actions.rs	1450
@@ -138,7 +137,7 @@ file	crates/arks/src/cmd/server/mod.rs	1150
 file	crates/arks/src/cmd/shared.rs	1300
 file	crates/arks/src/cmd/stash.rs	1250
 file	crates/arks/src/cmd/submodule.rs	2200
-file	crates/arks/src/cmd/working_tree.rs	1250
+file	crates/arks/src/cmd/working_tree.rs	1350
 file	crates/arks/src/cmd/worktree.rs	1100
 function	crates/arks-agent/src/skills.rs::cmd_install_or_doctor	200
 function	crates/arks-hub/src/forge/discussion.rs::route	200
