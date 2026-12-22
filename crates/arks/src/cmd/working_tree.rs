@@ -1045,6 +1045,7 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
     }
     // (source, destination, is_dir, same_entry) after the checks git makes.
     let mut moves: Vec<(String, String, bool, bool)> = Vec::new();
+    let mut targets: HashSet<String> = HashSet::new();
     for src_arg in &argv {
         let src = rel_of(src_arg)?;
         let dst = if dest_is_dir {
@@ -1075,6 +1076,8 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
             Some("can not move directory into itself")
         } else if !same_entry && abs_dst.exists() && (abs_src.is_dir() || !force) {
             Some("destination exists")
+        } else if targets.contains(&dst) {
+            Some("multiple sources for the same target")
         } else {
             None
         };
@@ -1086,6 +1089,7 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
                 "{why}, source={src}, destination={dst}"
             )));
         }
+        targets.insert(dst.clone());
         moves.push((src, dst, abs_src.is_dir() && !is_submodule, same_entry));
     }
     for (src, dst, is_dir, _) in &moves {

@@ -365,3 +365,61 @@ fn clean_does_not_follow_or_remove_a_link_named_as_a_directory() {
         "{left:?}"
     );
 }
+
+#[test]
+fn mv_refuses_two_sources_for_one_target() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, "p/k", "p\n");
+        write(r, "q/k", "q\n");
+        write(r, "dst/other", "o\n");
+        commit_all(r);
+        write(r, "p/k", "p edited\n");
+        write(r, "q/k", "q edited\n");
+    };
+    for args in [
+        &["mv", "p/k", "q/k", "dst"][..],
+        &["mv", "-f", "p/k", "q/k", "dst"],
+        &["mv", "p/k", "p/k", "dst"],
+        &["mv", "-k", "p/k", "q/k", "dst"],
+    ] {
+        let left = same_as_git(&setup, args);
+        assert!(left.contains("q/k: q edited\n"), "{args:?}: {left:?}");
+        let target = if args[1] == "-k" { "dst/k" } else { "p/k" };
+        assert!(left.contains(&format!("{target}: p edited\n")), "{args:?}");
+    }
+}
+
+/// Git moves the first source and then fails (directories), or overwrites it
+/// (`-f` with a target that exists). Nothing moves here.
+#[test]
+fn mv_moves_nothing_when_directories_or_forced_sources_collide() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, "p/k", "p\n");
+        write(r, "q/k", "q\n");
+        write(r, "p/s/x", "p\n");
+        write(r, "q/s/y", "q\n");
+        write(r, "dst/k", "old\n");
+        commit_all(r);
+    };
+    let before = after(env!("CARGO_BIN_EXE_arks"), &setup, "", &["status"]).files;
+    for args in [
+        &["mv", "-f", "p/k", "q/k", "dst"][..],
+        &["mv", "p/s", "q/s", "dst"],
+    ] {
+        let got = after(env!("CARGO_BIN_EXE_arks"), &setup, "", args);
+        assert_eq!(got.code, Some(128), "{args:?}: {got:?}");
+        assert_eq!(got.files, before, "{args:?}");
+        assert!(
+            got.lines
+                .iter()
+                .any(|l| l.contains("multiple sources for the same target")),
+            "{args:?}: {got:?}"
+        );
+    }
+}
