@@ -253,6 +253,9 @@ pub(super) fn sm_add(args: &[String]) -> CliResult<()> {
         return Err(CliError::fatal(format!("'{d}' is not a valid depth")));
     }
     let sp = Super::open()?;
+    // Both files change at the end; find out first whether they can.
+    crate::cmd::config::read_to_edit(&sp.config_path())?;
+    crate::cmd::config::read_to_edit(&sp.gitmodules_path())?;
     let real = if is_relative_url(&repo_arg) {
         sp.resolve_url(&repo_arg)
     } else if arks_remote::is_local_remote(&repo_arg) && !repo_arg.contains("://") {

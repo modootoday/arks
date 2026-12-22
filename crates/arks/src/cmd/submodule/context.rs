@@ -405,7 +405,13 @@ pub(super) fn edit_file(path: &Path, f: impl FnOnce(&str) -> String) -> CliResul
                 ),
             )
         })?;
-    let text = fs::read_to_string(path).unwrap_or_default();
+    let text = match crate::cmd::config::read_to_edit(path) {
+        Ok(text) => text,
+        Err(e) => {
+            let _ = fs::remove_file(&lock);
+            return Err(e);
+        }
+    };
     let res = std::io::Write::write_all(&mut file, f(&text).as_bytes())
         .and_then(|()| file.sync_all())
         .and_then(|()| fs::rename(&lock, path));

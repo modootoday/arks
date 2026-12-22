@@ -472,6 +472,7 @@ pub(super) fn sm_deinit(args: &[String]) -> CliResult<()> {
     let force = o.on(&["-f", "--force"]);
     let sp = Super::open()?;
     let list = module_list(&sp, &o.args)?;
+    crate::cmd::config::read_to_edit(&sp.config_path())?;
     for e in &list {
         let Some(m) = &e.module else { continue };
         let display = sp.display(&e.path);
