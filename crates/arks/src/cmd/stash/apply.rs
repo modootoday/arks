@@ -90,7 +90,7 @@ pub(super) fn stash_apply(
             ));
         }
     }
-    let sel = entry_index(args)?;
+    let sel = entry_index(&repo, args)?;
     let w = entry(&repo, &sel)?;
     let wc = crate::cmd::log_format::read_commit(&repo, &w)?;
     refuse_unmerged(&read_index(&repo)?)?;

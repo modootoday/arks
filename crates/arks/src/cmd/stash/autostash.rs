@@ -37,7 +37,7 @@ pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResul
 /// before the entry goes: one of the two names them at any time.
 pub(crate) fn autostash_take(keep: impl FnOnce(&Oid) -> CliResult<()>) -> CliResult<()> {
     let repo = open_repo()?;
-    let sel = entry_index(&[])?;
+    let sel = entry_index(&repo, &[])?;
     keep(&entry(&repo, &sel)?)?;
     stash_drop(&repo, &sel, true)
 }
@@ -51,7 +51,7 @@ pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> CliResult<()> {
 pub(crate) fn autostash_pop() -> CliResult<()> {
     let popped = stash_apply(&[], true, false, false).and_then(|()| {
         let repo = open_repo()?;
-        Ok(stash_drop(&repo, &entry_index(&[])?, true)?)
+        Ok(stash_drop(&repo, &entry_index(&repo, &[])?, true)?)
     });
     match popped {
         Ok(()) => eprintln!("Applied autostash."),
