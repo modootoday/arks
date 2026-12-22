@@ -75,6 +75,7 @@ mod merge_reset;
 pub mod merge_strategies;
 pub mod merge_subtree;
 pub mod merge_tree;
+mod merge_unfinished;
 pub mod midx;
 pub mod notes;
 pub mod opt_parse;
