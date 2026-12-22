@@ -4,9 +4,12 @@
 //! Cite: `.spec/sot/github-app-integration.sot.md`.
 //! Zero subprocesses (`openssl`, `git`, `gh` are never invoked).
 
-use crate::http_min::{HttpResponse, http_exchange_full};
+pub(crate) mod cli;
+mod http;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use http::{HttpResponse, http_exchange_full};
 use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde::{Deserialize, Serialize};
