@@ -229,8 +229,10 @@ impl Ctx {
         } else {
             self.api("POST", "/graphql", Some(&payload))?
         };
-        if let Some(errs) = resp.get("errors").and_then(Value::as_array)
-            && !errs.is_empty()
+        if let Some(errs) = resp
+            .get("errors")
+            .and_then(Value::as_array)
+            .filter(|e| !e.is_empty())
         {
             let msgs: Vec<&str> = errs
                 .iter()
