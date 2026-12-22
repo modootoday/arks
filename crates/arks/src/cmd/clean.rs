@@ -1,14 +1,17 @@
-//! What `clean` deletes: the choice of paths, their removal, and the lines
-//! printed for both.
+//! What `clean` deletes: the decision about each path, the removal, and the
+//! lines printed for both.
 //!
-//! [`Selection`] is the only place that decides whether a path may go. A
-//! directory is deleted as a whole only when nothing below it has to stay;
-//! otherwise the paths in it are selected one by one. A nested repository or
-//! a linked worktree keeps its files unless `-f` is given twice.
+//! [`Selection`] decides file by file and nested repository by nested
+//! repository; [`Remover`] deletes exactly those and then the directories
+//! that are empty. A directory in the list never stands for what is in it, so
+//! a path that was not decided on stays, and its directory with it. The one
+//! deletion of a whole tree is that of a nested repository, which takes `-ff`
+//! and a pathspec that covers its root.
 //! Primary: git-clean(1), <https://git-scm.com/docs/git-clean>.
 
 use crate::cmd::diffcore::emit::quote_path;
 use crate::cmd::ignore::Ignore;
+use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
 use std::collections::HashSet;
 use std::fs;
@@ -31,17 +34,116 @@ pub(crate) struct Selection<'a> {
     pub(crate) specs: Vec<String>,
 }
 
-/// The kinds of untracked paths found below a directory.
-#[derive(Clone, Copy, Debug, Default)]
+/// A path that was decided on.
+pub(crate) struct Entry {
+    path: PathBuf,
+    kind: Kind,
+    /// `false` when the path goes only together with the directory it is in.
+    alone: bool,
+}
+
+enum Kind {
+    /// Anything that is not a directory.
+    File,
+    /// Deleted when it is empty after its entries are gone.
+    Directory {
+        entries: Vec<Entry>,
+        /// Something in it is not among the entries, so it stays.
+        kept: bool,
+    },
+    /// A nested repository that is deleted with all that is in it.
+    Repository,
+    /// A nested repository that stays, which is reported.
+    Skipped,
+}
+
+impl Entry {
+    fn new(path: PathBuf, kind: Kind) -> Self {
+        Self {
+            path,
+            kind,
+            alone: true,
+        }
+    }
+
+    fn with_directory(path: PathBuf, kind: Kind) -> Self {
+        Self {
+            path,
+            kind,
+            alone: false,
+        }
+    }
+
+    /// The entries that go although the directory they are in stays.
+    fn on_their_own(entries: Vec<Self>, out: &mut Vec<Self>) {
+        for entry in entries {
+            if entry.alone {
+                out.push(entry);
+            } else if let Kind::Directory { entries, .. } = entry.kind {
+                Self::on_their_own(entries, out);
+            }
+        }
+    }
+
+    /// Refuse an entry whose metadata cannot be read.
+    pub(crate) fn examine(&self, work: &Path) -> CliResult<()> {
+        fs::symlink_metadata(&self.path).map(|_| ()).map_err(|e| {
+            CliError::fatal(format!(
+                "Cannot lstat '{}': {}",
+                self.name(work),
+                reason(&e)
+            ))
+        })
+    }
+
+    /// The path relative to `work`, with a `/` after a directory.
+    pub(crate) fn name(&self, work: &Path) -> String {
+        let rel = self.path.strip_prefix(work).unwrap_or(&self.path);
+        let mut name = rel.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            name = name.replace('\\', "/");
+        }
+        if !matches!(self.kind, Kind::File) {
+            name.push('/');
+        }
+        name
+    }
+}
+
+/// What is below a directory.
+#[derive(Default)]
 struct Found {
+    /// There are ignored paths.
     ignored: bool,
+    /// There are untracked paths that are not ignored.
     plain: bool,
+    entries: Vec<Entry>,
+    /// There are paths that are not among the entries.
+    undecided: bool,
 }
 
 impl Found {
-    fn add(&mut self, other: Found) {
+    fn kind(ignored: bool) -> Self {
+        Self {
+            ignored,
+            plain: !ignored,
+            ..Self::default()
+        }
+    }
+
+    fn entry(self, entry: Entry) -> Self {
+        Self {
+            entries: vec![entry],
+            ..self
+        }
+    }
+
+    /// Take over what was found for one path of the directory.
+    fn add(&mut self, other: Self) {
         self.ignored |= other.ignored;
         self.plain |= other.plain;
+        self.undecided |= other.entries.is_empty();
+        self.entries.extend(other.entries);
     }
 }
 
@@ -78,16 +180,15 @@ impl<'a> Tracked<'a> {
 }
 
 impl Selection<'_> {
-    /// The paths to delete, relative to the work tree and sorted; those of
-    /// directories end with `/`.
-    pub(crate) fn paths(&mut self, entries: &[IndexEntry]) -> Vec<String> {
-        let tracked = Tracked::new(entries);
-        let mut out = Vec::new();
-        self.visit(&tracked, "", false, &mut out);
-        // A directory in the place of a tracked file belongs to that change.
-        out.retain(|p| !tracked.paths.contains(p.trim_end_matches('/')));
-        out.sort();
-        out
+    /// The paths to delete, sorted by name.
+    pub(crate) fn entries(&mut self, index: &[IndexEntry]) -> Vec<Entry> {
+        let tracked = Tracked::new(index);
+        let work = self.work;
+        let found = self.visit(&tracked, work, "", false);
+        let mut entries = Vec::new();
+        Entry::on_their_own(found.entries, &mut entries);
+        entries.sort_by_cached_key(|e| e.name(work));
+        entries
     }
 
     /// Whether a pathspec names `rel` or a directory above it.
@@ -98,45 +199,55 @@ impl Selection<'_> {
         })
     }
 
-    /// Select below the directory `dir`; `ignored` when a rule excludes `dir`.
-    fn visit(
-        &mut self,
-        tracked: &Tracked<'_>,
-        dir: &str,
-        ignored: bool,
-        out: &mut Vec<String>,
-    ) -> Found {
+    /// Whether a pathspec points into the directory `rel`. The directory
+    /// itself then stays, even when `dir` names it too; only `dir/` counts for
+    /// more.
+    fn leads_into(&self, rel: &str) -> bool {
+        self.specs
+            .iter()
+            .any(|s| is_below(s.trim_end_matches('/'), rel))
+            && !self.specs.contains(&format!("{rel}/"))
+    }
+
+    /// Decide about the paths in the directory `rel`; `ignored` when a rule
+    /// excludes the directory.
+    fn visit(&mut self, tracked: &Tracked<'_>, path: &Path, rel: &str, ignored: bool) -> Found {
         let mut found = Found::default();
-        let entries = match fs::read_dir(self.work.join(dir)) {
+        let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
             Err(e) => {
-                eprintln!("warning: could not open directory '{dir}/': {}", reason(&e));
+                eprintln!("warning: could not open directory '{rel}/': {}", reason(&e));
                 return found;
             }
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Ok(kind) = entry.file_type() else {
+        for entry in entries {
+            let Ok((name, kind)) = entry.and_then(|e| Ok((e.file_name(), e.file_type()?))) else {
+                found.undecided = true;
                 continue;
             };
             if name == ".git" {
                 continue;
             }
+            let path = path.join(&name);
             let name = name.to_string_lossy();
-            let rel = if dir.is_empty() {
+            let rel = if rel.is_empty() {
                 name.into_owned()
             } else {
-                format!("{dir}/{name}")
+                format!("{rel}/{name}")
             };
             let ignored = ignored || self.rules.is_ignored(&rel, kind.is_dir());
-            if kind.is_dir() {
-                found.add(self.visit_directory(tracked, rel, ignored, out));
-            } else if (kind.is_file() || kind.is_symlink())
-                && !tracked.paths.contains(rel.as_str())
-                && self.selects(&rel, false)
-            {
-                found.add(self.select(rel, ignored, out));
-            }
+            found.add(if kind.is_dir() {
+                self.visit_directory(tracked, path, &rel, ignored)
+            } else if tracked.paths.contains(rel.as_str()) || !self.selects(&rel, false) {
+                Found::default()
+            } else if !kind.is_file() && !kind.is_symlink() {
+                // Git does not list a socket or a pipe by itself.
+                Found::default().entry(Entry::with_directory(path, Kind::File))
+            } else if ignored == self.only_ignored {
+                Found::kind(ignored).entry(Entry::new(path, Kind::File))
+            } else {
+                Found::kind(ignored)
+            });
         }
         found
     }
@@ -144,65 +255,114 @@ impl Selection<'_> {
     fn visit_directory(
         &mut self,
         tracked: &Tracked<'_>,
-        rel: String,
+        path: PathBuf,
+        rel: &str,
         ignored: bool,
-        out: &mut Vec<String>,
     ) -> Found {
-        if tracked.submodules.contains(rel.as_str()) {
+        if tracked.submodules.contains(rel) {
             return Found::default();
         }
-        if tracked.directories.contains(rel.as_str()) {
-            return self.visit(tracked, &rel, ignored, out);
+        if tracked.directories.contains(rel) {
+            return self.visit(tracked, &path, rel, ignored);
         }
-        // A directory with a pathspec below it is not deleted itself, even when
-        // `dir` names it too; only `dir/` counts for more.
-        let named = format!("{rel}/");
-        let leads = !self.specs.contains(&named)
-            && self
-                .specs
-                .iter()
-                .any(|s| is_below(s.trim_end_matches('/'), &rel));
-        if !leads && !self.selects(&rel, true) {
+        let selected = self.selects(rel, true);
+        let leads = self.leads_into(rel);
+        if !leads && !selected {
             return Found::default();
         }
-        let nested = holds_repository(&self.work.join(&rel));
-        if nested && (!self.nested_repositories || leads) {
-            return Found::default();
+        if holds_repository(&path) {
+            return self.nested_repository(path, ignored, selected, leads);
         }
-        if leads {
-            return self.visit(tracked, &rel, ignored, out);
+        if ignored && !self.only_ignored {
+            return Found::kind(true);
         }
-        // The answer is known without a look inside.
-        if nested || ignored || !(self.directories || self.only_ignored) {
-            return self.select(format!("{rel}/"), ignored, out);
+        if !leads && !self.directories && (ignored || !self.only_ignored) {
+            return Found::kind(ignored);
         }
-        let first = out.len();
-        let below = self.visit(tracked, &rel, ignored, out);
-        let whole = if self.only_ignored {
-            below.ignored && !below.plain
-        } else {
-            !below.ignored
-        };
-        if whole {
-            out.truncate(first);
-            return self.select(format!("{rel}/"), self.only_ignored, out);
-        }
+        let below = self.visit(tracked, &path, rel, ignored);
+        // With `-X`, Git deletes an ignored directory as a whole even when the
+        // pathspec names only something in it. Here the rest of it stays; this
+        // difference is deliberate.
+        let whole = !leads
+            && if self.only_ignored {
+                ignored || (below.ignored && !below.plain)
+            } else {
+                !below.ignored
+            };
         // An empty directory is an untracked path itself.
-        Found {
-            plain: below.plain || !below.ignored,
-            ..below
+        let found = Found {
+            ignored: ignored || below.ignored,
+            plain: !ignored && (below.plain || !below.ignored),
+            ..Found::default()
+        };
+        // A directory in the place of a tracked file belongs to that change.
+        if whole && (!self.directories || tracked.paths.contains(rel)) {
+            return found;
+        }
+        let Found {
+            mut entries,
+            undecided: kept,
+            ..
+        } = below;
+        // Not a repository, or the directory would not have come this far.
+        let dot_git = path.join(".git");
+        if fs::symlink_metadata(&dot_git).is_ok() {
+            let kind = self.everything(&dot_git);
+            entries.push(Entry::with_directory(dot_git, kind));
+        }
+        found.entry(Entry {
+            path,
+            kind: Kind::Directory { entries, kept },
+            alone: whole,
+        })
+    }
+
+    fn nested_repository(
+        &self,
+        path: PathBuf,
+        ignored: bool,
+        selected: bool,
+        leads: bool,
+    ) -> Found {
+        if !self.nested_repositories {
+            Found::default().entry(Entry::with_directory(path, Kind::Skipped))
+        } else if ignored != self.only_ignored {
+            Found::kind(ignored)
+        } else if leads && selected {
+            Found::default().entry(Entry::with_directory(path, Kind::Repository))
+        } else if leads {
+            Found::default()
+        } else if self.directories {
+            Found::kind(ignored).entry(Entry::new(path, Kind::Repository))
+        } else {
+            Found::kind(ignored)
         }
     }
 
-    /// Record an untracked path when the options ask for its kind.
-    fn select(&self, path: String, ignored: bool, out: &mut Vec<String>) -> Found {
-        if ignored == self.only_ignored && (self.directories || !path.ends_with('/')) {
-            out.push(path);
+    /// All that is in a `.git` that is no repository.
+    fn everything(&self, path: &Path) -> Kind {
+        if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+            return Kind::File;
         }
-        Found {
-            ignored,
-            plain: !ignored,
+        if holds_repository(path) {
+            return if self.nested_repositories {
+                Kind::Repository
+            } else {
+                Kind::Skipped
+            };
         }
+        let mut entries = Vec::new();
+        let mut kept = false;
+        for entry in fs::read_dir(path).into_iter().flatten() {
+            if let Ok(entry) = entry {
+                let path = entry.path();
+                let kind = self.everything(&path);
+                entries.push(Entry::with_directory(path, kind));
+            } else {
+                kept = true;
+            }
+        }
+        Kind::Directory { entries, kept }
     }
 }
 
@@ -217,6 +377,24 @@ fn reason(e: &io::Error) -> String {
     text.split(" (os error").next().unwrap_or(&text).to_string()
 }
 
+/// An `-e` pattern as a line of an ignore file: there a leading `#` and
+/// trailing blanks need a backslash, on the command line they count as given.
+pub(crate) fn exclude_line(pattern: &str) -> String {
+    let start = pattern.trim_end_matches(' ');
+    let mut blanks = pattern.len() - start.len();
+    let mut line = String::new();
+    if pattern.starts_with('#') {
+        line.push('\\');
+    }
+    line.push_str(start);
+    if blanks > 0 && start.ends_with('\\') {
+        line.push(' ');
+        blanks -= 1;
+    }
+    line.push_str(&"\\ ".repeat(blanks));
+    line
+}
+
 /// Whether `dir` is the work tree of a repository of its own: it holds a
 /// `.git` directory, or a `.git` file naming one (linked worktree, submodule
 /// checkout). An empty or broken `.git` does not count.
@@ -225,19 +403,32 @@ fn holds_repository(dir: &Path) -> bool {
     let Ok(meta) = fs::metadata(&dot_git) else {
         return false;
     };
-    if meta.is_file() && fs::File::open(&dot_git).is_err() {
-        // What the file names is unknown, so the directory is kept.
-        return true;
-    }
-    (meta.is_dir() || meta.is_file()) && arks_repo::discover(&dot_git).is_ok()
+    let git_dir = if meta.is_dir() {
+        dot_git.clone()
+    } else if meta.is_file() {
+        let Ok(text) = fs::read(&dot_git) else {
+            // What the file names is unknown, so the directory is kept.
+            return true;
+        };
+        match arks_repo::parse_gitdir_file(&String::from_utf8_lossy(&text), dir) {
+            Ok(git_dir) => git_dir,
+            Err(_) => return false,
+        }
+    } else {
+        return false;
+    };
+    // `HEAD` may be a symbolic link to a branch (`core.preferSymlinkRefs`)
+    // that exists only in `packed-refs`.
+    let linked_head = fs::symlink_metadata(git_dir.join("HEAD"))
+        .is_ok_and(|meta| meta.is_symlink())
+        && git_dir.join("objects").is_dir();
+    linked_head || arks_repo::discover(&dot_git).is_ok()
 }
 
-/// Deletes the paths `clean` has selected, or names them with `-n`.
+/// Deletes the entries `clean` has selected, or names them with `-n`.
 pub(crate) struct Remover {
     pub(crate) dry_run: bool,
     pub(crate) quiet: bool,
-    /// `-ff`: nested repositories are deleted too.
-    pub(crate) nested_repositories: bool,
     /// The directory the command runs in, which is never deleted.
     pub(crate) current_dir: PathBuf,
     /// A path could not be deleted; `clean` then exits 1.
@@ -245,71 +436,50 @@ pub(crate) struct Remover {
 }
 
 impl Remover {
-    /// Delete `path`, printed as `shown`.
-    pub(crate) fn remove(&mut self, path: &Path, shown: &str) {
-        let Ok(meta) = fs::symlink_metadata(path) else {
-            return;
-        };
-        let gone = if meta.is_dir() {
-            self.remove_dir(path, shown)
-        } else {
-            self.attempt(shown, || fs::remove_file(path))
-        };
-        if gone {
+    /// Delete `entry`, printed as `shown`.
+    pub(crate) fn remove(&mut self, entry: &Entry, shown: &str) {
+        if fs::symlink_metadata(&entry.path).is_ok() && self.delete(entry, shown) {
             self.report(shown);
         }
     }
 
-    /// Delete a directory and what is below it. `false` when something in it
-    /// stays; the parts that did go are then reported one by one.
-    fn remove_dir(&mut self, dir: &Path, shown: &str) -> bool {
-        if !self.nested_repositories && holds_repository(dir) {
-            if !self.quiet {
-                let verb = if self.dry_run {
-                    "Would skip"
-                } else {
-                    "Skipping"
-                };
-                println!("{verb} repository {}", quote_path(shown));
-            }
-            return false;
+    /// `false` when the entry, or something in it, stays.
+    fn delete(&mut self, entry: &Entry, shown: &str) -> bool {
+        let path = &entry.path;
+        match &entry.kind {
+            Kind::File => self.attempt(shown, || fs::remove_file(path)),
+            Kind::Skipped => self.skip(shown),
+            Kind::Repository if self.current_dir.starts_with(path) => self.refuse(),
+            Kind::Repository => self.attempt(shown, || fs::remove_dir_all(path)),
+            Kind::Directory { entries, kept } => self.delete_directory(path, entries, *kept, shown),
         }
-        let Ok(names) = fs::read_dir(dir).and_then(|entries| {
-            entries
-                .map(|e| e.map(|e| e.file_name()))
-                .collect::<io::Result<Vec<_>>>()
-        }) else {
-            // An empty directory goes even when it cannot be read.
-            return self.attempt(shown, || fs::remove_dir(dir));
-        };
-        let mut all_gone = true;
+    }
+
+    /// Delete the entries of a directory, then the directory if it is empty.
+    /// Entries that go while the directory stays are reported one by one.
+    fn delete_directory(&mut self, dir: &Path, entries: &[Entry], kept: bool, shown: &str) -> bool {
+        let dot_git = dir.join(".git");
+        let unnamed =
+            fs::symlink_metadata(&dot_git).is_ok() && !entries.iter().any(|e| e.path == dot_git);
+        if unnamed || holds_repository(dir) {
+            // It became a repository after the decision.
+            return self.skip(shown);
+        }
         let mut removed = Vec::new();
-        for name in names {
-            let path = dir.join(&name);
+        for entry in entries {
+            let name = entry.path.file_name().unwrap_or_default();
             let child = format!("{}/{}", shown.trim_end_matches('/'), name.to_string_lossy());
-            let gone = match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_dir() => self.remove_dir(&path, &child),
-                Ok(_) => self.attempt(&child, || fs::remove_file(&path)),
-                Err(e) => self.warn(&child, &e),
-            };
-            if gone {
+            if self.delete(entry, &child) {
                 removed.push(child);
-            } else {
-                all_gone = false;
             }
         }
-        if all_gone && dir == self.current_dir {
-            println!(
-                "{} to remove current working directory",
-                if self.dry_run {
-                    "Would refuse"
-                } else {
-                    "Refusing"
-                }
-            );
-            all_gone = false;
-        }
-        let gone = all_gone && self.attempt(shown, || fs::remove_dir(dir));
+        let gone = !kept
+            && removed.len() == entries.len()
+            && if dir == self.current_dir {
+                self.refuse()
+            } else {
+                self.attempt(shown, || fs::remove_dir(dir))
+            };
         if !gone {
             for path in &removed {
                 self.report(path);
@@ -323,30 +493,107 @@ impl Remover {
         if self.dry_run {
             return true;
         }
-        match delete() {
-            Ok(()) => true,
-            Err(e) => self.warn(shown, &e),
+        let result = delete();
+        if let Err(e) = &result {
+            self.failed = true;
+            eprintln!(
+                "warning: failed to remove {}: {}",
+                quote_path(shown),
+                reason(e)
+            );
         }
+        result.is_ok()
     }
 
-    fn warn(&mut self, shown: &str, e: &io::Error) -> bool {
-        self.failed = true;
-        eprintln!(
-            "warning: failed to remove {}: {}",
-            quote_path(shown),
-            reason(e)
-        );
+    fn skip(&self, shown: &str) -> bool {
+        self.print("Would skip repository", "Skipping repository", shown);
         false
     }
 
     fn report(&self, shown: &str) {
+        self.print("Would remove", "Removing", shown);
+    }
+
+    fn print(&self, would: &str, does: &str, shown: &str) {
         if !self.quiet {
-            let verb = if self.dry_run {
-                "Would remove"
-            } else {
-                "Removing"
-            };
+            let verb = if self.dry_run { would } else { does };
             println!("{verb} {}", quote_path(shown));
         }
+    }
+
+    fn refuse(&self) -> bool {
+        let verb = if self.dry_run {
+            "Would refuse"
+        } else {
+            "Refusing"
+        };
+        println!("{verb} to remove current working directory");
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, rel: &str) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x").unwrap();
+    }
+
+    fn selected(work: &Path) -> Vec<Entry> {
+        Selection {
+            work,
+            rules: Ignore::explicit(work),
+            only_ignored: false,
+            directories: true,
+            nested_repositories: true,
+            specs: vec![String::new()],
+        }
+        .entries(&[])
+    }
+
+    fn remove(entries: &[Entry], work: &Path) -> bool {
+        let mut remover = Remover {
+            dry_run: false,
+            quiet: true,
+            current_dir: work.to_path_buf(),
+            failed: false,
+        };
+        for entry in entries {
+            remover.remove(entry, &entry.name(work));
+        }
+        remover.failed
+    }
+
+    #[test]
+    fn a_path_that_was_not_decided_on_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        write(work, "new/a");
+        write(work, "new/sub/b");
+        write(work, "other/c");
+        let entries = selected(work);
+        write(work, "new/sub/late");
+        assert!(remove(&entries, work));
+        assert!(work.join("new/sub/late").exists());
+        assert!(!work.join("new/sub/b").exists());
+        assert!(!work.join("new/a").exists());
+        assert!(!work.join("other").exists());
+    }
+
+    #[test]
+    fn a_repository_that_was_not_decided_on_stops_only_its_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        write(work, "new/a");
+        write(work, "new/sub/b");
+        let entries = selected(work);
+        write(work, "new/sub/.git/HEAD");
+        remove(&entries, work);
+        assert!(work.join("new/sub/b").exists());
+        assert!(work.join("new/sub/.git/HEAD").exists());
+        assert!(!work.join("new/a").exists());
     }
 }

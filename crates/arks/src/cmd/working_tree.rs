@@ -1017,7 +1017,7 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     // directories are left alone. clean.requireForce defaults to true.
     // Cite: https://git-scm.com/docs/git-clean
     // Ignore rules (gitignore(5)) apply unless `-x`; `-X` removes only ignored files.
-    use crate::cmd::clean::{Remover, Selection};
+    use crate::cmd::clean::{Remover, Selection, exclude_line};
     use crate::cmd::ignore::Ignore;
     use crate::cmd::opt_parse::{Mode, parse};
     let p = parse(
@@ -1031,7 +1031,11 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     let interactive = p.on("interactive");
     let dirs = p.on("-d");
     let quiet = p.on("quiet");
-    let excludes = p.values("exclude");
+    let excludes: Vec<String> = p
+        .values("exclude")
+        .iter()
+        .map(|e| exclude_line(e))
+        .collect();
     let only_ignored = p.on("-X");
     if p.on("-x") && only_ignored {
         return Err(CliError::fatal(
@@ -1040,6 +1044,12 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     }
     let mut paths = p.args();
     paths.extend(p.after_dashdash());
+    // As in Git, the result of an unset variable does not select everything.
+    if paths.iter().any(String::is_empty) {
+        return Err(CliError::fatal(
+            "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
+        ));
+    }
     // Read as a plain name, `:!keep` would not protect `keep`.
     if let Some(spec) = paths.iter().find(|s| s.len() > 1 && s.starts_with(':')) {
         return Err(CliError::fatal(format!(
@@ -1076,6 +1086,22 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
         .unwrap_or_default();
     let mut specs: Vec<String> = Vec::new();
     for p in &paths {
+        // As in Git, a path that leaves the work tree on its way is outside,
+        // even when it comes back in.
+        let mut depth = cwd_rel.split('/').filter(|c| !c.is_empty()).count();
+        for part in Path::new(p).components() {
+            match part {
+                std::path::Component::Normal(_) => depth += 1,
+                std::path::Component::ParentDir if depth > 0 => depth -= 1,
+                std::path::Component::ParentDir if !Path::new(p).is_absolute() => {
+                    return Err(CliError::fatal(format!(
+                        "{p}: '{p}' is outside repository at '{}'",
+                        canon(&work).display()
+                    )));
+                }
+                _ => {}
+            }
+        }
         let mut rel = crate::cmd::core::pathspec_rel(&work, p)?;
         // A trailing slash selects a directory, not a link to one; `.` and
         // `..` are read as if they had one.
@@ -1102,7 +1128,12 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
         nested_repositories: force > 1,
         specs,
     }
-    .paths(&index.entries);
+    .entries(&index.entries);
+    // As in Git, a path that cannot be examined ends the command before
+    // anything is deleted.
+    for entry in &selected {
+        entry.examine(&work)?;
+    }
     let display = |p: &str| -> String {
         if cwd_rel.is_empty() {
             return p.to_string();
@@ -1127,7 +1158,7 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     if interactive {
         // `clean -i`: list the candidates, then the command menu; answers come
         // from stdin and end of input quits.
-        let items: Vec<String> = selected.iter().map(|p| display(p)).collect();
+        let items: Vec<String> = selected.iter().map(|e| display(&e.name(&work))).collect();
         if items.is_empty() {
             return Ok(());
         }
@@ -1157,12 +1188,11 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     let mut remover = Remover {
         dry_run,
         quiet,
-        nested_repositories: force > 1,
         current_dir: work.join(&cwd_rel),
         failed: false,
     };
-    for p in selected {
-        remover.remove(&work.join(p.trim_end_matches('/')), &display(&p));
+    for entry in &selected {
+        remover.remove(entry, &display(&entry.name(&work)));
     }
     if remover.failed {
         return Err(CliError::silent(1));

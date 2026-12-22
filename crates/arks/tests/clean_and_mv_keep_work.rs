@@ -472,6 +472,143 @@ fn clean_keeps_a_directory_that_another_pathspec_points_into() {
     // Named with a slash, the directory itself is meant.
     let left = same_as_git(&setup, &["clean", "-ff", "new/", "new/empty"]);
     assert!(!has(&left, "new/"), "{left:?}");
+    let ignored = |r: &Path| {
+        repository(r, "new/sub.log");
+        write(r, "new/plain", "plain\n");
+        fs::create_dir_all(r.join("new/empty.log")).unwrap();
+    };
+    for args in [
+        &["clean", "-ff", "new/sub.log/inner", "new/"][..],
+        &["clean", "-ff", "new/empty.log/missing", "new/"],
+        &["clean", "-ff", "new/"],
+    ] {
+        let left = same_as_git(&ignored, args);
+        assert!(has(&left, "new/sub.log/inner"), "{args:?}: {left:?}");
+        assert!(left.contains("new/empty.log/"), "{args:?}: {left:?}");
+    }
     let left = same_as_git(&setup, &["clean", "-f", "sub/", "sub/missing"]);
     assert!(left.contains("sub/plain: theirs\n"), "{left:?}");
+}
+
+#[test]
+fn clean_refuses_an_empty_pathspec() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, "new/plain", "plain\n");
+        write(r, "top", "plain\n");
+    };
+    for args in [
+        &["clean", "-fd", ""][..],
+        &["clean", "-fd", "new", ""],
+        &["clean", "-nd", ""],
+    ] {
+        let left = same_as_git(&setup, args);
+        assert!(has(&left, "new/plain") && has(&left, "top"), "{args:?}");
+    }
+}
+
+#[test]
+fn clean_takes_exclude_patterns_literally() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, "new/#name", "plain\n");
+        write(r, "new/plain", "plain\n");
+    };
+    let left = same_as_git(&setup, &["clean", "-fd", "-e", "#name"]);
+    assert!(has(&left, "new/#name"), "{left:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_reads_trailing_blanks_of_exclude_patterns() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, "new/k", "without a blank\n");
+        write(r, "new/k ", "with a blank\n");
+    };
+    for args in [
+        &["clean", "-fd", "-e", "k "][..],
+        &["clean", "-fd", "-e", "k\\ "],
+        &["clean", "-fdX", "-e", "k "],
+    ] {
+        same_as_git(&setup, args);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_skips_a_repository_whose_head_is_a_symbolic_link() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        repository(r, "new/sub");
+        let sub = r.join("new/sub");
+        git(&sub, &["pack-refs", "--all"]);
+        fs::remove_file(sub.join(".git/HEAD")).unwrap();
+        std::os::unix::fs::symlink("refs/heads/main", sub.join(".git/HEAD")).unwrap();
+    };
+    let left = same_as_git(&setup, &["clean", "-fd"]);
+    assert!(has(&left, "new/sub/inner"), "{left:?}");
+}
+
+#[test]
+fn clean_refuses_a_path_that_leaves_the_repository_and_comes_back() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, "new/plain", "plain\n");
+        write(r, "d/plain", "plain\n");
+    };
+    for (sub, args) in [
+        ("", &["clean", "-fd", "../r"][..]),
+        ("", &["clean", "-fd", "new", "../r/d"]),
+        ("d", &["clean", "-fd", "../../r"]),
+    ] {
+        // The message holds the path of the temporary directory.
+        let expected = after("git", &setup, sub, args);
+        let got = after(env!("CARGO_BIN_EXE_arks"), &setup, sub, args);
+        assert_eq!(expected.code, Some(128), "{args:?}: {expected:?}");
+        assert_eq!((got.code, &got.files), (expected.code, &expected.files));
+    }
+    let left = same_as_git_in("d", &setup, &["clean", "-fd", "../new/../new"]);
+    assert!(!has(&left, "new/") && has(&left, "d/plain"), "{left:?}");
+}
+
+/// What cannot be deleted is named, and the exit code tells it.
+#[cfg(unix)]
+#[test]
+fn clean_reports_what_it_could_not_delete() {
+    use std::os::unix::fs::PermissionsExt;
+    if !git_available() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-q", "-b", "main", "."]);
+    write(root, "new/locked/plain", "plain\n");
+    write(root, "new/plain", "plain\n");
+    let mode = |m| fs::set_permissions(root.join("new/locked"), fs::Permissions::from_mode(m));
+    mode(0o555).unwrap();
+    if fs::write(root.join("new/locked/probe"), "x").is_ok() {
+        // Running as root: modes do not stop a deletion.
+        return;
+    }
+    let out = run(env!("CARGO_BIN_EXE_arks"), root, &["clean", "-fd"]);
+    mode(0o755).unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("failed to remove new/locked/plain: Permission denied"),
+        "{err}"
+    );
+    assert!(root.join("new/locked/plain").exists());
+    assert!(!root.join("new/plain").exists());
 }
