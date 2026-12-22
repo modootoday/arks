@@ -733,7 +733,13 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
             )?;
         } else {
             let mut all = Vec::new();
-            crate::cmd::shared::collect_untracked_with(&work, &work, &indexed, &mut all, None)?;
+            crate::cmd::shared::collect_untracked_with(
+                &work,
+                &work,
+                &index.entries,
+                &mut all,
+                None,
+            )?;
             for p in all {
                 let excluded = ignore.as_mut().is_some_and(|ig| {
                     ig.matching_with_parents(&p, false)
@@ -761,7 +767,11 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
                 if abs.is_dir() && !abs.is_symlink() {
                     let mut under = Vec::new();
                     crate::cmd::shared::collect_untracked_with(
-                        &work, &abs, &indexed, &mut under, None,
+                        &work,
+                        &abs,
+                        &index.entries,
+                        &mut under,
+                        None,
                     )?;
                     killed.extend(under);
                 }
