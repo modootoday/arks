@@ -59,7 +59,7 @@ duplicate	crates/arks/src/cmd/core/add.rs	10
 duplicate	crates/arks/src/cmd/core/mod.rs	70
 duplicate	crates/arks/src/cmd/date_spec.rs	30
 duplicate	crates/arks/src/cmd/diffcore/emit.rs	70
-duplicate	crates/arks/src/cmd/diffcore/xdiff.rs	100
+duplicate	crates/arks/src/cmd/diffcore/xdiff.rs	90
 duplicate	crates/arks/src/cmd/format_patch/mod.rs	20
 duplicate	crates/arks/src/cmd/ignore.rs	100
 duplicate	crates/arks/src/cmd/internal_helpers.rs	10
@@ -76,7 +76,7 @@ duplicate	crates/arks/src/cmd/notes.rs	50
 duplicate	crates/arks/src/cmd/onboarding.rs	30
 duplicate	crates/arks/src/cmd/pack_objects/mod.rs	40
 duplicate	crates/arks/src/cmd/pick.rs	50
-duplicate	crates/arks/src/cmd/plumbing_ext/diag_merge.rs	30
+duplicate	crates/arks/src/cmd/plumbing_ext/diag_merge.rs	20
 duplicate	crates/arks/src/cmd/porcelain_opts.rs	60
 duplicate	crates/arks/src/cmd/pull.rs	40
 duplicate	crates/arks/src/cmd/range_diff/mod.rs	20
@@ -125,7 +125,6 @@ file	crates/arks/src/cmd/fast_export.rs	1150
 file	crates/arks/src/cmd/for_each_ref.rs	1700
 file	crates/arks/src/cmd/grep.rs	1850
 file	crates/arks/src/cmd/index_plumbing.rs	1650
-file	crates/arks/src/cmd/merge_engine.rs	1050
 file	crates/arks/src/cmd/pick.rs	1100
 file	crates/arks/src/cmd/plumbing.rs	1050
 file	crates/arks/src/cmd/rebase.rs	1750
