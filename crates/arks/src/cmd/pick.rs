@@ -605,6 +605,8 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         .keys()
         .chain(theirs_map.keys())
         .filter(|k| base_map.get(*k) != theirs_map.get(*k))
+        // Where HEAD has the same version already, the file is not written.
+        .filter(|k| !theirs_map.contains_key(*k) || head_map.get(*k) != theirs_map.get(*k))
         .collect();
     touched.sort();
     touched.dedup();
