@@ -35,7 +35,7 @@ Two costs follow. A change to a behaviour that has several implementations has t
 1. **One owner.** Each responsibility has one owning module, placed by the rings of [[sot:root/crate-architecture]]. Callers say what they want done; how it is done, and under which rules, is decided in the owner only. When an owner is introduced, the copies it replaces are deleted in the same series, not wrapped.
 2. **Shared core is symmetric.** Code that both 1.x and 2.x contain has the same file path, module boundary and function names on both lines, and the same content where possible.
 3. **2.x features stay apart.** Code for a feature that only 2.x has lives in its own modules, not inside shared files. The feature freeze of `v1.0` stays: symmetry is about structure and adds no feature to 1.x.
-4. **Changes to shared code come in pairs.** The 2.x change lands first, then the `v1.0` change as its own pull request. If one line does not need the change, the pull request says why.
+4. **Changes to shared code come in pairs.** The 2.x change lands first, then the `v1.0` change as its own pull request. If one line does not need the change, the pull request says why. Fixes needed on both lines may land together or in either order; the pair is still recorded.
 5. **Limits on 1.x.** Stability of 1.x comes before symmetry.
    - An alignment that would change the behaviour of 1.x is not made; the file stays on the list of differences with that reason.
    - The 1.x library crates are published, and none of them is documented as internal. An item that can be reached through the public API of a published 1.x crate keeps its path and signature. Alignment inside a crate is free; moving or renaming such an item goes on the list with that reason.

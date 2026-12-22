@@ -91,7 +91,7 @@ Applies to `v1.0` and `v2.0` until the end of life of 1.x. `main` follows `v2.0`
 
 - **Y1.** Code that both lines contain has the same file path, module boundary and function names on both, and the same content where possible.
 - **Y2.** Code for a feature that only 2.x has lives in its own modules, not inside shared files. `v1.0` stays feature-frozen: it receives structure, not features.
-- **Y3.** A change to shared code comes as a pair of pull requests, 2.x first. If one line does not need it, the pull request says why.
+- **Y3.** A change to shared code comes as a pair of pull requests, 2.x first. If one line does not need it, the pull request says why. Fixes needed on both lines may land together or in either order; the pair is still recorded.
 - **Y4.** Behaviour of 1.x comes before symmetry. An item that can be reached through the public API of a published 1.x crate keeps its path and signature.
 - **Y5.** A shared file that differs is recorded with one reason: 2.x feature, behaviour of 1.x, public API of 1.x, or a pending pair.
 
