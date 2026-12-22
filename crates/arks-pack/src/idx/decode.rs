@@ -56,7 +56,7 @@ impl PackIndex {
             return Err(PackError::Truncated);
         }
         let large_bytes = pack_sum_at - large_at;
-        if large_bytes % 8 != 0 {
+        if !large_bytes.is_multiple_of(8) {
             return Err(PackError::CorruptIdx);
         }
         let large_count = large_bytes / 8;

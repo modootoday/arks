@@ -72,10 +72,11 @@ fn lfs_json(status: u16, value: &serde_json::Value) -> HttpResponse {
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     for part in query.split('&') {
-        if let Some((k, v)) = part.split_once('=') {
-            if k == key && !v.is_empty() {
-                return Some(v);
-            }
+        if let Some((k, v)) = part.split_once('=')
+            && k == key
+            && !v.is_empty()
+        {
+            return Some(v);
         }
     }
     None

@@ -139,12 +139,12 @@ impl Ctx {
                 continue;
             };
             for p in &c.parents {
-                if seen.insert(*p) {
-                    if let Some(pc) = self.commit(p) {
-                        seq += 1;
-                        heap.push((pc.committer.timestamp, u64::MAX - seq));
-                        queued.insert(u64::MAX - seq, (*p, pc));
-                    }
+                if seen.insert(*p)
+                    && let Some(pc) = self.commit(p)
+                {
+                    seq += 1;
+                    heap.push((pc.committer.timestamp, u64::MAX - seq));
+                    queued.insert(u64::MAX - seq, (*p, pc));
                 }
             }
             if n >= skip {

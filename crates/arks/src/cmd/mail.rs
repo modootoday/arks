@@ -25,13 +25,13 @@ pub fn cmd_mailinfo(args: &[String]) -> CliResult<()> {
         crate::cmd::porcelain_opts::MAILINFO,
         Mode::default(),
     )?;
-    if let Some(q) = p.value("quoted-cr") {
-        if !matches!(q.as_str(), "nowarn" | "warn" | "strip") {
-            return Err(CliError::Exit(
-                129,
-                format!("error: bad action '{q}' for '--quoted-cr'"),
-            ));
-        }
+    if let Some(q) = p.value("quoted-cr")
+        && !matches!(q.as_str(), "nowarn" | "warn" | "strip")
+    {
+        return Err(CliError::Exit(
+            129,
+            format!("error: bad action '{q}' for '--quoted-cr'"),
+        ));
     }
     let pos = p.args();
     let [msg_out, patch_out] = pos.as_slice() else {
@@ -135,10 +135,8 @@ pub(crate) fn mail_info(raw: &str, keep: bool, keep_brackets: bool, scissors: bo
             msg_lines.push(t);
         }
     }
-    if scissors {
-        if let Some(i) = msg_lines.iter().rposition(|l| is_scissors(l)) {
-            msg_lines.drain(..=i);
-        }
+    if scissors && let Some(i) = msg_lines.iter().rposition(|l| is_scissors(l)) {
+        msg_lines.drain(..=i);
     }
     while msg_lines.first().is_some_and(|l| l.trim().is_empty()) {
         msg_lines.remove(0);
@@ -169,13 +167,13 @@ fn is_scissors(line: &str) -> bool {
 }
 
 fn split_from(from: &str) -> (String, String) {
-    if let Some(start) = from.find('<') {
-        if let Some(end) = from[start..].find('>') {
-            let email = from[start + 1..start + end].trim().to_string();
-            let name = from[..start].trim().trim_matches('"').to_string();
-            let name = if name.is_empty() { email.clone() } else { name };
-            return (name, email);
-        }
+    if let Some(start) = from.find('<')
+        && let Some(end) = from[start..].find('>')
+    {
+        let email = from[start + 1..start + end].trim().to_string();
+        let name = from[..start].trim().trim_matches('"').to_string();
+        let name = if name.is_empty() { email.clone() } else { name };
+        return (name, email);
     }
     (from.trim().to_string(), from.trim().to_string())
 }
@@ -191,16 +189,16 @@ fn clean_subject(s: &str, keep: bool, keep_brackets: bool) -> String {
         if t.len() >= 3 && t[..3].eq_ignore_ascii_case("re:") {
             t = t[3..].trim_start();
         }
-        if let Some(rest) = t.strip_prefix('[') {
-            if let Some((tag, after)) = rest.split_once(']') {
-                if !keep_brackets || tag.contains("PATCH") {
-                    t = after.trim_start();
-                } else if keep_brackets {
-                    // Keep this bracket; strip PATCH brackets after it.
-                    let kept = format!("[{tag}] ");
-                    let tail = clean_subject(after, false, true);
-                    return format!("{kept}{tail}").trim().to_string();
-                }
+        if let Some(rest) = t.strip_prefix('[')
+            && let Some((tag, after)) = rest.split_once(']')
+        {
+            if !keep_brackets || tag.contains("PATCH") {
+                t = after.trim_start();
+            } else if keep_brackets {
+                // Keep this bracket; strip PATCH brackets after it.
+                let kept = format!("[{tag}] ");
+                let tail = clean_subject(after, false, true);
+                return format!("{kept}{tail}").trim().to_string();
             }
         }
         if t == before {
@@ -279,13 +277,12 @@ pub fn cmd_mailsplit(args: &[String]) -> CliResult<()> {
         let Some(cur) = messages.last_mut() else {
             continue;
         };
-        if mboxrd {
-            if let Some(rest) = line.strip_prefix('>') {
-                if rest.trim_start_matches('>').starts_with("From ") {
-                    cur.push_str(rest);
-                    continue;
-                }
-            }
+        if mboxrd
+            && let Some(rest) = line.strip_prefix('>')
+            && rest.trim_start_matches('>').starts_with("From ")
+        {
+            cur.push_str(rest);
+            continue;
         }
         cur.push_str(line);
     }

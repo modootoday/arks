@@ -419,10 +419,10 @@ fn cfg_set(text: &str, section: &str, key: &str, value: &str) -> String {
         }
         out.insert(end, new_line);
     } else {
-        if let Some(last) = out.last_mut() {
-            if !last.ends_with('\n') {
-                last.push('\n');
-            }
+        if let Some(last) = out.last_mut()
+            && !last.ends_with('\n')
+        {
+            last.push('\n');
         }
         out.push(format!("{header}\n"));
         out.push(new_line);
@@ -1731,17 +1731,14 @@ fn resolve_windows_sh() -> (PathBuf, Option<std::ffi::OsString>) {
                 if dir
                     .file_name()
                     .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+                    && let Some(parent) = dir.parent()
+                    && !parent
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("usr"))
                 {
-                    if let Some(parent) = dir.parent() {
-                        if !parent
-                            .file_name()
-                            .is_some_and(|n| n.eq_ignore_ascii_case("usr"))
-                        {
-                            let usr_bin = parent.join("usr").join("bin");
-                            if usr_bin.is_dir() {
-                                extra_dirs.push(usr_bin);
-                            }
-                        }
+                    let usr_bin = parent.join("usr").join("bin");
+                    if usr_bin.is_dir() {
+                        extra_dirs.push(usr_bin);
                     }
                 }
                 break;
@@ -1941,10 +1938,10 @@ fn sm_add(args: &[String]) -> CliResult<()> {
         [r, p] => (r.clone(), Some(p.clone())),
         _ => return Err(usage()),
     };
-    if let Some(d) = o.value(&["--depth"]) {
-        if !d.chars().all(|c| c.is_ascii_digit()) || d.is_empty() {
-            return Err(CliError::fatal(format!("'{d}' is not a valid depth")));
-        }
+    if let Some(d) = o.value(&["--depth"])
+        && (!d.chars().all(|c| c.is_ascii_digit()) || d.is_empty())
+    {
+        return Err(CliError::fatal(format!("'{d}' is not a valid depth")));
     }
     let sp = Super::open()?;
     let real = if is_relative_url(&repo_arg) {

@@ -305,10 +305,10 @@ fn find_latest_split(repo: &Repository, head: Oid, prefix: &str) -> CliResult<Op
     while let Some(oid) = queue.pop_front() {
         let c = load_commit(repo, &oid)?;
         let (dir, _mainline, split) = parse_subtree_trailers(&c.message);
-        if dir.as_deref() == Some(prefix) {
-            if let Some(s) = split {
-                return Ok(Some(s));
-            }
+        if dir.as_deref() == Some(prefix)
+            && let Some(s) = split
+        {
+            return Ok(Some(s));
         }
         for p in c.parents {
             if seen.insert(p) {
@@ -569,30 +569,28 @@ fn run_split(
         // If this commit already records an exact split for this prefix whose tree matches,
         // reuse the recorded split OID directly.
         let (tr_dir, _tr_main, tr_split) = parse_subtree_trailers(&c.message);
-        if tr_dir.as_deref() == Some(prefix) {
-            if let Some(rec_split) = tr_split {
-                if let Ok(rec_c) = load_commit(repo, &rec_split) {
-                    if rec_c.tree == sub_tree {
-                        split_trees.insert(rec_split, rec_c.tree);
-                        mapped.insert(oid, Some(rec_split));
-                        continue;
-                    }
-                }
-            }
+        if tr_dir.as_deref() == Some(prefix)
+            && let Some(rec_split) = tr_split
+            && let Ok(rec_c) = load_commit(repo, &rec_split)
+            && rec_c.tree == sub_tree
+        {
+            split_trees.insert(rec_split, rec_c.tree);
+            mapped.insert(oid, Some(rec_split));
+            continue;
         }
 
         let mut new_parents: Vec<Oid> = Vec::new();
         for p in &c.parents {
-            if let Some(Some(mp)) = mapped.get(p) {
-                if !new_parents.contains(mp) {
-                    new_parents.push(*mp);
-                }
+            if let Some(Some(mp)) = mapped.get(p)
+                && !new_parents.contains(mp)
+            {
+                new_parents.push(*mp);
             }
         }
-        if new_parents.is_empty() {
-            if let Some(o) = onto_oid {
-                new_parents.push(o);
-            }
+        if new_parents.is_empty()
+            && let Some(o) = onto_oid
+        {
+            new_parents.push(o);
         }
 
         // Skip commits that did not change the projected subtree when there is a single parent.
@@ -661,13 +659,14 @@ fn cmd_subtree_split(prefix: &str, opts: &SubtreeOpts) -> CliResult<()> {
             format!("refs/heads/{branch}")
         };
         let old_branch = repo.refs().resolve(&refname).ok();
-        if let Some(existing) = old_branch {
-            if existing != split_oid && !is_ancestor(&repo, &existing, &split_oid)? {
-                return Err(CliError::Msg(format!(
-                    "subtree split: branch '{branch}' is not an ancestor of created commit {}",
-                    split_oid.to_hex()
-                )));
-            }
+        if let Some(existing) = old_branch
+            && existing != split_oid
+            && !is_ancestor(&repo, &existing, &split_oid)?
+        {
+            return Err(CliError::Msg(format!(
+                "subtree split: branch '{branch}' is not an ancestor of created commit {}",
+                split_oid.to_hex()
+            )));
         }
         repo.refs_mut()
             .update(&refname, &split_oid, old_branch.as_ref())?;

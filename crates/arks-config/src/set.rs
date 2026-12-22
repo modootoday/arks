@@ -334,10 +334,10 @@ fn expand_path(v: &str) -> PathBuf {
     if v == "~" {
         return home_dir().unwrap_or_else(|| PathBuf::from(v));
     }
-    if let Some(rest) = v.strip_prefix("~/") {
-        if let Some(h) = home_dir() {
-            return h.join(rest);
-        }
+    if let Some(rest) = v.strip_prefix("~/")
+        && let Some(h) = home_dir()
+    {
+        return h.join(rest);
     }
     PathBuf::from(v)
 }
@@ -404,16 +404,14 @@ pub fn discover_git_dir(start: &Path) -> Option<PathBuf> {
         if dotgit.is_dir() {
             return Some(dotgit);
         }
-        if dotgit.is_file() {
-            if let Ok(text) = fs::read_to_string(&dotgit) {
-                if let Some(line) = text.lines().next() {
-                    if let Some(p) = line.trim().strip_prefix("gitdir:") {
-                        let p = PathBuf::from(p.trim());
-                        let resolved = if p.is_relative() { dir.join(p) } else { p };
-                        return Some(fs::canonicalize(&resolved).unwrap_or(resolved));
-                    }
-                }
-            }
+        if dotgit.is_file()
+            && let Ok(text) = fs::read_to_string(&dotgit)
+            && let Some(line) = text.lines().next()
+            && let Some(p) = line.trim().strip_prefix("gitdir:")
+        {
+            let p = PathBuf::from(p.trim());
+            let resolved = if p.is_relative() { dir.join(p) } else { p };
+            return Some(fs::canonicalize(&resolved).unwrap_or(resolved));
         }
         cur = dir.parent();
     }
@@ -431,16 +429,15 @@ pub fn resolve_common_dir(git_dir: &Path) -> PathBuf {
         return fs::canonicalize(&resolved).unwrap_or(resolved);
     }
     let commondir_file = git_dir.join("commondir");
-    if let Ok(text) = fs::read_to_string(&commondir_file) {
-        if let Some(line) = text
+    if let Ok(text) = fs::read_to_string(&commondir_file)
+        && let Some(line) = text
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty() && !l.starts_with('#'))
-        {
-            let p = PathBuf::from(line);
-            let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
-            return fs::canonicalize(&resolved).unwrap_or(resolved);
-        }
+    {
+        let p = PathBuf::from(line);
+        let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
+        return fs::canonicalize(&resolved).unwrap_or(resolved);
     }
     git_dir.to_path_buf()
 }

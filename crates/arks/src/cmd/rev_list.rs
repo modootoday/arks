@@ -407,11 +407,10 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         && !all_b
         && out.disk_usage.is_none()
         && !rev.walk_reflogs
+        && let Some(n) = revwalk::count_commits_fast(&repo, &rev, &tips)?
     {
-        if let Some(n) = revwalk::count_commits_fast(&repo, &rev, &tips)? {
-            println!("{n}");
-            return Ok(());
-        }
+        println!("{n}");
+        return Ok(());
     }
     let mut list = if rev.walk_reflogs {
         revwalk::walk_reflogs(&repo, &rev)?
@@ -574,10 +573,10 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
             line.push('-');
         } else if let Some(c) = x.cherry {
             line.push(c);
-        } else if rev.left_right {
-            if let Some(s) = x.side {
-                line.push(s);
-            }
+        } else if rev.left_right
+            && let Some(s) = x.side
+        {
+            line.push(s);
         }
         line.push_str(&hex(&repo, &out, &x.oid));
         // Parent and child ids stay unabbreviated in rev-list.

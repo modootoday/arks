@@ -809,23 +809,23 @@ fn write_conflict_file(
 ) -> CliResult<()> {
     let mut body = String::new();
     body.push_str("<<<<<<< ours\n");
-    if let Some(o) = ours {
-        if o.mode != 0o160000 {
-            let obj = repo.get_object(&o.oid)?;
-            body.push_str(&String::from_utf8_lossy(&obj.payload));
-            if !body.ends_with('\n') {
-                body.push('\n');
-            }
+    if let Some(o) = ours
+        && o.mode != 0o160000
+    {
+        let obj = repo.get_object(&o.oid)?;
+        body.push_str(&String::from_utf8_lossy(&obj.payload));
+        if !body.ends_with('\n') {
+            body.push('\n');
         }
     }
     body.push_str("=======\n");
-    if let Some(t) = theirs {
-        if t.mode != 0o160000 {
-            let obj = repo.get_object(&t.oid)?;
-            body.push_str(&String::from_utf8_lossy(&obj.payload));
-            if !body.ends_with('\n') {
-                body.push('\n');
-            }
+    if let Some(t) = theirs
+        && t.mode != 0o160000
+    {
+        let obj = repo.get_object(&t.oid)?;
+        body.push_str(&String::from_utf8_lossy(&obj.payload));
+        if !body.ends_with('\n') {
+            body.push('\n');
         }
     }
     body.push_str(">>>>>>> theirs\n");
@@ -920,12 +920,13 @@ pub(crate) fn merge_text(
         let mut ii = i;
         let (mut jj, mut kk) = (na, nc);
         while ii < nb {
-            if let (Some(x), Some(y)) = (ma[ii], mc[ii]) {
-                if x >= j && y >= k {
-                    jj = x;
-                    kk = y;
-                    break;
-                }
+            if let (Some(x), Some(y)) = (ma[ii], mc[ii])
+                && x >= j
+                && y >= k
+            {
+                jj = x;
+                kk = y;
+                break;
             }
             ii += 1;
         }

@@ -359,13 +359,12 @@ pub fn apply_selected_hunks(old: &[u8], hunks: &[Hunk], selected: &[bool]) -> Ve
     if old.is_empty() && !hunks.is_empty() && selected.iter().any(|s| *s) && !bytes.ends_with(b"\n")
     {
         // untracked new file — git usually keeps final newline if present in WT
-        if let Some(h) = hunks.last() {
-            if h.lines
+        if let Some(h) = hunks.last()
+            && h.lines
                 .iter()
                 .any(|l| l.kind == HunkLineKind::Insert && l.text.is_empty())
-            {
-                // no-op
-            }
+        {
+            // no-op
         }
     }
     bytes

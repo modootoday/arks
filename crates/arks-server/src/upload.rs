@@ -95,14 +95,14 @@ pub fn upload_pack_result_with_nak(
     // Reuse the on-disk pack instead of re-walking + zlib re-encoding undeltified
     // (profile: cgi_wait ≈26ms was almost entirely pack generate).
     // Never reuse an unfiltered on-disk pack when a partial-clone filter was requested.
-    if filter.is_none() {
-        if let Some(pack) = try_reuse_on_disk_pack(repo, &wants)? {
-            return if want_sideband {
-                sideband_pack(&pack, include_nak)
-            } else {
-                raw_pack_result(&pack, include_nak)
-            };
-        }
+    if filter.is_none()
+        && let Some(pack) = try_reuse_on_disk_pack(repo, &wants)?
+    {
+        return if want_sideband {
+            sideband_pack(&pack, include_nak)
+        } else {
+            raw_pack_result(&pack, include_nak)
+        };
     }
     let get = |oid: &Oid| match repo.store().get(oid) {
         Ok(obj) => Ok(Some(obj)),
@@ -175,10 +175,10 @@ fn list_refs_and_head(repo: &Repository) -> Result<RefsAndHead, ServerError> {
             if is_internal_arks_ref(&t) {
                 None
             } else {
-                if let Ok(oid) = repo.refs().resolve("HEAD") {
-                    if !refs.iter().any(|(n, _)| n == "HEAD") {
-                        refs.insert(0, ("HEAD".into(), oid));
-                    }
+                if let Ok(oid) = repo.refs().resolve("HEAD")
+                    && !refs.iter().any(|(n, _)| n == "HEAD")
+                {
+                    refs.insert(0, ("HEAD".into(), oid));
                 }
                 Some(t)
             }

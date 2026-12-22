@@ -213,12 +213,12 @@ fn coerce_value(f: &ProjectField, v: &Value) -> Result<Value, String> {
 /// Resolve `{owner}/{repo}/(issues|pull|pulls)/{n}` or `owner/repo#n`.
 fn parse_content_ref(url: &str) -> Option<(String, String, u64)> {
     let clean = url.split(['?', '#']).next().unwrap_or("");
-    if let Some((slug, n)) = url.split_once('#') {
-        if let (Some((o, r)), Ok(n)) = (slug.split_once('/'), n.parse()) {
-            if !o.contains(':') && !r.contains('/') {
-                return Some((o.to_string(), r.to_string(), n));
-            }
-        }
+    if let Some((slug, n)) = url.split_once('#')
+        && let (Some((o, r)), Ok(n)) = (slug.split_once('/'), n.parse())
+        && !o.contains(':')
+        && !r.contains('/')
+    {
+        return Some((o.to_string(), r.to_string(), n));
     }
     let parts: Vec<&str> = clean.trim_end_matches('/').split('/').collect();
     let k = parts.len();
@@ -659,10 +659,10 @@ fn global_route(st: &mut HubStore, req: &Req<'_>, seg: &[&str]) -> RouteResult {
                 return Ok(Some(not_found()));
             };
             let v = req.json();
-            if let Some(p) = v.get("project").and_then(Value::as_u64) {
-                if st.db.project_items[pos].project != p {
-                    return Ok(Some(invalid("item does not belong to that project")));
-                }
+            if let Some(p) = v.get("project").and_then(Value::as_u64)
+                && st.db.project_items[pos].project != p
+            {
+                return Ok(Some(invalid("item does not belong to that project")));
             }
             if v.get("title").is_some() || v.get("body").is_some() {
                 if st.db.project_items[pos].content_type != "DraftIssue" {

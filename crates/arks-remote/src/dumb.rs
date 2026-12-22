@@ -103,10 +103,10 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
             wants.push(r.oid);
         }
     }
-    if wants.is_empty() {
-        if let Some(oid) = head_oid {
-            wants.push(oid);
-        }
+    if wants.is_empty()
+        && let Some(oid) = head_oid
+    {
+        wants.push(oid);
     }
 
     for tip in &wants {
@@ -126,19 +126,19 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
             }
         }
     }
-    if let Some(branch) = &head_branch {
-        if let Some(rest) = branch.strip_prefix("refs/heads/") {
-            let tracking = format!("refs/remotes/{remote_name}/{rest}");
-            let sym = format!("refs/remotes/{remote_name}/HEAD");
-            if let Some(oid) = head_oid {
-                repo.refs_mut()
-                    .update(&tracking, &oid, None)
-                    .map_err(|e| RemoteError::Msg(e.to_string()))?;
-            }
+    if let Some(branch) = &head_branch
+        && let Some(rest) = branch.strip_prefix("refs/heads/")
+    {
+        let tracking = format!("refs/remotes/{remote_name}/{rest}");
+        let sym = format!("refs/remotes/{remote_name}/HEAD");
+        if let Some(oid) = head_oid {
             repo.refs_mut()
-                .set_symbolic(&sym, &tracking)
+                .update(&tracking, &oid, None)
                 .map_err(|e| RemoteError::Msg(e.to_string()))?;
         }
+        repo.refs_mut()
+            .set_symbolic(&sym, &tracking)
+            .map_err(|e| RemoteError::Msg(e.to_string()))?;
     }
 
     Ok(FetchOutcome {
@@ -159,19 +159,17 @@ fn head_from_dumb<T: Transport>(
         url: head_url,
         headers: Vec::new(),
         body: Vec::new(),
-    }) {
-        if resp.status == 200 {
-            if let Ok(text) = std::str::from_utf8(&resp.body) {
-                let text = text.trim();
-                if let Some(target) = text.strip_prefix("ref: ") {
-                    let name = target.trim().to_string();
-                    let oid = ad.refs.iter().find(|r| r.name == name).map(|r| r.oid);
-                    return Ok((Some(name), oid));
-                }
-                if let Ok(oid) = Oid::from_hex(text) {
-                    return Ok((None, Some(oid)));
-                }
-            }
+    }) && resp.status == 200
+        && let Ok(text) = std::str::from_utf8(&resp.body)
+    {
+        let text = text.trim();
+        if let Some(target) = text.strip_prefix("ref: ") {
+            let name = target.trim().to_string();
+            let oid = ad.refs.iter().find(|r| r.name == name).map(|r| r.oid);
+            return Ok((Some(name), oid));
+        }
+        if let Ok(oid) = Oid::from_hex(text) {
+            return Ok((None, Some(oid)));
         }
     }
     if let Some(r) = ad.refs.iter().find(|r| r.name.starts_with("refs/heads/")) {

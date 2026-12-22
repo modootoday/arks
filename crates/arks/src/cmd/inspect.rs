@@ -513,17 +513,18 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
                             {
                                 root_commits.insert(oid);
                             }
-                            if show_tags && kind == ObjectKind::Tag {
-                                if let (Some(t), ty, name) = tag_header(&resolved.object.payload) {
-                                    tag_lines.insert(
-                                        oid,
-                                        format!(
-                                            "tagged {ty} {} ({name}) in {}\n",
-                                            t.to_hex(),
-                                            oid.to_hex()
-                                        ),
-                                    );
-                                }
+                            if show_tags
+                                && kind == ObjectKind::Tag
+                                && let (Some(t), ty, name) = tag_header(&resolved.object.payload)
+                            {
+                                tag_lines.insert(
+                                    oid,
+                                    format!(
+                                        "tagged {ty} {} ({name}) in {}\n",
+                                        t.to_hex(),
+                                        oid.to_hex()
+                                    ),
+                                );
                             }
                         }
                     }
@@ -538,18 +539,14 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
                         if pack_corrupt.contains(&oid) {
                             continue;
                         }
-                        if verbose {
-                            if let Some(k) = kinds.get(&oid) {
-                                eprintln!("Checking {} {}", k.as_str(), oid.to_hex());
-                            }
+                        if verbose && let Some(k) = kinds.get(&oid) {
+                            eprintln!("Checking {} {}", k.as_str(), oid.to_hex());
                         }
                         if show_root && root_commits.contains(&oid) {
                             out.push_str(&format!("root {}\n", oid.to_hex()));
                         }
-                        if show_tags {
-                            if let Some(line) = tag_lines.get(&oid) {
-                                out.push_str(line);
-                            }
+                        if show_tags && let Some(line) = tag_lines.get(&oid) {
+                            out.push_str(line);
                         }
                     }
                 }
@@ -684,13 +681,13 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
             }
         }
     }
-    if heads.is_empty() || use_cache {
-        if let Ok(index) = crate::util::read_index(&repo) {
-            for e in &index.entries {
-                if e.mode != 0o160000 {
-                    expected.entry(e.oid).or_insert("blob");
-                    roots.push(e.oid);
-                }
+    if (heads.is_empty() || use_cache)
+        && let Ok(index) = crate::util::read_index(&repo)
+    {
+        for e in &index.entries {
+            if e.mode != 0o160000 {
+                expected.entry(e.oid).or_insert("blob");
+                roots.push(e.oid);
             }
         }
     }
@@ -974,10 +971,10 @@ pub fn cmd_pack_refs(args: &[String]) -> CliResult<()> {
                 if line.starts_with('#') || line.starts_with('^') {
                     continue;
                 }
-                if let Some((hex, name)) = line.split_once(' ') {
-                    if let Ok(o) = Oid::from_hex(hex) {
-                        packed.insert(name.to_string(), o);
-                    }
+                if let Some((hex, name)) = line.split_once(' ')
+                    && let Ok(o) = Oid::from_hex(hex)
+                {
+                    packed.insert(name.to_string(), o);
                 }
             }
         }

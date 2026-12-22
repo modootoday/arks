@@ -286,10 +286,10 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
 
 fn resolve_cwd_context(repo: &Repository, o: &mut Opts) {
     if let Ok(work) = work_tree(repo) {
-        if let Some(r) = o.diff.relative.as_mut() {
-            if r.is_empty() {
-                *r = crate::cmd::diff_cmd::cwd_prefix(&work);
-            }
+        if let Some(r) = o.diff.relative.as_mut()
+            && r.is_empty()
+        {
+            *r = crate::cmd::diff_cmd::cwd_prefix(&work);
         }
         for s in &mut o.specs {
             *s = crate::cmd::diff_cmd::pathspec(&work, s);

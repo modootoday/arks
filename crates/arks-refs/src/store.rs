@@ -299,15 +299,14 @@ impl FilesystemRefStore {
 
         // Rewrite `packed-refs` atomically FIRST so removing the loose file can
         // never resurrect the older packed OID for concurrent readers.
-        if packed_oid.is_some() {
-            if let (Some(packed_lock), Some(raw)) = (packed_lock_opt.take(), packed_raw_opt.take())
-            {
-                let (new_body, removed) = filter_out_packed_ref(&raw, name)?;
-                if removed {
-                    packed_lock.commit(new_body.as_bytes(), true)?;
-                } else {
-                    packed_lock.release()?;
-                }
+        if packed_oid.is_some()
+            && let (Some(packed_lock), Some(raw)) = (packed_lock_opt.take(), packed_raw_opt.take())
+        {
+            let (new_body, removed) = filter_out_packed_ref(&raw, name)?;
+            if removed {
+                packed_lock.commit(new_body.as_bytes(), true)?;
+            } else {
+                packed_lock.release()?;
             }
         }
 
@@ -466,10 +465,11 @@ impl FilesystemRefStore {
             }
         }
         let head_path = self.git_dir.join("HEAD");
-        if (prefix.is_empty() || "HEAD".starts_with(prefix)) && head_path.is_file() {
-            if let Ok(oid) = self.resolve("HEAD") {
-                map.insert("HEAD".into(), oid);
-            }
+        if (prefix.is_empty() || "HEAD".starts_with(prefix))
+            && head_path.is_file()
+            && let Ok(oid) = self.resolve("HEAD")
+        {
+            map.insert("HEAD".into(), oid);
         }
         let mut pairs: Vec<_> = map
             .into_iter()
@@ -534,10 +534,10 @@ impl FilesystemRefStore {
             let Ok(Some(loose_lock)) = RefLock::try_acquire(&path) else {
                 continue;
             };
-            if let Ok(Some(RefTarget::Direct(cur_oid))) = read_loose_at(&path) {
-                if cur_oid == *packed_oid {
-                    let _ = std::fs::remove_file(&path);
-                }
+            if let Ok(Some(RefTarget::Direct(cur_oid))) = read_loose_at(&path)
+                && cur_oid == *packed_oid
+            {
+                let _ = std::fs::remove_file(&path);
             }
             let _ = loose_lock.release();
         }

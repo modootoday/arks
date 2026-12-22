@@ -172,10 +172,10 @@ fn file_section(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<String>
         _ if p.is_rename_or_copy() => format!("{old_path} => {new_path}"),
         _ => new_path.clone(),
     };
-    if let (Some(a), Some(b)) = (&p.old, &p.new) {
-        if a.mode != b.mode {
-            head.push_str(&format!(" (mode change {:06o} => {:06o})", a.mode, b.mode));
-        }
+    if let (Some(a), Some(b)) = (&p.old, &p.new)
+        && a.mode != b.mode
+    {
+        head.push_str(&format!(" (mode change {:06o} => {:06o})", a.mode, b.mode));
     }
     let mut out = format!(" ## {head} ##\n");
     let a = side_bytes(c, p.old.as_ref())?;

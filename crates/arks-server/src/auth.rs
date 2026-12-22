@@ -152,7 +152,7 @@ fn base64_decode(input: &[u8]) -> Result<Vec<u8>, ()> {
         return Err(());
     }
     let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
-    for chunk in cleaned.chunks_exact(4) {
+    for chunk in cleaned.as_chunks::<4>().0 {
         let pad = chunk.iter().filter(|&&c| c == b'=').count();
         if pad > 2 {
             return Err(());

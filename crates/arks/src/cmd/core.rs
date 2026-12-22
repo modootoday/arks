@@ -309,14 +309,13 @@ pub fn cmd_hash_object(args: &[String]) -> CliResult<()> {
     let mut out = String::new();
     let mut hash_one = |payload: Vec<u8>, filter_path: Option<String>| -> CliResult<()> {
         let mut payload = payload;
-        if kind == Some(ObjectKind::Blob) && !no_filters {
-            if let (Some(p), Some(r)) = (filter_path.as_deref(), repo.as_ref()) {
-                if let Some(wt) = r.work_tree() {
-                    if let Some(f) = apply_clean_filter(wt, p, &payload)? {
-                        payload = f;
-                    }
-                }
-            }
+        if kind == Some(ObjectKind::Blob)
+            && !no_filters
+            && let (Some(p), Some(r)) = (filter_path.as_deref(), repo.as_ref())
+            && let Some(wt) = r.work_tree()
+            && let Some(f) = apply_clean_filter(wt, p, &payload)?
+        {
+            payload = f;
         }
         let oid = match kind {
             Some(k) => {
@@ -1606,12 +1605,12 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
             }
         },
     };
-    if let Some(Some(v)) = p.last("ignore-submodules") {
-        if !matches!(v.as_str(), "none" | "untracked" | "dirty" | "all") {
-            return Err(CliError::fatal(format!(
-                "bad --ignore-submodules argument: {v}"
-            )));
-        }
+    if let Some(Some(v)) = p.last("ignore-submodules")
+        && !matches!(v.as_str(), "none" | "untracked" | "dirty" | "all")
+    {
+        return Err(CliError::fatal(format!(
+            "bad --ignore-submodules argument: {v}"
+        )));
     }
     let porcelain_v2 = format == Fmt::V2;
     let porcelain_v1 = format == Fmt::V1 || porcelain_v2;

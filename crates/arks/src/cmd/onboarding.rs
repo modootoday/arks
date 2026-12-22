@@ -459,14 +459,13 @@ fn read_origin_url(repo: &arks_repo::Repository) -> Option<String> {
             };
             continue;
         }
-        if in_origin {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("url") {
-                    let val = v.trim().trim_matches('"');
-                    if !val.is_empty() {
-                        found = Some(redact_url_credentials(val));
-                    }
-                }
+        if in_origin
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("url")
+        {
+            let val = v.trim().trim_matches('"');
+            if !val.is_empty() {
+                found = Some(redact_url_credentials(val));
             }
         }
     }

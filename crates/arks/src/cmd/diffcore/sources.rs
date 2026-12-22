@@ -95,10 +95,10 @@ pub(crate) fn stat_clean_with_mtime(
     if !stat_clean(e, meta) {
         return false;
     }
-    if let Some((idx_s, idx_ns)) = index_mtime {
-        if (e.mtime_sec, e.mtime_nsec) >= (idx_s, idx_ns) {
-            return false;
-        }
+    if let Some((idx_s, idx_ns)) = index_mtime
+        && (e.mtime_sec, e.mtime_nsec) >= (idx_s, idx_ns)
+    {
+        return false;
     }
     true
 }

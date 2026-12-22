@@ -21,10 +21,10 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
         crate::cmd::porcelain_opts::RESTORE,
         Mode::default(),
     )?;
-    if let Some(style) = p.value("conflict") {
-        if !matches!(style.as_str(), "merge" | "diff3" | "zdiff3") {
-            return Err(CliError::fatal(format!("unknown conflict style '{style}'")));
-        }
+    if let Some(style) = p.value("conflict")
+        && !matches!(style.as_str(), "merge" | "diff3" | "zdiff3")
+    {
+        return Err(CliError::fatal(format!("unknown conflict style '{style}'")));
     }
     let staged = p.on("staged");
     let worktree = p.on("worktree") || !staged;
@@ -67,10 +67,10 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
         ));
     }
     let refs: Vec<&String> = paths.iter().collect();
-    if let Some(st) = stage {
-        if crate::cmd::branch::checkout_stage_paths(&refs, st)? {
-            return Ok(());
-        }
+    if let Some(st) = stage
+        && crate::cmd::branch::checkout_stage_paths(&refs, st)?
+    {
+        return Ok(());
     }
     // `--overlay` keeps paths missing from the source; restore defaults to no overlay.
     let overlay = p.on("overlay");
@@ -95,10 +95,9 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         if let Item::Opt {
             key, neg: false, ..
         } = it
+            && matches!(*key, "soft" | "mixed" | "hard" | "merge" | "keep")
         {
-            if matches!(*key, "soft" | "mixed" | "hard" | "merge" | "keep") {
-                mode = key;
-            }
+            mode = key;
         }
     }
     if p.on("patch") {

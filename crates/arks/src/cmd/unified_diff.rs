@@ -537,11 +537,11 @@ fn emit_hunks(
                 Op::Ins => (b'+', b[bi]),
             };
             out.write_all(&[sigil])?;
-            if style.cut_nul {
-                if let Some(nul) = line.iter().position(|c| *c == 0) {
-                    out.write_all(&line[..nul])?;
-                    continue;
-                }
+            if style.cut_nul
+                && let Some(nul) = line.iter().position(|c| *c == 0)
+            {
+                out.write_all(&line[..nul])?;
+                continue;
             }
             out.write_all(line)?;
             if !line.ends_with(b"\n") {
@@ -555,18 +555,18 @@ fn emit_hunks(
 /// Default xfuncname: nearest line before `before` starting with alpha, `_`, `$`.
 fn funcname<'a>(a: &[&'a [u8]], before: usize) -> Option<&'a [u8]> {
     for line in a[..before].iter().rev() {
-        if let Some(&c) = line.first() {
-            if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
-                let mut l = &line[..line.len().min(80)];
-                while let Some((&last, rest)) = l.split_last() {
-                    if last.is_ascii_whitespace() {
-                        l = rest;
-                    } else {
-                        break;
-                    }
+        if let Some(&c) = line.first()
+            && (c.is_ascii_alphabetic() || c == b'_' || c == b'$')
+        {
+            let mut l = &line[..line.len().min(80)];
+            while let Some((&last, rest)) = l.split_last() {
+                if last.is_ascii_whitespace() {
+                    l = rest;
+                } else {
+                    break;
                 }
-                return Some(l);
             }
+            return Some(l);
         }
     }
     None

@@ -243,10 +243,10 @@ pub fn write_loose(
     if path.is_file() {
         return Ok(oid);
     }
-    if let Some(parent) = path.parent() {
-        if !parent.is_dir() {
-            std::fs::create_dir_all(parent).map_err(|e| ObjectError::Io(e.to_string()))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.is_dir()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| ObjectError::Io(e.to_string()))?;
     }
     let compressed = zlib_compress_object(obj.kind, &obj.payload)?;
     // Atomic unique temp file per writer so concurrent identical-OID writes never collide.

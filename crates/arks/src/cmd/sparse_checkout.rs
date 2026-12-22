@@ -541,15 +541,14 @@ fn config_set_simple(text: &str, key: &str, value: &str) -> CliResult<String> {
                 out.push_str(line);
                 continue;
             }
-            if let Some(sec) = &cur {
-                if (sec.trim_matches('"') == section || *sec == section)
-                    && t.split_once('=')
-                        .map(|(k, _)| k.trim() == name)
-                        .unwrap_or(false)
-                {
-                    out.push_str(&format!("\t{name} = {value}\n"));
-                    continue;
-                }
+            if let Some(sec) = &cur
+                && (sec.trim_matches('"') == section || *sec == section)
+                && t.split_once('=')
+                    .map(|(k, _)| k.trim() == name)
+                    .unwrap_or(false)
+            {
+                out.push_str(&format!("\t{name} = {value}\n"));
+                continue;
             }
             out.push_str(line);
         }
@@ -571,14 +570,12 @@ fn config_get_simple(text: &str, section: &str, name: &str) -> Option<String> {
             cur = Some(t[1..t.len() - 1].trim().trim_matches('"').to_string());
             continue;
         }
-        if let Some(sec) = &cur {
-            if sec.trim_matches('"') == section || *sec == section {
-                if let Some((k, v)) = t.split_once('=') {
-                    if k.trim() == name {
-                        return Some(v.trim().to_string());
-                    }
-                }
-            }
+        if let Some(sec) = &cur
+            && (sec.trim_matches('"') == section || *sec == section)
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim().to_string());
         }
     }
     None

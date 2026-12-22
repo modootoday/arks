@@ -145,13 +145,13 @@ fn options(p: &Parsed) -> CliResult<Opts> {
             _ => {}
         }
     }
-    if let Some(t) = &o.thread {
-        if !matches!(t.as_str(), "shallow" | "deep") {
-            return Err(CliError::Exit(
-                129,
-                format!("error: invalid value for '--thread': '{t}'"),
-            ));
-        }
+    if let Some(t) = &o.thread
+        && !matches!(t.as_str(), "shallow" | "deep")
+    {
+        return Err(CliError::Exit(
+            129,
+            format!("error: invalid value for '--thread': '{t}'"),
+        ));
     }
     o.signature = match p.last("signature") {
         Some(Some(s)) => Some(s),
@@ -489,10 +489,10 @@ fn thread_headers(
     for (k, id) in own.into_iter().enumerate() {
         let irt = chain.last().cloned();
         let refs = (!chain.is_empty()).then(|| chain.join("\n\t"));
-        if let Some(id) = &id {
-            if deep || (cover && k == 0) || chain.is_empty() {
-                chain.push(id.clone());
-            }
+        if let Some(id) = &id
+            && (deep || (cover && k == 0) || chain.is_empty())
+        {
+            chain.push(id.clone());
         }
         out.push((id, irt, refs));
     }

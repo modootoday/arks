@@ -69,13 +69,13 @@ fn options(p: &Parsed) -> CliResult<Opts> {
             format!("error: invalid value for '--empty': '{}'", o.empty),
         ));
     }
-    if let Some(q) = p.value("quoted-cr") {
-        if !matches!(q.as_str(), "nowarn" | "warn" | "strip") {
-            return Err(CliError::Exit(
-                129,
-                format!("error: bad action '{q}' for '--quoted-cr'"),
-            ));
-        }
+    if let Some(q) = p.value("quoted-cr")
+        && !matches!(q.as_str(), "nowarn" | "warn" | "strip")
+    {
+        return Err(CliError::Exit(
+            129,
+            format!("error: bad action '{q}' for '--quoted-cr'"),
+        ));
     }
     if let Some(f) = p.value("patch-format") {
         match f.as_str() {
@@ -471,21 +471,21 @@ fn resume(dir: &Path, commit_stopped: bool) -> CliResult<()> {
 
 /// The commit subject: `[PATCH ...]` stripped unless `-k`.
 fn message_subject(msg: &MailMessage, o: &Opts) -> String {
-    if o.keep || o.keep_non_patch {
-        if let Some(line) = raw_subject(&msg.raw) {
-            if o.keep {
-                return line;
-            }
-            // --keep-non-patch: strip only the `[PATCH ...]` bracket.
-            let mut s = line.as_str();
-            while let Some(rest) = s.strip_prefix('[') {
-                match rest.split_once(']') {
-                    Some((tag, after)) if tag.contains("PATCH") => s = after.trim_start(),
-                    _ => break,
-                }
-            }
-            return s.to_string();
+    if (o.keep || o.keep_non_patch)
+        && let Some(line) = raw_subject(&msg.raw)
+    {
+        if o.keep {
+            return line;
         }
+        // --keep-non-patch: strip only the `[PATCH ...]` bracket.
+        let mut s = line.as_str();
+        while let Some(rest) = s.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((tag, after)) if tag.contains("PATCH") => s = after.trim_start(),
+                _ => break,
+            }
+        }
+        return s.to_string();
     }
     crate::cmd::log_format::subject_line(&msg.message)
 }
@@ -515,27 +515,26 @@ fn full_message(msg: &MailMessage, o: &Opts) -> CliResult<String> {
         Some((_, rest)) => rest.trim_start_matches('\n').to_string(),
         None => String::new(),
     };
-    if o.scissors {
-        if let Some(i) = body
+    if o.scissors
+        && let Some(i) = body
             .lines()
             .position(|l| l.contains("-- >8 --") || l.contains("-- 8< --"))
-        {
-            body = body.lines().skip(i + 1).collect::<Vec<_>>().join("\n");
-            body = body.trim_start_matches('\n').to_string();
-        }
+    {
+        body = body.lines().skip(i + 1).collect::<Vec<_>>().join("\n");
+        body = body.trim_start_matches('\n').to_string();
     }
     let mut m = if body.trim().is_empty() {
         format!("{subject}\n")
     } else {
         format!("{subject}\n\n{}\n", body.trim_end_matches('\n'))
     };
-    if o.message_id {
-        if let Some(id) = msg.raw.lines().take_while(|l| !l.is_empty()).find_map(|l| {
+    if o.message_id
+        && let Some(id) = msg.raw.lines().take_while(|l| !l.is_empty()).find_map(|l| {
             l.strip_prefix("Message-ID: ")
                 .or_else(|| l.strip_prefix("Message-Id: "))
-        }) {
-            m = format!("{}\n\nMessage-ID: {id}\n", m.trim_end_matches('\n'));
-        }
+        })
+    {
+        m = format!("{}\n\nMessage-ID: {id}\n", m.trim_end_matches('\n'));
     }
     if o.signoff {
         m = crate::cmd::core::add_signoff(&m);

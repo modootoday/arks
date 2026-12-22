@@ -581,10 +581,10 @@ pub(crate) fn is_other_pid_alive_strict(pid: u32) -> Option<bool> {
 }
 
 fn is_store_lock_stale(lock_path: &Path, stale_after: std::time::Duration) -> bool {
-    if let Some(pid) = parse_lockfile_pid(lock_path) {
-        if is_other_pid_alive_strict(pid) == Some(false) {
-            return true;
-        }
+    if let Some(pid) = parse_lockfile_pid(lock_path)
+        && is_other_pid_alive_strict(pid) == Some(false)
+    {
+        return true;
     }
     match fs::metadata(lock_path).and_then(|m| m.modified()) {
         Ok(mtime) => mtime
@@ -823,10 +823,11 @@ where
     F: FnMut(u32, &Path) -> bool,
 {
     let lock_path = repo_dir.join("arks-ref-gate.lock");
-    if let Some(pid) = parse_lockfile_pid(&lock_path) {
-        if !is_alive(pid, &lock_path) && fs::remove_file(&lock_path).is_ok() {
-            return 1;
-        }
+    if let Some(pid) = parse_lockfile_pid(&lock_path)
+        && !is_alive(pid, &lock_path)
+        && fs::remove_file(&lock_path).is_ok()
+    {
+        return 1;
     }
     0
 }
@@ -837,15 +838,12 @@ pub(crate) fn sweep_stale_temps(git_dir: &Path, multi_repo_root: bool) -> usize 
     let mut removed =
         sweep_stale_temps_in_dir_with(&git_dir.join("arks-forge"), is_other_pid_alive);
     removed += sweep_stale_ref_gate_lock(git_dir, is_other_pid_alive);
-    if multi_repo_root {
-        if let Ok(entries) = fs::read_dir(git_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    removed +=
-                        sweep_stale_temps_in_dir_with(&p.join("arks-forge"), is_other_pid_alive);
-                    removed += sweep_stale_ref_gate_lock(&p, is_other_pid_alive);
-                }
+    if multi_repo_root && let Ok(entries) = fs::read_dir(git_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                removed += sweep_stale_temps_in_dir_with(&p.join("arks-forge"), is_other_pid_alive);
+                removed += sweep_stale_ref_gate_lock(&p, is_other_pid_alive);
             }
         }
     }
@@ -904,10 +902,10 @@ impl ForgeStore {
         let path = store_path(git_dir);
         if let Some(stamp) = file_stamp(&path) {
             let cache = store_cache().read().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_stamp, cached_store)) = cache.get(&path) {
-                if *cached_stamp == stamp {
-                    return Arc::clone(cached_store);
-                }
+            if let Some((cached_stamp, cached_store)) = cache.get(&path)
+                && *cached_stamp == stamp
+            {
+                return Arc::clone(cached_store);
             }
         }
         Self::load_shared_unlocked(git_dir)
@@ -946,10 +944,10 @@ impl ForgeStore {
         let stamp = file_stamp(&path);
         if let Some(st) = stamp {
             let cache = store_cache().read().unwrap_or_else(|e| e.into_inner());
-            if let Some((cached_stamp, cached_store)) = cache.get(&path) {
-                if *cached_stamp == st {
-                    return Arc::clone(cached_store);
-                }
+            if let Some((cached_stamp, cached_store)) = cache.get(&path)
+                && *cached_stamp == st
+            {
+                return Arc::clone(cached_store);
             }
         }
         let raw = match fs::read_to_string(&path) {

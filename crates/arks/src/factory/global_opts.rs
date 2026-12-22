@@ -86,29 +86,29 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
                 Ok(v) => v,
                 Err(code) => return GlobalParseAction::Exit(code),
             };
-            if !val.is_empty() {
-                if let Err(e) = env::set_current_dir(&val) {
-                    eprintln!("fatal: cannot change to '{val}': {e}");
-                    return GlobalParseAction::Exit(ExitCodePolicy::map(
-                        personality,
-                        &[LayerOutcome::StubOrUsage],
-                    ));
-                }
+            if !val.is_empty()
+                && let Err(e) = env::set_current_dir(&val)
+            {
+                eprintln!("fatal: cannot change to '{val}': {e}");
+                return GlobalParseAction::Exit(ExitCodePolicy::map(
+                    personality,
+                    &[LayerOutcome::StubOrUsage],
+                ));
             }
             continue;
         }
-        if let Some(val) = first.strip_prefix("-C") {
-            if !val.is_empty() {
-                args.remove(0);
-                if let Err(e) = env::set_current_dir(val) {
-                    eprintln!("fatal: cannot change to '{val}': {e}");
-                    return GlobalParseAction::Exit(ExitCodePolicy::map(
-                        personality,
-                        &[LayerOutcome::StubOrUsage],
-                    ));
-                }
-                continue;
+        if let Some(val) = first.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            args.remove(0);
+            if let Err(e) = env::set_current_dir(val) {
+                eprintln!("fatal: cannot change to '{val}': {e}");
+                return GlobalParseAction::Exit(ExitCodePolicy::map(
+                    personality,
+                    &[LayerOutcome::StubOrUsage],
+                ));
             }
+            continue;
         }
         if first == "-c" {
             let val = match take_opt_val(&mut args, "-c") {
@@ -118,31 +118,31 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
             arks_config::push_cli_override(&val);
             continue;
         }
-        if let Some(val) = first.strip_prefix("-c") {
-            if !val.is_empty() {
-                args.remove(0);
-                arks_config::push_cli_override(val);
-                continue;
-            }
+        if let Some(val) = first.strip_prefix("-c")
+            && !val.is_empty()
+        {
+            args.remove(0);
+            arks_config::push_cli_override(val);
+            continue;
         }
         if first == "--config-env" {
             let val = match take_opt_val(&mut args, "--config-env") {
                 Ok(v) => v,
                 Err(code) => return GlobalParseAction::Exit(code),
             };
-            if let Some((k, env_name)) = val.split_once('=') {
-                if let Ok(env_val) = env::var(env_name) {
-                    arks_config::push_cli_override(&format!("{k}={env_val}"));
-                }
+            if let Some((k, env_name)) = val.split_once('=')
+                && let Ok(env_val) = env::var(env_name)
+            {
+                arks_config::push_cli_override(&format!("{k}={env_val}"));
             }
             continue;
         }
         if let Some(val) = first.strip_prefix("--config-env=") {
             args.remove(0);
-            if let Some((k, env_name)) = val.split_once('=') {
-                if let Ok(env_val) = env::var(env_name) {
-                    arks_config::push_cli_override(&format!("{k}={env_val}"));
-                }
+            if let Some((k, env_name)) = val.split_once('=')
+                && let Ok(env_val) = env::var(env_name)
+            {
+                arks_config::push_cli_override(&format!("{k}={env_val}"));
             }
             continue;
         }

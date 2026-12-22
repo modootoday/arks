@@ -368,10 +368,10 @@ fn parse_deepen(body: &[u8]) -> Option<u32> {
             Packet::Flush => break,
             Packet::Data(payload) => {
                 let text = decode_text_line(&payload).unwrap_or_default();
-                if let Some(rest) = text.strip_prefix("deepen ") {
-                    if let Ok(n) = rest.trim().parse::<u32>() {
-                        return Some(n);
-                    }
+                if let Some(rest) = text.strip_prefix("deepen ")
+                    && let Ok(n) = rest.trim().parse::<u32>()
+                {
+                    return Some(n);
                 }
             }
             _ => {}

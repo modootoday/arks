@@ -205,14 +205,13 @@ fn read_object_format(config_path: &Path) -> ObjectFormat {
                 .eq_ignore_ascii_case("extensions");
             continue;
         }
-        if in_extensions {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("objectformat") {
-                    let val = v.trim().trim_matches('"').to_ascii_lowercase();
-                    if val == "sha256" {
-                        return ObjectFormat::Sha256;
-                    }
-                }
+        if in_extensions
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("objectformat")
+        {
+            let val = v.trim().trim_matches('"').to_ascii_lowercase();
+            if val == "sha256" {
+                return ObjectFormat::Sha256;
             }
         }
     }

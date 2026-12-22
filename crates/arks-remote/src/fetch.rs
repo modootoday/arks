@@ -268,12 +268,12 @@ where
         Option<&str>,
     ) -> Result<Vec<u8>, RemoteError>,
 {
-    if let Some(depth) = opts.depth {
-        if depth == 0 {
-            return Err(RemoteError::Msg(
-                "fetch --depth 0 is not a deepen request; omit --depth".into(),
-            ));
-        }
+    if let Some(depth) = opts.depth
+        && depth == 0
+    {
+        return Err(RemoteError::Msg(
+            "fetch --depth 0 is not a deepen request; omit --depth".into(),
+        ));
     }
     if let Some(filter) = opts.filter.as_deref() {
         validate_claimed_filter(filter)?;
@@ -441,14 +441,14 @@ where
         }
     }
     store_fetched_tags(repo, ad, opts.tags, &mut updated)?;
-    if let Some(branch) = &head_branch {
-        if let Some(rest) = branch.strip_prefix("refs/heads/") {
-            let tracking = format!("refs/remotes/{remote_name}/{rest}");
-            let sym = format!("refs/remotes/{remote_name}/HEAD");
-            repo.refs_mut()
-                .set_symbolic(&sym, &tracking)
-                .map_err(|e| RemoteError::Msg(e.to_string()))?;
-        }
+    if let Some(branch) = &head_branch
+        && let Some(rest) = branch.strip_prefix("refs/heads/")
+    {
+        let tracking = format!("refs/remotes/{remote_name}/{rest}");
+        let sym = format!("refs/remotes/{remote_name}/HEAD");
+        repo.refs_mut()
+            .set_symbolic(&sym, &tracking)
+            .map_err(|e| RemoteError::Msg(e.to_string()))?;
     }
     Ok(FetchOutcome {
         updated,
@@ -513,15 +513,16 @@ fn validate_claimed_filter_inner(spec: &str, depth: u8) -> Result<(), RemoteErro
     if spec == "blob:none" || spec == "tree:0" {
         return Ok(());
     }
-    if let Some(rest) = spec.strip_prefix("tree:") {
-        if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
-            return Ok(());
-        }
+    if let Some(rest) = spec.strip_prefix("tree:")
+        && rest.chars().all(|c| c.is_ascii_digit())
+        && !rest.is_empty()
+    {
+        return Ok(());
     }
-    if let Some(rest) = spec.strip_prefix("blob:limit=") {
-        if parse_blob_limit(rest).is_some() {
-            return Ok(());
-        }
+    if let Some(rest) = spec.strip_prefix("blob:limit=")
+        && parse_blob_limit(rest).is_some()
+    {
+        return Ok(());
     }
     if let Some("blob" | "tree" | "commit" | "tag") = spec.strip_prefix("object:type=") {
         return Ok(());

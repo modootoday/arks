@@ -158,10 +158,10 @@ fn acquire_in_process_repo_lock(key: &Path) -> OwnedRepoSlotGuard {
 }
 
 fn is_lock_stale(lock_path: &Path, stale_after: Duration) -> bool {
-    if let Some(pid) = crate::web_ui::store::parse_lockfile_pid(lock_path) {
-        if crate::web_ui::store::is_other_pid_alive_strict(pid) == Some(false) {
-            return true;
-        }
+    if let Some(pid) = crate::web_ui::store::parse_lockfile_pid(lock_path)
+        && crate::web_ui::store::is_other_pid_alive_strict(pid) == Some(false)
+    {
+        return true;
     }
     match fs::metadata(lock_path).and_then(|m| m.modified()) {
         Ok(mtime) => mtime
@@ -497,30 +497,29 @@ fn verify_worktree_clean_for_update_instead(
         }
     }
 
-    if let Some(target_oid) = new_oid {
-        if let Ok(new_files) = commit_tree_map(repo, target_oid) {
-            for (rel_path, new_blob_oid) in new_files {
-                if head_files.contains_key(&rel_path) {
-                    continue;
-                }
-                if !is_safe_worktree_rel_path(&rel_path) {
+    if let Some(target_oid) = new_oid
+        && let Ok(new_files) = commit_tree_map(repo, target_oid)
+    {
+        for (rel_path, new_blob_oid) in new_files {
+            if head_files.contains_key(&rel_path) {
+                continue;
+            }
+            if !is_safe_worktree_rel_path(&rel_path) {
+                return Err(GateReject::Conflict(format!(
+                    "refusing updateInstead on '{refname}': unsafe target path '{rel_path}'"
+                )));
+            }
+            let full = work_tree.join(&rel_path);
+            if fs::symlink_metadata(&full).is_ok() {
+                let matches_new = read_worktree_entry_bytes(&full)
+                    .and_then(|(b, is_sym)| {
+                        worktree_bytes_match_blob(repo, &b, is_sym, &new_blob_oid, autocrlf).ok()
+                    })
+                    .unwrap_or(false);
+                if !matches_new {
                     return Err(GateReject::Conflict(format!(
-                        "refusing updateInstead on '{refname}': unsafe target path '{rel_path}'"
+                        "refusing updateInstead on '{refname}': untracked working tree file '{rel_path}' would be overwritten"
                     )));
-                }
-                let full = work_tree.join(&rel_path);
-                if fs::symlink_metadata(&full).is_ok() {
-                    let matches_new = read_worktree_entry_bytes(&full)
-                        .and_then(|(b, is_sym)| {
-                            worktree_bytes_match_blob(repo, &b, is_sym, &new_blob_oid, autocrlf)
-                                .ok()
-                        })
-                        .unwrap_or(false);
-                    if !matches_new {
-                        return Err(GateReject::Conflict(format!(
-                            "refusing updateInstead on '{refname}': untracked working tree file '{rel_path}' would be overwritten"
-                        )));
-                    }
                 }
             }
         }
@@ -762,13 +761,15 @@ pub fn enforce_branch_rules_and_policy(
     let live_old = repo.refs().resolve(&upd.refname).ok();
 
     // Enforce fast-forward unless caller explicitly opted in to non-ff.
-    if let (Some(old_oid), Some(new_oid)) = (live_old, upd.new_oid) {
-        if old_oid != new_oid && !upd.allow_non_ff && !is_commit_ancestor(repo, old_oid, new_oid) {
-            return Err(GateReject::Conflict(format!(
-                "non-fast-forward update rejected for '{}'",
-                upd.refname
-            )));
-        }
+    if let (Some(old_oid), Some(new_oid)) = (live_old, upd.new_oid)
+        && old_oid != new_oid
+        && !upd.allow_non_ff
+        && !is_commit_ancestor(repo, old_oid, new_oid)
+    {
+        return Err(GateReject::Conflict(format!(
+            "non-fast-forward update rejected for '{}'",
+            upd.refname
+        )));
     }
 
     // (c) `ForgeStore.branch_rules` enforcement for `refs/heads/<branch>`.
@@ -785,17 +786,15 @@ pub fn enforce_branch_rules_and_policy(
                     "branch deletion of '{branch}' blocked by branch protection rule"
                 )));
             }
-        } else if let Some(new_oid) = upd.new_oid {
-            if let Some(old_oid) = live_old {
-                if old_oid != new_oid
-                    && matching.iter().any(|r| r.block_force_push)
-                    && !is_commit_ancestor(repo, old_oid, new_oid)
-                {
-                    return Err(GateReject::Forbidden(format!(
-                        "force push to '{branch}' blocked by branch protection rule"
-                    )));
-                }
-            }
+        } else if let Some(new_oid) = upd.new_oid
+            && let Some(old_oid) = live_old
+            && old_oid != new_oid
+            && matching.iter().any(|r| r.block_force_push)
+            && !is_commit_ancestor(repo, old_oid, new_oid)
+        {
+            return Err(GateReject::Forbidden(format!(
+                "force push to '{branch}' blocked by branch protection rule"
+            )));
         }
     }
 
@@ -902,13 +901,13 @@ fn apply_gated_ref_update_locked_full(
         }
     }
 
-    if let Some(new_oid) = upd.new_oid {
-        if repo.get_object(&new_oid).is_err() {
-            return Err(GateReject::PreconditionFailed(format!(
-                "target object {} missing from repository object store",
-                new_oid.to_hex()
-            )));
-        }
+    if let Some(new_oid) = upd.new_oid
+        && repo.get_object(&new_oid).is_err()
+    {
+        return Err(GateReject::PreconditionFailed(format!(
+            "target object {} missing from repository object store",
+            new_oid.to_hex()
+        )));
     }
 
     enforce_branch_rules_and_policy(repo, upd)?;
@@ -946,15 +945,15 @@ fn apply_gated_ref_update_locked_full(
         repo.refs_mut()
             .update(&upd.refname, &new_oid, live_old.as_ref())
             .map_err(|e| GateReject::Conflict(format!("atomic ref update failed: {e}")))?;
-        if should_update_worktree {
-            if let Err(rej) = sync_worktree_for_update_instead(repo, live_old.as_ref(), &new_oid) {
-                if let Some(prev) = live_old.as_ref() {
-                    let _ = repo.refs_mut().update(&upd.refname, prev, Some(&new_oid));
-                } else {
-                    let _ = repo.refs_mut().delete(&upd.refname, Some(&new_oid));
-                }
-                return Err(rej);
+        if should_update_worktree
+            && let Err(rej) = sync_worktree_for_update_instead(repo, live_old.as_ref(), &new_oid)
+        {
+            if let Some(prev) = live_old.as_ref() {
+                let _ = repo.refs_mut().update(&upd.refname, prev, Some(&new_oid));
+            } else {
+                let _ = repo.refs_mut().delete(&upd.refname, Some(&new_oid));
             }
+            return Err(rej);
         }
     } else {
         repo.refs_mut()
@@ -1337,23 +1336,23 @@ mod tests {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         req.extend_from_slice(&buf[..n]);
-                        if header_end.is_none() {
-                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                                header_end = Some(pos + 4);
-                                let hdrs = String::from_utf8_lossy(&req[..pos]);
-                                for line in hdrs.lines() {
-                                    if let Some((k, v)) = line.split_once(':') {
-                                        if k.trim().eq_ignore_ascii_case("content-length") {
-                                            content_len = v.trim().parse().unwrap_or(0);
-                                        }
-                                    }
+                        if header_end.is_none()
+                            && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdrs = String::from_utf8_lossy(&req[..pos]);
+                            for line in hdrs.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
                                 }
                             }
                         }
-                        if let Some(end) = header_end {
-                            if req.len() >= end + content_len {
-                                break;
-                            }
+                        if let Some(end) = header_end
+                            && req.len() >= end + content_len
+                        {
+                            break;
                         }
                     }
                 }

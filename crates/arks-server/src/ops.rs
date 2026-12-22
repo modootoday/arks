@@ -212,10 +212,10 @@ pub fn list_jobs(git_dir: &Path) -> Vec<JobRecord> {
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(bytes) = fs::read(&p) {
-            if let Ok(rec) = serde_json::from_slice::<JobRecord>(&bytes) {
-                out.push(rec);
-            }
+        if let Ok(bytes) = fs::read(&p)
+            && let Ok(rec) = serde_json::from_slice::<JobRecord>(&bytes)
+        {
+            out.push(rec);
         }
     }
     out.sort_by_key(|j| j.created_at);
@@ -272,12 +272,12 @@ pub fn resolve_secret_env(var_name: &str) -> Option<String> {
     let file_var = format!("{var_name}_FILE");
     if let Ok(path) = std::env::var(&file_var) {
         let trimmed_path = path.trim();
-        if !trimmed_path.is_empty() {
-            if let Ok(contents) = fs::read_to_string(trimmed_path) {
-                let secret = contents.trim().to_string();
-                if !secret.is_empty() {
-                    return Some(secret);
-                }
+        if !trimmed_path.is_empty()
+            && let Ok(contents) = fs::read_to_string(trimmed_path)
+        {
+            let secret = contents.trim().to_string();
+            if !secret.is_empty() {
+                return Some(secret);
             }
         }
     }

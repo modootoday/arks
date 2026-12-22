@@ -104,10 +104,10 @@ pub fn cmd_merge_index(args: &[String]) -> CliResult<()> {
             )));
         }
         let owned: Vec<IndexEntry> = entries.into_iter().cloned().collect();
-        if let Some(u) = unmerged_paths(&owned).into_iter().next() {
-            if !run_merge_program(&pgm, &u)? {
-                on_fail(&mut failed)?;
-            }
+        if let Some(u) = unmerged_paths(&owned).into_iter().next()
+            && !run_merge_program(&pgm, &u)?
+        {
+            on_fail(&mut failed)?;
         }
     }
     if failed > 0 {
@@ -570,12 +570,12 @@ pub(crate) fn trivial_merge(
     }
     // Fresh stat data for rewritten paths keeps later status reads cheap.
     for e in entries.iter_mut().filter(|e| e.stage() == 0) {
-        if writes.iter().any(|(p, _)| *p == e.path) {
-            if let Ok(meta) = fs::symlink_metadata(work.join(&e.path)) {
-                let mode = e.mode;
-                *e = crate::cmd::working_tree::stat_entry(&e.path, e.oid, &meta);
-                e.mode = mode;
-            }
+        if writes.iter().any(|(p, _)| *p == e.path)
+            && let Ok(meta) = fs::symlink_metadata(work.join(&e.path))
+        {
+            let mode = e.mode;
+            *e = crate::cmd::working_tree::stat_entry(&e.path, e.oid, &meta);
+            e.mode = mode;
         }
     }
     sort_entries(&mut entries);

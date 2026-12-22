@@ -253,10 +253,10 @@ fn replace_object(repo: &mut Repository, obj: &str, repl: &str, force: bool) -> 
 /// The content git would see for `oid`: its current replacement when one exists.
 fn replaced_object(repo: &Repository, oid: &Oid) -> CliResult<RawObject> {
     let refname = format!("refs/replace/{}", oid.to_hex());
-    if let Ok(repl) = repo.refs().resolve(&refname) {
-        if let Ok(o) = repo.get_object(&repl) {
-            return Ok(o);
-        }
+    if let Ok(repl) = repo.refs().resolve(&refname)
+        && let Ok(o) = repo.get_object(&repl)
+    {
+        return Ok(o);
     }
     Ok(repo.get_object(oid)?)
 }

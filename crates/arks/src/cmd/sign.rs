@@ -36,15 +36,15 @@ fn parse_sign_flags(args: &[String]) -> SignRequest {
             req = SignRequest::Yes {
                 keyid: Some(key.to_owned()),
             };
-        } else if let Some(key) = a.strip_prefix("-S") {
-            if !a.starts_with("--") {
-                if key.is_empty() {
-                    req = SignRequest::Yes { keyid: None };
-                } else {
-                    req = SignRequest::Yes {
-                        keyid: Some(key.to_owned()),
-                    };
-                }
+        } else if let Some(key) = a.strip_prefix("-S")
+            && !a.starts_with("--")
+        {
+            if key.is_empty() {
+                req = SignRequest::Yes { keyid: None };
+            } else {
+                req = SignRequest::Yes {
+                    keyid: Some(key.to_owned()),
+                };
             }
         }
     }
@@ -157,10 +157,10 @@ fn resolve_ssh_signing_key(signing_key: &str) -> CliResult<SshKeyArg> {
 }
 
 fn expand_home(p: &str) -> PathBuf {
-    if let Some(rest) = p.strip_prefix("~/") {
-        if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            return PathBuf::from(h).join(rest);
-        }
+    if let Some(rest) = p.strip_prefix("~/")
+        && let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(h).join(rest);
     }
     PathBuf::from(p)
 }
@@ -638,14 +638,12 @@ fn config_get_simple(text: &str, key: &str) -> Option<String> {
             cur_norm = Some(normalize_section_inner(&t[1..t.len() - 1]));
             continue;
         }
-        if let Some(sec) = &cur_norm {
-            if sec.eq_ignore_ascii_case(section_norm) {
-                if let Some((k, v)) = t.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case(&name_l) {
-                        return Some(v.trim().to_string());
-                    }
-                }
-            }
+        if let Some(sec) = &cur_norm
+            && sec.eq_ignore_ascii_case(section_norm)
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case(&name_l)
+        {
+            return Some(v.trim().to_string());
         }
     }
     None

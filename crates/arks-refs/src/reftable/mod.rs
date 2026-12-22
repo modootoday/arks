@@ -63,14 +63,12 @@ pub fn detect_oid_kind(git_dir: &Path) -> OidKind {
                 .eq_ignore_ascii_case("extensions");
             continue;
         }
-        if in_ext {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("objectformat")
-                    && v.trim().trim_matches('"').eq_ignore_ascii_case("sha256")
-                {
-                    return OidKind::Sha256;
-                }
-            }
+        if in_ext
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("objectformat")
+            && v.trim().trim_matches('"').eq_ignore_ascii_case("sha256")
+        {
+            return OidKind::Sha256;
         }
     }
     OidKind::Sha1
