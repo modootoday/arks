@@ -1,5 +1,6 @@
 //! A SHA-1 and a SHA-256 repository do not exchange objects: `fetch`, `pull`, `push` and
-//! `submodule add` by path are refused as stock git refuses them, and nothing is written.
+//! `submodule add` by path are refused with the exit code of stock git, and nothing is written.
+//! The wording of git changes between versions, so arks' own text is tested by itself.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -93,9 +94,13 @@ fn transfers_by_path_are_refused_and_write_nothing() {
             &["send-pack", &path, "main:refs/heads/new"],
         ] {
             let (code, text) = run(ARKS, &dir, args);
-            let (want_code, want_text) = run("git", &dir, args);
-            assert_eq!((code, &text), (want_code, &want_text), "{args:?}");
+            assert_eq!(code, run("git", &dir, args).0, "{args:?}");
             assert_ne!(code, Some(0), "{args:?}");
+            let refused = [
+                format!("mismatched algorithms: client {own}; server {other}"),
+                "the receiving end does not support this repository's hash algorithm".to_string(),
+            ];
+            assert!(refused.iter().any(|r| text.contains(r)), "{args:?}: {text}");
             let after = (files(&dir), files(&peer));
             assert!(after == before, "{own} {args:?} wrote something");
         }
@@ -118,12 +123,12 @@ fn the_other_remotes_are_still_fetched() {
             git(tmp.path(), &["clone", "-q", "sha1", "friend"]);
             git(&dir, &["remote", "add", "bad", "../sha256"]);
             git(&dir, &["remote", "add", "good", "../friend"]);
-            let result = run(program, &dir, args);
-            (result, dir.join(".git/refs/remotes/good/main").exists())
+            let (code, _) = run(program, &dir, args);
+            (code, dir.join(".git/refs/remotes/good/main").exists())
         };
         let got = fetch(ARKS);
         assert_eq!(got, fetch("git"), "{args:?}");
-        assert_eq!(got.0.0, Some(1), "{args:?}");
+        assert_eq!(got.0, Some(1), "{args:?}");
     }
 }
 
@@ -139,7 +144,15 @@ fn a_submodule_of_the_other_format_is_refused() {
         let first = run(program, &dir, &args);
         assert!(std::fs::read(dir.join(".git/index")).unwrap() == index);
         let again = run(program, &dir, &args);
-        (first, again, dir.join(".gitmodules").exists())
+        assert!(std::fs::read(dir.join(".git/index")).unwrap() == index);
+        (
+            (first.0, again.0, dir.join(".gitmodules").exists()),
+            first.1,
+        )
     };
-    assert_eq!(add(ARKS), add("git"));
+    let (got, text) = add(ARKS);
+    assert_eq!(got, add("git").0);
+    assert_eq!(got, (Some(128), Some(128), false));
+    assert!(text.contains("'sub/' does not have a commit checked out"));
+    assert!(text.ends_with("fatal: Failed to add submodule 'sub'\n"));
 }
