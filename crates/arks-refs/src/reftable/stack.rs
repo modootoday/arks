@@ -193,6 +193,41 @@ impl ReftableStack {
         }
     }
 
+    /// Refuse a new ref `name` when a prefix of it is a ref, or refs exist below it.
+    fn check_df_conflict_tables(
+        tables: &[(String, TableReader)],
+        name: &str,
+    ) -> Result<(), RefsError> {
+        let mut live = std::collections::BTreeSet::new();
+        for (_tname, reader) in tables {
+            for rec in reader.all_refs()? {
+                match rec.value {
+                    RefValue::Deletion => live.remove(&rec.refname),
+                    _ => live.insert(rec.refname),
+                };
+            }
+        }
+        for (idx, _) in name.match_indices('/') {
+            let prefix = &name[..idx];
+            if prefix.contains('/') && live.contains(prefix) {
+                return Err(RefsError::LockFailed(format!(
+                    "directory/file conflict: `{prefix}` already exists and blocks `{name}`"
+                )));
+            }
+        }
+        let child_prefix = format!("{name}/");
+        if live
+            .range(child_prefix.clone()..)
+            .next()
+            .is_some_and(|k| k.starts_with(&child_prefix))
+        {
+            return Err(RefsError::LockFailed(format!(
+                "directory/file conflict: descendants under `{child_prefix}` block `{name}`"
+            )));
+        }
+        Ok(())
+    }
+
     /// Atomically verify optional `old` CAS expectation under `tables.list.lock`
     /// and append a direct ref update transaction.
     pub fn update_checked(
@@ -212,12 +247,29 @@ impl ReftableStack {
                         actual: "(missing)".into(),
                     });
                 }
+                Self::check_df_conflict_tables(&tables, name)?;
             }
             Err(e) => return Err(e),
         }
         self.append_transaction_locked(
             &mut tables,
             vec![(name.to_string(), RefValue::Direct(new))],
+            vec![],
+        )
+    }
+
+    /// Append a symbolic ref update under `tables.list.lock`.
+    pub(crate) fn set_symbolic(&self, name: &str, target: &str) -> Result<u64, RefsError> {
+        let _lock = self.acquire_lock()?;
+        let mut tables = self.load_tables()?;
+        match Self::read_ref_from_tables(&tables, name) {
+            Ok(_) => {}
+            Err(RefsError::NotFound(_)) => Self::check_df_conflict_tables(&tables, name)?,
+            Err(e) => return Err(e),
+        }
+        self.append_transaction_locked(
+            &mut tables,
+            vec![(name.to_string(), RefValue::Symbolic(target.to_string()))],
             vec![],
         )
     }
