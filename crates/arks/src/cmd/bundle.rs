@@ -483,3 +483,60 @@ fn bundle_unbundle(args: &[String]) -> CliResult<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arks_object::Signature;
+
+    #[test]
+    fn reachable_stops_at_shallow_commit_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = tmp.path().join(".git");
+        fs::create_dir_all(git_dir.join("objects")).unwrap();
+        fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let mut repo = Repository::open(&git_dir).unwrap();
+        let format = repo.object_format();
+        let empty_tree = repo
+            .store_mut()
+            .put(format, &RawObject::new(ObjectKind::Tree, Vec::new()))
+            .unwrap();
+        let missing_parent = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
+        let sig = Signature {
+            name: "Test".into(),
+            email: "test@example.com".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let shallow_commit = Commit {
+            tree: empty_tree,
+            parents: vec![missing_parent],
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "shallow tip\n".into(),
+        };
+        let tip = repo
+            .store_mut()
+            .put(
+                format,
+                &RawObject::new(ObjectKind::Commit, shallow_commit.encode().unwrap()),
+            )
+            .unwrap();
+
+        // Without shallow graft, walking into the missing parent fails.
+        assert!(reachable(&repo, &[tip]).is_err());
+
+        // Marking `tip` in `.git/shallow` stops traversal cleanly at the shallow boundary.
+        fs::write(
+            repo.git_dir().join("shallow"),
+            format!("{}\n", tip.to_hex()),
+        )
+        .unwrap();
+        let repo = Repository::open(&git_dir).unwrap();
+        let got = reachable(&repo, &[tip]).expect("shallow boundary must stop parent walk");
+        assert_eq!(got.len(), 1);
+        assert!(got.contains(&tip));
+    }
+}

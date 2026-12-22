@@ -267,10 +267,10 @@ mod tests {
             .update("refs/heads/main", &oid, None)
             .unwrap();
         repo.refs_mut()
-            .update("refs/arks/v2/keep/pin1", &oid, None)
+            .update("refs/arks/keep/pin1", &oid, None)
             .unwrap();
         repo.refs_mut()
-            .update("refs/arks/internal/alice/change1", &oid, None)
+            .update("refs/arks/fabric/alice/change1", &oid, None)
             .unwrap();
 
         let body = String::from_utf8_lossy(&dumb_info_refs_body(&repo).unwrap()).into_owned();
@@ -279,12 +279,12 @@ mod tests {
 
         assert!(serve_dumb_path(&repo, "refs/heads/main").unwrap().is_some());
         assert!(
-            serve_dumb_path(&repo, "refs/arks/v2/keep/pin1")
+            serve_dumb_path(&repo, "refs/arks/keep/pin1")
                 .unwrap()
                 .is_none()
         );
         assert!(
-            serve_dumb_path(&repo, "refs/arks/internal/alice/change1")
+            serve_dumb_path(&repo, "refs/arks/fabric/alice/change1")
                 .unwrap()
                 .is_none()
         );
@@ -296,12 +296,12 @@ mod tests {
         )
         .unwrap();
         for blocked in [
-            "refs/./arks/v2/keep/pin1",
-            "refs//arks/v2/keep/pin1",
-            "refs/ARKS/v2/keep/pin1",
-            "REFS/ARKS/v2/keep/pin1",
+            "refs/./arks/keep/pin1",
+            "refs//arks/keep/pin1",
+            "refs/ARKS/keep/pin1",
+            "REFS/ARKS/keep/pin1",
             "REFS/HEADS/main",
-            "refs/heads/../arks/v2/keep/pin1",
+            "refs/heads/../arks/keep/pin1",
             "refs/heads/main.lock",
         ] {
             assert!(
@@ -311,7 +311,7 @@ mod tests {
         }
 
         let raw_info = format!(
-            "{}\trefs/heads/main\n{}\trefs/ARKS/v2/keep/pin1\n{}\tREFS/ARKS/internal/alice/change1\n",
+            "{}\trefs/heads/main\n{}\trefs/ARKS/keep/pin1\n{}\tREFS/ARKS/fabric/alice/change1\n",
             oid.to_hex(),
             oid.to_hex(),
             oid.to_hex()

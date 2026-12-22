@@ -359,10 +359,9 @@ fn windows_bash() -> Command {
 fn bash_style_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     if let Some((drive, rest)) = s.split_once(':')
-        && drive.len() == 1
-        && let Some(ch) = drive.chars().next()
+        && let [b] = drive.as_bytes()
     {
-        let d = ch.to_ascii_lowercase();
+        let d = b.to_ascii_lowercase() as char;
         return format!("/{d}{rest}");
     }
     s
