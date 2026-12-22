@@ -688,50 +688,7 @@ pub fn resolve_tips(repo: &Repository, o: &RevOpts, default: Option<&str>) -> Cl
 
 /// Every best common ancestor of `a` and `b`.
 pub fn merge_bases(repo: &Repository, a: &Oid, b: &Oid) -> CliResult<Vec<Oid>> {
-    if a == b {
-        return Ok(vec![*a]);
-    }
-    let aa = arks_repo::ancestor_set(repo, *a)?;
-    if aa.contains(b) {
-        return Ok(vec![*b]);
-    }
-    let bb = arks_repo::ancestor_set(repo, *b)?;
-    if bb.contains(a) {
-        return Ok(vec![*a]);
-    }
-    let common_set: HashSet<Oid> = aa.intersection(&bb).copied().collect();
-    if common_set.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Any common ancestor that is a parent of another common ancestor is non-maximal.
-    // Respect shallow graft boundaries so cut parents are never traversed.
-    let mut non_maximal = HashSet::new();
-    for c in &common_set {
-        if repo.is_shallow_commit(c) {
-            continue;
-        }
-        let commit = read_commit(repo, c)?;
-        for parent in &commit.parents {
-            if common_set.contains(parent) {
-                non_maximal.insert(*parent);
-            }
-        }
-    }
-    let mut out: Vec<Oid> = common_set
-        .into_iter()
-        .filter(|c| !non_maximal.contains(c))
-        .collect();
-    out.sort_by_key(|o| {
-        (
-            std::cmp::Reverse(
-                read_commit(repo, o)
-                    .map(|c| c.committer.timestamp)
-                    .unwrap_or(0),
-            ),
-            o.to_hex(),
-        )
-    });
-    Ok(out)
+    Ok(arks_repo::merge_bases(repo, a, b)?)
 }
 
 fn compile(p: &str, o: &RevOpts) -> Bre {
