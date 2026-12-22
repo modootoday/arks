@@ -12,7 +12,6 @@ use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::{HashMap, HashSet};
 
-/// Shared driver for `log` and `whatchanged`.
 /// `-L`: keep the commits that change the tracked ranges (newest first,
 /// before `-n` / `--skip`) and return their patches (`\n` + text).
 pub(super) fn line_log_select(

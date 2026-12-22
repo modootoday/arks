@@ -307,6 +307,9 @@ fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>, default_abbrev: usize) -> Cli
 
 /// Worktree-relative pathspecs from cwd-relative arguments.
 pub(super) fn pathspecs(repo: &Repository, paths: &[String]) -> CliResult<Vec<String>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
     for p in paths {
         crate::cmd::core::refuse_empty_pathspec(p)?;
     }
