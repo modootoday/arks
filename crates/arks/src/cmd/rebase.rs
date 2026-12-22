@@ -16,6 +16,7 @@ mod changes;
 mod check;
 mod commit;
 mod conflict;
+mod refs;
 mod root;
 mod squash;
 mod start;
@@ -595,6 +596,7 @@ fn start(p: &Parsed) -> CliResult<()> {
     fs::write(dir.join("head-name"), format!("{head_name}\n"))?;
     fs::write(dir.join("orig-head"), format!("{}\n", head.to_hex()))?;
     fs::write(dir.join("onto"), format!("{}\n", onto.to_hex()))?;
+    refs::record_before(&dir, &others)?;
     write_opts(&dir, &o)?;
     if o.interactive {
         fs::write(dir.join("interactive"), "")?;
@@ -1172,11 +1174,8 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
         }
         "drop" | "d" | "noop" => Ok(()),
         "update-ref" | "u" => {
-            let mut refs = fs::read_to_string(dir.join("update-refs")).unwrap_or_default();
             let repo = open_repo().map_err(refuse)?;
-            let head = repo.head_oid().map_err(|e| refuse(e.into()))?;
-            refs.push_str(&format!("{arg} {}\n", head.to_hex()));
-            write_state(dir, "update-refs", &refs).map_err(refuse)?;
+            refs::record_move(&repo, dir, arg).map_err(refuse)?;
             Ok(())
         }
         other => Err(refuse(CliError::NotImplemented(format!(
@@ -1431,15 +1430,7 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
     let orig = resolve_rev(&repo, fs::read_to_string(dir.join("orig-head"))?.trim())?;
     let head = repo.head_oid().unwrap_or(orig);
     if head_name.starts_with("refs/") {
-        let old = repo.refs().resolve(&head_name).ok();
-        repo.refs_mut().update(&head_name, &head, old.as_ref())?;
-        let _ = crate::reflog::append_reflog(
-            &repo,
-            &head_name,
-            old.as_ref(),
-            &head,
-            &format!("rebase (finish): {head_name} onto {onto}"),
-        );
+        refs::finish_branch(&mut repo, &head_name, &orig, &head, &onto, o.apply)?;
         repo.refs_mut().set_symbolic("HEAD", &head_name)?;
         let _ = crate::reflog::append_reflog(
             &repo,
@@ -1449,18 +1440,18 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
             &format!("rebase (finish): returning to {head_name}"),
         );
     }
-    let mut updated = String::new();
-    if let Ok(text) = fs::read_to_string(dir.join("update-refs")) {
-        for line in text.lines() {
-            if let Some((name, hex)) = line.split_once(' ')
-                && let Ok(new) = Oid::from_hex(hex)
-            {
-                let old = repo.refs().resolve(name).ok();
-                repo.refs_mut().update(name, &new, old.as_ref())?;
-                updated.push_str(&format!("\n\t{name}"));
-            }
+    let say = || {
+        // The apply backend of git ends without a word.
+        if !o.quiet && !o.apply {
+            let what = if head_name.starts_with("refs/") {
+                &head_name
+            } else {
+                "detached HEAD"
+            };
+            eprintln!("Successfully rebased and updated {what}.");
         }
-    }
+    };
+    let updated = refs::move_others(&mut repo, dir).inspect_err(|_| say())?;
     let autostash = dir.join("autostash").exists();
     let rewritten = rewritten(dir);
     fs::remove_dir_all(dir)?;
@@ -1473,16 +1464,9 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
     if autostash {
         crate::cmd::stash::autostash_pop()?;
     }
-    // The apply backend of git ends without a word.
-    if !o.quiet && !o.apply {
-        if head_name.starts_with("refs/") {
-            eprintln!("Successfully rebased and updated {head_name}.");
-        } else {
-            eprintln!("Successfully rebased and updated detached HEAD.");
-        }
-        if !updated.is_empty() {
-            eprintln!("Updated the following refs with --update-refs:{updated}");
-        }
+    say();
+    if !updated.is_empty() && !o.quiet {
+        eprintln!("{updated}");
     }
     Ok(())
 }
@@ -1613,6 +1597,7 @@ fn abort(dir: &Path) -> CliResult<()> {
     crate::cmd::working_tree::hard_reset_tree(&repo, &work, &orig)?;
     let head = repo.head_oid().ok();
     if head_name.starts_with("refs/") {
+        refs::restore_branch(&mut repo, &head_name, &orig)?;
         repo.refs_mut().set_symbolic("HEAD", &head_name)?;
         let _ = crate::reflog::append_reflog(
             &repo,
