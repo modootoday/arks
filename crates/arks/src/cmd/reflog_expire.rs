@@ -5,8 +5,9 @@
 //! tip of its ref (for `HEAD`: from any ref). The log is rewritten under its
 //! `logs/<ref>.lock`; a lock that is already held refuses the run (MISC-014).
 //!
-//! Cite: <https://git-scm.com/docs/git-reflog>, `gc.reflogExpire` and
-//! `gc.reflogExpireUnreachable` in <https://git-scm.com/docs/git-config>.
+//! Cite: <https://git-scm.com/docs/git-reflog>, `gc.reflogExpire`,
+//! `gc.reflogExpireUnreachable` and both keys of `gc.<pattern>` in
+//! <https://git-scm.com/docs/git-config>.
 
 use crate::error::{CliError, CliResult};
 use crate::reflog::{log_path_for_ref, reflog_lock_path, refuse_if_reflog_locked};
@@ -17,32 +18,38 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 
-/// The fields of one reflog line that pruning looks at.
 struct Entry<'a> {
-    raw: &'a str,
     old: &'a str,
     new: &'a str,
+    /// Name and mail address.
+    ident: &'a str,
     time: i64,
+    zone: &'a str,
     message: &'a str,
 }
 
+/// The parts of a reflog line, or `None` for a line that git 2.43.0 does not read: one
+/// without a mail address, with a time that is no number or 0, or without a time zone of
+/// a sign and four digits. A message without a tab before it is read all the same.
 fn parse_entry(raw: &str) -> Option<Entry<'_>> {
-    let (head, message) = raw.split_once('\t').unwrap_or((raw, ""));
-    let mut it = head.splitn(3, ' ');
-    let old = it.next()?;
-    let new = it.next()?;
-    let ident = it.next()?;
-    let time = ident[ident.rfind('>')? + 1..]
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()?;
-    Some(Entry {
-        raw,
+    let mut parts = raw.splitn(3, ' ');
+    let (old, new, rest) = (parts.next()?, parts.next()?, parts.next()?);
+    let is_id = |id: &str| id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_id(old) || !is_id(new) {
+        return None;
+    }
+    let (ident, stamp) = rest.split_at(rest.find('>')? + 1);
+    let (time, stamp) = stamp.trim_start().split_once(' ')?;
+    let time = time.parse().ok().filter(|&time| time != 0)?;
+    let (zone, message) = stamp.split_at_checked(5)?;
+    let digits = zone.strip_prefix(['+', '-'])?;
+    digits.bytes().all(|b| b.is_ascii_digit()).then_some(Entry {
         old,
         new,
+        ident,
         time,
-        message,
+        zone,
+        message: message.strip_prefix('\t').unwrap_or(message),
     })
 }
 
@@ -53,6 +60,8 @@ struct Flags {
     verbose: bool,
     rewrite: bool,
     updateref: bool,
+    /// Say "would prune": git does so in a dry run of `--all` and of `delete` only.
+    would: bool,
 }
 
 /// Cutoffs in Unix seconds: `0` never expires, `i64::MAX` expires everything.
@@ -62,36 +71,59 @@ struct Cutoffs {
     unreachable: i64,
 }
 
-/// Commits reachable from the tips that keep the entries of `refname`
-/// alive: the ref itself, or every ref for `HEAD`. `None` when a ref other
-/// than `HEAD` has no commit tip (every entry older than the unreachable
-/// cutoff then goes).
-fn reachable_from_tips(repo: &Repository, refname: &str) -> Option<HashSet<Oid>> {
-    let mut tips: Vec<Oid> = Vec::new();
+impl Cutoffs {
+    const NEVER: Self = Self {
+        total: 0,
+        unreachable: 0,
+    };
+}
+
+/// The commits that entries of `refname` may name without being unreachable: the history
+/// of its tip, or for `HEAD` that of every ref (git does not count a detached `HEAD`).
+/// Empty for a ref that does not name a commit; then only the tip object itself is left.
+fn reachable_from_tips(repo: &Repository, refname: &str) -> HashSet<Oid> {
+    let mut reach = HashSet::new();
     if refname == "HEAD" {
-        // The tips of every ref; a detached `HEAD` itself is not one of them.
-        if let Ok(refs) = repo.refs().list_refs("refs/") {
-            tips.extend(refs.into_iter().map(|(_, oid)| oid));
+        for (_, oid) in repo.refs().list_refs("refs/").unwrap_or_default() {
+            if let Ok(commit) = crate::cmd::shared::peel_tags(repo, &oid) {
+                add_history(repo, commit, &mut reach);
+            }
         }
-    } else {
-        tips.extend(repo.refs().resolve(refname).ok());
-    }
-    let mut set = HashSet::new();
-    let mut any = false;
-    for tip in tips {
-        let Ok(commit) = crate::cmd::shared::peel_tags(repo, &tip) else {
-            continue;
-        };
-        if !is_commit(repo, &commit) || set.contains(&commit) {
-            any |= set.contains(&commit);
-            continue;
-        }
-        if let Ok(reach) = crate::cmd::shared::is_ancestor_set(repo, commit) {
-            set.extend(reach);
-            any = true;
+    } else if let Ok(tip) = repo.refs().resolve(refname) {
+        if is_commit(repo, &tip) {
+            add_history(repo, tip, &mut reach);
+        } else {
+            eprintln!("error: Object {tip} not a commit");
+            reach.insert(tip);
         }
     }
-    (any || refname == "HEAD").then_some(set)
+    reach
+}
+
+/// Add `tip` and its history to `reach`, as far as the commits can be read.
+fn add_history(repo: &Repository, tip: Oid, reach: &mut HashSet<Oid>) {
+    if reach.contains(&tip) || !is_commit(repo, &tip) {
+        return;
+    }
+    if let Ok(history) = crate::cmd::shared::is_ancestor_set(repo, tip) {
+        reach.extend(history);
+        return;
+    }
+    let mut todo = vec![tip];
+    while let Some(oid) = todo.pop() {
+        if let Some(parents) = parents_of(repo, &oid)
+            && reach.insert(oid)
+        {
+            todo.extend(parents);
+        }
+    }
+}
+
+fn parents_of(repo: &Repository, oid: &Oid) -> Option<Vec<Oid>> {
+    let object = repo.get_object(oid).ok()?;
+    let commit = (object.kind == arks_object::ObjectKind::Commit)
+        .then(|| arks_object::Commit::decode(&object.payload).ok())??;
+    Some(commit.parents)
 }
 
 fn is_commit(repo: &Repository, oid: &Oid) -> bool {
@@ -99,15 +131,17 @@ fn is_commit(repo: &Repository, oid: &Oid) -> bool {
         .is_ok_and(|o| o.kind == arks_object::ObjectKind::Commit)
 }
 
-/// Git keeps an entry whose side is the null id or not a commit.
+/// Whether the id `hex` names a commit, or a tag of one, outside of `reach`. An id of
+/// zeros, a missing object and any other kind of object do not count as unreachable.
 fn unreachable(repo: &Repository, reach: &HashSet<Oid>, hex: &str) -> bool {
-    if hex.bytes().all(|b| b == b'0') {
-        return false;
-    }
     let Ok(oid) = Oid::from_hex(hex) else {
         return false;
     };
-    is_commit(repo, &oid) && !reach.contains(&oid)
+    if reach.contains(&oid) {
+        return false;
+    }
+    crate::cmd::shared::peel_tags(repo, &oid)
+        .is_ok_and(|oid| is_commit(repo, &oid) && !reach.contains(&oid))
 }
 
 /// Rewrite the log of `refname`, dropping the entries `prune` selects.
@@ -125,44 +159,41 @@ fn rewrite_log(
     }
     let path = log_path_for_ref(repo, refname);
     let text = fs::read_to_string(&path)?;
-    let lines: Vec<&str> = text.lines().collect();
+    // Git counts and writes only the lines it can read.
+    let entries: Vec<Entry<'_>> = text.lines().filter_map(parse_entry).collect();
+    let count = entries.len();
+    let zeros = "0".repeat(64);
     let mut kept = String::with_capacity(text.len());
     let mut last_new: Option<&str> = None;
     let mut out = String::new();
-    for (i, raw) in lines.iter().enumerate() {
-        let Some(entry) = parse_entry(raw) else {
-            // A line that does not parse is not ours to drop.
-            kept.push_str(raw);
-            kept.push('\n');
-            continue;
-        };
+    for (i, mut entry) in entries.into_iter().enumerate() {
         // `--rewrite`: the old value of an entry is the new value of the
         // kept entry before it (null for the first), and that is the value
         // the reachability test sees.
-        let zero = "0".repeat(entry.old.len());
-        let old = if flags.rewrite {
-            last_new.unwrap_or(&zero)
-        } else {
-            entry.old
-        };
-        let seen = Entry {
-            raw: entry.raw,
-            old,
-            new: entry.new,
-            time: entry.time,
-            message: entry.message,
-        };
-        let gone = prune(i, lines.len(), &seen);
+        if flags.rewrite {
+            entry.old = last_new.unwrap_or(&zeros[..entry.old.len()]);
+        }
+        let gone = prune(i, count, &entry);
         if flags.verbose {
-            let verb = if gone { "prune" } else { "keep" };
+            let verb = match gone {
+                false => "keep",
+                true if flags.would => "would prune",
+                true => "prune",
+            };
             out.push_str(&format!("{verb} {}\n", entry.message));
         }
         if gone {
             continue;
         }
-        kept.push_str(old);
-        kept.push_str(&entry.raw[entry.old.len()..]);
-        kept.push('\n');
+        let Entry {
+            old,
+            new,
+            ident,
+            time,
+            zone,
+            message,
+        } = &entry;
+        kept.push_str(&format!("{old} {new} {ident} {time} {zone}\t{message}\n"));
         last_new = Some(entry.new);
     }
     print!("{out}");
@@ -241,64 +272,157 @@ fn dwim_log(repo: &Repository, name: &str) -> Option<String> {
         format!("refs/remotes/{name}"),
     ]
     .into_iter()
-    .find(|c| log_path_for_ref(repo, c).is_file())
+    .find(|c| log_path_for_ref(repo, c).is_file() && repo.refs().resolve(c).is_ok())
 }
 
+/// Drop the entries of `refname` that are older than `cut` allows, and name the id of the
+/// last one left. A ref that is gone keeps only what the limit for unreachable entries
+/// keeps.
 fn expire_one(
     repo: &Repository,
     refname: &str,
     cut: Cutoffs,
     flags: Flags,
 ) -> CliResult<Option<Oid>> {
-    // Reachability is only worked out when an entry falls between the cutoffs.
-    let mut reach: Option<Option<HashSet<Oid>>> = None;
-    rewrite_log(repo, refname, flags, |_, _, e| {
-        if e.time < cut.total {
-            return true;
-        }
-        if e.time >= cut.unreachable {
-            return false;
-        }
-        match reach.get_or_insert_with(|| reachable_from_tips(repo, refname)) {
-            None => true,
-            Some(set) => unreachable(repo, set, e.old) || unreachable(repo, set, e.new),
-        }
+    let gone = refname != "HEAD" && repo.refs().resolve(refname).is_err();
+    // Entries older than the other limit go anyway.
+    let reach = if cut.unreachable > cut.total && !gone {
+        reachable_from_tips(repo, refname)
+    } else {
+        HashSet::new()
+    };
+    rewrite_log(repo, refname, flags, |_, _, entry| {
+        entry.time < cut.total
+            || entry.time < cut.unreachable
+                && (gone
+                    || unreachable(repo, &reach, entry.old)
+                    || unreachable(repo, &reach, entry.new))
     })
 }
 
-/// The cutoffs of `gc.reflogExpire` (90 days) and
-/// `gc.reflogExpireUnreachable` (30 days).
-fn configured_cutoffs(repo: &Repository) -> Cutoffs {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-    let get = |key: &str, default: &str| {
-        cfg.get(key)
-            .and_then(|v| crate::cmd::config::expiry_date(&v))
-            .or_else(|| crate::cmd::config::expiry_date(default))
-            .unwrap_or(0)
+/// The limits of `gc.reflogExpire` and `gc.reflogExpireUnreachable`, and those of each
+/// `gc.<pattern>` in the order in which the patterns first appear.
+struct Limits {
+    plain: Cutoffs,
+    patterns: Vec<(String, Cutoffs)>,
+}
+
+impl Limits {
+    /// The limits in the configuration. Every value is read, whether it is used or not,
+    /// and one that is no time is an error, as in git.
+    fn configured(repo: &Repository) -> CliResult<Self> {
+        let default = |days: &str| expiry_time(days).unwrap_or(0);
+        let mut limits = Self {
+            plain: Cutoffs {
+                total: default("90.days.ago"),
+                unreachable: default("30.days.ago"),
+            },
+            patterns: Vec::new(),
+        };
+        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        for entry in config.entries() {
+            let Some((name, key)) = entry.key.rsplit_once('.') else {
+                continue;
+            };
+            let section = name.split_once('.').map_or(name, |(section, _)| section);
+            let is_total = key.eq_ignore_ascii_case("reflogexpire");
+            if !section.eq_ignore_ascii_case("gc")
+                || !is_total && !key.eq_ignore_ascii_case("reflogexpireunreachable")
+            {
+                continue;
+            }
+            let time = config_time(entry)?;
+            let cutoffs = match name.split_once('.') {
+                None => &mut limits.plain,
+                Some((_, pattern)) => limits.of_pattern(pattern),
+            };
+            if is_total {
+                cutoffs.total = time;
+            } else {
+                cutoffs.unreachable = time;
+            }
+        }
+        Ok(limits)
+    }
+
+    fn of_pattern(&mut self, pattern: &str) -> &mut Cutoffs {
+        let known = self.patterns.iter().position(|(name, _)| name == pattern);
+        let at = known.unwrap_or_else(|| {
+            // The key that a pattern does not have means "never", not the default.
+            self.patterns.push((pattern.to_string(), Cutoffs::NEVER));
+            self.patterns.len() - 1
+        });
+        &mut self.patterns[at].1
+    }
+
+    /// The limits for `refname`: those of the first pattern that matches, "never" for the
+    /// stash, else the plain ones.
+    fn of_ref(&self, refname: &str) -> Cutoffs {
+        let matching = self.patterns.iter().find(|(pattern, _)| {
+            crate::cmd::ls_remote::glob_match(pattern.as_bytes(), refname.as_bytes())
+        });
+        match matching {
+            Some((_, cutoffs)) => *cutoffs,
+            None if refname == "refs/stash" => Cutoffs::NEVER,
+            None => self.plain,
+        }
+    }
+}
+
+fn config_time(entry: &arks_config::ConfigEntry) -> CliResult<i64> {
+    let key = &entry.key;
+    let why = match &entry.value {
+        None => format!("missing value for '{key}'"),
+        Some(value) => match expiry_time(value) {
+            Some(time) => return Ok(time),
+            None => format!("'{value}' for '{key}' is not a valid timestamp"),
+        },
     };
-    Cutoffs {
-        total: get("gc.reflogexpire", "90.days.ago"),
-        unreachable: get("gc.reflogexpireunreachable", "30.days.ago"),
-    }
+    let place = match &entry.origin {
+        Some(file) => {
+            let here = std::env::current_dir().unwrap_or_default();
+            let file = file.strip_prefix(&here).unwrap_or(file);
+            let file = file.display().to_string();
+            let file = file.replace(std::path::MAIN_SEPARATOR, "/");
+            format!("bad config variable '{key}' in file '{file}'")
+        }
+        None => format!("unable to parse '{key}' from command-line config"),
+    };
+    Err(CliError::Exit(128, format!("error: {why}\nfatal: {place}")))
 }
 
-/// `refs/stash` never expires unless a cutoff was given on the command line.
-fn cutoffs_for(refname: &str, base: Cutoffs, explicit: (bool, bool)) -> Cutoffs {
-    if refname != "refs/stash" {
-        return base;
-    }
-    Cutoffs {
-        total: if explicit.0 { base.total } else { 0 },
-        unreachable: if explicit.1 { base.unreachable } else { 0 },
-    }
+/// The time that `value` stands for: 0 for "never", the largest number for "now". An age
+/// counts with and without "ago" (`45.days`).
+fn expiry_time(value: &str) -> Option<i64> {
+    crate::cmd::config::expiry_date(value)
+        .or_else(|| crate::cmd::revwalk::reflog_selector_time(value))
+        .or_else(|| crate::cmd::config::expiry_date(&format!("{value}.ago")))
 }
 
-/// The reflog step of `gc`: `reflog expire --all` with the configured cutoffs.
+/// `gc`: expire every reflog, unless both plain limits are "never"; git does not look at
+/// the patterns then either.
 pub(crate) fn expire_for_gc(repo: &Repository) -> CliResult<()> {
-    let base = configured_cutoffs(repo);
+    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let is_never = |key: &str| -> CliResult<bool> {
+        let entry = config.entries().iter().rev().find(|entry| entry.key == key);
+        let Some(value) = entry.and_then(|entry| entry.value.as_deref()) else {
+            return Ok(false);
+        };
+        expiry_time(value)
+            .map(|time| time == 0)
+            .ok_or_else(|| CliError::fatal(format!("failed to parse '{key}' value '{value}'")))
+    };
+    if is_never("gc.reflogexpire")? && is_never("gc.reflogexpireunreachable")? {
+        return Ok(());
+    }
+    let limits = Limits::configured(repo).map_err(|e| match e {
+        CliError::Exit(code, text) => {
+            CliError::Exit(code, format!("{text}\nfatal: failed to run reflog"))
+        }
+        e => e,
+    })?;
     for refname in refs_with_logs(repo) {
-        let cut = cutoffs_for(&refname, base, (false, false));
-        expire_one(repo, &refname, cut, Flags::default())?;
+        expire_one(repo, &refname, limits.of_ref(&refname), Flags::default())?;
     }
     Ok(())
 }
@@ -306,7 +430,7 @@ pub(crate) fn expire_for_gc(repo: &Repository) -> CliResult<()> {
 const EXPIRE_USAGE: &str = "usage: git reflog expire [--expire=<time>] [--expire-unreachable=<time>]\n                         [--rewrite] [--updateref] [--stale-fix]\n                         [--dry-run | -n] [--verbose] [--all [--single-worktree] | <refs>...]";
 
 fn parse_cutoff(option: &str, value: &str) -> CliResult<i64> {
-    crate::cmd::config::expiry_date(value).ok_or_else(|| {
+    expiry_time(value).ok_or_else(|| {
         CliError::fatal(format!("invalid timestamp '{value}' given to '--{option}'"))
     })
 }
@@ -324,8 +448,9 @@ fn flag(flags: &mut Flags, arg: &str) -> bool {
 
 pub(crate) fn cmd_expire(args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
-    let mut cut = configured_cutoffs(&repo);
-    let mut explicit = (false, false);
+    let limits = Limits::configured(&repo)?;
+    let mut total = None;
+    let mut unreachable = None;
     let mut flags = Flags::default();
     let mut all = false;
     let mut names: Vec<&str> = Vec::new();
@@ -351,11 +476,9 @@ pub(crate) fn cmd_expire(args: &[String]) -> CliResult<()> {
             }))
         };
         if let Some(v) = value_of("expire-unreachable") {
-            cut.unreachable = parse_cutoff("expire-unreachable", &v?)?;
-            explicit.1 = true;
+            unreachable = Some(parse_cutoff("expire-unreachable", &v?)?);
         } else if let Some(v) = value_of("expire") {
-            cut.total = parse_cutoff("expire", &v?)?;
-            explicit.0 = true;
+            total = Some(parse_cutoff("expire", &v?)?);
         } else if a == "--all" {
             all = true;
         } else if a == "--single-worktree" || a == "--stale-fix" || flag(&mut flags, a) {
@@ -377,17 +500,24 @@ pub(crate) fn cmd_expire(args: &[String]) -> CliResult<()> {
     if all {
         targets = refs_with_logs(&repo);
     }
+    let from_all = targets.len();
     for name in names {
         match dwim_log(&repo, name) {
             Some(r) => targets.push(r),
             None => {
-                eprintln!("error: reflog could not be found: '{name}'");
+                eprintln!("error: {name} points nowhere!");
                 failed = true;
             }
         }
     }
-    for refname in targets {
-        let tip = expire_one(&repo, &refname, cutoffs_for(&refname, cut, explicit), flags)?;
+    for (i, refname) in targets.into_iter().enumerate() {
+        flags.would = flags.dry_run && i < from_all;
+        let configured = limits.of_ref(&refname);
+        let cut = Cutoffs {
+            total: total.unwrap_or(configured.total),
+            unreachable: unreachable.unwrap_or(configured.unreachable),
+        };
+        let tip = expire_one(&repo, &refname, cut, flags)?;
         if flags.updateref && !flags.dry_run {
             update_ref_to(&refname, tip)?;
         }
@@ -411,13 +541,16 @@ pub(crate) fn cmd_delete(args: &[String]) -> CliResult<()> {
     if specs.is_empty() {
         return Err(fail("no reflog specified to delete".into()));
     }
+    flags.would = flags.dry_run;
+    let mut failed = false;
     for spec in specs {
         let Some((name, index)) = spec.strip_suffix('}').and_then(|s| s.split_once("@{")) else {
             return Err(fail(format!("not a reflog: {spec}")));
         };
-        let name = if name.is_empty() { "HEAD" } else { name };
         let Some(refname) = dwim_log(&repo, name) else {
-            return Err(fail(format!("no reflog for '{spec}'")));
+            eprintln!("error: no reflog for '{spec}'");
+            failed = true;
+            continue;
         };
         let Ok(nth) = index.parse::<usize>() else {
             return Err(fail(format!(
@@ -429,6 +562,9 @@ pub(crate) fn cmd_delete(args: &[String]) -> CliResult<()> {
         if flags.updateref && !flags.dry_run {
             update_ref_to(&refname, tip)?;
         }
+    }
+    if failed {
+        return Err(CliError::Exit(255, String::new()));
     }
     Ok(())
 }

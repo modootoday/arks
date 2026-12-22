@@ -211,10 +211,7 @@ fn expire_drops_old_and_unreachable_entries() {
     );
     assert_eq!(
         fails(&root, &["reflog", "expire", "nosuch"]),
-        (
-            Some(255),
-            "error: reflog could not be found: 'nosuch'".to_string()
-        )
+        (Some(255), "error: nosuch points nowhere!".to_string())
     );
 }
 
