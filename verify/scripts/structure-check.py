@@ -19,6 +19,22 @@ With `--base`, the baseline is also compared with the one of the base, so that a
 cannot be added or raised by editing the file; moved code is accepted. A mismatch
 that the base already has is reported and does not fail.
 
+A row may be raised where shortening is not worth it, for example for a renamed long
+function or a small fix in one. The pull request body then has a line with the reason,
+and the reviewer agrees:
+
+  Structure-Raise: <kind> <item>: <reason>
+
+The check reads it from the environment variable PR_BODY.
+
+Not seen here, and left to the review:
+  - long code without `cfg(test)` in a file that is named like a test file
+  - code outside of `crates/*/src`, and what `include!` brings in
+  - bodies inside of `macro_rules!`
+  - a dependency under another name in the root `Cargo.toml`
+  - a change of this script or of the ring table
+  - an unrelated long file or function that is taken for a moved one
+
 Usage:
   python3 -I verify/scripts/structure-check.py --base origin/v2.0
   python3 -I verify/scripts/structure-check.py --base origin/v2.0 --update
@@ -30,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import os
 import pathlib
 import re
 import subprocess
@@ -71,6 +88,7 @@ TOKEN_RE = re.compile(
 BLOCK_COMMENT_RE = re.compile(r"/\*|\*/")
 TEST_PATH_RE = re.compile(r"/tests/|/tests?\.rs$|_tests?\.rs$")
 CATCH_ALL_RE = re.compile(r"(?:.*_)?(?:utils?|common|misc|shared|helpers?)")
+RAISE_RE = re.compile(r"(?m)^\s*Structure-Raise:\s*(\w+)\s+(\S.*?):\s+(\S.*)$")
 RING_ROW_RE = re.compile(r"^\| `(arks[a-z-]*)` \| (\d+)\b", re.MULTILINE)
 
 
@@ -157,6 +175,45 @@ def is_test_attribute(texts: list[str]) -> bool:
     return texts[:7] == ["#", "[", "cfg", "(", "all", "(", "test"]
 
 
+ITEM_WORDS = frozenset(
+    "async const enum extern fn impl macro_rules mod static struct trait type union unsafe use".split()
+)
+
+
+def element_end(tokens: list[Token], i: int) -> int | None:
+    """For a field, enum variant, match arm or statement at `i`: the index of its last token.
+
+    `None` when an item starts at `i`; an item ends at its own semicolon or brace.
+    """
+    while i < len(tokens) and tokens[i].text == "#":
+        i = attribute_end(tokens, i)
+    first = i
+    if i < len(tokens) and tokens[i].text == "pub":
+        i += 1
+        if i < len(tokens) and tokens[i].text == "(":
+            while tokens[i].text != ")":
+                i += 1
+            i += 1
+    if i < len(tokens) and tokens[i].text in ITEM_WORDS:
+        return None
+    depth, i = 0, first
+    while i < len(tokens):
+        text = tokens[i].text
+        if text in ("(", "[", "{"):
+            depth += 1
+        elif text in (")", "]", "}"):
+            if depth == 0:  # the end of what encloses it
+                return i - 1
+            depth -= 1
+            following = tokens[i + 1].text if i + 1 < len(tokens) else ""
+            if text == "}" and depth == 0 and following not in (",", ";", ".", "?", "else"):
+                return i
+        elif text in (",", ";") and depth == 0:
+            return i
+        i += 1
+    return len(tokens) - 1
+
+
 def scan(text: str) -> Scan:
     tokens = tokenize(text)
     functions: list[Function] = []
@@ -174,7 +231,11 @@ def scan(text: str) -> Scan:
         if text_ == "#" and i + 1 < len(tokens) and tokens[i + 1].text in ("[", "!"):
             end = attribute_end(tokens, i)
             if test_from is None and is_test_attribute([t.text for t in tokens[i:end]]):
-                test_from = line
+                last = element_end(tokens, end)
+                if last is None:
+                    test_from = line
+                else:
+                    tests.append((line, tokens[last].line))
             i = end
             continue
         if text_ in ("(", "["):
@@ -384,9 +445,16 @@ ADVICE = {
 
 
 def compare(
-    head: Measure, baseline: Rows, base: Measure | None, base_baseline: Rows | None
+    head: Measure,
+    baseline: Rows,
+    base: Measure | None,
+    base_baseline: Rows | None,
+    raised: set[Row] | None = frozenset(),
 ) -> tuple[list[str], list[str], bool]:
-    """Failures, notices, and whether `--update` settles every failure."""
+    """Failures, notices, and whether `--update` settles every failure.
+
+    `raised` holds the rows with a stated reason to grow; `None` accepts every row.
+    """
     failures: list[str] = []
     notices: list[str] = []
     update_is_enough = True
@@ -400,19 +468,27 @@ def compare(
         if now > listed:
             text = f"{kind}: {item} {ADVICE[kind]} Now {now}, baseline {listed or 'none'}."
             if same_as_base:
-                notices.append(text)
+                notices.append(f"already so in the base: {text}")
             elif row in moved:
                 failures.append(f"{kind}: {item} was moved: record its new place.")
+            elif raised is None or row in raised:
+                failures.append(f"{kind}: {item} grows with a reason: record it.")
             else:
                 failures.append(text)
                 update_is_enough = False
         elif now < listed:
             text = f"{kind}: {item} has shrunk to {now or 'nothing'}, baseline {listed}: record it."
-            (notices if same_as_base else failures).append(text)
+            if same_as_base:
+                notices.append(f"already so in the base: {text}")
+            else:
+                failures.append(text)
         elif listed > allowed and row not in moved and (before or 0) < listed:
+            if raised is None or row in raised:
+                notices.append(f"{kind}: {item} is raised from {allowed or 'none'} to {listed}.")
+                continue
             failures.append(
                 f"{kind}: {item} {ADVICE[kind]} The baseline may not be raised "
-                f"({allowed or 'none'} to {listed})."
+                f"without a reason ({allowed or 'none'} to {listed})."
             )
             update_is_enough = False
     return failures, notices, update_is_enough
@@ -475,6 +551,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--base", help="commit or branch the change is made on")
     parser.add_argument("--update", action="store_true", help=f"write {BASELINE}")
+    parser.add_argument(
+        "--merged", action="store_true", help="the change is merged already: accept raised rows"
+    )
     parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[2])
     args = parser.parse_args(argv)
     root: pathlib.Path = args.root
@@ -501,9 +580,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         baseline = parse_baseline(tree.baseline)
 
-    failures, notices, update_is_enough = compare(head, baseline, base, base_baseline)
+    raised = {(m[1], m[2]) for m in RAISE_RE.finditer(os.environ.get("PR_BODY", ""))}
+    failures, notices, update_is_enough = compare(
+        head, baseline, base, base_baseline, None if args.merged else raised
+    )
     for text in notices:
-        print(f"notice (already so in the base): {text}")
+        print(f"notice: {text}")
     for text in failures:
         print(f"FAIL {text}", file=sys.stderr)
     if failures:
@@ -512,7 +594,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"To record this, run and commit: {command}", file=sys.stderr)
         else:
             print(
-                f"Change the code first; the baseline takes no new or larger rows. Then run: {command}",
+                "Change the code first. If that is not worth it (a renamed long function, a small fix in one),\n"
+                "say why in the pull request body, for the reviewer to agree, and push again:\n"
+                "  Structure-Raise: <kind> <item>: <reason>\n"
+                f"Then run and commit: {command}",
                 file=sys.stderr,
             )
         return 1

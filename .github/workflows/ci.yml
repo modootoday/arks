@@ -92,9 +92,12 @@ jobs:
       # HEAD^1 is the base: the merge commit of the pull request, or of the push.
       - name: Structure check (verify/baselines/structure.tsv)
         if: needs.changes.outputs.code_changed == 'true'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          MERGED: ${{ github.event_name != 'pull_request' && '--merged' || '' }}
         run: |
           python3 -I verify/scripts/test_structure_check.py
-          python3 -I verify/scripts/structure-check.py --base HEAD^1
+          python3 -I verify/scripts/structure-check.py --base HEAD^1 $MERGED
 
       - name: Install stable Rust (rustfmt + clippy)
         if: needs.changes.outputs.code_changed == 'true'

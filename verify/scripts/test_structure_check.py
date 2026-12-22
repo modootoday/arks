@@ -10,11 +10,13 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = pathlib.Path(__file__).resolve().with_name("structure-check.py")
 spec = importlib.util.spec_from_file_location("structure_check", SCRIPT)
@@ -66,9 +68,9 @@ class Repo:
     def set_rows(self, rows: dict[tuple[str, str], int]) -> None:
         self.write(check.BASELINE, check.format_baseline(rows))
 
-    def run(self, *args: str) -> tuple[int, str]:
+    def run(self, *args: str, body: str = "") -> tuple[int, str]:
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        with mock.patch.dict(os.environ, {"PR_BODY": body}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = check.main(["--root", str(self.root), *args])
         return code, out.getvalue()
 
@@ -193,7 +195,7 @@ class StructureCheck(unittest.TestCase):
         self.repo.write(LIB, lines(1100))
         self.repo.commit(update=False)
         self.repo.write("crates/arks-b/src/lib.rs", lines(2))
-        self.assertIn("notice (already so in the base): file", self.passes())
+        self.assertIn("notice: already so in the base: file", self.passes())
         self.repo.write(LIB, lines(1200))
         self.fails()
         self.repo.write(LIB, lines(1100))
@@ -212,6 +214,21 @@ class StructureCheck(unittest.TestCase):
         self.repo.write(LIB, lines(1300))
         self.repo.set_rows({("file", LIB): 1300})
         self.assertIn("(1100 to 1300)", self.fails())
+
+    def test_a_row_is_raised_with_a_reason(self) -> None:
+        self.repo.write(LIB, function("long", 200))
+        self.repo.commit()
+        self.repo.write(LIB, function("longer", 210))
+        reason = f"Text.\n\nStructure-Raise: function {LIB}::longer: renamed, one line for the fix\n"
+        self.assertIn("Structure-Raise: <kind> <item>: <reason>", self.fails())
+        code, out = self.repo.run("--base", "HEAD", body=reason)
+        self.assertEqual(code, 1)
+        self.assertIn("To record this", out)
+        self.assertEqual(self.repo.run("--base", "HEAD", "--update", body=reason)[0], 0)
+        self.assertIn("raised from none to 250", self.repo.run("--base", "HEAD", body=reason)[1])
+        self.assertIn("without a reason", self.fails())
+        self.assertIn("without a reason", self.repo.run("--base", "HEAD", body=f"Structure-Raise: function {LIB}::longer:")[1])
+        self.passes("--merged")
 
     def test_the_baseline_is_sorted_and_has_no_line_numbers(self) -> None:
         self.repo.write(LIB, "impl Foo {\n" + function("z", 160) + function("a", 160) + "}\n")
@@ -275,6 +292,27 @@ class Scanner(unittest.TestCase):
         )
         rows = check.measure(tree, {}).rows
         self.assertEqual(rows, {("file", "crates/arks-a/src/checks.rs"): 1500})
+
+    def test_a_test_attribute_ends_with_its_element(self) -> None:
+        for element in (
+            "struct S {\n    #[cfg(test)]\n    calls: u32,\n}\n",
+            "struct S {\n    #[cfg(test)]\n    pub(crate) calls: [u8; 3]\n}\n",
+            "enum E {\n    A,\n    #[cfg(test)]\n    B(u8),\n}\n",
+            "enum E {\n    #[cfg(test)]\n    B { x: u8 }\n}\n",
+            "fn m() {\n    match 1 {\n        #[cfg(test)]\n        A => a(1),\n        _ => {}\n    }\n}\n",
+            "fn m() {\n    match 1 {\n        #[cfg(test)]\n        S { a, b } => {\n            a\n        }\n        _ => {}\n    }\n}\n",
+            "fn m() {\n    #[cfg(test)]\n    let x = S { a: 1 };\n}\n",
+        ):
+            with self.subTest(element):
+                scan = check.scan(element + function("long", 1200))
+                start = element.count("\n") + 1
+                self.assertEqual(scan.functions[-1], ("long", start, start + 1199))
+                self.assertEqual(len(scan.tests), 1)
+                self.assertLess(scan.tests[0][1], start)
+
+    def test_a_test_attribute_covers_its_item(self) -> None:
+        for item in ("pub(crate) fn f<A, B>(a: A, b: B) {\n    a\n}\n", "impl<A, B> S<A, B> {\n    fn f() {}\n}\n"):
+            self.assertEqual(check.scan("#[cfg(test)]\n" + item).tests, [(1, item.count("\n") + 1)])
 
     def test_dependency_tables(self) -> None:
         manifest = (
