@@ -2,7 +2,7 @@
 //!
 //! Primary: <https://git-scm.com/docs/gitformat-pack> (version 2 pack-*.idx).
 
-use super::{IDX_MAGIC, LARGE_OFFSET_MIN, VERSION, read_u32, read_u64};
+use super::{IDX_MAGIC, VERSION, read_u32, read_u64};
 use crate::checksum;
 use crate::error::PackError;
 use arks_hash::ObjectFormat;
@@ -117,11 +117,8 @@ impl PackIndexView {
             if li >= self.large_count {
                 return None;
             }
-            let off = read_u64(&self.bytes, self.large_at + li * 8).ok()?;
-            if off < LARGE_OFFSET_MIN {
-                return None;
-            }
-            Some(off)
+            // Any offset may stand here, also a small one (`git index-pack --index-version`).
+            read_u64(&self.bytes, self.large_at + li * 8).ok()
         } else {
             Some(u64::from(raw))
         }
