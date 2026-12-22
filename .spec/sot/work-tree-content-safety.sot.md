@@ -3,7 +3,7 @@ id: sot:root/work-tree-content-safety
 title: Work-tree content safety
 status: active
 created: 2026-12-22T06:27:18Z
-updated: 2026-12-22T06:27:18Z
+updated: 2026-12-22T06:50:17Z
 tags: [work-tree, index, merge, checkout, rebase, data-loss, ring-7]
 verify: manual
 rel:
@@ -17,7 +17,7 @@ rel:
 
 # Work-tree content safety
 
-Version **0.1.0**. A command that writes or removes files in the work tree must not destroy content that exists nowhere else, unless the user gave that content up. This document owns that question for both release lines.
+Version **0.2.0**. A command that writes or removes files in the work tree must not destroy content that exists nowhere else, unless the user gave that content up. This document owns that question for both release lines.
 
 ## Rule
 
@@ -25,14 +25,18 @@ Version **0.1.0**. A command that writes or removes files in the work tree must 
 
 1. The module `crates/arks/src/cmd/overwrite.rs` (Ring 7) answers one question: *if exactly these paths are written and removed, which of them hold content that is saved nowhere else?* No command answers it with code of its own.
 2. The caller passes a finished plan: the writes (path, object, mode) and the removals, computed from `HEAD` and the target tree or from a merge result. The module does not compare trees.
-3. The other inputs are the index as it was before the operation, the ignore rules, and what the user gave up: nothing, local edits to tracked files (`switch --discard-changes`), or everything (`reset --hard`, `checkout -f`, the abort of an operation).
+3. The other inputs are the index as it was before the operation, the ignore rules, and what the user gave up. There are four levels, each with what the one before it gives up:
+   - nothing: every command without such an option;
+   - unmerged paths: `--abort` and `--skip` of `merge`, `cherry-pick`, `revert` and `am`, and `reset --merge`. An edit to a path that the operation merged cleanly is not given up, and the command refuses;
+   - local edits to tracked files: `switch --discard-changes`;
+   - everything: `reset --hard`, `checkout -f`, and `--abort` and `--skip` of `rebase`, which git also resets hard.
 4. The answer is either a value `Cleared` that owns the plan, or a list of paths, each with its reason. Only the module can create `Cleared`. Every function that writes or removes tracked files takes it by value and gets its paths from it, so a path that was not asked about cannot be written.
 5. `Cleared` is made directly before the first write, after the merge result is known. A refusal leaves the work tree, the index and `HEAD` as they were.
 6. The command turns the list into the message and the exit code of git.
 
 ### Which paths are in danger
 
-7. **Tracked file.** In danger when it differs from its index entry in content, in mode while `core.fileMode` is on, or in the target of a link. Equal stat data prove nothing when the entry is not older than the index file; then the content is compared.
+7. **Tracked file.** In danger when it differs from its index entry in content, in mode while `core.fileMode` is on, or in the target of a link. The file counts as unchanged without being read only when size, modification time and change time equal the entry and the entry is older than the index file. In every other case the content decides, after the conversions that `add` applies (line endings, `ident`, the `clean` filter). A different change time alone is never a refusal, only a reason to read.
 8. **Flags do not clear a path.** An entry with the skip-worktree or assume-unchanged bit is compared like any other. A file that is absent has nothing to lose.
 9. **Unmerged path.** In danger, unless the caller gave it up.
 10. **Untracked file.** In danger when a write needs its place, also when its content equals the new content, because git refuses there too. On a file system that ignores case the comparison ignores case as well: an untracked `Foo` is in the way of `foo`.
@@ -45,8 +49,8 @@ Version **0.1.0**. A command that writes or removes files in the work tree must 
 
 15. When a submodule entry goes away, its directory is removed only if it is empty. A populated one stays, as in git.
 16. When a submodule entry comes, an existing directory is kept as it is. An untracked file at that place is in danger.
-17. A file never replaces a populated submodule directory. Git 2.43.0 does replace one whose commit equals the entry, with the repository inside; arks refuses.
-18. Directories are removed only when they are empty, never with their content. `clean` is the one exception and decides per entry.
+17. A repository inside the work tree (a populated submodule, a nested repository, a linked worktree) is never removed or replaced, whatever the user gave up. The command refuses before its first write and names the directory. Git 2.43.0 deletes such a repository with its history in some of these cases, also at `reset --hard`; arks is stricter on purpose.
+18. When the user gave up everything and a directory is in the way of a file, the answer names each untracked or ignored file in it that has to go. The writer removes exactly those files and then the empty directories. Nothing is removed recursively. `clean` decides per entry in the same way.
 
 ### State of the change
 
