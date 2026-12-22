@@ -1044,12 +1044,6 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     }
     let mut paths = p.args();
     paths.extend(p.after_dashdash());
-    // As in Git, the result of an unset variable does not select everything.
-    if paths.iter().any(String::is_empty) {
-        return Err(CliError::fatal(
-            "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
-        ));
-    }
     // Read as a plain name, `:!keep` would not protect `keep`.
     if let Some(spec) = paths.iter().find(|s| s.len() > 1 && s.starts_with(':')) {
         return Err(CliError::fatal(format!(
