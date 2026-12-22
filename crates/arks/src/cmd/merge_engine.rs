@@ -162,6 +162,7 @@ pub(crate) fn merge_trees_worktree(
     let mut entries = plan.entries;
     let conflicts = plan.conflicts;
     let auto_merged = plan.auto_merged;
+    edited::refuse_edited(repo, work, &plan.ops, keep)?;
     untracked::refuse_untracked(repo, work, &plan.ops, keep)?;
     // Remove deleted paths before writing so replaced symlinks are unlinked first.
     let mut deferred = Vec::with_capacity(plan.ops.len());

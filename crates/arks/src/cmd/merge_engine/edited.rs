@@ -1,13 +1,61 @@
-//! Tracked files with changes of the user.
+//! Tracked files with changes of the user, in the way of a merge result.
 
+use super::WorkOp;
 use crate::cmd::core::normalize_checkin_bytes;
-use crate::cmd::shared::read_link_git_bytes;
-use crate::error::CliResult;
+use crate::cmd::shared::{index_file_mtime, index_stat_matches_clean, read_link_git_bytes};
+use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+
+/// Refuse, before anything is changed, to write over or remove a file that the
+/// user edited.
+/// Cite: <https://git-scm.com/docs/git-merge#_pre_merge_checks>
+pub(super) fn refuse_edited(
+    repo: &Repository,
+    work: &Path,
+    ops: &[WorkOp],
+    keep: bool,
+) -> CliResult<()> {
+    let changed: BTreeSet<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            WorkOp::Write { ours, .. } if keep && *ours => None,
+            WorkOp::Remove(path)
+            | WorkOp::Merged { path, .. }
+            | WorkOp::ConflictText { path, .. }
+            | WorkOp::Conflict { path, .. }
+            | WorkOp::Write { path, .. } => Some(path.as_str()),
+        })
+        .collect();
+    let mut list = String::new();
+    for e in &crate::util::read_index(repo)?.entries {
+        if e.stage() == 0 && changed.contains(e.path.as_str()) && touched(repo, work, e)? {
+            list.push_str(&format!("\t{}\n", e.path));
+        }
+    }
+    if list.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::Exit(
+        1,
+        format!(
+            "error: Your local changes to the following files would be overwritten by merge:\n{list}Please commit your changes or stash them before you merge.\nAborting"
+        ),
+    ))
+}
+
+/// As `edited`, but a file with the size and time of its entry is not read.
+pub(crate) fn touched(repo: &Repository, work: &Path, e: &IndexEntry) -> CliResult<bool> {
+    let current = fs::symlink_metadata(work.join(&e.path)).is_ok_and(|m| {
+        let same_mode = !mode_counts(repo) || crate::cmd::shared::file_mode(&m) == e.mode;
+        m.is_file() && same_mode && index_stat_matches_clean(e, &m, index_file_mtime(repo))
+    });
+    Ok(!current && edited(repo, work, e)?)
+}
 
 /// Does the file differ from its entry, in content or mode? A file that is not
 /// there does not. The file is read: its times do not count.

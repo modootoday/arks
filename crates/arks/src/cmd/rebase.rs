@@ -704,18 +704,9 @@ fn start(p: &Parsed) -> CliResult<()> {
     run(&dir)
 }
 
-/// Local changes to tracked files as (unstaged or unmerged, staged).
-fn local_changes(repo: &Repository) -> CliResult<(bool, bool)> {
-    let d = crate::cmd::status_report::collect(repo, crate::cmd::status_report::Untracked::No)?;
-    Ok((
-        !d.unstaged.is_empty() || !d.unmerged.is_empty(),
-        !d.staged.is_empty(),
-    ))
-}
-
 /// git's refusal for local changes, or `None` when the tree is clean.
 fn worktree_state(repo: &Repository) -> CliResult<Option<String>> {
-    let text = match local_changes(repo)? {
+    let text = match changes::local_changes(repo)? {
         (true, true) => {
             "error: cannot rebase: You have unstaged changes.\nerror: additionally, your index contains uncommitted changes.\nerror: Please commit or stash them."
         }
@@ -734,11 +725,9 @@ fn worktree_state(repo: &Repository) -> CliResult<Option<String>> {
 /// the next step would write over them. `back` is the step of a killed
 /// process that went back on the list; the changes may be its own.
 fn refuse_leftovers(repo: &Repository, back: Option<&str>) -> CliResult<()> {
-    let text = match local_changes(repo)? {
+    let text = match changes::local_changes(repo)? {
         (false, false) => return Ok(()),
-        (true, _) => {
-            "You must edit all merge conflicts and then\nmark them as resolved using git add"
-        }
+        (true, _) => changes::UNSTAGED,
         (false, true) => {
             "error: you have staged changes in your working tree\nIf these changes are meant to be squashed into the previous commit, run:\n\n  git commit --amend \n\nIf they are meant to go into a new commit, run:\n\n  git commit \n\nIn both cases, once you're done, continue with:\n\n  git rebase --continue\n"
         }
@@ -1344,16 +1333,11 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
-            if ok {
-                Ok(())
-            } else {
-                Err(Stop::Fail(CliError::Exit(
-                    1,
-                    format!(
-                        "warning: execution failed: {arg}\nYou can fix the problem, and then run\n\n  git rebase --continue\n"
-                    ),
-                )))
-            }
+            // The next step could write over what the command left.
+            let left = open_repo()
+                .and_then(|repo| worktree_state(&repo))
+                .map_err(Stop::Fail)?;
+            changes::after_exec(arg, ok, left.as_deref()).map_err(Stop::Fail)
         }
         "break" | "b" => {
             if let Ok(repo) = open_repo()
@@ -1890,6 +1874,9 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
     if !dir.join("stopped-sha").exists() {
         refuse_leftovers(&repo, back.as_deref())?;
         end_step(dir);
+    } else if changes::local_changes(&repo)?.0 {
+        // Beside the resolution: a later step could write over it.
+        return Err(CliError::Exit(1, changes::UNSTAGED.into()));
     }
     if let Ok(hex) = fs::read_to_string(dir.join("stopped-sha")) {
         let oid = resolve_rev(&repo, hex.trim())?;
