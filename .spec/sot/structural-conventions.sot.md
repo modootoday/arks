@@ -100,7 +100,7 @@ Applies to `v1.0` and `v2.0` until the end of life of 1.x. `main` follows `v2.0`
 
 | Rules | Check | State |
 | --- | --- | --- |
-| File and function length, duplicated blocks, dependency direction, catch-all module names (rules 1, 4, 18, 19) | structure ratchet: a committed baseline that may only shrink | planned; review rule until then |
+| File and function length, duplicated blocks, dependency direction, catch-all module names (rules 1, 4, 18, 19) | structure ratchet: `verify/scripts/structure-check.py` with the committed baseline `verify/baselines/structure.tsv`, which may only shrink | in CI, job `lint (fmt + clippy)` |
 | Y1, Y5 | symmetry list: a difference without a row fails | planned; review rule until then |
 | S1 to S4, Y2 to Y4, Y6 | review | review rule |
 
