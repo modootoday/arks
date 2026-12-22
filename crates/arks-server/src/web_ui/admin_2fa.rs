@@ -166,7 +166,11 @@ pub fn record_audit(common_dir: &Path, actor: &str, action: &str, target: &str) 
 }
 
 /// Render `GET /admin` — Admin user role management & filterable/exportable Audit Log viewer.
-pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext, query: &str) -> HttpResponse {
+pub(crate) fn render_admin_dashboard(
+    repo: &Repository,
+    ctx: &RepoContext,
+    query: &str,
+) -> HttpResponse {
     let m = ctx.mount_prefix();
     let csrf = ctx.csrf_hidden();
     let store = ctx.forge_store(repo.common_dir());
@@ -246,7 +250,7 @@ pub fn render_admin_dashboard(repo: &Repository, ctx: &RepoContext, query: &str)
 }
 
 /// Handle `POST /admin/users/<username>/role`.
-pub fn handle_admin_update_role(
+pub(crate) fn handle_admin_update_role(
     repo: &Repository,
     ctx: &RepoContext,
     username: &str,
@@ -319,7 +323,7 @@ fn is_safe_artifact_name(name: &str) -> bool {
 }
 
 /// Handle `POST /actions/runs/<id>/artifacts` storing a workflow build artifact with SHA-256.
-pub fn handle_upload_artifact(
+pub(crate) fn handle_upload_artifact(
     repo: &Repository,
     ctx: &RepoContext,
     id_str: &str,
@@ -502,7 +506,7 @@ fn generate_recovery_codes() -> Vec<String> {
 }
 
 /// Render `GET /settings/2fa` — RFC 6238 TOTP Two-Factor Authentication enrollment.
-pub fn render_2fa_settings(
+pub(crate) fn render_2fa_settings(
     repo: &Repository,
     ctx: &RepoContext,
     req: &HttpRequest,
@@ -568,7 +572,11 @@ pub fn render_2fa_settings(
 }
 
 /// Handle `POST /settings/2fa` verifying a live 6-digit TOTP code before enabling 2FA.
-pub fn handle_enable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
+pub(crate) fn handle_enable_2fa(
+    repo: &Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+) -> HttpResponse {
     let m = ctx.mount_prefix();
     let form = parse_form_urlencoded(&req.body);
     let secret = form
@@ -621,7 +629,11 @@ pub fn handle_enable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpRequest
 }
 
 /// Handle `POST /settings/2fa/disable` — disables TOTP 2FA for the signed-in user.
-pub fn handle_disable_2fa(repo: &Repository, ctx: &RepoContext, req: &HttpRequest) -> HttpResponse {
+pub(crate) fn handle_disable_2fa(
+    repo: &Repository,
+    ctx: &RepoContext,
+    req: &HttpRequest,
+) -> HttpResponse {
     let mut store = ForgeStore::lock_mut(repo.common_dir());
     let Some((user, _)) = super::auth_api::resolve_actor(&store, req) else {
         return render_page(

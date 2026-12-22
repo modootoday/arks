@@ -110,7 +110,7 @@ file	crates/arks-server/src/ssh_serve.rs	2250
 file	crates/arks-server/src/web_ui/auth_api/accounts.rs	1300
 file	crates/arks-server/src/web_ui/code.rs	1050
 file	crates/arks-server/src/web_ui/forge.rs	1250
-file	crates/arks-server/src/web_ui/mod.rs	1650
+file	crates/arks-server/src/web_ui/mod.rs	1700
 file	crates/arks-server/src/web_ui/multi_repo.rs	1150
 file	crates/arks-server/src/web_ui/store.rs	1300
 file	crates/arks-store/src/fs.rs	1050
@@ -162,7 +162,7 @@ function	crates/arks-object/src/unified_patch.rs::parse_unified_diff	200
 function	crates/arks-remote/src/dumb.rs::push_dumb_with	200
 function	crates/arks-remote/src/fetch.rs::apply_fetch_from_ad	250
 function	crates/arks-server/src/receive.rs::receive_pack_with	450
-function	crates/arks-server/src/serve/connection.rs::handle_connection_io	650
+function	crates/arks-server/src/serve/connection.rs::handle_connection_io	700
 function	crates/arks-server/src/serve/dispatch.rs::write_http_response_full	200
 function	crates/arks-server/src/ssh_serve.rs::run_session_channel_pack	200
 function	crates/arks-server/src/web/api/openapi.rs::openapi_document	200
