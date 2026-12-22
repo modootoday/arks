@@ -108,6 +108,36 @@ jobs:
         if: needs.changes.outputs.code_changed == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  lint-windows:
+    name: lint (windows clippy)
+    needs: [changes]
+    runs-on: windows-2025
+    steps:
+      - name: Docs/spec-only fast-pass
+        if: needs.changes.outputs.code_changed != 'true'
+        run: echo "Docs/spec-only PR — skipping Windows cargo clippy."
+
+      - uses: actions/checkout@v7
+        if: needs.changes.outputs.code_changed == 'true'
+
+      - name: Install stable Rust (clippy)
+        if: needs.changes.outputs.code_changed == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        if: needs.changes.outputs.code_changed == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-arks-lint-win
+          key: windows-2025
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/v') }}
+
+      - name: cargo clippy (windows)
+        if: needs.changes.outputs.code_changed == 'true'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
   test:
     name: test (${{ matrix.os }})
     needs: [changes]
