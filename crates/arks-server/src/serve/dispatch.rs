@@ -1,4 +1,7 @@
-use super::*;
+use super::KEEP_ALIVE_IDLE_SECS;
+use crate::error::ServerError;
+use crate::http::{HttpRequest, HttpResponse};
+use std::io::Write;
 
 fn is_compressible_content_type(ct: &str) -> bool {
     let mime = ct

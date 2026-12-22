@@ -11,11 +11,9 @@ mod tests;
 
 use crate::auth::BasicAuthConfig;
 use crate::error::ServerError;
-use crate::http::{HttpRequest, HttpResponse, handle_smart_http_auth_opts};
-use arks_repo::Repository;
+use crate::http::{HttpRequest, HttpResponse};
 use connection::{handle_connection, send_fast_503};
 use rustls::ServerConfig;
-use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

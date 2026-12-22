@@ -5,6 +5,7 @@ use super::dispatch::{
 use super::*;
 use crate::auth::basic_authorization_header;
 use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
 use tempfile::TempDir;
 
 fn raw_http_exchange(addr: SocketAddr, request: &str) -> String {
