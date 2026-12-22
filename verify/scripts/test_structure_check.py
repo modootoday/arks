@@ -228,6 +228,7 @@ class StructureCheck(unittest.TestCase):
         self.assertIn("raised from none to 250", self.repo.run("--base", "HEAD", body=reason)[1])
         self.assertIn("without a reason", self.fails())
         self.assertIn("without a reason", self.repo.run("--base", "HEAD", body=f"Structure-Raise: function {LIB}::longer:")[1])
+        self.assertIn("without a reason", self.repo.run("--base", "HEAD", body=f"<!--\n{reason}-->")[1])
         self.passes("--merged")
 
     def test_the_baseline_is_sorted_and_has_no_line_numbers(self) -> None:
@@ -240,6 +241,10 @@ class StructureCheck(unittest.TestCase):
         self.repo.write(LIB, "\n" * 20 + (self.repo.root / LIB).read_text(encoding="utf-8"))
         self.passes("--update")
         self.assertEqual((self.repo.root / check.BASELINE).read_bytes(), before)
+
+    def test_a_conflict_in_the_baseline_names_the_way_out(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "(?s)Do not edit rows: run this.*replay your commits"):
+            check.parse_baseline("<<<<<<< HEAD\nfile\tx\t1050\n=======\nfile\tx\t1100\n>>>>>>> b\n")
 
     def test_a_malformed_baseline_is_an_error(self) -> None:
         for text in ("file\tx\n", "size\tx\t3\n", "file\tx\tmany\n"):

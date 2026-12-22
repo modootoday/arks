@@ -34,6 +34,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       code_changed: ${{ steps.filter.outputs.code_changed }}
+      structure_changed: ${{ steps.filter.outputs.structure_changed }}
     steps:
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
@@ -51,10 +52,15 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            echo "structure_changed=true" >> "$GITHUB_OUTPUT"
             echo "Non-PR event ($EVENT_NAME): running full Rust and Docker CI."
             exit 0
           fi
           FILES=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" || true)
+          # The structure and symmetry checks also read the ring table, the baseline and the list.
+          if grep -qE '^(crates/|verify/(baselines|scripts)/|\.spec/sot/crate-architecture\.sot\.md$)' <<< "$FILES"; then
+            echo "structure_changed=true" >> "$GITHUB_OUTPUT"
+          fi
           if [ -z "$FILES" ]; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
             echo "Empty diff fallback: running full Rust and Docker CI."
@@ -85,19 +91,35 @@ jobs:
         run: echo "Docs/spec-only PR — skipping cargo fmt and clippy."
 
       - uses: actions/checkout@v7
-        if: needs.changes.outputs.code_changed == 'true'
+        if: needs.changes.outputs.code_changed == 'true' || needs.changes.outputs.structure_changed == 'true'
         with:
           fetch-depth: 2
 
       # HEAD^1 is the base: the merge commit of the pull request, or of the push.
       - name: Structure check (verify/baselines/structure.tsv)
-        if: needs.changes.outputs.code_changed == 'true'
+        if: needs.changes.outputs.code_changed == 'true' || needs.changes.outputs.structure_changed == 'true'
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           MERGED: ${{ github.event_name != 'pull_request' && '--merged' || '' }}
         run: |
           python3 -I verify/scripts/test_structure_check.py
           python3 -I verify/scripts/structure-check.py --base HEAD^1 $MERGED
+
+      - name: Symmetry check (verify/baselines/symmetry/)
+        if: (needs.changes.outputs.code_changed == 'true' || needs.changes.outputs.structure_changed == 'true') && github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          LINE: ${{ github.base_ref }}
+        run: |
+          python3 -I verify/scripts/test_rust_source.py
+          python3 -I verify/scripts/test_symmetry_check.py
+          case "$LINE" in
+            v1.0) OTHER=v2.0 ;;
+            v2.0) OTHER=v1.0 ;;
+            *) echo "No symmetry list for $LINE."; exit 0 ;;
+          esac
+          git fetch --quiet --depth=1 origin "+refs/heads/$OTHER:refs/remotes/origin/$OTHER"
+          python3 -I verify/scripts/symmetry-check.py check --line "$LINE" --base HEAD^1 --other "origin/$OTHER"
 
       - name: Install stable Rust (rustfmt + clippy)
         if: needs.changes.outputs.code_changed == 'true'
