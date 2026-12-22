@@ -261,6 +261,7 @@ fn add_and_delete_ssh_key_enforces_validation_rbac_and_syncs_authorized_keys() {
         has_lfs: false,
         mount: crate::web::core::ctx::MountPrefix::root(),
         session: None,
+        csrf_override: None,
         htmx: crate::web::core::ctx::HtmxInfo::default(),
         store: None,
     };
@@ -346,6 +347,7 @@ fn corrupt_store_fails_closed_with_503_across_auth_and_api() {
         has_lfs: false,
         mount: crate::web::core::ctx::MountPrefix::root(),
         session: None,
+        csrf_override: None,
         htmx: crate::web::core::ctx::HtmxInfo::default(),
         store: None,
     };
@@ -515,6 +517,7 @@ fn every_serve_route_in_api_routes_returns_non_404_and_unknown_returns_json_404(
         &req_ctx,
         crate::web::core::ctx::MountPrefix::root(),
         shared,
+        None,
     );
 
     for route in crate::web::api::API_ROUTES {
@@ -693,6 +696,7 @@ fn e3b1_ssh_key_parity_fingerprint_and_rfc8628_device_flow() {
         &HttpRequest::new("POST", "/login/device/code", "", Vec::new()),
         crate::web::core::ctx::MountPrefix::root(),
         ForgeStore::load_shared(repo.common_dir()),
+        None,
     );
     let dc_resp = handle_device_code(&repo, &ctx);
     assert_eq!(dc_resp.status, 200);

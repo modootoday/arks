@@ -83,6 +83,7 @@ pub(crate) struct RepoContext {
     pub has_lfs: bool,
     pub mount: MountPrefix,
     pub session: Option<SessionCtx>,
+    pub csrf_override: Option<String>,
     pub htmx: HtmxInfo,
     pub store: Option<Arc<store::ForgeStore>>,
 }
@@ -99,6 +100,12 @@ impl UiCtx for RepoContext {
     fn session(&self) -> Option<&SessionCtx> {
         self.session.as_ref()
     }
+
+    fn csrf_token(&self) -> Option<&str> {
+        self.csrf_override
+            .as_deref()
+            .or_else(|| self.session.as_ref().map(|s| s.csrf_token.as_str()))
+    }
 }
 
 impl RepoContext {
@@ -114,6 +121,7 @@ impl RepoContext {
             is_https,
             MountPrefix::root(),
             None,
+            None,
             HtmxInfo::default(),
             None,
         )
@@ -124,6 +132,7 @@ impl RepoContext {
         req: &HttpRequest,
         mount: MountPrefix,
         store: Arc<store::ForgeStore>,
+        csrf_override: Option<String>,
     ) -> Self {
         let session = auth_api::resolve_session_ctx(&store, req);
         let htmx = HtmxInfo::from_request(req);
@@ -133,17 +142,20 @@ impl RepoContext {
             req.is_https(),
             mount,
             session,
+            csrf_override,
             htmx,
             Some(store),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         repo: &Repository,
         host: Option<&str>,
         is_https: bool,
         mount: MountPrefix,
         session: Option<SessionCtx>,
+        csrf_override: Option<String>,
         htmx: HtmxInfo,
         store: Option<Arc<store::ForgeStore>>,
     ) -> Self {
@@ -200,6 +212,7 @@ impl RepoContext {
             has_lfs,
             mount,
             session,
+            csrf_override,
             htmx,
             store,
         }
@@ -369,7 +382,7 @@ pub(crate) fn handle_web_ui_with_mount(
     allow_local_actions: bool,
     mount: MountPrefix,
 ) -> Option<HttpResponse> {
-    handle_web_ui_inner(git_dir, req, allow_local_actions, mount)
+    handle_web_ui_inner(git_dir, req, allow_local_actions, mount, None)
 }
 
 fn handle_web_ui_inner(
@@ -377,6 +390,7 @@ fn handle_web_ui_inner(
     req: &HttpRequest,
     allow_local_actions: bool,
     mount: MountPrefix,
+    csrf_override: Option<&str>,
 ) -> Option<HttpResponse> {
     if !matches!(
         req.method.as_str(),
@@ -406,7 +420,13 @@ fn handle_web_ui_inner(
         return Some(render_partial(500, "Repository unavailable\n"));
     };
     let shared_store = store::ForgeStore::load_shared(repo.common_dir());
-    let ctx = RepoContext::from_request(&repo, req, mount, shared_store);
+    let ctx = RepoContext::from_request(
+        &repo,
+        req,
+        mount,
+        shared_store,
+        csrf_override.map(String::from),
+    );
     let query = req.query.as_str();
 
     if let Some(oauth_resp) = oauth_oidc::handle_oauth_oidc_route(&repo, &ctx, req) {
