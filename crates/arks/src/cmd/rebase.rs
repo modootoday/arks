@@ -1225,11 +1225,8 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
     let mut repo = open_repo().map_err(refuse)?;
     let c = read_commit(&repo, oid).map_err(refuse)?;
     let squashing = is_squashing(kind);
-    let head = if squashing {
-        repo.head_oid().ok()
-    } else {
-        root::pick_parent(&repo, dir)
-    };
+    // The empty commit that `--root` starts on is not one to squash into.
+    let head = root::pick_parent(&repo, dir);
     if !squashing {
         end_run(dir);
     }

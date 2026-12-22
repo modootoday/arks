@@ -120,6 +120,22 @@ fn a_rewritten_first_commit_does_not_stop_the_next() {
     }
 }
 
+/// There is no commit before the first line; its message must not go.
+#[test]
+fn a_run_cannot_start_the_list() {
+    if !stock_git() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    for word in ["fixup", "squash"] {
+        let start = format!("GIT_SEQUENCE_EDITOR='sed -i.bak 1s/pick/{word}/' $P rebase -i --root");
+        let state = run(ARKS, "", &[&start, "$P rebase --abort"]);
+        assert!(!state.contains(&format!("{start}\n=> Some(0)")), "{state}");
+        assert!(state.contains("c3|\nc2|\nc1|"), "{state}");
+        assert!(!state.contains("rebase-merge"), "{state}");
+    }
+}
+
 #[test]
 fn matches_stock_git() {
     if !stock_git() {
