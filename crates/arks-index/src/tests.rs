@@ -192,6 +192,22 @@ mod tests {
     }
 
     #[test]
+    fn skip_worktree_and_assume_unchanged_bits() {
+        let mut entry = sample_entry("a", 0);
+        assert!(!entry.is_skip_worktree() && !entry.is_assume_unchanged());
+        entry.flags |= crate::CE_VALID;
+        assert!(entry.is_assume_unchanged() && !entry.is_skip_worktree());
+        entry.flags_extended = Some(crate::CE_SKIP_WORKTREE);
+        let idx = Index {
+            version: 3,
+            entries: vec![entry],
+            extensions: vec![],
+        };
+        let back = Index::read(&idx.write(OidKind::Sha1).unwrap(), OidKind::Sha1).unwrap();
+        assert!(back.entries[0].is_assume_unchanged() && back.entries[0].is_skip_worktree());
+    }
+
+    #[test]
     fn write_path_uses_lock() {
         let dir = TempDir::new().unwrap();
         let index_path = dir.path().join("index");

@@ -8,6 +8,8 @@ pub const CE_EXTENDED: u16 = 0x4000;
 pub const CE_STAGEMASK: u16 = 0x3000;
 pub const CE_STAGE_SHIFT: u16 = 12;
 pub const CE_NAMEMASK: u16 = 0x0fff;
+/// Extended entry flag (`flags_extended` bit 14): skip-worktree (`gitformat-index`).
+pub const CE_SKIP_WORKTREE: u16 = 0x4000;
 
 /// One index cache entry (`gitformat-index`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +33,18 @@ pub struct IndexEntry {
 impl IndexEntry {
     pub fn stage(&self) -> u16 {
         (self.flags & CE_STAGEMASK) >> CE_STAGE_SHIFT
+    }
+
+    /// Returns `true` when the extended `CE_SKIP_WORKTREE` bit is set.
+    pub fn is_skip_worktree(&self) -> bool {
+        self.flags_extended
+            .is_some_and(|ext| ext & CE_SKIP_WORKTREE != 0)
+    }
+
+    /// Returns `true` when the `CE_VALID` ("assume unchanged") bit is set: the
+    /// work tree file is taken to match the entry without looking at it.
+    pub fn is_assume_unchanged(&self) -> bool {
+        self.flags & CE_VALID != 0
     }
 }
 
