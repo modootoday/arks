@@ -333,6 +333,33 @@ fn clean_leaves_submodules_and_replaced_files_alone() {
     }
 }
 
+/// A repository in the place of a tracked file stays with its commits and its other files,
+/// without `-ff` and with it.
+#[test]
+fn clean_leaves_a_repository_in_the_place_of_a_file() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        fs::remove_file(r.join("a")).unwrap();
+        repository(r, "a");
+        write(r, "a/untracked", "theirs\n");
+    };
+    for args in [
+        &["clean", "-fd"][..],
+        &["clean", "-fdx"],
+        &["clean", "-fd", "a"],
+        &["clean", "-ffd"],
+        &["clean", "-ffdx"],
+        &["clean", "-ff", "a"],
+        &["clean", "-ffd", "a/untracked"],
+    ] {
+        let left = same_as_git(&setup, args);
+        assert!(left.contains("a/untracked: theirs\n"), "{args:?}");
+        assert!(left.contains("a/.git/HEAD"), "{args:?}");
+    }
+}
+
 #[test]
 fn clean_keeps_the_current_directory() {
     if !git_available() {
