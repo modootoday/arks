@@ -159,6 +159,7 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
         };
         d.staged.retain(|k, _| hit(k));
         d.unstaged.retain(|k, _| hit(k));
+        d.unmerged.retain(|k, _| hit(k));
         d.ignored.retain(|k| hit(k));
         // A collapsed untracked directory shown through a deeper pathspec is
         // listed at the pathspec instead.
@@ -208,6 +209,20 @@ pub fn cmd_status(args: &[String]) -> CliResult<()> {
         }
         for (p, c) in &d.unstaged {
             tracked.entry(p).or_insert((' ', ' ')).1 = *c;
+        }
+        // Unmerged paths carry the two-letter conflict code (git-status(1),
+        // "Short Format"); without it a stopped merge looks resolved.
+        for (p, what) in &d.unmerged {
+            let xy = match *what {
+                "both modified" => ('U', 'U'),
+                "both added" => ('A', 'A'),
+                "deleted by them" => ('U', 'D'),
+                "deleted by us" => ('D', 'U'),
+                "added by us" => ('A', 'U'),
+                "added by them" => ('U', 'A'),
+                _ => ('D', 'D'),
+            };
+            tracked.insert(p, xy);
         }
         // `--porcelain` paths are always root-relative; `-s` follows cwd.
         let show = |p: &str| {
