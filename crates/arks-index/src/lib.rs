@@ -15,6 +15,7 @@ mod header;
 mod index;
 mod lock;
 mod sparse;
+mod young;
 
 pub use cache_tree::{CacheTree, TREE_SIGNATURE};
 pub use entry::{
@@ -25,7 +26,8 @@ pub use error::IndexError;
 pub use extension::{IndexExtension, SDIR_SIGNATURE};
 pub use index::{Index, sort_entries};
 pub use lock::{
-    IndexLockGuard, hold_index_lock, index_lock_creations, index_lock_path, write_index_locked,
+    IndexLockGuard, hold_index_lock, index_lock_creations, index_lock_path, update_index_locked,
+    write_index_locked,
 };
 
 #[cfg(test)]

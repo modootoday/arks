@@ -198,7 +198,9 @@ pub fn checkout_tree(repo: &Repository, work: &Path, tree: &Oid) -> Result<(), R
         extensions: Vec::new(),
     };
     index
-        .write_path(&repo.index_path(), repo.oid_kind())
+        .write_path_checked(&repo.index_path(), repo.oid_kind(), None, &|e| {
+            policy.has_filter(work, &e.path)
+        })
         .map_err(|e| RemoteError::Msg(e.to_string()))?;
     Ok(())
 }
@@ -1076,6 +1078,15 @@ impl CheckoutPolicy {
             prev = b;
         }
         Cow::Owned(out)
+    }
+
+    /// Whether a filter or another encoding stands between the file and its
+    /// blob. Such a file cannot be compared here; its entry stays as it is.
+    fn has_filter(&self, work: &Path, rel: &str) -> bool {
+        let attrs = self.attrs_for_path(work, rel);
+        ["filter", "working-tree-encoding"]
+            .iter()
+            .any(|name| matches!(attrs.get(*name), Some(AttrValue::Value(v)) if !v.is_empty()))
     }
 
     fn attrs_for_path(&self, work: &Path, rel: &str) -> BTreeMap<String, AttrValue> {

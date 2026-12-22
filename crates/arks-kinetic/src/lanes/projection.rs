@@ -1145,6 +1145,33 @@ fn disk_matches_blob(repo: &Repository, full: &Path, mode: TreeMode, oid: &Oid) 
         .unwrap_or(false)
 }
 
+/// Whether an attributes file above `rel` names a filter or an encoding. The
+/// patterns are not matched here: a file that may be under a filter keeps its
+/// index entry, because a wrong mark would show it as modified for good.
+fn may_have_filter(repo: &Repository, work: &Path, rel: &str) -> bool {
+    let above = Path::new(rel).ancestors().skip(1);
+    above
+        .map(|dir| work.join(dir).join(".gitattributes"))
+        .chain([repo.common_dir().join("info/attributes")])
+        .filter_map(|file| fs::read_to_string(file).ok())
+        .any(|text| text.contains("filter=") || text.contains("working-tree-encoding="))
+}
+
+/// Whether the file of `e`, whose stat data are those of the entry, has its
+/// content. A file that may be under a filter counts as unchanged.
+fn no_hidden_edit(repo: &Repository, work_tree: Option<&Path>, e: &IndexEntry) -> bool {
+    let Some(work) = work_tree else {
+        return false;
+    };
+    let mode = if e.mode == 0o120000 {
+        TreeMode::Symlink
+    } else {
+        TreeMode::File
+    };
+    disk_matches_blob(repo, &work.join(&e.path), mode, &e.oid)
+        || may_have_filter(repo, work, &e.path)
+}
+
 /// Synchronize `.git/index` atomically to `tree_oid` using `arks_index::Index`
 /// while marking modified working-tree entries dirty (`0` stat cache) so sibling
 /// applied lanes' uncommitted changes remain visible to `git`/`arks status`.
@@ -1332,7 +1359,8 @@ pub(crate) fn sync_index_to_tree(
     let timeout = Duration::from_secs(5);
     let mut attempt = 0u64;
     loop {
-        match index.write_path(&index_path, oid_kind) {
+        let unchanged = |e: &IndexEntry| no_hidden_edit(repo, work_tree, e);
+        match index.write_path_checked(&index_path, oid_kind, None, &unchanged) {
             Ok(()) => return Ok(()),
             Err(IndexError::LockFailed(_)) if started.elapsed() < timeout => {
                 attempt = attempt.saturating_add(1);
