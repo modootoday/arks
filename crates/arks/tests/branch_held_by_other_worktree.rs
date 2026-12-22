@@ -141,3 +141,174 @@ fn branch_delete_refuses_a_branch_another_worktree_holds() {
         "delete a free branch",
     );
 }
+
+#[test]
+fn ignore_other_worktrees_takes_the_branch_anyway() {
+    let (_dir, root, _wt) = repo_with_linked_worktree();
+    for args in [
+        &["checkout", "--ignore-other-worktrees", "feature"][..],
+        &["switch", "--ignore-other-worktrees", "feature"],
+        &["checkout", "--ignore-other-worktrees", "-B", "feature"],
+        &["switch", "--ignore-other-worktrees", "-C", "feature"],
+    ] {
+        ok(&run_arks(&root, args), &args.join(" "));
+        assert_eq!(head_ref(&root), "refs/heads/feature", "{args:?}");
+        ok(&run_arks(&root, &["checkout", "main"]), "back to main");
+    }
+}
+
+#[test]
+fn a_worktree_without_a_commit_does_not_stop_a_checkout() {
+    let (_dir, root, wt) = repo_with_linked_worktree();
+    ok(&run_arks(&wt, &["switch", "--orphan", "empty"]), "orphan");
+    // `feature` is free again, and `other` was free all along.
+    for command in ["checkout", "switch"] {
+        for branch in ["feature", "other"] {
+            ok(&run_arks(&root, &[command, branch]), command);
+            assert_eq!(head_ref(&root), format!("refs/heads/{branch}"));
+        }
+    }
+    ok(&run_arks(&root, &["branch", "-d", "feature"]), "branch -d");
+}
+
+#[test]
+fn a_worktree_without_a_commit_does_not_hide_the_others() {
+    let (dir, root, _wt) = repo_with_linked_worktree();
+    ok(
+        &run_arks(&root, &["worktree", "add", "-b", "spare", "../empty"]),
+        "worktree add",
+    );
+    let empty = dir.path().join("empty");
+    ok(&run_arks(&empty, &["switch", "--orphan", "none"]), "orphan");
+    for command in ["checkout", "switch"] {
+        refused(
+            &run_arks(&root, &[command, "feature"]),
+            128,
+            "'feature' is already used by worktree at",
+            command,
+        );
+    }
+}
+
+#[test]
+fn a_worktree_whose_directory_is_gone_keeps_its_branch_until_a_prune() {
+    let (_dir, root, wt) = repo_with_linked_worktree();
+    fs::remove_dir_all(&wt).unwrap();
+    for command in ["checkout", "switch"] {
+        refused(
+            &run_arks(&root, &[command, "feature"]),
+            128,
+            "'feature' is already used by worktree at",
+            command,
+        );
+    }
+    ok(&run_arks(&root, &["worktree", "prune"]), "prune");
+    ok(&run_arks(&root, &["switch", "feature"]), "switch");
+}
+
+#[test]
+fn the_own_branch_is_not_refused_when_another_worktree_has_it_too() {
+    let (_dir, root, _wt) = repo_with_linked_worktree();
+    ok(
+        &run_arks(&root, &["checkout", "--ignore-other-worktrees", "feature"]),
+        "take the branch",
+    );
+    for args in [
+        &["checkout", "feature"][..],
+        &["switch", "feature"],
+        &["checkout", "-B", "feature"],
+        &["switch", "-C", "feature"],
+    ] {
+        ok(&run_arks(&root, args), &args.join(" "));
+        assert_eq!(head_ref(&root), "refs/heads/feature", "{args:?}");
+    }
+}
+
+#[test]
+fn a_branch_being_rebased_or_bisected_elsewhere_is_held() {
+    let (_dir, root, wt) = repo_with_linked_worktree();
+    let held = |what: &str| {
+        for command in ["checkout", "switch"] {
+            refused(
+                &run_arks(&root, &[command, "feature"]),
+                128,
+                "'feature' is already used by worktree at",
+                what,
+            );
+        }
+        refused(
+            &run_arks(&root, &["branch", "-D", "feature"]),
+            1,
+            "cannot delete branch 'feature' used by worktree at",
+            what,
+        );
+    };
+    for (dir, text) in [(&root, "main\n"), (&wt, "feature\n")] {
+        fs::write(dir.join("a"), text).unwrap();
+        ok(&run_arks(dir, &["commit", "-am", text.trim()]), "commit");
+    }
+    assert!(!run_arks(&wt, &["rebase", "main"]).status.success());
+    assert!(
+        !run_arks(&wt, &["symbolic-ref", "-q", "HEAD"])
+            .status
+            .success()
+    );
+    held("rebase");
+    ok(&run_arks(&wt, &["rebase", "--abort"]), "rebase --abort");
+    assert_eq!(head_ref(&wt), "refs/heads/feature");
+
+    for i in 0..4 {
+        fs::write(wt.join("a"), format!("{i}\n")).unwrap();
+        ok(&run_arks(&wt, &["commit", "-am", "step"]), "commit");
+    }
+    ok(
+        &run_arks(&wt, &["bisect", "start", "HEAD", "HEAD~4"]),
+        "bisect start",
+    );
+    assert!(
+        !run_arks(&wt, &["symbolic-ref", "-q", "HEAD"])
+            .status
+            .success()
+    );
+    held("bisect");
+    ok(&run_arks(&wt, &["bisect", "reset"]), "bisect reset");
+    ok(&run_arks(&wt, &["checkout", "other"]), "leave the branch");
+    ok(&run_arks(&root, &["checkout", "feature"]), "free again");
+}
+
+#[test]
+fn the_primary_checkout_with_a_separate_git_dir_holds_its_branch() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("r");
+    let store = dir.path().join("store");
+    ok(
+        &run_arks(
+            dir.path(),
+            &[
+                "init",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                store.to_str().unwrap(),
+                "r",
+            ],
+        ),
+        "init",
+    );
+    fs::write(root.join("a"), "1\n").unwrap();
+    ok(&run_arks(&root, &["add", "a"]), "add");
+    ok(&run_arks(&root, &["commit", "-m", "init"]), "commit");
+    ok(
+        &run_arks(&root, &["worktree", "add", "-b", "feature", "../wt"]),
+        "worktree add",
+    );
+    let wt = dir.path().join("wt");
+    for command in ["checkout", "switch"] {
+        refused(
+            &run_arks(&wt, &[command, "main"]),
+            128,
+            "'main' is already used by worktree at",
+            command,
+        );
+    }
+}
