@@ -30,3 +30,5 @@ repo.rs	fn report_keys_without_section	only 2.x	not classified yet
 repo.rs	lines	signature	not classified yet
 repo.rs	struct RepoConfigMeta	only 2.x	not classified yet
 repo.rs	struct Repository	signature	not classified yet
+tree.rs	fn flatten_tree_entries	signature	not classified yet
+tree.rs	lines	signature	not classified yet

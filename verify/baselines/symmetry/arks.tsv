@@ -136,6 +136,9 @@ cmd/config/writer.rs	fn write_target	signature	not classified yet
 cmd/config/writer.rs	impl Drop for Target	only 2.x	not classified yet
 cmd/config/writer.rs	struct Target	signature	not classified yet
 cmd/core/add.rs	fn cmd_add	signature	not classified yet
+cmd/core/add.rs	fn path_rel	only 1.x	not classified yet
+cmd/core/add.rs	fn pathspec_rel	signature	not classified yet
+cmd/core/add.rs	fn refuse_empty_pathspec	only 1.x	not classified yet
 cmd/core/add.rs	fn sparse_path_refusal	only 2.x	not classified yet
 cmd/core/add.rs	fn stage_blob_entry	name	not classified yet
 cmd/core/add.rs	lines	signature	not classified yet
@@ -148,12 +151,14 @@ cmd/core/mod.rs	fn decode_utf16_bytes	only 2.x	not classified yet
 cmd/core/mod.rs	fn normalize_checkin_bytes	only 2.x	not classified yet
 cmd/core/mod.rs	fn print_rev_arg	signature	not classified yet
 cmd/core/mod.rs	fn run_clean_filter_command	only 2.x	not classified yet
+cmd/core/mod.rs	lines	signature	not classified yet
 cmd/core/status.rs	fn cmd_status	name	not classified yet
 cmd/core/status.rs	fn quote_status_path	only 2.x	not classified yet
 cmd/core/status.rs	fn write_porcelain_v2	name	not classified yet
 cmd/credential.rs	fn cmd_credential	signature	not classified yet
 cmd/diff_cmd.rs	fn cmd_diff	signature	not classified yet
 cmd/diff_cmd.rs	fn diff_queue	signature	not classified yet
+cmd/diff_cmd.rs	fn pathspec	name	not classified yet
 cmd/diff_cmd.rs	fn porcelain_defaults_from_config	signature	not classified yet
 cmd/diff_cmd.rs	lines	signature	not classified yet
 cmd/diff_render.rs	fn Default for DiffFormat::default	signature	not classified yet
@@ -270,6 +275,7 @@ cmd/index_plumbing.rs	fn read_tree	signature	not classified yet
 cmd/index_plumbing.rs	fn stat_uptodate	name	not classified yet
 cmd/index_plumbing.rs	fn write_converted_worktree_file	only 2.x	not classified yet
 cmd/index_plumbing.rs	lines	signature	not classified yet
+cmd/interactive_patch.rs	fn rel_specs	signature	not classified yet
 cmd/internal_helpers.rs	const FSMONITOR_USAGE	only 2.x	not classified yet
 cmd/internal_helpers.rs	enum FsMonitorAction	only 2.x	not classified yet
 cmd/internal_helpers.rs	fn cmd_fsmonitor_daemon	name	not classified yet
@@ -318,17 +324,22 @@ cmd/lease.rs	fn validate_lease_token	only 2.x	not classified yet
 cmd/lease.rs	fn wants_help	only 2.x	not classified yet
 cmd/lease.rs	lines	signature	not classified yet
 cmd/lease.rs	struct RemoteLeaseCheckResponse	only 2.x	not classified yet
+cmd/line_log.rs	fn parse_specs	signature	not classified yet
+cmd/lock.rs	fn classify_lock	signature	not classified yet
 cmd/lock.rs	fn collect_locks	signature	not classified yet
 cmd/lock.rs	fn is_skipped_arks_dir	only 2.x	not classified yet
 cmd/lock.rs	fn lock_clear	signature	not classified yet
 cmd/lock.rs	fn pid_is_alive	name	not classified yet
 cmd/lock.rs	fn print_lock_honesty_notes	signature	not classified yet
 cmd/lock.rs	fn refuse_arks_owned_lock	only 2.x	not classified yet
+cmd/lock.rs	fn refuse_non_lock	only 1.x	not classified yet
 cmd/lock.rs	fn view_lock_refusal	only 2.x	not classified yet
 cmd/lock.rs	lines	signature	not classified yet
+cmd/log_cmd/mod.rs	fn cmd_show	signature	not classified yet
 cmd/log_cmd/mod.rs	fn run_log	signature	not classified yet
 cmd/log_cmd/mod.rs	lines	signature	not classified yet
-cmd/log_cmd/options.rs	fn pathspecs	signature	not classified yet
+cmd/log_cmd/options.rs	fn parse_opts	signature	not classified yet
+cmd/log_cmd/options.rs	fn pathspecs	name	not classified yet
 cmd/log_cmd/render.rs	fn HeaderFmt::header	signature	not classified yet
 cmd/log_cmd/render.rs	fn decorations_filtered	signature	not classified yet
 cmd/log_cmd/walk.rs	fn append_subject_bytes	only 2.x	not classified yet
@@ -447,6 +458,8 @@ cmd/push.rs	fn cmd_push	signature	not classified yet
 cmd/push.rs	fn run_pre_push	signature	not classified yet
 cmd/raw_diff.rs	fn cmd_diff_files	signature	not classified yet
 cmd/raw_diff.rs	fn cmd_diff_index	signature	not classified yet
+cmd/raw_diff.rs	fn cmd_diff_tree	signature	not classified yet
+cmd/raw_diff.rs	fn resolve_cwd_context	name	not classified yet
 cmd/raw_diff.rs	lines	signature	not classified yet
 cmd/rebase.rs	fn commit_step	signature	not classified yet
 cmd/rebase.rs	fn finish	signature	not classified yet
@@ -670,6 +683,7 @@ cmd/working_tree.rs	fn hard_reset_tree	signature	not classified yet
 cmd/working_tree.rs	fn index_entry_for	signature	not classified yet
 cmd/working_tree.rs	fn keep_or_merge_check	signature	not classified yet
 cmd/working_tree.rs	fn merge_reset_tree	name	not classified yet
+cmd/working_tree.rs	fn pathspec	name	not classified yet
 cmd/working_tree.rs	fn protected_entries	only 2.x	not classified yet
 cmd/working_tree.rs	fn reset_tree_paths	name	not classified yet
 cmd/working_tree.rs	fn strict_stat_matches	name	not classified yet

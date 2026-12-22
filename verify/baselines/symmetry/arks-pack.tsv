@@ -7,6 +7,9 @@ delta.rs	fn take	only 1.x	not classified yet
 delta.rs	lines	signature	not classified yet
 delta.rs	mod kani_proofs	only 2.x	not classified yet
 error.rs	enum PackError	signature	not classified yet
+idx/decode.rs	fn PackIndex::decode	signature	not classified yet
+idx/mod.rs	fn large_offset_count	only 1.x	not classified yet
+idx/view.rs	fn PackIndexView::from_bytes	signature	not classified yet
 lib.rs	lines	signature	not classified yet
 pack/decode.rs	fn DecodedPack::decode_with_external_base	signature	not classified yet
 pack/decode.rs	fn hash_ready_slots	signature	not classified yet

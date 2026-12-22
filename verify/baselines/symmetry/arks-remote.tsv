@@ -12,7 +12,6 @@ checkout.rs	struct CheckoutPolicy	signature	not classified yet
 dumb.rs	fn download_packs	signature	not classified yet
 dumb.rs	fn ensure_object_closure	signature	not classified yet
 dumb.rs	fn fetch_dumb_with	signature	not classified yet
-dumb.rs	lines	signature	not classified yet
 fetch.rs	const V2_AGENT	only 2.x	not classified yet
 fetch.rs	fn V2Peer for HttpV2Peer<T>::fetch	only 2.x	not classified yet
 fetch.rs	fn V2Peer for HttpV2Peer<T>::fetch_packfile_uri	only 2.x	not classified yet
@@ -79,3 +78,5 @@ ssh.rs	fn read_until_flush	signature	not classified yet
 ssh.rs	fn spawn_ssh	name	not classified yet
 url.rs	fn split_host_port	signature	not classified yet
 url.rs	fn split_url	signature	not classified yet
+walk.rs	fn collect_closure_shallow	signature	not classified yet
+walk.rs	lines	signature	not classified yet
