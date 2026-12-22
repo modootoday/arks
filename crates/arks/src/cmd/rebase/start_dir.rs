@@ -20,7 +20,7 @@ pub(super) fn go_to_the_top() -> CliResult<()> {
     }
     let here = here.canonicalize()?;
     if here != top && here.starts_with(&top) {
-        // Not `top`: on Windows that has the `\\\\?\\` form, which shells do not accept.
+        // Not `top`: on Windows that has the `\\?\` form, which shells do not accept.
         std::env::set_current_dir(&work)?;
     }
     Ok(())
