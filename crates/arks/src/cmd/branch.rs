@@ -16,6 +16,8 @@ struct SwitchOpts {
     /// `-t` / `--track[=direct|inherit]` (`Some(None)` = direct), `--no-track` = `Some(Some("no"))`.
     track: Option<Option<String>>,
     guess: bool,
+    /// `--ignore-other-worktrees`: take a branch another worktree has checked out.
+    ignore_other_worktrees: bool,
     /// Options that make `-b <new>` without a start point update the tree
     /// (and report carried changes) instead of taking git's fast path.
     no_fast_path: bool,
@@ -56,6 +58,7 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
             && (track.is_some() || p.on("-l") || p.on("merge") || p.value("conflict").is_some()),
         track,
         guess: p.flag("guess") != Some(false),
+        ignore_other_worktrees: p.on("ignore-other-worktrees"),
     })
 }
 
@@ -219,6 +222,9 @@ fn create_and_switch(
         return Err(CliError::fatal(format!(
             "a branch named '{name}' already exists"
         )));
+    }
+    if existed && !o.ignore_other_worktrees {
+        refuse_branch_held_elsewhere(&repo, name, &full)?;
     }
     // Two-way switch first: refuse without moving refs when local changes conflict;
     // git skips the tree switch only for `-b <new>` without a start point.
@@ -496,7 +502,7 @@ pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
     if !is_branch {
         return detach_to(&first, o.force);
     }
-    switch_branch(&first, o.force)
+    switch_branch(&first, &o)
 }
 
 /// `checkout -f` with no branch: throw away local changes to tracked files.
@@ -589,7 +595,7 @@ pub fn cmd_switch(args: &[String]) -> CliResult<()> {
     }
     if repo.refs().resolve(&branch_ref(&name)).is_ok() {
         drop(repo);
-        return switch_branch(&name, o.force);
+        return switch_branch(&name, &o);
     }
     if resolve_rev(&repo, &name).is_ok() {
         let kind = if repo.refs().resolve(&format!("refs/tags/{name}")).is_ok() {
@@ -686,10 +692,35 @@ pub(crate) fn branch_ref(name: &str) -> String {
     }
 }
 
-fn switch_branch(name: &str, force: bool) -> CliResult<()> {
+/// Refuse to attach `HEAD` to a branch another worktree has checked out: two
+/// checkouts of one branch leave the other one stale after a commit
+/// (git-checkout: "fatal: '<name>' is already used by worktree at '<path>'").
+fn refuse_branch_held_elsewhere(
+    repo: &arks_repo::Repository,
+    name: &str,
+    full: &str,
+) -> CliResult<()> {
+    // `HEAD` already is on this branch: nothing is taken from the other one.
+    if matches!(repo.head_target(), Ok(RefTarget::Symbolic(s)) if s == full) {
+        return Ok(());
+    }
+    match crate::cmd::worktree::branch_held_by_other_worktree(repo, full)? {
+        Some(at) => Err(CliError::fatal(format!(
+            "'{name}' is already used by worktree at '{}'",
+            at.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
+    let force = o.force;
     let mut repo = open_repo()?;
     let full = branch_ref(name);
     let oid = repo.refs().resolve(&full)?;
+    if !o.ignore_other_worktrees {
+        refuse_branch_held_elsewhere(&repo, name, &full)?;
+    }
     // Same-commit switch (e.g. `branch topic` then `checkout topic`): update
     // HEAD only — skip worktree/index rewrite (git short-circuit class; M17).
     // Do **not** short-circuit when the index is empty: unbundle/fetch can advance

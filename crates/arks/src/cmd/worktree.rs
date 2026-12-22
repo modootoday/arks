@@ -694,6 +694,76 @@ struct WorktreeInfo {
     admin: Option<PathBuf>,
 }
 
+/// The path of another worktree that has branch `full_ref` checked out.
+/// Git allows one checkout per branch (git-worktree(1)); a branch that is
+/// being rebased or bisected counts as checked out. A worktree whose `HEAD`
+/// cannot be read holds no branch.
+pub(crate) fn branch_held_by_other_worktree(
+    repo: &Repository,
+    full_ref: &str,
+) -> CliResult<Option<PathBuf>> {
+    let common = repo.common_dir();
+    let root = common.join("worktrees");
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let here = repo.git_dir();
+    let is_here = |dir: &Path| {
+        dir == here || matches!((dir.canonicalize(), here.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    };
+    let holds = |dir: &Path| {
+        Repository::open(dir)
+            .and_then(|r| r.head_target())
+            .is_ok_and(|t| matches!(t, RefTarget::Symbolic(name) if name == full_ref))
+            || branch_in_progress(dir, full_ref)
+    };
+    let in_dot_git = common.file_name().is_some_and(|n| n == ".git");
+    let bare = arks_config::ConfigSet::load(Some(common))
+        .get_bool("core.bare")
+        .unwrap_or(!in_dot_git);
+    if !bare && !is_here(common) && holds(common) {
+        // Git names the Git directory when it is not `.git` (`--separate-git-dir`).
+        let path = match common.parent() {
+            Some(top) if in_dot_git => top.to_path_buf(),
+            _ => common.to_path_buf(),
+        };
+        return Ok(Some(strip_verbatim(
+            fs::canonicalize(&path).unwrap_or(path),
+        )));
+    }
+    let mut admins: Vec<PathBuf> = fs::read_dir(&root)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    admins.sort();
+    for admin in admins {
+        if !is_here(&admin)
+            && holds(&admin)
+            && let Ok(path) = read_worktree_path(&admin)
+        {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// A rebase or bisect in `git_dir` detached `HEAD` and goes back to `full_ref`.
+fn branch_in_progress(git_dir: &Path, full_ref: &str) -> bool {
+    [
+        "rebase-merge/head-name",
+        "rebase-apply/head-name",
+        "BISECT_START",
+        "arks-bisect/start",
+        "arks/state/bisect/start",
+    ]
+    .iter()
+    .filter_map(|f| fs::read_to_string(git_dir.join(f)).ok())
+    .any(|text| {
+        let name = text.trim();
+        name == full_ref || full_ref.strip_prefix("refs/heads/") == Some(name)
+    })
+}
+
 fn list_worktrees(repo: &Repository) -> CliResult<Vec<WorktreeInfo>> {
     let mut out = Vec::new();
     let common = repo.common_dir();
