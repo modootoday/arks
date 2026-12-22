@@ -3,7 +3,7 @@ id: adr:root/20261222050535
 title: "Single owner per responsibility, and a symmetric shared core on 1.x and 2.x"
 status: active
 created: 2026-12-22T05:05:35Z
-updated: 2026-12-22T05:05:35Z
+updated: 2026-12-22T06:00:00Z
 tags: [adr, governance, structure, modular, anti-fragmentation, multi-branch, symmetry, maintenance]
 rel:
   depends_on: [sot:root/crate-architecture]
@@ -11,7 +11,7 @@ rel:
 
 # Single owner per responsibility, and a symmetric shared core on 1.x and 2.x
 
-Date: **2026-12-22 UTC**. Decided by the owner. Everything below is **Design**: no check named here exists yet, and nothing is Claimed or Verified.
+Date: **2026-12-22 UTC**, amended the same day: full symmetry is the goal and comes first (see Amendment). Decided by the owner. Everything below is **Design**: no check named here exists yet, and nothing is Claimed or Verified.
 
 ## Context
 
@@ -33,8 +33,8 @@ Two costs follow. A change to a behaviour that has several implementations has t
 ## Decision
 
 1. **One owner.** Each responsibility has one owning module, placed by the rings of [[sot:root/crate-architecture]]. Callers say what they want done; how it is done, and under which rules, is decided in the owner only. When an owner is introduced, the copies it replaces are deleted in the same series, not wrapped.
-2. **Shared core is symmetric.** Code that both 1.x and 2.x contain has the same file path, module boundary and function names on both lines, and the same content where possible.
-3. **2.x features stay apart.** Code for a feature that only 2.x has lives in its own modules, not inside shared files. The feature freeze of `v1.0` stays: symmetry is about structure and adds no feature to 1.x.
+2. **Shared core is symmetric.** Code that both 1.x and 2.x contain has the same file path, module boundary, function names and text on both lines. The goal is that no shared source file differs, except for the cases in Decision 5 and the connecting file in Decision 3.
+3. **2.x features stay apart.** Code for a feature that only 2.x has lives in its own modules, not inside shared files. Features that are inside shared files today move out; after that, 2.x grows only in its own paths. Where shared code has to call a 2.x feature, one small connecting file per crate does it; on 1.x that file has the same signatures and does nothing. The feature freeze of `v1.0` stays: symmetry is about structure and adds no feature to 1.x.
 4. **Changes to shared code come in pairs.** The 2.x change lands first, then the `v1.0` change as its own pull request. If one line does not need the change, the pull request says why. Fixes needed on both lines may land together or in either order; the pair is still recorded.
 5. **Limits on 1.x.** Stability of 1.x comes before symmetry.
    - An alignment that would change the behaviour of 1.x is not made; the file stays on the list of differences with that reason.
@@ -44,15 +44,26 @@ Two costs follow. A change to a behaviour that has several implementations has t
 7. **`main`** follows `v2.0` through the existing ports and needs no list of its own.
 8. **Checks, introduced as a ratchet.** The state of the day the check lands goes into a committed baseline. The baseline may shrink. New or grown entries fail required CI. There is no rewrite of everything at once.
    - *Structure:* file length, function length, duplicated blocks, dependency direction between crates, catch-all module names. Existing tools are preferred to home-made ones; a new tool passes the dependency policy first.
-   - *Symmetry:* each shared file that differs between the lines has a row with its path and one reason: 2.x feature, behaviour of 1.x, public API of 1.x, or a pending pair with the number of its issue or pull request. A difference without a row fails.
+   - *Symmetry:* each shared file that differs between the lines has a row with its path and one reason: connecting file, behaviour of 1.x, public API of 1.x, or a pending pair with the number of its issue or pull request. Differences that exist when the check lands may be listed as `not classified yet`; no row may be added in that state, except for files split out of a listed file. A difference without a row fails.
    - Until a check exists, its rule is a review rule, and the SoT says so.
 9. **End of life of 1.x** (planned: 2027-11-30). Decisions 2, 4 and 5 and the symmetry list end with the line. The module boundaries and the other decisions stay.
+
+## Amendment, 2026-12-22
+
+The first text allowed lasting differences with a recorded reason, and put the checks before the alignment. The owner decided:
+
+- Full structural symmetry of `v1.0` and `v2.0` is the goal, and the alignment is the first work item. The checks follow as soon as there is a gap, and show the progress as a number that falls.
+- The alignment runs in parallel lanes. Each lane owns a fixed set of files; no file belongs to two lanes. An integrator reviews the lanes, runs the full test suite, and opens the pull requests within the existing caps.
+- Progress is reported as three numbers: shared files that are equal, shared files that differ, and files that exist only on `v1.0`. At the start they are 147, 257 and 13. Splitting a file can raise the second number for a time.
 
 ## Order
 
 1. This ADR and the SoT text, on `v2.0`, `v1.0` and `main`.
-2. The structure ratchet and the symmetry list, each as its own pull request per line.
-3. Refactoring, one concern at a time, on `v2.0` first and then the pair on `v1.0`. The audit gives the order. For the 13 files that exist only on `v1.0`, `v1.0` takes the layout of 2.x.
+2. On `v1.0`: the files that exist only there take the layout of 2.x, and files that differ only in form take the 2.x text.
+3. On `v1.0`: fixes that only 2.x has, crate by crate, each with its test.
+4. On `v2.0`: features move out of shared files, tried in one crate first.
+5. The structure ratchet and the symmetry list, each as its own pull request per line, in a gap between these steps.
+6. Further refactoring, one concern at a time. The audit gives the order.
 
 ## Consequences
 

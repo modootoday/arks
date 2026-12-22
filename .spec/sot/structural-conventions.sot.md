@@ -3,7 +3,7 @@ id: sot:root/structural-conventions
 title: Structural conventions
 status: active
 created: 2026-11-08T08:54:10Z
-updated: 2026-12-22T05:05:35Z
+updated: 2026-12-22T06:00:00Z
 tags: [structure, srp, modular, naming, crates, conventions, agents, verify, fixtures, symmetry, maintenance]
 verify: manual
 rel:
@@ -20,7 +20,7 @@ rel:
 
 # Structural conventions
 
-Version 0.2.0. Normative **structure and modularity** rules for arks source, Specfold, and agent surfaces. Dependency rings and proposed crate names remain owned by [[sot:root/crate-architecture]]. Product / crate / bin identity remains owned by [[sot:root/product-naming]]. Bottom-up delivery order remains owned by [[sot:root/product-intent]] and rule `70-bottom-up-build-order`. Clean-room tree ownership: [[sot:root/product-verification-clean-room]]; layout research [[research:root/20261110095355]].
+Version 0.3.0. Normative **structure and modularity** rules for arks source, Specfold, and agent surfaces. Dependency rings and proposed crate names remain owned by [[sot:root/crate-architecture]]. Product / crate / bin identity remains owned by [[sot:root/product-naming]]. Bottom-up delivery order remains owned by [[sot:root/product-intent]] and rule `70-bottom-up-build-order`. Clean-room tree ownership: [[sot:root/product-verification-clean-room]]; layout research [[research:root/20261110095355]].
 
 Convention affinity (cite, do not fork megas): humanymous `C:\workspaces\humanymous\.spec\sot\crate-architecture.sot.md`, `C:\workspaces\humanymous\.spec\sot\rust-migration.sot.md` (Structure and naming), `C:\workspaces\humanymous\.spec\sot\structural-development.sot.md` (bottom-up / `src/<context>` pattern), `C:\workspaces\humanymous\.agents\rules\10-rust-conventions.md`.
 
@@ -89,11 +89,12 @@ Decision record for sections 8 to 10: [[adr:root/20261222050535]]. Rules here ha
 
 Applies to `v1.0` and `v2.0` until the end of life of 1.x. `main` follows `v2.0`.
 
-- **Y1.** Code that both lines contain has the same file path, module boundary and function names on both, and the same content where possible.
-- **Y2.** Code for a feature that only 2.x has lives in its own modules, not inside shared files. `v1.0` stays feature-frozen: it receives structure, not features.
+- **Y1.** Code that both lines contain has the same file path, module boundary and function names and text on both. The goal is that no shared file differs, except for Y4 and the connecting file in Y2.
+- **Y2.** Code for a feature that only 2.x has lives in its own modules, not inside shared files, and 2.x grows only there. Where shared code calls such a feature, one small connecting file per crate does it; on 1.x it has the same signatures and does nothing. `v1.0` stays feature-frozen: it receives structure, not features.
 - **Y3.** A change to shared code comes as a pair of pull requests, 2.x first. If one line does not need it, the pull request says why. Fixes needed on both lines may land together or in either order; the pair is still recorded.
 - **Y4.** Behaviour of 1.x comes before symmetry. An item that can be reached through the public API of a published 1.x crate keeps its path and signature.
-- **Y5.** A shared file that differs is recorded with one reason: 2.x feature, behaviour of 1.x, public API of 1.x, or a pending pair.
+- **Y5.** A shared file that differs is recorded with one reason: connecting file, behaviour of 1.x, public API of 1.x, or a pending pair.
+- **Y6.** Alignment work runs in lanes with fixed, disjoint sets of files. An integrator reviews, tests and opens the pull requests.
 
 ### 10. How the rules are checked
 
@@ -101,7 +102,7 @@ Applies to `v1.0` and `v2.0` until the end of life of 1.x. `main` follows `v2.0`
 | --- | --- | --- |
 | File and function length, duplicated blocks, dependency direction, catch-all module names (rules 1, 4, 18, 19) | structure ratchet: a committed baseline that may only shrink | planned; review rule until then |
 | Y1, Y5 | symmetry list: a difference without a row fails | planned; review rule until then |
-| S1 to S4, Y2 to Y4 | review | review rule |
+| S1 to S4, Y2 to Y4, Y6 | review | review rule |
 
 ### Agent surfaces
 
