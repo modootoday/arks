@@ -3,7 +3,7 @@ id: sot:root/agent-governance
 title: Agent governance
 status: active
 created: 2026-11-08T08:20:00Z
-updated: 2026-11-28T03:50:00Z
+updated: 2026-12-22T15:00:00Z
 tags: [agents, governance, specfold, conventions, language, hangul-ban, public, triad, classification, spec-local, commit-order, evidence-honesty, personality, serve-vs-hub, ports, symmetry, hooks, m24, g028-live-private-arks, deferred-zero, l3, agy]
 verify: manual
 rel:
@@ -44,7 +44,7 @@ rel:
 
 # Agent governance
 
-Version **0.4.1**. Normative intent for how AI agents use **AGENTS.md**, `.agents/**`, `.spec/**`, and Specfold in this **public** repository. Product semantics remain owned by domain SoTs; this SoT owns **process routing** and **spec classification**.
+Version **0.4.2**. Normative intent for how AI agents use **AGENTS.md**, `.agents/**`, `.spec/**`, and Specfold in this **public** repository. Product semantics remain owned by domain SoTs; this SoT owns **process routing** and **spec classification**.
 
 Human-facing index: `.spec/README.md`. Rule: `.agents/rules/25-spec-classification.md`.
 
@@ -107,6 +107,7 @@ Human-facing index: `.spec/README.md`. Rule: `.agents/rules/25-spec-classificati
 
 17. **English only / Hangul ban** — [[sot:root/language-english-only]]; rule `.agents/rules/05-english-only.md`. Hangul and other non-English authored prose MUST NOT land in tracked Specfold/`docs/`/`AGENTS`/`.agents`.
 18. **Standards-first** — [[sot:root/git-compat-surface]].
+18a. **Implementation sources** — arks code is written from documentation, published papers and observed behaviour. Authors MUST NOT open, copy or translate the source code of git for it, and MUST NOT reproduce it from memory — rule `.agents/rules/62-implementation-sources.md`. This is about how code is written; the clean-room of item 19 is about where it is tested.
 19. **Clean-room authoritative** for product “verified” — [[sot:root/product-verification-clean-room]]. **No invent Claimed/PASS** — rule `.agents/rules/28-evidence-honesty.md`.
 20. **No literal competing convention SoT** — cite humanymous live paths; pointer map in [[sot:root/conventions-inherit]].
 21. **CELIR / lease boundary** — filesystem `.git` is the sole Git-compat **object store**. CELIR MAY appear only as optional index-only feature `celir-index` (default OFF) ([[sot:root/storage-celir-boundary]], [[adr:root/20261110052030]]). **ObjectStore via CELIR remains Refuse.** Lease/concurrency has its own SoT (rule `.agents/rules/50-celir-boundary.md`).
