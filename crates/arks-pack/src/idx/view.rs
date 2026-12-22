@@ -77,11 +77,7 @@ impl PackIndexView {
             return Err(PackError::Truncated);
         }
         let pack_sum_at = bytes.len() - trailer;
-        let large_bytes = pack_sum_at - large_at;
-        if !large_bytes.is_multiple_of(8) {
-            return Err(PackError::CorruptIdx);
-        }
-        let large_count = large_bytes / 8;
+        let large_count = super::large_offset_count(pack_sum_at - large_at, count)?;
 
         Ok(Self {
             bytes,

@@ -660,3 +660,27 @@ fn pack_reader_resolves_ofs_ref_external_deltas_and_large_streaming_blobs() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn an_index_is_refused_with_the_other_id_length() {
+    for (format, other) in [
+        (ObjectFormat::Sha1, ObjectFormat::Sha256),
+        (ObjectFormat::Sha256, ObjectFormat::Sha1),
+    ] {
+        for count in 0..9u8 {
+            let objects: Vec<RawObject> = (0..count).map(|n| blob(&[n])).collect();
+            let bytes = EncodedPack::from_undeltified(format, &objects).unwrap().idx;
+            let view = PackIndexView::from_bytes(bytes.clone(), format).unwrap();
+            assert_eq!(view.len(), usize::from(count));
+            for object in &objects {
+                assert!(view.find_offset(&object.oid(format).unwrap()).is_some());
+            }
+            assert!(PackIndex::decode(&bytes, format).is_ok());
+            assert!(
+                PackIndexView::from_bytes(bytes.clone(), other).is_err(),
+                "{format:?} read as {other:?}, {count} objects"
+            );
+            assert!(PackIndex::decode(&bytes, other).is_err());
+        }
+    }
+}
