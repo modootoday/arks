@@ -753,7 +753,7 @@ fn collect_loose_tag_names(
     Ok(())
 }
 
-/// Shared dirty-worktree probe (describe `--dirty`, BISECT-002, TOCTOU-003).
+/// Shared dirty-worktree probe (describe `--dirty`, TOCTOU-003).
 pub(crate) fn worktree_dirty(repo: &arks_repo::Repository) -> CliResult<bool> {
     let status =
         crate::cmd::status_report::collect(repo, crate::cmd::status_report::Untracked::No)?;

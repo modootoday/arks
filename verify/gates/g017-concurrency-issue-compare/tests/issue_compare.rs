@@ -1662,61 +1662,49 @@ fn cx2_bisect001_concurrent_start() {
     );
 }
 
-/// BISECT-002 — dirty worktree mid-bisect.
+/// BISECT-002 — dirty worktree mid-bisect is git-symmetric (owner decision
+/// 2026-12-22): a change is carried over, and a mark stops only when the next
+/// checkout would overwrite one.
 #[test]
 fn cx2_bisect002_dirty_mid_bisect() {
     require_git();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 
-    // Stock pathology: mid-bisect dirty tree + checkout of other tip fails overwrite class.
-    // Tip commit must change README so dirty local content conflicts with target tree.
-    let git_repo = init_repo("git", root, "git-bisect002");
-    fs::write(git_repo.join("README"), b"changed-at-tip\n").unwrap();
-    assert!(ok(&run_in("git", &git_repo, &["add", "README"])));
-    assert!(ok(&run_in("git", &git_repo, &["commit", "-m", "tip"])));
-    let good = stdout_str(&run_in("git", &git_repo, &["rev-parse", "HEAD~1"]))
-        .trim()
-        .to_string();
-    assert!(ok(&run_in(
-        "git",
-        &git_repo,
-        &["bisect", "start", "HEAD", &good]
-    )));
-    fs::write(git_repo.join("README"), b"dirty-agent\n").unwrap();
-    let co = run_in("git", &git_repo, &["checkout", &good]);
-    let err_g = format!("{}{}", stderr_str(&co), stdout_str(&co));
-    let git_pathology = !ok(&co)
-        && (err_g.contains("local changes")
-            || err_g.contains("overwritten")
-            || err_g.contains("would be overwritten")
-            || err_g.contains("dirty")
-            || err_g.contains("uncommitted")
-            || err_g.contains("bisect"));
-    assert!(
-        git_pathology,
-        "git dirty mid-bisect checkout must fail; out={err_g}"
-    );
-    let _ = run_in("git", &git_repo, &["bisect", "reset"]);
+    for bin in ["git", "arks"] {
+        let repo = init_repo(bin, root, &format!("{bin}-bisect002"));
+        let run = |args: &[&str]| run_in(bin, &repo, args);
+        let change = |file: &str| fs::write(repo.join(file), b"dirty-agent\n").unwrap();
+        let kept = |file: &str| fs::read(repo.join(file)).unwrap() == b"dirty-agent\n";
+        for i in 1..=8 {
+            fs::write(repo.join("step.txt"), format!("{i}\n")).unwrap();
+            assert!(ok(&run(&["add", "step.txt"])));
+            assert!(ok(&run(&["commit", "-m", "step"])));
+        }
+        assert!(ok(&run(&["bisect", "start", "HEAD", "HEAD~7"])));
 
-    let arks_repo = init_repo("arks", root, "arks-bisect002");
-    fs::write(arks_repo.join("b.txt"), b"b1\n").unwrap();
-    assert!(ok(&run_in("arks", &arks_repo, &["add", "b.txt"])));
-    assert!(ok(&run_in("arks", &arks_repo, &["commit", "-m", "b"])));
-    assert!(ok(&run_in("arks", &arks_repo, &["bisect", "start"])));
-    fs::write(arks_repo.join("README"), b"dirty-agent\n").unwrap();
-    let mark = run_in("arks", &arks_repo, &["bisect", "good"]);
-    let err = stderr_str(&mark);
-    assert!(
-        !ok(&mark) && err.contains("BISECT-002"),
-        "arks must refuse dirty mid-bisect (BISECT-002); stderr={err}"
-    );
+        // No step touches README: the mark goes on and the change stays.
+        change("README");
+        let mark = run(&["bisect", "good"]);
+        assert!(ok(&mark), "{bin} goes on; stderr={}", stderr_str(&mark));
+        assert!(kept("README"), "{bin} keeps the change");
+
+        // Every step rewrites step.txt: the checkout refuses, the change stays.
+        change("step.txt");
+        let mark = run(&["bisect", "bad"]);
+        assert!(
+            !ok(&mark) && stderr_str(&mark).contains("would be overwritten by checkout"),
+            "{bin} must not overwrite; stderr={}",
+            stderr_str(&mark)
+        );
+        assert!(kept("step.txt") && kept("README"), "{bin} keeps both");
+    }
 
     record(
         "BISECT-002",
         "pathology_pass",
         "resolved_pass",
-        "dirty mid-bisect refuse (BISECT-002)",
+        "dirty mid-bisect runs as in git; the change is kept",
     );
 }
 
