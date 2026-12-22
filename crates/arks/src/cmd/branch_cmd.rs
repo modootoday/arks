@@ -681,6 +681,15 @@ fn delete_branches(names: &[String], force: bool, remotes: bool, quiet: bool) ->
             ));
             continue;
         }
+        if !remotes
+            && let Some(at) = crate::cmd::worktree::branch_held_by_other_worktree(&repo, &full)?
+        {
+            errors.push(format!(
+                "error: cannot delete branch '{name}' used by worktree at '{}'",
+                at.display()
+            ));
+            continue;
+        }
         if !force && !remotes {
             // Merged into its upstream if set, else into HEAD (git-branch -d).
             let target = upstream_oid(&repo, name).or(head);
