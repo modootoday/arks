@@ -3,7 +3,7 @@ id: sot:root/identity-and-access
 title: arks serve identity, authentication, and access control standards baseline
 status: active
 created: 2026-12-01T05:40:00Z
-updated: 2026-12-01T05:40:00Z
+updated: 2026-12-22T05:54:24Z
 tags: [identity, auth, oauth, oidc, pat, 2fa, session, rbac, ssh, audit, serve, dual-line]
 verify: manual
 rel:

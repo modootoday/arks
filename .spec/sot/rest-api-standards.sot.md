@@ -3,7 +3,7 @@ id: sot:root/rest-api-standards
 title: arks serve REST API standards baseline (OpenAPI, errors, pagination, webhooks)
 status: active
 created: 2026-12-01T05:50:00Z
-updated: 2026-12-01T05:50:00Z
+updated: 2026-12-22T05:54:24Z
 tags: [api, rest, openapi, rfc9457, rfc8288, ratelimit, webhooks, serve, dual-line]
 verify: manual
 rel:

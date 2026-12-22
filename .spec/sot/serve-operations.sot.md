@@ -3,7 +3,7 @@ id: sot:root/serve-operations
 title: arks serve operations baseline (shutdown, probes, backup, proxies, jobs, config)
 status: active
 created: 2026-12-01T05:50:00Z
-updated: 2026-12-01T05:50:00Z
+updated: 2026-12-22T05:54:24Z
 tags: [ops, shutdown, probes, metrics, backup, migrations, proxy, logging, jobs, config, serve, dual-line]
 verify: manual
 rel:
