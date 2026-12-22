@@ -3,7 +3,7 @@ id: sot:root/arks-v2-frontier-scale-vfs-agent-forge
 title: arks v2.0 Frontier Scale, Cross-Platform VFS, AI Agent Platform, Enterprise Forge and Trust R&D SoT (G61-G70)
 status: active
 created: 2026-12-01T08:15:00Z
-updated: 2026-12-02T18:50:00Z
+updated: 2026-12-22T05:05:35Z
 tags: [sot, v2, kinetic, rd, frontier, scale, monorepo, vfs, cow, protocol-v2, ssh, mcp, ast-merge, agent, tui, cli-core, forge, sqlite, ci-runner, attestation, fuzz, miri, kani, self-update, clean-room]
 verify: manual
 rel:
@@ -57,7 +57,7 @@ Building upon the `21/21` Docker clean-room verified `G40–G60` baseline on `v2
 
 1. **Strict `v2.0` branch boundary:** All `G61–G70` R&D work lands exclusively on `v2.0` via task-scoped `agy/<lane>/<slug>` branches (`PR --base v2.0`). `main` and `v1.0` MUST NEVER be modified directly by `G61–G70` waves.
 2. **Frozen Cargo version & Level A2 release lock:** Root `Cargo.toml` stays frozen at `version = "1.3.0"` across `G61–G70`. Promoting `v2.0` to `main`, bumping workspace crate versions, cutting release tags, or publishing to external registries (`crates.io`, PyPI, npm, RubyGems, Homebrew, Scoop, container registries) remains strictly **Level A2 (Owner-Only)** per [[sot:root/autonomous-operation]] and [[sot:root/external-distribution-and-registry-publishing]].
-3. **Atomic shared-core isolation:** Improvements to shared `v1.x`/`v2.0` crates (`arks-pack`, `arks-index`, `arks-store`, `arks-refs`, `arks-protocol`, `arks-remote`, `arks-net`, `arks-config`, `arks-server`, `arks-hub`, `arks-agent`, `arks` Git CLI dispatch) MUST be atomically isolated in dedicated PRs labeled `port/all-active` or `port/v1.0` so the centralized `auto-port.yml` control plane can backport them cleanly without mixing Kinetic-only (`port/none`) commits.
+3. **Atomic shared-core isolation:** Improvements to shared `v1.x`/`v2.0` crates (`arks-pack`, `arks-index`, `arks-store`, `arks-refs`, `arks-protocol`, `arks-remote`, `arks-net`, `arks-config`, `arks-server`, `arks-hub`, `arks-agent`, `arks` Git CLI dispatch) MUST be atomically isolated in dedicated PRs labeled `port/all-active` or `port/v1.0` so the centralized `auto-port.yml` control plane can backport them cleanly without mixing Kinetic-only (`port/none`) commits. Shared code keeps the same path, module boundary and function names on both lines and changes in pairs ([[adr:root/20261222050535]]); `refactor` pull requests use `port/v1.0`, because `port/all-active` skips them on a feature-frozen line.
 4. **Foundational purity invariants (non-negotiable):**
    - Single published binary `arks` with strict `git` | `gh` | `arks` personalities ([[sot:root/arks-cli-personality-factory]]).
    - Clean-room `Apache-2.0 OR MIT` (and compatible permissive) dependency graph: **zero** GPL/LGPL/AGPL dependencies (direct or transitive), **zero** `gix`, **zero** CELIR ([[adr:root/20261119200000]]), and **zero** `jj`/`sapling` source contamination (`G40` clean).
