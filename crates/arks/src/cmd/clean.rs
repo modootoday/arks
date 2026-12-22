@@ -405,7 +405,8 @@ fn holds_repository(dir: &Path) -> bool {
     if meta.is_dir() {
         return is_git_dir(&dot_git);
     }
-    if !meta.is_file() {
+    // Git reads no `.git` file above this size.
+    if !meta.is_file() || meta.len() > 1 << 20 {
         return false;
     }
     let Ok(text) = fs::read(&dot_git) else {
@@ -422,17 +423,19 @@ fn holds_repository(dir: &Path) -> bool {
     end > 0 && is_git_dir(&dir.join(String::from_utf8_lossy(&name[..end]).as_ref()))
 }
 
-/// Whether `path` is a git directory: a valid `HEAD`, `objects` and `refs`.
+/// Whether `path` is a git directory: a valid `HEAD`, and `objects` and `refs`
+/// that can be entered.
 fn is_git_dir(path: &Path) -> bool {
     let common = arks_repo::resolve_common_dir(path).unwrap_or_else(|_| path.to_path_buf());
-    is_head(&path.join("HEAD")) && common.join("objects").is_dir() && common.join("refs").is_dir()
+    let can_enter = |name: &str| fs::metadata(common.join(name).join(".")).is_ok();
+    is_head(&path.join("HEAD")) && can_enter("objects") && can_enter("refs")
 }
 
 /// Whether `path` is a valid `HEAD`: a symbolic link into `refs/`, a file with
 /// `ref: refs/...`, or one with an object id.
 fn is_head(path: &Path) -> bool {
     if let Ok(target) = fs::read_link(path) {
-        return target.starts_with("refs");
+        return target.to_string_lossy().starts_with("refs/");
     }
     let Ok(text) = fs::read(path) else {
         return false;
