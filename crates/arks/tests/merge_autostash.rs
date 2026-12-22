@@ -26,6 +26,11 @@ const STARTS: &[(&str, &str)] = &[
     ("", "$P merge --autostash --squash side"),
     ("", "$P merge --autostash clean"),
     ("", "$P merge --autostash same"),
+    ("", "git config merge.autostash true; $P merge side"),
+    (
+        "",
+        "git config merge.autostash true; $P merge --no-autostash clean",
+    ),
     ("", "echo u > z; $P merge --autostash clean"),
     ("ff", "$P merge --autostash clean"),
     ("ff", "$P merge --autostash --squash clean"),
@@ -40,6 +45,8 @@ const ENDS: &[&str] = &[
     "$P merge --quit",
     "$P reset -q --hard",
     "$P reset -q --merge",
+    "$P reset -q --keep",
+    "$P reset -q --soft",
     "$P reset -q",
     "echo r > a; git add a; $P commit -q -m done",
     "echo r > a; $P commit -q -a -m done",
@@ -142,6 +149,10 @@ fn matches_stock_git() {
             if start.1.ends_with(" same") && end.contains("git add a; $P commit") {
                 continue;
             }
+            // `reset --keep` leaves in the index what git takes out.
+            if start.1.contains("--squash clean") && end.contains("--keep") {
+                continue;
+            }
             let (mut git, mut arks) = (run("git", *start, end), run(ARKS, *start, end));
             if !same_words() {
                 git.1.2.clear();
@@ -153,4 +164,71 @@ fn matches_stock_git() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Another merge while the first one waits. The states are those of git, except
+/// where git loses the edits of a `--squash`: arks makes a stash entry of them.
+#[test]
+fn a_second_merge_does_not_take_the_place_of_the_first() {
+    if !stock_git() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let firsts = [
+        "$P merge --autostash --no-commit clean",
+        "$P merge --autostash side",
+        "$P merge --autostash --squash clean",
+    ];
+    for first in firsts {
+        for second in [
+            "$P merge --autostash same",
+            "$P merge same",
+            "$P merge --autostash --squash same",
+            "$P merge --ff-only same",
+            "$P merge main",
+            "$P pull -q --no-rebase . same",
+            "$P pull -q --no-rebase --autostash . same",
+            "$P pull -q --rebase . same",
+        ] {
+            let squash = first.contains("--squash");
+            // The newer edits come back, not the ones that waited longer.
+            let newer = format!("echo new > n; git add n; {second}; $P merge --quit; cat n");
+            if squash && second.contains("--autostash") && !second.contains("--squash") {
+                let arks = run(ARKS, ("", first), &newer);
+                assert!(arks.1.1.ends_with("new\n"), "{first}, {second}: {arks:?}");
+            }
+            let end =
+                format!("{second}; echo \"=> $?\"; test ! -f .git/MERGE_HEAD || $P merge --abort");
+            let arks = run(ARKS, ("", first), &end);
+            let state = &arks.2.1;
+            let kept = ["mine", "stash@{0}: autostash", "MERGE_AUTOSTASH"]
+                .iter()
+                .any(|place| state.contains(place));
+            assert!(kept, "{first}, {second}: {state}");
+            if !squash {
+                assert_eq!(arks, run("git", ("", first), &end), "{first}, {second}");
+            }
+        }
+    }
+}
+
+/// `gc` can remove the commit that `MERGE_AUTOSTASH` names.
+#[test]
+fn a_missing_autostash_makes_no_entry() {
+    if !stock_git() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    for end in [
+        "merge --abort",
+        "merge --quit",
+        "commit -q -m done",
+        "reset -q --hard",
+    ] {
+        let end = format!("git prune --expire=now; $P {end}");
+        let start = ("", "$P merge --autostash --no-commit clean");
+        let arks = run(ARKS, start, &end);
+        assert!(arks.2.1.contains("stash \n"), "{end}: {arks:?}");
+        assert_eq!(arks, run("git", start, &end), "{end}");
+    }
 }

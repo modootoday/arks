@@ -217,6 +217,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     let rebase_autostash = p
         .flag("autostash")
         .unwrap_or_else(|| cfg.get_bool("rebase.autostash").unwrap_or(false));
+    crate::cmd::merge_unfinished::refuse_pull(&repo)?;
     if rebase {
         // git-pull --rebase refuses a dirty tree before fetching.
         if repo.head_oid().is_err() && !crate::util::read_index(&repo)?.entries.is_empty() {
@@ -347,7 +348,14 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     let autostash = p
         .flag("autostash")
         .unwrap_or_else(|| cfg.get_bool("merge.autostash").unwrap_or(false));
-    let merge = || merge_heads(&p, &repo, &heads, head, &msg, ff_only, no_ff);
+    if !ff_only {
+        crate::cmd::merge_unfinished::refuse_merge(&repo)?;
+    }
+    let merge = || {
+        crate::cmd::merge_autostash::after_a_squash(|| {
+            merge_heads(&p, &repo, &heads, head, &msg, ff_only, no_ff)
+        })
+    };
     if !autostash {
         return merge();
     }
