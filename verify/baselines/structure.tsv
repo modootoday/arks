@@ -254,7 +254,7 @@ file	crates/arks/src/cmd/merge_engine.rs	1050
 file	crates/arks/src/cmd/onboarding.rs	1100
 file	crates/arks/src/cmd/pick.rs	1100
 file	crates/arks/src/cmd/plumbing.rs	1050
-file	crates/arks/src/cmd/rebase.rs	2000
+file	crates/arks/src/cmd/rebase.rs	1750
 file	crates/arks/src/cmd/remote_local.rs	1100
 file	crates/arks/src/cmd/revwalk.rs	1600
 file	crates/arks/src/cmd/server/mod.rs	1150
@@ -480,7 +480,6 @@ function	crates/arks/src/cmd/policy.rs::evaluate_policy_with_context	300
 function	crates/arks/src/cmd/pull.rs::cmd_pull	200
 function	crates/arks/src/cmd/push.rs::cmd_push	450
 function	crates/arks/src/cmd/range_diff/assign.rs::assign	200
-function	crates/arks/src/cmd/rebase.rs::commit_step	200
 function	crates/arks/src/cmd/rebase.rs::pick	200
 function	crates/arks/src/cmd/rebase.rs::start	450
 function	crates/arks/src/cmd/remote_local.rs::fetch_local	500
