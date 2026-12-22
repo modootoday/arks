@@ -309,7 +309,7 @@ fn refused_fast_forward_leaves_head_alone() {
         // `topic` sits on `main`, so every pick is a fast-forward.
         assert_eq!(r.run(&["rebase", "main"]).0, 0);
         r.block();
-        let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e 1a\\\\break")];
+        let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e '1a\\' -e break")];
         let out = r.run_env(&["rebase", "-i", "main"], &env);
         assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
         assert_eq!(r.run(&["rebase", "--continue"]).0, 1);
@@ -599,7 +599,7 @@ fn a_commit_of_the_user_after_a_kill_replaces_no_step() {
 #[test]
 fn a_kill_after_an_empty_step_changes_nothing() {
     let r = Repo::new(Tool::Arks);
-    let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e 2a\\\\break")];
+    let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e '2a\\' -e break")];
     let out = r.run_env(&["rebase", "-i", "main"], &env);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let two = r.ok(&["rev-parse", "topic~2"]);
@@ -616,7 +616,7 @@ fn a_kill_after_an_empty_step_changes_nothing() {
 fn continue_refuses_changes_that_belong_to_no_stop() {
     for add in [false, true] {
         let seen = same(|r| {
-            let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e 1a\\\\break")];
+            let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e '1a\\' -e break")];
             let out = r.run_env(&["rebase", "-i", "main"], &env);
             assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
             r.write("d", "1\n2\n3\nmine\n");
