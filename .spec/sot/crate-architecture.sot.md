@@ -3,18 +3,18 @@ id: sot:root/crate-architecture
 title: Crate architecture
 status: active
 created: 2026-11-08T08:21:10Z
-updated: 2026-11-10T05:20:30Z
+updated: 2026-12-22T05:19:38Z
 tags: [crates, architecture, rust, bottom-up, engine]
 verify: manual
 rel:
   depends_on: [sot:root/product-intent, sot:root/product-naming, sot:root/git-compat-surface, adr:root/20261108083507, adr:root/20261109122126, adr:root/20261110052030, sot:root/storage-celir-boundary, sot:root/lease-concurrency-intent, sot:root/remote-host-compatibility-surface]
   evidence: [research:root/20261108083502]
-  governs: [crates, crates/arks-config, crates/arks-net, crates/arks-hash, crates/arks-oid, crates/arks-object, crates/arks-store, crates/arks-refs, crates/arks-index, crates/arks-repo, crates/arks-pack, crates/arks-protocol, crates/arks-remote, crates/arks-lease, crates/arks-server, crates/arks-daemon, crates/arks-hub, crates/arks-agent, crates/arks]
+  governs: [crates, crates/arks-config, crates/arks-net, crates/arks-hostfs, crates/arks-hash, crates/arks-oid, crates/arks-object, crates/arks-store, crates/arks-refs, crates/arks-index, crates/arks-repo, crates/arks-pack, crates/arks-protocol, crates/arks-remote, crates/arks-lease, crates/arks-server, crates/arks-daemon, crates/arks-hub, crates/arks-agent, crates/arks]
 ---
 
 # Crate architecture
 
-Version 0.2.12. Normative **workspace crate graph** and **inner → outer dependency rule** for arks. Product name / primary crate / bin: [[sot:root/product-naming]]. Build principle: [[sot:root/product-intent]]. Compatibility envelope: [[sot:root/git-compat-surface]]. Native engine + zero-`gix` end state: [[adr:root/20261108083507]]. CELIR dual-path (index-only opt-in): [[sot:root/storage-celir-boundary]], [[adr:root/20261110052030]].
+Version 0.2.13. Normative **workspace crate graph** and **inner → outer dependency rule** for arks. Product name / primary crate / bin: [[sot:root/product-naming]]. Build principle: [[sot:root/product-intent]]. Compatibility envelope: [[sot:root/git-compat-surface]]. Native engine + zero-`gix` end state: [[adr:root/20261108083507]]. CELIR dual-path (index-only opt-in): [[sot:root/storage-celir-boundary]], [[adr:root/20261110052030]].
 
 Convention affinity (cite, do not fork): humanymous crate-architecture patterns at `C:\workspaces\humanymous\.spec\sot\crate-architecture.sot.md` — kebab-case packages, acyclic responsibility graph, no artificial fragmentation. Cross-cutting SRP / flat-list / context-dir / language-standard layout rules: [[sot:root/structural-conventions]].
 
@@ -58,6 +58,7 @@ Workspace members present: `crates/arks-hash`, `crates/arks-oid`, `crates/arks-o
 |-------|------|----------------|
 | `arks-config` | 0 | Git config files read-side: parse + merged precedence (system → global → repo → `GIT_CONFIG_COUNT` → `GIT_CONFIG_PARAMETERS`) + identity resolution ([[sot:root/cloud-agent-dropin]] §C); no writes |
 | `arks-net` | 1 | HTTPS client policy shared by `arks-remote` and `arks-hub`: trust anchors (`http.sslCAInfo`, `GIT_SSL_CAINFO`, `SSL_CERT_FILE`) + proxy (`http.proxy`, `HTTPS_PROXY`, `NO_PROXY`) ([[sot:root/cloud-agent-dropin]] §T); depends on `arks-config` only |
+| `arks-hostfs` | 0 | Host filesystem detection (cloud-sync volumes, placeholders, security-module notes); non-default workspace member. Ring 0: it depends on no workspace crate |
 | `arks-hash` | 0 | Object-format hashing (SHA-1 / SHA-256 per repo object format); no I/O |
 | `arks-oid` | 0 | OID newtype, hex parse/format, compare |
 | `arks-object` | 1 | Loose object header + payload types (`blob`/`tree`/`commit`/`tag`); zlib stream codec |
@@ -96,6 +97,7 @@ arks-pack / arks-index → arks-object, arks-oid, arks-hash
 arks-object → arks-oid, arks-hash
 arks-oid → (none workspace)
 arks-hash → (none workspace)
+arks-hostfs → (none workspace)
 ```
 
 Forbidden examples: `arks-hash` → `arks`; `arks-object` → `arks-remote`; `arks-store` → `arks` CLI types; publishing a second product bin (`arks-hub` / `arks-daemon` / `arks-agent`). `arks-hub` / `arks-daemon` / `arks-agent` MUST NOT spawn `git`/`gh`.
