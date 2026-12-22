@@ -159,9 +159,7 @@ impl UserStaging {
         if index.entries.iter().any(|e| e.flags_extended.is_some()) && index.version < 3 {
             index.version = 3;
         }
-        index
-            .write_path(&index_path, repo.oid_kind())
-            .map_err(|e| CliError::Msg(format!("write index: {e}")))?;
+        crate::util::write_index(repo, &index)?;
         overlapped.sort();
         overlapped.dedup();
         Ok(overlapped)

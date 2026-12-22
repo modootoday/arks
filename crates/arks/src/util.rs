@@ -2,6 +2,7 @@
 
 use crate::error::{CliError, CliResult};
 use arks_index::Index;
+use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
 use arks_store::ObjectFormat;
 use std::env;
@@ -387,7 +388,7 @@ pub fn read_index(repo: &Repository) -> CliResult<Index> {
 }
 
 pub fn write_index(repo: &Repository, index: &Index) -> CliResult<()> {
-    Ok(index.write_path(&repo.index_path(), repo.oid_kind())?)
+    write_index_checked(repo, index, None)
 }
 
 pub fn write_index_with_cache_tree(
@@ -395,7 +396,61 @@ pub fn write_index_with_cache_tree(
     index: &Index,
     cache_tree: &arks_index::CacheTree,
 ) -> CliResult<()> {
-    Ok(index.write_path_with_cache_tree(&repo.index_path(), repo.oid_kind(), Some(cache_tree))?)
+    write_index_checked(repo, index, Some(cache_tree))
+}
+
+fn write_index_checked(
+    repo: &Repository,
+    index: &Index,
+    cache_tree: Option<&arks_index::CacheTree>,
+) -> CliResult<()> {
+    let work = work_tree(repo).ok();
+    let eol_cfg = std::cell::OnceCell::new();
+    let unchanged = |e: &arks_index::IndexEntry| {
+        let eol_cfg = eol_cfg.get_or_init(|| crate::cmd::attr::EolConfig::load(repo.common_dir()));
+        work.as_deref()
+            .is_some_and(|work| no_hidden_edit(repo, work, eol_cfg, e))
+    };
+    Ok(index.write_path_checked(&repo.index_path(), repo.oid_kind(), cache_tree, &unchanged)?)
+}
+
+/// Whether the stat data of `e` hides no edit of its file: the file has the
+/// content of `e`, or its size or time shows the edit anyway. No filter
+/// command is started; a file under one counts as unchanged (#1263), because
+/// a wrong mark would show it as modified for good.
+fn no_hidden_edit(
+    repo: &Repository,
+    work: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
+    e: &arks_index::IndexEntry,
+) -> bool {
+    let abs = work.join(&e.path);
+    let Ok(meta) = std::fs::symlink_metadata(&abs) else {
+        return true;
+    };
+    let (_, _, mtime_sec, _) = crate::cmd::shared::file_times(&meta);
+    let size = meta.len().min(u64::from(u32::MAX)) as u32;
+    if e.mtime_sec != mtime_sec || e.size != size {
+        return true;
+    }
+    let oid = if meta.file_type().is_symlink() {
+        crate::cmd::shared::read_link_git_bytes(&abs)
+            .ok()
+            .and_then(|b| {
+                RawObject::new(ObjectKind::Blob, b)
+                    .oid(repo.object_format())
+                    .ok()
+            })
+    } else if meta.is_file() {
+        std::fs::read(&abs).ok().and_then(|b| {
+            eol_cfg
+                .worktree_blob_oid(repo, work, &e.path, Some(&e.oid), &b)
+                .ok()
+        })
+    } else {
+        return true;
+    };
+    oid == Some(e.oid) || crate::cmd::attr::has_filter(repo, work, &e.path)
 }
 
 pub fn rel_path_from_worktree(work: &Path, path: &Path) -> CliResult<String> {

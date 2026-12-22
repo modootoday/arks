@@ -377,8 +377,7 @@ pub(crate) fn resolve_classic_index_conflict(
         path: clean_rel.to_string(),
     });
     arks_index::sort_entries(&mut idx.entries);
-    idx.write_path(&repo.index_path(), repo.oid_kind())
-        .map_err(exec_err)?;
+    crate::util::write_index(repo, &idx).map_err(exec_err)?;
     Ok(Some(serde_json::json!({
         "ok": true, "mode": "classic-index", "resolved_paths": [clean_rel], "remaining_conflicts": 0
     })))
