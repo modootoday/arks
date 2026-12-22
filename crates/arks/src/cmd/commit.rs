@@ -8,7 +8,7 @@
 //! `-z`, `--branch`, `-u`, `-v`).
 //! Primary: <https://git-scm.com/docs/git-commit>.
 
-use crate::cmd::commit_paths::{partial_commit_blocker, unmerged_files};
+use crate::cmd::commit_paths::{partial_commit_blocker, stage_named_paths, unmerged_files};
 use crate::cmd::core::{
     add_signoff, cmd_add, pathspec_rel, print_commit_summary, run_claimed_hooks,
 };
@@ -415,7 +415,7 @@ fn index_map(entries: &[arks_index::IndexEntry]) -> std::collections::BTreeMap<S
         .collect()
 }
 
-fn tree_map(
+pub(super) fn tree_map(
     repo: &Repository,
     commit: Option<&Oid>,
 ) -> CliResult<std::collections::BTreeMap<String, Oid>> {
@@ -496,7 +496,7 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     if o.all {
         cmd_add(&["-u".into()])?;
     }
-    if !o.pathspecs.is_empty() && !o.patch && !o.interactive {
+    if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
         check_pathspecs_known(&o.pathspecs)?;
     }
     if o.patch {
@@ -511,7 +511,7 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
         cmd_add(&a)?;
     } else if !o.pathspecs.is_empty() {
         clear_assume_unchanged(&o.pathspecs)?;
-        cmd_add(&o.pathspecs)?;
+        stage_named_paths(&o.pathspecs, o.include)?;
     }
     let repo = open_repo()?;
     let mut index = if o.pathspecs.is_empty() || o.include || o.patch || o.interactive {
@@ -756,13 +756,9 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     if res.is_err()
         && let Some(b) = before
         && open_repo().is_ok_and(|repo| repo.head_oid().ok() == b.head)
+        && let Err(e) = arks_index::write_index_locked(&b.path, &b.bytes)
     {
-        let mut tmp = b.path.clone().into_os_string();
-        tmp.push(".restore");
-        let tmp = std::path::PathBuf::from(tmp);
-        if fs::write(&tmp, &b.bytes).is_ok() && fs::rename(&tmp, &b.path).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+        eprintln!("warning: the index was not put back: {e}");
     }
     res
 }
@@ -863,12 +859,14 @@ fn commit_with_index_snapshot(
         let empty_initial = entries.is_empty() && parent_tree_oid.is_none();
         if parent_tree_oid == Some(tree) || empty_initial {
             // git prints the status (what is not staged) and exits 1.
-            let mut st = Vec::new();
-            if !o.pathspecs.is_empty() {
-                st.push("--".to_string());
-                st.extend(o.pathspecs.iter().cloned());
+            // For named paths that is the state on top of HEAD; the index comes
+            // back with the error.
+            if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
+                let mut index = read_index(&repo)?;
+                index.entries = entries;
+                crate::util::write_index(&repo, &index)?;
             }
-            crate::cmd::core::cmd_status(&st)?;
+            crate::cmd::core::cmd_status(&[])?;
             return Err(CliError::silent(1));
         }
     }
