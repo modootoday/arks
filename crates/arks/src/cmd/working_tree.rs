@@ -1009,11 +1009,13 @@ fn paths_refer_to_same_entry(abs_src: &Path, abs_dst: &Path) -> bool {
 
 pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     // git-clean: `-n`/`--dry-run`, `-f`, `-d`, `-x`, `-q`, pathspecs; cleans
-    // below the current directory; without `-d`, wholly untracked directories
-    // are left alone. clean.requireForce defaults to true.
+    // below the current directory; without `-d` or a pathspec, untracked
+    // directories are left alone. clean.requireForce defaults to true.
     // Cite: https://git-scm.com/docs/git-clean
     // Ignore rules (gitignore(5)) apply unless `-x`; `-X` removes only ignored files.
-    use crate::cmd::opt_parse::{Item, Mode, parse};
+    use crate::cmd::clean::{Remover, Selection};
+    use crate::cmd::ignore::Ignore;
+    use crate::cmd::opt_parse::{Mode, parse};
     let p = parse(
         "clean",
         args,
@@ -1026,16 +1028,11 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     let dirs = p.on("-d");
     let quiet = p.on("quiet");
     let excludes = p.values("exclude");
-    // 0 = honor ignore rules, 1 = `-x` (also remove ignored), 2 = `-X` (only ignored).
-    let mut exclude_mode = 0u8;
-    for it in &p.items {
-        if let Item::Opt { key, .. } = it {
-            match *key {
-                "-x" => exclude_mode = 1,
-                "-X" => exclude_mode = 2,
-                _ => {}
-            }
-        }
+    let only_ignored = p.on("-X");
+    if p.on("-x") && only_ignored {
+        return Err(CliError::fatal(
+            "options '-x' and '-X' cannot be used together",
+        ));
     }
     let mut paths = p.args();
     paths.extend(p.after_dashdash());
@@ -1057,33 +1054,6 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     }
     let work = work_tree(&repo)?;
     let index = read_index(&repo)?;
-    let indexed: HashSet<String> = index.entries.iter().map(|e| e.path.clone()).collect();
-    let mut untracked = Vec::new();
-    let mut ignore = crate::cmd::ignore::Ignore::new(&work).with_cli_patterns(&excludes);
-    if exclude_mode == 0 {
-        crate::cmd::shared::collect_untracked_with(
-            &work,
-            &work,
-            &indexed,
-            &mut untracked,
-            Some(&mut ignore),
-        )?;
-    } else {
-        crate::cmd::shared::collect_untracked_with(&work, &work, &indexed, &mut untracked, None)?;
-        if exclude_mode == 2 {
-            let mut kept = Vec::new();
-            crate::cmd::shared::collect_untracked_with(
-                &work,
-                &work,
-                &indexed,
-                &mut kept,
-                Some(&mut ignore),
-            )?;
-            let kept: HashSet<String> = kept.into_iter().collect();
-            untracked.retain(|p| !kept.contains(p));
-        }
-    }
-    let shown = crate::cmd::core::collapse_untracked_dirs(&untracked, &indexed);
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let cwd_rel = crate::util::cwd()
         .ok()
@@ -1094,19 +1064,34 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
         })
         .unwrap_or_default();
-    let mut specs: Vec<String> = paths
-        .iter()
-        .map(|p| crate::cmd::core::pathspec_rel(&work, p))
-        .collect::<CliResult<_>>()?;
-    if specs.is_empty() {
+    let mut specs: Vec<String> = Vec::new();
+    for p in &paths {
+        let rel = crate::cmd::core::pathspec_rel(&work, p)?;
+        // A trailing slash selects a directory, not a link to one.
+        if !p.ends_with('/')
+            || fs::symlink_metadata(work.join(&rel)).is_ok_and(|meta| meta.is_dir())
+        {
+            specs.push(rel);
+        }
+    }
+    if paths.is_empty() {
         specs.push(cwd_rel.clone());
     }
-    let in_spec = |p: &str| {
-        let p = p.trim_end_matches('/');
-        specs
-            .iter()
-            .any(|s| s.is_empty() || p == s || p.starts_with(&format!("{s}/")))
+    // With `-x` only the `-e` patterns still protect a file.
+    let rules = if p.on("-x") {
+        Ignore::explicit(&work)
+    } else {
+        Ignore::new(&work)
     };
+    let selected = Selection {
+        work: &work,
+        rules: rules.with_cli_patterns(&excludes),
+        only_ignored,
+        directories: dirs || !paths.is_empty(),
+        nested_repositories: force > 1,
+        specs,
+    }
+    .paths(&index.entries);
     let display = |p: &str| -> String {
         if cwd_rel.is_empty() {
             return p.to_string();
@@ -1117,20 +1102,21 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
         while common < pre.len() && common + 1 < comps.len() && pre[common] == comps[common] {
             common += 1;
         }
-        format!(
+        let shown = format!(
             "{}{}",
             "../".repeat(pre.len() - common),
             comps[common..].join("/")
-        )
+        );
+        if shown.is_empty() {
+            "./".to_string()
+        } else {
+            shown
+        }
     };
     if interactive {
         // `clean -i`: list the candidates, then the command menu; answers come
         // from stdin and end of input quits.
-        let items: Vec<String> = shown
-            .iter()
-            .filter(|p| (!p.ends_with('/') || dirs) && in_spec(p))
-            .map(|p| display(p))
-            .collect();
+        let items: Vec<String> = selected.iter().map(|p| display(p)).collect();
         if items.is_empty() {
             return Ok(());
         }
@@ -1157,17 +1143,14 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
             ));
         }
     }
-    let mut remover = crate::cmd::clean::Remover {
+    let mut remover = Remover {
         dry_run,
         quiet,
         nested_repositories: force > 1,
         current_dir: work.join(&cwd_rel),
         failed: false,
     };
-    for p in shown {
-        if (p.ends_with('/') && !dirs) || !in_spec(&p) {
-            continue;
-        }
+    for p in selected {
         remover.remove(&work.join(p.trim_end_matches('/')), &display(&p));
     }
     if remover.failed {
