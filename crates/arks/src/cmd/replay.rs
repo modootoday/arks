@@ -11,6 +11,7 @@
 //! no invented async multi-sequencer dialect). Catalog:
 //! `.spec/sot/multi-agent-git-concurrency-scenarios.sot.md`.
 
+use crate::cmd::replay_room::{Room, non_directory_parent, would_be_overwritten};
 use crate::cmd::shared::{
     committer_signature, flatten_tree, head_blob_map, index_stat_matches, resolve_rev,
 };
@@ -26,53 +27,13 @@ use arks_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
 pub(crate) struct PathDelta {
     pub(crate) path: String,
     /// Blob in the base tree; absent when the path does not exist there.
     pub(crate) base: Option<Oid>,
     /// Blob in the tip tree; absent when the path is deleted.
     pub(crate) tip: Option<Oid>,
-}
-
-/// Non-interactive rebase of `HEAD` onto `upstream_rev` (clean apply only).
-pub(crate) fn rebase_onto(upstream_rev: &str) -> CliResult<()> {
-    let repo = open_repo()?;
-    refuse_exclusive_sequencer_state(&repo, SequencerOp::Rebase)?;
-    require_branch(&repo)?;
-    let head = repo.head_oid()?;
-    let upstream = resolve_rev(&repo, upstream_rev)?;
-    let _ = read_commit(&repo, &upstream)?;
-    if head == upstream {
-        println!("Already up to date.");
-        return Ok(());
-    }
-    let commits = replay_list(&repo, head, upstream)?;
-    if commits.is_empty() {
-        drop(repo);
-        reset_hard(&upstream)?;
-        println!("Fast-forward");
-        return Ok(());
-    }
-    let _ = ensure_clean(&repo)?;
-    ensure_replay_applies(&repo, upstream, &commits)?;
-    if crate::cmd::hooks::run_sync_hook_with_args(&repo, false, "pre-rebase", &[upstream_rev], None)
-        .is_err()
-    {
-        return Err(CliError::fatal("The pre-rebase hook refused to rebase."));
-    }
-    drop(repo);
-    reset_hard(&upstream)?;
-    crate::cmd::hooks::run_post_checkout_best_effort(&open_repo()?, &head, &upstream);
-    let mut rewritten: Vec<(Oid, Oid)> = Vec::new();
-    for oid in &commits {
-        cherry_pick_oid(oid, false)?;
-        if let Ok(new) = open_repo()?.head_oid() {
-            rewritten.push((*oid, new));
-        }
-    }
-    crate::cmd::hooks::run_post_rewrite_best_effort(&open_repo()?, "rebase", &rewritten);
-    println!("Successfully rebased.");
-    Ok(())
 }
 
 pub(crate) fn cherry_pick_oid(oid: &Oid, no_commit: bool) -> CliResult<()> {
@@ -85,6 +46,10 @@ pub(crate) fn cherry_pick_oid(oid: &Oid, no_commit: bool) -> CliResult<()> {
         ));
     }
     let deltas = deltas_for_commit(&repo, &commit)?;
+    let was_empty = match commit.parents.first() {
+        Some(p) => read_commit(&repo, p)?.tree == commit.tree,
+        None => false,
+    };
     let tip_files = crate::cmd::switch_tree::commit_files(&repo, oid)?;
     let base_files = match commit.parents.first() {
         Some(p) => crate::cmd::switch_tree::commit_files(&repo, p)?,
@@ -115,6 +80,11 @@ pub(crate) fn cherry_pick_oid(oid: &Oid, no_commit: bool) -> CliResult<()> {
     let author = commit.author.clone();
     let committer = committer_signature()?;
     drop(repo);
+    // A commit that was empty from the start is kept, as in Git.
+    if was_empty && !no_commit {
+        commit_tree_with_modes(&head_map, &mode_overrides, message, author, committer)?;
+        return Ok(());
+    }
     apply_checked_opts(
         &head_map,
         &deltas,
@@ -469,6 +439,12 @@ fn materialize_tree_only_with_modes(
         if blob.kind != ObjectKind::Blob {
             return Err(CliError::Msg(format!("path '{path}' is not a blob")));
         }
+        if !prior_map.contains_key(path)
+            && (non_directory_parent(&work, path).is_some()
+                || fs::symlink_metadata(&abs).is_ok_and(|m| m.is_dir()))
+        {
+            Room::new(&work, |p: &str| prior_map.contains_key(p)).make(path, false);
+        }
         crate::cmd::switch_tree::ensure_safe_parent_dir(&work, path)?;
         if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
             return Err(CliError::Msg(format!("{path}: directory in the way")));
@@ -653,19 +629,17 @@ pub(crate) fn refuse_untracked_overwrites(
     let work = work_tree(repo)?;
     // A path the index already tracks is not untracked: `am --continue`
     // commits a patch whose new files were staged while it was stopped.
-    let staged: std::collections::HashSet<String> = read_index(repo)
+    let staged: HashSet<String> = read_index(repo)
         .map(|i| i.entries.into_iter().map(|e| e.path).collect())
         .unwrap_or_default();
+    let tracked = |p: &str| head.contains_key(p) || staged.contains(p);
+    let mut room = Room::new(&work, tracked);
     for delta in deltas {
-        if delta.tip.is_none() || head.contains_key(&delta.path) || staged.contains(&delta.path) {
+        if delta.tip.is_none() || tracked(&delta.path) {
             continue;
         }
-        let path = work.join(&delta.path);
-        if fs::symlink_metadata(&path).is_ok() {
-            return Err(CliError::Msg(format!(
-                "untracked path '{}' would be overwritten",
-                delta.path
-            )));
+        if let Some(way) = room.untracked_in_the_way(&delta.path, false) {
+            return Err(would_be_overwritten(&way));
         }
     }
     Ok(())
@@ -877,19 +851,6 @@ pub(crate) fn require_branch(repo: &Repository) -> CliResult<String> {
     }
 }
 
-pub(crate) fn reset_hard(oid: &Oid) -> CliResult<()> {
-    let mut repo = open_repo()?;
-    let target_ref = match repo.head_target()? {
-        RefTarget::Symbolic(name) => name,
-        RefTarget::Direct(_) => "HEAD".to_string(),
-    };
-    let old = repo.head_oid().ok();
-    repo.refs_mut().update(&target_ref, oid, old.as_ref())?;
-    let work = work_tree(&repo)?;
-    arks_remote::checkout_commit(&repo, &work, oid)?;
-    Ok(())
-}
-
 pub(crate) fn read_commit(repo: &Repository, oid: &Oid) -> CliResult<Commit> {
     let obj = repo.get_object(oid)?;
     if obj.kind != ObjectKind::Commit {
@@ -941,50 +902,6 @@ pub(crate) fn deltas_for_commit(repo: &Repository, commit: &Commit) -> CliResult
 }
 
 /// First-parent commits reachable from `head` and not from `upstream`, oldest first.
-pub(crate) fn replay_list(repo: &Repository, head: Oid, upstream: Oid) -> CliResult<Vec<Oid>> {
-    let stop = first_parent_set(repo, upstream)?;
-    let mut newest = Vec::new();
-    let mut oid = head;
-    loop {
-        if stop.contains(&oid) {
-            break;
-        }
-        let commit = read_commit(repo, &oid)?;
-        if commit.parents.len() > 1 {
-            return Err(CliError::NotImplemented(
-                "rebase of merge commits is not claimed".into(),
-            ));
-        }
-        newest.push(oid);
-        match commit.parents.first() {
-            Some(parent) => oid = *parent,
-            None => break,
-        }
-    }
-    newest.reverse();
-    Ok(newest)
-}
-
-pub(crate) fn ensure_replay_applies(
-    repo: &Repository,
-    upstream: Oid,
-    commits: &[Oid],
-) -> CliResult<()> {
-    let mut head_map = tree_map(repo, &upstream)?;
-    for oid in commits {
-        let commit = read_commit(repo, oid)?;
-        if commit.parents.len() > 1 {
-            return Err(CliError::NotImplemented(
-                "rebase of merge commits is not claimed".into(),
-            ));
-        }
-        let deltas = deltas_for_commit(repo, &commit)?;
-        ensure_applicable(&head_map, &deltas)?;
-        head_map = apply_deltas(&head_map, &deltas);
-    }
-    Ok(())
-}
-
 pub(crate) fn put_blob(repo: &mut Repository, bytes: &[u8]) -> CliResult<Oid> {
     let obj = RawObject::new(ObjectKind::Blob, bytes.to_vec());
     let format = repo.object_format();
