@@ -208,6 +208,20 @@ mod tests {
     }
 
     #[test]
+    fn an_object_name_of_the_other_format_is_not_written() {
+        let idx = Index {
+            version: 2,
+            entries: vec![sample_entry("a", 0)],
+            extensions: vec![],
+        };
+        assert!(idx.write(OidKind::Sha1).is_ok());
+        assert!(matches!(
+            idx.write(OidKind::Sha256),
+            Err(IndexError::Corrupt(_))
+        ));
+    }
+
+    #[test]
     fn write_path_uses_lock() {
         let dir = TempDir::new().unwrap();
         let index_path = dir.path().join("index");

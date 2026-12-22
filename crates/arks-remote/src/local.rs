@@ -83,12 +83,18 @@ fn peel_tags(repo: &Repository, oid: &Oid) -> Oid {
 
 /// Copy every object reachable from `tips` that `dst` lacks. The walk stops
 /// at objects `dst` already has (their closure is assumed present, as for a
-/// connected repository). Returns the number of objects written.
+/// connected repository). Returns the number of objects written. Repositories with
+/// different object formats are refused: an object has another name in each.
 pub fn copy_objects(
     src: &Repository,
     dst: &mut Repository,
     tips: &[Oid],
 ) -> Result<usize, RemoteError> {
+    if src.oid_kind() != dst.oid_kind() {
+        return Err(RemoteError::Msg(
+            "the repositories have different object formats".into(),
+        ));
+    }
     let mut seen = HashSet::new();
     let mut stack: Vec<Oid> = tips.to_vec();
     let mut copied = 0usize;

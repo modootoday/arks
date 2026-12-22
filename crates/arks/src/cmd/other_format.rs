@@ -1,0 +1,67 @@
+//! A SHA-1 and a SHA-256 repository exchange nothing: an object has another name in each.
+//! The refusals of git, given before anything is written.
+
+use crate::cmd::remote_local::LocalPush;
+use crate::error::{CliError, CliResult};
+use arks_oid::Oid;
+use arks_repo::Repository;
+
+/// Refuse to fetch from a repository with another object format.
+pub(crate) fn refuse_fetch(repo: &Repository, src: &Repository) -> CliResult<()> {
+    let name = |r: &Repository| match r.oid_kind() {
+        arks_oid::OidKind::Sha1 => "sha1",
+        arks_oid::OidKind::Sha256 => "sha256",
+    };
+    if repo.oid_kind() == src.oid_kind() {
+        return Ok(());
+    }
+    Err(CliError::fatal(format!(
+        "mismatched algorithms: client {}; server {}",
+        name(repo),
+        name(src)
+    )))
+}
+
+/// Copy what a fetch asked for, `tips` and the objects behind them.
+pub(crate) fn copy_fetched(src: &Repository, repo: &mut Repository, tips: &[Oid]) -> CliResult<()> {
+    if !tips.is_empty() {
+        refuse_fetch(repo, src)?;
+    }
+    arks_remote::copy_objects(src, repo, tips).map_err(|e| CliError::Msg(e.to_string()))?;
+    Ok(())
+}
+
+/// Refuse to push to a repository with another object format.
+pub(crate) fn refuse_push(
+    repo: &Repository,
+    dst: &Repository,
+    updates: &[LocalPush],
+) -> CliResult<()> {
+    if updates.is_empty() || repo.oid_kind() == dst.oid_kind() {
+        return Ok(());
+    }
+    Err(CliError::fatal(
+        "the receiving end does not support this repository's hash algorithm\nfatal: the remote end hung up unexpectedly",
+    ))
+}
+
+/// Refuse to record the submodule `sub` at `path`: the index has no room for a name of the
+/// other object format. `existing` tells that the submodule was not cloned just now.
+pub(crate) fn refuse_submodule(
+    repo: &Repository,
+    sub: &Repository,
+    path: &str,
+    existing: bool,
+) -> CliResult<()> {
+    if sub.oid_kind() == repo.oid_kind() {
+        return Ok(());
+    }
+    if existing {
+        return Err(CliError::fatal(format!(
+            "'{path}' does not have a commit checked out"
+        )));
+    }
+    eprintln!("error: '{path}/' does not have a commit checked out");
+    eprintln!("fatal: adding files failed");
+    Err(CliError::fatal(format!("Failed to add submodule '{path}'")))
+}

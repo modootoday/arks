@@ -71,6 +71,7 @@ pub mod merge_tree;
 pub mod midx;
 pub mod notes;
 pub mod opt_parse;
+pub(crate) mod other_format;
 pub mod pack_bitmap;
 pub mod pack_objects;
 pub mod pack_refs;

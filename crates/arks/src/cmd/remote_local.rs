@@ -432,7 +432,7 @@ pub(crate) fn fetch_local(
     }
 
     let tips: Vec<Oid> = plan.iter().map(|p| p.oid).collect();
-    arks_remote::copy_objects(&src, &mut repo, &tips).map_err(|e| CliError::Msg(e.to_string()))?;
+    crate::cmd::other_format::copy_fetched(&src, &mut repo, &tips)?;
 
     // Tag auto-following: remote tags we lack whose target we now have.
     if tags_mode.is_none() && stores_refs {
@@ -827,6 +827,7 @@ pub(crate) fn push_local(
     let repo = open_repo()?;
     let mut dst_repo =
         arks_remote::open_local_remote(url).map_err(|e| CliError::fatal(e.to_string()))?;
+    crate::cmd::other_format::refuse_push(&repo, &dst_repo, updates)?;
     let current = checked_out_branch(&dst_repo);
     let mut statuses = Vec::new();
     for u in updates {
