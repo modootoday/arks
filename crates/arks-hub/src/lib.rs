@@ -18,6 +18,7 @@ mod http_min;
 pub mod jq;
 mod key_formats;
 mod leaves;
+mod line_ext;
 mod local_tls_smoke;
 pub mod sealed_box;
 pub mod serve;
@@ -183,7 +184,7 @@ pub fn run_from_args(args: &[String]) -> ExitCode {
         },
         "auth" => leaves::dispatch(
             "auth",
-            leaves::misc::AUTH_HELP,
+            &leaves::misc::auth_help(),
             &args[1..],
             leaves::misc::auth,
         ),
