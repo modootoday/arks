@@ -4,6 +4,7 @@
 //! Paths changed on both sides get a line-level three-way content merge;
 //! conflicted paths land as index stages 1/2/3 + worktree conflict markers.
 
+use crate::cmd::merge_driver::{merge_content, merge_mode};
 use crate::cmd::merge_helpers::set_exec;
 use crate::error::{CliError, CliResult};
 use crate::util::write_index;
@@ -440,31 +441,16 @@ fn merge_path_sides(
         }
         (_, Some(y), Some(z)) if y.mode != 0o160000 && z.mode != 0o160000 => {
             // Both sides changed the content: line-level three-way merge.
-            let blob = |s: Option<&Side>| -> CliResult<Vec<u8>> {
-                Ok(match s {
-                    Some(s) => repo.get_object(&s.oid)?.payload,
-                    None => Vec::new(),
-                })
-            };
-            let (bb, yb, zb) = (blob(b)?, blob(Some(y))?, blob(Some(z))?);
-            let binary = [&bb, &yb, &zb]
-                .iter()
-                .any(|v| v[..v.len().min(8000)].contains(&0));
-            if yb != zb {
+            let blob = |s: &Side| -> CliResult<Vec<u8>> { Ok(repo.get_object(&s.oid)?.payload) };
+            let base = b.map(blob).transpose()?;
+            let m = merge_content(repo, path, base.as_deref(), &blob(y)?, &blob(z)?, labels)?;
+            if m.merged {
                 plan.auto_merged.push(path.to_string());
             }
-            let (merged, conflicted) = if binary {
-                (yb.clone(), true)
-            } else {
-                merge_text(&bb, &yb, &zb, labels)
-            };
+            let mode = merge_mode(b.map(|x| x.mode), y.mode, z.mode);
             // Added on both sides with different modes: git records a conflict.
-            let conflicted = conflicted || (b.is_none() && y.mode != z.mode);
-            // Mode: the side that changed it wins.
-            let mode = match b {
-                Some(x) if x.mode == y.mode => z.mode,
-                _ => y.mode,
-            };
+            let conflicted = m.conflict || (b.is_none() && y.mode != z.mode);
+            let merged = m.bytes;
             if !conflicted {
                 let oid =
                     RawObject::new(ObjectKind::Blob, merged.clone()).oid(repo.object_format())?;
