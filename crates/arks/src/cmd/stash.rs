@@ -17,7 +17,7 @@
 mod merge;
 mod staged;
 
-use self::merge::{PathMerge, merge_path, restore_staged, set_file_mode, write_merged};
+use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
 use self::staged::staged_changes;
 use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature, resolve_rev};
@@ -499,7 +499,7 @@ fn checkout_blob(
             } else {
                 let out = eol_cfg.normalize_checkout(work, repo.common_dir(), path, &payload);
                 fs::write(&abs, out.as_ref())?;
-                set_file_mode(&abs, mode)?;
+                crate::cmd::merge_helpers::set_exec(&abs, mode)?;
             }
             let meta = fs::symlink_metadata(&abs)?;
             let mut e = crate::cmd::working_tree::stat_entry(path, oid, &meta);

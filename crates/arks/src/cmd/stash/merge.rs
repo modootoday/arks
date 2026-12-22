@@ -6,6 +6,7 @@ use super::staged::Blob;
 use super::{checkout_blob, stash_repo_flags, worktree_differs};
 use crate::cmd::attr::EolConfig;
 use crate::cmd::merge_driver::{MergedContent, merge_content, merge_mode};
+use crate::cmd::merge_helpers::set_exec;
 use crate::error::CliResult;
 use arks_index::{Index, IndexEntry};
 use arks_oid::Oid;
@@ -139,7 +140,7 @@ pub(super) fn write_merged(
                     fs::write(&abs, out.as_ref())?;
                 }
                 if m.ours.is_some_and(|(_, ours)| ours != *mode) {
-                    set_file_mode(&abs, *mode)?;
+                    set_exec(&abs, *mode)?;
                 }
                 if c.merged && !quiet {
                     println!("Auto-merging {p}");
@@ -215,19 +216,6 @@ pub(super) fn restore_staged(
         }
         index.entries.push(e);
     }
-    Ok(())
-}
-
-/// Set the permission bits of a regular file from its mode in the index.
-pub(super) fn set_file_mode(abs: &Path, mode: u32) -> CliResult<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
-        fs::set_permissions(abs, fs::Permissions::from_mode(perm))?;
-    }
-    #[cfg(not(unix))]
-    let _ = (abs, mode);
     Ok(())
 }
 
