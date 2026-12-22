@@ -357,24 +357,18 @@ fn commit_text(t: &Target, text: &str) -> CliResult<()> {
 }
 
 fn read_target(t: &Target) -> CliResult<String> {
-    match fs::read(&t.path) {
-        Ok(b) => {
-            let text = String::from_utf8_lossy(&b).into_owned();
-            if let Err(e) = arks_config::parse_config_text(&text) {
-                return Err(CliError::Exit(
-                    3,
-                    format!(
-                        "error: bad config line {} in file {}",
-                        e.line,
-                        shown(&t.path)
-                    ),
-                ));
-            }
-            Ok(text)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(e.into()),
+    let text = super::read_to_edit(&t.path)?;
+    if let Err(e) = arks_config::parse_config_text(&text) {
+        return Err(CliError::Exit(
+            3,
+            format!(
+                "error: bad config line {} in file {}",
+                e.line,
+                shown(&t.path)
+            ),
+        ));
     }
+    Ok(text)
 }
 
 /// Remove byte ranges and drop section headers left with no content.

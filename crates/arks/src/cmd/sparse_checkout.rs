@@ -516,7 +516,7 @@ fn set_skip_worktree(entry: &mut IndexEntry, skip: bool) {
 
 fn set_config_bool(git_dir: &Path, key: &str, value: bool) -> CliResult<()> {
     let cfg_path = git_dir.join("config");
-    let text = fs::read_to_string(&cfg_path).unwrap_or_default();
+    let text = crate::cmd::config::read_to_edit(&cfg_path)?;
     let val = if value { "true" } else { "false" };
     let new = config_set_simple(&text, key, val)?;
     fs::write(&cfg_path, new)?;

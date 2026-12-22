@@ -10,6 +10,7 @@
 //! (1 invalid key / missing, 2 no section, 5 unset missing / multiple values).
 //! Cite: <https://git-scm.com/docs/git-config>.
 
+mod edit;
 mod loc;
 mod query;
 mod types;
@@ -18,6 +19,7 @@ mod writer;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use edit::read_to_edit;
 pub(crate) use types::{expiry_date, parse_color};
 
 use crate::cmd::opt_parse::{self, OptDef, Takes::*, o};
