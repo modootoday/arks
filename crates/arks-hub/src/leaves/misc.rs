@@ -9,12 +9,13 @@
 
 use super::common::{enc, parse_number};
 use super::{Args, Ctx, Fail, Res, arr, emit, n, s, usage, web};
+use crate::line_ext;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
-pub(crate) const AUTH_HELP: &str = "\
+const AUTH_HELP: &str = "\
 arks auth — accounts on arks forge hosts (gh-symmetric argv)
 
 USAGE:
@@ -24,11 +25,12 @@ USAGE:
   arks auth switch [-h <host>] [-u <user>]
   arks auth token [-h <host>] [-u <user>]
   arks auth refresh [-h <host>] [-s <scopes>] [-r <scopes>] [--reset-scopes]
-  arks auth git-credential <get|store|erase>
+  arks auth git-credential <get|store|erase>";
 
-Token sources: standard input (--with-token), ARKS_HUB_TOKEN, or RFC 8628
-OAuth 2.0 Device Authorization Grant (--web with ARKS_OAUTH_CLIENT_ID / --client-id).
-arks never spawns a browser, git, or gh.";
+/// Help of `arks auth`: the shared commands, then what this release line adds.
+pub(crate) fn auth_help() -> String {
+    format!("{AUTH_HELP}{}", line_ext::AUTH_HELP_TAIL)
+}
 
 /// One account on one host.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -665,7 +667,8 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
         }
         "setup-git" => usage("auth setup-git is not needed: arks manages credentials natively"),
         "" | "help" => Err(Fail::Help),
-        other => usage(format!("unknown command {other:?} for \"arks auth\"")),
+        other => line_ext::auth_command(ctx, other, raw, out)
+            .unwrap_or_else(|| usage(format!("unknown command {other:?} for \"arks auth\""))),
     }
 }
 
