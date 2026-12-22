@@ -122,10 +122,17 @@ fn after(program: &str, setup: &dyn Fn(&Path), sub: &str, args: &[&str]) -> Afte
     for stream in [&out.stdout, &out.stderr] {
         lines.extend(String::from_utf8_lossy(stream).lines().map(str::to_string));
     }
+    let files = tree(&root);
+    // A directory that a case has locked would outlive the temporary one.
+    #[cfg(unix)]
+    let _ = Command::new("chmod")
+        .args(["-R", "u+rwx"])
+        .arg(&root)
+        .output();
     After {
         code: out.status.code(),
         lines,
-        files: tree(&root),
+        files,
     }
 }
 
@@ -615,6 +622,47 @@ fn clean_counts_as_a_repository_what_git_counts() {
         let left = same_as_git(&setup, args);
         if !args.contains(&"-ffdx") && !args.contains(&"-fdx") {
             assert!(left.contains("log/head/keep.log: ignored\n"), "{args:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_applies_the_limits_of_git_to_a_dot_git() {
+    use std::os::unix::fs::PermissionsExt;
+    if !git_available() {
+        return;
+    }
+    let link = |r: &Path| {
+        repository(r, "new/link");
+        let head = r.join("new/link/.git/HEAD");
+        fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink("refs", head).unwrap();
+        write(r, "new/link/keep.log", "ignored\n");
+    };
+    let large = |r: &Path| {
+        repository(r, "good");
+        let blank = "\n".repeat(1 << 20);
+        write(
+            r,
+            "new/large/.git",
+            &format!("gitdir: ../../good/.git{blank}"),
+        );
+        write(r, "new/large/keep.log", "ignored\n");
+    };
+    let locked = |r: &Path| {
+        repository(r, "new/locked");
+        write(r, "new/locked/keep.log", "ignored\n");
+        let objects = r.join("new/locked/.git/objects");
+        fs::set_permissions(objects, fs::Permissions::from_mode(0o000)).unwrap();
+    };
+    for args in [&["clean", "-ffd"][..], &["clean", "-fd"], &["clean", "-nd"]] {
+        for setup in [&link as &dyn Fn(&Path), &large, &locked] {
+            let left = same_as_git(setup, args);
+            assert!(
+                left.iter().any(|f| f.ends_with("keep.log: ignored\n")),
+                "{args:?}"
+            );
         }
     }
 }
