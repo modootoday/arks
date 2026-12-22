@@ -1,9 +1,19 @@
+//! Span-preserving config file parsing, locking, and write/section mutations.
+
+use super::loc::{Loc, common_dir, git_dir, io_reason, shown};
+use super::types::{Key, parse_key, typed_in, value_matcher};
+use super::{Ctx, usage};
+use crate::error::{CliError, CliResult};
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+
 // ---------------------------------------------------------------------------
 // File editing.
 
 /// One parsed span of a config file (byte ranges into the text).
 #[derive(Debug, Clone)]
-enum Span {
+pub(super) enum Span {
     Header {
         start: usize,
         /// End of the header token (an entry may follow on the same line).
@@ -32,7 +42,7 @@ fn line_end(text: &str, from: usize) -> usize {
 }
 
 /// Parse `text` into spans (validated by `arks_config::parse_config_text` first).
-fn spans(text: &str) -> Vec<Span> {
+pub(super) fn spans(text: &str) -> Vec<Span> {
     let mut out = Vec::new();
     let mut header: Option<usize> = None;
     let mut cur_canon_prefix = String::new();
@@ -198,7 +208,7 @@ fn decode_value(src: &str) -> String {
 }
 
 /// Encode a value for writing (`write_pair`).
-fn encode_value(v: &str) -> String {
+pub(super) fn encode_value(v: &str) -> String {
     let quote = v.starts_with(|c: char| c.is_ascii_whitespace())
         || v.ends_with(|c: char| c.is_ascii_whitespace())
         || v.contains(';')
@@ -368,7 +378,7 @@ fn read_target(t: &Target) -> CliResult<String> {
 }
 
 /// Remove byte ranges and drop section headers left with no content.
-fn remove_ranges(text: &str, sp: &[Span], remove: &[usize]) -> String {
+pub(super) fn remove_ranges(text: &str, sp: &[Span], remove: &[usize]) -> String {
     let mut drop: Vec<(usize, usize)> = Vec::new();
     for &i in remove {
         if let Span::Entry { start, end, .. } = sp[i] {
@@ -491,7 +501,7 @@ fn insert_entry(text: &str, sp: &[Span], k: &Key, value: &str) -> String {
     out
 }
 
-fn write_action(loc: &Loc, action: &str, pos: &[String], ctx: &Ctx) -> CliResult<()> {
+pub(super) fn write_action(loc: &Loc, action: &str, pos: &[String], ctx: &Ctx) -> CliResult<()> {
     let t = write_target(loc)?;
     let text = read_target(&t)?;
     let sp = spans(&text);

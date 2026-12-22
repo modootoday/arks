@@ -1,6 +1,13 @@
+//! Config file discovery, scope resolution, and recursive include loading.
+
+use super::types::bool_value;
+use crate::error::{CliError, CliResult};
+use std::fs;
+use std::path::{Path, PathBuf};
+
 /// Where to read or write.
 #[derive(Debug, Clone)]
-enum Loc {
+pub(super) enum Loc {
     /// Merged view (system, global, local, worktree, command line).
     Merged,
     File {
@@ -11,14 +18,14 @@ enum Loc {
 }
 
 #[derive(Debug, Clone)]
-struct Ent {
-    key: String,
-    value: Option<String>,
-    scope: &'static str,
-    origin: String,
+pub(super) struct Ent {
+    pub(super) key: String,
+    pub(super) value: Option<String>,
+    pub(super) scope: &'static str,
+    pub(super) origin: String,
 }
 
-fn git_dir() -> Option<PathBuf> {
+pub(super) fn git_dir() -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     arks_repo::Repository::discover(&cwd)
         .ok()
@@ -26,7 +33,7 @@ fn git_dir() -> Option<PathBuf> {
 }
 
 /// Common directory for a (possibly linked-worktree) git dir.
-fn common_dir(gd: &Path) -> PathBuf {
+pub(super) fn common_dir(gd: &Path) -> PathBuf {
     match fs::read_to_string(gd.join("commondir")) {
         Ok(s) => {
             let p = PathBuf::from(s.trim());
@@ -104,7 +111,11 @@ fn global_write_path() -> CliResult<PathBuf> {
     Ok(user)
 }
 
-fn resolve_loc(which: Option<&str>, file: Option<String>, blob: Option<String>) -> CliResult<Loc> {
+pub(super) fn resolve_loc(
+    which: Option<&str>,
+    file: Option<String>,
+    blob: Option<String>,
+) -> CliResult<Loc> {
     Ok(match which {
         None => match std::env::var_os("GIT_CONFIG") {
             Some(p) if !p.is_empty() => Loc::File {
@@ -166,7 +177,7 @@ fn resolve_loc(which: Option<&str>, file: Option<String>, blob: Option<String>) 
 }
 
 /// Display form of a config file path (relative to the cwd when below it).
-fn shown(p: &Path) -> String {
+pub(super) fn shown(p: &Path) -> String {
     let cwd = std::env::current_dir().unwrap_or_default();
     match p.strip_prefix(&cwd) {
         Ok(r) if p.is_absolute() => r.display().to_string(),
@@ -241,7 +252,7 @@ fn load_file(
     Ok(())
 }
 
-fn io_reason(e: &std::io::Error) -> &'static str {
+pub(super) fn io_reason(e: &std::io::Error) -> &'static str {
     match e.kind() {
         std::io::ErrorKind::NotFound => "No such file or directory",
         std::io::ErrorKind::PermissionDenied => "Permission denied",
@@ -249,7 +260,7 @@ fn io_reason(e: &std::io::Error) -> &'static str {
     }
 }
 
-fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
+pub(super) fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
     let mut out = Vec::new();
     match loc {
         Loc::File { path, scope } => {
@@ -343,7 +354,7 @@ fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
     Ok(out)
 }
 
-fn expand_tilde(v: &str) -> PathBuf {
+pub(super) fn expand_tilde(v: &str) -> PathBuf {
     if v == "~" {
         return home().unwrap_or_else(|| PathBuf::from(v));
     }

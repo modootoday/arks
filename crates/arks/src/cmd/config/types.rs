@@ -1,13 +1,19 @@
+//! Config key validation, typed value conversion, expiry dates, color parsing, and value matching.
+
+use super::err;
+use super::loc::expand_tilde;
+use crate::error::{CliError, CliResult};
+
 /// Split and validate a user key (`git_config_parse_key`). Returns
 /// (canonical key, section as typed, subsection, name as typed).
-struct Key {
-    canon: String,
-    section: String,
-    sub: Option<String>,
-    name: String,
+pub(super) struct Key {
+    pub(super) canon: String,
+    pub(super) section: String,
+    pub(super) sub: Option<String>,
+    pub(super) name: String,
 }
 
-fn parse_key(key: &str) -> CliResult<Key> {
+pub(super) fn parse_key(key: &str) -> CliResult<Key> {
     let last = match key.rfind('.') {
         Some(i) if i > 0 => i,
         _ => {
@@ -51,14 +57,14 @@ fn parse_key(key: &str) -> CliResult<Key> {
 }
 
 /// Canonical form for lookups that do not validate (get-color slot).
-fn canonical_lookup(key: &str) -> String {
+pub(super) fn canonical_lookup(key: &str) -> String {
     parse_key(key)
         .map(|k| k.canon)
         .unwrap_or_else(|_| key.to_ascii_lowercase())
 }
 
 /// git boolean (`git_config_bool`): true/yes/on/1.., false/no/off/0/"".
-fn bool_value(v: Option<&str>) -> Option<bool> {
+pub(crate) fn bool_value(v: Option<&str>) -> Option<bool> {
     let Some(v) = v else { return Some(true) };
     match v.to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" => Some(true),
@@ -84,7 +90,12 @@ fn parse_int(v: &str) -> Option<i64> {
 }
 
 /// Render a value under `--type` for output.
-fn typed_out(ty: Option<&str>, key: &str, v: Option<&str>, origin: &str) -> CliResult<String> {
+pub(super) fn typed_out(
+    ty: Option<&str>,
+    key: &str,
+    v: Option<&str>,
+    origin: &str,
+) -> CliResult<String> {
     match ty {
         Some("bool") => bool_value(v).map(|b| b.to_string()).ok_or_else(|| {
             CliError::fatal(format!(
@@ -154,7 +165,7 @@ fn origin_words(origin: &str) -> String {
 }
 
 /// Canonicalize a value being written under `--type`.
-fn typed_in(ty: Option<&str>, key: &str, v: &str) -> CliResult<String> {
+pub(super) fn typed_in(ty: Option<&str>, key: &str, v: &str) -> CliResult<String> {
     match ty {
         Some("bool") => bool_value(Some(v))
             .map(|b| b.to_string())
@@ -378,9 +389,9 @@ fn attr_code(w: &str) -> Option<u32> {
     })
 }
 
-type ValueMatch = Box<dyn Fn(Option<&str>) -> bool>;
+pub(super) type ValueMatch = Box<dyn Fn(Option<&str>) -> bool>;
 
-fn value_matcher(pat: &str, fixed: bool) -> ValueMatch {
+pub(super) fn value_matcher(pat: &str, fixed: bool) -> ValueMatch {
     if fixed {
         let p = pat.to_string();
         return Box::new(move |v| v.unwrap_or("") == p);

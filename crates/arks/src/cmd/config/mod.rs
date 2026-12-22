@@ -10,20 +10,22 @@
 //! (1 invalid key / missing, 2 no section, 5 unset missing / multiple values).
 //! Cite: <https://git-scm.com/docs/git-config>.
 
-use crate::cmd::opt_parse::{self, OptDef, Takes::*, o};
-use crate::error::{CliError, CliResult};
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-
-include!("loc.rs");
-include!("query.rs");
-include!("types.rs");
-include!("writer.rs");
+mod loc;
+mod query;
+mod types;
+mod writer;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use types::{expiry_date, parse_color};
+
+use crate::cmd::opt_parse::{self, OptDef, Takes::*, o};
+use crate::error::{CliError, CliResult};
+use loc::{Loc, load, resolve_loc};
+use query::{colorbool, edit, get, get_urlmatch, list};
+use types::canonical_lookup;
+use writer::write_action;
 
 const SPEC: &[OptDef] = &[
     o("global", ' ', No, true),
@@ -79,7 +81,7 @@ const ACTIONS: &[&str] = &[
     "get-colorbool",
 ];
 
-fn usage(msg: &str) -> CliError {
+pub(super) fn usage(msg: &str) -> CliError {
     let mut m = String::new();
     if !msg.is_empty() {
         m.push_str("error: ");
@@ -90,7 +92,7 @@ fn usage(msg: &str) -> CliError {
     CliError::Exit(129, m)
 }
 
-fn err(code: u8, msg: impl Into<String>) -> CliError {
+pub(super) fn err(code: u8, msg: impl Into<String>) -> CliError {
     CliError::Exit(code, format!("error: {}", msg.into()))
 }
 
@@ -262,14 +264,14 @@ pub fn cmd_config(args: &[String]) -> CliResult<()> {
     }
 }
 
-struct Out {
-    null: bool,
-    name_only: bool,
-    show_origin: bool,
-    show_scope: bool,
+pub(super) struct Out {
+    pub(super) null: bool,
+    pub(super) name_only: bool,
+    pub(super) show_origin: bool,
+    pub(super) show_scope: bool,
 }
 
-struct Ctx<'a> {
-    ty: Option<&'a str>,
-    fixed: bool,
+pub(super) struct Ctx<'a> {
+    pub(super) ty: Option<&'a str>,
+    pub(super) fixed: bool,
 }

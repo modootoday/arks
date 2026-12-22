@@ -1,3 +1,12 @@
+//! Config read actions (`--get*`, `--list`, `--get-colorbool`, `--get-urlmatch`) and `--edit`.
+
+use super::loc::{Ent, Loc, common_dir, git_dir};
+use super::types::{bool_value, canonical_lookup, parse_key, typed_out, value_matcher};
+use super::{Ctx, Out};
+use crate::error::{CliError, CliResult};
+use std::fs;
+use std::io::Write;
+
 fn emit_prefix(out: &mut Vec<u8>, e: &Ent, o: &Out) {
     let term = if o.null { b'\0' } else { b'\t' };
     if o.show_scope {
@@ -17,7 +26,7 @@ fn flush(buf: &[u8]) -> CliResult<()> {
     Ok(())
 }
 
-fn get(
+pub(super) fn get(
     entries: &[Ent],
     action: &str,
     pos: &[String],
@@ -79,7 +88,7 @@ fn get(
     flush(&buf)
 }
 
-fn list(entries: &[Ent], o: &Out) -> CliResult<()> {
+pub(super) fn list(entries: &[Ent], o: &Out) -> CliResult<()> {
     let mut buf = Vec::new();
     for e in entries {
         emit_prefix(&mut buf, e, o);
@@ -95,7 +104,7 @@ fn list(entries: &[Ent], o: &Out) -> CliResult<()> {
     flush(&buf)
 }
 
-fn colorbool(entries: &[Ent], pos: &[String]) -> CliResult<()> {
+pub(super) fn colorbool(entries: &[Ent], pos: &[String]) -> CliResult<()> {
     let get = |k: &str| {
         let k = canonical_lookup(k);
         entries
@@ -139,7 +148,7 @@ fn stdout_is_tty() -> bool {
 }
 
 /// urlmatch (git-config `http.<url>.*`): best match per variable.
-fn get_urlmatch(entries: &[Ent], name: &str, url: &str, ctx: &Ctx) -> CliResult<()> {
+pub(super) fn get_urlmatch(entries: &[Ent], name: &str, url: &str, ctx: &Ctx) -> CliResult<()> {
     let (section, var) = match name.split_once('.') {
         Some((s, v)) => (s.to_ascii_lowercase(), Some(v.to_ascii_lowercase())),
         None => (name.to_ascii_lowercase(), None),
@@ -283,7 +292,7 @@ fn editor() -> String {
     "vi".into()
 }
 
-fn edit(loc: &Loc) -> CliResult<()> {
+pub(super) fn edit(loc: &Loc) -> CliResult<()> {
     let path = match loc {
         Loc::File { path, .. } => path.clone(),
         Loc::Blob(_) => return Err(CliError::fatal("editing blobs is not supported")),
