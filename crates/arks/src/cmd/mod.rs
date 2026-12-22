@@ -68,6 +68,7 @@ pub(crate) mod merge_driver;
 pub mod merge_engine;
 pub mod merge_helpers;
 pub mod merge_many;
+mod merge_reset;
 pub mod merge_strategies;
 pub mod merge_subtree;
 pub mod merge_tree;
