@@ -672,7 +672,9 @@ fn delete_branches(names: &[String], force: bool, remotes: bool, quiet: bool) ->
             });
             continue;
         };
-        if !remotes && cur.as_deref() == Some(full.as_str()) {
+        let in_use =
+            cur.as_deref() == Some(full.as_str()) || crate::cmd::bisect::goes_back_to(&repo, &full);
+        if !remotes && in_use {
             let work = crate::util::work_tree(&repo)
                 .map(|w| w.display().to_string())
                 .unwrap_or_default();
@@ -792,6 +794,13 @@ fn rename_branch(pos: &[String], force: bool, copy: bool) -> CliResult<()> {
             .unwrap_or_default();
         return Err(CliError::fatal(format!(
             "cannot force update the branch '{new_short}' used by worktree at '{work}'"
+        )));
+    }
+    if old != new && !copy && crate::cmd::bisect::goes_back_to(&repo, &old) {
+        let work = crate::util::work_tree(&repo)?;
+        return Err(CliError::fatal(format!(
+            "branch {old} is being bisected at {}",
+            work.display()
         )));
     }
     repo.refs_mut().update(&new, &oid, None)?;

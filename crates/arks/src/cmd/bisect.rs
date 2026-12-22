@@ -144,27 +144,36 @@ fn bisect_start_with(
 ) -> CliResult<()> {
     let mut repo = open_repo()?;
     let dir = bisect_dir(&repo);
-    // BISECT-001: exclusive bisect session — refuse concurrent start (stock Git
-    // BISECT_* state / arks-bisect admin dir). Catalog M19 Cx-2.
-    if dir.exists()
-        || repo.git_dir().join("BISECT_LOG").is_file()
-        || repo.git_dir().join("BISECT_START").is_file()
-    {
-        return Err(CliError::Msg(
-            "bisect already in progress; refuse concurrent bisect start (BISECT-001)".into(),
-        ));
+    // The commits are looked up first: an unknown one leaves the bisect as it is.
+    let revs = args
+        .iter()
+        .map(|rev| resolve_commit(&repo, rev).map(|oid| oid.to_hex()))
+        .collect::<CliResult<Vec<String>>>()?;
+    let args = &revs[..];
+    // BISECT-001: as in Git, a start during a bisect begins again from where
+    // that one was started.
+    if let Some(from) = started_from(&repo) {
+        if !terms.2 && !dir.join("no-checkout").exists() {
+            go_back(&mut repo, &from).map_err(|e| {
+                let name = from.trim_start_matches("refs/heads/");
+                CliError::Exit(
+                    1,
+                    format!(
+                        "{}\nerror: checking out '{name}' failed. Try 'git bisect start <valid-branch>'.",
+                        printed(&e)
+                    ),
+                )
+            })?;
+        }
+        clear_state(&mut repo, &dir)?;
     }
+    let dir = bisect_dir(&repo);
     // A start that fails (unknown revision, good not an ancestor of bad, a
     // checkout that would overwrite local changes) leaves no bisect behind,
     // as git-bisect(1) cleans its state: HEAD has not moved at that point.
     let started = bisect_start_state(&mut repo, &dir, args, terms, pathspecs);
     if started.is_err() {
-        if let Ok(refs) = repo.refs().list_refs("refs/bisect/") {
-            for (name, oid) in refs {
-                let _ = repo.refs_mut().delete(&name, Some(&oid));
-            }
-        }
-        let _ = fs::remove_dir_all(&dir);
+        let _ = clear_state(&mut repo, &dir);
     }
     started
 }
@@ -353,43 +362,107 @@ fn bisect_reset(args: &[String]) -> CliResult<()> {
         fs::read_to_string(dir.join("start"))?.trim().to_string()
     };
     let start = target_spec.as_str();
-    // git reports where HEAD was and switches back (stderr).
-    let before = repo.head_target()?;
-    match &before {
-        RefTarget::Symbolic(b) if b == start => {
-            eprintln!("Already on '{}'", b.trim_start_matches("refs/heads/"));
-        }
-        _ => {
-            if let Ok(h) = repo.head_oid() {
-                let subj = read_commit(&repo, &h)
-                    .map(|c| crate::cmd::log_format::subject_line(&c.message))
-                    .unwrap_or_default();
-                eprintln!(
-                    "Previous HEAD position was {} {subj}",
-                    crate::cmd::shared::abbrev_hex(&repo, &h, 7)
-                );
-            }
-            if let Some(b) = start.strip_prefix("refs/heads/") {
-                eprintln!("Switched to branch '{b}'");
-            }
+    if !dir.join("no-checkout").exists() {
+        go_back(&mut repo, start).map_err(|e| {
+            let name = start.trim_start_matches("refs/heads/");
+            CliError::Exit(
+                1,
+                format!(
+                    "{}\nerror: could not check out original HEAD '{name}'. Try 'git bisect reset <commit>'.",
+                    printed(&e)
+                ),
+            )
+        })?;
+    }
+    clear_state(&mut repo, &dir)
+}
+
+/// An error as it is printed.
+fn printed(e: &CliError) -> String {
+    match e {
+        CliError::Exit(_, message) => message.clone(),
+        other => format!("error: {other}"),
+    }
+}
+
+/// The branch ref or the commit that the bisect in this worktree goes back to,
+/// also of one that Git began.
+fn started_from(repo: &Repository) -> Option<String> {
+    if let Ok(start) = fs::read_to_string(bisect_dir(repo).join("start")) {
+        return Some(start.trim().to_string());
+    }
+    // Git keeps the short name of the branch, or a commit.
+    let name = fs::read_to_string(repo.git_dir().join("BISECT_START")).ok()?;
+    let branch = format!("refs/heads/{}", name.trim());
+    if repo.refs().resolve(&branch).is_ok() {
+        Some(branch)
+    } else {
+        Some(name.trim().to_string())
+    }
+}
+
+/// Does a bisect in this worktree go back to `full_ref`?
+pub(crate) fn goes_back_to(repo: &Repository, full_ref: &str) -> bool {
+    started_from(repo).as_deref() == Some(full_ref)
+}
+
+/// Remove `refs/bisect/*`, `BISECT_HEAD` and the state directory, and the
+/// `BISECT_*` files of a bisect that Git began.
+fn clear_state(repo: &mut Repository, dir: &Path) -> CliResult<()> {
+    for (name, oid) in repo.refs().list_refs("refs/bisect/")? {
+        let _ = repo.refs_mut().delete(&name, Some(&oid));
+    }
+    if let Ok(oid) = repo.refs().resolve("BISECT_HEAD") {
+        let _ = repo.refs_mut().delete("BISECT_HEAD", Some(&oid));
+    }
+    if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    for entry in fs::read_dir(repo.git_dir())?.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("BISECT_") {
+            fs::remove_file(entry.path())?;
         }
     }
-    // Move the tree first: a refused switch leaves the bisect state in place.
-    let target_oid = if start.starts_with("refs/") {
+    Ok(())
+}
+
+/// Switch to `start`, a branch ref or a commit, with local changes carried
+/// over, and report it as Git does. A refused switch changes nothing.
+fn go_back(repo: &mut Repository, start: &str) -> CliResult<()> {
+    let target = if start.starts_with("refs/") {
         repo.refs().resolve(start)?
     } else {
         Oid::from_hex(start)?
     };
-    switch_tree_keeping_local_edits(&repo, &target_oid)?;
-    for (name, oid) in repo.refs().list_refs("refs/bisect/")? {
-        let _ = repo.refs_mut().delete(&name, Some(&oid));
-    }
+    let before = repo.head_target()?;
+    let at = repo.head_oid().ok();
+    let describe = |repo: &Repository, oid: &Oid| {
+        let subject = read_commit(repo, oid)
+            .map(|c| crate::cmd::log_format::subject_line(&c.message))
+            .unwrap_or_default();
+        format!("{} {subject}", crate::cmd::shared::abbrev_hex(repo, oid, 7))
+    };
+    switch_tree_keeping_local_edits(repo, &target)?;
+    let name = start.trim_start_matches("refs/heads/");
     if start.starts_with("refs/") {
         repo.refs_mut().set_symbolic("HEAD", start)?;
     } else {
-        repo.refs_mut().update("HEAD", &target_oid, None)?;
+        repo.refs_mut().update("HEAD", &target, None)?;
     }
-    fs::remove_dir_all(&dir)?;
+    if matches!(&before, RefTarget::Symbolic(b) if b == start) {
+        eprintln!("Already on '{name}'");
+        return Ok(());
+    }
+    if let (RefTarget::Direct(_), Some(at)) = (&before, at)
+        && at != target
+    {
+        eprintln!("Previous HEAD position was {}", describe(repo, &at));
+    }
+    if start.starts_with("refs/") {
+        eprintln!("Switched to branch '{name}'");
+    } else {
+        eprintln!("HEAD is now at {}", describe(repo, &target));
+    }
     Ok(())
 }
 

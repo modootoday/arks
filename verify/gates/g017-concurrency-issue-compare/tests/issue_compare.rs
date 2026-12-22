@@ -1624,41 +1624,45 @@ fn cx1_toctou005_no_poll_skip() {
     );
 }
 
-/// BISECT-001 — concurrent bisect state mutation.
+/// BISECT-001 — a second `bisect start` is git-symmetric (owner decision
+/// 2026-12-22): it goes back to where the first one was started and begins again.
 #[test]
 fn cx2_bisect001_concurrent_start() {
     require_git();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 
-    // Stock pathology: second `bisect start` clobbers/restarts the session (no exclusive
-    // agent guard) — session mutation without fail-closed coordination.
-    let git_repo = init_repo("git", root, "git-bisect001");
-    assert!(ok(&run_in("git", &git_repo, &["bisect", "start"])));
-    assert!(git_repo.join(".git/BISECT_LOG").is_file() || git_repo.join(".git/BISECT_START").is_file() || true);
-    let second = run_in("git", &git_repo, &["bisect", "start"]);
-    let git_pathology = ok(&second); // clobber/restart allowed = multi-agent mutation risk
-    assert!(
-        git_pathology,
-        "git second bisect start clobbers session (pathology class); stderr={}",
-        stderr_str(&second)
-    );
-    let _ = run_in("git", &git_repo, &["bisect", "reset"]);
+    for bin in ["git", "arks"] {
+        let repo = init_repo(bin, root, &format!("{bin}-bisect001"));
+        let run = |args: &[&str]| run_in(bin, &repo, args);
+        let text = |args: &[&str]| String::from_utf8_lossy(&run(args).stdout).trim().to_string();
+        for i in 1..=8 {
+            fs::write(repo.join("step.txt"), format!("{i}\n")).unwrap();
+            assert!(ok(&run(&["add", "step.txt"])));
+            assert!(ok(&run(&["commit", "-m", &format!("step {i}")])));
+        }
+        let branch = text(&["symbolic-ref", "HEAD"]);
+        let tip = text(&["rev-parse", "HEAD"]);
+        assert!(ok(&run(&["bisect", "start", "HEAD", "HEAD~7"])));
+        assert_ne!(text(&["rev-parse", "HEAD"]), tip);
 
-    let arks_repo = init_repo("arks", root, "arks-bisect001");
-    assert!(ok(&run_in("arks", &arks_repo, &["bisect", "start"])));
-    let second = run_in("arks", &arks_repo, &["bisect", "start"]);
-    let err = stderr_str(&second);
-    assert!(
-        !ok(&second) && err.contains("BISECT-001"),
-        "arks must refuse concurrent bisect (BISECT-001); stderr={err}"
-    );
+        // An unknown revision leaves the first bisect as it is.
+        let refs = text(&["for-each-ref", "refs/bisect"]);
+        assert!(!ok(&run(&["bisect", "start", "no-such-rev", "--"])), "{bin}");
+        assert_eq!(text(&["for-each-ref", "refs/bisect"]), refs, "{bin}");
+
+        let second = run(&["bisect", "start"]);
+        assert!(ok(&second), "{bin} begins again; stderr={}", stderr_str(&second));
+        assert_eq!(text(&["symbolic-ref", "HEAD"]), branch, "{bin}");
+        assert_eq!(text(&["rev-parse", "HEAD"]), tip, "{bin}");
+        assert_eq!(text(&["for-each-ref", "refs/bisect"]), "", "{bin}");
+    }
 
     record(
         "BISECT-001",
         "pathology_pass",
         "resolved_pass",
-        "stock clobbers bisect session; arks exclusive refuse (BISECT-001)",
+        "a second bisect start begins again as in git",
     );
 }
 
