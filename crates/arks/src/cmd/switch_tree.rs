@@ -426,7 +426,7 @@ pub(crate) fn ensure_safe_parent_dir(work: &Path, rel: &str) -> CliResult<()> {
 }
 
 /// Working-tree file matches the index entry (stat shortcut, else content hash).
-fn worktree_clean(
+pub(crate) fn worktree_clean(
     repo: &Repository,
     work: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,

@@ -415,7 +415,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     if o.ff == Ff::Only {
         return Err(CliError::fatal("Not possible to fast-forward, aborting."));
     }
-    refuse_dirty_tracked(&repo, &touched_paths(&repo, &head, &theirs)?)?;
+    refuse_dirty_tracked(&repo, &touched_paths(&repo, o, &head, &theirs)?)?;
     let strategy = o.strategy.clone().unwrap_or_else(|| "ort".to_string());
     let work = work_tree(&repo)?;
     let mut trivial = false;
@@ -738,29 +738,17 @@ fn refuse_dirty_tracked(
     let mut seen = std::collections::HashSet::new();
     for e in index.entries.iter().filter(|e| e.stage() == 0) {
         seen.insert(e.path.clone());
-        let abs = work.join(&e.path);
-        let wt_same = match std::fs::symlink_metadata(&abs) {
-            Ok(m) if crate::cmd::shared::index_stat_matches(e, &m) => true,
-            Ok(m) if m.file_type().is_symlink() => {
-                crate::cmd::shared::read_link_git_bytes(&abs)
-                    .ok()
-                    .and_then(|b| {
-                        RawObject::new(ObjectKind::Blob, b)
-                            .oid(repo.object_format())
-                            .ok()
-                    })
-                    == Some(e.oid)
-            }
-            Ok(_) => {
-                std::fs::read(&abs).ok().and_then(|b| {
-                    eol_cfg
-                        .worktree_blob_oid(repo, &work, &e.path, Some(&e.oid), &b)
-                        .ok()
-                }) == Some(e.oid)
-            }
-            Err(_) => false,
-        };
-        if head.get(&e.path) != Some(&e.oid) || (!wt_same && touched.contains(&e.path)) {
+        let staged = head.get(&e.path) != Some(&e.oid);
+        if staged
+            || touched.contains(&e.path)
+                && !crate::cmd::switch_tree::worktree_clean(
+                    repo,
+                    &work,
+                    &eol_cfg,
+                    &e.path,
+                    Some(e),
+                )?
+        {
             dirty.push(e.path.clone());
         }
     }
@@ -778,17 +766,28 @@ fn refuse_dirty_tracked(
     ))
 }
 
-/// Paths whose blob or file mode differs between the trees of `a` and `b`.
+/// Paths whose blob or file mode differs between the trees of `a` and `b`, except those
+/// that `b` left as they are in `base`: there the merge keeps the file of `a`.
 fn touched_paths(
     repo: &arks_repo::Repository,
+    o: &MergeOpts,
     a: &arks_oid::Oid,
     b: &arks_oid::Oid,
 ) -> CliResult<std::collections::HashSet<String>> {
+    let base = match o.subtree_shift {
+        Some(_) => None,
+        None => arks_repo::merge_base_oid(repo, a, b)?,
+    };
+    let base = match base {
+        Some(oid) => crate::cmd::switch_tree::commit_files(repo, &oid)?,
+        None => Default::default(),
+    };
     let x = crate::cmd::switch_tree::commit_files(repo, a)?;
     let y = crate::cmd::switch_tree::commit_files(repo, b)?;
     Ok(x.keys()
         .chain(y.keys())
         .filter(|k| x.get(*k) != y.get(*k))
+        .filter(|k| !(x.contains_key(*k) && y.contains_key(*k) && base.get(*k) == y.get(*k)))
         .cloned()
         .collect())
 }
