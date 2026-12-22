@@ -228,6 +228,7 @@ class StructureCheck(unittest.TestCase):
         self.assertIn("raised from none to 250", self.repo.run("--base", "HEAD", body=reason)[1])
         self.assertIn("without a reason", self.fails())
         self.assertIn("without a reason", self.repo.run("--base", "HEAD", body=f"Structure-Raise: function {LIB}::longer:")[1])
+        self.assertIn("without a reason", self.repo.run("--base", "HEAD", body=f"<!--\n{reason}-->")[1])
         self.passes("--merged")
 
     def test_the_baseline_is_sorted_and_has_no_line_numbers(self) -> None:

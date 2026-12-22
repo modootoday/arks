@@ -116,6 +116,38 @@ def working_files(
     return {p: decode((root / p).read_bytes()) for p in paths if (root / p).is_file()}
 
 
+def body_lines(body: str) -> str:
+    """A pull request body without HTML comments and code blocks.
+
+    A line that a check acts on has to be one that the reviewer sees as such.
+    """
+    out: list[str] = []
+    fence = ""
+    comment = False
+    for line in body.replace("\r\n", "\n").split("\n"):
+        if not comment:
+            mark = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+            if fence:
+                if mark and mark[1].startswith(fence) and not mark[2].strip():
+                    fence = ""
+                continue
+            if mark and not (mark[1][0] == "`" and "`" in mark[2]):
+                fence = mark[1]
+                continue
+        kept = ""
+        while line:
+            if comment:
+                _, end, line = line.partition("-->")
+                comment = not end
+            else:
+                text, start, line = line.partition("<!--")
+                kept += text
+                comment = bool(start)
+        if not re.match(r" {4}|\t", kept):
+            out.append(kept)
+    return "\n".join(out)
+
+
 # --------------------------------------------------------------- tokens --
 
 
