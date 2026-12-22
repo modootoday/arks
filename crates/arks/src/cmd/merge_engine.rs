@@ -439,6 +439,24 @@ fn merge_path_sides(
         (Some(x), None, Some(z)) if x == z => {
             plan.ops.push(WorkOp::Remove(path.to_string()));
         }
+        (_, Some(y), Some(z))
+            if y.mode != 0o160000
+                && z.mode != 0o160000
+                && (y.mode == 0o120000 || z.mode == 0o120000) =>
+        {
+            // The target of a link is not merged line by line, nor with a file: ours stays.
+            plan.conflicts.push(path.to_string());
+            if let Some(x) = b {
+                plan.entries.push(stage_n(path, x, 1));
+            }
+            plan.entries.push(stage_n(path, y, 2));
+            plan.entries.push(stage_n(path, z, 3));
+            plan.ops.push(WorkOp::Write {
+                path: path.to_string(),
+                side: y.clone(),
+                ours: ours_at_target,
+            });
+        }
         (_, Some(y), Some(z)) if y.mode != 0o160000 && z.mode != 0o160000 => {
             // Both sides changed the content: line-level three-way merge.
             let blob = |s: &Side| -> CliResult<Vec<u8>> { Ok(repo.get_object(&s.oid)?.payload) };
