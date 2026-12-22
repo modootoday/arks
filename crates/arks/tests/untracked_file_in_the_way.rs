@@ -1,0 +1,196 @@
+//! A file that git does not track is not overwritten by a merged, picked,
+//! reverted or replayed commit, and an ignored one is.
+//!
+//! Git behaviour: git-merge(1), pre-merge checks
+//! <https://git-scm.com/docs/git-merge#_pre_merge_checks>, and gitignore(5)
+//! <https://git-scm.com/docs/gitignore>.
+//! `matches_stock_git` runs every case with stock git as well.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+const COMMANDS: &[&[&str]] = &[
+    &["merge", "-m", "m", "topic"],
+    &["cherry-pick", "topic~1"],
+    &["revert", "--no-edit", "back"],
+    &["rebase", "main"],
+    &["rebase", "-i", "main"],
+    &["rebase", "--apply", "main"],
+];
+
+fn run(program: &str, dir: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", dir.join(".git/none"))
+        .env("GIT_AUTHOR_NAME", "n")
+        .env("GIT_AUTHOR_EMAIL", "n@example.invalid")
+        .env("GIT_COMMITTER_NAME", "n")
+        .env("GIT_COMMITTER_EMAIL", "n@example.invalid")
+        .env("GIT_EDITOR", "true")
+        .env("LC_ALL", "C")
+        .env("ARKS_PERSONALITY", "git")
+        .output()
+        .expect("spawn");
+    let text = [out.stdout, out.stderr].concat();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&text).into_owned(),
+    )
+}
+
+/// `topic` adds `notes` in its second commit. For a `rebase`, HEAD is on
+/// `topic` and its third commit has removed the file again (#1286); else HEAD
+/// is on `main`. The last commit of `back` removes `notes`, too.
+fn fixture(program: &str, dir: &Path, rebase: bool, ignored: bool) {
+    let ok = |args: &[&str]| {
+        let (code, out) = run(program, dir, args);
+        assert_eq!(code, Some(0), "{program} {args:?}: {out}");
+    };
+    let commit = |name: &str, text: &str| {
+        fs::write(dir.join(name), text).unwrap();
+        ok(&["add", name]);
+        ok(&["commit", "-q", "-m", name]);
+    };
+    ok(&["init", "-q", "-b", "main", "."]);
+    commit("base", "base\n");
+    commit("notes", "theirs\n");
+    ok(&["rm", "-q", "notes"]);
+    ok(&["commit", "-q", "-m", "gone"]);
+    ok(&["branch", "back"]);
+    ok(&["checkout", "-q", "-b", "topic"]);
+    commit("one", "1\n");
+    commit("notes", "theirs\n");
+    if rebase {
+        ok(&["rm", "-q", "notes"]);
+        ok(&["commit", "-q", "-m", "gone again"]);
+    } else {
+        commit("three", "3\n");
+    }
+    ok(&["checkout", "-q", "main"]);
+    commit("main", "main\n");
+    if rebase {
+        ok(&["checkout", "-q", "topic"]);
+    }
+    fs::write(dir.join("notes"), "mine\n").unwrap();
+    if ignored {
+        fs::create_dir_all(dir.join(".git/info")).unwrap();
+        fs::write(dir.join(".git/info/exclude"), "notes\n").unwrap();
+    }
+}
+
+#[derive(PartialEq, Debug)]
+struct Outcome {
+    code: Option<i32>,
+    names_the_file: bool,
+    notes: Option<String>,
+    log: String,
+    status: String,
+}
+
+fn outcome(program: &str, args: &[&str], ignored: bool) -> Outcome {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fixture(program, dir, args[0] == "rebase", ignored);
+    let (code, said) = run(program, dir, args);
+    let text = "untracked working tree files would be overwritten by merge:\n\tnotes\n";
+    Outcome {
+        code,
+        names_the_file: said.contains(text),
+        notes: fs::read_to_string(dir.join("notes"))
+            .ok()
+            .map(|t| t.replace("\r\n", "\n")),
+        log: run(program, dir, &["log", "--format=%s"]).1,
+        status: run(program, dir, &["status", "--porcelain"]).1,
+    }
+}
+
+const ARKS: &str = env!("CARGO_BIN_EXE_arks");
+
+fn keeps_the_file(args: &[&str]) {
+    let o = outcome(ARKS, args, false);
+    assert_ne!(o.code, Some(0), "{args:?}");
+    assert_eq!(o.notes.as_deref(), Some("mine\n"), "{args:?}");
+    assert!(o.names_the_file, "{args:?}");
+    assert_eq!(o.status, "?? notes\n", "{args:?}");
+}
+
+/// #1213
+#[test]
+fn a_merge_keeps_an_untracked_file() {
+    for args in COMMANDS.iter().filter(|a| a[0] != "rebase") {
+        keeps_the_file(args);
+    }
+}
+
+/// #1286
+#[test]
+fn a_rebase_keeps_an_untracked_file() {
+    for args in COMMANDS.iter().filter(|a| a[0] == "rebase") {
+        keeps_the_file(args);
+    }
+}
+
+#[test]
+fn an_ignored_file_is_replaced() {
+    for args in COMMANDS {
+        let o = outcome(ARKS, args, true);
+        assert_eq!(o.code, Some(0), "{args:?}");
+        // A later commit of the rebase removes it.
+        let notes = (args[0] != "rebase").then_some("theirs\n");
+        assert_eq!(o.notes.as_deref(), notes, "{args:?}");
+    }
+}
+
+/// The refused step is not lost: it runs once the file is out of the way.
+#[test]
+fn a_rebase_goes_on_without_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fixture(ARKS, dir, true, false);
+    assert_eq!(run(ARKS, dir, &["rebase", "main"]).0, Some(1));
+    fs::rename(dir.join("notes"), dir.join(".git/notes")).unwrap();
+    let (code, said) = run(ARKS, dir, &["rebase", "--continue"]);
+    assert_eq!(code, Some(0), "{said}");
+    let log = run(ARKS, dir, &["log", "--format=%s", "-3"]).1;
+    assert_eq!(log, "gone again\nnotes\none\n");
+}
+
+#[test]
+fn a_refused_rebase_can_be_aborted() {
+    for args in COMMANDS.iter().filter(|a| a[0] == "rebase") {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fixture(ARKS, dir, true, false);
+        let before = run(ARKS, dir, &["rev-parse", "topic"]).1;
+        assert_eq!(run(ARKS, dir, args).0, Some(1), "{args:?}");
+        let (code, said) = run(ARKS, dir, &["rebase", "--abort"]);
+        assert_eq!(code, Some(0), "{args:?}: {said}");
+        assert_eq!(run(ARKS, dir, &["rev-parse", "HEAD"]).1, before);
+        assert_eq!(fs::read_to_string(dir.join("notes")).unwrap(), "mine\n");
+    }
+}
+
+#[test]
+fn matches_stock_git() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let mut wrong = Vec::new();
+    for args in COMMANDS {
+        for ignored in [false, true] {
+            let git = outcome("git", args, ignored);
+            let arks = outcome(ARKS, args, ignored);
+            if git != arks {
+                wrong.push(format!(
+                    "{args:?} ignored {ignored}\n git {git:?}\narks {arks:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
