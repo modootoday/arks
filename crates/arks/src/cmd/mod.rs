@@ -65,6 +65,7 @@ pub mod maint;
 pub mod matrix_cmds;
 pub mod matrix_rest;
 pub mod merge;
+mod merge_autostash;
 pub mod merge_base;
 pub(crate) mod merge_driver;
 pub mod merge_engine;

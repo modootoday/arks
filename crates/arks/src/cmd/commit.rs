@@ -871,5 +871,5 @@ fn commit_with_index_snapshot(
     if !o.quiet {
         print_commit_summary(&repo, &coid)?;
     }
-    Ok(())
+    crate::cmd::merge_autostash::bring_back(&repo)
 }

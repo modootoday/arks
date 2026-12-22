@@ -276,14 +276,16 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         // ignored file gives way.
         let lock = arks_index::index_lock_path(&repo.index_path());
         if lock.exists() {
-            return Err(if rebase_autostash && worktree_dirty(&repo)? {
-                CliError::fatal("Cannot autostash")
-            } else {
-                CliError::Exit(
-                    1,
-                    format!("error: Unable to create '{}': File exists.", lock.display()),
-                )
-            });
+            return Err(
+                if rebase_autostash && refuse_dirty_for_rebase(&repo, false).is_err() {
+                    CliError::fatal("Cannot autostash")
+                } else {
+                    CliError::Exit(
+                        1,
+                        format!("error: Unable to create '{}': File exists.", lock.display()),
+                    )
+                },
+            );
         }
         // Local changes are stashed around the rebase and restored afterwards
         // (#1001), also when it was refused and nothing has moved. When it
@@ -347,26 +349,16 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     let autostash = p
         .flag("autostash")
         .unwrap_or_else(|| cfg.get_bool("merge.autostash").unwrap_or(false));
-    let stashed = autostash && worktree_dirty(&repo)?;
-    if stashed {
-        crate::cmd::stash::cmd_stash(&[
-            "push".into(),
-            "-q".into(),
-            "-m".into(),
-            "autostash".into(),
-        ])?;
-        let stash = open_repo()?.refs().resolve("refs/stash")?;
-        println!(
-            "Created autostash: {}",
-            crate::cmd::shared::abbrev_hex(&repo, &stash, 7)
-        );
+    let merge = || merge_heads(&p, &repo, &heads, head, &msg, ff_only, no_ff);
+    if !autostash {
+        return merge();
     }
-    let res = merge_heads(&p, &repo, &heads, head, &msg, ff_only, no_ff);
-    if stashed {
-        crate::cmd::stash::cmd_stash(&["pop".into(), "-q".into()])?;
-        eprintln!("Applied autostash.");
-    }
-    res
+    let fast_forward = match (&head, heads.as_slice()) {
+        (Some(h), [one]) if !no_ff => crate::cmd::shared::is_ancestor(&repo, h, &one.oid)?,
+        (None, _) => true,
+        _ => false,
+    };
+    crate::cmd::merge_autostash::around(p.on("squash") && !fast_forward, merge)
 }
 
 /// `--verify-signatures`: every commit to merge has a signature.
@@ -385,11 +377,6 @@ fn refuse_unsigned(repo: &arks_repo::Repository, heads: &[MergeHead]) -> CliResu
         }
     }
     Ok(())
-}
-
-/// True when the index or a tracked work-tree file differs from `HEAD`.
-fn worktree_dirty(repo: &arks_repo::Repository) -> CliResult<bool> {
-    Ok(refuse_dirty_for_rebase(repo, false).is_err())
 }
 
 /// Fast-forward when possible, else hand the merge to `cmd_merge`.

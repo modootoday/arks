@@ -903,6 +903,11 @@ pub(crate) fn print_commit_summary_dated(
             crate::cmd::log_format::default_date(&c.author)
         ));
     }
+    if c.parents.len() > 1 {
+        // git lists no changes for a merge.
+        print!("{out}");
+        return Ok(());
+    }
     let mine = commit_files(repo, coid)?;
     let parent = match c.parents.first() {
         Some(p) => commit_files(repo, p)?,
