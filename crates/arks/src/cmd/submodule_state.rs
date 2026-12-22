@@ -217,6 +217,29 @@ pub fn open_submodule_repo(sub_dir: &Path) -> Option<Repository> {
     None
 }
 
+/// Write the gitlink `oid` to `dir`: a submodule is a directory here, and what it contains is
+/// left alone. `false` when something else is in the way and `force` is not given.
+pub(crate) fn write_gitlink_dir(
+    dir: &Path,
+    oid: &Oid,
+    force: bool,
+    create: bool,
+) -> std::io::Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {
+            let head = open_submodule_repo(dir).and_then(|sub| sub.head_oid().ok());
+            Ok(force || head.is_none_or(|head| head == *oid))
+        }
+        Ok(_) if !force => Ok(false),
+        Ok(_) => {
+            fs::remove_file(dir)?;
+            fs::create_dir(dir).map(|()| true)
+        }
+        Err(_) if create => fs::create_dir_all(dir).map(|()| true),
+        Err(_) => Ok(true),
+    }
+}
+
 /// Inspect one initialized submodule directory relative to `expected_oid`.
 pub fn inspect_submodule(
     sub_dir: &Path,

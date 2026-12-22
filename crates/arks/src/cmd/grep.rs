@@ -19,7 +19,6 @@
 use crate::cmd::bre::Bre;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
-use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 
@@ -1009,10 +1008,12 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
             if o.untracked {
                 let mut un = Vec::new();
                 if o.exclude_standard == Some(false) {
-                    let indexed: HashSet<String> =
-                        index.entries.iter().map(|e| e.path.clone()).collect();
                     crate::cmd::shared::collect_untracked_with(
-                        &work, &work, &indexed, &mut un, None,
+                        &work,
+                        &work,
+                        &index.entries,
+                        &mut un,
+                        None,
                     )?;
                 } else {
                     crate::cmd::shared::collect_untracked_sorted(
