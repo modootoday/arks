@@ -151,7 +151,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         if mode != "mixed" {
             return Err(CliError::Msg(format!("Cannot do {mode} reset with paths.")));
         }
-        let specs: Vec<String> = paths.iter().map(|p| pathspec(&work, p)).collect();
+        let specs: Vec<String> = paths
+            .iter()
+            .map(|p| pathspec(&work, p))
+            .collect::<CliResult<_>>()?;
         let mut index = read_index(&repo)?;
         let (mut kept, dropped): (Vec<IndexEntry>, Vec<IndexEntry>) = index
             .entries
@@ -842,7 +845,7 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
         if path.is_absolute() {
             rel_path_from_worktree(&work, path)
         } else {
-            let rel = crate::cmd::core::pathspec_rel(&work, a)?;
+            let rel = crate::cmd::core::path_rel(&work, a)?;
             Ok(rel)
         }
     };
@@ -1173,7 +1176,8 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
 }
 
 /// Worktree-relative pathspec (cwd-relative input), `/`-separated, no trailing slash.
-fn pathspec(work: &Path, p: &str) -> String {
+fn pathspec(work: &Path, p: &str) -> CliResult<String> {
+    crate::cmd::core::refuse_empty_pathspec(p)?;
     let abs = std::env::current_dir()
         .map(|c| c.join(p))
         .unwrap_or_else(|_| std::path::PathBuf::from(p));
@@ -1185,7 +1189,7 @@ fn pathspec(work: &Path, p: &str) -> String {
         .trim_start_matches("./")
         .trim_end_matches('/')
         .to_string();
-    if rel == "." { String::new() } else { rel }
+    Ok(if rel == "." { String::new() } else { rel })
 }
 
 /// Same pathspec rules as `log` (prefix match or whole-path glob).

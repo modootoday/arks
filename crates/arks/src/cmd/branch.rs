@@ -312,6 +312,9 @@ fn checkout_paths(
 /// `--ours` (stage 2) / `--theirs` (stage 3): write that stage of unmerged
 /// paths to the work tree. Returns `false` when no path is unmerged.
 pub(crate) fn checkout_stage_paths(paths: &[&String], stage: u16) -> CliResult<bool> {
+    for p in paths {
+        crate::cmd::core::refuse_empty_pathspec(p)?;
+    }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     let index = read_index(&repo)?;
@@ -467,6 +470,7 @@ pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
     let is_rev =
         repo.refs().resolve(&branch_ref(&first)).is_ok() || resolve_rev(&repo, &first).is_ok();
     if !is_rev {
+        crate::cmd::core::refuse_empty_pathspec(&first)?;
         let work = work_tree(&repo)?;
         let rel = crate::cmd::core::pathspec_rel(&work, &first).unwrap_or_default();
         let tracked = read_index(&repo)?
@@ -791,6 +795,9 @@ pub(crate) fn restore_paths_mode(
     source: Option<&str>,
     overlay: bool,
 ) -> CliResult<()> {
+    for p in paths {
+        crate::cmd::core::refuse_empty_pathspec(p)?;
+    }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     let mut index = read_index(&repo)?;

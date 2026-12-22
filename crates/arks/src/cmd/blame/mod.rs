@@ -368,7 +368,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             ),
         }
     };
-    let path = crate::cmd::core::pathspec_rel(&work, &path_arg)?;
+    let path = crate::cmd::core::path_rel(&work, &path_arg)?;
 
     // Revisions: one positive (start), any number of negatives.
     let mut positive: Vec<(String, Oid)> = Vec::new();
