@@ -19,17 +19,16 @@ use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::cmd::revwalk::{self, RevOpts};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
-use arks_object::{ObjectKind, RawObject, Tree, TreeMode};
+use arks_object::{ObjectKind, Tree, TreeMode};
 use arks_oid::Oid;
-use arks_pack::{DeltaIndex, PackCompressor, PackIndex, PackIndexView, PackWriter, WrittenPack};
+use arks_pack::PackIndexView;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use writer::*;
+use writer::write_packs;
 
 const USAGE: &str = "usage: git pack-objects --stdout [<options>] [< <ref-list> | < <object-list>]
    or: git pack-objects [<options>] <base-name> [< <ref-list> | < <object-list>]

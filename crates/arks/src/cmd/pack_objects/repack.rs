@@ -1,4 +1,17 @@
-use super::*;
+//! Repack builder that reuses objects of the source packs (`build_repack_pack`).
+
+use super::writer::{
+    compress_entries_parallel, compute_write_order, find_deltas_parallel, kind_rank,
+    load_entries_parallel,
+};
+use crate::error::CliResult;
+use arks_object::ObjectKind;
+use arks_oid::Oid;
+use arks_pack::{PackIndexView, PackWriter, WrittenPack};
+use arks_repo::Repository;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
 
 /// Build one deltified pack (`OBJ_OFS_DELTA`) in parallel for `arks repack`,
 /// optionally reusing already-compressed objects and deltas from `source_packs`

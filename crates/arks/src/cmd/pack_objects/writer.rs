@@ -1,4 +1,16 @@
-use super::*;
+//! Parallel object loading, delta search, deflation, and pack writing.
+
+use super::{Opts, Want};
+use crate::error::{CliError, CliResult};
+use arks_object::{ObjectKind, RawObject};
+use arks_oid::Oid;
+use arks_pack::{DeltaIndex, PackCompressor, PackIndex, PackWriter, WrittenPack};
+use arks_repo::Repository;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Arc;
 
 /// Incremental Git-style trailing path hash (`pack-objects.c` `pack_name_hash`).
 #[inline]
