@@ -322,22 +322,6 @@ fn refused_fast_forward_leaves_head_alone() {
 }
 
 #[test]
-fn refused_pick_of_the_apply_backend_is_not_dropped() {
-    // Stock git stops here as `am` does and wants the result staged by hand;
-    // arks runs the step again.
-    let r = Repo::new(Tool::Arks);
-    r.block();
-    assert_eq!(r.run(&["rebase", "--apply", "main"]).0, 1);
-    assert_eq!(
-        r.list("git-rebase-todo"),
-        strings(&["pick two", "pick three", "pick four"])
-    );
-    r.unblock();
-    assert_eq!(r.run(&["rebase", "--continue"]).0, 0);
-    r.assert_complete();
-}
-
-#[test]
 fn refused_squash_melds_after_continue() {
     let r = Repo::new(Tool::Arks);
     r.block();
@@ -375,26 +359,6 @@ fn a_line_that_cannot_run_stays_on_the_list() {
     let fix = format!("sed -i.bak -e 1s/1234567/{}/", three.trim());
     let env = [("GIT_SEQUENCE_EDITOR", fix.as_str())];
     r.run_env(&["rebase", "--edit-todo"], &env);
-    assert_eq!(r.run(&["rebase", "--continue"]).0, 0);
-    r.assert_complete();
-}
-
-/// Fails for the commit `two` until `.git/ok` exists.
-const FAIL_TWO: &str = "[ -e .git/ok ] || ! grep -q two \"$1\"";
-
-#[test]
-fn a_commit_that_a_hook_stops_is_made_by_continue() {
-    // Stock git keeps the step on the list here and asks for a manual commit;
-    // arks records it as stopped, as for a conflict. Neither loses it.
-    let r = Repo::new(Tool::Arks);
-    r.hook("prepare-commit-msg", FAIL_TWO);
-    assert_eq!(r.run(&["rebase", "main"]).0, 1);
-    assert!(r.dir.join(".git/rebase-merge/stopped-sha").exists());
-    assert_eq!(r.list("done"), strings(&["pick one", "pick two"]));
-    // The hook still fails: still stopped.
-    assert_eq!(r.run(&["rebase", "--continue"]).0, 1);
-    assert!(r.dir.join(".git/rebase-merge/stopped-sha").exists());
-    r.write(".git/ok", "");
     assert_eq!(r.run(&["rebase", "--continue"]).0, 0);
     r.assert_complete();
 }
@@ -649,39 +613,6 @@ fn edit_todo_works_without_interactive() {
     r.block();
     assert_eq!(r.run(&["rebase", "--apply", "main"]).0, 1);
     assert_eq!(r.run(&["rebase", "--edit-todo"]).0, 128);
-}
-
-#[test]
-fn a_stop_says_how_to_go_on() {
-    let r = Repo::new(Tool::Arks);
-    r.block();
-    let (_, out) = r.run(&["rebase", "--apply", "main"]);
-    assert!(
-        out.contains("The step is back on the list; run \"git rebase --continue\""),
-        "{out}"
-    );
-    let r = Repo::new(Tool::Arks);
-    r.hook("prepare-commit-msg", FAIL_TWO);
-    for args in [["rebase", "main"], ["rebase", "--continue"]] {
-        let (code, out) = r.run(&args);
-        assert_eq!(code, 1, "{out}");
-        assert!(out.contains("then run \"git rebase --continue\""), "{out}");
-        assert!(out.contains("\"git rebase --skip\""), "{out}");
-    }
-}
-
-/// The user commits the stopped step by hand: nothing is left of the stop.
-#[test]
-fn a_stopped_commit_made_by_hand() {
-    let r = Repo::new(Tool::Arks);
-    r.hook("prepare-commit-msg", FAIL_TWO);
-    assert_eq!(r.run(&["rebase", "main"]).0, 1);
-    r.write(".git/ok", "");
-    r.ok(&["commit", "-q", "-m", "two"]);
-    let (code, out) = r.run(&["rebase", "--continue"]);
-    assert_eq!(code, 0, "{out}");
-    assert!(!out.contains("changed"), "no summary line: {out}");
-    r.assert_complete();
 }
 
 fn sequencer_todo(r: &Repo) -> Vec<String> {
