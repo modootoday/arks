@@ -44,7 +44,7 @@ Two costs follow. A change to a behaviour that has several implementations has t
 7. **`main`** follows `v2.0` through the existing ports and needs no list of its own.
 8. **Checks, introduced as a ratchet.** The state of the day the check lands goes into a committed baseline. The baseline may shrink. New or grown entries fail required CI. There is no rewrite of everything at once.
    - *Structure:* file length, function length, duplicated blocks, dependency direction between crates, catch-all module names. Existing tools are preferred to home-made ones; a new tool passes the dependency policy first.
-   - *Symmetry:* each shared file that differs between the lines has a row with its path and one reason: connecting file, behaviour of 1.x, public API of 1.x, or a pending pair with the number of its issue or pull request. Differences that exist when the check lands may be listed as `not classified yet`; no row may be added in that state. A difference without a row fails.
+   - *Symmetry:* each shared file that differs between the lines has a row with its path and one reason: connecting file, behaviour of 1.x, public API of 1.x, or a pending pair with the number of its issue or pull request. Differences that exist when the check lands may be listed as `not classified yet`; no row may be added in that state, except for files split out of a listed file. A difference without a row fails.
    - Until a check exists, its rule is a review rule, and the SoT says so.
 9. **End of life of 1.x** (planned: 2027-11-30). Decisions 2, 4 and 5 and the symmetry list end with the line. The module boundaries and the other decisions stay.
 
