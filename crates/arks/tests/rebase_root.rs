@@ -9,12 +9,14 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// Three commits with a file each. `z` is changed by all if `$SHARED` is set.
+/// Three commits with a file each. `z` is changed by all if `$SHARED` is `yes`,
+/// and if it is `below`, each has a file in `d/e` as well.
 const SETUP: &str = "set -e; git init -q -b main .
-for n in 1 2 3; do echo $n > f$n; [ -z \"$SHARED\" ] || echo $n >> z; git add .; git commit -qm c$n; done";
+for n in 1 2 3; do echo $n > f$n; [ \"$SHARED\" != yes ] || echo $n >> z
+[ \"$SHARED\" != below ] || { mkdir -p d/e; echo $n > d/e/g$n; }; git add .; git commit -qm c$n; done";
 
 const STATE: &str =
-    "ls; git status --porcelain; git log --format='%s|%b'; git show --format=%s --name-status | grep .
+    "find . -name .git -prune -o -type f -print | sort; git status --porcelain; git log --format='%s|%b'; git show --format=%s --name-status | grep .
 git reflog -8 --format=%gs | sed -E 's/checkout [0-9a-f]*$/checkout/; s/\\((edit|continue)\\)/(pick)/'; ls .git | grep rebase";
 
 /// Rewrites or keeps the first commit, in every way.
@@ -115,7 +117,10 @@ fn a_rewritten_first_commit_does_not_stop_the_next() {
             return;
         }
         let state = run(ARKS, "", &[&format!("$P rebase --root {start}")]);
-        assert!(state.contains("=> Some(0)\nf1\nf2\nf3\nc3|"), "{state}");
+        assert!(
+            state.contains("=> Some(0)\n./f1\n./f2\n./f3\nc3|"),
+            "{state}"
+        );
     }
 }
 
@@ -161,6 +166,15 @@ fn matches_stock_git() {
             "yes",
             &["echo mine > u", start, "$P rebase --skip", "cat u"],
         );
+        // Started in a directory that the empty start does not have.
+        let below = format!("cd d/e; {start}");
+        for after in [
+            "$P rebase --continue",
+            "$P rebase --abort",
+            "$P rebase --skip",
+        ] {
+            compare("below", &[&below, after]);
+        }
     }
     let at_break = STARTS[11];
     compare(
