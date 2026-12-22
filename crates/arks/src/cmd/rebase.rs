@@ -13,7 +13,7 @@
 
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
-use crate::cmd::shared::{abbrev_hex, committer_signature, resolve_rev};
+use crate::cmd::shared::{abbrev_hex, committer_signature, is_ancestor, resolve_rev};
 use crate::cmd::trailers::Cleanup;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
@@ -696,29 +696,55 @@ fn start(p: &Parsed) -> CliResult<()> {
     run(&dir)
 }
 
+/// Local changes to tracked files as (unstaged or unmerged, staged).
+fn local_changes(repo: &Repository) -> CliResult<(bool, bool)> {
+    let d = crate::cmd::status_report::collect(repo, crate::cmd::status_report::Untracked::No)?;
+    Ok((
+        !d.unstaged.is_empty() || !d.unmerged.is_empty(),
+        !d.staged.is_empty(),
+    ))
+}
+
 /// git's refusal for local changes, or `None` when the tree is clean.
 fn worktree_state(repo: &Repository) -> CliResult<Option<String>> {
-    let d = crate::cmd::status_report::collect(repo, crate::cmd::status_report::Untracked::No)?;
-    let unstaged = !d.unstaged.is_empty() || !d.unmerged.is_empty();
-    if unstaged && !d.staged.is_empty() {
-        return Ok(Some(
+    let text = match local_changes(repo)? {
+        (true, true) => {
             "error: cannot rebase: You have unstaged changes.\nerror: additionally, your index contains uncommitted changes.\nerror: Please commit or stash them."
-                .into(),
-        ));
-    }
-    if unstaged {
-        return Ok(Some(
+        }
+        (true, false) => {
             "error: cannot rebase: You have unstaged changes.\nerror: Please commit or stash them."
-                .into(),
-        ));
-    }
-    if !d.staged.is_empty() {
-        return Ok(Some(
+        }
+        (false, true) => {
             "error: cannot rebase: Your index contains uncommitted changes.\nerror: Please commit or stash them."
-                .into(),
-        ));
-    }
-    Ok(None)
+        }
+        (false, false) => return Ok(None),
+    };
+    Ok(Some(text.into()))
+}
+
+/// git's refusal to continue over changes that belong to no recorded stop:
+/// the next step would write over them. `back` is the step of a killed
+/// process that went back on the list; the changes may be its own.
+fn refuse_leftovers(repo: &Repository, back: Option<&str>) -> CliResult<()> {
+    let text = match local_changes(repo)? {
+        (false, false) => return Ok(()),
+        (true, _) => {
+            "You must edit all merge conflicts and then\nmark them as resolved using git add"
+        }
+        (false, true) => {
+            "error: you have staged changes in your working tree\nIf these changes are meant to be squashed into the previous commit, run:\n\n  git commit --amend \n\nIf they are meant to go into a new commit, run:\n\n  git commit \n\nIn both cases, once you're done, continue with:\n\n  git rebase --continue\n"
+        }
+    };
+    let e = CliError::Exit(1, text.into());
+    Err(match back {
+        Some(line) => with_hints(
+            e,
+            &format!(
+                "hint: The rebase was interrupted during this step; it is back on the todo list:\nhint: \nhint:     {line}"
+            ),
+        ),
+        None => e,
+    })
 }
 
 fn topo_oldest_first(repo: &Repository, set: Vec<Oid>) -> CliResult<Vec<Oid>> {
@@ -1111,44 +1137,65 @@ fn end_step(dir: &Path) {
     let _ = fs::remove_file(dir.join("running"));
 }
 
-/// The step a killed process left unfinished as (lines after it, line).
-fn running_step(dir: &Path) -> Option<(usize, String)> {
+/// Note the commit the running step is about to put HEAD on.
+fn step_commits(dir: &Path, new: &Oid) -> CliResult<()> {
+    match fs::read_to_string(dir.join("running")) {
+        Ok(step) => {
+            let line = step.lines().next().unwrap_or_default();
+            write_state(dir, "running", &format!("{line}\n{}\n", new.to_hex()))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+/// The step a killed process left unfinished.
+struct RunningStep {
+    /// Number of todo lines after it.
+    after: usize,
+    line: String,
+    /// The commit it was about to put HEAD on.
+    commit: Option<Oid>,
+}
+
+fn running_step(dir: &Path) -> Option<RunningStep> {
     let text = fs::read_to_string(dir.join("running")).ok()?;
-    let (after, line) = text.trim_end().split_once(' ')?;
-    Some((after.parse().ok()?, line.to_string()))
+    let mut lines = text.lines();
+    let (after, line) = lines.next()?.split_once(' ')?;
+    Some(RunningStep {
+        after: after.parse().ok()?,
+        line: line.to_string(),
+        commit: lines.next().and_then(|h| Oid::from_hex(h).ok()),
+    })
 }
 
 /// Is the running step still (or again) the first line of the todo list?
-fn is_listed(todo: &[String], after: usize, line: &str) -> bool {
-    todo.len() == after + 1 && todo.first().is_some_and(|l| l == line)
+fn is_listed(todo: &[String], step: &RunningStep) -> bool {
+    todo.len() == step.after + 1 && todo.first() == Some(&step.line)
 }
 
 /// Put the step of a killed process back at the front of the todo list, unless
-/// it stopped for the user or made its commit. Returns the line put back; it
-/// stays recorded until [`end_step`].
+/// it stopped for the user or HEAD has the commit it made. A step that left
+/// HEAD alone (its result was empty) runs again with the same outcome. Returns
+/// the line put back; it stays recorded until [`end_step`].
 fn interrupted(dir: &Path) -> CliResult<Option<String>> {
-    let Some((after, line)) = running_step(dir) else {
+    let Some(step) = running_step(dir) else {
         return Ok(None);
     };
     let repo = open_repo()?;
-    let commit = line_commit(&line).and_then(|r| resolve_rev(&repo, r).ok());
-    let committed = commit.is_some_and(|c| {
-        let old = format!("{} ", c.to_hex());
-        current_head(&repo, dir) == Some(c)
-            || read_lines(&dir.join("rewritten-list"))
-                .iter()
-                .any(|l| l.starts_with(&old))
-    });
+    let committed = match (step.commit, current_head(&repo, dir)) {
+        (Some(new), Some(head)) => is_ancestor(&repo, &new, &head)?,
+        _ => false,
+    };
     if committed || dir.join("stopped-sha").exists() {
         end_step(dir);
         return Ok(None);
     }
     let mut todo = read_lines(&dir.join("git-rebase-todo"));
-    if !is_listed(&todo, after, &line) {
-        todo.insert(0, line.clone());
+    if !is_listed(&todo, &step) {
+        todo.insert(0, step.line.clone());
         write_todo(dir, &todo)?;
     }
-    Ok(Some(line))
+    Ok(Some(step.line))
 }
 
 /// Record that the step stopped with its result in the index: `--continue`
@@ -1196,15 +1243,34 @@ enum Stop {
     Pause,
 }
 
-/// Add git's advice for a step that went back on the todo list.
-fn rescheduled(e: CliError, line: &str) -> CliError {
-    let advice = format!(
-        "hint: Could not execute the todo command\nhint: \nhint:     {line}\nhint: \nhint: It has been rescheduled; To edit the command before continuing, please\nhint: edit the todo list first:\nhint: \nhint:     git rebase --edit-todo\nhint:     git rebase --continue"
-    );
+/// `e` with hint lines after its text.
+fn with_hints(e: CliError, hints: &str) -> CliError {
     match e {
-        CliError::Exit(code, text) => CliError::Exit(code, format!("{text}\n{advice}")),
-        other => CliError::Exit(1, format!("error: {other}\n{advice}")),
+        CliError::Exit(code, text) => CliError::Exit(code, format!("{text}\n{hints}")),
+        other => CliError::Exit(1, format!("error: {other}\n{hints}")),
     }
+}
+
+/// A step that went back on the todo list, with git's advice. The apply
+/// backend has no `--edit-todo`.
+fn rescheduled(e: CliError, line: &str, apply: bool) -> CliError {
+    let hints = if apply {
+        "hint: The step is back on the list; run \"git rebase --continue\" to run it again."
+            .to_string()
+    } else {
+        format!(
+            "hint: Could not execute the todo command\nhint: \nhint:     {line}\nhint: \nhint: It has been rescheduled; To edit the command before continuing, please\nhint: edit the todo list first:\nhint: \nhint:     git rebase --edit-todo\nhint:     git rebase --continue"
+        )
+    };
+    with_hints(e, &hints)
+}
+
+/// The result is staged, but the commit was not made.
+fn not_committed(e: CliError) -> CliError {
+    with_hints(
+        e,
+        "hint: The commit was not made. Fix the problem, then run \"git rebase --continue\",\nhint: or run \"git rebase --skip\" to leave this commit out.",
+    )
 }
 
 /// Run the remaining todo lines, then finish.
@@ -1231,7 +1297,7 @@ fn run(dir: &Path) -> CliResult<()> {
             left.insert(0, line.clone());
             write_todo(dir, &left)?;
             end_step(dir);
-            return Err(if o.apply { e } else { rescheduled(e, &line) });
+            return Err(rescheduled(e, &line, o.apply));
         }
         end_step(dir);
         match outcome {
@@ -1392,6 +1458,7 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         } else {
             crate::cmd::working_tree::hard_reset_tree(&repo, &work, oid).map_err(refuse)?;
         }
+        step_commits(dir, oid).map_err(refuse)?;
         set_head(&mut repo, dir, head, oid, "rebase: fast-forward").map_err(refuse)?;
         if o.apply && !o.quiet {
             println!(
@@ -1525,11 +1592,12 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         .ok_or_else(|| refuse(CliError::Msg("merge: missing result tree".into())))?;
     let _ = rest;
     let outcome = commit_step(&mut repo, dir, oid, &c, tree, head, kind, o);
-    if matches!(outcome, Err(Stop::NotCommitted(_))) {
+    if let Err(Stop::NotCommitted(e)) = outcome {
         if !git_dir.join("MERGE_MSG").exists() {
             let _ = fs::write(git_dir.join("MERGE_MSG"), &c.message);
         }
         record_stopped(&git_dir, dir, oid, &c, kind);
+        return Err(Stop::NotCommitted(not_committed(e)));
     }
     outcome
 }
@@ -1698,6 +1766,7 @@ fn commit_step(
         Kind::Squash => "squash",
         Kind::Fixup | Kind::FixupUseMsg | Kind::FixupReword => "fixup",
     };
+    step_commits(dir, &new).map_err(fail)?;
     set_head(
         repo,
         dir,
@@ -1836,16 +1905,8 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
             "error: Committing is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\nfatal: Exiting because of an unresolved conflict.".into(),
         ));
     }
-    if let Some(line) = back {
-        // What the killed process wrote, or the user since, is not overwritten.
-        if let Some(why) = worktree_state(&repo)? {
-            return Err(CliError::Exit(
-                1,
-                format!(
-                    "{why}\nhint: The rebase was interrupted during this step; it is back on the todo list:\nhint: \nhint:     {line}"
-                ),
-            ));
-        }
+    if !dir.join("stopped-sha").exists() {
+        refuse_leftovers(&repo, back.as_deref())?;
         end_step(dir);
     }
     if let Ok(hex) = fs::read_to_string(dir.join("stopped-sha")) {
@@ -1865,10 +1926,11 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
         };
         fs::write(dir.join("resumed"), "")?;
         let outcome = commit_step(&mut repo, dir, &oid, &c, tree, head, kind, &o);
+        // Left when there was nothing to commit (the user did it by hand).
+        let _ = fs::remove_file(dir.join("resumed"));
         if let Err(Stop::NotCommitted(e)) = outcome {
             // Still stopped: the next `--continue` commits the same result.
-            let _ = fs::remove_file(dir.join("resumed"));
-            return Err(e);
+            return Err(not_committed(e));
         }
         let _ = fs::remove_file(dir.join("stopped-sha"));
         if let Err(Stop::Fail(e) | Stop::Refused(e)) = outcome {
@@ -1887,10 +1949,10 @@ fn skip(dir: &Path) -> CliResult<()> {
     }
     let _ = fs::remove_file(repo.git_dir().join("MERGE_MSG"));
     let _ = fs::remove_file(dir.join("stopped-sha"));
-    if let Some((after, line)) = running_step(dir) {
+    if let Some(step) = running_step(dir) {
         // The step of a killed process is the one to skip.
         let todo = read_lines(&dir.join("git-rebase-todo"));
-        if is_listed(&todo, after, &line) {
+        if is_listed(&todo, &step) {
             write_todo(dir, &todo[1..])?;
         }
         end_step(dir);
@@ -1933,14 +1995,22 @@ fn abort(dir: &Path) -> CliResult<()> {
 }
 
 fn edit_todo(dir: &Path) -> CliResult<()> {
-    if !dir.join("interactive").exists() && !dir.join("opt-interactive").exists() {
+    // As git: any rebase of the merge backend, started with `-i` or not.
+    if dir.ends_with("rebase-apply") {
         return Err(CliError::fatal(
             "The --edit-todo action can only be used during interactive rebase.",
         ));
     }
+    let path = dir.join("git-rebase-todo");
+    let before = fs::read_to_string(&path).unwrap_or_default();
     interrupted(dir)?;
-    if let Some(ed) = sequence_editor() {
-        run_editor(&ed, &dir.join("git-rebase-todo"))?;
+    if let Some(ed) = sequence_editor()
+        && let Err(e) = run_editor(&ed, &path)
+    {
+        write_state(dir, "git-rebase-todo", &before)?;
+        return Err(e);
     }
+    // The list is what the user wants now, with or without that step.
+    end_step(dir);
     Ok(())
 }

@@ -496,6 +496,194 @@ fn skip_drops_the_step_of_a_killed_rebase() {
     assert_eq!(r.subjects("main..topic"), "two three four");
 }
 
+/// Kill the process while it commits `subject`; the hook is off afterwards.
+#[cfg(unix)]
+fn kill_at(r: &Repo, subject: &str, sequence_editor: &str) {
+    r.hook(
+        "prepare-commit-msg",
+        &format!("[ -e .git/ok ] || ! grep -q {subject} \"$1\" || kill -9 $PPID"),
+    );
+    let env = [("GIT_SEQUENCE_EDITOR", sequence_editor)];
+    let out = r.run_env(&["rebase", "-i", "main"], &env);
+    assert_eq!(out.status.code(), None, "{}", text(&out.stderr));
+    r.write(".git/ok", "");
+}
+
+#[cfg(unix)]
+fn edit_todo_with(r: &Repo, editor: &str) -> Option<i32> {
+    let env = [("GIT_SEQUENCE_EDITOR", editor)];
+    r.run_env(&["rebase", "--edit-todo"], &env).status.code()
+}
+
+/// After a kill the list is what `--edit-todo` leaves, the killed step too.
+#[cfg(unix)]
+#[test]
+fn edit_todo_after_a_kill_decides_about_the_step() {
+    for (editor, result) in [
+        ("true", ALL),
+        ("sed -i.bak -e 1d", "one three four"),
+        ("sed -i.bak -e '1{h;d;}' -e '2{G;}'", "one three two four"),
+    ] {
+        let r = Repo::new(Tool::Arks);
+        // `three` removes the file of `two`; without that they can be moved.
+        r.ok(&["reset", "-q", "--hard", "topic~3"]);
+        for name in ["two", "three", "four"] {
+            r.write(name, "x\n");
+            r.commit(name);
+        }
+        kill_at(&r, "two", "true");
+        assert_eq!(edit_todo_with(&r, editor), Some(0));
+        // What the killed step staged is still there.
+        assert_eq!(r.run(&["rebase", "--continue"]).0, 1, "{editor}");
+        r.ok(&["reset", "-q", "--hard"]);
+        assert_eq!(r.run(&["rebase", "--continue"]).0, 0, "{editor}");
+        assert_eq!(r.subjects("main..topic"), result, "{editor}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failing_editor_leaves_the_list_of_a_killed_rebase() {
+    let r = Repo::new(Tool::Arks);
+    kill_at(&r, "two", "true");
+    let before = r.list("git-rebase-todo");
+    assert_eq!(
+        edit_todo_with(&r, "sed -i.bak -e 1d \"$1\"; false"),
+        Some(1)
+    );
+    assert_eq!(r.list("git-rebase-todo"), before);
+    r.ok(&["reset", "-q", "--hard"]);
+    assert_eq!(r.run(&["rebase", "--continue"]).0, 0);
+    r.assert_complete();
+}
+
+/// The first of two equal steps is done, the second is killed.
+#[cfg(unix)]
+#[test]
+fn a_kill_in_the_second_of_two_equal_steps() {
+    let r = Repo::new(Tool::Arks);
+    r.hook(
+        "prepare-commit-msg",
+        "[ -e .git/ok ] || ! grep -q two \"$1\" && exit 0\n[ -e .git/first ] && kill -9 $PPID\n: > .git/first",
+    );
+    // one, two, three, two, four
+    let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e '2{h;}' -e '3{G;}'")];
+    let out = r.run_env(&["rebase", "-i", "main"], &env);
+    assert_eq!(out.status.code(), None, "{}", text(&out.stderr));
+    r.write(".git/ok", "");
+    assert_eq!(
+        r.list("done"),
+        strings(&["pick one", "pick two", "pick three", "pick two"])
+    );
+    assert_eq!(r.run(&["rebase", "--continue"]).0, 1);
+    r.ok(&["reset", "-q", "--hard"]);
+    assert_eq!(r.run(&["rebase", "--continue"]).0, 0);
+    assert_eq!(r.subjects("main..topic"), "one two three two four");
+}
+
+/// A commit the user makes after the kill does not stand for the killed step.
+#[cfg(unix)]
+#[test]
+fn a_commit_of_the_user_after_a_kill_replaces_no_step() {
+    let r = Repo::new(Tool::Arks);
+    kill_at(&r, "two", "true");
+    r.ok(&["reset", "-q", "--hard"]);
+    r.write("mine", "x\n");
+    r.commit("mine");
+    assert_eq!(r.run(&["rebase", "--continue"]).0, 0);
+    assert_eq!(r.subjects("main..topic"), "one mine two three four");
+}
+
+/// A step whose result is empty leaves HEAD alone. Killed after that, it runs
+/// again and is empty again.
+#[test]
+fn a_kill_after_an_empty_step_changes_nothing() {
+    let r = Repo::new(Tool::Arks);
+    let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e 2a\\\\break")];
+    let out = r.run_env(&["rebase", "-i", "main"], &env);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let two = r.ok(&["rev-parse", "topic~2"]);
+    r.write(
+        ".git/rebase-merge/running",
+        &format!("2 pick {} two\n", two.trim()),
+    );
+    assert_eq!(r.run(&["rebase", "--continue"]).0, 0);
+    r.assert_complete();
+}
+
+/// Changes that belong to no recorded stop would be overwritten or lost.
+#[test]
+fn continue_refuses_changes_that_belong_to_no_stop() {
+    for add in [false, true] {
+        let seen = same(|r| {
+            let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e 1a\\\\break")];
+            let out = r.run_env(&["rebase", "-i", "main"], &env);
+            assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+            r.write("d", "1\n2\n3\nmine\n");
+            if add {
+                r.ok(&["add", "d"]);
+            }
+            let (code, out) = r.run(&["rebase", "--continue"]);
+            assert_eq!(
+                fs::read_to_string(r.dir.join("d")).unwrap(),
+                "1\n2\n3\nmine\n"
+            );
+            (code, out, r.list("git-rebase-todo"))
+        });
+        assert_eq!(seen.0, 1);
+        assert_eq!(seen.2.len(), 3);
+    }
+}
+
+#[test]
+fn edit_todo_works_without_interactive() {
+    same(|r| {
+        r.block();
+        assert_eq!(r.run(&["rebase", "main"]).0, 1);
+        let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e 1d")];
+        let out = r.run_env(&["rebase", "--edit-todo"], &env);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        r.list("git-rebase-todo")
+    });
+    let r = Repo::new(Tool::Arks);
+    r.block();
+    assert_eq!(r.run(&["rebase", "--apply", "main"]).0, 1);
+    assert_eq!(r.run(&["rebase", "--edit-todo"]).0, 128);
+}
+
+#[test]
+fn a_stop_says_how_to_go_on() {
+    let r = Repo::new(Tool::Arks);
+    r.block();
+    let (_, out) = r.run(&["rebase", "--apply", "main"]);
+    assert!(
+        out.contains("The step is back on the list; run \"git rebase --continue\""),
+        "{out}"
+    );
+    let r = Repo::new(Tool::Arks);
+    r.hook("prepare-commit-msg", FAIL_TWO);
+    for args in [["rebase", "main"], ["rebase", "--continue"]] {
+        let (code, out) = r.run(&args);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("then run \"git rebase --continue\""), "{out}");
+        assert!(out.contains("\"git rebase --skip\""), "{out}");
+    }
+}
+
+/// The user commits the stopped step by hand: nothing is left of the stop.
+#[test]
+fn a_stopped_commit_made_by_hand() {
+    let r = Repo::new(Tool::Arks);
+    r.hook("prepare-commit-msg", FAIL_TWO);
+    assert_eq!(r.run(&["rebase", "main"]).0, 1);
+    r.write(".git/ok", "");
+    r.ok(&["commit", "-q", "-m", "two"]);
+    let (code, out) = r.run(&["rebase", "--continue"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("changed"), "no summary line: {out}");
+    r.assert_complete();
+}
+
 fn sequencer_todo(r: &Repo) -> Vec<String> {
     fs::read_to_string(r.dir.join(".git/sequencer/todo"))
         .unwrap_or_default()
