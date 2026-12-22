@@ -596,6 +596,9 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
         return create_and_switch(&name, start.as_deref(), force_create, &o);
     }
     let Some(first) = positional.first().cloned() else {
+        if o.detach {
+            return detach_to("HEAD", &o);
+        }
         return Err(CliError::fatal("missing branch or commit argument"));
     };
     let name = expand_previous(&first)?;

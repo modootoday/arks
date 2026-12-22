@@ -47,6 +47,8 @@ const LEAVES: &[&str] = &[
     "$P switch -c new",
     "$P switch -C old",
     "$P switch --orphan new",
+    "$P switch --detach",
+    "$P switch -f --detach",
     "$P switch none",
     "$P stash",
     "$P stash -q -k",
