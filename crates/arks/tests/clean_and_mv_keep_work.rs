@@ -392,10 +392,10 @@ fn mv_refuses_two_sources_for_one_target() {
     }
 }
 
-/// Git moves the first source and then fails (directories), or overwrites it
-/// (`-f` with a target that exists). Nothing moves here.
+/// The files of two directories count one by one, and a target that exists
+/// already is overwritten with `-f`, by the second source as well.
 #[test]
-fn mv_moves_nothing_when_directories_or_forced_sources_collide() {
+fn mv_compares_the_targets_that_git_compares() {
     if !git_available() {
         return;
     }
@@ -403,25 +403,26 @@ fn mv_moves_nothing_when_directories_or_forced_sources_collide() {
         write(r, "p/k", "p\n");
         write(r, "q/k", "q\n");
         write(r, "p/s/x", "p\n");
-        write(r, "q/s/y", "q\n");
+        write(r, "q/s/x", "q\n");
+        write(r, "r/s/y", "r\n");
         write(r, "dst/k", "old\n");
         commit_all(r);
     };
-    let before = after(env!("CARGO_BIN_EXE_arks"), &setup, "", &["status"]).files;
     for args in [
         &["mv", "-f", "p/k", "q/k", "dst"][..],
         &["mv", "p/s", "q/s", "dst"],
+        &["mv", "-f", "p/s", "q/s", "dst"],
+        &["mv", "p/s", "p/s", "dst"],
     ] {
-        let got = after(env!("CARGO_BIN_EXE_arks"), &setup, "", args);
-        assert_eq!(got.code, Some(128), "{args:?}: {got:?}");
-        assert_eq!(got.files, before, "{args:?}");
-        assert!(
-            got.lines
-                .iter()
-                .any(|l| l.contains("multiple sources for the same target")),
-            "{args:?}: {got:?}"
-        );
+        same_as_git(&setup, args);
     }
+    // Git moves the first directory and then fails. Not yet as Git: the exit
+    // code and the text of that failure.
+    let args = ["mv", "p/s", "r/s", "dst"];
+    let git = after("git", &setup, "", &args);
+    let got = after(env!("CARGO_BIN_EXE_arks"), &setup, "", &args);
+    assert_ne!(got.code, Some(0), "{got:?}");
+    assert_eq!(got.files, git.files);
 }
 
 /// Not yet as Git, which leaves out what `:!` names: the command refuses, so
