@@ -6,7 +6,7 @@
 use super::{Op, Opts, failed, sequencer_dir, stopped_op};
 use crate::cmd::switch_tree::commit_files;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, quiet, read_index};
+use crate::util::{open_repo, read_index};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs;
@@ -35,14 +35,6 @@ pub(crate) fn leave(repo: &Repository, say: bool) {
     }
 }
 
-/// After `checkout`: what was stopped on the branch before does not go on here.
-pub(crate) fn left_by_checkout(repo: &Repository) -> CliResult<()> {
-    if read_index(repo)?.entries.iter().all(|e| e.stage() == 0) {
-        leave(repo, !quiet());
-    }
-    Ok(())
-}
-
 /// Files with edits of the user that the pick would write over.
 pub(super) fn edits_in_the_way(op: Op, mut dirty: Vec<String>) -> CliError {
     dirty.sort();
@@ -54,23 +46,6 @@ pub(super) fn edits_in_the_way(op: Op, mut dirty: Vec<String>) -> CliError {
             op.name()
         ),
     )
-}
-
-/// `switch` does not leave a pick that waits, not even with `--discard-changes`.
-pub(crate) fn refuse_switch(repo: &Repository) -> CliResult<()> {
-    let git = repo.git_dir();
-    if git.join("rebase-merge").is_dir() || git.join("rebase-apply").is_dir() {
-        return Ok(());
-    }
-    for (op, doing) in [(Op::Pick, "cherry-picking"), (Op::Revert, "reverting")] {
-        if git.join(op.head_file()).is_file() {
-            return Err(CliError::fatal(format!(
-                "cannot switch branch while {doing}\nConsider \"git {} --quit\" or \"git worktree add\".",
-                op.name()
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Is `HEAD` somewhere else than where the sequence left it? Then the way back

@@ -2,8 +2,8 @@
 
 use crate::cmd::hook_points;
 use crate::cmd::marked::Refusal;
+use crate::cmd::operation;
 use crate::cmd::opt_parse::{Mode, Parsed, parse, read_pathspec_file};
-use crate::cmd::pick::{left_by_checkout, refuse_switch};
 use crate::cmd::rev_spellings::branch_or_rev;
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::unmerged_paths::{Unmerged, UnmergedPaths, check_options};
@@ -21,6 +21,8 @@ use first_checkout::{first_checkout, move_files};
 
 /// Options shared by `checkout` and `switch` once parsed.
 struct SwitchOpts {
+    /// `switch`, which does not leave a merge that waits; `checkout` ends it.
+    is_switch: bool,
     quiet: bool,
     force: bool,
     detach: bool,
@@ -60,6 +62,7 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
         crate::util::set_quiet_from(&["-q".to_string()]);
     }
     Ok(SwitchOpts {
+        is_switch: force_key != "force",
         quiet,
         force: p.on(force_key) || p.on("force"),
         detach: p.on("detach"),
@@ -75,6 +78,17 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
         guess: p.flag("guess") != Some(false),
         ignore_other_worktrees: p.on("ignore-other-worktrees"),
     })
+}
+
+/// Before HEAD and the tree move.
+fn may_leave(repo: &arks_repo::Repository, o: &SwitchOpts) -> CliResult<()> {
+    if o.is_switch {
+        operation::refuse_switch(repo)?;
+    }
+    if !o.force {
+        operation::refuse_unmerged(repo)?;
+    }
+    Ok(())
 }
 
 /// The branch `@{-n}` names (n-th previous `checkout: moving from X to Y`).
@@ -241,6 +255,9 @@ fn create_and_switch(
             "a branch named '{name}' already exists"
         )));
     }
+    if o.is_switch {
+        operation::refuse_switch(&repo)?;
+    }
     if existed && !o.ignore_other_worktrees {
         refuse_branch_held_elsewhere(&repo, name, &full)?;
     }
@@ -251,6 +268,7 @@ fn create_and_switch(
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
         Vec::new()
     } else if head != Some(oid) || start.is_some() || o.no_fast_path {
+        operation::refuse_unmerged(&repo)?;
         move_files(&repo, &work, head.as_ref(), &oid)?
     } else {
         Vec::new()
@@ -310,7 +328,7 @@ fn create_and_switch(
             eprintln!("Switched to a new branch '{name}'");
         }
     }
-    left_by_checkout(&repo)
+    operation::end(&repo, !o.quiet)
 }
 
 /// Restore paths for `checkout [<tree-ish>] [--] <pathspec>...`: from the tree, or from the
@@ -385,7 +403,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         return checkout_paths(&paths, source.as_deref(), overlay, unmerged);
     }
     if let Some(name) = p.value("orphan") {
-        return checkout_orphan(&name, positional.first().map(String::as_str));
+        return checkout_orphan(&name, positional.first().map(String::as_str), &o);
     }
     let create = p
         .value("-b")
@@ -415,16 +433,13 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
     }
     if o.detach {
         return match positional.as_slice() {
-            [] => detach_to("HEAD", o.force),
-            [rev] => detach_to(rev, o.force),
+            [] => detach_to("HEAD", &o),
+            [rev] => detach_to(rev, &o),
             _ => Err(CliError::fatal("'--detach' does not take a path argument")),
         };
     }
     if positional.is_empty() {
-        if o.force {
-            return detach_or_force_head();
-        }
-        return stay_on_head();
+        return stay_on_head(&o);
     }
     if positional[0] == "-" || positional[0].starts_with("@{-") {
         match expand_previous(&positional[0]) {
@@ -442,11 +457,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
     }
     if positional.len() == 1 && positional[0] == "HEAD" {
         // `checkout [-f] HEAD`: stay on the current branch.
-        return if o.force {
-            detach_or_force_head()
-        } else {
-            stay_on_head()
-        };
+        return stay_on_head(&o);
     }
     // git-checkout: an argument that names no branch or commit but a path is a
     // pathspec (`checkout <path>` == `checkout -- <path>`).
@@ -486,28 +497,25 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
     drop(repo);
     // A commit-ish that is not a branch name detaches HEAD (git-checkout).
     if !is_branch {
-        return detach_to(&first, o.force);
+        return detach_to(&first, &o);
     }
     switch_branch(&first, &o)
 }
 
-/// `checkout` with no branch: the files stay, unless there is no index yet.
-fn stay_on_head() -> CliResult<()> {
+/// `checkout` with no branch: the files stay, unless there is no index yet. `-f` throws local
+/// changes to tracked files away.
+fn stay_on_head(o: &SwitchOpts) -> CliResult<()> {
     let repo = open_repo()?;
+    may_leave(&repo, o)?;
     if let Ok(head) = repo.head_oid() {
-        first_checkout(&repo, &work_tree(&repo)?, Some(&head), &head)?;
+        let work = work_tree(&repo)?;
+        if o.force {
+            crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head, Refusal::First)?;
+        } else {
+            first_checkout(&repo, &work, Some(&head), &head)?;
+        }
     }
-    Ok(())
-}
-
-/// `checkout -f` with no branch: throw away local changes to tracked files.
-fn detach_or_force_head() -> CliResult<()> {
-    let repo = open_repo()?;
-    let work = work_tree(&repo)?;
-    if let Ok(h) = repo.head_oid() {
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h, Refusal::First)?;
-    }
-    left_by_checkout(&repo)
+    operation::end(&repo, !o.quiet)
 }
 
 /// `checkout --orphan <new-branch> [<start-point>]`.
@@ -515,7 +523,7 @@ fn detach_or_force_head() -> CliResult<()> {
 /// Points `HEAD` at an unborn branch (symbolic ref with no tip yet), and leaves
 /// the index/worktree populated from `<start-point>` (default `HEAD`) so the
 /// first commit has no parents. Cite: git-checkout(1) 2.39.0 `--orphan`.
-fn checkout_orphan(name: &str, start_point: Option<&str>) -> CliResult<()> {
+fn checkout_orphan(name: &str, start_point: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let start = start_point.unwrap_or("HEAD");
     let oid = resolve_rev(&repo, start)?;
@@ -528,7 +536,13 @@ fn checkout_orphan(name: &str, start_point: Option<&str>) -> CliResult<()> {
     // The index and work tree move to <start-point> like a branch switch.
     let work = work_tree(&repo)?;
     let head = repo.head_oid().ok();
-    let carried = move_files(&repo, &work, head.as_ref(), &oid)?;
+    may_leave(&repo, o)?;
+    let carried = if o.force {
+        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
+        Vec::new()
+    } else {
+        move_files(&repo, &work, head.as_ref(), &oid)?
+    };
     // Unborn branch: symbolic HEAD only — do not create refs/heads/<name> yet.
     repo.refs_mut().set_symbolic("HEAD", &full)?;
     if !crate::util::quiet() {
@@ -537,7 +551,7 @@ fn checkout_orphan(name: &str, start_point: Option<&str>) -> CliResult<()> {
         }
         eprintln!("Switched to a new branch '{name}'");
     }
-    left_by_checkout(&repo)
+    operation::end(&repo, !o.quiet)
 }
 
 pub fn cmd_switch(args: &[String]) -> CliResult<()> {
@@ -559,7 +573,6 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
         if !positional.is_empty() {
             return Err(CliError::fatal("'--orphan' cannot take <start-point>"));
         }
-        refuse_switch(&open_repo()?)?;
         return switch_orphan(&name);
     }
     let create = p
@@ -571,9 +584,6 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
             129,
             "usage: git switch [<options>] [<branch>]".into(),
         ));
-    }
-    if create.is_some() || !positional.is_empty() {
-        refuse_switch(&open_repo()?)?;
     }
     let edits_only = p.on("discard-changes") && !p.on("force");
     if let Some(to) = positional.first().filter(|_| edits_only) {
@@ -590,7 +600,7 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
     };
     let name = expand_previous(&first)?;
     if o.detach {
-        return detach_to(&name, o.force);
+        return detach_to(&name, &o);
     }
     let repo = open_repo()?;
     if o.track.as_ref().is_some_and(|t| t.as_deref() != Some("no")) {
@@ -637,6 +647,8 @@ fn switch_orphan(name: &str) -> CliResult<()> {
             "a branch named '{name}' already exists"
         )));
     }
+    operation::refuse_switch(&repo)?;
+    operation::refuse_unmerged(&repo)?;
     let work = work_tree(&repo)?;
     let head_files = match repo.head_oid() {
         Ok(h) => crate::cmd::switch_tree::commit_files(&repo, &h)?,
@@ -699,7 +711,7 @@ fn switch_orphan(name: &str) -> CliResult<()> {
     if !crate::util::quiet() {
         eprintln!("Switched to a new branch '{name}'");
     }
-    Ok(())
+    operation::end(&repo, !crate::util::quiet())
 }
 
 pub(crate) fn branch_ref(name: &str) -> String {
@@ -732,12 +744,17 @@ fn refuse_branch_held_elsewhere(
 }
 
 fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
-    let force = o.force;
     let mut repo = open_repo()?;
     let full = branch_ref(name);
     let oid = repo.refs().resolve(&full)?;
+    if o.is_switch {
+        operation::refuse_switch(&repo)?;
+    }
     if !o.ignore_other_worktrees {
         refuse_branch_held_elsewhere(&repo, name, &full)?;
+    }
+    if !o.force {
+        operation::refuse_unmerged(&repo)?;
     }
     // Same-commit switch (e.g. `branch topic` then `checkout topic`): update
     // HEAD only — skip worktree/index rewrite (git short-circuit class; M17).
@@ -750,15 +767,14 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     // TOCTOU-003 (M19 Cx-2): refuse checkouts that would overwrite local edits — now
     // per path via the two-way switch (git semantics: non-conflicting changes carry over).
     let mut carried = Vec::new();
-    if force {
+    if o.force {
         let work = work_tree(&repo)?;
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
     } else if !(same_oid && index_populated) {
         let work = work_tree(&repo)?;
         let head = repo.head_oid().ok();
         if !first_checkout(&repo, &work, head.as_ref(), &oid)? {
-            carried = crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)
-                .map_err(|e| CliError::Msg(format!("{e} (TOCTOU-003)")))?;
+            carried = crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)?;
         }
     }
     let was_current = matches!(repo.head_target(), Ok(RefTarget::Symbolic(ref s)) if *s == full);
@@ -784,11 +800,11 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
             eprintln!("Switched to branch '{name}'");
         }
     }
-    left_by_checkout(&repo)
+    operation::end(&repo, !o.quiet)
 }
 
 /// `checkout --detach <rev>` / `switch --detach <rev>` with a two-way switch.
-fn detach_to(rev: &str, force: bool) -> CliResult<()> {
+fn detach_to(rev: &str, o: &SwitchOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let oid = crate::cmd::shared::peel_to_kind(
         &repo,
@@ -797,9 +813,10 @@ fn detach_to(rev: &str, force: bool) -> CliResult<()> {
         rev,
     )?;
     let head = repo.head_oid().ok();
+    may_leave(&repo, o)?;
     // The two-way switch also reports carried local changes for a same-commit detach.
     let work = work_tree(&repo)?;
-    let carried = if force {
+    let carried = if o.force {
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
         Vec::new()
     } else {
@@ -823,7 +840,7 @@ fn detach_to(rev: &str, force: bool) -> CliResult<()> {
     if !crate::util::quiet() {
         eprintln!("HEAD is now at {} {subject}", &oid.to_hex()[..7]);
     }
-    left_by_checkout(&repo)
+    operation::end(&repo, !o.quiet)
 }
 
 /// git-restore core (also `checkout -- <path>`): copy `<pathspec>` matches
