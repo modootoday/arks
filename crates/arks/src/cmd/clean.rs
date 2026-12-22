@@ -26,7 +26,8 @@ pub(crate) struct Selection<'a> {
     pub(crate) directories: bool,
     /// `-ff`: nested repositories are deleted too.
     pub(crate) nested_repositories: bool,
-    /// Work-tree-relative paths; an empty one selects everything.
+    /// Work-tree-relative paths; an empty one selects everything, and one
+    /// with a trailing `/` only a directory.
     pub(crate) specs: Vec<String>,
 }
 
@@ -90,10 +91,11 @@ impl Selection<'_> {
     }
 
     /// Whether a pathspec names `rel` or a directory above it.
-    fn selects(&self, rel: &str) -> bool {
-        self.specs
-            .iter()
-            .any(|s| s.is_empty() || rel == s || is_below(rel, s))
+    fn selects(&self, rel: &str, is_dir: bool) -> bool {
+        self.specs.iter().any(|s| {
+            let name = s.trim_end_matches('/');
+            s.is_empty() || is_below(rel, name) || (rel == name && (is_dir || name == s))
+        })
     }
 
     /// Select below the directory `dir`; `ignored` when a rule excludes `dir`.
@@ -131,7 +133,7 @@ impl Selection<'_> {
                 found.add(self.visit_directory(tracked, rel, ignored, out));
             } else if (kind.is_file() || kind.is_symlink())
                 && !tracked.paths.contains(rel.as_str())
-                && self.selects(&rel)
+                && self.selects(&rel, false)
             {
                 found.add(self.select(rel, ignored, out));
             }
@@ -152,10 +154,15 @@ impl Selection<'_> {
         if tracked.directories.contains(rel.as_str()) {
             return self.visit(tracked, &rel, ignored, out);
         }
-        // A directory with a pathspec below it is never deleted itself, even
-        // when another pathspec names it.
-        let leads = self.specs.iter().any(|s| is_below(s, &rel));
-        if !leads && !self.selects(&rel) {
+        // A directory with a pathspec below it is not deleted itself, even when
+        // `dir` names it too; only `dir/` counts for more.
+        let named = format!("{rel}/");
+        let leads = !self.specs.contains(&named)
+            && self
+                .specs
+                .iter()
+                .any(|s| is_below(s.trim_end_matches('/'), &rel));
+        if !leads && !self.selects(&rel, true) {
             return Found::default();
         }
         let nested = holds_repository(&self.work.join(&rel));
