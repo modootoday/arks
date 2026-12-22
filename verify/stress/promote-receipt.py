@@ -47,7 +47,7 @@ def detect_findings(receipt: dict, extra_findings: list[dict]) -> list[dict]:
                 "status": "open",
                 "scenario": "S5c",
                 "title": "HTTP accept loop exits on EMFILE (os error 24) under low RLIMIT_NOFILE",
-                "location": "crates/arks-server/src/serve.rs:184,243",
+                "location": "crates/arks-server/src/serve/mod.rs",
                 "observed": (
                     f"RLIMIT_NOFILE={s5c.get('nofile_limit')} with {s5c.get('attempted_conns')} "
                     f"connections terminated arks serve (exit_code={s5c.get('exit_code')})"
@@ -71,7 +71,7 @@ def detect_findings(receipt: dict, extra_findings: list[dict]) -> list[dict]:
                 "status": "open",
                 "scenario": "S2",
                 "title": "Slowloris partial-header dribble pins concurrency slots without cumulative header deadline",
-                "location": "crates/arks-server/src/serve.rs:315,344-366",
+                "location": "crates/arks-server/src/serve/connection.rs",
                 "observed": (
                     f"{slowloris.get('completed_200')} Slowloris clients held slots for 2s+ and "
                     f"completed HTTP 200 while pushing flood clients to {s2.get('status_counts', {}).get('503', 0)} 503s"
