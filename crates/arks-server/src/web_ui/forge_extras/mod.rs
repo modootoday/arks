@@ -48,16 +48,9 @@ pub fn render_new_pr(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
             html_escape(b)
         ));
     }
-    let pr_tpl = load_repo_template(
-        repo,
-        &ctx.default_branch,
-        &[
-            ".arks/PULL_REQUEST_TEMPLATE.md",
-            ".github/PULL_REQUEST_TEMPLATE.md",
-            "PULL_REQUEST_TEMPLATE.md",
-        ],
-    )
-    .unwrap_or_default();
+    let pr_tpl = resolve_pull_request_template(repo, &ctx.default_branch)
+        .map(|(_, content)| content)
+        .unwrap_or_default();
     let body = format!(
         "<div class=\"toolbar\"><a href=\"{m}/pulls\">← Pull Requests</a> <strong>New Pull Request</strong></div>\
          <div class=\"card\"><div class=\"card-header\"><strong>Open Pull Request</strong></div>\
@@ -86,21 +79,53 @@ pub fn render_new_pr(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     )
 }
 
-pub(crate) fn load_repo_template(
+fn normalize_symmetric_rel(raw: &str) -> Option<String> {
+    let trimmed_ws = raw.trim();
+    if trimmed_ws.starts_with('/') {
+        return None;
+    }
+    let trimmed = trimmed_ws.trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Resolve a declarative repository file at `rev` in strict precedence order:
+/// 1. `.arks/<rel>`
+/// 2. `.github/<rel>`
+/// 3. `<rel>` (repository root)
+///
+/// Returns `(matched_path, utf8_content)`.
+pub fn resolve_symmetric_repo_file_at_rev(
     repo: &Repository,
     rev: &str,
-    candidates: &[&str],
-) -> Option<String> {
+    rel: &str,
+) -> Option<(String, String)> {
+    let clean = normalize_symmetric_rel(rel)?;
     let oid = super::resolve_rev_oid(repo, rev)?;
     let tree_map = arks_repo::commit_tree_map(repo, &oid).ok()?;
+    let candidates = [format!(".arks/{clean}"), format!(".github/{clean}"), clean];
     for path in candidates {
-        if let Some(blob_oid) = tree_map.get(*path)
+        if let Some(blob_oid) = tree_map.get(&path)
             && let Some(bytes) = super::load_blob(repo, blob_oid)
         {
-            return Some(String::from_utf8_lossy(&bytes).into_owned());
+            return Some((path, String::from_utf8_lossy(&bytes).into_owned()));
         }
     }
     None
+}
+
+/// Resolve the default Pull Request template at `rev`:
+/// `PULL_REQUEST_TEMPLATE.md` in `.arks/` -> `.github/` -> root.
+pub fn resolve_pull_request_template(repo: &Repository, rev: &str) -> Option<(String, String)> {
+    resolve_symmetric_repo_file_at_rev(repo, rev, "PULL_REQUEST_TEMPLATE.md")
 }
 
 /// Handle `POST /pulls/new`.
