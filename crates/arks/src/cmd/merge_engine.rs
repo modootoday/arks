@@ -638,6 +638,10 @@ fn plan_trees(
             &mut plan,
         )?;
     }
+    // A path our side does not have is not in the work tree through git: a
+    // file there is the user's (for example kept by `rm --cached`).
+    plan.ops
+        .retain(|op| !matches!(op, WorkOp::Remove(p) if !ours_side.contains_key(p)));
     Ok(plan)
 }
 
