@@ -8,6 +8,7 @@
 //! `-z`, `--branch`, `-u`, `-v`).
 //! Primary: <https://git-scm.com/docs/git-commit>.
 
+use crate::cmd::commit_paths::{partial_commit_blocker, stage_named_paths, unmerged_files};
 use crate::cmd::core::{
     add_signoff, cmd_add, pathspec_rel, print_commit_summary, run_claimed_hooks,
 };
@@ -414,7 +415,7 @@ fn index_map(entries: &[arks_index::IndexEntry]) -> std::collections::BTreeMap<S
         .collect()
 }
 
-fn tree_map(
+pub(super) fn tree_map(
     repo: &Repository,
     commit: Option<&Oid>,
 ) -> CliResult<std::collections::BTreeMap<String, Oid>> {
@@ -452,26 +453,6 @@ fn check_pathspecs_known(specs: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-/// The operation in progress that a commit of named paths would cut short.
-fn partial_commit_blocker(git_dir: &std::path::Path) -> Option<&'static str> {
-    let has = |name: &str| git_dir.join(name).exists();
-    if has("MERGE_HEAD") {
-        Some("merge")
-    } else if has("CHERRY_PICK_HEAD") && !has("rebase-merge") && !has("rebase-apply") {
-        Some("cherry-pick")
-    } else {
-        None
-    }
-}
-
-fn unmerged_files() -> CliError {
-    CliError::Exit(
-        128,
-        "error: Committing is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\nfatal: Exiting because of an unresolved conflict."
-            .into(),
-    )
-}
-
 /// Stage what the commit takes and return the index entries to commit (plus the
 /// original `Index` when committing the full stage-0 index cleanly for `TREE` stamping).
 fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<arks_index::Index>)> {
@@ -489,7 +470,7 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     if o.all {
         cmd_add(&["-u".into()])?;
     }
-    if !o.pathspecs.is_empty() && !o.patch && !o.interactive {
+    if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
         check_pathspecs_known(&o.pathspecs)?;
     }
     if o.patch {
@@ -503,7 +484,7 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
         a.extend(o.pathspecs.iter().cloned());
         cmd_add(&a)?;
     } else if !o.pathspecs.is_empty() {
-        cmd_add(&o.pathspecs)?;
+        stage_named_paths(&o.pathspecs, o.include)?;
     }
     let repo = open_repo()?;
     let mut index = read_index(&repo)?;
@@ -626,7 +607,34 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
     }
 }
 
+/// The index as it was before `commit -a` / `commit <paths>` staged anything.
+struct IndexBeforeStaging {
+    path: std::path::PathBuf,
+    bytes: Vec<u8>,
+    head: Option<Oid>,
+}
+
 pub fn cmd_commit(args: &[String]) -> CliResult<()> {
+    let mut before = None;
+    let res = commit_with_index_snapshot(args, &mut before);
+    // A commit that fails after `-a` or paths staged content (a rejecting
+    // hook, a signing failure) leaves the index as it was: Git stages into a
+    // temporary index and discards it (#1017). Nothing is restored once a
+    // commit exists, whatever failed afterwards.
+    if res.is_err()
+        && let Some(b) = before
+        && open_repo().is_ok_and(|repo| repo.head_oid().ok() == b.head)
+        && let Err(e) = arks_index::write_index_locked(&b.path, &b.bytes)
+    {
+        eprintln!("warning: the index was not put back: {e}");
+    }
+    res
+}
+
+fn commit_with_index_snapshot(
+    args: &[String],
+    before: &mut Option<IndexBeforeStaging>,
+) -> CliResult<()> {
     let p = parse(
         "commit",
         args,
@@ -656,6 +664,17 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
         }
         (v, None)
     } else {
+        if (o.all || !o.pathspecs.is_empty()) && !o.patch && !o.interactive {
+            let repo = open_repo()?;
+            let path = repo.index_path();
+            if let Ok(bytes) = fs::read(&path) {
+                *before = Some(IndexBeforeStaging {
+                    path,
+                    bytes,
+                    head: repo.head_oid().ok(),
+                });
+            }
+        }
         prepare_index(&o)?
     };
     let mut repo = open_repo()?;
@@ -708,12 +727,14 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
         let empty_initial = entries.is_empty() && parent_tree_oid.is_none();
         if parent_tree_oid == Some(tree) || empty_initial {
             // git prints the status (what is not staged) and exits 1.
-            let mut st = Vec::new();
-            if !o.pathspecs.is_empty() {
-                st.push("--".to_string());
-                st.extend(o.pathspecs.iter().cloned());
+            // For named paths that is the state on top of HEAD; the index comes
+            // back with the error.
+            if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
+                let mut index = read_index(&repo)?;
+                index.entries = entries;
+                crate::util::write_index(&repo, &index)?;
             }
-            crate::cmd::core::cmd_status(&st)?;
+            crate::cmd::core::cmd_status(&[])?;
             return Err(CliError::silent(1));
         }
     }
