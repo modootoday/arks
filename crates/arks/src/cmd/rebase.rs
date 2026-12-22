@@ -17,6 +17,7 @@ mod commit;
 mod conflict;
 mod root;
 mod squash;
+mod start_dir;
 mod state;
 
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
@@ -109,6 +110,7 @@ fn no_rebase() -> CliError {
 }
 
 pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
+    start_dir::go_to_the_top()?;
     let p = parse(
         "rebase",
         args,
