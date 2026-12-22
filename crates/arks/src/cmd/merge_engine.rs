@@ -878,6 +878,7 @@ pub(crate) enum Favor {
     None,
     Ours,
     Theirs,
+    Union,
 }
 
 impl Default for MergeLabels {
@@ -911,6 +912,7 @@ pub(crate) fn merge_text(
         Favor::None => MergeFavor::None,
         Favor::Ours => MergeFavor::Ours,
         Favor::Theirs => MergeFavor::Theirs,
+        Favor::Union => MergeFavor::Union,
     };
     let names = [&*labels.ours, &*labels.base, &*labels.theirs];
     let (merged, conflicts) = merge_three(base, ours, theirs, names, style, favor, 7);

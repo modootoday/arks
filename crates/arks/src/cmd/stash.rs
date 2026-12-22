@@ -9,10 +9,17 @@
 //! `refs/stash` reflog, whose messages `stash list` prints.
 //! Primary: <https://git-scm.com/docs/git-stash>.
 //!
-//! Partial: `--include-untracked`, `--keep-index`, pathspec-limited push
-//! and `apply --index` are not claimed; apply refuses when a path it would
-//! touch has local changes instead of merging.
+//! Partial: `--include-untracked`, `--keep-index` and pathspec-limited push
+//! are not claimed. Apply refuses when a path it would touch has changes in
+//! the work tree.
 
+mod entry;
+mod merge;
+mod staged;
+
+use self::entry::{Sel, entry, entry_index};
+use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
+use self::staged::staged_changes;
 use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -113,18 +120,18 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                 },
                 Mode::default(),
             )?;
-            stash_apply(&p.args(), p.on("quiet"), p.on("index"), sub == "pop")
+            stash_apply(&p.operands(), p.on("quiet"), p.on("index"), sub == "pop")
         }
         "show" => stash_show(rest),
         "drop" => {
             let p = parse("stash drop", rest, t::STASH__DROP, Mode::default())?;
             let repo = open_repo()?;
-            let sel = entry_index(&p.args())?;
+            let sel = entry_index(&repo, &p.operands())?;
             stash_drop(&repo, &sel, p.on("quiet"))
         }
         "clear" => {
-            if !rest.is_empty() {
-                return Err(CliError::Exit(129, "usage: git stash clear".into()));
+            if let Some(a) = rest.iter().find(|a| *a != "--") {
+                return Err(clear_takes_nothing(a));
             }
             stash_clear()
         }
@@ -152,7 +159,7 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
             // Pin 2.39.5 stores any object name it can resolve (the
             // stash-like check arrived in 2.43); an unknown name fails with 1.
             let oid = if a[0].starts_with("stash@{") || a[0].starts_with("refs/stash@{") {
-                entry(&repo, &entry_index(&a)?)?
+                entry(&repo, &entry_index(&repo, &a)?)?
             } else {
                 resolve_rev(&repo, &a[0]).map_err(|_| {
                     CliError::Exit(1, format!("Cannot update refs/stash with {}", a[0]))
@@ -483,12 +490,7 @@ fn checkout_blob(
             } else {
                 let out = eol_cfg.normalize_checkout(work, repo.common_dir(), path, &payload);
                 fs::write(&abs, out.as_ref())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
-                    fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
-                }
+                crate::cmd::merge_helpers::set_exec(&abs, mode)?;
             }
             let meta = fs::symlink_metadata(&abs)?;
             let mut e = crate::cmd::working_tree::stat_entry(path, oid, &meta);
@@ -705,65 +707,28 @@ fn stash_list(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-/// A selected stash entry: its position, the reflog name git reports when
-/// it is out of range, and how `drop` names it.
-struct Sel {
-    n: usize,
-    log: &'static str,
-    shown: String,
-}
-
-/// `stash@{<n>}` / `<n>` argument (default 0).
-fn entry_index(args: &[String]) -> CliResult<Sel> {
-    let Some(a) = args.iter().find(|a| !a.starts_with('-')) else {
-        return Ok(Sel {
-            n: 0,
-            log: "refs/stash",
-            shown: "refs/stash@{0}".into(),
-        });
-    };
-    if a == "stash" || a == "refs/stash" {
-        return Ok(Sel {
-            n: 0,
-            log: "refs/stash",
-            shown: "refs/stash@{0}".into(),
-        });
+/// `stash clear` with an option or another argument.
+fn clear_takes_nothing(arg: &str) -> CliError {
+    match arg.strip_prefix("--") {
+        Some(name) => CliError::Exit(
+            129,
+            format!("error: unknown option `{name}'\nusage: git stash clear"),
+        ),
+        None => CliError::Exit(
+            1,
+            "error: git stash clear with arguments is unimplemented".into(),
+        ),
     }
-    let (inner, log, shown) = if let Some(r) = a.strip_prefix("stash@{") {
-        (r.strip_suffix('}'), "stash", a.clone())
-    } else if let Some(r) = a.strip_prefix("refs/stash@{") {
-        (r.strip_suffix('}'), "refs/stash", a.clone())
-    } else {
-        (
-            Some(a.as_str()),
-            "refs/stash",
-            format!("refs/stash@{{{a}}}"),
-        )
-    };
-    let n = inner
-        .and_then(|x| x.parse().ok())
-        .ok_or_else(|| CliError::Exit(1, format!("error: {a} is not a valid reference")))?;
-    Ok(Sel { n, log, shown })
-}
-
-fn entry(repo: &Repository, sel: &Sel) -> CliResult<Oid> {
-    let entries = stash_entries(repo);
-    if entries.is_empty() {
-        return Err(CliError::Exit(1, "No stash entries found.".into()));
-    }
-    entries.get(sel.n).map(|(o, _)| *o).ok_or_else(|| {
-        CliError::fatal(format!(
-            "log for '{}' only has {} entries",
-            sel.log,
-            entries.len()
-        ))
-    })
 }
 
 /// `stash branch <name> [<stash>]`: create and switch to `<name>` at the
 /// stash's base commit, apply the entry there, then drop it.
 /// Cite: https://git-scm.com/docs/git-stash#Documentation/git-stash.txt-branch
 fn stash_branch(args: &[String]) -> CliResult<()> {
+    let mut args = args.to_vec();
+    if let Some(at) = args.iter().position(|a| a == "--") {
+        args.remove(at);
+    }
     let name = args
         .first()
         .filter(|a| !a.starts_with('-'))
@@ -771,7 +736,7 @@ fn stash_branch(args: &[String]) -> CliResult<()> {
     let rest = &args[1..];
     let base = {
         let repo = open_repo()?;
-        let w = entry(&repo, &entry_index(rest)?)?;
+        let w = entry(&repo, &entry_index(&repo, rest)?)?;
         let c = crate::cmd::log_format::read_commit(&repo, &w)?;
         *c.parents
             .first()
@@ -818,7 +783,7 @@ fn stash_show(args: &[String]) -> CliResult<()> {
         },
     )?;
     let mut repo = open_repo()?;
-    let w = entry(&repo, &entry_index(&p.args())?)?;
+    let w = entry(&repo, &entry_index(&repo, &p.operands())?)?;
     let c = crate::cmd::log_format::read_commit(&repo, &w)?;
     let base = *c
         .parents
@@ -869,7 +834,7 @@ fn stash_show(args: &[String]) -> CliResult<()> {
 /// index are staged, and with `--index` every staged change is restored.
 /// Untracked files recorded in a third parent are written back.
 fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool) -> CliResult<()> {
-    let repo = open_repo()?;
+    let mut repo = open_repo()?;
     {
         let mut lock = repo.index_path().into_os_string();
         lock.push(".lock");
@@ -880,7 +845,7 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
             ));
         }
     }
-    let sel = entry_index(args)?;
+    let sel = entry_index(&repo, args)?;
     let w = entry(&repo, &sel)?;
     let wc = crate::cmd::log_format::read_commit(&repo, &w)?;
     let base = *wc
@@ -905,6 +870,16 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         .filter(|e| e.stage() == 0)
         .map(|e| (e.path.clone(), (e.oid, e.mode)))
         .collect();
+    // `--index`: what the index will hold, or a refusal before anything changes.
+    let staged = if with_index {
+        staged_changes(&mut repo, &base_map, &i_map, &head, &index).inspect_err(|_| {
+            if drop_after {
+                println!("The stash entry is kept in case you need it again.");
+            }
+        })?
+    } else {
+        Vec::new()
+    };
     let mut paths: Vec<&String> = base_map.keys().chain(w_map.keys()).collect();
     paths.sort();
     paths.dedup();
@@ -914,6 +889,9 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         .collect();
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let (check_filemode, check_symlinks) = stash_repo_flags(&repo);
+    // Paths that changed in HEAD since the stash was made and are clean
+    // locally: their content is merged three-way (base = the stash's HEAD).
+    let mut merges: Vec<(String, PathMerge)> = Vec::new();
     // Refuse instead of merging when a touched path has local changes.
     for p in &changed {
         let local_dirty = idx.get(*p) != head.get(*p)
@@ -938,19 +916,40 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
                 check_filemode,
                 check_symlinks,
             )?;
-        if (local_dirty && !kept_index_state) || head_moved {
-            return Err(CliError::Exit(
+        let refuse = || {
+            CliError::Exit(
                 1,
                 format!(
                     "error: Your local changes to the following files would be overwritten by merge:\n\t{p}\n\
                      Please commit your changes or stash them before you merge.\nAborting"
                 ),
-            ));
+            )
+        };
+        if local_dirty && !kept_index_state {
+            return Err(refuse());
+        }
+        if head_moved {
+            // Git applies a stash as a three-way merge, so a change elsewhere
+            // in the file merges (#1001).
+            match merge_path(
+                &repo,
+                &work,
+                p,
+                base_map.get(*p).copied(),
+                head.get(*p).copied(),
+                w_map.get(*p).copied(),
+            )? {
+                Some(m) => merges.push(((*p).clone(), m)),
+                None => return Err(refuse()),
+            }
         }
     }
     // Remove deleted entries before materializing writes so replaced symlinks are unlinked first.
     let mut to_write: Vec<(&String, (Oid, u32))> = Vec::new();
     for p in &changed {
+        if merges.iter().any(|(m, _)| m == *p) {
+            continue;
+        }
         match w_map.get(*p).copied() {
             Some(entry_val) => to_write.push((*p, entry_val)),
             None => {
@@ -971,37 +970,12 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
             index.entries.push(e);
         }
     }
-    if with_index {
-        // `--index`: restore every staged change of the entry too.
-        let mut ipaths: Vec<&String> = base_map.keys().chain(i_map.keys()).collect();
-        ipaths.sort();
-        ipaths.dedup();
-        for p in ipaths {
-            if base_map.get(p) == i_map.get(p) {
-                continue;
-            }
-            index.entries.retain(|e| &e.path != p);
-            let Some((o, mode)) = i_map.get(p).copied() else {
-                continue;
-            };
-            let abs = work.join(p);
-            let meta = fs::symlink_metadata(&abs).or_else(|_| fs::metadata(&work))?;
-            let mut e = crate::cmd::working_tree::stat_entry(p, o, &meta);
-            e.mode = mode;
-            if worktree_differs(
-                &repo,
-                &work,
-                p,
-                Some((o, mode)),
-                &eol_cfg,
-                check_filemode,
-                check_symlinks,
-            )? {
-                e.mtime_sec = 0;
-                e.size = 0;
-            }
-            index.entries.push(e);
-        }
+    let conflicted = write_merged(&repo, &work, &merges, &eol_cfg, quiet, &mut index)?;
+    if with_index && conflicted {
+        // The index holds the unmerged versions; git leaves the staged changes out too.
+        eprintln!("Index was not unstashed.");
+    } else {
+        restore_staged(&repo, &work, &staged, &eol_cfg, &mut index)?;
     }
     sort_entries(&mut index.entries);
     write_index(&repo, &index)?;
@@ -1026,6 +1000,13 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
     }
     if !quiet {
         crate::cmd::status_report::print_long_status(&repo)?;
+    }
+    if conflicted {
+        // Git keeps the entry when applying it left conflicts.
+        if drop_after {
+            eprintln!("The stash entry is kept in case you need it again.");
+        }
+        return Err(CliError::silent(1));
     }
     if drop_after {
         stash_drop(&repo, &sel, quiet)?;
