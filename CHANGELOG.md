@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- `arks repack -ad` removes a multi-pack-index that names deleted packs, before it removes them (`#1220`).
+
 ## [1.3.16] - 2026-12-09
 
 `1.x` GA maintenance patch release (`18` workspace crates / `17` default members, Rust `1.89` MSRV, zero `v2.0` Kinetic infrastructure; expedited under `owner-override`): bumps `rustls` to `0.23.48`, quotes Core skill YAML descriptions, resolves `core.hooksPath` and Git common dir paths cleanly across client hook managers, and adds automatic musl fallback in `scripts/install.sh` when host glibc is below the release floor.
