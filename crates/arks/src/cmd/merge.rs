@@ -730,7 +730,7 @@ fn refuse_dirty_tracked(
     repo: &arks_repo::Repository,
     touched: &std::collections::HashSet<String>,
 ) -> CliResult<()> {
-    let head = crate::cmd::shared::head_blob_map(repo)?;
+    let head = crate::cmd::switch_tree::commit_files(repo, &repo.head_oid()?)?;
     let index = crate::util::read_index(repo)?;
     let work = work_tree(repo)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
@@ -738,7 +738,9 @@ fn refuse_dirty_tracked(
     let mut seen = std::collections::HashSet::new();
     for e in index.entries.iter().filter(|e| e.stage() == 0) {
         seen.insert(e.path.clone());
-        let staged = head.get(&e.path) != Some(&e.oid);
+        let staged = !head
+            .get(&e.path)
+            .is_some_and(|f| (f.oid, f.mode) == (e.oid, e.mode));
         if staged
             || touched.contains(&e.path)
                 && !crate::cmd::switch_tree::worktree_clean(

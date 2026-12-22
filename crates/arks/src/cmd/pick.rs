@@ -12,7 +12,8 @@
 
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
 use crate::cmd::opt_parse::{Mode, Parsed, parse};
-use crate::cmd::shared::{abbrev_hex, committer_signature, resolve_rev, tree_blob_map};
+use crate::cmd::shared::{abbrev_hex, committer_signature, resolve_rev};
+use crate::cmd::switch_tree::{commit_files, two_way_switch, worktree_clean};
 use crate::cmd::trailers::Cleanup;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
@@ -563,11 +564,13 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     };
     // The index must match HEAD unless the result is not committed.
     let index = read_index(&repo)?;
-    let head_map = tree_blob_map(&repo, &head)?;
-    let idx_dirty = index
-        .entries
-        .iter()
-        .any(|e| e.stage() != 0 || head_map.get(&e.path) != Some(&e.oid))
+    let head_map = commit_files(&repo, &head)?;
+    let staged = |e: &arks_index::IndexEntry| {
+        !head_map
+            .get(&e.path)
+            .is_some_and(|f| (f.oid, f.mode) == (e.oid, e.mode))
+    };
+    let idx_dirty = index.entries.iter().any(|e| e.stage() != 0 || staged(e))
         || head_map.len() != index.entries.iter().filter(|e| e.stage() == 0).count();
     if idx_dirty && !o.no_commit {
         return Err(CliError::Exit(
@@ -582,7 +585,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     // `--ff`: the commit's parent is HEAD, so HEAD simply moves to it.
     if op == Op::Pick && o.ff && parent == Some(head) {
         let work = work_tree(&repo)?;
-        crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), oid)?;
+        two_way_switch(&repo, &work, Some(&head), oid)?;
         update_head(&repo, &head, oid, "cherry-pick: fast-forward")?;
         return Ok(());
     }
@@ -596,8 +599,8 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     };
     let work = work_tree(&repo)?;
     // Local changes to paths the pick touches would be overwritten.
-    let base_map = crate::cmd::switch_tree::commit_files(&repo, &base_tree)?;
-    let theirs_map = crate::cmd::switch_tree::commit_files(&repo, &theirs_tree)?;
+    let base_map = commit_files(&repo, &base_tree)?;
+    let theirs_map = commit_files(&repo, &theirs_tree)?;
     let mut touched: Vec<&String> = base_map
         .keys()
         .chain(theirs_map.keys())
@@ -612,33 +615,11 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             .entries
             .iter()
             .find(|e| &e.path == *p && e.stage() == 0);
-        let abs = work.join(p);
-        let wt = match fs::symlink_metadata(&abs) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                crate::cmd::shared::read_link_git_bytes(&abs)
-                    .ok()
-                    .and_then(|b| {
-                        RawObject::new(ObjectKind::Blob, b)
-                            .oid(repo.object_format())
-                            .ok()
-                    })
-            }
-            Ok(meta) if meta.is_file() => {
-                if let Some(e) = entry.filter(|e| crate::cmd::shared::index_stat_matches(e, &meta))
-                {
-                    Some(e.oid)
-                } else {
-                    fs::read(&abs).ok().and_then(|b| {
-                        eol_cfg
-                            .worktree_blob_oid(&repo, &work, p, entry.map(|e| &e.oid), &b)
-                            .ok()
-                    })
-                }
-            }
-            _ => None,
+        let worktree_dirty = match entry {
+            Some(_) => !worktree_clean(&repo, &work, &eol_cfg, p, entry)?,
+            None => fs::symlink_metadata(work.join(p)).is_ok_and(|meta| !meta.is_dir()),
         };
-        let worktree_dirty = wt != entry.map(|e| e.oid) && !(wt.is_none() && entry.is_none());
-        let index_dirty = o.no_commit && entry.map(|e| e.oid) != head_map.get(*p).copied();
+        let index_dirty = o.no_commit && entry.map_or_else(|| head_map.contains_key(*p), staged);
         if worktree_dirty || index_dirty {
             dirty.push((*p).clone());
         }
@@ -703,7 +684,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         let touched: HashSet<&String> = touched.iter().copied().collect();
         let mut now = read_index(&repo)?;
         for e in index.entries.iter().filter(|e| e.stage() == 0) {
-            if !touched.contains(&e.path) && head_map.get(&e.path) != Some(&e.oid) {
+            if !touched.contains(&e.path) && staged(e) {
                 now.entries.retain(|x| x.path != e.path);
                 now.entries.push(e.clone());
             }

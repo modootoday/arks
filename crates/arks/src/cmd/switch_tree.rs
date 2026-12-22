@@ -470,6 +470,9 @@ fn worktree_clean_at(
     if !is_link && !meta.is_file() {
         return Ok(false);
     }
+    if crate::cmd::merge_helpers::executable_bit_changed(repo, e, &meta) {
+        return Ok(false);
+    }
     if index_stat_matches(e, &meta) {
         return Ok(true);
     }
