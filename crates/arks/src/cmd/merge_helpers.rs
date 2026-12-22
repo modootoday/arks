@@ -591,6 +591,19 @@ pub(crate) fn trivial_merge(
     Ok(TrivialMerge { unmerged })
 }
 
+/// Whether the file has another executable bit than its index entry, where `core.fileMode`
+/// says that it counts.
+pub(crate) fn executable_bit_changed(
+    repo: &Repository,
+    entry: &IndexEntry,
+    meta: &fs::Metadata,
+) -> bool {
+    meta.is_file()
+        && matches!(entry.mode, 0o100644 | 0o100755)
+        && crate::cmd::shared::file_mode(meta) != entry.mode
+        && crate::cmd::shared::trust_filemode(repo)
+}
+
 /// Whether the work-tree file at `path` matches its stage-0 index entry
 /// (a missing file matches a missing entry).
 pub(crate) fn worktree_matches_index(
@@ -607,6 +620,9 @@ pub(crate) fn worktree_matches_index(
         // No file by design (sparse checkout): nothing local to lose.
         (Some(e), Err(_)) => e.is_skip_worktree(),
         (Some(e), Ok(meta)) => {
+            if executable_bit_changed(repo, e, &meta) {
+                return false;
+            }
             if meta.is_file() && crate::cmd::shared::index_stat_matches(e, &meta) {
                 return true;
             }
