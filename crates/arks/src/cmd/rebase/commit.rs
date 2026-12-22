@@ -1,7 +1,7 @@
 //! The commits a rebase makes: message, editor and signature.
 
-use super::squash::{Run, end_run};
-use super::state::{record_stopped, step_commits};
+use super::squash::{Run, end_run, melds};
+use super::state::{read_lines, record_stopped, step_commits};
 use super::{
     Kind, Opts, Stop, edit_stop, is_squashing, put, read_commit, run_editor, sequence_editor_plain,
     set_head, stopped_at, with_line,
@@ -253,6 +253,58 @@ fn edit_message(repo: &Repository, o: &Opts, message: &mut String) -> CliResult<
             1,
             "Aborting commit due to empty commit message.".into(),
         ));
+    }
+    Ok(())
+}
+
+/// A stop in a run ended without a commit: the step was skipped, or brought no
+/// change. If no line goes on with the run, its last commit still needs the
+/// message. `at` is that commit, if the stop recorded it. With `by_hand` a
+/// commit of the user stands for the step, and its message stays in the run.
+pub(super) fn settle_run(
+    repo: &mut Repository,
+    dir: &Path,
+    o: &Opts,
+    at: Option<Oid>,
+    by_hand: bool,
+) -> CliResult<()> {
+    let Some(run) = Run::unfinished(dir) else {
+        return Ok(());
+    };
+    let todo = read_lines(&dir.join("git-rebase-todo"));
+    let goes_on = todo.first().is_some_and(|l| melds(l));
+    let head = repo.head_oid()?;
+    let c = read_commit(repo, &head)?;
+    if at.map_or(c.message != run.template(), |at| at != head) {
+        if by_hand
+            && goes_on
+            && let Some(stopped) = Run::stopped(dir)
+        {
+            stopped.save(dir)?;
+        }
+        return Ok(());
+    }
+    if goes_on {
+        return Ok(());
+    }
+    let mut message = if run.edit {
+        run.template()
+    } else {
+        run.plain()
+    };
+    if run.edit {
+        edit_message(repo, o, &mut message)?;
+    }
+    let draft = Draft {
+        tree: c.tree,
+        parents: c.parents,
+        author: c.author,
+        message,
+    };
+    let new = create_commit(repo, dir, draft, "continue", o)?;
+    end_run(dir);
+    if run.edit && !o.quiet {
+        crate::cmd::core::print_commit_summary_dated(repo, &new, Some(true))?;
     }
     Ok(())
 }

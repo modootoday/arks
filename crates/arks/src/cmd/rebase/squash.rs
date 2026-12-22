@@ -54,6 +54,11 @@ impl Run {
         run
     }
 
+    /// The run up to the last commit made, which has the template as message.
+    pub(super) fn unfinished(dir: &Path) -> Option<Self> {
+        Self::load(&dir.join(RUN))
+    }
+
     /// The run of a recorded stop.
     pub(super) fn stopped(dir: &Path) -> Option<Self> {
         Self::load(&dir.join(STOPPED))

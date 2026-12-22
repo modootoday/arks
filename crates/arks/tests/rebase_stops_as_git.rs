@@ -25,6 +25,12 @@ echo 3 > f3; git add f3; git commit -qm c3
 git checkout -q main; echo m > a; git commit -qam m; git checkout -q topic
 ";
 
+/// `c3` conflicts, after a commit that can meld and before another.
+const LATE_CONFLICT: &str = "echo a > a; git add a; git commit -qm base; git checkout -q -b topic
+for i in 1 2 3 4; do echo $i > f$i; [ $i != 3 ] || echo t > a; git add .; git commit -qm c$i; done
+git checkout -q main; echo m > a; git commit -qam m; git checkout -q topic
+";
+
 /// `$1` is a hook, `$2` its body.
 const HOOK: &str =
     "hook() { printf '#!/bin/sh\\n%s\\n' \"$2\" > .git/hooks/$1; chmod +x .git/hooks/$1; }
@@ -186,6 +192,34 @@ fn a_run_of_squashes_is_edited_once() {
         &interactive("squash"),
         &[&[&own, CONTINUE], &[&more, CONTINUE]],
     );
+}
+
+/// The end of a run is left out: the commit gets the message without it.
+#[test]
+fn a_run_without_its_last_line_has_its_message() {
+    let own = format!("{RESOLVE}; git commit -q -m own");
+    let amended = format!("{RESOLVE}; git commit -q --amend -m own");
+    // git leaves REBASE_HEAD behind a run that ends the rebase.
+    let clean = "test -d .git/rebase-merge || rm -f .git/REBASE_HEAD";
+    for second in ["squash", "fixup", "fixup -C"] {
+        for third in ["squash", "fixup", "fixup -C"] {
+            for fourth in ["pick", "squash"] {
+                let start = format!(
+                    "GIT_SEQUENCE_EDITOR='sed -i.bak -e \"2s/pick/{second}/\" -e \"3s/pick/{third}/\" -e \"4s/pick/{fourth}/\"' $P rebase -i main"
+                );
+                same(
+                    LATE_CONFLICT,
+                    &start,
+                    &[
+                        &["$P rebase --skip", clean],
+                        &["git checkout -q HEAD -- .", CONTINUE, clean],
+                        &[&own, CONTINUE, clean],
+                        &[&amended, CONTINUE, clean],
+                    ],
+                );
+            }
+        }
+    }
 }
 
 #[test]
