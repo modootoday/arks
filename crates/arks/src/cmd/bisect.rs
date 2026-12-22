@@ -45,6 +45,9 @@ pub fn cmd_bisect(args: &[String]) -> CliResult<()> {
         return bisect_mark(k, &args[1..]);
     }
     match sub.as_str() {
+        "log" if !bisect_dir(&open_repo()?).is_dir() => {
+            Err(CliError::Msg("We are not bisecting.".into()))
+        }
         "bad" => bisect_mark("bad", &args[1..]),
         "good" => bisect_mark("good", &args[1..]),
         "skip" => bisect_skip(&args[1..]),
@@ -151,7 +154,29 @@ fn bisect_start_with(
             "bisect already in progress; refuse concurrent bisect start (BISECT-001)".into(),
         ));
     }
-    fs::create_dir_all(&dir)?;
+    // A start that fails (unknown revision, good not an ancestor of bad, a
+    // checkout that would overwrite local changes) leaves no bisect behind,
+    // as git-bisect(1) cleans its state: HEAD has not moved at that point.
+    let started = bisect_start_state(&mut repo, &dir, args, terms, pathspecs);
+    if started.is_err() {
+        if let Ok(refs) = repo.refs().list_refs("refs/bisect/") {
+            for (name, oid) in refs {
+                let _ = repo.refs_mut().delete(&name, Some(&oid));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    started
+}
+
+fn bisect_start_state(
+    repo: &mut Repository,
+    dir: &Path,
+    args: &[String],
+    terms: (Option<String>, Option<String>, bool),
+    pathspecs: &[String],
+) -> CliResult<()> {
+    fs::create_dir_all(dir)?;
     fs::write(
         dir.join("terms"),
         format!(
@@ -172,16 +197,16 @@ fn bisect_start_with(
     }
     let mut bad_oid: Option<Oid> = None;
     if let Some(bad) = args.first() {
-        let oid = resolve_commit(&repo, bad)?;
+        let oid = resolve_commit(repo, bad)?;
         fs::write(dir.join("bad"), format!("{}\n", oid.to_hex()))?;
-        record_ref(&mut repo, "bad", &oid)?;
+        record_ref(repo, "bad", &oid)?;
         bad_oid = Some(oid);
     }
     if args.len() >= 2 {
         let mut good_oids = Vec::new();
         for g in &args[1..] {
-            let oid = resolve_commit(&repo, g)?;
-            record_ref(&mut repo, "good", &oid)?;
+            let oid = resolve_commit(repo, g)?;
+            record_ref(repo, "good", &oid)?;
             good_oids.push(oid);
         }
         // Choose the closest (shortest range to bad) good commit when multiple are given.
@@ -190,7 +215,7 @@ fn bisect_start_with(
                 .iter()
                 .copied()
                 .min_by_key(|&g| {
-                    first_parent_range(&repo, g, b)
+                    first_parent_range(repo, g, b)
                         .map(|v| v.len())
                         .unwrap_or(usize::MAX)
                 })
@@ -200,7 +225,7 @@ fn bisect_start_with(
         };
         fs::write(dir.join("good"), format!("{}\n", best_good.to_hex()))?;
     }
-    bisect_step(&mut repo)
+    bisect_step(repo)
 }
 
 fn bisect_mark(kind: &str, args: &[String]) -> CliResult<()> {
