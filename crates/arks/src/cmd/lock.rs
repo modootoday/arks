@@ -540,9 +540,10 @@ fn lock_clear(args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
     let targets: Vec<PathBuf> = if let Some(p) = path_arg {
         let pb = PathBuf::from(p);
-        if !pb.exists() {
+        if fs::symlink_metadata(&pb).is_err() {
             return Err(CliError::Msg(format!("lock not found: {}", pb.display())));
         }
+        refuse_non_lock(&repo, &pb)?;
         vec![pb]
     } else {
         let mut roots = vec![repo.git_dir().to_path_buf()];
@@ -606,6 +607,43 @@ fn lock_clear(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+/// Refuses an explicit `lock clear <path>` unless it names a `*.lock` file below the
+/// git directory or the common directory; the command deletes what it is given.
+///
+/// The directory of the path is resolved, so `..` and symbolic links cannot lead out.
+/// The last component is not: a symbolic link named `*.lock` is a lock, and clearing it
+/// removes the link, not its target.
+fn refuse_non_lock(repo: &arks_repo::Repository, path: &Path) -> CliResult<()> {
+    let refuse = |why: &str| {
+        Err(CliError::Msg(format!(
+            "refusing to clear {}: {why}; nothing was removed",
+            path.display()
+        )))
+    };
+    let is_lock_name = path
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".lock"));
+    if !is_lock_name {
+        return refuse("a lock file has a name that ends in `.lock`");
+    }
+    if fs::symlink_metadata(path)?.is_dir() {
+        return refuse("it is a directory, not a lock file");
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent = fs::canonicalize(parent)?;
+    let inside = [repo.git_dir(), repo.common_dir()]
+        .into_iter()
+        .filter_map(|dir| fs::canonicalize(dir).ok())
+        .any(|dir| parent.starts_with(dir));
+    if !inside {
+        return refuse("it is not in the git directory of this repository");
+    }
+    Ok(())
+}
+
 #[allow(clippy::only_used_in_recursion)]
 fn collect_locks(root: &Path, dir: &Path, out: &mut Vec<LockReport>) -> CliResult<()> {
     if !dir.is_dir() {
@@ -642,7 +680,8 @@ fn collect_locks(root: &Path, dir: &Path, out: &mut Vec<LockReport>) -> CliResul
 }
 
 fn classify_lock(path: &Path) -> CliResult<LockReport> {
-    let meta = fs::metadata(path)?;
+    // A symbolic link without a target is still a lock.
+    let meta = fs::metadata(path).or_else(|_| fs::symlink_metadata(path))?;
     let age_secs = meta.modified().ok().and_then(|t| {
         SystemTime::now()
             .duration_since(t)
