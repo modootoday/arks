@@ -388,3 +388,56 @@ fn a_link_that_one_side_deleted_stays_a_link() {
         }
     }
 }
+
+/// One side has a link where the other changed the file, its mode, or the link: a conflict,
+/// and the text of a link never ends up in a file.
+#[test]
+fn a_link_is_not_merged_with_a_file() {
+    enum Change {
+        Link(&'static str),
+        File(&'static str, u32),
+    }
+    use Change::{File, Link};
+    let put = |r: &Path, change: &Change| {
+        let f = r.join("f");
+        let _ = fs::remove_file(&f);
+        match change {
+            Link(target) => std::os::unix::fs::symlink(target, &f).unwrap(),
+            File(text, mode) => {
+                fs::write(&f, text).unwrap();
+                fs::set_permissions(&f, fs::Permissions::from_mode(*mode)).unwrap();
+            }
+        }
+        arks(r, &["add", "f"]);
+        arks(r, &["commit", "-q", "-m", "change"]);
+    };
+    let cases = [
+        (File(BASE, 0o644), File(BASE, 0o755), Link("target")),
+        (File(BASE, 0o644), Link("target"), File(BASE, 0o755)),
+        (File(BASE, 0o644), File(SIDE, 0o644), Link("target")),
+        (File(BASE, 0o644), Link("target"), File(SIDE, 0o644)),
+        (Link("one"), Link("two"), Link("three")),
+    ];
+    for (n, (base, ours, theirs)) in cases.iter().enumerate() {
+        for verb in ["merge", "cherry-pick"] {
+            for tool in tools() {
+                let tmp = TempDir::new().unwrap();
+                let r = tmp.path();
+                arks(r, &["init", "-q", "-b", "main"]);
+                put(r, base);
+                arks(r, &["checkout", "-q", "-b", "side"]);
+                put(r, theirs);
+                arks(r, &["checkout", "-q", "main"]);
+                put(r, ours);
+                let out = command(tool, r).args([verb, "side"]).output().unwrap();
+                let ctx = format!("{tool} {verb}, case {n}");
+                assert!(!out.status.success(), "{ctx}");
+                assert_ne!(arks(r, &["ls-files", "-u"]), "", "{ctx}");
+                if fs::read_link(r.join("f")).is_err() {
+                    let text = fs::read_to_string(r.join("f")).unwrap();
+                    assert!([BASE, SIDE].contains(&&*text), "{ctx}: {text}");
+                }
+            }
+        }
+    }
+}
