@@ -1,3 +1,4 @@
+use super::engine::{alnum_score, merge_adjacent};
 use super::*;
 
 #[test]

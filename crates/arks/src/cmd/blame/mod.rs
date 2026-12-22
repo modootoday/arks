@@ -25,16 +25,15 @@ mod engine;
 #[cfg(test)]
 mod tests;
 
-use crate::cmd::diffcore::xdiff::{Algo, LineOpts, Op, diff_lines, split_lines};
-use crate::cmd::log_format::{read_commit, subject_line};
+use crate::cmd::diffcore::xdiff::{Algo, LineOpts};
+use crate::cmd::log_format::subject_line;
 use crate::cmd::opt_parse::{Item, Mode, OptDef, Takes, o, parse};
 use crate::cmd::shared::{ObjKind, abbrev_hex, peel_to_kind, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_object::{Commit, Signature};
 use arks_oid::Oid;
-use arks_repo::Repository;
-use engine::*;
+use engine::{Engine, Entry, Origin, alnum_score, to_lines};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 

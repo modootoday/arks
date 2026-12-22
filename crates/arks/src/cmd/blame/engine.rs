@@ -1,4 +1,12 @@
-use super::*;
+//! Core blame attribution engine and parent pass-through logic.
+
+use crate::cmd::diffcore::xdiff::{LineOpts, Op, diff_lines, split_lines};
+use crate::cmd::log_format::read_commit;
+use crate::error::CliResult;
+use arks_object::Commit;
+use arks_oid::Oid;
+use arks_repo::Repository;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// One run of final lines blamed (so far) on one origin.
 #[derive(Clone, Copy, Debug)]
