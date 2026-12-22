@@ -424,8 +424,8 @@ fn mv_moves_nothing_when_directories_or_forced_sources_collide() {
     }
 }
 
-/// Git leaves out what `:!` names. That form is not supported here, so the
-/// command refuses instead of deleting the file.
+/// Not yet as Git, which leaves out what `:!` names: the command refuses, so
+/// that it does not delete the file.
 #[test]
 fn clean_refuses_pathspec_magic() {
     if !git_available() {
@@ -580,6 +580,42 @@ fn clean_refuses_a_path_that_leaves_the_repository_and_comes_back() {
     }
     let left = same_as_git_in("d", &setup, &["clean", "-fd", "../new/../new"]);
     assert!(!has(&left, "new/") && has(&left, "d/plain"), "{left:?}");
+}
+
+/// A directory whose `.git` has an invalid `HEAD` or no `refs` is a plain
+/// directory, for `-f` and for `-ff`.
+#[test]
+fn clean_counts_as_a_repository_what_git_counts() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        for name in ["new/head", "new/refs", "new/none", "log/head"] {
+            repository(r, name);
+        }
+        for name in ["new/head", "log/head"] {
+            fs::write(r.join(name).join(".git/HEAD"), "garbage\n").unwrap();
+        }
+        fs::remove_dir_all(r.join("new/refs/.git/refs")).unwrap();
+        fs::remove_file(r.join("new/none/.git/HEAD")).unwrap();
+        write(r, "log/head/keep.log", "ignored\n");
+        write(r, "file/space/.git", "gitdir:../../new/good/.git\n");
+        repository(r, "new/good");
+        write(r, "file/named/.git", "gitdir: ../../new/good/.git\r\n");
+    };
+    for args in [
+        &["clean", "-fd"][..],
+        &["clean", "-fdx"],
+        &["clean", "-nd"],
+        &["clean", "-ffd"],
+        &["clean", "-ffdx"],
+        &["clean", "-f", "new/head"],
+    ] {
+        let left = same_as_git(&setup, args);
+        if !args.contains(&"-ffdx") && !args.contains(&"-fdx") {
+            assert!(left.contains("log/head/keep.log: ignored\n"), "{args:?}");
+        }
+    }
 }
 
 /// What cannot be deleted is named, and the exit code tells it.

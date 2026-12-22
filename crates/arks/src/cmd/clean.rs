@@ -280,9 +280,8 @@ impl Selection<'_> {
             return Found::kind(ignored);
         }
         let below = self.visit(tracked, &path, rel, ignored);
-        // With `-X`, Git deletes an ignored directory as a whole even when the
-        // pathspec names only something in it. Here the rest of it stays; this
-        // difference is deliberate.
+        // Not yet as Git: with `-X`, Git deletes an ignored directory as a whole
+        // even when the pathspec names only something in it.
         let whole = !leads
             && if self.only_ignored {
                 ignored || (below.ignored && !below.plain)
@@ -355,9 +354,9 @@ impl Selection<'_> {
         let mut kept = false;
         for entry in fs::read_dir(path).into_iter().flatten() {
             if let Ok(entry) = entry {
-                let path = entry.path();
-                let kind = self.everything(&path);
-                entries.push(Entry::with_directory(path, kind));
+                let child = entry.path();
+                let kind = self.everything(&child);
+                entries.push(Entry::with_directory(child, kind));
             } else {
                 kept = true;
             }
@@ -395,34 +394,53 @@ pub(crate) fn exclude_line(pattern: &str) -> String {
     line
 }
 
-/// Whether `dir` is the work tree of a repository of its own: it holds a
-/// `.git` directory, or a `.git` file naming one (linked worktree, submodule
-/// checkout). An empty or broken `.git` does not count.
+/// Whether `dir` is the work tree of a repository of its own, by the rule of
+/// Git (`is_nonbare_repository_dir`, setup.c): its `.git` is a git directory
+/// or a file that names one (linked worktree, submodule checkout).
 fn holds_repository(dir: &Path) -> bool {
     let dot_git = dir.join(".git");
     let Ok(meta) = fs::metadata(&dot_git) else {
         return false;
     };
-    let git_dir = if meta.is_dir() {
-        dot_git.clone()
-    } else if meta.is_file() {
-        let Ok(text) = fs::read(&dot_git) else {
-            // What the file names is unknown, so the directory is kept.
-            return true;
-        };
-        match arks_repo::parse_gitdir_file(&String::from_utf8_lossy(&text), dir) {
-            Ok(git_dir) => git_dir,
-            Err(_) => return false,
-        }
-    } else {
+    if meta.is_dir() {
+        return is_git_dir(&dot_git);
+    }
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(text) = fs::read(&dot_git) else {
+        // Git keeps the directory when it cannot read the file.
+        return true;
+    };
+    let Some(name) = text.strip_prefix(b"gitdir: ") else {
         return false;
     };
-    // `HEAD` may be a symbolic link to a branch (`core.preferSymlinkRefs`)
-    // that exists only in `packed-refs`.
-    let linked_head = fs::symlink_metadata(git_dir.join("HEAD"))
-        .is_ok_and(|meta| meta.is_symlink())
-        && git_dir.join("objects").is_dir();
-    linked_head || arks_repo::discover(&dot_git).is_ok()
+    let end = name
+        .iter()
+        .rposition(|b| !matches!(b, b'\n' | b'\r'))
+        .map_or(0, |i| i + 1);
+    end > 0 && is_git_dir(&dir.join(String::from_utf8_lossy(&name[..end]).as_ref()))
+}
+
+/// Whether `path` is a git directory: a valid `HEAD`, `objects` and `refs`.
+fn is_git_dir(path: &Path) -> bool {
+    let common = arks_repo::resolve_common_dir(path).unwrap_or_else(|_| path.to_path_buf());
+    is_head(&path.join("HEAD")) && common.join("objects").is_dir() && common.join("refs").is_dir()
+}
+
+/// Whether `path` is a valid `HEAD`: a symbolic link into `refs/`, a file with
+/// `ref: refs/...`, or one with an object id.
+fn is_head(path: &Path) -> bool {
+    if let Ok(target) = fs::read_link(path) {
+        return target.starts_with("refs");
+    }
+    let Ok(text) = fs::read(path) else {
+        return false;
+    };
+    match text.strip_prefix(b"ref:") {
+        Some(name) => name.trim_ascii_start().starts_with(b"refs/"),
+        None => text.len() >= 40 && text[..40].iter().all(u8::is_ascii_hexdigit),
+    }
 }
 
 /// Deletes the entries `clean` has selected, or names them with `-n`.
