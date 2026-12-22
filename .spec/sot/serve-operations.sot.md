@@ -15,7 +15,7 @@ rel:
     - sot:root/product-verification-clean-room
   governs:
     - crates/arks-server/src/serve
-    - crates/arks/src/cmd/server.rs
+    - crates/arks/src/cmd/server
     - deploy
 ---
 

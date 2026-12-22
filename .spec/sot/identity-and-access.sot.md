@@ -18,7 +18,7 @@ rel:
     - crates/arks-server/src/web_ui/auth_api
     - crates/arks-server/src/web_ui/admin_2fa.rs
     - crates/arks-server/src/web_ui/store.rs
-    - crates/arks-server/src/ssh_serve.rs
+    - crates/arks-server/src/ssh_serve
 ---
 
 # arks serve identity, authentication, and access control standards baseline
