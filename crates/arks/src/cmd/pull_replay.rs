@@ -58,16 +58,27 @@ pub(crate) fn rebase_onto(upstream_rev: &str) -> CliResult<()> {
     }
     drop(repo);
     let done = if commits.is_empty() {
-        fast_forward(&branch, head, upstream)
+        fast_forward(&branch, head, upstream).map(|()| Replayed::OnBranch)
     } else {
         replay_detached(&branch, head, upstream, &commits)
     };
-    if let Err(e) = done {
-        let left = before.put_back();
-        if !left.is_empty() {
-            eprintln!("warning: not put back: {}", left.join(", "));
+    match done {
+        Ok(Replayed::OnBranch) => {}
+        Ok(Replayed::BranchMoved(e)) => {
+            return Err(CliError::Exit(
+                1,
+                format!(
+                    "error: could not update {branch}: {e}\nhint: Another process moved it during the pull. HEAD is detached at your\nhint: replayed commits: keep them with `git branch <new-branch>`."
+                ),
+            ));
         }
-        return Err(e);
+        Err(e) => {
+            let left = before.put_back();
+            if !left.is_empty() {
+                eprintln!("warning: not put back: {}", left.join(", "));
+            }
+            return Err(e);
+        }
     }
     println!(
         "{}",
@@ -101,7 +112,14 @@ fn fast_forward(branch: &str, head: Oid, upstream: Oid) -> CliResult<()> {
     Ok(())
 }
 
-fn replay_detached(branch: &str, head: Oid, upstream: Oid, commits: &[Oid]) -> CliResult<()> {
+enum Replayed {
+    OnBranch,
+    /// The commits are on a detached `HEAD`: the branch no longer stood where
+    /// it stood at the start.
+    BranchMoved(arks_refs::RefsError),
+}
+
+fn replay_detached(branch: &str, head: Oid, upstream: Oid, commits: &[Oid]) -> CliResult<Replayed> {
     checkout_files_of(&upstream)?;
     let mut repo = open_repo()?;
     repo.refs_mut().update("HEAD", &upstream, None)?;
@@ -119,7 +137,12 @@ fn replay_detached(branch: &str, head: Oid, upstream: Oid, commits: &[Oid]) -> C
     }
     let mut repo = open_repo()?;
     let new = repo.head_oid()?;
-    repo.refs_mut().update(branch, &new, Some(&head))?;
+    if let Err(e) = repo.refs_mut().update(branch, &new, Some(&head)) {
+        if repo.refs().resolve(branch).ok() == Some(head) {
+            return Err(e.into());
+        }
+        return Ok(Replayed::BranchMoved(e));
+    }
     let _ = crate::reflog::append_reflog(
         &repo,
         branch,
@@ -131,7 +154,7 @@ fn replay_detached(branch: &str, head: Oid, upstream: Oid, commits: &[Oid]) -> C
     // The branch has the commits now, so an error from here on undoes nothing.
     if let Err(e) = repo.refs_mut().set_symbolic("HEAD", branch) {
         eprintln!("warning: HEAD is detached, {branch} is up to date: {e}");
-        return Ok(());
+        return Ok(Replayed::OnBranch);
     }
     let _ = crate::reflog::append_reflog(
         &repo,
@@ -140,7 +163,7 @@ fn replay_detached(branch: &str, head: Oid, upstream: Oid, commits: &[Oid]) -> C
         &new,
         &format!("pull --rebase (finish): returning to {branch}"),
     );
-    Ok(())
+    Ok(Replayed::OnBranch)
 }
 
 fn replay_list(repo: &Repository, head: Oid, upstream: Oid) -> CliResult<Vec<Oid>> {
