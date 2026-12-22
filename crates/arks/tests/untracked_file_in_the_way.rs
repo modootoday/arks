@@ -252,6 +252,53 @@ fn a_link_that_becomes_a_directory() {
     }
 }
 
+/// The other side brings the file by a rename, or both sides deleted it and
+/// theirs added it again (#1213).
+#[test]
+fn a_renamed_and_a_restored_file() {
+    for restored in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ok = |args: &[&str]| {
+            let (code, out) = run(ARKS, dir, args);
+            assert_eq!(code, Some(0), "{args:?}: {out}");
+        };
+        let commit = |name: &str, text: &str| {
+            fs::write(dir.join(name), text).unwrap();
+            ok(&["add", name]);
+            ok(&["commit", "-q", "-m", name]);
+        };
+        let delete = |name: &str| {
+            ok(&["rm", "-q", name]);
+            ok(&["commit", "-q", "-m", "delete"]);
+        };
+        let text = "1\n2\n3\n4\n5\n6\n7\n8\n";
+        ok(&["init", "-q", "-b", "main", "."]);
+        commit("base", "base\n");
+        commit(if restored { "notes" } else { "old" }, text);
+        ok(&["checkout", "-q", "-b", "topic"]);
+        if restored {
+            delete("notes");
+            commit("notes", "again\n");
+        } else {
+            ok(&["mv", "old", "notes"]);
+            ok(&["commit", "-q", "-m", "rename"]);
+        }
+        ok(&["checkout", "-q", "main"]);
+        if restored {
+            delete("notes");
+        } else {
+            commit("main", "main\n");
+        }
+        fs::write(dir.join("notes"), "mine\n").unwrap();
+        let (code, said) = run(ARKS, dir, &["merge", "-m", "m", "topic"]);
+        assert_eq!(code, Some(2), "{said}");
+        assert_eq!(fs::read_to_string(dir.join("notes")).unwrap(), "mine\n");
+        let (_, status) = run(ARKS, dir, &["status", "--porcelain"]);
+        assert_eq!(status, "?? notes\n", "restored {restored}");
+    }
+}
+
 /// On Windows and macOS `D/x` is the tracked file `d/x`, not an untracked one.
 #[test]
 fn a_directory_renamed_in_case_only() {
