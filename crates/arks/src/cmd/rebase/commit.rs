@@ -150,7 +150,7 @@ pub(super) fn commit_step(
         author,
         message,
     };
-    let new = create_commit(repo, dir, head, draft, verb, o).map_err(fail)?;
+    let new = create_commit(repo, dir, draft, verb, o).map_err(fail)?;
     // The commit is made: from here on the step is over.
     match &run {
         Some(run) if more => run.save(dir).map_err(Stop::Fail)?,
@@ -188,7 +188,6 @@ struct Draft {
 fn create_commit(
     repo: &mut Repository,
     dir: &Path,
-    old: Option<Oid>,
     draft: Draft,
     verb: &str,
     o: &Opts,
@@ -218,7 +217,7 @@ fn create_commit(
     // The reflog has the first line, not the whole subject.
     let subject = commit.message.lines().next().unwrap_or_default();
     step_commits(dir, &new)?;
-    set_head(repo, dir, old, &new, &format!("rebase ({verb}): {subject}"))?;
+    set_head(repo, &new, &format!("rebase ({verb}): {subject}"))?;
     remove_commit_files(repo);
     Ok(new)
 }
@@ -278,7 +277,7 @@ pub(super) fn amend(
             author: c.author,
             message,
         };
-        new = create_commit(repo, dir, Some(head), draft, verb, o)?;
+        new = create_commit(repo, dir, draft, verb, o)?;
     }
     if !o.quiet {
         crate::cmd::core::print_commit_summary_dated(repo, &new, Some(true))?;

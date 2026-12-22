@@ -1,7 +1,7 @@
 //! The state of a rebase on disk: the todo list, what is done, the running
 //! step and the recorded stop.
 
-use super::{Kind, current_head, kind_name};
+use super::{Kind, kind_name};
 use crate::cmd::shared::is_ancestor;
 use crate::error::CliResult;
 use crate::util::open_repo;
@@ -117,7 +117,7 @@ pub(super) fn interrupted(dir: &Path) -> CliResult<Option<String>> {
         return Ok(None);
     };
     let repo = open_repo()?;
-    let committed = match (step.commit, current_head(&repo, dir)) {
+    let committed = match (step.commit, repo.head_oid().ok()) {
         (Some(new), Some(head)) => is_ancestor(&repo, &new, &head)?,
         _ => false,
     };

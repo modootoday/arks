@@ -15,6 +15,7 @@ mod apply;
 mod changes;
 mod commit;
 mod conflict;
+mod root;
 mod squash;
 mod state;
 
@@ -357,6 +358,11 @@ fn start(p: &Parsed) -> CliResult<()> {
             "options '--keep-base' and '--root' cannot be used together",
         ));
     }
+    if root && o.apply && onto_arg.is_none() {
+        return Err(CliError::fatal(
+            "--root without --onto requires the merge backend",
+        ));
+    }
     // Local changes block a rebase unless --autostash.
     let dirty = worktree_state(&repo)?;
     if let Some(msg) = &dirty
@@ -415,8 +421,8 @@ fn start(p: &Parsed) -> CliResult<()> {
             .ok_or_else(|| CliError::fatal("no merge base for --keep-base"))?,
         (None, _, Some(u)) => u,
         (None, _, None) => {
-            // --root without --onto: replay onto an empty start.
-            Oid::from_hex(&"0".repeat(head.to_hex().len())).unwrap_or(head)
+            // --root without --onto.
+            root::empty_commit(&mut repo)?
         }
     };
     let root_onto = root && onto_arg.is_none();
@@ -635,25 +641,23 @@ fn start(p: &Parsed) -> CliResult<()> {
     // Detach HEAD at the new base.
     let work = work_tree(&repo)?;
     if root_onto {
-        // Start from nothing: the first pick recreates the root commit.
-        fs::write(dir.join("root"), "")?;
-    } else {
-        crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), &onto)?;
-        repo.refs_mut().update("HEAD", &onto, None)?;
-        let _ = crate::reflog::append_reflog(
-            &repo,
-            "HEAD",
-            Some(&head),
-            &onto,
-            &format!(
-                "rebase (start): checkout {}",
-                onto_arg
-                    .clone()
-                    .or(upstream_arg.clone())
-                    .unwrap_or_else(|| onto.to_hex())
-            ),
-        );
+        root::record_start(&dir, &onto)?;
     }
+    crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), &onto)?;
+    repo.refs_mut().update("HEAD", &onto, None)?;
+    let _ = crate::reflog::append_reflog(
+        &repo,
+        "HEAD",
+        Some(&head),
+        &onto,
+        &format!(
+            "rebase (start): checkout {}",
+            onto_arg
+                .clone()
+                .or(upstream_arg.clone())
+                .unwrap_or_else(|| onto.to_hex())
+        ),
+    );
     if o.apply && !o.quiet {
         println!("First, rewinding head to replay your work on top of it...");
     }
@@ -1033,24 +1037,9 @@ fn put(repo: &mut Repository, kind: ObjectKind, payload: Vec<u8>) -> CliResult<O
         .put(format, &RawObject::new(kind, payload))?)
 }
 
-/// Current HEAD while rebasing (`None` before the first `--root` pick).
-fn current_head(repo: &Repository, dir: &Path) -> Option<Oid> {
-    if dir.join("root").exists() {
-        None
-    } else {
-        repo.head_oid().ok()
-    }
-}
-
-fn set_head(
-    repo: &mut Repository,
-    dir: &Path,
-    old: Option<Oid>,
-    new: &Oid,
-    msg: &str,
-) -> CliResult<()> {
+fn set_head(repo: &mut Repository, new: &Oid, msg: &str) -> CliResult<()> {
+    let old = repo.head_oid().ok();
     repo.refs_mut().update("HEAD", new, None)?;
-    let _ = fs::remove_file(dir.join("root"));
     let _ = crate::reflog::append_reflog(repo, "HEAD", old.as_ref(), new, msg);
     Ok(())
 }
@@ -1233,8 +1222,12 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
     let refuse = Stop::Refused;
     let mut repo = open_repo().map_err(refuse)?;
     let c = read_commit(&repo, oid).map_err(refuse)?;
-    let head = current_head(&repo, dir);
     let squashing = is_squashing(kind);
+    let head = if squashing {
+        repo.head_oid().ok()
+    } else {
+        root::pick_parent(&repo, dir)
+    };
     if !squashing {
         end_run(dir);
     }
@@ -1253,13 +1246,11 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
     if !rewrite && !squashing && parent == head && kind != Kind::Reword {
         // The tree first: a refused switch must leave HEAD where it was.
         let work = work_tree(&repo).map_err(refuse)?;
-        if let Some(h) = head {
-            crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&h), oid).map_err(refuse)?;
-        } else {
-            crate::cmd::working_tree::hard_reset_tree(&repo, &work, oid).map_err(refuse)?;
-        }
+        let from = repo.head_oid().ok();
+        crate::cmd::switch_tree::two_way_switch(&repo, &work, from.as_ref(), oid)
+            .map_err(refuse)?;
         step_commits(dir, oid).map_err(refuse)?;
-        set_head(&mut repo, dir, head, oid, "rebase: fast-forward").map_err(refuse)?;
+        set_head(&mut repo, oid, "rebase: fast-forward").map_err(refuse)?;
         if o.apply && !o.quiet {
             println!(
                 "Applying: {}",
@@ -1456,10 +1447,7 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
         .to_string();
     let onto = fs::read_to_string(dir.join("onto"))?.trim().to_string();
     let orig = resolve_rev(&repo, fs::read_to_string(dir.join("orig-head"))?.trim())?;
-    let head = match current_head(&repo, dir) {
-        Some(h) => h,
-        None => orig,
-    };
+    let head = repo.head_oid().unwrap_or(orig);
     if head_name.starts_with("refs/") {
         let old = repo.refs().resolve(&head_name).ok();
         repo.refs_mut().update(&head_name, &head, old.as_ref())?;
@@ -1530,7 +1518,7 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
         println!("{}", changes::UNSTAGED);
         return Err(CliError::silent(1));
     }
-    let head = current_head(&repo, dir);
+    let head = repo.head_oid().ok();
     let amended = read_oid(&dir.join("amend"));
     let stopped = read_oid(&dir.join("stopped-sha"));
     if staged || (o.apply && stopped.is_some()) {
@@ -1616,7 +1604,7 @@ fn commit_staged(
 fn skip(dir: &Path) -> CliResult<()> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
-    if let Some(h) = current_head(&repo, dir) {
+    if let Ok(h) = repo.head_oid() {
         changes::refuse_or_make_room(&repo, &work, &h, "could not discard worktree changes")?;
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h)?;
     }
