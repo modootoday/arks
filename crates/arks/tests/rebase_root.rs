@@ -15,7 +15,7 @@ for n in 1 2 3; do echo $n > f$n; [ -z \"$SHARED\" ] || echo $n >> z; git add .;
 
 const STATE: &str =
     "ls; git status --porcelain; git log --format='%s|%b'; git show --format=%s --name-status | grep .
-git reflog -8 --format=%gs | sed 's/checkout [0-9a-f]*$/checkout/; s/(edit)\\|(continue)/(pick)/'; ls .git | grep rebase";
+git reflog -8 --format=%gs | sed -E 's/checkout [0-9a-f]*$/checkout/; s/\\((edit|continue)\\)/(pick)/'; ls .git | grep rebase";
 
 /// Rewrites or keeps the first commit, in every way.
 const STARTS: &[&str] = &[
@@ -23,15 +23,15 @@ const STARTS: &[&str] = &[
     "$P rebase --root --signoff",
     "$P rebase --root -f",
     "$P rebase --root --apply",
-    "GIT_SEQUENCE_EDITOR='sed -i 1s/pick/reword/' $P rebase -i --root --signoff",
-    "GIT_SEQUENCE_EDITOR='sed -i 1s/pick/edit/' $P rebase -i --root",
-    "GIT_SEQUENCE_EDITOR='sed -i 2s/pick/edit/' $P rebase -i --root --signoff",
-    "GIT_SEQUENCE_EDITOR='sed -i 1d' $P rebase -i --root",
-    "GIT_SEQUENCE_EDITOR='sed -i 1s/pick/drop/' $P rebase -i --root",
-    "GIT_SEQUENCE_EDITOR='sed -i s/pick/drop/' $P rebase -i --root",
-    "GIT_SEQUENCE_EDITOR='sed -i 2s/pick/fixup/' $P rebase -i --root",
-    "GIT_SEQUENCE_EDITOR='sed -i \"1s/^/break\\n/\"' $P rebase -i --root",
-    "GIT_SEQUENCE_EDITOR='sed -i \"1s/^/exec ls\\n/\"' $P rebase -i --root",
+    "GIT_SEQUENCE_EDITOR='sed -i.bak 1s/pick/reword/' $P rebase -i --root --signoff",
+    "GIT_SEQUENCE_EDITOR='sed -i.bak 1s/pick/edit/' $P rebase -i --root",
+    "GIT_SEQUENCE_EDITOR='sed -i.bak 2s/pick/edit/' $P rebase -i --root --signoff",
+    "GIT_SEQUENCE_EDITOR='sed -i.bak 1d' $P rebase -i --root",
+    "GIT_SEQUENCE_EDITOR='sed -i.bak 1s/pick/drop/' $P rebase -i --root",
+    "GIT_SEQUENCE_EDITOR='sed -i.bak s/pick/drop/' $P rebase -i --root",
+    "GIT_SEQUENCE_EDITOR='sed -i.bak 2s/pick/fixup/' $P rebase -i --root",
+    "GIT_SEQUENCE_EDITOR='sed -i.bak \"1s/^/break\\\\\n/\"' $P rebase -i --root",
+    "GIT_SEQUENCE_EDITOR='sed -i.bak \"1s/^/exec ls\\\\\n/\"' $P rebase -i --root",
 ];
 
 const AFTER: &[&[&str]] = &[
