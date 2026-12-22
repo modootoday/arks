@@ -6,7 +6,7 @@
 use crate::RepoError;
 use crate::repo::Repository;
 use arks_object::{Commit, ObjectKind, Tree};
-use arks_oid::{Oid, OidKind};
+use arks_oid::Oid;
 use std::collections::HashMap;
 
 /// Recursively flatten a tree into path → blob OID (non-tree entries only).
@@ -33,7 +33,7 @@ pub fn flatten_tree_entries(
     out: &mut Vec<(String, Oid)>,
 ) -> Result<(), RepoError> {
     let obj = repo.get_object(tree_oid)?;
-    let tree = Tree::decode(&obj.payload, OidKind::Sha1).map_err(RepoError::Object)?;
+    let tree = Tree::decode(&obj.payload, tree_oid.kind()).map_err(RepoError::Object)?;
     for e in tree.entries {
         let path = if prefix.is_empty() {
             e.name.clone()
