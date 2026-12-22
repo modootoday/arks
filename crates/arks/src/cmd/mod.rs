@@ -106,6 +106,7 @@ pub mod sparse_checkout;
 pub mod stash;
 pub mod status_report;
 pub mod submodule;
+pub(crate) mod submodule_state;
 pub mod subtree;
 pub mod switch_tree;
 pub mod tag;

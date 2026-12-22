@@ -1,6 +1,7 @@
 //! Shared CLI wiring helpers (composition root helpers — not domain owners).
 //! Pure tree/ancestry/patch/bundle logic lives in library rings.
 
+use crate::cmd::submodule_state::{index_entry_is_gitlink, is_populated_submodule};
 use crate::error::{CliError, CliResult};
 use arks_object::Signature;
 use arks_oid::Oid;
@@ -838,6 +839,9 @@ pub(crate) fn collect_untracked_with(
         .ok()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
+    if is_populated_submodule(dir, &rel_buf, indexed) {
+        return Ok(());
+    }
     collect_untracked_rec(dir, &mut rel_buf, indexed, out, &mut ignore)?;
     out[before..].sort();
     Ok(())
@@ -866,6 +870,10 @@ fn collect_untracked_rec(
         // Use dirent file_type() (d_type on Linux avoids an extra stat() per entry)
         // and never follow symlinks into directories (matches git-status).
         let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        if is_dir && is_populated_submodule(&dir.join(&name), rel_buf, indexed) {
+            rel_buf.truncate(base_len);
+            continue;
+        }
         let is_indexed = indexed.contains(rel_buf.as_str());
         let mut ignored = false;
         if !is_indexed
@@ -949,6 +957,9 @@ pub(crate) fn collect_untracked_sorted(
         .ok()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
+    if !rel_buf.is_empty() && index_entry_is_gitlink(entries, &rel_buf) {
+        return Ok(());
+    }
     let slice = if rel_buf.is_empty() {
         entries
     } else {
@@ -981,6 +992,10 @@ fn collect_untracked_sorted_rec(
         }
         rel_buf.push_str(&name_str);
         let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+        if is_dir && index_entry_is_gitlink(entries, rel_buf.as_str()) {
+            rel_buf.truncate(base_len);
+            continue;
+        }
         let is_indexed = index_contains_path(entries, rel_buf.as_str());
         let mut ignored = false;
         if !is_indexed
