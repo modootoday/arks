@@ -445,3 +445,26 @@ fn clean_refuses_pathspec_magic() {
         assert!(got.files.contains("other: plain\n"), "{spec}: {got:?}");
     }
 }
+
+#[test]
+fn clean_keeps_a_directory_that_another_pathspec_points_into() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        fs::create_dir_all(r.join("new/empty")).unwrap();
+        write(r, "new/plain", "plain\n");
+        repository(r, "sub");
+        write(r, "sub/plain", "theirs\n");
+    };
+    for args in [
+        &["clean", "-f", "new", "new/empty"][..],
+        &["clean", "-f", "new/empty", "new"],
+        &["clean", "-f", "new", "new/missing"],
+        &["clean", "-ff", "sub", "sub/plain"],
+    ] {
+        let left = same_as_git(&setup, args);
+        assert!(has(&left, "new/"), "{args:?}: {left:?}");
+        assert!(left.contains("sub/plain: theirs\n"), "{args:?}: {left:?}");
+    }
+}
