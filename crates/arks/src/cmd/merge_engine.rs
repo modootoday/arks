@@ -802,6 +802,9 @@ fn write_conflict_file(
     if let (Some(kept), None) | (None, Some(kept)) = (ours, theirs)
         && kept.mode != 0o160000
     {
+        if kept.mode == 0o120000 {
+            return write_blob(repo, work, path, kept);
+        }
         crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
         let abs = work.join(path);
         if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
