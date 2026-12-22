@@ -1,4 +1,14 @@
-use super::*;
+//! Working-tree status (`git status`), porcelain v1/v2, and untracked folding.
+
+use super::pathspec_rel;
+use crate::cmd::shared::file_mode;
+use crate::error::{CliError, CliResult};
+use crate::util::{open_repo, read_index, work_tree};
+use arks_oid::Oid;
+use arks_repo::Repository;
+use std::collections::HashSet;
+use std::fs;
+use std::io;
 
 pub fn cmd_status(args: &[String]) -> CliResult<()> {
     // Optional locks: stock Git may refresh the index under `index.lock` unless

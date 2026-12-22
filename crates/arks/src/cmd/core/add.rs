@@ -1,4 +1,16 @@
-use super::*;
+//! Index staging (`git add`) and pathspec helpers.
+
+use super::apply_clean_filter;
+use crate::cmd::shared::{effective_file_mode, file_mode, file_times, trust_filemode};
+use crate::error::{CliError, CliResult};
+use crate::util::{cwd, open_repo, read_index, work_tree, write_index};
+use arks_index::{IndexEntry, sort_entries};
+use arks_object::{ObjectKind, RawObject, write_loose};
+use arks_repo::Repository;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
 
 pub fn cmd_add(args: &[String]) -> CliResult<()> {
     // Every option of `git add -h` parses through the shared table.

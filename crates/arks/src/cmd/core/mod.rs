@@ -8,22 +8,18 @@ pub(crate) use add::{INTENT_TO_ADD, is_forbidden_dotgit_path, pathspec_rel};
 pub use status::cmd_status;
 pub(crate) use status::collapse_untracked_dirs;
 
-use crate::cmd::shared::{
-    committer_signature, effective_file_mode, file_mode, file_times, resolve_rev, trust_filemode,
-};
+use crate::cmd::shared::{committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
-use crate::util::{FORMAT, cwd, open_repo, read_index, work_tree, write_index};
-use arks_index::{IndexEntry, sort_entries};
-use arks_object::{ObjectKind, RawObject, write_loose};
+use crate::util::{FORMAT, cwd, open_repo};
+use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::thread;
 
 pub fn cmd_init(args: &[String]) -> CliResult<()> {
     // Every option of `git init -h`. Cite: https://git-scm.com/docs/git-init
