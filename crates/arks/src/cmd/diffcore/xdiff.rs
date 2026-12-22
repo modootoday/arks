@@ -364,7 +364,7 @@ fn patience(a: &[u32], b: &[u32], anchored: &[bool], out: &mut Vec<Op>) {
 }
 
 /// Longest run of pairs increasing in both coordinates (pairs sorted by a).
-fn lis(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+pub(crate) fn lis(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut tails: Vec<usize> = Vec::new();
     let mut prev: Vec<Option<usize>> = vec![None; pairs.len()];
     for (k, &(_, j)) in pairs.iter().enumerate() {

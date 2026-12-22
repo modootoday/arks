@@ -861,7 +861,6 @@ pub(crate) enum Favor {
     None,
     Ours,
     Theirs,
-    Union,
 }
 
 impl Default for MergeLabels {
@@ -876,18 +875,8 @@ impl Default for MergeLabels {
     }
 }
 
-fn split_keep(b: &[u8]) -> Vec<&[u8]> {
-    if b.is_empty() {
-        return Vec::new();
-    }
-    b.split_inclusive(|c| *c == b'\n').collect()
-}
-
-/// Line-level three-way merge (diff3 over two LCS alignments with the base).
-/// Chunks changed on one side take that side; identical changes merge;
-/// overlapping or touching changes conflict, trimmed to the lines that differ
-/// (common leading / trailing lines of both sides stay outside the markers).
-/// Returns the merged bytes and whether any conflict was written.
+/// Line-level three-way merge, the one of `merge-file`. Returns the merged bytes and
+/// whether any conflict was written.
 /// Cite: <https://git-scm.com/docs/git-merge-file> (behaviour, not code).
 pub(crate) fn merge_text(
     base: &[u8],
@@ -895,116 +884,24 @@ pub(crate) fn merge_text(
     theirs: &[u8],
     labels: &MergeLabels,
 ) -> (Vec<u8>, bool) {
-    use crate::cmd::unified_diff::matched_lines;
-    let b = split_keep(base);
-    let a = split_keep(ours);
-    let c = split_keep(theirs);
-    let ma = matched_lines(&a, &b);
-    let mc = matched_lines(&c, &b);
-    let (nb, na, nc) = (b.len(), a.len(), c.len());
-    let mut out: Vec<u8> = Vec::new();
-    let mut conflicted = false;
-    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
-    let nl = |v: &mut Vec<u8>| {
-        if !v.is_empty() && !v.ends_with(b"\n") {
-            v.push(b'\n');
-        }
+    use crate::cmd::plumbing_ext::{MergeFavor, MergeStyle, merge_three};
+    let style = if labels.diff3 {
+        MergeStyle::Diff3
+    } else {
+        MergeStyle::Merge
     };
-    loop {
-        while i < nb && ma[i] == Some(j) && mc[i] == Some(k) {
-            out.extend_from_slice(b[i]);
-            i += 1;
-            j += 1;
-            k += 1;
-        }
-        if i >= nb && j >= na && k >= nc {
-            break;
-        }
-        // Next base line kept by both sides.
-        let mut ii = i;
-        let (mut jj, mut kk) = (na, nc);
-        while ii < nb {
-            if let (Some(x), Some(y)) = (ma[ii], mc[ii])
-                && x >= j
-                && y >= k
-            {
-                jj = x;
-                kk = y;
-                break;
-            }
-            ii += 1;
-        }
-        if ii >= nb {
-            ii = nb;
-            jj = na;
-            kk = nc;
-        }
-        let bs = &b[i..ii];
-        let as_ = &a[j..jj];
-        let cs = &c[k..kk];
-        if as_ == bs {
-            cs.iter().for_each(|l| out.extend_from_slice(l));
-        } else if cs == bs || as_ == cs {
-            as_.iter().for_each(|l| out.extend_from_slice(l));
-        } else if labels.favor != Favor::None {
-            if labels.favor != Favor::Theirs {
-                as_.iter().for_each(|l| out.extend_from_slice(l));
-            }
-            if labels.favor != Favor::Ours {
-                if labels.favor == Favor::Union {
-                    nl(&mut out);
-                }
-                cs.iter().for_each(|l| out.extend_from_slice(l));
-            }
-        } else {
-            // Zealous trimming: shared head and tail of both sides stay outside.
-            let mut pre = 0;
-            while pre < as_.len() && pre < cs.len() && as_[pre] == cs[pre] {
-                pre += 1;
-            }
-            let mut suf = 0;
-            while suf < as_.len() - pre
-                && suf < cs.len() - pre
-                && as_[as_.len() - 1 - suf] == cs[cs.len() - 1 - suf]
-            {
-                suf += 1;
-            }
-            if labels.diff3 {
-                pre = 0;
-                suf = 0;
-            }
-            as_[..pre].iter().for_each(|l| out.extend_from_slice(l));
-            nl(&mut out);
-            out.extend_from_slice(format!("<<<<<<< {}\n", labels.ours).as_bytes());
-            as_[pre..as_.len() - suf]
-                .iter()
-                .for_each(|l| out.extend_from_slice(l));
-            nl(&mut out);
-            if labels.diff3 {
-                out.extend_from_slice(format!("||||||| {}\n", labels.base).as_bytes());
-                bs.iter().for_each(|l| out.extend_from_slice(l));
-                nl(&mut out);
-            }
-            out.extend_from_slice(b"=======\n");
-            cs[pre..cs.len() - suf]
-                .iter()
-                .for_each(|l| out.extend_from_slice(l));
-            nl(&mut out);
-            out.extend_from_slice(format!(">>>>>>> {}\n", labels.theirs).as_bytes());
-            as_[as_.len() - suf..]
-                .iter()
-                .for_each(|l| out.extend_from_slice(l));
-            conflicted = true;
-        }
-        i = ii;
-        j = jj;
-        k = kk;
-    }
-    (out, conflicted)
+    let favor = match labels.favor {
+        Favor::None => MergeFavor::None,
+        Favor::Ours => MergeFavor::Ours,
+        Favor::Theirs => MergeFavor::Theirs,
+    };
+    let names = [&*labels.ours, &*labels.base, &*labels.theirs];
+    let (merged, conflicts) = merge_three(base, ours, theirs, names, style, favor, 7);
+    (merged, conflicts > 0)
 }
 
 #[cfg(test)]
-mod diff3_tests {
+mod line_merge_tests {
     use super::*;
 
     #[test]
@@ -1019,5 +916,49 @@ mod diff3_tests {
             m,
             b"1\n2\n<<<<<<< ours\nX\n=======\nY\n>>>>>>> theirs\n".to_vec()
         );
+    }
+
+    /// Distant changes in a file too large for one table are merged; a large range without
+    /// a line to hold on to is one change, so it conflicts.
+    #[test]
+    fn large_files() {
+        let l = MergeLabels::default();
+        let text = |change: &dyn Fn(usize) -> Option<&'static str>| -> Vec<u8> {
+            (0..9000)
+                .map(|k| match change(k) {
+                    Some(line) => format!("{line}\n"),
+                    None if k % 3 == 0 => "}\n".into(),
+                    None => format!("line {k}\n"),
+                })
+                .collect::<String>()
+                .into_bytes()
+        };
+        let edit =
+            |at: [usize; 2], line: &'static str| text(&move |k| at.contains(&k).then_some(line));
+        let (base, ours, theirs) = (text(&|_| None), edit([1, 8998], "O"), edit([4, 8995], "T"));
+        let (merged, conflict) = merge_text(&base, &ours, &theirs, &l);
+        assert!(!conflict);
+        let both = |k: usize| match k {
+            1 | 8998 => Some("O"),
+            4 | 8995 => Some("T"),
+            _ => None,
+        };
+        assert!(merged == text(&both));
+
+        let two = |swap: bool| -> Vec<u8> {
+            (0..60_000usize)
+                .flat_map(|k| {
+                    if (k * k / 7) % 2 == usize::from(swap) {
+                        *b"a\n"
+                    } else {
+                        *b"b\n"
+                    }
+                })
+                .collect()
+        };
+        let mut ours = two(true);
+        ours.extend(b"c\n");
+        let (_, conflict) = merge_text(&two(false), &ours, b"d\n", &l);
+        assert!(conflict);
     }
 }
