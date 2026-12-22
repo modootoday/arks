@@ -6,6 +6,7 @@
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::{CE_EXTENDED, IndexEntry};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -326,15 +327,8 @@ fn sparse_list() -> CliResult<()> {
         .get("core.sparseCheckoutCone")
         .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
     if cone {
-        // Cone mode lists the directories (only the deepest of each chain).
-        let dirs = cone_dirs_from_patterns(&text);
-        for d in &dirs {
-            if !dirs
-                .iter()
-                .any(|o| o != d && o.starts_with(&format!("{d}/")))
-            {
-                println!("{d}");
-            }
+        for d in cone_dirs_from_patterns(&text) {
+            println!("{d}");
         }
     } else {
         print!("{text}");
@@ -430,35 +424,65 @@ fn check_rules(nul: bool, cone: Option<bool>, rules_file: Option<String>) -> Cli
     Ok(())
 }
 
+/// Parse recursive cone directories from a cone-mode `info/sparse-checkout` file,
+/// omitting parent-only prefix entries paired with `!/<parent>/*/`.
 fn cone_dirs_from_patterns(text: &str) -> Vec<String> {
-    let mut dirs = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line == "/*" || line.starts_with('!') || line.is_empty() || line.starts_with('#') {
+    let mut parent_only: HashSet<String> = HashSet::new();
+    let mut positive: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line == "/*" || line == "!/*/" {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("!/") {
+            if let Some(parent) = rest.strip_suffix("/*/") {
+                let p = parent.trim_matches('/');
+                if !p.is_empty() {
+                    parent_only.insert(p.to_owned());
+                }
+            }
+            continue;
+        }
+        if line.starts_with('!') {
             continue;
         }
         if let Some(rest) = line.strip_prefix('/') {
             let d = rest.trim_matches('/');
-            if !d.is_empty() {
-                dirs.push(d.to_owned());
+            if !d.is_empty() && !positive.iter().any(|x| x == d) {
+                positive.push(d.to_owned());
             }
         }
     }
-    dirs
+    positive
+        .into_iter()
+        .filter(|d| !parent_only.contains(d))
+        .collect()
 }
 
 fn cone_patterns(dirs: &[&str]) -> Vec<String> {
     // Pin Git 2.39 cone file: `/*`, `!/*/`, then `/dir/` per directory
     // (recursive membership is implied by cone mode — no `/**` lines).
     // Cite: https://git-scm.com/docs/git-sparse-checkout
-    // Each directory's parents appear as `/<parent>/` plus `!/<parent>/*/`.
+    // Each directory's strict ancestors appear as `/<parent>/` plus `!/<parent>/*/`.
     let mut out: Vec<String> = vec!["/*".into(), "!/*/".into()];
-    let mut all: Vec<String> = Vec::new();
+    let mut normalized: Vec<String> = Vec::new();
     for d in dirs {
         let d = d.trim_matches('/');
-        if d.is_empty() {
-            continue;
+        if !d.is_empty() && !normalized.iter().any(|x| x == d) {
+            normalized.push(d.to_owned());
         }
+    }
+    normalized.sort();
+    // Drop redundant descendants already covered by an explicit recursive ancestor.
+    let mut recursive: Vec<String> = Vec::new();
+    for d in normalized {
+        if !recursive.iter().any(|p| d.starts_with(&format!("{p}/"))) {
+            recursive.push(d);
+        }
+    }
+    let recursive_set: HashSet<&str> = recursive.iter().map(String::as_str).collect();
+    let mut all: Vec<String> = Vec::new();
+    for d in &recursive {
         let parts: Vec<&str> = d.split('/').collect();
         for n in 1..=parts.len() {
             let p = parts[..n].join("/");
@@ -470,7 +494,7 @@ fn cone_patterns(dirs: &[&str]) -> Vec<String> {
     all.sort();
     for p in &all {
         out.push(format!("/{p}/"));
-        if all.iter().any(|o| o.starts_with(&format!("{p}/"))) {
+        if !recursive_set.contains(p.as_str()) {
             out.push(format!("!/{p}/*/"));
         }
     }
@@ -478,16 +502,23 @@ fn cone_patterns(dirs: &[&str]) -> Vec<String> {
 }
 
 fn path_in_cone(path: &str, dirs: &[&str]) -> bool {
-    // Cone: tracked files at repo root always included; under dirs when prefix matches.
+    // Cone mode includes root files, recursive contents of every cone directory,
+    // and direct sibling files inside ancestor directories along the cone path.
     if !path.contains('/') {
         return true;
     }
+    let parent = path.rsplit_once('/').map(|(p, _)| p);
     for d in dirs {
         let d = d.trim_matches('/');
         if d.is_empty() {
             continue;
         }
         if path == d || path.starts_with(&format!("{d}/")) {
+            return true;
+        }
+        if let Some(p) = parent
+            && d.starts_with(&format!("{p}/"))
+        {
             return true;
         }
     }
@@ -595,4 +626,22 @@ fn remove_empty_parents(mut dir: &Path, work: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cone_patterns_and_dirs_roundtrip_nested() {
+        let pats = cone_patterns(&["c/sub1"]);
+        assert_eq!(pats, vec!["/*", "!/*/", "/c/", "!/c/*/", "/c/sub1/"]);
+        let parsed = cone_dirs_from_patterns(&pats.join("\n"));
+        assert_eq!(parsed, vec!["c/sub1"]);
+
+        // Explicit parent covers descendant without emitting !/c/*/.
+        let pats2 = cone_patterns(&["c", "c/sub1"]);
+        assert_eq!(pats2, vec!["/*", "!/*/", "/c/"]);
+        assert_eq!(cone_dirs_from_patterns(&pats2.join("\n")), vec!["c"]);
+    }
 }
