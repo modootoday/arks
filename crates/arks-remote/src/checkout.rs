@@ -665,7 +665,21 @@ fn apply_smudge(
     let Some(cmd) = config_value(&cfg, &key) else {
         return Ok(payload.to_vec());
     };
-    run_filter_command(&cmd, work, rel, payload, &key)
+    let failure = match run_filter_command(&cmd, work, rel, payload, &key) {
+        Ok(content) => return Ok(content),
+        Err(e) => e,
+    };
+    // As in Git: the filter is reported, and its input stays as it is.
+    eprintln!("error: {failure}");
+    eprintln!("error: external filter '{cmd}' failed");
+    let required = config_value(&cfg, &format!("filter.{name}.required"))
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
+    if required {
+        return Err(RemoteError::Msg(format!(
+            "{rel}: smudge filter {name} failed"
+        )));
+    }
+    Ok(payload.to_vec())
 }
 
 fn attribute_filter_name(work: &Path, rel: &str) -> Option<String> {
@@ -753,14 +767,7 @@ fn run_filter_command(
         .stderr(std::process::Stdio::inherit())
         .spawn()
         .map_err(|e| RemoteError::Msg(format!("{key}: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin
-            .write_all(payload)
-            .map_err(|e| RemoteError::Msg(format!("{key} stdin: {e}")))?;
-    }
-    let out = child
-        .wait_with_output()
+    let out = crate::feed::feed_and_wait(&mut child, payload)
         .map_err(|e| RemoteError::Msg(format!("{key}: {e}")))?;
     if !out.status.success() {
         return Err(RemoteError::Msg(format!(

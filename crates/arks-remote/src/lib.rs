@@ -37,6 +37,7 @@ mod config;
 mod credential;
 mod dumb;
 mod error;
+mod feed;
 mod fetch;
 mod git;
 mod http;
@@ -72,6 +73,7 @@ pub use credential::{
     reject as credential_reject, run_helper as credential_run_helper,
 };
 pub use error::RemoteError;
+pub use feed::feed_and_wait;
 pub use fetch::{
     FetchOptions, FetchOutcome, fetch_git, fetch_git_with, fetch_http, fetch_http_with,
     fetch_remote, fetch_remote_with, fetch_ssh, fetch_ssh_with, validate_claimed_filter,

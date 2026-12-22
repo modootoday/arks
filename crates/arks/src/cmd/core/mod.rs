@@ -1005,14 +1005,7 @@ pub(crate) fn apply_clean_filter(
         .stderr(std::process::Stdio::inherit())
         .spawn()
         .map_err(|e| CliError::Msg(format!("filter.{name}.clean: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin
-            .write_all(payload)
-            .map_err(|e| CliError::Msg(format!("filter clean stdin: {e}")))?;
-    }
-    let out = child
-        .wait_with_output()
+    let out = arks_remote::feed_and_wait(&mut child, payload)
         .map_err(|e| CliError::Msg(format!("filter clean: {e}")))?;
     if !out.status.success() {
         return Err(CliError::Msg(format!(
