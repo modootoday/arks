@@ -259,9 +259,6 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         .map_err(|_| CliError::fatal("You do not have the initial commit yet"))?;
     let work = work_tree(repo)?;
     let mut index = read_index(repo)?;
-    if index.entries.iter().any(|e| e.stage() != 0) {
-        return Err(CliError::fatal("could not save index tree"));
-    }
     marked::look_at_present_files(repo, &work, &mut index.entries);
     let head_map = commit_entry_map(repo, &head)?;
     let selected = Selected::new(repo, &work, &index, o)?;
@@ -277,6 +274,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     let matches = |p: &str| matched.contains(p);
     let indexed: std::collections::HashSet<String> =
         index.entries.iter().map(|e| e.path.clone()).collect();
+    crate::cmd::operation::refuse_conflicts(&index)?;
     let (i_tree, missing) = index_tree(repo, &index.entries)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let flags = stash_repo_flags(repo);
@@ -541,7 +539,11 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         sort_entries(&mut index.entries);
         write_index(&repo, &index)?;
     }
-    untracked::remove_saved(&repo, &work, o, &c.untracked)
+    untracked::remove_saved(&repo, &work, o, &c.untracked)?;
+    if o.pathspecs.is_empty() {
+        crate::cmd::operation::end(&repo, false)?;
+    }
+    Ok(())
 }
 
 /// Path → (blob, mode) of a commit's tree.
@@ -654,7 +656,7 @@ fn stash_branch(args: &[String]) -> CliResult<()> {
         }
         (named.listed(), base)
     };
-    crate::cmd::cmd_switch(&["-c".to_string(), name.clone(), base.to_hex()])?;
+    crate::cmd::cmd_checkout(&["-b".to_string(), name.clone(), base.to_hex()])?;
     apply_and_tell(rest, Says::All, true, listed, false)
 }
 

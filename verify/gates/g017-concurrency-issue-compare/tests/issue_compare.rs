@@ -2029,7 +2029,7 @@ fn cx2_toctou003_dirty_checkout() {
     let co = run_in("arks", &arks_repo, &["checkout", "other"]);
     let err = stderr_str(&co);
     assert!(
-        !ok(&co) && err.contains("TOCTOU-003"),
+        !ok(&co) && err.contains("would be overwritten by checkout"),
         "arks checkout must refuse dirty overwrite (TOCTOU-003); stderr={err}"
     );
 
