@@ -14,6 +14,7 @@
 //! touch has local changes instead of merging.
 
 use crate::cmd::interactive_patch::cmd_stash_patch;
+use crate::cmd::merge_driver::{MergedContent, merge_content, merge_mode};
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -493,12 +494,7 @@ fn checkout_blob(
             } else {
                 let out = eol_cfg.normalize_checkout(work, repo.common_dir(), path, &payload);
                 fs::write(&abs, out.as_ref())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
-                    fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
-                }
+                set_file_mode(&abs, mode)?;
             }
             let meta = fs::symlink_metadata(&abs)?;
             let mut e = crate::cmd::working_tree::stat_entry(path, oid, &meta);
@@ -926,7 +922,7 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
     let (check_filemode, check_symlinks) = stash_repo_flags(&repo);
     // Paths that changed in HEAD since the stash was made and are clean
     // locally: their content is merged three-way (base = the stash's HEAD).
-    let mut merges: Vec<(String, ContentMerge)> = Vec::new();
+    let mut merges: Vec<(String, PathMerge)> = Vec::new();
     // Refuse instead of merging when a touched path has local changes.
     for p in &changed {
         let local_dirty = idx.get(*p) != head.get(*p)
@@ -965,9 +961,15 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         }
         if head_moved {
             // Git applies a stash as a three-way merge, so a change elsewhere
-            // in the file merges (#1001). Shapes other than three regular
-            // files (a deletion, a symlink) are still refused.
-            match content_merge(&repo, base_map.get(*p), head.get(*p), w_map.get(*p))? {
+            // in the file merges (#1001).
+            match merge_path(
+                &repo,
+                &work,
+                p,
+                base_map.get(*p).copied(),
+                head.get(*p).copied(),
+                w_map.get(*p).copied(),
+            )? {
                 Some(m) => merges.push(((*p).clone(), m)),
                 None => return Err(refuse()),
             }
@@ -1000,24 +1002,62 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         }
     }
     // Merged paths: the result goes to the work tree. A clean merge leaves
-    // the index at HEAD; a conflict records the three stages.
+    // the index at HEAD; a conflict records the versions there are.
     let mut conflicted: Vec<&str> = Vec::new();
     for (p, m) in &merges {
         crate::cmd::switch_tree::verify_no_symlink_ancestors(&work, p)?;
-        let abs = work.join(p);
-        let out = eol_cfg.normalize_checkout(&work, repo.common_dir(), p, &m.bytes);
-        fs::write(&abs, out.as_ref())?;
-        if !quiet {
-            println!("Auto-merging {p}");
-        }
-        if m.conflict {
-            if !quiet {
-                println!("CONFLICT (content): Merge conflict in {p}");
+        match &m.result {
+            PathResult::Same => {}
+            PathResult::Content(c, mode) => {
+                let abs = work.join(p);
+                if c.binary {
+                    if !quiet {
+                        println!(
+                            "warning: Cannot merge binary files: {p} ({OURS_LABEL} vs. {THEIRS_LABEL})"
+                        );
+                    }
+                } else {
+                    let out = eol_cfg.normalize_checkout(&work, repo.common_dir(), p, &c.bytes);
+                    fs::write(&abs, out.as_ref())?;
+                }
+                if m.ours.is_some_and(|(_, ours)| ours != *mode) {
+                    set_file_mode(&abs, *mode)?;
+                }
+                if c.merged && !quiet {
+                    println!("Auto-merging {p}");
+                }
+                if c.conflict && !quiet {
+                    let kind = if m.base.is_some() {
+                        "content"
+                    } else {
+                        "add/add"
+                    };
+                    println!("CONFLICT ({kind}): Merge conflict in {p}");
+                }
             }
+            PathResult::Deleted { by_us } => {
+                if *by_us {
+                    let _ = checkout_blob(&repo, &work, p, m.theirs, &eol_cfg)?;
+                }
+                if !quiet {
+                    let (gone, kept) = if *by_us {
+                        (OURS_LABEL, THEIRS_LABEL)
+                    } else {
+                        (THEIRS_LABEL, OURS_LABEL)
+                    };
+                    println!(
+                        "CONFLICT (modify/delete): {p} deleted in {gone} and modified in {kept}.  Version {kept} of {p} left in tree."
+                    );
+                }
+            }
+        }
+        if m.conflicts() {
             conflicted.push(p);
             index.entries.retain(|e| &e.path != p);
-            for (stage, (oid, mode)) in [(1u16, m.base), (2, m.ours), (3, m.theirs)] {
-                index.entries.push(stage_entry(p, oid, mode, stage));
+            for (stage, side) in [(1u16, m.base), (2, m.ours), (3, m.theirs)] {
+                if let Some((oid, mode)) = side {
+                    index.entries.push(stage_entry(p, oid, mode, stage));
+                }
             }
         }
     }
@@ -1027,7 +1067,7 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         ipaths.sort();
         ipaths.dedup();
         for p in ipaths {
-            if base_map.get(p) == i_map.get(p) {
+            if base_map.get(p) == i_map.get(p) || conflicted.contains(&p.as_str()) {
                 continue;
             }
             index.entries.retain(|e| &e.path != p);
@@ -1090,49 +1130,104 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
     Ok(())
 }
 
-/// Result of merging one path of a stash onto a HEAD that changed it.
-struct ContentMerge {
-    bytes: Vec<u8>,
-    conflict: bool,
-    base: (Oid, u32),
-    ours: (Oid, u32),
-    theirs: (Oid, u32),
+/// Names git gives the two sides when it applies a stash.
+const OURS_LABEL: &str = "Updated upstream";
+const THEIRS_LABEL: &str = "Stashed changes";
+
+/// One path of a stash merged onto a HEAD that changed it: `base` is the stash's HEAD,
+/// `ours` the current HEAD, `theirs` the stashed work tree.
+struct PathMerge {
+    base: Option<(Oid, u32)>,
+    ours: Option<(Oid, u32)>,
+    theirs: Option<(Oid, u32)>,
+    result: PathResult,
 }
 
-/// Three-way content merge of one path: `base` is the stash's HEAD, `ours`
-/// the current HEAD, `theirs` the stashed work tree. `None` unless all three
-/// are regular files.
-fn content_merge(
-    repo: &Repository,
-    base: Option<&(Oid, u32)>,
-    ours: Option<&(Oid, u32)>,
-    theirs: Option<&(Oid, u32)>,
-) -> CliResult<Option<ContentMerge>> {
-    let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
-        return Ok(None);
-    };
-    let regular = |mode: u32| mode & 0o170000 == 0o100000;
-    if !(regular(base.1) && regular(ours.1) && regular(theirs.1)) {
-        return Ok(None);
+enum PathResult {
+    /// The work tree already holds the result.
+    Same,
+    /// The merged content and its file mode.
+    Content(MergedContent, u32),
+    /// One side deleted the path and the other changed it; the changed version stays.
+    Deleted { by_us: bool },
+}
+
+impl PathMerge {
+    fn conflicts(&self) -> bool {
+        match &self.result {
+            PathResult::Same => false,
+            PathResult::Content(c, _) => c.conflict,
+            PathResult::Deleted { .. } => true,
+        }
     }
-    let labels = crate::cmd::merge_engine::MergeLabels {
-        ours: "Updated upstream".into(),
-        theirs: "Stashed changes".into(),
-        ..Default::default()
+}
+
+/// Merge one path. `None` for the shapes that are refused: a symlink or a submodule that
+/// both sides changed, and a deleted file whose directory is no directory any more.
+fn merge_path(
+    repo: &Repository,
+    work: &Path,
+    path: &str,
+    base: Option<(Oid, u32)>,
+    ours: Option<(Oid, u32)>,
+    theirs: Option<(Oid, u32)>,
+) -> CliResult<Option<PathMerge>> {
+    let regular = |side: Option<(Oid, u32)>| side.is_none_or(|(_, m)| m & 0o170000 == 0o100000);
+    let result = match (ours, theirs) {
+        _ if ours == theirs => PathResult::Same,
+        (Some(o), Some(t)) if regular(base) && regular(ours) && regular(theirs) => {
+            let labels = crate::cmd::merge_engine::MergeLabels {
+                ours: OURS_LABEL.into(),
+                theirs: THEIRS_LABEL.into(),
+                ..Default::default()
+            };
+            let blob =
+                |(oid, _): (Oid, u32)| -> CliResult<Vec<u8>> { Ok(repo.get_object(&oid)?.payload) };
+            let base_bytes = base.map(blob).transpose()?;
+            let merged = merge_content(
+                repo,
+                path,
+                base_bytes.as_deref(),
+                &blob(o)?,
+                &blob(t)?,
+                &labels,
+            )?;
+            PathResult::Content(merged, merge_mode(base.map(|b| b.1), o.1, t.1))
+        }
+        (None, Some((_, mode))) if mode != 0o160000 && parents_are_directories(work, path) => {
+            PathResult::Deleted { by_us: true }
+        }
+        (Some((_, mode)), None) if mode != 0o160000 => PathResult::Deleted { by_us: false },
+        _ => return Ok(None),
     };
-    let (bytes, conflict) = crate::cmd::merge_engine::merge_text(
-        &repo.get_object(&base.0)?.payload,
-        &repo.get_object(&ours.0)?.payload,
-        &repo.get_object(&theirs.0)?.payload,
-        &labels,
-    );
-    Ok(Some(ContentMerge {
-        bytes,
-        conflict,
-        base: *base,
-        ours: *ours,
-        theirs: *theirs,
+    Ok(Some(PathMerge {
+        base,
+        ours,
+        theirs,
+        result,
     }))
+}
+
+/// Whether every directory above `path` is a directory or missing, so that the file can
+/// be written.
+fn parents_are_directories(work: &Path, path: &str) -> bool {
+    let above = Path::new(path).ancestors().skip(1);
+    above
+        .filter(|a| !a.as_os_str().is_empty())
+        .all(|a| fs::symlink_metadata(work.join(a)).map_or(true, |m| m.is_dir()))
+}
+
+/// Set the permission bits of a regular file from its mode in the index.
+fn set_file_mode(abs: &Path, mode: u32) -> CliResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
+        fs::set_permissions(abs, fs::Permissions::from_mode(perm))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (abs, mode);
+    Ok(())
 }
 
 /// An unmerged index entry (`stage` 1 to 3) without stat data.
