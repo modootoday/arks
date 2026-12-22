@@ -3,7 +3,7 @@ id: sot:root/structural-conventions
 title: Structural conventions
 status: active
 created: 2026-11-08T08:54:10Z
-updated: 2026-12-22T06:00:00Z
+updated: 2026-12-22T07:00:00Z
 tags: [structure, srp, modular, naming, crates, conventions, agents, verify, fixtures, symmetry, maintenance]
 verify: manual
 rel:
@@ -20,7 +20,7 @@ rel:
 
 # Structural conventions
 
-Version 0.3.0. Normative **structure and modularity** rules for arks source, Specfold, and agent surfaces. Dependency rings and proposed crate names remain owned by [[sot:root/crate-architecture]]. Product / crate / bin identity remains owned by [[sot:root/product-naming]]. Bottom-up delivery order remains owned by [[sot:root/product-intent]] and rule `70-bottom-up-build-order`. Clean-room tree ownership: [[sot:root/product-verification-clean-room]]; layout research [[research:root/20261110095355]].
+Version 0.4.0. Normative **structure and modularity** rules for arks source, Specfold, and agent surfaces. Dependency rings and proposed crate names remain owned by [[sot:root/crate-architecture]]. Product / crate / bin identity remains owned by [[sot:root/product-naming]]. Bottom-up delivery order remains owned by [[sot:root/product-intent]] and rule `70-bottom-up-build-order`. Clean-room tree ownership: [[sot:root/product-verification-clean-room]]; layout research [[research:root/20261110095355]].
 
 Convention affinity (cite, do not fork megas): humanymous `C:\workspaces\humanymous\.spec\sot\crate-architecture.sot.md`, `C:\workspaces\humanymous\.spec\sot\rust-migration.sot.md` (Structure and naming), `C:\workspaces\humanymous\.spec\sot\structural-development.sot.md` (bottom-up / `src/<context>` pattern), `C:\workspaces\humanymous\.agents\rules\10-rust-conventions.md`.
 
@@ -89,11 +89,11 @@ Decision record for sections 8 to 10: [[adr:root/20261222050535]]. Rules here ha
 
 Applies to `v1.0` and `v2.0` until the end of life of 1.x. `main` follows `v2.0`.
 
-- **Y1.** Code that both lines contain has the same file path, module boundary and function names and text on both. The goal is that no shared file differs, except for Y4 and the connecting file in Y2.
+- **Y1.** Code that both lines contain has the same file path, module boundary and function names and text on both. The goal is that no shared file differs, except for Y4 and the connecting file in Y2. The better text wins, whichever line has it: read the history of the lines on both sides first, and do not undo a deliberate change.
 - **Y2.** Code for a feature that only 2.x has lives in its own modules, not inside shared files, and 2.x grows only there. Where shared code calls such a feature, one small connecting file per crate does it; on 1.x it has the same signatures and does nothing. `v1.0` stays feature-frozen: it receives structure, not features.
 - **Y3.** A change to shared code comes as a pair of pull requests, 2.x first. If one line does not need it, the pull request says why. Fixes needed on both lines may land together or in either order; the pair is still recorded.
-- **Y4.** Behaviour of 1.x comes before symmetry. An item that can be reached through the public API of a published 1.x crate keeps its path and signature.
-- **Y5.** A shared file that differs is recorded with one reason: connecting file, behaviour of 1.x, public API of 1.x, or a pending pair.
+- **Y4.** Behaviour of 1.x comes before symmetry. An item that can be reached through the public API of a published 1.x crate keeps its path and signature. Machine-readable output, exit codes and formats of 1.x stay. Help and messages take the 2.x wording where it only informs and is true on `v1.0`; text that Git prints too follows Git on both lines.
+- **Y5.** A shared file that differs is recorded with one reason: connecting file, behaviour of 1.x, public API of 1.x, or a pending pair. A file that implements a different format on disk or on the wire counts as behaviour of 1.x: the row names the format, the signatures are equal, and the file holds only the differing part. A `mod` or `pub use` line that names a module file missing on `v1.0` is not a difference.
 - **Y6.** Alignment work runs in lanes with fixed, disjoint sets of files. An integrator reviews, tests and opens the pull requests.
 
 ### 10. How the rules are checked

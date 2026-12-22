@@ -3,7 +3,7 @@ id: adr:root/20261222050535
 title: "Single owner per responsibility, and a symmetric shared core on 1.x and 2.x"
 status: active
 created: 2026-12-22T05:05:35Z
-updated: 2026-12-22T06:00:00Z
+updated: 2026-12-22T07:00:00Z
 tags: [adr, governance, structure, modular, anti-fragmentation, multi-branch, symmetry, maintenance]
 rel:
   depends_on: [sot:root/crate-architecture]
@@ -11,7 +11,7 @@ rel:
 
 # Single owner per responsibility, and a symmetric shared core on 1.x and 2.x
 
-Date: **2026-12-22 UTC**, amended the same day: full symmetry is the goal and comes first (see Amendment). Decided by the owner. Everything below is **Design**: no check named here exists yet, and nothing is Claimed or Verified.
+Date: **2026-12-22 UTC**, amended the same day: full symmetry is the goal and comes first (see Amendment), and with the rules found in the first lanes (see Rules from the first lanes). Decided by the owner. Everything below is **Design**: no check named here exists yet, and nothing is Claimed or Verified.
 
 ## Context
 
@@ -55,6 +55,13 @@ The first text allowed lasting differences with a recorded reason, and put the c
 - Full structural symmetry of `v1.0` and `v2.0` is the goal, and the alignment is the first work item. The checks follow as soon as there is a gap, and show the progress as a number that falls.
 - The alignment runs in parallel lanes. Each lane owns a fixed set of files; no file belongs to two lanes. An integrator reviews the lanes, runs the full test suite, and opens the pull requests within the existing caps.
 - Progress is reported as three numbers: shared files that are equal, shared files that differ, and files that exist only on `v1.0`. At the start they are 147, 257 and 13. Splitting a file can raise the second number for a time.
+
+## Rules from the first lanes, 2026-12-22
+
+- **The better text wins, whichever line has it.** Before a text is replaced, the history of its lines is read on both lines. A deliberate change on either line is not undone; the other line takes it.
+- **Help and messages.** `v1.0` takes the 2.x wording where it only informs and is true on `v1.0`. Text that Git prints too follows Git on both lines. Machine-readable output, exit codes and formats stay, and so does text that a test, a hook or a documented example matches, unless its pull request says otherwise.
+- **Module lines.** A `mod` or `pub use` line that names a module file missing on `v1.0` does not count as a difference. The check derives this from the files; there is no list by hand, and no other line is exempt.
+- **Different formats.** Where the format on disk or on the wire differs between the lines, the file that implements it is recorded as "behaviour of 1.x", and the row names the format. Its signatures are equal, which the check compares; it is a file of its own, as small as possible, and the logic around it is shared.
 
 ## Order
 
