@@ -13,6 +13,9 @@
 //! and `apply --index` are not claimed; apply refuses when a path it would
 //! touch has local changes instead of merging.
 
+mod entry;
+
+use self::entry::{Sel, entry, entry_index};
 use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -113,18 +116,18 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                 },
                 Mode::default(),
             )?;
-            stash_apply(&p.args(), p.on("quiet"), p.on("index"), sub == "pop")
+            stash_apply(&p.operands(), p.on("quiet"), p.on("index"), sub == "pop")
         }
         "show" => stash_show(rest),
         "drop" => {
             let p = parse("stash drop", rest, t::STASH__DROP, Mode::default())?;
             let repo = open_repo()?;
-            let sel = entry_index(&p.args())?;
+            let sel = entry_index(&repo, &p.operands())?;
             stash_drop(&repo, &sel, p.on("quiet"))
         }
         "clear" => {
-            if !rest.is_empty() {
-                return Err(CliError::Exit(129, "usage: git stash clear".into()));
+            if let Some(a) = rest.iter().find(|a| *a != "--") {
+                return Err(clear_takes_nothing(a));
             }
             stash_clear()
         }
@@ -152,7 +155,7 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
             // Pin 2.39.5 stores any object name it can resolve (the
             // stash-like check arrived in 2.43); an unknown name fails with 1.
             let oid = if a[0].starts_with("stash@{") || a[0].starts_with("refs/stash@{") {
-                entry(&repo, &entry_index(&a)?)?
+                entry(&repo, &entry_index(&repo, &a)?)?
             } else {
                 resolve_rev(&repo, &a[0]).map_err(|_| {
                     CliError::Exit(1, format!("Cannot update refs/stash with {}", a[0]))
@@ -705,65 +708,28 @@ fn stash_list(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-/// A selected stash entry: its position, the reflog name git reports when
-/// it is out of range, and how `drop` names it.
-struct Sel {
-    n: usize,
-    log: &'static str,
-    shown: String,
-}
-
-/// `stash@{<n>}` / `<n>` argument (default 0).
-fn entry_index(args: &[String]) -> CliResult<Sel> {
-    let Some(a) = args.iter().find(|a| !a.starts_with('-')) else {
-        return Ok(Sel {
-            n: 0,
-            log: "refs/stash",
-            shown: "refs/stash@{0}".into(),
-        });
-    };
-    if a == "stash" || a == "refs/stash" {
-        return Ok(Sel {
-            n: 0,
-            log: "refs/stash",
-            shown: "refs/stash@{0}".into(),
-        });
+/// `stash clear` with an option or another argument.
+fn clear_takes_nothing(arg: &str) -> CliError {
+    match arg.strip_prefix("--") {
+        Some(name) => CliError::Exit(
+            129,
+            format!("error: unknown option `{name}'\nusage: git stash clear"),
+        ),
+        None => CliError::Exit(
+            1,
+            "error: git stash clear with arguments is unimplemented".into(),
+        ),
     }
-    let (inner, log, shown) = if let Some(r) = a.strip_prefix("stash@{") {
-        (r.strip_suffix('}'), "stash", a.clone())
-    } else if let Some(r) = a.strip_prefix("refs/stash@{") {
-        (r.strip_suffix('}'), "refs/stash", a.clone())
-    } else {
-        (
-            Some(a.as_str()),
-            "refs/stash",
-            format!("refs/stash@{{{a}}}"),
-        )
-    };
-    let n = inner
-        .and_then(|x| x.parse().ok())
-        .ok_or_else(|| CliError::Exit(1, format!("error: {a} is not a valid reference")))?;
-    Ok(Sel { n, log, shown })
-}
-
-fn entry(repo: &Repository, sel: &Sel) -> CliResult<Oid> {
-    let entries = stash_entries(repo);
-    if entries.is_empty() {
-        return Err(CliError::Exit(1, "No stash entries found.".into()));
-    }
-    entries.get(sel.n).map(|(o, _)| *o).ok_or_else(|| {
-        CliError::fatal(format!(
-            "log for '{}' only has {} entries",
-            sel.log,
-            entries.len()
-        ))
-    })
 }
 
 /// `stash branch <name> [<stash>]`: create and switch to `<name>` at the
 /// stash's base commit, apply the entry there, then drop it.
 /// Cite: https://git-scm.com/docs/git-stash#Documentation/git-stash.txt-branch
 fn stash_branch(args: &[String]) -> CliResult<()> {
+    let mut args = args.to_vec();
+    if let Some(at) = args.iter().position(|a| a == "--") {
+        args.remove(at);
+    }
     let name = args
         .first()
         .filter(|a| !a.starts_with('-'))
@@ -771,7 +737,7 @@ fn stash_branch(args: &[String]) -> CliResult<()> {
     let rest = &args[1..];
     let base = {
         let repo = open_repo()?;
-        let w = entry(&repo, &entry_index(rest)?)?;
+        let w = entry(&repo, &entry_index(&repo, rest)?)?;
         let c = crate::cmd::log_format::read_commit(&repo, &w)?;
         *c.parents
             .first()
@@ -818,7 +784,7 @@ fn stash_show(args: &[String]) -> CliResult<()> {
         },
     )?;
     let mut repo = open_repo()?;
-    let w = entry(&repo, &entry_index(&p.args())?)?;
+    let w = entry(&repo, &entry_index(&repo, &p.operands())?)?;
     let c = crate::cmd::log_format::read_commit(&repo, &w)?;
     let base = *c
         .parents
@@ -880,7 +846,7 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
             ));
         }
     }
-    let sel = entry_index(args)?;
+    let sel = entry_index(&repo, args)?;
     let w = entry(&repo, &sel)?;
     let wc = crate::cmd::log_format::read_commit(&repo, &w)?;
     let base = *wc
