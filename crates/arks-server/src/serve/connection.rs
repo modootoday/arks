@@ -137,24 +137,32 @@ pub(super) fn handle_connection(
         tls.conn
             .complete_io(&mut tls.sock)
             .map_err(|e| ServerError::Msg(format!("tls handshake: {e}")))?;
-        handle_connection_io(&mut tls, peer_ip, git_dir, opts)
+        handle_connection_io(&mut tls, Vec::new(), None, peer_ip, git_dir, opts)
     } else {
-        handle_connection_io(&mut stream, peer_ip, git_dir, opts)
+        handle_connection_io(&mut stream, Vec::new(), None, peer_ip, git_dir, opts)
     }
 }
 
 fn handle_connection_io<S: HttpStream>(
     stream: &mut S,
+    initial_buf: Vec<u8>,
+    first_deadline: Option<Instant>,
     peer_ip: std::net::IpAddr,
     git_dir: &Path,
     opts: &ServeHttpOptions,
 ) -> Result<(), ServerError> {
-    let mut buf = Vec::with_capacity(4096);
+    let mut buf = if initial_buf.capacity() < 4096 {
+        let mut b = Vec::with_capacity(4096);
+        b.extend_from_slice(&initial_buf);
+        b
+    } else {
+        initial_buf
+    };
     let mut tmp = [0u8; 8192];
     let header_timeout = opts.header_timeout.unwrap_or_else(max_http_header_timeout);
     for req_idx in 0..MAX_KEEP_ALIVE_REQUESTS {
         let mut header_deadline = if req_idx == 0 {
-            Some(Instant::now() + header_timeout)
+            Some(first_deadline.unwrap_or_else(|| Instant::now() + header_timeout))
         } else {
             stream.set_stream_read_timeout(Duration::from_secs(KEEP_ALIVE_IDLE_SECS));
             None
