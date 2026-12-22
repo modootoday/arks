@@ -75,12 +75,12 @@ duplicate	crates/arks/src/cmd/midx.rs	40
 duplicate	crates/arks/src/cmd/notes.rs	50
 duplicate	crates/arks/src/cmd/onboarding.rs	30
 duplicate	crates/arks/src/cmd/pack_objects/mod.rs	40
-duplicate	crates/arks/src/cmd/pick.rs	50
+duplicate	crates/arks/src/cmd/pick.rs	40
 duplicate	crates/arks/src/cmd/plumbing_ext/diag_merge.rs	20
 duplicate	crates/arks/src/cmd/porcelain_opts.rs	60
 duplicate	crates/arks/src/cmd/pull.rs	40
 duplicate	crates/arks/src/cmd/range_diff/mod.rs	20
-duplicate	crates/arks/src/cmd/rebase.rs	40
+duplicate	crates/arks/src/cmd/rebase.rs	30
 duplicate	crates/arks/src/cmd/remote_admin.rs	30
 duplicate	crates/arks/src/cmd/replay.rs	50
 duplicate	crates/arks/src/cmd/request_pull.rs	10
