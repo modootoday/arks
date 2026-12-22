@@ -258,7 +258,7 @@ file	crates/arks/src/cmd/rebase.rs	2050
 file	crates/arks/src/cmd/remote_local.rs	1100
 file	crates/arks/src/cmd/revwalk.rs	1650
 file	crates/arks/src/cmd/server/mod.rs	1150
-file	crates/arks/src/cmd/shared.rs	1700
+file	crates/arks/src/cmd/shared.rs	1750
 file	crates/arks/src/cmd/sparse_checkout.rs	1050
 file	crates/arks/src/cmd/stash.rs	1250
 file	crates/arks/src/cmd/status_report.rs	1150

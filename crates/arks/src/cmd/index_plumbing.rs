@@ -1617,6 +1617,15 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         } else {
             std::env::current_dir()?.join(format!("{prefix}{}", e.path))
         };
+        if e.mode == 0o160000 {
+            if !crate::cmd::submodule_state::write_gitlink_dir(&abs, &e.oid, force, create)? {
+                if !quiet {
+                    eprintln!("{}{} already exists, no checkout", prefix, e.path);
+                }
+                failed = true;
+            }
+            continue;
+        }
         let exists = fs::symlink_metadata(&abs).is_ok();
         if exists {
             if prefix.is_empty()
