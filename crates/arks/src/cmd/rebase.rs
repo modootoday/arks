@@ -11,6 +11,8 @@
 //! `--edit-todo` and `--show-current-patch`.
 //! Cite: <https://git-scm.com/docs/git-rebase> (behaviour, not code).
 
+mod root;
+
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, committer_signature, is_ancestor, resolve_rev};
@@ -344,6 +346,11 @@ fn start(p: &Parsed) -> CliResult<()> {
             "options '--keep-base' and '--root' cannot be used together",
         ));
     }
+    if root && o.apply && onto_arg.is_none() {
+        return Err(CliError::fatal(
+            "--root without --onto requires the merge backend",
+        ));
+    }
     // Local changes block a rebase unless --autostash.
     let dirty = worktree_state(&repo)?;
     if let Some(msg) = &dirty
@@ -409,8 +416,8 @@ fn start(p: &Parsed) -> CliResult<()> {
             .ok_or_else(|| CliError::fatal("no merge base for --keep-base"))?,
         (None, _, Some(u)) => u,
         (None, _, None) => {
-            // --root without --onto: replay onto an empty start.
-            Oid::from_hex(&"0".repeat(head.to_hex().len())).unwrap_or(head)
+            // --root without --onto.
+            root::empty_commit(&mut repo)?
         }
     };
     let root_onto = root && onto_arg.is_none();
@@ -669,26 +676,24 @@ fn start(p: &Parsed) -> CliResult<()> {
     // Detach HEAD at the new base.
     let work = work_tree(&repo)?;
     if root_onto {
-        // Start from nothing: the first pick recreates the root commit.
-        fs::write(dir.join("root"), "")?;
-    } else {
-        crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), &onto)?;
-        repo.refs_mut().update("HEAD", &onto, None)?;
-        crate::cmd::hooks::run_post_checkout_best_effort(&repo, &head, &onto);
-        let _ = crate::reflog::append_reflog(
-            &repo,
-            "HEAD",
-            Some(&head),
-            &onto,
-            &format!(
-                "rebase (start): checkout {}",
-                onto_arg
-                    .clone()
-                    .or(upstream_arg.clone())
-                    .unwrap_or_else(|| onto.to_hex())
-            ),
-        );
+        root::record_start(&dir, &onto)?;
     }
+    crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), &onto)?;
+    repo.refs_mut().update("HEAD", &onto, None)?;
+    crate::cmd::hooks::run_post_checkout_best_effort(&repo, &head, &onto);
+    let _ = crate::reflog::append_reflog(
+        &repo,
+        "HEAD",
+        Some(&head),
+        &onto,
+        &format!(
+            "rebase (start): checkout {}",
+            onto_arg
+                .clone()
+                .or(upstream_arg.clone())
+                .unwrap_or_else(|| onto.to_hex())
+        ),
+    );
     if o.apply && !o.quiet {
         println!("First, rewinding head to replay your work on top of it...");
     }
@@ -1182,7 +1187,7 @@ fn interrupted(dir: &Path) -> CliResult<Option<String>> {
         return Ok(None);
     };
     let repo = open_repo()?;
-    let committed = match (step.commit, current_head(&repo, dir)) {
+    let committed = match (step.commit, repo.head_oid().ok()) {
         (Some(new), Some(head)) => is_ancestor(&repo, &new, &head)?,
         _ => false,
     };
@@ -1207,24 +1212,9 @@ fn record_stopped(git_dir: &Path, dir: &Path, oid: &Oid, c: &Commit, kind: Kind)
     let _ = fs::write(dir.join("stopped-sha"), format!("{}\n", oid.to_hex()));
 }
 
-/// Current HEAD while rebasing (`None` before the first `--root` pick).
-fn current_head(repo: &Repository, dir: &Path) -> Option<Oid> {
-    if dir.join("root").exists() {
-        None
-    } else {
-        repo.head_oid().ok()
-    }
-}
-
-fn set_head(
-    repo: &mut Repository,
-    dir: &Path,
-    old: Option<Oid>,
-    new: &Oid,
-    msg: &str,
-) -> CliResult<()> {
+fn set_head(repo: &mut Repository, new: &Oid, msg: &str) -> CliResult<()> {
+    let old = repo.head_oid().ok();
     repo.refs_mut().update("HEAD", new, None)?;
-    let _ = fs::remove_file(dir.join("root"));
     let _ = crate::reflog::append_reflog(repo, "HEAD", old.as_ref(), new, msg);
     Ok(())
 }
@@ -1436,8 +1426,12 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
     let refuse = Stop::Refused;
     let mut repo = open_repo().map_err(refuse)?;
     let c = read_commit(&repo, oid).map_err(refuse)?;
-    let head = current_head(&repo, dir);
     let squashing = is_squashing(kind);
+    let head = if squashing {
+        repo.head_oid().ok()
+    } else {
+        root::pick_parent(&repo, dir)
+    };
     if squashing && head.is_none() {
         return Err(refuse(CliError::fatal(
             "cannot 'squash' without a previous commit",
@@ -1453,13 +1447,11 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
     if !rewrite && !squashing && parent == head && kind != Kind::Reword {
         // The tree first: a refused switch must leave HEAD where it was.
         let work = work_tree(&repo).map_err(refuse)?;
-        if let Some(h) = head {
-            crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&h), oid).map_err(refuse)?;
-        } else {
-            crate::cmd::working_tree::hard_reset_tree(&repo, &work, oid).map_err(refuse)?;
-        }
+        let from = repo.head_oid().ok();
+        crate::cmd::switch_tree::two_way_switch(&repo, &work, from.as_ref(), oid)
+            .map_err(refuse)?;
         step_commits(dir, oid).map_err(refuse)?;
-        set_head(&mut repo, dir, head, oid, "rebase: fast-forward").map_err(refuse)?;
+        set_head(&mut repo, oid, "rebase: fast-forward").map_err(refuse)?;
         if o.apply && !o.quiet {
             println!(
                 "Applying: {}",
@@ -1767,14 +1759,7 @@ fn commit_step(
         Kind::Fixup | Kind::FixupUseMsg | Kind::FixupReword => "fixup",
     };
     step_commits(dir, &new).map_err(fail)?;
-    set_head(
-        repo,
-        dir,
-        head,
-        &new,
-        &format!("rebase ({verb}): {subject}"),
-    )
-    .map_err(fail)?;
+    set_head(repo, &new, &format!("rebase ({verb}): {subject}")).map_err(fail)?;
     // The commit is made: from here on the step is over.
     let _ = fs::remove_file(repo.git_dir().join("MERGE_MSG"));
     record_rewritten(dir, head.filter(|_| squashing), oid, &new);
@@ -1832,10 +1817,7 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
         .to_string();
     let onto = fs::read_to_string(dir.join("onto"))?.trim().to_string();
     let orig = resolve_rev(&repo, fs::read_to_string(dir.join("orig-head"))?.trim())?;
-    let head = match current_head(&repo, dir) {
-        Some(h) => h,
-        None => orig,
-    };
+    let head = repo.head_oid().unwrap_or(orig);
     if head_name.starts_with("refs/") {
         let old = repo.refs().resolve(&head_name).ok();
         repo.refs_mut().update(&head_name, &head, old.as_ref())?;
@@ -1915,7 +1897,7 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
         let format = repo.object_format();
         let tree =
             crate::write_tree::write_tree_from_index(repo.store_mut(), &index.entries, format)?;
-        let head = current_head(&repo, dir);
+        let head = repo.head_oid().ok();
         let kind = match fs::read_to_string(dir.join("kind")).ok().as_deref() {
             Some("squash") => Kind::Squash,
             Some("fixup") => Kind::Fixup,
@@ -1944,7 +1926,7 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
 fn skip(dir: &Path) -> CliResult<()> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
-    if let Some(h) = current_head(&repo, dir) {
+    if let Ok(h) = repo.head_oid() {
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h)?;
     }
     if dir.ends_with("rebase-apply") && !dir.join("stopped-sha").exists() {
