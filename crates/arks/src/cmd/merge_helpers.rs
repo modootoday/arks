@@ -440,13 +440,19 @@ pub(crate) fn checkout_side(
     set_exec(&abs, side.mode)
 }
 
-fn set_exec(abs: &Path, mode: u32) -> CliResult<()> {
+/// Change the executable bits of a regular file to those of a mode in the index.
+pub(crate) fn set_exec(abs: &Path, mode: u32) -> CliResult<()> {
     #[cfg(unix)]
-    {
+    if mode == 0o100755 || mode == 0o100644 {
         use std::os::unix::fs::PermissionsExt;
-        if mode == 0o100755 || mode == 0o100644 {
-            let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
-            fs::set_permissions(abs, fs::Permissions::from_mode(perm))?;
+        let now = fs::metadata(abs)?.permissions().mode() & 0o7777;
+        let wanted = if mode == 0o100755 {
+            now | ((now & 0o444) >> 2)
+        } else {
+            now & !0o111
+        };
+        if wanted != now {
+            fs::set_permissions(abs, fs::Permissions::from_mode(wanted))?;
         }
     }
     #[cfg(not(unix))]

@@ -538,6 +538,9 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                     } else {
                         say(format!("CONFLICT (content): Merge conflict in {c}"));
                     }
+                } else if added_both(c) {
+                    // The same content on both sides, with different modes.
+                    say(format!("CONFLICT (add/add): Merge conflict in {c}"));
                 } else {
                     // The side that still has the path (stage 2: ours).
                     let ours_kept = index.entries.iter().any(|e| e.path == *c && e.stage() == 2);
@@ -775,14 +778,14 @@ fn refuse_dirty_tracked(
     ))
 }
 
-/// Paths whose blobs differ between the trees of `a` and `b`.
+/// Paths whose blob or file mode differs between the trees of `a` and `b`.
 fn touched_paths(
     repo: &arks_repo::Repository,
     a: &arks_oid::Oid,
     b: &arks_oid::Oid,
 ) -> CliResult<std::collections::HashSet<String>> {
-    let x = crate::cmd::shared::tree_blob_map(repo, a)?;
-    let y = crate::cmd::shared::tree_blob_map(repo, b)?;
+    let x = crate::cmd::switch_tree::commit_files(repo, a)?;
+    let y = crate::cmd::switch_tree::commit_files(repo, b)?;
     Ok(x.keys()
         .chain(y.keys())
         .filter(|k| x.get(*k) != y.get(*k))
