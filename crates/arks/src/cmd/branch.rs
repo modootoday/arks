@@ -420,20 +420,23 @@ pub(crate) fn checkout_merge_paths(paths: &[&String], diff3: bool) -> CliResult<
             continue;
         };
         let base = match stages[0] {
-            Some(oid) => repo.get_object(&oid)?.payload,
-            None => Vec::new(),
+            Some(oid) => Some(repo.get_object(&oid)?.payload),
+            None => None,
         };
-        let (merged, _) = crate::cmd::merge_engine::merge_text(
-            &base,
+        let merged = crate::cmd::merge_driver::merge_content(
+            &repo,
+            path,
+            base.as_deref(),
             &repo.get_object(&ours)?.payload,
             &repo.get_object(&theirs)?.payload,
             &labels,
-        );
+        )?;
+        crate::cmd::merge_driver::warn_binary(path, &merged, &labels);
         let abs = work.join(path);
         if let Some(parent) = abs.parent() {
             fs::create_dir_all(parent)?;
         }
-        let out = eol.normalize_checkout(&work, repo.common_dir(), path, &merged);
+        let out = eol.normalize_checkout(&work, repo.common_dir(), path, &merged.bytes);
         fs::write(&abs, out.as_ref())?;
     }
     Ok(unmerged.len())

@@ -111,6 +111,17 @@ pub(crate) fn merge_content(
     }
 }
 
+/// git's warning for a binary file that conflicts, for the commands that print it to
+/// standard error.
+pub(crate) fn warn_binary(path: &str, merged: &MergedContent, labels: &MergeLabels) {
+    if merged.binary {
+        eprintln!(
+            "warning: Cannot merge binary files: {path} ({} vs. {})",
+            labels.ours, labels.theirs
+        );
+    }
+}
+
 /// The mode of a merged file: the side that changed it wins.
 pub(crate) fn merge_mode(base: Option<u32>, ours: u32, theirs: u32) -> u32 {
     if base == Some(ours) { theirs } else { ours }
