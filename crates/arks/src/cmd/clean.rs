@@ -30,15 +30,6 @@ pub(crate) struct Selection<'a> {
     pub(crate) specs: Vec<String>,
 }
 
-/// How a directory relates to the pathspecs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpecMatch {
-    Selected,
-    /// Only something below it can be selected.
-    Leads,
-    Outside,
-}
-
 /// The kinds of untracked paths found below a directory.
 #[derive(Clone, Copy, Debug, Default)]
 struct Found {
@@ -98,22 +89,11 @@ impl Selection<'_> {
         out
     }
 
-    fn spec_match(&self, rel: &str) -> SpecMatch {
-        let below = |path: &str, dir: &str| {
-            path.strip_prefix(dir)
-                .is_some_and(|rest| rest.starts_with('/'))
-        };
-        if self
-            .specs
+    /// Whether a pathspec names `rel` or a directory above it.
+    fn selects(&self, rel: &str) -> bool {
+        self.specs
             .iter()
-            .any(|s| s.is_empty() || rel == s || below(rel, s))
-        {
-            SpecMatch::Selected
-        } else if self.specs.iter().any(|s| below(s, rel)) {
-            SpecMatch::Leads
-        } else {
-            SpecMatch::Outside
-        }
+            .any(|s| s.is_empty() || rel == s || is_below(rel, s))
     }
 
     /// Select below the directory `dir`; `ignored` when a rule excludes `dir`.
@@ -151,7 +131,7 @@ impl Selection<'_> {
                 found.add(self.visit_directory(tracked, rel, ignored, out));
             } else if (kind.is_file() || kind.is_symlink())
                 && !tracked.paths.contains(rel.as_str())
-                && self.spec_match(&rel) == SpecMatch::Selected
+                && self.selects(&rel)
             {
                 found.add(self.select(rel, ignored, out));
             }
@@ -172,15 +152,17 @@ impl Selection<'_> {
         if tracked.directories.contains(rel.as_str()) {
             return self.visit(tracked, &rel, ignored, out);
         }
-        let spec = self.spec_match(&rel);
-        if spec == SpecMatch::Outside {
+        // A directory with a pathspec below it is never deleted itself, even
+        // when another pathspec names it.
+        let leads = self.specs.iter().any(|s| is_below(s, &rel));
+        if !leads && !self.selects(&rel) {
             return Found::default();
         }
         let nested = holds_repository(&self.work.join(&rel));
-        if nested && (!self.nested_repositories || spec == SpecMatch::Leads) {
+        if nested && (!self.nested_repositories || leads) {
             return Found::default();
         }
-        if spec == SpecMatch::Leads {
+        if leads {
             return self.visit(tracked, &rel, ignored, out);
         }
         // The answer is known without a look inside.
@@ -215,6 +197,11 @@ impl Selection<'_> {
             plain: !ignored,
         }
     }
+}
+
+fn is_below(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// An I/O error as Git words it, without the `(os error N)` tail.
