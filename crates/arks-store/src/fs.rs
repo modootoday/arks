@@ -853,8 +853,8 @@ fn io_msg_is_not_found(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("not found")
         || lower.contains("no such file")
-        || lower.contains("os error 2")
-        || lower.contains("os error 3")
+        || lower.contains("(os error 2)")
+        || lower.contains("(os error 3)")
 }
 
 impl ObjectStore for FilesystemGitStore {
@@ -1069,5 +1069,19 @@ mod tests {
         assert!(reopened.pack_readers.read().unwrap().is_empty());
         assert_eq!(reopened.get(&packed_oid).unwrap(), packed_blob);
         assert_eq!(reopened.pack_readers.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn io_msg_is_not_found_does_not_collide_with_other_os_errors() {
+        assert!(io_msg_is_not_found(
+            "No such file or directory (os error 2)"
+        ));
+        assert!(io_msg_is_not_found(
+            "The system cannot find the path specified. (os error 3)"
+        ));
+        for code in [20, 21, 22, 24, 28, 30, 32, 33, 35, 36] {
+            let msg = format!("transient error (os error {code})");
+            assert!(!io_msg_is_not_found(&msg), "false positive on {msg}");
+        }
     }
 }
