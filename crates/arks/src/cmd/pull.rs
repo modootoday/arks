@@ -230,7 +230,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         .collect();
     fetch_args.push("--update-head-ok".into());
     fetch_args.extend(operands.iter().cloned());
-    crate::cmd::fetch::cmd_fetch(&fetch_args)?;
+    crate::cmd::fetch::fetch_within(&fetch_args)?;
     if p.on("dry-run") {
         return Ok(());
     }

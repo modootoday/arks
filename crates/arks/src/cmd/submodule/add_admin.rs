@@ -363,9 +363,16 @@ pub(super) fn sm_add(args: &[String]) -> CliResult<()> {
     }
     let sub = Repository::discover(&abs)?;
     let head = sub.head_oid()?;
+    let sec = format!("submodule.{name}");
+    if sub.oid_kind() != sp.repo.oid_kind() && !existing {
+        // git has written the URL by the time it refuses; the clone stays as well.
+        edit_file(&sp.repo.common_dir().join("config"), |t| {
+            cfg_set(t, &sec, "url", &real)
+        })?;
+    }
+    crate::cmd::other_format::refuse_submodule(&sp.repo, &sub, &path, existing)?;
 
     // .gitmodules: path, url (as given), branch.
-    let sec = format!("submodule.{name}");
     edit_file(&sp.gitmodules_path(), |t| {
         let t = cfg_set(t, &sec, "path", &path);
         let t = cfg_set(&t, &sec, "url", &repo_arg);
