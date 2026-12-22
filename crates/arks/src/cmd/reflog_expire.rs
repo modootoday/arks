@@ -158,9 +158,11 @@ fn rewrite_log(
         )));
     }
     let path = log_path_for_ref(repo, refname);
-    let text = fs::read_to_string(&path)?;
+    // A message may be in any encoding: one `char` stands for one byte, there and back.
+    let text: String = fs::read(&path)?.into_iter().map(char::from).collect();
+    let bytes = |text: &str| text.chars().map(|c| c as u8).collect::<Vec<u8>>();
     // Git counts and writes only the lines it can read.
-    let entries: Vec<Entry<'_>> = text.lines().filter_map(parse_entry).collect();
+    let entries: Vec<Entry<'_>> = text.split('\n').filter_map(parse_entry).collect();
     let count = entries.len();
     let zeros = "0".repeat(64);
     let mut kept = String::with_capacity(text.len());
@@ -196,14 +198,14 @@ fn rewrite_log(
         kept.push_str(&format!("{old} {new} {ident} {time} {zone}\t{message}\n"));
         last_new = Some(entry.new);
     }
-    print!("{out}");
+    std::io::stdout().write_all(&bytes(&out))?;
     if !flags.dry_run && kept != text {
         let lock = reflog_lock_path(repo, refname);
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&lock)?;
-        let written = f.write_all(kept.as_bytes()).and_then(|()| f.sync_all());
+        let written = f.write_all(&bytes(&kept)).and_then(|()| f.sync_all());
         drop(f);
         if let Err(e) = written.and_then(|()| fs::rename(&lock, &path)) {
             let _ = fs::remove_file(&lock);

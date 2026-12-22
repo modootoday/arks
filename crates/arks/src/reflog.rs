@@ -98,11 +98,16 @@ pub fn head_label(repo: &Repository) -> String {
     }
 }
 
+/// The text of a reflog, empty without one. Bytes that are not UTF-8 are replaced: the ids
+/// count whatever the encoding of a message is.
+fn read_log(repo: &Repository, refname: &str) -> String {
+    let bytes = fs::read(log_path_for_ref(repo, refname)).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Entries of `refname`'s reflog, oldest first: (old, new) OIDs.
 pub fn read_entries(repo: &Repository, refname: &str) -> Vec<(Option<Oid>, Oid, String)> {
-    let Ok(text) = fs::read_to_string(log_path_for_ref(repo, refname)) else {
-        return Vec::new();
-    };
+    let text = read_log(repo, refname);
     text.lines()
         .filter_map(|l| {
             let (head, msg) = l.split_once('\t').unwrap_or((l, ""));
@@ -129,9 +134,7 @@ pub struct TimedEntry {
 /// Entries of `refname`'s reflog with their timestamps, oldest first. Lines
 /// whose identity carries no parsable timestamp are skipped.
 pub fn read_timed_entries(repo: &Repository, refname: &str) -> Vec<TimedEntry> {
-    let Ok(text) = fs::read_to_string(log_path_for_ref(repo, refname)) else {
-        return Vec::new();
-    };
+    let text = read_log(repo, refname);
     text.lines()
         .filter_map(|l| {
             let head = l.split_once('\t').map_or(l, |(head, _)| head);

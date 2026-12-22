@@ -298,3 +298,39 @@ fn a_limit_that_cannot_be_read_stops_before_anything_changes() {
         }
     }
 }
+
+#[test]
+fn messages_may_be_in_any_encoding() {
+    if !have_git() {
+        return;
+    }
+    for args in [
+        &["reflog", "expire", "--expire=70.days.ago", "--all"][..],
+        &["reflog", "delete", "main@{0}"],
+        &["gc", "-q"],
+        &["rev-parse", "main@{1}"],
+    ] {
+        let mut results = Vec::new();
+        for program in ["git", env!("CARGO_BIN_EXE_arks")] {
+            let repo = Repo::new("");
+            let log = repo.root.join(".git/logs/refs/heads/main");
+            fs::create_dir_all(log.parent().unwrap()).unwrap();
+            let mut bytes = Vec::new();
+            for (old, new, time) in [
+                ("zero", "c1", 1_600_000_000),
+                ("c1", "c2", 4_000_000_000_u64),
+            ] {
+                let (old, new) = (repo.id(old), repo.id(new));
+                let who = "J\u{f6}rg <j@example.invalid>".chars().map(|c| c as u8);
+                bytes.extend(format!("{old} {new} ").bytes());
+                bytes.extend(who);
+                bytes.extend(format!(" {time} +0000\tcaf").bytes());
+                bytes.extend(b"\xe9\r\n");
+            }
+            fs::write(&log, bytes).unwrap();
+            let (code, out, _) = run(program, &repo.root, args, "");
+            results.push((code, out, fs::read(&log).unwrap()));
+        }
+        assert_eq!(results[1], results[0], "{args:?}");
+    }
+}
