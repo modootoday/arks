@@ -151,3 +151,55 @@ fn reset_ends_the_merge() {
         );
     }
 }
+
+/// The dry run shows the unmerged path. It leaves with 1 when no other path
+/// can be committed, and with 0 when one can.
+#[test]
+fn commit_dry_run_and_short_show_unmerged_paths() {
+    let (_dir, root) = stopped_merge();
+    for staged in [false, true] {
+        if staged {
+            out(&root, &["add", "extra"]);
+        }
+        let index = fs::read(root.join(".git/index")).unwrap();
+        for (arg, want) in [("--dry-run", "both modified:"), ("--short", "UU a")] {
+            let run = run_arks(&root, &["commit", arg]);
+            assert_eq!(run.status.code(), Some(i32::from(!staged)), "{arg}");
+            let text = String::from_utf8_lossy(&run.stdout);
+            assert!(text.contains(want), "{arg}: {text}");
+        }
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    }
+}
+
+/// Outside a merge a named path is committed while another stays unmerged.
+#[test]
+fn a_named_path_is_committed_beside_an_unmerged_one() {
+    let (_dir, root) = stopped_merge();
+    fs::remove_file(root.join(".git/MERGE_HEAD")).unwrap();
+    let run = run_arks(&root, &["commit", "-m", "keep", "keep"]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).starts_with("a: needs merge\n"));
+    assert_eq!(out(&root, &["show", "HEAD:keep"]), "k1\nwip\nk3\n");
+    assert_eq!(out(&root, &["show", "HEAD:a"]), "a1\nmain\na3\n");
+    assert!(out(&root, &["status", "--porcelain"]).contains("UU a\n"));
+
+    // `--include` takes the whole index, so it refuses.
+    fs::write(root.join("keep"), "again\n").unwrap();
+    let run = run_arks(&root, &["commit", "-m", "x", "-i", "keep"]);
+    assert_eq!(run.status.code(), Some(128));
+}
+
+/// Resolved by removing the file.
+#[test]
+fn commit_all_records_a_removed_conflicted_file_as_deleted() {
+    let (_dir, root) = stopped_merge();
+    fs::remove_file(root.join("a")).unwrap();
+    out(&root, &["commit", "-am", "merge"]);
+    assert_eq!(out(&root, &["ls-tree", "--name-only", "HEAD"]), "keep\n");
+    assert_eq!(out(&root, &["status", "--porcelain"]), "?? extra\n");
+}

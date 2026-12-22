@@ -569,6 +569,16 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             });
             out
         };
+        // An unmerged path without a file is resolved as deleted.
+        if (all || update) && !intent {
+            removals.extend(
+                new_paths
+                    .iter()
+                    .filter(|p| crate::cmd::shared::index_contains_path(&index.entries, p))
+                    .filter(|p| fs::symlink_metadata(work.join(p)).is_err())
+                    .cloned(),
+            );
+        }
         if intent {
             intents.extend(valid_new);
         } else {
@@ -715,7 +725,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             if updates.contains_key(&e.path) {
                 return false;
             }
-            if removals.contains(&e.path) && e.stage() == 0 {
+            if removals.contains(&e.path) {
                 return false;
             }
             true

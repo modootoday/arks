@@ -8,6 +8,7 @@
 //! `-z`, `--branch`, `-u`, `-v`).
 //! Primary: <https://git-scm.com/docs/git-commit>.
 
+use crate::cmd::commit_paths::{partial_commit_blocker, stage_named_paths, unmerged_files};
 use crate::cmd::core::{
     add_signoff, cmd_add, pathspec_rel, print_commit_summary, run_claimed_hooks,
 };
@@ -414,7 +415,7 @@ fn index_map(entries: &[arks_index::IndexEntry]) -> std::collections::BTreeMap<S
         .collect()
 }
 
-fn tree_map(
+pub(super) fn tree_map(
     repo: &Repository,
     commit: Option<&Oid>,
 ) -> CliResult<std::collections::BTreeMap<String, Oid>> {
@@ -481,10 +482,21 @@ fn clear_assume_unchanged(pathspecs: &[String]) -> CliResult<()> {
 /// Stage what the commit takes and return the index entries to commit (plus the
 /// original `Index` when committing the full stage-0 index cleanly for `TREE` stamping).
 fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<arks_index::Index>)> {
+    // `--only` (the default with paths) commits HEAD plus the named paths: what
+    // the merge brought into the other files would be missing from the result
+    // while both parents are recorded. Git refuses too (git-commit(1)).
+    if !o.pathspecs.is_empty()
+        && !o.include
+        && !o.patch
+        && !o.interactive
+        && let Some(op) = partial_commit_blocker(open_repo()?.git_dir())
+    {
+        return Err(fatal(format!("cannot do a partial commit during a {op}.")));
+    }
     if o.all {
         cmd_add(&["-u".into()])?;
     }
-    if !o.pathspecs.is_empty() && !o.patch && !o.interactive {
+    if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
         check_pathspecs_known(&o.pathspecs)?;
     }
     if o.patch {
@@ -499,7 +511,7 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
         cmd_add(&a)?;
     } else if !o.pathspecs.is_empty() {
         clear_assume_unchanged(&o.pathspecs)?;
-        cmd_add(&o.pathspecs)?;
+        stage_named_paths(&o.pathspecs, o.include)?;
     }
     let repo = open_repo()?;
     let mut index = if o.pathspecs.is_empty() || o.include || o.patch || o.interactive {
@@ -508,18 +520,14 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
         read_index(&repo)?
     };
     // An unmerged path has no stage-0 entry, so committing now would record
-    // it as deleted (#1003). Git refuses the same way (git-commit(1)).
-    if index.entries.iter().any(|e| e.stage() != 0) {
-        return Err(CliError::Exit(
-            128,
-            "error: Committing is not possible because you have unmerged files.
-             hint: Fix them up in the work tree, and then use 'git add/rm <file>'
-             hint: as appropriate to mark resolution and make a commit.
-             fatal: Exiting because of an unresolved conflict."
-                .into(),
-        ));
+    // it as deleted (#1003). Git refuses the same way (git-commit(1)), except
+    // for `--dry-run`, which shows the status, and for named paths, which are
+    // committed on top of HEAD while the other paths stay unmerged.
+    let only = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
+    if !only && !o.dry_run && index.entries.iter().any(|e| e.stage() != 0) {
+        return Err(unmerged_files());
     }
-    if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
+    if only {
         // `--only` (the default with paths): HEAD plus the named paths.
         let work = work_tree(&repo)?;
         let specs = o
@@ -527,19 +535,30 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
             .iter()
             .map(|p| pathspec_rel(&work, p))
             .collect::<CliResult<Vec<_>>>()?;
+        let named =
+            |e: &arks_index::IndexEntry| crate::cmd::log_format::path_in_specs(&e.path, &specs);
+        if index.entries.iter().any(|e| e.stage() != 0 && named(e)) {
+            return Err(unmerged_files());
+        }
+        if !o.quiet {
+            let mut unmerged: Vec<&str> = index
+                .entries
+                .iter()
+                .filter(|e| e.stage() != 0)
+                .map(|e| e.path.as_str())
+                .collect();
+            unmerged.dedup();
+            for path in unmerged {
+                println!("{path}: needs merge");
+            }
+        }
         let mut entries = Vec::new();
         if let Ok(head) = repo.head_oid() {
             let tree = crate::cmd::log_format::read_commit(&repo, &head)?.tree;
             crate::cmd::plumbing::flatten_tree_to_index(&repo, &tree, "", &mut entries)?;
         }
-        entries.retain(|e| !crate::cmd::log_format::path_in_specs(&e.path, &specs));
-        entries.extend(
-            index
-                .entries
-                .iter()
-                .filter(|e| crate::cmd::log_format::path_in_specs(&e.path, &specs))
-                .cloned(),
-        );
+        entries.retain(|e| !named(e));
+        entries.extend(index.entries.iter().filter(|e| named(e)).cloned());
         sort_entries(&mut entries);
         index.entries = entries;
     }
@@ -590,7 +609,12 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
         };
         let mut check_index = index.clone();
         let _ = expand_index_if_sparse(&repo, &mut check_index)?;
-        let committable = tree_map(&repo, base.as_ref())? != index_map(&check_index.entries);
+        // Something can be committed when a path that is not unmerged differs.
+        let mut before = tree_map(&repo, base.as_ref())?;
+        for e in check_index.entries.iter().filter(|e| e.stage() != 0) {
+            before.remove(&e.path);
+        }
+        let committable = before != index_map(&check_index.entries);
         let mut st: Vec<String> = Vec::new();
         for it in &p.items {
             if let Item::Opt { key, val, neg } = it {
@@ -732,13 +756,9 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     if res.is_err()
         && let Some(b) = before
         && open_repo().is_ok_and(|repo| repo.head_oid().ok() == b.head)
+        && let Err(e) = arks_index::write_index_locked(&b.path, &b.bytes)
     {
-        let mut tmp = b.path.clone().into_os_string();
-        tmp.push(".restore");
-        let tmp = std::path::PathBuf::from(tmp);
-        if fs::write(&tmp, &b.bytes).is_ok() && fs::rename(&tmp, &b.path).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+        eprintln!("warning: the index was not put back: {e}");
     }
     res
 }
@@ -839,12 +859,14 @@ fn commit_with_index_snapshot(
         let empty_initial = entries.is_empty() && parent_tree_oid.is_none();
         if parent_tree_oid == Some(tree) || empty_initial {
             // git prints the status (what is not staged) and exits 1.
-            let mut st = Vec::new();
-            if !o.pathspecs.is_empty() {
-                st.push("--".to_string());
-                st.extend(o.pathspecs.iter().cloned());
+            // For named paths that is the state on top of HEAD; the index comes
+            // back with the error.
+            if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
+                let mut index = read_index(&repo)?;
+                index.entries = entries;
+                crate::util::write_index(&repo, &index)?;
             }
-            crate::cmd::core::cmd_status(&st)?;
+            crate::cmd::core::cmd_status(&[])?;
             return Err(CliError::silent(1));
         }
     }
