@@ -7,6 +7,7 @@
 mod untracked;
 
 use crate::cmd::merge_driver::{merge_content, merge_mode};
+use crate::cmd::merge_helpers::set_exec;
 use crate::error::{CliError, CliResult};
 use crate::util::write_index;
 use crate::write_tree::write_tree_from_index;
@@ -19,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Side {
     mode: u32,
     oid: Oid,
@@ -55,8 +56,6 @@ pub(crate) fn remerge_files(
     labels: &MergeLabels,
 ) -> CliResult<Remerged> {
     let plan = plan_trees(repo, base, ours, theirs, labels)?;
-    let ours_side = blob_sides(repo, ours)?;
-    let theirs_side = blob_sides(repo, theirs)?;
     let mut files = BTreeMap::new();
     let mut msgs = Vec::new();
     for op in plan.ops {
@@ -72,12 +71,7 @@ pub(crate) fn remerge_files(
                 );
             }
             WorkOp::Remove(_) => {}
-            WorkOp::Merged { path, bytes } | WorkOp::ConflictText { path, bytes } => {
-                let mode = ours_side
-                    .get(&path)
-                    .or_else(|| theirs_side.get(&path))
-                    .map(|s| s.mode)
-                    .unwrap_or(0o100644);
+            WorkOp::Merged { path, bytes, mode } | WorkOp::ConflictText { path, bytes, mode } => {
                 if plan.conflicts.contains(&path) {
                     msgs.push((
                         path.clone(),
@@ -186,7 +180,7 @@ pub(crate) fn merge_trees_worktree(
     }
     for op in deferred {
         match op {
-            WorkOp::Merged { path, bytes } => {
+            WorkOp::Merged { path, bytes, mode } => {
                 let format = repo.object_format();
                 repo.store_mut()
                     .put(format, &RawObject::new(ObjectKind::Blob, bytes.clone()))?;
@@ -195,15 +189,17 @@ pub(crate) fn merge_trees_worktree(
                 if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
                     let _ = fs::remove_file(&abs);
                 }
-                fs::write(abs, bytes)?;
+                fs::write(&abs, bytes)?;
+                set_exec(&abs, mode)?;
             }
-            WorkOp::ConflictText { path, bytes } => {
+            WorkOp::ConflictText { path, bytes, mode } => {
                 crate::cmd::switch_tree::ensure_safe_parent_dir(work, &path)?;
                 let abs = work.join(&path);
                 if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
                     let _ = fs::remove_file(&abs);
                 }
-                fs::write(abs, bytes)?;
+                fs::write(&abs, bytes)?;
+                set_exec(&abs, mode)?;
             }
             WorkOp::Write { path, side, ours } => {
                 if !(keep && ours) {
@@ -266,11 +262,13 @@ enum WorkOp {
     Merged {
         path: String,
         bytes: Vec<u8>,
+        mode: u32,
     },
     /// A conflicted content merge: write the file with markers.
     ConflictText {
         path: String,
         bytes: Vec<u8>,
+        mode: u32,
     },
 }
 
@@ -422,17 +420,15 @@ fn merge_path_sides(
     };
     match (b, o, t) {
         (None, None, None) => {}
-        (Some(x), Some(y), Some(z)) if x.oid == y.oid && y.oid == z.oid => {
+        // A change of the file mode alone is a change too.
+        (_, Some(y), Some(z)) if y == z => {
             plan.ops.push(take(&mut plan.entries, path, y, true));
         }
-        (_, Some(y), Some(z)) if y.oid == z.oid && y.mode == z.mode => {
-            plan.ops.push(take(&mut plan.entries, path, y, true));
-        }
-        (Some(x), Some(y), Some(z)) if x.oid == y.oid && x.mode == y.mode => {
+        (Some(x), Some(y), Some(z)) if x == y => {
             // unchanged in ours -> take theirs
             plan.ops.push(take(&mut plan.entries, path, z, false));
         }
-        (Some(x), Some(y), Some(z)) if x.oid == z.oid && x.mode == z.mode => {
+        (Some(x), Some(y), Some(z)) if x == z => {
             // unchanged in theirs -> take ours
             plan.ops.push(take(&mut plan.entries, path, y, true));
         }
@@ -440,11 +436,29 @@ fn merge_path_sides(
         (None, None, Some(z)) => plan.ops.push(take(&mut plan.entries, path, z, false)),
         // deleted in both, or deleted on one side and unchanged on the other
         (Some(_), None, None) => plan.ops.push(WorkOp::Remove(path.to_string())),
-        (Some(x), Some(y), None) if x.oid == y.oid => {
+        (Some(x), Some(y), None) if x == y => {
             plan.ops.push(WorkOp::Remove(path.to_string()));
         }
-        (Some(x), None, Some(z)) if x.oid == z.oid => {
+        (Some(x), None, Some(z)) if x == z => {
             plan.ops.push(WorkOp::Remove(path.to_string()));
+        }
+        (_, Some(y), Some(z))
+            if y.mode != 0o160000
+                && z.mode != 0o160000
+                && (y.mode == 0o120000 || z.mode == 0o120000) =>
+        {
+            // The target of a link is not merged line by line, nor with a file: ours stays.
+            plan.conflicts.push(path.to_string());
+            if let Some(x) = b {
+                plan.entries.push(stage_n(path, x, 1));
+            }
+            plan.entries.push(stage_n(path, y, 2));
+            plan.entries.push(stage_n(path, z, 3));
+            plan.ops.push(WorkOp::Write {
+                path: path.to_string(),
+                side: y.clone(),
+                ours: ours_at_target,
+            });
         }
         (_, Some(y), Some(z)) if y.mode != 0o160000 && z.mode != 0o160000 => {
             // Both sides changed the content: line-level three-way merge.
@@ -455,7 +469,9 @@ fn merge_path_sides(
                 plan.auto_merged.push(path.to_string());
             }
             let mode = merge_mode(b.map(|x| x.mode), y.mode, z.mode);
-            let (merged, conflicted) = (m.bytes, m.conflict);
+            // Added on both sides with different modes: git records a conflict.
+            let conflicted = m.conflict || (b.is_none() && y.mode != z.mode);
+            let merged = m.bytes;
             if !conflicted {
                 let oid =
                     RawObject::new(ObjectKind::Blob, merged.clone()).oid(repo.object_format())?;
@@ -463,6 +479,7 @@ fn merge_path_sides(
                 plan.ops.push(WorkOp::Merged {
                     path: path.to_string(),
                     bytes: merged,
+                    mode,
                 });
                 return Ok(());
             }
@@ -475,6 +492,7 @@ fn merge_path_sides(
             plan.ops.push(WorkOp::ConflictText {
                 path: path.to_string(),
                 bytes: merged,
+                mode,
             });
         }
         _ => {
@@ -785,12 +803,7 @@ fn write_blob(repo: &Repository, work: &Path, path: &str, s: &Side) -> CliResult
         fs::write(&abs, &obj.payload)?;
     } else {
         fs::write(&abs, &obj.payload)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perm = if s.mode == 0o100755 { 0o755 } else { 0o644 };
-            fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
-        }
+        set_exec(&abs, s.mode)?;
     }
     Ok(())
 }
@@ -807,6 +820,9 @@ fn write_conflict_file(
     if let (Some(kept), None) | (None, Some(kept)) = (ours, theirs)
         && kept.mode != 0o160000
     {
+        if kept.mode == 0o120000 {
+            return write_blob(repo, work, path, kept);
+        }
         crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
         let abs = work.join(path);
         if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -819,8 +835,8 @@ fn write_conflict_file(
             path,
             &blob.payload,
         );
-        fs::write(abs, out.as_ref())?;
-        return Ok(());
+        fs::write(&abs, out.as_ref())?;
+        return set_exec(&abs, kept.mode);
     }
     let mut body = String::new();
     body.push_str("<<<<<<< ours\n");

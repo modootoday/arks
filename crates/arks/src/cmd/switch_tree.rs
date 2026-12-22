@@ -486,7 +486,7 @@ pub(crate) fn ensure_safe_parent_dir(work: &Path, rel: &str) -> CliResult<()> {
 }
 
 /// Working-tree file matches the index entry (stat shortcut, else content hash).
-fn worktree_clean(
+pub(crate) fn worktree_clean(
     repo: &Repository,
     work: &Path,
     eol_cfg: &crate::cmd::attr::EolConfig,
@@ -538,6 +538,9 @@ fn worktree_clean_at(
         return Ok(false);
     }
     if !is_link && !meta.is_file() {
+        return Ok(false);
+    }
+    if crate::cmd::merge_helpers::executable_bit_changed(repo, e, &meta) {
         return Ok(false);
     }
     if index_stat_matches(e, &meta) {
