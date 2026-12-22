@@ -281,7 +281,7 @@ fn clone_network(p: &Parsed, url: &str, dest: &Path) -> CliResult<()> {
     }
     if !extra.is_empty() {
         let cfg = dest.join(".git/config");
-        let mut text = fs::read_to_string(&cfg).unwrap_or_default();
+        let mut text = crate::cmd::config::read_to_edit(&cfg)?;
         let mut out = ConfigOut::default();
         for kv in &extra {
             let (k, v) = kv.split_once('=').unwrap_or((kv.as_str(), "true"));

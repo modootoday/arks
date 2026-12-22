@@ -480,7 +480,9 @@ fn canonical_repo_root() -> CliResult<String> {
 fn cmd_maintenance_register(args: &[String]) -> CliResult<()> {
     let cfg_path = maintenance_config_path(args)?;
     let repo_path = canonical_repo_root()?;
-    let mut content = fs::read_to_string(&cfg_path).unwrap_or_default();
+    let mut content = crate::cmd::config::read_to_edit(&cfg_path)?;
+    let local_cfg = open_repo()?.common_dir().join("config");
+    crate::cmd::config::read_to_edit(&local_cfg)?;
     let entry_line = format!("\trepo = {repo_path}");
     let is_null_dev = cfg_path == std::path::Path::new("/dev/null")
         || cfg_path
@@ -501,9 +503,7 @@ fn cmd_maintenance_register(args: &[String]) -> CliResult<()> {
         fs::write(&cfg_path, content)?;
     }
     // Set local maintenance.strategy = incremental if not yet configured.
-    let repo = open_repo()?;
-    let local_cfg = repo.common_dir().join("config");
-    let mut local_raw = fs::read_to_string(&local_cfg).unwrap_or_default();
+    let mut local_raw = crate::cmd::config::read_to_edit(&local_cfg)?;
     if !local_raw.contains("strategy =") {
         if !local_raw.is_empty() && !local_raw.ends_with('\n') {
             local_raw.push('\n');
@@ -518,7 +518,7 @@ fn cmd_maintenance_unregister(args: &[String]) -> CliResult<()> {
     let force = args.iter().any(|a| a == "--force");
     let cfg_path = maintenance_config_path(args)?;
     let repo_path = canonical_repo_root()?;
-    let content = fs::read_to_string(&cfg_path).unwrap_or_default();
+    let content = crate::cmd::config::read_to_edit(&cfg_path)?;
     let target = format!("repo = {repo_path}");
     let mut found = false;
     let mut out_lines = Vec::new();
@@ -575,7 +575,7 @@ fn cmd_maintenance_start(args: &[String]) -> CliResult<()> {
     cmd_maintenance_register(&[])?;
     let repo = open_repo()?;
     let local_cfg = repo.common_dir().join("config");
-    let mut local_raw = fs::read_to_string(&local_cfg).unwrap_or_default();
+    let mut local_raw = crate::cmd::config::read_to_edit(&local_cfg)?;
     if !local_raw.contains("auto = true") {
         if !local_raw.is_empty() && !local_raw.ends_with('\n') {
             local_raw.push('\n');
@@ -592,7 +592,7 @@ fn cmd_maintenance_stop(args: &[String]) -> CliResult<()> {
     refuse_unknown_flags(args, &[])?;
     let repo = open_repo()?;
     let local_cfg = repo.common_dir().join("config");
-    let raw = fs::read_to_string(&local_cfg).unwrap_or_default();
+    let raw = crate::cmd::config::read_to_edit(&local_cfg)?;
     let updated = raw.replace("auto = true", "auto = false");
     fs::write(&local_cfg, updated)?;
     Ok(())

@@ -165,6 +165,8 @@ fn migrate_to_reftable(dry_run: bool) -> CliResult<()> {
         return Ok(());
     }
 
+    // The configuration changes last; find out first whether it can.
+    crate::cmd::config::read_to_edit(&common.join("config"))?;
     let oid_kind = detect_oid_kind(&common);
     let stack = ReftableStack::open(common.join("reftable"), oid_kind);
     stack.init()?;
@@ -200,6 +202,8 @@ fn migrate_to_files(dry_run: bool) -> CliResult<()> {
         return Ok(());
     }
 
+    // The configuration changes last; find out first whether it can.
+    crate::cmd::config::read_to_edit(&common.join("config"))?;
     // Replace refs/heads sentinel file with standard directories.
     let refs_dir = common.join("refs");
     let heads_stub = refs_dir.join("heads");
@@ -242,7 +246,7 @@ fn migrate_to_files(dry_run: bool) -> CliResult<()> {
 /// `refStorage = files`) so pre-2.45 Git clients can still read the repository cleanly.
 fn set_repo_ref_storage_config(common_dir: &Path, ref_storage: &str) -> CliResult<()> {
     let cfg_path = common_dir.join("config");
-    let text = fs::read_to_string(&cfg_path).unwrap_or_default();
+    let text = crate::cmd::config::read_to_edit(&cfg_path)?;
     let is_files = ref_storage.eq_ignore_ascii_case("files");
 
     // Check if any non-refStorage extensions exist (e.g. objectFormat = sha256).

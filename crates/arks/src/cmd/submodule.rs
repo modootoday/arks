@@ -506,7 +506,13 @@ fn edit_file(path: &Path, f: impl FnOnce(&str) -> String) -> CliResult<()> {
                 ),
             )
         })?;
-    let text = fs::read_to_string(path).unwrap_or_default();
+    let text = match crate::cmd::config::read_to_edit(path) {
+        Ok(text) => text,
+        Err(e) => {
+            let _ = fs::remove_file(&lock);
+            return Err(e);
+        }
+    };
     let res = std::io::Write::write_all(&mut file, f(&text).as_bytes())
         .and_then(|()| file.sync_all())
         .and_then(|()| fs::rename(&lock, path));
@@ -1271,6 +1277,7 @@ fn sm_deinit(args: &[String]) -> CliResult<()> {
     let force = o.on(&["-f", "--force"]);
     let sp = Super::open()?;
     let list = module_list(&sp, &o.args)?;
+    crate::cmd::config::read_to_edit(&sp.config_path())?;
     for e in &list {
         let Some(m) = &e.module else { continue };
         let display = sp.display(&e.path);
@@ -1944,6 +1951,9 @@ fn sm_add(args: &[String]) -> CliResult<()> {
         return Err(CliError::fatal(format!("'{d}' is not a valid depth")));
     }
     let sp = Super::open()?;
+    // Both files change at the end; find out first whether they can.
+    crate::cmd::config::read_to_edit(&sp.config_path())?;
+    crate::cmd::config::read_to_edit(&sp.gitmodules_path())?;
     let real = if is_relative_url(&repo_arg) {
         sp.resolve_url(&repo_arg)
     } else if arks_remote::is_local_remote(&repo_arg) && !repo_arg.contains("://") {

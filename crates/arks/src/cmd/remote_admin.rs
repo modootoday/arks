@@ -78,11 +78,11 @@ fn quote(v: &str) -> String {
 }
 
 impl ConfigFile {
-    fn load(path: &Path) -> Self {
-        let text = fs::read_to_string(path).unwrap_or_default();
-        Self {
+    fn load(path: &Path) -> CliResult<Self> {
+        let text = crate::cmd::config::read_to_edit(path)?;
+        Ok(Self {
             lines: text.lines().map(String::from).collect(),
-        }
+        })
     }
 
     fn save(&self, path: &Path) -> CliResult<()> {
@@ -327,7 +327,7 @@ fn remote_add(args: &[String]) -> CliResult<()> {
             "'{name}' is not a valid remote name"
         )));
     }
-    let mut cf = ConfigFile::load(&path);
+    let mut cf = ConfigFile::load(&path)?;
     let sub = Some(name.as_str());
     cf.add("remote", sub, "url", url);
     match mirror {
@@ -403,7 +403,7 @@ fn remote_rename(args: &[String]) -> CliResult<()> {
         )));
     }
     let path = repo.git_dir().join("config");
-    let mut cf = ConfigFile::load(&path);
+    let mut cf = ConfigFile::load(&path)?;
     cf.rename_section("remote", old, new);
     // Default-shaped fetch refspecs follow the rename.
     let from = format!("refs/remotes/{old}/");
@@ -459,7 +459,7 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
         return Err(no_such(name));
     };
     let path = repo.git_dir().join("config");
-    let mut cf = ConfigFile::load(&path);
+    let mut cf = ConfigFile::load(&path)?;
     for b in cf.subs_with("branch", "remote", name) {
         for k in ["remote", "merge", "pushremote"] {
             cf.unset_where("branch", Some(&b), k, &|_| true);
@@ -571,7 +571,7 @@ fn remote_set_branches(args: &[String]) -> CliResult<()> {
         return Err(no_such(name));
     }
     let path = repo.git_dir().join("config");
-    let mut cf = ConfigFile::load(&path);
+    let mut cf = ConfigFile::load(&path)?;
     if !p.on("add") {
         cf.unset_where("remote", Some(name), "fetch", &|_| true);
     }
@@ -645,7 +645,7 @@ fn remote_set_url(args: &[String]) -> CliResult<()> {
         return Err(no_such(name));
     }
     let path = repo.git_dir().join("config");
-    let mut cf = ConfigFile::load(&path);
+    let mut cf = ConfigFile::load(&path)?;
     let current = cf.get_all("remote", Some(name), key);
     let new = operands[1].clone();
     if p.on("add") {
