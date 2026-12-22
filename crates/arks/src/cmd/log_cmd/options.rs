@@ -1,7 +1,8 @@
 //! Option parsing and worktree-relative pathspecs for `log`, `show`, and `whatchanged`.
 
+use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::options::{Args, DiffOptions};
-use crate::cmd::log_format::{DateMode, Pretty, take_pretty};
+use crate::cmd::log_format::{Pretty, take_pretty};
 use crate::cmd::revwalk::RevOpts;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -31,7 +32,9 @@ pub(super) struct LogOpts {
     pub(super) pretty: Pretty,
     pub(super) diff: DiffOptions,
     pub(super) rev: RevOpts,
-    pub(super) date: DateMode,
+    pub(super) date: DateStyle,
+    /// `--date` or `--relative-date` was given; `log.date` does not count.
+    pub(super) date_given: bool,
     pub(super) decorate: Option<Decorate>,
     pub(super) decorate_refs: Vec<String>,
     pub(super) decorate_refs_exclude: Vec<String>,
@@ -89,7 +92,8 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
         pretty,
         diff,
         rev: RevOpts::default(),
-        date: DateMode::Default,
+        date: DateStyle::default(),
+        date_given: false,
         decorate: None,
         decorate_refs: Vec::new(),
         decorate_refs_exclude: Vec::new(),
@@ -116,7 +120,7 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
             o.show_signature = true;
         }
         if let Some(d) = cfg.get("log.date") {
-            o.date = DateMode::parse(&d).unwrap_or_default();
+            o.date = DateStyle::parse(&d)?;
         }
         if cfg.get_bool("log.abbrevcommit") == Some(true) {
             o.abbrev_commit = Some(true);
@@ -235,7 +239,10 @@ fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>, default_abbrev: usize) -> Cli
         }
         "--no-diff-merges" => o.merges = Some(DiffMerges::Off),
         "--combined-all-paths" => o.combined_all_paths = true,
-        "--relative-date" => o.date = DateMode::parse("relative")?,
+        "--relative-date" => {
+            o.date = DateStyle::parse("relative")?;
+            o.date_given = true;
+        }
         "--show-signature" => o.show_signature = true,
         "--no-show-signature" => o.show_signature = false,
         // Notes refs and tabs: with none present the output is the same.
@@ -263,7 +270,8 @@ fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>, default_abbrev: usize) -> Cli
             } else if let Some(v) = a.long_req("--decorate-refs-exclude")? {
                 o.decorate_refs_exclude.push(v);
             } else if let Some(v) = a.long_req("--date")? {
-                o.date = DateMode::parse(&v)?;
+                o.date = DateStyle::parse(&v)?;
+                o.date_given = true;
             } else if let Some(v) = a.long_opt("--abbrev") {
                 o.abbrev = match v {
                     Some(n) => {

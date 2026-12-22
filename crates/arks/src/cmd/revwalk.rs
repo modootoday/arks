@@ -475,8 +475,8 @@ pub struct Walked {
     pub cherry: Option<char>,
     /// Parents as rewritten for display (`--parents`, graphs).
     pub parents: Vec<Oid>,
-    /// `-g`: reflog selector and message.
-    pub reflog: Option<(String, String)>,
+    /// `-g`: the reflog entry.
+    pub reflog: Option<crate::cmd::reflog_walk::ReflogLine>,
 }
 
 /// Resolved tips.
@@ -691,7 +691,7 @@ pub fn merge_bases(repo: &Repository, a: &Oid, b: &Oid) -> CliResult<Vec<Oid>> {
     Ok(arks_repo::merge_bases(repo, a, b)?)
 }
 
-fn compile(p: &str, o: &RevOpts) -> Bre {
+pub(crate) fn compile(p: &str, o: &RevOpts) -> Bre {
     match o.regex {
         RegexMode::Fixed => {
             let mut esc = String::new();
@@ -1522,48 +1522,34 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
     Ok(list)
 }
 
-/// `-g` / `--walk-reflogs`: reflog entries of the given refs, newest first.
-pub fn walk_reflogs(repo: &Repository, o: &RevOpts) -> CliResult<Vec<Walked>> {
-    let names: Vec<String> = if o.revs.is_empty() {
-        vec!["HEAD".into()]
-    } else {
-        o.revs.clone()
-    };
-    let mut out = Vec::new();
-    for n in names {
-        let full = if n == "HEAD" || n.starts_with("refs/") {
-            n.clone()
-        } else if repo.refs().resolve(&format!("refs/heads/{n}")).is_ok() {
-            format!("refs/heads/{n}")
-        } else {
-            n.clone()
-        };
-        let entries = crate::reflog::read_entries(repo, &full);
-        let short = n.clone();
-        let keep = message_filter(o);
-        for (k, (_, new, msg)) in entries.iter().rev().enumerate() {
-            let Ok(c) = read_commit(repo, new) else {
-                continue;
-            };
-            if !keep(&c) {
-                continue;
-            }
-            out.push(Walked {
-                oid: *new,
-                parents: c.parents.clone(),
-                commit: c,
-                side: None,
-                boundary: false,
-                cherry: None,
-                reflog: Some((format!("{short}@{{{k}}}"), msg.clone())),
-            });
-        }
+/// Whether `commit` is shown with the pathspecs of `o`: it changes them against every
+/// parent, or with `--full-history` against one of them.
+pub fn touches_specs(repo: &Repository, o: &RevOpts, commit: &Commit) -> CliResult<bool> {
+    let specs = &o.specs;
+    if specs.is_empty() || o.sparse {
+        return Ok(true);
     }
-    Ok(out
-        .into_iter()
-        .skip(o.skip)
-        .take(o.max_count.unwrap_or(usize::MAX))
-        .collect())
+    let selected = |tree: &Oid| -> CliResult<HashMap<String, Oid>> {
+        let mut all = HashMap::new();
+        arks_repo::flatten_tree(repo, tree, "", &mut all)?;
+        all.retain(|path, _| path_in_specs(path, specs));
+        Ok(all)
+    };
+    if commit.parents.is_empty() {
+        return Ok(!selected(&commit.tree)?.is_empty());
+    }
+    let literal = specs_are_all_literal(specs);
+    let mut changed = 0;
+    for parent in &commit.parents {
+        let tree = crate::cmd::shared::commit_tree_fast(repo, parent)?;
+        let same = if literal {
+            trees_same_for_literal_specs(repo, &commit.tree, &tree, specs)
+        } else {
+            commit.tree == tree || selected(&commit.tree)? == selected(&tree)?
+        };
+        changed += usize::from(!same);
+    }
+    Ok(changed == commit.parents.len() || changed > 0 && o.full_history)
 }
 
 #[cfg(test)]

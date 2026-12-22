@@ -92,6 +92,7 @@ pub mod push;
 pub mod range_diff;
 pub mod raw_diff;
 pub mod rebase;
+pub mod reflog_walk;
 pub mod refs_cmd;
 pub mod remerge;
 pub mod remote;
