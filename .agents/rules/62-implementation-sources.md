@@ -6,7 +6,7 @@ arks behaves as git does and is an implementation of its own. This rule says wha
 
 - git's documentation: the manual pages, the format and protocol documents. Cite the page and summarize (rule `00-safety`).
 - Published papers, standards and descriptions of an algorithm.
-- Observed behaviour: runs of an installed git in a scratch directory, its output, exit status and files. Running git's own test suite against arks is an observation too.
+- Observed behaviour: runs of an installed git in a scratch directory, its output, exit status and files. Running git's own test suite against arks is an observation too: the number, the title and the output of a failing test may be used, the script itself is not opened. Find the case again with commands of your own.
 
 ## Must not
 
@@ -18,7 +18,7 @@ arks behaves as git does and is an implementation of its own. This rule says wha
 ## Must
 
 - Say in a comment or in the pull request where a rule that is not obvious comes from: the document, or the command that shows it.
-- Give work that has met git's source to an author who has not. The new author gets the tests and the observed behaviour, not the earlier text.
+- An author who has met git's source for a part does not write that part.
 - Compare with git by behaviour. Tests are written for arks and state commands and results.
 
 ## Cite
