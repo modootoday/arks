@@ -46,13 +46,20 @@ from __future__ import annotations
 
 import argparse
 import collections
+import importlib.util
 import os
 import pathlib
 import re
-import subprocess
 import sys
 import tomllib
-from typing import Iterable, NamedTuple
+from typing import NamedTuple
+
+SCRIPTS = pathlib.Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location("rust_source", SCRIPTS / "rust_source.py")
+assert _spec and _spec.loader
+rust = importlib.util.module_from_spec(_spec)
+sys.modules["rust_source"] = rust
+_spec.loader.exec_module(rust)
 
 BASELINE = "verify/baselines/structure.tsv"
 RING_TABLE = ".spec/sot/crate-architecture.sot.md"
@@ -73,29 +80,9 @@ HEADER = (
 Row = tuple[str, str]
 Rows = dict[Row, int]
 
-TOKEN_RE = re.compile(
-    r"""
-    (?P<comment>//[^\n]*|/\*)
-  | (?P<raw>(?:b|c)?r(?P<hashes>\#*)"(?:.|\n)*?"(?P=hashes))
-  | (?P<string>[bc]?"(?:\\(?:.|\n)|[^"\\])*")
-  | (?P<char>b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[^}]*\}|.)|[^'\\\n])')
-  | (?P<lifetime>'[A-Za-z_]\w*)
-  | (?P<word>(?:r\#)?\w+)
-  | (?P<punct>\S)
-    """,
-    re.VERBOSE,
-)
-BLOCK_COMMENT_RE = re.compile(r"/\*|\*/")
-TEST_PATH_RE = re.compile(r"/tests/|/tests?\.rs$|_tests?\.rs$")
 CATCH_ALL_RE = re.compile(r"(?:.*_)?(?:utils?|common|misc|shared|helpers?)")
 RAISE_RE = re.compile(r"(?m)^\s*Structure-Raise:\s*(\w+)\s+(\S.*?):\s+(\S.*)$")
 RING_ROW_RE = re.compile(r"^\| `(arks[a-z-]*)` \| (\d+)\b", re.MULTILINE)
-
-
-class Token(NamedTuple):
-    text: str
-    line: int
-    is_word: bool
 
 
 class Function(NamedTuple):
@@ -108,7 +95,7 @@ class Scan(NamedTuple):
     """One source file: its tokens, functions, test line ranges and test modules."""
 
     lines: int
-    tokens: list[Token]
+    tokens: list["rust.Token"]
     functions: list[Function]
     tests: list[tuple[int, int]]
     test_modules: list[str]
@@ -133,60 +120,18 @@ class Measure(NamedTuple):
 # ---------------------------------------------------------------- scanning --
 
 
-def tokenize(text: str) -> list[Token]:
-    tokens: list[Token] = []
-    pos, line = 0, 1
-    while m := TOKEN_RE.search(text, pos):
-        line += text.count("\n", pos, m.start())
-        end = m.end()
-        if m.group("comment") == "/*":  # nested block comment
-            depth = 1
-            while depth:
-                n = BLOCK_COMMENT_RE.search(text, end)
-                if n is None:
-                    end = len(text)
-                    break
-                depth += 1 if n.group() == "/*" else -1
-                end = n.end()
-        elif m.group("comment") is None:
-            tokens.append(Token(sys.intern(m.group()), line, m.group("word") is not None))
-        line += text.count("\n", m.start(), end)
-        pos = end
-    return tokens
-
-
-def attribute_end(tokens: list[Token], i: int) -> int:
-    """Index after the attribute that starts at `i` (`#[...]` or `#![...]`)."""
-    depth = 0
-    while i < len(tokens):
-        if tokens[i].text == "[":
-            depth += 1
-        elif tokens[i].text == "]":
-            depth -= 1
-            if depth == 0:
-                return i + 1
-        i += 1
-    return i
-
-
-def is_test_attribute(texts: list[str]) -> bool:
-    if texts[:1] == ["#"] and texts[1:] in (["[", "test", "]"], ["[", "cfg", "(", "test", ")", "]"]):
-        return True
-    return texts[:7] == ["#", "[", "cfg", "(", "all", "(", "test"]
-
-
 ITEM_WORDS = frozenset(
     "async const enum extern fn impl macro_rules mod static struct trait type union unsafe use".split()
 )
 
 
-def element_end(tokens: list[Token], i: int) -> int | None:
+def element_end(tokens: list["rust.Token"], i: int) -> int | None:
     """For a field, enum variant, match arm or statement at `i`: the index of its last token.
 
     `None` when an item starts at `i`; an item ends at its own semicolon or brace.
     """
     while i < len(tokens) and tokens[i].text == "#":
-        i = attribute_end(tokens, i)
+        i = rust.attribute_end(tokens, i)
     first = i
     if i < len(tokens) and tokens[i].text == "pub":
         i += 1
@@ -215,7 +160,7 @@ def element_end(tokens: list[Token], i: int) -> int | None:
 
 
 def scan(text: str) -> Scan:
-    tokens = tokenize(text)
+    tokens = rust.tokenize(text)
     functions: list[Function] = []
     tests: list[tuple[int, int]] = []
     test_modules: list[str] = []
@@ -229,8 +174,8 @@ def scan(text: str) -> Scan:
     while i < len(tokens):
         text_, line, is_word = tokens[i]
         if text_ == "#" and i + 1 < len(tokens) and tokens[i + 1].text in ("[", "!"):
-            end = attribute_end(tokens, i)
-            if test_from is None and is_test_attribute([t.text for t in tokens[i:end]]):
+            end = rust.attribute_end(tokens, i)
+            if test_from is None and rust.is_test_attribute([t.text for t in tokens[i:end]]):
                 last = element_end(tokens, end)
                 if last is None:
                     test_from = line
@@ -283,11 +228,6 @@ def step(value: int, size: int) -> int:
     return -(-value // size) * size
 
 
-def module_directory(path: str) -> str:
-    parent, name = path.rsplit("/", 1)
-    return parent if name in ("lib.rs", "main.rs", "mod.rs") else f"{parent}/{name[:-3]}"
-
-
 def module_key(path: str) -> str:
     return path[: -len("/mod.rs")] if path.endswith("/mod.rs") else path.removesuffix(".rs")
 
@@ -317,11 +257,11 @@ def measure(tree: Tree, cache: dict[str, Scan]) -> Measure:
         scans[path] = cache[text]
 
     test_roots = {
-        f"{module_directory(p)}/{name}" for p, s in scans.items() for name in s.test_modules
+        f"{rust.module_directory(p)}/{name}" for p, s in scans.items() for name in s.test_modules
     }
 
     def is_test_file(path: str) -> bool:
-        if TEST_PATH_RE.search(path):
+        if rust.is_test_path(path):
             return True
         return any(path == f"{r}.rs" or path.startswith(f"{r}/") for r in test_roots)
 
@@ -497,24 +437,17 @@ def compare(
 # ------------------------------------------------------------------- input --
 
 
-def git(root: pathlib.Path, *args: str, stdin: bytes | None = None) -> bytes:
-    return subprocess.run(
-        ["git", "-C", str(root), *args], input=stdin, stdout=subprocess.PIPE, check=True
-    ).stdout
-
-
 def wanted(path: str) -> str | None:
-    if re.fullmatch(r"crates/[^/]+/src/.+\.rs", path):
+    if rust.SOURCE_PATH_RE.fullmatch(path):
         return "source"
     if re.fullmatch(r"crates/[^/]+/Cargo\.toml", path):
         return "manifest"
     return path if path in (RING_TABLE, BASELINE) else None
 
 
-def build_tree(files: Iterable[tuple[str, bytes]]) -> Tree:
+def build_tree(files: dict[str, str]) -> Tree:
     parts: dict[str, dict[str, str]] = collections.defaultdict(dict)
-    for path, data in files:
-        text = data.decode("utf-8", "replace").replace("\r\n", "\n")
+    for path, text in files.items():
         parts[wanted(path) or ""][path] = text
     return Tree(
         parts["source"],
@@ -524,29 +457,6 @@ def build_tree(files: Iterable[tuple[str, bytes]]) -> Tree:
     )
 
 
-def working_tree(root: pathlib.Path) -> Tree:
-    names = git(root, "ls-files", "-z", "-co", "--exclude-standard", "--", "crates", ".spec/sot", "verify")
-    paths = sorted({p for p in names.decode().split("\0") if p and wanted(p)})
-    return build_tree((p, (root / p).read_bytes()) for p in paths if (root / p).is_file())
-
-
-def commit_tree(root: pathlib.Path, commit: str) -> Tree:
-    listing = git(root, "ls-tree", "-r", "-z", commit).decode()
-    blobs = []
-    for entry in filter(None, listing.split("\0")):
-        meta, path = entry.split("\t", 1)
-        if meta.split()[1] == "blob" and wanted(path):
-            blobs.append((path, meta.split()[2]))
-    data = git(root, "cat-file", "--batch", stdin="".join(f"{o}\n" for _, o in blobs).encode())
-    files, pos = [], 0
-    for path, _ in blobs:
-        end = data.index(b"\n", pos)
-        size = int(data[pos:end].split()[2])
-        files.append((path, data[end + 1 : end + 1 + size]))
-        pos = end + 1 + size + 1
-    return build_tree(files)
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--base", help="commit or branch the change is made on")
@@ -554,17 +464,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--merged", action="store_true", help="the change is merged already: accept raised rows"
     )
-    parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[2])
+    parser.add_argument("--root", type=pathlib.Path, default=SCRIPTS.parents[1])
     args = parser.parse_args(argv)
     root: pathlib.Path = args.root
 
     cache: dict[str, Scan] = {}
-    tree = working_tree(root)
+    tree = build_tree(rust.working_files(root, wanted, ["crates", ".spec/sot", "verify"]))
     head = measure(tree, cache)
     base = base_baseline = None
     if args.base:
-        commit = git(root, "merge-base", "HEAD", args.base).decode().strip()
-        base_tree = commit_tree(root, commit)
+        commit = rust.git(root, "merge-base", "HEAD", args.base).decode().strip()
+        base_tree = build_tree(rust.commit_files(root, commit, wanted))
         base = measure(base_tree, cache)
         if base_tree.baseline is not None:
             base_baseline = parse_baseline(base_tree.baseline)
