@@ -120,13 +120,13 @@ pub fn cmd_daemon(args: &[String]) -> CliResult<()> {
             "option --strict-paths requires '<directory>' arguments".into(),
         ));
     }
-    if let Some(base) = a.base_path.as_deref() {
-        if !base.is_dir() {
-            return Err(die(format!(
-                "base-path '{}' does not exist or is not a directory",
-                base.display()
-            )));
-        }
+    if let Some(base) = a.base_path.as_deref()
+        && !base.is_dir()
+    {
+        return Err(die(format!(
+            "base-path '{}' does not exist or is not a directory",
+            base.display()
+        )));
     }
     let opts = daemon_options(&a, log.clone());
     if a.inetd {

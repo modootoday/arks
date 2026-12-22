@@ -67,10 +67,10 @@ where
                         if line.is_empty() {
                             break;
                         }
-                        if let Some(hex) = line.strip_prefix("object ") {
-                            if let Ok(id) = Oid::from_hex(hex.trim()) {
-                                stack.push(id);
-                            }
+                        if let Some(hex) = line.strip_prefix("object ")
+                            && let Ok(id) = Oid::from_hex(hex.trim())
+                        {
+                            stack.push(id);
                         }
                     }
                 }

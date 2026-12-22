@@ -80,10 +80,10 @@ fn project_name(git_dir: &Path) -> String {
 }
 
 fn dispatch(ctx: &Ctx, p: &Params) -> HttpResponse {
-    if let Some(name) = &p.project {
-        if *name != ctx.name {
-            return error(None, 404, "No such project");
-        }
+    if let Some(name) = &p.project
+        && *name != ctx.name
+    {
+        return error(None, 404, "No such project");
     }
     let project = p.project.is_some();
     let action = match (&p.action, project) {

@@ -192,7 +192,7 @@ pub fn strftime(fmt: &str, ts: i64, tz: &str) -> String {
             out.push('%');
             break;
         };
-        let h12 = if c.h % 12 == 0 { 12 } else { c.h % 12 };
+        let h12 = if c.h.is_multiple_of(12) { 12 } else { c.h % 12 };
         match k {
             '%' => out.push('%'),
             'a' => out.push_str(WD[c.wd as usize]),

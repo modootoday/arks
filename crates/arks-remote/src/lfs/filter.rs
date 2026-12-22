@@ -33,11 +33,11 @@ pub fn clean<R: Read, W: Write>(
     }
     head.extend_from_slice(&chunk[..filled]);
 
-    if filled <= MAX_POINTER_BYTES {
-        if let Some(ptr) = LfsPointer::parse(&head) {
-            writer.write_all(&head)?;
-            return Ok(ptr);
-        }
+    if filled <= MAX_POINTER_BYTES
+        && let Some(ptr) = LfsPointer::parse(&head)
+    {
+        writer.write_all(&head)?;
+        return Ok(ptr);
     }
 
     let chained = Cursor::new(head).chain(reader);
@@ -66,15 +66,15 @@ pub fn smudge<R: Read, W: Write>(
     }
     head.truncate(filled);
 
-    if filled <= MAX_POINTER_BYTES {
-        if let Some(ptr) = LfsPointer::parse(&head) {
-            if skip_smudge {
-                writer.write_all(&head)?;
-                return Ok(false);
-            }
-            store.copy_verified(&ptr.oid, Some(ptr.size), &mut writer)?;
-            return Ok(true);
+    if filled <= MAX_POINTER_BYTES
+        && let Some(ptr) = LfsPointer::parse(&head)
+    {
+        if skip_smudge {
+            writer.write_all(&head)?;
+            return Ok(false);
         }
+        store.copy_verified(&ptr.oid, Some(ptr.size), &mut writer)?;
+        return Ok(true);
     }
 
     writer.write_all(&head)?;

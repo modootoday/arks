@@ -115,10 +115,10 @@ pub(crate) fn load_repo_template(
     let oid = super::resolve_rev_oid(repo, rev)?;
     let tree_map = arks_repo::commit_tree_map(repo, &oid).ok()?;
     for path in candidates {
-        if let Some(blob_oid) = tree_map.get(*path) {
-            if let Some(bytes) = super::load_blob(repo, blob_oid) {
-                return Some(String::from_utf8_lossy(&bytes).into_owned());
-            }
+        if let Some(blob_oid) = tree_map.get(*path)
+            && let Some(bytes) = super::load_blob(repo, blob_oid)
+        {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
         }
     }
     None
@@ -253,10 +253,9 @@ pub fn handle_resolve_inline(
             .pull_requests
             .iter_mut()
             .find(|p| p.head_branch == branch)
+            && let Some(c) = pr.inline_comments.iter_mut().find(|c| c.id == id)
         {
-            if let Some(c) = pr.inline_comments.iter_mut().find(|c| c.id == id) {
-                c.resolved = !c.resolved;
-            }
+            c.resolved = !c.resolved;
         }
         let _ = store.commit();
     }
@@ -1022,13 +1021,13 @@ pub struct LoopbackWebhookGuard {
 
 impl Drop for LoopbackWebhookGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = loopback_webhook_allowlist().lock() {
-            if let Some(count) = map.get_mut(&self.key) {
-                if *count <= 1 {
-                    map.remove(&self.key);
-                } else {
-                    *count -= 1;
-                }
+        if let Ok(mut map) = loopback_webhook_allowlist().lock()
+            && let Some(count) = map.get_mut(&self.key)
+        {
+            if *count <= 1 {
+                map.remove(&self.key);
+            } else {
+                *count -= 1;
             }
         }
     }
@@ -1107,10 +1106,10 @@ fn is_ssrf_permission_denied(transport: &ureq::Transport) -> bool {
     }
     let mut cur = std::error::Error::source(transport);
     while let Some(err) = cur {
-        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-            if io_err.kind() == std::io::ErrorKind::PermissionDenied {
-                return true;
-            }
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::PermissionDenied
+        {
+            return true;
         }
         cur = std::error::Error::source(err);
     }
@@ -1450,23 +1449,23 @@ mod tests {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         req.extend_from_slice(&buf[..n]);
-                        if header_end.is_none() {
-                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                                header_end = Some(pos + 4);
-                                let hdrs = String::from_utf8_lossy(&req[..pos]);
-                                for line in hdrs.lines() {
-                                    if let Some((k, v)) = line.split_once(':') {
-                                        if k.trim().eq_ignore_ascii_case("content-length") {
-                                            content_len = v.trim().parse().unwrap_or(0);
-                                        }
-                                    }
+                        if header_end.is_none()
+                            && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            header_end = Some(pos + 4);
+                            let hdrs = String::from_utf8_lossy(&req[..pos]);
+                            for line in hdrs.lines() {
+                                if let Some((k, v)) = line.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
                                 }
                             }
                         }
-                        if let Some(end) = header_end {
-                            if req.len() >= end + content_len {
-                                break;
-                            }
+                        if let Some(end) = header_end
+                            && req.len() >= end + content_len
+                        {
+                            break;
                         }
                     }
                 }

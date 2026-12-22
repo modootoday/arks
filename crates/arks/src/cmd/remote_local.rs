@@ -420,14 +420,15 @@ pub(crate) fn fetch_local(
         fs::write(repo.git_dir().join("FETCH_HEAD"), "")?;
     }
     // Refuse to update the checked-out branch (git-fetch --update-head-ok).
-    if let Some(cur) = &current {
-        if !o.update_head_ok && plan.iter().any(|p| p.dst.as_deref() == Some(cur.as_str())) {
-            let work = crate::util::work_tree(&repo)?;
-            return Err(CliError::fatal(format!(
-                "refusing to fetch into branch '{cur}' checked out at '{}'",
-                work.display()
-            )));
-        }
+    if let Some(cur) = &current
+        && !o.update_head_ok
+        && plan.iter().any(|p| p.dst.as_deref() == Some(cur.as_str()))
+    {
+        let work = crate::util::work_tree(&repo)?;
+        return Err(CliError::fatal(format!(
+            "refusing to fetch into branch '{cur}' checked out at '{}'",
+            work.display()
+        )));
     }
 
     let tips: Vec<Oid> = plan.iter().map(|p| p.oid).collect();
@@ -462,45 +463,43 @@ pub(crate) fn fetch_local(
     }
 
     // Opportunistic remote-tracking updates for command-line refs.
-    if explicit {
-        if let Some(name) = &source.name {
-            let _ = name;
-            let refmap: Vec<Refspec> = match &o.refmap {
-                Some(m) => m
+    if explicit && let Some(name) = &source.name {
+        let _ = name;
+        let refmap: Vec<Refspec> = match &o.refmap {
+            Some(m) => m
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| parse_refspec(s))
+                .collect(),
+            None => source
+                .config_specs
+                .iter()
+                .map(|s| parse_refspec(s))
+                .collect(),
+        };
+        let mut extra = Vec::new();
+        for e in plan.iter().filter(|e| e.origin == Origin::Spec) {
+            for m in refmap.iter().filter(|m| !m.negative) {
+                let Some(d) = m.map_src(&e.src) else {
+                    continue;
+                };
+                let taken = plan
                     .iter()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| parse_refspec(s))
-                    .collect(),
-                None => source
-                    .config_specs
-                    .iter()
-                    .map(|s| parse_refspec(s))
-                    .collect(),
-            };
-            let mut extra = Vec::new();
-            for e in plan.iter().filter(|e| e.origin == Origin::Spec) {
-                for m in refmap.iter().filter(|m| !m.negative) {
-                    let Some(d) = m.map_src(&e.src) else {
-                        continue;
-                    };
-                    let taken = plan
-                        .iter()
-                        .chain(extra.iter())
-                        .any(|p: &Entry| p.dst.as_deref() == Some(d.as_str()));
-                    if !taken {
-                        extra.push(Entry {
-                            src: e.src.clone(),
-                            oid: e.oid,
-                            dst: Some(d),
-                            force: m.force || o.force,
-                            merge: false,
-                            origin: Origin::Opportunistic,
-                        });
-                    }
+                    .chain(extra.iter())
+                    .any(|p: &Entry| p.dst.as_deref() == Some(d.as_str()));
+                if !taken {
+                    extra.push(Entry {
+                        src: e.src.clone(),
+                        oid: e.oid,
+                        dst: Some(d),
+                        force: m.force || o.force,
+                        merge: false,
+                        origin: Origin::Opportunistic,
+                    });
                 }
             }
-            plan.extend(extra);
         }
+        plan.extend(extra);
     }
     if o.dry_run && tags_mode.is_none() && stores_refs {
         // Stock git reports auto-followed tags a second time in a dry run

@@ -485,10 +485,10 @@ fn cruft_objects(
         if retained.contains(&oid) || !seen.insert(oid) {
             return;
         }
-        if let Some(l) = limit {
-            if l == i64::MAX || i64::from(mtime) <= l {
-                return;
-            }
+        if let Some(l) = limit
+            && (l == i64::MAX || i64::from(mtime) <= l)
+        {
+            return;
         }
         mtimes.insert(oid, mtime);
         out.push(Want {
@@ -596,15 +596,15 @@ fn rev_objects(
         }
     }
     let mut index_objects: Vec<Want> = Vec::new();
-    if p.on("indexed-objects") {
-        if let Ok(index) = crate::util::read_index(repo) {
-            for e in &index.entries {
-                if e.mode != 0o160000 {
-                    index_objects.push(Want {
-                        oid: e.oid,
-                        name: e.path.clone(),
-                    });
-                }
+    if p.on("indexed-objects")
+        && let Ok(index) = crate::util::read_index(repo)
+    {
+        for e in &index.entries {
+            if e.mode != 0o160000 {
+                index_objects.push(Want {
+                    oid: e.oid,
+                    name: e.path.clone(),
+                });
             }
         }
     }
@@ -616,10 +616,10 @@ fn rev_objects(
     if !rev.revs.is_empty() || !extra_tips.is_empty() {
         let mut tips = revwalk::resolve_tips(repo, &rev, None)?;
         for t in &extra_tips {
-            if let Ok(obj) = repo.get_object(t) {
-                if obj.kind == ObjectKind::Commit {
-                    tips.include.push(*t);
-                }
+            if let Ok(obj) = repo.get_object(t)
+                && obj.kind == ObjectKind::Commit
+            {
+                tips.include.push(*t);
             }
         }
         // Annotated tags named as tips are packed too.
@@ -1018,10 +1018,10 @@ fn find_deltas_parallel(entries: &mut [Entry], window: usize, max_depth: usize, 
                     if j_idx.is_none() {
                         *j_idx = DeltaIndex::build(base);
                     }
-                    if let Some(idx) = j_idx.as_ref() {
-                        if let Some(d) = idx.create_delta(target, limit) {
-                            best = Some((*j, *j_depth + 1, d));
-                        }
+                    if let Some(idx) = j_idx.as_ref()
+                        && let Some(d) = idx.create_delta(target, limit)
+                    {
+                        best = Some((*j, *j_depth + 1, d));
                     }
                 }
             }
@@ -1080,11 +1080,11 @@ fn compute_write_order(entries: &[Entry]) -> Vec<usize> {
                 stack.pop();
                 continue;
             }
-            if let Some((b, _)) = &entries[i].delta {
-                if !placed[*b] {
-                    stack.push(*b);
-                    continue;
-                }
+            if let Some((b, _)) = &entries[i].delta
+                && !placed[*b]
+            {
+                stack.push(*b);
+                continue;
             }
             stack.pop();
             placed[i] = true;
@@ -1326,11 +1326,11 @@ pub(crate) fn build_repack_pack(
                 rstack.pop();
                 continue;
             }
-            if let arks_pack::ReusableRepr::Delta { base_oid } = raw_reused[&o].repr {
-                if !reused_placed.contains(&base_oid) {
-                    rstack.push(base_oid);
-                    continue;
-                }
+            if let arks_pack::ReusableRepr::Delta { base_oid } = raw_reused[&o].repr
+                && !reused_placed.contains(&base_oid)
+            {
+                rstack.push(base_oid);
+                continue;
             }
             rstack.pop();
             reused_placed.insert(o);
@@ -1416,11 +1416,11 @@ fn write_packs(
                     stack.pop();
                     continue;
                 }
-                if let Some((b, _)) = &entries[i].delta {
-                    if placed[*b].is_none() {
-                        stack.push(*b);
-                        continue;
-                    }
+                if let Some((b, _)) = &entries[i].delta
+                    && placed[*b].is_none()
+                {
+                    stack.push(*b);
+                    continue;
                 }
                 stack.pop();
                 if !writer.is_empty() && writer.len() >= o.max_pack_size {
@@ -1464,10 +1464,10 @@ fn write_packs(
     for pk in packs {
         let hex: String = pk.checksum.iter().map(|b| format!("{b:02x}")).collect();
         let stem = format!("{base}-{hex}");
-        if let Some(parent) = Path::new(&stem).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = Path::new(&stem).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
         let index = PackIndex::from_entries(format, pk.entries.clone(), pk.checksum.clone())?;
         fs::write(format!("{stem}.pack"), &pk.pack)?;

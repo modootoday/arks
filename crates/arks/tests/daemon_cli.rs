@@ -123,10 +123,11 @@ fn owns_listener(pid: u32, port: u16) -> Option<bool> {
                 .get(1)
                 .and_then(|a| a.rsplit_once(':'))
                 .and_then(|(_, p)| u16::from_str_radix(p, 16).ok());
-            if local == Some(port) && f.get(3) == Some(&"0A") {
-                if let Some(inode) = f.get(9) {
-                    sockets.push(format!("socket:[{inode}]"));
-                }
+            if local == Some(port)
+                && f.get(3) == Some(&"0A")
+                && let Some(inode) = f.get(9)
+            {
+                sockets.push(format!("socket:[{inode}]"));
             }
         }
     }

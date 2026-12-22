@@ -342,11 +342,11 @@ pub fn cmd_remote_curl(args: &[String]) -> CliResult<()> {
                 out.push_str(":object-format sha1\n");
             }
             for r in &refs {
-                if r.name == "HEAD" {
-                    if let Some(t) = &head {
-                        out.push_str(&format!("@{t} HEAD\n"));
-                        continue;
-                    }
+                if r.name == "HEAD"
+                    && let Some(t) = &head
+                {
+                    out.push_str(&format!("@{t} HEAD\n"));
+                    continue;
                 }
                 out.push_str(&format!("{} {}\n", r.oid.to_hex(), r.name));
             }
@@ -515,14 +515,14 @@ fn read_request(input: &mut impl Read) -> CliResult<Option<Vec<u8>>> {
 
 /// Strip a smart-HTTP `# service=<svc>` preamble (pkt-line plus flush).
 fn strip_service_preamble(body: &[u8]) -> &[u8] {
-    if body.len() > 8 && &body[4..6] == b"# " {
-        if let Some(n) = std::str::from_utf8(&body[..4])
+    if body.len() > 8
+        && &body[4..6] == b"# "
+        && let Some(n) = std::str::from_utf8(&body[..4])
             .ok()
             .and_then(|h| usize::from_str_radix(h, 16).ok())
-        {
-            let rest = &body[n.min(body.len())..];
-            return rest.strip_prefix(b"0000").unwrap_or(rest);
-        }
+    {
+        let rest = &body[n.min(body.len())..];
+        return rest.strip_prefix(b"0000").unwrap_or(rest);
     }
     body
 }

@@ -159,11 +159,11 @@ fn layout<'a>(input: &'a str, opts: &Opts) -> Layout<'a> {
     if !opts.no_divider {
         let mut off = 0;
         for l in lines_keep(input) {
-            if let Some(rest) = l.strip_prefix("---") {
-                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                    msg_end = off;
-                    break;
-                }
+            if let Some(rest) = l.strip_prefix("---")
+                && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                msg_end = off;
+                break;
             }
             off += l.len();
         }

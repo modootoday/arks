@@ -140,10 +140,10 @@ impl GithubAppWebhookState {
         if set.contains(delivery_id) {
             return false;
         }
-        if order.len() >= MAX_DELIVERY_CACHE {
-            if let Some(old) = order.pop_front() {
-                set.remove(&old);
-            }
+        if order.len() >= MAX_DELIVERY_CACHE
+            && let Some(old) = order.pop_front()
+        {
+            set.remove(&old);
         }
         order.push_back(delivery_id.to_string());
         set.insert(delivery_id.to_string());

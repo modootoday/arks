@@ -214,10 +214,10 @@ impl SyslogSink {
                 }
                 self.socket = Some(sock);
             }
-            if let Some(sock) = &self.socket {
-                if sock.send(&data).is_ok() {
-                    return;
-                }
+            if let Some(sock) = &self.socket
+                && sock.send(&data).is_ok()
+            {
+                return;
             }
             self.socket = None;
         }

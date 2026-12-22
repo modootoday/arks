@@ -330,10 +330,10 @@ impl Parsed {
     pub fn count(&self, key: &str) -> usize {
         let mut n = 0;
         for it in &self.items {
-            if let Item::Opt { key: k, neg, .. } = it {
-                if *k == key {
-                    n = if *neg { 0 } else { n + 1 };
-                }
+            if let Item::Opt { key: k, neg, .. } = it
+                && *k == key
+            {
+                n = if *neg { 0 } else { n + 1 };
             }
         }
         n
@@ -343,10 +343,10 @@ impl Parsed {
     pub fn last(&self, key: &str) -> Option<Option<String>> {
         let mut out = None;
         for it in &self.items {
-            if let Item::Opt { key: k, val, neg } = it {
-                if *k == key {
-                    out = if *neg { None } else { Some(val.clone()) };
-                }
+            if let Item::Opt { key: k, val, neg } = it
+                && *k == key
+            {
+                out = if *neg { None } else { Some(val.clone()) };
             }
         }
         out
@@ -361,13 +361,13 @@ impl Parsed {
     pub fn values(&self, key: &str) -> Vec<String> {
         let mut out = Vec::new();
         for it in &self.items {
-            if let Item::Opt { key: k, val, neg } = it {
-                if *k == key {
-                    if *neg {
-                        out.clear();
-                    } else if let Some(v) = val {
-                        out.push(v.clone());
-                    }
+            if let Item::Opt { key: k, val, neg } = it
+                && *k == key
+            {
+                if *neg {
+                    out.clear();
+                } else if let Some(v) = val {
+                    out.push(v.clone());
                 }
             }
         }

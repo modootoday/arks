@@ -652,10 +652,10 @@ fn stash_entries(repo: &Repository) -> Vec<(Oid, String)> {
         })
         .collect();
     out.reverse();
-    if out.is_empty() {
-        if let Ok(o) = repo.refs().resolve("refs/stash") {
-            out.push((o, String::new()));
-        }
+    if out.is_empty()
+        && let Ok(o) = repo.refs().resolve("refs/stash")
+    {
+        out.push((o, String::new()));
     }
     out
 }

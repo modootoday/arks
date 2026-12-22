@@ -102,25 +102,25 @@ impl Printer<'_> {
             while let Some(i) = rest.find('%') {
                 s.push_str(&rest[..i]);
                 let tail = &rest[i..];
-                if let Some(body) = tail.strip_prefix("%(") {
-                    if let Some(close) = body.find(')') {
-                        let v = match &body[..close] {
-                            "objectmode" => mode_str(m).to_string(),
-                            "objecttype" => kind_str(m).to_string(),
-                            "objectname" => self.hex(oid),
-                            "objectsize" => self.size(m, oid, false)?,
-                            "objectsize:padded" => self.size(m, oid, true)?,
-                            "path" => self.shown_path(path),
-                            a => {
-                                return Err(CliError::fatal(format!(
-                                    "bad ls-tree format: element '{a}' does not start with '('"
-                                )));
-                            }
-                        };
-                        s.push_str(&v);
-                        rest = &body[close + 1..];
-                        continue;
-                    }
+                if let Some(body) = tail.strip_prefix("%(")
+                    && let Some(close) = body.find(')')
+                {
+                    let v = match &body[..close] {
+                        "objectmode" => mode_str(m).to_string(),
+                        "objecttype" => kind_str(m).to_string(),
+                        "objectname" => self.hex(oid),
+                        "objectsize" => self.size(m, oid, false)?,
+                        "objectsize:padded" => self.size(m, oid, true)?,
+                        "path" => self.shown_path(path),
+                        a => {
+                            return Err(CliError::fatal(format!(
+                                "bad ls-tree format: element '{a}' does not start with '('"
+                            )));
+                        }
+                    };
+                    s.push_str(&v);
+                    rest = &body[close + 1..];
+                    continue;
                 }
                 if let Some(t) = tail.strip_prefix("%%") {
                     s.push('%');
@@ -285,14 +285,14 @@ pub fn cmd_ls_tree(args: &[String]) -> CliResult<()> {
         ));
     };
     let repo = open_repo()?;
-    if !o.full_tree {
-        if let Ok(work) = work_tree(&repo) {
-            let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-            o.prefix = canon(&crate::util::cwd()?)
-                .strip_prefix(canon(&work))
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-        }
+    if !o.full_tree
+        && let Ok(work) = work_tree(&repo)
+    {
+        let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        o.prefix = canon(&crate::util::cwd()?)
+            .strip_prefix(canon(&work))
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
     }
     // Patterns are relative to the current directory unless --full-tree.
     let normalize = |p: String| -> String {

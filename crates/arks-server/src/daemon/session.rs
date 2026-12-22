@@ -59,10 +59,10 @@ pub(super) fn handle_request<S: Read + Write>(
         return refuse(stream, opts, dir, "repository not exported");
     }
     let mut enabled = policy.enabled;
-    if policy.overridable {
-        if let Some(v) = ConfigSet::load(Some(&repo.git_dir)).get_bool(service.config_key()) {
-            enabled = v;
-        }
+    if policy.overridable
+        && let Some(v) = ConfigSet::load(Some(&repo.git_dir)).get_bool(service.config_key())
+    {
+        enabled = v;
     }
     if !enabled {
         log.error(&format!(

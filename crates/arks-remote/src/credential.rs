@@ -122,10 +122,10 @@ fn apply_url(c: &mut Credential, url: &str) -> Result<(), RemoteError> {
     if !hostport.is_empty() {
         c.host = Some(hostport.to_string());
     }
-    if let Some(p) = path {
-        if !p.is_empty() {
-            c.path = Some(p.to_string());
-        }
+    if let Some(p) = path
+        && !p.is_empty()
+    {
+        c.path = Some(p.to_string());
     }
     if let Some(ui) = userinfo {
         match ui.split_once(':') {
@@ -214,10 +214,10 @@ impl CredentialSource {
             paths.push(PathBuf::from(extra));
         }
         paths.extend(extra_config_paths.iter().cloned());
-        if let Ok(cwd) = std::env::current_dir() {
-            if let Some(git_cfg) = find_git_config(&cwd) {
-                paths.push(git_cfg);
-            }
+        if let Ok(cwd) = std::env::current_dir()
+            && let Some(git_cfg) = find_git_config(&cwd)
+        {
+            paths.push(git_cfg);
         }
 
         for p in &paths {
@@ -231,10 +231,10 @@ impl CredentialSource {
             }
         }
 
-        if let Ok(h) = std::env::var("ARKS_CREDENTIAL_HELPER") {
-            if !h.is_empty() {
-                helpers.push(h);
-            }
+        if let Ok(h) = std::env::var("ARKS_CREDENTIAL_HELPER")
+            && !h.is_empty()
+        {
+            helpers.push(h);
         }
 
         let askpass = std::env::var_os("GIT_ASKPASS")
@@ -410,32 +410,33 @@ fn merge_credential_config(
 
 /// Enrich description via env / helpers / askpass / TTY (gitcredentials order).
 pub fn fill(mut desc: Credential, source: &CredentialSource) -> Result<Credential, RemoteError> {
-    if let Some(cached) = source.filled_cache.borrow().clone() {
-        if cached.has_userpass() && cached.protocol == desc.protocol && cached.host == desc.host {
-            merge_helper_output(&mut desc, cached);
-            if desc.has_userpass() {
-                return Ok(desc);
-            }
+    if let Some(cached) = source.filled_cache.borrow().clone()
+        && cached.has_userpass()
+        && cached.protocol == desc.protocol
+        && cached.host == desc.host
+    {
+        merge_helper_output(&mut desc, cached);
+        if desc.has_userpass() {
+            return Ok(desc);
         }
     }
 
-    if desc.username.is_none() {
-        if let Some(u) = source.matching_username(&desc) {
-            desc.username = Some(u);
-        }
+    if desc.username.is_none()
+        && let Some(u) = source.matching_username(&desc)
+    {
+        desc.username = Some(u);
     }
 
-    if desc.username.is_none() {
-        if let Ok(u) = std::env::var("ARKS_REMOTE_USERNAME") {
-            if !u.is_empty() {
-                desc.username = Some(u);
-            }
-        }
+    if desc.username.is_none()
+        && let Ok(u) = std::env::var("ARKS_REMOTE_USERNAME")
+        && !u.is_empty()
+    {
+        desc.username = Some(u);
     }
-    if desc.password.is_none() {
-        if let Ok(p) = std::env::var("ARKS_REMOTE_PASSWORD") {
-            desc.password = Some(p);
-        }
+    if desc.password.is_none()
+        && let Ok(p) = std::env::var("ARKS_REMOTE_PASSWORD")
+    {
+        desc.password = Some(p);
     }
 
     if !desc.has_userpass() {
@@ -449,16 +450,17 @@ pub fn fill(mut desc: Credential, source: &CredentialSource) -> Result<Credentia
         }
     }
 
-    if !desc.has_userpass() && source.use_arks_hub_auth {
-        if let Some(got) = run_forge_git_credential_helper("get", &desc)? {
-            merge_helper_output(&mut desc, got);
-        }
+    if !desc.has_userpass()
+        && source.use_arks_hub_auth
+        && let Some(got) = run_forge_git_credential_helper("get", &desc)?
+    {
+        merge_helper_output(&mut desc, got);
     }
 
-    if !desc.has_userpass() {
-        if let Some(ask) = &source.askpass {
-            askpass_fill(&mut desc, ask)?;
-        }
+    if !desc.has_userpass()
+        && let Some(ask) = &source.askpass
+    {
+        askpass_fill(&mut desc, ask)?;
     }
 
     if !desc.has_userpass() {
@@ -709,10 +711,10 @@ pub fn run_helper(
     operation: &str,
     desc: &Credential,
 ) -> Result<Option<Credential>, RemoteError> {
-    if let Some(kind) = wallet_helper_kind(helper) {
-        if is_os_wallet_helper(helper) {
-            return run_wallet_helper(kind, operation, desc);
-        }
+    if let Some(kind) = wallet_helper_kind(helper)
+        && is_os_wallet_helper(helper)
+    {
+        return run_wallet_helper(kind, operation, desc);
     }
     // Native file store — never shell out to `git credential-store`.
     if is_store_helper(helper) {
@@ -823,12 +825,12 @@ fn is_forbidden_helper_program(program: &str) -> bool {
 
 fn refuse_forbidden_helper_program(helper: &str) -> Result<(), RemoteError> {
     if let Some(argv) = bang_helper_argv(helper) {
-        if let Some(prog) = argv.first() {
-            if is_forbidden_helper_program(prog) {
-                return Err(RemoteError::Msg(format!(
-                    "credential.helper refuses spawning `{prog}` (arks never invokes git/gh; use store/wincred/libsecret/osxkeychain or a non-git/gh helper path)"
-                )));
-            }
+        if let Some(prog) = argv.first()
+            && is_forbidden_helper_program(prog)
+        {
+            return Err(RemoteError::Msg(format!(
+                "credential.helper refuses spawning `{prog}` (arks never invokes git/gh; use store/wincred/libsecret/osxkeychain or a non-git/gh helper path)"
+            )));
         }
         return Ok(());
     }
@@ -1076,10 +1078,10 @@ fn run_store_helper(operation: &str, desc: &Credential) -> Result<Option<Credent
 }
 
 fn store_credentials_path() -> PathBuf {
-    if let Ok(p) = std::env::var("ARKS_CREDENTIAL_STORE") {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Ok(p) = std::env::var("ARKS_CREDENTIAL_STORE")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
     }
     if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         return PathBuf::from(home).join(".git-credentials");
@@ -1105,12 +1107,11 @@ fn store_get(path: &Path, desc: &Credential) -> Result<Option<Credential>, Remot
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(parsed) = parse_store_url_line(line) {
-            if parsed.protocol.as_deref().unwrap_or("") == want_proto
-                && parsed.host.as_deref().unwrap_or("") == want_host
-            {
-                return Ok(Some(parsed));
-            }
+        if let Some(parsed) = parse_store_url_line(line)
+            && parsed.protocol.as_deref().unwrap_or("") == want_proto
+            && parsed.host.as_deref().unwrap_or("") == want_host
+        {
+            return Ok(Some(parsed));
         }
     }
     Ok(None)
@@ -1139,11 +1140,11 @@ fn store_put(path: &Path, desc: &Credential) -> Result<(), RemoteError> {
             if old.is_empty() {
                 continue;
             }
-            if let Some(parsed) = parse_store_url_line(old) {
-                if parsed.protocol.as_deref() == Some(proto) && parsed.host.as_deref() == Some(host)
-                {
-                    continue;
-                }
+            if let Some(parsed) = parse_store_url_line(old)
+                && parsed.protocol.as_deref() == Some(proto)
+                && parsed.host.as_deref() == Some(host)
+            {
+                continue;
             }
             keep.push_str(old);
             keep.push('\n');
@@ -1177,10 +1178,11 @@ fn store_erase(path: &Path, desc: &Credential) -> Result<(), RemoteError> {
         if old.is_empty() {
             continue;
         }
-        if let Some(parsed) = parse_store_url_line(old) {
-            if parsed.protocol.as_deref() == want_proto && parsed.host.as_deref() == want_host {
-                continue;
-            }
+        if let Some(parsed) = parse_store_url_line(old)
+            && parsed.protocol.as_deref() == want_proto
+            && parsed.host.as_deref() == want_host
+        {
+            continue;
         }
         keep.push_str(old);
         keep.push('\n');
@@ -1222,12 +1224,12 @@ fn parse_store_url_line(line: &str) -> Option<Credential> {
 /// helper install convention) — not `git credential-<name>`.
 fn spawn_helper_command(helper: &str, operation: &str) -> Result<Command, RemoteError> {
     if let Some(mut argv) = bang_helper_argv(helper) {
-        if let Some(prog) = argv.first() {
-            if is_forbidden_helper_program(prog) {
-                return Err(RemoteError::Msg(format!(
-                    "credential.helper refuses spawning `{prog}` (arks never invokes git/gh)"
-                )));
-            }
+        if let Some(prog) = argv.first()
+            && is_forbidden_helper_program(prog)
+        {
+            return Err(RemoteError::Msg(format!(
+                "credential.helper refuses spawning `{prog}` (arks never invokes git/gh)"
+            )));
         }
         argv.push(operation.to_string());
         let mut c = Command::new(&argv[0]);

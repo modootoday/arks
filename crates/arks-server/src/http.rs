@@ -278,15 +278,15 @@ pub fn handle_smart_http_auth_opts(
             return Ok(typed(200, &ct, body));
         }
         // Also try stripping a leading repo path segment before objects/info.
-        if let Some(idx) = rel.find("objects/") {
-            if let Some((ct, body)) = serve_dumb_path(repo, &rel[idx..])? {
-                return Ok(typed(200, &ct, body));
-            }
+        if let Some(idx) = rel.find("objects/")
+            && let Some((ct, body)) = serve_dumb_path(repo, &rel[idx..])?
+        {
+            return Ok(typed(200, &ct, body));
         }
-        if let Some(idx) = rel.find("info/refs") {
-            if let Some((ct, body)) = serve_dumb_path(repo, &rel[idx..])? {
-                return Ok(typed(200, &ct, body));
-            }
+        if let Some(idx) = rel.find("info/refs")
+            && let Some((ct, body)) = serve_dumb_path(repo, &rel[idx..])?
+        {
+            return Ok(typed(200, &ct, body));
         }
     }
     Ok(text(404, b"not found"))
@@ -303,10 +303,10 @@ fn dav_mutation_targets_internal_arks_ref(req: &HttpRequest) -> bool {
     if raw_path_targets_internal_arks_ref(&req.path) {
         return true;
     }
-    if let Some(dest) = req.destination.as_deref() {
-        if raw_path_targets_internal_arks_ref(dest) {
-            return true;
-        }
+    if let Some(dest) = req.destination.as_deref()
+        && raw_path_targets_internal_arks_ref(dest)
+    {
+        return true;
     }
     false
 }
@@ -378,10 +378,10 @@ fn looks_like_v2_command(body: &[u8]) -> bool {
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     for part in query.split('&') {
-        if let Some((k, v)) = part.split_once('=') {
-            if k == key {
-                return Some(v);
-            }
+        if let Some((k, v)) = part.split_once('=')
+            && k == key
+        {
+            return Some(v);
         }
     }
     None

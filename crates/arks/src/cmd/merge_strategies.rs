@@ -271,10 +271,8 @@ pub(crate) fn octopus(
             }
         }
         mrc.push((r.arg.clone(), r.oid));
-        if !failed {
-            if let Some(t) = index_tree(repo)? {
-                mrt = t;
-            }
+        if !failed && let Some(t) = index_tree(repo)? {
+            mrt = t;
         }
     }
     Ok(done(u8::from(failed), ff(&mrc)))

@@ -198,10 +198,10 @@ pub fn cmd_ls_remote(args: &[String]) -> CliResult<()> {
     };
     let mut out = String::new();
     for (oid, name) in &rows {
-        if name == "HEAD" {
-            if let Some(t) = &symref_head {
-                out.push_str(&format!("ref: {t}\tHEAD\n"));
-            }
+        if name == "HEAD"
+            && let Some(t) = &symref_head
+        {
+            out.push_str(&format!("ref: {t}\tHEAD\n"));
         }
         out.push_str(&format!("{oid}\t{name}\n"));
     }

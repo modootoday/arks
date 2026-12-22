@@ -332,10 +332,9 @@ pub fn cmd_branch(args: &[String]) -> CliResult<()> {
                 &positional[0],
                 &start_name,
                 mode.as_deref(),
-            )? {
-                if !quiet {
-                    println!("{line}");
-                }
+            )? && !quiet
+            {
+                println!("{line}");
             }
         }
     }
@@ -371,10 +370,10 @@ fn set_upstream_cmd(
             "the requested upstream branch '{upstream}' does not exist"
         )));
     }
-    if let Some(line) = crate::cmd::branch::set_upstream(repo, &name, up, None)? {
-        if !quiet {
-            println!("{line}");
-        }
+    if let Some(line) = crate::cmd::branch::set_upstream(repo, &name, up, None)?
+        && !quiet
+    {
+        println!("{line}");
     }
     Ok(())
 }
@@ -561,30 +560,30 @@ fn list_branches(repo: &Repository, o: &ListOpts) -> CliResult<()> {
                 continue;
             }
         }
-        if let Some(at) = &o.points_at {
-            if oid != at {
-                continue;
-            }
+        if let Some(at) = &o.points_at
+            && oid != at
+        {
+            continue;
         }
-        if let Some(m) = &o.merged {
-            if !is_ancestor(repo, oid, m)? {
-                continue;
-            }
+        if let Some(m) = &o.merged
+            && !is_ancestor(repo, oid, m)?
+        {
+            continue;
         }
-        if let Some(m) = &o.no_merged {
-            if is_ancestor(repo, oid, m)? {
-                continue;
-            }
+        if let Some(m) = &o.no_merged
+            && is_ancestor(repo, oid, m)?
+        {
+            continue;
         }
-        if let Some(c) = &o.contains {
-            if !is_ancestor(repo, c, oid)? {
-                continue;
-            }
+        if let Some(c) = &o.contains
+            && !is_ancestor(repo, c, oid)?
+        {
+            continue;
         }
-        if let Some(c) = &o.no_contains {
-            if is_ancestor(repo, c, oid)? {
-                continue;
-            }
+        if let Some(c) = &o.no_contains
+            && is_ancestor(repo, c, oid)?
+        {
+            continue;
         }
         kept.push(row);
     }
@@ -831,12 +830,12 @@ fn create_branch(pos: &[String], force: bool) -> CliResult<()> {
                 "a branch named '{name}' already exists"
             )));
         }
-        if let Ok(RefTarget::Symbolic(s)) = repo.head_target() {
-            if s == full {
-                return Err(CliError::fatal(
-                    "cannot force update the current branch.".to_string(),
-                ));
-            }
+        if let Ok(RefTarget::Symbolic(s)) = repo.head_target()
+            && s == full
+        {
+            return Err(CliError::fatal(
+                "cannot force update the current branch.".to_string(),
+            ));
         }
     }
     let start = pos.get(1).map(String::as_str).unwrap_or("HEAD");

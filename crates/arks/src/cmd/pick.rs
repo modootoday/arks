@@ -163,13 +163,13 @@ fn run(op: Op, args: &[String]) -> CliResult<()> {
 
 fn options(op: Op, p: &Parsed) -> CliResult<Opts> {
     let cleanup = p.value("cleanup");
-    if let Some(c) = &cleanup {
-        if !matches!(
+    if let Some(c) = &cleanup
+        && !matches!(
             c.as_str(),
             "strip" | "whitespace" | "verbatim" | "scissors" | "default"
-        ) {
-            return Err(CliError::fatal(format!("Invalid cleanup mode {c}")));
-        }
+        )
+    {
+        return Err(CliError::fatal(format!("Invalid cleanup mode {c}")));
     }
     let mainline = match p.value("mainline") {
         None => None,
@@ -184,15 +184,15 @@ fn options(op: Op, p: &Parsed) -> CliResult<Opts> {
         },
     };
     let strategy = p.value("strategy");
-    if let Some(s) = &strategy {
-        if !matches!(
+    if let Some(s) = &strategy
+        && !matches!(
             s.as_str(),
             "ort" | "recursive" | "resolve" | "ours" | "subtree" | "octopus"
-        ) {
-            return Err(CliError::fatal(format!(
-                "Could not find merge strategy '{s}'.\nAvailable strategies are: octopus ours recursive resolve subtree."
-            )));
-        }
+        )
+    {
+        return Err(CliError::fatal(format!(
+            "Could not find merge strategy '{s}'.\nAvailable strategies are: octopus ours recursive resolve subtree."
+        )));
     }
     let o = Opts {
         no_commit: p.on("no-commit"),
@@ -413,13 +413,13 @@ fn run_todo(todo: &[(Op, Oid)], opts: &Opts) -> CliResult<()> {
         let (op, oid) = todo[i];
         pick_one(op, &oid, opts)?;
         let repo = open_repo()?;
-        if sequencer_dir(&repo).is_dir() {
-            if let Ok(h) = repo.head_oid() {
-                fs::write(
-                    sequencer_dir(&repo).join("abort-safety"),
-                    format!("{}\n", h.to_hex()),
-                )?;
-            }
+        if sequencer_dir(&repo).is_dir()
+            && let Ok(h) = repo.head_oid()
+        {
+            fs::write(
+                sequencer_dir(&repo).join("abort-safety"),
+                format!("{}\n", h.to_hex()),
+            )?;
         }
     }
     let repo = open_repo()?;
@@ -548,16 +548,16 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             )
         })?)
     } else {
-        if let Some(m) = o.mainline {
-            if m > 1 || c.parents.is_empty() {
-                return Err(failed(
-                    op,
-                    &format!(
-                        "mainline was specified but commit {} is not a merge.",
-                        oid.to_hex()
-                    ),
-                ));
-            }
+        if let Some(m) = o.mainline
+            && (m > 1 || c.parents.is_empty())
+        {
+            return Err(failed(
+                op,
+                &format!(
+                    "mainline was specified but commit {} is not a merge.",
+                    oid.to_hex()
+                ),
+            ));
         }
         c.parents.first().copied()
     };
@@ -846,20 +846,18 @@ fn commit_result(
         message: msg,
     };
     let (do_sign, key) = crate::cmd::sign::want_sign_commit(&o.sign_args, repo)?;
-    if do_sign {
-        if let Err(e) = crate::cmd::sign::sign_commit(repo, &mut commit, key.as_deref()) {
-            fs::write(git_dir.join("MERGE_MSG"), &commit.message)?;
-            if op == Op::Pick {
-                fs::write(git_dir.join(op.head_file()), format!("{}\n", oid.to_hex()))?;
-            }
-            return Err(CliError::Exit(
-                128,
-                format!(
-                    "{e}\nerror: failed to write commit object\nfatal: {} failed",
-                    op.name()
-                ),
-            ));
+    if do_sign && let Err(e) = crate::cmd::sign::sign_commit(repo, &mut commit, key.as_deref()) {
+        fs::write(git_dir.join("MERGE_MSG"), &commit.message)?;
+        if op == Op::Pick {
+            fs::write(git_dir.join(op.head_file()), format!("{}\n", oid.to_hex()))?;
         }
+        return Err(CliError::Exit(
+            128,
+            format!(
+                "{e}\nerror: failed to write commit object\nfatal: {} failed",
+                op.name()
+            ),
+        ));
     }
     let subject = crate::cmd::log_format::subject_line(&commit.message);
     let coid = put(repo, ObjectKind::Commit, commit.encode()?)?;

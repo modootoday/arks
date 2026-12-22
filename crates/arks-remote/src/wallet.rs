@@ -74,19 +74,19 @@ fn target_key(desc: &Credential) -> Option<String> {
 }
 
 fn wallet_dir() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("ARKS_CREDENTIAL_WALLET_DIR") {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
+    if let Ok(p) = std::env::var("ARKS_CREDENTIAL_WALLET_DIR")
+        && !p.is_empty()
+    {
+        return Some(PathBuf::from(p));
     }
     None
 }
 
 fn default_portable_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("arks").join("credentials");
-        }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("arks").join("credentials");
     }
     if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         return PathBuf::from(home)

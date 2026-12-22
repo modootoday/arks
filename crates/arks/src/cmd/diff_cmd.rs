@@ -58,10 +58,10 @@ pub fn porcelain_defaults_from_config(cfg: &arks_config::ConfigSet, o: &mut Diff
         o.rename_limit = Some(n);
     }
     let color = cfg.get("color.diff").or_else(|| cfg.get("color.ui"));
-    if let Some(c) = color {
-        if matches!(c.to_ascii_lowercase().as_str(), "always") {
-            o.color = Some(true);
-        }
+    if let Some(c) = color
+        && matches!(c.to_ascii_lowercase().as_str(), "always")
+    {
+        o.color = Some(true);
     }
 }
 

@@ -139,15 +139,15 @@ pub fn cmd_config(args: &[String]) -> CliResult<()> {
             _ => {}
         }
     }
-    if let Some(t) = &ty {
-        if !matches!(
+    if let Some(t) = &ty
+        && !matches!(
             t.as_str(),
             "bool" | "int" | "bool-or-int" | "bool-or-str" | "path" | "expiry-date" | "color"
-        ) {
-            return Err(CliError::fatal(format!(
-                "unrecognized --type argument, {t}"
-            )));
-        }
+        )
+    {
+        return Err(CliError::fatal(format!(
+            "unrecognized --type argument, {t}"
+        )));
     }
     let null = items.on("null");
     let name_only = items.on("name-only");
@@ -363,10 +363,10 @@ fn global_write_path() -> CliResult<PathBuf> {
     let user = home()
         .map(|h| h.join(".gitconfig"))
         .ok_or_else(|| CliError::fatal("$HOME not set"))?;
-    if !user.exists() {
-        if let Some(x) = paths.first().filter(|x| x.exists()) {
-            return Ok(x.clone());
-        }
+    if !user.exists()
+        && let Some(x) = paths.first().filter(|x| x.exists())
+    {
+        return Ok(x.clone());
     }
     Ok(user)
 }
@@ -482,23 +482,21 @@ fn load_file(
         } else {
             false
         };
-        if should_include {
-            if let Some(v) = e.value.as_deref() {
-                let inc = expand_tilde(v);
-                let inc = if inc.is_relative() {
-                    path.parent().unwrap_or(Path::new(".")).join(inc)
-                } else {
-                    inc
-                };
-                out.push(Ent {
-                    key: e.key.clone(),
-                    value: e.value.clone(),
-                    scope,
-                    origin: format!("file:{}", shown(path)),
-                });
-                load_file(&inc, scope, includes, git_dir, depth + 1, out, false)?;
-                continue;
-            }
+        if should_include && let Some(v) = e.value.as_deref() {
+            let inc = expand_tilde(v);
+            let inc = if inc.is_relative() {
+                path.parent().unwrap_or(Path::new(".")).join(inc)
+            } else {
+                inc
+            };
+            out.push(Ent {
+                key: e.key.clone(),
+                value: e.value.clone(),
+                scope,
+                origin: format!("file:{}", shown(path)),
+            });
+            load_file(&inc, scope, includes, git_dir, depth + 1, out, false)?;
+            continue;
         }
         out.push(Ent {
             key: e.key,
@@ -616,10 +614,10 @@ fn expand_tilde(v: &str) -> PathBuf {
     if v == "~" {
         return home().unwrap_or_else(|| PathBuf::from(v));
     }
-    if let Some(rest) = v.strip_prefix("~/") {
-        if let Some(h) = home() {
-            return h.join(rest);
-        }
+    if let Some(rest) = v.strip_prefix("~/")
+        && let Some(h) = home()
+    {
+        return h.join(rest);
     }
     PathBuf::from(v)
 }
@@ -1105,11 +1103,11 @@ fn list(entries: &[Ent], o: &Out) -> CliResult<()> {
     for e in entries {
         emit_prefix(&mut buf, e, o);
         buf.extend_from_slice(e.key.as_bytes());
-        if !o.name_only {
-            if let Some(v) = &e.value {
-                buf.push(if o.null { b'\n' } else { b'=' });
-                buf.extend_from_slice(v.as_bytes());
-            }
+        if !o.name_only
+            && let Some(v) = &e.value
+        {
+            buf.push(if o.null { b'\n' } else { b'=' });
+            buf.extend_from_slice(v.as_bytes());
         }
         buf.push(if o.null { b'\0' } else { b'\n' });
     }
@@ -1269,10 +1267,10 @@ impl UrlParts {
         if ph.len() != th.len() || ph.iter().zip(&th).any(|(p, h)| *p != "*" && p != h) {
             return None;
         }
-        if let Some(u) = &self.user {
-            if t.user.as_deref() != Some(u.as_str()) {
-                return None;
-            }
+        if let Some(u) = &self.user
+            && t.user.as_deref() != Some(u.as_str())
+        {
+            return None;
         }
         let pp = self.path.trim_end_matches('/');
         let tp = t.path.as_str();
@@ -1295,10 +1293,10 @@ fn editor() -> String {
         return e;
     }
     for v in ["VISUAL", "EDITOR"] {
-        if let Ok(e) = std::env::var(v) {
-            if !e.is_empty() {
-                return e;
-            }
+        if let Ok(e) = std::env::var(v)
+            && !e.is_empty()
+        {
+            return e;
         }
     }
     "vi".into()
@@ -1617,28 +1615,28 @@ fn write_target(loc: &Loc) -> CliResult<Target> {
         scope: "worktree" | "local",
         ..
     } = loc
+        && let Some(gd) = git_dir()
     {
-        if let Some(gd) = git_dir() {
-            let wt_lock = gd.join("config.worktree.lock");
-            if wt_lock.is_file() {
-                return Err(CliError::Exit(
-                    255,
-                    format!(
-                        "error: could not lock config file {}: File exists (WT-006 — config.worktree.lock held; concurrent worktree config edits refuse)",
-                        shown(&gd.join("config.worktree"))
-                    ),
-                ));
-            }
+        let wt_lock = gd.join("config.worktree.lock");
+        if wt_lock.is_file() {
+            return Err(CliError::Exit(
+                255,
+                format!(
+                    "error: could not lock config file {}: File exists (WT-006 — config.worktree.lock held; concurrent worktree config edits refuse)",
+                    shown(&gd.join("config.worktree"))
+                ),
+            ));
         }
     }
     Ok(Target { path, lock })
 }
 
 fn commit_text(t: &Target, text: &str) -> CliResult<()> {
-    if let Some(parent) = t.path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = t.path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)?;
     }
     // Never replace a device or directory (for example GIT_CONFIG_GLOBAL=/dev/null).
     if t.path.exists() && !t.path.is_file() {

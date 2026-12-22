@@ -334,23 +334,22 @@ fn effective_base_url(id: &str, override_url: Option<&str>) -> String {
     if let Some(u) = override_url {
         return u.to_string();
     }
-    if let Ok(u) = env::var("ARKS_AGENT_BASE_URL") {
-        if !u.is_empty() {
-            return u;
-        }
+    if let Ok(u) = env::var("ARKS_AGENT_BASE_URL")
+        && !u.is_empty()
+    {
+        return u;
     }
     if let Ok(map) = load_config_map() {
-        if let Some(u) = map.get("base_url") {
-            if !u.is_empty() {
-                return u.clone();
-            }
+        if let Some(u) = map.get("base_url")
+            && !u.is_empty()
+        {
+            return u.clone();
         }
-        if let Some(cfg_id) = map.get("provider") {
-            if cfg_id == id {
-                if let Some(u) = map.get("base_url") {
-                    return u.clone();
-                }
-            }
+        if let Some(cfg_id) = map.get("provider")
+            && cfg_id == id
+            && let Some(u) = map.get("base_url")
+        {
+            return u.clone();
         }
     }
     resolve_provider(id)
@@ -771,10 +770,10 @@ fn redact_key_present() -> &'static str {
     if env::var_os("ARKS_AGENT_API_KEY").is_some() || env::var_os("OPENAI_API_KEY").is_some() {
         "***"
     } else if let Ok(map) = load_config_map() {
-        if let Some(var) = map.get("api_key_env") {
-            if env::var_os(var).is_some() {
-                return "***";
-            }
+        if let Some(var) = map.get("api_key_env")
+            && env::var_os(var).is_some()
+        {
+            return "***";
         }
         "none"
     } else {
@@ -998,24 +997,22 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 fn resolve_api_key() -> Option<String> {
-    if let Ok(k) = env::var("ARKS_AGENT_API_KEY") {
-        if !k.is_empty() {
-            return Some(k);
-        }
+    if let Ok(k) = env::var("ARKS_AGENT_API_KEY")
+        && !k.is_empty()
+    {
+        return Some(k);
     }
-    if let Ok(k) = env::var("OPENAI_API_KEY") {
-        if !k.is_empty() {
-            return Some(k);
-        }
+    if let Ok(k) = env::var("OPENAI_API_KEY")
+        && !k.is_empty()
+    {
+        return Some(k);
     }
-    if let Ok(map) = load_config_map() {
-        if let Some(var) = map.get("api_key_env") {
-            if let Ok(k) = env::var(var) {
-                if !k.is_empty() {
-                    return Some(k);
-                }
-            }
-        }
+    if let Ok(map) = load_config_map()
+        && let Some(var) = map.get("api_key_env")
+        && let Ok(k) = env::var(var)
+        && !k.is_empty()
+    {
+        return Some(k);
     }
     None
 }
@@ -1525,10 +1522,10 @@ fn read_http_request_limited(
                 if line.is_empty() {
                     break;
                 }
-                if let Some((k, v)) = line.split_once(':') {
-                    if k.trim().eq_ignore_ascii_case("content-length") {
-                        content_length = v.trim().parse().unwrap_or(0);
-                    }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().unwrap_or(0);
                 }
             }
             if content_length > max_body {
@@ -1809,10 +1806,10 @@ fn extract_chat_user_content(raw: &str) -> Option<String> {
     while let Some(i) = search.find("\"content\"") {
         let after = &search[i + "\"content\"".len()..];
         let after = after.trim_start().trim_start_matches(':').trim_start();
-        if after.starts_with('"') {
-            if let Some(v) = extract_json_string_field(&format!("\"content\":{after}"), "content") {
-                last = Some(v);
-            }
+        if after.starts_with('"')
+            && let Some(v) = extract_json_string_field(&format!("\"content\":{after}"), "content")
+        {
+            last = Some(v);
         }
         search = &search[i + 1..];
     }

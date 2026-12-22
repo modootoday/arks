@@ -153,10 +153,10 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
                 Group::Committer => keys.push(ident(&c.committer)),
                 Group::Trailer(t) => {
                     for line in c.message.lines() {
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.trim().eq_ignore_ascii_case(t) {
-                                keys.push(v.trim().to_string());
-                            }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case(t)
+                        {
+                            keys.push(v.trim().to_string());
                         }
                     }
                 }

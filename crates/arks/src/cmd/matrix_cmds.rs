@@ -381,12 +381,11 @@ fn config_val(cfg: &str, key: &str) -> Option<String> {
             };
             continue;
         }
-        if in_sec {
-            if let Some((k, v)) = line.split_once('=') {
-                if k.trim().eq_ignore_ascii_case(keyname) {
-                    return Some(v.trim().trim_matches('"').to_string());
-                }
-            }
+        if in_sec
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case(keyname)
+        {
+            return Some(v.trim().trim_matches('"').to_string());
         }
     }
     None
@@ -1388,10 +1387,11 @@ pub fn cmd_unpack_objects(args: &[String]) -> CliResult<()> {
     }
     let mut buf = Vec::new();
     io::stdin().read_to_end(&mut buf)?;
-    if let Some(m) = max {
-        if m > 0 && buf.len() as u64 > m {
-            return Err(CliError::fatal("pack exceeds maximum allowed size"));
-        }
+    if let Some(m) = max
+        && m > 0
+        && buf.len() as u64 > m
+    {
+        return Err(CliError::fatal("pack exceeds maximum allowed size"));
     }
     let mut repo = open_repo()?;
     let format = repo.object_format();

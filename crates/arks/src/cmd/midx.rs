@@ -615,10 +615,10 @@ fn repack(repo: &Repository, dir: &Path, batch: u64) -> CliResult<()> {
     // A new pack of the chosen objects, written in-process.
     let mut wants = Vec::new();
     for line in list.lines() {
-        if let Ok(oid) = Oid::from_hex(line) {
-            if let Ok(obj) = repo.get_object(&oid) {
-                wants.push((oid, obj));
-            }
+        if let Ok(oid) = Oid::from_hex(line)
+            && let Ok(obj) = repo.get_object(&oid)
+        {
+            wants.push((oid, obj));
         }
     }
     let format = repo.object_format();

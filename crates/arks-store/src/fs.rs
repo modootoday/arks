@@ -659,10 +659,10 @@ impl FilesystemGitStore {
                 let name = ent.file_name();
                 if let Some(s) = name.to_str() {
                     let b = s.as_bytes();
-                    if b.len() == 2 {
-                        if let (Some(hi), Some(lo)) = (hex_nibble(b[0]), hex_nibble(b[1])) {
-                            mask[((hi << 4) | lo) as usize] = true;
-                        }
+                    if b.len() == 2
+                        && let (Some(hi), Some(lo)) = (hex_nibble(b[0]), hex_nibble(b[1]))
+                    {
+                        mask[((hi << 4) | lo) as usize] = true;
                     }
                 }
             }
@@ -695,10 +695,10 @@ impl FilesystemGitStore {
                 continue;
             }
             full[2..total_len].copy_from_slice(rest_bytes);
-            if let Ok(hex) = std::str::from_utf8(&full[..total_len]) {
-                if let Ok(oid) = Oid::from_hex(hex) {
-                    out.push(oid);
-                }
+            if let Ok(hex) = std::str::from_utf8(&full[..total_len])
+                && let Ok(oid) = Oid::from_hex(hex)
+            {
+                out.push(oid);
             }
         }
         out
@@ -730,13 +730,12 @@ impl FilesystemGitStore {
             }
             let pack_path = entry.path();
             let idx_path = pack_path.with_extension("idx");
-            if idx_path.is_file() {
-                if let Ok(reader) = PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha1)
+            if idx_path.is_file()
+                && let Ok(reader) = PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha1)
                     .or_else(|_| PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha256))
-                {
-                    readers.push(Arc::new(reader));
-                    continue;
-                }
+            {
+                readers.push(Arc::new(reader));
+                continue;
             }
             // Fallback for orphan `.pack` files lacking a valid `.idx` v2 sibling.
             let bytes = fs::read(&pack_path).map_err(|e| StoreError::Io(e.to_string()))?;

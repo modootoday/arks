@@ -441,10 +441,10 @@ mod tests {
             while off < resp.len() {
                 let (pkt, n) = decode_packet(&resp[off..]).unwrap();
                 off += n;
-                if let Packet::Data(p) = pkt {
-                    if p.first() == Some(&1) {
-                        pack.extend_from_slice(&p[1..]);
-                    }
+                if let Packet::Data(p) = pkt
+                    && p.first() == Some(&1)
+                {
+                    pack.extend_from_slice(&p[1..]);
                 }
             }
             pack

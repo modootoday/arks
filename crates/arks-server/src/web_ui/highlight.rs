@@ -80,11 +80,11 @@ fn walk_tree_langs(
         }
         if entry.mode == TreeMode::Tree {
             walk_tree_langs(repo, entry.oid, totals, seen, max_files, depth + 1);
-        } else if let Some(lang) = detect_language(&entry.name) {
-            if let Some(blob) = load_blob(repo, &entry.oid) {
-                *totals.entry(lang).or_insert(0) += blob.len();
-                *seen += 1;
-            }
+        } else if let Some(lang) = detect_language(&entry.name)
+            && let Some(blob) = load_blob(repo, &entry.oid)
+        {
+            *totals.entry(lang).or_insert(0) += blob.len();
+            *seen += 1;
         }
     }
 }

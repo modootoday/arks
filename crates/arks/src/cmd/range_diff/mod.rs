@@ -406,10 +406,10 @@ fn correspond(a: &mut [Item], b: &mut [Item], creation_factor: i64) {
     }
     let mut exact: Vec<(usize, usize)> = Vec::new();
     for (j, it) in b.iter().enumerate() {
-        if let Some(list) = by_diff.get_mut(it.patch.diff()) {
-            if !list.is_empty() {
-                exact.push((list.remove(0), j));
-            }
+        if let Some(list) = by_diff.get_mut(it.patch.diff())
+            && !list.is_empty()
+        {
+            exact.push((list.remove(0), j));
         }
     }
     for (i, j) in exact {

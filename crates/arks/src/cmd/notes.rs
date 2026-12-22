@@ -343,10 +343,10 @@ fn add_like(notes_ref: &str, sub: &str, p: &Parsed) -> CliResult<()> {
     let join = |parts: &[String]| -> String {
         let mut out = String::new();
         for (i, part) in parts.iter().enumerate() {
-            if i > 0 {
-                if let Some(s) = &sep {
-                    out.push_str(s);
-                }
+            if i > 0
+                && let Some(s) = &sep
+            {
+                out.push_str(s);
             }
             out.push_str(part);
             if !out.ends_with('\n') {
@@ -391,21 +391,21 @@ fn add_like(notes_ref: &str, sub: &str, p: &Parsed) -> CliResult<()> {
     if !strip && given.parts.len() == 1 && !given.edit {
         note = given.parts[0].0.clone();
     }
-    if sub == "append" {
-        if let Some(old) = &existing {
-            if !note.is_empty() {
-                let mut combined = old.clone();
-                if !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                if let Some(s) = &sep {
-                    combined.push_str(s);
-                }
-                combined.push_str(&note);
-                note = combined;
-            } else {
-                note = old.clone();
+    if sub == "append"
+        && let Some(old) = &existing
+    {
+        if !note.is_empty() {
+            let mut combined = old.clone();
+            if !combined.ends_with('\n') {
+                combined.push('\n');
             }
+            if let Some(s) = &sep {
+                combined.push_str(s);
+            }
+            combined.push_str(&note);
+            note = combined;
+        } else {
+            note = old.clone();
         }
     }
     let allow_empty = p.on("allow-empty");
@@ -641,18 +641,18 @@ fn merge(notes_ref: &str, p: &Parsed) -> CliResult<()> {
             "notes merge --commit of a conflicted notes merge is not implemented".into(),
         ));
     }
-    if let Some(s) = p.value("strategy") {
-        if !matches!(
+    if let Some(s) = p.value("strategy")
+        && !matches!(
             s.as_str(),
             "manual" | "ours" | "theirs" | "union" | "cat_sort_uniq"
-        ) {
-            return Err(CliError::Exit(
-                129,
-                format!(
-                    "error: unknown -s/--strategy: {s}\nusage: git notes merge [<options>] <notes-ref>\n   or: git notes merge --commit [<options>]\n   or: git notes merge --abort [<options>]"
-                ),
-            ));
-        }
+        )
+    {
+        return Err(CliError::Exit(
+            129,
+            format!(
+                "error: unknown -s/--strategy: {s}\nusage: git notes merge [<options>] <notes-ref>\n   or: git notes merge --commit [<options>]\n   or: git notes merge --abort [<options>]"
+            ),
+        ));
     }
     let pos = p.args();
     let [other] = pos.as_slice() else {

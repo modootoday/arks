@@ -271,10 +271,10 @@ fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
         let end = rest.find(']')?;
         return rest[..end].parse::<IpAddr>().ok();
     }
-    if let Some((host, _port)) = s.rsplit_once(':') {
-        if let Ok(v4) = host.parse::<Ipv4Addr>() {
-            return Some(IpAddr::V4(v4));
-        }
+    if let Some((host, _port)) = s.rsplit_once(':')
+        && let Ok(v4) = host.parse::<Ipv4Addr>()
+    {
+        return Some(IpAddr::V4(v4));
     }
     None
 }

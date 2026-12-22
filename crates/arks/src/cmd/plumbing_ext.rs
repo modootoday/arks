@@ -481,12 +481,13 @@ pub(crate) fn credential_store(
         let mut out = Vec::new();
         let mut i = 0;
         while i < b.len() {
-            if b[i] == b'%' && i + 2 < b.len() {
-                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    out.push(v);
-                    i += 3;
-                    continue;
-                }
+            if b[i] == b'%'
+                && i + 2 < b.len()
+                && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            {
+                out.push(v);
+                i += 3;
+                continue;
             }
             out.push(b[i]);
             i += 1;
@@ -564,10 +565,10 @@ pub(crate) fn credential_store(
             if !out.is_empty() {
                 out.push('\n');
             }
-            if let Some(parent) = target.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
+            if let Some(parent) = target.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&target, out)?;
             #[cfg(unix)]
@@ -650,12 +651,11 @@ pub(crate) fn reachable_with_name_hashes(
                         if let Ok(s) = std::str::from_utf8(rest) {
                             tree_oid = Oid::from_hex(s).ok();
                         }
-                    } else if let Some(rest) = line.strip_prefix(b"parent ") {
-                        if let Ok(s) = std::str::from_utf8(rest) {
-                            if let Ok(p) = Oid::from_hex(s) {
-                                parents.push(p);
-                            }
-                        }
+                    } else if let Some(rest) = line.strip_prefix(b"parent ")
+                        && let Ok(s) = std::str::from_utf8(rest)
+                        && let Ok(p) = Oid::from_hex(s)
+                    {
+                        parents.push(p);
                     }
                 }
                 // Push parents first, tree last -> pop tree immediately after its commit,
@@ -665,10 +665,10 @@ pub(crate) fn reachable_with_name_hashes(
                         stack.push((p, 0, false));
                     }
                 }
-                if let Some(t) = tree_oid {
-                    if !seen.contains(&t) {
-                        stack.push((t, 0, false));
-                    }
+                if let Some(t) = tree_oid
+                    && !seen.contains(&t)
+                {
+                    stack.push((t, 0, false));
                 }
             }
             ObjectKind::Tree => {
@@ -699,10 +699,10 @@ pub(crate) fn reachable_with_name_hashes(
                 }
             }
             ObjectKind::Tag => {
-                if let Some(t) = crate::cmd::shared::tag_target(&obj.payload) {
-                    if !seen.contains(&t) {
-                        stack.push((t, 0, false));
-                    }
+                if let Some(t) = crate::cmd::shared::tag_target(&obj.payload)
+                    && !seen.contains(&t)
+                {
+                    stack.push((t, 0, false));
                 }
             }
             ObjectKind::Blob => {}
@@ -947,18 +947,16 @@ impl Mailmap {
         if let Some(b) = cfg
             .get("mailmap.blob")
             .filter(|_| crate::util::work_tree(repo).is_ok())
-        {
-            if let Some(t) = crate::cmd::shared::resolve_rev(repo, &b)
+            && let Some(t) = crate::cmd::shared::resolve_rev(repo, &b)
                 .ok()
                 .and_then(|o| repo.get_object(&o).ok())
-            {
-                texts.push(String::from_utf8_lossy(&t.payload).into_owned());
-            }
+        {
+            texts.push(String::from_utf8_lossy(&t.payload).into_owned());
         }
-        if let Some(f) = cfg.get("mailmap.file") {
-            if let Ok(t) = std::fs::read_to_string(expand_home(&f)) {
-                texts.push(t);
-            }
+        if let Some(f) = cfg.get("mailmap.file")
+            && let Ok(t) = std::fs::read_to_string(expand_home(&f))
+        {
+            texts.push(t);
         }
         let mut rules = Vec::new();
         for text in texts {
@@ -1886,12 +1884,13 @@ fn diff_hunks(a: &[&[u8]], b: &[&[u8]]) -> Vec<(usize, usize, usize, usize)> {
         }
         out[k] = (a0, a1, b0, b1);
         // Join with the next hunk when they now touch.
-        if let Some(nh) = out.get(k + 1).copied() {
-            if nh.0 == a1 && nh.2 == b1 {
-                out[k] = (a0, nh.1, b0, nh.3);
-                out.remove(k + 1);
-                continue;
-            }
+        if let Some(nh) = out.get(k + 1).copied()
+            && nh.0 == a1
+            && nh.2 == b1
+        {
+            out[k] = (a0, nh.1, b0, nh.3);
+            out.remove(k + 1);
+            continue;
         }
         k += 1;
     }

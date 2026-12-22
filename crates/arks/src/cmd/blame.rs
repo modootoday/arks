@@ -290,10 +290,10 @@ impl<'a> Engine<'a> {
         if self.uninteresting.contains(&c) {
             return Ok(true);
         }
-        if let Some(s) = self.since {
-            if self.date(c)? < s {
-                return Ok(true);
-            }
+        if let Some(s) = self.since
+            && self.date(c)? < s
+        {
+            return Ok(true);
         }
         Ok(self.commit_lite(c)?.parents.is_empty() && !self.show_root)
     }
@@ -510,10 +510,10 @@ impl<'a> Engine<'a> {
                     self.origins[target].lines[e.s_lno..e.s_lno + e.num].to_vec();
                 let mut best: Option<(usize, usize, usize, usize, usize)> = None;
                 for &c in cands {
-                    if let Some((off, a0, n, score)) = self.best_block(&text, c) {
-                        if best.is_none_or(|b| score > b.3) {
-                            best = Some((off, a0, n, score, c));
-                        }
+                    if let Some((off, a0, n, score)) = self.best_block(&text, c)
+                        && best.is_none_or(|b| score > b.3)
+                    {
+                        best = Some((off, a0, n, score, c));
                     }
                 }
                 match best {
@@ -710,15 +710,14 @@ fn merge_adjacent(mut v: Vec<Entry>) -> Vec<Entry> {
     v.sort_by_key(|e| e.lno);
     let mut out: Vec<Entry> = Vec::new();
     for e in v {
-        if let Some(l) = out.last_mut() {
-            if l.origin == e.origin
-                && l.ignored == e.ignored
-                && l.lno + l.num == e.lno
-                && l.s_lno + l.num == e.s_lno
-            {
-                l.num += e.num;
-                continue;
-            }
+        if let Some(l) = out.last_mut()
+            && l.origin == e.origin
+            && l.ignored == e.ignored
+            && l.lno + l.num == e.lno
+            && l.s_lno + l.num == e.s_lno
+        {
+            l.num += e.num;
+            continue;
         }
         out.push(e);
     }
@@ -1346,15 +1345,14 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
     guilty.sort_by_key(|e| e.lno);
     let mut ents: Vec<Entry> = Vec::new();
     for e in guilty {
-        if let Some(l) = ents.last_mut() {
-            if l.origin == e.origin
-                && l.ignored == e.ignored
-                && l.lno + l.num == e.lno
-                && l.s_lno + l.num == e.s_lno
-            {
-                l.num += e.num;
-                continue;
-            }
+        if let Some(l) = ents.last_mut()
+            && l.origin == e.origin
+            && l.ignored == e.ignored
+            && l.lno + l.num == e.lno
+            && l.s_lno + l.num == e.s_lno
+        {
+            l.num += e.num;
+            continue;
         }
         ents.push(e);
     }
@@ -1460,10 +1458,10 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
     let mut alive: HashSet<usize> = ents.iter().map(|e| e.origin).collect();
     let mut stack: Vec<usize> = alive.iter().copied().collect();
     while let Some(x) = stack.pop() {
-        if let Some(pv) = eng.origins[x].previous {
-            if alive.insert(pv) {
-                stack.push(pv);
-            }
+        if let Some(pv) = eng.origins[x].previous
+            && alive.insert(pv)
+        {
+            stack.push(pv);
         }
     }
     let mut refcnts: HashMap<usize, usize> = HashMap::new();

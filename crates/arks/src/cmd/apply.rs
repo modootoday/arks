@@ -448,11 +448,11 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                             .map(|(_, m)| m)
                     })
                     .unwrap_or(0o100644);
-                if let (Some(op), Some(np)) = (&p.old_path, &p.new_path) {
-                    if op != np {
-                        staged.insert(op.clone(), None);
-                        results.push((op.clone(), None, mode));
-                    }
+                if let (Some(op), Some(np)) = (&p.old_path, &p.new_path)
+                    && op != np
+                {
+                    staged.insert(op.clone(), None);
+                    results.push((op.clone(), None, mode));
                 }
                 match &p.new_path {
                     Some(np) => {

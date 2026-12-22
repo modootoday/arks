@@ -104,21 +104,21 @@ impl LfsStore {
             let digest = hasher.finalize();
             let oid = hex_lower(&digest);
 
-            if let Some(exp) = expected_oid {
-                if oid != exp {
-                    return Err(LfsError::HashMismatch {
-                        expected: exp.to_string(),
-                        actual: oid,
-                    });
-                }
+            if let Some(exp) = expected_oid
+                && oid != exp
+            {
+                return Err(LfsError::HashMismatch {
+                    expected: exp.to_string(),
+                    actual: oid,
+                });
             }
-            if let Some(exp_sz) = expected_size {
-                if total != exp_sz {
-                    return Err(LfsError::SizeMismatch {
-                        expected: exp_sz,
-                        actual: total,
-                    });
-                }
+            if let Some(exp_sz) = expected_size
+                && total != exp_sz
+            {
+                return Err(LfsError::SizeMismatch {
+                    expected: exp_sz,
+                    actual: total,
+                });
             }
 
             let dst = self.object_path(&oid)?;
@@ -174,13 +174,13 @@ impl LfsStore {
                 actual,
             });
         }
-        if let Some(exp_sz) = expected_size {
-            if total != exp_sz {
-                return Err(LfsError::SizeMismatch {
-                    expected: exp_sz,
-                    actual: total,
-                });
-            }
+        if let Some(exp_sz) = expected_size
+            && total != exp_sz
+        {
+            return Err(LfsError::SizeMismatch {
+                expected: exp_sz,
+                actual: total,
+            });
         }
         for c in chunks {
             writer.write_all(&c)?;

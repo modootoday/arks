@@ -147,10 +147,11 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
     {
         return gpg_route(st, req, &seg);
     }
-    if let Some(seg) = segments(req.path, "/repos/") {
-        if seg.len() >= 3 && seg[2] == "keys" {
-            return deploy_route(st, req, seg[0], seg[1], &seg[3..]);
-        }
+    if let Some(seg) = segments(req.path, "/repos/")
+        && seg.len() >= 3
+        && seg[2] == "keys"
+    {
+        return deploy_route(st, req, seg[0], seg[1], &seg[3..]);
     }
     Ok(None)
 }

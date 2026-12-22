@@ -133,13 +133,12 @@ fn resolve_git_credential(
                     if host.is_none() && !hp.is_empty() {
                         host = Some(hp.to_string());
                     }
-                    if username.is_none() {
-                        if let Some(u) = ui
+                    if username.is_none()
+                        && let Some(u) = ui
                             .map(|s| s.split(':').next().unwrap_or(""))
                             .filter(|s| !s.is_empty())
-                        {
-                            username = Some(u.to_string());
-                        }
+                    {
+                        username = Some(u.to_string());
                     }
                 }
             }
@@ -147,10 +146,10 @@ fn resolve_git_credential(
         }
     }
 
-    if let Some(p) = protocol.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        if !(p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https")) {
-            return None;
-        }
+    if let Some(p) = protocol.as_deref().map(str::trim).filter(|p| !p.is_empty())
+        && !(p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"))
+    {
+        return None;
     }
     let host_raw = host.as_deref()?.trim();
     if host_raw.is_empty() {
@@ -250,12 +249,12 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
             if a.has(&["-w", "--web"]) && a.has(&["--with-token"]) {
                 return usage("cannot combine --web and --with-token");
             }
-            if let Some(p) = a.get(&["-p", "--git-protocol"]) {
-                if !matches!(p, "ssh" | "https") {
-                    return usage(format!(
-                        "invalid argument {p:?} for \"-p, --git-protocol\" flag: valid values are {{ssh|https}}"
-                    ));
-                }
+            if let Some(p) = a.get(&["-p", "--git-protocol"])
+                && !matches!(p, "ssh" | "https")
+            {
+                return usage(format!(
+                    "invalid argument {p:?} for \"-p, --git-protocol\" flag: valid values are {{ssh|https}}"
+                ));
             }
             let host = a
                 .get(&["-h", "--hostname"])
@@ -485,22 +484,22 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                 &["-a", "--active", "-t", "--show-token"],
             )?;
             let mut h = load_hosts();
-            if h.hosts.is_empty() {
-                if let Some(t) = &ctx.token {
-                    h.hosts.insert(
-                        cur_host.clone(),
-                        Host {
-                            active: String::new(),
-                            accounts: BTreeMap::from([(
-                                String::new(),
-                                Account {
-                                    token: t.clone(),
-                                    git_protocol: "https".into(),
-                                },
-                            )]),
-                        },
-                    );
-                }
+            if h.hosts.is_empty()
+                && let Some(t) = &ctx.token
+            {
+                h.hosts.insert(
+                    cur_host.clone(),
+                    Host {
+                        active: String::new(),
+                        accounts: BTreeMap::from([(
+                            String::new(),
+                            Account {
+                                token: t.clone(),
+                                git_protocol: "https".into(),
+                            },
+                        )]),
+                    },
+                );
             }
             let only = a
                 .get(&["-h", "--hostname"])
@@ -643,10 +642,10 @@ pub(crate) fn auth(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                             if isolated {
                                 return None;
                             }
-                            if norm_host == cur_host {
-                                if let Some(t) = non_empty_env_trimmed("ARKS_HUB_TOKEN") {
-                                    return Some(t);
-                                }
+                            if norm_host == cur_host
+                                && let Some(t) = non_empty_env_trimmed("ARKS_HUB_TOKEN")
+                            {
+                                return Some(t);
                             }
                             if norm_host == "github.com" {
                                 return non_empty_env_trimmed("GH_TOKEN")
@@ -1036,13 +1035,13 @@ pub(crate) fn api(ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
     {
         return usage("the `--slurp` option is not supported with `--jq` or `--template`");
     }
-    if let Some(h) = a.get(&["--hostname"]) {
-        if host_of(&ctx.base) != h {
-            return Err(Fail::Api(format!(
-                "this arks client talks to {} (ARKS_HUB_API); --hostname {h} is not configured",
-                host_of(&ctx.base)
-            )));
-        }
+    if let Some(h) = a.get(&["--hostname"])
+        && host_of(&ctx.base) != h
+    {
+        return Err(Fail::Api(format!(
+            "this arks client talks to {} (ARKS_HUB_API); --hostname {h} is not configured",
+            host_of(&ctx.base)
+        )));
     }
     if let Some(c) = a.get(&["--cache"]) {
         if !c.ends_with(['s', 'm', 'h']) || c[..c.len() - 1].parse::<u64>().is_err() {
@@ -1297,13 +1296,13 @@ pub(crate) fn config(_ctx: &Ctx, args: &[String], out: &mut dyn Write) -> Res {
                 ("accessible_prompter", &["enabled", "disabled"]),
                 ("spinner", &["enabled", "disabled"]),
             ];
-            if let Some((_, vals)) = allowed.iter().find(|(k, _)| k == key) {
-                if !vals.contains(value) {
-                    return usage(format!(
-                        "failed to set {key:?} to {value:?}: valid values are {}",
-                        vals.join(", ")
-                    ));
-                }
+            if let Some((_, vals)) = allowed.iter().find(|(k, _)| k == key)
+                && !vals.contains(value)
+            {
+                return usage(format!(
+                    "failed to set {key:?} to {value:?}: valid values are {}",
+                    vals.join(", ")
+                ));
             }
             if matches!(*key, "api" | "token_file" | "client_state") {
                 return usage(format!(

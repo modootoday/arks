@@ -171,11 +171,11 @@ pub fn auto_cc(p: &Parsed, sup: &Suppress, sender: &str, sob_cc: bool) -> Vec<(S
             format!("({src}) Adding cc: {addr} from line '{line}'"),
         ));
     };
-    if let Some(from) = p.get("From") {
-        if !sup.author {
-            for a in split_addrs(from) {
-                add(&a, "mbox", &format!("From: {from}"), &mut out);
-            }
+    if let Some(from) = p.get("From")
+        && !sup.author
+    {
+        for a in split_addrs(from) {
+            add(&a, "mbox", &format!("From: {from}"), &mut out);
         }
     }
     if !sup.cc {

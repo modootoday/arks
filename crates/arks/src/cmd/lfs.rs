@@ -75,16 +75,16 @@ fn resolve_lfs_endpoint(
     repo: &arks_repo::Repository,
     remote_arg: Option<&str>,
 ) -> CliResult<String> {
-    if let Ok(explicit) = std::env::var("ARKS_LFS_ENDPOINT") {
-        if !explicit.trim().is_empty() {
-            return Ok(explicit);
-        }
+    if let Ok(explicit) = std::env::var("ARKS_LFS_ENDPOINT")
+        && !explicit.trim().is_empty()
+    {
+        return Ok(explicit);
     }
     let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
-    if let Some(u) = cfg.get("lfs.url") {
-        if !u.trim().is_empty() {
-            return Ok(u);
-        }
+    if let Some(u) = cfg.get("lfs.url")
+        && !u.trim().is_empty()
+    {
+        return Ok(u);
     }
     let remote_name = remote_arg.unwrap_or("origin");
     if remote_name.starts_with("http://") || remote_name.starts_with("https://") {
@@ -100,17 +100,17 @@ fn resolve_lfs_endpoint(
 }
 
 fn resolve_lfs_auth() -> Option<String> {
-    if let Ok(tok) = std::env::var("ARKS_LFS_TOKEN") {
-        if !tok.trim().is_empty() {
-            return Some(format!("Bearer {}", tok.trim()));
-        }
+    if let Ok(tok) = std::env::var("ARKS_LFS_TOKEN")
+        && !tok.trim().is_empty()
+    {
+        return Some(format!("Bearer {}", tok.trim()));
     }
-    if let Ok(basic) = std::env::var("ARKS_LFS_BASIC_AUTH") {
-        if !basic.trim().is_empty() {
-            use base64::Engine as _;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(basic.as_bytes());
-            return Some(format!("Basic {encoded}"));
-        }
+    if let Ok(basic) = std::env::var("ARKS_LFS_BASIC_AUTH")
+        && !basic.trim().is_empty()
+    {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(basic.as_bytes());
+        return Some(format!("Basic {encoded}"));
     }
     None
 }
@@ -166,10 +166,10 @@ fn cmd_lfs_track(args: &[String]) -> CliResult<()> {
     if args.is_empty() {
         println!("Listing tracked patterns");
         for line in existing.lines() {
-            if line.contains("filter=lfs") {
-                if let Some(pat) = line.split_whitespace().next() {
-                    println!("    {pat} (.gitattributes)");
-                }
+            if line.contains("filter=lfs")
+                && let Some(pat) = line.split_whitespace().next()
+            {
+                println!("    {pat} (.gitattributes)");
             }
         }
         return Ok(());
@@ -307,10 +307,10 @@ fn scan_repo_pointers(
     };
     let mut out = BTreeMap::new();
     for (path, oid) in blobs {
-        if let Ok(obj) = repo.get_object(&oid) {
-            if let Some(ptr) = LfsPointer::parse(&obj.payload) {
-                out.insert(path, ptr);
-            }
+        if let Ok(obj) = repo.get_object(&oid)
+            && let Some(ptr) = LfsPointer::parse(&obj.payload)
+        {
+            out.insert(path, ptr);
         }
     }
     Ok(out)
@@ -391,14 +391,15 @@ fn cmd_lfs_pull(args: &[String]) -> CliResult<()> {
     let mut smudged_count = 0usize;
     for (rel, ptr) in pointers {
         let abs = work.join(&rel);
-        if let Ok(existing) = fs::read(&abs) {
-            if LfsPointer::parse(&existing).is_some() && store.exists(&ptr.oid) {
-                let data = store
-                    .read_verified(&ptr.oid, Some(ptr.size))
-                    .map_err(|e| CliError::Msg(e.to_string()))?;
-                fs::write(&abs, data)?;
-                smudged_count += 1;
-            }
+        if let Ok(existing) = fs::read(&abs)
+            && LfsPointer::parse(&existing).is_some()
+            && store.exists(&ptr.oid)
+        {
+            let data = store
+                .read_verified(&ptr.oid, Some(ptr.size))
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            fs::write(&abs, data)?;
+            smudged_count += 1;
         }
     }
     println!("Smudged {smudged_count} worktree file(s)");
