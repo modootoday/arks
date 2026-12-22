@@ -1,4 +1,13 @@
-use super::*;
+//! Operational `arks serve` subcommands (`backup`, `restore`, `ssh-smoke`).
+
+use super::config::load_serve_config_map;
+use crate::error::{CliError, CliResult};
+use arks_server::{ServeSshOptions, spawn_loopback_ssh};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 pub(super) fn cmd_serve_backup(args: &[String]) -> CliResult<()> {
     let mut out_dir: Option<PathBuf> = None;

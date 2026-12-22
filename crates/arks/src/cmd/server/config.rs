@@ -1,4 +1,12 @@
-use super::*;
+//! Self-host server configuration (`arks serve config`), live rebind slots, and signal handlers.
+
+use crate::error::{CliError, CliResult};
+use arks_server::ListenRebindSlot;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// `arks serve config` — self-host server config (Partial; not Claimed; ≠ `arks config`).
 pub fn cmd_serve_config(args: &[String]) -> CliResult<()> {
