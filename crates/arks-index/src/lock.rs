@@ -22,6 +22,17 @@ pub fn index_lock_path(index_path: &Path) -> PathBuf {
 /// (same rationale as `arks-refs` lockfile writes; G19 / M17 Pf3-2).
 /// Cite: <https://git-scm.com/docs/git-config#Documentation/git-config.txt-corefsync>
 pub fn write_index_locked(index_path: &Path, payload: &[u8]) -> Result<(), IndexError> {
+    update_index_locked(index_path, || Ok(Some(payload.to_vec()))).map(|_| ())
+}
+
+/// Take `index.lock`, let `make` give the bytes of the new index, and rename
+/// the lock over `index_path`. What `make` reads of the present index cannot
+/// change meanwhile. With `None` the index stays and the lock goes; it goes
+/// after a failure as well. Returns whether the index was written.
+pub fn update_index_locked(
+    index_path: &Path,
+    make: impl FnOnce() -> Result<Option<Vec<u8>>, IndexError>,
+) -> Result<bool, IndexError> {
     if let Some(parent) = index_path.parent() {
         fs::create_dir_all(parent).map_err(|e| IndexError::Io(e.to_string()))?;
     }
@@ -42,8 +53,22 @@ pub fn write_index_locked(index_path: &Path, payload: &[u8]) -> Result<(), Index
                 IndexError::Io(e.to_string())
             }
         })?;
-    f.write_all(payload)
-        .map_err(|e| IndexError::Io(e.to_string()))?;
+    let written = make().and_then(|payload| match payload {
+        Some(bytes) => f
+            .write_all(&bytes)
+            .map(|()| true)
+            .map_err(|e| IndexError::Io(e.to_string())),
+        None => Ok(false),
+    });
     drop(f);
-    fs::rename(&lock, index_path).map_err(|e| IndexError::Io(e.to_string()))
+    let res = match written {
+        Ok(true) => fs::rename(&lock, index_path)
+            .map(|()| true)
+            .map_err(|e| IndexError::Io(e.to_string())),
+        other => other,
+    };
+    if !matches!(res, Ok(true)) {
+        let _ = fs::remove_file(&lock);
+    }
+    res
 }

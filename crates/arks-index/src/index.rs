@@ -11,7 +11,6 @@ use crate::entry::{
 use crate::error::IndexError;
 use crate::extension::{IndexExtension, read_extensions, write_extensions};
 use crate::header::{parse_header, validate_version, write_header};
-use crate::lock::write_index_locked;
 use arks_oid::OidKind;
 use std::fs;
 use std::path::Path;
@@ -273,19 +272,20 @@ impl Index {
         Ok(buf)
     }
 
+    /// [`Self::write_path_checked`] without a way to compare a file: every
+    /// young entry taken over gets the size 0.
     pub fn write_path(&self, path: &Path, hash_kind: OidKind) -> Result<(), IndexError> {
-        let bytes = self.write(hash_kind)?;
-        write_index_locked(path, &bytes)
+        self.write_path_with_cache_tree(path, hash_kind, None)
     }
 
+    /// As [`Self::write_path`], with a `TREE` extension for these entries.
     pub fn write_path_with_cache_tree(
         &self,
         path: &Path,
         hash_kind: OidKind,
         cache_tree: Option<&CacheTree>,
     ) -> Result<(), IndexError> {
-        let bytes = self.write_with_cache_tree(hash_kind, cache_tree)?;
-        write_index_locked(path, &bytes)
+        self.write_path_checked(path, hash_kind, cache_tree, &|_| false)
     }
 }
 

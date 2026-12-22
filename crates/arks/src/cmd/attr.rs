@@ -235,6 +235,33 @@ fn has_bare_cr(data: &[u8]) -> bool {
     false
 }
 
+/// Whether the content of `rel` can be compared only by running a filter
+/// command, converting its encoding or taking back an expanded `$Id$`
+/// (gitattributes(5), `filter`, `working-tree-encoding` and `ident`).
+pub(crate) fn has_filter(repo: &arks_repo::Repository, work: &Path, rel: &str) -> bool {
+    let attrs = Attributes::load(work, repo.common_dir(), rel).for_path(rel);
+    if matches!(attrs.get("ident"), Some(AttrValue::Set)) {
+        return true;
+    }
+    let value = |name: &str| match attrs.get(name) {
+        Some(AttrValue::Value(v)) if !v.is_empty() => Some(v.as_str()),
+        _ => None,
+    };
+    if value("working-tree-encoding")
+        .is_some_and(|v| !["utf-8", "utf8"].contains(&v.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    value("filter").is_some_and(|name| {
+        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        name == "lfs"
+            || ["clean", "process"].iter().any(|kind| {
+                cfg.get(&format!("filter.{name}.{kind}"))
+                    .is_some_and(|command| !command.trim().is_empty())
+            })
+    })
+}
+
 /// Cached repository EOL config (`core.autocrlf`, `core.eol`) shared across
 /// `add`, `status`, `restore`, and `checkout` without re-reading config per file.
 #[derive(Debug, Clone)]
