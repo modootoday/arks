@@ -142,7 +142,7 @@ impl Found {
     fn add(&mut self, other: Self) {
         self.ignored |= other.ignored;
         self.plain |= other.plain;
-        self.undecided |= other.entries.is_empty();
+        self.undecided |= other.undecided || other.entries.is_empty();
         self.entries.extend(other.entries);
     }
 }
@@ -252,6 +252,9 @@ impl Selection<'_> {
         found
     }
 
+    /// What goes in the directory `path`. An untracked one goes as a whole when nothing in
+    /// it stays; otherwise what goes in it is listed one by one.
+    /// Cite: <https://git-scm.com/docs/git-clean> (`-d`, `-X` and `<pathspec>`).
     fn visit_directory(
         &mut self,
         tracked: &Tracked<'_>,
@@ -259,61 +262,71 @@ impl Selection<'_> {
         rel: &str,
         ignored: bool,
     ) -> Found {
-        if tracked.submodules.contains(rel) {
+        let (selected, leads) = (self.selects(rel, true), self.leads_into(rel));
+        if tracked.submodules.contains(rel) || !(selected || leads) {
             return Found::default();
         }
         if tracked.directories.contains(rel) {
             return self.visit(tracked, &path, rel, ignored);
         }
-        let selected = self.selects(rel, true);
-        let leads = self.leads_into(rel);
-        if !leads && !selected {
-            return Found::default();
-        }
+        // A directory in the place of a tracked file does not go as a whole.
+        let replaces = tracked.paths.contains(rel);
         if holds_repository(&path) {
-            return self.nested_repository(path, ignored, selected, leads);
+            return match replaces {
+                true => Found::default(),
+                false => self.nested_repository(path, ignored, selected, leads),
+            };
         }
         if ignored && !self.only_ignored {
             return Found::kind(true);
         }
-        if !leads && !self.directories && (ignored || !self.only_ignored) {
-            return Found::kind(ignored);
+        if !self.directories && !self.only_ignored {
+            return Found::default();
         }
-        let below = self.visit(tracked, &path, rel, ignored);
-        // Not yet as Git: with `-X`, Git deletes an ignored directory as a whole
-        // even when the pathspec names only something in it.
-        let whole = !leads
-            && if self.only_ignored {
-                ignored || (below.ignored && !below.plain)
-            } else {
-                !below.ignored
-            };
-        // An empty directory is an untracked path itself.
-        let found = Found {
-            ignored: ignored || below.ignored,
-            plain: !ignored && (below.plain || !below.ignored),
-            ..Found::default()
-        };
-        // A directory in the place of a tracked file belongs to that change.
-        if whole && (!self.directories || tracked.paths.contains(rel)) {
+        if ignored && selected && !leads {
+            if replaces {
+                return Found::default();
+            }
+            if !self.directories {
+                return Self::left_out(path);
+            }
+            let kind = self.everything(&path);
+            return Found::kind(true).entry(Entry::new(path, kind));
+        }
+        let mut found = self.visit(tracked, &path, rel, ignored);
+        if !selected || found.undecided || (self.only_ignored && !found.ignored) {
             return found;
         }
-        let Found {
-            mut entries,
-            undecided: kept,
-            ..
-        } = below;
-        // Not a repository, or the directory would not have come this far.
+        if replaces && !leads {
+            return Found::default();
+        }
+        if !self.directories {
+            return Self::left_out(path);
+        }
+        // `visit` passes over a `.git`. This one is no repository, so it goes too.
         let dot_git = path.join(".git");
         if fs::symlink_metadata(&dot_git).is_ok() {
             let kind = self.everything(&dot_git);
-            entries.push(Entry::with_directory(dot_git, kind));
+            found.entries.push(Entry::with_directory(dot_git, kind));
         }
-        found.entry(Entry {
-            path,
-            kind: Kind::Directory { entries, kept },
-            alone: whole,
+        let kind = Kind::Directory {
+            entries: std::mem::take(&mut found.entries),
+            kept: false,
+        };
+        found.entry(match leads {
+            true => Entry::with_directory(path, kind),
+            false => Entry::new(path, kind),
         })
+    }
+
+    /// An ignored directory without `-d`. It stays with all that is in it, and the one
+    /// above it is no less an ignored directory for that.
+    fn left_out(path: PathBuf) -> Found {
+        let kind = Kind::Directory {
+            entries: Vec::new(),
+            kept: true,
+        };
+        Found::kind(true).entry(Entry::with_directory(path, kind))
     }
 
     fn nested_repository(
@@ -428,24 +441,25 @@ fn holds_repository(dir: &Path) -> bool {
     }
 }
 
-/// Whether the directory `path` is a repository: it has a `HEAD`, an object store and
-/// refs, the last two in the common directory when it names one, as that of a linked
-/// work tree does.
+/// Whether `path` is laid out as a repository: a `HEAD` in it, and directories `objects`
+/// and `refs` that can be entered, there or in the common directory. A common directory
+/// that cannot be told counts as a repository, so that nothing in it is deleted.
+/// Cite: <https://git-scm.com/docs/gitrepository-layout>, and
+/// <https://git-scm.com/docs/git> for `GIT_COMMON_DIR` and `GIT_OBJECT_DIRECTORY`.
 fn is_git_dir(path: &Path) -> bool {
     if !is_head(&path.join("HEAD")) {
         return false;
     }
-    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    let common = match set("GIT_COMMON_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => match common_dir(path) {
-            CommonDir::At(dir) => dir,
-            CommonDir::Missing => return false,
-            CommonDir::Unknown => return true,
-        },
+    let named = |variable: &str| std::env::var_os(variable).map(PathBuf::from);
+    let common = match named("GIT_COMMON_DIR").map_or_else(|| common_dir(path), CommonDir::At) {
+        CommonDir::At(directory) => directory,
+        CommonDir::Missing => return false,
+        CommonDir::Unknown => return true,
     };
-    let objects = set("GIT_OBJECT_DIRECTORY").map_or_else(|| common.join("objects"), PathBuf::from);
-    can_enter(&objects) && can_enter(&common.join("refs"))
+    let objects = named("GIT_OBJECT_DIRECTORY").unwrap_or_else(|| common.join("objects"));
+    [objects, common.join("refs")]
+        .iter()
+        .all(|directory| can_enter(directory))
 }
 
 enum CommonDir {
@@ -488,33 +502,41 @@ fn common_dir(git_dir: &Path) -> CommonDir {
     }
 }
 
-/// Whether `path` is the `HEAD` of a repository: the name of a ref or the id of a commit,
-/// or, as in some old repositories, a symbolic link to a ref.
+/// Whether `path` holds what a `HEAD` holds: `ref:` and a name below `refs/`, or the id of
+/// a commit. A symbolic link counts by the name it has, not by what it leads to.
 fn is_head(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.is_symlink() {
-        return fs::read_link(path)
-            .is_ok_and(|target| target.as_os_str().as_encoded_bytes().starts_with(b"refs/"));
+    if let Ok(target) = fs::read_link(path) {
+        return target.as_os_str().as_encoded_bytes().starts_with(b"refs/");
     }
-    #[cfg(unix)]
-    if std::os::unix::fs::FileTypeExt::is_fifo(&meta.file_type()) {
-        // Git waits for a writer and deletes nothing.
+    if is_pipe(path) {
+        // Reading would wait for ever; what cannot be told is kept.
         return true;
     }
     let mut start = Vec::new();
-    let read = fs::File::open(path).and_then(|file| file.take(HEAD_BYTES).read_to_end(&mut start));
-    if read.is_err() {
+    let file = fs::File::open(path);
+    if file
+        .and_then(|f| f.take(HEAD_BYTES).read_to_end(&mut start))
+        .is_err()
+    {
         return false;
     }
-    match start.strip_prefix(b"ref:") {
-        Some(name) => {
-            let blanks = name.iter().take_while(|b| b" \t\r\n".contains(b)).count();
-            name[blanks..].starts_with(b"refs/")
-        }
-        // What follows the id does not matter.
-        None => start.len() >= 40 && start[..40].iter().all(u8::is_ascii_hexdigit),
+    if let Some(name) = start.strip_prefix(b"ref:") {
+        let blanks = name.iter().take_while(|b| b" \t\r\n".contains(b)).count();
+        return name[blanks..].starts_with(b"refs/");
+    }
+    start.iter().take_while(|b| b.is_ascii_hexdigit()).count() >= 40
+}
+
+fn is_pipe(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        fs::metadata(path).is_ok_and(|meta| meta.file_type().is_fifo())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
     }
 }
 
