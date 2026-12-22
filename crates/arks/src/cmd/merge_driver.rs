@@ -15,8 +15,8 @@ use std::process::Stdio;
 
 /// How the content of one path is merged.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Driver {
-    /// Line-level three-way merge (binary content is detected by the caller).
+enum Driver {
+    /// Line-level three-way merge; binary content is treated as `Binary`.
     Text,
     /// Keep our version and report a conflict.
     Binary,
@@ -28,7 +28,7 @@ pub(crate) enum Driver {
 
 /// The driver gitattributes selects for `path`. Without a work tree, or
 /// when the named driver has no `merge.<name>.driver`, the default applies.
-pub(crate) fn driver_for(repo: &Repository, path: &str) -> Driver {
+fn driver_for(repo: &Repository, path: &str) -> Driver {
     let Some(work) = repo.work_tree() else {
         return Driver::Text;
     };
@@ -48,13 +48,87 @@ pub(crate) fn driver_for(repo: &Repository, path: &str) -> Driver {
     }
 }
 
-/// Merge with the `union` driver: both sides of a conflicting hunk are kept.
-pub(crate) fn merge_union(
-    base: &[u8],
+/// The merged content of one path.
+pub(crate) struct MergedContent {
+    /// The result; our version when a binary file conflicts.
+    pub bytes: Vec<u8>,
+    pub conflict: bool,
+    /// The conflict is in a file that is not merged line by line (a NUL byte, or
+    /// `binary` / `-merge` in gitattributes).
+    pub binary: bool,
+    /// Both sides changed the content, so it was merged (git prints `Auto-merging`).
+    pub merged: bool,
+}
+
+/// Merge three versions of the file at `path`, without `base` when both sides added it.
+/// Content that one side left alone is taken from the other. Otherwise the `merge`
+/// attribute picks the driver (gitattributes(5)); a binary file keeps our version and
+/// conflicts.
+pub(crate) fn merge_content(
+    repo: &Repository,
+    path: &str,
+    base: Option<&[u8]>,
     ours: &[u8],
     theirs: &[u8],
     labels: &MergeLabels,
-) -> (Vec<u8>, bool) {
+) -> CliResult<MergedContent> {
+    let unmerged = |bytes: &[u8]| {
+        Ok(MergedContent {
+            bytes: bytes.to_vec(),
+            conflict: false,
+            binary: false,
+            merged: false,
+        })
+    };
+    if ours == theirs || base == Some(theirs) {
+        return unmerged(ours);
+    }
+    if base == Some(ours) {
+        return unmerged(theirs);
+    }
+    let base = base.unwrap_or_default();
+    // git looks for a NUL byte in the first 8000 bytes (buffer_is_binary).
+    let nul = [base, ours, theirs]
+        .iter()
+        .any(|v| v[..v.len().min(8000)].contains(&0));
+    let done = |(bytes, conflict): (Vec<u8>, bool), binary: bool| {
+        Ok(MergedContent {
+            bytes,
+            conflict,
+            binary,
+            merged: true,
+        })
+    };
+    match (driver_for(repo, path), repo.work_tree()) {
+        (Driver::Custom(command), Some(work)) => done(
+            run_custom(work, &command, path, base, ours, theirs, labels)?,
+            false,
+        ),
+        (Driver::Binary, _) => done((ours.to_vec(), true), true),
+        _ if nul => done((ours.to_vec(), true), true),
+        (Driver::Union, _) => done(merge_union(base, ours, theirs, labels), false),
+        _ => done(merge_text(base, ours, theirs, labels), false),
+    }
+}
+
+/// git's warning for a binary file that conflicts, for the commands that print it to
+/// standard error.
+pub(crate) fn warn_binary(path: &str, merged: &MergedContent, labels: &MergeLabels) {
+    if merged.binary {
+        eprintln!(
+            "warning: Cannot merge binary files: {path} ({} vs. {})",
+            labels.ours, labels.theirs
+        );
+    }
+}
+
+/// The mode of a merged file: the side that changed it wins.
+pub(crate) fn merge_mode(base: Option<u32>, ours: u32, theirs: u32) -> u32 {
+    if base == Some(ours) { theirs } else { ours }
+}
+
+/// Merge with the `union` driver: both sides of a conflicting hunk are kept.
+fn merge_union(base: &[u8], ours: &[u8], theirs: &[u8], labels: &MergeLabels) -> (Vec<u8>, bool) {
     let union = MergeLabels {
         ours: labels.ours.clone(),
         base: labels.base.clone(),
@@ -69,7 +143,7 @@ pub(crate) fn merge_union(
 /// the work tree; the driver leaves its result in the file named by `%A`
 /// and exits 0 for a clean merge, non-zero for a conflict. Returns the
 /// result and whether it conflicted.
-pub(crate) fn run_custom(
+fn run_custom(
     work: &Path,
     command: &str,
     path: &str,

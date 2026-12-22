@@ -9,10 +9,16 @@
 //! `refs/stash` reflog, whose messages `stash list` prints.
 //! Primary: <https://git-scm.com/docs/git-stash>.
 //!
-//! Partial: `--include-untracked`, `--keep-index`, pathspec-limited push
-//! and `apply --index` are not claimed; apply refuses when a path it would
-//! touch has local changes instead of merging.
+//! Partial: `--include-untracked`, `--keep-index` and pathspec-limited push
+//! are not claimed. Apply refuses when a path it would touch has changes in
+//! the work tree. Not yet as git: with `--index` it does not refuse when the
+//! index has staged changes in other paths.
 
+mod merge;
+mod staged;
+
+use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
+use self::staged::staged_changes;
 use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -493,12 +499,7 @@ fn checkout_blob(
             } else {
                 let out = eol_cfg.normalize_checkout(work, repo.common_dir(), path, &payload);
                 fs::write(&abs, out.as_ref())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perm = if mode == 0o100755 { 0o755 } else { 0o644 };
-                    fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
-                }
+                crate::cmd::merge_helpers::set_exec(&abs, mode)?;
             }
             let meta = fs::symlink_metadata(&abs)?;
             let mut e = crate::cmd::working_tree::stat_entry(path, oid, &meta);
@@ -879,7 +880,7 @@ fn stash_show(args: &[String]) -> CliResult<()> {
 /// index are staged, and with `--index` every staged change is restored.
 /// Untracked files recorded in a third parent are written back.
 fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool) -> CliResult<()> {
-    let repo = open_repo()?;
+    let mut repo = open_repo()?;
     {
         let mut lock = repo.index_path().into_os_string();
         lock.push(".lock");
@@ -915,6 +916,12 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         .filter(|e| e.stage() == 0)
         .map(|e| (e.path.clone(), (e.oid, e.mode)))
         .collect();
+    // `--index`: what the index will hold, or a refusal before anything changes.
+    let staged = if with_index {
+        staged_changes(&mut repo, &base_map, &i_map, &idx)?
+    } else {
+        Vec::new()
+    };
     let mut paths: Vec<&String> = base_map.keys().chain(w_map.keys()).collect();
     paths.sort();
     paths.dedup();
@@ -926,7 +933,7 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
     let (check_filemode, check_symlinks) = stash_repo_flags(&repo);
     // Paths that changed in HEAD since the stash was made and are clean
     // locally: their content is merged three-way (base = the stash's HEAD).
-    let mut merges: Vec<(String, ContentMerge)> = Vec::new();
+    let mut merges: Vec<(String, PathMerge)> = Vec::new();
     // Refuse instead of merging when a touched path has local changes.
     for p in &changed {
         let local_dirty = idx.get(*p) != head.get(*p)
@@ -965,9 +972,15 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         }
         if head_moved {
             // Git applies a stash as a three-way merge, so a change elsewhere
-            // in the file merges (#1001). Shapes other than three regular
-            // files (a deletion, a symlink) are still refused.
-            match content_merge(&repo, base_map.get(*p), head.get(*p), w_map.get(*p))? {
+            // in the file merges (#1001).
+            match merge_path(
+                &repo,
+                &work,
+                p,
+                base_map.get(*p).copied(),
+                head.get(*p).copied(),
+                w_map.get(*p).copied(),
+            )? {
                 Some(m) => merges.push(((*p).clone(), m)),
                 None => return Err(refuse()),
             }
@@ -999,59 +1012,12 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
             index.entries.push(e);
         }
     }
-    // Merged paths: the result goes to the work tree. A clean merge leaves
-    // the index at HEAD; a conflict records the three stages.
-    let mut conflicted: Vec<&str> = Vec::new();
-    for (p, m) in &merges {
-        crate::cmd::switch_tree::verify_no_symlink_ancestors(&work, p)?;
-        let abs = work.join(p);
-        let out = eol_cfg.normalize_checkout(&work, repo.common_dir(), p, &m.bytes);
-        fs::write(&abs, out.as_ref())?;
-        if !quiet {
-            println!("Auto-merging {p}");
-        }
-        if m.conflict {
-            if !quiet {
-                println!("CONFLICT (content): Merge conflict in {p}");
-            }
-            conflicted.push(p);
-            index.entries.retain(|e| &e.path != p);
-            for (stage, (oid, mode)) in [(1u16, m.base), (2, m.ours), (3, m.theirs)] {
-                index.entries.push(stage_entry(p, oid, mode, stage));
-            }
-        }
-    }
-    if with_index {
-        // `--index`: restore every staged change of the entry too.
-        let mut ipaths: Vec<&String> = base_map.keys().chain(i_map.keys()).collect();
-        ipaths.sort();
-        ipaths.dedup();
-        for p in ipaths {
-            if base_map.get(p) == i_map.get(p) {
-                continue;
-            }
-            index.entries.retain(|e| &e.path != p);
-            let Some((o, mode)) = i_map.get(p).copied() else {
-                continue;
-            };
-            let abs = work.join(p);
-            let meta = fs::symlink_metadata(&abs).or_else(|_| fs::metadata(&work))?;
-            let mut e = crate::cmd::working_tree::stat_entry(p, o, &meta);
-            e.mode = mode;
-            if worktree_differs(
-                &repo,
-                &work,
-                p,
-                Some((o, mode)),
-                &eol_cfg,
-                check_filemode,
-                check_symlinks,
-            )? {
-                e.mtime_sec = 0;
-                e.size = 0;
-            }
-            index.entries.push(e);
-        }
+    let conflicted = write_merged(&repo, &work, &merges, &eol_cfg, quiet, &mut index)?;
+    if with_index && conflicted {
+        // The index holds the unmerged versions; git leaves the staged changes out too.
+        eprintln!("Index was not unstashed.");
+    } else {
+        restore_staged(&repo, &work, &staged, &eol_cfg, &mut index)?;
     }
     sort_entries(&mut index.entries);
     write_index(&repo, &index)?;
@@ -1077,7 +1043,7 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
     if !quiet {
         crate::cmd::status_report::print_long_status(&repo)?;
     }
-    if !conflicted.is_empty() {
+    if conflicted {
         // Git keeps the entry when applying it left conflicts.
         if drop_after {
             eprintln!("The stash entry is kept in case you need it again.");
@@ -1088,71 +1054,6 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         stash_drop(&repo, &sel, quiet)?;
     }
     Ok(())
-}
-
-/// Result of merging one path of a stash onto a HEAD that changed it.
-struct ContentMerge {
-    bytes: Vec<u8>,
-    conflict: bool,
-    base: (Oid, u32),
-    ours: (Oid, u32),
-    theirs: (Oid, u32),
-}
-
-/// Three-way content merge of one path: `base` is the stash's HEAD, `ours`
-/// the current HEAD, `theirs` the stashed work tree. `None` unless all three
-/// are regular files.
-fn content_merge(
-    repo: &Repository,
-    base: Option<&(Oid, u32)>,
-    ours: Option<&(Oid, u32)>,
-    theirs: Option<&(Oid, u32)>,
-) -> CliResult<Option<ContentMerge>> {
-    let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs) else {
-        return Ok(None);
-    };
-    let regular = |mode: u32| mode & 0o170000 == 0o100000;
-    if !(regular(base.1) && regular(ours.1) && regular(theirs.1)) {
-        return Ok(None);
-    }
-    let labels = crate::cmd::merge_engine::MergeLabels {
-        ours: "Updated upstream".into(),
-        theirs: "Stashed changes".into(),
-        ..Default::default()
-    };
-    let (bytes, conflict) = crate::cmd::merge_engine::merge_text(
-        &repo.get_object(&base.0)?.payload,
-        &repo.get_object(&ours.0)?.payload,
-        &repo.get_object(&theirs.0)?.payload,
-        &labels,
-    );
-    Ok(Some(ContentMerge {
-        bytes,
-        conflict,
-        base: *base,
-        ours: *ours,
-        theirs: *theirs,
-    }))
-}
-
-/// An unmerged index entry (`stage` 1 to 3) without stat data.
-fn stage_entry(path: &str, oid: Oid, mode: u32, stage: u16) -> IndexEntry {
-    IndexEntry {
-        ctime_sec: 0,
-        ctime_nsec: 0,
-        mtime_sec: 0,
-        mtime_nsec: 0,
-        dev: 0,
-        ino: 0,
-        mode,
-        uid: 0,
-        gid: 0,
-        size: 0,
-        oid,
-        flags: ((stage & 3) << 12) | (path.len().min(0x0fff) as u16),
-        flags_extended: None,
-        path: path.to_owned(),
-    }
 }
 
 fn worktree_differs(

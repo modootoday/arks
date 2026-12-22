@@ -521,9 +521,17 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                             diff3: false,
                             favor: crate::cmd::merge_engine::Favor::None,
                         };
-                        let (merged, conflicted) =
-                            crate::cmd::merge_engine::merge_text(&base, &current, &theirs, &labels);
                         let np = p.new_path.clone().unwrap_or(op.clone());
+                        let result = crate::cmd::merge_driver::merge_content(
+                            &repo,
+                            &np,
+                            Some(&base),
+                            &current,
+                            &theirs,
+                            &labels,
+                        )?;
+                        crate::cmd::merge_driver::warn_binary(&np, &result, &labels);
+                        let (merged, conflicted) = (result.bytes, result.conflict);
                         let mode = idx_blob(&index, &op).map(|(_, m)| m).unwrap_or(0o100644);
                         staged.insert(np.clone(), Some(merged.clone()));
                         results.push((np.clone(), Some(merged), mode));

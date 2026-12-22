@@ -4,6 +4,7 @@
 //! Paths changed on both sides get a line-level three-way content merge;
 //! conflicted paths land as index stages 1/2/3 + worktree conflict markers.
 
+use crate::cmd::merge_driver::{merge_content, merge_mode};
 use crate::error::{CliError, CliResult};
 use crate::util::write_index;
 use crate::write_tree::write_tree_from_index;
@@ -444,38 +445,14 @@ fn merge_path_sides(
         }
         (_, Some(y), Some(z)) if y.mode != 0o160000 && z.mode != 0o160000 => {
             // Both sides changed the content: line-level three-way merge.
-            let blob = |s: Option<&Side>| -> CliResult<Vec<u8>> {
-                Ok(match s {
-                    Some(s) => repo.get_object(&s.oid)?.payload,
-                    None => Vec::new(),
-                })
-            };
-            let (bb, yb, zb) = (blob(b)?, blob(Some(y))?, blob(Some(z))?);
-            let binary = [&bb, &yb, &zb]
-                .iter()
-                .any(|v| v[..v.len().min(8000)].contains(&0));
-            plan.auto_merged.push(path.to_string());
-            // The `merge` attribute picks the driver (gitattributes(5)).
-            use crate::cmd::merge_driver::Driver;
-            let (merged, conflicted) = match crate::cmd::merge_driver::driver_for(repo, path) {
-                Driver::Binary => (yb.clone(), true),
-                Driver::Union if !binary => {
-                    crate::cmd::merge_driver::merge_union(&bb, &yb, &zb, labels)
-                }
-                Driver::Custom(command) => match repo.work_tree() {
-                    Some(work) => crate::cmd::merge_driver::run_custom(
-                        work, &command, path, &bb, &yb, &zb, labels,
-                    )?,
-                    None => merge_text(&bb, &yb, &zb, labels),
-                },
-                _ if binary => (yb.clone(), true),
-                _ => merge_text(&bb, &yb, &zb, labels),
-            };
-            // Mode: the side that changed it wins.
-            let mode = match b {
-                Some(x) if x.mode == y.mode => z.mode,
-                _ => y.mode,
-            };
+            let blob = |s: &Side| -> CliResult<Vec<u8>> { Ok(repo.get_object(&s.oid)?.payload) };
+            let base = b.map(blob).transpose()?;
+            let m = merge_content(repo, path, base.as_deref(), &blob(y)?, &blob(z)?, labels)?;
+            if m.merged {
+                plan.auto_merged.push(path.to_string());
+            }
+            let mode = merge_mode(b.map(|x| x.mode), y.mode, z.mode);
+            let (merged, conflicted) = (m.bytes, m.conflict);
             if !conflicted {
                 let oid =
                     RawObject::new(ObjectKind::Blob, merged.clone()).oid(repo.object_format())?;
