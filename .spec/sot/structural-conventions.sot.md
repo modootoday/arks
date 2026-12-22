@@ -105,8 +105,8 @@ Applies to `v1.0` and `v2.0` until the end of life of 1.x. `main` follows `v2.0`
 | Rules | Check | State |
 | --- | --- | --- |
 | File and function length, duplicated blocks, dependency direction, catch-all module names (rules 1, 4, 18, 19) | structure ratchet: `verify/scripts/structure-check.py` with the committed baseline `verify/baselines/structure.tsv`, which may only shrink | in CI, job `lint (fmt + clippy)` |
-| Y1, Y5 | symmetry list: a difference without a row fails | planned; review rule until then |
-| Y7 | symmetry list, kept per item | planned; review rule until then |
+| Y1, Y5 | `verify/scripts/symmetry-check.py` with the list `verify/baselines/symmetry/` on `v2.0`: a new difference without a reason or a pair fails | in CI on pull requests, job `lint (fmt + clippy)` |
+| Y7 | the same check: an item that ends on a lower step fails without a pair or a reason; the one kind of step per pull request and the order | in CI for the step; review rule for the rest |
 | S1 to S4, Y2 to Y4, Y6, Y8, Y9 | review | review rule |
 
 ### Agent surfaces
