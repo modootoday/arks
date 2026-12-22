@@ -21,21 +21,12 @@ pub(crate) use accounts::{
 };
 pub use unified_api::handle_unified_api;
 
-use super::store::{
-    DeployKeyRecord, DeviceCodeRecord, ForgeStore, PatRecord, SessionRecord, SshKeyRecord,
-    UserAccount, now_unix, parse_form_urlencoded, parse_labels_csv,
-};
-use super::{ActiveTab, RepoContext, WEB_UI_CSP, format_timestamp, render_page, render_view};
+use super::WEB_UI_CSP;
+use super::store::{ForgeStore, PatRecord, SessionRecord, now_unix, parse_form_urlencoded};
 use crate::http::{HttpRequest, HttpResponse};
-use crate::web::core::ctx::{SessionCtx, UiCtx, UserRole};
-use crate::web::core::html::{Attr, HtmlBuf, Render};
-use crate::web::core::route::AppRoute;
-use crate::web::ui::components::{Badge, BadgeTone, Card, Form, TextInput};
-use arks_repo::Repository;
+use crate::web::core::ctx::{SessionCtx, UserRole};
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::num::NonZeroU32;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
 
