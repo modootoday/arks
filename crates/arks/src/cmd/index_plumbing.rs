@@ -1370,7 +1370,12 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             let abs = w.join(p);
             match v {
                 Some(b) => {
-                    write_converted_worktree_file(&repo, w, p, &abs, &b.oid, b.mode)?;
+                    if b.mode == 0o160000 {
+                        crate::cmd::switch_tree::verify_no_symlink_ancestors(w, p)?;
+                        crate::cmd::submodule_state::write_gitlink_dir(&abs, &b.oid, true, true)?;
+                    } else {
+                        write_converted_worktree_file(&repo, w, p, &abs, &b.oid, b.mode)?;
+                    }
                     if let Ok(meta) = fs::symlink_metadata(&abs)
                         && let Some(e) = result.iter_mut().find(|e| e.path == *p && e.stage() == 0)
                     {

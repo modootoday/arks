@@ -908,7 +908,10 @@ pub(crate) fn restore_paths_mode(
         let abs = work.join(&rel);
         match src_map.get(&rel) {
             Some((oid, mode)) => {
-                if worktree {
+                if worktree && *mode == 0o160000 {
+                    crate::cmd::switch_tree::verify_no_symlink_ancestors(&work, &rel)?;
+                    crate::cmd::submodule_state::write_gitlink_dir(&abs, oid, true, true)?;
+                } else if worktree {
                     let blob = repo.get_object(oid)?;
                     if let Some(parent) = abs.parent() {
                         fs::create_dir_all(parent)?;
@@ -964,7 +967,8 @@ pub(crate) fn restore_paths_mode(
                     }
                 }
                 if staged {
-                    let size = repo.get_object(oid)?.payload.len().min(u32::MAX as usize) as u32;
+                    // The size is a hint; a submodule has no object here.
+                    let size = repo.get_object(oid).map_or(0, |o| o.payload.len());
                     index.entries.retain(|e| e.path != rel);
                     index.entries.push(IndexEntry {
                         ctime_sec: 0,
@@ -976,7 +980,7 @@ pub(crate) fn restore_paths_mode(
                         mode: *mode,
                         uid: 0,
                         gid: 0,
-                        size,
+                        size: size.min(u32::MAX as usize) as u32,
                         oid: *oid,
                         flags: (rel.len().min(0x0fff)) as u16,
                         flags_extended: None,
