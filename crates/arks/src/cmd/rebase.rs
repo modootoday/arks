@@ -1947,6 +1947,17 @@ fn skip(dir: &Path) -> CliResult<()> {
     if let Some(h) = current_head(&repo, dir) {
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h)?;
     }
+    if dir.ends_with("rebase-apply") && !dir.join("stopped-sha").exists() {
+        // The step that was refused is on the list again; like `am`, this
+        // backend skips it.
+        let refused = fs::read_to_string(repo.git_dir().join("REBASE_HEAD")).unwrap_or_default();
+        let todo = read_lines(&dir.join("git-rebase-todo"));
+        if let Some(rev) = todo.first().and_then(|l| line_commit(l))
+            && resolve_rev(&repo, rev).is_ok_and(|oid| oid.to_hex() == refused.trim())
+        {
+            write_todo(dir, &todo[1..])?;
+        }
+    }
     let _ = fs::remove_file(repo.git_dir().join("MERGE_MSG"));
     let _ = fs::remove_file(dir.join("stopped-sha"));
     if let Some(step) = running_step(dir) {
