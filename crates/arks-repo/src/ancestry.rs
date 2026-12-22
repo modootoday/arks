@@ -1,4 +1,4 @@
-//! First-parent ancestry helpers over the commit graph.
+//! Ancestry helpers over the commit graph.
 //!
 //! Cite: <https://git-scm.com/docs/gitrevisions>
 //! Ownership: Ring 4 — graph walk, not CLI porcelain.
@@ -7,7 +7,9 @@ use crate::RepoError;
 use crate::repo::Repository;
 use arks_object::{Commit, ObjectKind};
 use arks_oid::Oid;
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 /// True when `ancestor` appears on the first-parent chain from `tip` (inclusive).
 pub fn is_ancestor_first_parent(
@@ -56,30 +58,77 @@ pub fn ancestor_set(repo: &Repository, tip: Oid) -> Result<HashSet<Oid>, RepoErr
     Ok(set)
 }
 
-/// Best-effort merge-base: first commit on `b`'s ancestry (including `b`) that
-/// is an ancestor of `a`. Cite: <https://git-scm.com/docs/git-merge-base>
-pub fn merge_base_oid(repo: &Repository, a: &Oid, b: &Oid) -> Result<Option<Oid>, RepoError> {
-    let a_anc = ancestor_set(repo, *a)?;
-    let mut stack = vec![*b];
-    let mut seen = HashSet::new();
-    while let Some(oid) = stack.pop() {
-        if !seen.insert(oid) {
-            continue;
-        }
-        if a_anc.contains(&oid) {
-            return Ok(Some(oid));
-        }
-        if repo.is_shallow_commit(&oid) {
-            continue;
-        }
-        let obj = repo.get_object(&oid)?;
-        if obj.kind != ObjectKind::Commit {
-            continue;
-        }
-        let commit = Commit::decode(&obj.payload).map_err(RepoError::Object)?;
-        stack.extend(commit.parents);
+/// The commits read by one search for merge bases, each of them once: the parents and the
+/// time of the committer. A commit at a shallow boundary has no parents here.
+#[derive(Default)]
+struct Graph(HashMap<Oid, (Vec<Oid>, i64)>);
+
+impl Graph {
+    fn parents(&mut self, repo: &Repository, oid: Oid) -> Result<&[Oid], RepoError> {
+        let (parents, _) = match self.0.entry(oid) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(place) => {
+                let object = repo.get_object(&oid)?;
+                place.insert(if object.kind == ObjectKind::Commit {
+                    let commit = Commit::decode(&object.payload).map_err(RepoError::Object)?;
+                    let parents = match repo.is_shallow_commit(&oid) {
+                        true => Vec::new(),
+                        false => commit.parents,
+                    };
+                    (parents, commit.committer.timestamp)
+                } else {
+                    (Vec::new(), 0)
+                })
+            }
+        };
+        Ok(parents)
     }
-    Ok(None)
+
+    /// `tip` and all its ancestors.
+    fn history(&mut self, repo: &Repository, tip: Oid) -> Result<HashSet<Oid>, RepoError> {
+        let mut history = HashSet::new();
+        let mut todo = vec![tip];
+        while let Some(oid) = todo.pop() {
+            if history.insert(oid) {
+                todo.extend(self.parents(repo, oid)?);
+            }
+        }
+        Ok(history)
+    }
+}
+
+/// The best common ancestors of `a` and `b`: those that are not an ancestor of another
+/// common ancestor. The one with the newest commit comes first.
+/// Cite: <https://git-scm.com/docs/git-merge-base>
+pub fn merge_bases(repo: &Repository, a: &Oid, b: &Oid) -> Result<Vec<Oid>, RepoError> {
+    if a == b {
+        return Ok(vec![*a]);
+    }
+    let mut graph = Graph::default();
+    let of_a = graph.history(repo, *a)?;
+    if of_a.contains(b) {
+        return Ok(vec![*b]);
+    }
+    let of_b = graph.history(repo, *b)?;
+    if of_b.contains(a) {
+        return Ok(vec![*a]);
+    }
+    let common: HashSet<Oid> = of_a.intersection(&of_b).copied().collect();
+    let mut best = common.clone();
+    // What is common has only common ancestors, so looking at the parents is enough.
+    for oid in &common {
+        for parent in graph.parents(repo, *oid)? {
+            best.remove(parent);
+        }
+    }
+    let mut best: Vec<Oid> = best.into_iter().collect();
+    best.sort_by_key(|oid| (Reverse(graph.0[oid].1), oid.to_hex()));
+    Ok(best)
+}
+
+/// The first of [`merge_bases`], for a merge that works with a single base.
+pub fn merge_base_oid(repo: &Repository, a: &Oid, b: &Oid) -> Result<Option<Oid>, RepoError> {
+    Ok(merge_bases(repo, a, b)?.first().copied())
 }
 
 /// Set of OIDs on the first-parent chain from `tip` (inclusive).
@@ -197,5 +246,74 @@ mod tests {
         assert!(is_ancestor_first_parent(&repo, &shallow_commit, &child_commit).unwrap());
         assert!(!is_ancestor_first_parent(&repo, &missing_parent, &child_commit).unwrap());
         assert_eq!(first_parent_set(&repo, child_commit).unwrap().len(), 2);
+    }
+
+    /// A bare repository and commits with one parent list and one second each.
+    fn commits(history: &[(&[usize], i64)]) -> (TempDir, Repository, Vec<Oid>) {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("objects")).unwrap();
+        std::fs::create_dir_all(dir.path().join("refs/heads")).unwrap();
+        std::fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let mut repo = Repository::open(dir.path()).unwrap();
+        let mut put = |kind, payload| {
+            let object = RawObject { kind, payload };
+            repo.store_mut().put(ObjectFormat::Sha1, &object).unwrap()
+        };
+        let tree = put(ObjectKind::Tree, Vec::new());
+        let mut oids: Vec<Oid> = Vec::new();
+        for (parents, second) in history {
+            let who = Signature {
+                name: "Test".into(),
+                email: "test@example.com".into(),
+                timestamp: *second,
+                timezone: "+0000".into(),
+            };
+            let commit = Commit {
+                tree,
+                parents: parents.iter().map(|&at| oids[at]).collect(),
+                author: who.clone(),
+                committer: who,
+                gpgsig: None,
+                message: format!("{}\n", oids.len()),
+            };
+            oids.push(put(ObjectKind::Commit, commit.encode().unwrap()));
+        }
+        (dir, repo, oids)
+    }
+
+    #[test]
+    fn a_merge_base_is_no_ancestor_of_another_one() {
+        // 0 - 1 - 4 (merges 2)    3 follows 1, 2 follows 0. Times say nothing here.
+        let (_dir, repo, c) = commits(&[(&[], 9), (&[0], 5), (&[0], 7), (&[1], 1), (&[1, 2], 2)]);
+        for (a, b, base) in [
+            (3, 4, 1),
+            (4, 3, 1),
+            (2, 3, 0),
+            (3, 3, 3),
+            (0, 4, 0),
+            (4, 2, 2),
+        ] {
+            let bases = merge_bases(&repo, &c[a], &c[b]).unwrap();
+            assert_eq!(bases, [c[base]], "{a} and {b}");
+            assert_eq!(merge_base_oid(&repo, &c[a], &c[b]).unwrap(), Some(c[base]));
+        }
+    }
+
+    #[test]
+    fn the_newest_of_several_merge_bases_comes_first() {
+        // 3 and 4 both merge 1 and 2; 5 has no parent.
+        let (_dir, repo, c) = commits(&[
+            (&[], 1),
+            (&[0], 3),
+            (&[0], 2),
+            (&[1, 2], 4),
+            (&[2, 1], 5),
+            (&[], 6),
+        ]);
+        for (a, b) in [(3, 4), (4, 3)] {
+            assert_eq!(merge_bases(&repo, &c[a], &c[b]).unwrap(), [c[1], c[2]]);
+        }
+        assert!(merge_bases(&repo, &c[3], &c[5]).unwrap().is_empty());
+        assert_eq!(merge_base_oid(&repo, &c[3], &c[5]).unwrap(), None);
     }
 }
