@@ -96,6 +96,9 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         eprintln!("Nothing specified, nothing added.\nhint: Maybe you wanted to say 'git add .'?");
         return Ok(());
     }
+    for p in &pathspecs {
+        refuse_empty_pathspec(p)?;
+    }
     let positional: Vec<&String> = pathspecs.iter().collect();
     // HOOK-005 (M20 Cx-4): nested index write under held lock (hook/agent) refuse-closed.
     // Keep LOCK-001/LOCK-004 + retry guidance so Cm-2/Cx-2 regressions stay honest.
@@ -749,10 +752,28 @@ fn sparse_path_refusal(paths: &[String]) -> CliError {
 /// On-disk extended flag of an intent-to-add entry (gitformat-index).
 pub(crate) const INTENT_TO_ADD: u16 = 0x2000;
 
-/// Worktree-relative form of a cwd-relative pathspec (`""` = whole tree).
+/// Refuse an empty pathspec as Git does. It is most often a variable that was
+/// not set, and would otherwise mean the whole tree.
+pub(crate) fn refuse_empty_pathspec(p: &str) -> CliResult<()> {
+    if p.is_empty() {
+        return Err(CliError::fatal(
+            "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
+        ));
+    }
+    Ok(())
+}
+
+/// Worktree-relative form of a cwd-relative pathspec (`.` at the top gives
+/// `""`, the whole tree). An empty pathspec is refused.
+pub(crate) fn pathspec_rel(work: &Path, p: &str) -> CliResult<String> {
+    refuse_empty_pathspec(p)?;
+    path_rel(work, p)
+}
+
+/// Worktree-relative form of a cwd-relative path that is not a pathspec.
 /// Never dereferences a symlink leaf inside the worktree so `add`/`restore`/`status`
 /// address the symlink entry (`120000`) rather than its target.
-pub(crate) fn pathspec_rel(work: &Path, p: &str) -> CliResult<String> {
+pub(crate) fn path_rel(work: &Path, p: &str) -> CliResult<String> {
     let cwd = cwd()?;
     let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
     let work_c = canon(work);

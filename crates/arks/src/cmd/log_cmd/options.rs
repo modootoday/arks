@@ -153,6 +153,13 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
                 "{cmd}: unsupported option: {cur}"
             )));
         }
+        if cur.is_empty() {
+            return Err(CliError::fatal(
+                "ambiguous argument '': unknown revision or path not in the working tree.\n\
+                 Use '--' to separate paths from revisions, like this:\n\
+                 'git <command> [<revision>...] -- [<file>...]'",
+            ));
+        }
         // Pushed in order so `--not` negates only what follows it.
         o.rev.push_rev(&cur);
         a.i += 1;
@@ -299,12 +306,15 @@ fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>, default_abbrev: usize) -> Cli
 }
 
 /// Worktree-relative pathspecs from cwd-relative arguments.
-pub(super) fn pathspecs(repo: &Repository, paths: &[String]) -> Vec<String> {
+pub(super) fn pathspecs(repo: &Repository, paths: &[String]) -> CliResult<Vec<String>> {
     if paths.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
+    }
+    for p in paths {
+        crate::cmd::core::refuse_empty_pathspec(p)?;
     }
     let work = work_tree(repo).ok();
-    paths
+    Ok(paths
         .iter()
         .map(|p| {
             let abs = std::env::current_dir()
@@ -325,5 +335,5 @@ pub(super) fn pathspecs(repo: &Repository, paths: &[String]) -> Vec<String> {
                 rel.to_string()
             }
         })
-        .collect()
+        .collect())
 }

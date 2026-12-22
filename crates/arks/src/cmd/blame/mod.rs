@@ -401,7 +401,7 @@ fn run_inner(
             ),
         }
     };
-    let path = crate::cmd::core::pathspec_rel(work, &path_arg)?;
+    let path = crate::cmd::core::path_rel(work, &path_arg)?;
     let target_path_parts: Vec<Vec<u8>> = split_path_components(&path)
         .into_iter()
         .map(|s| s.to_vec())

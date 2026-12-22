@@ -129,10 +129,8 @@ fn normalize_absolute_or_missing(p: &Path) -> PathBuf {
 }
 
 /// Worktree-relative pathspec (cwd-relative input), `/`-separated.
-pub(crate) fn pathspec(work: &Path, p: &str) -> String {
-    if p.is_empty() {
-        return String::new();
-    }
+pub(crate) fn pathspec(work: &Path, p: &str) -> CliResult<String> {
+    crate::cmd::core::refuse_empty_pathspec(p)?;
     let work_norm = diffcore::normalize_for_prefix(work);
     let path = Path::new(p);
     let abs = if path.is_absolute() {
@@ -148,7 +146,7 @@ pub(crate) fn pathspec(work: &Path, p: &str) -> String {
         .trim_start_matches("./")
         .trim_end_matches('/')
         .to_string();
-    if rel == "." { String::new() } else { rel }
+    Ok(if rel == "." { String::new() } else { rel })
 }
 
 /// Current directory relative to the work tree (`--relative` default).
@@ -274,7 +272,10 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
     let repo = repo.unwrap_or_else(|| unreachable!());
     let work = work_tree(&repo)?;
     let mut revs: Vec<Oid> = Vec::new();
-    let mut specs: Vec<String> = paths_raw.iter().map(|p| pathspec(&work, p)).collect();
+    let mut specs: Vec<String> = paths_raw
+        .iter()
+        .map(|p| pathspec(&work, p))
+        .collect::<CliResult<_>>()?;
     let mut symmetric = false;
     for p in &positional {
         if let Some((l, r)) = p.split_once("...") {
@@ -290,8 +291,8 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
             revs.push(resolve_rev(&repo, if r.is_empty() { "HEAD" } else { r })?);
         } else if let Ok(o) = resolve_rev(&repo, p) {
             revs.push(o);
-        } else if work.join(p).exists() || Path::new(p).exists() {
-            specs.push(pathspec(&work, p));
+        } else if !p.is_empty() && (work.join(p).exists() || Path::new(p).exists()) {
+            specs.push(pathspec(&work, p)?);
         } else {
             return Err(CliError::fatal(format!(
                 "ambiguous argument '{p}': unknown revision or path not in the working tree.\n\
