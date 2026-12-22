@@ -8,6 +8,7 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-rev-list>.
 
+use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::options::Args;
 use crate::cmd::log_format::{FmtCtx, Pretty, expand_ctx, read_commit, take_pretty};
 use crate::cmd::revwalk::{self, RevOpts, Walked};
@@ -369,9 +370,19 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         object_names: true,
         ..Default::default()
     };
+    let mut date = DateStyle::default();
     let mut a = Args::new(&head);
     while a.i < head.len() {
         let cur = a.cur().to_string();
+        let given = match cur.as_str() {
+            "--relative-date" => Some("relative".to_string()),
+            _ => a.long_req("--date")?,
+        };
+        if let Some(style) = given {
+            date = DateStyle::parse(&style)?;
+            a.i += 1;
+            continue;
+        }
         if take_out(&mut out, &mut a, default_abbrev)? || rev.take(&mut a)? {
             a.i += 1;
             continue;
@@ -400,7 +411,12 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
             "usage: git rev-list [<options>] <commit>... [--] [<path>...]".into(),
         ));
     }
-    let tips = revwalk::resolve_tips(&repo, &rev, None)?;
+    // `-g` reads the arguments itself; they name logs, not places in the history.
+    let named = match rev.walk_reflogs {
+        true => RevOpts::default(),
+        false => rev.clone(),
+    };
+    let tips = revwalk::resolve_tips(&repo, &named, None)?;
     let (bisect, vars, all_b) = (out.bisect, out.bisect_vars, out.bisect_all);
     let use_bitmaps = bitmaps_enabled(&repo, out.use_bitmap_index);
     if out.count
@@ -470,7 +486,7 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     let mut list = if rev.walk_reflogs {
-        revwalk::walk_reflogs(&repo, &rev)?
+        crate::cmd::reflog_walk::walk(&repo, &rev, &date, false)?
     } else {
         revwalk::walk(&repo, &rev, &tips)?
     };
@@ -612,10 +628,11 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         _ => None,
     };
     let ctx = FmtCtx {
-        date: Default::default(),
+        date: date.clone(),
         decorations: decos.as_ref(),
         abbrev: Some(out.abbrev),
         repo: Some(&repo),
+        reflog: None,
     };
     let mut ex: Vec<Oid> = Vec::new();
     if out.objects {
@@ -682,7 +699,10 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
                     writeln!(w, "commit {line}")?;
                 }
                 let text = expand_ctx(f, &x.oid, &x.commit, &ctx);
-                writeln!(w, "{text}")?;
+                // A format that gives nothing leaves no blank line.
+                if !text.is_empty() {
+                    writeln!(w, "{text}")?;
+                }
             }
             Some(p) => {
                 let spec = match p {
@@ -692,8 +712,9 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
                     Pretty::Raw => "raw",
                     _ => "medium",
                 };
-                let text =
-                    crate::cmd::log_cmd::format_commit_header(&repo, &x.oid, &x.commit, spec)?;
+                let text = crate::cmd::log_cmd::format_commit_header(
+                    &repo, &x.oid, &x.commit, spec, &date,
+                )?;
                 // The `commit` line carries rev-list's marks and ids; each
                 // record ends with a blank line.
                 let rest = text.split_once('\n').map_or("", |(_, r)| r);

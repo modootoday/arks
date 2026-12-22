@@ -1,10 +1,9 @@
-//! Full `--date=<format>` / `%(…date:<format>)` rendering: the fixed shapes
-//! of [`DateMode`] plus `relative`, `human`, `local` and `<mode>-local`,
-//! `format:<strftime>` and `format-local:<strftime>`.
-//! Primary: <https://git-scm.com/docs/git-log#Documentation/git-log.txt---dateltformatgt>.
+//! `--date=<format>` and `%(…date:<format>)`: [`DateStyle`] holds a format that was read
+//! once and can be shown for any number of times.
 //!
-//! Partial: `local` renders in the zone named by `TZ` only when it is UTC
-//! (or unset); other local zones fall back to UTC.
+//! The local time zone is that of the system on Unix. On other systems it is UTC.
+//!
+//! Cite: <https://git-scm.com/docs/git-log> (`--date`).
 
 use crate::cmd::log_format::DateMode;
 use crate::error::{CliError, CliResult};
@@ -98,9 +97,32 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// The local zone offset (`+HHMM`): UTC unless `TZ` names a fixed offset.
-fn local_tz() -> String {
-    "+0000".to_string()
+/// The offset (`+0900`) and the name (`KST`) of the local time zone at `ts`.
+#[cfg(unix)]
+fn local_zone(ts: i64) -> (String, String) {
+    let time = ts as libc::time_t;
+    // SAFETY: `tm` may be all zeros, both pointers are valid for the call, and the zone
+    // name is a C string that the library keeps.
+    let (offset, name) = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&time, &mut tm).is_null() || tm.tm_zone.is_null() {
+            return utc();
+        }
+        let name = std::ffi::CStr::from_ptr(tm.tm_zone);
+        (tm.tm_gmtoff / 60, name.to_string_lossy().into_owned())
+    };
+    let sign = if offset < 0 { '-' } else { '+' };
+    let offset = offset.abs();
+    (format!("{sign}{:02}{:02}", offset / 60, offset % 60), name)
+}
+
+#[cfg(not(unix))]
+fn local_zone(_ts: i64) -> (String, String) {
+    utc()
+}
+
+fn utc() -> (String, String) {
+    ("+0000".to_string(), "UTC".to_string())
 }
 
 fn plural(n: i64, one: &str) -> String {
@@ -153,36 +175,43 @@ pub fn relative(ts: i64, now: i64) -> String {
     format!("{text} ago")
 }
 
-fn human(sig: &Signature, now: i64) -> String {
-    let diff = now - sig.timestamp;
-    if (0..12 * 3600).contains(&diff) {
-        return relative(sig.timestamp, now);
+/// `--date=human`: the more of the date is left out, the closer it is to `now`.
+///
+/// The day in the zone of `sig` is compared with the local day `now`. The same day gives a
+/// relative date and up to four days before it, in the same month, the weekday and the
+/// time, with the zone if that is not the local one of `now`; a date shown in `local` time
+/// has none. The rest of the year has no year, and other years have no time.
+fn human(sig: &Signature, now: i64, local: bool) -> String {
+    let then = civil(sig.timestamp, &sig.timezone);
+    let zone_now = local_zone(now).0;
+    let today = civil(now, &zone_now);
+    let weekday = WD[then.wd as usize];
+    let month = MO[(then.mo - 1) as usize];
+    let time = format!("{:02}:{:02}", then.h, then.mi);
+    if then.y != today.y {
+        return format!("{month} {} {}", then.d, then.y);
     }
-    let c = civil(sig.timestamp, &sig.timezone);
-    let n = civil(now, &local_tz());
-    let same_tz = sig.timezone == local_tz();
-    let tz = if same_tz {
-        String::new()
-    } else {
-        format!(" {}", sig.timezone)
-    };
-    if (0..5 * 86_400).contains(&diff) {
-        return format!("{} {:02}:{:02}{tz}", WD[c.wd as usize], c.h, c.mi);
+    match i64::from(today.d) - i64::from(then.d) {
+        0 if then.mo == today.mo => relative(sig.timestamp, now),
+        1..5 if then.mo == today.mo => {
+            let zone = if local || sig.timezone == zone_now {
+                ""
+            } else {
+                &sig.timezone
+            };
+            format!("{weekday} {time} {zone}").trim_end().to_string()
+        }
+        _ => format!("{weekday} {month} {} {time}", then.d),
     }
-    if c.y == n.y {
-        return format!(
-            "{} {} {:02}:{:02}{tz}",
-            MO[(c.mo - 1) as usize],
-            c.d,
-            c.h,
-            c.mi
-        );
-    }
-    format!("{} {} {}{tz}", MO[(c.mo - 1) as usize], c.d, c.y)
 }
 
 /// strftime subset used by `format:`.
 pub fn strftime(fmt: &str, ts: i64, tz: &str) -> String {
+    strftime_in(fmt, ts, tz, "")
+}
+
+/// [`strftime`] with the name of the zone, which `%Z` shows.
+fn strftime_in(fmt: &str, ts: i64, tz: &str, zone_name: &str) -> String {
     let c = civil(ts, tz);
     let mut out = String::new();
     let mut it = fmt.chars().peekable();
@@ -246,7 +275,7 @@ pub fn strftime(fmt: &str, ts: i64, tz: &str) -> String {
             'y' => out.push_str(&format!("{:02}", c.y % 100)),
             'Y' => out.push_str(&c.y.to_string()),
             'z' => out.push_str(tz),
-            'Z' => {}
+            'Z' => out.push_str(zone_name),
             other => {
                 out.push('%');
                 out.push(other);
@@ -256,60 +285,168 @@ pub fn strftime(fmt: &str, ts: i64, tz: &str) -> String {
     out
 }
 
-/// Render `sig`'s date in git's `<format>` (as `--date=` takes it).
+/// A date format that has been read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DateStyle {
+    shape: Shape,
+    /// Show the time in the local zone, not in the recorded one.
+    local: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shape {
+    Fixed(DateMode),
+    Relative,
+    Human,
+    Strftime(String),
+}
+
+impl Default for DateStyle {
+    fn default() -> Self {
+        Self::fixed(DateMode::Default)
+    }
+}
+
+impl DateStyle {
+    pub fn fixed(mode: DateMode) -> Self {
+        Self {
+            shape: Shape::Fixed(mode),
+            local: false,
+        }
+    }
+
+    /// Read the value of `--date` or `log.date`. `auto:<format>` is `<format>` on a
+    /// terminal and the default everywhere else.
+    pub fn parse(spec: &str) -> CliResult<Self> {
+        if let Some(rest) = spec.strip_prefix("auto:") {
+            return if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                Self::parse(rest)
+            } else {
+                Ok(Self::default())
+            };
+        }
+        for (prefix, local) in [("format:", false), ("format-local:", true)] {
+            if let Some(text) = spec.strip_prefix(prefix) {
+                let shape = Shape::Strftime(text.to_string());
+                return Ok(Self { shape, local });
+            }
+        }
+        let (name, local) = match spec.strip_suffix("-local") {
+            Some(name) => (name, true),
+            None if spec == "local" => ("default", true),
+            None => (spec, false),
+        };
+        let shape = match name {
+            "relative" => Shape::Relative,
+            "human" => Shape::Human,
+            "format" => {
+                return Err(CliError::fatal(format!(
+                    "date format missing colon separator: {spec}"
+                )));
+            }
+            _ => match DateMode::parse(name) {
+                Ok(mode) => Shape::Fixed(mode),
+                Err(_) => return Err(CliError::fatal(format!("unknown date format {spec}"))),
+            },
+        };
+        Ok(Self { shape, local })
+    }
+
+    pub fn format(&self, sig: &Signature) -> String {
+        self.format_at(sig, now())
+    }
+
+    fn format_at(&self, sig: &Signature, now: i64) -> String {
+        let mut shown = sig.clone();
+        let mut zone_name = String::new();
+        if self.local {
+            (shown.timezone, zone_name) = local_zone(sig.timestamp);
+        }
+        match &self.shape {
+            Shape::Relative => relative(sig.timestamp, now),
+            Shape::Human => human(&shown, now, self.local),
+            Shape::Strftime(text) => strftime_in(text, sig.timestamp, &shown.timezone, &zone_name),
+            Shape::Fixed(mode) => {
+                let text = mode.format(&shown);
+                match text.rsplit_once(' ') {
+                    // The local default form has no zone.
+                    Some((text, _)) if self.local && *mode == DateMode::Default => text.to_string(),
+                    _ => text,
+                }
+            }
+        }
+    }
+}
+
+/// `sig`'s time in the format `spec`; an empty one is the default.
 pub fn format(spec: &str, sig: &Signature) -> CliResult<String> {
     let spec = if spec.is_empty() { "default" } else { spec };
-    if let Some(f) = spec.strip_prefix("format-local:") {
-        return Ok(strftime(f, sig.timestamp, &local_tz()));
-    }
-    if let Some(f) = spec.strip_prefix("format:") {
-        return Ok(strftime(f, sig.timestamp, &sig.timezone));
-    }
-    let (base, local) = match spec.strip_suffix("-local") {
-        Some(b) => (b, true),
-        None if spec == "local" => ("default", true),
-        None => (spec, false),
-    };
-    let shown = if local {
-        Signature {
-            timezone: local_tz(),
-            ..sig.clone()
-        }
-    } else {
-        sig.clone()
-    };
-    Ok(match base {
-        "relative" => relative(sig.timestamp, now()),
-        "human" => human(&shown, now()),
-        "default" | "" if local => {
-            // `local` drops the zone from the default shape.
-            let full = DateMode::Default.format(&shown);
-            full.rsplit_once(' ')
-                .map(|(a, _)| a.to_string())
-                .unwrap_or(full)
-        }
-        "raw" if local => format!("{} +0000", sig.timestamp),
-        other => match DateMode::parse(other) {
-            Ok(m) => m.format(&shown),
-            Err(_) => return Err(CliError::fatal(format!("unknown date format {other}"))),
-        },
-    })
+    Ok(DateStyle::parse(spec)?.format(sig))
 }
 
 /// Whether `spec` names a date format git accepts.
 pub fn valid(spec: &str) -> bool {
-    let dummy = Signature {
-        name: String::new(),
-        email: String::new(),
-        timestamp: 0,
-        timezone: "+0000".into(),
-    };
-    format(spec, &dummy).is_ok()
+    spec.is_empty() || DateStyle::parse(spec).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DAY: i64 = 86_400;
+
+    #[test]
+    fn human_leaves_out_what_is_near() {
+        // Now is Tue 2026-12-22 00:40 UTC; the words are those of git 2.43.0.
+        let now = 1_797_900_000;
+        let human = DateStyle::parse("human-local").unwrap();
+        let shown = |ago: i64| human.format_at(&sig(now - ago), now);
+        let zone = local_zone(now).0;
+        if zone == "+0000" {
+            assert_eq!(shown(1500), "25 minutes ago");
+            assert_eq!(shown(5 * 3600), "Mon 19:40");
+            assert_eq!(shown(4 * DAY), "Fri 00:40");
+            assert_eq!(shown(5 * DAY), "Thu Dec 17 00:40");
+            assert_eq!(shown(-3 * DAY), "Fri Dec 25 00:40");
+            assert_eq!(shown(700 * DAY), "Jan 21 2025");
+        }
+        let mut far = sig(now - 4 * DAY);
+        far.timezone = if zone == "+1300" { "+1200" } else { "+1300" }.into();
+        let far = DateStyle::parse("human").unwrap().format_at(&far, now);
+        assert!(far.ends_with(" +1300") || far.ends_with(" +1200"), "{far}");
+        // The local zone of a date can be another one than that of now.
+        let summer = Signature {
+            timezone: "+1300".into(),
+            ..sig(now - 3 * DAY)
+        };
+        assert_eq!(super::human(&summer, now, true), "Sat 13:40");
+    }
+
+    #[test]
+    fn formats_that_are_read() {
+        for spec in [
+            "relative",
+            "human",
+            "iso-local",
+            "local",
+            "unix-local",
+            "format:",
+            "auto:x",
+        ] {
+            assert!(DateStyle::parse(spec).is_ok(), "{spec}");
+        }
+        for spec in [
+            "",
+            "normal",
+            "ISO",
+            "rel",
+            "local-local",
+            "format",
+            "format-local",
+        ] {
+            assert!(DateStyle::parse(spec).is_err(), "{spec}");
+        }
+    }
 
     fn sig(ts: i64) -> Signature {
         Signature {
@@ -322,7 +459,6 @@ mod tests {
 
     #[test]
     fn relative_wording() {
-        const DAY: i64 = 86_400;
         // Ages on both sides of every limit, and git 2.43.0's words for them.
         for (age, words) in [
             (-1, "in the future"),
@@ -363,7 +499,12 @@ mod tests {
     fn shapes() {
         let s = sig(1_700_025_200);
         assert_eq!(format("format:%Y-%m %H", &s).unwrap(), "2023-11 05");
-        assert_eq!(format("local", &s).unwrap(), "Wed Nov 15 05:13:20 2023");
+        // The local form is the default one in the local zone, without the zone.
+        let mut here = s.clone();
+        here.timezone = local_zone(s.timestamp).0;
+        let full = format("default", &here).unwrap();
+        let local = format("local", &s).unwrap();
+        assert_eq!(full, format!("{local} {}", here.timezone));
         assert_eq!(format("short", &s).unwrap(), "2023-11-15");
         assert!(format("bogus", &s).is_err());
         assert!(valid("iso-local"));
