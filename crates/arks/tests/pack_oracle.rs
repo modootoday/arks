@@ -254,6 +254,69 @@ fn commit_graph_and_midx_verify_with_stock_git() {
     assert!(ok, "multi-pack-index verify: {err}");
 }
 
+/// `repack -ad` removes the packs a multi-pack-index names, so the index goes
+/// too; stock git then finds a sound repository.
+#[test]
+fn repack_all_removes_the_multi_pack_index_of_deleted_packs() {
+    if !git_available() {
+        return;
+    }
+    let repo = fixture();
+    let d = repo.path();
+    git(d, &["repack", "-dq"]);
+    std::fs::write(d.join("late.txt"), "late\n").unwrap();
+    git(d, &["add", "late.txt"]);
+    git(d, &["commit", "-q", "-m", "late"]);
+    git(d, &["repack", "-dq"]);
+    git(d, &["multi-pack-index", "write", "--bitmap"]);
+    let midx = d.join(".git/objects/pack/multi-pack-index");
+    assert!(midx.is_file());
+
+    arks(d, &["repack", "-adq"], b"");
+
+    let (ok, _, err) = cmd(d, "git", &["fsck", "--full"], b"");
+    assert!(ok, "fsck after repack -ad: {err}");
+    assert!(!midx.exists());
+    let left: Vec<String> = std::fs::read_dir(d.join(".git/objects/pack"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("multi-pack-index"))
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+}
+
+/// When the multi-pack-index cannot be removed, the packs it names stay.
+#[test]
+fn repack_all_keeps_the_packs_when_the_multi_pack_index_stays() {
+    if !git_available() {
+        return;
+    }
+    let repo = fixture();
+    let d = repo.path();
+    arks(d, &["repack", "-dq"], b"");
+    let pack_dir = d.join(".git/objects/pack");
+    // A directory in its place cannot be removed as a file.
+    std::fs::create_dir_all(pack_dir.join("multi-pack-index/x")).unwrap();
+    let packs = || -> Vec<String> {
+        std::fs::read_dir(&pack_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".pack"))
+            .collect()
+    };
+    let before = packs();
+    assert!(!before.is_empty());
+    std::fs::write(d.join("late.txt"), "late\n").unwrap();
+    arks(d, &["add", "late.txt"], b"");
+    arks(d, &["commit", "-q", "-m", "late"], b"");
+
+    let (ok, _, _) = cmd(d, env!("CARGO_BIN_EXE_arks"), &["repack", "-adq"], b"");
+
+    assert!(!ok, "repack must report the failure");
+    let after = packs();
+    assert!(before.iter().all(|p| after.contains(p)), "{after:?}");
+}
+
 #[test]
 fn repack_deltifies_and_passes_stock_verify_pack_and_fsck() {
     if !git_available() {
