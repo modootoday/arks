@@ -172,32 +172,47 @@ fn all_tips(repo: &Repository) -> Result<HashSet<Oid>, String> {
     Ok(tips)
 }
 
+/// What the entries in the log of `refname` have to be reachable from: what the ref names,
+/// nothing when it is gone, or for `HEAD` what every ref names (git does not count a
+/// detached `HEAD`). An error says what could not be read.
+pub(crate) fn tips_of(repo: &Repository, refname: &str) -> Result<HashSet<Oid>, String> {
+    if refname == "HEAD" {
+        return all_tips(repo);
+    }
+    match tip_of(repo, refname) {
+        Tip::At(oid) => Ok(HashSet::from([oid])),
+        Tip::Gone => Ok(HashSet::new()),
+        Tip::Unreadable => Err(format!("cannot read {refname}")),
+    }
+}
+
 /// The commits that entries in the log of `refname` may name without being unreachable: the
-/// history of its tip, or for `HEAD` that of every ref (git does not count a detached
-/// `HEAD`). An error says what could not be read.
+/// history of `tips`, which are those of [`tips_of`]. An error says what could not be read.
 pub(crate) fn reachable(
     repo: &Repository,
     refname: &str,
-    tip: Tip,
+    tips: &HashSet<Oid>,
 ) -> Result<HashSet<Oid>, String> {
     let mut reach = HashSet::new();
     if refname == "HEAD" {
-        for oid in all_tips(repo)? {
-            let peeled = crate::cmd::shared::peel_tags(repo, &oid)
+        for oid in tips {
+            let peeled = crate::cmd::shared::peel_tags(repo, oid)
                 .and_then(|oid| Ok((oid, repo.get_object(&oid)?.kind)));
             let (oid, kind) = peeled.map_err(|e| format!("cannot read {oid}: {e}"))?;
             if kind == ObjectKind::Commit {
                 add_history(repo, oid, &mut reach)?;
             }
         }
-    } else if let Tip::At(oid) = tip {
-        let object = repo.get_object(&oid);
+        return Ok(reach);
+    }
+    for oid in tips {
+        let object = repo.get_object(oid);
         let object = object.map_err(|e| format!("cannot read {oid}: {e}"))?;
         if object.kind == ObjectKind::Commit {
-            add_history(repo, oid, &mut reach)?;
+            add_history(repo, *oid, &mut reach)?;
         } else {
             eprintln!("error: Object {oid} not a commit");
-            reach.insert(oid);
+            reach.insert(*oid);
         }
     }
     Ok(reach)

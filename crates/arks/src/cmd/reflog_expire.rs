@@ -7,7 +7,8 @@
 //!
 //! The new log is made without a lock. Then the ref is locked, the log is locked and
 //! read again, and only what is still the same is replaced; lines that came
-//! meanwhile stay. A lock that is held already leaves the log alone (MISC-014).
+//! meanwhile stay. An entry can be there before its ref moves, so when entries go for being
+//! unreachable, the refs are looked at again under the lock too. A lock that is held already leaves the log alone (MISC-014).
 //!
 //! Cite: <https://git-scm.com/docs/git-reflog>, `gc.reflogExpire`,
 //! `gc.reflogExpireUnreachable` and both keys of `gc.<pattern>` in
@@ -183,14 +184,21 @@ fn lock_ref(repo: &Repository, refname: &str) -> Result<HeldLock, Kept> {
     })
 }
 
-/// Change the log of `refname`, dropping the entries that the function from `plan`
-/// selects. `plan` runs after the log was read, so the refs that it looks at are not older
-/// than the entries.
+/// Which entries go.
+struct Plan<P> {
+    /// Whether the entry with this number, of so many, goes.
+    prune: P,
+    /// The tips that this depends on, if any.
+    tips: Option<HashSet<Oid>>,
+}
+
+/// Change the log of `refname`, dropping the entries that `plan` selects. `plan` runs after
+/// the log was read, so the refs that it looks at are not older than the entries.
 fn rewrite_log<P: FnMut(usize, usize, &Entry<'_>) -> bool>(
     repo: &Repository,
     refname: &str,
     flags: Flags,
-    mut plan: impl FnMut() -> Result<P, Kept>,
+    mut plan: impl FnMut() -> Result<Plan<P>, Kept>,
 ) -> CliResult<Result<Changed, Kept>> {
     let path = log_path_for_ref(repo, refname);
     let read = || {
@@ -199,10 +207,11 @@ fn rewrite_log<P: FnMut(usize, usize, &Entry<'_>) -> bool>(
             Kept::Failed(format!("cannot read {path}: {}", reflog_reach::reason(&e)))
         })
     };
-    // Only another change of the whole log between the two readings takes one more turn.
+    // Only another change of the whole log or of the tips between the two readings takes one
+    // more turn.
     for _ in 0..5 {
         let planned = read().and_then(|before| Ok((before, plan()?)));
-        let (before, prune) = match planned {
+        let (before, Plan { prune, tips }) = match planned {
             Ok(planned) => planned,
             Err(kept) => return Ok(Err(kept)),
         };
@@ -211,7 +220,8 @@ fn rewrite_log<P: FnMut(usize, usize, &Entry<'_>) -> bool>(
             true => None,
             false => Some(Draft::new(repo, refname, &new.text)?),
         };
-        let came = match replace_log(repo, refname, flags, &before, draft.as_ref(), &read) {
+        let draft = draft.as_ref();
+        let came = match replace_log(repo, refname, flags, &before, draft, tips, &read) {
             Ok(came) => came,
             Err(kept) => return Ok(Err(kept)),
         };
@@ -222,23 +232,33 @@ fn rewrite_log<P: FnMut(usize, usize, &Entry<'_>) -> bool>(
         }
     }
     let path = reflog_reach::shown(repo, &path);
-    Ok(Err(Kept::Failed(format!("{path} changes all the time"))))
+    Ok(Err(Kept::Failed(format!(
+        "{path} or its refs change all the time"
+    ))))
 }
 
 /// Under the locks, put `draft` in the place of the log, which was read as `before`, and
 /// keep the lines that came since. Says whether there are any, or `None` when the log is
-/// not the one that was read.
+/// not the one that was read, or when `tips`, by which entries go, are others now.
 fn replace_log(
     repo: &Repository,
     refname: &str,
     flags: Flags,
     before: &[u8],
     draft: Option<&Draft>,
+    tips: Option<HashSet<Oid>>,
     read: &impl Fn() -> Result<Vec<u8>, Kept>,
 ) -> Result<Option<bool>, Kept> {
     let _ref_lock = lock_ref(repo, refname)?;
     if flags.dry_run {
         return Ok(Some(false));
+    }
+    // What cannot be read now is for the next turn to report.
+    if draft.is_some()
+        && let Some(tips) = tips
+        && reflog_reach::tips_of(repo, refname).ok() != Some(tips)
+    {
+        return Ok(None);
     }
     let lock = reflog_lock_path(repo, refname);
     let _log_lock = HeldLock::now(lock.clone()).map_err(|e| {
@@ -426,22 +446,28 @@ fn expire_one(
             let log = reflog_reach::shown(repo, &log_path_for_ref(repo, refname));
             return Err(Kept::Unknown(format!("bad ref for {log}")));
         }
-        let gone = refname != "HEAD" && tip == Tip::Gone;
         // Entries older than the other limit go anyway.
-        let reach = if cut.unreachable > cut.total && !gone {
-            reflog_reach::reachable(repo, refname, tip).map_err(|why| {
-                Kept::Unknown(format!("{why}; the log of {refname} stays as it is"))
-            })?
+        let (tips, reach) = if cut.unreachable > cut.total {
+            reflog_reach::tips_of(repo, refname)
+                .and_then(|tips| {
+                    let reach = reflog_reach::reachable(repo, refname, &tips)?;
+                    Ok((Some(tips), reach))
+                })
+                .map_err(|why| {
+                    Kept::Unknown(format!("{why}; the log of {refname} stays as it is"))
+                })?
         } else {
-            HashSet::new()
+            (None, HashSet::new())
         };
-        Ok(move |_: usize, _: usize, entry: &Entry<'_>| {
+        let gone = refname != "HEAD" && tips.as_ref().is_some_and(HashSet::is_empty);
+        let prune = move |_: usize, _: usize, entry: &Entry<'_>| {
             entry.time < cut.total
                 || entry.time < cut.unreachable
                     && (gone
                         || unreachable(repo, &reach, entry.old)
                         || unreachable(repo, &reach, entry.new))
-        })
+        };
+        Ok(Plan { prune, tips })
     })?;
     if let Ok(changed) = &changed
         && flags.updateref
@@ -756,7 +782,10 @@ pub(crate) fn cmd_delete(args: &[String]) -> CliResult<()> {
         let mut tip = Tip::Gone;
         let changed = rewrite_log(&repo, &refname, flags, || {
             tip = reflog_reach::tip_of(&repo, &refname);
-            Ok(|i: usize, len: usize, _: &Entry<'_>| i + nth + 1 == len)
+            Ok(Plan {
+                prune: |i: usize, len: usize, _: &Entry<'_>| i + nth + 1 == len,
+                tips: None,
+            })
         })?;
         match changed {
             Ok(changed) if flags.updateref && !flags.dry_run => {
@@ -784,5 +813,49 @@ pub(crate) fn cmd_exists(args: &[String]) -> CliResult<()> {
         Ok(())
     } else {
         Err(CliError::Exit(1, String::new()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs an expiry that drops everything while the ref moves in the first `moves` turns.
+    /// How often it chose, whether it went through, and whether the log is as before.
+    fn expire_while_the_ref_moves(moves: usize) -> (usize, bool, bool) {
+        const NAME: &str = "refs/heads/x";
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["objects", "refs/heads", "logs/refs/heads"] {
+            fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let move_to = |n: usize| fs::write(dir.path().join(NAME), format!("{n:040x}\n")).unwrap();
+        move_to(1);
+        let (zeros, one) = ("0".repeat(40), format!("{:040x}", 1));
+        let log = format!("{zeros} {one} a <a@example.com> 1600000000 +0000\tx\n");
+        let log_path = dir.path().join("logs").join(NAME);
+        fs::write(&log_path, &log).unwrap();
+        let repo = Repository::open(dir.path()).unwrap();
+        let mut turns = 0;
+        let changed = rewrite_log(&repo, NAME, Flags::default(), || {
+            let tips = reflog_reach::tips_of(&repo, NAME).ok();
+            turns += 1;
+            if turns <= moves {
+                move_to(turns + 1);
+            }
+            Ok(Plan {
+                prune: |_: usize, _: usize, _: &Entry<'_>| true,
+                tips,
+            })
+        });
+        let same = fs::read_to_string(&log_path).unwrap() == log;
+        (turns, changed.unwrap().is_ok(), same)
+    }
+
+    #[test]
+    fn a_log_stays_when_its_ref_moves_all_the_time() {
+        assert_eq!(expire_while_the_ref_moves(0), (1, true, false));
+        assert_eq!(expire_while_the_ref_moves(4), (5, true, false));
+        assert_eq!(expire_while_the_ref_moves(5), (5, false, true));
     }
 }

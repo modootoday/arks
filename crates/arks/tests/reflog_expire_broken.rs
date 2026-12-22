@@ -207,6 +207,39 @@ fn entries_that_come_meanwhile_stay() {
     }
 }
 
+/// Git writes the entry of a commit first and moves the branch after, both under the locks of
+/// `HEAD` and of the branch. An expiry that chose its entries between the two keeps the new one.
+#[test]
+fn an_entry_that_is_there_before_its_ref_moves_stays() {
+    for name in ["HEAD", "refs/heads/main"] {
+        let (_dir, root) = repo();
+        ok(&root, 0, &["config", "core.filesRefLockTimeout", "60000"]);
+        let git_dir = root.join(".git");
+        let branch = git_dir.join("refs/heads/main");
+        let old = fs::read(&branch).unwrap();
+        ok(&root, 0, &["commit", "-q", "--allow-empty", "-m", "new"]);
+        let new = fs::read(&branch).unwrap();
+        fs::write(&branch, old).unwrap();
+        let lock = git_dir.join(format!("{name}.lock"));
+        fs::write(&lock, "").unwrap();
+        let expire = ["reflog", "expire", "--expire-unreachable=now", name];
+        let mut expire = command(&root, 0, &expire).spawn().unwrap();
+        // The new log is there: the entries are chosen, and the ref is waited for.
+        let draft = git_dir.join(format!("reflog-{}.tmp", expire.id()));
+        while !draft.exists() {
+            assert!(expire.try_wait().unwrap().is_none(), "{name}: no new log");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(&branch, new).unwrap();
+        fs::remove_file(&lock).unwrap();
+        assert!(expire.wait().unwrap().success(), "{name}");
+        let log = fs::read_to_string(git_dir.join("logs").join(name)).unwrap();
+        assert!(log.ends_with("commit: new\n"), "{name}\n{log}");
+        // `three`, and the way back from it, are unreachable all the same.
+        assert!(!log.contains("commit: three\n"), "{name}\n{log}");
+    }
+}
+
 /// An option that git's usage names and git does not take, and one that nothing knows.
 #[test]
 fn options_that_are_not_known() {
