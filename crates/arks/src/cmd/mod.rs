@@ -8,6 +8,7 @@ pub mod archive;
 pub mod attr;
 pub mod backfill;
 pub mod bisect;
+mod bisect_range;
 pub mod blame;
 pub mod branch;
 pub mod branch_cmd;

@@ -103,7 +103,7 @@ fn a_start_with_bad_revisions_leaves_no_bisect() {
     no_bisect_left(&root);
     // A revision that does not exist.
     assert!(
-        !arks(&root, &["bisect", "start", "HEAD", "no-such-rev"])
+        !arks(&root, &["bisect", "start", "HEAD", "no-such-rev", "--"])
             .status
             .success()
     );

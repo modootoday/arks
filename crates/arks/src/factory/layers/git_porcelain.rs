@@ -117,7 +117,8 @@ fn run_git_leaf_with_suggestions(ctx: &CommandContext<'_>, cmd: &str, args: &[St
 
 fn emit_suggestions(ctx: &CommandContext<'_>, typo: &str) {
     let suggestions = ctx.registry.suggest_similar(ctx.personality, typo);
-    if !suggestions.is_empty() {
+    // A command that exists has printed the error of its own arguments.
+    if !suggestions.is_empty() && !suggestions.contains(&typo) {
         eprintln!("\nThe most similar command is");
         for s in suggestions {
             eprintln!("\t{s}");
