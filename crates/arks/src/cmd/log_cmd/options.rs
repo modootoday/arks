@@ -1,5 +1,15 @@
+//! Option parsing and worktree-relative pathspecs for `log`, `show`, and `whatchanged`.
+
+use crate::cmd::diffcore::options::{Args, DiffOptions};
+use crate::cmd::log_format::{DateMode, Pretty, take_pretty};
+use crate::cmd::revwalk::RevOpts;
+use crate::error::{CliError, CliResult};
+use crate::util::{open_repo, work_tree};
+use arks_repo::Repository;
+use std::path::PathBuf;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DiffMerges {
+pub(super) enum DiffMerges {
     Off,
     FirstParent,
     Separate,
@@ -10,47 +20,47 @@ enum DiffMerges {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Decorate {
+pub(super) enum Decorate {
     No,
     Short,
     Full,
 }
 
 /// Options shared by `log`, `show` and `whatchanged` after parsing.
-struct LogOpts {
-    pretty: Pretty,
-    diff: DiffOptions,
-    rev: RevOpts,
-    date: DateMode,
-    decorate: Option<Decorate>,
-    decorate_refs: Vec<String>,
-    decorate_refs_exclude: Vec<String>,
-    graph: bool,
-    abbrev_commit: Option<bool>,
-    abbrev: usize,
-    source: bool,
-    mailmap: bool,
-    quiet: bool,
-    merges: Option<DiffMerges>,
-    combined_all_paths: bool,
-    parents: bool,
-    children: bool,
-    log_size: bool,
-    show_signature: bool,
+pub(super) struct LogOpts {
+    pub(super) pretty: Pretty,
+    pub(super) diff: DiffOptions,
+    pub(super) rev: RevOpts,
+    pub(super) date: DateMode,
+    pub(super) decorate: Option<Decorate>,
+    pub(super) decorate_refs: Vec<String>,
+    pub(super) decorate_refs_exclude: Vec<String>,
+    pub(super) graph: bool,
+    pub(super) abbrev_commit: Option<bool>,
+    pub(super) abbrev: usize,
+    pub(super) source: bool,
+    pub(super) mailmap: bool,
+    pub(super) quiet: bool,
+    pub(super) merges: Option<DiffMerges>,
+    pub(super) combined_all_paths: bool,
+    pub(super) parents: bool,
+    pub(super) children: bool,
+    pub(super) log_size: bool,
+    pub(super) show_signature: bool,
     /// The user asked for a diff format (`-p`, `--stat`, ...).
-    diff_given: bool,
+    pub(super) diff_given: bool,
     /// `-L <range>:<file>` values (line-range history).
-    line_ranges: Vec<String>,
+    pub(super) line_ranges: Vec<String>,
 }
 
-type ParsedLogOpts = (
+pub(super) type ParsedLogOpts = (
     LogOpts,
     Vec<String>,
     Option<Repository>,
     arks_config::ConfigSet,
 );
 
-fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
+pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
     let (head, paths): (Vec<String>, Vec<String>) = match args.iter().position(|a| a == "--") {
         Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
         None => (args.to_vec(), Vec::new()),
@@ -289,7 +299,7 @@ fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>, default_abbrev: usize) -> Cli
 }
 
 /// Worktree-relative pathspecs from cwd-relative arguments.
-fn pathspecs(repo: &Repository, paths: &[String]) -> Vec<String> {
+pub(super) fn pathspecs(repo: &Repository, paths: &[String]) -> Vec<String> {
     let work = work_tree(repo).ok();
     paths
         .iter()

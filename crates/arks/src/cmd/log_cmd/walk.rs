@@ -1,7 +1,21 @@
+//! History selection helpers for `log`: `-L` line log, `--follow` rename
+//! tracking, and `--source` tip attribution.
+
+use super::options::LogOpts;
+use crate::cmd::diffcore::{self, Content};
+use crate::cmd::log_format::read_commit;
+use crate::cmd::revwalk::{self, Walked};
+use crate::error::{CliError, CliResult};
+use crate::util::work_tree;
+use arks_object::Commit;
+use arks_oid::Oid;
+use arks_repo::Repository;
+use std::collections::{HashMap, HashSet};
+
 /// Shared driver for `log` and `whatchanged`.
 /// `-L`: keep the commits that change the tracked ranges (newest first,
 /// before `-n` / `--skip`) and return their patches (`\n` + text).
-fn line_log_select(
+pub(super) fn line_log_select(
     repo: &Repository,
     opts: &LogOpts,
     paths: &[String],
@@ -49,7 +63,7 @@ fn line_log_select(
     Ok(patches)
 }
 
-type FollowSpecs = HashMap<Oid, Vec<String>>;
+pub(super) type FollowSpecs = HashMap<Oid, Vec<String>>;
 
 /// `--follow`: walk history following a single file across exact and
 /// similarity-based renames (primary: <https://git-scm.com/docs/git-log>).
@@ -57,7 +71,7 @@ type FollowSpecs = HashMap<Oid, Vec<String>>;
 /// Returns `(kept_commits, per_commit_pathspecs)` so diff renderers (`-p`,
 /// `--stat`, `--name-status`, etc.) inspect the active path at each commit
 /// (or `[old_path, new_path]` on rename commits).
-fn follow_select(
+pub(super) fn follow_select(
     repo: &Repository,
     opts: &LogOpts,
     tips: &revwalk::Tips,
@@ -333,7 +347,7 @@ fn follow_select(
 
 /// `--source`: the tip name each shown commit was first reached from
 /// (tips walked newest first, as the walk visits them).
-fn sources(
+pub(super) fn sources(
     repo: &Repository,
     tips: &revwalk::Tips,
     list: &[Walked],

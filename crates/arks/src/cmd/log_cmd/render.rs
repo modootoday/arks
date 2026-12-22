@@ -1,3 +1,23 @@
+//! Decorations, commit header formatting, and record/graph rendering for `log` and `show`.
+
+use super::options::LogOpts;
+use crate::cmd::diffcore::combined;
+use crate::cmd::diffcore::emit::{EmitCtx, emit};
+use crate::cmd::diffcore::options::DiffOptions;
+use crate::cmd::diffcore::{self, Content, Pair};
+use crate::cmd::log_format::{DateMode, FmtCtx, Pretty, expand_ctx, take_pretty};
+use crate::cmd::log_graph::Graph;
+use crate::cmd::mailmap::Mailmap;
+use crate::cmd::revwalk::Walked;
+use crate::cmd::shared::{abbrev_hex, tag_target};
+use crate::error::CliResult;
+use arks_object::{Commit, ObjectKind, Signature};
+use arks_oid::Oid;
+use arks_refs::RefTarget;
+use arks_repo::Repository;
+use std::collections::HashMap;
+use std::io::Write;
+
 fn refname_matches(pat: &str, name: &str) -> bool {
     let full = if pat.starts_with("refs/") {
         pat.to_string()
@@ -21,7 +41,7 @@ pub(crate) fn decoration_labels(repo: &Repository) -> CliResult<HashMap<Oid, Vec
     decorations_filtered(repo, false, &[], &[])
 }
 
-fn decorations_filtered(
+pub(super) fn decorations_filtered(
     repo: &Repository,
     full: bool,
     include: &[String],
@@ -106,19 +126,19 @@ fn indented_message(msg: &str) -> String {
 }
 
 /// Per-run formatting state for commit headers.
-struct HeaderFmt<'a> {
-    repo: &'a Repository,
-    pretty: Pretty,
-    date: DateMode,
-    decorate: bool,
-    abbrev: Option<usize>,
-    parents: bool,
-    children: Option<&'a HashMap<Oid, Vec<Oid>>>,
-    source: Option<&'a HashMap<Oid, String>>,
-    mailmap: Option<&'a Mailmap>,
-    log_size: bool,
-    show_signature: bool,
-    ctx: FmtCtx<'a>,
+pub(super) struct HeaderFmt<'a> {
+    pub(super) repo: &'a Repository,
+    pub(super) pretty: Pretty,
+    pub(super) date: DateMode,
+    pub(super) decorate: bool,
+    pub(super) abbrev: Option<usize>,
+    pub(super) parents: bool,
+    pub(super) children: Option<&'a HashMap<Oid, Vec<Oid>>>,
+    pub(super) source: Option<&'a HashMap<Oid, String>>,
+    pub(super) mailmap: Option<&'a Mailmap>,
+    pub(super) log_size: bool,
+    pub(super) show_signature: bool,
+    pub(super) ctx: FmtCtx<'a>,
 }
 
 impl HeaderFmt<'_> {
@@ -361,13 +381,13 @@ pub(crate) fn format_commit_header(
 }
 
 /// Writes commit records with git's separator / terminator rules.
-struct Printer<'a> {
-    content: &'a Content<'a>,
-    opts: &'a LogOpts,
-    fmt: HeaderFmt<'a>,
-    shown_one: bool,
-    graph: Option<Graph<Oid>>,
-    missing_newline: bool,
+pub(super) struct Printer<'a> {
+    pub(super) content: &'a Content<'a>,
+    pub(super) opts: &'a LogOpts,
+    pub(super) fmt: HeaderFmt<'a>,
+    pub(super) shown_one: bool,
+    pub(super) graph: Option<Graph<Oid>>,
+    pub(super) missing_newline: bool,
 }
 
 impl Printer<'_> {
@@ -438,7 +458,7 @@ impl Printer<'_> {
 
     /// One commit record.
     #[allow(clippy::too_many_arguments)]
-    fn commit(
+    pub(super) fn commit(
         &mut self,
         out: &mut impl Write,
         oid: &Oid,
@@ -546,7 +566,7 @@ impl Printer<'_> {
 }
 
 /// The diff shown with one record.
-enum RecordDiff {
+pub(super) enum RecordDiff {
     None,
     Pairs(Vec<Pair>),
     /// Combined entries, mode, and the first-parent pairs that stat
@@ -559,7 +579,7 @@ enum RecordDiff {
 }
 
 /// Diff of `c` against `parent` (root: the empty tree) through diffcore.
-fn diff_against(
+pub(super) fn diff_against(
     content: &Content<'_>,
     o: &DiffOptions,
     parent: Option<&Oid>,
@@ -587,11 +607,11 @@ fn diff_against(
     Ok(pairs)
 }
 
-fn pretty_uses_decoration(p: &Pretty) -> bool {
+pub(super) fn pretty_uses_decoration(p: &Pretty) -> bool {
     matches!(p, Pretty::Format(f) | Pretty::TFormat(f) if f.contains("%d") || f.contains("%D"))
 }
 
-fn mark_of(w: &Walked, o: &LogOpts) -> String {
+pub(super) fn mark_of(w: &Walked, o: &LogOpts) -> String {
     if w.boundary {
         return "- ".into();
     }

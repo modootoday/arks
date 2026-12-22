@@ -19,29 +19,30 @@
 //! `log --graph` draws the lane graph over a topo-ordered walk; `show --graph`
 //! prints each commit as a lone `*`.
 
-use crate::cmd::diffcore::combined;
-use crate::cmd::diffcore::emit::{EmitCtx, emit};
-use crate::cmd::diffcore::options::{Args, DiffOptions};
-use crate::cmd::diffcore::{self, Content, Pair};
-use crate::cmd::log_format::{DateMode, FmtCtx, Pretty, expand_ctx, read_commit, take_pretty};
+mod options;
+mod render;
+mod walk;
+
+pub(crate) use render::{decoration_labels, format_commit_header};
+
+use crate::cmd::diffcore::{self, Content, combined};
+use crate::cmd::log_format::{DateMode, FmtCtx, Pretty};
 use crate::cmd::log_graph::Graph;
 use crate::cmd::mailmap::Mailmap;
-use crate::cmd::revwalk::{self, RevOpts, Walked};
-use crate::cmd::shared::{abbrev_hex, resolve_rev, tag_target};
+use crate::cmd::revwalk;
+use crate::cmd::shared::{resolve_rev, tag_target};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_object::{Commit, ObjectKind, Signature};
 use arks_oid::Oid;
-use arks_refs::RefTarget;
-use arks_repo::Repository;
+use options::{Decorate, DiffMerges, LogOpts, parse_opts, pathspecs};
+use render::{
+    HeaderFmt, Printer, RecordDiff, decorations_filtered, diff_against, mark_of,
+    pretty_uses_decoration,
+};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
-use std::path::PathBuf;
-
-include!("options.rs");
-include!("render.rs");
-include!("walk.rs");
-
+use walk::{follow_select, line_log_select, sources};
 
 fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     let (mut opts, paths, parsed_repo, parsed_cfg) = parse_opts(args, cmd)?;
