@@ -12,6 +12,7 @@
 //! Cite: <https://git-scm.com/docs/git-rebase> (behaviour, not code).
 
 mod root;
+mod start_dir;
 
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
@@ -97,6 +98,7 @@ fn no_rebase() -> CliError {
 }
 
 pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
+    start_dir::go_to_the_top()?;
     let p = parse(
         "rebase",
         args,
