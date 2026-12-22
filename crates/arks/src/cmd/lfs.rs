@@ -137,7 +137,7 @@ fn cmd_lfs_install(args: &[String]) -> CliResult<()> {
     let _local = args.iter().any(|a| a == "--local");
     let repo = open_repo()?;
     let cfg_path = repo.common_dir().join("config");
-    let mut text = fs::read_to_string(&cfg_path).unwrap_or_default();
+    let mut text = crate::cmd::config::read_to_edit(&cfg_path)?;
     if !text.contains("[filter \"lfs\"]") {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');

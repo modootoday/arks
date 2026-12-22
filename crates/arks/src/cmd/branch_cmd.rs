@@ -444,7 +444,7 @@ fn edit_description(repo: &Repository, branch: Option<&str>) -> CliResult<()> {
             return Err(CliError::Exit(1, "error: editor failed".into()));
         }
     }
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = crate::cmd::config::read_to_edit(&path)?;
     let desc = crate::cmd::trailers::stripspace(&text, true);
     if desc.is_empty() {
         if cfg.get(&key).is_some() {

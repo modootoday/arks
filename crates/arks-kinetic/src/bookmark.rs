@@ -456,6 +456,7 @@ pub fn rename_bookmark(
     let new_ref = format!("{HEADS_PREFIX}{new_valid}");
 
     let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark rename")?;
+    read_config(repo.common_dir())?;
     let (heads, mut view) = kstore.journal().current_view()?;
     if view.refs.contains_key(&new_ref) || repo.refs().read(&new_ref).is_ok() {
         return Err(KineticError::InvalidOp(format!(
@@ -562,6 +563,7 @@ pub fn delete_bookmark(
     let refname = format!("{HEADS_PREFIX}{valid_name}");
 
     let _bm_lock = crate::acquire_bookmarks_lock(repo.common_dir(), "bookmark delete")?;
+    read_config(repo.common_dir())?;
     let (heads, mut view) = kstore.journal().current_view()?;
     let git_oid = repo.refs().resolve(&refname).ok();
     let old_state = view.refs.remove(&refname);
@@ -1270,6 +1272,20 @@ fn read_branch_tracking(common_dir: &Path, name: &str) -> Option<BookmarkTrackSp
     read_all_branch_tracking(common_dir).remove(name)
 }
 
+/// Text of the repository's `config` for a change; empty if there is no such file. A file
+/// that cannot be read as it is, is an error, since writing it back would drop the rest.
+fn read_config(common_dir: &Path) -> Result<String, KineticError> {
+    let path = common_dir.join("config");
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(KineticError::Io(format!(
+            "cannot change {}: {e}; nothing was written",
+            path.display()
+        ))),
+    }
+}
+
 fn write_branch_tracking_config(
     common_dir: &Path,
     name: &str,
@@ -1277,7 +1293,7 @@ fn write_branch_tracking_config(
     merge: &str,
 ) -> Result<(), KineticError> {
     let cfg_path = common_dir.join("config");
-    let existing = fs::read_to_string(&cfg_path).unwrap_or_default();
+    let existing = read_config(common_dir)?;
     let updated = set_branch_tracking_in_text(&existing, name, remote, merge);
     if updated != existing {
         write_atomic(&cfg_path, updated.as_bytes())?;
@@ -1287,9 +1303,7 @@ fn write_branch_tracking_config(
 
 fn remove_branch_tracking_config(common_dir: &Path, name: &str) -> Result<(), KineticError> {
     let cfg_path = common_dir.join("config");
-    let Ok(existing) = fs::read_to_string(&cfg_path) else {
-        return Ok(());
-    };
+    let existing = read_config(common_dir)?;
     let updated = remove_branch_tracking_in_text(&existing, name);
     if updated != existing {
         write_atomic(&cfg_path, updated.as_bytes())?;
@@ -1486,6 +1500,17 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    #[test]
+    fn tracking_config_that_is_not_utf8_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let text = b"[user]\n\tname = Andr\xe9\n[branch \"b\"]\n\tremote = origin\n";
+        fs::write(&config, text).unwrap();
+        assert!(write_branch_tracking_config(dir.path(), "b", "o2", "refs/heads/b").is_err());
+        assert!(remove_branch_tracking_config(dir.path(), "b").is_err());
+        assert_eq!(fs::read(&config).unwrap(), text);
     }
 
     #[test]

@@ -137,6 +137,7 @@ fn sparse_init(cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
     validate_sparse_index_cone(cone, sparse_index)?;
     let repo = open_repo()?;
     check_sparse_locks(&repo)?;
+    crate::cmd::config::read_to_edit(&local_config_path(&repo))?;
     let info = repo.git_dir().join("info");
     fs::create_dir_all(&info)?;
     let path = info.join("sparse-checkout");
@@ -297,7 +298,7 @@ pub(crate) fn inherit_sparsity(src: &arks_repo::Repository, new_work_tree: &Path
         // Per-worktree settings, as `git sparse-checkout` writes them.
         let cone = config_bool(src, "core.sparseCheckoutCone").unwrap_or(true);
         let cfg = new_repo.git_dir().join("config.worktree");
-        let mut text = fs::read_to_string(&cfg).unwrap_or_default();
+        let mut text = crate::cmd::config::read_to_edit(&cfg)?;
         text = config_set_simple(&text, "core.sparseCheckout", "true")?;
         text = config_set_simple(
             &text,
@@ -663,6 +664,7 @@ fn sparse_list() -> CliResult<()> {
 fn sparse_disable() -> CliResult<()> {
     let mut repo = open_repo()?;
     check_sparse_locks(&repo)?;
+    crate::cmd::config::read_to_edit(&local_config_path(&repo))?;
     let work = work_tree(&repo)?;
     let had_index_file = repo.index_path().is_file();
     let mut index = read_index_raw(&repo)?;
@@ -904,7 +906,7 @@ fn local_config_path(repo: &arks_repo::Repository) -> PathBuf {
 }
 
 fn set_config_bool_at(cfg_path: &Path, key: &str, value: bool) -> CliResult<()> {
-    let text = fs::read_to_string(cfg_path).unwrap_or_default();
+    let text = crate::cmd::config::read_to_edit(cfg_path)?;
     let val = if value { "true" } else { "false" };
     let new = config_set_simple(&text, key, val)?;
     fs::write(cfg_path, new)?;
@@ -912,9 +914,7 @@ fn set_config_bool_at(cfg_path: &Path, key: &str, value: bool) -> CliResult<()> 
 }
 
 fn unset_config_key_at(cfg_path: &Path, key: &str) -> CliResult<()> {
-    let Ok(text) = fs::read_to_string(cfg_path) else {
-        return Ok(());
-    };
+    let text = crate::cmd::config::read_to_edit(cfg_path)?;
     let (section, name) = key
         .rsplit_once('.')
         .ok_or_else(|| CliError::Usage(format!("bad config key {key}")))?;
