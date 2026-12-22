@@ -1172,16 +1172,11 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
-            if ok {
-                Ok(())
-            } else {
-                Err(Stop::Fail(CliError::Exit(
-                    1,
-                    format!(
-                        "warning: execution failed: {arg}\nYou can fix the problem, and then run\n\n  git rebase --continue\n"
-                    ),
-                )))
-            }
+            // The next step could write over what the command left.
+            let left = open_repo()
+                .and_then(|repo| worktree_state(&repo))
+                .map_err(Stop::Fail)?;
+            changes::after_exec(arg, ok, left.as_deref()).map_err(Stop::Fail)
         }
         "break" | "b" => {
             if let Ok(repo) = open_repo()
