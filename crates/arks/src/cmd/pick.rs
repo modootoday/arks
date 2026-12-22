@@ -596,8 +596,8 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     };
     let work = work_tree(&repo)?;
     // Local changes to paths the pick touches would be overwritten.
-    let base_map = tree_map_of(&repo, &base_tree)?;
-    let theirs_map = tree_map_of(&repo, &theirs_tree)?;
+    let base_map = crate::cmd::switch_tree::commit_files(&repo, &base_tree)?;
+    let theirs_map = crate::cmd::switch_tree::commit_files(&repo, &theirs_tree)?;
     let mut touched: Vec<&String> = base_map
         .keys()
         .chain(theirs_map.keys())
@@ -767,7 +767,10 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
                     "CONFLICT (modify/delete): {p} deleted in {gone} and modified in {kept}.  Version {kept} of {p} left in tree."
                 );
             } else {
-                println!("Auto-merging {p}");
+                // Not merged: the same content on both sides, with different modes.
+                if result.auto_merged.contains(p) {
+                    println!("Auto-merging {p}");
+                }
                 println!("CONFLICT ({kind}): Merge conflict in {p}");
             }
         }
@@ -923,23 +926,6 @@ fn put(repo: &mut Repository, kind: ObjectKind, payload: Vec<u8>) -> CliResult<O
     Ok(repo
         .store_mut()
         .put(format, &RawObject::new(kind, payload))?)
-}
-
-fn tree_map_of(repo: &Repository, tree: &Oid) -> CliResult<std::collections::HashMap<String, Oid>> {
-    let mut out = std::collections::HashMap::new();
-    let mut stack = vec![(String::new(), *tree)];
-    while let Some((prefix, t)) = stack.pop() {
-        let obj = repo.get_object(&t)?;
-        for e in arks_object::Tree::decode(&obj.payload, repo.oid_kind())?.entries {
-            let name = format!("{prefix}{}", e.name);
-            if e.mode.is_tree() {
-                stack.push((format!("{name}/"), e.oid));
-            } else {
-                out.insert(name, e.oid);
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn update_head(repo: &Repository, old: &Oid, new: &Oid, reflog: &str) -> CliResult<()> {

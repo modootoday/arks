@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Side {
     mode: u32,
     oid: Oid,
@@ -420,17 +420,15 @@ fn merge_path_sides(
     };
     match (b, o, t) {
         (None, None, None) => {}
-        (Some(x), Some(y), Some(z)) if x.oid == y.oid && y.oid == z.oid => {
+        // A change of the file mode alone is a change too.
+        (_, Some(y), Some(z)) if y == z => {
             plan.ops.push(take(&mut plan.entries, path, y, true));
         }
-        (_, Some(y), Some(z)) if y.oid == z.oid && y.mode == z.mode => {
-            plan.ops.push(take(&mut plan.entries, path, y, true));
-        }
-        (Some(x), Some(y), Some(z)) if x.oid == y.oid && x.mode == y.mode => {
+        (Some(x), Some(y), Some(z)) if x == y => {
             // unchanged in ours -> take theirs
             plan.ops.push(take(&mut plan.entries, path, z, false));
         }
-        (Some(x), Some(y), Some(z)) if x.oid == z.oid && x.mode == z.mode => {
+        (Some(x), Some(y), Some(z)) if x == z => {
             // unchanged in theirs -> take ours
             plan.ops.push(take(&mut plan.entries, path, y, true));
         }
@@ -438,10 +436,10 @@ fn merge_path_sides(
         (None, None, Some(z)) => plan.ops.push(take(&mut plan.entries, path, z, false)),
         // deleted in both, or deleted on one side and unchanged on the other
         (Some(_), None, None) => plan.ops.push(WorkOp::Remove(path.to_string())),
-        (Some(x), Some(y), None) if x.oid == y.oid => {
+        (Some(x), Some(y), None) if x == y => {
             plan.ops.push(WorkOp::Remove(path.to_string()));
         }
-        (Some(x), None, Some(z)) if x.oid == z.oid => {
+        (Some(x), None, Some(z)) if x == z => {
             plan.ops.push(WorkOp::Remove(path.to_string()));
         }
         (_, Some(y), Some(z)) if y.mode != 0o160000 && z.mode != 0o160000 => {
@@ -453,7 +451,9 @@ fn merge_path_sides(
                 plan.auto_merged.push(path.to_string());
             }
             let mode = merge_mode(b.map(|x| x.mode), y.mode, z.mode);
-            let (merged, conflicted) = (m.bytes, m.conflict);
+            // Added on both sides with different modes: git records a conflict.
+            let conflicted = m.conflict || (b.is_none() && y.mode != z.mode);
+            let merged = m.bytes;
             if !conflicted {
                 let oid =
                     RawObject::new(ObjectKind::Blob, merged.clone()).oid(repo.object_format())?;
@@ -814,8 +814,8 @@ fn write_conflict_file(
             path,
             &blob.payload,
         );
-        fs::write(abs, out.as_ref())?;
-        return Ok(());
+        fs::write(&abs, out.as_ref())?;
+        return set_exec(&abs, kept.mode);
     }
     let mut body = String::new();
     body.push_str("<<<<<<< ours\n");

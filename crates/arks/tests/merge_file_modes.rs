@@ -126,6 +126,142 @@ fn merge_cherry_pick_and_rebase_change_the_file() {
     }
 }
 
+/// A repository where `side` changes the mode of `f` and nothing else, and `main` another
+/// file.
+fn mode_alone(from: u32, to: u32) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    let r = tmp.path();
+    arks(r, &["init", "-q", "-b", "main"]);
+    commit(r, BASE, from, "one");
+    arks(r, &["checkout", "-q", "-b", "side"]);
+    commit(r, BASE, to, "side");
+    arks(r, &["checkout", "-q", "main"]);
+    fs::write(r.join("other"), "x\n").unwrap();
+    arks(r, &["add", "other"]);
+    arks(r, &["commit", "-q", "-m", "main"]);
+    tmp
+}
+
+#[test]
+fn a_change_of_the_mode_alone_is_merged() {
+    for (from, to) in BOTH_WAYS {
+        for args in [["merge", "side"], ["cherry-pick", "side"]] {
+            for tool in tools() {
+                let tmp = mode_alone(from, to);
+                let r = tmp.path();
+                let out = command(tool, r).args(args).output().unwrap();
+                let ctx = format!("{tool} {args:?}, {from:o} to {to:o}");
+                assert_eq!(out.status.code(), Some(0), "{ctx}");
+                let entry = arks(r, &["ls-tree", "HEAD", "f"]);
+                assert!(entry.starts_with(&format!("100{to:o} ")), "{ctx}: {entry}");
+                check(r, to, &ctx);
+            }
+        }
+        for tool in tools() {
+            let tmp = TempDir::new().unwrap();
+            let r = tmp.path();
+            arks(r, &["init", "-q", "-b", "main"]);
+            commit(r, BASE, to, "one");
+            commit(r, BASE, from, "change");
+            commit(r, MAIN, from, "later");
+            let out = command(tool, r)
+                .args(["revert", "--no-edit", "HEAD~1"])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(0), "{tool} revert");
+            check(r, to, &format!("{tool} revert to {to:o}"));
+        }
+    }
+}
+
+/// The merge would write the file, so an edit there stops it, and nothing changes.
+#[test]
+fn a_change_of_the_mode_alone_does_not_overwrite_an_edit() {
+    for (args, code) in [(["merge", "side"], 2), (["cherry-pick", "side"], 128)] {
+        for tool in tools() {
+            let tmp = mode_alone(0o644, 0o755);
+            let r = tmp.path();
+            let head = arks(r, &["rev-parse", "HEAD"]);
+            fs::write(r.join("f"), "edited\n").unwrap();
+            let out = command(tool, r).args(args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(code), "{tool} {args:?}: {stderr}");
+            assert!(
+                stderr.contains("would be overwritten by merge:"),
+                "{stderr}"
+            );
+            assert_eq!(fs::read_to_string(r.join("f")).unwrap(), "edited\n");
+            assert_eq!(arks(r, &["rev-parse", "HEAD"]), head, "{tool} {args:?}");
+        }
+    }
+}
+
+/// One side deletes the file, the other changes its mode: a conflict, and the file stays
+/// with the changed mode.
+#[test]
+fn a_change_of_the_mode_against_a_deletion_is_a_conflict() {
+    for deleted_here in [true, false] {
+        for tool in tools() {
+            let tmp = TempDir::new().unwrap();
+            let r = tmp.path();
+            arks(r, &["init", "-q", "-b", "main"]);
+            commit(r, BASE, 0o644, "one");
+            arks(r, &["branch", "side"]);
+            let (keeps, deletes) = if deleted_here {
+                ("side", "main")
+            } else {
+                ("main", "side")
+            };
+            arks(r, &["checkout", "-q", deletes]);
+            arks(r, &["rm", "-q", "f"]);
+            arks(r, &["commit", "-q", "-m", "delete"]);
+            arks(r, &["checkout", "-q", keeps]);
+            commit(r, BASE, 0o755, "mode");
+            arks(r, &["checkout", "-q", "main"]);
+            let out = command(tool, r).args(["merge", "side"]).output().unwrap();
+            let ctx = format!("{tool}, deleted here: {deleted_here}");
+            assert_eq!(out.status.code(), Some(1), "{ctx}");
+            assert_eq!(
+                arks(r, &["ls-files", "-u", "f"]).lines().count(),
+                2,
+                "{ctx}"
+            );
+            assert_eq!(fs::read_to_string(r.join("f")).unwrap(), BASE, "{ctx}");
+            assert!(executable(r), "{ctx}");
+        }
+    }
+}
+
+/// Both sides add the same file with different modes: a conflict, and our mode stays.
+#[test]
+fn a_file_added_with_two_modes_is_a_conflict() {
+    for verb in ["merge", "cherry-pick"] {
+        for tool in tools() {
+            let tmp = TempDir::new().unwrap();
+            let r = tmp.path();
+            arks(r, &["init", "-q", "-b", "main"]);
+            fs::write(r.join("other"), "x\n").unwrap();
+            arks(r, &["add", "other"]);
+            arks(r, &["commit", "-q", "-m", "one"]);
+            arks(r, &["checkout", "-q", "-b", "side"]);
+            commit(r, BASE, 0o644, "side");
+            arks(r, &["checkout", "-q", "main"]);
+            commit(r, BASE, 0o755, "main");
+            let out = command(tool, r).args([verb, "side"]).output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(out.status.code(), Some(1), "{tool} {verb}: {stdout}");
+            assert!(
+                stdout.starts_with("CONFLICT (add/add): Merge conflict in f\n"),
+                "{tool} {verb}: {stdout}"
+            );
+            let unmerged = arks(r, &["ls-files", "-u", "f"]);
+            assert_eq!(unmerged.lines().count(), 2, "{tool} {verb}: {unmerged}");
+            assert_eq!(fs::read_to_string(r.join("f")).unwrap(), BASE);
+            assert!(executable(r), "{tool} {verb}");
+        }
+    }
+}
+
 #[test]
 fn revert_changes_the_file_back() {
     for (from, to) in BOTH_WAYS {
