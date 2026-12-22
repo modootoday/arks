@@ -336,7 +336,7 @@ function	crates/arks-server/src/fabric.rs::handle_fabric_sync_as	250
 function	crates/arks-server/src/http.rs::handle_smart_http_auth_opts	200
 function	crates/arks-server/src/push_onto.rs::execute_push_onto_as	400
 function	crates/arks-server/src/receive.rs::receive_pack_with	450
-function	crates/arks-server/src/serve/connection.rs::handle_connection_io_with_initial	450
+function	crates/arks-server/src/serve/connection.rs::handle_connection_io	450
 function	crates/arks-server/src/serve/connection.rs::try_handle_streaming_lfs	200
 function	crates/arks-server/src/serve/dispatch.rs::dispatch_parsed_request	250
 function	crates/arks-server/src/ssh_pq_crypto.rs::verify_openssh_user_cert	200

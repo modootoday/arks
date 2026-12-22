@@ -238,7 +238,7 @@ pub(super) fn handle_connection(
         if tls.conn.alpn_protocol() == Some(b"h2".as_slice()) {
             return serve_h2_stream(tls, peer_ip, true, git_dir, opts);
         }
-        handle_connection_io_with_initial(&mut tls, Vec::new(), None, peer_ip, git_dir, opts)
+        handle_connection_io(&mut tls, Vec::new(), None, peer_ip, git_dir, opts)
     } else {
         let header_timeout = opts.header_timeout.unwrap_or_else(max_http_header_timeout);
         match sniff_cleartext_protocol(&mut stream, header_timeout)? {
@@ -253,14 +253,9 @@ pub(super) fn handle_connection(
                     opts,
                 )
             }
-            CleartextSniff::Http1(prefix, deadline) => handle_connection_io_with_initial(
-                &mut stream,
-                prefix,
-                Some(deadline),
-                peer_ip,
-                git_dir,
-                opts,
-            ),
+            CleartextSniff::Http1(prefix, deadline) => {
+                handle_connection_io(&mut stream, prefix, Some(deadline), peer_ip, git_dir, opts)
+            }
             CleartextSniff::TimedOut | CleartextSniff::EmptyEof => Ok(()),
         }
     }
@@ -463,7 +458,7 @@ impl Http1Framing {
     }
 }
 
-fn handle_connection_io_with_initial<S: HttpStream>(
+fn handle_connection_io<S: HttpStream>(
     stream: &mut S,
     initial_buf: Vec<u8>,
     first_deadline: Option<Instant>,
