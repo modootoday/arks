@@ -3,7 +3,7 @@ id: sot:root/structural-conventions
 title: Structural conventions
 status: active
 created: 2026-11-08T08:54:10Z
-updated: 2026-12-22T07:00:00Z
+updated: 2026-12-22T06:10:17Z
 tags: [structure, srp, modular, naming, crates, conventions, agents, verify, fixtures, symmetry, maintenance]
 verify: manual
 rel:
@@ -15,12 +15,13 @@ rel:
     - sot:root/product-intent
     - sot:root/product-verification-clean-room
     - adr:root/20261222050535
+    - adr:root/20261222061017
   evidence: [research:root/20261110095355]
 ---
 
 # Structural conventions
 
-Version 0.4.0. Normative **structure and modularity** rules for arks source, Specfold, and agent surfaces. Dependency rings and proposed crate names remain owned by [[sot:root/crate-architecture]]. Product / crate / bin identity remains owned by [[sot:root/product-naming]]. Bottom-up delivery order remains owned by [[sot:root/product-intent]] and rule `70-bottom-up-build-order`. Clean-room tree ownership: [[sot:root/product-verification-clean-room]]; layout research [[research:root/20261110095355]].
+Version 0.5.0. Normative **structure and modularity** rules for arks source, Specfold, and agent surfaces. Dependency rings and proposed crate names remain owned by [[sot:root/crate-architecture]]. Product / crate / bin identity remains owned by [[sot:root/product-naming]]. Bottom-up delivery order remains owned by [[sot:root/product-intent]] and rule `70-bottom-up-build-order`. Clean-room tree ownership: [[sot:root/product-verification-clean-room]]; layout research [[research:root/20261110095355]].
 
 Convention affinity (cite, do not fork megas): humanymous `C:\workspaces\humanymous\.spec\sot\crate-architecture.sot.md`, `C:\workspaces\humanymous\.spec\sot\rust-migration.sot.md` (Structure and naming), `C:\workspaces\humanymous\.spec\sot\structural-development.sot.md` (bottom-up / `src/<context>` pattern), `C:\workspaces\humanymous\.agents\rules\10-rust-conventions.md`.
 
@@ -95,6 +96,9 @@ Applies to `v1.0` and `v2.0` until the end of life of 1.x. `main` follows `v2.0`
 - **Y4.** Behaviour of 1.x comes before symmetry. An item that can be reached through the public API of a published 1.x crate keeps its path and signature. Machine-readable output, exit codes and formats of 1.x stay. Help and messages take the 2.x wording where it only informs and is true on `v1.0`; text that Git prints too follows Git on both lines.
 - **Y5.** A shared file that differs is recorded with one reason: connecting file, behaviour of 1.x, public API of 1.x, or a pending pair. A file that implements a different format on disk or on the wire counts as behaviour of 1.x: the row names the format, the signatures are equal, and the file holds only the differing part. A `mod` or `pub use` line that names a module file missing on `v1.0` is not a difference.
 - **Y6.** Alignment work runs in lanes with fixed, disjoint sets of files. An integrator reviews, tests and opens the pull requests.
+- **Y7.** The unit is the item (function, type, constant, trait). It climbs in steps: same file, same name, same signature, same body. An alignment pull request does one kind of step, and no item ends lower than before, except as the first half of a recorded pair. Order: inside a module place, name, signature, extract, body; across crates from the inner rings outward. Design: [[adr:root/20261222061017]].
+- **Y8.** Differences live at the leaves. The differing part of a shared function becomes a function of its own with the same name and signature on both lines; the function around it becomes equal. A part without a meaning that a name can say is not split off. Shared code does not ask for the version or the line.
+- **Y9.** Functions that do the same job have one name on both lines, the one that says best what it does. This holds for items that cannot be reached from outside their crate; published items of either line keep name, path and signature (Y4 goes first). A parameter that only 2.x needs is taken by 1.x with its neutral value, and 1.x never ignores another value silently; a suffix that only marks the newer version does not make a second function.
 
 ### 10. How the rules are checked
 
@@ -102,7 +106,8 @@ Applies to `v1.0` and `v2.0` until the end of life of 1.x. `main` follows `v2.0`
 | --- | --- | --- |
 | File and function length, duplicated blocks, dependency direction, catch-all module names (rules 1, 4, 18, 19) | structure ratchet: a committed baseline that may only shrink | planned; review rule until then |
 | Y1, Y5 | symmetry list: a difference without a row fails | planned; review rule until then |
-| S1 to S4, Y2 to Y4, Y6 | review | review rule |
+| Y7 | symmetry list, kept per item | planned; review rule until then |
+| S1 to S4, Y2 to Y4, Y6, Y8, Y9 | review | review rule |
 
 ### Agent surfaces
 
