@@ -55,6 +55,7 @@ Version **0.7.0**. Unit SoT for Ring 7 primary package + binary `arks` ([[sot:ro
 2. **Binary name `arks`.** No `git` substring in package/bin names ([[sot:root/product-naming]]). Drop-in is via user `alias git=arks` / PATH shim ([[sot:root/cli-surface]]).
 3. **Help honesty.** `arks --help` lists **only** implemented Wave L+H+Pa+Pb+Pc (+ residual) commands for this claim tier. Refuse-closed rows (`repack`, `sparse-checkout`, `maintenance`, `backfill`, `range-diff`, `notes`, `filter-branch`) and unimplemented options **refuse** (non-zero; no repo mutation). Residual implement: `worktree` / `submodule` per [[plan:root/20261109022956]] ([[sot:root/cli-surface]]).
 4. **No lease / CELIR / server** in M9 product paths. Remotes remain **client** only ([[sot:root/arks-remote]]). No L1+ lease runtime (**M10**). No Git server (**M11**).
+5. **Work-tree writes.** A command that writes or removes tracked files follows [[sot:root/work-tree-content-safety]].
 
 ### Wave L command → library map (retained)
 
