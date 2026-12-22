@@ -23,6 +23,7 @@
 use crate::cmd::bre::Bre;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// Above this many lines on both sides combined, fall back to one replace.
 pub const MAX_LINES: usize = 400_000;
@@ -78,10 +79,14 @@ impl LineOpts {
             && !self.ignore_cr_at_eol
     }
 
-    /// Returns true when neither whitespace normalization nor blank-line/regex filtering is active.
+    /// Returns true when neither whitespace normalization nor blank-line/regex filtering is active,
+    /// and a common beginning and end may be left out before the lines are counted.
     #[inline]
     pub(crate) fn is_plain_raw(&self) -> bool {
-        self.is_raw_identity() && !self.ignore_blank_lines && self.ignore_regex.is_empty()
+        self.is_raw_identity()
+            && !self.ignore_blank_lines
+            && self.ignore_regex.is_empty()
+            && self.algo != Algo::Histogram
     }
 
     /// Comparison key of one line (newline presence is kept).
@@ -167,13 +172,18 @@ pub fn diff_lines(a: &[&[u8]], b: &[&[u8]], o: &LineOpts) -> Vec<Op> {
         s.extend(std::iter::repeat_n(Op::Ins, b.len()));
         return s;
     }
-    // Trim byte-identical common prefix and suffix before hashing/interning.
+    // Trim byte-identical common prefix and suffix before hashing/interning. Not for
+    // `histogram`: copies of a line count there wherever they stand.
+    let trim = o.algo != Algo::Histogram;
     let mut pre = 0usize;
-    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
+    while trim && pre < a.len() && pre < b.len() && a[pre] == b[pre] {
         pre += 1;
     }
     let mut suf = 0usize;
-    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
+    while trim
+        && suf < a.len() - pre
+        && suf < b.len() - pre
+        && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
     {
         suf += 1;
     }
@@ -186,8 +196,7 @@ pub fn diff_lines(a: &[&[u8]], b: &[&[u8]], o: &LineOpts) -> Vec<Op> {
         ops.extend(std::iter::repeat_n(Op::Eq, suf));
         return ops;
     }
-    if ra.len() == 1 && rb.len() == 1 && o.is_raw_identity() {
-        // Common prefix/suffix trimming already guarantees `ra[0] != rb[0]`.
+    if ra.len() == 1 && rb.len() == 1 && ra != rb && o.is_raw_identity() {
         let mut ops = Vec::with_capacity(pre + 2 + suf);
         ops.extend(std::iter::repeat_n(Op::Eq, pre));
         ops.push(Op::Del);
@@ -403,63 +412,118 @@ fn lis(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
     out
 }
 
-/// Histogram diff: split at the common region whose lines occur least
-/// often in `a`; regions without a common line fall back to Myers.
-fn histogram(a: &[u32], b: &[u32], out: &mut Vec<Op>) {
-    const MAX_CHAIN: usize = 64;
-    if a.is_empty() || b.is_empty() {
-        out.extend(std::iter::repeat_n(Op::Del, a.len()));
-        out.extend(std::iter::repeat_n(Op::Ins, b.len()));
-        return;
+/// A line that stands more often than this in the old side is no place to split at.
+const MOST_COPIES: usize = 64;
+
+/// The places of every line in one stretch of the old side.
+struct Places {
+    /// By line: how often it is there, and its first place.
+    lines: Vec<(usize, usize)>,
+    /// By place: the next place of the same line.
+    next: Vec<usize>,
+}
+
+impl Places {
+    fn read(&mut self, a: &[u32], old: &Range<usize>) {
+        for at in old.clone().rev() {
+            let (copies, first) = &mut self.lines[a[at] as usize];
+            self.next[at] = *first;
+            (*copies, *first) = (*copies + 1, at);
+        }
     }
-    let mut occ: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (i, x) in a.iter().enumerate() {
-        occ.entry(*x).or_default().push(i);
+
+    fn forget(&mut self, a: &[u32], old: &Range<usize>) {
+        for at in old.clone() {
+            self.lines[a[at] as usize] = (0, 0);
+        }
     }
-    let cnt = |x: u32| occ.get(&x).map_or(0, Vec::len);
-    // (a_start, b_start, len, lowest count)
-    let mut best: Option<(usize, usize, usize, usize)> = None;
-    let mut bi = 0;
-    while bi < b.len() {
-        let mut next_b = bi + 1;
-        if let Some(list) = occ.get(&b[bi])
-            && list.len() <= MAX_CHAIN
-        {
-            for &ai in list {
-                let (mut as_, mut bs) = (ai, bi);
-                let mut rc = list.len();
-                while as_ > 0 && bs > 0 && a[as_ - 1] == b[bs - 1] {
-                    as_ -= 1;
-                    bs -= 1;
-                    rc = rc.min(cnt(a[as_]));
+
+    fn copies(&self, line: u32) -> usize {
+        self.lines[line as usize].0
+    }
+
+    /// The run of common lines to split at, as its place in the old and in the new side; its
+    /// rarest line decides, then its length. `Err` tells whether any line is common.
+    fn split(
+        &self,
+        (a, old): (&[u32], &Range<usize>),
+        (b, new): (&[u32], &Range<usize>),
+    ) -> Result<(Range<usize>, Range<usize>), bool> {
+        let mut best = None;
+        let (mut length, mut rarest) = (0, MOST_COPIES);
+        let mut common = false;
+        let mut from = new.start;
+        while from < new.end {
+            let (copies, mut place) = self.lines[b[from] as usize];
+            let mut after = from + 1;
+            common |= copies > 0;
+            // The places inside of a run that was looked at give the same run or a part of it.
+            let mut seen = old.start;
+            for _ in 0..if copies > rarest { 0 } else { copies } {
+                let at = place;
+                place = self.next[at];
+                if at < seen {
+                    continue;
                 }
-                let (mut ae, mut be) = (ai + 1, bi + 1);
-                while ae < a.len() && be < b.len() && a[ae] == b[be] {
-                    rc = rc.min(cnt(a[ae]));
-                    ae += 1;
-                    be += 1;
-                }
-                if next_b < be {
-                    next_b = be;
-                }
-                let len = ae - as_;
-                let better = match best {
-                    None => true,
-                    Some((_, _, blen, bcnt)) => len > blen || rc < bcnt,
-                };
-                if better {
-                    best = Some((as_, bs, len, rc));
+                let same = |(x, y): &(&u32, &u32)| x == y;
+                let left = (a[old.start..at].iter().rev())
+                    .zip(b[new.start..from].iter().rev())
+                    .take_while(same);
+                let right = (a[at..old.end].iter())
+                    .zip(&b[from..new.end])
+                    .take_while(same);
+                let run = at - left.count()..at + right.count();
+                let start = from - (at - run.start);
+                seen = run.end;
+                after = after.max(start + run.len());
+                let copies = run.clone().map(|at| self.copies(a[at])).min().unwrap_or(0);
+                if run.len() > length || copies < rarest {
+                    (length, rarest) = (run.len(), copies);
+                    best = Some((run, start..start + length));
                 }
             }
+            from = after;
         }
-        bi = next_b;
+        best.ok_or(common)
     }
-    match best {
-        None => out.extend(myers(a, b)),
-        Some((as_, bs, len, _)) => {
-            histogram(&a[..as_], &b[..bs], out);
-            out.extend(std::iter::repeat_n(Op::Eq, len));
-            histogram(&a[as_ + len..], &b[bs + len..], out);
+}
+
+/// Histogram diff: splits both sides at a run of common lines that are rare in the old side,
+/// and goes on before and after it. Where all common lines have too many copies, Myers.
+///
+/// Cite: <https://archive.eclipse.org/jgit/docs/jgit-2.0.0.201206130900-r/apidocs/org/eclipse/jgit/diff/HistogramDiff.html>.
+/// Of two runs the later one in the new side is taken if it is longer or has a rarer line,
+/// which gives the line counts of git 2.43.0.
+fn histogram(a: &[u32], b: &[u32], out: &mut Vec<Op>) {
+    let lines = a.iter().chain(b).max().map_or(0, |line| *line as usize + 1);
+    let mut places = Places {
+        lines: vec![(0, 0); lines],
+        next: vec![0; a.len()],
+    };
+    // What is still to do, the first stretch last; a common run has no `Some`.
+    let mut todo = vec![(0..a.len(), Some(0..b.len()))];
+    while let Some((old, new)) = todo.pop() {
+        let Some(new) = new else {
+            out.extend(old.map(|_| Op::Eq));
+            continue;
+        };
+        let mut split = Err(false);
+        if !old.is_empty() && !new.is_empty() {
+            places.read(a, &old);
+            split = places.split((a, &old), (b, &new));
+            places.forget(a, &old);
+        }
+        match split {
+            Ok((run, start)) => {
+                todo.push((run.end..old.end, Some(start.end..new.end)));
+                todo.push((run.clone(), None));
+                todo.push((old.start..run.start, Some(new.start..start.start)));
+            }
+            Err(true) => out.extend(myers(&a[old], &b[new])),
+            Err(false) => {
+                out.extend(old.map(|_| Op::Del));
+                out.extend(new.map(|_| Op::Ins));
+            }
         }
     }
 }
@@ -721,7 +785,7 @@ pub fn stat_counts(a: &[u8], b: &[u8], o: &LineOpts) -> (usize, usize) {
         return (rb.len(), ra.len());
     }
 
-    // 2. Intern lines and discard lines absent from the opposite side (xdl_cleanup_records):
+    // 2. Intern lines and leave out the lines that the other side does not have:
     //    any line not present on the other side can never be `Op::Eq`, so counting it
     //    directly preserves exact shortest-edit (ins, del) while shrinking Myers D.
     let mut ids: HashMap<&[u8], (u32, u8), FnvBuildHasher> =

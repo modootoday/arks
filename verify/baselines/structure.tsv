@@ -114,7 +114,7 @@ duplicate	crates/arks/src/cmd/config/writer.rs	30
 duplicate	crates/arks/src/cmd/core/add.rs	10
 duplicate	crates/arks/src/cmd/core/status.rs	20
 duplicate	crates/arks/src/cmd/diffcore/emit.rs	80
-duplicate	crates/arks/src/cmd/diffcore/xdiff.rs	100
+duplicate	crates/arks/src/cmd/diffcore/xdiff.rs	80
 duplicate	crates/arks/src/cmd/format_patch/mod.rs	20
 duplicate	crates/arks/src/cmd/gitk/tui.rs	40
 duplicate	crates/arks/src/cmd/gitk/web.rs	40
