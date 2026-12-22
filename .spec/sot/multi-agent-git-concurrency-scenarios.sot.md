@@ -3,7 +3,7 @@ id: sot:root/multi-agent-git-concurrency-scenarios
 title: Multi-agent Git concurrency scenario catalog
 status: active
 created: 2026-11-09T02:31:18Z
-updated: 2026-11-20T03:00:00Z
+updated: 2026-12-22T08:00:00Z
 tags: [concurrency, multi-agent, lease, git-compat, performance, scenarios, g017-concurrency-issue-compare, g018-concurrency-issue-compare, m19, m20, m21, cx, cd, dz, deferred-zero]
 verify: manual
 rel:
@@ -35,7 +35,7 @@ rel:
 
 # Multi-agent Git concurrency scenario catalog
 
-Version **0.1.1**. Authoritative **scenario ID catalog** for multi-agent / high-N Git concurrency failure modes, stock-Git behavior, and arks opportunity classification. Evidence and citations: [[research:root/20261109023117]]. Product coordination intent: [[sot:root/lease-concurrency-intent]]. Unit runtime: [[sot:root/arks-lease]].
+Version **0.1.2**. Authoritative **scenario ID catalog** for multi-agent / high-N Git concurrency failure modes, stock-Git behavior, and arks opportunity classification. Evidence and citations: [[research:root/20261109023117]]. Product coordination intent: [[sot:root/lease-concurrency-intent]]. Unit runtime: [[sot:root/arks-lease]].
 
 ## Rule
 
@@ -97,6 +97,8 @@ Every catalog ID has exactly one disposition. **Dispose ≠ “all Git races fix
 | **Closed-deferred** | **0** | **M21 exit satisfied** — not used as terminal success |
 
 Honesty: `Deferred=0 Claimed=212 Refuse=0 N/A=9` (catalog rows; L3 product valve remains refuse-closed separately).
+
+Of the claimed IDs, these are as Git, their earlier refusal is withdrawn (owner decision in each row): `CORR-001`, `CORR-002`, `BISECT-001`, `BISECT-002`. The counts above do not change. The G17 evidence of the two `BISECT` rows up to 2026-12-22 shows the withdrawn refusals; a clean-room run of the changed tests is outstanding.
 
 #### N/A-out-of-scope (9) — historical M21 exit list
 
@@ -207,8 +209,8 @@ Honesty: `Deferred=0 Claimed=212 Refuse=0 N/A=9` (catalog rows; L3 product valve
 
 | ID | Class | Scenario | Failure mode | Observable symptoms | Git stock behavior | Severity | Freq@N | Repro sketch | Arks opportunity |
 |----|-------|----------|--------------|---------------------|--------------------|----------|--------|--------------|------------------|
-| BISECT-001 | bisect | Concurrent bisect state mutation | BISECT_* refs and meta files shared | Broken bisect session | git-bisect state in $GIT_DIR | S1 | rare | Two bisects same repo | mitigate-with-compat |
-| BISECT-002 | bisect | Bisect checkout vs agent dirty tree | Checkout fails mid-bisect | Stuck bisect | bisect + dirty worktree rules | S2 | occasional | Agent writes files during bisect | mitigate-with-compat |
+| BISECT-001 | bisect | Concurrent bisect state mutation | BISECT_* refs and meta files shared | Broken bisect session | git-bisect state in $GIT_DIR | S1 | rare | Two bisects same repo | **compat — git-symmetric** (owner, 2026-12-22): a `bisect start` during a bisect goes back to where that one was started and begins again; an unknown revision, or a checkout that would overwrite a local change, leaves the running bisect as it is ([git-bisect](https://git-scm.com/docs/git-bisect)). The state belongs to one worktree, so two agents bisect in a worktree of their own. The refusal of a second start is withdrawn |
+| BISECT-002 | bisect | Bisect checkout vs agent dirty tree | Checkout fails mid-bisect | Stuck bisect | bisect + dirty worktree rules | S2 | occasional | Agent writes files during bisect | **compat — git-symmetric** (owner, 2026-12-22): `bisect start`, `good`, `bad`, `skip`, `run` and `reset` carry a local change over and stop only when the checkout would overwrite one; a mark is recorded before that checkout, so the bisect goes on once the change is out of the way ([git-bisect](https://git-scm.com/docs/git-bisect), [git-checkout](https://git-scm.com/docs/git-checkout)). The refusal in a changed work tree is withdrawn |
 
 ### Class `ci` (4)
 
