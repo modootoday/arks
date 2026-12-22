@@ -30,8 +30,7 @@ Date: **2026-12-22 UTC**. Decided by the owner. This is the aim, not a statement
 
 | Case | git | arks |
 | --- | --- | --- |
-| `mv -k` with a directory that cannot be renamed because the target is not empty | exit 0; the directory is deleted with everything in it, also files that were never added (2.43.0, 2.47.3, 2.56.1) | ends with an error and keeps the directory |
-| Names that resolve to `.git` on Windows | per git's own protections | refused |
+| `mv -k` with a directory that cannot be renamed because the target is not empty | exit 0; the directory is deleted with everything in it, also files that were never added (2.43.0, 2.47.3, 2.56.1). 2.34.1 ends with 0 as well and keeps the directory, but the index names a target that does not exist | ends with an error and keeps the directory |
 | 2.x called as `arks`: the additional title and forge part of `status`, and the refusal of commits with content that looks like a key | not there | stays; called as `git`, the output and result are git's |
 
 A new row needs a decision of the owner and a run.
