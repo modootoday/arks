@@ -1076,8 +1076,6 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
             Some("can not move directory into itself")
         } else if !same_entry && abs_dst.exists() && (abs_src.is_dir() || !force) {
             Some("destination exists")
-        } else if targets.contains(&dst) {
-            Some("multiple sources for the same target")
         } else {
             None
         };
@@ -1089,7 +1087,14 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
                 "{why}, source={src}, destination={dst}"
             )));
         }
-        targets.insert(dst.clone());
+        let clash = claim_targets(&index, (&src, &abs_src), (&dst, &abs_dst), &mut targets);
+        if let Some(why) = clash {
+            if !keep_going {
+                return Err(CliError::fatal(why));
+            } else if !abs_src.is_dir() {
+                continue;
+            }
+        }
         moves.push((src, dst, abs_src.is_dir() && !is_submodule, same_entry));
     }
     for (src, dst, is_dir, _) in &moves {
@@ -1182,6 +1187,42 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
     sort_entries(&mut index.entries);
     write_index(&repo, &index)?;
     Ok(())
+}
+
+/// Record the new paths `mv` gives to `src`, and name the first that another
+/// source has already. As in Git, the files of a directory count one by one,
+/// and the target of a file counts only while it does not exist.
+fn claim_targets(
+    index: &Index,
+    (src, abs_src): (&str, &Path),
+    (dst, abs_dst): (&str, &Path),
+    targets: &mut HashSet<String>,
+) -> Option<String> {
+    let is_dir = abs_src.is_dir();
+    if !is_dir && abs_dst.exists() {
+        return None;
+    }
+    let mut clash = None;
+    // The stages of an unmerged path are one file.
+    for same in index.entries.chunk_by(|a, b| a.path == b.path) {
+        let e = &same[0];
+        let Some(rest) = e.path.strip_prefix(src) else {
+            continue;
+        };
+        let moves = if is_dir {
+            rest.starts_with('/')
+        } else {
+            rest.is_empty()
+        };
+        let target = format!("{dst}{rest}");
+        if moves && !targets.insert(target.clone()) && clash.is_none() {
+            clash = Some(format!(
+                "multiple sources for the same target, source={}, destination={target}",
+                e.path
+            ));
+        }
+    }
+    clash
 }
 
 /// Returns `true` when `abs_src` and `abs_dst` resolve to the same underlying directory entry
