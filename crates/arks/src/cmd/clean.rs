@@ -15,7 +15,7 @@ use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// The options that select paths.
@@ -142,7 +142,7 @@ impl Found {
     fn add(&mut self, other: Self) {
         self.ignored |= other.ignored;
         self.plain |= other.plain;
-        self.undecided |= other.entries.is_empty();
+        self.undecided |= other.undecided || other.entries.is_empty();
         self.entries.extend(other.entries);
     }
 }
@@ -252,6 +252,9 @@ impl Selection<'_> {
         found
     }
 
+    /// What goes in the directory `path`. An untracked one goes as a whole when nothing in
+    /// it stays; otherwise what goes in it is listed one by one.
+    /// Cite: <https://git-scm.com/docs/git-clean> (`-d`, `-X` and `<pathspec>`).
     fn visit_directory(
         &mut self,
         tracked: &Tracked<'_>,
@@ -259,61 +262,71 @@ impl Selection<'_> {
         rel: &str,
         ignored: bool,
     ) -> Found {
-        if tracked.submodules.contains(rel) {
+        let (selected, leads) = (self.selects(rel, true), self.leads_into(rel));
+        if tracked.submodules.contains(rel) || !(selected || leads) {
             return Found::default();
         }
         if tracked.directories.contains(rel) {
             return self.visit(tracked, &path, rel, ignored);
         }
-        let selected = self.selects(rel, true);
-        let leads = self.leads_into(rel);
-        if !leads && !selected {
-            return Found::default();
-        }
+        // A directory in the place of a tracked file does not go as a whole.
+        let replaces = tracked.paths.contains(rel);
         if holds_repository(&path) {
-            return self.nested_repository(path, ignored, selected, leads);
+            return match replaces {
+                true => Found::default(),
+                false => self.nested_repository(path, ignored, selected, leads),
+            };
         }
         if ignored && !self.only_ignored {
             return Found::kind(true);
         }
-        if !leads && !self.directories && (ignored || !self.only_ignored) {
-            return Found::kind(ignored);
+        if !self.directories && !self.only_ignored {
+            return Found::default();
         }
-        let below = self.visit(tracked, &path, rel, ignored);
-        // Not yet as Git: with `-X`, Git deletes an ignored directory as a whole
-        // even when the pathspec names only something in it.
-        let whole = !leads
-            && if self.only_ignored {
-                ignored || (below.ignored && !below.plain)
-            } else {
-                !below.ignored
-            };
-        // An empty directory is an untracked path itself.
-        let found = Found {
-            ignored: ignored || below.ignored,
-            plain: !ignored && (below.plain || !below.ignored),
-            ..Found::default()
-        };
-        // A directory in the place of a tracked file belongs to that change.
-        if whole && (!self.directories || tracked.paths.contains(rel)) {
+        if ignored && selected && !leads {
+            if replaces {
+                return Found::default();
+            }
+            if !self.directories {
+                return Self::left_out(path);
+            }
+            let kind = self.everything(&path);
+            return Found::kind(true).entry(Entry::new(path, kind));
+        }
+        let mut found = self.visit(tracked, &path, rel, ignored);
+        if !selected || found.undecided || (self.only_ignored && !found.ignored) {
             return found;
         }
-        let Found {
-            mut entries,
-            undecided: kept,
-            ..
-        } = below;
-        // Not a repository, or the directory would not have come this far.
+        if replaces && !leads {
+            return Found::default();
+        }
+        if !self.directories {
+            return Self::left_out(path);
+        }
+        // `visit` passes over a `.git`. This one is no repository, so it goes too.
         let dot_git = path.join(".git");
         if fs::symlink_metadata(&dot_git).is_ok() {
             let kind = self.everything(&dot_git);
-            entries.push(Entry::with_directory(dot_git, kind));
+            found.entries.push(Entry::with_directory(dot_git, kind));
         }
-        found.entry(Entry {
-            path,
-            kind: Kind::Directory { entries, kept },
-            alone: whole,
+        let kind = Kind::Directory {
+            entries: std::mem::take(&mut found.entries),
+            kept: false,
+        };
+        found.entry(match leads {
+            true => Entry::with_directory(path, kind),
+            false => Entry::new(path, kind),
         })
+    }
+
+    /// An ignored directory without `-d`. It stays with all that is in it, and the one
+    /// above it is no less an ignored directory for that.
+    fn left_out(path: PathBuf) -> Found {
+        let kind = Kind::Directory {
+            entries: Vec::new(),
+            kept: true,
+        };
+        Found::kind(true).entry(Entry::with_directory(path, kind))
     }
 
     fn nested_repository(
@@ -394,55 +407,173 @@ pub(crate) fn exclude_line(pattern: &str) -> String {
     line
 }
 
-/// Whether `dir` is the work tree of a repository of its own, by the rule of
-/// Git (`is_nonbare_repository_dir`, setup.c): its `.git` is a git directory
-/// or a file that names one (linked worktree, submodule checkout).
+/// How much of `HEAD` counts: git 2.43.0 knows `ref:`, 246 blanks and `refs/` as a
+/// branch, and with one blank more it does not.
+const HEAD_BYTES: u64 = 255;
+/// The longest `.git` file that git 2.43.0 follows; with one byte more it does not.
+const GITFILE_BYTES: u64 = 1024 * 1024;
+
+/// Whether `dir` is the work tree of a repository of its own: its `.git` is one, or is a
+/// file that says where one is (gitrepository-layout(5), "gitdir: <path>").
+///
+/// A `.git` file or a `commondir` that cannot be read or used counts as one, since
+/// `clean` deletes the rest.
 fn holds_repository(dir: &Path) -> bool {
     let dot_git = dir.join(".git");
     let Ok(meta) = fs::metadata(&dot_git) else {
         return false;
     };
-    if meta.is_dir() {
-        return is_git_dir(&dot_git);
+    if !meta.is_file() {
+        return meta.is_dir() && is_git_dir(&dot_git);
     }
-    // Git reads no `.git` file above this size.
-    if !meta.is_file() || meta.len() > 1 << 20 {
+    if meta.len() > GITFILE_BYTES {
         return false;
     }
-    let Ok(text) = fs::read(&dot_git) else {
-        // Git keeps the directory when it cannot read the file.
+    let Ok(content) = fs::read(&dot_git) else {
         return true;
     };
-    let Some(name) = text.strip_prefix(b"gitdir: ") else {
-        return false;
-    };
-    let end = name
-        .iter()
-        .rposition(|b| !matches!(b, b'\n' | b'\r'))
-        .map_or(0, |i| i + 1);
-    end > 0 && is_git_dir(&dir.join(String::from_utf8_lossy(&name[..end]).as_ref()))
+    match content.strip_prefix(b"gitdir: ").map(named_path) {
+        Some(Some(path)) if path.as_os_str().is_empty() => false,
+        // A relative path starts at the directory `.git` is in.
+        Some(Some(path)) => is_git_dir(&dir.join(path)),
+        Some(None) => true,
+        None => false,
+    }
 }
 
-/// Whether `path` is a git directory: a valid `HEAD`, and `objects` and `refs`
-/// that can be entered.
+/// Whether `path` is laid out as a repository: a `HEAD` in it, and directories `objects`
+/// and `refs` that can be entered, there or in the common directory. A common directory
+/// that cannot be told counts as a repository, so that nothing in it is deleted.
+/// Cite: <https://git-scm.com/docs/gitrepository-layout>, and
+/// <https://git-scm.com/docs/git> for `GIT_COMMON_DIR` and `GIT_OBJECT_DIRECTORY`.
 fn is_git_dir(path: &Path) -> bool {
-    let common = arks_repo::resolve_common_dir(path).unwrap_or_else(|_| path.to_path_buf());
-    let can_enter = |name: &str| fs::metadata(common.join(name).join(".")).is_ok();
-    is_head(&path.join("HEAD")) && can_enter("objects") && can_enter("refs")
+    if !is_head(&path.join("HEAD")) {
+        return false;
+    }
+    let named = |variable: &str| std::env::var_os(variable).map(PathBuf::from);
+    let common = match named("GIT_COMMON_DIR").map_or_else(|| common_dir(path), CommonDir::At) {
+        CommonDir::At(directory) => directory,
+        CommonDir::Missing => return false,
+        CommonDir::Unknown => return true,
+    };
+    let objects = named("GIT_OBJECT_DIRECTORY").unwrap_or_else(|| common.join("objects"));
+    [objects, common.join("refs")]
+        .iter()
+        .all(|directory| can_enter(directory))
 }
 
-/// Whether `path` is a valid `HEAD`: a symbolic link into `refs/`, a file with
-/// `ref: refs/...`, or one with an object id.
+enum CommonDir {
+    At(PathBuf),
+    /// The file names something that is not there.
+    Missing,
+    /// The file is unusable. Git stops then, without deleting anything.
+    Unknown,
+}
+
+/// The common directory of the repository at `git_dir`, itself without a `commondir`.
+fn common_dir(git_dir: &Path) -> CommonDir {
+    let file = git_dir.join("commondir");
+    if fs::symlink_metadata(&file).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return CommonDir::At(git_dir.to_path_buf());
+    }
+    // A pipe is not opened: that would wait for a writer.
+    let content = match fs::metadata(&file) {
+        Ok(meta) if meta.is_file() => fs::read(&file).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    if content.is_empty() {
+        return CommonDir::Unknown;
+    }
+    let Some(named) = named_path(&content) else {
+        return CommonDir::Unknown;
+    };
+    let dir = git_dir.join(&named);
+    // A `/` or `/.` after the name of a file does not make it unusable.
+    let Err(e) = fs::metadata(dir.components().collect::<PathBuf>()) else {
+        return CommonDir::At(dir);
+    };
+    // Only a last name that is missing in a directory that exists is a plain "no".
+    let named = named.to_string_lossy();
+    let plain = !named.ends_with('/') && !named.ends_with("/.");
+    if plain && e.kind() == io::ErrorKind::NotFound && dir.parent().is_some_and(Path::is_dir) {
+        CommonDir::Missing
+    } else {
+        CommonDir::Unknown
+    }
+}
+
+/// Whether `path` holds what a `HEAD` holds: `ref:` and a name below `refs/`, or the id of
+/// a commit. A symbolic link counts by the name it has, not by what it leads to.
 fn is_head(path: &Path) -> bool {
     if let Ok(target) = fs::read_link(path) {
-        return target.to_string_lossy().starts_with("refs/");
+        return target.as_os_str().as_encoded_bytes().starts_with(b"refs/");
     }
-    let Ok(text) = fs::read(path) else {
+    if is_pipe(path) {
+        // Reading would wait for ever; what cannot be told is kept.
+        return true;
+    }
+    let mut start = Vec::new();
+    let file = fs::File::open(path);
+    if file
+        .and_then(|f| f.take(HEAD_BYTES).read_to_end(&mut start))
+        .is_err()
+    {
         return false;
-    };
-    match text.strip_prefix(b"ref:") {
-        Some(name) => name.trim_ascii_start().starts_with(b"refs/"),
-        None => text.len() >= 40 && text[..40].iter().all(u8::is_ascii_hexdigit),
+    }
+    if let Some(name) = start.strip_prefix(b"ref:") {
+        let blanks = name.iter().take_while(|b| b" \t\r\n".contains(b)).count();
+        return name[blanks..].starts_with(b"refs/");
+    }
+    start.iter().take_while(|b| b.is_ascii_hexdigit()).count() >= 40
+}
+
+fn is_pipe(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        fs::metadata(path).is_ok_and(|meta| meta.file_type().is_fifo())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// The path in the content of a `.git` or `commondir` file: newlines at the end do not
+/// belong to it, and it ends at a NUL. `None` when the system has no such path.
+fn named_path(content: &[u8]) -> Option<PathBuf> {
+    let end = content
+        .iter()
+        .rposition(|b| !b"\r\n".contains(b))
+        .map_or(0, |last| last + 1);
+    let path = content[..end].split(|&b| b == 0).next().unwrap_or_default();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(path).ok().map(PathBuf::from)
+    }
+}
+
+/// Whether this user may look things up in the directory `path`. Git asks the same of a
+/// file, so on Unix the system decides and the type does not matter.
+fn can_enter(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_dir()
     }
 }
 
@@ -616,5 +747,75 @@ mod tests {
         assert!(work.join("new/sub/b").exists());
         assert!(work.join("new/sub/.git/HEAD").exists());
         assert!(!work.join("new/a").exists());
+    }
+
+    /// Each line is a run of `git clean -fd` 2.43.0 with such a `.git`.
+    #[test]
+    fn a_directory_with_a_repository_is_told_from_others() {
+        let id = "1".repeat(40);
+        let blanks = |n: usize| format!("ref:{}refs/heads/main\n", " ".repeat(n));
+        for (head, stays) in [
+            ("ref: refs/heads/main\n", true),
+            ("ref:\t\r\n refs/x", true),
+            ("ref: refs\n", false),
+            ("ref: heads/main\n", false),
+            (" ref: refs/heads/main\n", false),
+            ("", false),
+            (&id, true),
+            (&format!("{id}x\n"), true),
+            (&id[1..], false),
+            (&blanks(246), true),
+            (&blanks(247), false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let git = tmp.path().join(".git");
+            fs::create_dir_all(git.join("objects")).unwrap();
+            fs::create_dir_all(git.join("refs")).unwrap();
+            fs::write(git.join("HEAD"), head).unwrap();
+            assert_eq!(holds_repository(tmp.path()), stays, "{head:?}");
+            fs::remove_dir(git.join("refs")).unwrap();
+            assert!(!holds_repository(tmp.path()), "{head:?} without refs");
+        }
+    }
+
+    #[test]
+    fn a_repository_is_found_through_gitdir_and_commondir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir_all(real.join("objects")).unwrap();
+        fs::create_dir_all(real.join("refs")).unwrap();
+        fs::create_dir_all(real.join("linked")).unwrap();
+        fs::write(real.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(real.join("linked/HEAD"), "ref: refs/heads/side\n").unwrap();
+        let dir = tmp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        for (file, stays) in [
+            ("gitdir: ../real\n", true),
+            ("gitdir: ../real\r\n\n", true),
+            ("gitdir: ../real", true),
+            ("gitdir:../real\n", false),
+            ("gitdir: ../real \n", false),
+            ("gitdir: ../real\nmore\n", false),
+            ("gitdir: ../gone\n", false),
+            ("gitdir: \n", false),
+            ("gitdir: ../real/linked\n", false),
+        ] {
+            fs::write(dir.join(".git"), file).unwrap();
+            assert_eq!(holds_repository(&dir), stays, "{file:?}");
+        }
+        for (commondir, stays) in [
+            ("..\n", true),
+            ("../\n", true),
+            ("HEAD/\n", false),
+            ("../..\n", false),
+            ("gone\n", false),
+            // Git stops here and deletes nothing.
+            ("gone/x\n", true),
+            ("gone/\n", true),
+            ("", true),
+        ] {
+            fs::write(real.join("linked/commondir"), commondir).unwrap();
+            assert_eq!(holds_repository(&dir), stays, "{commondir:?}");
+        }
     }
 }
