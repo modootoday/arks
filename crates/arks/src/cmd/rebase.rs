@@ -11,19 +11,27 @@
 //! `--edit-todo` and `--show-current-patch`.
 //! Cite: <https://git-scm.com/docs/git-rebase> (behaviour, not code).
 
+mod apply;
 mod changes;
+mod commit;
+mod state;
 
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
-use crate::cmd::shared::{abbrev_hex, committer_signature, resolve_rev};
-use crate::cmd::trailers::Cleanup;
+use crate::cmd::shared::{abbrev_hex, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
+use apply::{RESOLVE_BY_HAND, patch_failed, say_already_applied, stop_refused_patch};
 use arks_object::{Commit, ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
+use commit::{amend, commit_step, remove_commit_files};
+use state::{
+    begin_step, end_step, forget_stop, interrupted, is_listed, line_commit, read_lines, read_oid,
+    record_stopped, running_step, step_commits, write_state, write_todo,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -652,27 +660,46 @@ fn start(p: &Parsed) -> CliResult<()> {
 
 /// git's refusal for local changes, or `None` when the tree is clean.
 fn worktree_state(repo: &Repository) -> CliResult<Option<String>> {
-    let d = crate::cmd::status_report::collect(repo, crate::cmd::status_report::Untracked::No)?;
-    let unstaged = !d.unstaged.is_empty() || !d.unmerged.is_empty();
-    if unstaged && !d.staged.is_empty() {
-        return Ok(Some(
+    let text = match changes::local_changes(repo)? {
+        (true, true) => {
             "error: cannot rebase: You have unstaged changes.\nerror: additionally, your index contains uncommitted changes.\nerror: Please commit or stash them."
-                .into(),
-        ));
-    }
-    if unstaged {
-        return Ok(Some(
+        }
+        (true, false) => {
             "error: cannot rebase: You have unstaged changes.\nerror: Please commit or stash them."
-                .into(),
-        ));
-    }
-    if !d.staged.is_empty() {
-        return Ok(Some(
+        }
+        (false, true) => {
             "error: cannot rebase: Your index contains uncommitted changes.\nerror: Please commit or stash them."
-                .into(),
-        ));
+        }
+        (false, false) => return Ok(None),
+    };
+    Ok(Some(text.into()))
+}
+
+/// git's refusal to continue over staged changes that belong to no recorded
+/// stop. `back` is the step of a killed process that went back on the list;
+/// the changes may be its own.
+fn staged_leftovers(o: &Opts, back: Option<&str>) -> CliError {
+    let short = |a: &str| match a.strip_prefix("--gpg-sign") {
+        Some(key) => format!("'-S{}'", key.trim_start_matches('=')),
+        None => format!("'{a}'"),
+    };
+    let sign: Vec<String> = o.sign_args.iter().map(|a| short(a)).collect();
+    let sign = sign.join(" ");
+    let e = CliError::Exit(
+        1,
+        format!(
+            "error: you have staged changes in your working tree\nIf these changes are meant to be squashed into the previous commit, run:\n\n  git commit --amend {sign}\n\nIf they are meant to go into a new commit, run:\n\n  git commit {sign}\n\nIn both cases, once you're done, continue with:\n\n  git rebase --continue\n"
+        ),
+    );
+    match back {
+        Some(line) => with_line(
+            e,
+            &format!(
+                "hint: The rebase was interrupted during this step; it is back on the todo list:\nhint: \nhint:     {line}"
+            ),
+        ),
+        None => e,
     }
-    Ok(None)
 }
 
 fn topo_oldest_first(repo: &Repository, set: Vec<Oid>) -> CliResult<Vec<Oid>> {
@@ -1003,26 +1030,6 @@ fn put(repo: &mut Repository, kind: ObjectKind, payload: Vec<u8>) -> CliResult<O
         .put(format, &RawObject::new(kind, payload))?)
 }
 
-fn read_lines(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .map(|t| {
-            t.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn append_done(dir: &Path, line: &str) -> CliResult<()> {
-    let mut done = fs::read_to_string(dir.join("done")).unwrap_or_default();
-    done.push_str(line);
-    done.push('\n');
-    fs::write(dir.join("done"), done)?;
-    Ok(())
-}
-
 /// Current HEAD while rebasing (`None` before the first `--root` pick).
 fn current_head(repo: &Repository, dir: &Path) -> Option<Oid> {
     if dir.join("root").exists() {
@@ -1047,10 +1054,38 @@ fn set_head(
 
 /// What stopped the todo run.
 enum Stop {
-    /// Exit with this error (conflict, failed exec).
+    /// Exit with this error (conflict, failed exec): the step is over or
+    /// recorded as stopped.
     Fail(CliError),
+    /// The step could not run, or its commit was not made: it goes back on the
+    /// todo list.
+    Refused(CliError),
     /// Stopped on purpose (edit, break): exit 0.
     Pause,
+}
+
+/// `e` with more lines after its text.
+fn with_line(e: CliError, line: &str) -> CliError {
+    match e {
+        CliError::Exit(code, text) if text.is_empty() => CliError::Exit(code, line.into()),
+        CliError::Exit(code, text) => CliError::Exit(code, format!("{text}\n{line}")),
+        other => CliError::Exit(1, format!("error: {other}\n{line}")),
+    }
+}
+
+/// A step that went back on the todo list, with git's advice.
+fn rescheduled(e: CliError, line: &str) -> CliError {
+    // git names the commit in full.
+    let full = line_commit(line)
+        .and_then(|rev| Some((rev, resolve_rev(&open_repo().ok()?, rev).ok()?)))
+        .map(|(rev, oid)| line.replacen(rev, &oid.to_hex(), 1));
+    let line = full.as_deref().unwrap_or(line);
+    with_line(
+        e,
+        &format!(
+            "hint: Could not execute the todo command\nhint: \nhint:     {line}\nhint: \nhint: It has been rescheduled; To edit the command before continuing, please\nhint: edit the todo list first:\nhint: \nhint:     git rebase --edit-todo\nhint:     git rebase --continue"
+        ),
+    )
 }
 
 /// Run the remaining todo lines, then finish.
@@ -1061,29 +1096,35 @@ fn run(dir: &Path) -> CliResult<()> {
         let Some(line) = todo.first().cloned() else {
             break;
         };
-        let rest = todo[1..].join("\n");
-        fs::write(
-            dir.join("git-rebase-todo"),
-            if rest.is_empty() {
-                String::new()
-            } else {
-                format!("{rest}\n")
-            },
-        )?;
-        append_done(dir, &line)?;
+        begin_step(dir, &line, &todo[1..])?;
+        let _ = fs::remove_file(dir.with_file_name("REBASE_HEAD"));
+        // A step that went back on the list counts again, as in git.
         let n = read_lines(&dir.join("done")).len();
+        let total = n + todo.len() - 1;
         fs::write(dir.join("msgnum"), format!("{n}\n"))?;
-        let total = fs::read_to_string(dir.join("end"))
-            .ok()
-            .and_then(|t| t.trim().parse::<usize>().ok())
-            .unwrap_or(n);
+        fs::write(dir.join("end"), format!("{total}\n"))?;
         if !o.quiet && !o.apply {
             eprint!("Rebasing ({n}/{total})\r");
         }
-        match step(dir, &line, &o, &todo[1..]) {
+        let outcome = step(dir, &line, &o, &todo[1..]);
+        if o.apply
+            && let Err(Stop::Refused(e)) = outcome
+        {
+            end_step(dir);
+            return Err(stop_refused_patch(dir, &line, e));
+        }
+        if let Err(Stop::Refused(e)) = outcome {
+            let mut left = read_lines(&dir.join("git-rebase-todo"));
+            left.insert(0, line.clone());
+            write_todo(dir, &left)?;
+            end_step(dir);
+            return Err(rescheduled(e, &line));
+        }
+        end_step(dir);
+        match outcome {
             Ok(()) => {}
             Err(Stop::Pause) => return Ok(()),
-            Err(Stop::Fail(e)) => return Err(e),
+            Err(Stop::Fail(e) | Stop::Refused(e)) => return Err(e),
         }
     }
     finish(dir, &o)
@@ -1093,7 +1134,7 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
     let mut words = line.splitn(2, char::is_whitespace);
     let verb = words.next().unwrap_or("");
     let arg = words.next().unwrap_or("").trim();
-    let fail = Stop::Fail;
+    let refuse = Stop::Refused;
     match verb {
         "pick" | "p" | "reword" | "r" | "edit" | "e" | "squash" | "s" | "fixup" | "f" => {
             let first = arg.split_whitespace().next().unwrap_or("");
@@ -1103,9 +1144,10 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
                 } else {
                     (None, first)
                 };
-            let repo = open_repo().map_err(fail)?;
+            let repo = open_repo().map_err(refuse)?;
             let oid = resolve_rev(&repo, rev)
-                .map_err(|_| fail(CliError::Exit(1, format!("error: invalid line: {line}"))))?;
+                .map_err(|_| refuse(CliError::Exit(1, format!("error: invalid line: {line}"))))?;
+            let git_dir = repo.git_dir().to_path_buf();
             drop(repo);
             let kind = match (verb, fixup_flag) {
                 ("reword" | "r", _) => Kind::Reword,
@@ -1116,7 +1158,11 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
                 ("fixup" | "f", _) => Kind::Fixup,
                 _ => Kind::Pick,
             };
-            pick(dir, &oid, kind, o, rest)
+            let picked = pick(dir, &oid, kind, o, rest);
+            if matches!(picked, Err(Stop::Refused(_))) {
+                let _ = fs::write(git_dir.join("REBASE_HEAD"), format!("{}\n", oid.to_hex()));
+            }
+            picked
         }
         "exec" | "x" => {
             eprintln!("Executing: {arg}");
@@ -1129,7 +1175,7 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
             if ok {
                 Ok(())
             } else {
-                Err(fail(CliError::Exit(
+                Err(Stop::Fail(CliError::Exit(
                     1,
                     format!(
                         "warning: execution failed: {arg}\nYou can fix the problem, and then run\n\n  git rebase --continue\n"
@@ -1151,13 +1197,13 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
         "drop" | "d" | "noop" => Ok(()),
         "update-ref" | "u" => {
             let mut refs = fs::read_to_string(dir.join("update-refs")).unwrap_or_default();
-            let repo = open_repo().map_err(fail)?;
-            let head = repo.head_oid().map_err(|e| fail(e.into()))?;
+            let repo = open_repo().map_err(refuse)?;
+            let head = repo.head_oid().map_err(|e| refuse(e.into()))?;
             refs.push_str(&format!("{arg} {}\n", head.to_hex()));
-            fs::write(dir.join("update-refs"), refs).map_err(|e| fail(e.into()))?;
+            write_state(dir, "update-refs", &refs).map_err(refuse)?;
             Ok(())
         }
-        other => Err(fail(CliError::NotImplemented(format!(
+        other => Err(refuse(CliError::NotImplemented(format!(
             "rebase todo command '{other}' is not implemented"
         )))),
     }
@@ -1183,34 +1229,19 @@ fn is_squashing(kind: Kind) -> bool {
     )
 }
 
-fn strip_amend_subject(msg: &str) -> String {
-    if let Some((first, rest)) = msg.split_once('\n')
-        && first.starts_with("amend! ")
-    {
-        let trimmed = rest.trim_start_matches(['\r', '\n']);
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    msg.to_string()
-}
-
-fn add_signoff_line(msg: &str) -> CliResult<String> {
-    let me = committer_signature()?;
-    let line = format!("Signed-off-by: {} <{}>", me.name, me.email);
-    let body = msg.trim_end_matches('\n');
-    if body.lines().last() == Some(line.as_str()) {
-        return Ok(format!("{body}\n"));
-    }
-    Ok(crate::cmd::core::add_signoff(msg))
-}
-
 fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<(), Stop> {
-    let fail = Stop::Fail;
-    let mut repo = open_repo().map_err(fail)?;
-    let c = read_commit(&repo, oid).map_err(fail)?;
+    // Nothing is committed or recorded before the merge has its result, so an
+    // error up to there sends the step back to the todo list.
+    let refuse = Stop::Refused;
+    let mut repo = open_repo().map_err(refuse)?;
+    let c = read_commit(&repo, oid).map_err(refuse)?;
     let head = current_head(&repo, dir);
     let squashing = is_squashing(kind);
+    if squashing && head.is_none() {
+        return Err(refuse(CliError::fatal(
+            "cannot 'squash' without a previous commit",
+        )));
+    }
     // Fast-forward: the commit already sits on HEAD.
     let parent = c.parents.first().copied();
     let rewrite = o.force
@@ -1219,13 +1250,15 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         || o.reset_author_date
         || !o.sign_args.is_empty();
     if !rewrite && !squashing && parent == head && kind != Kind::Reword {
-        set_head(&mut repo, dir, head, oid, "rebase: fast-forward").map_err(fail)?;
-        let work = work_tree(&repo).map_err(fail)?;
+        // The tree first: a refused switch must leave HEAD where it was.
+        let work = work_tree(&repo).map_err(refuse)?;
         if let Some(h) = head {
-            crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&h), oid).map_err(fail)?;
+            crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&h), oid).map_err(refuse)?;
         } else {
-            crate::cmd::working_tree::hard_reset_tree(&repo, &work, oid).map_err(fail)?;
+            crate::cmd::working_tree::hard_reset_tree(&repo, &work, oid).map_err(refuse)?;
         }
+        step_commits(dir, oid).map_err(refuse)?;
+        set_head(&mut repo, dir, head, oid, "rebase: fast-forward").map_err(refuse)?;
         if o.apply && !o.quiet {
             println!(
                 "Applying: {}",
@@ -1233,7 +1266,7 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
             );
         }
         if kind == Kind::Edit {
-            return Err(edit_stop(&repo, oid, &c));
+            return Err(edit_stop(&repo, dir, oid, &c));
         }
         return Ok(());
     }
@@ -1243,16 +1276,16 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
             crate::cmd::log_format::subject_line(&c.message)
         );
     }
-    let empty_tree = put(&mut repo, ObjectKind::Tree, Vec::new()).map_err(fail)?;
+    let empty_tree = put(&mut repo, ObjectKind::Tree, Vec::new()).map_err(refuse)?;
     let parent_tree = match parent {
-        Some(p) => read_commit(&repo, &p).map_err(fail)?.tree,
+        Some(p) => read_commit(&repo, &p).map_err(refuse)?.tree,
         None => empty_tree,
     };
     let head_tree = match head {
-        Some(h) => read_commit(&repo, &h).map_err(fail)?.tree,
+        Some(h) => read_commit(&repo, &h).map_err(refuse)?.tree,
         None => empty_tree,
     };
-    let work = work_tree(&repo).map_err(fail)?;
+    let work = work_tree(&repo).map_err(refuse)?;
     let desc = format!(
         "{} ({})",
         abbrev_hex(&repo, oid, 7),
@@ -1281,14 +1314,14 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
             true,
             &labels,
         )
-        .map_err(fail)?
+        .map_err(refuse)?
     };
     let git_dir = repo.git_dir().to_path_buf();
     if !result.conflicts.is_empty() {
         if o.apply {
             println!("Using index info to reconstruct a base tree...");
-            let base_map = tree_map(&repo, &parent_tree).map_err(fail)?;
-            let new_map = tree_map(&repo, &c.tree).map_err(fail)?;
+            let base_map = tree_map(&repo, &parent_tree).map_err(refuse)?;
+            let new_map = tree_map(&repo, &c.tree).map_err(refuse)?;
             let mut paths: Vec<&String> = base_map.keys().chain(new_map.keys()).collect();
             paths.sort();
             paths.dedup();
@@ -1310,8 +1343,8 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         {
             println!("Auto-merging {p}");
         }
-        let base_map = tree_map(&repo, &parent_tree).map_err(fail)?;
-        let head_map = tree_map(&repo, &head_tree).map_err(fail)?;
+        let base_map = tree_map(&repo, &parent_tree).map_err(refuse)?;
+        let head_map = tree_map(&repo, &head_tree).map_err(refuse)?;
         for p in &result.conflicts {
             let kind = match (base_map.contains_key(p), head_map.contains_key(p)) {
                 (true, true) => "content",
@@ -1336,31 +1369,61 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
             msg.push_str(&format!("#\t{p}\n"));
         }
         let _ = fs::write(git_dir.join("MERGE_MSG"), &msg);
-        let _ = fs::write(git_dir.join("REBASE_HEAD"), format!("{}\n", oid.to_hex()));
-        let _ = fs::write(dir.join("stopped-sha"), format!("{}\n", oid.to_hex()));
-        let _ = fs::write(dir.join("message"), &c.message);
-        let _ = fs::write(dir.join("kind"), kind_name(kind));
+        record_stopped(&git_dir, dir, oid, &c, kind);
         let short = abbrev_hex(&repo, oid, 7);
         let subject = crate::cmd::log_format::subject_line(&c.message);
         let text = if o.apply {
-            let n = read_lines(&dir.join("done")).len();
             let _ = fs::remove_file(git_dir.join("MERGE_MSG"));
-            println!(
-                "Patch failed at {n:04} {subject}\nResolve all conflicts manually, mark them as resolved with\n\"git add/rm <conflicted_files>\", then run \"git rebase --continue\".\nYou can instead skip this commit: run \"git rebase --skip\".\nTo abort and get back to the state before \"git rebase\", run \"git rebase --abort\"."
-            );
-            "error: Failed to merge in the changes.\nhint: Use 'git am --show-current-patch=diff' to see the failed patch".to_string()
+            return Err(Stop::Fail(patch_failed(dir, &c)));
         } else {
             format!(
                 "error: could not apply {short}... {subject}\nhint: Resolve all conflicts manually, mark them as resolved with\nhint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\".\nhint: You can instead skip this commit: run \"git rebase --skip\".\nhint: To abort and get back to the state before \"git rebase\", run \"git rebase --abort\".\nCould not apply {short}... {subject}"
             )
         };
-        return Err(fail(CliError::Exit(1, text)));
+        return Err(Stop::Fail(CliError::Exit(1, text)));
     }
     let tree = result
         .tree
-        .ok_or_else(|| fail(CliError::Msg("merge: missing result tree".into())))?;
+        .ok_or_else(|| refuse(CliError::Msg("merge: missing result tree".into())))?;
     let _ = rest;
-    commit_step(&mut repo, dir, oid, &c, tree, head, kind, o)
+    if o.apply && !o.quiet && tree == head_tree && parent_tree != c.tree {
+        say_already_applied(&repo, &parent_tree, &c.tree, &head_tree).map_err(refuse)?;
+    }
+    let outcome = commit_step(&mut repo, dir, oid, &c, tree, head, kind, o, false);
+    let Err(Stop::Refused(e)) = outcome else {
+        return outcome;
+    };
+    // The result is staged; as git, leave what a commit by hand needs.
+    if o.apply {
+        record_stopped(&git_dir, dir, oid, &c, kind);
+        return Err(Stop::Fail(e));
+    }
+    let _ = fs::write(git_dir.join("MERGE_MSG"), &c.message);
+    if melds_with_editor(kind, o) {
+        record_stopped(&git_dir, dir, oid, &c, kind);
+        return Err(Stop::Fail(with_line(
+            e,
+            &format!("Could not apply {}", stopped_at(&repo, oid, &c)),
+        )));
+    }
+    if !squashing {
+        let _ = fs::write(
+            git_dir.join("CHERRY_PICK_HEAD"),
+            format!("{}\n", oid.to_hex()),
+        );
+    }
+    Err(Stop::Refused(e))
+}
+
+/// A squash whose message the user edits; git makes that commit with
+/// `git commit`, so a failure is a stop and does not reschedule the step.
+fn melds_with_editor(kind: Kind, o: &Opts) -> bool {
+    matches!(kind, Kind::Squash | Kind::FixupReword) && o.interactive
+}
+
+fn stopped_at(repo: &Repository, oid: &Oid, c: &Commit) -> String {
+    let subject = crate::cmd::log_format::subject_line(&c.message);
+    format!("{}... {subject}", abbrev_hex(repo, oid, 7))
 }
 
 fn kind_name(k: Kind) -> &'static str {
@@ -1375,7 +1438,15 @@ fn kind_name(k: Kind) -> &'static str {
     }
 }
 
-fn edit_stop(repo: &Repository, oid: &Oid, c: &Commit) -> Stop {
+/// Note that `--continue` melds staged changes into HEAD.
+fn intend_to_amend(repo: &Repository, dir: &Path) {
+    if let Ok(head) = repo.head_oid() {
+        let _ = fs::write(dir.join("amend"), format!("{}\n", head.to_hex()));
+    }
+}
+
+fn edit_stop(repo: &Repository, dir: &Path, oid: &Oid, c: &Commit) -> Stop {
+    intend_to_amend(repo, dir);
     let _ = fs::write(
         repo.git_dir().join("REBASE_HEAD"),
         format!("{}\n", oid.to_hex()),
@@ -1386,165 +1457,6 @@ fn edit_stop(repo: &Repository, oid: &Oid, c: &Commit) -> Stop {
         crate::cmd::log_format::subject_line(&c.message)
     );
     Stop::Pause
-}
-
-#[allow(clippy::too_many_arguments)]
-fn commit_step(
-    repo: &mut Repository,
-    dir: &Path,
-    oid: &Oid,
-    c: &Commit,
-    tree: Oid,
-    head: Option<Oid>,
-    kind: Kind,
-    o: &Opts,
-) -> Result<(), Stop> {
-    let fail = Stop::Fail;
-    let squashing = is_squashing(kind);
-    let head_commit = match head {
-        Some(h) => Some(read_commit(repo, &h).map_err(fail)?),
-        None => None,
-    };
-    // Becoming empty: drop (default), keep, or stop.
-    let head_tree = head_commit.as_ref().map(|h| h.tree);
-    let parent_tree = match c.parents.first() {
-        Some(p) => Some(read_commit(repo, p).map_err(fail)?.tree),
-        None => None,
-    };
-    let originally_empty = parent_tree == Some(c.tree);
-    if !squashing && Some(tree) == head_tree && !originally_empty {
-        match o.empty.as_deref() {
-            Some("keep") => {}
-            Some("ask" | "stop") if !o.apply => {
-                let _ = fs::write(
-                    repo.git_dir().join("REBASE_HEAD"),
-                    format!("{}\n", oid.to_hex()),
-                );
-                return Err(fail(CliError::Exit(
-                    1,
-                    "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git rebase --skip'".into(),
-                )));
-            }
-            _ => return Ok(()),
-        }
-    }
-    let mut message = c.message.clone();
-    if !message.ends_with('\n') {
-        message.push('\n');
-    }
-    let (parents, base_msg) = if squashing {
-        let h = head_commit
-            .clone()
-            .ok_or_else(|| fail(CliError::fatal("cannot 'squash' without a previous commit")))?;
-        (h.parents.clone(), Some(h.message.clone()))
-    } else {
-        (head.into_iter().collect(), None)
-    };
-    if let Some(prev) = base_msg {
-        message = match kind {
-            Kind::Fixup => prev,
-            Kind::FixupUseMsg | Kind::FixupReword => {
-                let mut m = strip_amend_subject(&message);
-                if !m.ends_with('\n') {
-                    m.push('\n');
-                }
-                m
-            }
-            _ => {
-                let mut m = prev.trim_end_matches('\n').to_string();
-                m.push_str("\n\n");
-                m.push_str(message.trim_end_matches('\n'));
-                m.push('\n');
-                m
-            }
-        };
-    }
-    if o.signoff {
-        message = add_signoff_line(&message).map_err(fail)?;
-    }
-    if (matches!(kind, Kind::Reword)
-        || (matches!(kind, Kind::Squash | Kind::FixupReword) && o.interactive))
-        && let Some(ed) = sequence_editor_plain()
-    {
-        let path = repo.git_dir().join("COMMIT_EDITMSG");
-        fs::write(&path, &message).map_err(|e| fail(e.into()))?;
-        run_editor(&ed, &path).map_err(fail)?;
-        let edited = fs::read_to_string(&path).map_err(|e| fail(e.into()))?;
-        message = crate::cmd::trailers::cleanup(&edited, Cleanup::Strip, true);
-    }
-    // A squash or fixup keeps the authorship of the commit it melds into.
-    let mut author = match (&head_commit, squashing) {
-        (Some(h), true) => h.author.clone(),
-        _ => c.author.clone(),
-    };
-    let mut committer = committer_signature().map_err(fail)?;
-    if o.reset_author_date {
-        // git takes the current time here, not GIT_AUTHOR_DATE.
-        author.timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(committer.timestamp);
-        author.timezone = committer.timezone.clone();
-    }
-    if o.committer_date_is_author_date {
-        committer.timestamp = author.timestamp;
-        committer.timezone = author.timezone.clone();
-    }
-    let mut commit = Commit {
-        tree,
-        parents,
-        author,
-        committer,
-        gpgsig: None,
-        message,
-    };
-    let (do_sign, key) = crate::cmd::sign::want_sign_commit(&o.sign_args, repo).map_err(fail)?;
-    if do_sign && let Err(e) = crate::cmd::sign::sign_commit(repo, &mut commit, key.as_deref()) {
-        let g = repo.git_dir().to_path_buf();
-        let _ = fs::write(g.join("MERGE_MSG"), &commit.message);
-        let _ = fs::write(g.join("CHERRY_PICK_HEAD"), format!("{}\n", oid.to_hex()));
-        let _ = fs::write(g.join("REBASE_HEAD"), format!("{}\n", oid.to_hex()));
-        let _ = fs::write(dir.join("stopped-sha"), format!("{}\n", oid.to_hex()));
-        return Err(fail(CliError::Exit(
-            1,
-            format!(
-                "{e}\nerror: failed to write commit object\nerror: could not commit staged changes."
-            ),
-        )));
-    }
-    let payload = commit.encode().map_err(|e| fail(e.into()))?;
-    let new = put(repo, ObjectKind::Commit, payload).map_err(fail)?;
-    let subject = crate::cmd::log_format::subject_line(&commit.message);
-    let verb = match kind {
-        Kind::Pick | Kind::Edit => "pick",
-        Kind::Reword => "reword",
-        Kind::Squash => "squash",
-        Kind::Fixup | Kind::FixupUseMsg | Kind::FixupReword => "fixup",
-    };
-    set_head(
-        repo,
-        dir,
-        head,
-        &new,
-        &format!("rebase ({verb}): {subject}"),
-    )
-    .map_err(fail)?;
-    let _ = fs::remove_file(repo.git_dir().join("MERGE_MSG"));
-    if dir.join("resumed").exists() {
-        // Committing a resolved stop goes through `git commit`, which reports it.
-        let _ = fs::remove_file(dir.join("resumed"));
-        if !o.quiet {
-            crate::cmd::core::print_commit_summary_dated(repo, &new, Some(false)).map_err(fail)?;
-        }
-    }
-    if matches!(kind, Kind::Squash | Kind::Reword | Kind::FixupReword) && !o.quiet {
-        // The melded message goes through `git commit --amend`, which reports it.
-        crate::cmd::core::print_commit_summary_dated(repo, &new, Some(true)).map_err(fail)?;
-    }
-    if kind == Kind::Edit {
-        return Err(edit_stop(repo, oid, c));
-    }
-    Ok(())
 }
 
 fn sequence_editor_plain() -> Option<String> {
@@ -1604,7 +1516,8 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
     if autostash {
         crate::cmd::stash::autostash_pop()?;
     }
-    if !o.quiet {
+    // The apply backend of git ends without a word.
+    if !o.quiet && !o.apply {
         if head_name.starts_with("refs/") {
             eprintln!("Successfully rebased and updated {head_name}.");
         } else {
@@ -1614,41 +1527,104 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
     Ok(())
 }
 
-/// `--continue`: commit the resolved stop (if any), then run the rest.
+/// `--continue`: commit what the stop left staged (if anything), then run the
+/// rest.
 fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
     let o = read_opts(dir);
+    let back = interrupted(dir)?;
     let mut repo = open_repo()?;
-    let index = read_index(&repo)?;
-    if index.entries.iter().any(|e| e.stage() != 0) {
-        return Err(CliError::Exit(
-            1,
-            "error: Committing is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit.\nfatal: Exiting because of an unresolved conflict.".into(),
-        ));
-    }
-    if let Ok(hex) = fs::read_to_string(dir.join("stopped-sha")) {
-        let oid = resolve_rev(&repo, hex.trim())?;
-        let c = read_commit(&repo, &oid)?;
-        let format = repo.object_format();
-        let tree =
-            crate::write_tree::write_tree_from_index(repo.store_mut(), &index.entries, format)?;
-        let head = current_head(&repo, dir);
-        let kind = match fs::read_to_string(dir.join("kind")).ok().as_deref() {
-            Some("squash") => Kind::Squash,
-            Some("fixup") => Kind::Fixup,
-            Some("fixup-C") => Kind::FixupUseMsg,
-            Some("fixup-c") => Kind::FixupReword,
-            Some("reword") => Kind::Reword,
-            _ => Kind::Pick,
-        };
-        let _ = fs::remove_file(dir.join("stopped-sha"));
-        fs::write(dir.join("resumed"), "")?;
-        match commit_step(&mut repo, dir, &oid, &c, tree, head, kind, &o) {
-            Ok(()) | Err(Stop::Pause) => {}
-            Err(Stop::Fail(e)) => return Err(e),
+    let (unstaged, staged) = changes::local_changes(&repo)?;
+    if unstaged {
+        let unmerged: std::collections::BTreeSet<String> = read_index(&repo)?
+            .entries
+            .into_iter()
+            .filter(|e| e.stage() != 0)
+            .map(|e| e.path)
+            .collect();
+        for p in unmerged {
+            println!("{p}: needs merge");
         }
+        println!("{}", changes::UNSTAGED);
+        return Err(CliError::silent(1));
     }
+    let head = current_head(&repo, dir);
+    let amended = read_oid(&dir.join("amend"));
+    let stopped = read_oid(&dir.join("stopped-sha"));
+    if staged || (o.apply && stopped.is_some()) {
+        commit_staged(
+            &mut repo,
+            dir,
+            &o,
+            head,
+            amended,
+            stopped,
+            back.as_deref(),
+            staged,
+        )?;
+    }
+    remove_commit_files(&repo);
+    forget_stop(dir);
     drop(repo);
     run(dir)
+}
+
+/// The commit of `--continue`: an amended HEAD after an `edit` stop, else the
+/// commit that was stopped.
+#[allow(clippy::too_many_arguments)]
+fn commit_staged(
+    repo: &mut Repository,
+    dir: &Path,
+    o: &Opts,
+    head: Option<Oid>,
+    amended: Option<Oid>,
+    stopped: Option<Oid>,
+    back: Option<&str>,
+    staged: bool,
+) -> CliResult<()> {
+    let index = read_index(repo)?;
+    let format = repo.object_format();
+    let tree = crate::write_tree::write_tree_from_index(repo.store_mut(), &index.entries, format)?;
+    let failed = |e| with_line(e, "error: could not commit staged changes.");
+    if let Some(at) = amended {
+        return match head {
+            Some(h) if h == at => amend(repo, dir, o, h, tree, "continue").map_err(failed),
+            _ => Err(CliError::Exit(
+                1,
+                "error: \nYou have uncommitted changes in your working tree. Please, commit them\nfirst and then run 'git rebase --continue' again.".into(),
+            )),
+        };
+    }
+    let Some(oid) = stopped else {
+        return Err(staged_leftovers(o, back));
+    };
+    let c = read_commit(repo, &oid)?;
+    if o.apply {
+        if !o.quiet {
+            println!(
+                "Applying: {}",
+                crate::cmd::log_format::subject_line(&c.message)
+            );
+        }
+        if !staged {
+            println!(
+                "No changes - did you forget to use 'git add'?\nIf there is nothing left to stage, chances are that something else\nalready introduced the same changes; you might want to skip this patch.\n{RESOLVE_BY_HAND}"
+            );
+            return Err(CliError::silent(1));
+        }
+    }
+    let kind = match fs::read_to_string(dir.join("kind")).ok().as_deref() {
+        Some("squash") => Kind::Squash,
+        Some("fixup") => Kind::Fixup,
+        Some("fixup-C") => Kind::FixupUseMsg,
+        Some("fixup-c") => Kind::FixupReword,
+        _ => Kind::Pick,
+    };
+    match commit_step(repo, dir, &oid, &c, tree, head, kind, o, true) {
+        Ok(()) | Err(Stop::Pause) => Ok(()),
+        // Still stopped: the next `--continue` commits the same result.
+        Err(Stop::Refused(e)) if !o.apply => Err(failed(e)),
+        Err(Stop::Fail(e) | Stop::Refused(e)) => Err(e),
+    }
 }
 
 fn skip(dir: &Path) -> CliResult<()> {
@@ -1658,8 +1634,15 @@ fn skip(dir: &Path) -> CliResult<()> {
         changes::refuse_or_make_room(&repo, &work, &h, "could not discard worktree changes")?;
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h)?;
     }
-    let _ = fs::remove_file(repo.git_dir().join("MERGE_MSG"));
-    let _ = fs::remove_file(dir.join("stopped-sha"));
+    remove_commit_files(&repo);
+    if let Some(step) = running_step(dir) {
+        // The step of a killed process is the one to skip.
+        let todo = read_lines(&dir.join("git-rebase-todo"));
+        if is_listed(&todo, &step) {
+            write_todo(dir, &todo[1..])?;
+        }
+    }
+    forget_stop(dir);
     drop(repo);
     run(dir)
 }
@@ -1689,7 +1672,7 @@ fn abort(dir: &Path) -> CliResult<()> {
     }
     let autostash = dir.join("autostash").exists();
     fs::remove_dir_all(dir)?;
-    for f in ["MERGE_MSG", "REBASE_HEAD"] {
+    for f in ["MERGE_MSG", "CHERRY_PICK_HEAD", "REBASE_HEAD"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
     drop(repo);
@@ -1700,13 +1683,22 @@ fn abort(dir: &Path) -> CliResult<()> {
 }
 
 fn edit_todo(dir: &Path) -> CliResult<()> {
-    if !dir.join("interactive").exists() && !dir.join("opt-interactive").exists() {
+    // As git: any rebase of the merge backend, started with `-i` or not.
+    if dir.ends_with("rebase-apply") {
         return Err(CliError::fatal(
             "The --edit-todo action can only be used during interactive rebase.",
         ));
     }
-    if let Some(ed) = sequence_editor() {
-        run_editor(&ed, &dir.join("git-rebase-todo"))?;
+    let path = dir.join("git-rebase-todo");
+    let before = fs::read_to_string(&path).unwrap_or_default();
+    interrupted(dir)?;
+    if let Some(ed) = sequence_editor()
+        && let Err(e) = run_editor(&ed, &path)
+    {
+        write_state(dir, "git-rebase-todo", &before)?;
+        return Err(e);
     }
+    // The list is what the user wants now, with or without that step.
+    end_step(dir);
     Ok(())
 }

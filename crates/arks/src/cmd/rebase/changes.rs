@@ -2,6 +2,7 @@
 
 use crate::cmd::merge_engine::{untracked_in_the_way, would_be_overwritten};
 use crate::cmd::merge_reset::make_room;
+use crate::cmd::status_report::{Untracked, collect};
 use crate::error::{CliError, CliResult};
 use crate::util::read_index;
 use arks_oid::Oid;
@@ -32,4 +33,16 @@ pub(super) fn refuse_or_make_room(
     }
     let text = would_be_overwritten(&in_the_way, "reset");
     Err(CliError::Exit(128, format!("{text}\nfatal: {fatal}")))
+}
+
+pub(super) const UNSTAGED: &str =
+    "You must edit all merge conflicts and then\nmark them as resolved using git add";
+
+/// Unstaged changes to tracked files (an unmerged path counts), and staged ones.
+pub(super) fn local_changes(repo: &Repository) -> CliResult<(bool, bool)> {
+    let d = collect(repo, Untracked::No)?;
+    Ok((
+        !d.unstaged.is_empty() || !d.unmerged.is_empty(),
+        !d.staged.is_empty(),
+    ))
 }
