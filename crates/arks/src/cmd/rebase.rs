@@ -31,7 +31,7 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use commit::{At, amend, commit_step, follow_rewritten, remove_commit_files};
+use commit::{At, amend, commit_step, follow_rewritten, remove_commit_files, settle_run};
 use squash::{Run, end_run, melds};
 use state::{
     begin_step, end_step, forget_stop, interrupted, is_listed, line_commit, read_lines, read_oid,
@@ -1590,6 +1590,8 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
             back.as_deref(),
             staged,
         )?;
+    } else {
+        settle_run(&mut repo, dir, &o, amended, true)?;
     }
     remove_commit_files(&repo);
     forget_stop(dir);
@@ -1660,7 +1662,7 @@ fn commit_staged(
 }
 
 fn skip(dir: &Path) -> CliResult<()> {
-    let repo = open_repo()?;
+    let mut repo = open_repo()?;
     let work = work_tree(&repo)?;
     if let Ok(h) = repo.head_oid() {
         changes::refuse_or_make_room(&repo, &work, &h, "could not discard worktree changes")?;
@@ -1674,6 +1676,8 @@ fn skip(dir: &Path) -> CliResult<()> {
             write_todo(dir, &todo[1..])?;
         }
     }
+    let at = read_oid(&dir.join("amend"));
+    settle_run(&mut repo, dir, &read_opts(dir), at, false)?;
     forget_stop(dir);
     drop(repo);
     run(dir)
