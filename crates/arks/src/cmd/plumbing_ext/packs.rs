@@ -1,0 +1,354 @@
+//! Checks the packs before anything is deleted.
+//!
+//! Git does not use a pack whose `.pack` and `.idx` do not belong together: an
+//! object that is only there counts as missing. The object store of arks reads
+//! such a pack, so the commands that delete have to ask here.
+//!
+//! Cite: <https://git-scm.com/docs/gitformat-pack>.
+
+use crate::error::{CliError, CliResult};
+use arks_oid::Oid;
+use arks_repo::Repository;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{self, BufRead, ErrorKind, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+const V2: [u8; 8] = [0xff, b't', b'O', b'c', 0, 0, 0, 2];
+const FANOUT_LEN: usize = 256 * 4;
+
+/// The packs of a repository as Git sees them.
+#[derive(Default)]
+pub(crate) struct Packs {
+    /// Packs that can be used, as paths without extension.
+    pub(crate) usable: Vec<PathBuf>,
+    /// Objects that are named by a pack and cannot be had from any place.
+    lost: HashSet<Oid>,
+    /// With an `.idx` that cannot be read, its objects are not known by name:
+    /// then these are the packed objects that are there.
+    only: Option<HashSet<Oid>>,
+}
+
+impl Packs {
+    /// An `.idx` without its `.pack` names objects that are not there; it is
+    /// left out.
+    pub(crate) fn open(repo: &Repository) -> CliResult<Self> {
+        let mut packs = Self::default();
+        let mut unusable = Vec::new();
+        let mut unknown = false;
+        for idx in idx_files(repo)? {
+            let pack = idx.with_extension("pack");
+            if !pack.exists() {
+                continue;
+            }
+            let bytes = fs::read(&idx).map_err(|e| refusal(&idx, e))?;
+            let hash_len = repo.object_format().digest_len();
+            let Some(table) = Table::new(&bytes, hash_len) else {
+                eprintln!("error: index file {} is corrupt", idx.display());
+                unknown = true;
+                continue;
+            };
+            let names = || (0..table.count).filter_map(|n| table.name(repo, n));
+            if let Err(e) = fits(&pack, &table) {
+                eprintln!("error: packfile {}: {e}", pack.display());
+                unusable.extend(names());
+                continue;
+            }
+            let (body, sum) = bytes.split_at(bytes.len() - hash_len);
+            if arks_hash::hash_container_bytes(repo.object_format(), body).as_bytes() != sum {
+                // Git does not look at this checksum. Something in the file is
+                // wrong, so look which objects still come out.
+                packs.lost.extend(names().filter(|o| !is_sound(repo, o)));
+            }
+            packs.usable.push(idx.with_extension(""));
+        }
+        if !unusable.is_empty() {
+            let elsewhere = packs.names(repo)?;
+            packs.lost.extend(
+                unusable
+                    .into_iter()
+                    .filter(|o| !elsewhere.contains(o) && !loose(repo, o)),
+            );
+        }
+        // The objects of alternates are not listed here.
+        if unknown && !repo.store().objects_dir().join("info/alternates").exists() {
+            packs.only = Some(packs.names(repo)?);
+        }
+        Ok(packs)
+    }
+
+    /// Whether an object is missing for Git, even if the store finds it.
+    pub(crate) fn is_lost(&self, repo: &Repository, oid: &Oid) -> bool {
+        let elsewhere = |only: &HashSet<Oid>| only.contains(oid) || loose(repo, oid);
+        self.lost.contains(oid) || self.only.as_ref().is_some_and(|only| !elsewhere(only))
+    }
+
+    /// Every object the usable packs name.
+    pub(crate) fn names(&self, repo: &Repository) -> CliResult<HashSet<Oid>> {
+        let mut out = HashSet::new();
+        for base in &self.usable {
+            let idx = base.with_extension("idx");
+            let bytes = fs::read(&idx).map_err(|e| refusal(&idx, e))?;
+            if let Some(table) = Table::new(&bytes, repo.object_format().digest_len()) {
+                out.extend((0..table.count).filter_map(|n| table.name(repo, n)));
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn idx_files(repo: &Repository) -> CliResult<Vec<PathBuf>> {
+    let dir = repo.store().objects_dir().join("pack");
+    let rd = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(refusal(&dir, e)),
+    };
+    let mut out = Vec::new();
+    for entry in rd {
+        let path = entry.map_err(|e| refusal(&dir, e))?.path();
+        if path.extension().is_some_and(|x| x == "idx") {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn refusal(path: &Path, why: impl std::fmt::Display) -> CliError {
+    CliError::fatal(format!("cannot use '{}': {why}", path.display()))
+}
+
+fn loose(repo: &Repository, oid: &Oid) -> bool {
+    let path = arks_object::loose_rel_path(oid);
+    repo.store().objects_dir().join(path).is_file()
+}
+
+/// Whether the content that comes out under this name has this name.
+pub(crate) fn is_sound(repo: &Repository, oid: &Oid) -> bool {
+    let named = |kind, payload: &[u8]| {
+        arks_hash::hash_object(repo.object_format(), kind, payload)
+            .is_ok_and(|sum| sum.as_bytes() == oid.as_bytes())
+    };
+    let store = repo.store();
+    store
+        .visit_object(oid, |kind, payload| named(kind.as_str(), payload))
+        .unwrap_or(false)
+}
+
+/// What Git compares when it opens a pack: header, object count, checksum.
+fn fits(pack: &Path, table: &Table<'_>) -> io::Result<()> {
+    let mut pack = File::open(pack)?;
+    let mut head = [0; 12];
+    pack.read_exact(&mut head)?;
+    if &head[..4] != b"PACK" {
+        return Err(bad("it is not a pack"));
+    }
+    if head[8..] != table.idx[table.names_at - 4..table.names_at] {
+        return Err(bad("it does not have the objects its .idx names"));
+    }
+    let mut checksum = vec![0; table.hash_len];
+    pack.seek(SeekFrom::End(-(table.hash_len as i64)))?;
+    pack.read_exact(&mut checksum)?;
+    let end = table.idx.len() - table.hash_len;
+    if checksum != table.idx[end - table.hash_len..end] {
+        return Err(bad("its checksum is not the one in its .idx"));
+    }
+    Ok(())
+}
+
+/// Whether the bytes of every object in the pack `base` have the checksum its
+/// `.idx` gives. Asked before a pack is deleted: `repack` copies objects
+/// without unpacking them, and would replace the only trace of a damaged one.
+pub(crate) fn is_intact(repo: &Repository, base: &Path) -> CliResult<bool> {
+    let idx = base.with_extension("idx");
+    let bytes = fs::read(&idx).map_err(|e| refusal(&idx, e))?;
+    let pack = base.with_extension("pack");
+    match Table::new(&bytes, repo.object_format().digest_len()) {
+        Some(table) => contents(&pack, &table).map_err(|e| refusal(&pack, e)),
+        None => Ok(false),
+    }
+}
+
+fn contents(pack: &Path, table: &Table<'_>) -> io::Result<bool> {
+    let entries: Option<Vec<(u64, u32)>> = (0..table.count)
+        .map(|n| Some((table.offset(n)?, table.crc(n)?)))
+        .collect();
+    let Some(mut entries) = entries else {
+        return Ok(false);
+    };
+    entries.sort_unstable();
+
+    let file = File::open(pack)?;
+    let end = file.metadata()?.len().saturating_sub(table.hash_len as u64);
+    let mut file = io::BufReader::with_capacity(1 << 20, file);
+    file.seek(SeekFrom::Start(12))?;
+    let mut at = 12;
+    for (n, (offset, crc)) in entries.iter().enumerate() {
+        let next = entries.get(n + 1).map_or(end, |e| e.0);
+        if *offset != at || next <= at || next > end {
+            return Ok(false);
+        }
+        let mut sum = !0;
+        let mut left = next - at;
+        while left > 0 {
+            let bytes = file.fill_buf()?;
+            let part = bytes.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            if part == 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            sum = crc32(sum, &bytes[..part]);
+            file.consume(part);
+            left -= part as u64;
+        }
+        if !sum != *crc {
+            return Ok(false);
+        }
+        at = next;
+    }
+    Ok(true)
+}
+
+/// Tables of the CRC-32 of zlib; number `n` moves a byte `n` places further.
+const CRC_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0; 256]; 8];
+    let mut n = 0;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if c & 1 == 0 {
+                c >> 1
+            } else {
+                0xedb8_8320 ^ (c >> 1)
+            };
+            bit += 1;
+        }
+        tables[0][n] = c;
+        n += 1;
+    }
+    let mut place = 1;
+    while place < 8 {
+        let mut n = 0;
+        while n < 256 {
+            let c = tables[place - 1][n];
+            tables[place][n] = (c >> 8) ^ tables[0][(c & 0xff) as usize];
+            n += 1;
+        }
+        place += 1;
+    }
+    tables
+};
+
+/// Continue the checksum `sum`, which starts and ends inverted.
+fn crc32(mut sum: u32, bytes: &[u8]) -> u32 {
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let start = sum.to_le_bytes();
+        sum = (0..8).fold(0, |out, i| {
+            let byte = chunk[i] ^ start.get(i).copied().unwrap_or(0);
+            out ^ CRC_TABLES[7 - i][usize::from(byte)]
+        });
+    }
+    for byte in rest {
+        sum = CRC_TABLES[0][usize::from(sum.to_le_bytes()[0] ^ byte)] ^ (sum >> 8);
+    }
+    sum
+}
+
+fn bad(why: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, why)
+}
+
+/// The tables of an `.idx`. Version 2 has a column each for names, checksums
+/// and offsets; version 1 has rows of offset and name.
+struct Table<'a> {
+    idx: &'a [u8],
+    hash_len: usize,
+    count: usize,
+    names_at: usize,
+    v2: bool,
+}
+
+impl<'a> Table<'a> {
+    fn new(idx: &'a [u8], hash_len: usize) -> Option<Self> {
+        let v2 = idx.starts_with(&V2);
+        let names_at = if v2 {
+            V2.len() + FANOUT_LEN
+        } else {
+            FANOUT_LEN
+        };
+        let (fanout, _) = idx.get(names_at - FANOUT_LEN..names_at)?.as_chunks::<4>();
+        if !fanout.is_sorted() {
+            return None;
+        }
+        let count = usize::try_from(u32::from_be_bytes(*fanout.last()?)).ok()?;
+        let row = hash_len + if v2 { 8 } else { 4 };
+        let least = names_at
+            .checked_add(count.checked_mul(row)?)?
+            .checked_add(2 * hash_len)?;
+        let fits = if v2 {
+            idx.len() >= least
+        } else {
+            idx.len() == least
+        };
+        fits.then_some(Self {
+            idx,
+            hash_len,
+            count,
+            names_at,
+            v2,
+        })
+    }
+
+    fn name(&self, repo: &Repository, n: usize) -> Option<Oid> {
+        let at = if self.v2 {
+            self.names_at + n * self.hash_len
+        } else {
+            self.names_at + n * (4 + self.hash_len) + 4
+        };
+        Oid::from_bytes(repo.oid_kind(), self.idx.get(at..at + self.hash_len)?).ok()
+    }
+
+    fn word(&self, at: usize) -> Option<u32> {
+        let word = self.idx.get(at..at.checked_add(4)?)?;
+        Some(u32::from_be_bytes(word.try_into().ok()?))
+    }
+
+    /// Version 1 has no checksums.
+    fn crc(&self, n: usize) -> Option<u32> {
+        let at = self.names_at + self.count * self.hash_len + n * 4;
+        self.v2.then(|| self.word(at))?
+    }
+
+    fn offset(&self, n: usize) -> Option<u64> {
+        if !self.v2 {
+            let at = self.names_at + n * (4 + self.hash_len);
+            return self.word(at).map(u64::from);
+        }
+        let offsets_at = self.names_at + self.count * (self.hash_len + 4);
+        let word = self.word(offsets_at + n * 4)?;
+        if word >> 31 == 0 {
+            return Some(word.into());
+        }
+        // The other bits are a place in the table of 64-bit offsets.
+        let at = usize::try_from(word & 0x7fff_ffff).ok()?.checked_mul(8)?;
+        let at = at.checked_add(offsets_at + self.count * 4)?;
+        let high = u64::from(self.word(at)?);
+        Some(high << 32 | u64::from(self.word(at.checked_add(4)?)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crc32;
+
+    #[test]
+    fn crc32_in_any_pieces() {
+        let text = b"The quick brown fox jumps over the lazy dog";
+        for cut in 0..text.len() {
+            let sum = crc32(crc32(!0, &text[..cut]), &text[cut..]);
+            assert_eq!(!sum, 0x414f_a339);
+        }
+    }
+}
