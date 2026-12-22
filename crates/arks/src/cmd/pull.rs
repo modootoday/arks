@@ -276,7 +276,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         // stopped later, the entry stays in the stash list.
         let stashed = rebase_autostash && crate::cmd::stash::autostash_push()?;
         drop(repo);
-        let res = crate::cmd::replay::rebase_onto(&onto.to_hex());
+        let res = crate::cmd::pull_replay::rebase_onto(&onto.to_hex());
         if stashed {
             if res.is_ok() || open_repo()?.head_oid().ok() == head {
                 crate::cmd::stash::autostash_pop()?;
