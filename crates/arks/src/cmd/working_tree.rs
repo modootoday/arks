@@ -570,7 +570,13 @@ pub(crate) fn stat_entry(path: &str, oid: Oid, meta: &fs::Metadata) -> IndexEntr
 
 /// Zero-stat index entry for a tree blob (stat refresh happens on later reads).
 fn index_entry_for(repo: &Repository, path: &str, oid: Oid, mode: u32) -> CliResult<IndexEntry> {
-    let size = repo.get_object(&oid)?.payload.len().min(u32::MAX as usize) as u32;
+    // A gitlink names a commit of the submodule, which this object store
+    // does not hold.
+    let size = if mode == 0o160000 {
+        0
+    } else {
+        repo.get_object(&oid)?.payload.len().min(u32::MAX as usize) as u32
+    };
     Ok(IndexEntry {
         ctime_sec: 0,
         ctime_nsec: 0,
