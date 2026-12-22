@@ -3,7 +3,7 @@ id: sot:root/multi-line-maintenance-and-session-topology
 title: Centralized multi-line maintenance control plane and 4-session agy topology
 status: active
 created: 2026-11-30T11:35:00Z
-updated: 2026-12-09T02:00:00Z
+updated: 2026-12-22T05:20:00Z
 tags: [governance, maintenance, multi-branch, security, cve, backport, agy, parallelism, sessions, changelog, release-cadence, self-healing]
 verify: manual
 rel:
@@ -17,6 +17,7 @@ rel:
     - adr:root/20261128035000
     - adr:root/20261130113500
     - adr:root/20261209020000
+    - adr:root/20261222050535
     - research:root/20261201203000
   governs:
     - .github/release-lines.json
@@ -48,7 +49,7 @@ rel:
 
 # Centralized multi-line maintenance control plane and 4-session `agy` topology
 
-Version **0.6.0**. Normative specification for coordinating concurrent release lines
+Version **0.6.1**. Normative specification for coordinating concurrent release lines
 (`main`, `v1.0`, `v2.0`, and future `v*` lines) and multi-session `agy` operations in
 `modootoday/arks` without manual 3-way PR duplication, missed CVE backports, or false
 cross-branch lock collisions.
@@ -356,6 +357,12 @@ Per [[adr:root/20261209020000]], `modootoday/arks` retains the 3-branch topology
    `eol` date.
 3. `v2.0` stays the active `2.x` GA release branch (`21` crates), keeping release-line isolation
    clean alongside `main`.
+
+The code that `v1.0` and `v2.0` share stays symmetric and changes in pairs: decision in
+[[adr:root/20261222050535]], rules in [[sot:root/structural-conventions]] (section 9). The feature
+freeze of `v1.0` is unchanged. Because `port/all-active` skips `refactor` pull requests on a
+feature-frozen line, the `v1.0` half of a structural pair is requested with `port/v1.0` or opened
+by hand. `main` follows `v2.0` through the existing ports.
 
 ## 7. Verification
 
