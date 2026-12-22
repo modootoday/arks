@@ -286,3 +286,29 @@ fn a_directory_in_the_place_of_an_upstream_file_comes_back() {
     assert_same(&root, &before);
     assert_eq!(fs::read_to_string(root.join("n/x")).unwrap(), "x\n");
 }
+
+/// A held index lock stops the pull before an edit is stashed and before an
+/// ignored file gives way.
+#[test]
+fn a_held_index_lock_stops_before_anything_is_touched() {
+    for (edit, code) in [(false, 1), (true, 128)] {
+        let (_dir, root) = base();
+        commit(&root, "l", "l\n", "local");
+        fs::write(root.join(".git/info/exclude"), "n\n").unwrap();
+        fs::write(root.join("n"), "ignored\n").unwrap();
+        if edit {
+            fs::write(root.join("keep"), "edit\n").unwrap();
+            fs::write(root.join("staged"), "staged\n").unwrap();
+            out(&root, &["add", "staged"]);
+        }
+        let before = state(&root);
+        fs::write(root.join(".git/index.lock"), "").unwrap();
+        let run = arks(&root, &["pull", "--rebase", "--autostash", ".", "up"]);
+        fs::remove_file(root.join(".git/index.lock")).unwrap();
+        assert_eq!(run.status.code(), Some(code));
+        assert_same(&root, &before);
+        assert_eq!(fs::read_to_string(root.join("n")).unwrap(), "ignored\n");
+        assert_eq!(out(&root, &["stash", "list"]), "");
+        assert_eq!(root.join("staged").exists(), edit);
+    }
+}
