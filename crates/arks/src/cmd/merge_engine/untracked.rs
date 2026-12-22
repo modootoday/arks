@@ -8,13 +8,18 @@ use std::fs;
 use std::path::Path;
 
 /// On a file system that ignores case, `path` can name a tracked file whose
-/// name differs in case only; the directory then does not list `path`.
+/// name differs in case only, in any part; some directory on the way then does
+/// not list the part as it is written here.
 fn is_tracked_by_other_case(work: &Path, path: &str, known: &HashSet<&str>) -> bool {
-    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let listed = fs::read_dir(work.join(dir)).is_ok_and(|mut entries| {
-        entries.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy() == name))
+    let mut dir = work.to_path_buf();
+    let as_written = path.split('/').all(|part| {
+        let listed = fs::read_dir(&dir).is_ok_and(|mut entries| {
+            entries.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy() == part))
+        });
+        dir.push(part);
+        listed
     });
-    !listed && known.iter().any(|k| k.eq_ignore_ascii_case(path))
+    !as_written && known.iter().any(|k| k.eq_ignore_ascii_case(path))
 }
 
 /// Refuse, before anything is changed, to write over files that are in no

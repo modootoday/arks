@@ -28,8 +28,10 @@ fn run(program: &str, dir: &Path, args: &[&str]) -> (Option<i32>, String) {
         .env("GIT_CONFIG_GLOBAL", dir.join(".git/none"))
         .env("GIT_AUTHOR_NAME", "n")
         .env("GIT_AUTHOR_EMAIL", "n@example.invalid")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
         .env("GIT_COMMITTER_NAME", "n")
         .env("GIT_COMMITTER_EMAIL", "n@example.invalid")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
         .env("GIT_EDITOR", "true")
         .env("LC_ALL", "C")
         .env("ARKS_PERSONALITY", "git")
@@ -172,6 +174,66 @@ fn a_refused_rebase_can_be_aborted() {
         assert_eq!(run(ARKS, dir, &["rev-parse", "HEAD"]).1, before);
         assert_eq!(fs::read_to_string(dir.join("notes")).unwrap(), "mine\n");
     }
+}
+
+/// `--skip` leaves the refused commit out where git does so (`am`), and runs
+/// the step again where git does that.
+#[test]
+fn skip_after_a_refused_step() {
+    for (apply, code, log) in [
+        // The commit that removes the file has nothing left to do.
+        (true, 0, "one\nmain\ngone\n"),
+        (false, 1, "one\nmain\ngone\n"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fixture(ARKS, dir, true, false);
+        let start: &[&str] = if apply {
+            &["rebase", "--apply", "main"]
+        } else {
+            &["rebase", "main"]
+        };
+        assert_eq!(run(ARKS, dir, start).0, Some(1));
+        let (got, said) = run(ARKS, dir, &["rebase", "--skip"]);
+        assert_eq!(got, Some(code), "{start:?}: {said}");
+        assert_eq!(run(ARKS, dir, &["log", "--format=%s", "-3"]).1, log);
+        assert_eq!(fs::read_to_string(dir.join("notes")).unwrap(), "mine\n");
+    }
+}
+
+/// On Windows and macOS `D/x` is the tracked file `d/x`, not an untracked one.
+#[test]
+fn a_directory_renamed_in_case_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ok = |args: &[&str]| {
+        let (code, out) = run(ARKS, dir, args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        out.trim().to_string()
+    };
+    ok(&["init", "-q", "-b", "main", "."]);
+    fs::create_dir(dir.join("d")).unwrap();
+    fs::write(dir.join("d/x"), "x\n").unwrap();
+    ok(&["add", "d/x"]);
+    ok(&["commit", "-q", "-m", "base"]);
+    ok(&["checkout", "-q", "-b", "topic"]);
+    let blob = ok(&["rev-parse", "HEAD:d/x"]);
+    ok(&["update-index", "--force-remove", "d/x"]);
+    ok(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100644,{blob},D/x"),
+    ]);
+    ok(&["commit", "-q", "-m", "case"]);
+    ok(&["reset", "-q", "--hard"]);
+    ok(&["checkout", "-q", "main"]);
+    fs::write(dir.join("main"), "main\n").unwrap();
+    ok(&["add", "main"]);
+    ok(&["commit", "-q", "-m", "main"]);
+    ok(&["merge", "-q", "-m", "m", "topic"]);
+    assert_eq!(ok(&["ls-files", "D", "d"]), "D/x");
+    assert_eq!(fs::read_to_string(dir.join("D/x")).unwrap().trim(), "x");
 }
 
 #[test]
