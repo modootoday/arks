@@ -135,7 +135,6 @@ duplicate	crates/arks/src/cmd/kinetic/undo_op.rs	50
 duplicate	crates/arks/src/cmd/lease.rs	140
 duplicate	crates/arks/src/cmd/log_cmd/options.rs	20
 duplicate	crates/arks/src/cmd/log_format.rs	40
-duplicate	crates/arks/src/cmd/ls_files.rs	20
 duplicate	crates/arks/src/cmd/maint.rs	20
 duplicate	crates/arks/src/cmd/matrix_cmds/ops.rs	10
 duplicate	crates/arks/src/cmd/merge.rs	100
@@ -168,7 +167,7 @@ duplicate	crates/arks/src/cmd/subtree.rs	50
 duplicate	crates/arks/src/cmd/switch_tree.rs	10
 duplicate	crates/arks/src/cmd/tag.rs	20
 duplicate	crates/arks/src/cmd/unified_diff.rs	50
-duplicate	crates/arks/src/cmd/working_tree.rs	60
+duplicate	crates/arks/src/cmd/working_tree.rs	50
 duplicate	crates/arks/src/factory/layers/git_porcelain.rs	50
 duplicate	crates/arks/src/gap_log.rs	10
 file	crates/arks-hub/src/forge/repos.rs	1050
