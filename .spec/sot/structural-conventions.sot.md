@@ -3,8 +3,8 @@ id: sot:root/structural-conventions
 title: Structural conventions
 status: active
 created: 2026-11-08T08:54:10Z
-updated: 2026-11-10T09:53:55Z
-tags: [structure, srp, modular, naming, crates, conventions, agents, verify, fixtures]
+updated: 2026-12-22T05:05:35Z
+tags: [structure, srp, modular, naming, crates, conventions, agents, verify, fixtures, symmetry, maintenance]
 verify: manual
 rel:
   depends_on:
@@ -14,12 +14,13 @@ rel:
     - sot:root/public-surface
     - sot:root/product-intent
     - sot:root/product-verification-clean-room
+    - adr:root/20261222050535
   evidence: [research:root/20261110095355]
 ---
 
 # Structural conventions
 
-Version 0.1.1. Normative **structure and modularity** rules for arks source, Specfold, and agent surfaces. Dependency rings and proposed crate names remain owned by [[sot:root/crate-architecture]]. Product / crate / bin identity remains owned by [[sot:root/product-naming]]. Bottom-up delivery order remains owned by [[sot:root/product-intent]] and rule `70-bottom-up-build-order`. Clean-room tree ownership: [[sot:root/product-verification-clean-room]]; layout research [[research:root/20261110095355]].
+Version 0.2.0. Normative **structure and modularity** rules for arks source, Specfold, and agent surfaces. Dependency rings and proposed crate names remain owned by [[sot:root/crate-architecture]]. Product / crate / bin identity remains owned by [[sot:root/product-naming]]. Bottom-up delivery order remains owned by [[sot:root/product-intent]] and rule `70-bottom-up-build-order`. Clean-room tree ownership: [[sot:root/product-verification-clean-room]]; layout research [[research:root/20261110095355]].
 
 Convention affinity (cite, do not fork megas): humanymous `C:\workspaces\humanymous\.spec\sot\crate-architecture.sot.md`, `C:\workspaces\humanymous\.spec\sot\rust-migration.sot.md` (Structure and naming), `C:\workspaces\humanymous\.spec\sot\structural-development.sot.md` (bottom-up / `src/<context>` pattern), `C:\workspaces\humanymous\.agents\rules\10-rust-conventions.md`.
 
@@ -75,6 +76,33 @@ Convention affinity (cite, do not fork megas): humanymous `C:\workspaces\humanym
 24. **Orthogonal overlays:** Git working-tree layout, Specfold (`.spec/`, `spec.toml`), public Pages (`docs/`), and agent assets (`.agents/`) are **product/process overlays**, not substitutes for Cargo layout. They MUST NOT force non-standard Rust source roots when Cargo conventions suffice.
 25. If another language appears later under an explicit SoT exception, prefer that language’s standard project layout the same way — still English-only authored prose ([[sot:root/language-english-only]]).
 
+### 8. Single owner
+
+Decision record for sections 8 to 10: [[adr:root/20261222050535]]. Rules here have letters so that the numbers above and below keep their meaning.
+
+- **S1.** Before writing a helper, search for the owner of that responsibility and use it. If two exist, name one owner in the pull request.
+- **S2.** Callers state the intent. Rules about how an operation is done live in the owning module only.
+- **S3.** A series that introduces an owner deletes the copies it replaces. Wrapping them is not enough.
+- **S4.** A refactoring keeps behaviour. Commits that only move code are separate from commits that change calls, and a pull request has one concern.
+
+### 9. Symmetry between release lines
+
+Applies to `v1.0` and `v2.0` until the end of life of 1.x. `main` follows `v2.0`.
+
+- **Y1.** Code that both lines contain has the same file path, module boundary and function names on both, and the same content where possible.
+- **Y2.** Code for a feature that only 2.x has lives in its own modules, not inside shared files. `v1.0` stays feature-frozen: it receives structure, not features.
+- **Y3.** A change to shared code comes as a pair of pull requests, 2.x first. If one line does not need it, the pull request says why.
+- **Y4.** Behaviour of 1.x comes before symmetry. An item that can be reached through the public API of a published 1.x crate keeps its path and signature.
+- **Y5.** A shared file that differs is recorded with one reason: 2.x feature, behaviour of 1.x, public API of 1.x, or a pending pair.
+
+### 10. How the rules are checked
+
+| Rules | Check | State |
+| --- | --- | --- |
+| File and function length, duplicated blocks, dependency direction, catch-all module names (rules 1, 4, 18, 19) | structure ratchet: a committed baseline that may only shrink | planned; review rule until then |
+| Y1, Y5 | symmetry list: a difference without a row fails | planned; review rule until then |
+| S1 to S4, Y2 to Y4 | review | review rule |
+
 ### Agent surfaces
 
 26. Always-on rule: `.agents/rules/15-structural-conventions.md`.
@@ -95,7 +123,7 @@ Agents otherwise invent flat crate dumps, catch-all utils, alien directory trees
 
 ## Verification
 
-1. `spec check` clean for this SoT and its `depends_on` targets.
+1. `spec check` clean for this SoT and its `depends_on` targets. Section 10 names the check for each group of rules; a pull request that adds a check updates its row.
 2. New crate or top-level directory proposals cite this SoT and update [[sot:root/crate-architecture]] when membership changes.
 3. Spot-check: no always-on rule or AGENTS hard constraint contradicts rings / bottom-up / product-naming.
 4. When a workspace exists: `cargo metadata` membership paths follow `crates/` (or documented Cargo-standard exception) and kebab-case `arks-*` names.
