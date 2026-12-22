@@ -325,6 +325,14 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
 
     let mut updates: HashMap<String, IndexEntry> = HashMap::new();
     let mut removals: HashSet<String> = HashSet::new();
+    // A submodule is recorded as the commit it has checked out, never as its files.
+    tracked_idxs.retain(|&idx| {
+        let staged = crate::cmd::submodule_state::staged_gitlink(&work, &index.entries[idx]);
+        if let Some(Some(entry)) = &staged {
+            updates.insert(entry.path.clone(), entry.clone());
+        }
+        staged.is_none()
+    });
     let mut dirty: Vec<String> = Vec::new();
     let mut intents: Vec<String> = Vec::new();
 
