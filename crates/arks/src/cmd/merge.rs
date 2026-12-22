@@ -539,8 +539,15 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                         say(format!("CONFLICT (content): Merge conflict in {c}"));
                     }
                 } else {
+                    // The side that still has the path (stage 2: ours).
+                    let ours_kept = index.entries.iter().any(|e| e.path == *c && e.stage() == 2);
+                    let (gone, kept) = if ours_kept {
+                        (name, "HEAD")
+                    } else {
+                        ("HEAD", name)
+                    };
                     say(format!(
-                        "CONFLICT (modify/delete): {c} deleted in one side and modified in the other."
+                        "CONFLICT (modify/delete): {c} deleted in {gone} and modified in {kept}.  Version {kept} of {c} left in tree."
                     ));
                 }
             }
