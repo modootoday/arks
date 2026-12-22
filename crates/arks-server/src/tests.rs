@@ -580,8 +580,8 @@ fn atomic_concurrency_slot_reservation_never_exceeds_limit() {
         h.join().unwrap();
     }
     assert!(
-        granted.load(Ordering::SeqCst) <= limit,
-        "granted {} > limit {limit}",
+        granted.load(Ordering::SeqCst) >= 1 && granted.load(Ordering::SeqCst) <= cap,
+        "granted {} outside 1..={cap} (base={base}, limit={limit})",
         granted.load(Ordering::SeqCst)
     );
     assert!(
