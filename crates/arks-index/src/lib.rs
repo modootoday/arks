@@ -16,7 +16,9 @@ mod index;
 mod lock;
 
 pub use cache_tree::{CacheTree, TREE_SIGNATURE};
-pub use entry::{CE_EXTENDED, CE_STAGEMASK, CE_VALID, IndexEntry, cmp_entries, entries_sorted};
+pub use entry::{
+    CE_EXTENDED, CE_SKIP_WORKTREE, CE_STAGEMASK, CE_VALID, IndexEntry, cmp_entries, entries_sorted,
+};
 pub use error::IndexError;
 pub use extension::IndexExtension;
 pub use index::{Index, sort_entries};

@@ -1,7 +1,7 @@
 //! Filesystem ref store under a Git directory.
 
 use crate::RefsError;
-use crate::lock::{RefLock, ref_lock_path, write_ref_locked};
+use crate::lock::{RefLock, ref_lock_path};
 use crate::loose::{format_direct, format_symbolic, read_loose_at, ref_file_path};
 use crate::packed::{filter_out_packed_ref, parse_packed_refs, read_packed_refs};
 use crate::refname::{is_valid_refname, is_valid_refname_allow_onelevel};
@@ -218,31 +218,131 @@ impl FilesystemRefStore {
         }
     }
 
+    fn dir_has_non_lock_entries(dir: &Path) -> Result<bool, RefsError> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(RefsError::Io(e.to_string())),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| RefsError::Io(e.to_string()))?;
+            if entry.file_name().to_string_lossy().ends_with(".lock") {
+                continue;
+            }
+            let ft = entry
+                .file_type()
+                .map_err(|e| RefsError::Io(e.to_string()))?;
+            if !ft.is_dir() || Self::dir_has_non_lock_entries(&entry.path())? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Prefixes of `name` that could be refs themselves (`refs/heads/a` for `refs/heads/a/b`).
+    fn ref_prefixes(name: &str) -> impl Iterator<Item = &str> {
+        name.match_indices('/')
+            .map(|(idx, _)| &name[..idx])
+            .filter(|prefix| prefix.contains('/'))
+    }
+
+    /// Refuse `name` when a prefix of it is a loose ref, or loose refs exist below it.
+    fn check_df_conflict(&self, name: &str) -> Result<(), RefsError> {
+        for prefix in Self::ref_prefixes(name) {
+            if std::fs::symlink_metadata(self.ref_path(prefix)).is_ok_and(|m| !m.is_dir()) {
+                return Err(RefsError::LockFailed(format!(
+                    "directory/file conflict: `{prefix}` already exists and blocks `{name}`"
+                )));
+            }
+        }
+        let self_path = self.ref_path(name);
+        if self_path.is_dir() && Self::dir_has_non_lock_entries(&self_path)? {
+            return Err(RefsError::LockFailed(format!(
+                "directory/file conflict: descendants under `{name}/` block `{name}`"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The same check against `packed-refs`, for a ref that has no loose file. Returns the
+    /// packed value of `name`, so that a write reads the file once.
+    fn check_df_conflict_packed(&self, name: &str) -> Result<Option<Oid>, RefsError> {
+        if Self::is_per_worktree_ref(name) || self.is_reftable() {
+            return Ok(None);
+        }
+        let packed = self.read_packed_map()?;
+        if let Some(prefix) = Self::ref_prefixes(name).find(|p| packed.contains_key(*p)) {
+            return Err(RefsError::LockFailed(format!(
+                "directory/file conflict: packed ref `{prefix}` blocks `{name}`"
+            )));
+        }
+        let child_prefix = format!("{name}/");
+        if packed.keys().any(|k| k.starts_with(&child_prefix)) {
+            return Err(RefsError::LockFailed(format!(
+                "directory/file conflict: packed refs under `{child_prefix}` block `{name}`"
+            )));
+        }
+        Ok(packed.get(name).copied())
+    }
+
+    /// Remove the directories below `refs/<kind>/` that locking `name` created and that are
+    /// empty now. `refs/` and the level below it stay, as in git.
+    fn prune_empty_ref_parents(&self, name: &str, path: &Path) {
+        let refs_root = self.ref_root_for(name).join("refs");
+        let mut cur = path.parent();
+        while let Some(dir) = cur {
+            let Some(parent) = dir.parent() else { break };
+            if parent == refs_root || !parent.starts_with(&refs_root) {
+                break;
+            }
+            if std::fs::remove_dir(dir).is_err() {
+                break;
+            }
+            cur = Some(parent);
+        }
+    }
+
+    /// Give up a lock taken for a refused write, leaving no new directory behind.
+    fn abandon_write(&self, name: &str, path: &Path, lock: RefLock, why: RefsError) -> RefsError {
+        drop(lock);
+        self.prune_empty_ref_parents(name, path);
+        why
+    }
+
     pub fn update(&mut self, name: &str, new: &Oid, old: Option<&Oid>) -> Result<(), RefsError> {
         Self::require_valid(name)?;
         if let Some(stack) = self.reftable_stack_for(name) {
             stack.update_checked(name, *new, old)?;
             return Ok(());
         }
+        self.check_df_conflict(name)?;
         // Acquire `.lock` FIRST, then re-read current value (loose or packed) and
         // run CAS check while holding `.lock` to prevent TOCTOU lost updates.
         // Durability matches stock Git 2.39 when `core.fsync` is unset (sync = false).
         let path = self.ref_path(name);
         let lock = RefLock::acquire(&path)?;
-        match self.read_loose_or_packed(name, &path) {
-            Ok(current) => Self::check_old(&current, old)?,
-            Err(RefsError::NotFound(_)) => {
-                if let Some(expected) = old {
-                    return Err(RefsError::UpdateRejected {
-                        expected: expected.to_hex(),
-                        actual: "(missing)".into(),
-                    });
-                }
-            }
-            Err(e) => return Err(e),
+        if let Err(e) = self.check_write(name, &path, old) {
+            return Err(self.abandon_write(name, &path, lock, e));
         }
         let payload = format_direct(new);
         lock.commit(payload.as_bytes(), false)
+    }
+
+    /// Conflict and CAS checks of a write, with the lock of `name` held.
+    fn check_write(&self, name: &str, path: &Path, old: Option<&Oid>) -> Result<(), RefsError> {
+        self.check_df_conflict(name)?;
+        let current = match read_loose_at(path)? {
+            Some(target) => Some(target),
+            None => self.check_df_conflict_packed(name)?.map(RefTarget::Direct),
+        };
+        match (current, old) {
+            (Some(current), _) => Self::check_old(&current, old),
+            (None, Some(expected)) => Err(RefsError::UpdateRejected {
+                expected: expected.to_hex(),
+                actual: "(missing)".into(),
+            }),
+            (None, None) => Ok(()),
+        }
     }
 
     pub fn delete(&mut self, name: &str, old: Option<&Oid>) -> Result<(), RefsError> {
@@ -332,18 +432,23 @@ impl FilesystemRefStore {
             return Err(RefsError::InvalidRefname(target.to_string()));
         }
         if let Some(stack) = self.reftable_stack_for(name) {
-            stack.append_transaction(
-                vec![(
-                    name.to_string(),
-                    crate::reftable::RefValue::Symbolic(target.to_string()),
-                )],
-                vec![],
-            )?;
+            stack.set_symbolic(name, target)?;
             return Ok(());
         }
+        self.check_df_conflict(name)?;
         let path = self.ref_path(name);
+        let lock = RefLock::acquire(&path)?;
+        let free = self.check_df_conflict(name).and_then(|()| {
+            if !path.is_file() {
+                self.check_df_conflict_packed(name)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = free {
+            return Err(self.abandon_write(name, &path, lock, e));
+        }
         let payload = format_symbolic(target);
-        write_ref_locked(&path, payload.as_bytes())
+        lock.commit(payload.as_bytes(), false)
     }
 
     fn list_loose_under(
@@ -969,5 +1074,84 @@ mod tests {
             main_store.resolve("refs/heads/from-wt2").unwrap(),
             o_shared_new
         );
+    }
+
+    #[test]
+    fn df_conflict_blocks_loose_packed_and_reftable() {
+        // Loose refs, both directions, direct and symbolic.
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        store.update("refs/heads/a", &oid(1), None).unwrap();
+        assert!(matches!(
+            store.update("refs/heads/a/b", &oid(2), None),
+            Err(RefsError::LockFailed(_))
+        ));
+        store.update("refs/heads/x/y", &oid(3), None).unwrap();
+        assert!(matches!(
+            store.update("refs/heads/x", &oid(4), None),
+            Err(RefsError::LockFailed(_))
+        ));
+        assert!(matches!(
+            store.set_symbolic("refs/heads/a/s", "refs/heads/main"),
+            Err(RefsError::LockFailed(_))
+        ));
+
+        // Packed refs: the refused update leaves no directory behind.
+        let tmp_p = TempDir::new().unwrap();
+        let mut packed = init_repo(tmp_p.path());
+        std::fs::write(
+            tmp_p.path().join("packed-refs"),
+            format!(
+                "{} refs/heads/p\n{} refs/heads/q/r\n",
+                oid(6).to_hex(),
+                oid(7).to_hex()
+            ),
+        )
+        .unwrap();
+        for name in ["refs/heads/p/sub", "refs/heads/q"] {
+            assert!(matches!(
+                packed.update(name, &oid(8), None),
+                Err(RefsError::LockFailed(_))
+            ));
+            assert!(matches!(
+                packed.set_symbolic(name, "refs/heads/main"),
+                Err(RefsError::LockFailed(_))
+            ));
+        }
+        assert!(!tmp_p.path().join("refs/heads/p").exists());
+        packed
+            .update("refs/heads/p", &oid(9), Some(&oid(6)))
+            .unwrap();
+
+        // Reftable.
+        let tmp_r = TempDir::new().unwrap();
+        let stack = crate::reftable::ReftableStack::open(
+            tmp_r.path().join("reftable"),
+            arks_oid::OidKind::Sha1,
+        );
+        stack.init().unwrap();
+        std::fs::write(tmp_r.path().join("HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        std::fs::write(
+            tmp_r.path().join("config"),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefstorage = reftable\n",
+        )
+        .unwrap();
+        let mut table = FilesystemRefStore::open(tmp_r.path()).unwrap();
+        assert!(table.is_reftable());
+        table.update("refs/heads/r", &oid(8), None).unwrap();
+        assert!(matches!(
+            table.update("refs/heads/r/child", &oid(9), None),
+            Err(RefsError::LockFailed(_))
+        ));
+        assert!(matches!(
+            table.set_symbolic("refs/heads/r/child", "refs/heads/main"),
+            Err(RefsError::LockFailed(_))
+        ));
+        table.delete("refs/heads/r", None).unwrap();
+        table.update("refs/heads/r/child", &oid(9), None).unwrap();
+        assert!(matches!(
+            table.update("refs/heads/r", &oid(9), None),
+            Err(RefsError::LockFailed(_))
+        ));
     }
 }
