@@ -14,6 +14,7 @@
 mod apply;
 mod changes;
 mod commit;
+mod conflict;
 mod squash;
 mod state;
 
@@ -1325,48 +1326,14 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         _ => None,
     };
     if !result.conflicts.is_empty() {
-        if o.apply {
-            println!("Using index info to reconstruct a base tree...");
-            let base_map = tree_map(&repo, &parent_tree).map_err(refuse)?;
-            let new_map = tree_map(&repo, &c.tree).map_err(refuse)?;
-            let mut paths: Vec<&String> = base_map.keys().chain(new_map.keys()).collect();
-            paths.sort();
-            paths.dedup();
-            for p in paths {
-                let st = match (base_map.get(p), new_map.get(p)) {
-                    (None, Some(_)) => 'A',
-                    (Some(_), None) => 'D',
-                    (a, b) if a != b => 'M',
-                    _ => continue,
-                };
-                println!("{st}\t{p}");
-            }
-            println!("Falling back to patching base and 3-way merge...");
-        }
-        for p in result
-            .auto_merged
-            .iter()
-            .filter(|p| !result.conflicts.contains(p))
-        {
-            println!("Auto-merging {p}");
-        }
-        let base_map = tree_map(&repo, &parent_tree).map_err(refuse)?;
-        let head_map = tree_map(&repo, &head_tree).map_err(refuse)?;
-        for p in &result.conflicts {
-            let kind = match (base_map.contains_key(p), head_map.contains_key(p)) {
-                (true, true) => "content",
-                (false, true) => "add/add",
-                _ => "modify/delete",
-            };
-            if kind == "modify/delete" {
-                println!(
-                    "CONFLICT (modify/delete): {p} deleted in HEAD and modified in {desc}.  Version {desc} of {p} left in tree."
-                );
-            } else {
-                println!("Auto-merging {p}");
-                println!("CONFLICT ({kind}): Merge conflict in {p}");
-            }
-        }
+        conflict::tell(
+            &repo,
+            &result,
+            [&parent_tree, &c.tree, &head_tree],
+            &desc,
+            o.apply,
+        )
+        .map_err(refuse)?;
         let mut msg = match &run {
             Some(run) => run.template(),
             None => c.message.clone(),
