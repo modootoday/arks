@@ -331,6 +331,11 @@ def parse_baseline(text: str) -> Rows:
     for number, line in enumerate(text.splitlines(), 1):
         if not line or line.startswith("#"):
             continue
+        if re.match(r"<{7} |\|{7}|={7}$|>{7} ", line):
+            raise SystemExit(
+                f"{BASELINE}:{number}: a merge conflict. Do not edit rows: merge the base, then run\n"
+                f"  python3 -I {SCRIPT} --update"
+            )
         parts = line.split("\t")
         if len(parts) != 3 or parts[0] not in KINDS or not parts[2].isdigit():
             raise ValueError(f"{BASELINE}:{number}: expected `kind<TAB>item<TAB>number`")

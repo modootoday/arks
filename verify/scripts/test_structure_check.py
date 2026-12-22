@@ -242,6 +242,10 @@ class StructureCheck(unittest.TestCase):
         self.passes("--update")
         self.assertEqual((self.repo.root / check.BASELINE).read_bytes(), before)
 
+    def test_a_conflict_in_the_baseline_names_the_way_out(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "Do not edit rows: merge the base"):
+            check.parse_baseline("<<<<<<< HEAD\nfile\tx\t1050\n=======\nfile\tx\t1100\n>>>>>>> b\n")
+
     def test_a_malformed_baseline_is_an_error(self) -> None:
         for text in ("file\tx\n", "size\tx\t3\n", "file\tx\tmany\n"):
             with self.assertRaises(ValueError):

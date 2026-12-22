@@ -225,6 +225,24 @@ class Check(unittest.TestCase):
         body = sym.read_body("Symmetry-Rename: arks-x: Drop for Old::drop -> Drop for New::drop")
         self.assertEqual(body.renames, {("arks-x", "Drop for Old::drop"): "Drop for New::drop"})
 
+    def test_a_line_for_an_item_and_one_for_its_type(self) -> None:
+        before = line(a="struct Old; impl Old { fn a() {} fn b() {} }")
+        after = line(a="struct New; impl New { fn c() {} fn b() {} }")
+        lines = ["Symmetry-Rename: arks-x: Old -> New", "Symmetry-Rename: arks-x: Old::a -> New::c"]
+        for body in ("\n".join(lines), "\n".join(reversed(lines))):
+            renames = sym.read_body(body).renames
+            self.assertEqual(sym.match_changes(before.entries(), after.entries(), renames)[1:], ([], [], []))
+
+    def test_an_item_that_only_uses_a_renamed_name_is_unchanged(self) -> None:
+        before = line(a="struct Old; fn f(x: Old) { x.go(); }")
+        after = line(a="struct New; fn f(x: New) { x.go(); }")
+        body = "Symmetry-Rename: arks-x: Old -> New"
+        found = judge("v1.0", before, after, before, body=body)
+        self.assertEqual([text for text in found if "fn f" in text], [])
+        self.assertTrue(any("struct New" in text for text in found))
+        changed = line(a="struct New; fn f(x: New) { x.stop(); }")
+        self.assertTrue(any("fn f" in text for text in judge("v1.0", before, changed, before, body=body)))
+
     def test_public_api_is_only_a_reason_for_a_reachable_item(self) -> None:
         def lib(value: int, public: str = "pub ") -> "sym.Line":
             return line(lib=f"{public}fn f() {{ {value} }}")
@@ -287,6 +305,11 @@ class Report(unittest.TestCase):
             ],
         )
 
+    def test_unplaced_pull_requests_are_named(self) -> None:
+        pulls = [sym.Pull(1, "merged", "Symmetry-Pair: follows"), sym.Pull(2, "merged", ""), sym.Pull(3, "open", "Symmetry-Pair: #1")]
+        text = sym.report_text(sym.Comparison(line(a=""), line(a="")), {}, pulls)
+        self.assertIn("on neither branch: 1\n\n- #1\n", text)
+
     def test_stale_missing_and_changed_rows(self) -> None:
         c = sym.Comparison(line(a="fn f() { 1 } fn g() { 1 }"), line(a="fn f(x: u8) { 1 } fn g() { 2 }"))
         rows = {**row(A, "fn f", "deferred"), **row(A, "fn gone", "deferred")}
@@ -310,6 +333,21 @@ class Report(unittest.TestCase):
             self.assertEqual((calls[1][0][:2], calls[1][1]), (("issue", verb), "text"))
             self.assertEqual(calls[1][0][2], "7" if numbers else "-R")
             self.assertIn('.user.login == "robot"', calls[0][0][-1])
+
+
+class Conflicts(unittest.TestCase):
+    text = (
+        "<<<<<<< HEAD\na.rs\tfn f\tname\tdeferred\n=======\na.rs\tfn f\tname\tnot classified yet\n"
+        "a.rs\tfn g\tname\tnot classified yet\n>>>>>>> branch\n"
+    )
+
+    def test_a_check_names_the_way_out(self) -> None:
+        with self.assertRaisesRegex(SystemExit, "Do not edit rows: merge the base"):
+            sym.parse_list({"x/arks-x.tsv": self.text})
+
+    def test_an_update_keeps_the_reasons_of_both_sides(self) -> None:
+        rows = sym.parse_list({"x/arks-x.tsv": self.text}, merging=True)
+        self.assertEqual([(k[1], r.reason) for k, r in rows.items()], [("fn f", "deferred"), ("fn g", sym.UNCLASSIFIED)])
 
 
 class Commands(unittest.TestCase):
@@ -371,8 +409,8 @@ class Commands(unittest.TestCase):
     def test_the_line_of_a_merged_pull_request(self) -> None:
         self.git("commit", "-q", "--allow-empty", "-m", "Merge pull request #12 from o/b")
         self.git("commit", "-q", "--allow-empty", "-m", "talk about Merge pull request #13 from o/b")
-        self.assertEqual(sym.merged_on(self.root, "v2", "2000-01-01"), {12})
-        self.assertEqual(sym.merged_on(self.root, "v1", "2000-01-01"), set())
+        self.assertEqual(sym.merged_on(self.root, "v2"), {12})
+        self.assertEqual(sym.merged_on(self.root, "v1"), set())
 
     def test_numbers_and_next(self) -> None:
         _, out = self.run_it("count", "v1", "v2", "--crates", "--list")

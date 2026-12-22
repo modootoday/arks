@@ -314,17 +314,31 @@ def list_path(path: str) -> bool:
     return path.startswith(LIST_DIR + "/") and path.endswith(".tsv")
 
 
-def parse_list(files: dict[str, str]) -> Rows:
+CONFLICT_RE = re.compile(r"<{7} |\|{7}|={7}$|>{7} ")
+
+
+def parse_list(files: dict[str, str], merging: bool = False) -> Rows:
+    """The rows of the list. With `merging`, both sides of a merge conflict count, and of
+    two rows for one item the one with a reason."""
     rows: Rows = {}
     for file, text in files.items():
         crate = file.rsplit("/", 1)[1][: -len(".tsv")]
         for number, line in enumerate(text.splitlines(), 1):
             if not line or line.startswith("#"):
                 continue
+            if CONFLICT_RE.match(line):
+                if merging:
+                    continue
+                raise SystemExit(
+                    f"{file}:{number}: a merge conflict. Do not edit rows: merge the base, then run\n"
+                    f"  python3 -I {SCRIPT} update --other origin/v1.0"
+                )
             parts = line.split("\t")
             if len(parts) != 4 or not valid_reason(parts[3]):
                 raise SystemExit(f"{file}:{number}: expected file, item, step and a known reason")
-            rows[f"crates/{crate}/src/{parts[0]}", parts[1]] = Row(*parts)
+            key = (f"crates/{crate}/src/{parts[0]}", parts[1])
+            if key not in rows or is_reason(parts[3]):
+                rows[key] = Row(*parts)
     return rows
 
 
@@ -391,6 +405,17 @@ def read_body(text: str) -> Body:
     return Body(pair[1] if pair else None, renames)
 
 
+def renamed_text(entry: Entry, renames: dict[tuple[str, str], str]) -> tuple[str, str, str]:
+    """The text of an item with the stated renames of its crate applied."""
+    texts = entry.item.text
+    for (crate, old), new in renames.items():
+        if crate == entry.crate:
+            word, other = old.rsplit("::", 1)[-1], new.rsplit("::", 1)[-1]
+            inside = re.compile(rf"(?<!\w){re.escape(word)}(?!\w)")
+            texts = tuple(inside.sub(lambda _: other, text) for text in texts)
+    return texts
+
+
 def match_changes(
     before: list[Entry], after: list[Entry], renames: dict[tuple[str, str], str]
 ) -> tuple[list[tuple[int, int]], list[int], list[int], list[str]]:
@@ -399,7 +424,10 @@ def match_changes(
     old_left = set(range(len(before))) - {i for i, _ in pairs}
     new_left = set(range(len(after))) - {j for _, j in pairs}
     unused = []
-    for (crate, old), new in renames.items():
+    names = {(e.crate, e.name): e.item.kind for e in before}
+    # Lines for one item first, then lines for a type, which take the rest along.
+    ordered = sorted(renames.items(), key=lambda r: names.get(r[0]) in TYPES)
+    for (crate, old), new in ordered:
         hits = 0
         is_type = any(
             (before[i].crate, before[i].name) == (crate, old) and before[i].item.kind in TYPES
@@ -493,8 +521,9 @@ def check(line: str, before: Line, after: Line, other: Line, rows: Rows, body: B
 
     for i, j in pairs:
         a, b = old_own[i], new_own[j]
-        if a.path == b.path and a.name == b.name and a.item.text == b.item.text:
-            continue
+        if a.path == b.path and a.name == b.name:
+            if a.item.text == b.item.text or renamed_text(a, body.renames) == b.item.text:
+                continue
         where = f"{b.path}: {new_labels[j]}"
         if a in old_public and (old_public[a] not in new_public or a.item.signature != b.item.signature):
             notices.append(f"{where}: a public item changed its path, name or signature (rule Y4).")
@@ -700,6 +729,11 @@ def open_pairs(pulls: list[Pull], rows: Rows) -> list[str]:
     return out
 
 
+def unplaced(pulls: list[Pull]) -> list[str]:
+    """Merged pull requests with a pair line that are not in the history of the two branches."""
+    return [f"#{p.number}" for p in sorted(pulls) if p.state == "merged" and not p.line and read_body(p.body).pair]
+
+
 def report_text(c: Comparison, rows: Rows, pulls: list[Pull] | None) -> str:
     fresh = difference_rows(c)
     stale = sorted(k for k in rows if k not in fresh)
@@ -713,7 +747,9 @@ def report_text(c: Comparison, rows: Rows, pulls: list[Pull] | None) -> str:
         return [f"### {title}: {len(lines)}", "", *shown, *([""] if shown else [])]
 
     parts = [REPORT_MARKER, "", "```text", count_table(c, True), "```", ""]
-    parts += section("Open pairs", open_pairs(pulls, rows)) if pulls is not None else []
+    if pulls is not None:
+        parts += section("Open pairs", open_pairs(pulls, rows))
+        parts += section("Merged pull requests with a pair line that are on neither branch", unplaced(pulls))
     parts += section("Rows for items that are equal or gone", [f"`{p}`: {i}" for p, i in stale])
     parts += section("Differences without a row", [f"`{p}`: {i}" for p, i in missing])
     parts += section(
@@ -727,16 +763,16 @@ def gh(*args: str, stdin: str | None = None) -> str:
     return subprocess.run(["gh", *args], input=stdin, stdout=subprocess.PIPE, text=True, check=True).stdout
 
 
-def merged_on(root: pathlib.Path, commit: str, since: str) -> set[int]:
+def merged_on(root: pathlib.Path, commit: str) -> set[int]:
     """Numbers of the pull requests merged into a branch, from its merge commits."""
-    log = rust.git(root, "log", "--first-parent", f"--since={since}", "--format=%s", commit).decode()
+    log = rust.git(root, "log", "--first-parent", "--format=%s", commit).decode()
     return {int(n) for n in re.findall(r"(?m)^Merge pull request #(\d+) ", log)}
 
 
 def recent_pulls(root: pathlib.Path, repo: str, one: str, two: str) -> list[Pull]:
     """From the list of issues, which holds pull requests as well."""
     since = (datetime.date.today() - datetime.timedelta(days=REPORT_DAYS)).isoformat()
-    lines = {n: "v1.0" for n in merged_on(root, one, since)} | {n: "v2.0" for n in merged_on(root, two, since)}
+    lines = {n: "v1.0" for n in merged_on(root, one)} | {n: "v2.0" for n in merged_on(root, two)}
     path = f"repos/{repo}/issues?state=all&per_page=100&since={since}T00:00:00Z"
     fields = "{number, state, body, pull: (.pull_request != null), merged: (.pull_request.merged_at != null)}"
     out = gh("api", "--paginate", path, "--jq", f".[] | {fields} | tojson")
@@ -821,7 +857,7 @@ def run_update(args: argparse.Namespace) -> int:
     root: pathlib.Path = args.root
     two = working_line(root)
     comparison = Comparison(line_at(root, args.other), two)
-    old = parse_list(rust.working_files(root, list_path, [LIST_DIR]))
+    old = parse_list(rust.working_files(root, list_path, [LIST_DIR]), merging=True)
     touched = None
     if args.base and old:
         base = rust.git(root, "merge-base", "HEAD", args.base).decode().strip()
