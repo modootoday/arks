@@ -120,6 +120,7 @@ pub mod switch_tree;
 pub mod tag;
 pub mod trailers;
 pub mod unified_diff;
+pub(crate) mod unmerged_paths;
 pub mod update_check;
 pub mod working_tree;
 pub mod worktree;

@@ -2,6 +2,7 @@
 
 use crate::cmd::branch::restore_paths_mode;
 use crate::cmd::shared::{head_blob_map, resolve_rev};
+use crate::cmd::unmerged_paths::{Unmerged, check_options};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, rel_path_from_worktree, work_tree, write_index};
 use arks_index::{Index, IndexEntry, sort_entries};
@@ -54,27 +55,19 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     if paths.is_empty() {
         return Err(CliError::fatal("you must specify path(s) to restore"));
     }
-    let stage = if p.on("ours") {
-        Some(2)
-    } else if p.on("theirs") {
-        Some(3)
-    } else {
-        None
-    };
-    if (stage.is_some() || p.on("merge")) && staged {
-        return Err(CliError::fatal(
-            "'--merge', '--ours' and '--theirs' cannot be used with '--staged'",
-        ));
-    }
+    check_options(&p, source.is_some())?;
+    let unmerged = Unmerged::from_options(&p, p.on("ignore-unmerged"))?;
     let refs: Vec<&String> = paths.iter().collect();
-    if let Some(st) = stage
-        && crate::cmd::branch::checkout_stage_paths(&refs, st)?
-    {
-        return Ok(());
-    }
     // `--overlay` keeps paths missing from the source; restore defaults to no overlay.
     let overlay = p.on("overlay");
-    restore_paths_mode(&refs, staged, worktree, source.as_deref(), overlay)
+    restore_paths_mode(
+        &refs,
+        staged,
+        worktree,
+        source.as_deref(),
+        overlay,
+        unmerged,
+    )
 }
 
 pub fn cmd_reset(args: &[String]) -> CliResult<()> {
