@@ -4,12 +4,12 @@
 use super::personality::Personality;
 use std::process::ExitCode;
 
-/// Stable skeleton exit classes (not per-command Claimed tables).
+/// Stable skeleton exit classes (not per-command tables).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitClass {
     GenericFailure = 1,
-    /// Usage, unknown personality, Partial stub, enabled-but-Missing module.
+    /// Usage error, unknown personality, unsupported command, or unconfigured module.
     StubOrUsage = 2,
 }
 
@@ -18,7 +18,7 @@ pub enum LayerOutcome {
     Success,
     /// Implemented path failed (git-faithful default → 1).
     Failed,
-    /// Refuse / Partial stub / usage (→ 2 under arks/gh stub policy).
+    /// Refused command or usage error (maps to exit 2 under arks/gh policy).
     StubOrUsage,
     /// Layer honestly skipped as inapplicable.
     Skipped,
