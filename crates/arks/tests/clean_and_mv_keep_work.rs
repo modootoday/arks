@@ -462,9 +462,16 @@ fn clean_keeps_a_directory_that_another_pathspec_points_into() {
         &["clean", "-f", "new/empty", "new"],
         &["clean", "-f", "new", "new/missing"],
         &["clean", "-ff", "sub", "sub/plain"],
+        &["clean", "-ff", "sub", "sub/plain/"],
+        &["clean", "-ff", "sub", "sub/missing/"],
     ] {
         let left = same_as_git(&setup, args);
         assert!(has(&left, "new/"), "{args:?}: {left:?}");
         assert!(left.contains("sub/plain: theirs\n"), "{args:?}: {left:?}");
     }
+    // Named with a slash, the directory itself is meant.
+    let left = same_as_git(&setup, &["clean", "-ff", "new/", "new/empty"]);
+    assert!(!has(&left, "new/"), "{left:?}");
+    let left = same_as_git(&setup, &["clean", "-f", "sub/", "sub/missing"]);
+    assert!(left.contains("sub/plain: theirs\n"), "{left:?}");
 }

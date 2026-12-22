@@ -1270,13 +1270,14 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
         .unwrap_or_default();
     let mut specs: Vec<String> = Vec::new();
     for p in &paths {
-        let rel = crate::cmd::core::pathspec_rel(&work, p)?;
-        // A trailing slash selects a directory, not a link to one.
-        if !p.ends_with('/')
-            || fs::symlink_metadata(work.join(&rel)).is_ok_and(|meta| meta.is_dir())
-        {
-            specs.push(rel);
+        let mut rel = crate::cmd::core::pathspec_rel(&work, p)?;
+        // A trailing slash selects a directory, not a link to one; `.` and
+        // `..` are read as if they had one.
+        let last = p.rsplit('/').next().unwrap_or(p);
+        if matches!(last, "" | "." | "..") && !rel.is_empty() {
+            rel.push('/');
         }
+        specs.push(rel);
     }
     if paths.is_empty() {
         specs.push(cwd_rel.clone());
