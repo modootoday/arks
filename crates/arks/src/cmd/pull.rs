@@ -271,12 +271,25 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
             );
             return Ok(());
         }
+        // Another process has the index: stop before the stash, and before an
+        // ignored file gives way.
+        let lock = arks_index::index_lock_path(&repo.index_path());
+        if lock.exists() {
+            return Err(if rebase_autostash && worktree_dirty(&repo)? {
+                CliError::fatal("Cannot autostash")
+            } else {
+                CliError::Exit(
+                    1,
+                    format!("error: Unable to create '{}': File exists.", lock.display()),
+                )
+            });
+        }
         // Local changes are stashed around the rebase and restored afterwards
         // (#1001), also when it was refused and nothing has moved. When it
         // stopped later, the entry stays in the stash list.
         let stashed = rebase_autostash && crate::cmd::stash::autostash_push()?;
         drop(repo);
-        let res = crate::cmd::replay::rebase_onto(&onto.to_hex());
+        let res = crate::cmd::pull_replay::rebase_onto(&onto.to_hex());
         if stashed {
             if res.is_ok() || open_repo()?.head_oid().ok() == head {
                 crate::cmd::stash::autostash_pop()?;
