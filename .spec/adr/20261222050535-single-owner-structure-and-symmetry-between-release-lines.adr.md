@@ -1,0 +1,73 @@
+---
+id: adr:root/20261222050535
+title: "Single owner per responsibility, and a symmetric shared core on 1.x and 2.x"
+status: active
+created: 2026-12-22T05:05:35Z
+updated: 2026-12-22T05:05:35Z
+tags: [adr, governance, structure, modular, anti-fragmentation, multi-branch, symmetry, maintenance]
+rel:
+  depends_on: [sot:root/crate-architecture]
+---
+
+# Single owner per responsibility, and a symmetric shared core on 1.x and 2.x
+
+Date: **2026-12-22 UTC**. Decided by the owner. Everything below is **Design**: no check named here exists yet, and nothing is Claimed or Verified.
+
+## Context
+
+[[sot:root/structural-conventions]] already asks for one owning implementation per responsibility (rule 18), context directories (rules 14 and 15) and no catch-all modules (rule 19). It is `verify: manual`, and no CI job checks it.
+
+Counted on 2026-12-22 over `crates/*/src/**/*.rs`, inline test modules included, at `v1.0` `2946c89a`, `v2.0` `a488faa0` and `main` `480609dc`:
+
+| Measure | `v1.0` | `v2.0` |
+| --- | --- | --- |
+| Source files | 417 | 638 |
+| Files over 1,000 lines | 60 | 133 |
+
+- 404 files exist at the same path on both lines. 147 of them are identical and 257 differ. 13 files exist only on `v1.0`.
+- `main` and `v2.0` differ in one source file, which holds version strings.
+- Several helpers with the same name exist in more than one file. Whether they do the same is a question for the audit; a name does not prove it.
+
+Two costs follow. A change to a behaviour that has several implementations has to find all of them. A change to shared code has to be made twice, in files that differ for reasons nobody recorded.
+
+## Decision
+
+1. **One owner.** Each responsibility has one owning module, placed by the rings of [[sot:root/crate-architecture]]. Callers say what they want done; how it is done, and under which rules, is decided in the owner only. When an owner is introduced, the copies it replaces are deleted in the same series, not wrapped.
+2. **Shared core is symmetric.** Code that both 1.x and 2.x contain has the same file path, module boundary and function names on both lines, and the same content where possible.
+3. **2.x features stay apart.** Code for a feature that only 2.x has lives in its own modules, not inside shared files. The feature freeze of `v1.0` stays: symmetry is about structure and adds no feature to 1.x.
+4. **Changes to shared code come in pairs.** The 2.x change lands first, then the `v1.0` change as its own pull request. If one line does not need the change, the pull request says why. Fixes needed on both lines may land together or in either order; the pair is still recorded.
+5. **Limits on 1.x.** Stability of 1.x comes before symmetry.
+   - An alignment that would change the behaviour of 1.x is not made; the file stays on the list of differences with that reason.
+   - The 1.x library crates are published, and none of them is documented as internal. An item that can be reached through the public API of a published 1.x crate keeps its path and signature. Alignment inside a crate is free; moving or renaming such an item goes on the list with that reason.
+   - Declaring a crate internal is a separate decision of the owner.
+6. **Refactoring does not change behaviour.** Commits that only move code are separate from commits that change calls. A pull request has one concern. The test suite, including the comparisons with stock Git, passes before and after.
+7. **`main`** follows `v2.0` through the existing ports and needs no list of its own.
+8. **Checks, introduced as a ratchet.** The state of the day the check lands goes into a committed baseline. The baseline may shrink. New or grown entries fail required CI. There is no rewrite of everything at once.
+   - *Structure:* file length, function length, duplicated blocks, dependency direction between crates, catch-all module names. Existing tools are preferred to home-made ones; a new tool passes the dependency policy first.
+   - *Symmetry:* each shared file that differs between the lines has a row with its path and one reason: 2.x feature, behaviour of 1.x, public API of 1.x, or a pending pair with the number of its issue or pull request. A difference without a row fails.
+   - Until a check exists, its rule is a review rule, and the SoT says so.
+9. **End of life of 1.x** (planned: 2027-11-30). Decisions 2, 4 and 5 and the symmetry list end with the line. The module boundaries and the other decisions stay.
+
+## Order
+
+1. This ADR and the SoT text, on `v2.0`, `v1.0` and `main`.
+2. The structure ratchet and the symmetry list, each as its own pull request per line.
+3. Refactoring, one concern at a time, on `v2.0` first and then the pair on `v1.0`. The audit gives the order. For the 13 files that exist only on `v1.0`, `v1.0` takes the layout of 2.x.
+
+## Consequences
+
+- A change to shared behaviour becomes a change in one place, made twice in the same form.
+- Automatic ports apply more often, since the files are closer.
+- `v1.0` receives refactoring pull requests. The label `port/all-active` skips `refactor` on a feature-frozen line, so these carry `port/v1.0` or are opened by hand.
+- For a time, work goes into structure instead of features.
+
+## Alternatives
+
+- **Leave `v1.0` as it is and only fix defects there.** Less change on the maintenance line, but each fix to shared code stays a hand port until 2027-11-30.
+- **Align everything in one step.** The review of such a change would not be meaningful, and a regression in it hard to find.
+- **Rules without checks.** This is the state described in Context.
+- **Shared crates in one place, used by both lines.** The lines release independently from their own branches; a shared source would tie their releases together.
+
+## Verification
+
+`spec check` for this document and the ones it changes. The checks of Decision 8 bring their own tests: a new violation fails, and a removed one can be taken out of the baseline.
