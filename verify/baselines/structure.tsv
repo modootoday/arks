@@ -132,7 +132,7 @@ file	crates/arks/src/cmd/remote_local.rs	1100
 file	crates/arks/src/cmd/revwalk.rs	1650
 file	crates/arks/src/cmd/server/mod.rs	1150
 file	crates/arks/src/cmd/shared.rs	1350
-file	crates/arks/src/cmd/stash.rs	1250
+file	crates/arks/src/cmd/stash.rs	1200
 file	crates/arks/src/cmd/submodule.rs	2200
 file	crates/arks/src/cmd/working_tree.rs	1350
 file	crates/arks/src/cmd/worktree.rs	1100
