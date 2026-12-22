@@ -33,7 +33,7 @@ pub fn parse_specs(values: &[String], work: &std::path::Path) -> CliResult<Vec<(
                 "-L argument not 'start,end:file' or ':funcname:file': {v}"
             ))
         })?;
-        let path = crate::cmd::core::pathspec_rel(work, &file)?;
+        let path = crate::cmd::core::path_rel(work, &file)?;
         out.push((range, path));
     }
     Ok(out)

@@ -59,7 +59,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
         Some(r) => r,
         None => open_repo()?,
     };
-    opts.rev.specs = pathspecs(&repo, &paths);
+    opts.rev.specs = pathspecs(&repo, &paths)?;
     if opts.parents || opts.children || opts.graph {
         opts.rev.rewrite = true;
     }
@@ -486,7 +486,7 @@ pub fn cmd_show(args: &[String]) -> CliResult<()> {
         Some(r) => r,
         None => open_repo()?,
     };
-    let specs = pathspecs(&repo, &paths);
+    let specs = pathspecs(&repo, &paths)?;
     if !opts.diff.any_format() && !opts.diff.no_output {
         opts.diff.patch = true;
     }

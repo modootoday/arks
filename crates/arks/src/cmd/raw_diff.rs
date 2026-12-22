@@ -284,7 +284,7 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
     Ok(!pairs.is_empty())
 }
 
-fn resolve_cwd_context(repo: &Repository, o: &mut Opts) {
+fn resolve_cwd_context(repo: &Repository, o: &mut Opts) -> CliResult<()> {
     if let Ok(work) = work_tree(repo) {
         if let Some(r) = o.diff.relative.as_mut()
             && r.is_empty()
@@ -292,9 +292,10 @@ fn resolve_cwd_context(repo: &Repository, o: &mut Opts) {
             *r = crate::cmd::diff_cmd::cwd_prefix(&work);
         }
         for s in &mut o.specs {
-            *s = crate::cmd::diff_cmd::pathspec(&work, s);
+            *s = crate::cmd::diff_cmd::pathspec(&work, s)?;
         }
     }
+    Ok(())
 }
 
 pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
@@ -310,7 +311,7 @@ pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
     if o.stdin {
         // Paths given on the command line stay pathspecs.
         o.specs.append(&mut o.revs);
-        resolve_cwd_context(&repo, &mut o);
+        resolve_cwd_context(&repo, &mut o)?;
         let mut any = false;
         for line in io::stdin().lock().lines() {
             let line = line?;
@@ -360,7 +361,7 @@ pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
     }
     let extra: Vec<String> = revs.drain(n_trees..).collect();
     o.specs.splice(0..0, extra);
-    resolve_cwd_context(&repo, &mut o);
+    resolve_cwd_context(&repo, &mut o)?;
     match revs.as_slice() {
         [one] => {
             let oid = resolve_rev(&repo, one)?;
@@ -412,7 +413,7 @@ pub fn cmd_diff_index(args: &[String]) -> CliResult<()> {
     })?;
     let extra: Vec<String> = o.revs.drain(1..).collect();
     o.specs.extend(extra);
-    resolve_cwd_context(&repo, &mut o);
+    resolve_cwd_context(&repo, &mut o)?;
     let mut tree = tree_of(&repo, &rev)?;
     if o.merge_base {
         let a = resolve_rev(&repo, &rev)?;
@@ -493,7 +494,7 @@ pub fn cmd_diff_files(args: &[String]) -> CliResult<()> {
     let specs: Vec<String> = std::mem::take(&mut o.revs);
     o.specs.extend(specs);
     let repo = open_repo()?;
-    resolve_cwd_context(&repo, &mut o);
+    resolve_cwd_context(&repo, &mut o)?;
     let work = work_tree(&repo)?;
     let wt_ctx = WorktreeSourceCtx::load(&repo, &work);
     let (index, unmerged) = index_entries(&repo)?;
