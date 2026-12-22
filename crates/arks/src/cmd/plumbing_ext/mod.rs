@@ -7,6 +7,7 @@
 mod diag_merge;
 mod objects_pack;
 mod refs_tx;
+mod roots;
 mod text_format;
 
 pub(crate) use diag_merge::{

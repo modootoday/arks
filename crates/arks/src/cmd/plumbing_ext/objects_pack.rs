@@ -6,8 +6,8 @@ use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::HashMap;
 
-/// Every object reachable from refs (incl. HEAD and other worktrees' HEAD),
-/// reflog entries, the index and `extra` tips.
+/// Every object reachable from the refs, logs, indexes and stopped rebases of
+/// all worktrees, and from the `extra` tips.
 pub(crate) fn reachable_all(
     repo: &Repository,
     extra: &[Oid],
@@ -25,24 +25,7 @@ pub(crate) fn reachable_with_name_hashes(
     repo: &Repository,
     extra: &[Oid],
 ) -> CliResult<ReachableWalk> {
-    let mut tips: Vec<Oid> = extra.to_vec();
-    if let Ok(h) = repo.head_oid() {
-        tips.push(h);
-    }
-    for (_name, oid) in repo.refs().list_refs("")? {
-        tips.push(oid);
-    }
-    // Every reflog counts, including logs of deleted refs (as git prune does).
-    for name in crate::cmd::inspect::all_reflog_names(repo) {
-        for (old, new, _) in crate::reflog::read_entries(repo, &name) {
-            tips.push(new);
-            tips.extend(old);
-        }
-    }
-    for (old, new, _) in crate::reflog::read_entries(repo, "HEAD") {
-        tips.push(new);
-        tips.extend(old);
-    }
+    let super::roots::Roots { tips, staged } = super::roots::collect(repo, extra)?;
     let mut seen = std::collections::HashSet::new();
     let mut ordered: Vec<(Oid, u32)> = Vec::new();
     let oid_kind = repo.oid_kind();
@@ -131,11 +114,9 @@ pub(crate) fn reachable_with_name_hashes(
             ObjectKind::Blob => {}
         }
     }
-    if let Ok(index) = crate::util::read_index(repo) {
-        for e in &index.entries {
-            if e.mode != 0o160000 && seen.insert(e.oid) {
-                ordered.push((e.oid, crate::cmd::pack_objects::pack_name_hash(&e.path)));
-            }
+    for (oid, path) in staged {
+        if seen.insert(oid) {
+            ordered.push((oid, crate::cmd::pack_objects::pack_name_hash(&path)));
         }
     }
     Ok((seen, ordered))
