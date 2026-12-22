@@ -2,21 +2,27 @@
 //!
 //! An entry is pruned when it is older than the `--expire` cutoff, or older
 //! than the `--expire-unreachable` cutoff and not reachable from the current
-//! tip of its ref (for `HEAD`: from any ref). The log is rewritten under its
-//! `logs/<ref>.lock`; a lock that is already held refuses the run (MISC-014).
+//! tip of its ref (for `HEAD`: from any ref). When it cannot be read what a ref
+//! reaches, its log stays as it is.
+//!
+//! The new log is made without a lock. Then the ref is locked, the log is locked and
+//! read again, and only what is still the same is replaced; lines that came
+//! meanwhile stay. A lock that is held already leaves the log alone (MISC-014).
 //!
 //! Cite: <https://git-scm.com/docs/git-reflog>, `gc.reflogExpire`,
 //! `gc.reflogExpireUnreachable` and both keys of `gc.<pattern>` in
 //! <https://git-scm.com/docs/git-config>.
 
+use super::reflog_reach::{self, Tip};
 use crate::error::{CliError, CliResult};
-use crate::reflog::{log_path_for_ref, reflog_lock_path, refuse_if_reflog_locked};
+use crate::reflog::{HeldLock, log_path_for_ref, reflog_lock_path};
 use crate::util::open_repo;
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
+use std::path::PathBuf;
 
 struct Entry<'a> {
     old: &'a str,
@@ -78,54 +84,6 @@ impl Cutoffs {
     };
 }
 
-/// The commits that entries of `refname` may name without being unreachable: the history
-/// of its tip, or for `HEAD` that of every ref (git does not count a detached `HEAD`).
-/// Empty for a ref that does not name a commit; then only the tip object itself is left.
-fn reachable_from_tips(repo: &Repository, refname: &str) -> HashSet<Oid> {
-    let mut reach = HashSet::new();
-    if refname == "HEAD" {
-        for (_, oid) in repo.refs().list_refs("refs/").unwrap_or_default() {
-            if let Ok(commit) = crate::cmd::shared::peel_tags(repo, &oid) {
-                add_history(repo, commit, &mut reach);
-            }
-        }
-    } else if let Ok(tip) = repo.refs().resolve(refname) {
-        if is_commit(repo, &tip) {
-            add_history(repo, tip, &mut reach);
-        } else {
-            eprintln!("error: Object {tip} not a commit");
-            reach.insert(tip);
-        }
-    }
-    reach
-}
-
-/// Add `tip` and its history to `reach`, as far as the commits can be read.
-fn add_history(repo: &Repository, tip: Oid, reach: &mut HashSet<Oid>) {
-    if reach.contains(&tip) || !is_commit(repo, &tip) {
-        return;
-    }
-    if let Ok(history) = crate::cmd::shared::is_ancestor_set(repo, tip) {
-        reach.extend(history);
-        return;
-    }
-    let mut todo = vec![tip];
-    while let Some(oid) = todo.pop() {
-        if let Some(parents) = parents_of(repo, &oid)
-            && reach.insert(oid)
-        {
-            todo.extend(parents);
-        }
-    }
-}
-
-fn parents_of(repo: &Repository, oid: &Oid) -> Option<Vec<Oid>> {
-    let object = repo.get_object(oid).ok()?;
-    let commit = (object.kind == arks_object::ObjectKind::Commit)
-        .then(|| arks_object::Commit::decode(&object.payload).ok())??;
-    Some(commit.parents)
-}
-
 fn is_commit(repo: &Repository, oid: &Oid) -> bool {
     repo.get_object(oid)
         .is_ok_and(|o| o.kind == arks_object::ObjectKind::Commit)
@@ -144,26 +102,196 @@ fn unreachable(repo: &Repository, reach: &HashSet<Oid>, hex: &str) -> bool {
         .is_ok_and(|oid| is_commit(repo, &oid) && !reach.contains(&oid))
 }
 
-/// Rewrite the log of `refname`, dropping the entries `prune` selects.
-/// Returns the object name the newest kept entry points at.
-fn rewrite_log(
+/// How the change of a log ended.
+struct Changed {
+    /// The object name that the newest kept entry points at.
+    last: Option<Oid>,
+    /// Lines came while the new log was made, so the ref has moved.
+    grew: bool,
+}
+
+/// Why a log stays as it is.
+enum Kept {
+    /// The ref, or what it reaches, cannot be read. Git does not count that as a failure.
+    Unknown(String),
+    Failed(String),
+}
+
+impl Kept {
+    /// Say why on the standard error; whether the command goes on without a failure.
+    fn report(&self) -> bool {
+        let (Self::Unknown(why) | Self::Failed(why)) = self;
+        eprintln!("error: {why}");
+        matches!(self, Self::Unknown(_))
+    }
+}
+
+/// A file that is removed with the value, unless it was moved away.
+struct Draft(PathBuf);
+
+impl Draft {
+    /// A file with `text`, outside of `logs/`, where every file is the log of a ref.
+    fn new(repo: &Repository, refname: &str, text: &[u8]) -> std::io::Result<Self> {
+        let dir = match refname.starts_with("refs/") {
+            true => repo.common_dir(),
+            false => repo.git_dir(),
+        };
+        let draft = Self(dir.join(format!("reflog-{}.tmp", std::process::id())));
+        let mut f = fs::File::create(&draft.0)?;
+        f.write_all(text)?;
+        f.sync_all()?;
+        Ok(draft)
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Git's words for a lock file that could not be made.
+fn not_locked(path: &std::path::Path, e: &std::io::Error) -> String {
+    let path = path.display();
+    if e.kind() != ErrorKind::AlreadyExists {
+        let why = reflog_reach::reason(e);
+        return format!("Unable to create '{path}': {why}");
+    }
+    format!(
+        "Unable to create '{path}': File exists.\n\n\
+         Another git process seems to be running in this repository, e.g.\n\
+         an editor opened by 'git commit'. Please make sure all processes\n\
+         are terminated then try again. If it still fails, a git process\n\
+         may have crashed in this repository earlier:\n\
+         remove the file manually to continue."
+    )
+}
+
+/// The lock of the ref itself, under which git appends to its log.
+fn lock_ref(repo: &Repository, refname: &str) -> Result<HeldLock, Kept> {
+    let path = arks_refs::ref_lock_path(&reflog_reach::ref_path(repo, refname));
+    if let Some(dir) = path.parent() {
+        // Of a ref that is gone the directory can be gone as well. When it cannot be made,
+        // the lock says why.
+        let _ = fs::create_dir_all(dir);
+    }
+    HeldLock::wait(repo, path.clone()).map_err(|e| {
+        Kept::Failed(format!(
+            "cannot lock ref '{refname}': {}",
+            not_locked(&path, &e)
+        ))
+    })
+}
+
+/// Change the log of `refname`, dropping the entries that the function from `plan`
+/// selects. `plan` runs after the log was read, so the refs that it looks at are not older
+/// than the entries.
+fn rewrite_log<P: FnMut(usize, usize, &Entry<'_>) -> bool>(
     repo: &Repository,
     refname: &str,
     flags: Flags,
-    mut prune: impl FnMut(usize, usize, &Entry<'_>) -> bool,
-) -> CliResult<Option<Oid>> {
-    if let Err(CliError::Msg(m)) = refuse_if_reflog_locked(repo, refname) {
-        return Err(CliError::Msg(format!(
-            "{m}; MISC-014 — reflog expire under logs lock refuse (no concurrent expire dialect)"
-        )));
-    }
+    mut plan: impl FnMut() -> Result<P, Kept>,
+) -> CliResult<Result<Changed, Kept>> {
     let path = log_path_for_ref(repo, refname);
+    let read = || {
+        fs::read(&path).map_err(|e| {
+            let path = reflog_reach::shown(repo, &path);
+            Kept::Failed(format!("cannot read {path}: {}", reflog_reach::reason(&e)))
+        })
+    };
+    // Only another change of the whole log between the two readings takes one more turn.
+    for _ in 0..5 {
+        let planned = read().and_then(|before| Ok((before, plan()?)));
+        let (before, prune) = match planned {
+            Ok(planned) => planned,
+            Err(kept) => return Ok(Err(kept)),
+        };
+        let new = thin_out(&before, flags, prune);
+        let draft = match flags.dry_run || new.text == before {
+            true => None,
+            false => Some(Draft::new(repo, refname, &new.text)?),
+        };
+        let came = match replace_log(repo, refname, flags, &before, draft.as_ref(), &read) {
+            Ok(came) => came,
+            Err(kept) => return Ok(Err(kept)),
+        };
+        if let Some(grew) = came {
+            std::io::stdout().write_all(&new.report)?;
+            let last = new.last;
+            return Ok(Ok(Changed { last, grew }));
+        }
+    }
+    let path = reflog_reach::shown(repo, &path);
+    Ok(Err(Kept::Failed(format!("{path} changes all the time"))))
+}
+
+/// Under the locks, put `draft` in the place of the log, which was read as `before`, and
+/// keep the lines that came since. Says whether there are any, or `None` when the log is
+/// not the one that was read.
+fn replace_log(
+    repo: &Repository,
+    refname: &str,
+    flags: Flags,
+    before: &[u8],
+    draft: Option<&Draft>,
+    read: &impl Fn() -> Result<Vec<u8>, Kept>,
+) -> Result<Option<bool>, Kept> {
+    let _ref_lock = lock_ref(repo, refname)?;
+    if flags.dry_run {
+        return Ok(Some(false));
+    }
+    let lock = reflog_lock_path(repo, refname);
+    let _log_lock = HeldLock::now(lock.clone()).map_err(|e| {
+        let why = not_locked(&lock, &e);
+        Kept::Failed(format!(
+            "{why}\n(MISC-014 — reflog expire under logs lock refuse)"
+        ))
+    })?;
+    let now = read()?;
+    let ended = before.is_empty() || before.ends_with(b"\n");
+    let came = match now.strip_prefix(before) {
+        Some(came) if ended || came.is_empty() => came,
+        _ => return Ok(None),
+    };
+    if let Some(draft) = draft {
+        let path = log_path_for_ref(repo, refname);
+        let append = || {
+            let mut f = fs::OpenOptions::new().append(true).open(&draft.0)?;
+            f.write_all(came)
+        };
+        let appended = if came.is_empty() { Ok(()) } else { append() };
+        let written = appended.and_then(|()| fs::rename(&draft.0, &path));
+        written.map_err(|e| {
+            let path = reflog_reach::shown(repo, &path);
+            Kept::Failed(format!("cannot write {path}: {}", reflog_reach::reason(&e)))
+        })?;
+    }
+    Ok(Some(!came.is_empty()))
+}
+
+/// A log without the entries that go.
+struct Thinned {
+    text: Vec<u8>,
+    /// The object name of the newest kept entry.
+    last: Option<Oid>,
+    /// What `--verbose` says.
+    report: Vec<u8>,
+}
+
+fn thin_out(
+    log: &[u8],
+    flags: Flags,
+    mut prune: impl FnMut(usize, usize, &Entry<'_>) -> bool,
+) -> Thinned {
     // A message may be in any encoding: one `char` stands for one byte, there and back.
-    let text: String = fs::read(&path)?.into_iter().map(char::from).collect();
+    let text: String = log.iter().copied().map(char::from).collect();
     let bytes = |text: &str| text.chars().map(|c| c as u8).collect::<Vec<u8>>();
-    // Git counts and writes only the lines it can read.
-    let entries: Vec<Entry<'_>> = text.split('\n').filter_map(parse_entry).collect();
+    // Git counts and writes only the lines it can read, and does not count one that has no
+    // newline at its end. It drops that one; here its age decides, as for the others.
+    let (ended, cut_off) = text.split_at(text.rfind('\n').map_or(0, |end| end + 1));
+    let mut entries: Vec<Entry<'_>> = ended.split('\n').filter_map(parse_entry).collect();
     let count = entries.len();
+    entries.extend(parse_entry(cut_off));
     let zeros = "0".repeat(64);
     let mut kept = String::with_capacity(text.len());
     let mut last_new: Option<&str> = None;
@@ -198,34 +326,29 @@ fn rewrite_log(
         kept.push_str(&format!("{old} {new} {ident} {time} {zone}\t{message}\n"));
         last_new = Some(entry.new);
     }
-    std::io::stdout().write_all(&bytes(&out))?;
-    if !flags.dry_run && kept != text {
-        let lock = reflog_lock_path(repo, refname);
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)?;
-        let written = f.write_all(&bytes(&kept)).and_then(|()| f.sync_all());
-        drop(f);
-        if let Err(e) = written.and_then(|()| fs::rename(&lock, &path)) {
-            let _ = fs::remove_file(&lock);
-            return Err(e.into());
-        }
+    Thinned {
+        text: bytes(&kept),
+        last: last_new.and_then(|hex| Oid::from_hex(hex).ok()),
+        report: bytes(&out),
     }
-    Ok(last_new.and_then(|hex| Oid::from_hex(hex).ok()))
 }
 
-/// `--updateref`: point a non-symbolic ref at the newest kept entry.
-fn update_ref_to(refname: &str, tip: Option<Oid>) -> CliResult<()> {
-    let Some(tip) = tip else {
+/// `--updateref`: point a non-symbolic ref at the newest kept entry, unless it has moved
+/// from `tip` meanwhile.
+fn update_ref_to(refname: &str, tip: Tip, changed: &Changed) -> CliResult<()> {
+    // A ref that is gone comes back.
+    let old = match tip {
+        Tip::At(tip) => Some(tip),
+        Tip::Gone => None,
+        Tip::Unreadable => return Ok(()),
+    };
+    let Some(last) = changed.last.filter(|last| Some(*last) != old) else {
         return Ok(());
     };
-    if !refname.starts_with("refs/") {
-        return Ok(());
-    }
-    let mut repo = open_repo()?;
-    if repo.refs().resolve(refname).ok() != Some(tip) {
-        repo.refs_mut().update(refname, &tip, None)?;
+    if refname.starts_with("refs/") && !changed.grew {
+        open_repo()?
+            .refs_mut()
+            .update(refname, &last, old.as_ref())?;
     }
     Ok(())
 }
@@ -239,16 +362,17 @@ fn refs_with_logs(repo: &Repository) -> Vec<String> {
         for e in rd.flatten() {
             let file = e.file_name().to_string_lossy().into_owned();
             let child = format!("{name}/{file}");
-            let path = e.path();
-            if path.is_dir() {
-                walk(&path, &child, out);
-            } else if !file.ends_with(".lock") {
+            // Git passes over links here.
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                walk(&e.path(), &child, out);
+            } else if kind.is_file() && !file.ends_with(".lock") {
                 out.push(child);
             }
         }
     }
     let mut out = Vec::new();
-    if log_path_for_ref(repo, "HEAD").is_file() {
+    if fs::symlink_metadata(log_path_for_ref(repo, "HEAD")).is_ok_and(|m| m.is_file()) {
         out.push("HEAD".to_string());
     }
     walk(
@@ -261,7 +385,8 @@ fn refs_with_logs(repo: &Repository) -> Vec<String> {
 }
 
 /// The ref whose log `name` means: the name itself, then the usual
-/// `refs/`, `refs/tags/`, `refs/heads/`, `refs/remotes/` prefixes.
+/// `refs/`, `refs/tags/`, `refs/heads/`, `refs/remotes/` prefixes. A symbolic ref without a
+/// log means the log of the ref that it names.
 fn dwim_log(repo: &Repository, name: &str) -> Option<String> {
     if name.is_empty() || name.starts_with(['-', '/']) || name.contains("..") {
         return None;
@@ -274,32 +399,63 @@ fn dwim_log(repo: &Repository, name: &str) -> Option<String> {
         format!("refs/remotes/{name}"),
     ]
     .into_iter()
-    .find(|c| log_path_for_ref(repo, c).is_file() && repo.refs().resolve(c).is_ok())
+    .filter(|name| repo.refs().resolve(name).is_ok())
+    .find_map(|name| {
+        let has_log = |name: &String| {
+            fs::symlink_metadata(log_path_for_ref(repo, name)).is_ok_and(|log| log.is_file())
+        };
+        let target = || reflog_reach::followed(repo, &name);
+        Some(name.clone())
+            .filter(has_log)
+            .or_else(|| Some(target()).filter(has_log))
+    })
 }
 
-/// Drop the entries of `refname` that are older than `cut` allows, and name the id of the
-/// last one left. A ref that is gone keeps only what the limit for unreachable entries
-/// keeps.
+/// Drop the entries of `refname` that are older than `cut` allows. A ref that is gone keeps
+/// only what the limit for unreachable entries keeps.
 fn expire_one(
     repo: &Repository,
     refname: &str,
     cut: Cutoffs,
     flags: Flags,
-) -> CliResult<Option<Oid>> {
-    let gone = refname != "HEAD" && repo.refs().resolve(refname).is_err();
-    // Entries older than the other limit go anyway.
-    let reach = if cut.unreachable > cut.total && !gone {
-        reachable_from_tips(repo, refname)
-    } else {
-        HashSet::new()
-    };
-    rewrite_log(repo, refname, flags, |_, _, entry| {
-        entry.time < cut.total
-            || entry.time < cut.unreachable
-                && (gone
-                    || unreachable(repo, &reach, entry.old)
-                    || unreachable(repo, &reach, entry.new))
-    })
+) -> CliResult<Result<Changed, Kept>> {
+    let mut tip = Tip::Gone;
+    let changed = rewrite_log(repo, refname, flags, || {
+        tip = reflog_reach::tip_of(repo, refname);
+        if tip == Tip::Unreadable {
+            let log = reflog_reach::shown(repo, &log_path_for_ref(repo, refname));
+            return Err(Kept::Unknown(format!("bad ref for {log}")));
+        }
+        let gone = refname != "HEAD" && tip == Tip::Gone;
+        // Entries older than the other limit go anyway.
+        let reach = if cut.unreachable > cut.total && !gone {
+            reflog_reach::reachable(repo, refname, tip).map_err(|why| {
+                Kept::Unknown(format!("{why}; the log of {refname} stays as it is"))
+            })?
+        } else {
+            HashSet::new()
+        };
+        Ok(move |_: usize, _: usize, entry: &Entry<'_>| {
+            entry.time < cut.total
+                || entry.time < cut.unreachable
+                    && (gone
+                        || unreachable(repo, &reach, entry.old)
+                        || unreachable(repo, &reach, entry.new))
+        })
+    })?;
+    if let Ok(changed) = &changed
+        && flags.updateref
+        && !flags.dry_run
+    {
+        update_ref_to(refname, tip, changed)?;
+    }
+    Ok(changed)
+}
+
+/// [`expire_one`], which says why a log stays as it is; whether nothing failed.
+fn expire_or_say(repo: &Repository, refname: &str, cut: Cutoffs, flags: Flags) -> CliResult<bool> {
+    let changed = expire_one(repo, refname, cut, flags)?;
+    Ok(changed.map_or_else(|kept| kept.report(), |_| true))
 }
 
 /// The limits of `gc.reflogExpire` and `gc.reflogExpireUnreachable`, and those of each
@@ -423,13 +579,55 @@ pub(crate) fn expire_for_gc(repo: &Repository) -> CliResult<()> {
         }
         e => e,
     })?;
+    reflog_reach::check_refs(repo)?;
+    let mut fine = true;
     for refname in refs_with_logs(repo) {
-        expire_one(repo, &refname, limits.of_ref(&refname), Flags::default())?;
+        fine &= expire_or_say(repo, &refname, limits.of_ref(&refname), Flags::default())?;
     }
-    Ok(())
+    match fine {
+        true => Ok(()),
+        false => Err(CliError::fatal("failed to run reflog")),
+    }
 }
 
-const EXPIRE_USAGE: &str = "usage: git reflog expire [--expire=<time>] [--expire-unreachable=<time>]\n                         [--rewrite] [--updateref] [--stale-fix]\n                         [--dry-run | -n] [--verbose] [--all [--single-worktree] | <refs>...]";
+const EXPIRE_USAGE: &str =
+    "usage: git reflog expire [--expire=<time>] [--expire-unreachable=<time>]
+                         [--rewrite] [--updateref] [--stale-fix]
+                         [--dry-run | -n] [--verbose] [--all [--single-worktree] | <refs>...]
+";
+
+const DELETE_USAGE: &str = "usage: git reflog delete [--rewrite] [--updateref]
+                         [--dry-run | -n] [--verbose] <ref>@{<specifier>}...
+";
+
+const OPTIONS: &str = "
+    --[no-]dry-run        do not actually prune any entries
+    --[no-]rewrite        rewrite the old SHA1 with the new SHA1 of the entry that now precedes it
+    --[no-]updateref      update the reference to the value of the top reflog entry
+    --[no-]verbose        print extra information on screen
+";
+
+const EXPIRE_OPTIONS: &str = "    --expire <timestamp>  prune entries older than the specified time
+    --expire-unreachable <timestamp>
+                          prune entries older than <time> that are not reachable from the current tip of the branch
+    --[no-]stale-fix      prune any reflog entries that point to broken commits
+    --[no-]all            process the reflogs of all references
+    --[no-]single-worktree
+                          limits processing to reflogs from the current worktree only
+";
+
+/// The error for an option that is not known, status 129. Git's usage names `-n`, which it
+/// does not take.
+fn unknown_option(arg: &str, usage: &str, more: &str) -> CliError {
+    let what = match arg.strip_prefix("--") {
+        Some(option) => format!("unknown option `{option}'"),
+        None => {
+            let switch = arg.chars().nth(1).unwrap_or('-');
+            format!("unknown switch `{switch}'")
+        }
+    };
+    CliError::Exit(129, format!("error: {what}\n{usage}{OPTIONS}{more}"))
+}
 
 fn parse_cutoff(option: &str, value: &str) -> CliResult<i64> {
     expiry_time(value).ok_or_else(|| {
@@ -439,7 +637,7 @@ fn parse_cutoff(option: &str, value: &str) -> CliResult<i64> {
 
 fn flag(flags: &mut Flags, arg: &str) -> bool {
     match arg {
-        "-n" | "--dry-run" => flags.dry_run = true,
+        "--dry-run" => flags.dry_run = true,
         "--verbose" => flags.verbose = true,
         "--rewrite" => flags.rewrite = true,
         "--updateref" => flags.updateref = true,
@@ -486,17 +684,12 @@ pub(crate) fn cmd_expire(args: &[String]) -> CliResult<()> {
         } else if a == "--single-worktree" || a == "--stale-fix" || flag(&mut flags, a) {
             // `--stale-fix` only matters for logs written before Git 1.5.
         } else if a.starts_with('-') && a != "-" {
-            return Err(CliError::Exit(
-                129,
-                format!(
-                    "error: unknown option `{}'\n{EXPIRE_USAGE}",
-                    a.trim_start_matches('-')
-                ),
-            ));
+            return Err(unknown_option(a, EXPIRE_USAGE, EXPIRE_OPTIONS));
         } else {
             names.push(a);
         }
     }
+    reflog_reach::check_refs(&repo)?;
     let mut failed = false;
     let mut targets: Vec<String> = Vec::new();
     if all {
@@ -519,10 +712,7 @@ pub(crate) fn cmd_expire(args: &[String]) -> CliResult<()> {
             total: total.unwrap_or(configured.total),
             unreachable: unreachable.unwrap_or(configured.unreachable),
         };
-        let tip = expire_one(&repo, &refname, cut, flags)?;
-        if flags.updateref && !flags.dry_run {
-            update_ref_to(&refname, tip)?;
-        }
+        failed |= !expire_or_say(&repo, &refname, cut, flags)?;
     }
     if failed {
         return Err(CliError::Exit(255, String::new()));
@@ -535,7 +725,9 @@ pub(crate) fn cmd_delete(args: &[String]) -> CliResult<()> {
     let mut flags = Flags::default();
     let mut specs: Vec<&str> = Vec::new();
     for a in args {
-        if !flag(&mut flags, a) {
+        if a.starts_with('-') && a != "-" && !flag(&mut flags, a) {
+            return Err(unknown_option(a, DELETE_USAGE, ""));
+        } else if !a.starts_with('-') || a == "-" {
             specs.push(a.as_str());
         }
     }
@@ -543,6 +735,7 @@ pub(crate) fn cmd_delete(args: &[String]) -> CliResult<()> {
     if specs.is_empty() {
         return Err(fail("no reflog specified to delete".into()));
     }
+    reflog_reach::check_refs(&repo)?;
     flags.would = flags.dry_run;
     let mut failed = false;
     for spec in specs {
@@ -559,10 +752,18 @@ pub(crate) fn cmd_delete(args: &[String]) -> CliResult<()> {
                 "reflog delete takes <ref>@{{<n>}}, not a date: {spec}"
             )));
         };
-        // `@{0}` is the newest entry, the last line of the log.
-        let tip = rewrite_log(&repo, &refname, flags, |i, len, _| len - 1 - i == nth)?;
-        if flags.updateref && !flags.dry_run {
-            update_ref_to(&refname, tip)?;
+        // `@{0}` is the newest entry, the last whole line of the log.
+        let mut tip = Tip::Gone;
+        let changed = rewrite_log(&repo, &refname, flags, || {
+            tip = reflog_reach::tip_of(&repo, &refname);
+            Ok(|i: usize, len: usize, _: &Entry<'_>| i + nth + 1 == len)
+        })?;
+        match changed {
+            Ok(changed) if flags.updateref && !flags.dry_run => {
+                update_ref_to(&refname, tip, &changed)?;
+            }
+            Ok(_) => {}
+            Err(kept) => failed |= !kept.report(),
         }
     }
     if failed {

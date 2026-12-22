@@ -135,7 +135,7 @@ fn expire_drops_old_and_unreachable_entries() {
         &[
             "reflog",
             "expire",
-            "-n",
+            "--dry-run",
             "--verbose",
             BOTH[0],
             BOTH[1],

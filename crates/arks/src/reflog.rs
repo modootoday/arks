@@ -9,8 +9,9 @@ use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 fn zero_oid_hex(len: usize) -> String {
     "0".repeat(len)
@@ -33,16 +34,108 @@ pub fn reflog_lock_path(repo: &Repository, refname: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// REF-009 (M20 Cx-4): refuse when a reflog lock is held (lease ≠ skip).
+/// REF-009 (M20 Cx-4): refuse when a reflog lock is held (lease ≠ skip), after the time
+/// that a ref waits for its lock.
 pub fn refuse_if_reflog_locked(repo: &Repository, refname: &str) -> CliResult<()> {
     let lock = reflog_lock_path(repo, refname);
-    if lock.is_file() {
+    if !wait_for_lock(repo, || !lock.is_file()) {
         return Err(CliError::Msg(format!(
             "Unable to create '{}' (REF-009 — concurrent reflog append / logs lock held; lease ≠ skip)",
             lock.display()
         )));
     }
     Ok(())
+}
+
+/// Try `free` until it holds, for `core.filesRefLockTimeout` milliseconds: 100 by default,
+/// 0 for a single try, without an end when negative.
+/// Cite: <https://git-scm.com/docs/git-config>.
+fn wait_for_lock(repo: &Repository, mut free: impl FnMut() -> bool) -> bool {
+    if free() {
+        return true;
+    }
+    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let wait = config.get("core.filesreflocktimeout");
+    let wait: i64 = wait.and_then(|ms| ms.trim().parse().ok()).unwrap_or(100);
+    let began = Instant::now();
+    while wait < 0 || began.elapsed().as_millis() < u128::from(wait.unsigned_abs()) {
+        std::thread::sleep(Duration::from_millis(2));
+        if free() {
+            return true;
+        }
+    }
+    false
+}
+
+/// A lock file of this process, removed with the value.
+pub(crate) struct HeldLock(PathBuf);
+
+impl HeldLock {
+    /// Create `path`, waiting as a ref does when it exists already.
+    pub(crate) fn wait(repo: &Repository, path: PathBuf) -> std::io::Result<Self> {
+        let mut created = Ok(());
+        wait_for_lock(repo, || {
+            created = Self::create(&path);
+            // No other error goes away by waiting.
+            !matches!(&created, Err(e) if e.kind() == ErrorKind::AlreadyExists)
+        });
+        created.map(|()| Self(path))
+    }
+
+    /// Create `path` or fail at once.
+    pub(crate) fn now(path: PathBuf) -> std::io::Result<Self> {
+        Self::create(&path).map(|()| Self(path))
+    }
+
+    fn create(path: &Path) -> std::io::Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).open(path).map(drop)
+    }
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Append `line` to the log of `refname`.
+///
+/// `reflog expire` replaces the log under its lock. A line that arrives between its reading
+/// and its writing would go with the old file, so the end of the log is looked at
+/// afterwards, and the line is appended again when it is not there.
+pub(crate) fn append_line(repo: &Repository, refname: &str, line: &str) -> CliResult<()> {
+    // REF-009: honor exclusive logs/*.lock (api-lockfile / update-ref LOGGING).
+    refuse_if_reflog_locked(repo, refname)?;
+    let path = log_path_for_ref(repo, refname);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = reflog_lock_path(repo, refname);
+    // Not without an end: a log can be a link to a file that keeps nothing.
+    for _ in 0..5 {
+        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+        f.write_all(line.as_bytes())?;
+        drop(f);
+        if !wait_for_lock(repo, || !lock.is_file()) || ends_with_line(&path, line)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `line` is among the last lines of `path`; others may have come after it.
+fn ends_with_line(path: &Path, line: &str) -> std::io::Result<bool> {
+    let mut f = fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let near = line.len() as u64 + (64 << 10);
+    f.seek(SeekFrom::Start(len.saturating_sub(near)))?;
+    let mut end = Vec::new();
+    f.read_to_end(&mut end)?;
+    Ok(end
+        .windows(line.len())
+        .rev()
+        .any(|part| part == line.as_bytes()))
 }
 
 /// Append one reflog line for `refname` using the supplied signature.
@@ -54,8 +147,6 @@ pub fn append_reflog_with_sig(
     sig: &arks_object::Signature,
     message: &str,
 ) -> CliResult<()> {
-    // REF-009: honor exclusive logs/*.lock (api-lockfile / update-ref LOGGING).
-    refuse_if_reflog_locked(repo, refname)?;
     let new_hex = new.to_hex();
     let old_hex = old
         .map(Oid::to_hex)
@@ -64,13 +155,7 @@ pub fn append_reflog_with_sig(
         "{} {} {} <{}> {} {}\t{}\n",
         old_hex, new_hex, sig.name, sig.email, sig.timestamp, sig.timezone, message
     );
-    let path = log_path_for_ref(repo, refname);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-    f.write_all(line.as_bytes())?;
-    Ok(())
+    append_line(repo, refname, &line)
 }
 
 /// Append one reflog line for `refname` (e.g. `HEAD` or `refs/heads/main`).
