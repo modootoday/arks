@@ -97,17 +97,13 @@ fn two_entries_are_refused() {
                     .output()
                     .unwrap();
                 let ctx = format!("{tool} stash {verb:?} {names:?}");
-                assert_eq!(out.status.code(), Some(1), "{ctx}");
                 let given: String = names
                     .iter()
                     .filter(|n| **n != "--")
                     .map(|n| format!(" '{n}'"))
                     .collect();
-                assert_eq!(
-                    String::from_utf8_lossy(&out.stderr),
-                    format!("Too many revisions specified:{given}\n"),
-                    "{ctx}"
-                );
+                let says = format!("Too many revisions specified:{given}\n");
+                assert_refused(tool, &out, 1, &says, &ctx);
                 assert_eq!(arks(r, &["stash", "list"]), entries, "{ctx}");
                 assert_eq!(fs::read_to_string(r.join("f")).unwrap(), "1\n", "{ctx}");
                 assert_eq!(arks(r, &["branch", "--show-current"]), "main\n", "{ctx}");
@@ -141,6 +137,21 @@ fn the_entry_after_a_double_dash() {
     }
 }
 
+/// arks ends with `code` and says `says`, as git 2.43.0. A later stock git may end with 128
+/// where 2.43.0 ends with 1, so only the refusal is asked of it.
+fn assert_refused(tool: &str, out: &std::process::Output, code: i32, says: &str, ctx: &str) {
+    let status = out.status.code();
+    if tool == "arks" {
+        assert_eq!(status, Some(code), "{ctx}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), says, "{ctx}");
+    } else {
+        assert!(
+            status == Some(code) || status == Some(128),
+            "{ctx}: {status:?}"
+        );
+    }
+}
+
 #[test]
 fn what_is_no_entry_is_refused() {
     for tool in tools() {
@@ -170,8 +181,7 @@ fn what_is_no_entry_is_refused() {
         ] {
             let out = command(tool, r).arg("stash").args(args).output().unwrap();
             let ctx = format!("{tool} stash {args:?}");
-            assert_eq!(out.status.code(), Some(code), "{ctx}");
-            assert_eq!(String::from_utf8_lossy(&out.stderr), says, "{ctx}");
+            assert_refused(tool, &out, code, says, &ctx);
             assert_eq!(arks(r, &["stash", "list"]).lines().count(), 2, "{ctx}");
         }
     }
