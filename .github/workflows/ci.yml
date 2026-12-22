@@ -99,6 +99,22 @@ jobs:
           python3 -I verify/scripts/test_structure_check.py
           python3 -I verify/scripts/structure-check.py --base HEAD^1 $MERGED
 
+      - name: Symmetry check (verify/baselines/symmetry/)
+        if: needs.changes.outputs.code_changed == 'true' && github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          LINE: ${{ github.base_ref }}
+        run: |
+          python3 -I verify/scripts/test_rust_source.py
+          python3 -I verify/scripts/test_symmetry_check.py
+          case "$LINE" in
+            v1.0) OTHER=v2.0 ;;
+            v2.0) OTHER=v1.0 ;;
+            *) echo "No symmetry list for $LINE."; exit 0 ;;
+          esac
+          git fetch --quiet --depth=1 origin "+refs/heads/$OTHER:refs/remotes/origin/$OTHER"
+          python3 -I verify/scripts/symmetry-check.py check --line "$LINE" --base HEAD^1 --other "origin/$OTHER"
+
       - name: Install stable Rust (rustfmt + clippy)
         if: needs.changes.outputs.code_changed == 'true'
         uses: dtolnay/rust-toolchain@stable
