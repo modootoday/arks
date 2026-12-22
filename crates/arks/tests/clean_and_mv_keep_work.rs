@@ -213,3 +213,155 @@ fn clean_removes_directories_whose_dot_git_is_no_repository() {
     let left = same_as_git(&setup, &["clean", "-fd"]);
     assert!(!has(&left, "empty/") && !has(&left, "file/"), "{left:?}");
 }
+
+#[test]
+fn clean_keeps_ignored_and_excluded_files_in_untracked_directories() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, ".git/info/exclude", "secret\n");
+        write(r, "new/keep.log", "ignored\n");
+        write(r, "new/secret", "ignored\n");
+        write(r, "new/plain", "plain\n");
+        write(r, "new/sub/plain", "plain\n");
+        write(r, "new/deep/er/keep.log", "ignored\n");
+        write(r, "new/deep/er/plain", "plain\n");
+        write(r, "notes/only.log", "ignored\n");
+        write(r, "build/out", "ignored\n");
+        write(r, "d/plain", "plain\n");
+    };
+    for args in [
+        &["clean", "-fd"][..],
+        &["clean", "-nd"],
+        &["clean", "-fdq"],
+        &["clean", "-f"],
+        &["clean", "-f", "new"],
+        &["clean", "-f", "new/sub"],
+        &["clean", "-fd", "new/plain"],
+        &["clean", "-fd", "-e", "plain"],
+        &["clean", "-fdx", "-e", "plain"],
+        &["clean", "-fdx", "-e", "/new/deep"],
+    ] {
+        let left = same_as_git(&setup, args);
+        if !args.contains(&"-fdx") {
+            assert!(left.contains("new/keep.log: ignored\n"), "{args:?}");
+            assert!(left.contains("new/secret: ignored\n"), "{args:?}");
+            assert!(left.contains("new/deep/er/keep.log: ignored\n"), "{args:?}");
+            assert!(left.contains("notes/only.log: ignored\n"), "{args:?}");
+        }
+        if args.contains(&"-e") {
+            assert!(left.contains("new/deep/er/plain: plain\n"), "{args:?}");
+        }
+    }
+    let left = same_as_git(&setup, &["clean", "-fdx"]);
+    assert!(!has(&left, "new/") && !has(&left, "build/"), "{left:?}");
+}
+
+#[test]
+fn clean_with_capital_x_removes_only_ignored_files() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, "new/gone.log", "ignored\n");
+        write(r, "new/plain", "plain\n");
+        write(r, "notes/only.log", "ignored\n");
+        write(r, "build/out", "ignored\n");
+        write(r, "top.log", "ignored\n");
+        write(r, "top", "plain\n");
+        repository(r, "build/sub");
+        repository(r, "sub");
+        write(r, "sub/mine.log", "theirs\n");
+    };
+    for args in [
+        &["clean", "-fdX"][..],
+        &["clean", "-ndX"],
+        &["clean", "-fX"],
+        &["clean", "-fX", "new", "build"],
+        &["clean", "-fdX", "-e", "top"],
+    ] {
+        let left = same_as_git(&setup, args);
+        assert!(left.contains("new/plain: plain\n"), "{args:?}: {left:?}");
+        assert!(has(&left, "build/sub/inner"), "{args:?}: {left:?}");
+        assert!(has(&left, "sub/mine.log"), "{args:?}: {left:?}");
+    }
+}
+
+#[test]
+fn clean_refuses_both_kinds_of_ignored_files() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| write(r, "new/plain", "plain\n");
+    let args = ["clean", "-fdxX"];
+    let expected = after("git", &setup, "", &args);
+    let got = after(env!("CARGO_BIN_EXE_arks"), &setup, "", &args);
+    // The wording changed between git releases.
+    assert_eq!((got.code, got.files), (expected.code, expected.files));
+}
+
+#[test]
+fn clean_leaves_submodules_and_replaced_files_alone() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        repository(r, "mod");
+        git(r, &["add", "mod"]);
+        git(r, &["commit", "-q", "-m", "submodule"]);
+        write(r, "mod/untracked", "theirs\n");
+        fs::remove_file(r.join("a")).unwrap();
+        write(r, "a/new", "in the place of a tracked file\n");
+    };
+    for args in [
+        &["clean", "-fd"][..],
+        &["clean", "-ffdx"],
+        &["clean", "-fdX"],
+        &["clean", "-fd", "mod"],
+    ] {
+        let left = same_as_git(&setup, args);
+        assert!(left.contains("mod/untracked: theirs\n"), "{args:?}");
+        assert!(has(&left, "a/new"), "{args:?}: {left:?}");
+    }
+}
+
+#[test]
+fn clean_keeps_the_current_directory() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, "new/plain", "plain\n");
+        write(r, "new/sub/plain", "plain\n");
+    };
+    for (sub, args) in [
+        ("new", &["clean", "-fd"][..]),
+        ("new/sub", &["clean", "-fd", ".."]),
+        ("new/sub", &["clean", "-nd", ".."]),
+        ("d", &["clean", "-fd", "../new"]),
+    ] {
+        let left = same_as_git_in(sub, &setup, args);
+        assert!(left.contains("d/t: tracked\n"), "{args:?}: {left:?}");
+        assert!(sub == "d" || left.contains(&format!("{sub}/")), "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_does_not_follow_or_remove_a_link_named_as_a_directory() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, "new/plain", "plain\n");
+        std::os::unix::fs::symlink("new", r.join("link")).unwrap();
+    };
+    let left = same_as_git(&setup, &["clean", "-f", "link/"]);
+    assert!(left.contains("link") && has(&left, "new/plain"), "{left:?}");
+    let left = same_as_git(&setup, &["clean", "-f", "link"]);
+    assert!(
+        !left.contains("link") && has(&left, "new/plain"),
+        "{left:?}"
+    );
+}

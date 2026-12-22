@@ -6,7 +6,6 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
-use std::collections::HashSet;
 use std::fs;
 use std::io;
 
@@ -713,46 +712,6 @@ fn write_porcelain_v2(
         writeln!(out, "! {p}")?;
     }
     Ok(())
-}
-
-/// `-unormal` (default): show a wholly untracked directory once as `dir/`
-/// (git-status `--untracked-files`).
-pub(crate) fn collapse_untracked_dirs(
-    untracked: &[String],
-    indexed: &std::collections::HashSet<String>,
-) -> Vec<String> {
-    if untracked.is_empty() {
-        return Vec::new();
-    }
-    let mut tracked_dirs: HashSet<&str> = HashSet::new();
-    for p in indexed {
-        let mut cut = p.len();
-        while let Some(i) = p[..cut].rfind('/') {
-            if !tracked_dirs.insert(&p[..i]) {
-                break;
-            }
-            cut = i;
-        }
-    }
-    let mut out: Vec<String> = Vec::new();
-    for p in untracked {
-        let mut shown = p.clone();
-        let mut search = 0;
-        while let Some(off) = p[search..].find('/') {
-            let dir = &p[..search + off];
-            if !tracked_dirs.contains(dir) {
-                shown = format!("{dir}/");
-                break;
-            }
-            search += off + 1;
-        }
-        if out.last() != Some(&shown) {
-            out.push(shown);
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
 }
 
 /// True when agent/profile path or Git-compatible no-optional-locks is requested.

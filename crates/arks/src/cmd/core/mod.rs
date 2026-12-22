@@ -9,7 +9,6 @@ pub(crate) use add::{
     INTENT_TO_ADD, is_forbidden_dotgit_path, path_rel, pathspec_rel, refuse_empty_pathspec,
 };
 pub use status::cmd_status;
-pub(crate) use status::collapse_untracked_dirs;
 
 use crate::cmd::shared::{committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
