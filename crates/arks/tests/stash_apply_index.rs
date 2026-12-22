@@ -56,6 +56,16 @@ fn arks(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// The staged change does not fit. git 2.43.0 ends with 1, git 2.56.1
+/// with 128, with the same message; arks always ends with 1.
+fn assert_refused(tool: &str, status: Option<i32>, ctx: &str) {
+    let allowed: &[i32] = if tool == "arks" { &[1] } else { &[1, 128] };
+    assert!(
+        status.is_some_and(|s| allowed.contains(&s)),
+        "{ctx}: status {status:?}"
+    );
+}
+
 /// Write `f`, or remove it.
 fn put(dir: &Path, version: Option<&str>) {
     match version {
@@ -168,7 +178,7 @@ fn a_staged_change_that_does_not_fit_is_refused() {
                     .unwrap();
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let ctx = format!("{name}: {tool} {verb}: {stderr}");
-                assert_eq!(out.status.code(), Some(1), "{ctx}");
+                assert_refused(tool, out.status.code(), &ctx);
                 assert!(
                     stderr.ends_with("error: conflicts in index. Try without --index.\n"),
                     "{ctx}"
@@ -209,7 +219,12 @@ fn attributes_of_the_file() {
                 .unwrap();
             let stderr = String::from_utf8_lossy(&out.stderr);
             let ctx = format!("{tool} {attribute}: {stderr}");
-            assert_eq!(out.status.code(), Some(code), "{ctx}");
+            // Only the refused patch leaves the index at `HEAD` with a status that is not 0.
+            if code == 1 && index != "unmerged" {
+                assert_refused(tool, out.status.code(), &ctx);
+            } else {
+                assert_eq!(out.status.code(), Some(code), "{ctx}");
+            }
             if index == "unmerged" {
                 assert_eq!(
                     arks(r, &["ls-files", "-u", "f"]).lines().count(),
@@ -238,7 +253,7 @@ fn a_file_added_on_both_sides_is_refused() {
             .args(["stash", "apply", "--index"])
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(1), "{tool}");
+        assert_refused(tool, out.status.code(), tool);
         assert_eq!(arks(r, &["status", "--porcelain"]), "", "{tool}");
         assert_eq!(fs::read_to_string(r.join("f")).unwrap(), "head\n", "{tool}");
     }
