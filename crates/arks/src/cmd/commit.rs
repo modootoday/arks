@@ -452,9 +452,32 @@ fn check_pathspecs_known(specs: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+/// The operation in progress that a commit of named paths would cut short.
+fn partial_commit_blocker(git_dir: &std::path::Path) -> Option<&'static str> {
+    let has = |name: &str| git_dir.join(name).exists();
+    if has("MERGE_HEAD") {
+        Some("merge")
+    } else if has("CHERRY_PICK_HEAD") && !has("rebase-merge") && !has("rebase-apply") {
+        Some("cherry-pick")
+    } else {
+        None
+    }
+}
+
 /// Stage what the commit takes and return the index entries to commit (plus the
 /// original `Index` when committing the full stage-0 index cleanly for `TREE` stamping).
 fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<arks_index::Index>)> {
+    // `--only` (the default with paths) commits HEAD plus the named paths: what
+    // the merge brought into the other files would be missing from the result
+    // while both parents are recorded. Git refuses too (git-commit(1)).
+    if !o.pathspecs.is_empty()
+        && !o.include
+        && !o.patch
+        && !o.interactive
+        && let Some(op) = partial_commit_blocker(open_repo()?.git_dir())
+    {
+        return Err(fatal(format!("cannot do a partial commit during a {op}.")));
+    }
     if o.all {
         cmd_add(&["-u".into()])?;
     }
