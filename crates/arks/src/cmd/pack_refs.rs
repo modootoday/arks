@@ -9,7 +9,7 @@ use crate::util::open_repo;
 use arks_object::ObjectKind;
 use arks_oid::Oid;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// `arks pack-refs [--all] [--no-prune] [--include <pattern>] [--exclude <pattern>]`.
 /// Without `--all` (or `--include`) only tags are packed; refs already packed
@@ -54,46 +54,11 @@ pub fn cmd_pack_refs(args: &[String]) -> CliResult<()> {
             ))
         })?;
     let result = (|| -> CliResult<()> {
-        let mut packed: std::collections::BTreeMap<String, Oid> = Default::default();
-        if let Ok(text) = fs::read_to_string(&packed_path) {
-            for line in text.lines() {
-                if line.starts_with('#') || line.starts_with('^') {
-                    continue;
-                }
-                if let Some((hex, name)) = line.split_once(' ')
-                    && let Ok(o) = Oid::from_hex(hex)
-                {
-                    packed.insert(name.to_string(), o);
-                }
-            }
-        }
-        // Loose refs under the shared refs/ tree (symbolic refs stay loose).
-        let mut loose: Vec<(String, Oid, PathBuf)> = Vec::new();
-        let root = repo.common_dir().to_path_buf();
-        let mut stack = vec![root.join("refs")];
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else { continue };
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    stack.push(p);
-                    continue;
-                }
-                let Ok(rel) = p.strip_prefix(&root) else {
-                    continue;
-                };
-                let name = rel.to_string_lossy().replace('\\', "/");
-                if name.ends_with(".lock") {
-                    continue;
-                }
-                let Ok(text) = fs::read_to_string(&p) else {
-                    continue;
-                };
-                if let Ok(o) = Oid::from_hex(text.trim()) {
-                    loose.push((name, o, p));
-                }
-            }
-        }
+        let mut packed = read_packed_refs(&packed_path)?;
+        // The other commands cannot read a file with a name that is not UTF-8
+        // and find a ref only while it is loose.
+        let prune = prune && packed.keys().all(|name| std::str::from_utf8(name).is_ok());
+        let loose = loose_refs(repo.common_dir());
         let matches = |pats: &[String], name: &str| {
             pats.iter()
                 .any(|pat| crate::cmd::ignore::wildmatch(pat.as_bytes(), name.as_bytes()))
@@ -106,12 +71,15 @@ pub fn cmd_pack_refs(args: &[String]) -> CliResult<()> {
             if per_worktree || matches(&excludes, &name) || !(all || matches(&includes, &name)) {
                 continue;
             }
-            packed.insert(name, oid);
-            pruned.push(path);
+            packed.insert(name.clone().into_bytes(), oid);
+            pruned.push((name, oid, path));
         }
-        let mut body = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        let mut body = b"# pack-refs with: peeled fully-peeled sorted \n".to_vec();
         for (name, oid) in &packed {
-            body.push_str(&format!("{} {name}\n", oid.to_hex()));
+            body.extend_from_slice(oid.to_hex().as_bytes());
+            body.push(b' ');
+            body.extend_from_slice(name);
+            body.push(b'\n');
             let mut cur = *oid;
             let mut peeled = None;
             while let Ok(obj) = repo.get_object(&cur) {
@@ -127,16 +95,19 @@ pub fn cmd_pack_refs(args: &[String]) -> CliResult<()> {
                 }
             }
             if let Some(p) = peeled {
-                body.push_str(&format!("^{}\n", p.to_hex()));
+                body.extend_from_slice(format!("^{}\n", p.to_hex()).as_bytes());
             }
         }
         use std::io::Write;
-        lock_file.write_all(body.as_bytes())?;
+        lock_file.write_all(&body)?;
         lock_file.sync_all()?;
         fs::rename(&lock, &packed_path)?;
         if prune {
-            for p in pruned {
-                let _ = fs::remove_file(p);
+            let written = read_packed_refs(&packed_path)?;
+            for (name, oid, path) in pruned {
+                if written.get(name.as_bytes()) == Some(&oid) {
+                    prune_loose_ref(&path, oid);
+                }
             }
         }
         Ok(())
@@ -145,4 +116,105 @@ pub fn cmd_pack_refs(args: &[String]) -> CliResult<()> {
         let _ = fs::remove_file(&lock);
     }
     result
+}
+
+/// The loose refs under the shared `refs/` tree that can be packed: name,
+/// value and file. A symbolic ref stays loose, and so does a name that is not
+/// UTF-8 or not valid.
+fn loose_refs(root: &Path) -> Vec<(String, Oid, PathBuf)> {
+    let mut loose = Vec::new();
+    let mut stack = vec![root.join("refs")];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(root) else {
+                continue;
+            };
+            let Some(name) = rel.to_str() else {
+                continue;
+            };
+            let name = if cfg!(windows) {
+                name.replace('\\', "/")
+            } else {
+                name.to_string()
+            };
+            if !arks_refs::is_valid_refname(&name) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&p) else {
+                continue;
+            };
+            if let Ok(o) = Oid::from_hex(text.trim()) {
+                loose.push((name, o, p));
+            }
+        }
+    }
+    loose
+}
+
+/// Remove the loose copy of a packed ref while its value is still `oid`. The
+/// lock of the ref keeps writers out; a ref that is locked stays loose.
+fn prune_loose_ref(path: &Path, oid: Oid) {
+    let lock = arks_refs::ref_lock_path(path);
+    let Ok(held) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock)
+    else {
+        return;
+    };
+    if fs::read_to_string(path).is_ok_and(|text| Oid::from_hex(text.trim()).ok() == Some(oid)) {
+        let _ = fs::remove_file(path);
+    }
+    drop(held);
+    let _ = fs::remove_file(&lock);
+}
+
+/// The refs in `packed-refs` by name, as bytes: a name need not be UTF-8. The
+/// file is about to be written again, so anything in it that is not
+/// understood is an error and never dropped. Git refuses the same: an empty
+/// line, a last line without a line break, a carriage return.
+fn read_packed_refs(path: &Path) -> CliResult<std::collections::BTreeMap<Vec<u8>, Oid>> {
+    let mut packed = std::collections::BTreeMap::new();
+    let text = match fs::read(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(packed),
+        Err(e) => {
+            return Err(CliError::fatal(format!(
+                "cannot read '{}': {e}",
+                path.display()
+            )));
+        }
+    };
+    for full in text.split_inclusive(|&b| b == b'\n') {
+        let entry = full.strip_suffix(b"\n").and_then(|line| {
+            if line.starts_with(b"#") || line.starts_with(b"^") {
+                return Some(None);
+            }
+            let space = line.iter().position(|&b| b == b' ')?;
+            let (hex, name) = (&line[..space], &line[space + 1..]);
+            let oid = Oid::from_hex(std::str::from_utf8(hex).ok()?).ok()?;
+            let plain = !name.is_empty() && !name.iter().any(u8::is_ascii_control);
+            plain.then(|| Some((name.to_vec(), oid)))
+        });
+        match entry {
+            Some(Some((name, oid))) => {
+                packed.insert(name, oid);
+            }
+            Some(None) => {}
+            None => {
+                return Err(CliError::fatal(format!(
+                    "unexpected line in '{}': {:?}",
+                    path.display(),
+                    String::from_utf8_lossy(full)
+                )));
+            }
+        }
+    }
+    Ok(packed)
 }
