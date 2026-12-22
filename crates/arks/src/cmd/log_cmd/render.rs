@@ -81,10 +81,13 @@ pub(super) fn decorations_filtered(
             name.clone()
         };
         let mut target = *oid;
-        if let Ok(obj) = repo.get_object(oid)
-            && obj.kind == ObjectKind::Tag
-            && let Some(t) = tag_target(&obj.payload)
-        {
+        if let Ok(Some(t)) = repo.store().visit_object(oid, |kind, payload| {
+            if kind == ObjectKind::Tag {
+                tag_target(payload)
+            } else {
+                None
+            }
+        }) {
             target = crate::cmd::shared::peel_tags(repo, &t).unwrap_or(t);
         }
         map.entry(target).or_default().push(label);
@@ -320,6 +323,7 @@ impl HeaderFmt<'_> {
                 }
                 s
             }
+            Pretty::TFormat(f) if f.is_empty() => String::new(),
             Pretty::TFormat(f) => format!("{}{}\n", mark_for_format(mark), self.expand(f, oid, c)),
             Pretty::Format(f) => format!("{}{}", mark_for_format(mark), self.expand(f, oid, c)),
         }

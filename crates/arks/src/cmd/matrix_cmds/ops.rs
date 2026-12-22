@@ -410,19 +410,18 @@ pub fn cmd_bugreport(args: &[String]) -> CliResult<()> {
         std::env::var("SHELL").unwrap_or_default()
     ));
     text.push_str("[Enabled Hooks]\n");
-    if let Ok(repo) = open_repo() {
-        let hooks_dir = crate::cmd::hooks::resolve_hooks_dir(&repo);
-        if let Ok(rd) = fs::read_dir(hooks_dir) {
-            let mut names: Vec<String> = rd
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| !n.ends_with(".sample"))
-                .collect();
-            names.sort();
-            for n in names {
-                text.push_str(&n);
-                text.push('\n');
-            }
+    if let Ok(repo) = open_repo()
+        && let Ok(rd) = fs::read_dir(crate::cmd::hooks::resolve_hooks_dir(&repo))
+    {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.ends_with(".sample"))
+            .collect();
+        names.sort();
+        for n in names {
+            text.push_str(&n);
+            text.push('\n');
         }
     }
     fs::write(&path, text)?;

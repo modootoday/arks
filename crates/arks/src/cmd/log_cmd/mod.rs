@@ -44,6 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use walk::{follow_select, line_log_select, sources};
 
+/// Shared driver for `log` and `whatchanged`.
 fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     let (mut opts, paths, parsed_repo, parsed_cfg) = parse_opts(args, cmd)?;
     if cmd == "whatchanged" && !opts.diff.any_format() {
