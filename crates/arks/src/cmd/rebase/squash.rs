@@ -139,6 +139,11 @@ impl Run {
     }
 }
 
+/// Is there a `squash` in the run?
+pub(super) fn squashed(dir: &Path) -> bool {
+    Run::load(&dir.join(RUN)).is_some_and(|run| run.squashed)
+}
+
 /// The run is over.
 pub(super) fn end_run(dir: &Path) {
     for f in [RUN, STOPPED] {
