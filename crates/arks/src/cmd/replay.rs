@@ -55,16 +55,35 @@ pub(crate) fn cherry_pick_oid(oid: &Oid, no_commit: bool) -> CliResult<()> {
         Some(p) => crate::cmd::switch_tree::commit_files(&repo, p)?,
         None => HashMap::new(),
     };
+    // Only a mode that the commit changes is its own: a file keeps the mode
+    // that upstream gave it.
+    let modes_now: HashMap<String, u32> = read_index(&repo)?
+        .entries
+        .into_iter()
+        .map(|e| (e.path, e.mode))
+        .collect();
     let mut mode_overrides: HashMap<String, u32> = HashMap::new();
     let mut mode_changed = false;
     for (path, tf) in &tip_files {
         let prev_mode = base_files.get(path).map(|f| f.mode);
-        if prev_mode != Some(tf.mode) || deltas.iter().any(|d| &d.path == path) {
+        if prev_mode != Some(tf.mode) {
             mode_overrides.insert(path.clone(), tf.mode);
-            if prev_mode.is_some() && prev_mode != Some(tf.mode) {
-                mode_changed = true;
+            mode_changed |= modes_now.get(path).is_some_and(|mode| *mode != tf.mode);
+            // Upstream removed or renamed the file: there is nothing to set the mode on.
+            if prev_mode.is_some() && !modes_now.contains_key(path) {
+                return Err(CliError::Msg(format!(
+                    "conflict on '{path}': clean path apply refused"
+                )));
             }
         }
+    }
+    if deltas.is_empty() && !mode_changed && !was_empty {
+        eprintln!(
+            "dropping {} {} -- patch contents already upstream",
+            oid.to_hex(),
+            commit.subject()
+        );
+        return Ok(());
     }
     let message = ensure_nl(commit.message.clone());
     let author = commit.author.clone();
