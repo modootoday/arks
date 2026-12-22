@@ -1,9 +1,14 @@
 //! Reachability walks, loose object enumeration, and pack verification helpers.
 
+use super::packs::Packs;
+use super::promised::Promised;
+use super::roots::{Roots, Source, collect};
+use super::unreadable::{Edge, corrupt, missing};
 use crate::error::{CliError, CliResult};
 use arks_object::ObjectKind;
 use arks_oid::Oid;
 use arks_repo::Repository;
+use arks_store::StoreError;
 use std::collections::HashMap;
 
 /// Every object reachable from the refs, logs, indexes and stopped rebases of
@@ -21,97 +26,123 @@ pub(crate) type ReachableWalk = (std::collections::HashSet<Oid>, Vec<(Oid, u32)>
 /// Like [`reachable_all`], also returning reachable `(oid, name_hash)` pairs in
 /// commit-recency / tree-walk order so adjacent revisions of the same tree or
 /// file land side-by-side inside `repack`'s delta sliding window.
+///
+/// The callers delete what is not in the result, so an object that is needed
+/// and cannot be read is an error. A missing one is accepted where Git accepts
+/// it: named by a log only, behind a shallow boundary, or promised to a
+/// partial clone.
 pub(crate) fn reachable_with_name_hashes(
     repo: &Repository,
     extra: &[Oid],
 ) -> CliResult<ReachableWalk> {
-    let super::roots::Roots { tips, staged } = super::roots::collect(repo, extra)?;
+    let packs = Packs::open(repo)?;
+    let Roots { tips, staged } = collect(repo, extra)?;
+    let (tips, sources): (Vec<Oid>, Vec<Source>) = tips.into_iter().unzip();
+    let mut promised = Promised::new(repo);
     let mut seen = std::collections::HashSet::new();
     let mut ordered: Vec<(Oid, u32)> = Vec::new();
     let oid_kind = repo.oid_kind();
 
     // Walk commits/trees first so HEAD's commit->tree->subtree->blob recency order
     // is preserved for delta window locality.
-    let mut stack: Vec<(Oid, u32, bool)> =
-        tips.into_iter().rev().map(|o| (o, 0u32, false)).collect();
+    let mut stack: Vec<(Oid, u32, bool, Edge)> = tips
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(n, o)| (o, 0u32, false, Edge::Root(n)))
+        .collect();
     let mut parents: Vec<Oid> = Vec::with_capacity(4);
-    let mut subtrees: Vec<(Oid, u32, bool)> = Vec::new();
-    while let Some((oid, dir_hash, has_prefix)) = stack.pop() {
+    let mut subtrees: Vec<(Oid, u32, bool, Edge)> = Vec::new();
+    while let Some((oid, dir_hash, has_prefix, edge)) = stack.pop() {
         if !seen.insert(oid) {
             continue;
         }
         ordered.push((oid, dir_hash));
-        let Ok(obj) = repo.store().get_shared(&oid) else {
-            continue;
-        };
-        match obj.kind {
-            ObjectKind::Commit => {
-                // Fast header scan: only `tree ` and `parent ` lines before blank line.
-                let mut tree_oid: Option<Oid> = None;
-                parents.clear();
-                for line in obj.payload.split(|&b| b == b'\n') {
-                    if line.is_empty() || line.starts_with(b"author ") {
-                        break;
-                    }
-                    if let Some(rest) = line.strip_prefix(b"tree ") {
-                        if let Ok(s) = std::str::from_utf8(rest) {
-                            tree_oid = Oid::from_hex(s).ok();
+        // `Some(why)`: the object is there and its content is not usable.
+        let read = if packs.is_lost(repo, &oid) {
+            Err(StoreError::NotFound(oid.to_hex()))
+        } else {
+            repo.store().visit_object(&oid, |kind, payload| {
+                if !edge.allows(kind) {
+                    return Some("it has the wrong type");
+                }
+                match kind {
+                    ObjectKind::Commit => {
+                        let tree_oid = commit_links(payload, &mut parents);
+                        if repo.is_shallow_commit(&oid) {
+                            parents.clear();
                         }
-                    } else if let Some(rest) = line.strip_prefix(b"parent ")
-                        && let Ok(s) = std::str::from_utf8(rest)
-                        && let Ok(p) = Oid::from_hex(s)
-                    {
-                        parents.push(p);
-                    }
-                }
-                // Push parents first, tree last -> pop tree immediately after its commit,
-                // then pop first parent next (chronological newest-to-oldest order!).
-                for &p in parents.iter().rev() {
-                    if !seen.contains(&p) {
-                        stack.push((p, 0, false));
-                    }
-                }
-                if let Some(t) = tree_oid
-                    && !seen.contains(&t)
-                {
-                    stack.push((t, 0, false));
-                }
-            }
-            ObjectKind::Tree => {
-                let slash_hash = if has_prefix {
-                    crate::cmd::pack_objects::pack_name_hash_extend(dir_hash, b"/")
-                } else {
-                    dir_hash
-                };
-                subtrees.clear();
-                let _ =
-                    arks_object::Tree::visit_raw(&obj.payload, oid_kind, |mode, name, e_oid| {
-                        if mode == arks_object::TreeMode::Gitlink {
-                            return;
-                        }
-                        let child_hash =
-                            crate::cmd::pack_objects::pack_name_hash_extend(slash_hash, name);
-                        if mode.is_tree() {
-                            if !seen.contains(&e_oid) {
-                                subtrees.push((e_oid, child_hash, true));
+                        // Push parents first, tree last -> pop tree immediately after its commit,
+                        // then pop first parent next (chronological newest-to-oldest order!).
+                        for &p in parents.iter().rev() {
+                            if !seen.contains(&p) {
+                                stack.push((p, 0, false, Edge::Parent));
                             }
-                        } else if seen.insert(e_oid) {
-                            // Leaf blob has no outgoing references: never inflate during reachability walk.
-                            ordered.push((e_oid, child_hash));
                         }
-                    });
-                for item in subtrees.drain(..).rev() {
-                    stack.push(item);
+                        let Some(t) = tree_oid else {
+                            return Some("it names no tree");
+                        };
+                        if !seen.contains(&t) {
+                            stack.push((t, 0, false, Edge::Tree));
+                        }
+                    }
+                    ObjectKind::Tree => {
+                        subtrees.clear();
+                        let slash_hash = if has_prefix {
+                            crate::cmd::pack_objects::pack_name_hash_extend(dir_hash, b"/")
+                        } else {
+                            dir_hash
+                        };
+                        let hash = |name: &[u8]| {
+                            crate::cmd::pack_objects::pack_name_hash_extend(slash_hash, name)
+                        };
+                        let entries =
+                            arks_object::Tree::visit_raw(payload, oid_kind, |mode, name, e_oid| {
+                                if mode == arks_object::TreeMode::Gitlink {
+                                    return;
+                                }
+                                if mode.is_tree() {
+                                    if !seen.contains(&e_oid) {
+                                        subtrees.push((e_oid, hash(name), true, Edge::Tree));
+                                    }
+                                } else if seen.insert(e_oid) {
+                                    // Leaf blob has no outgoing references: never inflate during reachability walk.
+                                    ordered.push((e_oid, hash(name)));
+                                }
+                            });
+                        if entries.is_err() {
+                            return Some("its entries cannot be read");
+                        }
+                        for item in subtrees.drain(..).rev() {
+                            stack.push(item);
+                        }
+                    }
+                    ObjectKind::Tag => {
+                        let Some(t) = crate::cmd::shared::tag_target(payload) else {
+                            return Some("it names no object");
+                        };
+                        if !seen.contains(&t) {
+                            stack.push((t, 0, false, Edge::Tag));
+                        }
+                    }
+                    ObjectKind::Blob => {}
+                }
+                None
+            })
+        };
+        match read {
+            Ok(None) => {}
+            Ok(Some(why)) => return Err(corrupt(repo, &oid, why)),
+            Err(StoreError::NotFound(_)) => {
+                ordered.pop();
+                if matches!(edge, Edge::Root(n) if sources[n].may_be_gone()) {
+                    // Another object may still need this one.
+                    seen.remove(&oid);
+                } else if !promised.contains(&oid) {
+                    return Err(missing(repo, &oid, edge, &sources, &ordered));
                 }
             }
-            ObjectKind::Tag => {
-                if let Some(t) = crate::cmd::shared::tag_target(&obj.payload)
-                    && !seen.contains(&t)
-                {
-                    stack.push((t, 0, false));
-                }
-            }
-            ObjectKind::Blob => {}
+            Err(e) => return Err(corrupt(repo, &oid, &e.to_string())),
         }
     }
     for (oid, path) in staged {
@@ -120,6 +151,25 @@ pub(crate) fn reachable_with_name_hashes(
         }
     }
     Ok((seen, ordered))
+}
+
+/// The tree of a commit; its parents go to `parents`. Only the `tree ` and
+/// `parent ` lines before the author are read.
+fn commit_links(payload: &[u8], parents: &mut Vec<Oid>) -> Option<Oid> {
+    let mut tree = None;
+    parents.clear();
+    for line in payload.split(|&b| b == b'\n') {
+        if line.is_empty() || line.starts_with(b"author ") {
+            break;
+        }
+        let oid = |hex: &[u8]| Oid::from_hex(std::str::from_utf8(hex).ok()?).ok();
+        if let Some(hex) = line.strip_prefix(b"tree ") {
+            tree = oid(hex);
+        } else if let Some(hex) = line.strip_prefix(b"parent ") {
+            parents.extend(oid(hex));
+        }
+    }
+    tree
 }
 
 /// Non-empty two-hex-char fanout directories currently present under `objects/`.

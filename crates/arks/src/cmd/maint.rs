@@ -4,6 +4,7 @@
 //! Lease: `maint:gc` ([[sot:root/lease-concurrency-intent]]); lease ≠ skip Git locks.
 //! `gc --prune=now` prunes like stock git (argv symmetry ladder rung A2).
 
+use crate::cmd::plumbing_ext::old_packs;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
 use arks_lease::{DurableLeaseStore, LeaseError, maint_scope};
@@ -103,7 +104,8 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
     }
     run_repack(&RepackOpts {
         all: true,
-        loosen_unreachable: true,
+        // With `now`, what nothing uses goes with the old packs.
+        loosen_unreachable: expire.as_deref() != Some("now"),
         delete: true,
         quiet: true,
         keep_largest: items.on("keep-largest-pack")
@@ -379,12 +381,7 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
     for task in &tasks {
         match task.as_str() {
             "gc" => {
-                run_repack(&RepackOpts {
-                    all: true,
-                    delete: true,
-                    quiet: true,
-                    ..RepackOpts::default()
-                })?;
+                repack_for_task(task)?;
             }
             "commit-graph" => {
                 let mut cg_args = vec!["write".to_string(), "--reachable".to_string()];
@@ -394,20 +391,10 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
                 crate::cmd::commit_graph::cmd_commit_graph(&cg_args)?;
             }
             "loose-objects" => {
-                run_repack(&RepackOpts {
-                    all: true,
-                    delete: true,
-                    quiet: true,
-                    ..RepackOpts::default()
-                })?;
+                repack_for_task(task)?;
             }
             "incremental-repack" => {
-                run_repack(&RepackOpts {
-                    all: true,
-                    delete: true,
-                    quiet: true,
-                    ..RepackOpts::default()
-                })?;
+                repack_for_task(task)?;
                 let has_packs = fs::read_dir(&pack_dir).is_ok_and(|rd| {
                     rd.flatten()
                         .any(|e| e.file_name().to_string_lossy().ends_with(".pack"))
@@ -429,6 +416,24 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
         }
     }
     Ok(())
+}
+
+/// Pack everything in use into one pack. What nothing uses becomes loose, as
+/// with `gc`, and stays until `gc` or `prune` find it old enough.
+fn repack_for_task(task: &str) -> CliResult<()> {
+    let done = run_repack(&RepackOpts {
+        all: true,
+        loosen_unreachable: true,
+        delete: true,
+        quiet: true,
+        ..RepackOpts::default()
+    });
+    done.map_err(|e| match e {
+        CliError::Exit(128, text) => {
+            CliError::Exit(1, format!("{text}\nerror: task '{task}' failed"))
+        }
+        other => other,
+    })
 }
 
 fn maintenance_config_path(args: &[String]) -> CliResult<std::path::PathBuf> {
@@ -676,32 +681,28 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         } else {
             Vec::new()
         };
-        // Existing packs: (base path, kept?, object names).
-        let mut packs: Vec<(std::path::PathBuf, bool, Vec<Oid>)> = Vec::new();
-        if let Ok(rd) = fs::read_dir(&pack_dir) {
-            let mut idx: Vec<std::path::PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "idx"))
-                .collect();
-            idx.sort();
-            for p in idx {
-                let Ok(bytes) = fs::read(&p) else { continue };
-                let Ok(view) = PackIndexView::from_bytes(bytes, repo.object_format()) else {
-                    continue;
-                };
-                let base = p.with_extension("");
-                let name = base
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let kept = !o.pack_kept
+        // Existing packs: (base path, kept?, already-parsed PackIndexView).
+        let mut packs: Vec<(std::path::PathBuf, bool, PackIndexView)> = Vec::new();
+        let seen_packs = crate::cmd::plumbing_ext::Packs::open(&repo)?;
+        for base in &seen_packs.usable {
+            let bytes = fs::read(base.with_extension("idx"))?;
+            // A pack with an old `.idx` is read, and left alone.
+            let Ok(view) = PackIndexView::from_bytes(bytes, repo.object_format()) else {
+                continue;
+            };
+            let name = base
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            // Only its pack tells which objects a remote promised.
+            let promised = base.with_extension("promisor").is_file();
+            let kept = promised
+                || !o.pack_kept
                     && (base.with_extension("keep").is_file()
                         || o.keep_packs.iter().any(|k| {
                             k.trim_end_matches(".pack") == name || k == &format!("{name}.pack")
                         }));
-                packs.push((base, kept, view.iter_oids().collect()));
-            }
+            packs.push((base.clone(), kept, view));
         }
         if o.keep_largest {
             let size = |b: &std::path::PathBuf| {
@@ -716,12 +717,12 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         let in_kept: HashSet<Oid> = packs
             .iter()
             .filter(|p| p.1)
-            .flat_map(|p| p.2.iter().copied())
+            .flat_map(|p| p.2.iter_oids())
             .collect();
         let in_any_pack: HashSet<Oid> = if o.all {
             HashSet::new()
         } else {
-            packs.iter().flat_map(|p| p.2.iter().copied()).collect()
+            packs.iter().flat_map(|p| p.2.iter_oids()).collect()
         };
         // Objects for the new pack in chronological commit/tree walk order (delta locality).
         let mut want: Vec<(Oid, u32)> = Vec::new();
@@ -736,7 +737,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 for x in packs
                     .iter()
                     .filter(|p| !p.1)
-                    .flat_map(|p| p.2.iter().copied())
+                    .flat_map(|p| p.2.iter_oids())
                     .chain(loose.iter().map(|(x, _)| *x))
                     .filter(|x| !reachable.contains(x))
                 {
@@ -754,12 +755,21 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 }
             }
         }
+        let mut damaged = Vec::new();
+        if o.all && o.delete {
+            let used = |x: &Oid| o.keep_unreachable || reachable.contains(x);
+            let old = packs.iter().filter(|p| !p.1).map(|p| (&p.0, &p.2));
+            damaged = old_packs::damaged(&repo, old, used)?;
+        }
         let window = o.window.unwrap_or(10);
         let depth = o.depth.unwrap_or(50).min(4095);
         let threads = crate::cmd::pack_objects::resolve_threads(o.threads);
-        let source_packs: Vec<std::path::PathBuf> =
-            packs.iter().filter(|p| !p.1).map(|p| p.0.clone()).collect();
-        let Some(written) = crate::cmd::pack_objects::build_repack_pack(
+        let source_packs: Vec<std::path::PathBuf> = packs
+            .iter()
+            .filter(|p| !p.1 && !damaged.contains(&p.0))
+            .map(|p| p.0.clone())
+            .collect();
+        let written = crate::cmd::pack_objects::build_repack_pack(
             &repo,
             &want,
             &source_packs,
@@ -769,8 +779,10 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             depth,
             threads,
             None,
-        )?
-        else {
+        )?;
+        let entries = written.as_ref().map_or(&[][..], |w| &w.entries[..]);
+        old_packs::refuse_unread(&repo, &want, entries, &seen_packs)?;
+        let Some(written) = written else {
             if !o.quiet {
                 println!("Nothing new to pack.");
             }
@@ -780,13 +792,8 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         let mut loosen: Vec<RawObject> = Vec::new();
         if o.all && o.delete && o.loosen_unreachable {
             for p in packs.iter().filter(|p| !p.1) {
-                for x in &p.2 {
-                    if !reachable.contains(x)
-                        && let Ok(obj) = repo.get_object(x)
-                    {
-                        loosen.push(obj);
-                    }
-                }
+                let unused = p.2.iter_oids().filter(|x| !reachable.contains(x));
+                loosen.extend(old_packs::read_all(&repo, unused)?);
             }
         }
         let format = repo.object_format();
@@ -809,6 +816,10 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         }
         if o.delete {
             if o.all {
+                // Written before the packs that hold them are gone.
+                for obj in loosen {
+                    repo.store_mut().put(format, &obj)?;
+                }
                 repo.store().release_pack_readers();
                 remove_midx_files(&pack_dir)?;
                 for (base, kept, _) in &packs {
@@ -818,9 +829,6 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                     for ext in ["pack", "idx", "rev", "bitmap", "mtimes", "promisor"] {
                         let _ = fs::remove_file(base.with_extension(ext));
                     }
-                }
-                for obj in loosen {
-                    let _ = repo.store_mut().put(format, &obj);
                 }
             }
             // prune-packed: remove loose copies of packed objects.

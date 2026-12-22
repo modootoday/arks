@@ -3,15 +3,18 @@
 //! Every worktree has a `HEAD`, an index, a `HEAD` log and refs of its own.
 //! `prune`, `gc`, `repack` and `maintenance` run in one worktree but delete
 //! from the store all of them share, so the roots are those of all worktrees.
+//! A root that cannot be read is an error: what it uses is not known.
 //!
 //! Cite: <https://git-scm.com/docs/git-worktree> (REFS, DETAILS),
 //! <https://git-scm.com/docs/git-prune>.
 
-use crate::error::CliResult;
-use arks_index::Index;
+use crate::error::{CliError, CliResult};
+use arks_index::{CacheTree, Index, TREE_SIGNATURE};
 use arks_oid::Oid;
+use arks_refs::reftable::REFTABLE_HEAD_STUB;
 use arks_repo::Repository;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Ref namespaces that each worktree has for itself.
@@ -25,48 +28,78 @@ const REBASE_FILES: [&str; 4] = [
     "rebase-merge/orig-head",
 ];
 
+/// Where the walk found the name of a root.
+pub(super) enum Source {
+    /// A ref or a file such as `HEAD`.
+    Named(String),
+    /// A line of a log.
+    Log,
+    /// A tree the index remembers from the last `write-tree`.
+    CachedTree,
+    /// A directory of a sparse index.
+    Index,
+}
+
+impl Source {
+    /// As in Git, what only a log names may be gone, and a remembered tree is
+    /// written again when it is needed.
+    pub(super) fn may_be_gone(&self) -> bool {
+        matches!(self, Source::Log | Source::CachedTree)
+    }
+}
+
 /// What the walk starts from.
 #[derive(Default)]
 pub(super) struct Roots {
     /// Objects to walk from, the current `HEAD` first.
-    pub(super) tips: Vec<Oid>,
+    pub(super) tips: Vec<(Oid, Source)>,
     /// Staged files as `(object, path)`.
     pub(super) staged: Vec<(Oid, String)>,
 }
 
+impl Roots {
+    fn named(&mut self, oid: Oid, name: impl Into<String>) {
+        self.tips.push((oid, Source::Named(name.into())));
+    }
+
+    fn add_refs(&mut self, repo: &Repository) -> CliResult<()> {
+        let refs = repo.refs().list_refs("");
+        for (name, oid) in refs.map_err(|e| CliError::fatal(e.to_string()))? {
+            self.named(oid, name);
+        }
+        Ok(())
+    }
+}
+
 /// The roots of all worktrees: `extra`, refs, logs, stopped rebases and indexes.
 pub(super) fn collect(repo: &Repository, extra: &[Oid]) -> CliResult<Roots> {
-    let mut roots = Roots {
-        tips: extra.to_vec(),
-        ..Roots::default()
-    };
+    let mut roots = Roots::default();
+    for oid in extra {
+        roots.named(*oid, oid.to_hex());
+    }
     if let Ok(h) = repo.head_oid() {
-        roots.tips.push(h);
+        roots.named(h, "HEAD");
     }
-    for (_name, oid) in repo.refs().list_refs("")? {
-        roots.tips.push(oid);
-    }
+    roots.add_refs(repo)?;
     // Every log counts, including logs of deleted refs (as git prune does).
-    let dirs = git_dirs(repo);
-    add_logs(&repo.common_dir().join("logs/refs"), &mut roots.tips);
+    let dirs = git_dirs(repo)?;
+    add_logs(&repo.common_dir().join("logs/refs"), &mut roots)?;
     for dir in &dirs {
-        add_log(&dir.join("logs/HEAD"), &mut roots.tips);
+        add_log(&dir.join("logs/HEAD"), &mut roots)?;
     }
     for dir in &dirs {
-        roots.tips.extend(object_name(&dir.join("HEAD")));
+        check_tables(dir)?;
+        add_file(&dir.join("HEAD"), true, &mut roots)?;
         for file in REBASE_FILES {
-            roots.tips.extend(object_name(&dir.join(file)));
+            add_file(&dir.join(file), false, &mut roots)?;
         }
         for refs in WORKTREE_REFS {
-            add_loose_refs(&dir.join(refs), &mut roots.tips);
+            add_loose_refs(&dir.join(refs), &mut roots)?;
         }
         if dir != repo.common_dir() {
-            add_logs(&dir.join("logs/refs"), &mut roots.tips);
-            if repo.refs().is_reftable()
-                && let Ok(other) = Repository::open(dir)
-                && let Ok(refs) = other.refs().list_refs("")
-            {
-                roots.tips.extend(refs.into_iter().map(|(_, oid)| oid));
+            add_logs(&dir.join("logs/refs"), &mut roots)?;
+            if repo.refs().is_reftable() {
+                roots.add_refs(&Repository::open(dir)?)?;
             }
         }
     }
@@ -78,14 +111,14 @@ pub(super) fn collect(repo: &Repository, extra: &[Oid]) -> CliResult<Roots> {
         }
     }
     for path in indexes {
-        add_index(repo, &path, &mut roots);
+        add_index(repo, &path, &mut roots)?;
     }
     Ok(roots)
 }
 
 /// The git directory of every worktree, the current one first. A worktree
 /// that is locked, or whose files are gone, still counts until it is pruned.
-fn git_dirs(repo: &Repository) -> Vec<PathBuf> {
+fn git_dirs(repo: &Repository) -> CliResult<Vec<PathBuf>> {
     let mut dirs = vec![repo.git_dir().to_path_buf()];
     let mut seen = vec![canonical(repo.git_dir())];
     let mut add = |dir: PathBuf| {
@@ -96,19 +129,58 @@ fn git_dirs(repo: &Repository) -> Vec<PathBuf> {
         }
     };
     add(repo.common_dir().to_path_buf());
-    let mut linked: Vec<PathBuf> = fs::read_dir(repo.common_dir().join("worktrees"))
-        .map(|rd| rd.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
-    linked.sort();
-    linked
+    entries(&repo.common_dir().join("worktrees"))?
         .into_iter()
         .filter(|dir| dir.is_dir())
         .for_each(&mut add);
-    dirs
+    Ok(dirs)
 }
 
 fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn unreadable(path: &Path, why: impl std::fmt::Display) -> CliError {
+    CliError::fatal(format!("cannot read '{}': {why}", path.display()))
+}
+
+fn absent(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// The paths in `dir`, sorted; none when it does not exist.
+fn entries(dir: &Path) -> CliResult<Vec<PathBuf>> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if absent(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(unreadable(dir, e)),
+    };
+    let mut out = Vec::new();
+    for entry in rd {
+        out.push(entry.map_err(|e| unreadable(dir, e))?.path());
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The bytes of `path`; `None` when it does not exist.
+fn read(path: &Path) -> CliResult<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if absent(&e) => Ok(None),
+        Err(e) => Err(unreadable(path, e)),
+    }
+}
+
+/// With refs in tables, the file `HEAD` only says so. Without the list of the
+/// tables, nothing would tell what the worktree stands on.
+fn check_tables(dir: &Path) -> CliResult<()> {
+    let list = dir.join("reftable/tables.list");
+    let stub = read(&dir.join("HEAD"))?.is_some_and(|t| t == REFTABLE_HEAD_STUB.as_bytes());
+    if (stub || dir.join("reftable").is_dir()) && !list.is_file() {
+        return Err(unreadable(&list, "it does not exist"));
+    }
+    Ok(())
 }
 
 fn parse_oid(hex: &[u8]) -> Option<Oid> {
@@ -116,67 +188,136 @@ fn parse_oid(hex: &[u8]) -> Option<Oid> {
     (!oid.as_bytes().iter().all(|b| *b == 0)).then_some(oid)
 }
 
-/// The object a file such as a detached `HEAD` names; `None` for a symbolic one.
-fn object_name(path: &Path) -> Option<Oid> {
-    parse_oid(fs::read(path).ok()?.trim_ascii())
+/// The object a file such as a detached `HEAD` names. A symbolic one names a
+/// ref, which is a root already. As in Git, other content is no error; with
+/// `report`, it is mentioned.
+fn add_file(path: &Path, report: bool, roots: &mut Roots) -> CliResult<()> {
+    let Some(text) = read(path)? else {
+        return Ok(());
+    };
+    let text = text.trim_ascii();
+    match parse_oid(text) {
+        Some(oid) => roots.named(oid, path.display().to_string()),
+        None if report && !text.starts_with(b"ref:") => {
+            eprintln!("error: bad ref for {}", path.display());
+        }
+        None => {}
+    }
+    Ok(())
 }
 
-fn add_loose_refs(dir: &Path, out: &mut Vec<Oid>) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    for path in rd.flatten().map(|e| e.path()) {
+fn add_loose_refs(dir: &Path, roots: &mut Roots) -> CliResult<()> {
+    for path in entries(dir)? {
         if path.is_dir() {
-            add_loose_refs(&path, out);
-        } else {
-            out.extend(object_name(&path));
+            add_loose_refs(&path, roots)?;
+        } else if path.extension().is_none_or(|x| x != "lock") {
+            add_file(&path, false, roots)?;
         }
     }
+    Ok(())
 }
 
-fn add_logs(dir: &Path, out: &mut Vec<Oid>) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for path in paths {
+fn add_logs(dir: &Path, roots: &mut Roots) -> CliResult<()> {
+    for path in entries(dir)? {
         if path.is_dir() {
-            add_logs(&path, out);
+            add_logs(&path, roots)?;
         } else {
-            add_log(&path, out);
+            add_log(&path, roots)?;
         }
     }
+    Ok(())
 }
 
 /// Both sides of every line. A line is read as bytes: a message in another
 /// encoding must not hide the objects of the whole log.
-fn add_log(path: &Path, out: &mut Vec<Oid>) {
-    let Ok(text) = fs::read(path) else {
-        return;
-    };
+fn add_log(path: &Path, roots: &mut Roots) -> CliResult<()> {
+    let text = read(path)?.unwrap_or_default();
     for line in text.split(|b| *b == b'\n') {
         let mut names = line.splitn(3, |b| *b == b' ');
         let old = names.next().and_then(parse_oid);
         let new = names.next().and_then(parse_oid);
-        out.extend(new);
-        out.extend(old);
+        for oid in new.into_iter().chain(old) {
+            roots.tips.push((oid, Source::Log));
+        }
     }
+    Ok(())
 }
 
-fn add_index(repo: &Repository, path: &Path, roots: &mut Roots) {
-    if !path.is_file() {
-        return;
-    }
-    let Ok(index) = Index::read_path(path, repo.oid_kind()) else {
-        return;
+fn add_index(repo: &Repository, path: &Path, roots: &mut Roots) -> CliResult<()> {
+    let Some(bytes) = read(path)? else {
+        return Ok(());
     };
+    let index = Index::read_path(path, repo.oid_kind()).map_err(|e| {
+        let why = e.to_string();
+        if is_split(&bytes, repo.oid_kind().digest_len()) {
+            let hint = "it is a split index; run `update-index --no-split-index` with git there";
+            return unreadable(path, hint);
+        }
+        let text = format!(
+            "error: {}: {why}\nfatal: index file corrupt",
+            path.display()
+        );
+        CliError::Exit(128, text)
+    })?;
+    for ext in &index.extensions {
+        if ext.signature == *b"REUC" {
+            add_resolved(repo, &ext.data, roots);
+        } else if ext.signature == TREE_SIGNATURE
+            && let Ok(tree) = CacheTree::decode(&ext.data, repo.oid_kind())
+        {
+            add_cached(&tree, roots);
+        }
+    }
     for e in index.entries {
         match e.mode {
             0o160000 => {}
-            // A directory of a sparse index.
-            0o040000 => roots.tips.push(e.oid),
+            0o040000 => roots.tips.push((e.oid, Source::Index)),
             _ => roots.staged.push((e.oid, e.path)),
+        }
+    }
+    Ok(())
+}
+
+/// Whether an index has the extension `link`, which names a shared index with
+/// the rest of its entries.
+fn is_split(index: &[u8], hash_len: usize) -> bool {
+    let rest = |at: usize| index.len().saturating_sub(at + 8 + hash_len);
+    index.windows(8).enumerate().any(|(at, head)| {
+        let size = head[4..].iter().fold(0, |n, b| n << 8 | usize::from(*b));
+        head.starts_with(b"link") && (hash_len..=rest(at)).contains(&size)
+    })
+}
+
+fn add_cached(tree: &CacheTree, roots: &mut Roots) {
+    roots
+        .tips
+        .extend(tree.oid.map(|oid| (oid, Source::CachedTree)));
+    for child in &tree.subtrees {
+        add_cached(child, roots);
+    }
+}
+
+/// The sides of resolved conflicts, which `checkout -m` can bring back. Per
+/// path: the name, three octal modes, and an object for each mode but `0`.
+fn add_resolved(repo: &Repository, mut data: &[u8], roots: &mut Roots) {
+    let len = repo.oid_kind().digest_len();
+    let field = |data: &mut &[u8]| -> Option<Vec<u8>> {
+        let end = data.iter().position(|b| *b == 0)?;
+        let out = data[..end].to_vec();
+        *data = &data[end + 1..];
+        Some(out)
+    };
+    while let Some(path) = field(&mut data) {
+        let path = String::from_utf8_lossy(&path).into_owned();
+        let modes: Vec<_> = (0..3).map_while(|_| field(&mut data)).collect();
+        for _ in modes.iter().filter(|m| m.as_slice() != b"0") {
+            let Some((hash, rest)) = data.split_at_checked(len) else {
+                return;
+            };
+            data = rest;
+            if let Ok(oid) = Oid::from_bytes(repo.oid_kind(), hash) {
+                roots.staged.push((oid, path.clone()));
+            }
         }
     }
 }
