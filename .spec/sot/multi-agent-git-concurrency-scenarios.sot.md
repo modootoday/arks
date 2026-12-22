@@ -473,7 +473,7 @@ Honesty: `Deferred=0 Claimed=212 Refuse=0 N/A=9` (catalog rows; L3 product valve
 |----|-------|----------|--------------|---------------------|--------------------|----------|--------|--------------|------------------|
 | TOCTOU-001 | toctou | status then commit decision race | Clean status becomes dirty before commit | Unexpected files in commit or empty commit surprises | No transactional snapshot across porcelain | S1 | dominant | Agent status; another writes; agent commits | differentiate-beyond-git |
 | TOCTOU-002 | toctou | rev-parse tip then update-ref without CAS | Read tip; compute; write without old OID | Silent lost update | Must use old OID; agents often omit | S1 | common | Script updates ref without expected OID | differentiate-beyond-git |
-| TOCTOU-003 | toctou | Worktree file edit vs checkout | Checkout overwrites agent edits | Lost worktree changes | checkout/restore vs dirty tree | S1 | common | Agent edits file; another checkout path | mitigate-with-compat |
+| TOCTOU-003 | toctou | Worktree file edit vs checkout | Checkout overwrites agent edits | Lost worktree changes | checkout/restore vs dirty tree; rule: [[sot:root/work-tree-content-safety]] | S1 | common | Agent edits file; another checkout path | mitigate-with-compat |
 | TOCTOU-004 | toctou | Credential exists check then store | Two helpers store different tokens | Wrong token wins | credential approve races | S1 | occasional | Parallel first auth | mitigate-with-compat |
 | TOCTOU-005 | toctou | Lock absence check then create (userspace) | Agents poll for lock file then proceed wrongly | Dual writers | Must use O_EXCL; polling is racy | S0 | occasional | Custom scripts test -f index.lock | mitigate-with-compat |
 
