@@ -1,3 +1,20 @@
+//! Object, pack, and tree plumbing commands (`prune`, `prune-packed`, `mktag`,
+//! `mktree`, `show-index`, `unpack-objects`, `verify-pack`, `unpack-file`,
+//! `pack-redundant`).
+
+use super::metadata::refname_ok;
+use crate::cmd::shared::resolve_rev;
+use crate::error::{CliError, CliResult};
+use crate::util::{open_repo, refuse_unknown_flags};
+use arks_object::{ObjectKind, RawObject, Tree, TreeEntry, TreeMode};
+use arks_oid::Oid;
+use arks_repo::Repository;
+use arks_store::ObjectStore;
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
 /// `arks prune [-n] [-v] [--progress] [--expire <time>] [--exclude-promisor-objects] [--] [<head>...]`
 /// — delete loose objects unreachable from refs, reflogs, the index and the
 /// given heads. Cite: https://git-scm.com/docs/git-prune

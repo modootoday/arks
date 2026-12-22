@@ -1,3 +1,17 @@
+//! Inspection, ref-format, attributes, mailmap, and text formatting commands
+//! (`cherry`, `check-ref-format`, `stripspace`, `var`, `check-attr`,
+//! `show-branch`, `check-mailmap`, `column`, `fmt-merge-msg`).
+
+use crate::cmd::shared::resolve_rev;
+use crate::error::{CliError, CliResult};
+use crate::util::{open_repo, work_tree};
+use arks_oid::Oid;
+use arks_repo::Repository;
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+
 /// `arks cherry [<upstream> [<head>]]`
 pub fn cmd_cherry(args: &[String]) -> CliResult<()> {
     // git-cherry: `[-v] [<upstream> [<head> [<limit>]]]`.
@@ -238,7 +252,7 @@ pub fn cmd_check_ref_format(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-fn refname_ok(name: &str, allow_onelevel: bool, pattern: bool) -> bool {
+pub(super) fn refname_ok(name: &str, allow_onelevel: bool, pattern: bool) -> bool {
     if name.is_empty() || name == "@" {
         return false;
     }

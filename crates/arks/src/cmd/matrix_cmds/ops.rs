@@ -1,3 +1,16 @@
+//! Operational, merge, credential, hook, diagnostic, archive, and shell commands
+//! (`credential-store`, `merge-file`, `merge-tree`, `hook`, `for-each-repo`,
+//! `get-tar-commit-id`, `bugreport`, `diagnose`, `shell`, `upload-archive`).
+
+use crate::cmd::shared::resolve_rev;
+use crate::error::{CliError, CliResult};
+use crate::util::{open_repo, refuse_unknown_flags, work_tree};
+use arks_object::{ObjectKind, RawObject};
+use arks_store::ObjectStore;
+use std::fs;
+use std::io::{self, Read};
+use std::path::PathBuf;
+
 /// `arks credential-store [--file=<path>] (get|store|erase)` — the stock
 /// `~/.git-credentials` file format (`<proto>://<user>:<pass>@<host>[/path]`),
 /// natively. Cite: https://git-scm.com/docs/git-credential-store
