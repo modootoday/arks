@@ -1,3 +1,9 @@
+//! Credential store, mailmap, column layout, and merge message formatting helpers.
+
+use crate::error::{CliError, CliResult};
+use arks_oid::Oid;
+use arks_repo::Repository;
+
 /// `~` / `~/` expansion for paths taken from config or the command line.
 pub(crate) fn expand_home(p: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();

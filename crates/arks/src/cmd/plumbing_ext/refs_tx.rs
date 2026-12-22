@@ -1,3 +1,13 @@
+//! Ref transaction helpers (`update-ref`) and object well-formedness checks (`hash-object -t`).
+
+use crate::cmd::shared::resolve_rev;
+use crate::error::{CliError, CliResult};
+use arks_object::ObjectKind;
+use arks_oid::Oid;
+use arks_refs::RefTarget;
+use arks_repo::Repository;
+use std::io::{self, Read};
+
 pub(crate) struct RefUpdateOpts {
     pub no_deref: bool,
     pub create_reflog: bool,

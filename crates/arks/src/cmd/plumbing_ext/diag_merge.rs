@@ -1,3 +1,7 @@
+//! Diagnostics archive writer, scratch directory guard, and three-way line merge.
+
+use crate::error::{CliError, CliResult};
+
 /// A unique `.merge_file_XXXXXX` name in `dir`.
 pub(crate) fn unique_merge_file_name(dir: &std::path::Path) -> std::path::PathBuf {
     let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";

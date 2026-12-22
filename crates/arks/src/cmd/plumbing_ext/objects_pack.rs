@@ -1,3 +1,11 @@
+//! Reachability walks, loose object enumeration, and pack verification helpers.
+
+use crate::error::{CliError, CliResult};
+use arks_object::ObjectKind;
+use arks_oid::Oid;
+use arks_repo::Repository;
+use std::collections::HashMap;
+
 /// Every object reachable from refs (incl. HEAD and other worktrees' HEAD),
 /// reflog entries, the index and `extra` tips.
 pub(crate) fn reachable_all(

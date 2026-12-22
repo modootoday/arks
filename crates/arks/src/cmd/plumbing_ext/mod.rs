@@ -4,17 +4,19 @@
 //! Cite: <https://git-scm.com/docs/git-update-ref>,
 //! <https://git-scm.com/docs/git-hash-object>.
 
-use crate::cmd::shared::resolve_rev;
-use crate::error::{CliError, CliResult};
-use arks_object::ObjectKind;
-use arks_oid::Oid;
-use arks_refs::RefTarget;
-use arks_repo::Repository;
-use std::collections::HashMap;
-use std::io::{self, Read};
+mod diag_merge;
+mod objects_pack;
+mod refs_tx;
+mod text_format;
 
-include!("diag_merge.rs");
-include!("objects_pack.rs");
-include!("refs_tx.rs");
-include!("text_format.rs");
-
+pub(crate) use diag_merge::{
+    MergeFavor, MergeStyle, ReportOpts, ScratchDir, merge_three, unique_merge_file_name,
+    write_diagnostics,
+};
+pub(crate) use objects_pack::{
+    loose_fanout_dirs, loose_objects, reachable_all, reachable_with_name_hashes, verify_one_pack,
+};
+pub(crate) use refs_tx::{RefCheck, RefOp, RefUpdateOpts, update_ref_stdin, validate_object};
+pub(crate) use text_format::{
+    ColumnLayout, ColumnOpts, Mailmap, credential_store, expand_home, fmt_merge_msg, render_columns,
+};
