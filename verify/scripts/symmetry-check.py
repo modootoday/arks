@@ -330,8 +330,8 @@ def parse_list(files: dict[str, str], merging: bool = False) -> Rows:
                 if merging:
                     continue
                 raise SystemExit(
-                    f"{file}:{number}: a merge conflict. Do not edit rows: merge the base, then run\n"
-                    f"  python3 -I {SCRIPT} update --other origin/v1.0"
+                    f"{file}:{number}: a conflict. Do not edit rows: run this and commit the result:\n"
+                    f"  python3 -I {SCRIPT} update --other origin/v1.0\n{rust.CATCH_UP}"
                 )
             parts = line.split("\t")
             if len(parts) != 4 or not valid_reason(parts[3]):

@@ -342,7 +342,7 @@ class Conflicts(unittest.TestCase):
     )
 
     def test_a_check_names_the_way_out(self) -> None:
-        with self.assertRaisesRegex(SystemExit, "Do not edit rows: merge the base"):
+        with self.assertRaisesRegex(SystemExit, "(?s)Do not edit rows: run this.*replay your commits"):
             sym.parse_list({"x/arks-x.tsv": self.text})
 
     def test_an_update_keeps_the_reasons_of_both_sides(self) -> None:
