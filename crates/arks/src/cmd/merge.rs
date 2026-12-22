@@ -476,7 +476,14 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             )?,
             None => crate::cmd::merge_engine::merge_three_way_labeled(
                 &mut repo, &work, &head, &theirs, true, &labels,
-            )?,
+            )
+            .map_err(|e| match e {
+                // How git ends when the merge would write over a file.
+                CliError::Exit(1, text) => {
+                    CliError::Exit(2, format!("{text}\nMerge with strategy ort failed."))
+                }
+                other => other,
+            })?,
         };
         if resolve {
             if result.auto_merged.is_empty() && result.conflicts.is_empty() {

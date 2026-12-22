@@ -4,6 +4,8 @@
 //! Paths changed on both sides get a line-level three-way content merge;
 //! conflicted paths land as index stages 1/2/3 + worktree conflict markers.
 
+mod untracked;
+
 use crate::cmd::merge_driver::{merge_content, merge_mode};
 use crate::error::{CliError, CliResult};
 use crate::util::write_index;
@@ -159,6 +161,7 @@ pub(crate) fn merge_trees_worktree(
     let mut entries = plan.entries;
     let conflicts = plan.conflicts;
     let auto_merged = plan.auto_merged;
+    untracked::refuse_untracked(repo, work, &plan.ops, keep)?;
     // Remove deleted paths before writing so replaced symlinks are unlinked first.
     let mut deferred = Vec::with_capacity(plan.ops.len());
     for op in plan.ops {

@@ -639,8 +639,8 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         };
         // A skip-worktree entry has no file by design (sparse checkout).
         let absent_by_design = wt.is_none() && entry.is_some_and(|e| e.is_skip_worktree());
-        let worktree_dirty =
-            wt != entry.map(|e| e.oid) && !(wt.is_none() && entry.is_none()) && !absent_by_design;
+        // The merge itself refuses to write over a file without an entry.
+        let worktree_dirty = entry.is_some() && wt != entry.map(|e| e.oid) && !absent_by_design;
         let index_dirty = o.no_commit && entry.map(|e| e.oid) != head_map.get(*p).copied();
         if worktree_dirty || index_dirty {
             dirty.push((*p).clone());
@@ -698,7 +698,13 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             &theirs_tree,
             true,
             &labels,
-        )?
+        )
+        .map_err(|e| match e {
+            CliError::Exit(1, text) => {
+                CliError::Exit(128, format!("{text}\nfatal: {} failed", op.name()))
+            }
+            other => other,
+        })?
     };
     if o.no_commit {
         // The merge rebuilt the index from trees; keep staged changes to
