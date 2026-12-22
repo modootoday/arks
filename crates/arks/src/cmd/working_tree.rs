@@ -1367,26 +1367,21 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
             ));
         }
     }
+    let mut remover = crate::cmd::clean::Remover {
+        dry_run,
+        quiet,
+        nested_repositories: force > 1,
+        current_dir: work.join(&cwd_rel),
+        failed: false,
+    };
     for p in shown {
-        let is_dir = p.ends_with('/');
-        if (is_dir && !dirs) || !in_spec(&p) {
+        if (p.ends_with('/') && !dirs) || !in_spec(&p) {
             continue;
         }
-        if dry_run {
-            if !quiet {
-                println!("Would remove {}", display(&p));
-            }
-            continue;
-        }
-        let abs = work.join(p.trim_end_matches('/'));
-        if is_dir {
-            fs::remove_dir_all(&abs)?;
-        } else {
-            fs::remove_file(&abs)?;
-        }
-        if !quiet {
-            println!("Removing {}", display(&p));
-        }
+        remover.remove(&work.join(p.trim_end_matches('/')), &display(&p));
+    }
+    if remover.failed {
+        return Err(CliError::silent(1));
     }
     Ok(())
 }
