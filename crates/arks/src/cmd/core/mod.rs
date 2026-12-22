@@ -1046,7 +1046,6 @@ fn run_clean_filter_command(
     expanded: &str,
     payload: &[u8],
 ) -> CliResult<std::process::Output> {
-    use std::io::Write;
     use std::process::{Command, Stdio};
 
     let spawn_with = |mut cmd: Command| -> Result<std::process::Output, std::io::Error> {
@@ -1055,10 +1054,7 @@ fn run_clean_filter_command(
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(payload)?;
-        }
-        child.wait_with_output()
+        arks_remote::feed_and_wait(&mut child, payload)
     };
 
     #[cfg(unix)]
