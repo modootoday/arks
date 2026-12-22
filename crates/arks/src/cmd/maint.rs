@@ -615,6 +615,24 @@ struct RepackOpts {
     threads: Option<usize>,
 }
 
+/// Remove the multi-pack-index with its bitmaps and reverse indexes.
+///
+/// It names the packs it covers, so it goes before any of them does: a pack
+/// directory without it is sound, one with a stale index is not.
+fn remove_midx_files(pack_dir: &std::path::Path) -> CliResult<()> {
+    match fs::remove_file(pack_dir.join("multi-pack-index")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    for e in fs::read_dir(pack_dir)?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("multi-pack-index-") && (n.ends_with(".bitmap") || n.ends_with(".rev")) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    Ok(())
+}
+
 fn run_repack(o: &RepackOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     // PACK-001 (M20 Cx-5): concurrent pack-objects / index-pack while repack.
@@ -792,6 +810,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         if o.delete {
             if o.all {
                 repo.store().release_pack_readers();
+                remove_midx_files(&pack_dir)?;
                 for (base, kept, _) in &packs {
                     if *kept || *base == new_base {
                         continue;
