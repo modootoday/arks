@@ -111,43 +111,46 @@ fn plural(n: i64, one: &str) -> String {
     }
 }
 
-/// git's relative date wording for `ts` seen at `now`.
+/// How long before `now` the time `ts` is, in git's words (`3 days ago`).
+///
+/// Every unit is counted from the one below it, rounded to the nearest: 5,370 seconds are
+/// 90 minutes and therefore `2 hours ago`. Under five years a year has months with it.
+/// Cite: <https://git-scm.com/docs/git-log> (`--date=relative`); the limits are those that
+/// git 2.43.0 shows for ages from 0 seconds to 68 years.
 pub fn relative(ts: i64, now: i64) -> String {
-    if ts > now {
-        return "in the future".into();
+    let nearest = |amount: i64, size: i64| amount / size + i64::from(amount % size * 2 >= size);
+    let mut age = now.saturating_sub(ts);
+    if age < 0 {
+        return "in the future".to_string();
     }
-    let mut diff = now - ts;
-    if diff < 90 {
-        return format!("{} ago", plural(diff, "second"));
-    }
-    diff = (diff + 30) / 60;
-    if diff < 90 {
-        return format!("{} ago", plural(diff, "minute"));
-    }
-    diff = (diff + 30) / 60;
-    if diff < 36 {
-        return format!("{} ago", plural(diff, "hour"));
-    }
-    diff = (diff + 12) / 24;
-    if diff < 14 {
-        return format!("{} ago", plural(diff, "day"));
-    }
-    if diff < 70 {
-        return format!("{} ago", plural((diff + 3) / 7, "week"));
-    }
-    if diff < 365 {
-        return format!("{} ago", plural((diff + 15) / 30, "month"));
-    }
-    if diff < 1825 {
-        let total_months = (diff * 12 * 2 + 365) / (365 * 2);
-        let years = total_months / 12;
-        let months = total_months % 12;
-        if months > 0 {
-            return format!("{}, {} ago", plural(years, "year"), plural(months, "month"));
+    // Unit, its size in the unit before it, and the count from which the next one is used.
+    for (unit, size, end) in [
+        ("second", 1, 90),
+        ("minute", 60, 90),
+        ("hour", 60, 36),
+        ("day", 24, 14),
+    ] {
+        age = nearest(age, size);
+        if age < end {
+            return format!("{} ago", plural(age, unit));
         }
-        return format!("{} ago", plural(years, "year"));
     }
-    format!("{} ago", plural((diff + 183) / 365, "year"))
+    let days = age;
+    let text = match days {
+        ..70 => plural(nearest(days, 7), "week"),
+        70..365 => plural(nearest(days, 30), "month"),
+        365..1825 => {
+            let years = days / 365;
+            match nearest(days % 365 * 12, 365) {
+                0 => plural(years, "year"),
+                12 => plural(years + 1, "year"),
+                months => format!("{}, {}", plural(years, "year"), plural(months, "month")),
+            }
+        }
+        // From 182 days on, the rest of a year counts as a whole one.
+        _ => plural(days / 365 + i64::from(days % 365 >= 182), "year"),
+    };
+    format!("{text} ago")
 }
 
 fn human(sig: &Signature, now: i64) -> String {
@@ -319,11 +322,41 @@ mod tests {
 
     #[test]
     fn relative_wording() {
-        assert_eq!(relative(100, 130), "30 seconds ago");
-        assert_eq!(relative(0, 3600), "60 minutes ago");
-        assert_eq!(relative(0, 86_400 * 3), "3 days ago");
-        assert_eq!(relative(0, 86_400 * 365 * 3), "3 years ago");
-        assert_eq!(relative(10, 0), "in the future");
+        const DAY: i64 = 86_400;
+        // Ages on both sides of every limit, and git 2.43.0's words for them.
+        for (age, words) in [
+            (-1, "in the future"),
+            (0, "0 seconds ago"),
+            (1, "1 second ago"),
+            (89, "89 seconds ago"),
+            (90, "2 minutes ago"),
+            (149, "2 minutes ago"),
+            (150, "3 minutes ago"),
+            (3600, "60 minutes ago"),
+            (5369, "89 minutes ago"),
+            (5370, "2 hours ago"),
+            (127_769, "35 hours ago"),
+            (127_770, "2 days ago"),
+            (13 * DAY, "13 days ago"),
+            (14 * DAY, "2 weeks ago"),
+            (18 * DAY, "3 weeks ago"),
+            (69 * DAY, "10 weeks ago"),
+            (70 * DAY, "2 months ago"),
+            (75 * DAY, "3 months ago"),
+            (364 * DAY, "12 months ago"),
+            (365 * DAY, "1 year ago"),
+            (380 * DAY, "1 year ago"),
+            (381 * DAY, "1 year, 1 month ago"),
+            (411 * DAY, "1 year, 2 months ago"),
+            (715 * DAY, "2 years ago"),
+            (746 * DAY, "2 years, 1 month ago"),
+            (1809 * DAY, "4 years, 11 months ago"),
+            (1810 * DAY, "5 years ago"),
+            (2006 * DAY, "5 years ago"),
+            (2007 * DAY, "6 years ago"),
+        ] {
+            assert_eq!(relative(2_000_000_000 - age, 2_000_000_000), words, "{age}");
+        }
     }
 
     #[test]
