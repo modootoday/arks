@@ -423,3 +423,25 @@ fn mv_moves_nothing_when_directories_or_forced_sources_collide() {
         );
     }
 }
+
+/// Git leaves out what `:!` names. That form is not supported here, so the
+/// command refuses instead of deleting the file.
+#[test]
+fn clean_refuses_pathspec_magic() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, "keep", "plain\n");
+        write(r, "other", "plain\n");
+    };
+    for spec in [":!keep", ":(exclude)keep", ":^keep"] {
+        let args = ["clean", "-f", ".", spec];
+        let git = after("git", &setup, "", &args);
+        assert!(git.files.contains("keep: plain\n"), "{git:?}");
+        let got = after(env!("CARGO_BIN_EXE_arks"), &setup, "", &args);
+        assert_eq!(got.code, Some(128), "{spec}: {got:?}");
+        assert!(got.files.contains("keep: plain\n"), "{spec}: {got:?}");
+        assert!(got.files.contains("other: plain\n"), "{spec}: {got:?}");
+    }
+}
