@@ -63,12 +63,12 @@ fn p1_bisect_skip_reset_commit_multi_good_and_pathspec() {
         "unexpected bisect start output: {start_out}"
     );
 
-    // Explicit bisect skip advances cleanly
-    let skip_out = ok_stdout(dir, &["bisect", "skip"]);
+    // Only the skipped commit and the bad one are left: exit code 2, as in Git
+    let skip = run_arks(dir, &["bisect", "skip"]);
+    let skip_out = String::from_utf8_lossy(&skip.stdout).to_string();
+    assert_eq!(skip.status.code(), Some(2), "{skip_out}");
     assert!(
-        skip_out.contains("Bisecting:")
-            || skip_out.contains("is the first bad commit")
-            || skip_out.contains("skip'ped"),
+        skip_out.contains("skip'ped"),
         "unexpected bisect skip output: {skip_out}"
     );
 
@@ -102,7 +102,10 @@ fn p1_bisect_run_exit_125_skips_and_finishes() {
     fs::set_permissions(&script_path, perms).unwrap();
 
     ok_stdout(dir, &["bisect", "start", &c4, &c1]);
-    let run_out = ok_stdout(dir, &["bisect", "run", script_path.to_str().unwrap()]);
+    let run = run_arks(dir, &["bisect", "run", script_path.to_str().unwrap()]);
+    let run_out = String::from_utf8_lossy(&run.stdout).to_string();
+    // The first bad commit is c2 or c3, and c2 cannot be tested: exit code 2, as in Git
+    assert_eq!(run.status.code(), Some(2), "{run_out}");
     assert!(
         run_out.contains(&c3),
         "bisect run with exit 125 skip should identify c3 ({c3}), got:\n{run_out}"
