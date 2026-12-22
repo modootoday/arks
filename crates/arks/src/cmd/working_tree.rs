@@ -1234,6 +1234,12 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     }
     let mut paths = p.args();
     paths.extend(p.after_dashdash());
+    // Read as a plain name, `:!keep` would not protect `keep`.
+    if let Some(spec) = paths.iter().find(|s| s.len() > 1 && s.starts_with(':')) {
+        return Err(CliError::fatal(format!(
+            "pathspec magic in '{spec}' is not supported by clean"
+        )));
+    }
     let repo = open_repo()?;
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     let require_force = cfg
