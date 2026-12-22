@@ -21,7 +21,7 @@ use crate::url::join_url;
 use arks_object::{
     Commit, ObjectKind, RawObject, Tree, TreeMode, loose_rel_path, zlib_compress, zlib_decompress,
 };
-use arks_oid::{Oid, OidKind};
+use arks_oid::Oid;
 use arks_repo::{Repository, ancestor_set};
 use arks_store::ObjectStore;
 use std::collections::HashSet;
@@ -246,7 +246,7 @@ fn ensure_object_closure<T: Transport>(
                 frontier.extend(c.parents);
             }
             ObjectKind::Tree => {
-                let t = Tree::decode(&obj.payload, OidKind::Sha1)
+                let t = Tree::decode(&obj.payload, oid.kind())
                     .map_err(|e| RemoteError::Msg(e.to_string()))?;
                 for e in t.entries {
                     if e.mode == TreeMode::Gitlink {

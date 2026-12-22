@@ -190,7 +190,9 @@ fn is_mailbox_from(line: &str) -> bool {
         return false;
     }
     match parts.next() {
-        Some(token) => token.len() == 40 && token.chars().all(|c| c.is_ascii_hexdigit()),
+        Some(token) => {
+            matches!(token.len(), 40 | 64) && token.chars().all(|c| c.is_ascii_hexdigit())
+        }
         None => false,
     }
 }

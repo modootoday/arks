@@ -4,7 +4,7 @@
 
 use crate::error::RemoteError;
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
-use arks_oid::{Oid, OidKind};
+use arks_oid::Oid;
 use std::collections::HashSet;
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -52,7 +52,7 @@ where
                 }
             }
             ObjectKind::Tree => {
-                let tree = Tree::decode(&obj.payload, OidKind::Sha1)
+                let tree = Tree::decode(&obj.payload, oid.kind())
                     .map_err(|e| RemoteError::Protocol(e.to_string()))?;
                 for entry in tree.entries {
                     if entry.mode == TreeMode::Gitlink {
