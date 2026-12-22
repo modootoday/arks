@@ -30,6 +30,13 @@ SOURCE_PATH_RE = re.compile(r"crates/[^/]+/src/.+\.rs")
 BLOCK_COMMENT_RE = re.compile(r"/\*|\*/")
 TEST_PATH_RE = re.compile(r"/tests/|/tests?\.rs$|_tests?\.rs$")
 
+# The required `History` check refuses merge commits in a pull request.
+CATCH_UP = (
+    "To catch up with the base, replay your commits on it instead of merging it: the History check\n"
+    "refuses merge commits. If the branch is pushed already, use a new branch and a pull request\n"
+    "that replaces the old one."
+)
+
 OPEN = {"(": ")", "[": "]", "{": "}"}
 CLOSE = frozenset(OPEN.values())
 QUALIFIERS = frozenset(("default", "const", "async", "unsafe", "safe", "extern"))

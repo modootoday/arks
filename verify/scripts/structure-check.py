@@ -333,8 +333,8 @@ def parse_baseline(text: str) -> Rows:
             continue
         if re.match(r"<{7} |\|{7}|={7}$|>{7} ", line):
             raise SystemExit(
-                f"{BASELINE}:{number}: a merge conflict. Do not edit rows: merge the base, then run\n"
-                f"  python3 -I {SCRIPT} --update"
+                f"{BASELINE}:{number}: a conflict. Do not edit rows: run this and commit the result:\n"
+                f"  python3 -I {SCRIPT} --update\n{rust.CATCH_UP}"
             )
         parts = line.split("\t")
         if len(parts) != 3 or parts[0] not in KINDS or not parts[2].isdigit():
