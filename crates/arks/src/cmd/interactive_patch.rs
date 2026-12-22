@@ -13,7 +13,7 @@ use crate::util::{open_repo, read_index, refuse_unknown_flags, work_tree, write_
 use arks_index::{IndexEntry, sort_entries};
 use arks_object::{ObjectKind, RawObject, write_loose};
 use arks_repo::Repository;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -87,9 +87,8 @@ pub fn collect_file_changes(repo: &Repository, work: &Path) -> CliResult<Vec<Fil
             untracked: false,
         });
     }
-    let indexed: HashSet<_> = stage0.keys().map(|s| (*s).to_string()).collect();
     let mut untracked = Vec::new();
-    collect_untracked(work, work, &indexed, &mut untracked)?;
+    collect_untracked(work, work, &index.entries, &mut untracked)?;
     for path in untracked {
         let abs = work.join(&path);
         if !abs.is_file() {

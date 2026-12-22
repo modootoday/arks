@@ -3,8 +3,8 @@
 //! Primary: <https://git-scm.com/docs/gitsubmodules>.
 
 use arks_index::IndexEntry;
+use arks_oid::Oid;
 use arks_repo::Repository;
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -44,10 +44,27 @@ pub(crate) fn index_entry_is_gitlink(entries: &[IndexEntry], path: &str) -> bool
         .is_ok_and(|idx| entries[idx].mode == 0o160000)
 }
 
-/// Whether the directory `dir`, at `path`, is a submodule: a repository in the place of an
-/// index entry. Its files belong to the submodule and are not untracked files here.
-pub(crate) fn is_populated_submodule(dir: &Path, path: &str, indexed: &HashSet<String>) -> bool {
-    indexed.contains(path) && fs::symlink_metadata(dir.join(".git")).is_ok()
+/// Write the gitlink `oid` to `dir`: a submodule is a directory here, and what it contains is
+/// left alone. `false` when something else is in the way and `force` is not given.
+pub(crate) fn write_gitlink_dir(
+    dir: &Path,
+    oid: &Oid,
+    force: bool,
+    create: bool,
+) -> std::io::Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {
+            let head = open_submodule_repo(dir).and_then(|sub| sub.head_oid().ok());
+            Ok(force || head.is_none_or(|head| head == *oid))
+        }
+        Ok(_) if !force => Ok(false),
+        Ok(_) => {
+            fs::remove_file(dir)?;
+            fs::create_dir(dir).map(|()| true)
+        }
+        Err(_) if create => fs::create_dir_all(dir).map(|()| true),
+        Err(_) => Ok(true),
+    }
 }
 
 /// What `add` stages for the gitlink `entry`: `Some(None)` when it stays as it is,

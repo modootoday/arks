@@ -1,7 +1,7 @@
 //! Shared CLI wiring helpers (composition root helpers — not domain owners).
 //! Pure tree/ancestry/patch/bundle logic lives in library rings.
 
-use crate::cmd::submodule_state::{index_entry_is_gitlink, is_populated_submodule};
+use crate::cmd::submodule_state::index_entry_is_gitlink;
 use crate::error::{CliError, CliResult};
 use arks_object::Signature;
 use arks_oid::Oid;
@@ -816,11 +816,11 @@ pub(crate) fn current_branch_name(repo: &Repository) -> CliResult<String> {
 pub(crate) fn collect_untracked(
     work: &Path,
     dir: &Path,
-    indexed: &std::collections::HashSet<String>,
+    entries: &[arks_index::IndexEntry],
     out: &mut Vec<String>,
 ) -> CliResult<()> {
     let mut ignore = crate::cmd::ignore::Ignore::new(work);
-    collect_untracked_with(work, dir, indexed, out, Some(&mut ignore))
+    collect_untracked_with(work, dir, entries, out, Some(&mut ignore))
 }
 
 /// [`collect_untracked`] with explicit exclude handling (`None` lists
@@ -828,7 +828,7 @@ pub(crate) fn collect_untracked(
 pub(crate) fn collect_untracked_with(
     work: &Path,
     dir: &Path,
-    indexed: &std::collections::HashSet<String>,
+    entries: &[arks_index::IndexEntry],
     out: &mut Vec<String>,
     mut ignore: Option<&mut crate::cmd::ignore::Ignore>,
 ) -> CliResult<()> {
@@ -839,10 +839,10 @@ pub(crate) fn collect_untracked_with(
         .ok()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
-    if is_populated_submodule(dir, &rel_buf, indexed) {
+    if index_entry_is_gitlink(entries, &rel_buf) {
         return Ok(());
     }
-    collect_untracked_rec(dir, &mut rel_buf, indexed, out, &mut ignore)?;
+    collect_untracked_rec(dir, &mut rel_buf, entries, out, &mut ignore)?;
     out[before..].sort();
     Ok(())
 }
@@ -850,7 +850,7 @@ pub(crate) fn collect_untracked_with(
 fn collect_untracked_rec(
     dir: &Path,
     rel_buf: &mut String,
-    indexed: &std::collections::HashSet<String>,
+    entries: &[arks_index::IndexEntry],
     out: &mut Vec<String>,
     ignore: &mut Option<&mut crate::cmd::ignore::Ignore>,
 ) -> CliResult<()> {
@@ -870,11 +870,11 @@ fn collect_untracked_rec(
         // Use dirent file_type() (d_type on Linux avoids an extra stat() per entry)
         // and never follow symlinks into directories (matches git-status).
         let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-        if is_dir && is_populated_submodule(&dir.join(&name), rel_buf, indexed) {
+        if is_dir && index_entry_is_gitlink(entries, rel_buf) {
             rel_buf.truncate(base_len);
             continue;
         }
-        let is_indexed = indexed.contains(rel_buf.as_str());
+        let is_indexed = index_contains_path(entries, rel_buf);
         let mut ignored = false;
         if !is_indexed
             && let Some(ig) = ignore.as_deref_mut()
@@ -885,7 +885,7 @@ fn collect_untracked_rec(
         if !ignored {
             if is_dir {
                 let child_dir = dir.join(&name);
-                collect_untracked_rec(&child_dir, rel_buf, indexed, out, ignore)?;
+                collect_untracked_rec(&child_dir, rel_buf, entries, out, ignore)?;
             } else if !is_indexed {
                 out.push(rel_buf.clone());
             }

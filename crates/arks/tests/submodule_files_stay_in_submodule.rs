@@ -1,5 +1,5 @@
 //! The files of a submodule are not files of the repository around it: `add`, `commit -a`,
-//! `clean` and `stash -u` leave the same trees, index and files behind as stock git.
+//! `clean`, `stash -u` and `checkout-index` leave the same trees, index and files behind as stock git.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,13 +64,14 @@ fn repo(root: &Path) -> PathBuf {
 }
 
 /// The state of `sub` before the command under test.
-const STATES: [&str; 6] = [
+const STATES: [&str; 7] = [
     "clean",
     "other commit",
     "edited",
     "new file",
     "not checked out",
     "gone",
+    "without .git",
 ];
 
 fn prepare(dir: &Path, state: &str) {
@@ -81,6 +82,11 @@ fn prepare(dir: &Path, state: &str) {
         "new file" => std::fs::write(sub.join("new"), "new").unwrap(),
         "not checked out" => drop(git(dir, &["submodule", "--quiet", "deinit", "-f", "sub"])),
         "gone" => std::fs::remove_dir_all(&sub).unwrap(),
+        "without .git" => std::fs::remove_file(sub.join(".git")).unwrap(),
+        "a file" => {
+            std::fs::remove_dir_all(&sub).unwrap();
+            std::fs::write(&sub, "a file").unwrap();
+        }
         _ => {}
     }
     std::fs::write(dir.join("own"), "edited").unwrap();
@@ -112,7 +118,11 @@ fn after(program: &str, state: &str, commands: &[&[&str]]) -> Vec<String> {
 }
 
 fn like_git(commands: &[&[&str]]) {
-    for state in STATES {
+    like_git_in(&STATES, commands);
+}
+
+fn like_git_in(states: &[&str], commands: &[&[&str]]) {
+    for state in states {
         assert_eq!(
             after(ARKS, state, commands),
             after("git", state, commands),
@@ -145,4 +155,18 @@ fn clean_and_stash_leave_the_submodules_in_place() {
     like_git(&[&["clean", "-ffdx"]]);
     like_git(&[&["stash", "push", "-q", "-u"]]);
     like_git(&[&["stash", "push", "-q", "-a"]]);
+}
+
+#[test]
+fn checkout_index_leaves_the_submodules_in_place() {
+    for args in [
+        &["checkout-index", "-a", "-f"][..],
+        &["checkout-index", "-a"],
+        &["checkout-index", "-u", "-f", "sub"],
+        &["checkout-index", "-n", "-a", "-f"],
+        &["checkout-index", "-a", "--prefix=out/"],
+    ] {
+        like_git(&[args]);
+        like_git_in(&["a file"], &[args]);
+    }
 }

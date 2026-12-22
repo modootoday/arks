@@ -242,12 +242,12 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     match o.untracked {
         Untracked::None => {}
         Untracked::NotIgnored => {
-            crate::cmd::shared::collect_untracked(&work, &work, &indexed, &mut untracked)?
+            crate::cmd::shared::collect_untracked(&work, &work, &index.entries, &mut untracked)?
         }
         Untracked::All => crate::cmd::shared::collect_untracked_with(
             &work,
             &work,
-            &indexed,
+            &index.entries,
             &mut untracked,
             None,
         )?,
