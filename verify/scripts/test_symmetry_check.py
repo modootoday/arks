@@ -195,6 +195,47 @@ class List(unittest.TestCase):
                 sym.parse_list({"x/arks-x.tsv": f"a.rs\tfn f\tname\t{reason}\n"})
 
 
+class Report(unittest.TestCase):
+    def test_open_pairs(self) -> None:
+        pulls = [
+            sym.Pull(1, "merged", "Symmetry-Pair: follows"),
+            sym.Pull(2, "merged", "Symmetry-Pair: follows"),
+            sym.Pull(3, "merged", "Symmetry-Pair: #2"),
+            sym.Pull(4, "merged", "Symmetry-Pair: #5"),
+            sym.Pull(5, "open", ""),
+            sym.Pull(6, "open", "Symmetry-Pair: #1"),
+            sym.Pull(7, "closed", "Symmetry-Pair: follows"),
+        ]
+        rows = {**row(A, "fn f", "pending pair #3"), **row(A, "fn g", "pending pair #5")}
+        self.assertEqual(
+            sym.open_pairs(pulls, rows),
+            ["#1: #6 (open)", "#4: #5 (open)", f"`{A}`: fn f: pending pair #3 is merged"],
+        )
+
+    def test_stale_missing_and_changed_rows(self) -> None:
+        c = sym.Comparison(line(a="fn f() { 1 } fn g() { 1 }"), line(a="fn f(x: u8) { 1 } fn g() { 2 }"))
+        rows = {**row(A, "fn f", "deferred"), **row(A, "fn gone", "deferred")}
+        text = sym.report_text(c, rows, None)
+        self.assertTrue(text.startswith(sym.REPORT_MARKER))
+        self.assertIn(f"equal or gone: 1\n\n- `{A}`: fn gone\n", text)
+        self.assertIn(f"without a row: 1\n\n- `{A}`: fn g\n", text)
+        self.assertIn("fn f: signature, now name", text)
+        self.assertNotIn("Open pairs", text)
+
+    def test_one_issue_is_kept(self) -> None:
+        for numbers, verb in (("", "create"), ("7\n9\n", "edit")):
+            calls = []
+
+            def fake(*args: str, stdin: str | None = None) -> str:
+                calls.append((args, stdin))
+                return numbers if args[0] == "api" else ""
+
+            with mock.patch.object(sym, "gh", fake):
+                sym.keep_issue("o/r", "text")
+            self.assertEqual((calls[1][0][:2], calls[1][1]), (("issue", verb), "text"))
+            self.assertEqual(calls[1][0][2], "7" if numbers else "-R")
+
+
 class Commands(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()

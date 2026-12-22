@@ -25,12 +25,16 @@ Commands:
   check --line v2.0 --base origin/v2.0 --other origin/v1.0
   update --other origin/v1.0 [--base origin/v2.0]  write the list (on v2.0; with --base
                                                    only the rows of changed files)
+  report <1.x ref> <2.x ref> [--repo O/R] [--issue]  open pairs, stale and missing rows
 
 `check` compares the working tree with its base, both against the head of the other line,
 so a merge over there does not change the result. An item that comes closer to the other
 line is not asked for a reason. It reads `Symmetry-Pair: #<number>`,
 `Symmetry-Pair: follows` and `Symmetry-Rename: <crate>: <old> -> <new>` from the pull
 request body in the environment variable PR_BODY.
+
+`report` never fails. With --repo it asks GitHub (`gh`) for the pull requests of the last
+90 days; with --issue it keeps its text in one issue, which it finds by a marker.
 
 Standard library only.
 """
@@ -39,11 +43,14 @@ from __future__ import annotations
 
 import argparse
 import collections
+import datetime
 import difflib
 import importlib.util
+import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 from typing import NamedTuple
 
@@ -600,6 +607,107 @@ def next_items(c: Comparison, place: str) -> list[str]:
     return lines + [f"only 2.x   {e.path}: {rust.label(e.item)}" for e in own]
 
 
+# -------------------------------------------------------------- report --
+
+
+REPORT_MARKER = "<!-- arks:symmetry-report -->"
+REPORT_TITLE = "Symmetry of 1.x and 2.x: open pairs and stale rows"
+REPORT_DAYS = 90
+REPORT_ROWS = 30
+
+
+class Pull(NamedTuple):
+    number: int
+    state: str  # open, merged or closed
+    body: str
+
+
+def open_pairs(pulls: list[Pull], rows: Rows) -> list[str]:
+    """Merged first halves whose second half is not merged."""
+    by_number = {p.number: p for p in pulls}
+    named = collections.defaultdict(list)  # number: the pull requests that name it as their pair
+    for p in pulls:
+        for m in PAIR_RE.finditer(p.body):
+            if m[1] != "follows":
+                named[int(m[1][1:])].append(p)
+    out = []
+    for p in sorted(pulls):
+        pair = read_body(p.body).pair
+        if p.state != "merged" or pair is None:
+            continue
+        others = list(named[p.number])
+        if pair != "follows" and int(pair[1:]) in by_number:
+            others.append(by_number[int(pair[1:])])
+        if not any(o.state == "merged" for o in others):
+            waiting = ", ".join(f"#{o.number} ({o.state})" for o in others) or "no other half yet"
+            out.append(f"#{p.number}: {waiting}")
+    for (path, item), row in sorted(rows.items()):
+        if m := re.match(r"pending pair #(\d+)", row.reason):
+            state = by_number[int(m[1])].state if int(m[1]) in by_number else "not seen"
+            if state in ("merged", "closed"):
+                out.append(f"`{path}`: {item}: pending pair #{m[1]} is {state}")
+    return out
+
+
+def report_text(c: Comparison, rows: Rows, pulls: list[Pull] | None) -> str:
+    fresh = difference_rows(c)
+    stale = sorted(k for k in rows if k not in fresh)
+    missing = sorted(k for k in fresh if k not in rows)
+    moved = sorted(k for k in rows if k in fresh and rows[k].step != fresh[k].step)
+
+    def section(title: str, lines: list[str]) -> list[str]:
+        shown = [f"- {line}" for line in lines[:REPORT_ROWS]]
+        if len(lines) > REPORT_ROWS:
+            shown.append(f"- and {len(lines) - REPORT_ROWS} more")
+        return [f"### {title}: {len(lines)}", "", *shown, *([""] if shown else [])]
+
+    parts = [REPORT_MARKER, "", "```text", count_table(c, True), "```", ""]
+    parts += section("Open pairs", open_pairs(pulls, rows)) if pulls is not None else []
+    parts += section("Rows for items that are equal or gone", [f"`{p}`: {i}" for p, i in stale])
+    parts += section("Differences without a row", [f"`{p}`: {i}" for p, i in missing])
+    parts += section(
+        "Rows with another step", [f"`{p}`: {i}: {rows[p, i].step}, now {fresh[p, i].step}" for p, i in moved]
+    )
+    parts.append(f"`python3 -I {SCRIPT} update --other origin/v1.0` on `v2.0` writes the list anew.")
+    return "\n".join(parts) + "\n"
+
+
+def gh(*args: str, stdin: str | None = None) -> str:
+    return subprocess.run(["gh", *args], input=stdin, stdout=subprocess.PIPE, text=True, check=True).stdout
+
+
+def recent_pulls(repo: str, today: datetime.date) -> list[Pull]:
+    """From the list of issues, which holds pull requests as well."""
+    since = (today - datetime.timedelta(days=REPORT_DAYS)).isoformat()
+    path = f"repos/{repo}/issues?state=all&per_page=100&since={since}T00:00:00Z"
+    fields = "{number, state, body, pull: (.pull_request != null), merged: (.pull_request.merged_at != null)}"
+    out = gh("api", "--paginate", path, "--jq", f".[] | {fields} | tojson")
+    found = [json.loads(line) for line in out.splitlines() if line]
+    return [
+        Pull(f["number"], "merged" if f["merged"] else f["state"], f["body"] or "") for f in found if f["pull"]
+    ]
+
+
+def keep_issue(repo: str, text: str) -> None:
+    query = f'.[] | select((.body // "") | startswith("{REPORT_MARKER}")) | .number'
+    numbers = gh("api", "--paginate", f"repos/{repo}/issues?state=open&per_page=100", "--jq", query).split()
+    if numbers:
+        gh("issue", "edit", numbers[0], "-R", repo, "--body-file", "-", stdin=text)
+    else:
+        gh("issue", "create", "-R", repo, "--title", REPORT_TITLE, "--body-file", "-", stdin=text)
+
+
+def run_report(args: argparse.Namespace) -> int:
+    comparison = Comparison(line_at(args.root, args.one), line_at(args.root, args.two))
+    rows = parse_list(rust.commit_files(args.root, args.two, list_path))
+    pulls = recent_pulls(args.repo, datetime.date.today()) if args.repo else None
+    text = report_text(comparison, rows, pulls)
+    print(text)
+    if args.repo and args.issue:
+        keep_issue(args.repo, text)
+    return 0
+
+
 # ------------------------------------------------------------- commands --
 
 
@@ -667,7 +775,10 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     count = commands.add_parser("count", help="numbers of two refs")
     following = commands.add_parser("next", help="what can climb with the least change")
-    for command in (count, following):
+    reporting = commands.add_parser("report", help="open pairs, stale and missing rows")
+    reporting.add_argument("--repo", help="owner/name on GitHub")
+    reporting.add_argument("--issue", action="store_true", help="keep the report in one issue")
+    for command in (count, following, reporting):
         command.add_argument("one", help="1.x ref")
         command.add_argument("two", help="2.x ref")
     count.add_argument("--crates", action="store_true", help="one line per crate as well")
@@ -686,6 +797,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_check(args)
     if args.command == "update":
         return run_update(args)
+    if args.command == "report":
+        return run_report(args)
     comparison = Comparison(line_at(args.root, args.one), line_at(args.root, args.two))
     if args.command == "next":
         print("\n".join(next_items(comparison, args.place)))
