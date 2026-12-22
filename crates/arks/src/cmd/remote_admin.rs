@@ -362,7 +362,7 @@ fn remote_add(args: &[String]) -> CliResult<()> {
     cf.save(&path)?;
     if p.on("fetch") {
         println!("Updating {name}");
-        crate::cmd::fetch::cmd_fetch(std::slice::from_ref(name))?;
+        crate::cmd::fetch::fetch_added(name)?;
     }
     if let Some(m) = p.value("master") {
         let mut repo = open_repo()?;
@@ -815,7 +815,7 @@ fn remote_update(args: &[String], verbose: bool) -> CliResult<()> {
         fetch.push("--multiple".into());
         fetch.extend(operands.iter().cloned());
     }
-    crate::cmd::fetch::cmd_fetch(&fetch)
+    crate::cmd::fetch::fetch_within(&fetch)
 }
 
 fn remote_show(args: &[String], verbose: bool) -> CliResult<()> {

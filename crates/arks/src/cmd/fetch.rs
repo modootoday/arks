@@ -283,7 +283,8 @@ pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
         };
         // `fetch --multiple`, groups and `--all` over several remotes announce
         // each remote on stdout.
-        if (p.on("multiple") || targets.len() > 1) && !opts.quiet && !opts.porcelain {
+        let announced = p.on("multiple") || targets.len() > 1;
+        if announced && !opts.quiet && !opts.porcelain {
             println!("Fetching {target}");
         }
         first = false;
@@ -297,14 +298,51 @@ pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
         };
         match res {
             Ok(()) => {}
-            Err(CliError::Exit(1, m)) if m.is_empty() => failed = true,
-            Err(e) => return Err(e),
+            Err(e) => failed = remote_failed(e, announced.then_some(target))?,
         }
     }
     if failed {
         return Err(CliError::silent(1));
     }
     Ok(())
+}
+
+/// What a failed remote does to the whole `fetch`: with several of them git reports it and
+/// goes on with the next (`announced` names the remote), else its error is the result.
+/// `Ok(true)`: the command ends with 1.
+fn remote_failed(e: CliError, announced: Option<&String>) -> CliResult<bool> {
+    match announced {
+        Some(target) => report_failed_remote(&e, &format!("could not fetch {target}")),
+        None if matches!(&e, CliError::Exit(1, text) if text.is_empty()) => {}
+        None => return Err(e),
+    }
+    Ok(true)
+}
+
+fn report_failed_remote(e: &CliError, note: &str) {
+    match e {
+        CliError::Exit(_, text) if text.is_empty() => {}
+        CliError::Exit(_, text) => eprintln!("{text}"),
+        other => eprintln!("error: {other}"),
+    }
+    eprintln!("error: {note}");
+}
+
+/// The fetch of `remote add -f`, which ends with 1 when it fails.
+pub(crate) fn fetch_added(name: &String) -> CliResult<()> {
+    cmd_fetch(std::slice::from_ref(name)).map_err(|e| {
+        report_failed_remote(&e, &format!("Could not fetch {name}"));
+        CliError::silent(1)
+    })
+}
+
+/// `fetch` inside `pull` and `remote update`, which end with 1 also where `fetch` alone ends
+/// with 128.
+pub(crate) fn fetch_within(args: &[String]) -> CliResult<()> {
+    cmd_fetch(args).map_err(|e| match e {
+        CliError::Exit(128, text) => CliError::Exit(1, text),
+        other => other,
+    })
 }
 
 /// Remote of the current branch (`branch.<b>.remote`), else `origin`.
@@ -336,6 +374,7 @@ fn unshallow_local(url: &str) -> CliResult<()> {
             tips.extend(c.parents);
         }
     }
+    crate::cmd::other_format::refuse_fetch(&repo, &src)?;
     arks_remote::copy_objects(&src, &mut repo, &tips).map_err(|e| CliError::Msg(e.to_string()))?;
     let _ = std::fs::remove_file(shallow);
     Ok(())

@@ -234,6 +234,12 @@ impl Index {
         if !entries_sorted(&self.entries) {
             return Err(IndexError::UnsortedEntries);
         }
+        if let Some(e) = self.entries.iter().find(|e| e.oid.kind() != hash_kind) {
+            return Err(IndexError::Corrupt(format!(
+                "entry {:?} has an object name of another format",
+                e.path
+            )));
+        }
         // gitformat-index: CE_EXTENDED / long names require version >= 3.
         // Upgrade a v2 index automatically when entries need extended flags.
         let needs_extended = self.entries.iter().any(|e| {
