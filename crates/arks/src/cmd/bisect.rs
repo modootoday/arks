@@ -254,13 +254,6 @@ fn bisect_mark(kind: &str, args: &[String]) -> CliResult<()> {
     if !dir.is_dir() {
         return Err(CliError::Msg("bisect is not started".into()));
     }
-    // BISECT-002: dirty worktree vs bisect checkout — refuse advancing while dirty.
-    if crate::cmd::tag::worktree_dirty(&repo)? {
-        return Err(CliError::Msg(
-            "bisect: worktree is dirty; refuse concurrent agent edits mid-bisect (BISECT-002)"
-                .into(),
-        ));
-    }
     let oid = match args.first() {
         Some(rev) => resolve_commit(&repo, rev)?,
         None => {

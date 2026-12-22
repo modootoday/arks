@@ -70,7 +70,7 @@ Local mitigate-with-compat races still unclaimed after Cx-1. Plan: `plan:root/20
 | ID | Induce sketch | git pathology oracle | arks resolved oracle | Required | Harness |
 |----|---------------|----------------------|----------------------|----------|---------|
 | BISECT-001 | Second `bisect start` | Stock refuses concurrent bisect | Refuse citing BISECT-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| BISECT-002 | Dirty WT mid-bisect | Checkout/mark fails dirty class | `bisect good/bad` refuse BISECT-002 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| BISECT-002 | Dirty WT mid-bisect | Checkout/mark fails dirty class | `bisect good/bad` keep the change and stop only where the checkout would overwrite it (as Git) | yes | `verify/gates/g017-concurrency-issue-compare` |
 | SEQ-006 | Plant interactive `git-rebase-todo` | Second rebase fails | arks rebase refuse SEQ-006/SEQ-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | SEQ-007 | Plant `rebase-apply`; `am` | Stock am fails | arks am refuse SEQ-007 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | MISC-007 | Same apply-state class | Stock am fails | arks cite MISC-007 | yes | `verify/gates/g017-concurrency-issue-compare` |

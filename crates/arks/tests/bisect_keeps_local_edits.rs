@@ -118,3 +118,51 @@ fn bisect_reset_after_a_failed_start_keeps_a_local_edit() {
     assert_eq!(read(&root, "f1"), "1\nwip\n");
     assert_eq!(subject(&root), "c5");
 }
+
+/// Marks go on with an edit that no step touches.
+#[test]
+fn bisect_marks_go_on_with_a_local_edit() {
+    for (mark, next) in [("good", Some("c4")), ("bad", Some("c2")), ("skip", None)] {
+        let (_dir, root) = five_commits();
+        ok(
+            &run_arks(&root, &["bisect", "start", "HEAD", "HEAD~4"]),
+            "bisect start",
+        );
+        fs::write(root.join("f1"), "1\nwip\n").unwrap();
+        ok(&run_arks(&root, &["bisect", mark]), mark);
+        if let Some(next) = next {
+            assert_eq!(subject(&root), next, "{mark}");
+        }
+        assert_eq!(read(&root, "f1"), "1\nwip\n", "{mark}");
+        assert_eq!(
+            ok(&run_arks(&root, &["status", "--porcelain"]), "status").trim_end(),
+            " M f1"
+        );
+    }
+}
+
+/// A mark stops when the next checkout would overwrite the edit, and the
+/// bisect goes on once the edit is out of the way.
+#[test]
+fn a_mark_stops_before_it_overwrites_an_edit() {
+    let (_dir, root) = five_commits();
+    ok(
+        &run_arks(&root, &["bisect", "start", "HEAD", "HEAD~4"]),
+        "bisect start",
+    );
+    // `f3` does not exist at the next candidate `c2`.
+    fs::write(root.join("f3"), "3\nwip\n").unwrap();
+    let out = run_arks(&root, &["bisect", "bad"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("would be overwritten by checkout"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(subject(&root), "c3", "HEAD did not move");
+    assert_eq!(read(&root, "f3"), "3\nwip\n");
+
+    ok(&run_arks(&root, &["checkout", "--", "f3"]), "checkout f3");
+    ok(&run_arks(&root, &["bisect", "bad"]), "bisect bad");
+    assert_eq!(subject(&root), "c2");
+}
