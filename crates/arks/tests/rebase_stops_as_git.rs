@@ -83,8 +83,8 @@ fn sh(dir: &Path, program: &str, script: &str) -> (Option<i32>, String, String) 
 }
 
 const STATE: &str = "git log --format='%an|%s|%b' --name-status main..HEAD; git status --porcelain
-[ -d .git/rebase-merge ] || [ -d .git/rebase-apply ] && echo 'in progress'
-for f in REBASE_HEAD MERGE_MSG CHERRY_PICK_HEAD; do [ -e .git/$f ] && echo $f; done
+if [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then echo 'in progress'
+for f in REBASE_HEAD MERGE_MSG CHERRY_PICK_HEAD; do [ -e .git/$f ] && echo $f; done; fi
 git reflog --format=%gs";
 
 /// The words are those of git 2.43. Next to another git only exit status and
@@ -156,6 +156,35 @@ fn a_failing_editor() {
         PLAIN,
         &failing("squash"),
         &[&[CONTINUE], &[&again, CONTINUE]],
+    );
+}
+
+/// Lines that meld into one commit: the editor starts once, at the end of the
+/// run, with all messages; `--continue` always starts it.
+#[test]
+fn a_run_of_squashes_is_edited_once() {
+    // Puts a word before line 1, a comment, and one after the last message.
+    let editor = "GIT_EDITOR='sed -i.bak -e \"1s/^/edited-/\" -e \"s/^c/C/\"'";
+    let resolved = format!("{RESOLVE}; {editor} $P rebase --continue");
+    for first in ["squash", "fixup", "fixup -C", "fixup -c"] {
+        for second in ["pick", "squash", "fixup"] {
+            let start = format!(
+                "{editor} GIT_SEQUENCE_EDITOR='sed -i.bak -e \"2s/pick/{first}/\" -e \"3s/pick/{second}/\"' $P rebase -i main"
+            );
+            same(PLAIN, &start, &[&[]]);
+            same(CONFLICT, &start, &[&[&resolved]]);
+        }
+    }
+    // The last line of a run is left out, and another run follows.
+    let start = "GIT_SEQUENCE_EDITOR='sed -i.bak -e 2s/pick/squash/ -e \"3s/pick/squash/\"' $P rebase -i main";
+    same(CONFLICT, start, &[&["$P rebase --skip"]]);
+    // The user commits the resolution by hand, and stages more or does not.
+    let own = format!("{RESOLVE}; git commit -q -m own");
+    let more = format!("{own}; echo z > z; git add z");
+    same(
+        CONFLICT,
+        &interactive("squash"),
+        &[&[&own, CONTINUE], &[&more, CONTINUE]],
     );
 }
 

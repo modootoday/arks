@@ -147,7 +147,7 @@ pub(super) fn read_oid(path: &Path) -> Option<Oid> {
 }
 
 pub(super) fn forget_stop(dir: &Path) {
-    for f in ["stopped-sha", "amend"] {
+    for f in ["stopped-sha", "amend", "squash-stopped"] {
         let _ = fs::remove_file(dir.join(f));
     }
     end_step(dir);

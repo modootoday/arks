@@ -14,6 +14,7 @@
 mod apply;
 mod changes;
 mod commit;
+mod squash;
 mod state;
 
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
@@ -27,7 +28,8 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use commit::{amend, commit_step, remove_commit_files};
+use commit::{At, amend, commit_step, remove_commit_files};
+use squash::{Run, end_run, melds};
 use state::{
     begin_step, end_step, forget_stop, interrupted, is_listed, line_commit, read_lines, read_oid,
     record_stopped, running_step, step_commits, write_state, write_todo,
@@ -1232,6 +1234,9 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
     let c = read_commit(&repo, oid).map_err(refuse)?;
     let head = current_head(&repo, dir);
     let squashing = is_squashing(kind);
+    if !squashing {
+        end_run(dir);
+    }
     if squashing && head.is_none() {
         return Err(refuse(CliError::fatal(
             "cannot 'squash' without a previous commit",
@@ -1312,6 +1317,13 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         .map_err(refuse)?
     };
     let git_dir = repo.git_dir().to_path_buf();
+    let run = match head {
+        Some(h) if squashing => {
+            let head = read_commit(&repo, &h).map_err(refuse)?;
+            Some(Run::with_step(dir, &head.message, kind, &c.message))
+        }
+        _ => None,
+    };
     if !result.conflicts.is_empty() {
         if o.apply {
             println!("Using index info to reconstruct a base tree...");
@@ -1355,7 +1367,10 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
                 println!("CONFLICT ({kind}): Merge conflict in {p}");
             }
         }
-        let mut msg = c.message.clone();
+        let mut msg = match &run {
+            Some(run) => run.template(),
+            None => c.message.clone(),
+        };
         if !msg.ends_with('\n') {
             msg.push('\n');
         }
@@ -1364,6 +1379,10 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
             msg.push_str(&format!("#\t{p}\n"));
         }
         let _ = fs::write(git_dir.join("MERGE_MSG"), &msg);
+        if let Some(run) = &run {
+            run.save_stopped(dir).map_err(Stop::Fail)?;
+            hand_over_head(&repo, dir).map_err(Stop::Fail)?;
+        }
         record_stopped(&git_dir, dir, oid, &c, kind);
         let short = abbrev_hex(&repo, oid, 7);
         let subject = crate::cmd::log_format::subject_line(&c.message);
@@ -1380,11 +1399,12 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
     let tree = result
         .tree
         .ok_or_else(|| refuse(CliError::Msg("merge: missing result tree".into())))?;
-    let _ = rest;
     if o.apply && !o.quiet && tree == head_tree && parent_tree != c.tree {
         say_already_applied(&repo, &parent_tree, &c.tree, &head_tree).map_err(refuse)?;
     }
-    let outcome = commit_step(&mut repo, dir, oid, &c, tree, head, kind, o, false);
+    let more = rest.first().is_some_and(|l| melds(l));
+    let at = At::Step { more };
+    let outcome = commit_step(&mut repo, dir, oid, &c, tree, head, kind, o, at);
     let Err(Stop::Refused(e)) = outcome else {
         return outcome;
     };
@@ -1393,8 +1413,14 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         record_stopped(&git_dir, dir, oid, &c, kind);
         return Err(Stop::Fail(e));
     }
-    let _ = fs::write(git_dir.join("MERGE_MSG"), &c.message);
-    if melds_with_editor(kind, o) {
+    let edited = run.filter(|r| r.edit && !more && o.interactive);
+    let message = edited.as_ref().map_or(c.message.clone(), Run::template);
+    let _ = fs::write(git_dir.join("MERGE_MSG"), message);
+    if let Some(run) = edited {
+        // git makes that commit with `git commit`: a failure is a stop and does
+        // not put the step back.
+        run.save_stopped(dir).map_err(Stop::Fail)?;
+        hand_over_head(&repo, dir).map_err(Stop::Fail)?;
         record_stopped(&git_dir, dir, oid, &c, kind);
         return Err(Stop::Fail(with_line(
             e,
@@ -1408,12 +1434,6 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         );
     }
     Err(Stop::Refused(e))
-}
-
-/// A squash whose message the user edits; git makes that commit with
-/// `git commit`, so a failure is a stop and does not reschedule the step.
-fn melds_with_editor(kind: Kind, o: &Opts) -> bool {
-    matches!(kind, Kind::Squash | Kind::FixupReword) && o.interactive
 }
 
 fn stopped_at(repo: &Repository, oid: &Oid, c: &Commit) -> String {
@@ -1433,15 +1453,16 @@ fn kind_name(k: Kind) -> &'static str {
     }
 }
 
-/// Note that `--continue` melds staged changes into HEAD.
-fn intend_to_amend(repo: &Repository, dir: &Path) {
-    if let Ok(head) = repo.head_oid() {
-        let _ = fs::write(dir.join("amend"), format!("{}\n", head.to_hex()));
-    }
+/// An `edit` stop, and a stop in a run of squashes, hand HEAD to the user.
+/// `--continue` puts what is staged into it, while HEAD is still that commit.
+fn hand_over_head(repo: &Repository, dir: &Path) -> CliResult<()> {
+    write_state(dir, "amend", &format!("{}\n", repo.head_oid()?.to_hex()))
 }
 
 fn edit_stop(repo: &Repository, dir: &Path, oid: &Oid, c: &Commit) -> Stop {
-    intend_to_amend(repo, dir);
+    if let Err(e) = hand_over_head(repo, dir) {
+        return Stop::Fail(e);
+    }
     let _ = fs::write(
         repo.git_dir().join("REBASE_HEAD"),
         format!("{}\n", oid.to_hex()),
@@ -1581,13 +1602,16 @@ fn commit_staged(
     let tree = crate::write_tree::write_tree_from_index(repo.store_mut(), &index.entries, format)?;
     let failed = |e| with_line(e, "error: could not commit staged changes.");
     if let Some(at) = amended {
-        return match head {
-            Some(h) if h == at => amend(repo, dir, o, h, tree, "continue").map_err(failed),
-            _ => Err(CliError::Exit(
+        if head != Some(at) {
+            return Err(CliError::Exit(
                 1,
                 "error: \nYou have uncommitted changes in your working tree. Please, commit them\nfirst and then run 'git rebase --continue' again.".into(),
-            )),
-        };
+            ));
+        }
+        if stopped.is_none() {
+            return amend(repo, dir, o, at, tree, "continue").map_err(failed);
+        }
+        // The stop of a squash: its commit takes the place of HEAD.
     }
     let Some(oid) = stopped else {
         return Err(staged_leftovers(o, back));
@@ -1614,7 +1638,7 @@ fn commit_staged(
         Some("fixup-c") => Kind::FixupReword,
         _ => Kind::Pick,
     };
-    match commit_step(repo, dir, &oid, &c, tree, head, kind, o, true) {
+    match commit_step(repo, dir, &oid, &c, tree, head, kind, o, At::Continue) {
         Ok(()) | Err(Stop::Pause) => Ok(()),
         // Still stopped: the next `--continue` commits the same result.
         Err(Stop::Refused(e)) if !o.apply => Err(failed(e)),

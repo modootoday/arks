@@ -1,30 +1,19 @@
 //! The commits a rebase makes: message, editor and signature.
 
+use super::squash::{Run, end_run};
 use super::state::{record_stopped, step_commits};
 use super::{
-    Kind, Opts, Stop, edit_stop, is_squashing, melds_with_editor, put, read_commit, run_editor,
-    sequence_editor_plain, set_head, stopped_at, with_line,
+    Kind, Opts, Stop, edit_stop, is_squashing, put, read_commit, run_editor, sequence_editor_plain,
+    set_head, stopped_at, with_line,
 };
 use crate::cmd::shared::committer_signature;
-use crate::cmd::trailers::Cleanup;
+use crate::cmd::trailers::{Cleanup, cleanup};
 use crate::error::{CliError, CliResult};
 use arks_object::{Commit, ObjectKind, Signature};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs;
 use std::path::Path;
-
-fn strip_amend_subject(msg: &str) -> String {
-    if let Some((first, rest)) = msg.split_once('\n')
-        && first.starts_with("amend! ")
-    {
-        let trimmed = rest.trim_start_matches(['\r', '\n']);
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    msg.to_string()
-}
 
 fn add_signoff_line(msg: &str) -> CliResult<String> {
     let me = committer_signature()?;
@@ -34,6 +23,15 @@ fn add_signoff_line(msg: &str) -> CliResult<String> {
         return Ok(format!("{body}\n"));
     }
     Ok(crate::cmd::core::add_signoff(msg))
+}
+
+/// Where a commit is made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum At {
+    /// In a step; does the next line meld into the same commit?
+    Step { more: bool },
+    /// In `--continue`.
+    Continue,
 }
 
 /// Commit the result of a step.
@@ -47,8 +45,9 @@ pub(super) fn commit_step(
     head: Option<Oid>,
     kind: Kind,
     o: &Opts,
-    resumed: bool,
+    at: At,
 ) -> Result<(), Stop> {
+    let resumed = at == At::Continue;
     let fail = Stop::Refused;
     let squashing = is_squashing(kind);
     let head_commit = match head {
@@ -75,45 +74,51 @@ pub(super) fn commit_step(
                     "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git rebase --skip'".into(),
                 )));
             }
-            _ => return Ok(()),
+            _ => {
+                if !o.apply {
+                    eprintln!(
+                        "dropping {} {} -- patch contents already upstream",
+                        oid.to_hex(),
+                        crate::cmd::log_format::subject_line(&c.message)
+                    );
+                }
+                return Ok(());
+            }
         }
     }
     let mut message = c.message.clone();
     if !message.ends_with('\n') {
         message.push('\n');
     }
-    let (parents, base_msg) = if squashing {
+    let mut run = None;
+    let parents = if squashing {
         let h = head_commit
-            .clone()
+            .as_ref()
             .ok_or_else(|| fail(CliError::fatal("cannot 'squash' without a previous commit")))?;
-        (h.parents.clone(), Some(h.message.clone()))
+        let step = || Run::with_step(dir, &h.message, kind, &c.message);
+        run = Some(match at {
+            At::Continue => Run::stopped(dir).unwrap_or_else(step),
+            At::Step { .. } => step(),
+        });
+        h.parents.clone()
     } else {
-        (head.into_iter().collect(), None)
+        head.into_iter().collect()
     };
-    if let Some(prev) = base_msg {
-        message = match kind {
-            Kind::Fixup => prev,
-            Kind::FixupUseMsg | Kind::FixupReword => {
-                let mut m = strip_amend_subject(&message);
-                if !m.ends_with('\n') {
-                    m.push('\n');
-                }
-                m
-            }
-            _ => {
-                let mut m = prev.trim_end_matches('\n').to_string();
-                m.push_str("\n\n");
-                m.push_str(message.trim_end_matches('\n'));
-                m.push('\n');
-                m
-            }
+    let more = at == At::Step { more: true };
+    // `git commit` makes these: the message goes through the editor.
+    let edited =
+        !o.apply && (resumed || (run.as_ref().is_some_and(|r| r.edit) && !more && o.interactive));
+    if let Some(run) = &run {
+        // Before the end of a run git commits the template.
+        message = if edited || more {
+            run.template()
+        } else {
+            run.plain()
         };
     }
     if o.signoff {
         message = add_signoff_line(&message).map_err(fail)?;
     }
-    // `git commit` makes these: the message goes through the editor.
-    let edited = !o.apply && (resumed || melds_with_editor(kind, o));
     if edited {
         edit_message(repo, o, &mut message).map_err(fail)?;
     }
@@ -147,6 +152,10 @@ pub(super) fn commit_step(
     };
     let new = create_commit(repo, dir, head, draft, verb, o).map_err(fail)?;
     // The commit is made: from here on the step is over.
+    match &run {
+        Some(run) if more => run.save(dir).map_err(Stop::Fail)?,
+        _ => end_run(dir),
+    }
     if kind == Kind::Reword && !resumed {
         // git makes the commit first, then edits it with `git commit --amend`.
         return amend(repo, dir, o, new, tree, "reword").map_err(|e| {
@@ -206,7 +215,8 @@ fn create_commit(
         ));
     }
     let new = put(repo, ObjectKind::Commit, commit.encode()?)?;
-    let subject = crate::cmd::log_format::subject_line(&commit.message);
+    // The reflog has the first line, not the whole subject.
+    let subject = commit.message.lines().next().unwrap_or_default();
     step_commits(dir, &new)?;
     set_head(repo, dir, old, &new, &format!("rebase ({verb}): {subject}"))?;
     remove_commit_files(repo);
@@ -223,6 +233,9 @@ pub(super) fn remove_commit_files(repo: &Repository) {
 /// Let the user edit the message, as `git commit` does.
 fn edit_message(repo: &Repository, o: &Opts, message: &mut String) -> CliResult<()> {
     let Some(ed) = sequence_editor_plain() else {
+        if message.starts_with("# This is a combination of ") {
+            *message = cleanup(message, Cleanup::Strip, true);
+        }
         return Ok(());
     };
     let path = repo.git_dir().join("COMMIT_EDITMSG");
@@ -235,7 +248,7 @@ fn edit_message(repo: &Repository, o: &Opts, message: &mut String) -> CliResult<
             ),
         )
     })?;
-    *message = crate::cmd::trailers::cleanup(&fs::read_to_string(&path)?, Cleanup::Strip, true);
+    *message = cleanup(&fs::read_to_string(&path)?, Cleanup::Strip, true);
     if message.trim().is_empty() && !o.allow_empty_message {
         return Err(CliError::Exit(
             1,
