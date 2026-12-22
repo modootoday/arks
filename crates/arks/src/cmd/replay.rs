@@ -24,7 +24,7 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -634,6 +634,12 @@ pub(crate) fn refuse_untracked_overwrites(
         .unwrap_or_default();
     let tracked = |p: &str| head.contains_key(p) || staged.contains(p);
     let mut room = Room::new(&work, tracked);
+    if let Some((path, other)) = file_against_directory(&apply_deltas(head, deltas), deltas) {
+        return Err(CliError::Exit(
+            128,
+            format!("error: unable to write file '{path}': '{other}' is in the way"),
+        ));
+    }
     for delta in deltas {
         if delta.tip.is_none() || tracked(&delta.path) {
             continue;
@@ -643,6 +649,27 @@ pub(crate) fn refuse_untracked_overwrites(
         }
     }
     Ok(())
+}
+
+/// A path the deltas write that is a directory of another path in the result, or lies below
+/// a file of it. A tree cannot hold both.
+fn file_against_directory(
+    result: &HashMap<String, Oid>,
+    deltas: &[PathDelta],
+) -> Option<(String, String)> {
+    let sorted: BTreeSet<&str> = result.keys().map(String::as_str).collect();
+    for path in deltas.iter().filter(|d| d.tip.is_some()).map(|d| &d.path) {
+        let mut above = path.match_indices('/').map(|(at, _)| &path[..at]);
+        let below = format!("{path}/");
+        let other = above.find(|p| sorted.contains(p)).or_else(|| {
+            let next = sorted.range(below.as_str()..).next()?;
+            next.starts_with(&below).then_some(*next)
+        });
+        if let Some(other) = other {
+            return Some((path.clone(), other.to_string()));
+        }
+    }
+    None
 }
 
 pub(crate) fn commit_tree(
