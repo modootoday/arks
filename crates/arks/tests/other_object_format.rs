@@ -68,6 +68,12 @@ fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     all
 }
 
+/// `file:///tmp/r`, and `file:///C:/tmp/r` on Windows.
+fn file_url(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    format!("file:///{}", path.trim_start_matches('/'))
+}
+
 #[test]
 fn transfers_by_path_are_refused_and_write_nothing() {
     for (own, other) in [("sha1", "sha256"), ("sha256", "sha1")] {
@@ -75,7 +81,7 @@ fn transfers_by_path_are_refused_and_write_nothing() {
         let dir = repo(tmp.path(), own);
         let peer = repo(tmp.path(), other);
         let path = format!("../{other}");
-        let url = format!("file://{}", peer.display());
+        let url = file_url(&peer);
         git(&dir, &["remote", "add", "peer", &path]);
         let before = (files(&dir), files(&peer));
         for args in [
