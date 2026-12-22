@@ -79,6 +79,11 @@ impl Before {
         })
     }
 
+    /// Does the branch still stand where it stood before the replay?
+    pub(crate) fn branch_stands(&self, repo: &Repository) -> bool {
+        repo.refs().resolve(&self.branch).ok() == Some(self.head)
+    }
+
     /// Put `HEAD` back on the branch, then the files and the index. Goes on
     /// after a failure and returns what is not as it was.
     pub(crate) fn put_back(&self) -> Vec<String> {
@@ -100,7 +105,27 @@ impl Before {
         left
     }
 
+    /// The files and the index go back to `head`. When another process moved
+    /// the branch, `HEAD` stays detached there: on the branch the next commit
+    /// would undo what the other process committed.
     fn put_back_head(&self, repo: &mut Repository) -> CliResult<()> {
+        if !self.branch_stands(repo) {
+            let at = repo.head_oid().ok();
+            repo.refs_mut().update("HEAD", &self.head, None)?;
+            let old = self.head.to_hex();
+            let _ = crate::reflog::append_reflog(
+                repo,
+                "HEAD",
+                at.as_ref(),
+                &self.head,
+                &format!("pull --rebase (abort): checkout {old}"),
+            );
+            eprintln!(
+                "warning: {} was moved by another process; HEAD is detached at {old}, where the branch was",
+                self.branch
+            );
+            return Ok(());
+        }
         let RefTarget::Direct(at) = repo.head_target()? else {
             return Ok(());
         };
