@@ -14,11 +14,15 @@
 //! the work tree. Not yet as git: with `--index` it does not refuse when the
 //! index has staged changes in other paths.
 
+mod autostash;
 mod merge;
 mod staged;
 
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
 use self::staged::staged_changes;
+
+pub(crate) use autostash::{autostash_pop, autostash_push, autostash_put, autostash_take};
+
 use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -1164,35 +1168,6 @@ fn stash_clear() -> CliResult<()> {
         let _ = repo.refs_mut().delete("refs/stash", Some(&oid));
     }
     let _ = fs::remove_file(repo.common_dir().join("logs").join("refs").join("stash"));
-    Ok(())
-}
-
-/// `--autostash` of rebase / merge: stash local changes as an entry named
-/// `autostash` and reset the work tree. Returns whether anything was stashed.
-pub(crate) fn autostash_push() -> CliResult<bool> {
-    let mut repo = open_repo()?;
-    let o = PushOpts {
-        message: Some("autostash".into()),
-        ..PushOpts::default()
-    };
-    let Some(c) = create_stash(&mut repo, &o)? else {
-        return Ok(false);
-    };
-    store(&repo, c.commit, "autostash")?;
-    let work = work_tree(&repo)?;
-    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head)?;
-    println!("Created autostash: {}", abbrev_hex(&repo, &c.commit, 7));
-    Ok(true)
-}
-
-/// Re-apply the autostash entry; when it does not apply, keep it and say so.
-pub(crate) fn autostash_pop() -> CliResult<()> {
-    match stash_apply(&[], true, false, true) {
-        Ok(()) => eprintln!("Applied autostash."),
-        Err(_) => eprintln!(
-            "Applying autostash resulted in conflicts.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
-        ),
-    }
     Ok(())
 }
 

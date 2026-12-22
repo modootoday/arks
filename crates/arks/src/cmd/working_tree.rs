@@ -221,6 +221,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
             let _ = fs::remove_file(repo.git_dir().join(f));
         }
+        crate::cmd::merge_autostash::keep_as_entry(&repo)?;
     }
     if mode == "soft" || mode == "keep" || mode == "merge" {
         return Ok(());

@@ -4,6 +4,7 @@
 //! Fs-1: FF + `--no-ff` when FF-capable.
 //! Fs-2: diverged three-way merge (clean or conflicted index).
 
+use crate::cmd::merge_autostash::{around, bring_back, keep_as_entry};
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -219,6 +220,8 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
     let git_dir = repo.git_dir().to_path_buf();
     if !git_dir.join("MERGE_HEAD").is_file() {
         return match op {
+            // A stopped squash has no `MERGE_HEAD`.
+            "quit" => keep_as_entry(&repo),
             "abort" => Err(CliError::fatal(
                 "There is no merge to abort (MERGE_HEAD missing).",
             )),
@@ -236,7 +239,7 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
     match op {
         "quit" => {
             clear();
-            Ok(())
+            keep_as_entry(&repo)
         }
         "abort" => {
             let head = repo.head_oid()?;
@@ -248,23 +251,13 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
                 &crate::cmd::merge_reset::reset_failed("HEAD"),
             )?;
             clear();
-            Ok(())
+            bring_back(&repo)
         }
         _ => {
             drop(repo);
             crate::cmd::commit::cmd_commit(&[])
         }
     }
-}
-
-/// Stash local changes, run `f`, then re-apply them (`--autostash`).
-fn with_autostash(f: impl FnOnce() -> CliResult<()>) -> CliResult<()> {
-    let stashed = crate::cmd::stash::autostash_push()?;
-    let result = f();
-    if stashed {
-        crate::cmd::stash::autostash_pop()?;
-    }
-    result
 }
 
 /// What the merged-in name is, for the default message.
@@ -385,10 +378,11 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     }
     if o.autostash {
         // Stash only once the merge is really going to happen.
+        let fast_forward = o.ff != Ff::Never && is_ancestor(&repo, &head, &theirs)?;
         drop(repo);
         let mut plain = o.clone();
         plain.autostash = false;
-        return with_autostash(|| merge_one(name, &plain));
+        return around(o.squash && !fast_forward, || merge_one(name, &plain));
     }
     let can_ff = is_ancestor(&repo, &head, &theirs)?;
     if can_ff && o.ff != Ff::Never && o.strategy.as_deref() != Some("ours") {
