@@ -305,3 +305,139 @@ fn a_conflict_changes_the_file_mode_too() {
         }
     }
 }
+
+/// A repository whose `f` is binary on `main`; one side changes the content, the other
+/// makes the file executable.
+fn binary(executable_on_main: bool) -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    let r = tmp.path();
+    arks(r, &["init", "-q", "-b", "main"]);
+    commit(r, "a\0base\n", 0o644, "one");
+    arks(r, &["checkout", "-q", "-b", "side"]);
+    let (main, side) = (("a\0base\n", 0o755), ("a\0new\n", 0o644));
+    let (main, side) = if executable_on_main {
+        (main, side)
+    } else {
+        (side, main)
+    };
+    commit(r, side.0, side.1, "side");
+    arks(r, &["checkout", "-q", "main"]);
+    commit(r, main.0, main.1, "main");
+    tmp
+}
+
+/// The mode of a binary file from one side and the content from the other.
+#[test]
+fn a_change_of_the_mode_and_of_binary_content_are_merged() {
+    for executable_on_main in [true, false] {
+        for verb in ["merge", "cherry-pick"] {
+            for tool in tools() {
+                let tmp = binary(executable_on_main);
+                let r = tmp.path();
+                let out = command(tool, r).args([verb, "side"]).output().unwrap();
+                let ctx = format!("{tool} {verb}, main executable: {executable_on_main}");
+                assert_eq!(out.status.code(), Some(0), "{ctx}");
+                assert_eq!(fs::read(r.join("f")).unwrap(), b"a\0new\n", "{ctx}");
+                assert!(executable(r), "{ctx}");
+                assert_eq!(arks(r, &["status", "--porcelain"]), "", "{ctx}");
+            }
+        }
+    }
+}
+
+/// One side points a link elsewhere, the other deletes it: the link stays in the work tree.
+#[test]
+fn a_link_that_one_side_deleted_stays_a_link() {
+    for deleted_on_main in [true, false] {
+        for verb in ["merge", "cherry-pick"] {
+            for tool in tools() {
+                let tmp = TempDir::new().unwrap();
+                let r = tmp.path();
+                let link = |target: &str| {
+                    let _ = fs::remove_file(r.join("l"));
+                    std::os::unix::fs::symlink(target, r.join("l")).unwrap();
+                    arks(r, &["add", "l"]);
+                    arks(r, &["commit", "-q", "-m", target]);
+                };
+                let delete = || {
+                    arks(r, &["rm", "-q", "l"]);
+                    arks(r, &["commit", "-q", "-m", "delete"]);
+                };
+                arks(r, &["init", "-q", "-b", "main"]);
+                fs::write(r.join("keep"), "k\n").unwrap();
+                arks(r, &["add", "keep"]);
+                link("one");
+                arks(r, &["checkout", "-q", "-b", "side"]);
+                if deleted_on_main {
+                    link("two")
+                } else {
+                    delete()
+                }
+                arks(r, &["checkout", "-q", "main"]);
+                if deleted_on_main {
+                    delete()
+                } else {
+                    link("two")
+                }
+                let out = command(tool, r).args([verb, "side"]).output().unwrap();
+                let ctx = format!("{tool} {verb}, deleted on main: {deleted_on_main}");
+                assert!(!out.status.success(), "{ctx}");
+                let target = fs::read_link(r.join("l"));
+                assert_eq!(target.unwrap(), Path::new("two"), "{ctx}");
+            }
+        }
+    }
+}
+
+/// One side has a link where the other changed the file, its mode, or the link: a conflict,
+/// and the text of a link never ends up in a file.
+#[test]
+fn a_link_is_not_merged_with_a_file() {
+    enum Change {
+        Link(&'static str),
+        File(&'static str, u32),
+    }
+    use Change::{File, Link};
+    let put = |r: &Path, change: &Change| {
+        let f = r.join("f");
+        let _ = fs::remove_file(&f);
+        match change {
+            Link(target) => std::os::unix::fs::symlink(target, &f).unwrap(),
+            File(text, mode) => {
+                fs::write(&f, text).unwrap();
+                fs::set_permissions(&f, fs::Permissions::from_mode(*mode)).unwrap();
+            }
+        }
+        arks(r, &["add", "f"]);
+        arks(r, &["commit", "-q", "-m", "change"]);
+    };
+    let cases = [
+        (File(BASE, 0o644), File(BASE, 0o755), Link("target")),
+        (File(BASE, 0o644), Link("target"), File(BASE, 0o755)),
+        (File(BASE, 0o644), File(SIDE, 0o644), Link("target")),
+        (File(BASE, 0o644), Link("target"), File(SIDE, 0o644)),
+        (Link("one"), Link("two"), Link("three")),
+    ];
+    for (n, (base, ours, theirs)) in cases.iter().enumerate() {
+        for verb in ["merge", "cherry-pick"] {
+            for tool in tools() {
+                let tmp = TempDir::new().unwrap();
+                let r = tmp.path();
+                arks(r, &["init", "-q", "-b", "main"]);
+                put(r, base);
+                arks(r, &["checkout", "-q", "-b", "side"]);
+                put(r, theirs);
+                arks(r, &["checkout", "-q", "main"]);
+                put(r, ours);
+                let out = command(tool, r).args([verb, "side"]).output().unwrap();
+                let ctx = format!("{tool} {verb}, case {n}");
+                assert!(!out.status.success(), "{ctx}");
+                assert_ne!(arks(r, &["ls-files", "-u"]), "", "{ctx}");
+                if fs::read_link(r.join("f")).is_err() {
+                    let text = fs::read_to_string(r.join("f")).unwrap();
+                    assert!([BASE, SIDE].contains(&&*text), "{ctx}: {text}");
+                }
+            }
+        }
+    }
+}

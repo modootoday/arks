@@ -547,20 +547,10 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let head_map = crate::cmd::shared::head_blob_map(&repo)?;
     let index = read_index(&repo)?;
-    let mut dirty: Vec<String> = index
-        .entries
-        .iter()
-        .filter(|e| e.stage() != 0 || head_map.get(&e.path) != Some(&e.oid))
-        .map(|e| e.path.clone())
-        .collect();
-    dirty.extend(
-        head_map
-            .keys()
-            .filter(|p| !index.entries.iter().any(|e| &e.path == *p))
-            .cloned(),
-    );
-    dirty.sort();
-    dirty.dedup();
+    let dirty = match repo.head_oid() {
+        Ok(head) => crate::cmd::merge_strategies::staged_changes(&repo, &head)?,
+        Err(_) => index.entries.iter().map(|e| e.path.clone()).collect(),
+    };
     if !dirty.is_empty() {
         let _ = fs::remove_dir_all(state_dir(&repo));
         return Err(CliError::fatal(format!(

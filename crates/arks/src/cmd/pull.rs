@@ -633,6 +633,7 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
     let unstaged = index.entries.iter().filter(|e| e.stage() == 0).any(|e| {
         let abs = work.join(&e.path);
         match std::fs::symlink_metadata(&abs) {
+            Ok(meta) if crate::cmd::merge_helpers::executable_bit_changed(repo, e, &meta) => true,
             Ok(meta) if crate::cmd::shared::index_stat_matches(e, &meta) => false,
             Ok(meta) if meta.file_type().is_symlink() => {
                 crate::cmd::shared::read_link_git_bytes(&abs)
