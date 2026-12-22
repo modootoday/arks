@@ -254,7 +254,7 @@ file	crates/arks/src/cmd/merge_engine.rs	1050
 file	crates/arks/src/cmd/onboarding.rs	1100
 file	crates/arks/src/cmd/pick.rs	1100
 file	crates/arks/src/cmd/plumbing.rs	1050
-file	crates/arks/src/cmd/rebase.rs	2050
+file	crates/arks/src/cmd/rebase.rs	2000
 file	crates/arks/src/cmd/remote_local.rs	1100
 file	crates/arks/src/cmd/revwalk.rs	1600
 file	crates/arks/src/cmd/server/mod.rs	1150
