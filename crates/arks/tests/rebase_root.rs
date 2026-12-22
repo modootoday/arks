@@ -45,6 +45,7 @@ const AFTER: &[&[&str]] = &[
     &[
         "test ! -d .git/rebase-merge || echo mine > f3",
         "$P rebase --continue",
+        "$P rebase --abort",
         "cat f3; rm f3",
         "$P rebase --continue",
     ],
