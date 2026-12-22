@@ -22,12 +22,18 @@ fn is_tracked_by_other_case(work: &Path, path: &str, known: &HashSet<&str>) -> b
     !as_written && known.iter().any(|k| k.eq_ignore_ascii_case(path))
 }
 
-/// Is every directory on the way to `path` a directory? Behind a link, what
-/// `path` finds is not in its place: the link itself is, as a tracked path
-/// that goes or as one that stops the merge later.
-fn has_real_parents(work: &Path, path: &str) -> bool {
-    path.match_indices('/')
-        .all(|(end, _)| fs::symlink_metadata(work.join(&path[..end])).is_ok_and(|m| m.is_dir()))
+/// What stands in the place of `path`: a file or link that a directory on the
+/// way needs to replace, or the file at `path` itself. Nothing behind a link is
+/// in the way.
+fn in_the_place_of<'a>(work: &Path, path: &'a str) -> Option<&'a str> {
+    let ends = path.match_indices('/').map(|(end, _)| end);
+    for end in ends.chain([path.len()]) {
+        let meta = fs::symlink_metadata(work.join(&path[..end])).ok()?;
+        if !meta.is_dir() {
+            return Some(&path[..end]);
+        }
+    }
+    None
 }
 
 /// Refuse, before anything is changed, to write over files that are in no
@@ -53,11 +59,10 @@ pub(super) fn refuse_untracked(
             | WorkOp::Conflict { path, .. }
             | WorkOp::Write { path, .. } => path.as_str(),
         };
-        if known.contains(path)
-            || !has_real_parents(work, path)
-            || !fs::symlink_metadata(work.join(path)).is_ok_and(|m| !m.is_dir())
-            || is_tracked_by_other_case(work, path, &known)
-        {
+        let Some(path) = in_the_place_of(work, path) else {
+            continue;
+        };
+        if known.contains(path) || is_tracked_by_other_case(work, path, &known) {
             continue;
         }
         let rules = ignored.get_or_insert_with(|| crate::cmd::ignore::Ignore::new(work));

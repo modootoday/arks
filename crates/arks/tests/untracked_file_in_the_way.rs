@@ -252,6 +252,47 @@ fn a_link_that_becomes_a_directory() {
     }
 }
 
+/// An untracked file or link where a directory has to be is what git names.
+#[cfg(unix)]
+#[test]
+fn a_link_or_file_in_the_place_of_a_directory() {
+    for link in [false, true] {
+        for (args, code) in [
+            (&["merge", "-m", "m", "topic"][..], 2),
+            (&["cherry-pick", "topic"], 128),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let ok = |args: &[&str]| {
+                let (code, out) = run(ARKS, dir, args);
+                assert_eq!(code, Some(0), "{args:?}: {out}");
+            };
+            let commit = |name: &str| {
+                fs::write(dir.join(name), "text\n").unwrap();
+                ok(&["add", name]);
+                ok(&["commit", "-q", "-m", name]);
+            };
+            ok(&["init", "-q", "-b", "main", "."]);
+            commit("base");
+            ok(&["checkout", "-q", "-b", "topic"]);
+            fs::create_dir(dir.join("p")).unwrap();
+            commit("p/x");
+            ok(&["checkout", "-q", "main"]);
+            commit("main");
+            if link {
+                std::os::unix::fs::symlink("elsewhere", dir.join("p")).unwrap();
+            } else {
+                fs::write(dir.join("p"), "mine\n").unwrap();
+            }
+            let (got, said) = run(ARKS, dir, args);
+            assert_eq!(got, Some(code), "{args:?}: {said}");
+            assert!(said.contains("overwritten by merge:\n\tp\n"), "{said}");
+            assert!(!dir.join("p").symlink_metadata().unwrap().is_dir());
+            assert_eq!(run(ARKS, dir, &["status", "--porcelain"]).1, "?? p\n");
+        }
+    }
+}
+
 /// The other side brings the file by a rename, or both sides deleted it and
 /// theirs added it again (#1213).
 #[test]
@@ -285,10 +326,9 @@ fn a_renamed_and_a_restored_file() {
             ok(&["commit", "-q", "-m", "rename"]);
         }
         ok(&["checkout", "-q", "main"]);
+        commit("main", "main\n");
         if restored {
             delete("notes");
-        } else {
-            commit("main", "main\n");
         }
         fs::write(dir.join("notes"), "mine\n").unwrap();
         let (code, said) = run(ARKS, dir, &["merge", "-m", "m", "topic"]);
