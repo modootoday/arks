@@ -167,59 +167,7 @@ pub fn cmd_prune_packed(args: &[String]) -> CliResult<()> {
 }
 
 fn packed_oids(repo: &Repository) -> CliResult<HashSet<Oid>> {
-    let mut out = HashSet::new();
-    let pack_dir = repo.store().objects_dir().join("pack");
-    if !pack_dir.is_dir() {
-        return Ok(out);
-    }
-    for ent in fs::read_dir(&pack_dir)?.flatten() {
-        let name = ent.file_name();
-        let name = name.to_string_lossy();
-        if !name.ends_with(".idx") {
-            continue;
-        }
-        let bytes = fs::read(ent.path())?;
-        for oid in parse_pack_idx_oids(&bytes)? {
-            out.insert(oid);
-        }
-    }
-    Ok(out)
-}
-
-fn parse_pack_idx_oids(bytes: &[u8]) -> CliResult<Vec<Oid>> {
-    if bytes.len() < 8 + 256 * 4 {
-        return Ok(Vec::new());
-    }
-    if &bytes[0..4] != b"\xfftOc" {
-        return Ok(Vec::new());
-    }
-    let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if version != 2 {
-        return Ok(Vec::new());
-    }
-    let fanout_end = 8 + 256 * 4;
-    let n = u32::from_be_bytes([
-        bytes[fanout_end - 4],
-        bytes[fanout_end - 3],
-        bytes[fanout_end - 2],
-        bytes[fanout_end - 1],
-    ]) as usize;
-    let need = fanout_end + n * 20;
-    if bytes.len() < need {
-        return Ok(Vec::new());
-    }
-    let mut oids = Vec::with_capacity(n);
-    for i in 0..n {
-        let start = fanout_end + i * 20;
-        let hex: String = bytes[start..start + 20]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if let Ok(oid) = Oid::from_hex(&hex) {
-            oids.push(oid);
-        }
-    }
-    Ok(oids)
+    crate::cmd::plumbing_ext::Packs::open(repo)?.names(repo)
 }
 
 /// `arks mktag [--[no-]strict]` — validate a tag object on stdin and write it.
