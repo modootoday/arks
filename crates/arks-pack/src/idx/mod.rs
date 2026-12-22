@@ -119,3 +119,17 @@ pub(crate) fn read_u64(data: &[u8], at: usize) -> Result<u64, PackError> {
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
     ]))
 }
+
+/// Entries of the 8-byte offset table that takes up `bytes` in the index of a pack with
+/// `objects` objects.
+///
+/// The first object of a pack starts at offset 12, so the table has at most one entry for
+/// each of the others; git refuses a larger index as well (`load_idx`, packfile.c). This also
+/// tells the id lengths apart: a SHA-256 index read as SHA-1 leaves 12 bytes for each object
+/// and 24 more, which is a whole number of entries for every even number of objects.
+fn large_offset_count(bytes: usize, objects: usize) -> Result<usize, PackError> {
+    if !bytes.is_multiple_of(8) || bytes / 8 > objects.saturating_sub(1) {
+        return Err(PackError::CorruptIdx);
+    }
+    Ok(bytes / 8)
+}
