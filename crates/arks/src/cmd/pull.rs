@@ -271,19 +271,19 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
             );
             return Ok(());
         }
-        // Local changes are stashed around the rebase and merged back
-        // afterwards (#1001). When the rebase stops, the entry stays in the
-        // stash list.
-        let stashed =
-            rebase_autostash && worktree_dirty(&repo)? && crate::cmd::stash::autostash_push()?;
+        // Local changes are stashed around the rebase and restored afterwards
+        // (#1001), also when it was refused and nothing has moved. When it
+        // stopped later, the entry stays in the stash list.
+        let stashed = rebase_autostash && crate::cmd::stash::autostash_push()?;
         drop(repo);
         let res = crate::cmd::replay::rebase_onto(&onto.to_hex());
         if stashed {
-            match &res {
-                Ok(()) => crate::cmd::stash::autostash_pop()?,
-                Err(_) => eprintln!(
+            if res.is_ok() || open_repo()?.head_oid().ok() == head {
+                crate::cmd::stash::autostash_pop()?;
+            } else {
+                eprintln!(
                     "The rebase did not finish; your local changes are kept in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
-                ),
+                );
             }
         }
         return res;
@@ -605,14 +605,16 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
     if autostash {
         return Ok(());
     }
-    let head = crate::cmd::shared::head_blob_map(repo).unwrap_or_default();
+    let head = match repo.head_oid() {
+        Ok(h) => crate::cmd::switch_tree::commit_files(repo, &h)?,
+        Err(_) => Default::default(),
+    };
     let index = crate::util::read_index(repo)?;
     let work = crate::util::work_tree(repo)?;
-    let mut staged = index
-        .entries
-        .iter()
-        .filter(|e| e.stage() == 0)
-        .any(|e| head.get(&e.path) != Some(&e.oid));
+    let mut staged = index.entries.iter().filter(|e| e.stage() == 0).any(|e| {
+        head.get(&e.path)
+            .is_none_or(|f| f.oid != e.oid || f.mode != e.mode)
+    });
     staged |= head.len() != index.entries.iter().filter(|e| e.stage() == 0).count();
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let unstaged = index.entries.iter().filter(|e| e.stage() == 0).any(|e| {

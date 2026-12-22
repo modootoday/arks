@@ -47,8 +47,41 @@ pub(crate) fn rebase_onto(upstream_rev: &str) -> CliResult<()> {
         return Ok(());
     }
     let commits = replay_list(&repo, head, upstream)?;
+    // A path that upstream adds and HEAD does not track must be free, before
+    // anything moves: the checkout below would write over an untracked file.
+    let head_map = tree_map(&repo, &head)?;
+    // Ignored files give way, as in Git.
+    let work = work_tree(&repo)?;
+    let mut ignore = crate::cmd::ignore::Ignore::new(&work);
+    let mut in_place_of_directory: Vec<PathBuf> = Vec::new();
+    let mut added: Vec<PathDelta> = crate::cmd::switch_tree::commit_files(&repo, &upstream)?
+        .into_iter()
+        .filter(|(path, _)| !head_map.contains_key(path))
+        .filter(|(path, f)| !checkout_makes_room(&work, &head_map, path, f.mode))
+        .filter(|(path, _)| {
+            let parent = non_directory_parent(&work, path);
+            let ignored = is_ignored_file(&work, &mut ignore, parent.unwrap_or(path));
+            if let Some(parent) = parent.filter(|_| ignored) {
+                in_place_of_directory.push(work.join(parent));
+            }
+            !ignored
+        })
+        .map(|(path, f)| PathDelta {
+            path,
+            base: None,
+            tip: Some(f.oid),
+        })
+        .collect();
+    added.sort_by(|a, b| a.path.cmp(&b.path));
+    refuse_untracked_overwrites(&repo, &head_map, &added)?;
+    let make_room = || {
+        for file in &in_place_of_directory {
+            let _ = fs::remove_file(file);
+        }
+    };
     if commits.is_empty() {
         drop(repo);
+        make_room();
         reset_hard(&upstream)?;
         println!("Fast-forward");
         return Ok(());
@@ -61,6 +94,7 @@ pub(crate) fn rebase_onto(upstream_rev: &str) -> CliResult<()> {
         return Err(CliError::fatal("The pre-rebase hook refused to rebase."));
     }
     drop(repo);
+    make_room();
     reset_hard(&upstream)?;
     crate::cmd::hooks::run_post_checkout_best_effort(&open_repo()?, &head, &upstream);
     let mut rewritten: Vec<(Oid, Oid)> = Vec::new();
@@ -645,6 +679,63 @@ pub(crate) fn apply_deltas(
     out
 }
 
+/// The first parent of `rel` in the work tree that is not a directory.
+fn non_directory_parent<'a>(work: &Path, rel: &'a str) -> Option<&'a str> {
+    for (i, _) in rel.match_indices('/') {
+        match fs::symlink_metadata(work.join(&rel[..i])) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Some(&rel[..i]),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// What lies at `path`, which `head` does not track, is no untracked file: a
+/// directory for a submodule, or something that `head` tracks and that the
+/// checkout of a tree without it removes first.
+fn checkout_makes_room(work: &Path, head: &HashMap<String, Oid>, path: &str, mode: u32) -> bool {
+    if let Some(parent) = non_directory_parent(work, path) {
+        return head.contains_key(parent);
+    }
+    let Ok(meta) = fs::symlink_metadata(work.join(path)) else {
+        return false;
+    };
+    if mode == 0o160000 && meta.is_dir() {
+        return true;
+    }
+    // The same file under another case, on a file system that ignores case.
+    on_disk_path(work, path).is_some_and(|p| p != path && head.contains_key(&p))
+}
+
+/// A file or link at `rel` that the exclude rules name.
+fn is_ignored_file(work: &Path, ignore: &mut crate::cmd::ignore::Ignore, rel: &str) -> bool {
+    fs::symlink_metadata(work.join(rel)).is_ok_and(|m| !m.is_dir())
+        && ignore
+            .matching_with_parents(rel, false)
+            .is_some_and(|m| m.excluded)
+}
+
+/// `rel` as its directories list it; `None` when a part is not listed.
+fn on_disk_path(work: &Path, rel: &str) -> Option<String> {
+    let mut dir = work.to_path_buf();
+    let mut out: Vec<String> = Vec::new();
+    for part in rel.split('/') {
+        let names: Vec<String> = fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        let name = names.iter().find(|n| *n == part).or_else(|| {
+            let lower = part.to_lowercase();
+            names.iter().find(|n| n.to_lowercase() == lower)
+        })?;
+        dir.push(name);
+        out.push(name.clone());
+    }
+    Some(out.join("/"))
+}
+
 pub(crate) fn refuse_untracked_overwrites(
     repo: &Repository,
     head: &HashMap<String, Oid>,
@@ -659,6 +750,14 @@ pub(crate) fn refuse_untracked_overwrites(
     for delta in deltas {
         if delta.tip.is_none() || head.contains_key(&delta.path) || staged.contains(&delta.path) {
             continue;
+        }
+        if let Some(parent) = non_directory_parent(&work, &delta.path)
+            && !head.contains_key(parent)
+            && !staged.contains(parent)
+        {
+            return Err(CliError::Msg(format!(
+                "untracked path '{parent}' would be overwritten"
+            )));
         }
         let path = work.join(&delta.path);
         if fs::symlink_metadata(&path).is_ok() {
