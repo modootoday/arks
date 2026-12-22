@@ -19,14 +19,13 @@ use webhooks::{hmac_sha256_hex, is_ssrf_blocked_url_strict};
 use super::code::render_safe_markdown_with_mount;
 use super::store::{
     BranchRule, ForgeStore, InlineComment, PullRequestRecord, ReleaseAsset, ReleaseRecord,
-    WebhookDelivery, WebhookRecord, now_unix, parse_form_urlencoded,
+    now_unix, parse_form_urlencoded,
 };
 use super::{ActiveTab, RepoContext, format_timestamp, html_escape, render_page};
 use crate::http::{HttpRequest, HttpResponse};
 use arks_repo::Repository;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::net::ToSocketAddrs;
 
 fn sha256_hex(data: &[u8]) -> String {
     let d = Sha256::digest(data);

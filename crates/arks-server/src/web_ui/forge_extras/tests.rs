@@ -3,6 +3,7 @@ use super::webhooks::{
     deliver_webhook_ureq_with_resolver,
 };
 use super::*;
+use crate::web_ui::store::WebhookRecord;
 
 #[test]
 fn hmac_sha256_matches_rfc_4231_test_vector_2() {
