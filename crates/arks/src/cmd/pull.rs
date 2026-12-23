@@ -348,9 +348,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     let autostash = p
         .flag("autostash")
         .unwrap_or_else(|| cfg.get_bool("merge.autostash").unwrap_or(false));
-    if !ff_only {
-        crate::cmd::merge_unfinished::refuse_merge(&repo)?;
-    }
+    crate::cmd::merge_unfinished::refuse_merge(&repo)?;
     let (up_to_date, fast_forward) = how_heads_relate(&repo, head.as_ref(), &heads, no_ff)?;
     let squash = p.on("squash") && !up_to_date;
     let merge = || {
