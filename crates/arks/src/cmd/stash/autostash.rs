@@ -26,13 +26,13 @@ pub(crate) fn autostash_push() -> CliResult<bool> {
     Ok(true)
 }
 
-/// Take the newest entry out of the stash; its commit holds the edits.
-pub(crate) fn autostash_take() -> CliResult<Oid> {
+/// Take the newest entry out of the stash. `keep` notes its commit, which holds the edits,
+/// before the entry goes: one of the two names them at any time.
+pub(crate) fn autostash_take(keep: impl FnOnce(&Oid) -> CliResult<()>) -> CliResult<()> {
     let repo = open_repo()?;
     let sel = entry_index(&repo, &[])?;
-    let edits = entry(&repo, &sel)?;
-    stash_drop(&repo, &sel, true)?;
-    Ok(edits)
+    keep(&entry(&repo, &sel)?)?;
+    stash_drop(&repo, &sel, true)
 }
 
 /// Make edits that were taken out the newest entry again.
