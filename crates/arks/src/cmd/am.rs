@@ -534,6 +534,13 @@ fn full_message(msg: &MailMessage, o: &Opts) -> CliResult<String> {
     Ok(m)
 }
 
+/// A file that the user deleted comes back with the patch, as in git.
+fn deleted(work: &std::path::Path, path: &str) -> bool {
+    let at = |rel: &std::path::Path| fs::symlink_metadata(work.join(rel));
+    let mut above = std::path::Path::new(path).ancestors().skip(1);
+    at(path.as_ref()).is_err() && above.all(|dir| at(dir).map_or(true, |m| m.is_dir()))
+}
+
 /// Apply and commit one mailbox message on top of HEAD.
 fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
     let mut repo = open_repo()?;
@@ -580,6 +587,31 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             "{out}Patch failed at {n:04} {subject}\nWhen you have resolved this problem, run \"git am --continue\".\nIf you prefer to skip this patch, run \"git am --skip\" instead.\nTo restore the original branch and stop patching, run \"git am --abort\"."
         )
     };
+    // A file the patch touches must match the index: the patched result is
+    // written over the working-tree file, so a local edit there would be lost
+    // (#1000, #1473). Git stops the same way (git-am(1), git-apply(1) `--index`).
+    let unstaged =
+        crate::cmd::status_report::collect(&repo, crate::cmd::status_report::Untracked::No)?
+            .unstaged;
+    let work = work_tree(&repo)?;
+    let mut mismatched: Vec<&String> = files
+        .iter()
+        .flat_map(|fp| [fp.old_path.as_ref(), fp.new_path.as_ref()])
+        .flatten()
+        .filter(|p| unstaged.contains_key(*p) && !deleted(&work, p))
+        .collect();
+    mismatched.sort();
+    mismatched.dedup();
+    if !mismatched.is_empty() {
+        for p in &mismatched {
+            eprintln!("error: {p}: does not match index");
+        }
+        println!("{}", stop_hints(""));
+        return Err(CliError::Exit(
+            128,
+            "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
+        ));
+    }
     if files.is_empty() && !had_files {
         match o.empty.as_str() {
             "drop" => return Ok(()),
