@@ -1655,7 +1655,7 @@ fn skip(dir: &Path) -> CliResult<()> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     if let Some(h) = current_head(&repo, dir) {
-        changes::refuse_untracked(&repo, &work, &h, "could not discard worktree changes")?;
+        changes::refuse_or_make_room(&repo, &work, &h, "could not discard worktree changes")?;
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h)?;
     }
     let _ = fs::remove_file(repo.git_dir().join("MERGE_MSG"));
@@ -1672,7 +1672,7 @@ fn abort(dir: &Path) -> CliResult<()> {
     let orig = resolve_rev(&repo, fs::read_to_string(dir.join("orig-head"))?.trim())?;
     let work = work_tree(&repo)?;
     let back = format!("could not move back to {}", orig.to_hex());
-    changes::refuse_untracked(&repo, &work, &orig, &back)?;
+    changes::refuse_or_make_room(&repo, &work, &orig, &back)?;
     crate::cmd::working_tree::hard_reset_tree(&repo, &work, &orig)?;
     let head = repo.head_oid().ok();
     if head_name.starts_with("refs/") {
