@@ -859,13 +859,8 @@ fn commit_with_index_snapshot(
         }
     }
     crate::cmd::rerere::auto_rerere(&repo, None)?;
-    for f in [
-        "MERGE_HEAD",
-        "MERGE_MSG",
-        "MERGE_MODE",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-    ] {
+    crate::cmd::pick::leave(&repo, false);
+    for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
     if !o.quiet {
