@@ -13,7 +13,7 @@ use crate::cmd::diffcore::emit::quote_path;
 use crate::cmd::ignore::Ignore;
 use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -450,6 +450,22 @@ fn holds_no_file(entry: &Entry, work: &Path) -> bool {
         }
         Kind::Repository | Kind::Skipped => false,
     }
+}
+
+/// Take the repositories below `work` out of `paths`, with every path in one, tracked or not.
+pub(crate) fn leave_out_repositories(work: &Path, paths: &mut Vec<String>) {
+    let mut known: HashMap<String, bool> = HashMap::new();
+    paths.retain(|path| {
+        !path.match_indices('/').any(|(end, _)| {
+            let dir = &path[..end];
+            if let Some(&repository) = known.get(dir) {
+                return repository;
+            }
+            let repository = holds_repository(&work.join(dir));
+            known.insert(dir.to_string(), repository);
+            repository
+        })
+    });
 }
 
 /// Whether `dir` is the work tree of a repository of its own: its `.git` is one, or is a

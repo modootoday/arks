@@ -341,7 +341,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
 
     let repositories = {
         let warn = p.flag("warn-embedded-repo") != Some(false);
-        super::add_repository::entries(&repo, &work, &mut new_paths, warn)?
+        super::add_repository::entries(&repo, &work, &mut new_paths, warn, intent)?
     };
     let mut updates: HashMap<String, IndexEntry> = HashMap::new();
     let mut removals: HashSet<String> = HashSet::new();
