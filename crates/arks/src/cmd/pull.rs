@@ -146,28 +146,6 @@ fn read_merge_heads(repo: &arks_repo::Repository) -> Vec<MergeHead> {
         .collect()
 }
 
-/// fmt-merge-msg title for the merge heads (`Merge branch 'x' of <url>`).
-fn merge_title(heads: &[MergeHead]) -> String {
-    let parts: Vec<String> = heads
-        .iter()
-        .map(|h| {
-            // `branch 'main' of URL` / `tag 'v1' of URL` / `URL`.
-            let (what, src) = match h.desc.split_once(" of ") {
-                Some((w, s)) => (w.to_string(), s.to_string()),
-                None => (String::new(), h.desc.clone()),
-            };
-            if src == "." {
-                what
-            } else if what.is_empty() {
-                src
-            } else {
-                format!("{what} of {src}")
-            }
-        })
-        .collect();
-    format!("Merge {}", parts.join(", "))
-}
-
 pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     let p = parse("pull", args, PULL_OPTS, Mode::default())?;
     let operands = p.operands();
@@ -322,7 +300,6 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     }
 
     // Merge message: fmt-merge-msg title, optional shortlog, optional sign-off.
-    let mut msg = merge_title(&heads);
     let log_n = match p.opts().rev().find(|(key, _, _)| *key == "log") {
         Some((_, _, true)) => None,
         Some((_, value, false)) => Some(value.and_then(|v| v.parse().ok()).unwrap_or(20usize)),
@@ -332,9 +309,13 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
                 .or_else(|| arks_config::parse_bool(&v).and_then(|b| b.then_some(20)))
         }),
     };
-    if let (Some(n), Some(h)) = (log_n, head) {
-        msg.push_str(&shortlog_block(&repo, &heads, &h, n)?);
-    }
+    let lines: String = heads
+        .iter()
+        .map(|h| format!("{}\t\t{}\n", h.oid.to_hex(), h.desc))
+        .collect();
+    let log_n = log_n.filter(|n| *n > 0);
+    let msg = crate::cmd::plumbing_ext::fmt_merge_msg(&repo, &lines, None, None, log_n)?;
+    let mut msg = msg.trim_end().to_string();
     if p.on("signoff") {
         let who = crate::cmd::shared::committer_signature()?;
         msg.push_str(&format!("\n\nSigned-off-by: {} <{}>", who.name, who.email));
@@ -628,50 +609,6 @@ pub(crate) fn print_diffstat(repo: &arks_repo::Repository, from: &Oid, to: &Oid)
         std::io::Write::write_all(&mut out, format!("{m}\n").as_bytes())?;
     }
     Ok(())
-}
-
-/// `--log`: `* <what> of <url>:` then up to `n` merged subjects.
-fn shortlog_block(
-    repo: &arks_repo::Repository,
-    heads: &[MergeHead],
-    head: &Oid,
-    n: usize,
-) -> CliResult<String> {
-    let mut out = String::new();
-    let base = crate::cmd::shared::is_ancestor_set(repo, *head)?;
-    for h in heads {
-        let mut subjects = Vec::new();
-        let mut stack = vec![h.oid];
-        let mut seen = std::collections::HashSet::new();
-        let mut commits = Vec::new();
-        while let Some(c) = stack.pop() {
-            if base.contains(&c) || !seen.insert(c) {
-                continue;
-            }
-            let obj = repo.get_object(&c)?;
-            let commit = arks_object::Commit::decode(&obj.payload)?;
-            commits.push((commit.committer.timestamp, commit.message.clone()));
-            if !repo.is_shallow_commit(&c) {
-                stack.extend(commit.parents.iter().copied());
-            }
-        }
-        commits.sort_by_key(|c| std::cmp::Reverse(c.0));
-        for (_, m) in commits.iter().take(n) {
-            subjects.push(m.lines().next().unwrap_or("").to_string());
-        }
-        if subjects.is_empty() {
-            continue;
-        }
-        let label = h.desc.replace("branch ", "");
-        out.push_str(&format!("\n\n* {label}:"));
-        if commits.len() > n {
-            out.push_str("\n  ...");
-        }
-        for s in subjects {
-            out.push_str(&format!("\n  {s}"));
-        }
-    }
-    Ok(out)
 }
 
 fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> CliResult<()> {
