@@ -222,6 +222,196 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
     Ok(())
 }
 
+/// Put the sparsity back after a command that rebuilt the index or wrote files: an entry
+/// outside the patterns is marked again and, with `files`, its unchanged file goes. An entry
+/// whose file stays loses the mark, and an unmerged path stays as it is
+/// (git-sparse-checkout(1), "reapply").
+fn restore_sparsity(files: bool) -> CliResult<()> {
+    let Ok(repo) = open_repo() else {
+        return Ok(());
+    };
+    if !is_sparse(&repo) || !repo.index_path().is_file() {
+        return Ok(());
+    }
+    let Ok(work) = work_tree(&repo) else {
+        return Ok(());
+    };
+    let text = fs::read_to_string(repo.git_dir().join("info/sparse-checkout")).unwrap_or_default();
+    let cone = arks_config::ConfigSet::load(Some(repo.common_dir()))
+        .get_bool("core.sparseCheckoutCone")
+        .unwrap_or(true);
+    let dirs = cone_dirs_from_patterns(&text);
+    let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    let lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut index = read_index(&repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let mut leaving = Vec::new();
+    let mut changed = false;
+    for entry in &mut index.entries {
+        if entry.stage() != 0 || entry.mode == 0o160000 {
+            continue;
+        }
+        let included = if cone {
+            path_in_cone(&entry.path, &dirs)
+        } else {
+            matches_patterns(&entry.path, &lines)
+        };
+        if included {
+            continue;
+        }
+        let abs = work.join(&entry.path);
+        // The file of an entry is in the directories of its path.
+        let not_dir = |dir: &str| fs::symlink_metadata(work.join(dir)).is_ok_and(|m| !m.is_dir());
+        let mut parents = entry
+            .path
+            .match_indices('/')
+            .map(|(end, _)| &entry.path[..end]);
+        if parents.any(not_dir) {
+            continue;
+        }
+        let there = fs::symlink_metadata(&abs).is_ok();
+        let goes = there && files && holds_entry(&repo, &work, &eol_cfg, entry).unwrap_or(false);
+        if goes {
+            leaving.push(abs);
+        }
+        let mark = goes || !there;
+        if entry.is_skip_worktree() != mark {
+            set_skip_worktree(entry, mark);
+            changed = true;
+        }
+    }
+    if changed {
+        index.version = index.version.max(3);
+        write_index(&repo, &index)?;
+    }
+    for file in leaving {
+        let _ = fs::remove_file(&file);
+        if let Some(parent) = file.parent() {
+            let _ = remove_empty_parents(parent, &work);
+        }
+    }
+    Ok(())
+}
+
+/// Is the file in the work tree what `entry` records, by its content?
+fn holds_entry(
+    repo: &arks_repo::Repository,
+    work: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
+    entry: &IndexEntry,
+) -> CliResult<bool> {
+    let abs = work.join(&entry.path);
+    let meta = fs::symlink_metadata(&abs)?;
+    if meta.file_type().is_symlink() {
+        let target = crate::cmd::shared::read_link_git_bytes(&abs)?;
+        let blob = arks_object::RawObject::new(arks_object::ObjectKind::Blob, target);
+        return Ok(entry.mode == 0o120000 && blob.oid(repo.object_format())? == entry.oid);
+    }
+    if !meta.is_file()
+        || (cfg!(unix) && entry.mode == 0o120000)
+        || crate::cmd::merge_helpers::executable_bit_changed(repo, entry, &meta)
+    {
+        return Ok(false);
+    }
+    let raw = fs::read(&abs)?;
+    Ok(eol_cfg.worktree_blob_oid(repo, work, &entry.path, Some(&entry.oid), &raw)? == entry.oid)
+}
+
+/// What a command can move: HEAD, the entries of the index, and the newest stash.
+fn position() -> Option<impl PartialEq> {
+    let repo = open_repo().ok()?;
+    let entries: Vec<_> = read_index(&repo)
+        .ok()?
+        .entries
+        .iter()
+        .map(|e| (e.path.clone(), e.stage(), e.mode, e.oid))
+        .collect();
+    let stash = fs::read(repo.common_dir().join("refs/stash")).ok();
+    let head = fs::read(repo.git_dir().join("HEAD")).ok();
+    Some((head, repo.head_oid().ok(), stash, entries))
+}
+
+/// Run `verb` and put the sparsity of a sparse checkout back afterwards, also when it
+/// stopped (a conflict leaves the rest of the tree sparse as well). A command that moved
+/// nothing, as one that was refused, leaves the files alone.
+fn keeping_sparsity(verb: fn(&[String]) -> CliResult<()>, args: &[String]) -> CliResult<()> {
+    if !open_repo().is_ok_and(|repo| is_sparse(&repo)) {
+        return verb(args);
+    }
+    let before = position();
+    let result = verb(args);
+    if position() == before {
+        return result;
+    }
+    result.and(restore_sparsity(true))
+}
+
+/// `am` rewrites the whole tree here, so the sparsity is put back in full.
+/// Git 2.55 leaves a file that a patch changed outside the patterns in the
+/// work tree; here it goes back to skip-worktree like the rest.
+pub fn cmd_am(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_am, args)
+}
+
+pub fn cmd_reset(args: &[String]) -> CliResult<()> {
+    let options = || args.iter().take_while(|a| *a != "--");
+    let has = |names: &[&str]| options().any(|a| names.contains(&a.as_str()));
+    let result = crate::cmd::cmd_reset(args);
+    if has(&["--soft"]) {
+        return result;
+    }
+    // Without one of these the files in the work tree stay.
+    let files = has(&["--hard", "--keep", "--merge"]);
+    let restored = restore_sparsity(files && result.is_ok());
+    result.and(restored)
+}
+
+pub fn cmd_stash(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_stash, args)
+}
+
+pub fn cmd_cherry_pick(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_cherry_pick, args)
+}
+
+pub fn cmd_revert(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_revert, args)
+}
+
+pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_rebase, args)
+}
+
+pub fn cmd_merge(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_merge, args)
+}
+
+pub fn cmd_pull(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_pull, args)
+}
+
+/// `checkout <paths>` brings the files that were asked for; only a switch, or `-f`, keeps out
+/// what is outside.
+pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
+    let head = || {
+        let repo = open_repo().ok()?;
+        let name = fs::read(repo.git_dir().join("HEAD")).ok()?;
+        Some((name, repo.head_oid().ok()))
+    };
+    let before = head();
+    let result = crate::cmd::cmd_checkout(args);
+    let forced =
+        args.iter().any(|a| a == "-f" || a == "--force") && !args.iter().any(|a| a == "--");
+    if (forced && result.is_ok()) || head() != before {
+        return result.and(restore_sparsity(true));
+    }
+    result
+}
+
+pub fn cmd_switch(args: &[String]) -> CliResult<()> {
+    keeping_sparsity(crate::cmd::cmd_switch, args)
+}
+
 /// Non-cone patterns (gitignore syntax, last match wins, `!` negates).
 fn matches_patterns(path: &str, lines: &[String]) -> bool {
     let mut included = false;

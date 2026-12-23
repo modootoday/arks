@@ -654,7 +654,8 @@ fn worktree_clean_at(
         fs::symlink_metadata(work.join(p))
     };
     let Ok(meta) = meta else {
-        return Ok(false);
+        // Outside a sparse checkout no file is there: no local change to protect.
+        return Ok(e.is_skip_worktree());
     };
     let is_link = meta.file_type().is_symlink();
     if is_link && e.mode != 0o120000 {
