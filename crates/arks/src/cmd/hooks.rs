@@ -7,6 +7,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::work_tree;
 use arks_config::{ConfigScope, ConfigSet};
 use arks_repo::Repository;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -112,6 +113,18 @@ pub(crate) fn run_sync_hook_with_args(
     args: &[&str],
     stdin: Option<&[u8]>,
 ) -> CliResult<()> {
+    run_sync_hook_with_env(repo, no_verify, name, args, stdin, &[])
+}
+
+/// Run one named sync hook with positional arguments, optional stdin, and extra env vars unless `no_verify`.
+pub(crate) fn run_sync_hook_with_env(
+    repo: &Repository,
+    no_verify: bool,
+    name: &str,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    extra_envs: &[(&str, &OsStr)],
+) -> CliResult<()> {
     if no_verify {
         return Ok(());
     }
@@ -119,7 +132,7 @@ pub(crate) fn run_sync_hook_with_args(
         return Ok(());
     };
     let work = work_tree(repo).ok();
-    exec_hook_file(repo, work.as_deref(), &path, name, args, stdin)
+    exec_hook_file(repo, work.as_deref(), &path, name, args, stdin, extra_envs)
 }
 
 pub(crate) use arks_remote::win_shell::{apply_windows_shell_path, shell_command, shell_path_arg};
@@ -147,6 +160,7 @@ fn exec_hook_file(
     name: &str,
     args: &[&str],
     stdin: Option<&[u8]>,
+    extra_envs: &[(&str, &OsStr)],
 ) -> CliResult<()> {
     // Unix: execute hook path directly. Windows host advisory: prefer Git for
     // Windows `sh.exe` (with Git `usr/bin` and `bin` on `PATH`) rather than
@@ -163,6 +177,9 @@ fn exec_hook_file(
         None => {
             cmd.current_dir(repo.git_dir());
         }
+    }
+    for &(k, v) in extra_envs {
+        cmd.env(k, v);
     }
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
@@ -258,6 +275,7 @@ pub(crate) fn run_commit_msg_hook(
         "commit-msg",
         &[arg_str.as_str()],
         None,
+        &[],
     )?;
     if let Ok(updated) = fs::read_to_string(&msg_path) {
         *message = updated;

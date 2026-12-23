@@ -1,4 +1,5 @@
-//! The index of a dry run: a copy that takes what the command stages.
+//! An index of its own: for a dry run, a copy that takes what the command stages, and
+//! for a commit of some paths the one that its `pre-commit` hook sees.
 //!
 //! Cite: <https://git-scm.com/docs/git-commit> (`--dry-run`).
 
@@ -32,6 +33,10 @@ pub(super) fn refuse_locked(repo: &Repository) -> CliResult<()> {
 }
 
 impl DryRunIndex {
+    pub(super) fn path(&self) -> &Path {
+        &self.copy
+    }
+
     pub(super) fn new(repo: &Repository) -> CliResult<Self> {
         let index = repo.index_path();
         remove_left_behind(repo.git_dir());
