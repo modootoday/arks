@@ -317,7 +317,8 @@ fn a_staged_file_mode_does_not_bring_the_old_content() {
     }
 }
 
-/// A stash with staged changes and an index with other ones: refused, and the entry stays.
+/// A stash with staged changes and an index with other ones: refused. The entry stays, and
+/// what was staged is gone from the index.
 #[test]
 fn other_staged_changes_are_refused() {
     for change in ["changed", "new", "deleted"] {
@@ -361,6 +362,7 @@ fn other_staged_changes_are_refused() {
                 );
                 assert_eq!(fs::read_to_string(r.join("f")).unwrap(), BASE, "{ctx}");
                 assert_eq!(arks(r, &["show", ":f"]), BASE, "{ctx}");
+                assert_eq!(arks(r, &["diff", "--cached"]), "", "{ctx}");
                 assert_eq!(arks(r, &["stash", "list"]).lines().count(), 1, "{ctx}");
             }
         }
