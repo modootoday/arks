@@ -17,7 +17,7 @@ for n in 1 2 3; do echo $n > f$n; [ \"$SHARED\" != yes ] || echo $n >> z
 
 const STATE: &str =
     "find . -name .git -prune -o -type f -print | sort; git status --porcelain; git log --format='%s|%b'; git show --format=%s --name-status | grep .
-git reflog -8 --format=%gs | sed -E 's/checkout [0-9a-f]*$/checkout/; s/\\((edit|continue)\\)/(pick)/'; ls .git | grep rebase";
+git reflog -8 --format=%gs | sed 's/checkout [0-9a-f]*$/checkout/'; ls .git | grep rebase";
 
 /// Rewrites or keeps the first commit, in every way.
 const STARTS: &[&str] = &[
@@ -45,6 +45,7 @@ const AFTER: &[&[&str]] = &[
     &[
         "test ! -d .git/rebase-merge || echo mine > f3",
         "$P rebase --continue",
+        "$P rebase --abort",
         "cat f3; rm f3",
         "$P rebase --continue",
     ],
