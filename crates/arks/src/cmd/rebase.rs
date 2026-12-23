@@ -34,8 +34,8 @@ use arks_store::ObjectStore;
 use commit::{At, amend, commit_step, follow_rewritten, remove_commit_files, settle_run};
 use squash::{Run, end_run, melds};
 use state::{
-    begin_step, end_step, forget_stop, interrupted, is_listed, line_commit, read_lines, read_oid,
-    record_stopped, running_step, step_commits, write_state, write_todo,
+    begin_step, forget_stop, line_commit, read_lines, read_oid, record_stopped, write_state,
+    write_todo,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -733,30 +733,20 @@ fn worktree_state(repo: &Repository) -> CliResult<Option<String>> {
 }
 
 /// git's refusal to continue over staged changes that belong to no recorded
-/// stop. `back` is the step of a killed process that went back on the list;
-/// the changes may be its own.
-fn staged_leftovers(o: &Opts, back: Option<&str>) -> CliError {
+/// stop.
+fn staged_leftovers(o: &Opts) -> CliError {
     let short = |a: &str| match a.strip_prefix("--gpg-sign") {
         Some(key) => format!("'-S{}'", key.trim_start_matches('=')),
         None => format!("'{a}'"),
     };
     let sign: Vec<String> = o.sign_args.iter().map(|a| short(a)).collect();
     let sign = sign.join(" ");
-    let e = CliError::Exit(
+    CliError::Exit(
         1,
         format!(
             "error: you have staged changes in your working tree\nIf these changes are meant to be squashed into the previous commit, run:\n\n  git commit --amend {sign}\n\nIf they are meant to go into a new commit, run:\n\n  git commit {sign}\n\nIn both cases, once you're done, continue with:\n\n  git rebase --continue\n"
         ),
-    );
-    match back {
-        Some(line) => with_line(
-            e,
-            &format!(
-                "hint: The rebase was interrupted during this step; it is back on the todo list:\nhint: \nhint:     {line}"
-            ),
-        ),
-        None => e,
-    }
+    )
 }
 
 fn topo_oldest_first(repo: &Repository, set: Vec<Oid>) -> CliResult<Vec<Oid>> {
@@ -1152,17 +1142,14 @@ fn run(dir: &Path) -> CliResult<()> {
         if o.apply
             && let Err(Stop::Refused(e)) = outcome
         {
-            end_step(dir);
             return Err(stop_refused_patch(dir, &line, e));
         }
         if let Err(Stop::Refused(e)) = outcome {
             let mut left = read_lines(&dir.join("git-rebase-todo"));
             left.insert(0, line.clone());
             write_todo(dir, &left)?;
-            end_step(dir);
             return Err(rescheduled(e, &line));
         }
-        end_step(dir);
         match outcome {
             Ok(()) => {}
             Err(Stop::Pause) => return Ok(()),
@@ -1296,7 +1283,6 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         let from = repo.head_oid().ok();
         crate::cmd::switch_tree::two_way_switch(&repo, &work, from.as_ref(), oid)
             .map_err(refuse)?;
-        step_commits(dir, oid).map_err(refuse)?;
         set_head(&mut repo, oid, "rebase: fast-forward").map_err(refuse)?;
         if o.apply && !o.quiet {
             println!(
@@ -1413,15 +1399,11 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
     let Err(Stop::Refused(e)) = outcome else {
         return outcome;
     };
-    // The result is staged; as git, leave what a commit by hand needs.
     if o.apply {
         record_stopped(&git_dir, dir, oid, &c, kind);
         return Err(Stop::Fail(e));
     }
-    let edited = run.filter(|r| r.edit && !more && o.interactive);
-    let message = edited.as_ref().map_or(c.message.clone(), Run::template);
-    let _ = fs::write(git_dir.join("MERGE_MSG"), message);
-    if let Some(run) = edited {
+    if let Some(run) = run.filter(|r| r.edit && !more && o.interactive) {
         // git makes that commit with `git commit`: a failure is a stop and does
         // not put the step back.
         run.save_stopped(dir).map_err(Stop::Fail)?;
@@ -1431,12 +1413,6 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
             e,
             &format!("Could not apply {}", stopped_at(&repo, oid, &c)),
         )));
-    }
-    if !squashing {
-        let _ = fs::write(
-            git_dir.join("CHERRY_PICK_HEAD"),
-            format!("{}\n", oid.to_hex()),
-        );
     }
     Err(Stop::Refused(e))
 }
@@ -1557,7 +1533,6 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
 /// rest.
 fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
     let o = read_opts(dir);
-    let back = interrupted(dir)?;
     let mut repo = open_repo()?;
     let (unstaged, staged) = changes::local_changes(&repo)?;
     if unstaged {
@@ -1580,16 +1555,7 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
     }
     let stopped = read_oid(&dir.join("stopped-sha"));
     if staged || (o.apply && stopped.is_some()) {
-        commit_staged(
-            &mut repo,
-            dir,
-            &o,
-            head,
-            amended,
-            stopped,
-            back.as_deref(),
-            staged,
-        )?;
+        commit_staged(&mut repo, dir, &o, head, amended, stopped, staged)?;
     } else {
         settle_run(&mut repo, dir, &o, amended, true)?;
     }
@@ -1609,7 +1575,6 @@ fn commit_staged(
     head: Option<Oid>,
     amended: Option<Oid>,
     stopped: Option<Oid>,
-    back: Option<&str>,
     staged: bool,
 ) -> CliResult<()> {
     let index = read_index(repo)?;
@@ -1629,7 +1594,7 @@ fn commit_staged(
         // The stop of a squash: its commit takes the place of HEAD.
     }
     let Some(oid) = stopped else {
-        return Err(staged_leftovers(o, back));
+        return Err(staged_leftovers(o));
     };
     let c = read_commit(repo, &oid)?;
     if o.apply {
@@ -1669,13 +1634,6 @@ fn skip(dir: &Path) -> CliResult<()> {
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h)?;
     }
     remove_commit_files(&repo);
-    if let Some(step) = running_step(dir) {
-        // The step of a killed process is the one to skip.
-        let todo = read_lines(&dir.join("git-rebase-todo"));
-        if is_listed(&todo, &step) {
-            write_todo(dir, &todo[1..])?;
-        }
-    }
     let at = read_oid(&dir.join("amend"));
     settle_run(&mut repo, dir, &read_opts(dir), at, false)?;
     forget_stop(dir);
@@ -1708,7 +1666,7 @@ fn abort(dir: &Path) -> CliResult<()> {
     }
     let autostash = dir.join("autostash").exists();
     fs::remove_dir_all(dir)?;
-    for f in ["MERGE_MSG", "CHERRY_PICK_HEAD", "REBASE_HEAD"] {
+    for f in ["MERGE_MSG", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REBASE_HEAD"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
     drop(repo);
@@ -1727,14 +1685,11 @@ fn edit_todo(dir: &Path) -> CliResult<()> {
     }
     let path = dir.join("git-rebase-todo");
     let before = fs::read_to_string(&path).unwrap_or_default();
-    interrupted(dir)?;
     if let Some(ed) = sequence_editor()
         && let Err(e) = run_editor(&ed, &path)
     {
         write_state(dir, "git-rebase-todo", &before)?;
         return Err(e);
     }
-    // The list is what the user wants now, with or without that step.
-    end_step(dir);
     Ok(())
 }
