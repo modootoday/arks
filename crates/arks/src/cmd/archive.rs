@@ -138,10 +138,7 @@ fn archive_bytes(repo: &Repository, p: &crate::cmd::opt_parse::Parsed) -> CliRes
             .unwrap_or(0)
     });
     let mtime = match p.value("mtime") {
-        Some(m) => crate::cmd::shared::parse_git_date(&m)
-            .map(|(t, _)| t)
-            .or_else(|| parse_ymd(&m))
-            .ok_or_else(|| CliError::fatal(format!("invalid --mtime: {m}")))?,
+        Some(m) => crate::cmd::date_text::read(&m),
         None => commit_time,
     };
     let prefix = p.value("prefix").unwrap_or_default();
@@ -246,25 +243,6 @@ fn file_is_executable(path: &str) -> bool {
         let _ = path;
         false
     }
-}
-
-/// `YYYY-MM-DD` (midnight UTC) for `--mtime`.
-fn parse_ymd(s: &str) -> Option<i64> {
-    let mut it = s.trim().split('-');
-    let y: i64 = it.next()?.parse().ok()?;
-    let m: i64 = it.next()?.parse().ok()?;
-    let d: i64 = it.next()?.parse().ok()?;
-    if it.next().is_some() {
-        return None;
-    }
-    // Days from civil (proleptic Gregorian).
-    let y2 = if m <= 2 { y - 1 } else { y };
-    let era = y2.div_euclid(400);
-    let yoe = y2 - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some((era * 146097 + doe - 719468) * 86400)
 }
 
 /// Commit (oid, committer time) when `oid` peels through one, and its tree.
@@ -697,7 +675,6 @@ mod tests {
     #[test]
     fn crc_and_dates() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-        assert_eq!(parse_ymd("1970-01-02"), Some(86400));
         assert_eq!(dos_datetime(315532800), (0, (1 << 5) | 1));
     }
 

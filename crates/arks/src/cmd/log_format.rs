@@ -8,7 +8,7 @@
 //! `--topo-order` is given); [`child_first_order`] reorders a walk for
 //! `--topo-order` / `--date-order` (and `--graph`).
 
-use crate::cmd::date_spec::{self, DateStyle};
+use crate::cmd::date_spec::{self, DateStyle, civil, with_date};
 use crate::cmd::reflog_walk::ReflogLine;
 use crate::error::{CliError, CliResult};
 use arks_object::{Commit, ObjectKind, Signature};
@@ -637,53 +637,6 @@ fn person(sig: &Signature, k: char, date: &DateStyle) -> Option<String> {
     })
 }
 
-/// Minutes east of UTC from `+HHMM` / `-HHMM`.
-fn tz_minutes(tz: &str) -> i64 {
-    let sign = if tz.starts_with('-') { -1 } else { 1 };
-    let d = tz.trim_start_matches(['+', '-']);
-    if d.len() != 4 {
-        return 0;
-    }
-    let h: i64 = d[..2].parse().unwrap_or(0);
-    let m: i64 = d[2..].parse().unwrap_or(0);
-    sign * (h * 60 + m)
-}
-
-struct Civil {
-    y: i64,
-    mo: u32,
-    d: u32,
-    h: u32,
-    mi: u32,
-    s: u32,
-    wd: u32,
-}
-
-/// Unix seconds → civil time (Howard Hinnant's days-from-civil inverse).
-fn civil(ts: i64, tz: &str) -> Civil {
-    let t = ts + tz_minutes(tz) * 60;
-    let days = t.div_euclid(86_400);
-    let secs = t.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = yoe + era * 400 + if mo <= 2 { 1 } else { 0 };
-    Civil {
-        y,
-        mo,
-        d,
-        h: (secs / 3600) as u32,
-        mi: ((secs % 3600) / 60) as u32,
-        s: (secs % 60) as u32,
-        wd: ((days + 4).rem_euclid(7)) as u32,
-    }
-}
-
 const WD: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MO: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -691,6 +644,7 @@ const MO: [&str; 12] = [
 
 /// git `--date=default`: `Thu Nov 19 18:00:00 2026 +0000`.
 pub fn default_date(sig: &Signature) -> String {
+    let sig = &with_date(sig);
     let c = civil(sig.timestamp, &sig.timezone);
     format!(
         "{} {} {} {:02}:{:02}:{:02} {} {}",
@@ -706,6 +660,7 @@ pub fn default_date(sig: &Signature) -> String {
 }
 
 fn iso_strict(sig: &Signature) -> String {
+    let sig = &with_date(sig);
     let c = civil(sig.timestamp, &sig.timezone);
     let tz = &sig.timezone;
     let tz = if tz.len() == 5 {
@@ -720,6 +675,7 @@ fn iso_strict(sig: &Signature) -> String {
 }
 
 fn iso_like(sig: &Signature) -> String {
+    let sig = &with_date(sig);
     let c = civil(sig.timestamp, &sig.timezone);
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}",
@@ -729,6 +685,7 @@ fn iso_like(sig: &Signature) -> String {
 
 /// git `--date=rfc2822`: `Wed, 15 Nov 2023 05:13:20 +0000`.
 fn rfc2822(sig: &Signature) -> String {
+    let sig = &with_date(sig);
     let c = civil(sig.timestamp, &sig.timezone);
     format!(
         "{}, {} {} {} {:02}:{:02}:{:02} {}",
@@ -744,6 +701,7 @@ fn rfc2822(sig: &Signature) -> String {
 }
 
 fn short_date(sig: &Signature) -> String {
+    let sig = &with_date(sig);
     let c = civil(sig.timestamp, &sig.timezone);
     format!("{:04}-{:02}-{:02}", c.y, c.mo, c.d)
 }

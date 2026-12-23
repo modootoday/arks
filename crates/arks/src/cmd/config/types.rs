@@ -137,7 +137,13 @@ pub(super) fn typed_out(
         },
         Some("expiry-date") => {
             let s = v.unwrap_or("");
-            expiry_date(s).map(|t| t.to_string()).ok_or_else(|| {
+            // Git shows the largest number of 64 bits for `now` and `all`, and a time before
+            // 1970 without its sign.
+            let shown = |time: i64| match time {
+                i64::MAX => u64::MAX.to_string(),
+                _ => (time as u64).to_string(),
+            };
+            expiry_date(s).map(shown).ok_or_else(|| {
                 CliError::fatal(format!("'{s}' for '{key}' is not a valid timestamp"))
             })
         }
@@ -206,45 +212,15 @@ pub(super) fn typed_in(ty: Option<&str>, key: &str, v: &str) -> CliResult<String
     }
 }
 
-/// Approximate expiry date: `never`/`false` → 0, `now`/`all` → max, relative
-/// `<n>.<unit>.ago`, or an absolute git date. Cite: git-config `--expiry-date`.
+/// The time before which something expires: 0 for `never` and `false`, the largest number for
+/// `now` and `all`, else a date. Cite: `--type=expiry-date` in
+/// <https://git-scm.com/docs/git-config>.
 pub(crate) fn expiry_date(s: &str) -> Option<i64> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let t = s.trim().to_ascii_lowercase();
-    match t.as_str() {
-        "never" | "false" => return Some(0),
-        "now" | "all" => return Some(i64::MAX),
-        _ => {}
+    match s {
+        "never" | "false" => Some(0),
+        "now" | "all" => Some(i64::MAX),
+        _ => crate::cmd::date_text::read_known(s).map(|(time, _)| time),
     }
-    if let Some((secs, _)) = crate::cmd::shared::parse_git_date(&t) {
-        return Some(secs);
-    }
-    let words: Vec<&str> = t.split(['.', ' ', '_']).filter(|w| !w.is_empty()).collect();
-    if words.last() != Some(&"ago") || words.len() < 2 {
-        return None;
-    }
-    let mut total = 0i64;
-    let mut i = 0;
-    while i + 1 < words.len() {
-        let n: i64 = words[i].parse().ok()?;
-        let unit = words[i + 1].trim_end_matches('s');
-        let secs = match unit {
-            "second" | "sec" => 1,
-            "minute" | "min" => 60,
-            "hour" => 3600,
-            "day" => 86_400,
-            "week" => 7 * 86_400,
-            "month" => 30 * 86_400,
-            "year" => 365 * 86_400,
-            _ => return None,
-        };
-        total += n * secs;
-        i += 2;
-    }
-    Some(now - total)
 }
 
 /// ANSI escape for a git color spec (`git_config_color`); `None` when invalid.
