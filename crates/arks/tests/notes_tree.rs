@@ -137,3 +137,40 @@ fn entries_that_are_no_notes_stay_as_they_are() {
     }
     assert!(seen[1].last().unwrap().3.contains("\tdir/readme"));
 }
+
+#[test]
+fn a_lock_that_stays_is_refused_as_git_does() {
+    if !git_available() {
+        return;
+    }
+    let steps: &[&[&str]] = &[
+        &["notes", "add", "-m", "x", "HEAD"],
+        &["notes", "append", "-m", "x", "HEAD~1"],
+        &["notes", "copy", "HEAD~1", "HEAD"],
+        &["notes", "remove", "HEAD~1"],
+        &["notes", "merge", "side"],
+        &["notes", "prune"],
+        &["notes", "show", "HEAD~1"],
+    ];
+    let seen = ["git", ARKS].map(|program| {
+        let dir = repository(3);
+        let dir = dir.path();
+        git(dir, &["notes", "add", "-m", "a", "HEAD~1"]);
+        git(dir, &["notes", "--ref", "side", "add", "-m", "b", "HEAD~2"]);
+        let lock = dir.join(".git/refs/notes/commits.lock");
+        std::fs::write(&lock, "").unwrap();
+        let before = git(dir, &["rev-parse", "refs/notes/commits"]);
+        let seen = steps.iter().map(|args| {
+            let out = run(program, dir, args);
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            let refused = err.lines().find(|l| l.starts_with("fatal: "));
+            let refused = refused.map(|l| l.split("Unable to create").next().unwrap().to_string());
+            (*args, out.status.code(), refused)
+        });
+        let seen: Vec<_> = seen.collect();
+        assert_eq!(git(dir, &["rev-parse", "refs/notes/commits"]), before);
+        assert!(lock.exists());
+        seen
+    });
+    assert_eq!(seen[0], seen[1]);
+}

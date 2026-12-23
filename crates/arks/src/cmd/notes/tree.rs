@@ -115,6 +115,21 @@ fn write_level(repo: &mut Repository, level: Vec<(&str, TreeMode, Oid)>) -> CliR
     Ok(repo.store_mut().put(format, &raw)?)
 }
 
+/// What to say when the ref cannot be moved. A lock that stays is REF-016 of
+/// the concurrency catalog: waited for as long as git does, then refused.
+pub(super) fn not_moved(repo: &Repository, notes_ref: &str, e: RefsError) -> CliError {
+    if !matches!(e, RefsError::LockFailed(_)) {
+        return e.into();
+    }
+    let lock = repo.common_dir().join(format!("{notes_ref}.lock"));
+    CliError::fatal(format!(
+        "update_ref failed for ref '{notes_ref}': cannot lock ref '{notes_ref}': \
+         Unable to create '{}': File exists.\n\
+         hint: another process holds this lock, or left it behind (REF-016)",
+        lock.display()
+    ))
+}
+
 impl Notes {
     /// Commit the notes with `message` on top of the tip that was read.
     ///
@@ -170,7 +185,7 @@ impl Notes {
                 Err(RefsError::UpdateRejected { .. }) if round < ROUNDS => {
                     self = self.on_top_of(load(repo, notes_ref)?)?;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(not_moved(repo, notes_ref, e)),
             }
         }
     }

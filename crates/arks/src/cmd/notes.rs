@@ -19,7 +19,7 @@ use arks_store::ObjectStore;
 use std::collections::BTreeMap;
 
 mod tree;
-use tree::{load, read_tree, write_tree};
+use tree::{load, not_moved, read_tree, write_tree};
 
 const USAGE: &str = "usage: git notes [--ref <notes-ref>] [list [<object>]]
    or: git notes [--ref <notes-ref>] add [-f] [--allow-empty] [--[no-]separator|--separator=<paragraph-break>] [--[no-]stripspace] [-m <msg> | -F <file> | (-c | -C) <object>] [<object>]
@@ -219,7 +219,7 @@ fn stripspace(s: &str) -> String {
 
 fn add_like(notes_ref: &str, sub: &str, p: &Parsed) -> CliResult<()> {
     let mut repo = open_repo()?;
-    refuse_notes_contention(&repo, notes_ref)?;
+    refuse_unfinished_merge(&repo)?;
     let pos = p.args();
     if pos.len() > 1 {
         return Err(CliError::Exit(
@@ -396,7 +396,7 @@ fn run_editor(repo: &Repository, start: &str) -> CliResult<String> {
 
 fn copy(notes_ref: &str, p: &Parsed) -> CliResult<()> {
     let mut repo = open_repo()?;
-    refuse_notes_contention(&repo, notes_ref)?;
+    refuse_unfinished_merge(&repo)?;
     let force = p.on("force");
     let mut tree = load(&repo, notes_ref)?;
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -464,7 +464,7 @@ fn copy(notes_ref: &str, p: &Parsed) -> CliResult<()> {
 
 fn remove(notes_ref: &str, p: &Parsed) -> CliResult<()> {
     let mut repo = open_repo()?;
-    refuse_notes_contention(&repo, notes_ref)?;
+    refuse_unfinished_merge(&repo)?;
     let ignore_missing = p.on("ignore-missing");
     let mut targets = p.args();
     if p.on("stdin") {
@@ -705,15 +705,14 @@ fn merge_diverged(
         format,
         &RawObject::new(ObjectKind::Commit, commit.encode()?),
     )?;
-    repo.refs_mut().update(notes_ref, &coid, Some(&ours))?;
-    Ok(())
+    let moved = repo.refs_mut().update(notes_ref, &coid, Some(&ours));
+    moved.map_err(|e| not_moved(&repo, notes_ref, e))
 }
 
-/// REF-016 / MISC-017 (M20 Cx-3): notes ref lock + in-progress notes-merge state.
-/// Cite: https://git-scm.com/docs/git-notes + api-lockfile
-fn refuse_notes_contention(repo: &Repository, notes_ref: &str) -> CliResult<()> {
+/// MISC-017 (M20 Cx-3): in-progress notes-merge state.
+/// Cite: <https://git-scm.com/docs/git-notes>
+fn refuse_unfinished_merge(repo: &Repository) -> CliResult<()> {
     let git = repo.git_dir();
-    let common = repo.common_dir();
     if git.join("NOTES_MERGE_WORKTREE").exists()
         || git.join("NOTES_MERGE_PARTIAL").is_file()
         || git.join("NOTES_MERGE_REF").is_file()
@@ -721,13 +720,6 @@ fn refuse_notes_contention(repo: &Repository, notes_ref: &str) -> CliResult<()> 
         return Err(CliError::Msg(
             "notes refused: notes-merge state present (MISC-017 — concurrent notes merge; finish or abort; no dual-merge dialect)".into(),
         ));
-    }
-    let notes_lock = common.join(format!("{notes_ref}.lock"));
-    if notes_lock.is_file() {
-        return Err(CliError::Msg(format!(
-            "Unable to create '{}' (REF-016 — concurrent notes ref update fail-closed; lease ≠ skip)",
-            notes_lock.display()
-        )));
     }
     Ok(())
 }
