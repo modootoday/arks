@@ -4,6 +4,7 @@
 //! Cite: <https://git-scm.com/docs/git-cherry-pick#_sequencer_subcommands>
 
 use super::{Op, sequencer_dir};
+use crate::cmd::switch_tree::commit_files;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, quiet, read_index};
 use arks_repo::Repository;
@@ -93,4 +94,25 @@ fn head_is_ours(repo: &Repository) -> CliResult<()> {
         fs::write(sequencer_dir(repo).join("abort-safety"), head)?;
     }
     Ok(())
+}
+
+/// The rest of a list starts only from an index that is that of `HEAD`.
+pub(super) fn refuse_staged(repo: &Repository, op: Op) -> CliResult<()> {
+    let head = commit_files(repo, &repo.head_oid()?)?;
+    let index = read_index(repo)?;
+    let same = index.entries.len() == head.len()
+        && index.entries.iter().all(|e| {
+            let file = head.get(&e.path);
+            e.stage() == 0 && file.is_some_and(|f| (f.oid, f.mode) == (e.oid, e.mode))
+        });
+    if same {
+        return Ok(());
+    }
+    let name = op.name();
+    Err(CliError::Exit(
+        128,
+        format!(
+            "error: your local changes would be overwritten by {name}.\nhint: commit your changes or stash them to proceed.\nfatal: {name} failed"
+        ),
+    ))
 }

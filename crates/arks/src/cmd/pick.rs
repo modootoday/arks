@@ -771,7 +771,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     let originally_empty = parent_tree == c.tree;
     if tree == head_c.tree && !(o.keep_redundant || (originally_empty && o.allow_empty)) {
         fs::write(git_dir.join("MERGE_MSG"), &msg)?;
-        write_head_file(true)?;
+        write_head_file(op == Op::Pick)?;
         drop(repo);
         let repo = open_repo()?;
         crate::cmd::status_report::print_long_status(&repo)?;
@@ -980,7 +980,8 @@ fn resume(op: Op) -> CliResult<()> {
         return Err(failed(op, "no cherry-pick or revert in progress"));
     }
     let opts = read_opts(&seq);
-    let mut rest: &[(Op, Oid)] = &todo;
+    // The first of the list is the one that stopped: picked now, or left by the user.
+    let rest = todo.get(1..).unwrap_or_default().to_vec();
     if let Some(sop) = stopped {
         let index = read_index(&repo)?;
         if index.entries.iter().any(|e| e.stage() != 0) {
@@ -1006,17 +1007,14 @@ fn resume(op: Op) -> CliResult<()> {
         o.cleanup = Some("verbatim".into());
         o.edit = false;
         commit_result(&mut repo, sop, &picked, &c, tree, head, msg, &o)?;
-        if rest.first().map(|(_, x)| *x) == Some(picked) {
-            rest = &rest[1..];
-        }
+    } else {
+        left::refuse_staged(&repo, op)?;
     }
     if rest.is_empty() {
         let repo = open_repo()?;
         let _ = fs::remove_dir_all(sequencer_dir(&repo));
         return Ok(());
     }
-    let rest = rest.to_vec();
-    drop(repo);
     run_todo(&rest, &opts)
 }
 

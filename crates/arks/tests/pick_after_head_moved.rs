@@ -1,7 +1,8 @@
 //! `cherry-pick` and `revert` of several commits when `HEAD` moved after a stop.
 //!
 //! `--abort` goes back only from where the sequence left `HEAD`: another branch,
-//! or commits made by hand, stay. Git behaviour:
+//! or commits made by hand, stay. `--continue` takes up the list after the commit
+//! that stopped. Git behaviour:
 //! <https://git-scm.com/docs/git-cherry-pick#_sequencer_subcommands>.
 #![cfg(unix)]
 
@@ -116,7 +117,7 @@ fn run(
     assert_eq!(code, Some(1), "{op} {list} stops: {err}");
     let (code, _, err) = sh(dir, program, &format!("{moved}\necho mine >> e"));
     assert_eq!(code, Some(0), "{moved}: {err}");
-    let (code, _, err) = sh(dir, program, &format!("$P {op} {end}"));
+    let (code, _, err) = sh(dir, program, &format!("O={op}; $P {op} {end}"));
     let warned = err.contains("You seem to have moved HEAD");
     (code, warned, sh(dir, program, STATE).1)
 }
@@ -232,10 +233,6 @@ fn abort_after_a_second_stop_goes_back_as_git() {
     }
     for list in TWICE {
         for way in WAYS {
-            // On `other` the picks apply when the first of them is made again.
-            if list.0 == "cherry-pick" && way.contains("checkout") {
-                continue;
-            }
             let git = after_a_second_stop("git", *list, way, "--abort");
             let arks = after_a_second_stop(ARKS, *list, way, "--abort");
             assert_eq!(
@@ -247,15 +244,13 @@ fn abort_after_a_second_stop_goes_back_as_git() {
     }
 }
 
-/// `--continue` picks the stopped commit again after a commit by hand or a checkout:
-/// those ways are not compared.
 #[test]
 fn quit_after_a_second_stop_as_git() {
     if !stock_git() {
         return;
     }
     for list in TWICE {
-        for way in &WAYS[..2] {
+        for way in WAYS {
             let said = |program| after_a_second_stop(program, *list, way, "--quit");
             assert_eq!(said("git"), said(ARKS), "{list:?}; {way}");
         }
@@ -317,4 +312,71 @@ fn switch_refuses() {
             assert_eq!(said("git"), said(ARKS), "{pick}; switch {to}");
         }
     }
+}
+
+#[test]
+fn continue_as_git() {
+    compare("--continue");
+}
+
+/// `--continue` begins again from where `HEAD` is now.
+#[test]
+fn abort_after_the_next_stop_as_git() {
+    compare("--continue; $P $O --abort");
+}
+
+/// A commit that was refused over a file or an edit of the user, in a list:
+/// `end` goes on after it, whether the file is still there or not.
+fn after_a_refusal(end: &str) {
+    if !stock_git() {
+        return;
+    }
+    // The branch, its commits from first to last, and what stands in their way.
+    let lists = [
+        ("cherry-pick", "main", "adds~2 adds~1 adds", "n"),
+        ("cherry-pick", "main", "edits~2 edits~1 edits", "t"),
+        ("revert --no-edit", "dels", "dels~2 dels~1 dels", "f"),
+        ("revert --no-edit", "edits", "edits~2 edits~1 edits", "t"),
+    ];
+    let setup = "set -e; git init -q -b main .
+for i in 1 2 3; do echo t > t$i; echo f > f$i; done; echo e > a; echo e > e
+git add .; git commit -qm base
+git checkout -q -b adds; for i in 1 2 3; do echo n > n$i; git add n$i; git commit -qm add$i; done
+git checkout -q -b edits main; for i in 1 2 3; do echo E > t$i; git commit -qam edit$i; done
+git checkout -q -b dels main; for i in 1 2 3; do git rm -q f$i; git commit -qm del$i; done
+git branch same main; git branch other main";
+    let state = "git log --format=%s -12; git status --porcelain; head -n9 n? f? t? 2>&1
+ls .git | grep -E '^(CHERRY_PICK|REVERT)_HEAD|^MERGE_|^sequencer'; cat .git/sequencer/todo
+git rev-parse HEAD | cmp -s - .git/sequencer/abort-safety || echo not at HEAD";
+    for (command, branch, list, name) in lists {
+        for at in 1..=3 {
+            let file = format!("{name}{at}");
+            for clear in [":".to_string(), format!("rm {file}; git checkout -q -- .")] {
+                let said = |program: &str| {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let dir = tmp.path();
+                    let (code, _, err) = sh(dir, program, setup);
+                    assert_eq!(code, Some(0), "{err}");
+                    sh(
+                        dir,
+                        program,
+                        &format!("git checkout -q {branch}; echo mine > {file}"),
+                    );
+                    let (code, _, err) = sh(dir, program, &format!("$P {command} {list}"));
+                    assert_eq!(code, Some(128), "{err}");
+                    let op = command.split(' ').next().unwrap();
+                    let (code, ..) = sh(dir, program, &format!("{clear}; $P {op} {end}"));
+                    (code, sh(dir, program, state).1)
+                };
+                let (git, arks) = (said("git"), said(ARKS));
+                assert_eq!(git, arks, "{command} {list}, {file}; {clear}; {end}");
+            }
+        }
+    }
+}
+
+/// As in git the refused commit is left out; it is not tried a second time.
+#[test]
+fn continue_goes_on_after_a_refused_commit() {
+    after_a_refusal("--continue");
 }
