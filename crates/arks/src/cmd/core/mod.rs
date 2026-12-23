@@ -2,6 +2,8 @@
 
 mod add;
 mod add_pathspec;
+mod add_repository;
+mod add_shown;
 mod status;
 
 pub use add::cmd_add;
