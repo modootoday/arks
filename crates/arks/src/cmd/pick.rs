@@ -1015,6 +1015,9 @@ fn resume(op: Op) -> CliResult<()> {
         let format = repo.object_format();
         let tree =
             crate::write_tree::write_tree_from_index(repo.store_mut(), &index.entries, format)?;
+        if tree == crate::cmd::log_format::read_commit(&repo, &head)?.tree {
+            return Err(left::nothing_left(&repo, sop)?);
+        }
         let mut o = opts.clone();
         o.cleanup = Some("verbatim".into());
         o.edit = false;
