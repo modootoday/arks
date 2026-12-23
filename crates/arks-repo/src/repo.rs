@@ -279,10 +279,11 @@ impl Repository {
     /// tree root, where stock Git runs after its setup `chdir`.
     /// Cite: <https://git-scm.com/docs/git#Documentation/git.txt-GITINDEXFILE>.
     pub fn index_path(&self) -> PathBuf {
-        match std::env::var_os("GIT_INDEX_FILE") {
+        let index = match std::env::var_os("GIT_INDEX_FILE") {
             Some(v) if !v.is_empty() => self.alternate_index_path(Path::new(&v)),
             _ => self.git_dir.join("index"),
-        }
+        };
+        crate::index_stand_in::instead_of(&index).unwrap_or(index)
     }
 
     fn alternate_index_path(&self, named: &Path) -> PathBuf {

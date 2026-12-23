@@ -12,12 +12,14 @@ use crate::cmd::commit_paths::{partial_commit_blocker, stage_named_paths, unmerg
 use crate::cmd::core::{
     add_signoff, cmd_add, pathspec_rel, print_commit_summary, run_claimed_hooks,
 };
+use crate::cmd::dry_run_index::{self, DryRunIndex};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
 use crate::cmd::sign::{sign_commit, want_sign_commit};
 use crate::cmd::trailers::{self, Cleanup, IfExists, IfMissing, NewTrailer, Where};
 use crate::error::{CliError, CliResult};
 use crate::util::{expand_index_if_sparse, open_repo, read_index, read_index_raw, work_tree};
+use arks_index::SavedIndex;
 use arks_index::sort_entries;
 use arks_object::{Commit, ObjectKind, RawObject, Signature};
 use arks_oid::Oid;
@@ -575,13 +577,14 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     Ok((index.entries, stamp))
 }
 
-/// `--dry-run` and the status formats: show what would be committed (using
-/// a temporary copy of the index) and exit 1 when nothing would be.
+/// `--dry-run` and the status formats: show what would be committed and exit 1
+/// when nothing would be. What it stages goes into an index of its own.
 fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
     let repo = open_repo()?;
-    let index_path = repo.index_path();
-    let saved = fs::read(&index_path).ok();
-    let result = (|| -> CliResult<bool> {
+    let stages = o.all || o.patch || o.interactive || !o.pathspecs.is_empty();
+    dry_run_index::refuse_locked(&repo)?;
+    let _own_index = stages.then(|| DryRunIndex::new(&repo)).transpose()?;
+    let committable = (|| -> CliResult<bool> {
         let (entries, _) = prepare_index(o)?;
         let repo = open_repo()?;
         let mut index = read_index_raw(&repo)?;
@@ -596,7 +599,10 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
         {
             index.set_sparse_marker(false);
         }
-        crate::util::write_index(&repo, &index)?;
+        // Without an index file Git makes one here.
+        if stages || !repo.index_path().exists() {
+            crate::util::write_index(&repo, &index)?;
+        }
         let head = repo.head_oid().ok();
         let base = if o.amend {
             head.and_then(|h| {
@@ -639,11 +645,8 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
         }
         crate::cmd::core::cmd_status(&st)?;
         Ok(committable)
-    })();
-    if let Some(bytes) = saved {
-        fs::write(&index_path, bytes)?;
-    }
-    if result? {
+    })()?;
+    if committable {
         Ok(())
     } else {
         Err(CliError::silent(1))
@@ -741,8 +744,7 @@ fn scan_staged_commit_secrets(
 
 /// The index as it was before `commit -a` / `commit <paths>` staged anything.
 struct IndexBeforeStaging {
-    path: std::path::PathBuf,
-    bytes: Vec<u8>,
+    index: SavedIndex,
     head: Option<Oid>,
 }
 
@@ -756,7 +758,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     if res.is_err()
         && let Some(b) = before
         && open_repo().is_ok_and(|repo| repo.head_oid().ok() == b.head)
-        && let Err(e) = arks_index::write_index_locked(&b.path, &b.bytes)
+        && let Err(e) = b.index.put_back()
     {
         eprintln!("warning: the index was not put back: {e}");
     }
@@ -798,11 +800,9 @@ fn commit_with_index_snapshot(
     } else {
         if (o.all || !o.pathspecs.is_empty()) && !o.patch && !o.interactive {
             let repo = open_repo()?;
-            let path = repo.index_path();
-            if let Ok(bytes) = fs::read(&path) {
+            if let Some(index) = SavedIndex::take(&repo.index_path()) {
                 *before = Some(IndexBeforeStaging {
-                    path,
-                    bytes,
+                    index,
                     head: repo.head_oid().ok(),
                 });
             }

@@ -30,6 +30,7 @@ pub mod date_spec;
 pub mod diff_cmd;
 pub mod diff_render;
 pub mod diffcore;
+mod dry_run_index;
 pub mod fast_export;
 pub mod fetch;
 pub mod for_each_ref;
