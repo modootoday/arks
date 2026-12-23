@@ -11,6 +11,7 @@
 //! (behaviour, not code).
 
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
+use crate::cmd::merge_reset::{merge_reset_tree, reset_failed};
 use crate::cmd::opt_parse::{Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, committer_signature, resolve_rev};
 use crate::cmd::switch_tree::{commit_files, two_way_switch, worktree_clean};
@@ -956,7 +957,7 @@ fn abort(op: Op) -> CliResult<()> {
     };
     let head = repo.head_oid()?;
     let work = work_tree(&repo)?;
-    crate::cmd::working_tree::merge_reset_tree(&repo, &work, &target)?;
+    merge_reset_tree(&repo, &work, &target, &reset_failed(&target.to_hex()))?;
     if head != target {
         update_head(&repo, &head, &target, "cherry-pick: abort")?;
     }
@@ -971,7 +972,9 @@ fn skip(op: Op) -> CliResult<()> {
     }
     let head = repo.head_oid()?;
     let work = work_tree(&repo)?;
-    crate::cmd::working_tree::merge_reset_tree(&repo, &work, &head)?;
+    let (failed, verb) = (reset_failed(&head.to_hex()), op.name());
+    let fatal = format!("{failed}\nerror: failed to skip the commit\nfatal: {verb} failed");
+    merge_reset_tree(&repo, &work, &head, &fatal)?;
     for f in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG", "AUTO_MERGE"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }

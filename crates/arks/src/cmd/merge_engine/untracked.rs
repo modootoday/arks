@@ -25,7 +25,7 @@ fn is_tracked_by_other_case(work: &Path, path: &str, known: &HashSet<&str>) -> b
 /// What stands in the place of `path`: a file or link that a directory on the
 /// way needs to replace, or the file at `path` itself. Nothing behind a link is
 /// in the way.
-fn in_the_place_of<'a>(work: &Path, path: &'a str) -> Option<&'a str> {
+pub(crate) fn in_the_place_of<'a>(work: &Path, path: &'a str) -> Option<&'a str> {
     let ends = path.match_indices('/').map(|(end, _)| end);
     for end in ends.chain([path.len()]) {
         let meta = fs::symlink_metadata(work.join(&path[..end])).ok()?;
@@ -36,8 +36,55 @@ fn in_the_place_of<'a>(work: &Path, path: &'a str) -> Option<&'a str> {
     None
 }
 
-/// Refuse, before anything is changed, to write over files that are in no
-/// index entry. As in git, an ignored file is no obstacle.
+/// The files in the way of `paths` that are in no index entry, ignored or not.
+fn in_the_way<'a>(
+    repo: &Repository,
+    work: &Path,
+    paths: impl Iterator<Item = &'a str>,
+    wanted_ignored: bool,
+) -> CliResult<BTreeSet<&'a str>> {
+    let index = crate::util::read_index(repo)?;
+    let known: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
+    let mut rules = None;
+    let mut found = BTreeSet::new();
+    for path in paths {
+        let Some(path) = in_the_place_of(work, path) else {
+            continue;
+        };
+        if known.contains(path) || is_tracked_by_other_case(work, path, &known) {
+            continue;
+        }
+        let rules = rules.get_or_insert_with(|| crate::cmd::ignore::Ignore::new(work));
+        let ignored = rules
+            .matching_with_parents(path, false)
+            .is_some_and(|m| m.excluded);
+        if ignored == wanted_ignored {
+            found.insert(path);
+        }
+    }
+    Ok(found)
+}
+
+/// Those of `paths` where a file lies that is in no index entry. As in git, an
+/// ignored file is no obstacle.
+pub(crate) fn untracked_in_the_way<'a>(
+    repo: &Repository,
+    work: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> CliResult<BTreeSet<&'a str>> {
+    in_the_way(repo, work, paths, false)
+}
+
+/// The ignored files in the way of `paths`.
+pub(crate) fn ignored_in_the_way<'a>(
+    repo: &Repository,
+    work: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> CliResult<BTreeSet<&'a str>> {
+    in_the_way(repo, work, paths, true)
+}
+
+/// Refuse, before anything is changed, to write over such files.
 /// Cite: <https://git-scm.com/docs/git-merge#_pre_merge_checks>
 pub(super) fn refuse_untracked(
     repo: &Repository,
@@ -45,42 +92,29 @@ pub(super) fn refuse_untracked(
     ops: &[WorkOp],
     keep: bool,
 ) -> CliResult<()> {
-    let index = crate::util::read_index(repo)?;
-    let known: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
-    let mut ignored = None;
-    let mut in_the_way = BTreeSet::new();
-    for op in ops {
-        let path = match op {
-            WorkOp::Remove(_) => continue,
-            WorkOp::Write { ours, .. } if keep && *ours => continue,
-            WorkOp::Write { side, .. } if side.mode == 0o160000 => continue,
-            WorkOp::Merged { path, .. }
-            | WorkOp::ConflictText { path, .. }
-            | WorkOp::Conflict { path, .. }
-            | WorkOp::Write { path, .. } => path.as_str(),
-        };
-        let Some(path) = in_the_place_of(work, path) else {
-            continue;
-        };
-        if known.contains(path) || is_tracked_by_other_case(work, path, &known) {
-            continue;
-        }
-        let rules = ignored.get_or_insert_with(|| crate::cmd::ignore::Ignore::new(work));
-        if !rules
-            .matching_with_parents(path, false)
-            .is_some_and(|m| m.excluded)
-        {
-            in_the_way.insert(path);
-        }
-    }
+    let written = ops.iter().filter_map(|op| match op {
+        WorkOp::Remove(_) => None,
+        WorkOp::Write { ours, .. } if keep && *ours => None,
+        WorkOp::Write { side, .. } if side.mode == 0o160000 => None,
+        WorkOp::Merged { path, .. }
+        | WorkOp::ConflictText { path, .. }
+        | WorkOp::Conflict { path, .. }
+        | WorkOp::Write { path, .. } => Some(path.as_str()),
+    });
+    let in_the_way = untracked_in_the_way(repo, work, written)?;
     if in_the_way.is_empty() {
         return Ok(());
     }
-    let list: String = in_the_way.iter().map(|p| format!("\t{p}\n")).collect();
     Err(CliError::Exit(
         1,
-        format!(
-            "error: The following untracked working tree files would be overwritten by merge:\n{list}Please move or remove them before you merge.\nAborting"
-        ),
+        would_be_overwritten(&in_the_way, "merge"),
     ))
+}
+
+/// git's text for `merge` and `reset`.
+pub(crate) fn would_be_overwritten(paths: &BTreeSet<&str>, by: &str) -> String {
+    let list: String = paths.iter().map(|p| format!("\t{p}\n")).collect();
+    format!(
+        "error: The following untracked working tree files would be overwritten by {by}:\n{list}Please move or remove them before you {by}.\nAborting"
+    )
 }
