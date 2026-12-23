@@ -412,7 +412,7 @@ impl<'a> Rewrite<'a> {
         rev.reverse = true;
         rev.rewrite = true;
         rev.simplify_merges = !paths.is_empty();
-        rev.specs = paths.clone();
+        rev.specs.extend(paths.clone());
         let tips = revwalk::resolve_tips(self.repo, &rev, Some("HEAD"))?;
         let list = revwalk::walk(self.repo, &rev, &tips)?;
         self.load_state()?;
