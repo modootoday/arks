@@ -457,6 +457,8 @@ fn foreach_in(
             }
             let status = c
                 .current_dir(&abs)
+                // The index of the superproject is not the one of the submodule.
+                .env_remove("GIT_INDEX_FILE")
                 .env("name", &m.name)
                 .env("sm_path", &e.path)
                 .env("path", &e.path)
