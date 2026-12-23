@@ -10,6 +10,8 @@
 //! Partial: upstream ahead/behind lines and in-progress operation notes
 //! (merge, rebase, cherry-pick) are not printed.
 
+mod picks;
+
 use crate::cmd::shared::{
     collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, file_mode,
     index_contains_path,
@@ -56,6 +58,8 @@ pub enum Whence {
     CherryPick(String),
     /// `REVERT_HEAD` (abbreviated commit).
     Revert(String),
+    /// Picks or reverts that wait with none stopped: what, and its command.
+    List(&'static str, &'static str),
 }
 
 impl StatusData {
@@ -214,6 +218,8 @@ pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
         Whence::CherryPick(a)
     } else if let Some(a) = abbrev_of("REVERT_HEAD") {
         Whence::Revert(a)
+    } else if let Some((what, command)) = crate::cmd::pick::waiting(repo) {
+        Whence::List(what, command)
     } else {
         Whence::Commit
     };
@@ -504,28 +510,15 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
             }
             writeln!(out)?;
         }
-        Whence::CherryPick(c) | Whence::Revert(c) => {
-            let (doing, cmd) = if matches!(d.whence, Whence::CherryPick(_)) {
-                ("cherry-picking", "cherry-pick")
-            } else {
-                ("reverting", "revert")
-            };
-            writeln!(out, "You are currently {doing} commit {c}.")?;
-            if fixed {
-                writeln!(out, "  (all conflicts fixed: run \"git {cmd} --continue\")")?;
-            } else {
-                writeln!(out, "  (fix conflicts and run \"git {cmd} --continue\")")?;
-            }
-            writeln!(out, "  (use \"git {cmd} --skip\" to skip this patch)")?;
-            writeln!(
-                out,
-                "  (use \"git {cmd} --abort\" to cancel the {cmd} operation)"
-            )?;
-            writeln!(out)?;
-        }
+        Whence::CherryPick(c) => picks::one(out, "cherry-picking", "cherry-pick", c, fixed)?,
+        Whence::Revert(c) => picks::one(out, "reverting", "revert", c, fixed)?,
+        Whence::List(what, command) => picks::list(out, what, command)?,
     }
     // git shows the unstage hints only outside a merge / cherry-pick.
-    let plain = matches!(d.whence, Whence::Commit | Whence::Revert(_));
+    let plain = matches!(
+        d.whence,
+        Whence::Commit | Whence::Revert(_) | Whence::List(..)
+    );
     let use_color = crate::cmd::ergonomics::should_use_color(None);
     let (green, red, reset) = if use_color {
         ("\x1b[32m", "\x1b[31m", "\x1b[m")
