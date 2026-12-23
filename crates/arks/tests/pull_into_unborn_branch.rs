@@ -1,0 +1,107 @@
+//! `pull` in a repository without a commit.
+//!
+//! Git behaviour: git-pull(1) <https://git-scm.com/docs/git-pull>.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn arks(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_arks"))
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", dir.join("none"))
+        .env("GIT_AUTHOR_NAME", "n")
+        .env("GIT_AUTHOR_EMAIL", "n@example.invalid")
+        .env("GIT_COMMITTER_NAME", "n")
+        .env("GIT_COMMITTER_EMAIL", "n@example.invalid")
+        .env("ARKS_PERSONALITY", "git")
+        .output()
+        .expect("run arks")
+}
+
+fn say(dir: &Path, args: &[&str]) -> String {
+    let out = arks(dir, args);
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// `s` has two commits and the branch `old`, `r` has none.
+fn two_repositories() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = tmp.path().join("s");
+    say(tmp.path(), &["init", "-q", "-b", "main", "s"]);
+    say(tmp.path(), &["init", "-q", "-b", "main", "r"]);
+    for text in ["1", "2"] {
+        std::fs::write(s.join("f"), text).unwrap();
+        say(&s, &["add", "f"]);
+        say(&s, &["commit", "-qm", text]);
+        if text == "1" {
+            say(&s, &["branch", "old"]);
+        }
+    }
+    tmp
+}
+
+#[test]
+fn the_branch_starts_at_what_was_pulled() {
+    for options in [
+        &[][..],
+        &["--rebase"],
+        &["--no-ff"],
+        &["--squash"],
+        &["--autostash"],
+    ] {
+        let tmp = two_repositories();
+        let r = tmp.path().join("r");
+        std::fs::write(r.join("mine"), "mine").unwrap();
+        let args = [&["pull", "-q"], options, &["../s", "main"]].concat();
+        say(&r, &args);
+        let tip = say(&tmp.path().join("s"), &["rev-parse", "main"]);
+        assert_eq!(say(&r, &["rev-parse", "main"]), tip, "{options:?}");
+        assert_eq!(std::fs::read_to_string(r.join("f")).unwrap(), "2");
+        assert_eq!(say(&r, &["status", "--porcelain"]), "?? mine");
+        for log in ["HEAD", "refs/heads/main"] {
+            let log = std::fs::read_to_string(r.join(".git/logs").join(log)).unwrap();
+            assert!(log.ends_with("\tinitial pull\n"), "{log}");
+        }
+    }
+}
+
+#[test]
+fn files_of_the_user_stay() {
+    let tmp = two_repositories();
+    let r = tmp.path().join("r");
+    std::fs::write(r.join("f"), "mine").unwrap();
+    let out = arks(&r, &["pull", "-q", "../s", "main"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("move or remove them before you merge."),
+        "{text}"
+    );
+    say(&r, &["add", "f"]);
+    assert_eq!(
+        arks(&r, &["pull", "-q", "../s", "main"]).status.code(),
+        Some(1)
+    );
+    let out = arks(&r, &["pull", "-q", "--rebase", "../s", "main"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(128), "{text}");
+    assert!(text.contains("Updating an unborn branch"), "{text}");
+    assert_eq!(std::fs::read_to_string(r.join("f")).unwrap(), "mine");
+}
+
+#[test]
+fn several_branches_have_no_common_start() {
+    let tmp = two_repositories();
+    let r = tmp.path().join("r");
+    let out = arks(&r, &["pull", "-q", "../s", "old", "main"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(128), "{text}");
+    assert!(
+        text.contains("Cannot merge multiple branches into empty head."),
+        "{text}"
+    );
+}

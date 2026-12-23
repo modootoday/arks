@@ -219,6 +219,11 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         .unwrap_or_else(|| cfg.get_bool("rebase.autostash").unwrap_or(false));
     if rebase {
         // git-pull --rebase refuses a dirty tree before fetching.
+        if repo.head_oid().is_err() && !crate::util::read_index(&repo)?.entries.is_empty() {
+            return Err(CliError::fatal(
+                "Updating an unborn branch with changes added to the index.",
+            ));
+        }
         refuse_dirty_for_rebase(&repo, rebase_autostash)?;
     }
 
@@ -241,21 +246,17 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         return Err(no_merge_candidates(&operands, &repo));
     }
     if p.on("verify-signatures") {
-        for h in &heads {
-            let obj = repo.get_object(&h.oid)?;
-            let has_sig = String::from_utf8_lossy(&obj.payload)
-                .lines()
-                .take_while(|l| !l.is_empty())
-                .any(|l| l.starts_with("gpgsig"));
-            if !has_sig {
-                return Err(CliError::fatal(format!(
-                    "Commit {} does not have a GPG signature.",
-                    crate::cmd::shared::abbrev_hex(&repo, &h.oid, 7)
-                )));
-            }
-        }
+        refuse_unsigned(&repo, &heads)?;
     }
     let head = repo.head_oid().ok();
+    if head.is_none() {
+        return match heads.as_slice() {
+            [one] => start_branch(&repo, &one.oid),
+            _ => Err(CliError::fatal(
+                "Cannot merge multiple branches into empty head.",
+            )),
+        };
+    }
 
     if rebase {
         if heads.len() > 1 {
@@ -368,6 +369,24 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     res
 }
 
+/// `--verify-signatures`: every commit to merge has a signature.
+fn refuse_unsigned(repo: &arks_repo::Repository, heads: &[MergeHead]) -> CliResult<()> {
+    for h in heads {
+        let obj = repo.get_object(&h.oid)?;
+        let has_sig = String::from_utf8_lossy(&obj.payload)
+            .lines()
+            .take_while(|l| !l.is_empty())
+            .any(|l| l.starts_with("gpgsig"));
+        if !has_sig {
+            return Err(CliError::fatal(format!(
+                "Commit {} does not have a GPG signature.",
+                crate::cmd::shared::abbrev_hex(repo, &h.oid, 7)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// True when the index or a tracked work-tree file differs from `HEAD`.
 fn worktree_dirty(repo: &arks_repo::Repository) -> CliResult<bool> {
     Ok(refuse_dirty_for_rebase(repo, false).is_err())
@@ -436,6 +455,31 @@ fn merge_heads(
     crate::cmd::merge::cmd_merge(&merge_args)
 }
 
+/// The refusal of a switch in the words of a merge; the lines with files stay as they are.
+fn of_a_merge(e: CliError) -> CliError {
+    let text = e.to_string();
+    let lines = text.lines().map(|line| match line.strip_prefix('\t') {
+        Some(_) => line.to_string(),
+        None => line
+            .replace("by checkout", "by merge")
+            .replace("switch branches", "merge"),
+    });
+    CliError::Msg(lines.collect::<Vec<_>>().join("\n"))
+}
+
+/// The first commits of a branch without any: it starts at `theirs`, whatever the
+/// options say about a merge or a rebase. Staged files that `theirs` lacks stay.
+fn start_branch(repo: &arks_repo::Repository, theirs: &Oid) -> CliResult<()> {
+    let work = crate::util::work_tree(repo)?;
+    crate::cmd::switch_tree::two_way_switch(repo, &work, None, theirs).map_err(of_a_merge)?;
+    let mut repo_mut = open_repo()?;
+    let RefTarget::Symbolic(branch) = repo.head_target()? else {
+        return Ok(());
+    };
+    repo_mut.refs_mut().update(&branch, theirs, None)?;
+    crate::reflog::append_head_and_branch(repo, &branch, None, theirs, "initial pull")
+}
+
 /// Fast-forward the current branch (index and work tree carried like a
 /// two-way checkout), then git-merge's `Updating` / `Fast-forward` report.
 fn fast_forward(
@@ -448,8 +492,7 @@ fn fast_forward(
 ) -> CliResult<()> {
     let mut repo_mut = open_repo()?;
     let work = crate::util::work_tree(repo)?;
-    crate::cmd::switch_tree::two_way_switch(repo, &work, Some(head), theirs)
-        .map_err(|e| CliError::Msg(e.to_string().replace("checkout", "merge")))?;
+    crate::cmd::switch_tree::two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
     match repo.head_target()? {
         RefTarget::Symbolic(branch) => {
             repo_mut.refs_mut().update(&branch, theirs, Some(head))?;
@@ -488,8 +531,7 @@ fn squash_fast_forward(
     stat: bool,
 ) -> CliResult<()> {
     let work = crate::util::work_tree(repo)?;
-    crate::cmd::switch_tree::two_way_switch(repo, &work, Some(head), theirs)
-        .map_err(|e| CliError::Msg(e.to_string().replace("checkout", "merge")))?;
+    crate::cmd::switch_tree::two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
     let mut msg = String::from("Squashed commit of the following:\n");
     let mut cur = Some(*theirs);
     while let Some(c) = cur.filter(|c| c != head) {
