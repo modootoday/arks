@@ -9,6 +9,7 @@ use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -16,7 +17,8 @@ use std::path::Path;
 pub(super) struct Repositories {
     /// The entries that record them.
     pub(super) entries: Vec<IndexEntry>,
-    /// The first one that has no commit, with the `/`.
+    /// The first one that has no commit: with a `/` when it is new, without when the index
+    /// has an entry for it from `-N`.
     pub(super) without_commit: Option<String>,
 }
 
@@ -27,6 +29,44 @@ impl Repositories {
             .iter()
             .map(|e| format!("{}/", e.path))
             .collect()
+    }
+
+    /// Stage the commit that the repository of the entry `e` has checked out. After `-N` that
+    /// is the first one, so there has to be a commit.
+    pub(super) fn take_commit(
+        &mut self,
+        work: &Path,
+        e: &IndexEntry,
+        updates: &mut HashMap<String, IndexEntry>,
+    ) {
+        let intended = e
+            .flags_extended
+            .is_some_and(|f| f & super::add::INTENT_TO_ADD != 0);
+        let dir = work.join(&e.path);
+        let commit = crate::cmd::submodule_state::open_submodule_repo(&dir)
+            .and_then(|repository| repository.head_oid().ok());
+        match commit {
+            Some(commit) if intended || commit != e.oid => {
+                let mut entry = e.clone();
+                entry.oid = commit;
+                if intended {
+                    entry.flags &= !arks_index::CE_EXTENDED;
+                    entry.flags_extended = None;
+                }
+                updates.insert(entry.path.clone(), entry);
+            }
+            // Tracked paths come before new ones, and the first one counts.
+            None if intended
+                && !self
+                    .without_commit
+                    .as_ref()
+                    .is_some_and(|p| !p.ends_with('/'))
+                && crate::cmd::clean::holds_repository(&dir) =>
+            {
+                self.without_commit = Some(e.path.clone());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -80,9 +120,16 @@ pub(super) fn refuse(without_commit: Option<&str>, stops: bool) -> CliResult<()>
     let Some(path) = without_commit else {
         return Ok(());
     };
-    let why = format!("error: '{path}' does not have a commit checked out");
+    let why = format!(
+        "error: '{path}' does not have a commit checked out\nerror: unable to index file '{path}'"
+    );
+    let doing = if path.ends_with('/') {
+        "adding"
+    } else {
+        "updating"
+    };
     Err(match stops {
-        true => CliError::Exit(128, format!("{why}\nfatal: adding files failed")),
+        true => CliError::Exit(128, format!("{why}\nfatal: {doing} files failed")),
         false => CliError::Exit(1, why),
     })
 }
