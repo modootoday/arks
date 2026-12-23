@@ -801,8 +801,8 @@ fn commit_with_index_snapshot(
         author.email = e;
     }
     if let Some(d) = &o.date {
-        let (ts, tz) = crate::cmd::shared::parse_git_date(d)
-            .ok_or_else(|| fatal(format!("invalid date format: {d}")))?;
+        let (ts, tz) = crate::cmd::date_text::author_date(d)
+            .map_err(|text| fatal(format!("invalid date format: {text}")))?;
         author.timestamp = ts;
         author.timezone = tz;
     }

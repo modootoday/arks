@@ -97,32 +97,44 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-/// The offset (`+0900`) and the name (`KST`) of the local time zone at `ts`.
+/// The offset in seconds and the name (`KST`) of the local time zone at `ts`.
 #[cfg(unix)]
-fn local_zone(ts: i64) -> (String, String) {
+fn local_time(ts: i64) -> (i64, String) {
     let time = ts as libc::time_t;
     // SAFETY: `tm` may be all zeros, both pointers are valid for the call, and the zone
     // name is a C string that the library keeps.
     let (offset, name) = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&time, &mut tm).is_null() || tm.tm_zone.is_null() {
-            return utc();
+            return (0, "UTC".to_string());
         }
         let name = std::ffi::CStr::from_ptr(tm.tm_zone);
-        (tm.tm_gmtoff / 60, name.to_string_lossy().into_owned())
+        (tm.tm_gmtoff, name.to_string_lossy().into_owned())
     };
-    let sign = if offset < 0 { '-' } else { '+' };
-    let offset = offset.abs();
-    (format!("{sign}{:02}{:02}", offset / 60, offset % 60), name)
+    (offset, name)
 }
 
 #[cfg(not(unix))]
-fn local_zone(_ts: i64) -> (String, String) {
-    utc()
+fn local_time(_ts: i64) -> (i64, String) {
+    (0, "UTC".to_string())
 }
 
-fn utc() -> (String, String) {
-    ("+0000".to_string(), "UTC".to_string())
+/// Seconds that the local time zone is ahead of UTC at `ts`.
+pub(crate) fn local_offset(ts: i64) -> i64 {
+    local_time(ts).0
+}
+
+/// The offset (`+0900`) and the name (`KST`) of the local time zone at `ts`.
+fn local_zone(ts: i64) -> (String, String) {
+    let (offset, name) = local_time(ts);
+    (zone_text(offset), name)
+}
+
+/// `offset` seconds ahead of UTC as `+HHMM`.
+pub(crate) fn zone_text(offset: i64) -> String {
+    let sign = if offset < 0 { '-' } else { '+' };
+    let minutes = offset.abs() / 60;
+    format!("{sign}{:02}{:02}", minutes / 60, minutes % 60)
 }
 
 fn plural(n: i64, one: &str) -> String {

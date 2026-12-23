@@ -119,32 +119,6 @@ struct RevOpts {
     since: Option<i64>,
 }
 
-fn parse_since(v: &str) -> Option<i64> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    if let Some(ts) = v.strip_prefix('@') {
-        return ts.parse().ok();
-    }
-    let words: Vec<&str> = v.split(['.', ' ']).filter(|w| !w.is_empty()).collect();
-    if let [n, unit, "ago"] = words.as_slice() {
-        let n: i64 = n.parse().ok()?;
-        let secs = match unit.trim_end_matches('s') {
-            "second" => 1,
-            "minute" => 60,
-            "hour" => 3600,
-            "day" => 86_400,
-            "week" => 7 * 86_400,
-            "month" => 30 * 86_400,
-            "year" => 365 * 86_400,
-            _ => return None,
-        };
-        return Some(now - n * secs);
-    }
-    Some(i64::MAX)
-}
-
 fn take_rev_opts(unknown: &[String]) -> CliResult<RevOpts> {
     let mut r = RevOpts {
         reverse: false,
@@ -166,7 +140,7 @@ fn take_rev_opts(unknown: &[String]) -> CliResult<RevOpts> {
                     .or_else(|| u.strip_prefix("--after="))
                     .or_else(|| u.strip_prefix("--max-age="))
                 {
-                    r.since = parse_since(v);
+                    r.since = Some(crate::cmd::date_text::read(v));
                 } else {
                     return Err(usage_err(&format!("error: unknown option `{u}'")));
                 }
@@ -579,7 +553,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             name: who.into(),
             email: mail.into(),
             timestamp: now,
-            timezone: "+0000".into(),
+            timezone: crate::cmd::date_text::system_zone(now),
         };
         let tree = parent
             .and_then(|h| crate::cmd::shared::commit_tree_fast(&repo, &h).ok())

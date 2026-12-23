@@ -263,6 +263,12 @@ fn add_sources(
         }
         log.at = n;
     } else if let Some(time) = time {
+        if time == 0 {
+            let len = log.entries.len();
+            return Err(CliError::fatal(format!(
+                "log for '{shown}' only has {len} entries"
+            )));
+        }
         let older = log.entries.iter().position(|e| e.who.timestamp <= time);
         if older.is_none() {
             let first = crate::cmd::log_format::DateMode::Rfc2822.format(&oldest.who);
