@@ -221,6 +221,15 @@ pub enum Queue {
     Repo(Repository, DiffOptions, Vec<Pair>, bool),
 }
 
+/// `diff` without a repository takes two paths and nothing else.
+fn warn_outside(two_paths: bool) {
+    if !two_paths {
+        eprintln!(
+            "warning: Not a git repository. Use --no-index to compare two paths outside a working tree"
+        );
+    }
+}
+
 /// Parse `git diff` arguments and build the pair queue without emitting it
 /// (shared with `difftool`, which launches a tool per pair instead).
 pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
@@ -253,8 +262,8 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         o.patch = true;
     }
     if no_index || repo.is_none() {
-        let mut files = positional.clone();
-        files.extend(paths_raw.iter().cloned());
+        let files = [positional, paths_raw].concat();
+        warn_outside(no_index || files.len() == 2);
         return Ok(Queue::NoIndex(files, o));
     }
     let repo = repo.unwrap_or_else(|| unreachable!());
@@ -475,8 +484,9 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
 /// disk; exits 1 when they differ.
 fn diff_no_index(files: &[String], o: &DiffOptions) -> CliResult<()> {
     let [a, b] = files else {
-        return Err(CliError::Usage(
-            "git diff --no-index [<options>] <path> <path>".into(),
+        return Err(CliError::Exit(
+            129,
+            "usage: git diff --no-index [<options>] <path> <path>".into(),
         ));
     };
     let fmt = arks_store::ObjectFormat::Sha1;

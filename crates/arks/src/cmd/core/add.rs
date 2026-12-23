@@ -88,6 +88,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
     };
     if pathspecs.is_empty() && !all && !update {
+        open_repo()?;
         eprintln!("Nothing specified, nothing added.\nhint: Maybe you wanted to say 'git add .'?");
         return Ok(());
     }

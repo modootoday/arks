@@ -36,7 +36,7 @@ pub use ancestry::{
 };
 pub use discover::{
     Discovery, GitDirKind, discover, discover_git_dir, parse_commondir, parse_gitdir_file,
-    resolve_common_dir,
+    read_git_file, resolve_common_dir,
 };
 pub use error::RepoError;
 pub use path_merge::{PathEntries, PathMergeStop, commit_entries, merge_commit_paths, merge_paths};
