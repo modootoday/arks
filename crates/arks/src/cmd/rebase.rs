@@ -1542,10 +1542,7 @@ fn commit_staged(
     let c = read_commit(repo, &oid)?;
     if o.apply {
         if !o.quiet {
-            println!(
-                "Applying: {}",
-                crate::cmd::log_format::subject_line(&c.message)
-            );
+            println!("Applying: {}", commit::patch_subject(dir, &c));
         }
         if !staged {
             println!(

@@ -15,7 +15,7 @@ pub(super) const RESOLVE_BY_HAND: &str = "Resolve all conflicts manually, mark t
 /// How the apply backend stops at a patch.
 pub(super) fn patch_failed(dir: &Path, c: &Commit) -> CliError {
     let n = read_lines(&dir.join("done")).len();
-    let subject = crate::cmd::log_format::subject_line(&c.message);
+    let subject = super::commit::patch_subject(dir, c);
     println!("Patch failed at {n:04} {subject}\n{RESOLVE_BY_HAND}");
     CliError::Exit(
         1,
