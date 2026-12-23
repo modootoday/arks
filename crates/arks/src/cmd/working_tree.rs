@@ -224,6 +224,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             let _ = fs::remove_file(repo.git_dir().join(f));
         }
     }
+    if fs::remove_file(repo.git_dir().join("SQUASH_MSG")).is_ok() {
+        // `--soft` too: what a conflict in that squash added.
+        let _ = fs::remove_file(repo.git_dir().join("MERGE_MSG"));
+    }
     crate::cmd::merge_autostash::keep_as_entry(&repo)?;
     if mode == "soft" || mode == "keep" || mode == "merge" {
         return Ok(());
