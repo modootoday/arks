@@ -116,7 +116,7 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
         groups.push(Group::Author);
     }
     let repo = open_repo()?;
-    rev.specs = paths;
+    rev.specs.extend(paths);
     let no_revs = rev.revs.is_empty() && !rev.has_ref_selection() && !rev.stdin;
     if no_revs && repo.head_oid().is_err() {
         return Ok(());

@@ -466,7 +466,7 @@ pub fn cmd_fast_export(args: &[String]) -> CliResult<()> {
         rev.order = Some(Order::Topo);
     }
     rev.rewrite = !specs.is_empty();
-    rev.specs = specs.clone();
+    rev.specs.extend(specs.clone());
     let mut ex = Exporter {
         repo: &repo,
         o,

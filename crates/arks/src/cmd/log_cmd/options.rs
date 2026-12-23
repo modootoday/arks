@@ -64,7 +64,7 @@ pub(super) type ParsedLogOpts = (
 );
 
 pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
-    let (head, paths): (Vec<String>, Vec<String>) = match args.iter().position(|a| a == "--") {
+    let (head, mut paths): (Vec<String>, Vec<String>) = match args.iter().position(|a| a == "--") {
         Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
         None => (args.to_vec(), Vec::new()),
     };
@@ -112,6 +112,8 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
         diff_given: false,
         line_ranges: Vec::new(),
     };
+    // `show` takes each object that is named, unless a later argument asks for a walk.
+    o.rev.no_walk = (cmd == "show").then_some(false);
     if repo.is_some() {
         if cfg.get_bool("log.mailmap") == Some(true) {
             o.mailmap = true;
@@ -193,7 +195,19 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
         o.diff.patch = true;
         o.diff_given = true;
     }
+    paths.append(&mut o.rev.specs);
     Ok((o, paths, repo, cfg))
+}
+
+impl LogOpts {
+    /// How the diff of a merge is shown; `otherwise` when no option says it. A walk along the
+    /// first parents knows no diff against the others.
+    pub(super) fn merges_or(&self, otherwise: DiffMerges) -> DiffMerges {
+        match self.merges {
+            None | Some(DiffMerges::Separate) if self.rev.first_parent => DiffMerges::FirstParent,
+            merges => merges.unwrap_or(otherwise),
+        }
+    }
 }
 
 fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>, default_abbrev: usize) -> CliResult<bool> {
