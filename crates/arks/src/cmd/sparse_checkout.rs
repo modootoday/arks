@@ -1017,6 +1017,21 @@ fn remove_empty_parents(mut dir: &Path, work: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Stage-0 entries that carry the skip-worktree or assume-unchanged bit
+/// outside a sparse checkout (a sparse checkout puts its own bits back).
+pub(crate) fn protected_entries<'a>(
+    repo: &arks_repo::Repository,
+    prior: &'a [IndexEntry],
+) -> Vec<&'a IndexEntry> {
+    if is_sparse(repo) {
+        return Vec::new();
+    }
+    prior
+        .iter()
+        .filter(|e| e.stage() == 0 && (e.is_skip_worktree() || e.is_assume_unchanged()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

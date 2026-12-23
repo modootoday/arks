@@ -314,18 +314,6 @@ pub(crate) fn hard_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> C
     reset_tree_paths(repo, work, target, &prior, &target.to_hex())
 }
 
-/// Stage-0 entries that carry the skip-worktree or assume-unchanged bit
-/// outside a sparse checkout (a sparse checkout puts its own bits back).
-fn protected_entries<'a>(repo: &Repository, prior: &'a [IndexEntry]) -> Vec<&'a IndexEntry> {
-    if crate::cmd::sparse_checkout::is_sparse(repo) {
-        return Vec::new();
-    }
-    prior
-        .iter()
-        .filter(|e| e.stage() == 0 && (e.is_skip_worktree() || e.is_assume_unchanged()))
-        .collect()
-}
-
 fn reset_tree_paths(
     repo: &Repository,
     work: &Path,
@@ -339,7 +327,7 @@ fn reset_tree_paths(
     // Git leaves an entry with the skip-worktree or assume-unchanged bit to the
     // user: a reset that would change its content refuses, otherwise the bit
     // stays and a skip-worktree file is not touched (#1013).
-    let protected = protected_entries(repo, prior);
+    let protected = crate::cmd::sparse_checkout::protected_entries(repo, prior);
     for e in &protected {
         if target_files
             .get(&e.path)
