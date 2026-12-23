@@ -118,6 +118,19 @@ pub(super) fn refuse_staged(repo: &Repository, op: Op) -> CliResult<()> {
     ))
 }
 
+/// The resolution of a stop is what `HEAD` has already: no commit is made of it,
+/// not even with `--allow-empty` at the start.
+pub(super) fn nothing_left(repo: &Repository, op: Op) -> CliResult<CliError> {
+    crate::cmd::status_report::print_long_status(repo)?;
+    Ok(match op {
+        Op::Pick => CliError::Exit(
+            1,
+            "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git cherry-pick --skip'".into(),
+        ),
+        Op::Revert => CliError::silent(1),
+    })
+}
+
 /// What the list that waits is made of: picks or reverts.
 fn waiting_op(repo: &Repository) -> Option<Op> {
     let todo = fs::read_to_string(sequencer_dir(repo).join("todo")).ok()?;

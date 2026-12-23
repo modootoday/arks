@@ -319,6 +319,40 @@ fn continue_as_git() {
     compare("--continue");
 }
 
+/// A resolution that is what `HEAD` has already makes no commit.
+#[test]
+fn continue_after_an_empty_resolution_as_git() {
+    if !stock_git() {
+        return;
+    }
+    for pick in [
+        "cherry-pick first~3..first",
+        "cherry-pick --allow-empty first~3..first",
+        "cherry-pick --keep-redundant-commits middle~1",
+        "revert --no-edit main~2 main~1",
+        "revert --no-edit main~2",
+    ] {
+        let op = pick.split(' ').next().unwrap();
+        for next in [
+            ":",
+            "$P OP --skip",
+            "$P commit -q --allow-empty -m mine; $P OP --continue",
+        ] {
+            let said = |program: &str| {
+                let tmp = tempfile::tempdir().unwrap();
+                sh(tmp.path(), program, SETUP);
+                let script = format!("$P {pick}; git checkout -q HEAD -- a");
+                sh(tmp.path(), program, &script);
+                let (code, out, err) = sh(tmp.path(), program, &format!("$P {op} --continue"));
+                assert_eq!(code, Some(1), "{pick}: {out}{err}");
+                let (next, ..) = sh(tmp.path(), program, &next.replace("OP", op));
+                (out, err, next, sh(tmp.path(), program, STATE).1)
+            };
+            assert_eq!(said("git"), said(ARKS), "{pick}; {next}");
+        }
+    }
+}
+
 /// `--continue` begins again from where `HEAD` is now.
 #[test]
 fn abort_after_the_next_stop_as_git() {
