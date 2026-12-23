@@ -201,6 +201,144 @@ fn skip_after_a_refused_step() {
     }
 }
 
+/// A commit adds a link to a directory, the next one puts a directory in its
+/// place: the files behind the link are not in the way.
+#[cfg(unix)]
+#[test]
+fn a_link_that_becomes_a_directory() {
+    for args in [
+        &["rebase", "main"][..],
+        &["rebase", "-i", "main"],
+        &["rebase", "--apply", "main"],
+        &["cherry-pick", "main..topic"],
+        &["merge", "-m", "m", "topic"],
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ok = |args: &[&str]| {
+            let (code, out) = run(ARKS, dir, args);
+            assert_eq!(code, Some(0), "{args:?}: {out}");
+            out
+        };
+        ok(&["init", "-q", "-b", "main", "."]);
+        fs::create_dir(dir.join("d")).unwrap();
+        fs::write(dir.join("d/x"), "d\n").unwrap();
+        ok(&["add", "d/x"]);
+        ok(&["commit", "-q", "-m", "base"]);
+        ok(&["checkout", "-q", "-b", "topic"]);
+        std::os::unix::fs::symlink("d", dir.join("o")).unwrap();
+        ok(&["add", "o"]);
+        ok(&["commit", "-q", "-m", "link"]);
+        ok(&["rm", "-q", "o"]);
+        fs::create_dir(dir.join("o")).unwrap();
+        fs::write(dir.join("o/x"), "o\n").unwrap();
+        ok(&["add", "o/x"]);
+        ok(&["commit", "-q", "-m", "directory"]);
+        ok(&["checkout", "-q", "main"]);
+        fs::write(dir.join("m"), "m\n").unwrap();
+        ok(&["add", "m"]);
+        ok(&["commit", "-q", "-m", "main"]);
+        if args[0] == "rebase" {
+            ok(&["checkout", "-q", "topic"]);
+        }
+        ok(args);
+        assert!(
+            dir.join("o").symlink_metadata().unwrap().is_dir(),
+            "{args:?}"
+        );
+        assert_eq!(fs::read_to_string(dir.join("o/x")).unwrap(), "o\n");
+        assert_eq!(fs::read_to_string(dir.join("d/x")).unwrap(), "d\n");
+        assert_eq!(ok(&["status", "--porcelain"]), "", "{args:?}");
+    }
+}
+
+/// An untracked file or link where a directory has to be is what git names.
+#[cfg(unix)]
+#[test]
+fn a_link_or_file_in_the_place_of_a_directory() {
+    for link in [false, true] {
+        for (args, code) in [
+            (&["merge", "-m", "m", "topic"][..], 2),
+            (&["cherry-pick", "topic"], 128),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let ok = |args: &[&str]| {
+                let (code, out) = run(ARKS, dir, args);
+                assert_eq!(code, Some(0), "{args:?}: {out}");
+            };
+            let commit = |name: &str| {
+                fs::write(dir.join(name), "text\n").unwrap();
+                ok(&["add", name]);
+                ok(&["commit", "-q", "-m", name]);
+            };
+            ok(&["init", "-q", "-b", "main", "."]);
+            commit("base");
+            ok(&["checkout", "-q", "-b", "topic"]);
+            fs::create_dir(dir.join("p")).unwrap();
+            commit("p/x");
+            ok(&["checkout", "-q", "main"]);
+            commit("main");
+            if link {
+                std::os::unix::fs::symlink("elsewhere", dir.join("p")).unwrap();
+            } else {
+                fs::write(dir.join("p"), "mine\n").unwrap();
+            }
+            let (got, said) = run(ARKS, dir, args);
+            assert_eq!(got, Some(code), "{args:?}: {said}");
+            assert!(said.contains("overwritten by merge:\n\tp\n"), "{said}");
+            assert!(!dir.join("p").symlink_metadata().unwrap().is_dir());
+            assert_eq!(run(ARKS, dir, &["status", "--porcelain"]).1, "?? p\n");
+        }
+    }
+}
+
+/// The other side brings the file by a rename, or both sides deleted it and
+/// theirs added it again (#1213).
+#[test]
+fn a_renamed_and_a_restored_file() {
+    for restored in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let ok = |args: &[&str]| {
+            let (code, out) = run(ARKS, dir, args);
+            assert_eq!(code, Some(0), "{args:?}: {out}");
+        };
+        let commit = |name: &str, text: &str| {
+            fs::write(dir.join(name), text).unwrap();
+            ok(&["add", name]);
+            ok(&["commit", "-q", "-m", name]);
+        };
+        let delete = |name: &str| {
+            ok(&["rm", "-q", name]);
+            ok(&["commit", "-q", "-m", "delete"]);
+        };
+        let text = "1\n2\n3\n4\n5\n6\n7\n8\n";
+        ok(&["init", "-q", "-b", "main", "."]);
+        commit("base", "base\n");
+        commit(if restored { "notes" } else { "old" }, text);
+        ok(&["checkout", "-q", "-b", "topic"]);
+        if restored {
+            delete("notes");
+            commit("notes", "again\n");
+        } else {
+            ok(&["mv", "old", "notes"]);
+            ok(&["commit", "-q", "-m", "rename"]);
+        }
+        ok(&["checkout", "-q", "main"]);
+        commit("main", "main\n");
+        if restored {
+            delete("notes");
+        }
+        fs::write(dir.join("notes"), "mine\n").unwrap();
+        let (code, said) = run(ARKS, dir, &["merge", "-m", "m", "topic"]);
+        assert_eq!(code, Some(2), "{said}");
+        assert_eq!(fs::read_to_string(dir.join("notes")).unwrap(), "mine\n");
+        let (_, status) = run(ARKS, dir, &["status", "--porcelain"]);
+        assert_eq!(status, "?? notes\n", "restored {restored}");
+    }
+}
+
 /// On Windows and macOS `D/x` is the tracked file `d/x`, not an untracked one.
 #[test]
 fn a_directory_renamed_in_case_only() {
