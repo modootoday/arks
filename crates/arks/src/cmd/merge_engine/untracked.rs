@@ -118,3 +118,12 @@ pub(crate) fn would_be_overwritten(paths: &BTreeSet<&str>, by: &str) -> String {
         "error: The following untracked working tree files would be overwritten by {by}:\n{list}Please move or remove them before you {by}.\nAborting"
     )
 }
+
+/// The refusal of a merge step in the words of the command: its exit status and
+/// its last line.
+pub(crate) fn refused_as(e: CliError, code: u8, last: &str) -> CliError {
+    match e {
+        CliError::Exit(1, text) => CliError::Exit(code, format!("{text}\n{last}")),
+        other => other,
+    }
+}

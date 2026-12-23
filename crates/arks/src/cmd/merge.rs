@@ -338,12 +338,7 @@ fn default_merge_message(
 
 /// How git ends when the merge would write over a file.
 fn refused_by_ort(e: CliError) -> CliError {
-    match e {
-        CliError::Exit(1, text) => {
-            CliError::Exit(2, format!("{text}\nMerge with strategy ort failed."))
-        }
-        other => other,
-    }
+    crate::cmd::merge_engine::refused_as(e, 2, "Merge with strategy ort failed.")
 }
 
 fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
