@@ -7,6 +7,7 @@ use super::{
     Kind, Opts, Stop, edit_stop, is_squashing, put, read_commit, run_editor, sequence_editor_plain,
     set_head, stopped_at, with_line,
 };
+use crate::cmd::patch_hooks;
 use crate::cmd::shared::committer_signature;
 use crate::cmd::trailers::{Cleanup, cleanup};
 use crate::error::{CliError, CliResult};
@@ -122,9 +123,7 @@ pub(super) fn commit_step(
     if o.signoff {
         message = add_signoff_line(&message).map_err(fail)?;
     }
-    if !o.apply {
-        prepare_message(repo, &mut message, "message", !edited).map_err(fail)?;
-    }
+    before_commit(repo, dir, o, &mut message, !edited).map_err(fail)?;
     if edited {
         edit_message(repo, o, &mut message).map_err(fail)?;
     }
@@ -163,7 +162,7 @@ pub(super) fn commit_step(
         _ => end_run(dir),
     }
     record_rewritten(dir, head.filter(|_| squashing), oid, &new);
-    crate::cmd::hooks::run_post_commit_hook_best_effort(repo, false, &[]);
+    after_commit(repo, o);
     if let (true, Some(melded)) = (squashing, head) {
         // A squash or fixup amends the commit before it.
         crate::cmd::hooks::run_post_rewrite_best_effort(repo, "amend", &[(melded, new)]);
@@ -186,6 +185,56 @@ pub(super) fn commit_step(
         return Err(edit_stop(repo, dir, oid, c));
     }
     Ok(())
+}
+
+/// The apply backend begins with a commit: `applypatch-msg` may refuse it.
+pub(super) fn begin_patch(
+    repo: &Repository,
+    dir: &Path,
+    oid: &Oid,
+    c: &Commit,
+    o: &Opts,
+) -> CliResult<()> {
+    if !o.quiet {
+        println!(
+            "Applying: {}",
+            crate::cmd::log_format::subject_line(&c.message)
+        );
+    }
+    let mut message = c.message.clone();
+    if !message.ends_with('\n') {
+        message.push('\n');
+    }
+    if o.signoff {
+        message = add_signoff_line(&message)?;
+    }
+    patch_hooks::before_patch(repo, dir, false, &message)
+        .inspect_err(|_| record_stopped(repo.git_dir(), dir, oid, c, Kind::Pick))
+}
+
+/// The hooks before a commit; `named` says that git names the failing hook.
+fn before_commit(
+    repo: &Repository,
+    dir: &Path,
+    o: &Opts,
+    message: &mut String,
+    named: bool,
+) -> CliResult<()> {
+    if !o.apply {
+        return prepare_message(repo, message, "message", named);
+    }
+    if let Some(left) = patch_hooks::message(dir) {
+        *message = left;
+    }
+    patch_hooks::before_commit(repo, false)
+}
+
+fn after_commit(repo: &Repository, o: &Opts) {
+    if o.apply {
+        patch_hooks::after_commit(repo);
+    } else {
+        crate::cmd::hooks::run_post_commit_hook_best_effort(repo, false, &[]);
+    }
 }
 
 /// A commit without its committer.
