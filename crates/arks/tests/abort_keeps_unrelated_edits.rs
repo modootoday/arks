@@ -294,3 +294,35 @@ fn every_kind_of_edit_beside_the_conflict_stays() {
         }
     }
 }
+
+/// `gone` stays out while the merge is stopped, after the abort, and after a merge that ends.
+#[test]
+fn files_outside_a_sparse_checkout_stay_out() {
+    for command in ["merge", "cherry-pick"] {
+        let (_dir, root) = conflicting_branches_with_a_local_edit();
+        let stays_out = |when: &str| {
+            assert!(!root.join("gone").exists(), "{command}, {when}");
+            let listed = ok(&run_arks(&root, &["ls-files", "-v", "gone"]), "ls-files -v");
+            assert_eq!(listed, "S gone\n", "{command}, {when}");
+        };
+        let set = ["sparse-checkout", "set", "--no-cone", "/*", "!/gone"];
+        ok(&run_arks(&root, &set), "sparse-checkout set");
+        stays_out("before");
+        assert!(!run_arks(&root, &[command, "side"]).status.success());
+        stays_out("stopped");
+        ok(&run_arks(&root, &[command, "--abort"]), "abort");
+        stays_out("aborted");
+        ok(
+            &run_arks(&root, &["reset", "-q", "--soft", "HEAD~1"]),
+            "reset",
+        );
+        ok(
+            &run_arks(&root, &["checkout", "-q", "HEAD", "--", "a"]),
+            "checkout",
+        );
+        let other = ["commit", "-q", "--allow-empty", "-m", "other"];
+        ok(&run_arks(&root, &other), "commit");
+        ok(&run_arks(&root, &[command, "side"]), "without a conflict");
+        stays_out("ended");
+    }
+}
