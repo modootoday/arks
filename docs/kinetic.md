@@ -221,7 +221,7 @@ When `--json` is passed and a command fails, `arks` emits `{"ok":false,"error":{
 |---|---|
 | `usage_error` | Unknown flag, missing required option, or invalid CLI argument |
 | `not_found` | Missing lane, revision, file path, ref, or workspace target |
-| `not_a_repo` | Command invoked outside a valid Git repository |
+| `not_a_repo` | Command invoked outside a valid Git repository (`exit 128`, as `git`) |
 | `conflict` | Merge, rebase, or swarm integration conflict (`exit 3`) |
 | `lock_timeout` | Bounded lock acquisition timed out (`index.lock`, `wt-*`, or `lane-*` lock) |
 | `lease_held` | Action blocked because another holder/lane owns an active lease |

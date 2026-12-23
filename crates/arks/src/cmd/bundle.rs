@@ -9,7 +9,7 @@
 use crate::cmd::opt_parse::{Mode, Takes::*, o, parse};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
-use crate::util::open_repo;
+use crate::util::open_repo_or;
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::Oid;
 use arks_pack::{DecodedPack, EncodedPack};
@@ -163,7 +163,7 @@ fn bundle_create(args: &[String]) -> CliResult<()> {
     };
     let file = &args[file_pos];
     let revs = &args[file_pos + 1..];
-    let repo = open_repo()?;
+    let repo = open_repo_or(CliError::fatal("Need a repository to create a bundle."))?;
     // MISC-003 (M20 Cx-5): bundle create while refs move — honor HEAD.lock.
     let head_lock = repo.git_dir().join("HEAD.lock");
     if head_lock.is_file() {
@@ -396,7 +396,10 @@ fn bundle_list_heads(args: &[String]) -> CliResult<()> {
 
 /// Missing prerequisites in the current repository.
 fn check_prereqs(b: &Bundle) -> CliResult<()> {
-    let repo = open_repo()?;
+    let repo = open_repo_or(CliError::Exit(
+        1,
+        "error: need a repository to verify a bundle".into(),
+    ))?;
     let missing: Vec<&(Oid, String)> = b
         .prereqs
         .iter()
@@ -464,8 +467,8 @@ fn bundle_unbundle(args: &[String]) -> CliResult<()> {
         return Err(CliError::Exit(129, USAGE.into()));
     };
     let b = read_bundle(file)?;
+    let mut repo = open_repo_or(CliError::fatal("Need a repository to unbundle."))?;
     check_prereqs(&b)?;
-    let mut repo = open_repo()?;
     let decoded = DecodedPack::decode(&b.pack, repo.object_format())?;
     for object in &decoded.objects {
         let format = repo.object_format();

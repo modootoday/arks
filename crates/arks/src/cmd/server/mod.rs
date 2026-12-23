@@ -1022,7 +1022,7 @@ pub fn cmd_update_server_info(args: &[String]) -> CliResult<()> {
     )?;
     let operands = p.operands();
     let dir = match operands.as_slice() {
-        [] => std::env::current_dir()?,
+        [] => crate::util::open_repo()?.git_dir().to_path_buf(),
         [d] => PathBuf::from(d),
         _ => {
             return Err(CliError::Exit(

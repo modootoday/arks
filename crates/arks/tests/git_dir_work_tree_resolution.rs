@@ -1651,8 +1651,7 @@ type RunTool<'a> = dyn Fn(fn(&Path) -> Command, &[&str]) -> Output + 'a;
 /// The rows of [`work_tree_path_bytes_that_are_not_utf8`] when the `w\xff` directory
 /// is missing (stock git 2.43.0, host, advisory): an absolute value is still the top
 /// of the work tree and `status` dies as outside one; a relative `core.worktree` dies
-/// with `cannot chdir`. `status` exits 1 in arks and 128 in git (the overlap exit
-/// status, stated in the PR), so only its failure and message are compared.
+/// with `cannot chdir`.
 #[cfg(unix)]
 fn missing_non_utf8_work_tree(run: &RunTool, relative: bool, want_top: &[u8], ctx: &str) {
     let top = run(arks_cmd, &["rev-parse", "--show-toplevel"]);
@@ -1686,7 +1685,7 @@ fn missing_non_utf8_work_tree(run: &RunTool, relative: bool, want_top: &[u8], ct
             "arks status, {ctx}"
         );
     }
-    assert!(!st.status.success(), "arks status, {ctx}");
+    assert_eq!(st.status.code(), Some(128), "arks status, {ctx}");
     assert!(
         st.stdout.is_empty(),
         "arks status, {ctx}: {}",
@@ -1707,7 +1706,7 @@ fn missing_non_utf8_work_tree(run: &RunTool, relative: bool, want_top: &[u8], ct
             "git toplevel stderr, {ctx}"
         );
         let g_st = run(stock_git_cmd, &["status", "--porcelain"]);
-        assert!(!g_st.status.success(), "git status, {ctx}");
+        assert_eq!(st.status.code(), g_st.status.code(), "git status, {ctx}");
         assert_eq!(st.stdout, g_st.stdout, "git status, {ctx}");
         assert_eq!(
             text(&st.stderr),

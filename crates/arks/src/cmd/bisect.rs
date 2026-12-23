@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 pub fn cmd_bisect(args: &[String]) -> CliResult<()> {
+    open_repo()?;
     let sub = args
         .first()
         .ok_or_else(|| CliError::Usage("bisect start|bad|good|reset|run".into()))?;
