@@ -132,3 +132,103 @@ fn commits_with_one_line_of_history_or_none() {
     assert_eq!(none.status.code(), Some(128), "{text}");
     assert!(text.contains("unrelated histories"), "{text}");
 }
+
+/// `main` and `topic` have merged each other, so that both the change of `f` to `B` and the
+/// new file `t` are merge bases. Then `topic` takes the change back.
+fn criss_cross(change: u32, file: u32) -> Repo {
+    let r = Repo::new();
+    r.ok(&["checkout", "-q", "main~1"]);
+    r.commit("f", "B\n1\n2\n3\n4\n", change);
+    r.ok(&["checkout", "-q", "-B", "topic", "side~1"]);
+    r.commit("t", "t\n", file);
+    r.ok(&["checkout", "-q", "-B", "main", "HEAD@{2}"]);
+    r.ok(&["tag", "one"]);
+    r.ok(&["merge", "-q", "--no-edit", "topic"]);
+    r.ok(&["checkout", "-q", "topic"]);
+    r.ok(&["merge", "-q", "--no-edit", "one"]);
+    r.commit("f", "A\n1\n2\n3\n4\n", 7);
+    r.ok(&["checkout", "-q", "main"]);
+    r.commit("m", "m\n", 7);
+    let bases = r.ok(&["merge-base", "--all", "main", "topic"]);
+    assert_eq!(bases.lines().count(), 2, "{bases}");
+    r
+}
+
+#[test]
+fn several_merge_bases_are_merged_first() {
+    for (change, file) in [(4, 5), (5, 4), (4, 4)] {
+        for (into, from) in [("main", "topic"), ("topic", "main")] {
+            let r = criss_cross(change, file);
+            let what = format!("{from} into {into}, {change} and {file}");
+            let tree = r.ok(&["merge-tree", "--write-tree", into, from]);
+            r.ok(&["checkout", "-q", into]);
+            // The merge leaves this file alone, so the edit does not stop it.
+            fs::write(r.root.join("t"), "mine\n").unwrap();
+            r.ok(&["merge", "-q", "--no-edit", from]);
+            assert_eq!(r.first_line(), "A", "{what}");
+            assert_eq!(r.ok(&["rev-parse", "HEAD^{tree}"]), tree, "{what}");
+            let edit = fs::read_to_string(r.root.join("t")).unwrap();
+            assert_eq!(edit, "mine\n", "{what}");
+        }
+    }
+}
+
+/// `p` in the first commit, in the two merge bases, and at the end of `main` and `topic`.
+/// `None` is a directory with a file `x`.
+fn bases_with(first: Option<&str>, bases: [Option<&str>; 2], ends: [Option<&str>; 2]) -> Repo {
+    let r = Repo::new();
+    let go = |branch: &str| {
+        // A file does not take the place of the directory yet.
+        let _ = fs::remove_dir_all(r.root.join("p"));
+        r.ok(&["checkout", "-q", "-f", branch]);
+    };
+    let put = |text: Option<&str>, hour| {
+        r.ok(&["rm", "-rfq", "--ignore-unmatch", "p"]);
+        match text {
+            Some(text) => r.commit("p", text, hour),
+            None => {
+                fs::create_dir(r.root.join("p")).unwrap();
+                r.commit("p/x", "x\n", hour);
+            }
+        }
+    };
+    put(first, 3);
+    r.ok(&["checkout", "-q", "-B", "topic"]);
+    put(bases[1], 5);
+    let topic = r.ok(&["rev-parse", "HEAD"]);
+    go("main");
+    put(bases[0], 4);
+    let main = r.ok(&["rev-parse", "HEAD"]);
+    for (branch, other, end) in [("main", &topic, ends[0]), ("topic", &main, ends[1])] {
+        go(branch);
+        r.ok(&["merge", "-q", "--no-edit", "-s", "ours", other]);
+        r.commit(branch, "end\n", 6);
+        if end != bases[usize::from(branch == "topic")] {
+            put(end, 7);
+        }
+    }
+    go("main");
+    let all = r.ok(&["merge-base", "--all", "main", "topic"]);
+    assert_eq!(all.lines().count(), 2, "{all}");
+    r
+}
+
+#[test]
+fn merge_bases_with_a_file_and_a_directory() {
+    let r = bases_with(Some("p\n"), [None, Some("q\n")], [None, Some("q\n")]);
+    let tree = r.ok(&["merge-tree", "--write-tree", "main", "topic"]);
+    assert_eq!(r.ok(&["cat-file", "blob", &format!("{tree}:p")]), "q");
+}
+
+#[test]
+fn merge_bases_with_two_binary_versions() {
+    let [zero, one, two] = ["\0zero\n", "\0one\n", "\0two\n"].map(Some);
+    let r = bases_with(zero, [one, two], [one, two]);
+    let o = r.run(&["merge", "--no-edit", "topic"]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert_eq!(fs::read(r.root.join("p")).unwrap(), b"\0one\n");
+
+    let r = bases_with(zero, [one, two], [zero, two]);
+    r.ok(&["merge", "-q", "--no-edit", "topic"]);
+    assert_eq!(fs::read(r.root.join("p")).unwrap(), b"\0two\n");
+}

@@ -449,12 +449,9 @@ fn recursive_program(name: &str, args: &[String]) -> CliResult<()> {
     let remote_arg = a.remotes[0].clone();
     let remote = commit_of(&repo, &remote_arg)
         .map_err(|_| CliError::fatal(format!("could not parse object '{remote_arg}'")))?;
-    let base_tree = match base_oids.first() {
-        Some(b) => Some(tree_of(&repo, b)?),
-        None => match arks_repo::merge_base_oid(&repo, &head, &remote)? {
-            Some(b) => Some(tree_of(&repo, &b)?),
-            None => None,
-        },
+    let base_tree = match base_oids.is_empty() {
+        false => crate::cmd::merge_engine::tree_of_bases(&mut repo, base_oids)?,
+        true => crate::cmd::merge_engine::merge_base_tree(&mut repo, &head, &remote)?,
     };
     let names = (
         pretty_name(&head_arg, &head),

@@ -11,7 +11,7 @@ use crate::cmd::shared::{ObjKind, peel_to_kind, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
-use arks_repo::Repository;
+use arks_repo::{Repository, merge_bases_of_many};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,17 +59,6 @@ fn best(repo: &Repository, set: &HashSet<Oid>) -> CliResult<Vec<Oid>> {
     }
     dated.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.to_hex().cmp(&b.1.to_hex())));
     Ok(dated.into_iter().map(|(_, o)| o).collect())
-}
-
-/// Best common ancestors of `one` and a merge of `others`.
-fn bases(repo: &Repository, one: &Oid, others: &[Oid]) -> CliResult<Vec<Oid>> {
-    let a = arks_repo::ancestor_set(repo, *one)?;
-    let mut b: HashSet<Oid> = HashSet::new();
-    for o in others {
-        b.extend(arks_repo::ancestor_set(repo, *o)?);
-    }
-    let common: HashSet<Oid> = a.intersection(&b).copied().collect();
-    best(repo, &common)
 }
 
 pub fn cmd_merge_base(args: &[String]) -> CliResult<()> {
@@ -144,7 +133,7 @@ pub fn cmd_merge_base(args: &[String]) -> CliResult<()> {
             let in_set: HashSet<Oid> = in_log.iter().copied().collect();
             // Best common ancestors of the commit and a merge of every
             // reflog entry; the fork point is one that is itself an entry.
-            let found = bases(&repo, &commit, &in_log)?;
+            let found = merge_bases_of_many(&repo, &commit, &in_log)?;
             let common: HashSet<Oid> = found.into_iter().filter(|b| in_set.contains(b)).collect();
             match best(&repo, &common)?.first() {
                 Some(b) => {
@@ -186,7 +175,7 @@ pub fn cmd_merge_base(args: &[String]) -> CliResult<()> {
             for c in &commits[1..] {
                 let mut next: HashSet<Oid> = HashSet::new();
                 for x in &cur {
-                    next.extend(bases(&repo, x, std::slice::from_ref(c))?);
+                    next.extend(merge_bases_of_many(&repo, x, std::slice::from_ref(c))?);
                 }
                 cur = best(&repo, &next)?;
             }
@@ -206,7 +195,7 @@ pub fn cmd_merge_base(args: &[String]) -> CliResult<()> {
                 .iter()
                 .map(|r| commit_of(&repo, r))
                 .collect::<CliResult<_>>()?;
-            let found = bases(&repo, &commits[0], &commits[1..])?;
+            let found = merge_bases_of_many(&repo, &commits[0], &commits[1..])?;
             if found.is_empty() {
                 return Err(CliError::silent(1));
             }

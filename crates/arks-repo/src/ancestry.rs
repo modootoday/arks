@@ -9,7 +9,7 @@ use arks_object::{Commit, ObjectKind};
 use arks_oid::Oid;
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// True when `ancestor` appears on the first-parent chain from `tip` (inclusive).
 pub fn is_ancestor_first_parent(
@@ -58,12 +58,12 @@ pub fn ancestor_set(repo: &Repository, tip: Oid) -> Result<HashSet<Oid>, RepoErr
     Ok(set)
 }
 
-/// The commits read by one search for merge bases, each of them once: the parents and the
-/// time of the committer. A commit at a shallow boundary has no parents here.
+/// Commits that are read once and kept for further searches for merge bases: the parents and
+/// the time of the committer. A commit at a shallow boundary has no parents here.
 #[derive(Default)]
-struct Graph(HashMap<Oid, (Vec<Oid>, i64)>);
+pub struct CommitGraph(HashMap<Oid, (Vec<Oid>, i64)>);
 
-impl Graph {
+impl CommitGraph {
     fn parents(&mut self, repo: &Repository, oid: Oid) -> Result<&[Oid], RepoError> {
         let (parents, _) = match self.0.entry(oid) {
             Entry::Occupied(known) => known.into_mut(),
@@ -84,10 +84,10 @@ impl Graph {
         Ok(parents)
     }
 
-    /// `tip` and all its ancestors.
-    fn history(&mut self, repo: &Repository, tip: Oid) -> Result<HashSet<Oid>, RepoError> {
+    /// `tips` and all their ancestors.
+    fn history(&mut self, repo: &Repository, tips: &[Oid]) -> Result<HashSet<Oid>, RepoError> {
         let mut history = HashSet::new();
-        let mut todo = vec![tip];
+        let mut todo = tips.to_vec();
         while let Some(oid) = todo.pop() {
             if history.insert(oid) {
                 todo.extend(self.parents(repo, oid)?);
@@ -95,35 +95,106 @@ impl Graph {
         }
         Ok(history)
     }
+
+    /// [`merge_bases_of_many`], with what earlier searches have read.
+    pub fn merge_bases(
+        &mut self,
+        repo: &Repository,
+        a: &Oid,
+        others: &[Oid],
+    ) -> Result<Vec<Oid>, RepoError> {
+        if others.contains(a) {
+            return Ok(vec![*a]);
+        }
+        let of_a = self.history(repo, &[*a])?;
+        if let [b] = others
+            && of_a.contains(b)
+        {
+            return Ok(vec![*b]);
+        }
+        let of_others = self.history(repo, others)?;
+        if of_others.contains(a) {
+            return Ok(vec![*a]);
+        }
+        let common: HashSet<Oid> = of_a.intersection(&of_others).copied().collect();
+        let mut best = common.clone();
+        // What is common has only common ancestors, so looking at the parents is enough.
+        for oid in &common {
+            for parent in self.parents(repo, *oid)? {
+                best.remove(parent);
+            }
+        }
+        if best.len() < 2 {
+            return Ok(best.into_iter().collect());
+        }
+        self.in_order(repo, a, others, best)
+    }
+
+    /// The order in which git 2.43.0 lists several merge bases: the newest first, and those
+    /// of the same second as a walk from `a` and then from `others` comes to them. The walk
+    /// takes the newest commit that waits, the one that came first among equals, and takes a
+    /// commit again when it turns out to belong to the other side too.
+    fn in_order(
+        &mut self,
+        repo: &Repository,
+        a: &Oid,
+        others: &[Oid],
+        mut best: HashSet<Oid>,
+    ) -> Result<Vec<Oid>, RepoError> {
+        const BOTH: u8 = 3;
+        let mut sides: HashMap<Oid, u8> = HashMap::new();
+        let mut waiting = BinaryHeap::new();
+        let mut came = Vec::new();
+        let mut order = Vec::new();
+        let mut found = vec![(*a, 1)];
+        found.extend(others.iter().map(|other| (*other, 2)));
+        loop {
+            for (oid, side) in found.drain(..) {
+                let known = sides.entry(oid).or_default();
+                if *known | side != *known {
+                    *known |= side;
+                    self.parents(repo, oid)?;
+                    waiting.push((self.0[&oid].1, Reverse(came.len())));
+                    came.push(oid);
+                }
+            }
+            let Some((_, Reverse(at))) = waiting.pop() else {
+                break;
+            };
+            let oid = came[at];
+            let side = sides[&oid];
+            if side == BOTH && best.remove(&oid) {
+                order.push(oid);
+                if best.is_empty() {
+                    break;
+                }
+            }
+            found.extend(
+                self.parents(repo, oid)?
+                    .iter()
+                    .map(|parent| (*parent, side)),
+            );
+        }
+        // With wrong dates the walk can come to an older one first.
+        order.sort_by_key(|oid| Reverse(self.0[oid].1));
+        Ok(order)
+    }
 }
 
 /// The best common ancestors of `a` and `b`: those that are not an ancestor of another
-/// common ancestor. The one with the newest commit comes first.
+/// common ancestor, the one with the newest commit first.
 /// Cite: <https://git-scm.com/docs/git-merge-base>
 pub fn merge_bases(repo: &Repository, a: &Oid, b: &Oid) -> Result<Vec<Oid>, RepoError> {
-    if a == b {
-        return Ok(vec![*a]);
-    }
-    let mut graph = Graph::default();
-    let of_a = graph.history(repo, *a)?;
-    if of_a.contains(b) {
-        return Ok(vec![*b]);
-    }
-    let of_b = graph.history(repo, *b)?;
-    if of_b.contains(a) {
-        return Ok(vec![*a]);
-    }
-    let common: HashSet<Oid> = of_a.intersection(&of_b).copied().collect();
-    let mut best = common.clone();
-    // What is common has only common ancestors, so looking at the parents is enough.
-    for oid in &common {
-        for parent in graph.parents(repo, *oid)? {
-            best.remove(parent);
-        }
-    }
-    let mut best: Vec<Oid> = best.into_iter().collect();
-    best.sort_by_key(|oid| (Reverse(graph.0[oid].1), oid.to_hex()));
-    Ok(best)
+    CommitGraph::default().merge_bases(repo, a, std::slice::from_ref(b))
+}
+
+/// [`merge_bases`] of `a` and a commit that would merge all of `others`.
+pub fn merge_bases_of_many(
+    repo: &Repository,
+    a: &Oid,
+    others: &[Oid],
+) -> Result<Vec<Oid>, RepoError> {
+    CommitGraph::default().merge_bases(repo, a, others)
 }
 
 /// The first of [`merge_bases`], for a merge that works with a single base.
@@ -313,7 +384,20 @@ mod tests {
         for (a, b) in [(3, 4), (4, 3)] {
             assert_eq!(merge_bases(&repo, &c[a], &c[b]).unwrap(), [c[1], c[2]]);
         }
+        assert_eq!(
+            merge_bases_of_many(&repo, &c[3], &[c[5], c[4]]).unwrap(),
+            [c[1], c[2]]
+        );
         assert!(merge_bases(&repo, &c[3], &c[5]).unwrap().is_empty());
         assert_eq!(merge_base_oid(&repo, &c[3], &c[5]).unwrap(), None);
+    }
+
+    /// The order is that of `git merge-base --all` 2.43.0.
+    #[test]
+    fn merge_bases_of_the_same_second_come_in_the_order_of_the_first_parents() {
+        let (_dir, repo, c) =
+            commits(&[(&[], 1), (&[0], 2), (&[0], 2), (&[1, 2], 2), (&[2, 1], 2)]);
+        assert_eq!(merge_bases(&repo, &c[3], &c[4]).unwrap(), [c[1], c[2]]);
+        assert_eq!(merge_bases(&repo, &c[4], &c[3]).unwrap(), [c[2], c[1]]);
     }
 }
