@@ -131,7 +131,7 @@ file	crates/arks/src/cmd/remote_local.rs	1100
 file	crates/arks/src/cmd/revwalk.rs	1500
 file	crates/arks/src/cmd/server/mod.rs	1150
 file	crates/arks/src/cmd/shared.rs	1300
-file	crates/arks/src/cmd/stash.rs	1250
+file	crates/arks/src/cmd/stash.rs	1200
 file	crates/arks/src/cmd/submodule.rs	2200
 file	crates/arks/src/cmd/working_tree.rs	1150
 file	crates/arks/src/cmd/worktree.rs	1100
@@ -229,7 +229,6 @@ function	crates/arks/src/cmd/ls_files.rs::cmd_ls_files	400
 function	crates/arks/src/cmd/maint.rs::cmd_maintenance_run	200
 function	crates/arks/src/cmd/maint.rs::run_repack	300
 function	crates/arks/src/cmd/matrix_cmds/metadata.rs::cmd_check_attr	200
-function	crates/arks/src/cmd/merge.rs::cmd_merge	200
 function	crates/arks/src/cmd/merge.rs::merge_one	350
 function	crates/arks/src/cmd/onboarding.rs::cmd_doctor	200
 function	crates/arks/src/cmd/onboarding.rs::cmd_shim	200

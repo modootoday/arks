@@ -4,6 +4,7 @@
 //! Fs-1: FF + `--no-ff` when FF-capable.
 //! Fs-2: diverged three-way merge (clean or conflicted index).
 
+use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, keep_as_entry};
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -158,7 +159,7 @@ pub fn cmd_merge(args: &[String]) -> CliResult<()> {
         quiet: p.on("quiet"),
         allow_unrelated: p.on("allow-unrelated-histories"),
         sign_args: crate::cmd::commit::sign_args(&p),
-        autostash: p.on("autostash"),
+        autostash: wants_autostash(&p),
         signoff: p.on("signoff"),
         no_verify: p.on("no-verify"),
         verify_signatures: p.on("verify-signatures"),
@@ -174,13 +175,38 @@ pub fn cmd_merge(args: &[String]) -> CliResult<()> {
             rr_lock.display()
         )));
     }
+    crate::cmd::merge_unfinished::refuse_merge(&repo)?;
     let positional = p.args();
     if positional.is_empty() {
         return Err(CliError::fatal("No remote for the current branch."));
     }
+    drop(repo);
+    after_a_squash(|| merge_named(&positional, &o))
+}
+
+/// `--autostash`, else `merge.autostash`.
+fn wants_autostash(p: &crate::cmd::opt_parse::Parsed) -> bool {
+    p.flag("autostash").unwrap_or_else(|| {
+        std::env::current_dir().is_ok_and(|cwd| {
+            arks_config::ConfigSet::load_discovered(&cwd)
+                .get_bool("merge.autostash")
+                .unwrap_or(false)
+        })
+    })
+}
+
+/// The options for the merge itself, with the changes stashed.
+fn without_autostash(o: &MergeOpts) -> MergeOpts {
+    MergeOpts {
+        autostash: false,
+        ..o.clone()
+    }
+}
+
+/// Merge one name or several.
+fn merge_named(positional: &[String], o: &MergeOpts) -> CliResult<()> {
     if positional.len() > 1 {
         // Several heads: octopus (or `-s ours`) in `cmd::merge_many`.
-        drop(repo);
         let many = crate::cmd::merge_many::ManyOpts {
             strategy: o.strategy.clone(),
             quiet: o.quiet,
@@ -192,13 +218,12 @@ pub fn cmd_merge(args: &[String]) -> CliResult<()> {
             into_name: o.into_name.clone(),
             log: o.log,
         };
-        return match crate::cmd::merge_many::merge_heads(&positional, &many)? {
-            crate::cmd::merge_many::ManyOutcome::Single(one) => merge_one(&one, &o),
+        return match crate::cmd::merge_many::merge_heads(positional, &many)? {
+            crate::cmd::merge_many::ManyOutcome::Single(one) => merge_one(&one, o),
             crate::cmd::merge_many::ManyOutcome::Done => Ok(()),
         };
     }
-    drop(repo);
-    merge_one(&positional[0], &o)
+    merge_one(&positional[0], o)
 }
 
 /// `--abort`, `--quit` and `--continue` of an in-progress merge.
@@ -209,6 +234,8 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
     let git_dir = repo.git_dir().to_path_buf();
     if !git_dir.join("MERGE_HEAD").is_file() {
         return match op {
+            // A stopped squash has no `MERGE_HEAD`.
+            "quit" => keep_as_entry(&repo),
             "abort" => Err(CliError::fatal(
                 "There is no merge to abort (MERGE_HEAD missing).",
             )),
@@ -226,7 +253,7 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
     match op {
         "quit" => {
             clear();
-            Ok(())
+            keep_as_entry(&repo)
         }
         "abort" => {
             let head = repo.head_oid()?;
@@ -238,23 +265,13 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
                 &crate::cmd::merge_reset::reset_failed("HEAD"),
             )?;
             clear();
-            Ok(())
+            bring_back(&repo)
         }
         _ => {
             drop(repo);
             crate::cmd::commit::cmd_commit(&[])
         }
     }
-}
-
-/// Stash local changes, run `f`, then re-apply them (`--autostash`).
-fn with_autostash(f: impl FnOnce() -> CliResult<()>) -> CliResult<()> {
-    let stashed = crate::cmd::stash::autostash_push()?;
-    let result = f();
-    if stashed {
-        crate::cmd::stash::autostash_pop()?;
-    }
-    result
 }
 
 /// What the merged-in name is, for the default message.
@@ -380,10 +397,10 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     }
     if o.autostash {
         // Stash only once the merge is really going to happen.
+        let fast_forward = o.ff != Ff::Never && is_ancestor(&repo, &head, &theirs)?;
         drop(repo);
-        let mut plain = o.clone();
-        plain.autostash = false;
-        return with_autostash(|| merge_one(name, &plain));
+        let plain = without_autostash(o);
+        return around(o.squash && !fast_forward, || merge_one(name, &plain));
     }
     let can_ff = is_ancestor(&repo, &head, &theirs)?;
     if can_ff && o.ff != Ff::Never && o.strategy.as_deref() != Some("ours") {
