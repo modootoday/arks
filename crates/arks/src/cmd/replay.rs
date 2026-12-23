@@ -540,8 +540,8 @@ pub(crate) fn refuse_exclusive_sequencer_state(
     }
     let git = repo.git_dir();
     let merge = git.join("MERGE_HEAD").is_file();
-    let cherry =
-        git.join("CHERRY_PICK_HEAD").is_file() || sequencer_dir(repo).join("todo").is_file();
+    let stopped = git.join("CHERRY_PICK_HEAD").is_file();
+    let cherry = stopped || sequencer_dir(repo).join("todo").is_file();
     let rebase = git.join("rebase-merge").is_dir() || git.join("rebase-apply").is_dir();
     let interactive_todo = git.join("rebase-merge").join("git-rebase-todo").is_file()
         || git.join("rebase-merge").join("interactive").is_file();
@@ -563,22 +563,16 @@ pub(crate) fn refuse_exclusive_sequencer_state(
                 "rebase in progress (rebase-merge/rebase-apply); refuse concurrent rebase ({cite})"
             )))
         }
-        SequencerOp::Rebase if cherry => {
-            Err(CliError::Msg(
-                "cherry-pick in progress; refuse concurrent rebase (SEQ-003 / REF-018)".into(),
-            ))
-        }
-        SequencerOp::CherryPick if cherry => {
-            Err(CliError::Msg(
-                "cherry-pick in progress (CHERRY_PICK_HEAD/sequencer); refuse concurrent cherry-pick (SEQ-003)"
-                    .into(),
-            ))
-        }
-        SequencerOp::CherryPick if rebase => {
-            Err(CliError::Msg(
-                "rebase in progress; refuse concurrent cherry-pick (SEQ-001 / REF-018)".into(),
-            ))
-        }
+        SequencerOp::Rebase if cherry => Err(CliError::Msg(
+            "cherry-pick in progress; refuse concurrent rebase (SEQ-003 / REF-018)".into(),
+        )),
+        SequencerOp::CherryPick if stopped => Err(CliError::Msg(
+            "cherry-pick in progress (CHERRY_PICK_HEAD); refuse concurrent cherry-pick (SEQ-003)"
+                .into(),
+        )),
+        SequencerOp::CherryPick if rebase => Err(CliError::Msg(
+            "rebase in progress; refuse concurrent cherry-pick (SEQ-001 / REF-018)".into(),
+        )),
         _ => Ok(()),
     }
 }

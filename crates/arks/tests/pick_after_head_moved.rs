@@ -380,3 +380,76 @@ git rev-parse HEAD | cmp -s - .git/sequencer/abort-safety || echo not at HEAD";
 fn continue_goes_on_after_a_refused_commit() {
     after_a_refusal("--continue");
 }
+
+#[test]
+fn skip_as_git() {
+    compare("--skip");
+}
+
+#[test]
+fn skip_goes_on_after_a_refused_commit() {
+    after_a_refusal("--skip");
+}
+
+/// Other commands while a list waits: exit status and what is there.
+const NEXT: &[&str] = &[
+    "$P cherry-pick middle~2",
+    "$P cherry-pick middle~2; $P cherry-pick --continue",
+    "$P cherry-pick middle~2; $P cherry-pick --abort",
+    "$P cherry-pick twice",
+    "$P cherry-pick twice; $P cherry-pick --abort",
+    "$P cherry-pick twice; $P cherry-pick --skip; $P cherry-pick --abort",
+    "$P cherry-pick middle~1; echo 4 > a; git add a; $P cherry-pick --continue",
+    "$P cherry-pick last~3..last~1",
+    "$P revert --continue",
+    "$P revert --skip",
+    "$P revert --abort",
+    "$P revert --no-edit main~2; $P revert --abort",
+    "$P cherry-pick --skip; git rev-parse ORIG_HEAD",
+    "$P cherry-pick --abort; git rev-parse ORIG_HEAD",
+];
+
+#[test]
+fn next_command_as_git() {
+    if !stock_git() {
+        return;
+    }
+    for moved in [":", "$P reset -q --hard", "$P checkout -q -f other"] {
+        for next in NEXT {
+            let said = |program: &str| {
+                let tmp = tempfile::tempdir().unwrap();
+                sh(tmp.path(), program, SETUP);
+                sh(tmp.path(), program, "$P cherry-pick first~3..first");
+                sh(tmp.path(), program, moved);
+                let (code, ..) = sh(tmp.path(), program, next);
+                (code, sh(tmp.path(), program, STATE).1)
+            };
+            assert_eq!(said("git"), said(ARKS), "{moved}; {next}");
+        }
+    }
+}
+
+/// A revert that changes nothing leaves no commit that is stopped.
+#[test]
+fn empty_revert_as_git() {
+    if !stock_git() {
+        return;
+    }
+    for list in ["other", "other main~1", "main~1 other main~3"] {
+        for next in [
+            ":",
+            "$P revert --continue",
+            "$P revert --skip",
+            "$P revert --abort",
+        ] {
+            let said = |program: &str| {
+                let tmp = tempfile::tempdir().unwrap();
+                sh(tmp.path(), program, SETUP);
+                let (stop, ..) = sh(tmp.path(), program, &format!("$P revert --no-edit {list}"));
+                let (code, ..) = sh(tmp.path(), program, next);
+                (stop, code, sh(tmp.path(), program, STATE).1)
+            };
+            assert_eq!(said("git"), said(ARKS), "revert {list}; {next}");
+        }
+    }
+}
