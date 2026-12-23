@@ -1,10 +1,8 @@
-//! The state of a rebase on disk: the todo list, what is done, the running
-//! step and the recorded stop.
+//! The state of a rebase on disk: the todo list, what is done, and the recorded
+//! stop.
 
 use super::{Kind, kind_name};
-use crate::cmd::shared::is_ancestor;
 use crate::error::CliResult;
-use crate::util::open_repo;
 use arks_object::Commit;
 use arks_oid::Oid;
 use std::fs;
@@ -56,81 +54,11 @@ pub(super) fn line_commit(line: &str) -> Option<&str> {
     words.find(|w| !matches!(*w, "-C" | "-c"))
 }
 
-/// Move `line` from the todo list to `done`, as git does before a step runs.
-/// `running` names a step whose loss would lose a commit or a ref, with the
-/// number of lines after it: a process that dies before the step ends leaves
-/// the file, and [`interrupted`] puts the line back.
+/// Move `line` from the todo list to `done`, as git does before a step runs. A process
+/// that is killed in the step leaves it there: it is not run again.
 pub(super) fn begin_step(dir: &Path, line: &str, rest: &[String]) -> CliResult<()> {
-    if line_commit(line).is_some() || line.starts_with('u') {
-        write_state(dir, "running", &format!("{} {line}\n", rest.len()))?;
-    }
     append_done(dir, line)?;
     write_todo(dir, rest)
-}
-
-pub(super) fn end_step(dir: &Path) {
-    let _ = fs::remove_file(dir.join("running"));
-}
-
-/// Note the commit the running step is about to put HEAD on.
-pub(super) fn step_commits(dir: &Path, new: &Oid) -> CliResult<()> {
-    match fs::read_to_string(dir.join("running")) {
-        Ok(step) => {
-            let line = step.lines().next().unwrap_or_default();
-            write_state(dir, "running", &format!("{line}\n{}\n", new.to_hex()))
-        }
-        Err(_) => Ok(()),
-    }
-}
-
-/// The step a killed process left unfinished.
-pub(super) struct RunningStep {
-    /// Number of todo lines after it.
-    pub after: usize,
-    pub line: String,
-    /// The commit it was about to put HEAD on.
-    pub commit: Option<Oid>,
-}
-
-pub(super) fn running_step(dir: &Path) -> Option<RunningStep> {
-    let text = fs::read_to_string(dir.join("running")).ok()?;
-    let mut lines = text.lines();
-    let (after, line) = lines.next()?.split_once(' ')?;
-    Some(RunningStep {
-        after: after.parse().ok()?,
-        line: line.to_string(),
-        commit: lines.next().and_then(|h| Oid::from_hex(h).ok()),
-    })
-}
-
-/// Is the running step still (or again) the first line of the todo list?
-pub(super) fn is_listed(todo: &[String], step: &RunningStep) -> bool {
-    todo.len() == step.after + 1 && todo.first() == Some(&step.line)
-}
-
-/// Put the step of a killed process back at the front of the todo list, unless
-/// it stopped for the user or HEAD has the commit it made. A step that left
-/// HEAD alone (its result was empty) runs again with the same outcome. Returns
-/// the line put back; it stays recorded until [`end_step`].
-pub(super) fn interrupted(dir: &Path) -> CliResult<Option<String>> {
-    let Some(step) = running_step(dir) else {
-        return Ok(None);
-    };
-    let repo = open_repo()?;
-    let committed = match (step.commit, repo.head_oid().ok()) {
-        (Some(new), Some(head)) => is_ancestor(&repo, &new, &head)?,
-        _ => false,
-    };
-    if committed || dir.join("stopped-sha").exists() {
-        end_step(dir);
-        return Ok(None);
-    }
-    let mut todo = read_lines(&dir.join("git-rebase-todo"));
-    if !is_listed(&todo, &step) {
-        todo.insert(0, step.line.clone());
-        write_todo(dir, &todo)?;
-    }
-    Ok(Some(step.line))
 }
 
 /// Record that the step stopped with its result in the index: `--continue`
@@ -150,5 +78,4 @@ pub(super) fn forget_stop(dir: &Path) {
     for f in ["stopped-sha", "amend", "squash-stopped"] {
         let _ = fs::remove_file(dir.join(f));
     }
-    end_step(dir);
 }

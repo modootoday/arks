@@ -365,23 +365,6 @@ fn reword_survives_a_failing_editor() {
     r.assert_complete();
 }
 
-/// A step whose result is empty leaves HEAD alone. Killed after that, it runs
-/// again and is empty again.
-#[test]
-fn a_kill_after_an_empty_step_changes_nothing() {
-    let r = Repo::new(Tool::Arks);
-    let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e '2s/$/\\\nbreak/'")];
-    let out = r.run_env(&["rebase", "-i", "main"], &env);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    let two = r.ok(&["rev-parse", "topic~2"]);
-    r.write(
-        ".git/rebase-merge/running",
-        &format!("2 pick {} two\n", two.trim()),
-    );
-    assert_eq!(r.run(&["rebase", "--continue"]).0, 0);
-    r.assert_complete();
-}
-
 /// Changes that belong to no recorded stop would be overwritten or lost.
 #[test]
 fn continue_refuses_changes_that_belong_to_no_stop() {
