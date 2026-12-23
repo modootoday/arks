@@ -277,8 +277,9 @@ fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult
         let (_, c) = read_commit(repo, rev)?;
         let subject = crate::cmd::log_format::subject_line(&c.message);
         if kind == "fixup" {
-            let mut text = format!("fixup! {subject}\n\n");
+            let mut text = format!("fixup! {subject}\n");
             if let Some(m) = &joined {
+                text.push('\n');
                 text.push_str(m);
                 text.push('\n');
             }
@@ -386,6 +387,31 @@ fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult
         editor: true,
         template,
     }))
+}
+
+/// Where the message comes from, as `prepare-commit-msg` is told (githooks(5)).
+fn message_source<'a>(
+    repo: &Repository,
+    o: &'a Opts,
+    seed: &Seed,
+) -> (&'static str, Option<&'a str>) {
+    let left = |name| repo.git_dir().join(name).is_file();
+    if !o.messages.is_empty() || o.file.is_some() || o.fixup.is_some() {
+        ("message", None)
+    } else if let Some((rev, _)) = &o.reuse {
+        ("commit", Some(rev.as_str()))
+    } else if o.amend {
+        ("commit", Some("HEAD"))
+    } else if seed.template.is_some() {
+        ("template", None)
+    } else if left("SQUASH_MSG") {
+        // Also after a conflict, which leaves `MERGE_MSG` beside it.
+        ("squash", None)
+    } else if left("MERGE_MSG") {
+        ("merge", None)
+    } else {
+        ("", None)
+    }
 }
 
 fn index_map(entries: &[arks_index::IndexEntry]) -> std::collections::BTreeMap<String, Oid> {
@@ -700,36 +726,23 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     }
     // prepare-commit-msg <file> [<source> [<commit>]]: runs before the editor
     // and is not skipped by --no-verify (githooks(5)).
-    {
-        let (source, sha): (&str, Option<&str>) =
-            if !o.messages.is_empty() || o.file.is_some() || o.fixup.is_some() {
-                ("message", None)
-            } else if seed.template.is_some() {
-                ("template", None)
-            } else if !merge_heads.is_empty() {
-                ("merge", None)
-            } else if let Some((rev, _)) = &o.reuse {
-                ("commit", Some(rev.as_str()))
-            } else if prev.is_some() {
-                ("commit", Some("HEAD"))
-            } else {
-                ("", None)
-            };
-        crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
-            &repo,
-            false,
-            &mut text,
-            source,
-            sha,
-            &[],
-        )?;
-    }
+    let (source, sha) = message_source(&repo, &o, &seed);
+    crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
+        &repo,
+        false,
+        &mut text,
+        source,
+        sha,
+        &[],
+    )?;
     let edited = seed.editor && editor_command().is_some();
     if seed.editor {
         let raw = run_editor(&repo, &text, o.cleanup)?;
         text = raw;
     }
-    let mut message = trailers::cleanup(&text, o.cleanup, edited);
+    // The hook gets the message with its comments; the clean-up comes last.
+    crate::cmd::hooks::run_commit_msg_hook(&repo, o.no_verify, &mut text)?;
+    let message = trailers::cleanup(&text, o.cleanup, edited);
     if message.trim().is_empty() && !o.allow_empty_message {
         return Err(CliError::Exit(
             1,
@@ -745,7 +758,6 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
             "Aborting commit; you did not edit the message.".into(),
         ));
     }
-    crate::cmd::hooks::run_commit_msg_hook(&repo, o.no_verify, &mut message)?;
     // Author.
     let picked = commit_at_stop::picked(&repo)?;
     let mut author: Signature = match (&o.reuse, picked.as_ref(), prev.as_ref()) {
