@@ -396,14 +396,14 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     if oneline_abbrevs {
         out.abbrev_commit = true;
     }
-    rev.specs = paths;
+    rev.specs.extend(paths);
     if out.parents || out.children || out.graph {
         rev.rewrite = true;
     }
     if out.graph && rev.order.is_none() {
         rev.order = Some(revwalk::Order::Topo);
     }
-    if rev.revs.is_empty() && !rev.stdin && !rev.walk_reflogs {
+    if rev.revs.is_empty() && rev.default.is_none() && !rev.stdin && !rev.walk_reflogs {
         return Err(CliError::Usage(
             "usage: git rev-list [<options>] <commit>... [--] [<path>...]".into(),
         ));

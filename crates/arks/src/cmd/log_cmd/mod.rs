@@ -21,23 +21,22 @@
 
 mod options;
 mod render;
+mod show;
 mod walk;
 
 pub(crate) use render::{decoration_labels, format_commit_header};
+pub use show::cmd_show;
 
-use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::{self, Content, combined};
 use crate::cmd::log_format::{FmtCtx, Pretty};
 use crate::cmd::log_graph::Graph;
 use crate::cmd::mailmap::Mailmap;
 use crate::cmd::reflog_walk;
 use crate::cmd::revwalk;
-use crate::cmd::shared::{resolve_rev, tag_target};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
-use arks_object::{Commit, ObjectKind, Signature};
 use arks_oid::Oid;
-use options::{Decorate, DiffMerges, LogOpts, parse_opts, pathspecs};
+use options::{Decorate, DiffMerges, ParsedLogOpts, parse_opts, pathspecs};
 use render::{
     HeaderFmt, Printer, RecordDiff, decorations_filtered, diff_against, mark_of,
     pretty_uses_decoration,
@@ -46,9 +45,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use walk::{follow_select, line_log_select, sources};
 
-/// Shared driver for `log` and `whatchanged`.
-fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
-    let (mut opts, paths, parsed_repo, parsed_cfg) = parse_opts(args, cmd)?;
+/// Shared driver for `log`, `whatchanged`, and `show` when it walks.
+fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str) -> CliResult<()> {
     if cmd == "whatchanged" && !opts.diff.any_format() {
         opts.diff.raw = true;
         opts.diff_given = true;
@@ -108,19 +106,8 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
         ));
     } else {
         let tips = revwalk::resolve_tips(&repo, &opts.rev, Some("HEAD"))?;
-        if tips.include.is_empty() && tips.given.is_empty() {
-            let has_ref_selector = args.iter().any(|a| {
-                a == "--all"
-                    || a == "--branches"
-                    || a.starts_with("--branches=")
-                    || a == "--tags"
-                    || a.starts_with("--tags=")
-                    || a == "--remotes"
-                    || a.starts_with("--remotes=")
-                    || a == "--glob"
-                    || a.starts_with("--glob=")
-            });
-            if opts.rev.revs.is_empty() && !has_ref_selector && repo.head_oid().is_err() {
+        if tips.include.is_empty() && tips.named.iter().all(|one| one.excluded) {
+            if opts.rev.revs.is_empty() && repo.head_oid().is_err() {
                 let branch = crate::reflog::head_label(&repo);
                 return Err(CliError::fatal(format!(
                     "your current branch '{branch}' does not have any commits yet"
@@ -160,11 +147,11 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
         Some(line_log_select(&repo, &opts, &paths, &mut list)?)
     };
     let content = Content::new(&repo);
-    let merges = opts.merges.unwrap_or(if opts.rev.first_parent {
-        DiffMerges::FirstParent
-    } else {
-        DiffMerges::Off
-    });
+    let otherwise = match cmd {
+        "show" => DiffMerges::Dense,
+        _ => DiffMerges::Off,
+    };
+    let merges = opts.merges_or(otherwise);
     // `-q` in log does not suppress diffs (only `show -q` does).
     let wants_diff = opts.diff.any_format();
     let diff_filter_opts = opts.diff.clone();
@@ -448,7 +435,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
                         &mark,
                         None,
                         &RecordDiff::Combined(e, mode, fp),
-                        false,
+                        cmd == "show",
                     )?;
                 }
             }
@@ -484,253 +471,10 @@ thread_local! {
 
 pub fn cmd_log(args: &[String]) -> CliResult<()> {
     // Cite: https://git-scm.com/docs/git-log
-    run_log(args, "log")
+    run_log(parse_opts(args, "log")?, "log")
 }
 
 pub fn cmd_whatchanged(args: &[String]) -> CliResult<()> {
     // Cite: https://git-scm.com/docs/git-whatchanged
-    run_log(args, "whatchanged")
-}
-
-pub fn cmd_show(args: &[String]) -> CliResult<()> {
-    // Cite: https://git-scm.com/docs/git-show
-    let (mut opts, paths, parsed_repo, parsed_cfg) = parse_opts(args, "show")?;
-    let repo = match parsed_repo {
-        Some(r) => r,
-        None => open_repo()?,
-    };
-    let specs = pathspecs(&repo, &paths)?;
-    if !opts.diff.any_format() && !opts.diff.no_output {
-        opts.diff.patch = true;
-    }
-    if opts.quiet {
-        opts.diff.no_output = true;
-    }
-    let revs = if opts.rev.revs.is_empty() {
-        vec!["HEAD".to_string()]
-    } else {
-        opts.rev.revs.clone()
-    };
-    let decorate = matches!(opts.decorate, Some(Decorate::Short) | Some(Decorate::Full));
-    let decos = if decorate || pretty_uses_decoration(&opts.pretty) {
-        Some(decorations_filtered(
-            &repo,
-            opts.decorate == Some(Decorate::Full),
-            &opts.decorate_refs,
-            &opts.decorate_refs_exclude,
-        )?)
-    } else {
-        None
-    };
-    let mailmap = if opts.mailmap {
-        Some(Mailmap::load(work_tree(&repo).ok().as_deref(), &parsed_cfg))
-    } else {
-        None
-    };
-    let content = Content::new(&repo);
-    let empty_src = HashMap::new();
-    let merges = opts.merges.unwrap_or(DiffMerges::Dense);
-    let abbrev = match (opts.abbrev_commit, &opts.pretty) {
-        (Some(false), _) => None,
-        (Some(true), _) | (None, Pretty::Oneline) => Some(opts.abbrev),
-        _ => None,
-    };
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    let mut printer = Printer {
-        content: &content,
-        opts: &opts,
-        fmt: HeaderFmt {
-            repo: &repo,
-            pretty: opts.pretty.clone(),
-            decorate,
-            abbrev,
-            parents: opts.parents,
-            children: None,
-            source: opts.source.then_some(&empty_src),
-            mailmap: mailmap.as_ref(),
-            log_size: opts.log_size,
-            show_signature: opts.show_signature,
-            ctx: FmtCtx {
-                date: opts.date.clone(),
-                decorations: decos.as_ref(),
-                abbrev: Some(opts.abbrev),
-                repo: Some(&repo),
-                reflog: None,
-            },
-        },
-        shown_one: false,
-        graph: None,
-        missing_newline: false,
-    };
-    for rev in &revs {
-        if rev.contains("..") {
-            // A range walks like `log` (`show A..B`).
-            let mut ro = opts.rev.clone();
-            ro.revs = vec![rev.clone()];
-            ro.no_walk = None;
-            ro.specs = specs.clone();
-            let tips = revwalk::resolve_tips(&repo, &ro, None)?;
-            for w in revwalk::walk(&repo, &ro, &tips)? {
-                show_commit(
-                    &mut printer,
-                    &mut out,
-                    &content,
-                    &opts,
-                    merges,
-                    &w.oid,
-                    &w.commit,
-                    &specs,
-                )?;
-            }
-            continue;
-        }
-        let mut oid = resolve_rev(&repo, rev)?;
-        loop {
-            let obj = repo.store().get_shared(&oid)?;
-            match obj.kind {
-                ObjectKind::Commit => {
-                    let mut c = Commit::decode(&obj.payload)?;
-                    if repo.is_shallow_commit(&oid) {
-                        c.parents.clear();
-                    }
-                    show_commit(
-                        &mut printer,
-                        &mut out,
-                        &content,
-                        &opts,
-                        merges,
-                        &oid,
-                        &c,
-                        &specs,
-                    )?;
-                    break;
-                }
-                ObjectKind::Tag => {
-                    if printer.shown_one {
-                        writeln!(out)?;
-                    }
-                    write_tag(&mut out, &obj.payload, &opts.date)?;
-                    printer.shown_one = true;
-                    oid = tag_target(&obj.payload)
-                        .ok_or_else(|| CliError::Msg(format!("{rev}: bad tag object")))?;
-                }
-                ObjectKind::Blob => {
-                    out.write_all(&obj.payload)?;
-                    break;
-                }
-                ObjectKind::Tree => {
-                    if printer.shown_one {
-                        writeln!(out)?;
-                    }
-                    writeln!(out, "tree {rev}\n")?;
-                    let t = arks_object::Tree::decode(&obj.payload, repo.oid_kind())?;
-                    for e in &t.entries {
-                        let slash = if e.mode.is_tree() { "/" } else { "" };
-                        writeln!(out, "{}{slash}", e.name)?;
-                    }
-                    printer.shown_one = true;
-                    break;
-                }
-            }
-        }
-    }
-    out.flush()?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn show_commit(
-    printer: &mut Printer<'_>,
-    out: &mut impl Write,
-    content: &Content<'_>,
-    opts: &LogOpts,
-    merges: DiffMerges,
-    oid: &Oid,
-    c: &Commit,
-    specs: &[String],
-) -> CliResult<()> {
-    if !opts.line_ranges.is_empty() {
-        let work = work_tree(content.repo)?;
-        let ls = crate::cmd::line_log::parse_specs(&opts.line_ranges, &work)?;
-        let t = crate::cmd::line_log::show_text(content.repo, c, &ls)?;
-        let diff = if opts.diff.no_output {
-            RecordDiff::None
-        } else {
-            RecordDiff::Text(format!("\n{t}"))
-        };
-        return printer.commit(out, oid, c, "", None, &diff, false);
-    }
-    if c.parents.len() < 2 {
-        let p = diff_against(content, &opts.diff, c.parents.first(), c, specs)?;
-        return printer.commit(out, oid, c, "", None, &RecordDiff::Pairs(p), false);
-    }
-    let d = &opts.diff;
-    match merges {
-        DiffMerges::Off => printer.commit(out, oid, c, "", None, &RecordDiff::None, false),
-        DiffMerges::FirstParent => {
-            let p = diff_against(content, d, c.parents.first(), c, specs)?;
-            printer.commit(out, oid, c, "", None, &RecordDiff::Pairs(p), false)
-        }
-        DiffMerges::Separate => {
-            for parent in &c.parents {
-                let p = diff_against(content, d, Some(parent), c, specs)?;
-                printer.commit(out, oid, c, "", Some(parent), &RecordDiff::Pairs(p), false)?;
-            }
-            Ok(())
-        }
-        DiffMerges::Remerge => {
-            let (p, msgs) = crate::cmd::remerge::remerge_pairs(content, d, c, specs)?;
-            printer.commit(out, oid, c, "", None, &RecordDiff::Remerge(p, msgs), false)
-        }
-        DiffMerges::Combined | DiffMerges::Dense => {
-            // Stat formats of a merge show the first-parent diff.
-            let fp = if combined::wants_stat(d) {
-                diff_against(content, d, c.parents.first(), c, specs)?
-            } else {
-                Vec::new()
-            };
-            let mode = if merges == DiffMerges::Dense {
-                combined::Mode::Dense
-            } else {
-                combined::Mode::Combined
-            };
-            let e = combined::entries(content, d, &c.parents, oid, specs)?;
-            printer.commit(
-                out,
-                oid,
-                c,
-                "",
-                None,
-                &RecordDiff::Combined(e, mode, fp),
-                true,
-            )
-        }
-    }
-}
-
-/// Annotated tag header as `git show` prints it: `tag <name>`, `Tagger:`,
-/// `Date:`, blank line, then the tag message.
-fn write_tag(out: &mut impl Write, payload: &[u8], date: &DateStyle) -> CliResult<()> {
-    let text = String::from_utf8_lossy(payload);
-    let (head, body) = text.split_once("\n\n").unwrap_or((&text, ""));
-    let mut name = "";
-    let mut tagger = None;
-    for line in head.lines() {
-        if let Some(v) = line.strip_prefix("tag ") {
-            name = v;
-        } else if let Some(v) = line.strip_prefix("tagger ") {
-            tagger = Signature::parse_line(v).ok();
-        }
-    }
-    writeln!(out, "tag {name}")?;
-    if let Some(t) = &tagger {
-        writeln!(out, "Tagger: {} <{}>", t.name, t.email)?;
-        writeln!(out, "Date:   {}", date.format(t))?;
-    }
-    writeln!(out)?;
-    write!(out, "{body}")?;
-    if !body.is_empty() && !body.ends_with('\n') {
-        writeln!(out)?;
-    }
-    Ok(())
+    run_log(parse_opts(args, "whatchanged")?, "whatchanged")
 }

@@ -62,7 +62,7 @@ duplicate	crates/arks/src/cmd/diffcore/xdiff.rs	90
 duplicate	crates/arks/src/cmd/format_patch/mod.rs	20
 duplicate	crates/arks/src/cmd/ignore.rs	100
 duplicate	crates/arks/src/cmd/internal_helpers.rs	10
-duplicate	crates/arks/src/cmd/log_cmd/options.rs	20
+duplicate	crates/arks/src/cmd/log_cmd/options.rs	10
 duplicate	crates/arks/src/cmd/log_format.rs	20
 duplicate	crates/arks/src/cmd/matrix_cmds/ops.rs	10
 duplicate	crates/arks/src/cmd/merge.rs	100
@@ -83,7 +83,7 @@ duplicate	crates/arks/src/cmd/rebase.rs	30
 duplicate	crates/arks/src/cmd/remote_admin.rs	30
 duplicate	crates/arks/src/cmd/replay.rs	50
 duplicate	crates/arks/src/cmd/request_pull.rs	10
-duplicate	crates/arks/src/cmd/rev_list.rs	70
+duplicate	crates/arks/src/cmd/rev_list.rs	60
 duplicate	crates/arks/src/cmd/revwalk.rs	70
 duplicate	crates/arks/src/cmd/shared.rs	60
 duplicate	crates/arks/src/cmd/sign.rs	60
@@ -128,7 +128,7 @@ file	crates/arks/src/cmd/pick.rs	1050
 file	crates/arks/src/cmd/plumbing.rs	1050
 file	crates/arks/src/cmd/rebase.rs	1700
 file	crates/arks/src/cmd/remote_local.rs	1100
-file	crates/arks/src/cmd/revwalk.rs	1500
+file	crates/arks/src/cmd/revwalk.rs	1400
 file	crates/arks/src/cmd/server/mod.rs	1150
 file	crates/arks/src/cmd/shared.rs	1300
 file	crates/arks/src/cmd/stash.rs	1200
@@ -249,7 +249,6 @@ function	crates/arks/src/cmd/rebase.rs::start	400
 function	crates/arks/src/cmd/remote_local.rs::fetch_local	500
 function	crates/arks/src/cmd/rev_list.rs::cmd_rev_list	350
 function	crates/arks/src/cmd/revwalk.rs::raw_walk	200
-function	crates/arks/src/cmd/revwalk.rs::resolve_tips	200
 function	crates/arks/src/cmd/revwalk.rs::walk	300
 function	crates/arks/src/cmd/server/config.rs::cmd_serve_config	200
 function	crates/arks/src/cmd/server/mod.rs::cmd_serve	450
