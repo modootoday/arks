@@ -177,6 +177,67 @@ fn a_lock_that_stays_is_refused_as_git_does() {
     assert_eq!(seen[0], seen[1]);
 }
 
+/// The same object with a note at more than one path of the tree.
+#[test]
+fn notes_of_one_object_at_two_paths_are_joined() {
+    if !git_available() {
+        return;
+    }
+    let texts: &[&[&str]] = &[
+        &["flat\n", "fan\n"],
+        &["flat", "fan"],
+        &["flat\n\n", "fan\n\n"],
+        &["", "fan\n"],
+        &["flat\n", ""],
+        &["\n", "fan\n"],
+        &["same\n", "same\n"],
+        &["one\n", "two\n", "three\n"],
+    ];
+    let commands: &[&[&str]] = &[
+        &["notes", "list"],
+        &["notes", "show", "HEAD~1"],
+        &["notes", "add", "-m", "new", "HEAD"],
+        &["notes", "append", "-m", "more", "HEAD~1"],
+        &["notes", "copy", "HEAD~1", "HEAD"],
+        &["notes", "remove", "HEAD~1"],
+    ];
+    let mut wrong = Vec::new();
+    for texts in texts {
+        let mut seen = Vec::new();
+        for program in ["git", ARKS] {
+            let dir = repository(2);
+            let object = git(dir.path(), &["rev-parse", "HEAD~1"]);
+            let paths = [
+                object.clone(),
+                format!("{}/{}", &object[..2], &object[2..]),
+                format!("{}/{}/{}", &object[..2], &object[2..4], &object[4..]),
+            ];
+            let entries: Vec<(&str, &str, &str)> = texts
+                .iter()
+                .zip(&paths)
+                .map(|(text, path)| ("100644", *text, path.as_str()))
+                .collect();
+            let start = tree_commit(dir.path(), None, &entries);
+            for args in commands {
+                git(dir.path(), &["update-ref", "refs/notes/commits", &start]);
+                let out = run(program, dir.path(), args);
+                seen.push((
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout).replace('\r', ""),
+                    git(dir.path(), &["notes", "list"]),
+                ));
+            }
+        }
+        let (stock, ours) = seen.split_at(commands.len());
+        for (args, (stock, ours)) in commands.iter().zip(stock.iter().zip(ours)) {
+            if stock != ours {
+                wrong.push(format!("{texts:?} {args:?}: git {stock:?}, arks {ours:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Texts in any encoding, with and without a newline at the end.
 #[test]
 fn the_text_of_a_note_is_kept_byte_by_byte() {
