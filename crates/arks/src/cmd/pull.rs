@@ -353,20 +353,34 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     if !ff_only {
         crate::cmd::merge_unfinished::refuse_merge(&repo)?;
     }
+    let (up_to_date, fast_forward) = how_heads_relate(&repo, head.as_ref(), &heads, no_ff)?;
+    let squash = p.on("squash") && !up_to_date;
     let merge = || {
-        crate::cmd::merge_autostash::after_a_squash(|| {
+        crate::cmd::merge_autostash::after_a_squash(squash, || {
             merge_heads(&p, &repo, &heads, head, &msg, ff_only, no_ff)
         })
     };
-    if !autostash {
+    if !autostash || up_to_date || (ff_only && !fast_forward) {
         return merge();
     }
-    let fast_forward = match (&head, heads.as_slice()) {
-        (Some(h), [one]) if !no_ff => crate::cmd::shared::is_ancestor(&repo, h, &one.oid)?,
-        (None, _) => true,
-        _ => false,
-    };
-    crate::cmd::merge_autostash::around(p.on("squash") && !fast_forward, merge)
+    crate::cmd::merge_autostash::around(squash && !fast_forward, merge)
+}
+
+/// Whether there is nothing to merge, and whether HEAD can fast-forward.
+fn how_heads_relate(
+    repo: &arks_repo::Repository,
+    head: Option<&arks_oid::Oid>,
+    heads: &[MergeHead],
+    no_ff: bool,
+) -> CliResult<(bool, bool)> {
+    use crate::cmd::shared::is_ancestor;
+    Ok(match (head, heads) {
+        (Some(h), [one]) => (
+            is_ancestor(repo, &one.oid, h)?,
+            !no_ff && is_ancestor(repo, h, &one.oid)?,
+        ),
+        (head, _) => (false, head.is_none()),
+    })
 }
 
 /// `--verify-signatures`: every commit to merge has a signature.
