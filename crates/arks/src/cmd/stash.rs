@@ -23,7 +23,7 @@ pub(crate) use self::autostash::{
 };
 use self::entry::{Sel, entry, entry_index};
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
-use self::staged::staged_changes;
+use self::staged::ready_index;
 use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -884,22 +884,23 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         Err(_) => HashMap::new(),
     };
     let mut index = read_index(&repo)?;
+    // `--index`: what the index will hold, or a refusal.
+    let staged = if with_index {
+        ready_index(
+            &mut repo,
+            [&base_map, &i_map, &head],
+            &mut index,
+            drop_after,
+        )?
+    } else {
+        Vec::new()
+    };
     let idx: HashMap<String, (Oid, u32)> = index
         .entries
         .iter()
         .filter(|e| e.stage() == 0)
         .map(|e| (e.path.clone(), (e.oid, e.mode)))
         .collect();
-    // `--index`: what the index will hold, or a refusal before anything changes.
-    let staged = if with_index {
-        staged_changes(&mut repo, &base_map, &i_map, &head, &index).inspect_err(|_| {
-            if drop_after {
-                println!("The stash entry is kept in case you need it again.");
-            }
-        })?
-    } else {
-        Vec::new()
-    };
     let mut paths: Vec<&String> = base_map.keys().chain(w_map.keys()).collect();
     paths.sort();
     paths.dedup();
