@@ -104,10 +104,6 @@ fn state(root: &Path) -> (BTreeMap<String, String>, String) {
 
 /// `args` is refused with git's message and nothing has changed.
 fn refused(args: &[&str], conflict: bool) {
-    refused_with(128, args, conflict);
-}
-
-fn refused_with(code: i32, args: &[&str], conflict: bool) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("r");
     repository(&root, conflict);
@@ -115,7 +111,7 @@ fn refused_with(code: i32, args: &[&str], conflict: bool) {
     let out = run(ARKS, &root, args);
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(state(&root), before, "{args:?} changed something: {err}");
-    assert_eq!(out.status.code(), Some(code), "{args:?}: {err}");
+    assert_eq!(out.status.code(), Some(128), "{args:?}: {err}");
     assert_eq!(err.trim_end(), MESSAGE, "{args:?}");
     assert!(out.stdout.is_empty(), "{args:?} printed something");
     if git_available() {
@@ -208,9 +204,8 @@ fn reading_commands_refuse_an_empty_pathspec() {
     ] {
         refused(args, false);
     }
-    // Every failure of `status` ends with 1 here, whatever its cause.
-    refused_with(1, &["status", "-s", ""], false);
-    refused_with(1, &["status", "-s", "--", "a", ""], false);
+    refused(&["status", "-s", ""], false);
+    refused(&["status", "-s", "--", "a", ""], false);
 }
 
 #[test]
