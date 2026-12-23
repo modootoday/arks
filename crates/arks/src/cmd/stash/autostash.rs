@@ -11,6 +11,11 @@ use arks_repo::Repository;
 /// `--autostash` of rebase / merge: stash local changes as an entry named
 /// `autostash` and reset the work tree. Returns whether anything was stashed.
 pub(crate) fn autostash_push() -> CliResult<bool> {
+    autostash_push_if(|| Ok(()))
+}
+
+/// The same. `may` can refuse when there is something to stash; nothing has changed then.
+pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResult<bool> {
     let mut repo = open_repo()?;
     let o = PushOpts {
         message: Some("autostash".into()),
@@ -19,6 +24,7 @@ pub(crate) fn autostash_push() -> CliResult<bool> {
     let Some(c) = create_stash(&mut repo, &o)? else {
         return Ok(false);
     };
+    may()?;
     store(&repo, c.commit, "autostash")?;
     let work = work_tree(&repo)?;
     crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head)?;
@@ -42,7 +48,11 @@ pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> CliResult<()> {
 
 /// Re-apply the autostash entry; when it does not apply, keep it and say so.
 pub(crate) fn autostash_pop() -> CliResult<()> {
-    match stash_apply(&[], true, false, true) {
+    let popped = stash_apply(&[], true, false, false).and_then(|()| {
+        let repo = open_repo()?;
+        stash_drop(&repo, &entry_index(&repo, &[])?, true)
+    });
+    match popped {
         Ok(()) => eprintln!("Applied autostash."),
         Err(_) => eprintln!(
             "Applying autostash resulted in conflicts.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."

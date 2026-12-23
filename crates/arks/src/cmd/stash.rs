@@ -18,7 +18,9 @@ mod entry;
 mod merge;
 mod staged;
 
-pub(crate) use self::autostash::{autostash_pop, autostash_push, autostash_put, autostash_take};
+pub(crate) use self::autostash::{
+    autostash_pop, autostash_push, autostash_push_if, autostash_put, autostash_take,
+};
 use self::entry::{Sel, entry, entry_index};
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
 use self::staged::staged_changes;

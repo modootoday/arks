@@ -10,11 +10,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// `side` conflicts with `main` in `a`, `clean` adds a file, `same` changes the
-/// file that the user edited. HEAD is on `main`, or before it for `ff`.
+/// file that the user edited, `other` adds one more. HEAD is on `main`, or before it for `ff`.
 const SETUP: &str =
     "set -e; git init -q -b main .; echo 1 > a; echo e > e; git add a e; git commit -qm base
 git checkout -q -b clean; echo z > z; git add z; git commit -qm clean
 git checkout -q -b same main; echo theirs > e; git commit -qam same
+git checkout -q -b other main; echo o > o; git add o; git commit -qm other
 git checkout -q -b side main; echo 2 > a; git commit -qam side
 git checkout -q -b ff main; git checkout -q main; echo 3 > a; git commit -qam main
 [ -z \"$ON\" ] || git checkout -q $ON; echo mine >> e";
@@ -138,12 +139,34 @@ fn the_edit_is_never_lost() {
 
 #[test]
 fn matches_stock_git() {
+    as_stock_git(STARTS);
+}
+
+/// `same` changes the file with the edit, `clean` does not.
+#[test]
+fn merges_that_change_the_file_as_stock_git() {
+    as_stock_git(&[
+        ("", "$P merge --autostash clean same"),
+        ("", "$P merge --autostash clean other"),
+        ("", "git config merge.autostash true; $P merge clean same"),
+        ("", "git add e; $P merge --autostash clean other"),
+        ("", "$P merge --autostash --no-commit same"),
+        ("", "$P merge --autostash --no-commit clean same"),
+        ("", "$P merge --autostash --squash clean same"),
+        ("", "$P merge --autostash clean side"),
+        ("", "$P merge --autostash main clean"),
+        ("", "$P merge --autostash --ff-only clean same"),
+        ("", "$P pull -q --no-rebase --autostash . clean other"),
+    ]);
+}
+
+fn as_stock_git(starts: &[(&str, &str)]) {
     if !stock_git() {
         eprintln!("stock git not installed; skipped");
         return;
     }
     let mut wrong = String::new();
-    for start in STARTS {
+    for start in starts {
         for end in ENDS {
             // `commit` words its refusal over unmerged files differently.
             if start.1.ends_with(" same") && end.contains("git add a; $P commit") {
@@ -162,6 +185,12 @@ fn matches_stock_git() {
                 git.1.2.clear();
                 arks.1.2.clear();
             }
+            // `pull` names the branches one by one.
+            let state = &mut arks.2.1;
+            *state = state.replace(
+                "branch 'clean', branch 'other'",
+                "branches 'clean' and 'other'",
+            );
             if git != arks {
                 wrong += &format!("==== {start:?}, {end}\n git {git:?}\narks {arks:?}\n");
             }
@@ -170,49 +199,174 @@ fn matches_stock_git() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
-/// Another merge while the first one waits. The states are those of git, except
-/// where git loses the edits of a `--squash`: arks makes a stash entry of them.
+/// `merge --abort` that cannot write the index leaves the merge open, and the edits
+/// that waited are named nowhere.
+#[test]
+fn an_abort_that_is_refused_as_stock_git() {
+    if !stock_git() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let end = "touch .git/index.lock; $P merge --abort; r=$?; rm .git/index.lock; exit $r";
+    for start in [
+        "$P merge --autostash --no-commit clean",
+        "$P merge --autostash --no-commit same",
+        "$P merge --autostash side",
+    ] {
+        let seen = [run("git", ("", start), end), run(ARKS, ("", start), end)];
+        let [git, arks] = seen.map(|(started, said, state)| (started, said.0, state));
+        assert_eq!(arks, git, "{start}");
+        assert_eq!(arks.1, Some(128), "{start}");
+        assert!(!arks.2.1.contains("AUTOSTASH"), "{start}: {arks:?}");
+        assert!(arks.2.1.contains("MERGE_HEAD"), "{start}: {arks:?}");
+    }
+}
+
+/// The second `merge --abort` ends the merge and says nothing of the edits. The name
+/// that the merge printed when it began brings them back.
+#[test]
+fn an_abort_after_a_refused_one_does_not_bring_the_edits_back() {
+    if !stock_git() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let starts = [
+        "$P merge --autostash --no-commit same > out",
+        "$P merge --autostash --no-commit clean > out",
+    ];
+    let refused = [
+        "echo other > e; $P merge --abort && exit 9; git checkout -q -f -- e",
+        "touch .git/index.lock; $P merge --abort && exit 9; rm .git/index.lock",
+    ];
+    for (start, first) in [
+        (starts[0], refused[0]),
+        (starts[0], refused[1]),
+        (starts[1], refused[1]),
+    ] {
+        let end = format!("{first}; $P merge --abort 2>&1; echo \"=> $?\"");
+        let seen = [run("git", ("", start), &end), run(ARKS, ("", start), &end)];
+        let [git, arks] = seen.map(|(started, said, state)| (started, said.1, state));
+        assert_eq!(arks, git, "{start}; {first}");
+        assert_eq!(arks.1, "=> 0\n", "{start}; {first}");
+        assert!(!arks.2.1.contains("mine"), "{start}; {first}: {arks:?}");
+        assert!(arks.2.1.contains("stash \n"), "{start}; {first}: {arks:?}");
+        let back = "$P stash store $(sed -n 's/^Created autostash: //p' out); $P stash pop > /dev/null; cat e";
+        let end = format!("{first}; $P merge --abort; {back}");
+        let (_, said, _) = run(ARKS, ("", start), &end);
+        assert_eq!(said.1, "e\nmine\n", "{start}; {first}: {said:?}");
+    }
+}
+
+/// What is done between a merge that stopped and the next one: nothing, a commit made
+/// without `commit`, so that there is nothing to stash, and one made with it.
+const BETWEEN: &[&str] = &[
+    "echo new > n; git add n",
+    "git update-ref HEAD $(git commit-tree -p HEAD -m own $(git write-tree)); git rm -qf --cached n 2> /dev/null; rm -f n",
+    "$P commit -q -m own",
+];
+
+const SECONDS: &[&str] = &[
+    "$P merge --autostash same",
+    "$P merge same",
+    "$P merge clean",
+    "$P merge --autostash --squash same",
+    "$P merge --squash same",
+    "$P merge --autostash --no-commit same",
+    "$P merge --autostash side",
+    "$P merge side",
+    "$P merge --ff-only same",
+    "$P merge --autostash --ff-only same",
+    "$P merge main",
+    "$P merge --autostash main",
+    "$P merge --squash main",
+    "$P pull -q --no-rebase . same",
+    "$P pull -q --no-rebase --autostash . same",
+    "$P pull -q --no-rebase --autostash . main",
+    "$P pull -q --rebase . same",
+];
+
+/// `MERGE_AUTOSTASH` has room for the edits of one merge. git 2.56 refuses a second one
+/// that has edits to set aside; 2.43 drops the first.
+fn git_refuses_a_second() -> bool {
+    let first = ("", "$P merge --autostash --squash clean");
+    run("git", first, "$P merge --autostash same").1.0 == Some(128)
+}
+
+/// Another merge while the first one waits.
 #[test]
 fn a_second_merge_does_not_take_the_place_of_the_first() {
     if !stock_git() {
         eprintln!("stock git not installed; skipped");
         return;
     }
-    let firsts = [
+    let refuses = git_refuses_a_second();
+    let mut wrong = String::new();
+    for first in [
         "$P merge --autostash --no-commit clean",
         "$P merge --autostash side",
         "$P merge --autostash --squash clean",
-    ];
-    for first in firsts {
-        for second in [
-            "$P merge --autostash same",
-            "$P merge same",
-            "$P merge --autostash --squash same",
-            "$P merge --ff-only same",
-            "$P merge main",
-            "$P pull -q --no-rebase . same",
-            "$P pull -q --no-rebase --autostash . same",
-            "$P pull -q --rebase . same",
-        ] {
-            let squash = first.contains("--squash");
-            // The newer edits come back, not the ones that waited longer.
-            let newer = format!("echo new > n; git add n; {second}; $P merge --quit; cat n");
-            if squash && second.contains("--autostash") && !second.contains("--squash") {
-                let arks = run(ARKS, ("", first), &newer);
-                assert!(arks.1.1.ends_with("new\n"), "{first}, {second}: {arks:?}");
-            }
-            let end =
-                format!("{second}; echo \"=> $?\"; test ! -f .git/MERGE_HEAD || $P merge --abort");
-            let arks = run(ARKS, ("", first), &end);
-            let state = &arks.2.1;
-            let kept = ["mine", "stash@{0}: autostash", "MERGE_AUTOSTASH"]
-                .iter()
-                .any(|place| state.contains(place));
-            assert!(kept, "{first}, {second}: {state}");
-            if !squash {
-                assert_eq!(arks, run("git", ("", first), &end), "{first}, {second}");
+    ] {
+        for between in BETWEEN {
+            for second in SECONDS {
+                let end = format!(
+                    "{between}; {second}; echo \"=> $?\"; echo $(cat .git/MERGE_AUTOSTASH)"
+                );
+                let mut arks = run(ARKS, ("", first), &end);
+                let state = &arks.2.1;
+                let kept = ["mine", "stash@{0}: autostash", "MERGE_AUTOSTASH"]
+                    .iter()
+                    .any(|place| state.contains(place));
+                assert!(kept, "{first}, {between}, {second}: {state}");
+                let mut git = run("git", ("", first), &end);
+                if !refuses && arks.1.2.contains("'MERGE_AUTOSTASH'") {
+                    continue;
+                }
+                // Only the exit status: the words of `merge` differ in places.
+                for said in [&mut arks.1, &mut git.1] {
+                    let from = said.1.find("=> ").unwrap_or(0);
+                    said.1 = said.1.split_off(from);
+                    said.2.clear();
+                }
+                if arks != git {
+                    wrong +=
+                        &format!("== {first}; {between}; {second}\narks {arks:?}\ngit  {git:?}\n");
+                }
             }
         }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The same refusal with fixed values: next to git 2.43 the test above leaves it out.
+#[test]
+fn new_edits_do_not_take_the_place_of_those_that_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let setup = SETUP.replace("git ", "$P ");
+    assert_eq!(sh(dir, ARKS, "", &setup).0, Some(0));
+    assert_eq!(
+        sh(dir, ARKS, "", "$P merge --autostash --squash clean").0,
+        Some(0)
+    );
+    let look = "$P rev-parse HEAD; $P ls-files -s; $P status --porcelain; cat a e z n
+cat .git/MERGE_AUTOSTASH; echo \"stash $($P stash list)\"; ls .git | grep MERGE_";
+    sh(dir, ARKS, "", "echo new >> a; echo n > n; $P add n");
+    let before = sh(dir, ARKS, "", look);
+    assert!(before.1.contains("new\n") && before.1.contains("stash \n"));
+    assert!(before.1.contains("MERGE_AUTOSTASH"), "{before:?}");
+    for second in [
+        "merge --autostash same",
+        "merge --autostash --squash same",
+        "merge --autostash --no-commit same",
+        "pull -q --no-rebase --autostash . same",
+    ] {
+        let (code, out, err) = sh(dir, ARKS, "", &format!("$P {second}"));
+        assert_eq!((code, out.as_str()), (Some(128), ""), "{second}: {err}");
+        assert_eq!(
+            err,
+            "fatal: update_ref failed for ref 'MERGE_AUTOSTASH': cannot lock ref 'MERGE_AUTOSTASH': reference already exists\n"
+        );
+        assert_eq!(sh(dir, ARKS, "", look), before, "{second}");
     }
 }
 

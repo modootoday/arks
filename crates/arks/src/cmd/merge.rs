@@ -4,7 +4,7 @@
 //! Fs-1: FF + `--no-ff` when FF-capable.
 //! Fs-2: diverged three-way merge (clean or conflicted index).
 
-use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, keep_as_entry};
+use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, forget, keep_as_entry};
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -181,7 +181,7 @@ pub fn cmd_merge(args: &[String]) -> CliResult<()> {
         return Err(CliError::fatal("No remote for the current branch."));
     }
     drop(repo);
-    after_a_squash(|| merge_named(&positional, &o))
+    after_a_squash(o.squash, || merge_named(&positional, &o))
 }
 
 /// `--autostash`, else `merge.autostash`.
@@ -217,6 +217,7 @@ fn merge_named(positional: &[String], o: &MergeOpts) -> CliResult<()> {
             ff_only: o.ff == Ff::Only,
             into_name: o.into_name.clone(),
             log: o.log,
+            autostash: o.autostash,
         };
         return match crate::cmd::merge_many::merge_heads(positional, &many)? {
             crate::cmd::merge_many::ManyOutcome::Single(one) => merge_one(&one, o),
@@ -263,7 +264,8 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
                 &work,
                 &head,
                 &crate::cmd::merge_reset::reset_failed("HEAD"),
-            )?;
+            )
+            .inspect_err(|_| forget(&repo))?;
             clear();
             bring_back(&repo)
         }
@@ -358,6 +360,18 @@ fn refused_by_ort(e: CliError) -> CliError {
     crate::cmd::merge_engine::refused_as(e, 2, "Merge with strategy ort failed.")
 }
 
+fn nothing_to_merge(repo: &arks_repo::Repository, o: &MergeOpts) -> CliResult<()> {
+    if !o.quiet {
+        let squash = if o.squash { " (nothing to squash)" } else { "" };
+        println!("Already up to date.{squash}");
+    }
+    if o.squash {
+        // For `after_a_squash` this looks like a squash that stopped.
+        keep_as_entry(repo)?;
+    }
+    Ok(())
+}
+
 fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let say = |s: String| {
@@ -385,25 +399,20 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     }
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
     if up_to_date {
-        say(if o.squash {
-            "Already up to date. (nothing to squash)".to_string()
-        } else {
-            "Already up to date.".to_string()
-        });
-        return Ok(());
+        return nothing_to_merge(&repo, o);
     }
     if arks_repo::merge_base_oid(&repo, &head, &theirs)?.is_none() && !o.allow_unrelated {
         return Err(CliError::fatal("refusing to merge unrelated histories"));
     }
-    if o.autostash {
+    let can_ff = is_ancestor(&repo, &head, &theirs)?;
+    let fast_forward = can_ff && o.ff != Ff::Never;
+    if o.autostash && (fast_forward || o.ff != Ff::Only) {
         // Stash only once the merge is really going to happen.
-        let fast_forward = o.ff != Ff::Never && is_ancestor(&repo, &head, &theirs)?;
         drop(repo);
         let plain = without_autostash(o);
         return around(o.squash && !fast_forward, || merge_one(name, &plain));
     }
-    let can_ff = is_ancestor(&repo, &head, &theirs)?;
-    if can_ff && o.ff != Ff::Never && o.strategy.as_deref() != Some("ours") {
+    if fast_forward && o.strategy.as_deref() != Some("ours") {
         // Fast-forward keeps non-conflicting local changes (two-way switch).
         let work = work_tree(&repo)?;
         crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), &theirs)
