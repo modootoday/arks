@@ -2,22 +2,28 @@
 
 use crate::cmd::shared::{commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
-use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeEntry, TreeMode};
+use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use arks_oid::Oid;
+use arks_refs::RefsError;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Object id in hex -> note blob.
 pub(super) type NoteMap = BTreeMap<String, Oid>;
 /// Path -> what stands there and is no note. It is written back as it was.
 pub(super) type Others = BTreeMap<String, (TreeMode, Oid)>;
 
+/// How often the ref may move under a change before it is given up.
+const ROUNDS: usize = 50;
+
 /// What a notes ref holds, and what a command makes of it in `notes`.
 #[derive(Default)]
 pub(super) struct Notes {
-    /// The commit that was read, if the ref names one.
+    tip: Option<Oid>,
+    /// The tip, when it is a commit.
     parent: Option<Oid>,
+    read: NoteMap,
     pub(super) notes: NoteMap,
     others: Others,
 }
@@ -38,7 +44,9 @@ pub(super) fn load(repo: &Repository, notes_ref: &str) -> CliResult<Notes> {
     };
     let (notes, others) = read_tree(repo, tree)?;
     Ok(Notes {
+        tip: Some(tip),
         parent: (obj.kind == ObjectKind::Commit).then_some(tip),
+        read: notes.clone(),
         notes,
         others,
     })
@@ -108,28 +116,206 @@ fn write_level(repo: &mut Repository, level: Vec<(&str, TreeMode, Oid)>) -> CliR
 }
 
 impl Notes {
-    /// Commit the notes with `message`.
+    /// Commit the notes with `message` on top of the tip that was read.
+    ///
+    /// When another process has moved the ref meanwhile, its notes are read and
+    /// the change is made to them, so the notes of both are kept. Git reports
+    /// success there and loses notes (observed with 2.43.0).
     pub(super) fn store(
-        &self,
+        self,
         repo: &mut Repository,
         notes_ref: &str,
         message: &str,
     ) -> CliResult<()> {
-        let commit = Commit {
-            tree: write_tree(repo, &self.notes, &self.others)?,
-            parents: self.parent.into_iter().collect(),
-            author: commit_signature()?,
-            committer: committer_signature()?,
-            gpgsig: None,
-            message: format!("{message}\n"),
+        let people = (commit_signature()?, committer_signature()?);
+        self.store_as(repo, notes_ref, message, &people, |_| {})
+    }
+
+    /// `before_update` runs before each try to move the ref.
+    fn store_as(
+        mut self,
+        repo: &mut Repository,
+        notes_ref: &str,
+        message: &str,
+        (author, committer): &(Signature, Signature),
+        mut before_update: impl FnMut(usize),
+    ) -> CliResult<()> {
+        let mut round = 0;
+        loop {
+            let commit = Commit {
+                tree: write_tree(repo, &self.notes, &self.others)?,
+                parents: self.parent.into_iter().collect(),
+                author: author.clone(),
+                committer: committer.clone(),
+                gpgsig: None,
+                message: format!("{message}\n"),
+            };
+            let raw = RawObject::new(ObjectKind::Commit, commit.encode()?);
+            let format = repo.object_format();
+            let new = repo.store_mut().put(format, &raw)?;
+            before_update(round);
+            round += 1;
+            let refs = repo.refs_mut();
+            let moved = match self.tip {
+                Some(tip) => refs.update(notes_ref, &new, Some(&tip)),
+                None => refs.update_if_absent(notes_ref, &new),
+            };
+            match moved {
+                Ok(()) => {
+                    let what = format!("notes: {message}");
+                    let old = self.tip.as_ref();
+                    let _ = crate::reflog::append_reflog(repo, notes_ref, old, &new, &what);
+                    return Ok(());
+                }
+                Err(RefsError::UpdateRejected { .. }) if round < ROUNDS => {
+                    self = self.on_top_of(load(repo, notes_ref)?)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// What this command changed, made to `now`. Refused only when both changed
+    /// the note of the same object.
+    fn on_top_of(self, mut now: Self) -> CliResult<Self> {
+        let keys: BTreeSet<&String> = self.read.keys().chain(self.notes.keys()).collect();
+        for key in keys {
+            let (was, is) = (self.read.get(key), self.notes.get(key));
+            let theirs = now.read.get(key);
+            if was == is || theirs == is {
+                continue;
+            }
+            if theirs != was {
+                return Err(CliError::fatal(format!(
+                    "the notes for object {key} were changed by another process"
+                )));
+            }
+            match is {
+                Some(note) => now.notes.insert(key.clone(), *note),
+                None => now.notes.remove(key),
+            };
+        }
+        Ok(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const REF: &str = "refs/notes/commits";
+
+    fn open(dir: &Path) -> Repository {
+        Repository::open(dir).unwrap()
+    }
+
+    fn repository() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["objects", "refs/heads"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        std::fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(dir.path().join("config"), "[core]\n\tbare = true\n").unwrap();
+        dir
+    }
+
+    fn people() -> (Signature, Signature) {
+        let one = Signature {
+            name: "N".into(),
+            email: "n@example.com".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
         };
-        let raw = RawObject::new(ObjectKind::Commit, commit.encode()?);
+        (one.clone(), one)
+    }
+
+    fn key(n: usize) -> String {
+        format!("{n:040x}")
+    }
+
+    fn set(dir: &Path, notes: &mut Notes, n: usize, text: &str) {
+        let raw = RawObject::new(ObjectKind::Blob, text.as_bytes().to_vec());
+        let mut repo = open(dir);
         let format = repo.object_format();
-        let new = repo.store_mut().put(format, &raw)?;
-        let old = repo.refs().resolve(notes_ref).ok();
-        repo.refs_mut().update(notes_ref, &new, old.as_ref())?;
-        let what = format!("notes: {message}");
-        let _ = crate::reflog::append_reflog(repo, notes_ref, old.as_ref(), &new, &what);
-        Ok(())
+        let blob = repo.store_mut().put(format, &raw).unwrap();
+        notes.notes.insert(key(n), blob);
+    }
+
+    /// What another process does: it reads, adds one note and writes.
+    fn other_process(dir: &Path, n: usize, text: &str) {
+        let mut repo = open(dir);
+        let mut notes = load(&repo, REF).unwrap();
+        set(dir, &mut notes, n, text);
+        notes
+            .store_as(&mut repo, REF, "other", &people(), |_| {})
+            .unwrap();
+    }
+
+    #[test]
+    fn a_ref_that_moves_before_the_update_keeps_the_notes_of_both() {
+        for first in [true, false] {
+            let dir = repository();
+            let dir = dir.path();
+            if !first {
+                other_process(dir, 1, "before");
+            }
+            let mut repo = open(dir);
+            let mut notes = load(&repo, REF).unwrap();
+            set(dir, &mut notes, 2, "ours");
+            notes
+                .store_as(&mut repo, REF, "ours", &people(), |round| {
+                    if round < 3 {
+                        other_process(dir, 10 + round, "theirs");
+                    }
+                })
+                .unwrap();
+            let mut want = vec![key(2), key(10), key(11), key(12)];
+            if !first {
+                want.insert(0, key(1));
+            }
+            let now = load(&open(dir), REF).unwrap().notes;
+            assert_eq!(now.into_keys().collect::<Vec<_>>(), want);
+        }
+    }
+
+    #[test]
+    fn two_changes_to_one_note_are_refused_unless_they_are_the_same() {
+        for (theirs, refused) in [("other", true), ("ours", false)] {
+            let dir = repository();
+            let dir = dir.path();
+            let mut repo = open(dir);
+            let mut notes = load(&repo, REF).unwrap();
+            set(dir, &mut notes, 2, "ours");
+            let done = notes.store_as(&mut repo, REF, "ours", &people(), |round| {
+                if round == 0 {
+                    other_process(dir, 2, theirs);
+                }
+            });
+            assert_eq!(done.is_err(), refused);
+            let note = load(&open(dir), REF).unwrap().notes[&key(2)];
+            assert_eq!(
+                open(dir).get_object(&note).unwrap().payload,
+                theirs.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn the_change_is_given_up_after_a_fixed_number_of_rounds() {
+        let dir = repository();
+        let dir = dir.path();
+        let mut repo = open(dir);
+        let mut notes = load(&repo, REF).unwrap();
+        set(dir, &mut notes, 1, "ours");
+        let mut rounds = 0;
+        let done = notes.store_as(&mut repo, REF, "ours", &people(), |round| {
+            rounds += 1;
+            other_process(dir, 100 + round, "theirs");
+        });
+        assert!(done.is_err());
+        assert_eq!(rounds, ROUNDS);
+        let now = load(&open(dir), REF).unwrap().notes;
+        assert_eq!(now.len(), ROUNDS);
     }
 }
