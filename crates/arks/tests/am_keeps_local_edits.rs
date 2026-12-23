@@ -177,6 +177,8 @@ ls -d .git/rebase-apply";
         .env("ARKS_PERSONALITY", "git")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Am Tester")
+        .env("GIT_AUTHOR_EMAIL", "am@example.com")
         .env("GIT_COMMITTER_NAME", "Am Tester")
         .env("GIT_COMMITTER_EMAIL", "am@example.com")
         .env("LC_ALL", "C")
@@ -201,6 +203,10 @@ fn matches_stock_git() {
         "chmod +x a",
         "rm a",
         "touch a",
+        "rm other",
+        "rm other; mkdir other; echo wip > other/f",
+        "rm other; ln -s a other",
+        "rm other; ln -s nowhere other",
     ] {
         for am in ["am", "am -3"] {
             for then in ["--abort", "--skip", "--quit"] {
