@@ -10,7 +10,9 @@
 
 use crate::cmd::commit_amend::{leaves_nothing, show_nothing};
 use crate::cmd::commit_author::GivenAuthor;
-use crate::cmd::commit_paths::{partial_commit_blocker, stage_named_paths, unmerged_files};
+use crate::cmd::commit_paths::{
+    check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
+};
 use crate::cmd::commit_staged::{after_pre_commit, keep_tree, move_head, staged, tree_of};
 use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_dated};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
@@ -402,32 +404,6 @@ pub(super) fn tree_map(
         crate::cmd::plumbing::flatten_tree_to_index(repo, &tree, "", &mut v)?;
     }
     Ok(v.into_iter().map(|e| (e.path, e.oid)).collect())
-}
-
-/// Every pathspec must name something in the index or HEAD.
-fn check_pathspecs_known(specs: &[String]) -> CliResult<()> {
-    let repo = open_repo()?;
-    let work = work_tree(&repo)?;
-    let mut known: Vec<String> = read_index(&repo)?
-        .entries
-        .iter()
-        .map(|e| e.path.clone())
-        .collect();
-    known.extend(tree_map(&repo, repo.head_oid().ok().as_ref())?.into_keys());
-    for s in specs {
-        let rel = pathspec_rel(&work, s)?;
-        let one = [rel];
-        if !known
-            .iter()
-            .any(|k| crate::cmd::log_format::path_in_specs(k, &one))
-        {
-            return Err(CliError::Exit(
-                1,
-                format!("error: pathspec '{s}' did not match any file(s) known to git"),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Paths named to `commit` are taken from the work tree even when marked
