@@ -418,11 +418,6 @@ fn started_from(repo: &Repository) -> Option<String> {
     }
 }
 
-/// Does a bisect in this worktree go back to `full_ref`?
-pub(crate) fn goes_back_to(repo: &Repository, full_ref: &str) -> bool {
-    started_from(repo).as_deref() == Some(full_ref)
-}
-
 /// Remove `refs/bisect/*`, `BISECT_HEAD` and the state directory, and the
 /// `BISECT_*` files of a bisect that Git began.
 fn clear_state(repo: &mut Repository, dir: &Path) -> CliResult<()> {
