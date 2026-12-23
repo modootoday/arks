@@ -137,10 +137,11 @@ pub(super) fn typed_out(
         },
         Some("expiry-date") => {
             let s = v.unwrap_or("");
-            // Git shows the largest number of 64 bits for `now` and `all`.
+            // Git shows the largest number of 64 bits for `now` and `all`, and a time before
+            // 1970 without its sign.
             let shown = |time: i64| match time {
                 i64::MAX => u64::MAX.to_string(),
-                _ => time.to_string(),
+                _ => (time as u64).to_string(),
             };
             expiry_date(s).map(shown).ok_or_else(|| {
                 CliError::fatal(format!("'{s}' for '{key}' is not a valid timestamp"))

@@ -6,7 +6,7 @@ use std::process::Command;
 
 const ZONES: [&str; 3] = ["UTC0", "EST5EDT,M3.2.0,M11.1.0", "KST-9"];
 
-const TEXTS: [&str; 40] = [
+const TEXTS: [&str; 52] = [
     "now",
     "yesterday",
     "noon",
@@ -47,14 +47,19 @@ const TEXTS: [&str; 40] = [
     "Fri Nov 10 10:30:00 2023",
     "20231110T103000",
     "1500000000",
+    "1500000000 pm +0900",
+    "1500000000 june 2015",
+    "2 days ago 1500000000",
+    "60 years ago",
+    "50000000 hours ago",
+    "4102444800 seconds ago",
+    "4294967297 fridays ago",
+    "4294967298 am",
+    "4294967369 june 4",
+    "9000000000000000000 years ago",
+    "9223372036854775807 months ago",
+    "99999999999999999999 weeks ago",
 ];
-
-/// The texts to ask for. Later versions than git 2.43 take `noon` behind a date for another day.
-fn texts() -> impl Iterator<Item = &'static str> {
-    let out = Command::new("git").arg("--version").output().unwrap();
-    let all = out.stdout.starts_with(b"git version 2.43.");
-    (TEXTS.into_iter()).filter(move |text| all || !text.ends_with(" noon"))
-}
 
 /// The output of `program`, or `None` when it failed.
 fn run(program: &str, dir: &Path, zone: &str, date: Option<&str>, args: &[&str]) -> Option<String> {
@@ -79,10 +84,29 @@ fn run(program: &str, dir: &Path, zone: &str, date: Option<&str>, args: &[&str])
         .then(|| String::from_utf8(out.stdout).unwrap())
 }
 
+/// Whether git reads `<day> noon` as noon of that day, as later versions than 2.43 do. Git 2.43
+/// and arks go back one day more when the time so far is before noon.
+fn noon_is_on(day: &str, dir: &Path, zone: &str) -> bool {
+    let version = run("git", dir, zone, None, &["--version"]).unwrap();
+    let ask = |text: String| run("git", dir, zone, None, &["rev-parse", &text]);
+    !version.starts_with("git version 2.43.")
+        && ask(format!("--since={day} noon")) == ask(format!("--since={day} 12:00"))
+}
+
 /// Both programs answer the same. The clock may go on between them, so they get three turns.
 fn same_as_git(dir: &Path, zone: &str, date: Option<&str>, args: &[&str]) {
+    let own: Vec<String> = args
+        .iter()
+        .map(|arg| match arg.strip_suffix(" noon") {
+            Some(day) if noon_is_on(day.trim_start_matches("--since="), dir, zone) => {
+                format!("{day} 12:00")
+            }
+            _ => arg.to_string(),
+        })
+        .collect();
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
     let both = || {
-        let arks = run(env!("CARGO_BIN_EXE_arks"), dir, zone, date, args);
+        let arks = run(env!("CARGO_BIN_EXE_arks"), dir, zone, date, &own);
         (arks, run("git", dir, zone, date, args))
     };
     let (arks, git) = (0..3)
@@ -107,7 +131,7 @@ fn repository() -> Option<tempfile::TempDir> {
 fn since_reads_a_date_as_git_does() {
     let Some(dir) = repository() else { return };
     for zone in ZONES {
-        for text in texts() {
+        for text in TEXTS {
             let since = format!("--since={text}");
             same_as_git(dir.path(), zone, None, &["rev-parse", &since]);
         }
@@ -119,7 +143,7 @@ fn a_commit_date_is_whole_and_has_the_zone_of_the_system() {
     let Some(dir) = repository() else { return };
     for zone in ZONES {
         same_as_git(dir.path(), zone, None, &["var", "GIT_COMMITTER_IDENT"]);
-        for text in texts() {
+        for text in TEXTS {
             let args = ["var", "GIT_COMMITTER_IDENT"];
             same_as_git(dir.path(), zone, Some(text), &args);
         }
@@ -129,7 +153,7 @@ fn a_commit_date_is_whole_and_has_the_zone_of_the_system() {
 #[test]
 fn an_expiry_date_is_read_as_git_does() {
     let Some(dir) = repository() else { return };
-    for text in texts().chain(["false", "all", "day", "monday"]) {
+    for text in TEXTS.into_iter().chain(["false", "all", "day", "monday"]) {
         let args = [
             "config",
             "--type=expiry-date",

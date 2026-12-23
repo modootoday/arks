@@ -9,7 +9,7 @@
 //! <https://git-scm.com/docs/gitrevisions>. What the documents leave open is as git 2.43.0
 //! answers, see the table in the tests.
 
-use super::date_spec::{Civil, civil, local_offset, zone_text};
+use super::date_spec::{Civil, LAST_SECOND, civil, has_date, local_offset, zone_text};
 
 const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
@@ -77,7 +77,7 @@ const ZONES: [(i64, &str); 23] = [
 ];
 
 /// Unix times from here on are read without a mark.
-const FIRST_PLAIN_TIME: i64 = 100_000_000;
+const FIRST_PLAIN_TIME: u64 = 100_000_000;
 /// The start of the year 2100.
 const END_OF_TIMES: i64 = 4_102_444_800;
 /// How far ahead a date with the month first may lie before the day is taken to be first.
@@ -95,10 +95,11 @@ fn days(year: i64, month: i64, day: i64) -> i64 {
     365 * year + leap_days + (153 * month + 2) / 5 + day - 719_469
 }
 
-/// Two digits stand for 1970 to 1999 or 2000 to 2037.
+/// Two digits stand for 1970 to 1999 or 2000 to 2037, and a number below 0 counts back from
+/// 2000.
 fn full_year(year: i64) -> Option<i64> {
     match year {
-        0..=37 => Some(year + 2000),
+        -30..=37 => Some(year + 2000),
         70..=99 => Some(year + 1900),
         1970..=2099 => Some(year),
         _ => None,
@@ -128,6 +129,12 @@ fn number(text: &str) -> Option<Number> {
     // Without digits, or with too many of them, this is none.
     let value = text[..digits].parse().ok()?;
     Some(Number { value, digits })
+}
+
+/// `digits` as a count of units: git keeps the low 32 bits of the number, with their sign, and
+/// of a number that 64 bits do not hold those of the largest one.
+fn count(digits: &str) -> i64 {
+    i64::from(digits.parse().unwrap_or(u64::MAX) as i32)
 }
 
 /// Up to three numbers of which each follows the one before after the byte `between`, and
@@ -191,8 +198,10 @@ struct Reader {
     /// Only what belongs to a whole date counts.
     exact: bool,
     clock: bool,
+    half_day: bool,
     zone: Option<i64>,
-    unix_time: Option<i64>,
+    /// The parts are those of a Unix time, in UTC.
+    unix: bool,
     /// Something in the text was a date.
     known: bool,
 }
@@ -213,8 +222,9 @@ impl Reader {
             pending: None,
             exact,
             clock: false,
+            half_day: false,
             zone: None,
-            unix_time: None,
+            unix: false,
             known: false,
         };
         reader.set(now);
@@ -235,7 +245,7 @@ impl Reader {
     /// Seconds since 1970 on the clock of the zone.
     fn on_the_clock(&self) -> i64 {
         // A month alone is the last one of that name.
-        let last_year = !self.named.year && self.month > i64::from(self.now.mo);
+        let last_year = !self.unix && !self.named.year && self.month > i64::from(self.now.mo);
         days(self.year - i64::from(last_year), self.month, self.day) * DAY + self.time
     }
 
@@ -243,9 +253,10 @@ impl Reader {
         self.on_the_clock() - self.offset
     }
 
-    /// Go back by `seconds`. The date is settled then: later numbers do not change it.
+    /// Go back by `seconds`, of which git keeps the low 32 bits with their sign. The date is
+    /// settled then: later numbers do not change it.
     fn go_back(&mut self, seconds: i64) {
-        self.set(self.moment().saturating_sub(seconds));
+        self.set(self.moment() - i64::from(seconds as i32));
         self.settle();
     }
 
@@ -267,15 +278,16 @@ impl Reader {
                 self.year = value;
                 self.named.year = true;
             }
-        } else if digits > 2 || value == 0 {
-        } else if value <= 31 && !self.named.day {
+        } else if value == 0 {
+        } else if (1..=31).contains(&value) && !self.named.day {
             self.day = value;
             self.named.day = true;
-        } else if value <= 12 && !self.named.month {
+        } else if (1..=12).contains(&value) && !self.named.month {
             self.month = value;
             self.named.month = true;
         } else if !self.named.year
             && !self.exact
+            && (value > 0 || self.named.day && self.named.month)
             && let Some(year) = full_year(value)
         {
             self.year = year;
@@ -291,8 +303,11 @@ impl Reader {
                 '0'..='9' => self.read_digits(rest),
                 'a'..='z' => self.read_letters(rest),
                 '+' | '-' => match zone_number(rest) {
-                    // Before the time, a minus may stand between the parts of a date.
-                    Some((zone, len)) if self.exact && (first == '+' || self.clock) => {
+                    // Between a date and its time, a minus may stand before a part of the date.
+                    Some((zone, len))
+                        if self.exact
+                            && (first == '+' || self.clock || self.unix || self.is_untouched()) =>
+                    {
                         self.zone = Some(zone);
                         len
                     }
@@ -322,24 +337,63 @@ impl Reader {
             }
         }
         let len = text.bytes().take_while(u8::is_ascii_digit).count();
-        let Some(number) = number(text) else {
-            return len;
-        };
-        if (FIRST_PLAIN_TIME..END_OF_TIMES).contains(&number.value) {
-            self.unix_time = Some(number.value);
-        } else if self.exact
-            && number.digits == 4
-            && (self.unix_time.is_some() || self.clock && self.named.year)
-            && let Some((zone, _)) = zone_number(&format!("+{}", &text[..len]))
-        {
-            self.zone = Some(zone);
+        let digits = &text[..len];
+        if self.exact {
+            self.read_exact_number(digits);
         } else {
             self.place_pending();
             // `002` is neither a count nor a day.
-            let counts = number.digits < 3 || !text.starts_with('0');
-            self.pending = counts.then_some(number);
+            if len < 3 || !digits.starts_with('0') {
+                self.pending = Some(Number {
+                    value: count(digits),
+                    digits: len,
+                });
+            }
         }
         len
+    }
+
+    /// A number in a text with a whole date: a Unix time if nothing is known yet, a zone before
+    /// or behind one or behind the year and the time, a year, or a part of the date.
+    fn read_exact_number(&mut self, digits: &str) {
+        self.place_pending();
+        let value = digits.parse::<u64>().unwrap_or(u64::MAX);
+        let is_year = !self.named.year && (1970..=2099).contains(&value);
+        if value >= FIRST_PLAIN_TIME && self.is_untouched() {
+            self.start_from(value as i64);
+        } else if digits.len() == 4
+            && !is_year
+            && (self.unix || self.clock && self.named.year || self.is_untouched())
+            && let Some((zone, _)) = zone_number(&format!("+{digits}"))
+        {
+            self.zone = Some(zone);
+        } else if let Ok(value) = i64::try_from(value)
+            && matches!(digits.len(), 1 | 2 | 4)
+        {
+            let digits = digits.len();
+            self.pending = Some(Number { value, digits });
+        }
+    }
+
+    /// Whether the text named no part of a date or a time so far.
+    fn is_untouched(&self) -> bool {
+        let Named { year, month, day } = self.named;
+        !(year || month || day || self.clock || self.half_day)
+    }
+
+    /// Take the parts of the Unix time `at` in UTC. Only another year can change its date.
+    fn start_from(&mut self, at: i64) {
+        self.named.month = true;
+        self.named.day = true;
+        if !has_date(at, "+0000") {
+            return;
+        }
+        let civil = civil(at, "+0000");
+        self.year = civil.y;
+        self.month = i64::from(civil.mo);
+        self.day = i64::from(civil.d);
+        self.time = at.rem_euclid(DAY);
+        self.unix = true;
     }
 
     /// `20231110T103000`, also with fewer parts of the time or with a space.
@@ -467,9 +521,10 @@ impl Reader {
 
     /// `am` and `pm`, for the number before them or for the time so far.
     fn read_half_day(&mut self, afternoon: bool) {
-        let hour = self.pending.take().filter(|hour| hour.value > 0);
+        let hour = self.pending.take().filter(|hour| hour.value != 0);
         let time = hour.map_or(self.time, |hour| hour.value % 24 * HOUR);
         self.time = time % (12 * HOUR) + i64::from(afternoon) * 12 * HOUR;
+        self.half_day |= afternoon || hour.is_some();
     }
 
     /// Words that count from the present or from what the text named before.
@@ -534,10 +589,10 @@ impl Reader {
         };
         if count == 0 {
         } else if let Some((_, seconds)) = unit {
-            self.go_back(count.saturating_mul(*seconds));
+            self.go_back(count * seconds);
         } else if let Some(months) = months {
             self.go_back(0);
-            let month = (self.year * 12 + self.month - 1).saturating_sub(months * count);
+            let month = self.year * 12 + self.month - 1 - months * count;
             let year = month.div_euclid(12);
             self.year = if year < 1900 { self.now.y } else { year };
             self.month = month.rem_euclid(12) + 1;
@@ -584,14 +639,17 @@ pub(crate) fn exact(text: &str) -> Option<(i64, String)> {
     reader.now = Reader::new(now(), true).now;
     reader.read(text);
     let Named { year, month, day } = reader.named;
-    let at = if year && month && day && reader.clock {
+    let at = if reader.unix {
+        // Git knows no year before 1970 or after 2099.
+        Some(reader.on_the_clock()).filter(|at| (0..END_OF_TIMES).contains(at))?
+    } else if year && month && day && reader.clock {
         let time = reader.on_the_clock();
         match reader.zone {
             Some(zone) => time - zone,
             None => from_the_clock(time),
         }
     } else {
-        reader.unix_time?
+        return None;
     };
     let zone = reader.zone.unwrap_or_else(|| local_offset(at));
     Some((at, zone_text(zone)))
@@ -605,7 +663,7 @@ fn read_at(text: &str, now: i64) -> (i64, String, bool) {
     }
     let mut reader = Reader::new(now, false);
     reader.read(text);
-    let at = reader.unix_time.unwrap_or_else(|| reader.moment());
+    let at = reader.moment();
     (at, system_zone(at), reader.known)
 }
 
@@ -645,13 +703,14 @@ pub(crate) fn age_limit(option: &str) -> Option<String> {
         "--until" | "--before" => "--min-age",
         _ => return None,
     };
-    Some(format!("{limit}={}", read(text)))
+    // Git shows a time before 1970 without its sign.
+    Some(format!("{limit}={}", read(text) as u64))
 }
 
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs() as i64)
+        .map_or(0, |since| since.as_secs().min(LAST_SECOND as u64) as i64)
 }
 
 #[cfg(test)]
@@ -756,6 +815,71 @@ december last year => 2021-12-15";
             let date = format!("{}-{:02}-{:02}", shown.y, shown.mo, shown.d);
             let shown = format!("{date} {time}");
             assert_eq!(shown.trim_end_matches(" 12:45:30"), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_count_has_32_bits() {
+        if local_offset(NOW) != 0 {
+            return;
+        }
+        for (text, expected) in [
+            ("4102444800 seconds ago", NOW + 192_522_496),
+            ("4294967297 days ago", NOW - DAY),
+            ("4294967298 days ago", NOW - 2 * DAY),
+            ("9223372036854775807 days ago", NOW + DAY),
+            ("9223372036854775808 days ago", NOW),
+            ("99999999999999999999 days ago", NOW + DAY),
+            ("@9223372036854775808", NOW),
+            ("4294967297 noon", NOW - 45_930 - 14 * DAY + 12 * HOUR),
+            // 180,000,000,000 seconds are 3,906,340,864 and those are -388,626,432.
+            ("50000000 hours ago", NOW + 388_626_432),
+        ] {
+            assert_eq!(read_at(text, NOW).0, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn no_number_is_too_large() {
+        let numbers = [
+            "4102444800",
+            "2147483647",
+            "9223372036854775807",
+            "9223372036854775808",
+            "99999999999999999999",
+        ];
+        let units = UNITS.map(|(name, _)| name);
+        let others = [
+            "month",
+            "year",
+            "am",
+            "pm",
+            "noon",
+            "last month",
+            "",
+            "-1-1",
+        ];
+        for number in numbers {
+            for unit in units.iter().chain(&WEEKDAYS).chain(&others) {
+                for now in [0, LAST_SECOND] {
+                    for text in [
+                        format!("{number} {unit} ago"),
+                        format!("{number}{unit}"),
+                        format!("{number} {unit} {number} {unit}s ago"),
+                        format!("@{number} {unit}"),
+                    ] {
+                        read_at(&text, now);
+                    }
+                }
+            }
+            for text in [
+                format!("@{number} +0000"),
+                format!("@{number} -2359"),
+                format!("2020-01-01 10:30 {number}"),
+                format!("{number}:{number}"),
+            ] {
+                read_at(&text, NOW);
+            }
         }
     }
 

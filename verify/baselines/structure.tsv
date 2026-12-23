@@ -57,14 +57,13 @@ duplicate	crates/arks/src/cmd/commit_graph.rs	30
 duplicate	crates/arks/src/cmd/config/writer.rs	30
 duplicate	crates/arks/src/cmd/core/add.rs	10
 duplicate	crates/arks/src/cmd/core/mod.rs	70
-duplicate	crates/arks/src/cmd/date_spec.rs	30
 duplicate	crates/arks/src/cmd/diffcore/emit.rs	70
 duplicate	crates/arks/src/cmd/diffcore/xdiff.rs	90
 duplicate	crates/arks/src/cmd/format_patch/mod.rs	20
 duplicate	crates/arks/src/cmd/ignore.rs	100
 duplicate	crates/arks/src/cmd/internal_helpers.rs	10
 duplicate	crates/arks/src/cmd/log_cmd/options.rs	20
-duplicate	crates/arks/src/cmd/log_format.rs	40
+duplicate	crates/arks/src/cmd/log_format.rs	20
 duplicate	crates/arks/src/cmd/matrix_cmds/ops.rs	10
 duplicate	crates/arks/src/cmd/merge.rs	100
 duplicate	crates/arks/src/cmd/merge_engine.rs	30
