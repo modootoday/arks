@@ -2,12 +2,17 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-am#Documentation/git-am.txt---abort>
 
+use crate::cmd::merge_reset::merge_reset_tree;
+use crate::cmd::remote_local::delete_ref_any;
 use crate::cmd::shared::{ObjKind, peel_to_kind, resolve_rev};
 use crate::error::{CliError, CliResult};
+use crate::reflog::append_reflog;
 use crate::util::{open_repo, work_tree};
+use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
+use arks_store::ObjectStore;
 use std::fs;
 use std::path::Path;
 
@@ -31,14 +36,17 @@ pub(super) fn abort(dir: &Path) -> CliResult<()> {
         );
         return Ok(fs::remove_dir_all(dir)?);
     }
-    let orig = way_back(&repo, dir)?;
     let work = work_tree(&repo)?;
+    let Ok(orig) = resolve_rev(&repo, "ORIG_HEAD") else {
+        without_orig_head(&mut repo, &work, &head)?;
+        return Ok(fs::remove_dir_all(dir)?);
+    };
     let hex = orig.to_hex();
     let Ok(commit) = peel_to_kind(&repo, &orig, ObjKind::Commit, "ORIG_HEAD") else {
         let text = format!("error: Could not parse object '{hex}'.\nfatal: failed to clean index");
         return Err(CliError::Exit(128, text));
     };
-    crate::cmd::merge_reset::merge_reset_tree(&repo, &work, &commit, "failed to clean index")?;
+    merge_reset_tree(&repo, &work, &commit, "failed to clean index")?;
     if commit != orig {
         // A tag: git has the files of its commit in place when it refuses.
         let branch = match repo.head_target()? {
@@ -63,12 +71,30 @@ pub(super) fn abort(dir: &Path) -> CliResult<()> {
     Ok(fs::remove_dir_all(dir)?)
 }
 
-/// Where `--abort` goes: to `ORIG_HEAD` as in git, which a `reset` in between has
-/// set. Without one git leaves the branch with no commit; arks goes to the start
-/// that `am` has noted.
-fn way_back(repo: &Repository, dir: &Path) -> CliResult<Oid> {
-    if let Ok(orig) = resolve_rev(repo, "ORIG_HEAD") {
-        return Ok(orig);
+/// `--abort` when `ORIG_HEAD` is missing or cannot be read: every tracked file is removed,
+/// and the branch with its reflog, as in git. A detached `HEAD` is removed itself. The
+/// repository is found again when somebody writes that file.
+fn without_orig_head(repo: &mut Repository, work: &Path, head: &Oid) -> CliResult<()> {
+    let orig = repo.git_dir().join("ORIG_HEAD");
+    if fs::read_to_string(orig).is_ok_and(|text| text.starts_with("ref: ")) {
+        eprintln!("warning: ignoring dangling symref ORIG_HEAD");
     }
-    resolve_rev(repo, fs::read_to_string(dir.join("orig-head"))?.trim())
+    let format = repo.object_format();
+    let no_files = RawObject::new(ObjectKind::Tree, Vec::new());
+    let no_files = repo.store_mut().put(format, &no_files)?;
+    merge_reset_tree(repo, work, &no_files, "failed to clean index")?;
+    let logs = |dir: &Path, name: &str| fs::remove_file(dir.join("logs").join(name));
+    match repo.head_target()? {
+        RefTarget::Symbolic(branch) => {
+            delete_ref_any(repo, &branch)?;
+            let _ = logs(repo.common_dir(), &branch);
+            let none = Oid::from_hex(&"0".repeat(head.to_hex().len()))
+                .map_err(|e| CliError::Msg(e.to_string()))?;
+            append_reflog(repo, "HEAD", Some(head), &none, "")
+        }
+        RefTarget::Direct(_) => {
+            let _ = logs(repo.git_dir(), "HEAD");
+            Ok(fs::remove_file(repo.git_dir().join("HEAD"))?)
+        }
+    }
 }
