@@ -176,6 +176,13 @@ impl ReftableStack {
         Err(RefsError::NotFound(name.to_string()))
     }
 
+    fn format_target(target: &RefTarget) -> String {
+        match target {
+            RefTarget::Direct(oid) => oid.to_hex(),
+            RefTarget::Symbolic(sym) => format!("ref: {sym}"),
+        }
+    }
+
     fn check_expected_old(current: &RefTarget, old: Option<&Oid>) -> Result<(), RefsError> {
         let Some(expected) = old else {
             return Ok(());
@@ -251,6 +258,28 @@ impl ReftableStack {
             }
             Err(e) => return Err(e),
         }
+        self.append_transaction_locked(
+            &mut tables,
+            vec![(name.to_string(), RefValue::Direct(new))],
+            vec![],
+        )
+    }
+
+    /// Atomically create direct ref `name` only if absent under `tables.list.lock`.
+    pub fn update_if_absent(&self, name: &str, new: Oid) -> Result<u64, RefsError> {
+        let _lock = self.acquire_lock()?;
+        let mut tables = self.load_tables()?;
+        match Self::read_ref_from_tables(&tables, name) {
+            Ok(current) => {
+                return Err(RefsError::UpdateRejected {
+                    expected: "(missing)".into(),
+                    actual: Self::format_target(&current),
+                });
+            }
+            Err(RefsError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        Self::check_df_conflict_tables(&tables, name)?;
         self.append_transaction_locked(
             &mut tables,
             vec![(name.to_string(), RefValue::Direct(new))],
