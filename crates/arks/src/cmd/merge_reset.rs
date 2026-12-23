@@ -95,6 +95,26 @@ fn strict_stat_matches(e: &IndexEntry, meta: &fs::Metadata, ctime: CtimeCheck) -
     ) && (fresh.mode == e.mode || e.mode == 0o120000)
 }
 
+/// A stage-0 submodule entry without stat data.
+fn gitlink_entry(path: &str, oid: Oid) -> IndexEntry {
+    IndexEntry {
+        ctime_sec: 0,
+        ctime_nsec: 0,
+        mtime_sec: 0,
+        mtime_nsec: 0,
+        dev: 0,
+        ino: 0,
+        mode: 0o160000,
+        uid: 0,
+        gid: 0,
+        size: 0,
+        oid,
+        flags: path.len().min(0x0fff) as u16,
+        flags_extended: None,
+        path: path.to_owned(),
+    }
+}
+
 /// The tree half of `reset --merge`: the index becomes `target`; working-tree
 /// files are rewritten only where the index and `target` differ.
 ///
@@ -143,6 +163,7 @@ pub(crate) fn merge_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> 
         }
     }
     let mut entries = Vec::new();
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     for p in idx.keys().chain(unmerged.iter()) {
         if !tgt.contains_key(p) {
             let abs = work.join(p);
@@ -150,12 +171,28 @@ pub(crate) fn merge_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> 
                 .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
             {
                 fs::remove_file(&abs)?;
+                crate::cmd::merge_helpers::remove_empty_parents(work, &abs);
             }
         }
     }
-    for (p, f) in &tgt {
+    // Attribute files first: the files after them are converted by them.
+    let mut targets: Vec<_> = tgt.iter().collect();
+    targets.sort_by_key(|(p, _)| (!p.ends_with(".gitattributes"), *p));
+    for (p, f) in targets {
         match idx.get(p) {
             Some(e) if e.oid == f.oid && e.mode == f.mode => entries.push(e.clone()),
+            // A submodule: only its index entry goes back, as in a checkout.
+            prior if f.mode == 0o160000 => {
+                crate::cmd::switch_tree::ensure_safe_parent_dir(work, p)?;
+                let abs = work.join(p);
+                if prior.is_some_and(|e| e.mode != 0o160000) {
+                    let _ = fs::remove_file(&abs);
+                }
+                if fs::symlink_metadata(&abs).is_err() {
+                    fs::create_dir(&abs)?;
+                }
+                entries.push(gitlink_entry(p, f.oid));
+            }
             _ => {
                 crate::cmd::switch_tree::ensure_safe_parent_dir(work, p)?;
                 let abs = work.join(p);
@@ -174,7 +211,10 @@ pub(crate) fn merge_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> 
                     #[cfg(not(unix))]
                     fs::write(&abs, &payload)?;
                 } else {
-                    fs::write(&abs, &payload)?;
+                    let payload = arks_remote::smudge_worktree_blob(repo, work, p, &payload)
+                        .map_err(|e| CliError::Msg(e.to_string()))?;
+                    let out = eol_cfg.normalize_checkout(work, repo.common_dir(), p, &payload);
+                    fs::write(&abs, out.as_ref())?;
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
