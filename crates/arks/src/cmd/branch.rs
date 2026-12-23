@@ -2,6 +2,7 @@
 
 use crate::cmd::opt_parse::{Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::shared::resolve_rev;
+use crate::cmd::unmerged_paths::{Unmerged, UnmergedPaths, check_options};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::{IndexEntry, sort_entries};
@@ -295,51 +296,16 @@ fn create_and_switch(
     Ok(())
 }
 
-/// Restore paths for `checkout [<tree-ish>] [--] <pathspec>...` and its
-/// `--ours` / `--theirs` stage picks.
+/// Restore paths for `checkout [<tree-ish>] [--] <pathspec>...`: from the tree, or from the
+/// index.
 fn checkout_paths(
     paths: &[String],
     source: Option<&str>,
     overlay: bool,
-    stage: Option<u16>,
+    unmerged: Unmerged,
 ) -> CliResult<()> {
     let refs: Vec<&String> = paths.iter().collect();
-    if let Some(st) = stage
-        && checkout_stage_paths(&refs, st)?
-    {
-        return Ok(());
-    }
-    match source {
-        Some(rev) => restore_paths_mode(&refs, true, true, Some(rev), overlay),
-        None => restore_paths_mode(&refs, false, true, None, true),
-    }
-}
-
-/// `--ours` (stage 2) / `--theirs` (stage 3): write that stage of unmerged
-/// paths to the work tree. Returns `false` when no path is unmerged.
-pub(crate) fn checkout_stage_paths(paths: &[&String], stage: u16) -> CliResult<bool> {
-    for p in paths {
-        crate::cmd::core::refuse_empty_pathspec(p)?;
-    }
-    let repo = open_repo()?;
-    let work = work_tree(&repo)?;
-    let index = read_index(&repo)?;
-    let mut any = false;
-    for p in paths {
-        let rel = crate::cmd::core::pathspec_rel(&work, p)?;
-        let prefix = format!("{rel}/");
-        for e in index.entries.iter().filter(|e| {
-            e.stage() == stage && (rel.is_empty() || e.path == rel || e.path.starts_with(&prefix))
-        }) {
-            any = true;
-            let abs = work.join(&e.path);
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&abs, repo.get_object(&e.oid)?.payload)?;
-        }
-    }
-    Ok(any)
+    restore_paths_mode(&refs, source.is_some(), true, source, overlay, unmerged)
 }
 
 fn pathspecs_from(p: &Parsed, mut paths: Vec<String>) -> CliResult<Vec<String>> {
@@ -369,13 +335,7 @@ pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
         Mode::default(),
     )?;
     let o = switch_opts(&p, "force")?;
-    let stage = if p.on("ours") {
-        Some(2)
-    } else if p.on("theirs") {
-        Some(3)
-    } else {
-        None
-    };
+    let unmerged = Unmerged::from_options(&p, o.force)?;
     let mut positional = p.args();
     let dashdash = args.iter().any(|a| a == "--");
     let from_file = p.value("pathspec-from-file").is_some();
@@ -387,23 +347,20 @@ pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
         return crate::cmd::interactive_patch::cmd_checkout_patch(&a);
     }
     let overlay = p.flag("overlay") != Some(false);
-    if dashdash || from_file || stage.is_some() {
-        let source = if dashdash || from_file {
-            positional.first().cloned()
-        } else {
-            None
-        };
-        let mut paths: Vec<String> = if dashdash || from_file {
-            positional.iter().skip(1).cloned().collect()
-        } else {
-            positional.clone()
-        };
+    if dashdash || from_file || unmerged.picks_side() {
+        let names_tree = dashdash
+            || from_file
+            || positional.len() > 1 && resolve_rev(&open_repo()?, &positional[0]).is_ok();
+        let source = positional.first().filter(|_| names_tree).cloned();
+        let skip = usize::from(names_tree);
+        let mut paths: Vec<String> = positional.iter().skip(skip).cloned().collect();
         paths.extend(p.after_dashdash());
         let paths = pathspecs_from(&p, paths)?;
         if paths.is_empty() {
             return Err(CliError::fatal("you must specify path(s) to restore"));
         }
-        return checkout_paths(&paths, source.as_deref(), overlay, stage);
+        check_options(&p, source.is_some())?;
+        return checkout_paths(&paths, source.as_deref(), overlay, unmerged);
     }
     if let Some(name) = p.value("orphan") {
         return checkout_orphan(&name, positional.first().map(String::as_str));
@@ -478,13 +435,15 @@ pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
     if !is_rev {
         crate::cmd::core::refuse_empty_pathspec(&first)?;
         let work = work_tree(&repo)?;
-        let rel = crate::cmd::core::pathspec_rel(&work, &first).unwrap_or_default();
-        let tracked = read_index(&repo)?
-            .entries
-            .iter()
-            .any(|e| e.path == rel || e.path.starts_with(&format!("{rel}/")));
+        let index = read_index(&repo)?;
+        let tracked = crate::cmd::core::pathspec_rel(&work, &first).is_ok_and(|rel| {
+            let below = format!("{rel}/");
+            let hit = |path: &str| rel.is_empty() || path == rel || path.starts_with(&below);
+            index.entries.iter().any(|e| hit(&e.path))
+        });
         if tracked {
-            return checkout_paths(&positional, None, overlay, None);
+            check_options(&p, false)?;
+            return checkout_paths(&positional, None, overlay, unmerged.counted());
         }
         if o.guess
             && positional.len() == 1
@@ -498,7 +457,8 @@ pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
             format!("error: pathspec '{first}' did not match any file(s) known to git"),
         ));
     } else if positional.len() > 1 {
-        return checkout_paths(&positional[1..], Some(&first), overlay, None);
+        check_options(&p, true)?;
+        return checkout_paths(&positional[1..], Some(&first), overlay, unmerged);
     }
     let is_branch = repo.refs().resolve(&branch_ref(&first)).is_ok();
     drop(repo);
@@ -825,6 +785,7 @@ pub(crate) fn restore_paths_mode(
     worktree: bool,
     source: Option<&str>,
     overlay: bool,
+    how: Unmerged,
 ) -> CliResult<()> {
     for p in paths {
         crate::cmd::core::refuse_empty_pathspec(p)?;
@@ -845,7 +806,7 @@ pub(crate) fn restore_paths_mode(
             .map(|(k, f)| (k, (f.oid, f.mode)))
             .collect())
     };
-    let src_map = if let Some(rev) = source {
+    let mut src_map = if let Some(rev) = source {
         tree_files(&resolve_rev(&repo, rev)?)?
     } else if staged {
         match repo.head_oid() {
@@ -855,13 +816,16 @@ pub(crate) fn restore_paths_mode(
     } else {
         idx_map.clone()
     };
+    let tree = (source.is_some() || staged).then_some(&src_map);
+    let unmerged = UnmergedPaths::of(&index, tree, overlay);
     let mut matched: Vec<String> = Vec::new();
     for p in paths {
         let rel = crate::cmd::core::pathspec_rel(&work, p)?;
         let prefix = format!("{rel}/");
         let hit = |k: &String| rel.is_empty() || *k == rel || k.starts_with(&prefix);
         let before = matched.len();
-        matched.extend(src_map.keys().filter(|k| hit(k)).cloned());
+        let known = src_map.keys().chain(unmerged.paths());
+        matched.extend(known.filter(|k| hit(k)).cloned());
         let dest_known: Vec<String> = if overlay {
             Vec::new()
         } else if staged {
@@ -884,6 +848,8 @@ pub(crate) fn restore_paths_mode(
     }
     matched.sort();
     matched.dedup();
+    let to_index = staged.then_some(&mut index);
+    unmerged.settle(&repo, how, overlay, &mut matched, &mut src_map, to_index)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.common_dir()))
         .get_bool("core.symlinks")
@@ -948,7 +914,7 @@ pub(crate) fn restore_paths_mode(
                 }
                 if staged {
                     let size = repo.get_object(oid)?.payload.len().min(u32::MAX as usize) as u32;
-                    index.entries.retain(|e| !(e.path == rel && e.stage() == 0));
+                    index.entries.retain(|e| e.path != rel);
                     index.entries.push(IndexEntry {
                         ctime_sec: 0,
                         ctime_nsec: 0,
