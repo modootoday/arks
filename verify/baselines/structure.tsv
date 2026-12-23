@@ -156,7 +156,7 @@ duplicate	crates/arks/src/cmd/replay.rs	50
 duplicate	crates/arks/src/cmd/request_pull.rs	10
 duplicate	crates/arks/src/cmd/rev_list.rs	80
 duplicate	crates/arks/src/cmd/revwalk.rs	80
-duplicate	crates/arks/src/cmd/shared.rs	100
+duplicate	crates/arks/src/cmd/shared.rs	70
 duplicate	crates/arks/src/cmd/sign.rs	60
 duplicate	crates/arks/src/cmd/sparse_checkout.rs	30
 duplicate	crates/arks/src/cmd/stash.rs	10
@@ -257,7 +257,7 @@ file	crates/arks/src/cmd/rebase.rs	1700
 file	crates/arks/src/cmd/remote_local.rs	1100
 file	crates/arks/src/cmd/revwalk.rs	1400
 file	crates/arks/src/cmd/server/mod.rs	1150
-file	crates/arks/src/cmd/shared.rs	1700
+file	crates/arks/src/cmd/shared.rs	1650
 file	crates/arks/src/cmd/sparse_checkout.rs	1050
 file	crates/arks/src/cmd/stash.rs	1250
 file	crates/arks/src/cmd/status_report.rs	1150
