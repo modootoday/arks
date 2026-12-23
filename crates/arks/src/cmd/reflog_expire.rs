@@ -7,8 +7,9 @@
 //!
 //! The new log is made without a lock. Then the ref is locked, the log is locked and
 //! read again, and only what is still the same is replaced; lines that came
-//! meanwhile stay. An entry can be there before its ref moves, so when entries go for being
-//! unreachable, the refs are looked at again under the lock too. A lock that is held already leaves the log alone (MISC-014).
+//! meanwhile stay. An entry can be there before its ref moves. So when entries go for
+//! being unreachable, the refs are looked at once more under the lock, and nothing goes
+//! that they reach by then. A lock that is held already leaves the log alone (MISC-014).
 //!
 //! Cite: <https://git-scm.com/docs/git-reflog>, `gc.reflogExpire`,
 //! `gc.reflogExpireUnreachable` and both keys of `gc.<pattern>` in
@@ -90,17 +91,139 @@ fn is_commit(repo: &Repository, oid: &Oid) -> bool {
         .is_ok_and(|o| o.kind == arks_object::ObjectKind::Commit)
 }
 
-/// Whether the id `hex` names a commit, or a tag of one, outside of `reach`. An id of
-/// zeros, a missing object and any other kind of object do not count as unreachable.
-fn unreachable(repo: &Repository, reach: &HashSet<Oid>, hex: &str) -> bool {
-    let Ok(oid) = Oid::from_hex(hex) else {
-        return false;
-    };
-    if reach.contains(&oid) {
-        return false;
+/// How many new commits are looked at while the ref is locked.
+const MOST_UNDER_LOCK: usize = 1000;
+
+/// Chooses the entries of one log that go.
+trait Choice {
+    /// Look at the repository, before each turn and after the log was read, so that the refs
+    /// are not older than the entries.
+    fn look(&mut self) -> Result<(), Kept>;
+    /// Whether the entry with the number `i`, of `count`, goes.
+    fn goes(&mut self, i: usize, count: usize, entry: &Entry<'_>) -> bool;
+    /// Whether the choice is still right, asked under the lock of the ref.
+    fn still_right(&mut self) -> bool;
+}
+
+/// `reflog delete`: the entry with the number `nth`, counted from the newest, goes.
+struct Nth<'a> {
+    repo: &'a Repository,
+    refname: &'a str,
+    nth: usize,
+    /// What the ref named at the last look.
+    tip: Tip,
+}
+
+impl Choice for Nth<'_> {
+    fn look(&mut self) -> Result<(), Kept> {
+        self.tip = reflog_reach::tip_of(self.repo, self.refname);
+        Ok(())
     }
-    crate::cmd::shared::peel_tags(repo, &oid)
-        .is_ok_and(|oid| is_commit(repo, &oid) && !reach.contains(&oid))
+
+    fn goes(&mut self, i: usize, count: usize, _: &Entry<'_>) -> bool {
+        i + self.nth + 1 == count
+    }
+
+    fn still_right(&mut self) -> bool {
+        true
+    }
+}
+
+/// `reflog expire`: old entries go, and those that are not so old when nothing reaches them.
+struct Expiry<'a> {
+    repo: &'a Repository,
+    refname: &'a str,
+    cut: Cutoffs,
+    /// What the ref named at the last look.
+    tip: Tip,
+    /// The tips of all looks, and what they reach.
+    tips: HashSet<Oid>,
+    reach: HashSet<Oid>,
+    /// The commits for which entries go, as nothing reaches them.
+    lost: HashSet<Oid>,
+}
+
+impl<'a> Expiry<'a> {
+    fn new(repo: &'a Repository, refname: &'a str, cut: Cutoffs) -> Self {
+        Self {
+            repo,
+            refname,
+            cut,
+            tip: Tip::Gone,
+            tips: HashSet::new(),
+            reach: HashSet::new(),
+            lost: HashSet::new(),
+        }
+    }
+
+    /// Entries older than the limit for all go anyway.
+    fn asks_for_reach(&self) -> bool {
+        self.cut.unreachable > self.cut.total
+    }
+
+    /// The ref is gone, so that nothing is reachable from it.
+    fn is_gone(&self) -> bool {
+        self.refname != "HEAD" && self.reach.is_empty()
+    }
+
+    /// Add what the refs reach by now, unless there are more than `most` new commits. Whether
+    /// something is among it for which an entry goes.
+    fn add_reach(&mut self, most: usize) -> Result<bool, String> {
+        let was_gone = self.is_gone();
+        let mut tips = reflog_reach::tips_of(self.repo, self.refname)?;
+        tips.retain(|tip| !self.tips.contains(tip));
+        let new = reflog_reach::beyond(self.repo, self.refname, &tips, &self.reach, most)?;
+        let found = !new.is_disjoint(&self.lost) || was_gone && !new.is_empty();
+        self.tips.extend(tips);
+        self.reach.extend(new);
+        Ok(found)
+    }
+
+    /// Whether the id `hex` names a commit, or a tag of one, that nothing reaches. An id of
+    /// zeros, a missing object and any other kind of object do not count as unreachable.
+    fn is_lost(&mut self, hex: &str) -> bool {
+        let Ok(oid) = Oid::from_hex(hex) else {
+            return false;
+        };
+        if self.reach.contains(&oid) {
+            return false;
+        }
+        let commit = crate::cmd::shared::peel_tags(self.repo, &oid)
+            .ok()
+            .filter(|oid| is_commit(self.repo, oid) && !self.reach.contains(oid));
+        self.lost.extend(commit);
+        commit.is_some()
+    }
+}
+
+impl Choice for Expiry<'_> {
+    fn look(&mut self) -> Result<(), Kept> {
+        self.tip = reflog_reach::tip_of(self.repo, self.refname);
+        if self.tip == Tip::Unreadable {
+            let log = log_path_for_ref(self.repo, self.refname);
+            let log = reflog_reach::shown(self.repo, &log);
+            return Err(Kept::Unknown(format!("bad ref for {log}")));
+        }
+        self.lost.clear();
+        if self.asks_for_reach() {
+            self.add_reach(usize::MAX).map_err(|why| {
+                let refname = self.refname;
+                Kept::Unknown(format!("{why}; the log of {refname} stays as it is"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn goes(&mut self, _: usize, _: usize, entry: &Entry<'_>) -> bool {
+        entry.time < self.cut.total
+            || entry.time < self.cut.unreachable
+                && (self.is_gone() || self.is_lost(entry.old) || self.is_lost(entry.new))
+    }
+
+    fn still_right(&mut self) -> bool {
+        // What cannot be read now is for the next look to report.
+        !self.asks_for_reach() || self.add_reach(MOST_UNDER_LOCK) == Ok(false)
+    }
 }
 
 /// How the change of a log ended.
@@ -116,14 +239,18 @@ enum Kept {
     /// The ref, or what it reaches, cannot be read. Git does not count that as a failure.
     Unknown(String),
     Failed(String),
+    /// Others change it, or the refs, faster than it can be done.
+    Busy(String),
 }
 
 impl Kept {
     /// Say why on the standard error; whether the command goes on without a failure.
     fn report(&self) -> bool {
-        let (Self::Unknown(why) | Self::Failed(why)) = self;
-        eprintln!("error: {why}");
-        matches!(self, Self::Unknown(_))
+        match self {
+            Self::Unknown(why) | Self::Failed(why) => eprintln!("error: {why}"),
+            Self::Busy(why) => eprintln!("warning: {why}"),
+        }
+        !matches!(self, Self::Failed(_))
     }
 }
 
@@ -184,21 +311,12 @@ fn lock_ref(repo: &Repository, refname: &str) -> Result<HeldLock, Kept> {
     })
 }
 
-/// Which entries go.
-struct Plan<P> {
-    /// Whether the entry with this number, of so many, goes.
-    prune: P,
-    /// The tips that this depends on, if any.
-    tips: Option<HashSet<Oid>>,
-}
-
-/// Change the log of `refname`, dropping the entries that `plan` selects. `plan` runs after
-/// the log was read, so the refs that it looks at are not older than the entries.
-fn rewrite_log<P: FnMut(usize, usize, &Entry<'_>) -> bool>(
+/// Change the log of `refname`, dropping the entries that `choice` says.
+fn rewrite_log(
     repo: &Repository,
     refname: &str,
     flags: Flags,
-    mut plan: impl FnMut() -> Result<Plan<P>, Kept>,
+    choice: &mut impl Choice,
 ) -> CliResult<Result<Changed, Kept>> {
     let path = log_path_for_ref(repo, refname);
     let read = || {
@@ -207,21 +325,22 @@ fn rewrite_log<P: FnMut(usize, usize, &Entry<'_>) -> bool>(
             Kept::Failed(format!("cannot read {path}: {}", reflog_reach::reason(&e)))
         })
     };
-    // Only another change of the whole log or of the tips between the two readings takes one
-    // more turn.
+    // One more turn is for a log that was changed otherwise than at its end, and for a choice
+    // that is no longer right.
     for _ in 0..5 {
-        let planned = read().and_then(|before| Ok((before, plan()?)));
-        let (before, Plan { prune, tips }) = match planned {
-            Ok(planned) => planned,
+        let before = match read().and_then(|before| choice.look().map(|()| before)) {
+            Ok(before) => before,
             Err(kept) => return Ok(Err(kept)),
         };
-        let new = thin_out(&before, flags, prune);
+        let new = thin_out(&before, flags, |i, count, entry| {
+            choice.goes(i, count, entry)
+        });
         let draft = match flags.dry_run || new.text == before {
             true => None,
             false => Some(Draft::new(repo, refname, &new.text)?),
         };
         let draft = draft.as_ref();
-        let came = match replace_log(repo, refname, flags, &before, draft, tips, &read) {
+        let came = match replace_log(repo, refname, flags, &before, draft, choice, &read) {
             Ok(came) => came,
             Err(kept) => return Ok(Err(kept)),
         };
@@ -232,32 +351,28 @@ fn rewrite_log<P: FnMut(usize, usize, &Entry<'_>) -> bool>(
         }
     }
     let path = reflog_reach::shown(repo, &path);
-    Ok(Err(Kept::Failed(format!(
-        "{path} or its refs change all the time"
+    Ok(Err(Kept::Busy(format!(
+        "{path} stays as it is; it or its refs change all the time"
     ))))
 }
 
 /// Under the locks, put `draft` in the place of the log, which was read as `before`, and
 /// keep the lines that came since. Says whether there are any, or `None` when the log is
-/// not the one that was read, or when `tips`, by which entries go, are others now.
+/// not the one that was read or `choice` is no longer right.
 fn replace_log(
     repo: &Repository,
     refname: &str,
     flags: Flags,
     before: &[u8],
     draft: Option<&Draft>,
-    tips: Option<HashSet<Oid>>,
+    choice: &mut impl Choice,
     read: &impl Fn() -> Result<Vec<u8>, Kept>,
 ) -> Result<Option<bool>, Kept> {
     let _ref_lock = lock_ref(repo, refname)?;
     if flags.dry_run {
         return Ok(Some(false));
     }
-    // What cannot be read now is for the next turn to report.
-    if draft.is_some()
-        && let Some(tips) = tips
-        && reflog_reach::tips_of(repo, refname).ok() != Some(tips)
-    {
+    if draft.is_some() && !choice.still_right() {
         return Ok(None);
     }
     let lock = reflog_lock_path(repo, refname);
@@ -439,41 +554,13 @@ fn expire_one(
     cut: Cutoffs,
     flags: Flags,
 ) -> CliResult<Result<Changed, Kept>> {
-    let mut tip = Tip::Gone;
-    let changed = rewrite_log(repo, refname, flags, || {
-        tip = reflog_reach::tip_of(repo, refname);
-        if tip == Tip::Unreadable {
-            let log = reflog_reach::shown(repo, &log_path_for_ref(repo, refname));
-            return Err(Kept::Unknown(format!("bad ref for {log}")));
-        }
-        // Entries older than the other limit go anyway.
-        let (tips, reach) = if cut.unreachable > cut.total {
-            reflog_reach::tips_of(repo, refname)
-                .and_then(|tips| {
-                    let reach = reflog_reach::reachable(repo, refname, &tips)?;
-                    Ok((Some(tips), reach))
-                })
-                .map_err(|why| {
-                    Kept::Unknown(format!("{why}; the log of {refname} stays as it is"))
-                })?
-        } else {
-            (None, HashSet::new())
-        };
-        let gone = refname != "HEAD" && tips.as_ref().is_some_and(HashSet::is_empty);
-        let prune = move |_: usize, _: usize, entry: &Entry<'_>| {
-            entry.time < cut.total
-                || entry.time < cut.unreachable
-                    && (gone
-                        || unreachable(repo, &reach, entry.old)
-                        || unreachable(repo, &reach, entry.new))
-        };
-        Ok(Plan { prune, tips })
-    })?;
+    let mut expiry = Expiry::new(repo, refname, cut);
+    let changed = rewrite_log(repo, refname, flags, &mut expiry)?;
     if let Ok(changed) = &changed
         && flags.updateref
         && !flags.dry_run
     {
-        update_ref_to(refname, tip, changed)?;
+        update_ref_to(refname, expiry.tip, changed)?;
     }
     Ok(changed)
 }
@@ -779,20 +866,19 @@ pub(crate) fn cmd_delete(args: &[String]) -> CliResult<()> {
             )));
         };
         // `@{0}` is the newest entry, the last whole line of the log.
-        let mut tip = Tip::Gone;
-        let changed = rewrite_log(&repo, &refname, flags, || {
-            tip = reflog_reach::tip_of(&repo, &refname);
-            Ok(Plan {
-                prune: |i: usize, len: usize, _: &Entry<'_>| i + nth + 1 == len,
-                tips: None,
-            })
-        })?;
+        let mut nth = Nth {
+            repo: &repo,
+            refname: &refname,
+            nth,
+            tip: Tip::Gone,
+        };
+        let changed = rewrite_log(&repo, &refname, flags, &mut nth)?;
         match changed {
             Ok(changed) if flags.updateref && !flags.dry_run => {
-                update_ref_to(&refname, tip, &changed)?;
+                update_ref_to(&refname, nth.tip, &changed)?;
             }
             Ok(_) => {}
-            Err(kept) => failed |= !kept.report(),
+            Err(kept) => failed |= !kept.report() || matches!(kept, Kept::Busy(_)),
         }
     }
     if failed {
@@ -819,43 +905,84 @@ pub(crate) fn cmd_exists(args: &[String]) -> CliResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arks_object::RawObject;
+    use arks_store::ObjectStore as _;
 
-    /// Runs an expiry that drops everything while the ref moves in the first `moves` turns.
-    /// How often it chose, whether it went through, and whether the log is as before.
-    fn expire_while_the_ref_moves(moves: usize) -> (usize, bool, bool) {
-        const NAME: &str = "refs/heads/x";
+    const NAME: &str = "refs/heads/x";
+
+    /// An expiry beside a program that moves the ref, after each of the first looks, to a
+    /// commit for which an entry goes.
+    struct Beside<'a> {
+        expiry: Expiry<'a>,
+        moves: std::slice::Iter<'a, String>,
+        looks: usize,
+    }
+
+    impl Choice for Beside<'_> {
+        fn look(&mut self) -> Result<(), Kept> {
+            self.looks += 1;
+            self.expiry.look()
+        }
+
+        fn goes(&mut self, i: usize, count: usize, entry: &Entry<'_>) -> bool {
+            self.expiry.goes(i, count, entry)
+        }
+
+        fn still_right(&mut self) -> bool {
+            if let Some(id) = self.moves.next() {
+                let file = self.expiry.repo.git_dir().join(NAME);
+                fs::write(file, format!("{id}\n")).unwrap();
+            }
+            self.expiry.still_right()
+        }
+    }
+
+    /// How often such an expiry looks, how many of eight entries it leaves, and how it ends.
+    fn expire_beside(moves: usize) -> (usize, usize, Result<(), bool>) {
         let dir = tempfile::tempdir().unwrap();
         for sub in ["objects", "refs/heads", "logs/refs/heads"] {
             fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
         fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        let move_to = |n: usize| fs::write(dir.path().join(NAME), format!("{n:040x}\n")).unwrap();
-        move_to(1);
-        let (zeros, one) = ("0".repeat(40), format!("{:040x}", 1));
-        let log = format!("{zeros} {one} a <a@example.com> 1600000000 +0000\tx\n");
-        let log_path = dir.path().join("logs").join(NAME);
-        fs::write(&log_path, &log).unwrap();
-        let repo = Repository::open(dir.path()).unwrap();
-        let mut turns = 0;
-        let changed = rewrite_log(&repo, NAME, Flags::default(), || {
-            let tips = reflog_reach::tips_of(&repo, NAME).ok();
-            turns += 1;
-            if turns <= moves {
-                move_to(turns + 1);
-            }
-            Ok(Plan {
-                prune: |_: usize, _: usize, _: &Entry<'_>| true,
-                tips,
+        let mut repo = Repository::open(dir.path()).unwrap();
+        let format = repo.object_format();
+        let mut put = |kind, text: String| {
+            let object = RawObject::new(kind, text.into_bytes());
+            repo.store_mut().put(format, &object).unwrap().to_hex()
+        };
+        let tree = put(arks_object::ObjectKind::Tree, String::new());
+        let who = "a <a@example.com> 1600000000 +0000";
+        let ids: Vec<String> = (0..8)
+            .map(|n| {
+                let text = format!("tree {tree}\nauthor {who}\ncommitter {who}\n\n{n}\n");
+                put(arks_object::ObjectKind::Commit, text)
             })
-        });
-        let same = fs::read_to_string(&log_path).unwrap() == log;
-        (turns, changed.unwrap().is_ok(), same)
+            .collect();
+        fs::write(dir.path().join(NAME), format!("{}\n", ids[0])).unwrap();
+        let line = |id: &String| format!("{id} {id} {who}\tx\n");
+        let log = dir.path().join("logs").join(NAME);
+        fs::write(&log, ids.iter().map(line).collect::<String>()).unwrap();
+        let cut = Cutoffs {
+            total: 0,
+            unreachable: i64::MAX,
+        };
+        let mut beside = Beside {
+            expiry: Expiry::new(&repo, NAME, cut),
+            moves: ids[1..=moves].iter(),
+            looks: 0,
+        };
+        let end = rewrite_log(&repo, NAME, Flags::default(), &mut beside).unwrap();
+        let left = fs::read_to_string(&log).unwrap().lines().count();
+        let end = end.map(drop).map_err(|kept| kept.report());
+        (beside.looks, left, end)
     }
 
     #[test]
-    fn a_log_stays_when_its_ref_moves_all_the_time() {
-        assert_eq!(expire_while_the_ref_moves(0), (1, true, false));
-        assert_eq!(expire_while_the_ref_moves(4), (5, true, false));
-        assert_eq!(expire_while_the_ref_moves(5), (5, false, true));
+    fn a_log_that_cannot_be_expired_in_peace_stays_whole_without_a_failure() {
+        assert_eq!(expire_beside(0), (1, 1, Ok(())));
+        // What was reachable at any time stays.
+        assert_eq!(expire_beside(1), (2, 2, Ok(())));
+        assert_eq!(expire_beside(4), (5, 5, Ok(())));
+        assert_eq!(expire_beside(5), (5, 8, Err(true)));
     }
 }

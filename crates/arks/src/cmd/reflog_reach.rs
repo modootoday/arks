@@ -186,44 +186,42 @@ pub(crate) fn tips_of(repo: &Repository, refname: &str) -> Result<HashSet<Oid>, 
     }
 }
 
-/// The commits that entries in the log of `refname` may name without being unreachable: the
-/// history of `tips`, which are those of [`tips_of`]. An error says what could not be read.
-pub(crate) fn reachable(
+/// What `tips`, those of [`tips_of`], reach beyond `known`: the commits that entries in the log
+/// of `refname` may name as well. `known` has the history of each commit in it, so only what
+/// is new is read. An error says what could not be read, or that there is more than `most`.
+pub(crate) fn beyond(
     repo: &Repository,
     refname: &str,
     tips: &HashSet<Oid>,
+    known: &HashSet<Oid>,
+    most: usize,
 ) -> Result<HashSet<Oid>, String> {
-    let mut reach = HashSet::new();
-    if refname == "HEAD" {
-        for oid in tips {
-            let peeled = crate::cmd::shared::peel_tags(repo, oid)
-                .and_then(|oid| Ok((oid, repo.get_object(&oid)?.kind)));
-            let (oid, kind) = peeled.map_err(|e| format!("cannot read {oid}: {e}"))?;
-            if kind == ObjectKind::Commit {
-                add_history(repo, oid, &mut reach)?;
+    let mut found = HashSet::new();
+    let mut todo = Vec::new();
+    for oid in tips.iter().filter(|oid| !known.contains(oid)) {
+        let commit = match refname {
+            "HEAD" => crate::cmd::shared::peel_tags(repo, oid).map_err(|e| e.to_string()),
+            _ => Ok(*oid),
+        };
+        let kind = commit.and_then(|commit| {
+            let object = repo.get_object(&commit).map_err(|e| e.to_string())?;
+            Ok((commit, object.kind))
+        });
+        match kind.map_err(|e| format!("cannot read {oid}: {e}"))? {
+            (commit, ObjectKind::Commit) => todo.push(commit),
+            _ if refname == "HEAD" => {}
+            _ => {
+                eprintln!("error: Object {oid} not a commit");
+                found.insert(*oid);
             }
         }
-        return Ok(reach);
     }
-    for oid in tips {
-        let object = repo.get_object(oid);
-        let object = object.map_err(|e| format!("cannot read {oid}: {e}"))?;
-        if object.kind == ObjectKind::Commit {
-            add_history(repo, *oid, &mut reach)?;
-        } else {
-            eprintln!("error: Object {oid} not a commit");
-            reach.insert(*oid);
-        }
-    }
-    Ok(reach)
-}
-
-/// Add the commit `tip` and its history to `reach`, down to what is there already.
-fn add_history(repo: &Repository, tip: Oid, reach: &mut HashSet<Oid>) -> Result<(), String> {
-    let mut todo = vec![tip];
     while let Some(oid) = todo.pop() {
-        if !reach.insert(oid) || repo.is_shallow_commit(&oid) {
+        if known.contains(&oid) || !found.insert(oid) || repo.is_shallow_commit(&oid) {
             continue;
+        }
+        if found.len() > most {
+            return Err(format!("{refname} has more than {most} new commits"));
         }
         let object = repo.get_object(&oid);
         let object = object.map_err(|e| format!("cannot read {oid}: {e}"))?;
@@ -234,7 +232,7 @@ fn add_history(repo: &Repository, tip: Oid, reach: &mut HashSet<Oid>) -> Result<
                 .parents,
         );
     }
-    Ok(())
+    Ok(found)
 }
 
 /// The last name that the symbolic ref `refname` leads to; the name itself for any other.
