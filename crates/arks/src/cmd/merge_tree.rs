@@ -312,8 +312,8 @@ fn write_tree_merge(
             let c = lookup_commit(repo, name)?;
             commit_tree(repo, &c)?
         }
-        None => match arks_repo::merge_base_oid(repo, &ours_c, &theirs_c)? {
-            Some(c) => commit_tree(repo, &c)?,
+        None => match crate::cmd::merge_engine::merge_base_tree(repo, &ours_c, &theirs_c)? {
+            Some(tree) => tree,
             None if opts.allow_unrelated => empty_tree(repo)?,
             None => return Err(CliError::fatal("refusing to merge unrelated histories")),
         },

@@ -4,6 +4,10 @@
 //! Paths changed on both sides get a line-level three-way content merge;
 //! conflicted paths land as index stages 1/2/3 + worktree conflict markers.
 
+mod base_tree;
+
+pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
+
 use crate::cmd::merge_driver::{merge_content, merge_mode};
 use crate::cmd::merge_helpers::set_exec;
 use crate::error::{CliError, CliResult};
@@ -12,7 +16,7 @@ use crate::write_tree::write_tree_from_index;
 use arks_index::{Index, IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::Oid;
-use arks_repo::{Repository, merge_base_oid};
+use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -120,15 +124,14 @@ pub(crate) fn merge_three_way_labeled(
     ours_checked_out: bool,
     labels: &MergeLabels,
 ) -> CliResult<MergeResult> {
-    let base = merge_base_oid(repo, ours, theirs)?
+    let base = merge_base_tree(repo, ours, theirs)?
         .ok_or_else(|| CliError::Msg("merge: no common ancestor".into()))?;
     let ours_c = load_commit(repo, ours)?;
     let theirs_c = load_commit(repo, theirs)?;
-    let base_c = load_commit(repo, &base)?;
     merge_trees_worktree(
         repo,
         work,
-        &base_c.tree,
+        &base,
         &ours_c.tree,
         &theirs_c.tree,
         ours_checked_out,
