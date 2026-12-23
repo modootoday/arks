@@ -25,10 +25,12 @@ mod walk;
 
 pub(crate) use render::{decoration_labels, format_commit_header};
 
+use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::{self, Content, combined};
-use crate::cmd::log_format::{DateMode, FmtCtx, Pretty};
+use crate::cmd::log_format::{FmtCtx, Pretty};
 use crate::cmd::log_graph::Graph;
 use crate::cmd::mailmap::Mailmap;
+use crate::cmd::reflog_walk;
 use crate::cmd::revwalk;
 use crate::cmd::shared::{resolve_rev, tag_target};
 use crate::error::{CliError, CliResult};
@@ -89,8 +91,21 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     let mut already_sliced = false;
     let mut follow_specs: HashMap<Oid, Vec<String>> = HashMap::new();
     let mut list = if opts.rev.walk_reflogs {
-        already_sliced = true;
-        revwalk::walk_reflogs(&repo, &opts.rev)?
+        if opts.children || !opts.line_ranges.is_empty() {
+            return Err(reflog_walk::refuse_history_limits());
+        }
+        // A limit counts the commits that are shown, after the choice by their diff.
+        already_sliced = !selects && cmd != "whatchanged";
+        let mut rev = opts.rev.clone();
+        if !already_sliced {
+            rev.max_count = None;
+            rev.skip = 0;
+        }
+        reflog_walk::walk(&repo, &rev, &opts.date, opts.date_given)?
+    } else if !opts.rev.grep_reflog.is_empty() {
+        return Err(CliError::fatal(
+            "the option '--grep-reflog' requires '--walk-reflogs'",
+        ));
     } else {
         let tips = revwalk::resolve_tips(&repo, &opts.rev, Some("HEAD"))?;
         if tips.include.is_empty() && tips.given.is_empty() {
@@ -179,7 +194,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
     }
     // whatchanged hides commits without a diff (merges included) before
     // `-n` / `--skip` count them.
-    if cmd == "whatchanged" && !opts.rev.walk_reflogs {
+    if cmd == "whatchanged" {
         let mut keep = Vec::new();
         for w in list.drain(..) {
             if w.commit.parents.len() > 1 {
@@ -281,7 +296,6 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
         fmt: HeaderFmt {
             repo: &repo,
             pretty: opts.pretty.clone(),
-            date: opts.date,
             decorate,
             abbrev,
             parents: opts.parents,
@@ -291,10 +305,11 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
             log_size: opts.log_size,
             show_signature: opts.show_signature,
             ctx: FmtCtx {
-                date: opts.date,
+                date: opts.date.clone(),
                 decorations: decos.as_ref(),
                 abbrev: Some(opts.abbrev),
                 repo: Some(&repo),
+                reflog: None,
             },
         },
         shown_one: false,
@@ -320,10 +335,7 @@ fn run_log(args: &[String], cmd: &str) -> CliResult<()> {
         if let Some(g) = printer.graph.as_mut() {
             g.next_commit(w.oid, graph_parents.remove(&w.oid).unwrap_or_default());
         }
-        if let Some((sel, msg)) = &w.reflog {
-            // `-g`: reflog selector lines follow the commit line.
-            let _ = (sel, msg);
-        }
+        printer.fmt.ctx.reflog = w.reflog.clone();
         let is_merge = w.commit.parents.len() > 1;
         if let Some(patches) = &line_log {
             let diff = match patches.get(&w.oid) {
@@ -530,7 +542,6 @@ pub fn cmd_show(args: &[String]) -> CliResult<()> {
         fmt: HeaderFmt {
             repo: &repo,
             pretty: opts.pretty.clone(),
-            date: opts.date,
             decorate,
             abbrev,
             parents: opts.parents,
@@ -540,10 +551,11 @@ pub fn cmd_show(args: &[String]) -> CliResult<()> {
             log_size: opts.log_size,
             show_signature: opts.show_signature,
             ctx: FmtCtx {
-                date: opts.date,
+                date: opts.date.clone(),
                 decorations: decos.as_ref(),
                 abbrev: Some(opts.abbrev),
                 repo: Some(&repo),
+                reflog: None,
             },
         },
         shown_one: false,
@@ -597,7 +609,7 @@ pub fn cmd_show(args: &[String]) -> CliResult<()> {
                     if printer.shown_one {
                         writeln!(out)?;
                     }
-                    write_tag(&mut out, &obj.payload, opts.date)?;
+                    write_tag(&mut out, &obj.payload, &opts.date)?;
                     printer.shown_one = true;
                     oid = tag_target(&obj.payload)
                         .ok_or_else(|| CliError::Msg(format!("{rev}: bad tag object")))?;
@@ -698,7 +710,7 @@ fn show_commit(
 
 /// Annotated tag header as `git show` prints it: `tag <name>`, `Tagger:`,
 /// `Date:`, blank line, then the tag message.
-fn write_tag(out: &mut impl Write, payload: &[u8], date: DateMode) -> CliResult<()> {
+fn write_tag(out: &mut impl Write, payload: &[u8], date: &DateStyle) -> CliResult<()> {
     let text = String::from_utf8_lossy(payload);
     let (head, body) = text.split_once("\n\n").unwrap_or((&text, ""));
     let mut name = "";

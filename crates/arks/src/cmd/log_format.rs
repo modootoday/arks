@@ -6,9 +6,10 @@
 //!
 //! Default walk order is committer-date descending (git default when no
 //! `--topo-order` is given); [`child_first_order`] reorders a walk for
-//! `--topo-order` / `--date-order` (and `--graph`). Partial: `%d`/`%D` decorations, `%ar`/`%cr`
-//! relative dates, and pathspec rename following are not implemented.
+//! `--topo-order` / `--date-order` (and `--graph`).
 
+use crate::cmd::date_spec::{self, DateStyle};
+use crate::cmd::reflog_walk::ReflogLine;
 use crate::error::{CliError, CliResult};
 use arks_object::{Commit, ObjectKind, Signature};
 use arks_oid::Oid;
@@ -310,7 +311,7 @@ pub enum DateMode {
 }
 
 impl DateMode {
-    /// Parse a `--date=` value (claimed subset; `relative`/`local`/`human` refuse).
+    /// The mode that `v` names; [`crate::cmd::date_spec::DateStyle`] reads all formats.
     pub fn parse(v: &str) -> CliResult<Self> {
         Ok(match v {
             "default" => Self::Default,
@@ -344,10 +345,12 @@ impl DateMode {
 /// Per-walk formatting context: date mode, ref decorations (`%d`/`%D`), and abbrev length.
 #[derive(Default)]
 pub struct FmtCtx<'a> {
-    pub date: DateMode,
+    pub date: DateStyle,
     pub decorations: Option<&'a std::collections::HashMap<Oid, Vec<String>>>,
     pub abbrev: Option<usize>,
     pub repo: Option<&'a Repository>,
+    /// `-g`: the entry that is shown.
+    pub reflog: Option<ReflogLine>,
 }
 
 impl FmtCtx<'_> {
@@ -417,13 +420,32 @@ pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> String 
                     out.push(n);
                     break;
                 };
-                match person(sig, k, ctx.date) {
+                match person(sig, k, &ctx.date) {
                     Some(v) => out.push_str(&v),
                     None => {
                         out.push('%');
                         out.push(n);
                         out.push(k);
                     }
+                }
+            }
+            'g' => {
+                let Some(k) = chars.next() else {
+                    out.push_str("%g");
+                    break;
+                };
+                let part = |line: &ReflogLine| match k {
+                    'D' => line.selector.clone(),
+                    'd' => line.short_selector.clone(),
+                    's' => line.message.clone(),
+                    'n' | 'N' => line.who.name.clone(),
+                    _ => line.who.email.clone(),
+                };
+                if "DdsnNeE".contains(k) {
+                    out.push_str(&ctx.reflog.as_ref().map(part).unwrap_or_default());
+                } else {
+                    out.push_str("%g");
+                    out.push(k);
                 }
             }
             '(' => {
@@ -596,13 +618,17 @@ fn format_trailers(msg: &str, opts: &str) -> String {
     }
 }
 
-fn person(sig: &Signature, k: char, mode: DateMode) -> Option<String> {
+fn person(sig: &Signature, k: char, date: &DateStyle) -> Option<String> {
     Some(match k {
         'n' | 'N' => sig.name.clone(),
         'e' | 'E' => sig.email.clone(),
         'l' => sig.email.split('@').next().unwrap_or("").to_string(),
         't' => sig.timestamp.to_string(),
-        'd' => mode.format(sig),
+        'd' => date.format(sig),
+        'r' | 'h' => {
+            let style = if k == 'r' { "relative" } else { "human" };
+            date_spec::format(style, sig).ok()?
+        }
         'D' => rfc2822(sig),
         'I' => iso_strict(sig),
         'i' => iso_like(sig),
