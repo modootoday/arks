@@ -90,6 +90,82 @@ fn tree_oid_of(repo: &Repository, oid: &Oid) -> CliResult<Oid> {
     }
 }
 
+/// The submodules that the target of a switch does not have.
+fn submodules_leaving(pairs: &[crate::cmd::diffcore::Pair]) -> Vec<String> {
+    let is_gitlink = |f: Option<u32>| f == Some(0o160000);
+    pairs
+        .iter()
+        .filter(|p| is_gitlink(p.old.as_ref().map(|s| s.mode)) && p.new.is_none())
+        .map(|p| p.path().to_owned())
+        .collect()
+}
+
+/// What stands in the place of a submodule makes room for a directory, as in git.
+fn makes_room(work: &Path, leaving: &[String], path: &str) -> bool {
+    leaving.iter().any(|dir| {
+        crate::cmd::submodule_state::any_below(dir, std::iter::once(&path.to_owned()))
+            && fs::symlink_metadata(work.join(dir)).is_ok_and(|m| !m.is_dir())
+    })
+}
+
+/// Only an empty directory goes away; a populated submodule stays on disk, as in Git.
+fn remove_submodules(
+    work: &Path,
+    gitlinks: &[(String, Option<TreeFile>)],
+    updates: &[(String, Option<TreeFile>)],
+    removals: &mut std::collections::HashSet<String>,
+) {
+    for (p, _) in gitlinks.iter().filter(|(_, tv)| tv.is_none()) {
+        let new = updates
+            .iter()
+            .chain(gitlinks)
+            .filter(|(_, tv)| tv.is_some());
+        let needed = crate::cmd::submodule_state::any_below(p, new.map(|(path, _)| path));
+        if crate::cmd::submodule_state::remove_gitlink_dir(work, p, needed) {
+            remove_empty_parents(work, &work.join(p));
+        }
+        removals.insert(p.clone());
+    }
+}
+
+/// Move the index entries of submodules, and make the directory of one that comes.
+fn move_gitlinks(
+    work: &Path,
+    gitlinks: &[(String, Option<TreeFile>)],
+    index: &mut Index,
+    inserts: &mut Vec<IndexEntry>,
+) -> CliResult<()> {
+    for (p, tv) in gitlinks {
+        let Some(f) = tv else { continue };
+        let abs = work.join(p);
+        if fs::symlink_metadata(&abs).is_err() {
+            ensure_safe_parent_dir(work, p)?;
+            fs::create_dir_all(&abs)?;
+        }
+        let entry = IndexEntry {
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            dev: 0,
+            ino: 0,
+            mode: 0o160000,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            oid: f.oid,
+            flags: (p.len().min(0x0fff)) as u16,
+            flags_extended: None,
+            path: p.clone(),
+        };
+        match index.entries.iter_mut().find(|e| &e.path == p) {
+            Some(e) => *e = entry,
+            None => inserts.push(entry),
+        }
+    }
+    Ok(())
+}
+
 /// Switch the index and working tree from `from` (HEAD, `None` = unborn) to `to`.
 /// Returns the carried local changes as `X\tpath` lines (git prints them on stdout).
 pub(crate) fn two_way_switch(
@@ -134,7 +210,9 @@ pub(crate) fn two_way_switch(
     let mut conflicts = Vec::new();
     let mut untracked = Vec::new();
     let mut updates: Vec<(String, Option<TreeFile>)> = Vec::with_capacity(pairs.len());
+    let mut gitlinks: Vec<(String, Option<TreeFile>)> = Vec::new();
     let mut index_matches_to = index_matched_from;
+    let leaving = submodules_leaving(&pairs);
 
     for pair in &pairs {
         let p = pair.path();
@@ -159,6 +237,22 @@ pub(crate) fn two_way_switch(
             (Some(e), Some(f)) => e.oid == f.oid && e.mode == f.mode,
             _ => false,
         };
+        // Gitlinks: only the index entry moves. The submodule's own work
+        // tree is left to `submodule update`, as in Git, so it is neither
+        // read for local changes nor rewritten.
+        let other_than_gitlink = |f: Option<TreeFile>| f.is_some_and(|f| f.mode != 0o160000);
+        if !other_than_gitlink(hv) && !other_than_gitlink(tv) {
+            if index_matches(tv) {
+                continue;
+            }
+            if !index_matches(hv) {
+                index_matches_to = false;
+                conflicts.push(p.to_owned());
+                continue;
+            }
+            gitlinks.push((p.to_owned(), tv));
+            continue;
+        }
         if !index_matches(hv) {
             if index_matches(tv) && worktree_clean(repo, work, &eol_cfg, p, iv)? {
                 continue; // index already holds the target content
@@ -174,6 +268,7 @@ pub(crate) fn two_way_switch(
                 continue;
             }
         } else if let Some(target_file) = tv
+            && !makes_room(work, &leaving, p)
             && let Ok(meta) = fs::symlink_metadata(work.join(p))
         {
             let same = if meta.file_type().is_symlink() {
@@ -229,6 +324,7 @@ pub(crate) fn two_way_switch(
 
     let mut removals: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut writes: Vec<(String, TreeFile)> = Vec::new();
+    remove_submodules(work, &gitlinks, &updates, &mut removals);
     for (p, tv) in updates {
         match tv {
             None => {
@@ -317,6 +413,7 @@ pub(crate) fn two_way_switch(
             inserts.push(new_entry);
         }
     }
+    move_gitlinks(work, &gitlinks, &mut index, &mut inserts)?;
     let _ = replaced_existing;
     if !removals.is_empty() {
         index.entries.retain(|e| !removals.contains(&e.path));
