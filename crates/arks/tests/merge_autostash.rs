@@ -10,11 +10,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// `side` conflicts with `main` in `a`, `clean` adds a file, `same` changes the
-/// file that the user edited. HEAD is on `main`, or before it for `ff`.
+/// file that the user edited, `other` adds one more. HEAD is on `main`, or before it for `ff`.
 const SETUP: &str =
     "set -e; git init -q -b main .; echo 1 > a; echo e > e; git add a e; git commit -qm base
 git checkout -q -b clean; echo z > z; git add z; git commit -qm clean
 git checkout -q -b same main; echo theirs > e; git commit -qam same
+git checkout -q -b other main; echo o > o; git add o; git commit -qm other
 git checkout -q -b side main; echo 2 > a; git commit -qam side
 git checkout -q -b ff main; git checkout -q main; echo 3 > a; git commit -qam main
 [ -z \"$ON\" ] || git checkout -q $ON; echo mine >> e";
@@ -138,12 +139,34 @@ fn the_edit_is_never_lost() {
 
 #[test]
 fn matches_stock_git() {
+    as_stock_git(STARTS);
+}
+
+/// `same` changes the file with the edit, `clean` does not.
+#[test]
+fn merges_that_change_the_file_as_stock_git() {
+    as_stock_git(&[
+        ("", "$P merge --autostash clean same"),
+        ("", "$P merge --autostash clean other"),
+        ("", "git config merge.autostash true; $P merge clean same"),
+        ("", "git add e; $P merge --autostash clean other"),
+        ("", "$P merge --autostash --no-commit same"),
+        ("", "$P merge --autostash --no-commit clean same"),
+        ("", "$P merge --autostash --squash clean same"),
+        ("", "$P merge --autostash clean side"),
+        ("", "$P merge --autostash main clean"),
+        ("", "$P merge --autostash --ff-only clean same"),
+        ("", "$P pull -q --no-rebase --autostash . clean other"),
+    ]);
+}
+
+fn as_stock_git(starts: &[(&str, &str)]) {
     if !stock_git() {
         eprintln!("stock git not installed; skipped");
         return;
     }
     let mut wrong = String::new();
-    for start in STARTS {
+    for start in starts {
         for end in ENDS {
             // `commit` words its refusal over unmerged files differently.
             if start.1.ends_with(" same") && end.contains("git add a; $P commit") {
@@ -158,6 +181,12 @@ fn matches_stock_git() {
                 git.1.2.clear();
                 arks.1.2.clear();
             }
+            // `pull` names the branches one by one.
+            let state = &mut arks.2.1;
+            *state = state.replace(
+                "branch 'clean', branch 'other'",
+                "branches 'clean' and 'other'",
+            );
             if git != arks {
                 wrong += &format!("==== {start:?}, {end}\n git {git:?}\narks {arks:?}\n");
             }
