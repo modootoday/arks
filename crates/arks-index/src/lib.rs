@@ -14,6 +14,7 @@ mod extension;
 mod header;
 mod index;
 mod lock;
+mod saved;
 mod young;
 
 pub use cache_tree::{CacheTree, TREE_SIGNATURE};
@@ -24,6 +25,7 @@ pub use error::IndexError;
 pub use extension::IndexExtension;
 pub use index::{Index, sort_entries};
 pub use lock::{index_lock_path, update_index_locked, write_index_locked};
+pub use saved::SavedIndex;
 
 #[cfg(test)]
 mod tests;
