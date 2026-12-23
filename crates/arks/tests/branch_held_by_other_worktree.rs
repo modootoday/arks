@@ -312,3 +312,109 @@ fn the_primary_checkout_with_a_separate_git_dir_holds_its_branch() {
         );
     }
 }
+
+/// `-f`, `-M` and `-C` onto a branch that a worktree has checked out (#1456). git refuses
+/// these since a version after 2.34.1, so what is expected here is fixed.
+#[test]
+fn a_branch_that_a_worktree_holds_is_not_replaced() {
+    let (_dir, root, wt) = repo_with_linked_worktree();
+    fs::write(root.join("a"), "2\n").unwrap();
+    ok(&run_arks(&root, &["commit", "-am", "second"]), "commit");
+    let tips = || {
+        ok(
+            &run_arks(
+                &root,
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            ),
+            "for-each-ref",
+        )
+    };
+    let before = tips();
+    for (at, held, args) in [
+        (&root, "feature", &["branch", "-f", "feature", "main"][..]),
+        (&root, "feature", &["branch", "-M", "other", "feature"]),
+        (&root, "feature", &["branch", "-M", "feature"]),
+        (&root, "feature", &["branch", "-C", "other", "feature"]),
+        (&root, "main", &["branch", "-f", "main", "other"]),
+        (&wt, "main", &["branch", "-f", "main", "other"]),
+        (&wt, "main", &["branch", "-M", "other", "main"]),
+        (&wt, "main", &["branch", "-M", "main"]),
+        (&wt, "main", &["branch", "-C", "other", "main"]),
+    ] {
+        let why = format!("cannot force update the branch '{held}' used by worktree at");
+        refused(&run_arks(at, args), 128, &why, &format!("{args:?}"));
+        assert_eq!(tips(), before, "{args:?}");
+    }
+    assert_eq!(head_ref(&wt), "refs/heads/feature");
+    assert_eq!(head_ref(&root), "refs/heads/main");
+
+    // A branch that no worktree holds is replaced as before.
+    ok(&run_arks(&root, &["branch", "-f", "other", "main"]), "-f");
+    assert_ne!(tips(), before);
+    ok(&run_arks(&root, &["branch", "-C", "main", "other"]), "-C");
+    ok(&run_arks(&wt, &["branch", "-M", "other", "last"]), "-M");
+    assert!(tips().contains("refs/heads/last ") && !tips().contains("refs/heads/other "));
+}
+
+#[test]
+fn a_branch_that_is_rebased_or_bisected_is_not_replaced_renamed_or_deleted() {
+    let (_dir, root, wt) = repo_with_linked_worktree();
+    let commit = |dir: &Path, text: &str| {
+        fs::write(dir.join("a"), format!("{text}\n")).unwrap();
+        ok(&run_arks(dir, &["commit", "-am", text]), "commit");
+    };
+    commit(&root, "main");
+    for text in ["one", "two", "three", "four"] {
+        commit(&wt, text);
+    }
+    let tips = || ok(&run_arks(&root, &["branch", "-v"]), "branch -v").replace(['*', '+'], " ");
+    let refused_everywhere = |what: &str| {
+        let before = tips();
+        let used = "cannot force update the branch 'feature' used by worktree at";
+        let doing = format!("branch refs/heads/feature is being {what} at");
+        let delete = "cannot delete branch 'feature' used by worktree at";
+        for (args, code, why) in [
+            (&["branch", "-f", "feature", "main"][..], 128, used),
+            (&["branch", "-M", "other", "feature"], 128, used),
+            (&["branch", "-C", "other", "feature"], 128, used),
+            (&["branch", "-M", "feature", "other"], 128, &doing),
+            (&["branch", "-m", "feature", "new"], 128, &doing),
+            (&["branch", "-D", "feature"], 1, delete),
+        ] {
+            for dir in [&wt, &root] {
+                refused(&run_arks(dir, args), code, why, &format!("{what} {args:?}"));
+                assert_eq!(tips(), before, "{what} {args:?}");
+            }
+        }
+    };
+    assert!(!run_arks(&wt, &["rebase", "main"]).status.success());
+    refused_everywhere("rebased");
+    ok(&run_arks(&wt, &["rebase", "--abort"]), "rebase --abort");
+    ok(
+        &run_arks(&wt, &["bisect", "start", "HEAD", "HEAD~4"]),
+        "bisect start",
+    );
+    refused_everywhere("bisected");
+    ok(&run_arks(&wt, &["bisect", "reset"]), "bisect reset");
+    ok(&run_arks(&wt, &["branch", "-m", "feature", "new"]), "-m");
+    assert_eq!(head_ref(&wt), "refs/heads/new");
+}
+
+#[test]
+fn the_branch_of_a_bare_repository_can_be_replaced_and_deleted() {
+    let (dir, root, _wt) = repo_with_linked_worktree();
+    fs::write(root.join("a"), "2\n").unwrap();
+    ok(&run_arks(&root, &["commit", "-am", "second"]), "commit");
+    ok(
+        &run_arks(dir.path(), &["clone", "--bare", "r", "b.git"]),
+        "clone",
+    );
+    let bare = dir.path().join("b.git");
+    for args in [
+        &["branch", "-f", "main", "other"][..],
+        &["branch", "-C", "other", "main"],
+        &["branch", "-D", "main"],
+    ] {
+        ok(&run_arks(&bare, args), &format!("{args:?}"));
+    }
+}
