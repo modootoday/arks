@@ -1,5 +1,5 @@
 //! The files of a submodule are not files of the repository around it: `add`, `commit -a`,
-//! `clean`, `stash -u` and `checkout-index` leave the same trees, index and files behind as stock git.
+//! `clean`, `stash -u`, `checkout-index`, `restore` and `read-tree -u` leave the same trees, index and files behind as stock git.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -169,4 +169,23 @@ fn checkout_index_leaves_the_submodules_in_place() {
         like_git(&[args]);
         like_git_in(&["a file"], &[args]);
     }
+}
+
+#[test]
+fn restore_and_read_tree_leave_the_submodules_in_place() {
+    for args in [
+        &["restore", "."][..],
+        &["restore", "sub"],
+        &["restore", "--staged", "--worktree", "."],
+        &["checkout", "--", "."],
+        &["checkout", "HEAD", "--", "sub"],
+        &["read-tree", "-u", "--reset", "HEAD"],
+    ] {
+        like_git(&[args]);
+        like_git_in(&["a file"], &[args]);
+    }
+    let staged = &["restore", "--staged", "."][..];
+    like_git(&[&["add", "."], staged]);
+    let removed = &["rm", "-q", "--cached", "sub"][..];
+    like_git(&[removed, &["read-tree", "-m", "-u", "HEAD"]]);
 }
