@@ -217,6 +217,7 @@ fn merge_named(positional: &[String], o: &MergeOpts) -> CliResult<()> {
             ff_only: o.ff == Ff::Only,
             into_name: o.into_name.clone(),
             log: o.log,
+            autostash: o.autostash,
         };
         return match crate::cmd::merge_many::merge_heads(positional, &many)? {
             crate::cmd::merge_many::ManyOutcome::Single(one) => merge_one(&one, o),
@@ -403,15 +404,15 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     if arks_repo::merge_base_oid(&repo, &head, &theirs)?.is_none() && !o.allow_unrelated {
         return Err(CliError::fatal("refusing to merge unrelated histories"));
     }
-    let fast_forward = o.ff != Ff::Never && is_ancestor(&repo, &head, &theirs)?;
+    let can_ff = is_ancestor(&repo, &head, &theirs)?;
+    let fast_forward = can_ff && o.ff != Ff::Never;
     if o.autostash && (fast_forward || o.ff != Ff::Only) {
         // Stash only once the merge is really going to happen.
         drop(repo);
         let plain = without_autostash(o);
         return around(o.squash && !fast_forward, || merge_one(name, &plain));
     }
-    let can_ff = is_ancestor(&repo, &head, &theirs)?;
-    if can_ff && o.ff != Ff::Never && o.strategy.as_deref() != Some("ours") {
+    if fast_forward && o.strategy.as_deref() != Some("ours") {
         // Fast-forward keeps non-conflicting local changes (two-way switch).
         let work = work_tree(&repo)?;
         crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), &theirs)
