@@ -534,6 +534,13 @@ fn full_message(msg: &MailMessage, o: &Opts) -> CliResult<String> {
     Ok(m)
 }
 
+/// A file that the user deleted comes back with the patch, as in git.
+fn deleted(work: &std::path::Path, path: &str) -> bool {
+    let at = |rel: &std::path::Path| fs::symlink_metadata(work.join(rel));
+    let mut above = std::path::Path::new(path).ancestors().skip(1);
+    at(path.as_ref()).is_err() && above.all(|dir| at(dir).map_or(true, |m| m.is_dir()))
+}
+
 /// Apply and commit one mailbox message on top of HEAD.
 fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
     let mut repo = open_repo()?;
@@ -586,11 +593,12 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
     let unstaged =
         crate::cmd::status_report::collect(&repo, crate::cmd::status_report::Untracked::No)?
             .unstaged;
+    let work = work_tree(&repo)?;
     let mut mismatched: Vec<&String> = files
         .iter()
         .flat_map(|fp| [fp.old_path.as_ref(), fp.new_path.as_ref()])
         .flatten()
-        .filter(|p| unstaged.contains_key(*p))
+        .filter(|p| unstaged.contains_key(*p) && !deleted(&work, p))
         .collect();
     mismatched.sort();
     mismatched.dedup();
