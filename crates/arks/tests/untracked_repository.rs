@@ -74,6 +74,8 @@ const LAYOUTS: &[&str] = &[
     "damaged HEAD",
     "gitdir of nothing",
     "bare",
+    #[cfg(unix)]
+    "link to a repository",
 ];
 
 fn prepare(root: &Path, layout: &str) {
@@ -121,6 +123,11 @@ fn prepare(root: &Path, layout: &str) {
         "bare" => {
             git(root, &["init", "-q", "--bare", "n"]);
             fs::create_dir_all(root.join("e/e")).unwrap();
+        }
+        #[cfg(unix)]
+        "link to a repository" => {
+            repository(&root.join("o"), true);
+            std::os::unix::fs::symlink("o", root.join("l")).unwrap();
         }
         other => panic!("{other}"),
     }
@@ -199,6 +206,7 @@ fn listings_name_the_repository_and_not_its_files() {
         &["ls-files", "-o", "-i", "--exclude-standard"],
         &["ls-files", "-o", "n"],
         &["ls-files", "-o", "u"],
+        &["ls-files", "-o", "l"],
         &["status", "--porcelain"],
         &["status", "--porcelain", "-uall"],
         &["status", "--porcelain", "-uall", "--ignored"],
@@ -349,6 +357,8 @@ fn add_after_intent_takes_the_commit() {
 fn add_of_the_repository_by_name() {
     same_as_git(&[
         &["add", "n"],
+        &["add", "l"],
+        &["add", "-N", "l"],
         &["add", "n/"],
         &["add", "n/own"],
         &["add", "-f", "n"],
