@@ -29,7 +29,7 @@ use std::path::PathBuf;
 
 mod left;
 
-pub(crate) use left::{leave, left_by_checkout, refuse_switch};
+pub(crate) use left::{leave, left_by_checkout, refuse_switch, waiting};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Op {

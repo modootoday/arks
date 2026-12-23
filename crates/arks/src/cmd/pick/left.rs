@@ -128,6 +128,14 @@ fn waiting_op(repo: &Repository) -> Option<Op> {
     }
 }
 
+/// For `status`: the kind of the list that waits, and its command.
+pub(crate) fn waiting(repo: &Repository) -> Option<(&'static str, &'static str)> {
+    waiting_op(repo).map(|op| match op {
+        Op::Pick => ("Cherry-pick", op.name()),
+        Op::Revert => ("Revert", op.name()),
+    })
+}
+
 /// Only one list at a time.
 pub(super) fn refuse_second_list(repo: &Repository) -> CliResult<()> {
     if !sequencer_dir(repo).is_dir() {

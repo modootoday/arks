@@ -453,3 +453,30 @@ fn empty_revert_as_git() {
         }
     }
 }
+
+#[test]
+fn status_names_the_list() {
+    if !stock_git() {
+        return;
+    }
+    for pick in [
+        "cherry-pick first~3..first",
+        "revert --no-edit main~2 main~1",
+    ] {
+        for moved in [
+            ":",
+            "$P reset -q --hard",
+            "$P checkout -q -f other",
+            "$P checkout -q -f other; echo n > a",
+        ] {
+            let said = |program: &str| {
+                let tmp = tempfile::tempdir().unwrap();
+                sh(tmp.path(), program, SETUP);
+                sh(tmp.path(), program, &format!("$P {pick}"));
+                sh(tmp.path(), program, moved);
+                sh(tmp.path(), program, "$P status").1
+            };
+            assert_eq!(said("git"), said(ARKS), "{pick}; {moved}");
+        }
+    }
+}
