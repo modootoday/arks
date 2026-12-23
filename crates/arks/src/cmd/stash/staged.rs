@@ -7,8 +7,10 @@
 //! <https://git-scm.com/docs/git-apply> (`--cached`).
 
 use super::put;
+use crate::cmd::core::INTENT_TO_ADD;
 use crate::cmd::diffcore::{Content, DiffDriver, xdiff};
 use crate::error::{CliError, CliResult};
+use arks_index::{Index, IndexEntry};
 use arks_object::{FilePatch, Hunk, HunkLine, ObjectKind, apply_hunks};
 use arks_oid::Oid;
 use arks_repo::Repository;
@@ -18,9 +20,40 @@ use std::collections::HashMap;
 pub(super) type Blob = (Oid, u32);
 pub(super) type Entries = HashMap<String, Blob>;
 
+/// What `--index` brings back, with the index ready for it. `base` and `stashed` are the
+/// two sides of the staged change of the entry; a refused `pop` says that it is kept.
+pub(super) fn ready_index(
+    repo: &mut Repository,
+    [base, stashed, head]: [&Entries; 3],
+    index: &mut Index,
+    pop: bool,
+) -> CliResult<Vec<(String, Option<Blob>)>> {
+    let now = staged_entries(index);
+    let ready = staged_changes(repo, base, stashed, &now).and_then(|staged| {
+        if !staged.is_empty() {
+            make_room(repo, head, index)?;
+        }
+        Ok(staged)
+    });
+    if pop && ready.is_err() {
+        println!("The stash entry is kept in case you need it again.");
+    }
+    ready
+}
+
+/// What is staged: neither an unmerged path nor one that is only marked with `add -N`.
+fn staged_entries(index: &Index) -> Entries {
+    let staged = index.entries.iter().filter(|e| is_staged(e));
+    staged.map(|e| (e.path.clone(), (e.oid, e.mode))).collect()
+}
+
+fn is_staged(e: &IndexEntry) -> bool {
+    e.stage() == 0 && e.flags_extended.unwrap_or(0) & INTENT_TO_ADD == 0
+}
+
 /// Path and new entry of every staged change, `None` for a path that leaves the index;
 /// or the refusal of git-stash(1), before anything changes.
-pub(super) fn staged_changes(
+fn staged_changes(
     repo: &mut Repository,
     base: &Entries,
     stashed: &Entries,
@@ -56,6 +89,41 @@ pub(super) fn staged_changes(
     Err(CliError::Exit(
         1,
         format!("{refused}error: conflicts in index. Try without --index."),
+    ))
+}
+
+/// Before staged changes come back, git makes the index equal to `head`. When something
+/// else was staged, it refuses after that: the files stay, what was staged is gone.
+fn make_room(repo: &Repository, head: &Entries, index: &mut Index) -> CliResult<()> {
+    let before = staged_entries(index);
+    index
+        .entries
+        .retain(|e| is_staged(e) && head.get(&e.path) == Some(&(e.oid, e.mode)));
+    let mut others: Vec<&str> = before
+        .keys()
+        .chain(head.keys())
+        .filter(|p| before.get(*p) != head.get(*p))
+        .map(String::as_str)
+        .collect();
+    others.sort_unstable();
+    others.dedup();
+    for p in &others {
+        if let Some((oid, mode)) = head.get(*p) {
+            let entry = crate::cmd::working_tree::index_entry_for(repo, p, *oid, *mode)?;
+            index.entries.push(entry);
+        }
+    }
+    arks_index::sort_entries(&mut index.entries);
+    crate::util::write_index(repo, index)?;
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::Exit(
+        1,
+        format!(
+            "error: Your local changes to the following files would be overwritten by merge:\n  {}\nIndex was not unstashed.",
+            others.join(" ")
+        ),
     ))
 }
 

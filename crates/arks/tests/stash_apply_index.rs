@@ -56,7 +56,7 @@ fn arks(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// The staged change does not fit. git 2.43.0 ends with 1, git 2.56.1
+/// The staged changes are refused. git 2.43.0 ends with 1, git 2.56.1
 /// with 128, with the same message; arks always ends with 1.
 fn assert_refused(tool: &str, status: Option<i32>, ctx: &str) {
     let allowed: &[i32] = if tool == "arks" { &[1] } else { &[1, 128] };
@@ -314,5 +314,57 @@ fn a_staged_file_mode_does_not_bring_the_old_content() {
         assert_eq!(arks(r, &["show", ":f"]), HEAD, "{tool}");
         let staged = arks(r, &["ls-files", "-s", "f"]);
         assert!(staged.starts_with("100755 "), "{tool}: {staged}");
+    }
+}
+
+/// A stash with staged changes and an index with other ones: refused. The entry stays, and
+/// what was staged is gone from the index.
+#[test]
+fn other_staged_changes_are_refused() {
+    for change in ["changed", "new", "deleted"] {
+        for tool in tools() {
+            for verb in ["apply", "pop"] {
+                let tmp = repository(&Versions {
+                    base: Some(BASE),
+                    staged: Some(STAGED),
+                    edited: Some(STAGED),
+                    head: Some(BASE),
+                });
+                let r = tmp.path();
+                let path = match change {
+                    "changed" => {
+                        fs::write(r.join("keep"), "mine\n").unwrap();
+                        arks(r, &["add", "keep"]);
+                        "keep"
+                    }
+                    "new" => {
+                        fs::write(r.join("new"), "mine\n").unwrap();
+                        arks(r, &["add", "new"]);
+                        "new"
+                    }
+                    _ => {
+                        arks(r, &["rm", "-q", "keep"]);
+                        "keep"
+                    }
+                };
+                let out = command(tool, r)
+                    .args(["stash", verb, "--index"])
+                    .output()
+                    .unwrap();
+                let ctx = format!("{tool} {verb}, {change}");
+                assert_refused(tool, out.status.code(), &ctx);
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stderr),
+                    format!(
+                        "error: Your local changes to the following files would be overwritten by merge:\n  {path}\nIndex was not unstashed.\n"
+                    ),
+                    "{ctx}"
+                );
+                assert_eq!(fs::read_to_string(r.join("f")).unwrap(), BASE, "{ctx}");
+                assert_eq!(arks(r, &["show", ":f"]), BASE, "{ctx}");
+                assert_eq!(arks(r, &["diff", "--cached"]), "", "{ctx}");
+                assert_eq!(arks(r, &["stash", "list"]).lines().count(), 1, "{ctx}");
+            }
+        }
     }
 }

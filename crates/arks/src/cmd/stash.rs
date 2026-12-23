@@ -11,15 +11,14 @@
 //!
 //! Partial: `--include-untracked`, `--keep-index` and pathspec-limited push
 //! are not claimed. Apply refuses when a path it would touch has changes in
-//! the work tree. Not yet as git: with `--index` it does not refuse when the
-//! index has staged changes in other paths.
+//! the work tree.
 
 mod autostash;
 mod merge;
 mod staged;
 
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
-use self::staged::staged_changes;
+use self::staged::ready_index;
 
 pub(crate) use autostash::{
     autostash_pop, autostash_push, autostash_push_if, autostash_put, autostash_take,
@@ -932,18 +931,23 @@ fn stash_apply(args: &[String], quiet: bool, with_index: bool, drop_after: bool)
         Err(_) => HashMap::new(),
     };
     let mut index = read_index(&repo)?;
+    // `--index`: what the index will hold, or a refusal.
+    let staged = if with_index {
+        ready_index(
+            &mut repo,
+            [&base_map, &i_map, &head],
+            &mut index,
+            drop_after,
+        )?
+    } else {
+        Vec::new()
+    };
     let idx: HashMap<String, (Oid, u32)> = index
         .entries
         .iter()
         .filter(|e| e.stage() == 0)
         .map(|e| (e.path.clone(), (e.oid, e.mode)))
         .collect();
-    // `--index`: what the index will hold, or a refusal before anything changes.
-    let staged = if with_index {
-        staged_changes(&mut repo, &base_map, &i_map, &idx)?
-    } else {
-        Vec::new()
-    };
     let mut paths: Vec<&String> = base_map.keys().chain(w_map.keys()).collect();
     paths.sort();
     paths.dedup();
