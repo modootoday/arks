@@ -10,7 +10,7 @@
 //! <https://git-scm.com/docs/git-revert>, <https://git-scm.com/docs/git-sequencer>
 //! (behaviour, not code).
 
-use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
+use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree, refused_as};
 use crate::cmd::merge_reset::{merge_reset_tree, reset_failed};
 use crate::cmd::opt_parse::{Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, committer_signature, resolve_rev};
@@ -618,10 +618,8 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             .entries
             .iter()
             .find(|e| &e.path == *p && e.stage() == 0);
-        let worktree_dirty = match entry {
-            Some(_) => !worktree_clean(&repo, &work, &eol_cfg, p, entry)?,
-            None => fs::symlink_metadata(work.join(p)).is_ok_and(|meta| !meta.is_dir()),
-        };
+        // The merge itself refuses to write over a file without an entry.
+        let worktree_dirty = entry.is_some() && !worktree_clean(&repo, &work, &eol_cfg, p, entry)?;
         let index_dirty = o.no_commit && entry.map_or_else(|| head_map.contains_key(*p), staged);
         if worktree_dirty || index_dirty {
             dirty.push((*p).clone());
@@ -679,7 +677,8 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             &theirs_tree,
             true,
             &labels,
-        )?
+        )
+        .map_err(|e| refused_as(e, 128, &format!("fatal: {} failed", op.name())))?
     };
     if o.no_commit {
         // The merge rebuilt the index from trees; keep staged changes to

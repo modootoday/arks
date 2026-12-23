@@ -1,6 +1,7 @@
 //! Files that git does not track, in the way of a merge result.
 
-use crate::error::CliResult;
+use super::WorkOp;
+use crate::error::{CliError, CliResult};
 use arks_repo::Repository;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -83,10 +84,46 @@ pub(crate) fn ignored_in_the_way<'a>(
     in_the_way(repo, work, paths, true)
 }
 
+/// Refuse, before anything is changed, to write over such files.
+/// Cite: <https://git-scm.com/docs/git-merge#_pre_merge_checks>
+pub(super) fn refuse_untracked(
+    repo: &Repository,
+    work: &Path,
+    ops: &[WorkOp],
+    keep: bool,
+) -> CliResult<()> {
+    let written = ops.iter().filter_map(|op| match op {
+        WorkOp::Remove(_) => None,
+        WorkOp::Write { ours, .. } if keep && *ours => None,
+        WorkOp::Write { side, .. } if side.mode == 0o160000 => None,
+        WorkOp::Merged { path, .. }
+        | WorkOp::ConflictText { path, .. }
+        | WorkOp::Conflict { path, .. }
+        | WorkOp::Write { path, .. } => Some(path.as_str()),
+    });
+    let in_the_way = untracked_in_the_way(repo, work, written)?;
+    if in_the_way.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::Exit(
+        1,
+        would_be_overwritten(&in_the_way, "merge"),
+    ))
+}
+
 /// git's text for `merge` and `reset`.
 pub(crate) fn would_be_overwritten(paths: &BTreeSet<&str>, by: &str) -> String {
     let list: String = paths.iter().map(|p| format!("\t{p}\n")).collect();
     format!(
         "error: The following untracked working tree files would be overwritten by {by}:\n{list}Please move or remove them before you {by}.\nAborting"
     )
+}
+
+/// The refusal of a merge step in the words of the command: its exit status and
+/// its last line.
+pub(crate) fn refused_as(e: CliError, code: u8, last: &str) -> CliError {
+    match e {
+        CliError::Exit(1, text) => CliError::Exit(code, format!("{text}\n{last}")),
+        other => other,
+    }
 }

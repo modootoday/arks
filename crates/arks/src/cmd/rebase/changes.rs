@@ -1,9 +1,10 @@
 //! Changes of the user that a rebase must not write over.
 
-use crate::cmd::merge_engine::{untracked_in_the_way, would_be_overwritten};
+use crate::cmd::merge_engine::{edited, untracked_in_the_way, would_be_overwritten};
 use crate::cmd::merge_reset::make_room;
+use crate::cmd::status_report::{Untracked, collect};
 use crate::error::{CliError, CliResult};
-use crate::util::read_index;
+use crate::util::{read_index, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::HashSet;
@@ -12,7 +13,7 @@ use std::path::Path;
 /// `--abort` and `--skip` give up edits to tracked files, but no untracked file
 /// at a path that `target` has. A file that stands for a tracked directory is
 /// such an edit; it is removed, as is an ignored one.
-pub(super) fn refuse_untracked(
+pub(super) fn refuse_or_make_room(
     repo: &Repository,
     work: &Path,
     target: &Oid,
@@ -32,4 +33,53 @@ pub(super) fn refuse_untracked(
     }
     let text = would_be_overwritten(&in_the_way, "reset");
     Err(CliError::Exit(128, format!("{text}\nfatal: {fatal}")))
+}
+
+pub(super) const UNSTAGED: &str =
+    "You must edit all merge conflicts and then\nmark them as resolved using git add";
+
+/// Unstaged changes to tracked files (an unmerged path counts), and staged ones.
+pub(super) fn local_changes(repo: &Repository) -> CliResult<(bool, bool)> {
+    let d = collect(repo, Untracked::No)?;
+    let mut unstaged = !d.unmerged.is_empty();
+    if !unstaged && !d.unstaged.is_empty() {
+        let index = read_index(repo)?;
+        let work = work_tree(repo)?;
+        for (path, code) in &d.unstaged {
+            let entry = index.entries.iter().find(|e| &e.path == path);
+            // `status` compares without the clean filter.
+            if *code != 'M' || entry.is_none_or(|e| edited(repo, &work, e).unwrap_or(true)) {
+                unstaged = true;
+                break;
+            }
+        }
+    }
+    Ok((unstaged, !d.staged.is_empty()))
+}
+
+/// How git goes on after an `exec` line. `left` is its refusal over changes to
+/// tracked files, if the command left some.
+pub(super) fn after_exec(command: &str, ok: bool, left: Option<&str>) -> CliResult<()> {
+    let text = match (ok, left) {
+        (true, None) => return Ok(()),
+        (false, None) => format!(
+            "warning: execution failed: {command}\nYou can fix the problem, and then run\n\n  git rebase --continue\n"
+        ),
+        (ok, Some(left)) => {
+            let left = left
+                .strip_suffix("\nerror: Please commit or stash them.")
+                .unwrap_or(left);
+            let said = if ok {
+                format!(
+                    "warning: execution succeeded: {command}\nbut left changes to the index and/or the working tree.\nCommit or stash your changes, and then run"
+                )
+            } else {
+                format!(
+                    "warning: execution failed: {command}\nand made changes to the index and/or the working tree.\nYou can fix the problem, and then run"
+                )
+            };
+            format!("{left}\n{said}\n\n  git rebase --continue\n")
+        }
+    };
+    Err(CliError::Exit(1, text))
 }

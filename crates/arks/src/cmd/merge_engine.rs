@@ -11,7 +11,7 @@ mod untracked;
 pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
 pub(crate) use edited::{edited, mode_counts};
 pub(crate) use untracked::{
-    ignored_in_the_way, in_the_place_of, untracked_in_the_way, would_be_overwritten,
+    ignored_in_the_way, in_the_place_of, refused_as, untracked_in_the_way, would_be_overwritten,
 };
 
 use crate::cmd::merge_driver::{merge_content, merge_mode};
@@ -162,6 +162,8 @@ pub(crate) fn merge_trees_worktree(
     let mut entries = plan.entries;
     let conflicts = plan.conflicts;
     let auto_merged = plan.auto_merged;
+    edited::refuse_edited(repo, work, &plan.ops, keep)?;
+    untracked::refuse_untracked(repo, work, &plan.ops, keep)?;
     // Remove deleted paths before writing so replaced symlinks are unlinked first.
     let mut deferred = Vec::with_capacity(plan.ops.len());
     for op in plan.ops {
