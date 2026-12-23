@@ -651,7 +651,9 @@ fn config_time(entry: &arks_config::ConfigEntry) -> CliResult<i64> {
     };
     let place = match &entry.origin {
         Some(file) => {
-            let file = reflog_reach::shown_below(std::env::current_dir().ok().as_deref(), file);
+            // Resolved, since Windows may have given a short name (`RUNNER~1`).
+            let here = std::env::current_dir().and_then(std::fs::canonicalize).ok();
+            let file = reflog_reach::shown_below(here.as_deref(), file);
             format!("bad config variable '{key}' in file '{file}'")
         }
         None => format!("unable to parse '{key}' from command-line config"),
