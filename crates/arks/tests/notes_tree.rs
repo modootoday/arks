@@ -13,6 +13,8 @@ fn command(program: &str, dir: &Path, args: &[&str]) -> Command {
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
         cmd.env_remove(name);
     }
+    // Leaves the text as it is.
+    cmd.env("GIT_EDITOR", "true");
     cmd.args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -173,4 +175,185 @@ fn a_lock_that_stays_is_refused_as_git_does() {
         seen
     });
     assert_eq!(seen[0], seen[1]);
+}
+
+/// The same object with a note at more than one path of the tree.
+#[test]
+fn notes_of_one_object_at_two_paths_are_joined() {
+    if !git_available() {
+        return;
+    }
+    let texts: &[&[&str]] = &[
+        &["flat\n", "fan\n"],
+        &["flat", "fan"],
+        &["flat\n\n", "fan\n\n"],
+        &["", "fan\n"],
+        &["flat\n", ""],
+        &["\n", "fan\n"],
+        &["same\n", "same\n"],
+        &["one\n", "two\n", "three\n"],
+    ];
+    let commands: &[&[&str]] = &[
+        &["notes", "list"],
+        &["notes", "show", "HEAD~1"],
+        &["notes", "add", "-m", "new", "HEAD"],
+        &["notes", "append", "-m", "more", "HEAD~1"],
+        &["notes", "copy", "HEAD~1", "HEAD"],
+        &["notes", "remove", "HEAD~1"],
+    ];
+    let mut wrong = Vec::new();
+    for texts in texts {
+        let mut seen = Vec::new();
+        for program in ["git", ARKS] {
+            let dir = repository(2);
+            let object = git(dir.path(), &["rev-parse", "HEAD~1"]);
+            let paths = [
+                object.clone(),
+                format!("{}/{}", &object[..2], &object[2..]),
+                format!("{}/{}/{}", &object[..2], &object[2..4], &object[4..]),
+            ];
+            let entries: Vec<(&str, &str, &str)> = texts
+                .iter()
+                .zip(&paths)
+                .map(|(text, path)| ("100644", *text, path.as_str()))
+                .collect();
+            let start = tree_commit(dir.path(), None, &entries);
+            for args in commands {
+                git(dir.path(), &["update-ref", "refs/notes/commits", &start]);
+                let out = run(program, dir.path(), args);
+                seen.push((
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout).replace('\r', ""),
+                    git(dir.path(), &["notes", "list"]),
+                ));
+            }
+        }
+        let (stock, ours) = seen.split_at(commands.len());
+        for (args, (stock, ours)) in commands.iter().zip(stock.iter().zip(ours)) {
+            if stock != ours {
+                wrong.push(format!("{texts:?} {args:?}: git {stock:?}, arks {ours:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Texts in any encoding, with and without a newline at the end.
+#[test]
+fn the_text_of_a_note_is_kept_byte_by_byte() {
+    if !git_available() {
+        return;
+    }
+    let texts: &[&[u8]] = &[
+        b"",
+        b"\n",
+        b"one",
+        b"one\n",
+        b"one\n\n",
+        b"caf\xe9",
+        b"caf\xe9\n\nb\xff\n",
+        b"b\na\n\nb\n",
+        "wide\u{3000}\n\u{a0}\n".as_bytes(),
+    ];
+    let other = b"th\xe9 \t\r\n\x0b\n\n\na\n";
+    let commands: &[&[&str]] = &[
+        &["show", "HEAD~1"],
+        &["edit", "HEAD~1"],
+        &["add", "-F", "other", "HEAD"],
+        &["add", "--no-stripspace", "-F", "other", "HEAD"],
+        &["add", "-f", "-C", "NOTE", "HEAD"],
+        &["add", "-f", "-c", "NOTE", "HEAD"],
+        &["append", "-F", "other", "HEAD~1"],
+        &["append", "-C", "NOTE", "HEAD"],
+        &["append", "-m", "more", "HEAD~1"],
+        &["append", "-m", "more", "-m", "two", "HEAD~1"],
+        &["append", "--separator=x", "-m", "more", "HEAD~1"],
+        &["append", "--no-separator", "-m", "more", "HEAD~1"],
+        &["add", "-f", "-C", "NOTE", "-m", "b", "HEAD"],
+        &["add", "-f", "-m", "b", "-C", "NOTE", "HEAD"],
+        &["add", "-f", "-C", "NOTE", "-C", "NOTE", "HEAD"],
+        &["add", "-f", "-m", "b", "-C", "NOTE", "-m", "c", "HEAD"],
+        &["add", "-f", "-C", "NOTE", "-m", "b", "-C", "NOTE", "HEAD"],
+        &["add", "-f", "-m", "b", "-m", "", "-m", "c", "HEAD"],
+        &["append", "-C", "NOTE", "-m", "b", "HEAD"],
+        &["add", "-f", "--stripspace", "-C", "NOTE", "HEAD"],
+        &["add", "--no-separator", "-C", "NOTE", "-m", "b", "HEAD"],
+        &[
+            "add",
+            "--no-stripspace",
+            "-m",
+            "b",
+            "-m",
+            "",
+            "-m",
+            "c",
+            "HEAD",
+        ],
+        &["add", "--no-stripspace", "-m", "", "-m", "c", "HEAD"],
+        &["merge", "-s", "union", "theirs"],
+        &["merge", "-q", "-s", "union", "theirs"],
+        &["merge", "-s", "cat_sort_uniq", "theirs"],
+        &["merge", "-s", "ours", "theirs"],
+        &["merge", "-s", "theirs", "theirs"],
+    ];
+    let mut wrong = Vec::new();
+    for text in texts {
+        let mut seen = Vec::new();
+        for program in ["git", ARKS] {
+            let dir = repository(2);
+            let path = dir.path();
+            let object = git(path, &["rev-parse", "HEAD~1"]);
+            let start = |content: &[u8]| {
+                std::fs::write(path.join("other"), content).unwrap();
+                let blob = git(path, &["hash-object", "-w", "--no-filters", "other"]);
+                let info = format!("100644,{blob},{object}");
+                (tree_of(path, &info), blob)
+            };
+            let (theirs, _) = start(other);
+            git(path, &["update-ref", "refs/notes/theirs", &theirs]);
+            let (ours, note) = start(text);
+            std::fs::write(path.join("other"), other).unwrap();
+            for args in commands {
+                git(path, &["update-ref", "refs/notes/commits", &ours]);
+                let args: Vec<&str> = std::iter::once("notes")
+                    .chain(
+                        args.iter()
+                            .map(|a| if *a == "NOTE" { &note[..] } else { *a }),
+                    )
+                    .collect();
+                let out = run(program, path, &args);
+                let mut blobs = Vec::new();
+                for line in git(path, &["notes", "list"]).lines() {
+                    let blob = line.split(' ').next().unwrap();
+                    let text = run("git", path, &["cat-file", "blob", blob]).stdout;
+                    blobs.push(text.escape_ascii().to_string());
+                }
+                let shown = out.stdout.escape_ascii().to_string();
+                seen.push((out.status.code(), shown, blobs));
+            }
+        }
+        let (stock, ours) = seen.split_at(commands.len());
+        for (args, (stock, ours)) in commands.iter().zip(stock.iter().zip(ours)) {
+            if stock != ours {
+                let text = text.escape_ascii();
+                wrong.push(format!("{text} {args:?}: git {stock:?}, arks {ours:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A commit whose tree has one entry, `mode,object,path`.
+fn tree_of(dir: &Path, info: &str) -> String {
+    let index = dir.join(".git/notes-test-index");
+    let _ = std::fs::remove_file(&index);
+    let with_index = |args: &[&str]| {
+        let mut cmd = command("git", dir, args);
+        let out = cmd.env("GIT_INDEX_FILE", &index).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    };
+    with_index(&["update-index", "--add", "--cacheinfo", info]);
+    let tree = with_index(&["write-tree"]);
+    git(dir, &["commit-tree", &tree, "-m", "notes"])
 }
