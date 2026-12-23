@@ -441,14 +441,9 @@ fn materialize_tree_only_with_modes(
         if let Some(prev) = prior_map.get(path)
             && prev.oid == oid
             && prev.mode == mode
-            && fs::symlink_metadata(&abs).is_ok_and(|m| {
-                if mode == 0o120000 {
-                    m.file_type().is_symlink() || !cfg!(unix)
-                } else {
-                    m.is_file()
-                }
-            })
         {
+            // The change does not touch this file: what the user has in its
+            // place stays, as in git.
             let mut e = prev.clone();
             e.path = path.clone();
             entries.push(e);
