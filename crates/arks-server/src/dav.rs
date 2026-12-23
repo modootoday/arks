@@ -226,14 +226,12 @@ fn put_loose_object(git_dir: &Path, rest: &str, body: &[u8]) -> Result<HttpRespo
     if name.is_empty() || name.starts_with('.') {
         return Ok(text(403, b"bad loose path"));
     }
-    let dir = git_dir.join("objects").join(fanout);
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(name);
+    let path = git_dir.join("objects").join(fanout).join(name);
     if path.is_file() {
         // Content-addressed: leave existing object in place.
         return Ok(text(200, b""));
     }
-    atomic_write(&path, body)?;
+    arks_object::place_file(&path, body).map_err(|e| ServerError::Io(e.to_string()))?;
     Ok(text(201, b""))
 }
 
