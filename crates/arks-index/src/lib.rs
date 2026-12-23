@@ -14,6 +14,7 @@ mod extension;
 mod header;
 mod index;
 mod lock;
+mod marks;
 mod saved;
 mod sparse;
 mod young;
