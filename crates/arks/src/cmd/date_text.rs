@@ -6,7 +6,7 @@
 //! What is not known is passed over. A date without a zone is in the zone of the system.
 //!
 //! Cite: DATE FORMATS in <https://git-scm.com/docs/git-commit>, `<refname>@{<date>}` in
-//! <https://git-scm.com/docs/gitrevisions>. What the documents leave open is as git 2.43.0
+//! <https://git-scm.com/docs/gitrevisions>. What the documents leave open is as git 2.56.1
 //! answers, see the table in the tests.
 
 use super::date_spec::{Civil, LAST_SECOND, civil, has_date, local_offset, zone_text};
@@ -184,6 +184,8 @@ struct Named {
 
 struct Reader {
     now: Civil,
+    /// The time of day at present.
+    now_time: i64,
     year: i64,
     month: i64,
     day: i64,
@@ -202,6 +204,8 @@ struct Reader {
     zone: Option<i64>,
     /// The parts are those of a Unix time, in UTC.
     unix: bool,
+    /// The time of day is that of the day before, unless the text names a day.
+    day_before: bool,
     /// Something in the text was a date.
     known: bool,
 }
@@ -212,6 +216,7 @@ impl Reader {
         let civil = civil(now + offset, "+0000");
         let mut reader = Self {
             now: civil,
+            now_time: (now + offset).rem_euclid(DAY),
             year: 0,
             month: 0,
             day: 0,
@@ -225,6 +230,7 @@ impl Reader {
             half_day: false,
             zone: None,
             unix: false,
+            day_before: false,
             known: false,
         };
         reader.set(now);
@@ -258,6 +264,20 @@ impl Reader {
     fn go_back(&mut self, seconds: i64) {
         self.set(self.moment() - i64::from(seconds as i32));
         self.settle();
+    }
+
+    /// Go to the day before if the time of day asks for it and the text named no day.
+    fn settle_day(&mut self) {
+        if std::mem::take(&mut self.day_before) && !self.named.day {
+            self.go_back(DAY);
+        }
+    }
+
+    /// `today` and `yesterday` are days of this month, or of the one that the text named.
+    fn go_to_today(&mut self) {
+        self.pending = None;
+        self.day = i64::from(self.now.d);
+        self.named.day = true;
     }
 
     fn settle(&mut self) {
@@ -318,6 +338,7 @@ impl Reader {
             rest = &rest[len..];
         }
         self.place_pending();
+        self.settle_day();
     }
 
     /// Read what starts with a digit; how long it is.
@@ -539,14 +560,13 @@ impl Reader {
             "last" => Some(1),
             _ => NUMBERS.iter().position(|name| *name == word),
         };
-        self.known |=
-            of_day.is_some() || number.is_some() || matches!(word, "now" | "never" | "yesterday");
+        self.known |= of_day.is_some()
+            || number.is_some()
+            || matches!(word, "now" | "never" | "today" | "yesterday");
         if let Some(hour) = of_day {
             self.place_pending();
             // The last one, seen from the time so far.
-            if self.time < hour * HOUR {
-                self.go_back(DAY);
-            }
+            self.day_before |= !self.named.day && self.time < hour * HOUR;
             self.time = hour * HOUR;
         } else if let Some(value) = number {
             // `5 last month` is five months ago.
@@ -556,14 +576,24 @@ impl Reader {
                     digits: 1,
                 });
             }
-        } else if let "now" | "never" | "yesterday" = word {
+        } else if word == "never" {
             self.pending = None;
-            if word == "never" {
-                self.set(0);
-                self.settle();
-            } else {
-                self.go_back(if word == "now" { 0 } else { DAY });
+            self.set(0);
+            self.settle();
+        } else if word == "now" {
+            self.pending = None;
+            self.settle_day();
+            self.go_back(0);
+        } else if word == "today" {
+            self.go_to_today();
+            // Without a time of day it begins at midnight.
+            if self.time == self.now_time {
+                self.time = 0;
             }
+            self.go_back(0);
+        } else if word == "yesterday" {
+            self.go_to_today();
+            self.go_back(DAY);
         } else {
             self.read_unit(word);
         }
@@ -591,6 +621,7 @@ impl Reader {
         } else if let Some((_, seconds)) = unit {
             self.go_back(count * seconds);
         } else if let Some(months) = months {
+            self.settle_day();
             self.go_back(0);
             let month = self.year * 12 + self.month - 1 - months * count;
             let year = month.div_euclid(12);
@@ -720,7 +751,7 @@ mod tests {
     /// 2023-11-15 12:45:30, a Wednesday.
     const NOW: i64 = 1_700_052_330;
 
-    /// What git 2.43.0 answers in UTC at [`NOW`]; without a time it is that of `NOW`.
+    /// What git 2.56.1 answers in UTC at [`NOW`]; without a time it is that of `NOW`.
     const TABLE: &str = "\
 now => 2023-11-15
 yesterday => 2023-11-14
@@ -801,7 +832,39 @@ noon tea => 2023-11-14 17:00:00
 yesterday 2020 => 2023-11-14
 june 5 yesterday => 2023-06-14
 last year december => 2022-12-15
-december last year => 2021-12-15";
+december last year => 2021-12-15
+today => 2023-11-15 00:00:00
+tea yesterday => 2023-11-14 17:00:00
+tea today => 2023-11-15 17:00:00
+10:30 today => 2023-11-15 10:30:00
+today last month => 2023-10-15 00:00:00
+june today => 2023-06-15 00:00:00
+june 5 today => 2023-06-15 00:00:00
+never yesterday => 1970-01-14 00:00:00
+today 2 hours ago => 2023-11-14 22:00:00
+2 days ago tea => 2023-11-13 17:00:00
+tea 2 days ago => 2023-11-13 17:00:00
+tea 3 hours ago => 2023-11-15 14:00:00
+tea now => 2023-11-14 17:00:00
+now tea => 2023-11-15 17:00:00
+tea last month => 2023-10-14 17:00:00
+last month tea => 2023-10-15 17:00:00
+tea last thursday => 2023-11-09 17:00:00
+june 5 tea => 2023-06-05 17:00:00
+tea june => 2023-06-14 17:00:00
+tea 5 => 2023-11-05 17:00:00
+tea 2023-11-10 => 2023-11-10 17:00:00
+tea tea yesterday => 2023-11-14 17:00:00
+yesterday yesterday => 2023-11-14
+5 today => 2023-11-15 00:00:00
+today 3 => 2023-11-15 00:00:00
+today 2020 => 2023-11-15 00:00:00
+december today => 2022-12-15 00:00:00
+december yesterday => 2022-12-14
+never today 3 fridays ago => 1969-12-26 00:00:00
+today last friday => 2023-11-10 00:00:00
+2020 today => 2023-11-15 00:00:00
+10:30 today 3 => 2023-11-15 10:30:00";
 
     #[test]
     fn answers_are_those_of_git() {
@@ -916,7 +979,7 @@ december last year => 2021-12-15";
 
     #[test]
     fn a_text_without_a_date_is_told_apart() {
-        for text in ["", "bogus", "day", "a day", "today", "monday", "utc"] {
+        for text in ["", "bogus", "day", "a day", "todays", "monday", "utc"] {
             assert_eq!(read_known(text), None, "{text}");
         }
         for text in [

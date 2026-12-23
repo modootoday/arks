@@ -6,7 +6,7 @@ use std::process::Command;
 
 const ZONES: [&str; 3] = ["UTC0", "EST5EDT,M3.2.0,M11.1.0", "KST-9"];
 
-const TEXTS: [&str; 52] = [
+const TEXTS: [&str; 50] = [
     "now",
     "yesterday",
     "noon",
@@ -16,7 +16,6 @@ const TEXTS: [&str; 52] = [
     "10:30",
     "10am",
     "10:30 pm",
-    "yesterday noon",
     "yesterday 10:30",
     "last friday",
     "last friday at 5pm",
@@ -35,7 +34,6 @@ const TEXTS: [&str; 52] = [
     "5 june 2020",
     "june 5th, 2020",
     "2023-11-10",
-    "2023-11-10 noon",
     "10.11.2023",
     "11/10/2023",
     "25/12/2022",
@@ -59,6 +57,29 @@ const TEXTS: [&str; 52] = [
     "9000000000000000000 years ago",
     "9223372036854775807 months ago",
     "99999999999999999999 weeks ago",
+];
+
+/// Texts that git 2.43 reads in another way than later versions, which arks follows: it does
+/// not know `today`, and may go back a day too much for a time of day.
+const LATER_TEXTS: [&str; 18] = [
+    "today",
+    "10:30 today",
+    "today last month",
+    "june 5 today",
+    "yesterday noon",
+    "noon yesterday",
+    "tea yesterday",
+    "tea today",
+    "noon 2 days ago",
+    "2 days ago noon",
+    "last month tea",
+    "tea last month",
+    "last friday at noon",
+    "2023-11-10 noon",
+    "noon june 5",
+    "tea 5",
+    "noon tea",
+    "yesterday yesterday",
 ];
 
 /// The texts to ask on this system. The others name times for which its C library has no date
@@ -97,30 +118,21 @@ fn run(program: &str, dir: &Path, zone: &str, date: Option<&str>, args: &[&str])
         .then(|| String::from_utf8(out.stdout).unwrap())
 }
 
-/// Whether git reads `<day> noon` as noon of that day, as later versions than 2.43 do. Git 2.43
-/// and arks go back one day more when the time so far is before noon.
-fn noon_is_on(day: &str, dir: &Path, zone: &str) -> bool {
-    let version = run("git", dir, zone, None, &["--version"]).unwrap();
-    let ask = |text: String| run("git", dir, zone, None, &["rev-parse", &text]);
-    !version.starts_with("git version 2.43.")
-        && ask(format!("--since={day} noon")) == ask(format!("--since={day} 12:00"))
+/// The texts that git reads as later versions than 2.43 do.
+fn later_texts(dir: &Path) -> &'static [&'static str] {
+    let ask = |text: &str| run("git", dir, ZONES[0], None, &["rev-parse", text]);
+    if ask("--since=today") == ask("--since=midnight") {
+        &LATER_TEXTS
+    } else {
+        &[]
+    }
 }
 
 /// What differs when both programs answer. The clock may go on between them, so they get three
 /// turns.
 fn difference(dir: &Path, zone: &str, date: Option<&str>, args: &[&str]) -> Option<String> {
-    let own: Vec<String> = args
-        .iter()
-        .map(|arg| match arg.strip_suffix(" noon") {
-            Some(day) if noon_is_on(day.trim_start_matches("--since="), dir, zone) => {
-                format!("{day} 12:00")
-            }
-            _ => arg.to_string(),
-        })
-        .collect();
-    let own: Vec<&str> = own.iter().map(String::as_str).collect();
     let both = || {
-        let arks = run(env!("CARGO_BIN_EXE_arks"), dir, zone, date, &own);
+        let arks = run(env!("CARGO_BIN_EXE_arks"), dir, zone, date, args);
         (arks, run("git", dir, zone, date, args))
     };
     if (0..3).any(|_| {
@@ -146,7 +158,7 @@ fn since_reads_a_date_as_git_does() {
     let Some(dir) = repository() else { return };
     let mut wrong = Vec::new();
     for zone in ZONES {
-        for text in texts() {
+        for text in texts().chain(later_texts(dir.path()).iter().copied()) {
             let since = format!("--since={text}");
             wrong.extend(difference(dir.path(), zone, None, &["rev-parse", &since]));
         }
@@ -161,7 +173,7 @@ fn a_commit_date_is_whole_and_has_the_zone_of_the_system() {
     let mut wrong = Vec::new();
     for zone in ZONES {
         wrong.extend(difference(dir.path(), zone, None, &args));
-        for text in texts() {
+        for text in texts().chain(later_texts(dir.path()).iter().copied()) {
             wrong.extend(difference(dir.path(), zone, Some(text), &args));
         }
     }
@@ -172,7 +184,9 @@ fn a_commit_date_is_whole_and_has_the_zone_of_the_system() {
 fn an_expiry_date_is_read_as_git_does() {
     let Some(dir) = repository() else { return };
     let mut wrong = Vec::new();
-    for text in texts().chain(["false", "all", "day", "monday"]) {
+    let others = ["false", "all", "day", "monday"];
+    let later = later_texts(dir.path()).iter().copied();
+    for text in texts().chain(later).chain(others) {
         let args = [
             "config",
             "--type=expiry-date",
