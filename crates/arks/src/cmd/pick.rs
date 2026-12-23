@@ -27,6 +27,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
+mod left;
+
+pub(crate) use left::{leave, left_by_checkout, refuse_switch};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Op {
     Pick,
@@ -413,16 +417,7 @@ fn run_todo(todo: &[(Op, Oid)], opts: &Opts) -> CliResult<()> {
         write_todo(&repo, &todo[i..])?;
         drop(repo);
         let (op, oid) = todo[i];
-        pick_one(op, &oid, opts)?;
-        let repo = open_repo()?;
-        if sequencer_dir(&repo).is_dir()
-            && let Ok(h) = repo.head_oid()
-        {
-            fs::write(
-                sequencer_dir(&repo).join("abort-safety"),
-                format!("{}\n", h.to_hex()),
-            )?;
-        }
+        left::note_head(pick_one(op, &oid, opts))?;
     }
     let repo = open_repo()?;
     let _ = fs::remove_dir_all(sequencer_dir(&repo));
@@ -930,6 +925,9 @@ fn abort(op: Op) -> CliResult<()> {
     let repo = open_repo()?;
     let seq = sequencer_dir(&repo);
     let target = if let Ok(h) = fs::read_to_string(seq.join("head")) {
+        if left::stays_where_it_is(&repo)? {
+            return Ok(());
+        }
         Some(resolve_rev(&repo, h.trim())?)
     } else if stopped_op(&repo).is_some() {
         Some(repo.head_oid()?)

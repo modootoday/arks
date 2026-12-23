@@ -1,6 +1,7 @@
 //! Branch / checkout / switch.
 
 use crate::cmd::opt_parse::{Mode, Parsed, parse, read_pathspec_file};
+use crate::cmd::pick::{left_by_checkout, refuse_switch};
 use crate::cmd::rev_spellings::branch_or_rev;
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::unmerged_paths::{Unmerged, UnmergedPaths, check_options};
@@ -294,7 +295,7 @@ fn create_and_switch(
             eprintln!("Switched to a new branch '{name}'");
         }
     }
-    Ok(())
+    left_by_checkout(&repo)
 }
 
 /// Restore paths for `checkout [<tree-ish>] [--] <pathspec>...`: from the tree, or from the
@@ -477,7 +478,7 @@ fn detach_or_force_head() -> CliResult<()> {
     if let Ok(h) = repo.head_oid() {
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h)?;
     }
-    Ok(())
+    left_by_checkout(&repo)
 }
 
 /// `checkout --orphan <new-branch> [<start-point>]`.
@@ -507,7 +508,7 @@ fn checkout_orphan(name: &str, start_point: Option<&str>) -> CliResult<()> {
         }
         eprintln!("Switched to a new branch '{name}'");
     }
-    Ok(())
+    left_by_checkout(&repo)
 }
 
 pub fn cmd_switch(args: &[String]) -> CliResult<()> {
@@ -525,6 +526,7 @@ pub fn cmd_switch(args: &[String]) -> CliResult<()> {
         if !positional.is_empty() {
             return Err(CliError::fatal("'--orphan' cannot take <start-point>"));
         }
+        refuse_switch(&open_repo()?)?;
         return switch_orphan(&name);
     }
     let create = p
@@ -536,6 +538,9 @@ pub fn cmd_switch(args: &[String]) -> CliResult<()> {
             129,
             "usage: git switch [<options>] [<branch>]".into(),
         ));
+    }
+    if create.is_some() || !positional.is_empty() {
+        refuse_switch(&open_repo()?)?;
     }
     let edits_only = p.on("discard-changes") && !p.on("force");
     if let Some(to) = positional.first().filter(|_| edits_only) {
@@ -740,7 +745,7 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
             eprintln!("Switched to branch '{name}'");
         }
     }
-    Ok(())
+    left_by_checkout(&repo)
 }
 
 /// `checkout --detach <rev>` / `switch --detach <rev>` with a two-way switch.
@@ -779,7 +784,7 @@ fn detach_to(rev: &str, force: bool) -> CliResult<()> {
     if !crate::util::quiet() {
         eprintln!("HEAD is now at {} {subject}", &oid.to_hex()[..7]);
     }
-    Ok(())
+    left_by_checkout(&repo)
 }
 
 /// git-restore core (also `checkout -- <path>`): copy `<pathspec>` matches
