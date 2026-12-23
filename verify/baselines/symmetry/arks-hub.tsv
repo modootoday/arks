@@ -47,7 +47,7 @@ local_tls_smoke.rs	impl ServerCertVerifier for InsecureServerVerifier	only 1.x	n
 local_tls_smoke.rs	lines	signature	not classified yet
 local_tls_smoke.rs	struct InsecureServerVerifier	only 1.x	not classified yet
 serve.rs	fn handle_client	signature	not classified yet
-serve.rs	fn serve_forge_api	signature	not classified yet
+serve.rs	fn serve_forge_api	signature	behaviour of 1.x: its listeners offer HTTP/1.1 only; the messages of a rebind differ too
 store.rs	fn Drop for OwnedHubSlotGuard::drop	only 2.x	not classified yet
 store.rs	fn HubStore::from_loaded	only 2.x	not classified yet
 store.rs	fn HubStore::load_db_from_sqlite_with_guard	only 2.x	not classified yet

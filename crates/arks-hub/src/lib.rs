@@ -15,6 +15,7 @@
 mod command_catalog;
 pub mod device_flow;
 mod forge;
+mod forge_tls;
 pub mod github_app;
 mod http_min;
 pub mod jq;

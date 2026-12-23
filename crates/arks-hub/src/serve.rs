@@ -191,6 +191,10 @@ pub fn run_serve(args: &[String]) -> Result<(), ServeError> {
 
 /// Bind and serve the local forge API until `stop` is set.
 pub fn serve_forge_api(opts: ForgeServeOptions, stop: Arc<AtomicBool>) -> Result<(), String> {
+    let opts = ForgeServeOptions {
+        tls: opts.tls.as_deref().map(crate::forge_tls::http1_only),
+        ..opts
+    };
     let mut hub = HubStore::open(&opts.data_dir)?;
     if let Some(root) = &opts.git_root {
         hub.git_root = root.clone();
