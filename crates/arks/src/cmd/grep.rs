@@ -1024,7 +1024,9 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
                         true,
                     )?;
                 }
-                wt_paths.extend(un.into_iter().filter(|p| in_spec(p)));
+                un.retain(|p| in_spec(p));
+                wt_paths.extend(un);
+                crate::cmd::clean::leave_out_repositories(&work, &mut wt_paths);
                 wt_paths.sort();
             }
         }

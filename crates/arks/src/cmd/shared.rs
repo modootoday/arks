@@ -1111,26 +1111,57 @@ pub(crate) fn collect_untracked(
 
 /// [`collect_untracked`] with explicit exclude handling (`None` lists
 /// ignored files too, e.g. `ls-files --others` without `--exclude-standard`).
+///
+/// An untracked repository is one path that ends with `/`, as in git-status(1) and
+/// git-ls-files(1). Its files belong to it, so the walk does not go into it.
 pub(crate) fn collect_untracked_with(
     work: &Path,
     dir: &Path,
     entries: &[arks_index::IndexEntry],
     out: &mut Vec<String>,
-    mut ignore: Option<&mut crate::cmd::ignore::Ignore>,
+    ignore: Option<&mut crate::cmd::ignore::Ignore>,
 ) -> CliResult<()> {
-    // Pf4-1: recurse without per-directory sort; sort once at the top call.
     let before = out.len();
     let mut rel_buf = dir
         .strip_prefix(work)
         .ok()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
-    if index_entry_is_gitlink(entries, &rel_buf) {
+    // A submodule's files belong to the submodule, never to this index.
+    if !rel_buf.is_empty() && index_entry_is_gitlink(entries, &rel_buf) {
         return Ok(());
     }
-    collect_untracked_rec(dir, &mut rel_buf, entries, out, &mut ignore)?;
+    if let Some(repository) = untracked_repository_at(work, &rel_buf, entries) {
+        out.push(repository);
+        return Ok(());
+    }
+    let slice = if rel_buf.is_empty() {
+        entries
+    } else {
+        index_slice_under_dir(entries, &rel_buf)
+    };
+    collect_untracked_rec(dir, &mut rel_buf, slice, out, ignore)?;
     out[before..].sort();
     Ok(())
+}
+
+/// The untracked repository that `rel` is or is in, with a `/` at its end. A directory with
+/// tracked files counts as part of this work tree. A link is a path of its own, whatever it
+/// leads to.
+pub(crate) fn untracked_repository_at(
+    work: &Path,
+    rel: &str,
+    entries: &[arks_index::IndexEntry],
+) -> Option<String> {
+    let ends = rel.match_indices('/').map(|(at, _)| at);
+    ends.chain((!rel.is_empty()).then_some(rel.len()))
+        .map(|end| &rel[..end])
+        .take_while(|dir| !work.join(dir).is_symlink())
+        .find(|dir| {
+            !index_has_tracked_under_dir(entries, dir)
+                && crate::cmd::clean::holds_repository(&work.join(dir))
+        })
+        .map(|dir| format!("{dir}/"))
 }
 
 fn collect_untracked_rec(
@@ -1138,7 +1169,7 @@ fn collect_untracked_rec(
     rel_buf: &mut String,
     entries: &[arks_index::IndexEntry],
     out: &mut Vec<String>,
-    ignore: &mut Option<&mut crate::cmd::ignore::Ignore>,
+    mut ignore: Option<&mut crate::cmd::ignore::Ignore>,
 ) -> CliResult<()> {
     let base_len = rel_buf.len();
     let rd = fs::read_dir(dir)?;
@@ -1153,28 +1184,35 @@ fn collect_untracked_rec(
             rel_buf.push('/');
         }
         rel_buf.push_str(&name_str);
-        // Use dirent file_type() (d_type on Linux avoids an extra stat() per entry)
-        // and never follow symlinks into directories (matches git-status).
+        // The type in the directory entry saves a stat() and does not follow links.
         let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
         if is_dir && index_entry_is_gitlink(entries, rel_buf) {
             rel_buf.truncate(base_len);
             continue;
         }
         let is_indexed = index_contains_path(entries, rel_buf);
-        let mut ignored = false;
-        if !is_indexed
-            && let Some(ig) = ignore.as_deref_mut()
-            && ig.is_ignored(rel_buf.as_str(), is_dir)
-        {
-            ignored = true;
-        }
-        if !ignored {
-            if is_dir {
-                let child_dir = dir.join(&name);
-                collect_untracked_rec(&child_dir, rel_buf, entries, out, ignore)?;
-            } else if !is_indexed {
-                out.push(rel_buf.clone());
+        let ignored = !is_indexed
+            && ignore
+                .as_deref_mut()
+                .is_some_and(|ig| ig.is_ignored(rel_buf, is_dir));
+        if !ignored && is_dir {
+            let child_entries = index_slice_under_dir(entries, rel_buf);
+            let child_dir = dir.join(&name);
+            // Only a directory without tracked files can be an untracked repository, so
+            // the others cost no further stat().
+            if child_entries.is_empty() && crate::cmd::clean::holds_repository(&child_dir) {
+                out.push(format!("{rel_buf}/"));
+            } else {
+                collect_untracked_rec(
+                    &child_dir,
+                    rel_buf,
+                    child_entries,
+                    out,
+                    ignore.as_deref_mut(),
+                )?;
             }
+        } else if !ignored && !is_indexed {
+            out.push(rel_buf.clone());
         }
         rel_buf.truncate(base_len);
     }
@@ -1235,8 +1273,7 @@ fn index_slice_under_dir<'a>(
     &rest[..len]
 }
 
-/// Walk untracked files under `dir` directly against sorted `entries` without
-/// cloning all indexed paths into a `HashSet<String>`.
+/// [`collect_untracked_with`] with the ignore rules of `work`, or with none.
 pub(crate) fn collect_untracked_sorted(
     work: &Path,
     dir: &Path,
@@ -1244,94 +1281,8 @@ pub(crate) fn collect_untracked_sorted(
     out: &mut Vec<String>,
     ignore_rules: bool,
 ) -> CliResult<()> {
-    let mut ig = ignore_rules.then(|| crate::cmd::ignore::Ignore::new(work));
-    let before = out.len();
-    let mut rel_buf = dir
-        .strip_prefix(work)
-        .ok()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_default();
-    // A submodule's files belong to the submodule, never to this index.
-    if !rel_buf.is_empty() && index_entry_is_gitlink(entries, &rel_buf) {
-        return Ok(());
-    }
-    let slice = if rel_buf.is_empty() {
-        entries
-    } else {
-        index_slice_under_dir(entries, &rel_buf)
-    };
-    collect_untracked_sorted_rec(dir, &mut rel_buf, slice, out, ig.as_mut())?;
-    out[before..].sort();
-    Ok(())
-}
-
-fn collect_untracked_sorted_rec(
-    dir: &Path,
-    rel_buf: &mut String,
-    entries: &[arks_index::IndexEntry],
-    out: &mut Vec<String>,
-    ignore: Option<&mut crate::cmd::ignore::Ignore>,
-) -> CliResult<()> {
-    let mut ignore = ignore;
-    let base_len = rel_buf.len();
-    let rd = fs::read_dir(dir)?;
-    for ent in rd {
-        let ent = ent?;
-        let name = ent.file_name();
-        if name == ".git" {
-            continue;
-        }
-        let name_str = name.to_string_lossy();
-        if base_len > 0 {
-            rel_buf.push('/');
-        }
-        rel_buf.push_str(&name_str);
-        let is_dir = ent.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-        if is_dir {
-            let is_gitlink = index_entry_is_gitlink(entries, rel_buf.as_str());
-            if is_gitlink {
-                rel_buf.truncate(base_len);
-                continue;
-            }
-            let child_entries = index_slice_under_dir(entries, rel_buf.as_str());
-            let is_indexed = index_contains_path(entries, rel_buf.as_str());
-            let mut ignored = false;
-            if !is_indexed
-                && let Some(ig) = ignore.as_deref_mut()
-                && ig.is_ignored(rel_buf.as_str(), true)
-            {
-                ignored = true;
-            }
-            if !ignored {
-                let child_dir = dir.join(&name);
-                if !is_indexed && child_dir.join(".git").exists() {
-                    out.push(format!("{rel_buf}/"));
-                } else {
-                    collect_untracked_sorted_rec(
-                        &child_dir,
-                        rel_buf,
-                        child_entries,
-                        out,
-                        ignore.as_deref_mut(),
-                    )?;
-                }
-            }
-        } else {
-            let is_indexed = index_contains_path(entries, rel_buf.as_str());
-            let mut ignored = false;
-            if !is_indexed
-                && let Some(ig) = ignore.as_deref_mut()
-                && ig.is_ignored(rel_buf.as_str(), false)
-            {
-                ignored = true;
-            }
-            if !ignored && !is_indexed {
-                out.push(rel_buf.clone());
-            }
-        }
-        rel_buf.truncate(base_len);
-    }
-    Ok(())
+    let mut ignore = ignore_rules.then(|| crate::cmd::ignore::Ignore::new(work));
+    collect_untracked_with(work, dir, entries, out, ignore.as_mut())
 }
 
 /// Collapse untracked file paths into top-most untracked `dir/` entries directly

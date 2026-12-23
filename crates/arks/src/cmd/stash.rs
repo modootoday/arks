@@ -17,6 +17,7 @@ mod apply;
 mod autostash;
 mod merge;
 mod staged;
+mod untracked;
 
 use self::apply::{Stop, apply_and_tell};
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
@@ -257,21 +258,8 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     let matches = |p: &str| crate::cmd::log_format::path_in_specs(p, &specs);
     let indexed: std::collections::HashSet<String> =
         index.entries.iter().map(|e| e.path.clone()).collect();
-    let mut untracked = Vec::new();
-    match o.untracked {
-        Untracked::None => {}
-        Untracked::NotIgnored => {
-            crate::cmd::shared::collect_untracked(&work, &work, &index.entries, &mut untracked)?
-        }
-        Untracked::All => crate::cmd::shared::collect_untracked_with(
-            &work,
-            &work,
-            &index.entries,
-            &mut untracked,
-            None,
-        )?,
-    }
-    untracked.retain(|p| matches(p));
+    let (untracked, any_untracked) =
+        untracked::to_save(&work, &index.entries, o.untracked, matches)?;
     let head_map = commit_entry_map(repo, &head)?;
     for s in &specs {
         let hit = indexed
@@ -386,7 +374,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     }
     tracked.sort();
     tracked.dedup();
-    if tracked.len() == beside && untracked.is_empty() {
+    if tracked.len() == beside && !any_untracked {
         return Ok(None);
     }
     let w_tree = tree_of(repo, &w_entries)?;
@@ -416,7 +404,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     };
     let i_commit = commit(repo, i_tree, vec![head], format!("index on {base}\n"))?;
     let mut parents = vec![head, i_commit];
-    if !untracked.is_empty() {
+    if any_untracked {
         let mut u_entries = Vec::with_capacity(untracked.len());
         for p in &untracked {
             let abs = work.join(p);
@@ -641,11 +629,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         sort_entries(&mut index.entries);
         write_index(&repo, &index)?;
     }
-    for p in &c.untracked {
-        let abs = work.join(p);
-        let _ = fs::remove_file(&abs);
-        remove_empty_parents(&work, &abs);
-    }
+    untracked::remove_saved(&repo, &work, o, &c.untracked)?;
     if !o.quiet {
         println!("Saved working directory and index state {}", c.message);
     }

@@ -25,6 +25,7 @@ pub const ADD: &[OptDef] = &[
     o("chmod", ' ', Req, true),
     o("pathspec-from-file", ' ', Req, true),
     o("pathspec-file-nul", ' ', No, true),
+    o("warn-embedded-repo", ' ', No, true),
 ];
 
 pub const AM: &[OptDef] = &[
