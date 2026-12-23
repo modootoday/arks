@@ -109,7 +109,7 @@ pub(super) fn follow_select(
             .or_insert_with(|| target_path.clone());
     }
     if opts.rev.no_walk.is_some() {
-        for g in &tips.given {
+        for g in tips.named.iter().filter_map(|one| one.commit.as_ref()) {
             active_paths
                 .entry(*g)
                 .or_insert_with(|| target_path.clone());

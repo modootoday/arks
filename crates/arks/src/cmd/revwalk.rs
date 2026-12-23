@@ -17,6 +17,10 @@
 //! (§Commit Limiting, §History Simplification, §Commit Ordering),
 //! <https://git-scm.com/docs/gitrevisions>.
 
+mod named;
+mod parents;
+mod stdin;
+
 use crate::cmd::bre::Bre;
 use crate::cmd::diffcore::options::Args;
 use crate::cmd::log_format::{ChildFirst, path_in_specs, read_commit};
@@ -25,6 +29,9 @@ use crate::error::{CliError, CliResult};
 use arks_object::{Commit, ObjectKind};
 use arks_oid::Oid;
 use arks_repo::Repository;
+use named::NOT_RANGE;
+pub use named::{LeftOut, Named};
+use parents::is_limiting;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -95,7 +102,11 @@ pub struct RevOpts {
     pub no_walk: Option<bool>,
     pub walk_reflogs: bool,
     pub ignore_missing: bool,
+    /// `--default`: the revision to begin with when none is given.
+    pub default: Option<String>,
     pub stdin: bool,
+    /// Which of `revs` have to exist, as standard input gave them.
+    pub from_stdin: std::ops::Range<usize>,
     pub merge: bool,
     pub reflog: bool,
     pub bisect: bool,
@@ -177,7 +188,7 @@ impl RevOpts {
             "--do-walk" => self.no_walk = None,
             "-g" | "--walk-reflogs" => self.walk_reflogs = true,
             "--ignore-missing" => self.ignore_missing = true,
-            "--stdin" => self.stdin = true,
+            "--stdin" => self.take_stdin()?,
             "--merge" => self.merge = true,
             "--reflog" => self.reflog = true,
             "--bisect" => self.bisect = true,
@@ -205,13 +216,19 @@ impl RevOpts {
     fn take_valued(&mut self, a: &mut Args<'_>) -> CliResult<bool> {
         let cur = a.cur();
         if let Some(v) = a.long_req("--max-count")?.or(a.short_req('n')?) {
-            self.max_count = Some(int(&v)?);
+            // Less than none is no limit.
+            self.max_count = match v.strip_prefix('-') {
+                Some(less) => int(less).map(|_| None)?,
+                None => Some(int(&v)?),
+            };
+            self.no_walk = None;
         } else if cur.len() > 1
             && cur.starts_with('-')
             && !cur.starts_with("--")
             && cur[1..].bytes().all(|b| b.is_ascii_digit())
         {
             self.max_count = Some(int(&cur[1..])?);
+            self.no_walk = None;
         } else if let Some(v) = a.long_req("--skip")? {
             self.skip = int(&v)?;
         } else if let Some(v) = a.long_req("--since")?.or(a.long_req("--after")?) {
@@ -248,6 +265,8 @@ impl RevOpts {
             self.add_refs(RefSel::Prefix("refs/remotes/", v));
         } else if let Some(v) = a.long_req("--glob")? {
             self.add_refs(RefSel::Glob(v));
+        } else if let Some(v) = a.long_req("--default")? {
+            self.default = Some(v);
         } else if let Some(v) = a.long_req("--exclude")? {
             self.pending_excludes.push(v);
         } else if let Some(v) = a.long_req("--exclude-hidden")? {
@@ -261,8 +280,8 @@ impl RevOpts {
             if let Some(v) = v {
                 l.push(v);
             }
-        } else if let Some(v) = a.long_opt("--no-walk") {
-            self.no_walk = Some(v.as_deref() != Some("unsorted"));
+        } else if let Some(v @ ("--no-walk=sorted" | "--no-walk=unsorted")) = Some(a.cur()) {
+            self.no_walk = Some(v == "--no-walk=sorted");
         } else {
             return Ok(false);
         }
@@ -275,12 +294,15 @@ impl RevOpts {
             if let Some(x) = r.strip_prefix('^') {
                 self.revs.push(x.to_string());
             } else if r.contains("..") {
-                self.revs.push(r.to_string());
+                self.revs.push(format!("{NOT_RANGE}{r}"));
             } else {
                 self.revs.push(format!("^{r}"));
             }
         } else {
             self.revs.push(r.to_string());
+        }
+        if self.revs.last().is_some_and(|rev| is_limiting(rev)) {
+            self.no_walk = None;
         }
     }
 
@@ -393,14 +415,17 @@ pub struct Walked {
 }
 
 /// Resolved tips.
+#[derive(Default)]
 pub struct Tips {
     pub include: Vec<Oid>,
     pub exclude: Vec<Oid>,
     /// Commits reachable from the left side of a symmetric range.
     pub left: Option<HashSet<Oid>>,
     pub symmetric: bool,
-    /// Every tip in argument order (for `--no-walk`).
-    pub given: Vec<Oid>,
+    /// Every object in the order of the arguments, also what is excluded.
+    pub named: Vec<Named>,
+    /// The bases of the `<a>...<b>` ranges with two different sides.
+    pub bases: Vec<Oid>,
     /// The include tips' ref names (for `--source`).
     pub names: HashMap<Oid, String>,
 }
@@ -410,162 +435,18 @@ fn peel_commit(repo: &Repository, oid: &Oid) -> CliResult<Option<Oid>> {
     Ok((repo.get_object(&p)?.kind == ObjectKind::Commit).then_some(p))
 }
 
-/// Resolve revision arguments (and `--stdin` lines) into tips. With no
-/// positive revision, `default` (normally `HEAD`) is used.
+/// Resolve revision arguments into tips. Without one, `default` (normally `HEAD`) is used.
 pub fn resolve_tips(repo: &Repository, o: &RevOpts, default: Option<&str>) -> CliResult<Tips> {
-    let mut revs = o.revs.clone();
-    if o.stdin {
-        use std::io::BufRead;
-        let mut not = false;
-        for line in std::io::stdin().lock().lines() {
-            let line = line?;
-            let l = line.trim();
-            if l.is_empty() {
-                continue;
-            }
-            if l == "--not" {
-                not = !not;
-                continue;
-            }
-            if l == "--" {
-                break;
-            }
-            if not {
-                revs.push(format!("^{l}"));
-            } else {
-                revs.push(l.to_string());
-            }
-        }
-    }
-    let mut t = Tips {
-        include: Vec::new(),
-        exclude: Vec::new(),
-        left: None,
-        symmetric: false,
-        given: Vec::new(),
-        names: HashMap::new(),
-    };
-    let side =
-        |s: &str| -> CliResult<Oid> { resolve_rev(repo, if s.is_empty() { "HEAD" } else { s }) };
+    let mut t = Tips::default();
     let mut left_tips = Vec::new();
-    let mut any_positive = false;
-    for r in &revs {
-        let (neg, body) = match r.strip_prefix('^') {
-            Some(b) => (true, b),
-            None => (false, r.as_str()),
-        };
-        if let Some(code) = body.strip_prefix('\u{0}') {
-            for name in select_refs(repo, code)? {
-                let oid = repo
-                    .refs()
-                    .resolve(&name)
-                    .ok()
-                    .or_else(|| (name == "HEAD").then(|| repo.head_oid().ok()).flatten());
-                let Some(oid) = oid else { continue };
-                let Some(c) = peel_commit(repo, &oid)? else {
-                    continue;
-                };
-                if neg {
-                    t.exclude.push(c);
-                } else {
-                    any_positive = true;
-                    t.include.push(c);
-                    t.given.push(c);
-                    t.names.entry(c).or_insert(name);
-                }
+    for (i, text) in o.revs.iter().enumerate() {
+        match t.add_text(repo, text) {
+            Ok(left) => left_tips.extend(left),
+            Err(_) if o.from_stdin.contains(&i) => {
+                return Err(CliError::fatal(format!("bad revision '{text}'")));
             }
-            continue;
-        }
-        let res: CliResult<()> = (|| {
-            if let Some((l, rr)) = body.split_once("...") {
-                let (a, b) = (side(l)?, side(rr)?);
-                let (a, b) = (
-                    peel_commit(repo, &a)?.unwrap_or(a),
-                    peel_commit(repo, &b)?.unwrap_or(b),
-                );
-                any_positive = true;
-                t.include.push(a);
-                t.include.push(b);
-                t.given.push(a);
-                t.given.push(b);
-                t.names.entry(a).or_insert_with(|| {
-                    if l.is_empty() {
-                        "HEAD".into()
-                    } else {
-                        l.to_string()
-                    }
-                });
-                t.names.entry(b).or_insert_with(|| {
-                    if rr.is_empty() {
-                        "HEAD".into()
-                    } else {
-                        rr.to_string()
-                    }
-                });
-                for base in merge_bases(repo, &a, &b)? {
-                    t.exclude.push(base);
-                }
-                left_tips.push(a);
-                t.symmetric = true;
-            } else if let Some((l, rr)) = body.split_once("..") {
-                let (a, b) = (side(l)?, side(rr)?);
-                let a = peel_commit(repo, &a)?.unwrap_or(a);
-                let b = peel_commit(repo, &b)?.unwrap_or(b);
-                any_positive = true;
-                t.exclude.push(a);
-                t.include.push(b);
-                t.given.push(b);
-                t.names.entry(b).or_insert_with(|| {
-                    if rr.is_empty() {
-                        "HEAD".into()
-                    } else {
-                        rr.to_string()
-                    }
-                });
-            } else if let Some(base) = body.strip_suffix("^@") {
-                let c = peel_commit(repo, &side(base)?)?
-                    .ok_or_else(|| CliError::fatal(format!("{body}: not a commit")))?;
-                for p in read_commit(repo, &c)?.parents {
-                    if neg {
-                        t.exclude.push(p);
-                    } else {
-                        any_positive = true;
-                        t.include.push(p);
-                        t.given.push(p);
-                    }
-                }
-            } else if let Some(base) = body.strip_suffix("^!") {
-                let c = peel_commit(repo, &side(base)?)?
-                    .ok_or_else(|| CliError::fatal(format!("{body}: not a commit")))?;
-                any_positive = true;
-                t.include.push(c);
-                t.given.push(c);
-                t.exclude.extend(read_commit(repo, &c)?.parents);
-            } else {
-                let oid = side(body)?;
-                let Some(c) = peel_commit(repo, &oid)? else {
-                    if neg {
-                        return Ok(());
-                    }
-                    t.given.push(oid);
-                    return Ok(());
-                };
-                if neg {
-                    t.exclude.push(c);
-                } else {
-                    any_positive = true;
-                    t.include.push(c);
-                    t.given.push(c);
-                    t.names.entry(c).or_insert_with(|| body.to_string());
-                }
-            }
-            Ok(())
-        })();
-        if let Err(e) = res {
-            if o.ignore_missing {
-                continue;
-            }
-            return Err(e);
+            Err(_) if o.ignore_missing => {}
+            Err(e) => return Err(e),
         }
     }
     if o.merge {
@@ -577,17 +458,25 @@ pub fn resolve_tips(repo: &Repository, o: &RevOpts, default: Option<&str>) -> Cl
         for b in merge_bases(repo, &head, &mh)? {
             t.exclude.push(b);
         }
-        any_positive = true;
     }
-    if !any_positive
-        && !o.has_ref_selection()
-        && let Some(d) = default
-        && let Ok(h) = resolve_rev(repo, d)
-        && let Some(c) = peel_commit(repo, &h)?
+    if o.revs.is_empty()
+        && !o.merge
+        && let Some(name) = o.default.as_deref().or(default)
     {
-        t.include.push(c);
-        t.given.push(c);
-        t.names.entry(c).or_insert_with(|| d.to_string());
+        match resolve_rev(repo, name) {
+            Ok(oid) => t.add(repo, oid, name, false)?,
+            // Without `--default` the command says that there is no commit yet.
+            Err(_) if o.default.is_none() => {}
+            Err(_) if name == "HEAD" => {
+                let branch = crate::reflog::head_label(repo);
+                return Err(CliError::fatal(format!(
+                    "your current branch '{branch}' does not have any commits yet"
+                )));
+            }
+            Err(_) => {
+                return Err(CliError::fatal("your current branch appears to be broken"));
+            }
+        }
     }
     if t.symmetric {
         let mut l = HashSet::new();
@@ -1171,13 +1060,31 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
     if let Some(sorted) = o.no_walk {
         let mut v: Vec<Walked> = Vec::new();
         let mut seen = HashSet::new();
-        for g in &tips.given {
-            if !seen.insert(*g) || tips.exclude.contains(g) {
+        let keep = message_filter(o);
+        let excluded = tips.exclude.iter().copied().collect();
+        let mut left_out = LeftOut::new(repo, excluded, tips)?;
+        for commit in &tips.exclude {
+            left_out.take_along(*commit)?;
+        }
+        for g in tips.named.iter().filter_map(|one| one.commit.as_ref()) {
+            if !seen.insert(*g) || left_out.has(g) {
                 continue;
             }
             let Ok(c) = read_commit(repo, g) else {
                 continue;
             };
+            let parents = c.parents.len();
+            let time = c.committer.timestamp;
+            let fits = o.since.is_none_or(|t| time >= t)
+                && o.until.is_none_or(|t| time <= t)
+                && o.min_parents.is_none_or(|least| parents >= least)
+                && o.max_parents.is_none_or(|most| parents <= most)
+                && keep(&c);
+            // Beside an excluded commit the paths do not choose, as in git.
+            let by_path = tips.exclude.is_empty();
+            if !fits || by_path && !touches_specs(repo, o, &c)? {
+                continue;
+            }
             v.push(Walked {
                 oid: *g,
                 parents: c.parents.clone(),
@@ -1191,11 +1098,11 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
         if sorted {
             v.sort_by_key(|w| std::cmp::Reverse(w.commit.committer.timestamp));
         }
-        let v = v
-            .into_iter()
-            .skip(o.skip)
-            .take(o.max_count.unwrap_or(usize::MAX))
-            .collect();
+        let limit = o.max_count.unwrap_or(usize::MAX);
+        let mut v: Vec<Walked> = v.into_iter().skip(o.skip).take(limit).collect();
+        if o.reverse {
+            v.reverse();
+        }
         return Ok(v);
     }
     let mut hidden: HashSet<Oid> = HashSet::new();
