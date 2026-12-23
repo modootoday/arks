@@ -163,7 +163,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
             "skip" => {
                 let repo = open_repo()?;
                 let work = work_tree(&repo)?;
-                crate::cmd::working_tree::merge_reset_tree(&repo, &work, &repo.head_oid()?)?;
+                crate::cmd::merge_reset::merge_reset_tree(&repo, &work, &repo.head_oid()?)?;
                 bump(&dir)?;
                 drop(repo);
                 resume(&dir, false)
@@ -173,7 +173,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
                 let orig = fs::read_to_string(dir.join("orig-head"))?;
                 let orig = crate::cmd::shared::resolve_rev(&repo, orig.trim())?;
                 let work = work_tree(&repo)?;
-                crate::cmd::working_tree::merge_reset_tree(&repo, &work, &orig)?;
+                crate::cmd::merge_reset::merge_reset_tree(&repo, &work, &orig)?;
                 let head = repo.head_oid()?;
                 if head != orig {
                     let mut r = open_repo()?;
