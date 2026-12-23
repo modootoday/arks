@@ -4,7 +4,7 @@
 //! Fs-1: FF + `--no-ff` when FF-capable.
 //! Fs-2: diverged three-way merge (clean or conflicted index).
 
-use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, keep_as_entry};
+use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, forget, keep_as_entry};
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -263,7 +263,8 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
                 &work,
                 &head,
                 &crate::cmd::merge_reset::reset_failed("HEAD"),
-            )?;
+            )
+            .inspect_err(|_| forget(&repo))?;
             clear();
             bring_back(&repo)
         }

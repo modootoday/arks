@@ -80,6 +80,12 @@ pub(crate) fn bring_back(repo: &Repository) -> CliResult<()> {
     Ok(())
 }
 
+/// `merge --abort` was refused. git has taken the edits out by then and does not put
+/// them back: the merge goes on without them.
+pub(crate) fn forget(repo: &Repository) {
+    let _ = fs::remove_file(aside(repo));
+}
+
 /// The merge was given up without its result: the edits become a stash entry.
 pub(crate) fn keep_as_entry(repo: &Repository) -> CliResult<()> {
     if put_into_stash(repo)? {

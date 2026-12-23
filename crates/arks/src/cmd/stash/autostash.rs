@@ -48,7 +48,11 @@ pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> CliResult<()> {
 
 /// Re-apply the autostash entry; when it does not apply, keep it and say so.
 pub(crate) fn autostash_pop() -> CliResult<()> {
-    match stash_apply(&[], true, false, true) {
+    let popped = stash_apply(&[], true, false, false).and_then(|()| {
+        let repo = open_repo()?;
+        stash_drop(&repo, &entry_index(&repo, &[])?, true)
+    });
+    match popped {
         Ok(()) => eprintln!("Applied autostash."),
         Err(_) => eprintln!(
             "Applying autostash resulted in conflicts.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."

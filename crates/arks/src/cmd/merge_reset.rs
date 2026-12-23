@@ -324,6 +324,14 @@ pub(crate) fn merge_reset_tree(
     target: &Oid,
     fatal: &str,
 ) -> CliResult<()> {
+    // Before the first file is touched: another command writes the index.
+    let lock = arks_index::index_lock_path(&repo.index_path());
+    if lock.exists() {
+        return Err(CliError::fatal(format!(
+            "Unable to create '{}': File exists.",
+            lock.display()
+        )));
+    }
     keep_or_merge_check(repo, work, target, false, fatal)?;
     let tgt = crate::cmd::switch_tree::commit_files(repo, target)?;
     let index = read_index(repo)?;
