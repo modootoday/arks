@@ -28,8 +28,7 @@ pub(crate) fn around(squash: bool, merge: impl FnOnce() -> CliResult<()>) -> Cli
     let stopped = repo.git_dir().join("MERGE_HEAD").is_file()
         || (squash && (result.is_ok() || has_conflict(&repo)?));
     if stopped {
-        let edits = autostash_take()?;
-        fs::write(aside(&repo), format!("{}\n", edits.to_hex()))?;
+        autostash_take(|edits| Ok(fs::write(aside(&repo), format!("{}\n", edits.to_hex()))?))?;
         println!("When finished, apply stashed changes with `git stash pop`");
     } else {
         drop(repo);
