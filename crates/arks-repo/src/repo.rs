@@ -123,7 +123,8 @@ impl Repository {
 
     /// Path to `$GIT_DIR/index` (callers use `arks-index`; this crate does not decode).
     pub fn index_path(&self) -> PathBuf {
-        self.git_dir.join("index")
+        let index = self.git_dir.join("index");
+        crate::index_stand_in::instead_of(&index).unwrap_or(index)
     }
 
     pub fn store(&self) -> &FilesystemGitStore {

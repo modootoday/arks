@@ -159,6 +159,43 @@ fn every_command_that_writes_the_index_marks_a_young_edited_entry() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A command that changes the index for a while puts it back with its time.
+/// With a later time the edit would look clean.
+#[test]
+fn an_index_that_is_put_back_still_shows_the_edit() {
+    if !git_available() {
+        return;
+    }
+    let refused: &[&[&str]] = &[
+        &["commit", "-q", "-m", "c", "other"],
+        &["commit", "--dry-run", "-m", "c", "other"],
+        &["commit", "--short", "-m", "c", "other"],
+    ];
+    let mut wrong = Vec::new();
+    for args in refused {
+        let mut seen = Vec::new();
+        for program in ["git", ARKS] {
+            let dir = hidden_edit(false);
+            // The editor fails, so the commit fails after it staged.
+            ok("git", dir.path(), &["config", "core.editor", "false"]);
+            let mut args = args.to_vec();
+            if args[1] == "-q" {
+                args = vec!["commit", "-q", "-e", "-m", "c", "other"];
+            }
+            let status = run(program, dir.path(), &args).status.code();
+            seen.push((
+                status,
+                ok("git", dir.path(), &["diff", "--cached", "--name-only"]),
+                ok("git", dir.path(), &["diff-files", "--name-only", "g", "h"]),
+            ));
+        }
+        if seen[0] != seen[1] || seen[1].2 != "g\n" {
+            wrong.push(format!("{args:?}: git {:?}, arks {:?}", seen[0], seen[1]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The content is compared as `status` compares it, line endings included.
 #[test]
 fn an_unchanged_file_with_other_line_endings_keeps_its_size() {
