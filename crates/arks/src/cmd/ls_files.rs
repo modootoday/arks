@@ -742,7 +742,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
             )?;
             for p in all {
                 let excluded = ignore.as_mut().is_some_and(|ig| {
-                    ig.matching_with_parents(&p, false)
+                    ig.matching_with_parents(p.trim_end_matches('/'), p.ends_with('/'))
                         .is_some_and(|m| m.excluded)
                 });
                 if excluded == o.ignored {

@@ -1012,7 +1012,9 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
                         true,
                     )?;
                 }
-                wt_paths.extend(un.into_iter().filter(|p| in_spec(p)));
+                // An untracked repository, listed with a `/`, is not searched.
+                un.retain(|p| !p.ends_with('/') && in_spec(p));
+                wt_paths.extend(un);
                 wt_paths.sort();
             }
         }

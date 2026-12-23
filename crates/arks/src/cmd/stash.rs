@@ -17,6 +17,7 @@ mod autostash;
 mod entry;
 mod merge;
 mod staged;
+mod untracked;
 
 pub(crate) use self::autostash::{
     autostash_pop, autostash_push, autostash_push_if, autostash_put, autostash_take,
@@ -249,21 +250,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     let matches = |p: &str| crate::cmd::log_format::path_in_specs(p, &specs);
     let indexed: std::collections::HashSet<String> =
         index.entries.iter().map(|e| e.path.clone()).collect();
-    let mut untracked = Vec::new();
-    match o.untracked {
-        Untracked::None => {}
-        Untracked::NotIgnored => {
-            crate::cmd::shared::collect_untracked(&work, &work, &index.entries, &mut untracked)?
-        }
-        Untracked::All => crate::cmd::shared::collect_untracked_with(
-            &work,
-            &work,
-            &index.entries,
-            &mut untracked,
-            None,
-        )?,
-    }
-    untracked.retain(|p| matches(p));
+    let untracked = untracked::to_save(&work, &index.entries, o.untracked, matches)?;
     let head_map = commit_entry_map(repo, &head)?;
     for s in &specs {
         let hit = indexed
@@ -623,11 +610,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         sort_entries(&mut index.entries);
         write_index(&repo, &index)?;
     }
-    for p in &c.untracked {
-        let abs = work.join(p);
-        let _ = fs::remove_file(&abs);
-        remove_empty_parents(&work, &abs);
-    }
+    untracked::remove_saved(&repo, &work, o, &c.untracked)?;
     if !o.quiet {
         println!("Saved working directory and index state {}", c.message);
     }
