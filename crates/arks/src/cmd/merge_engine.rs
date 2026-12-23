@@ -11,7 +11,7 @@ mod untracked;
 pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
 pub(crate) use edited::{edited, mode_counts};
 pub(crate) use untracked::{
-    ignored_in_the_way, in_the_place_of, untracked_in_the_way, would_be_overwritten,
+    ignored_in_the_way, in_the_place_of, refused_as, untracked_in_the_way, would_be_overwritten,
 };
 
 use crate::cmd::merge_driver::{merge_content, merge_mode};

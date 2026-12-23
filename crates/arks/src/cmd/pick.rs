@@ -10,7 +10,7 @@
 //! <https://git-scm.com/docs/git-revert>, <https://git-scm.com/docs/git-sequencer>
 //! (behaviour, not code).
 
-use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
+use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree, refused_as};
 use crate::cmd::merge_reset::{merge_reset_tree, reset_failed};
 use crate::cmd::opt_parse::{Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, committer_signature, resolve_rev};
@@ -678,12 +678,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             true,
             &labels,
         )
-        .map_err(|e| match e {
-            CliError::Exit(1, text) => {
-                CliError::Exit(128, format!("{text}\nfatal: {} failed", op.name()))
-            }
-            other => other,
-        })?
+        .map_err(|e| refused_as(e, 128, &format!("fatal: {} failed", op.name())))?
     };
     if o.no_commit {
         // The merge rebuilt the index from trees; keep staged changes to
