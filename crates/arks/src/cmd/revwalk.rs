@@ -108,99 +108,16 @@ fn int(v: &str) -> CliResult<usize> {
         .map_err(|_| CliError::fatal(format!("'{v}': not an integer")))
 }
 
-fn date(v: &str) -> CliResult<i64> {
-    if let Ok(n) = v.parse::<i64>() {
-        return Ok(n);
-    }
-    crate::cmd::shared::parse_git_date(v)
-        .map(|(t, _)| t)
-        .or_else(|| approxidate(v, now()))
-        .ok_or_else(|| CliError::fatal(format!("unsupported date: {v}")))
+/// The number at the start of `v`; 0 without one, as git reads `--max-age` and `--min-age`.
+fn unix_time(v: &str) -> i64 {
+    let digits = v.bytes().take_while(u8::is_ascii_digit).count();
+    v[..digits].parse().unwrap_or(0)
 }
 
-/// A point in time written as in `<refname>@{<date>}`: the strict Git date
-/// forms first, then the human forms of [`approxidate`].
+/// A point in time written as in `<refname>@{<date>}`, or `None` when nothing in it is a date.
 /// Cite: <https://git-scm.com/docs/gitrevisions> (`<refname>@{<date>}`).
 pub(crate) fn reflog_selector_time(v: &str) -> Option<i64> {
-    crate::cmd::shared::parse_git_date(v)
-        .map(|(t, _)| t)
-        .or_else(|| approxidate(v, now()))
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-/// Days since 1970-01-01 of a proleptic Gregorian date.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The human date forms the git documentation shows for `--since` /
-/// `--until` beyond strict ISO 8601: a date alone (`2023-11-15`,
-/// `2023.11.15`, `2023/11/15`, `11/15/2023`, `Nov 15 2023`), which keeps
-/// the current time of day, and relative forms (`3 days ago`,
-/// `3.days.ago`, `yesterday`, `now`). Times are UTC.
-fn approxidate(v: &str, now: i64) -> Option<i64> {
-    let v = v.trim().to_ascii_lowercase();
-    let words: Vec<&str> = v.split(['.', ' ', ',']).filter(|w| !w.is_empty()).collect();
-    let unit = |w: &str| -> Option<i64> {
-        let w = w.strip_suffix('s').unwrap_or(w);
-        Some(match w {
-            "second" | "sec" => 1,
-            "minute" | "min" => 60,
-            "hour" => 3600,
-            "day" => 86_400,
-            "week" => 7 * 86_400,
-            "month" => 30 * 86_400,
-            "year" => 365 * 86_400,
-            _ => return None,
-        })
-    };
-    match words.as_slice() {
-        ["now"] | ["today"] => return Some(now),
-        ["yesterday"] => return Some(now - 86_400),
-        [n, u, "ago"] => return Some(now - n.parse::<i64>().ok()? * unit(u)?),
-        [u, "ago"] => return Some(now - unit(u)?),
-        _ => {}
-    }
-    const MONTHS: [&str; 12] = [
-        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
-    ];
-    let month = |w: &str| {
-        MONTHS
-            .iter()
-            .position(|m| w.starts_with(m))
-            .map(|i| i as i64 + 1)
-    };
-    let num = |w: &str| w.parse::<i64>().ok();
-    let (y, m, d) = match words.as_slice() {
-        [one] => {
-            let parts: Vec<i64> = one.split(['-', '/']).map(num).collect::<Option<Vec<_>>>()?;
-            match parts.as_slice() {
-                [y, m, d] if *y > 31 => (*y, *m, *d),
-                [m, d, y] if *y > 31 => (*y, *m, *d),
-                _ => return None,
-            }
-        }
-        [y, m, d] if num(y).is_some_and(|y| y > 31) => (num(y)?, num(m)?, num(d)?),
-        [mo, d, y] if month(mo).is_some() => (num(y)?, month(mo)?, num(d)?),
-        [d, mo, y] if month(mo).is_some() => (num(y)?, month(mo)?, num(d)?),
-        _ => return None,
-    };
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    Some(days_from_civil(y, m, d) * 86_400 + now.rem_euclid(86_400))
+    crate::cmd::date_text::read_known(v).map(|(time, _)| time)
 }
 
 impl RevOpts {
@@ -297,21 +214,17 @@ impl RevOpts {
             self.max_count = Some(int(&cur[1..])?);
         } else if let Some(v) = a.long_req("--skip")? {
             self.skip = int(&v)?;
-        } else if let Some(v) = a
-            .long_req("--since")?
-            .or(a.long_req("--after")?)
-            .or(a.long_req("--max-age")?)
-        {
-            self.since = Some(date(&v)?);
+        } else if let Some(v) = a.long_req("--since")?.or(a.long_req("--after")?) {
+            self.since = Some(crate::cmd::date_text::read(&v));
+        } else if let Some(v) = a.long_req("--max-age")? {
+            self.since = Some(unix_time(&v));
         } else if let Some(v) = a.long_req("--since-as-filter")? {
-            self.since = Some(date(&v)?);
+            self.since = Some(crate::cmd::date_text::read(&v));
             self.since_as_filter = true;
-        } else if let Some(v) = a
-            .long_req("--until")?
-            .or(a.long_req("--before")?)
-            .or(a.long_req("--min-age")?)
-        {
-            self.until = Some(date(&v)?);
+        } else if let Some(v) = a.long_req("--until")?.or(a.long_req("--before")?) {
+            self.until = Some(crate::cmd::date_text::read(&v));
+        } else if let Some(v) = a.long_req("--min-age")? {
+            self.until = Some(unix_time(&v));
         } else if let Some(v) = a.long_req("--author")? {
             self.authors.push(v);
         } else if let Some(v) = a.long_req("--committer")? {
@@ -1569,28 +1482,6 @@ pub fn touches_specs(repo: &Repository, o: &RevOpts, commit: &Commit) -> CliResu
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn approxidate_forms() {
-        // 2026-11-20 00:58:04 UTC
-        let now = 1_795_222_684;
-        let tod = now % 86_400;
-        let day = days_from_civil(2023, 11, 15) * 86_400;
-        assert_eq!(day, 1_700_006_400);
-        for v in [
-            "2023-11-15",
-            "2023.11.15",
-            "2023/11/15",
-            "11/15/2023",
-            "Nov 15 2023",
-        ] {
-            assert_eq!(approxidate(v, now), Some(day + tod), "{v}");
-        }
-        assert_eq!(approxidate("3 days ago", now), Some(now - 3 * 86_400));
-        assert_eq!(approxidate("3.days.ago", now), Some(now - 3 * 86_400));
-        assert_eq!(approxidate("yesterday", now), Some(now - 86_400));
-        assert_eq!(approxidate("bogus", now), None);
-    }
 
     fn init_test_repo() -> (tempfile::TempDir, Repository) {
         let tmp = tempfile::tempdir().unwrap();
