@@ -11,13 +11,14 @@ use std::fs;
 use std::path::Path;
 
 /// The files that go into the stash. An untracked repository stays where it is, with all its
-/// files, and is named.
+/// files, and is named; it is still a reason to make a stash. The second value says whether
+/// there is such a reason.
 pub(super) fn to_save(
     work: &Path,
     entries: &[IndexEntry],
     which: Untracked,
     selected: impl Fn(&str) -> bool,
-) -> CliResult<Vec<String>> {
+) -> CliResult<(Vec<String>, bool)> {
     let mut paths = Vec::new();
     if which != Untracked::None {
         let ignore_rules = which == Untracked::NotIgnored;
@@ -30,11 +31,12 @@ pub(super) fn to_save(
         )?;
     }
     paths.retain(|p| selected(p));
+    let any = !paths.is_empty();
     let (repositories, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.ends_with('/'));
     for path in repositories {
         eprintln!("Ignoring path {path}");
     }
-    Ok(files)
+    Ok((files, any))
 }
 
 /// Remove the files that are in the stash now, and the directories that are empty then.

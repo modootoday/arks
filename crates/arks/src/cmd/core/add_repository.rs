@@ -7,6 +7,7 @@
 
 use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
+use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
 use std::fs;
 use std::path::Path;
@@ -29,21 +30,28 @@ impl Repositories {
     }
 }
 
-/// Take the untracked repositories, each listed with a `/` at its end, out of `paths`.
+/// Take the untracked repositories, each listed with a `/` at its end, out of `paths`. With
+/// `intent` (`-N`) the entry does not name a commit, so the repository needs none.
 pub(super) fn entries(
     repo: &Repository,
     work: &Path,
     paths: &mut Vec<String>,
     warn: bool,
+    intent: bool,
 ) -> CliResult<Repositories> {
     let mut found = Repositories::default();
     for path in paths.iter().filter(|p| p.ends_with('/')) {
         let dir = work.join(path);
         let commit = crate::cmd::submodule_state::open_submodule_repo(&dir)
             .and_then(|repository| repository.head_oid().ok());
-        let Some(commit) = commit else {
-            found.without_commit.get_or_insert_with(|| path.clone());
-            continue;
+        let commit = match (intent, commit) {
+            // Like the entry of a file, which has no content yet.
+            (true, _) => RawObject::new(ObjectKind::Blob, Vec::new()).oid(repo.object_format())?,
+            (false, Some(commit)) => commit,
+            (false, None) => {
+                found.without_commit.get_or_insert_with(|| path.clone());
+                continue;
+            }
         };
         let path = path.trim_end_matches('/');
         if warn {
@@ -55,6 +63,11 @@ pub(super) fn entries(
         let meta = fs::symlink_metadata(&dir)?;
         let mut entry = crate::cmd::working_tree::stat_entry(path, commit, &meta);
         entry.mode = 0o160000;
+        if intent {
+            entry.size = 0;
+            entry.flags |= arks_index::CE_EXTENDED;
+            entry.flags_extended = Some(super::add::INTENT_TO_ADD);
+        }
         found.entries.push(entry);
     }
     paths.retain(|p| !p.ends_with('/'));
