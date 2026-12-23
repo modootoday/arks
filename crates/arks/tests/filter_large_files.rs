@@ -26,6 +26,7 @@ fn run(root: &Path, args: &[&str]) -> (Option<i32>, String, String) {
         .env("GIT_COMMITTER_NAME", "Tester")
         .env("GIT_COMMITTER_EMAIL", "tester@example.com")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join(".git/test-global"))
         .env("ARKS_PERSONALITY", "git")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -171,7 +172,7 @@ fn a_failing_smudge_filter_leaves_the_content_unless_it_is_required() {
         ok(&root, &["config", "filter.f.required", "true"]);
         fs::remove_file(&file).unwrap();
         let (code, _, stderr) = run(&root, &["restore", "a.txt"]);
-        assert_ne!(code, Some(0), "{cmd}");
+        assert_eq!(code, Some(128), "{cmd}");
         assert!(
             stderr.contains("a.txt: smudge filter f failed"),
             "{cmd}: {stderr}"
@@ -196,5 +197,207 @@ fn a_failing_clean_filter_stops_add() {
         assert_eq!(code, Some(1), "{cmd}: {stderr}");
         assert!(stderr.contains("clean"), "{cmd}: {stderr}");
         assert_eq!(ok(&root, &["ls-files", "b.txt"]), "", "{cmd}");
+    }
+}
+
+/// As in Git, `required` also means that there has to be a `clean` command.
+#[test]
+fn a_required_filter_without_a_clean_command_does_not_add_the_file() {
+    let (_dir, root) = repo("hello\n");
+    ok(&root, &["config", "filter.f.required", "true"]);
+    fs::write(root.join("b.txt"), "other\n").unwrap();
+    let refused = |case: &str| {
+        let (code, _, stderr) = run(&root, &["add", "b.txt"]);
+        assert_eq!(code, Some(128), "{case}: {stderr}");
+        assert!(
+            stderr.contains("fatal: b.txt: clean filter 'f' failed"),
+            "{case}: {stderr}"
+        );
+        assert_eq!(ok(&root, &["ls-files", "b.txt"]), "", "{case}");
+    };
+    refused("not set");
+    ok(&root, &["config", "filter.f.clean", ""]);
+    refused("empty");
+
+    ok(&root, &["config", "filter.f.required", "false"]);
+    ok(&root, &["add", "b.txt"]);
+    assert_eq!(ok(&root, &["show", ":b.txt"]), "other\n");
+}
+
+/// `Some(true)`: the failing filter stops the command. `None`: no boolean.
+#[test]
+fn required_is_read_as_git_reads_it() {
+    let forms = [
+        ("required = true", Some(true)),
+        ("required", Some(true)),
+        ("required = YES ; comment", Some(true)),
+        ("required = 2", Some(true)),
+        ("required = 1k", Some(true)),
+        ("required = false\n\trequired = true", Some(true)),
+        ("required = true\n\trequired = false", Some(false)),
+        ("required = off", Some(false)),
+        ("required = 0", Some(false)),
+        ("required =", Some(false)),
+        ("", Some(false)),
+        ("required = maybe", None),
+        ("required = 1x", None),
+    ];
+    for (text, required) in forms {
+        let (_dir, root) = repo("hello\n");
+        let config = root.join(".git/config");
+        let base = fs::read_to_string(&config).unwrap();
+        let file = root.join("a.txt");
+        let want = if required == Some(false) { 0 } else { 128 };
+
+        fs::write(
+            &config,
+            format!("{base}[filter \"f\"]\n\tsmudge = false\n\t{text}\n"),
+        )
+        .unwrap();
+        fs::remove_file(&file).unwrap();
+        let (code, _, stderr) = run(&root, &["restore", "a.txt"]);
+        // Git compares the file afterwards, which needs the clean command.
+        assert_eq!(code, Some(want), "restore, {text:?}: {stderr}");
+        assert_eq!(file.exists(), want == 0, "restore, {text:?}");
+        let bad = stderr.contains("fatal: bad boolean config value");
+        assert_eq!(bad, required.is_none(), "restore, {text:?}: {stderr}");
+
+        fs::write(&config, format!("{base}[filter \"f\"]\n\t{text}\n")).unwrap();
+        fs::write(root.join("b.txt"), "x\n").unwrap();
+        let (code, _, stderr) = run(&root, &["add", "b.txt"]);
+        assert_eq!(code, Some(want), "add, {text:?}: {stderr}");
+        let bad = stderr.contains("fatal: bad boolean config value");
+        assert_eq!(bad, required.is_none(), "add, {text:?}: {stderr}");
+    }
+}
+
+/// A value that is no boolean stops the command, also when the filter works.
+#[test]
+fn a_working_filter_with_a_bad_required_value_is_not_run() {
+    let (_dir, root) = repo("hello\n");
+    ok(&root, &["config", "filter.f.smudge", "cat"]);
+    ok(&root, &["config", "filter.f.required", "maybe"]);
+    fs::remove_file(root.join("a.txt")).unwrap();
+    let (code, _, stderr) = run(&root, &["restore", "a.txt"]);
+    assert_eq!(code, Some(128), "{stderr}");
+    assert!(!root.join("a.txt").exists());
+}
+
+#[test]
+fn a_required_clean_filter_that_fails_stops_add() {
+    let (_dir, root) = repo("hello\n");
+    ok(&root, &["config", "filter.f.required", "true"]);
+    fs::write(root.join("b.txt"), "other\n").unwrap();
+    for cmd in ["false", "no-such-program"] {
+        ok(&root, &["config", "filter.f.clean", cmd]);
+        let (code, _, stderr) = run(&root, &["add", "b.txt"]);
+        assert_eq!(code, Some(128), "{cmd}: {stderr}");
+        let want = "fatal: b.txt: clean filter 'f' failed";
+        assert!(stderr.contains(want), "{cmd}: {stderr}");
+        assert_eq!(ok(&root, &["ls-files", "b.txt"]), "", "{cmd}");
+    }
+}
+
+#[test]
+fn required_in_the_global_configuration_counts() {
+    let (_dir, root) = repo("hello\n");
+    ok(&root, &["config", "filter.f.smudge", "false"]);
+    fs::write(
+        root.join(".git/test-global"),
+        "[filter \"f\"]\n\trequired = true\n",
+    )
+    .unwrap();
+    fs::remove_file(root.join("a.txt")).unwrap();
+    let (code, _, stderr) = run(&root, &["restore", "a.txt"]);
+    assert_eq!(code, Some(128), "{stderr}");
+    assert!(!root.join("a.txt").exists());
+
+    // The repository has the last word.
+    ok(&root, &["config", "filter.f.required", "false"]);
+    ok(&root, &["restore", "a.txt"]);
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "hello\n");
+}
+
+/// Git asks a required filter for a `smudge` command as soon as it has any
+/// other command.
+#[test]
+fn a_required_filter_without_a_smudge_command_does_not_write_the_file() {
+    let (_dir, root) = repo("hello\n");
+    let file = root.join("a.txt");
+    ok(&root, &["config", "filter.f.required", "true"]);
+    fs::remove_file(&file).unwrap();
+    ok(&root, &["restore", "a.txt"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "hello\n");
+
+    for (key, value) in [("clean", "cat"), ("smudge", "")] {
+        let key = format!("filter.f.{key}");
+        ok(&root, &["config", &key, value]);
+        fs::remove_file(&file).unwrap();
+        for args in [
+            &["restore", "a.txt"][..],
+            &["checkout", "--", "a.txt"],
+            &["reset", "-q", "--hard"],
+        ] {
+            let (code, _, stderr) = run(&root, args);
+            assert_eq!(code, Some(128), "{key}, {args:?}: {stderr}");
+            assert!(
+                stderr.contains("fatal: a.txt: smudge filter f failed"),
+                "{key}, {args:?}: {stderr}"
+            );
+            assert!(!file.exists(), "{key}, {args:?}");
+        }
+        ok(&root, &["config", "--unset", &key]);
+        ok(&root, &["restore", "a.txt"]);
+    }
+}
+
+/// Not yet as in Git, which runs the program: a required filter is refused only
+/// where it has no command for the direction in question.
+#[test]
+fn a_process_filter_is_refused_only_when_required_and_without_a_command() {
+    let commands = [&[][..], &["clean", "smudge"], &["clean"], &["smudge"]];
+    for required in ["true", "false"] {
+        for with in commands {
+            let (_dir, root) = repo("hello\n");
+            ok(&root, &["config", "filter.f.required", required]);
+            ok(&root, &["config", "filter.f.process", "some-program"]);
+            for key in with {
+                let key = format!("filter.f.{key}");
+                ok(&root, &["config", &key, "tr a-z A-Z"]);
+            }
+            let (a, b) = (root.join("a.txt"), root.join("b.txt"));
+            fs::write(&b, "other\n").unwrap();
+            fs::remove_file(&a).unwrap();
+            for (direction, args) in [
+                ("clean", &["add", "b.txt"][..]),
+                ("smudge", &["checkout", "--", "a.txt"]),
+            ] {
+                let row = format!("required {required}, {with:?}, {direction}");
+                let has_command = with.contains(&direction);
+                let (code, _, stderr) = run(&root, args);
+                if required == "true" && !has_command {
+                    assert_eq!(code, Some(128), "{row}: {stderr}");
+                    assert!(stderr.contains("filter.f.process"), "{row}: {stderr}");
+                    if direction == "clean" {
+                        assert_eq!(ok(&root, &["ls-files", "b.txt"]), "", "{row}");
+                    } else {
+                        assert!(!a.exists(), "{row}");
+                    }
+                    continue;
+                }
+                assert_eq!(code, Some(0), "{row}: {stderr}");
+                let (plain, content) = if direction == "clean" {
+                    ("other\n", ok(&root, &["show", ":b.txt"]))
+                } else {
+                    ("hello\n", fs::read_to_string(&a).unwrap())
+                };
+                let want = if has_command {
+                    plain.to_uppercase()
+                } else {
+                    plain.to_string()
+                };
+                assert_eq!(content, want, "{row}");
+            }
+        }
     }
 }

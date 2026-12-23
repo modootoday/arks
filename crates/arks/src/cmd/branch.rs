@@ -924,8 +924,7 @@ pub(crate) fn restore_paths_mode(
                             fs::remove_file(&abs)?;
                         }
                         let payload =
-                            arks_remote::smudge_worktree_blob(&repo, &work, &rel, &blob.payload)
-                                .map_err(|e| CliError::Msg(e.to_string()))?;
+                            arks_remote::smudge_worktree_blob(&repo, &work, &rel, &blob.payload)?;
                         let payload =
                             eol_cfg.normalize_checkout(&work, repo.common_dir(), &rel, &payload);
                         fs::write(&abs, payload.as_ref())?;

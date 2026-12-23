@@ -27,11 +27,12 @@ duplicate	crates/arks-lease/src/durable.rs	20
 duplicate	crates/arks-object/src/tree.rs	30
 duplicate	crates/arks-pack/src/pack/decode.rs	40
 duplicate	crates/arks-refs/src/reftable/stack.rs	30
-duplicate	crates/arks-remote/src/checkout.rs	360
+duplicate	crates/arks-remote/src/checkout.rs	340
 duplicate	crates/arks-remote/src/config.rs	50
 duplicate	crates/arks-remote/src/credential.rs	10
 duplicate	crates/arks-remote/src/git.rs	30
 duplicate	crates/arks-remote/src/push.rs	10
+duplicate	crates/arks-remote/src/smudge_rules.rs	20
 duplicate	crates/arks-remote/src/ssh.rs	30
 duplicate	crates/arks-remote/src/url.rs	60
 duplicate	crates/arks-server/src/auth.rs	30

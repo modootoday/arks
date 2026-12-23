@@ -290,8 +290,7 @@ fn write_file(
         #[cfg(not(unix))]
         fs::write(&abs, &payload)?;
     } else {
-        let payload = arks_remote::smudge_worktree_blob(repo, work, p, &payload)
-            .map_err(|e| CliError::Msg(e.to_string()))?;
+        let payload = arks_remote::smudge_worktree_blob(repo, work, p, &payload)?;
         let out = eol_cfg.normalize_checkout(work, repo.common_dir(), p, &payload);
         fs::write(&abs, out.as_ref())?;
         #[cfg(unix)]

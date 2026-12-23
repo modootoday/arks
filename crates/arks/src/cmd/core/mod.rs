@@ -4,6 +4,7 @@ mod add;
 mod add_intent;
 mod add_repository;
 mod add_shown;
+mod required_filter;
 mod status;
 
 pub use add::cmd_add;
@@ -977,6 +978,21 @@ pub(crate) fn apply_clean_filter(
     let Some(name) = attribute_filter_name(work, rel)? else {
         return Ok(None);
     };
+    if name == "lfs" {
+        return clean_filter_output(&name, work, rel, payload);
+    }
+    let config = required_filter::own_config(&open_repo()?);
+    required_filter::check(&config, &name, rel, || {
+        clean_filter_output(&name, work, rel, payload)
+    })
+}
+
+fn clean_filter_output(
+    name: &str,
+    work: &Path,
+    rel: &str,
+    payload: &[u8],
+) -> CliResult<Option<Vec<u8>>> {
     let repo = open_repo()?;
     if name == "lfs" {
         let store = arks_remote::lfs::LfsStore::open(repo.common_dir());

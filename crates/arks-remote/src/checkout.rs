@@ -9,6 +9,7 @@
 //! Pf5: pack-cache `get_shared` (Arc) + cheap fresh-write stamps; 1-CPU-safe workers.
 
 use crate::error::RemoteError;
+use crate::smudge_rules::{attribute_filter_name, without_smudge_command};
 use arks_index::{Index, IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
@@ -662,8 +663,14 @@ fn apply_smudge(
     };
     let cfg = fs::read_to_string(repo.git_dir().join("config")).unwrap_or_default();
     let key = format!("filter.{name}.smudge");
-    let Some(cmd) = config_value(&cfg, &key) else {
-        return Ok(payload.to_vec());
+    let required = load_checkout_config(repo)
+        .get(&format!("filter.{name}.required"))
+        .cloned();
+    let required = crate::filter_required(&name, required.as_deref())?;
+    let Some(cmd) = config_value(&cfg, &key).filter(|cmd| !cmd.trim().is_empty()) else {
+        let mut own = HashMap::new();
+        read_config_file_into(&repo.git_dir().join("config"), &mut own, 0);
+        return without_smudge_command(&own, rel, &name, payload);
     };
     let failure = match run_filter_command(&cmd, work, rel, payload, &key) {
         Ok(content) => return Ok(content),
@@ -672,44 +679,12 @@ fn apply_smudge(
     // As in Git: the filter is reported, and its input stays as it is.
     eprintln!("error: {failure}");
     eprintln!("error: external filter '{cmd}' failed");
-    let required = config_value(&cfg, &format!("filter.{name}.required"))
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
     if required {
         return Err(RemoteError::Msg(format!(
-            "{rel}: smudge filter {name} failed"
+            "fatal: {rel}: smudge filter {name} failed"
         )));
     }
     Ok(payload.to_vec())
-}
-
-fn attribute_filter_name(work: &Path, rel: &str) -> Option<String> {
-    let attr = work.join(".gitattributes");
-    let text = fs::read_to_string(attr).ok()?;
-    let file = Path::new(rel)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let pattern = parts.next().unwrap_or("");
-        let matches = pattern == "*"
-            || pattern == rel
-            || pattern == file
-            || (pattern.starts_with("*.") && file.ends_with(&pattern[1..]));
-        if !matches {
-            continue;
-        }
-        for a in parts {
-            if let Some(name) = a.strip_prefix("filter=") {
-                return Some(name.to_string());
-            }
-        }
-    }
-    None
 }
 
 fn config_value(text: &str, key: &str) -> Option<String> {

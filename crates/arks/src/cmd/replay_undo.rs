@@ -8,7 +8,7 @@
 
 use crate::cmd::attr::EolConfig;
 use crate::cmd::switch_tree::{TreeFile, commit_files, ensure_safe_parent_dir};
-use crate::error::{CliError, CliResult};
+use crate::error::CliResult;
 use crate::util::{open_repo, work_tree};
 use arks_index::SavedIndex;
 use arks_oid::Oid;
@@ -250,8 +250,7 @@ impl OnDisk {
 
 /// `blob` as a checkout writes it.
 fn checked_out(repo: &Repository, work: &Path, path: &str, blob: &[u8]) -> CliResult<Vec<u8>> {
-    let bytes = arks_remote::smudge_worktree_blob(repo, work, path, blob)
-        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let bytes = arks_remote::smudge_worktree_blob(repo, work, path, blob)?;
     let eol = EolConfig::load(repo.common_dir());
     Ok(eol
         .normalize_checkout(work, repo.common_dir(), path, &bytes)
