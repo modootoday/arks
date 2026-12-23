@@ -8,9 +8,9 @@ use crate::ref_gate::{GateReject, GatedRefUpdate, apply_gated_ref_update};
 use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
-use arks_repo::{Repository, commit_tree_map, merge_base_oid};
+use arks_repo::{PathEntries, PathMergeStop, Repository, merge_commit_paths};
 use arks_store::ObjectStore;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MergeStrategy {
@@ -71,9 +71,8 @@ pub fn is_ancestor(repo: &Repository, ancestor: &Oid, tip: &Oid) -> bool {
     false
 }
 
-/// Perform a clean file-level 3-way tree merge between `base_oid` and `head_oid`,
-/// writing any newly created Git tree objects into `repo`'s object store.
-/// Fails closed with `MergeError::Conflict` if any path was modified differently on both sides.
+/// The tree of the merge of `head_oid` into `base_oid`, written to the object store.
+/// Paths that both sides changed in different ways end in [`MergeError::Conflict`].
 fn build_merged_tree(
     repo: &mut Repository,
     base_oid: &Oid,
@@ -84,53 +83,12 @@ fn build_merged_tree(
             .ok_or_else(|| MergeError::Failed("Unable to decode head commit".into()))?;
         return Ok(head_commit.tree);
     }
-
-    let ancestor_oid = merge_base_oid(repo, base_oid, head_oid)
-        .map_err(|e| MergeError::Failed(format!("merge-base error: {e}")))?;
-
-    let anc_map = match ancestor_oid {
-        Some(a) => commit_tree_map(repo, &a)
-            .map_err(|e| MergeError::Failed(format!("ancestor tree error: {e}")))?,
-        None => std::collections::HashMap::new(),
-    };
-    let base_map = commit_tree_map(repo, base_oid)
-        .map_err(|e| MergeError::Failed(format!("base tree error: {e}")))?;
-    let head_map = commit_tree_map(repo, head_oid)
-        .map_err(|e| MergeError::Failed(format!("head tree error: {e}")))?;
-
-    let mut all_paths: BTreeSet<&String> = BTreeSet::new();
-    all_paths.extend(anc_map.keys());
-    all_paths.extend(base_map.keys());
-    all_paths.extend(head_map.keys());
-
-    let mut merged: BTreeMap<String, (TreeMode, Oid)> = BTreeMap::new();
-    let mut conflicts: Vec<String> = Vec::new();
-
-    for path in all_paths {
-        let a = anc_map.get(path);
-        let b = base_map.get(path);
-        let h = head_map.get(path);
-        if b == h {
-            if let Some(oid) = b {
-                merged.insert(path.clone(), (TreeMode::File, *oid));
-            }
-        } else if b == a {
-            if let Some(oid) = h {
-                merged.insert(path.clone(), (TreeMode::File, *oid));
-            }
-        } else if h == a {
-            if let Some(oid) = b {
-                merged.insert(path.clone(), (TreeMode::File, *oid));
-            }
-        } else {
-            conflicts.push(path.clone());
-        }
-    }
-
-    if !conflicts.is_empty() {
-        return Err(MergeError::Conflict(conflicts));
-    }
-
+    let merged = merge_commit_paths(repo, base_oid, head_oid)
+        .map_err(|e| MergeError::Failed(format!("merge error: {e}")))?
+        .map_err(|stop| match stop {
+            PathMergeStop::Conflicts(paths) => MergeError::Conflict(paths),
+            PathMergeStop::Unrelated => MergeError::Failed(stop.to_string()),
+        })?;
     write_nested_tree(repo, &merged)
 }
 
@@ -183,7 +141,7 @@ impl DirNode {
 
 pub(crate) fn write_nested_tree(
     repo: &mut Repository,
-    files: &BTreeMap<String, (TreeMode, Oid)>,
+    files: &PathEntries,
 ) -> Result<Oid, MergeError> {
     let mut root = DirNode::default();
     for (path, (mode, oid)) in files {
@@ -362,4 +320,123 @@ pub fn delete_branch(
     branch: &str,
 ) -> Result<(), MergeError> {
     delete_branch_as(repo, default_branch, branch, &Pusher::local())
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use TreeMode::{Executable, File, Gitlink, Symlink};
+
+    /// A bare repository with `main` as its branch.
+    pub(in crate::web_ui) fn repository() -> (tempfile::TempDir, Repository) {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = super::super::init_bare_repo(dir.path(), "r", "").unwrap();
+        let repo = Repository::open(&bare).unwrap();
+        (dir, repo)
+    }
+
+    pub(in crate::web_ui) fn entry(
+        repo: &mut Repository,
+        mode: TreeMode,
+        text: &str,
+    ) -> (TreeMode, Oid) {
+        let blob = RawObject::new(ObjectKind::Blob, text);
+        let format = repo.object_format();
+        (mode, repo.store_mut().put(format, &blob).unwrap())
+    }
+
+    pub(in crate::web_ui) fn commit(
+        repo: &mut Repository,
+        parents: &[Oid],
+        entries: &[(&str, (TreeMode, Oid))],
+    ) -> Oid {
+        let entries = entries.iter().map(|(path, e)| (path.to_string(), *e));
+        let tree = write_nested_tree(repo, &entries.collect()).unwrap();
+        let who = Signature {
+            name: "T".into(),
+            email: "t@example.com".into(),
+            timestamp: 1_700_000_000,
+            timezone: "+0000".into(),
+        };
+        let commit = Commit {
+            tree,
+            parents: parents.to_vec(),
+            author: who.clone(),
+            committer: who,
+            gpgsig: None,
+            message: "c\n".into(),
+        };
+        let format = repo.object_format();
+        let commit = RawObject::new(ObjectKind::Commit, commit.encode().unwrap());
+        repo.store_mut().put(format, &commit).unwrap()
+    }
+
+    fn merge(repo: &mut Repository, main: Oid, topic: Oid) -> Result<PathEntries, MergeError> {
+        for (name, tip) in [("main", main), ("topic", topic)] {
+            let name = format!("refs/heads/{name}");
+            repo.refs_mut().update(&name, &tip, None).unwrap();
+        }
+        let squash = execute_pr_merge(repo, "main", "topic", MergeStrategy::Squash, None);
+        repo.refs_mut()
+            .update("refs/heads/main", &main, None)
+            .unwrap();
+        let merged = execute_pr_merge(repo, "main", "topic", MergeStrategy::MergeCommit, None);
+        let [squash, merged] = [squash, merged].map(|tip| {
+            let tip = tip?;
+            Ok::<_, MergeError>(arks_repo::commit_entries(repo, &tip).unwrap())
+        });
+        assert_eq!(squash.as_ref().ok(), merged.as_ref().ok());
+        merged
+    }
+
+    #[test]
+    fn a_merge_keeps_modes_links_and_submodules() {
+        let (_dir, mut repo) = repository();
+        let link = entry(&mut repo, Symlink, "run");
+        let run = entry(&mut repo, Executable, "x\n");
+        let sub = (Gitlink, Oid::from_hex(&"1".repeat(40)).unwrap());
+        let text = entry(&mut repo, File, "t\n");
+        let all = [
+            ("l", link),
+            ("run", run),
+            ("sub", sub),
+            ("main", text),
+            ("topic", text),
+        ];
+        let start = commit(&mut repo, &[], &all[..3]);
+        let main = commit(&mut repo, &[start], &all[..4]);
+        let topic = [all[0], all[1], all[2], all[4]];
+        let topic = commit(&mut repo, &[start], &topic);
+        let merged = merge(&mut repo, main, topic).unwrap();
+        let all = all.map(|(path, entry)| (path.to_string(), entry));
+        assert_eq!(merged, PathEntries::from(all));
+    }
+
+    #[test]
+    fn unrelated_histories_are_not_merged() {
+        let (_dir, mut repo) = repository();
+        let text = entry(&mut repo, File, "t\n");
+        let [main, topic] = ["main", "topic"].map(|path| commit(&mut repo, &[], &[(path, text)]));
+        let stop = merge(&mut repo, main, topic).unwrap_err();
+        assert!(matches!(stop, MergeError::Failed(why) if why.contains("unrelated histories")));
+    }
+
+    /// `main` and `topic` have merged each other, then `topic` took the change of `f` back.
+    /// The two merge bases have different versions of `f`, so neither is taken for granted.
+    #[test]
+    fn a_merge_does_not_choose_between_two_merge_bases() {
+        let (_dir, mut repo) = repository();
+        let [a, b] = ["A\n", "B\n"].map(|text| entry(&mut repo, File, text));
+        let start = commit(&mut repo, &[], &[("f", a)]);
+        let one = commit(&mut repo, &[start], &[("f", b)]);
+        let two = commit(&mut repo, &[start], &[("f", a), ("t", a)]);
+        let both = [("f", b), ("t", a)];
+        let main = commit(&mut repo, &[one, two], &[both[0], both[1], ("m", a)]);
+        let topic = commit(&mut repo, &[two, one], &both);
+        let topic = commit(&mut repo, &[topic], &[("f", a), ("t", a)]);
+        for (main, topic) in [(main, topic), (topic, main)] {
+            let conflict = merge(&mut repo, main, topic).unwrap_err();
+            assert!(matches!(&conflict, MergeError::Conflict(paths) if paths == &["f"]));
+        }
+    }
 }
