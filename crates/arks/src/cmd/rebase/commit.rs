@@ -1,7 +1,7 @@
 //! The commits a rebase makes: message, editor and signature.
 
 use super::squash::{Run, end_run, melds};
-use super::state::{read_lines, record_stopped, step_commits};
+use super::state::{read_lines, record_stopped};
 use super::{
     Kind, Opts, Stop, edit_stop, is_squashing, put, read_commit, run_editor, sequence_editor_plain,
     set_head, stopped_at, with_line,
@@ -50,10 +50,8 @@ pub(super) fn commit_step(
     let resumed = at == At::Continue;
     let fail = Stop::Refused;
     let squashing = is_squashing(kind);
-    let head_commit = match head {
-        Some(h) => Some(read_commit(repo, &h).map_err(fail)?),
-        None => None,
-    };
+    let head_commit = head.map(|h| read_commit(repo, &h)).transpose();
+    let head_commit = head_commit.map_err(fail)?;
     // Becoming empty: drop (default), keep, or stop.
     let head_tree = head_commit.as_ref().map(|h| h.tree);
     let parent_tree = match c.parents.first() {
@@ -108,6 +106,9 @@ pub(super) fn commit_step(
     // `git commit` makes these: the message goes through the editor.
     let edited =
         !o.apply && (resumed || (run.as_ref().is_some_and(|r| r.edit) && !more && o.interactive));
+    if at != At::Continue && !o.apply {
+        for_a_commit_by_hand(repo.git_dir(), oid, c, run.as_ref(), edited).map_err(fail)?;
+    }
     if let Some(run) = &run {
         // Before the end of a run git commits the template.
         message = if edited || more {
@@ -150,7 +151,7 @@ pub(super) fn commit_step(
         author,
         message,
     };
-    let new = create_commit(repo, dir, draft, verb, o).map_err(fail)?;
+    let new = create_commit(repo, draft, verb, o).map_err(fail)?;
     // The commit is made: from here on the step is over.
     match &run {
         Some(run) if more => run.save(dir).map_err(Stop::Fail)?,
@@ -158,7 +159,7 @@ pub(super) fn commit_step(
     }
     if kind == Kind::Reword && !resumed {
         // git makes the commit first, then edits it with `git commit --amend`.
-        return amend(repo, dir, o, new, tree, "reword").map_err(|e| {
+        return amend(repo, o, new, tree, "reword").map_err(|e| {
             // As git: what the user stages now becomes a commit of its own.
             record_stopped(repo.git_dir(), dir, oid, c, Kind::Pick);
             let at = stopped_at(repo, oid, c);
@@ -185,13 +186,7 @@ struct Draft {
 }
 
 /// Make the commit and move HEAD (`old`) to it.
-fn create_commit(
-    repo: &mut Repository,
-    dir: &Path,
-    draft: Draft,
-    verb: &str,
-    o: &Opts,
-) -> CliResult<Oid> {
+fn create_commit(repo: &mut Repository, draft: Draft, verb: &str, o: &Opts) -> CliResult<Oid> {
     let mut committer = committer_signature()?;
     if o.committer_date_is_author_date {
         committer.timestamp = draft.author.timestamp;
@@ -216,15 +211,36 @@ fn create_commit(
     let new = put(repo, ObjectKind::Commit, commit.encode()?)?;
     // The reflog has the first line, not the whole subject.
     let subject = commit.message.lines().next().unwrap_or_default();
-    step_commits(dir, &new)?;
     set_head(repo, &new, &format!("rebase ({verb}): {subject}"))?;
     remove_commit_files(repo);
     Ok(new)
 }
 
+/// The result of a step is staged. As in git, `commit` finds the message and the author
+/// of the step from here on, also when the process ends before it has made the commit.
+fn for_a_commit_by_hand(
+    git_dir: &Path,
+    oid: &Oid,
+    c: &Commit,
+    run: Option<&Run>,
+    edited: bool,
+) -> CliResult<()> {
+    let id = format!("{}\n", oid.to_hex());
+    fs::write(git_dir.join("MERGE_MSG"), &c.message)?;
+    match run {
+        None => fs::write(git_dir.join("CHERRY_PICK_HEAD"), &id)?,
+        Some(run) if edited => {
+            fs::write(git_dir.join("SQUASH_MSG"), run.template())?;
+            fs::write(git_dir.join("REBASE_HEAD"), &id)?;
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
 /// What a stop leaves for a commit by hand.
 pub(super) fn remove_commit_files(repo: &Repository) {
-    for f in ["MERGE_MSG", "CHERRY_PICK_HEAD"] {
+    for f in ["MERGE_MSG", "SQUASH_MSG", "CHERRY_PICK_HEAD"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
 }
@@ -301,7 +317,7 @@ pub(super) fn settle_run(
         author: c.author,
         message,
     };
-    let new = create_commit(repo, dir, draft, "continue", o)?;
+    let new = create_commit(repo, draft, "continue", o)?;
     end_run(dir);
     if run.edit && !o.quiet {
         crate::cmd::core::print_commit_summary_dated(repo, &new, Some(true))?;
@@ -312,7 +328,6 @@ pub(super) fn settle_run(
 /// `git commit --amend` of HEAD with `tree`; the author stays.
 pub(super) fn amend(
     repo: &mut Repository,
-    dir: &Path,
     o: &Opts,
     head: Oid,
     tree: Oid,
@@ -329,7 +344,7 @@ pub(super) fn amend(
             author: c.author,
             message,
         };
-        new = create_commit(repo, dir, draft, verb, o)?;
+        new = create_commit(repo, draft, verb, o)?;
     }
     if !o.quiet {
         crate::cmd::core::print_commit_summary_dated(repo, &new, Some(true))?;

@@ -374,17 +374,19 @@ fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult
             template: None,
         }));
     }
-    let merge_msg = repo.git_dir().join("MERGE_MSG");
-    if let Ok(text) = fs::read_to_string(&merge_msg) {
+    if let Some(prev) = prev {
         return Ok(Some(Seed {
-            text,
+            text: prev.message.clone(),
             editor: editor_if(true),
             template: None,
         }));
     }
-    if let Some(prev) = prev {
+    // A squash leaves its message, and a conflict adds to it.
+    let left = |name| fs::read_to_string(repo.git_dir().join(name)).ok();
+    let (squash, merge) = (left("SQUASH_MSG"), left("MERGE_MSG"));
+    if squash.is_some() || merge.is_some() {
         return Ok(Some(Seed {
-            text: prev.message.clone(),
+            text: squash.unwrap_or_default() + &merge.unwrap_or_default(),
             editor: editor_if(true),
             template: None,
         }));
@@ -860,7 +862,7 @@ fn commit_with_index_snapshot(
     }
     crate::cmd::rerere::auto_rerere(&repo, None)?;
     crate::cmd::pick::leave(&repo, false);
-    for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] {
+    for f in ["MERGE_HEAD", "SQUASH_MSG", "MERGE_MSG", "MERGE_MODE"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
     if !o.quiet {
