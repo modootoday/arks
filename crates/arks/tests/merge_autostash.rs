@@ -166,6 +166,64 @@ fn matches_stock_git() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// `merge --abort` that cannot write the index leaves the merge open, and the edits
+/// that waited are named nowhere.
+#[test]
+fn an_abort_that_is_refused_as_stock_git() {
+    if !stock_git() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let end = "touch .git/index.lock; $P merge --abort; r=$?; rm .git/index.lock; exit $r";
+    for start in [
+        "$P merge --autostash --no-commit clean",
+        "$P merge --autostash --no-commit same",
+        "$P merge --autostash side",
+    ] {
+        let seen = [run("git", ("", start), end), run(ARKS, ("", start), end)];
+        let [git, arks] = seen.map(|(started, said, state)| (started, said.0, state));
+        assert_eq!(arks, git, "{start}");
+        assert_eq!(arks.1, Some(128), "{start}");
+        assert!(!arks.2.1.contains("AUTOSTASH"), "{start}: {arks:?}");
+        assert!(arks.2.1.contains("MERGE_HEAD"), "{start}: {arks:?}");
+    }
+}
+
+/// The second `merge --abort` ends the merge and says nothing of the edits. The name
+/// that the merge printed when it began brings them back.
+#[test]
+fn an_abort_after_a_refused_one_does_not_bring_the_edits_back() {
+    if !stock_git() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let starts = [
+        "$P merge --autostash --no-commit same > out",
+        "$P merge --autostash --no-commit clean > out",
+    ];
+    let refused = [
+        "echo other > e; $P merge --abort && exit 9; git checkout -q -f -- e",
+        "touch .git/index.lock; $P merge --abort && exit 9; rm .git/index.lock",
+    ];
+    for (start, first) in [
+        (starts[0], refused[0]),
+        (starts[0], refused[1]),
+        (starts[1], refused[1]),
+    ] {
+        let end = format!("{first}; $P merge --abort 2>&1; echo \"=> $?\"");
+        let seen = [run("git", ("", start), &end), run(ARKS, ("", start), &end)];
+        let [git, arks] = seen.map(|(started, said, state)| (started, said.1, state));
+        assert_eq!(arks, git, "{start}; {first}");
+        assert_eq!(arks.1, "=> 0\n", "{start}; {first}");
+        assert!(!arks.2.1.contains("mine"), "{start}; {first}: {arks:?}");
+        assert!(arks.2.1.contains("stash \n"), "{start}; {first}: {arks:?}");
+        let back = "$P stash store $(sed -n 's/^Created autostash: //p' out); $P stash pop > /dev/null; cat e";
+        let end = format!("{first}; $P merge --abort; {back}");
+        let (_, said, _) = run(ARKS, ("", start), &end);
+        assert_eq!(said.1, "e\nmine\n", "{start}; {first}: {said:?}");
+    }
+}
+
 /// What is done between a merge that stopped and the next one: nothing, a commit made
 /// without `commit`, so that there is nothing to stash, and one made with it.
 const BETWEEN: &[&str] = &[
