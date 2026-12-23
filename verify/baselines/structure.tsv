@@ -114,7 +114,7 @@ duplicate	crates/arks/src/cmd/config/writer.rs	30
 duplicate	crates/arks/src/cmd/core/add.rs	10
 duplicate	crates/arks/src/cmd/core/status.rs	20
 duplicate	crates/arks/src/cmd/diffcore/emit.rs	80
-duplicate	crates/arks/src/cmd/diffcore/xdiff.rs	80
+duplicate	crates/arks/src/cmd/diffcore/xdiff.rs	20
 duplicate	crates/arks/src/cmd/format_patch/mod.rs	20
 duplicate	crates/arks/src/cmd/gitk/tui.rs	40
 duplicate	crates/arks/src/cmd/gitk/web.rs	40
@@ -146,7 +146,7 @@ duplicate	crates/arks/src/cmd/onboarding.rs	30
 duplicate	crates/arks/src/cmd/pack_objects/mod.rs	50
 duplicate	crates/arks/src/cmd/pack_objects/repack.rs	50
 duplicate	crates/arks/src/cmd/pick.rs	40
-duplicate	crates/arks/src/cmd/plumbing_ext/diag_merge.rs	30
+duplicate	crates/arks/src/cmd/plumbing_ext/diag_merge.rs	20
 duplicate	crates/arks/src/cmd/porcelain_opts.rs	60
 duplicate	crates/arks/src/cmd/pull.rs	40
 duplicate	crates/arks/src/cmd/range_diff/mod.rs	20
@@ -164,7 +164,7 @@ duplicate	crates/arks/src/cmd/submodule/context.rs	50
 duplicate	crates/arks/src/cmd/subtree.rs	50
 duplicate	crates/arks/src/cmd/switch_tree.rs	10
 duplicate	crates/arks/src/cmd/tag.rs	20
-duplicate	crates/arks/src/cmd/unified_diff.rs	50
+duplicate	crates/arks/src/cmd/unified_diff.rs	20
 duplicate	crates/arks/src/cmd/working_tree.rs	50
 duplicate	crates/arks/src/factory/layers/git_porcelain.rs	50
 duplicate	crates/arks/src/gap_log.rs	10
@@ -228,7 +228,7 @@ file	crates/arks/src/cmd/bridge/send_email/mod.rs	1150
 file	crates/arks/src/cmd/commit.rs	1050
 file	crates/arks/src/cmd/commit_graph.rs	1150
 file	crates/arks/src/cmd/core/mod.rs	1200
-file	crates/arks/src/cmd/diffcore/emit.rs	1950
+file	crates/arks/src/cmd/diffcore/emit.rs	1850
 file	crates/arks/src/cmd/diffcore/mod.rs	1100
 file	crates/arks/src/cmd/fast_export.rs	1150
 file	crates/arks/src/cmd/for_each_ref.rs	1700

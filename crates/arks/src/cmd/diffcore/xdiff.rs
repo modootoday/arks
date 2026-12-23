@@ -1,5 +1,6 @@
 //! Line diff engine for the diff core: edit scripts with git's diff
-//! algorithm and whitespace options, and hunk grouping.
+//! algorithm and whitespace options, and hunk grouping. The shortest script and the place
+//! of a change are in `shortest`.
 //!
 //! Algorithms (git-diff `--diff-algorithm`): `myers` and `minimal` (the
 //! greedy O((N+M)·D) shortest edit script; both are minimal here),
@@ -17,12 +18,13 @@
 //! <https://git-scm.com/docs/diff-options>.
 //!
 //! Partial: the indent heuristic (`--indent-heuristic`, git's default) is
-//! not applied: ambiguous change groups keep the position the edit script
-//! gives them.
+//! not applied: a change that fits in more than one place stands where
+//! `--no-indent-heuristic` puts it.
 
+use super::shortest::{CUT, myers, settle, shortest_up_to};
 use crate::cmd::bre::Bre;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Above this many lines on both sides combined, fall back to one replace.
@@ -86,7 +88,16 @@ impl LineOpts {
         self.is_raw_identity()
             && !self.ignore_blank_lines
             && self.ignore_regex.is_empty()
-            && self.algo != Algo::Histogram
+            && self.anchors.is_empty()
+            && matches!(self.algo, Algo::Myers | Algo::Minimal)
+    }
+
+    /// After how many changes a search is cut: never with `--minimal`.
+    fn cut(&self) -> usize {
+        match self.algo {
+            Algo::Minimal => usize::MAX,
+            _ => CUT,
+        }
     }
 
     /// Comparison key of one line (newline presence is kept).
@@ -166,225 +177,131 @@ pub fn is_binary(b: &[u8]) -> bool {
 
 /// Edit script turning `a` into `b` (one op per consumed line), with git's
 /// order of deletions before insertions inside a change run.
-pub fn diff_lines(a: &[&[u8]], b: &[&[u8]], o: &LineOpts) -> Vec<Op> {
+pub fn diff_lines<'l>(a: &[&'l [u8]], b: &[&'l [u8]], o: &LineOpts) -> Vec<Op> {
     if a.len() + b.len() > MAX_LINES {
         let mut s = vec![Op::Del; a.len()];
         s.extend(std::iter::repeat_n(Op::Ins, b.len()));
         return s;
     }
-    // Trim byte-identical common prefix and suffix before hashing/interning. Not for
-    // `histogram`: copies of a line count there wherever they stand.
-    let trim = o.algo != Algo::Histogram;
-    let mut pre = 0usize;
-    while trim && pre < a.len() && pre < b.len() && a[pre] == b[pre] {
-        pre += 1;
-    }
-    let mut suf = 0usize;
-    while trim
-        && suf < a.len() - pre
-        && suf < b.len() - pre
-        && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
-    {
-        suf += 1;
-    }
-    let (ra, rb) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
-    if ra.is_empty() || rb.is_empty() {
-        let mut ops = Vec::with_capacity(pre + ra.len() + rb.len() + suf);
-        ops.extend(std::iter::repeat_n(Op::Eq, pre));
-        ops.extend(std::iter::repeat_n(Op::Del, ra.len()));
-        ops.extend(std::iter::repeat_n(Op::Ins, rb.len()));
-        ops.extend(std::iter::repeat_n(Op::Eq, suf));
-        return ops;
-    }
-    if ra.len() == 1 && rb.len() == 1 && ra != rb && o.is_raw_identity() {
-        let mut ops = Vec::with_capacity(pre + 2 + suf);
-        ops.extend(std::iter::repeat_n(Op::Eq, pre));
-        ops.push(Op::Del);
-        ops.push(Op::Ins);
-        ops.extend(std::iter::repeat_n(Op::Eq, suf));
-        return ops;
-    }
-    let mut ids: HashMap<Cow<'_, [u8]>, u32> = HashMap::with_capacity(ra.len().max(rb.len()));
-    let mut ai = Vec::with_capacity(ra.len());
-    for &l in ra {
-        let k = o.key(l);
-        let n = ids.len() as u32;
-        ai.push(*ids.entry(k).or_insert(n));
-    }
-    let mut bi = Vec::with_capacity(rb.len());
-    for &l in rb {
-        let k = o.key(l);
-        let n = ids.len() as u32;
-        bi.push(*ids.entry(k).or_insert(n));
-    }
-    let mut inner = Vec::with_capacity(ra.len() + rb.len());
-    match o.algo {
-        Algo::Myers | Algo::Minimal if o.anchors.is_empty() => {
-            inner = myers(&ai, &bi);
+    let mut ids: HashMap<Cow<'_, [u8]>, u32> = HashMap::default();
+    let mut number = |lines: &[&'l [u8]]| -> Vec<u32> {
+        let mut numbers = Vec::with_capacity(lines.len());
+        for line in lines {
+            let next = ids.len() as u32;
+            numbers.push(*ids.entry(o.key(line)).or_insert(next));
         }
-        Algo::Histogram if o.anchors.is_empty() => histogram(&ai, &bi, &mut inner),
-        _ => {
-            let anchored: Vec<bool> = ra
-                .iter()
-                .map(|l| o.anchors.iter().any(|t| l.starts_with(t.as_bytes())))
-                .collect();
-            patience(&ai, &bi, &anchored, &mut inner)
-        }
-    }
-    let mut ops = Vec::with_capacity(pre + inner.len() + suf);
-    ops.extend(std::iter::repeat_n(Op::Eq, pre));
-    ops.extend(inner);
-    ops.extend(std::iter::repeat_n(Op::Eq, suf));
-    normalize_runs(&mut ops);
-    ops
-}
-
-/// Myers' greedy shortest edit script with compact O(D^2) trace backtracking.
-fn myers(a: &[u32], b: &[u32]) -> Vec<Op> {
-    // Common prefix / suffix are trivially equal.
-    let mut pre = 0;
-    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
-        pre += 1;
-    }
-    let mut suf = 0;
-    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
-    {
-        suf += 1;
-    }
-    let (a, b) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
-    let mut ops = Vec::with_capacity(pre + a.len() + b.len() + suf);
-    ops.extend(std::iter::repeat_n(Op::Eq, pre));
-    let n = a.len() as isize;
-    let m = b.len() as isize;
-    if n == 0 || m == 0 {
-        ops.extend(std::iter::repeat_n(Op::Del, a.len()));
-        ops.extend(std::iter::repeat_n(Op::Ins, b.len()));
-        ops.extend(std::iter::repeat_n(Op::Eq, suf));
-        return ops;
-    }
-    let max = (n + m) as usize;
-    let off = max as isize + 1;
-    let mut v = vec![0isize; 2 * max + 3];
-    // Compact trace: at step d, store only v[(off - d)..=(off + d)] (length 2*d + 1).
-    let mut trace: Vec<Vec<isize>> = Vec::new();
-    let mut final_d = 0isize;
-    'outer: for d in 0..=max as isize {
-        let lo = (off - d) as usize;
-        let hi = (off + d) as usize;
-        trace.push(v[lo..=hi].to_vec());
-        let mut k = -d;
-        while k <= d {
-            let idx = (k + off) as usize;
-            let mut x = if k == -d || (k != d && v[idx - 1] < v[idx + 1]) {
-                v[idx + 1]
-            } else {
-                v[idx - 1] + 1
-            };
-            let mut y = x - k;
-            while x < n && y < m && a[x as usize] == b[y as usize] {
-                x += 1;
-                y += 1;
-            }
-            v[idx] = x;
-            if x >= n && y >= m {
-                final_d = d;
-                break 'outer;
-            }
-            k += 2;
-        }
-    }
-    let mut rev = Vec::with_capacity(a.len() + b.len());
-    let (mut x, mut y) = (n, m);
-    for d in (1..=final_d).rev() {
-        let vt = &trace[d as usize];
-        let k = x - y;
-        let prev_k = if k == -d || (k != d && vt[(k - 1 + d) as usize] < vt[(k + 1 + d) as usize]) {
-            k + 1
-        } else {
-            k - 1
-        };
-        let prev_x = vt[(prev_k + d) as usize];
-        let prev_y = prev_x - prev_k;
-        while x > prev_x && y > prev_y {
-            rev.push(Op::Eq);
-            x -= 1;
-            y -= 1;
-        }
-        rev.push(if x == prev_x { Op::Ins } else { Op::Del });
-        x = prev_x;
-        y = prev_y;
-    }
-    while x > 0 && y > 0 {
-        rev.push(Op::Eq);
-        x -= 1;
-        y -= 1;
-    }
-    rev.reverse();
-    ops.extend(rev);
-    ops.extend(std::iter::repeat_n(Op::Eq, suf));
-    ops
-}
-
-/// Patience diff: unique common lines (longest increasing run of them) as
-/// anchors; ranges without anchors fall back to Myers.
-fn patience(a: &[u32], b: &[u32], anchored: &[bool], out: &mut Vec<Op>) {
-    let mut pre = 0;
-    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
-        pre += 1;
-    }
-    out.extend(std::iter::repeat_n(Op::Eq, pre));
-    let mut suf = 0;
-    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
-    {
-        suf += 1;
-    }
-    let (ra, rb) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
-    let anch = &anchored[pre..anchored.len() - suf];
-    if ra.is_empty() || rb.is_empty() {
-        out.extend(std::iter::repeat_n(Op::Del, ra.len()));
-        out.extend(std::iter::repeat_n(Op::Ins, rb.len()));
+        numbers
+    };
+    let same = |x: &[u8], y: &[u8]| x == y || !o.is_raw_identity() && o.key(x) == o.key(y);
+    // Myers' algorithm needs few numbers for the lines that are equal at both ends.
+    let shortest = o.anchors.is_empty() && matches!(o.algo, Algo::Myers | Algo::Minimal);
+    let (start, end) = if shortest && o.is_raw_identity() {
+        common_ends(a, b, same)
     } else {
-        let mut count: HashMap<u32, (usize, usize, usize)> = HashMap::new();
-        for (i, x) in ra.iter().enumerate() {
-            let e = count.entry(*x).or_insert((0, 0, i));
-            e.0 += 1;
-            e.2 = i;
+        (0, 0)
+    };
+    let ai = number(&a[start..a.len() - end]);
+    let bi = number(&b[start..b.len() - end]);
+    let ops = match o.algo {
+        _ if shortest => {
+            let mut ops = vec![Op::Eq; start];
+            let ends = a[..start].iter().chain(&a[a.len() - end..]);
+            let outside = found_in(ends, &ai, &bi, &ids);
+            ops.extend(myers(&ai, &bi, &outside, o.cut()));
+            ops.extend(std::iter::repeat_n(Op::Eq, end));
+            ops
         }
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
-        let mut bcount: HashMap<u32, (usize, usize)> = HashMap::new();
-        for (j, y) in rb.iter().enumerate() {
-            let e = bcount.entry(*y).or_insert((0, j));
-            e.0 += 1;
+        Algo::Histogram if o.anchors.is_empty() => histogram(&ai, &bi),
+        _ => {
+            let anchored = |l: &&[u8]| o.anchors.iter().any(|t| l.starts_with(t.as_bytes()));
+            let anchored: Vec<bool> = a.iter().map(anchored).collect();
+            let mut ops = Vec::with_capacity(a.len() + b.len());
+            patience(&ai, &bi, &anchored, &mut ops);
+            ops
         }
-        for (j, y) in rb.iter().enumerate() {
-            if let (Some(&(1, _, i)), Some(&(1, _))) = (count.get(y), bcount.get(y)) {
-                pairs.push((i, j));
-            }
-        }
-        pairs.sort();
-        // Anchored lines must stay: if any unique pair is anchored, take
-        // the increasing run among the anchored pairs only.
-        let anchored_pairs: Vec<(usize, usize)> =
-            pairs.iter().copied().filter(|(i, _)| anch[*i]).collect();
-        let chosen = if anchored_pairs.is_empty() {
-            lis(&pairs)
-        } else {
-            lis(&anchored_pairs)
-        };
-        if chosen.is_empty() {
-            out.extend(myers(ra, rb));
-        } else {
-            let (mut ai, mut bi) = (0, 0);
-            for (i, j) in chosen {
-                patience(&ra[ai..i], &rb[bi..j], &anch[ai..i], out);
-                out.push(Op::Eq);
-                ai = i + 1;
-                bi = j + 1;
-            }
-            patience(&ra[ai..], &rb[bi..], &anch[ai..], out);
+    };
+    settle(&ops, |i, j| same(a[i], a[j]), |i, j| same(b[i], b[j]))
+}
+
+/// How many lines are equal at the start of `a` and `b`, and how many of the others at the end.
+fn common_ends(a: &[&[u8]], b: &[&[u8]], same: impl Fn(&[u8], &[u8]) -> bool) -> (usize, usize) {
+    let start = a.iter().zip(b).take_while(|(x, y)| same(x, y)).count();
+    let rest = a[start..].iter().rev().zip(b[start..].iter().rev());
+    (start, rest.take_while(|(x, y)| same(x, y)).count())
+}
+
+/// The numbers of the lines in `ends` that `a` or `b` have as well; none if `a` and `b` have no
+/// line in common, for then all of their lines are changed.
+fn found_in<'a>(
+    ends: impl Iterator<Item = &'a &'a [u8]>,
+    a: &[u32],
+    b: &[u32],
+    ids: &HashMap<Cow<'_, [u8]>, u32>,
+) -> Vec<u32> {
+    let old: HashSet<u32> = a.iter().copied().collect();
+    if !b.iter().any(|line| old.contains(line)) {
+        return Vec::new();
+    }
+    // Most lines are told apart by their length and two bytes.
+    let look = |line: &[u8]| {
+        let byte = |at: usize| usize::from(line.get(at).copied().unwrap_or(0));
+        (line.len() * 961 + byte(line.len() / 2) * 31 + byte(line.len().wrapping_sub(2))) % 4096
+    };
+    let mut looks = [false; 4096];
+    ids.keys().for_each(|line| looks[look(line)] = true);
+    ends.filter(|line| looks[look(line)])
+        .filter_map(|line| ids.get(*line).copied())
+        .collect()
+}
+
+/// Patience diff: splits at the lines that are there once on both sides, as many as keep
+/// their order, and goes on between them; a stretch without such lines is left to Myers.
+/// Equal lines next to such a line belong to it, and those at the start to the start. Where
+/// some of these lines are `anchored`, only those count, and an earlier one is kept first.
+fn patience(a: &[u32], b: &[u32], anchored: &[bool], out: &mut Vec<Op>) {
+    let mut places: HashMap<u32, (Vec<usize>, Vec<usize>)> = HashMap::new();
+    for (at, line) in a.iter().enumerate() {
+        places.entry(*line).or_default().0.push(at);
+    }
+    for (at, line) in b.iter().enumerate() {
+        places.entry(*line).or_default().1.push(at);
+    }
+    let once = |(old, new): &(Vec<usize>, Vec<usize>)| match (&old[..], &new[..]) {
+        ([old], [new]) => Some((*old, *new)),
+        _ => None,
+    };
+    let mut pairs: Vec<(usize, usize)> = places.values().filter_map(once).collect();
+    pairs.sort_unstable();
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    for pair in pairs.iter().filter(|(old, _)| anchored[*old]) {
+        if kept.last().is_none_or(|last| last.1 < pair.1) {
+            kept.push(*pair);
         }
     }
-    out.extend(std::iter::repeat_n(Op::Eq, suf));
+    if kept.is_empty() {
+        kept = lis(&pairs);
+    }
+    if pairs.is_empty() {
+        out.extend(myers(a, b, &[], CUT));
+        return;
+    }
+    let same = |(x, y): &(&u32, &u32)| x == y;
+    let start = a.iter().zip(b).take_while(same).count();
+    out.extend(std::iter::repeat_n(Op::Eq, start));
+    let (mut old, mut new) = (start, start);
+    for (i, j) in kept {
+        if i < old {
+            continue;
+        }
+        let before = (a[old..i].iter().rev()).zip(b[new..j].iter().rev());
+        let (from, after) = (before.take_while(same).count(), a[i..].iter().zip(&b[j..]));
+        let run = from + after.take_while(same).count();
+        let (i, j) = (i - from, j - from);
+        patience(&a[old..i], &b[new..j], &anchored[old..i], out);
+        out.extend(std::iter::repeat_n(Op::Eq, run));
+        (old, new) = (i + run, j + run);
+    }
+    patience(&a[old..], &b[new..], &anchored[old..], out);
 }
 
 /// Longest run of pairs increasing in both coordinates (pairs sorted by a).
@@ -494,7 +411,8 @@ impl Places {
 /// Cite: <https://archive.eclipse.org/jgit/docs/jgit-2.0.0.201206130900-r/apidocs/org/eclipse/jgit/diff/HistogramDiff.html>.
 /// Of two runs the later one in the new side is taken if it is longer or has a rarer line,
 /// which gives the line counts of git 2.43.0.
-fn histogram(a: &[u32], b: &[u32], out: &mut Vec<Op>) {
+fn histogram(a: &[u32], b: &[u32]) -> Vec<Op> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
     let lines = a.iter().chain(b).max().map_or(0, |line| *line as usize + 1);
     let mut places = Places {
         lines: vec![(0, 0); lines],
@@ -519,32 +437,14 @@ fn histogram(a: &[u32], b: &[u32], out: &mut Vec<Op>) {
                 todo.push((run.clone(), None));
                 todo.push((old.start..run.start, Some(new.start..start.start)));
             }
-            Err(true) => out.extend(myers(&a[old], &b[new])),
+            Err(true) => out.extend(myers(&a[old], &b[new], &[], CUT)),
             Err(false) => {
                 out.extend(old.map(|_| Op::Del));
                 out.extend(new.map(|_| Op::Ins));
             }
         }
     }
-}
-
-/// Inside each change run, deletions come before insertions.
-fn normalize_runs(ops: &mut [Op]) {
-    let mut i = 0;
-    while i < ops.len() {
-        if ops[i] == Op::Eq {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < ops.len() && ops[i] != Op::Eq {
-            i += 1;
-        }
-        let dels = ops[start..i].iter().filter(|o| **o == Op::Del).count();
-        for (j, o) in ops[start..i].iter_mut().enumerate() {
-            *o = if j < dels { Op::Del } else { Op::Ins };
-        }
-    }
+    out
 }
 
 /// Inserted / deleted line counts of an edit script.
@@ -692,33 +592,6 @@ pub fn count_lines_bytes(b: &[u8]) -> usize {
     if b.ends_with(b"\n") { nl } else { nl + 1 }
 }
 
-/// Fast non-cryptographic FNV-1a 64-bit hasher for internal line interning.
-#[derive(Default)]
-struct FnvHasher(u64);
-
-impl std::hash::Hasher for FnvHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 {
-            0xcbf29ce484222325u64
-        } else {
-            self.0
-        };
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        self.0 = h;
-    }
-}
-
-type FnvBuildHasher = std::hash::BuildHasherDefault<FnvHasher>;
-
 /// Compute `(insertions, deletions)` for diffstat without allocating Myers
 /// backtracking traces or splitting unchanged prefix/suffix regions when
 /// standard raw-identity Myers/Minimal options are active.
@@ -788,8 +661,7 @@ pub fn stat_counts(a: &[u8], b: &[u8], o: &LineOpts) -> (usize, usize) {
     // 2. Intern lines and leave out the lines that the other side does not have:
     //    any line not present on the other side can never be `Op::Eq`, so counting it
     //    directly preserves exact shortest-edit (ins, del) while shrinking Myers D.
-    let mut ids: HashMap<&[u8], (u32, u8), FnvBuildHasher> =
-        HashMap::with_capacity_and_hasher(ra.len().max(rb.len()), FnvBuildHasher::default());
+    let mut ids: HashMap<&[u8], (u32, u8)> = HashMap::with_capacity(ra.len().max(rb.len()));
     let mut ai = Vec::with_capacity(ra.len());
     for &l in &ra {
         let next_id = ids.len() as u32;
@@ -824,13 +696,18 @@ pub fn stat_counts(a: &[u8], b: &[u8], o: &LineOpts) -> (usize, usize) {
         }
     }
 
-    let (ins_common, del_common) = myers_counts(&ca, &bi);
-    (ins_absent + ins_common, del_absent + del_common)
+    // The search for the patch may meet the left out lines too, so they count for its limit.
+    let most = shortest_up_to(o.cut()).checked_sub(ins_absent + del_absent);
+    match most.and_then(|most| myers_counts(&ca, &bi, most)) {
+        Some((ins, del)) => (ins_absent + ins, del_absent + del),
+        // The patch has a longer script than the shortest one, and the counts are its own.
+        None => count(&diff_lines(&split_lines(a), &split_lines(b), o)),
+    }
 }
 
 /// Linear-space Myers edit distance returning exact `(insertions, deletions)`
-/// with zero O(D^2) trace allocations.
-fn myers_counts(a: &[u32], b: &[u32]) -> (usize, usize) {
+/// with zero O(D^2) trace allocations; nothing with more than `most` changes.
+fn myers_counts(a: &[u32], b: &[u32], most: usize) -> Option<(usize, usize)> {
     let mut pre = 0usize;
     while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
         pre += 1;
@@ -843,14 +720,14 @@ fn myers_counts(a: &[u32], b: &[u32]) -> (usize, usize) {
     let a = &a[pre..a.len() - suf];
     let b = &b[pre..b.len() - suf];
     if a.is_empty() || b.is_empty() {
-        return (b.len(), a.len());
+        return Some((b.len(), a.len()));
     }
     let n = a.len() as isize;
     let m = b.len() as isize;
     let max = (n + m) as usize;
     let off = max as isize + 1;
     let mut v = vec![0isize; 2 * max + 3];
-    for d in 0..=max as isize {
+    for d in 0..=max.min(most) as isize {
         let mut k = -d;
         while k <= d {
             let idx = (k + off) as usize;
@@ -870,12 +747,12 @@ fn myers_counts(a: &[u32], b: &[u32]) -> (usize, usize) {
                 // d = ins + del and (b.len() - a.len()) = ins - del
                 let ins = (d_usize as isize + (m - n)) as usize / 2;
                 let del = d_usize - ins;
-                return (ins, del);
+                return Some((ins, del));
             }
             k += 2;
         }
     }
-    (b.len(), a.len())
+    None
 }
 
 #[cfg(test)]
@@ -958,9 +835,7 @@ mod tests {
                         *ids.entry(*l).or_insert(n)
                     })
                     .collect();
-                let mut ref_ops = myers(&ai, &bi);
-                normalize_runs(&mut ref_ops);
-                assert_eq!(got, ref_ops);
+                assert_eq!(got, myers(&ai, &bi, &[], usize::MAX));
             }
         }
     }
@@ -1003,6 +878,39 @@ mod tests {
         ];
         for (o, a, b) in ws_opts {
             assert_eq!(run(a, b, &o), vec![Op::Eq, Op::Eq, Op::Eq]);
+        }
+    }
+
+    /// Files of very different length with common lines at both ends: some of the lines
+    /// between them stand in the ends only, and the script passes the limit through those.
+    #[test]
+    fn the_counts_are_those_of_the_patch_above_the_limit() {
+        let mut state = 3u32;
+        let mut below = |limit: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % limit
+        };
+        for case in 0..60 {
+            let kinds = [3, 10, 200, 400][case % 4];
+            let mut lines = |n: u32| -> Vec<u32> { (0..n).map(|_| below(kinds)).collect() };
+            let (start, end) = (lines(150), lines(150));
+            let (long, short) = (lines(700), lines([1, 30, 300][case % 3]));
+            let text = |middle: &[u32]| -> String {
+                let all = start.iter().chain(middle).chain(&end);
+                all.map(|line| format!("{line}\n")).collect()
+            };
+            let (a, b) = (text(&long), text(&short));
+            for algo in [Algo::Myers, Algo::Minimal] {
+                let o = LineOpts {
+                    algo,
+                    ..Default::default()
+                };
+                for (a, b) in [(&a, &b), (&b, &a)] {
+                    let patch = count(&run(a, b, &o));
+                    let counts = stat_counts(a.as_bytes(), b.as_bytes(), &o);
+                    assert_eq!(counts, patch, "case {case}, {algo:?}");
+                }
+            }
         }
     }
 
