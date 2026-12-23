@@ -105,3 +105,37 @@ fn several_branches_have_no_common_start() {
         "{text}"
     );
 }
+
+#[test]
+fn a_branch_that_cannot_be_read_is_not_a_new_one() {
+    for text in ["", "no commit\n"] {
+        for options in [&[][..], &["--rebase"], &["--squash"]] {
+            let tmp = two_repositories();
+            let r = tmp.path().join("r");
+            let branch = r.join(".git/refs/heads/main");
+            std::fs::create_dir_all(branch.parent().unwrap()).unwrap();
+            std::fs::write(&branch, text).unwrap();
+            let args = [&["pull", "-q"], options, &["../s", "main"]].concat();
+            let out = arks(&r, &args);
+            assert!(!out.status.success(), "{text:?} {options:?}: {out:?}");
+            assert_eq!(std::fs::read_to_string(&branch).unwrap(), text);
+            assert!(!r.join("f").exists(), "{text:?} {options:?}");
+            assert!(!r.join(".git/index").exists(), "{text:?} {options:?}");
+        }
+    }
+}
+
+#[test]
+fn a_branch_that_names_another_one_starts_that_one() {
+    let tmp = two_repositories();
+    let r = tmp.path().join("r");
+    say(&r, &["symbolic-ref", "refs/heads/main", "refs/heads/other"]);
+    say(&r, &["pull", "-q", "../s", "main"]);
+    let tip = say(&tmp.path().join("s"), &["rev-parse", "main"]);
+    assert_eq!(say(&r, &["rev-parse", "refs/heads/other"]), tip);
+    assert_eq!(
+        say(&r, &["symbolic-ref", "refs/heads/main"]),
+        "refs/heads/other"
+    );
+    assert_eq!(say(&r, &["status", "--porcelain"]), "");
+}

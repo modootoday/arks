@@ -218,6 +218,13 @@ impl FilesystemRefStore {
         }
     }
 
+    fn format_target(target: &RefTarget) -> String {
+        match target {
+            RefTarget::Direct(oid) => oid.to_hex(),
+            RefTarget::Symbolic(sym) => format!("ref: {sym}"),
+        }
+    }
+
     fn dir_has_non_lock_entries(dir: &Path) -> Result<bool, RefsError> {
         let entries = match std::fs::read_dir(dir) {
             Ok(d) => d,
@@ -326,6 +333,30 @@ impl FilesystemRefStore {
         }
         let payload = format_direct(new);
         lock.commit(payload.as_bytes(), false)
+    }
+
+    /// Create `name` with the value `new`, or refuse when it is there already.
+    pub fn update_if_absent(&mut self, name: &str, new: &Oid) -> Result<(), RefsError> {
+        Self::require_valid(name)?;
+        if let Some(stack) = self.reftable_stack_for(name) {
+            stack.update_if_absent(name, *new)?;
+            return Ok(());
+        }
+        self.check_df_conflict(name)?;
+        let path = self.ref_path(name);
+        let lock = RefLock::acquire(&path)?;
+        let there = match self.read_loose_or_packed(name, &path) {
+            Ok(current) => Err(RefsError::UpdateRejected {
+                expected: "(missing)".into(),
+                actual: Self::format_target(&current),
+            }),
+            Err(RefsError::NotFound(_)) => self.check_df_conflict(name),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = there {
+            return Err(self.abandon_write(name, &path, lock, e));
+        }
+        lock.commit(format_direct(new).as_bytes(), false)
     }
 
     /// Conflict and CAS checks of a write, with the lock of `name` held.
@@ -776,6 +807,21 @@ mod tests {
             store.update(name, &oid(2), Some(&oid(9))),
             Err(RefsError::UpdateRejected { .. })
         ));
+    }
+
+    #[test]
+    fn update_if_absent_creates_and_never_replaces() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        store.update_if_absent("refs/heads/new", &oid(1)).unwrap();
+        assert_eq!(store.resolve("refs/heads/new").unwrap(), oid(1));
+        let refused = store.update_if_absent("refs/heads/new", &oid(2));
+        assert!(matches!(refused, Err(RefsError::UpdateRejected { .. })));
+        std::fs::write(tmp.path().join("refs/heads/empty"), "").unwrap();
+        assert!(store.update_if_absent("refs/heads/empty", &oid(2)).is_err());
+        assert!(store.update_if_absent("refs/heads/new/x", &oid(2)).is_err());
+        assert_eq!(store.resolve("refs/heads/new").unwrap(), oid(1));
+        assert!(!tmp.path().join("refs/heads/new.lock").exists());
     }
 
     #[test]
