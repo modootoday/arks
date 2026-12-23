@@ -43,9 +43,8 @@ fn tz_minutes(tz: &str) -> i64 {
     if d.len() != 4 {
         return 0;
     }
-    let h: i64 = d[..2].parse().unwrap_or(0);
-    let m: i64 = d[2..].parse().unwrap_or(0);
-    sign * (h * 60 + m)
+    let part = |part: Option<&str>| part.and_then(|p| p.parse::<i64>().ok()).unwrap_or(0);
+    sign * (part(d.get(..2)) * 60 + part(d.get(2..)))
 }
 
 /// Broken-down civil time.
@@ -79,9 +78,35 @@ impl Civil {
     }
 }
 
-/// Unix seconds shifted by `tz` (`+HHMM`) to civil fields.
+/// The last second of the year 2^31 + 1899. The C library has no date for a later one, and
+/// arks shows none as far before 1970.
+pub(crate) const LAST_SECOND: i64 = 67_768_036_191_676_799;
+
+/// Whether the C library has a date for `ts` in the zone `tz`.
+pub(crate) fn has_date(ts: i64, tz: &str) -> bool {
+    let shown = ts.saturating_add(tz_minutes(tz) * 60);
+    (-LAST_SECOND..=LAST_SECOND).contains(&shown)
+}
+
+/// `sig` with a time that can be shown: git takes the start of 1970 in UTC for one that the C
+/// library has no date for.
+pub(crate) fn with_date(sig: &Signature) -> Signature {
+    let mut shown = sig.clone();
+    if !has_date(sig.timestamp, &sig.timezone) {
+        shown.timestamp = 0;
+        shown.timezone = "+0000".to_string();
+    }
+    shown
+}
+
+/// Unix seconds shifted by `tz` (`+HHMM`) to civil fields. A time without a date has those of
+/// 1970-01-01.
 pub fn civil(ts: i64, tz: &str) -> Civil {
-    let t = ts + tz_minutes(tz) * 60;
+    let t = if has_date(ts, tz) {
+        ts.saturating_add(tz_minutes(tz) * 60)
+    } else {
+        0
+    };
     let days = t.div_euclid(86_400);
     let secs = t.rem_euclid(86_400);
     let z = days + 719_468;
@@ -243,9 +268,15 @@ pub fn strftime(fmt: &str, ts: i64, tz: &str) -> String {
     strftime_in(fmt, ts, tz, "")
 }
 
-/// [`strftime`] with the name of the zone, which `%Z` shows.
+/// [`strftime`] with the name of the zone, which `%Z` shows. The time has to have a date.
 fn strftime_in(fmt: &str, ts: i64, tz: &str, zone_name: &str) -> String {
     let civil = civil(ts, tz);
+    // For a year before 1970 or after 2099 git shows one second before 1970, without its sign.
+    let seconds = match civil.y {
+        1970..=2099 => ts,
+        _ if zone_name.is_empty() => -1 - tz_minutes(tz) * 60,
+        _ => -1,
+    };
     let time = if zone_name.is_empty() {
         // The library gets no more than the parts of a time in a recorded zone: with a flag, a
         // width or a modifier, `%z` and `%Z` are those of UTC, and `%s` takes the parts for
@@ -266,7 +297,7 @@ fn strftime_in(fmt: &str, ts: i64, tz: &str, zone_name: &str) -> String {
         }
     };
     write_form(fmt, |rest| match rest.as_bytes().get(1) {
-        Some(b's') => (ts.to_string(), 2),
+        Some(b's') => ((seconds as u64).to_string(), 2),
         Some(b'z') => (tz.to_string(), 2),
         Some(b'Z') => (zone_name.to_string(), 2),
         _ => time.conversion(rest),
@@ -286,6 +317,9 @@ fn write_form(form: &str, conversion: impl Fn(&str) -> (String, usize)) -> Strin
     }
     out + rest
 }
+
+/// What a larger width in a format counts as.
+const MAX_WIDTH: usize = 10_000_000;
 
 /// How one conversion is to be written.
 #[derive(Clone, Copy, Default)]
@@ -349,7 +383,7 @@ impl Broken<'_> {
         }
         while let Some((_, digit)) = chars.next_if(|(_, c)| c.is_ascii_digit()) {
             let digit = digit.to_digit(10).unwrap_or(0) as usize;
-            look.width = (look.width * 10 + digit).min(1000);
+            look.width = (look.width * 10 + digit).min(MAX_WIDTH);
         }
         let modifier = chars.next_if(|(_, c)| matches!(c, 'E' | 'O'));
         let Some((at, kind)) = chars.next() else {
@@ -512,8 +546,11 @@ impl DateStyle {
         }
         match &self.shape {
             Shape::Relative => relative(sig.timestamp, now),
-            Shape::Human => human(&shown, now, self.local),
-            Shape::Strftime(text) => strftime_in(text, sig.timestamp, &shown.timezone, &zone_name),
+            Shape::Human => human(&with_date(&shown), now, self.local),
+            Shape::Strftime(text) => {
+                let shown = with_date(&shown);
+                strftime_in(text, shown.timestamp, &shown.timezone, &zone_name)
+            }
             Shape::Fixed(mode) => {
                 let text = mode.format(&shown);
                 match text.rsplit_once(' ') {
@@ -565,6 +602,61 @@ mod tests {
         assert_eq!(shown("%z|%Z|%_z|%5Z"), "+0000||+   0|  GMT");
         // Monday 2018-12-31 is in the first ISO week of 2019.
         assert_eq!(strftime("%G-W%V-%u", 1_546_214_400, "+0000"), "2019-W01-1");
+    }
+
+    #[test]
+    fn a_width_has_an_end() {
+        let shown = |form: &str| strftime(form, 1_483_228_800, "+0000").len();
+        assert_eq!(shown("%5000Y"), 5000);
+        assert_eq!(shown("%99999999999999999999Y"), MAX_WIDTH);
+    }
+
+    #[test]
+    fn a_time_without_a_date_is_shown_as_the_first_one() {
+        let shown = |at: i64, zone: &str, spec: &str| {
+            let timezone = zone.to_string();
+            let sig = Signature {
+                timezone,
+                ..sig(at)
+            };
+            DateStyle::parse(spec).unwrap().format(&sig)
+        };
+        for at in [i64::MAX, LAST_SECOND + 1] {
+            for (spec, text) in [
+                ("iso", "1970-01-01 00:00:00 +0000"),
+                ("iso-strict", "1970-01-01T00:00:00+00:00"),
+                ("rfc", "Thu, 1 Jan 1970 00:00:00 +0000"),
+                ("short", "1970-01-01"),
+                ("default", "Thu Jan 1 00:00:00 1970 +0000"),
+                ("local", "Thu Jan 1 00:00:00 1970"),
+                ("human", "Jan 1 1970"),
+                ("relative", "in the future"),
+                ("format:%F %T %z %s", "1970-01-01 00:00:00 +0000 0"),
+            ] {
+                assert_eq!(shown(at, "+0000", spec), text, "{at} {spec}");
+            }
+            assert_eq!(shown(at, "+0000", "raw"), format!("{at} +0000"));
+        }
+        for at in [i64::MAX, i64::MIN, 0] {
+            for zone in ["+2359", "-2359", "+9999", "-9999"] {
+                for spec in [
+                    "iso",
+                    "rfc",
+                    "human",
+                    "human-local",
+                    "local",
+                    "format:%c%G%s",
+                ] {
+                    shown(at, zone, spec);
+                }
+            }
+        }
+        // The seconds of a year after 2099.
+        assert_eq!(shown(4_102_444_799, "-0900", "format:%s"), "4102444799");
+        assert_eq!(
+            shown(4_102_444_799, "+0900", "format:%s"),
+            "18446744073709519215"
+        );
     }
 
     #[test]
