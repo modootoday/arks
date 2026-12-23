@@ -623,7 +623,12 @@ pub(crate) fn refuse_untracked_overwrites(
     deltas: &[PathDelta],
 ) -> CliResult<()> {
     let work = work_tree(repo)?;
-    let tracked = |p: &str| head.contains_key(p);
+    // A path the index already tracks is not untracked: `am --continue`
+    // commits a patch whose new files were staged while it was stopped.
+    let staged: HashSet<String> = read_index(repo)
+        .map(|i| i.entries.into_iter().map(|e| e.path).collect())
+        .unwrap_or_default();
+    let tracked = |p: &str| head.contains_key(p) || staged.contains(p);
     let mut room = Room::new(&work, tracked);
     if let Some((path, other)) = file_against_directory(&apply_deltas(head, deltas), deltas) {
         return Err(CliError::Exit(
