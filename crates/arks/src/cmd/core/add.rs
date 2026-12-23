@@ -269,6 +269,21 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 }
             }
         }
+        // A path in an untracked repository belongs to that one: nothing is staged for it.
+        if !matched_tracked
+            && fs::symlink_metadata(&abs).is_ok()
+            && let Some(repository) =
+                crate::cmd::shared::untracked_repository_at(&work, &rel, &index.entries)
+        {
+            let dir = repository.trim_end_matches('/');
+            let excluded = ignore.matching_with_parents(dir, true);
+            if !force && excluded.is_some_and(|m| m.excluded) {
+                ignored_named.push(dir.to_string());
+            } else if !update && rel == dir {
+                new_paths.push(repository);
+            }
+            continue;
+        }
         if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
             if !update {
                 crate::cmd::shared::collect_untracked_sorted(
@@ -324,13 +339,17 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         return Err(CliError::Exit(1, msg));
     }
 
+    let mut repositories = {
+        let warn = p.flag("warn-embedded-repo") != Some(false);
+        super::add_repository::entries(&repo, &work, &mut new_paths, warn, intent)?
+    };
     let mut updates: HashMap<String, IndexEntry> = HashMap::new();
     let mut removals: HashSet<String> = HashSet::new();
     // A submodule is recorded as the commit it has checked out, never as its files.
     tracked_idxs.retain(|&idx| {
         let staged = crate::cmd::submodule_state::staged_gitlink(&work, &index.entries[idx]);
-        if let Some(Some(entry)) = &staged {
-            updates.insert(entry.path.clone(), entry.clone());
+        if staged.is_some() && !intent {
+            repositories.take_commit(&work, &index.entries[idx], &mut updates);
         }
         staged.is_none()
     });
@@ -468,41 +487,31 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
     }
 
+    let named_repositories: Vec<String> = repositories.shown();
+    let without_commit = repositories.without_commit;
+    let stops = without_commit.as_deref().filter(|_| !p.on("ignore-errors"));
+    updates.extend(
+        repositories
+            .entries
+            .into_iter()
+            .map(|e| (e.path.clone(), e)),
+    );
+
     // `--dry-run` / `--verbose`: name each path, in path order.
     if verbose {
-        // Tracked updates and removals first, then new files, each in path order.
-        let mut shown: Vec<(bool, &String, &str)> = dirty
-            .iter()
-            .chain(intents.iter())
-            .map(|r| {
-                (
-                    !crate::cmd::shared::index_contains_path(&index.entries, r),
-                    r,
-                    "add",
-                )
-            })
-            .chain(removals.iter().map(|r| (false, r, "remove")))
-            .collect();
-        shown.sort();
-        for (_, r, what) in shown {
-            println!("{what} '{r}'");
-        }
+        let added = dirty.iter().chain(&intents).chain(&named_repositories);
+        super::add_shown::name_paths(&index.entries, added, removals.iter(), stops);
+    }
+    if stops.is_some() {
+        return super::add_repository::refuse(without_commit.as_deref(), true);
     }
     if dry_run {
-        return Ok(());
+        return super::add_repository::refuse(without_commit.as_deref(), false);
     }
-    for rel in intents {
-        // `-N`: an empty-blob entry flagged intent-to-add (index v3 extended flag).
-        let meta = fs::symlink_metadata(work.join(&rel))?;
-        let mut e = crate::cmd::working_tree::stat_entry(
-            &rel,
-            RawObject::new(ObjectKind::Blob, Vec::new()).oid(repo.object_format())?,
-            &meta,
-        );
-        e.size = 0;
-        e.flags |= arks_index::CE_EXTENDED;
-        e.flags_extended = Some(INTENT_TO_ADD);
-        updates.insert(rel, e);
+    if intent {
+        // The content and the mode of a tracked file are not staged with `-N`.
+        dirty.clear();
+        super::add_intent::stage(&repo, &work, intents, &mut updates)?;
     }
     if !dirty.is_empty() {
         let objects_dir = repo.store().objects_dir().to_path_buf();
@@ -614,7 +623,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
         write_index(&repo, &index)?;
     }
-    Ok(())
+    super::add_repository::refuse(without_commit.as_deref(), false)
 }
 
 /// On-disk extended flag of an intent-to-add entry (gitformat-index).

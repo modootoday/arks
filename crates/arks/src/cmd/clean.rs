@@ -13,7 +13,7 @@ use crate::cmd::diffcore::emit::quote_path;
 use crate::cmd::ignore::Ignore;
 use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -413,12 +413,67 @@ const HEAD_BYTES: u64 = 255;
 /// The longest `.git` file that git 2.43.0 follows; with one byte more it does not.
 const GITFILE_BYTES: u64 = 1024 * 1024;
 
+/// What `stash -u` and, with `all`, `stash -a` remove besides the files they have saved: an
+/// untracked directory that is empty now, and in it a `.git` that is no repository. A file
+/// that is found here has not been saved, so its directory stays.
+pub(crate) fn remove_empty_directories(work: &Path, index: &[IndexEntry], all: bool) {
+    let rules = match all {
+        true => Ignore::explicit(work),
+        false => Ignore::new(work),
+    };
+    let entries = Selection {
+        work,
+        rules,
+        only_ignored: false,
+        directories: true,
+        nested_repositories: false,
+        specs: vec![String::new()],
+    }
+    .entries(index);
+    let mut remover = Remover {
+        dry_run: false,
+        quiet: true,
+        current_dir: std::env::current_dir().unwrap_or_default(),
+        failed: false,
+    };
+    for entry in entries.iter().filter(|e| holds_no_file(e, work)) {
+        remover.remove(entry, &entry.name(work));
+    }
+}
+
+fn holds_no_file(entry: &Entry, work: &Path) -> bool {
+    match &entry.kind {
+        Kind::Directory { entries, .. } => entries.iter().all(|e| holds_no_file(e, work)),
+        Kind::File => {
+            let below = entry.path.strip_prefix(work).unwrap_or(&entry.path);
+            below.components().any(|part| part.as_os_str() == ".git")
+        }
+        Kind::Repository | Kind::Skipped => false,
+    }
+}
+
+/// Take the repositories below `work` out of `paths`, with every path in one, tracked or not.
+pub(crate) fn leave_out_repositories(work: &Path, paths: &mut Vec<String>) {
+    let mut known: HashMap<String, bool> = HashMap::new();
+    paths.retain(|path| {
+        !path.match_indices('/').any(|(end, _)| {
+            let dir = &path[..end];
+            if let Some(&repository) = known.get(dir) {
+                return repository;
+            }
+            let repository = holds_repository(&work.join(dir));
+            known.insert(dir.to_string(), repository);
+            repository
+        })
+    });
+}
+
 /// Whether `dir` is the work tree of a repository of its own: its `.git` is one, or is a
 /// file that says where one is (gitrepository-layout(5), "gitdir: <path>").
 ///
 /// A `.git` file or a `commondir` that cannot be read or used counts as one, since
 /// `clean` deletes the rest.
-fn holds_repository(dir: &Path) -> bool {
+pub(crate) fn holds_repository(dir: &Path) -> bool {
     let dot_git = dir.join(".git");
     let Ok(meta) = fs::metadata(&dot_git) else {
         return false;

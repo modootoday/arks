@@ -1,6 +1,9 @@
 //! Core porcelain: init / objects / index / commit / log / show.
 
 mod add;
+mod add_intent;
+mod add_repository;
+mod add_shown;
 mod status;
 
 pub use add::cmd_add;
