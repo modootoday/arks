@@ -3,8 +3,10 @@
 //!
 //! Cite: <https://git-scm.com/docs/githooks#_applypatch_msg>.
 
+use crate::cmd::dry_run_index::{index_is_locked, refuse_locked};
 use crate::cmd::hooks::{format_hook_arg_path, run_sync_hook_with_args};
 use crate::error::{CliError, CliResult};
+use arks_index::{IndexError, SavedIndex};
 use arks_repo::Repository;
 use std::fs;
 use std::path::Path;
@@ -38,18 +40,16 @@ pub(crate) fn forget(dir: &Path) {
 
 /// `pre-applypatch`: the patch is applied, the commit is not made yet. As in git,
 /// the commit does not have what the hook stages, and the index loses it again.
+/// When somebody holds `index.lock` then, there is no commit.
 pub(crate) fn before_commit(repo: &Repository, no_verify: bool) -> CliResult<()> {
-    let index = repo.index_path();
-    let before = fs::read(&index).ok();
+    let index = SavedIndex::take(&repo.index_path());
     ask(repo, no_verify, "pre-applypatch", &[])?;
-    if let Some(before) = before
-        && fs::read(&index).ok().as_ref() != Some(&before)
-    {
-        let lock = index.with_extension("lock");
-        fs::write(&lock, before)?;
-        fs::rename(&lock, &index)?;
+    refuse_locked(repo)?;
+    match index.map(|index| index.put_back()) {
+        Some(Err(IndexError::LockFailed(_))) => Err(index_is_locked(repo)),
+        Some(put_back) => Ok(put_back?),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// `post-applypatch` cannot change the outcome.

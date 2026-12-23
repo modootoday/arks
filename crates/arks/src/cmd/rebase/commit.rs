@@ -226,7 +226,11 @@ fn before_commit(
     if let Some(left) = patch_hooks::message(dir) {
         *message = left;
     }
-    patch_hooks::before_commit(repo, false)
+    // `rebase` ends with 1 where `am` ends with 128.
+    patch_hooks::before_commit(repo, false).map_err(|e| match e {
+        CliError::Exit(128, why) => CliError::Exit(1, why),
+        e => e,
+    })
 }
 
 fn after_commit(repo: &Repository, o: &Opts) {

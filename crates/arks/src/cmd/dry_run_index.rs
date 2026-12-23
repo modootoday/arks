@@ -22,14 +22,18 @@ pub(super) struct DryRunIndex {
 
 /// Git takes `index.lock` for every dry run, and stops when it is there.
 pub(super) fn refuse_locked(repo: &Repository) -> CliResult<()> {
-    let lock = arks_index::index_lock_path(&repo.index_path());
-    if !lock.exists() {
-        return Ok(());
+    if arks_index::index_lock_path(&repo.index_path()).exists() {
+        return Err(index_is_locked(repo));
     }
-    Err(CliError::fatal(format!(
+    Ok(())
+}
+
+pub(super) fn index_is_locked(repo: &Repository) -> CliError {
+    let lock = arks_index::index_lock_path(&repo.index_path());
+    CliError::fatal(format!(
         "Unable to create '{}': File exists.",
         lock.display()
-    )))
+    ))
 }
 
 impl DryRunIndex {
