@@ -895,7 +895,8 @@ pub(crate) fn collect_untracked_with(
 }
 
 /// The untracked repository that `rel` is or is in, with a `/` at its end. A directory with
-/// tracked files counts as part of this work tree.
+/// tracked files counts as part of this work tree. A link is a path of its own, whatever it
+/// leads to.
 pub(crate) fn untracked_repository_at(
     work: &Path,
     rel: &str,
@@ -904,6 +905,7 @@ pub(crate) fn untracked_repository_at(
     let ends = rel.match_indices('/').map(|(at, _)| at);
     ends.chain((!rel.is_empty()).then_some(rel.len()))
         .map(|end| &rel[..end])
+        .take_while(|dir| !work.join(dir).is_symlink())
         .find(|dir| {
             !index_has_tracked_under_dir(entries, dir)
                 && crate::cmd::clean::holds_repository(&work.join(dir))
