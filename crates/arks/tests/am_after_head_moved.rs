@@ -176,21 +176,51 @@ $P log --format=%s -1; $P log --format=%s -1 other; $P log --format=%s -1 same; 
     }
 }
 
-/// Git leaves the branch without a commit when `ORIG_HEAD` is missing or cannot be
-/// read. arks goes to the start that `am` noted, so that the branch stays.
+/// Without an `ORIG_HEAD` that can be read, git takes the branch and all its files away,
+/// or `HEAD` itself when it is detached. An edit that is not staged refuses that.
 #[test]
-fn abort_without_an_orig_head_goes_to_the_start() {
-    for orig in ["rm -f .git/ORIG_HEAD", "echo junk > .git/ORIG_HEAD"] {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let script = format!(
-            "{SETUP}\n$P am -q .git/all && exit 9
-{orig}; echo mine >> e; $P am --abort || exit 8
-$P log --format=%s -2; tail -n 1 e; ls .git/rebase-apply"
-        )
-        .replace("git ", "$P ");
-        let (_, out, err) = sh(dir, ARKS, &script);
-        assert!(out.ends_with("three\nr1\nmine\n"), "{orig}: {out}{err}");
+fn abort_without_an_orig_head_as_git() {
+    if !stock_git() {
+        return;
+    }
+    const AFTER: &str =
+        "git symbolic-ref HEAD; git for-each-ref --format='%(refname) %(objectname)'
+git ls-files -s; git status --porcelain; ls; cat a e; cat .git/rebase-apply/next
+ls .git .git/logs .git/logs/refs/heads; git log --format=%s other; grep ' 0000000' .git/logs/HEAD | cut -d' ' -f1,2,7-";
+    for start in ["main", "--detach"] {
+        for orig in [
+            "rm .git/ORIG_HEAD",
+            "echo junk > .git/ORIG_HEAD",
+            ": > .git/ORIG_HEAD",
+            "echo 'ref: refs/heads/none' > .git/ORIG_HEAD",
+            "echo 'ref: refs/heads/other' > .git/ORIG_HEAD",
+            "git pack-refs --all; rm .git/ORIG_HEAD",
+        ] {
+            for work in [
+                ":",
+                "echo mine > e",
+                "echo mine > e; git add e",
+                "echo mine > a",
+                "echo u > u; echo n > n; git add n",
+                "rm e",
+            ] {
+                let run = |program: &str| {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let dir = tmp.path();
+                    let script = format!(
+                        "{SETUP}\ngit checkout -q {start}; $P am -q .git/all && exit 9\n{orig}; {work}"
+                    );
+                    let (code, _, err) = sh(dir, program, &script);
+                    assert_eq!(code, Some(0), "{err}");
+                    let (code, _, err) = sh(dir, program, "$P am --abort");
+                    let after = sh(dir, "git", AFTER).1;
+                    // By hand, as the user has to.
+                    let again = "[ -e .git/HEAD ] && exit\necho ref: refs/heads/main > .git/HEAD; $P status -s; $P checkout -q -f && cat a";
+                    (code, err, after, sh(dir, program, again).1)
+                };
+                assert_eq!(run("git"), run(ARKS), "{start}; {orig}; {work}");
+            }
+        }
     }
 }
 
