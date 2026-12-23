@@ -97,6 +97,7 @@ pub mod raw_diff;
 pub mod rebase;
 pub mod reflog_expire;
 mod reflog_reach;
+pub mod reflog_walk;
 pub mod refs_cmd;
 pub mod remerge;
 pub mod remote;

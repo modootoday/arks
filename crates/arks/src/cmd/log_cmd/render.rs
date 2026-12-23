@@ -1,11 +1,12 @@
 //! Decorations, commit header formatting, and record/graph rendering for `log` and `show`.
 
 use super::options::LogOpts;
+use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::combined;
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
 use crate::cmd::diffcore::options::DiffOptions;
 use crate::cmd::diffcore::{self, Content, Pair};
-use crate::cmd::log_format::{DateMode, FmtCtx, Pretty, expand_ctx, take_pretty};
+use crate::cmd::log_format::{FmtCtx, Pretty, expand_ctx, take_pretty};
 use crate::cmd::log_graph::Graph;
 use crate::cmd::mailmap::Mailmap;
 use crate::cmd::revwalk::Walked;
@@ -132,7 +133,6 @@ fn indented_message(msg: &str) -> String {
 pub(super) struct HeaderFmt<'a> {
     pub(super) repo: &'a Repository,
     pub(super) pretty: Pretty,
-    pub(super) date: DateMode,
     pub(super) decorate: bool,
     pub(super) abbrev: Option<usize>,
     pub(super) parents: bool,
@@ -158,6 +158,16 @@ impl HeaderFmt<'_> {
             None => (sig.name.clone(), sig.email.clone()),
         };
         format!("{label}{n} <{e}>\n")
+    }
+
+    /// `-g`: the lines about the entry, below the `commit` line.
+    fn reflog_lines(&self) -> String {
+        self.ctx.reflog.as_ref().map_or_else(String::new, |line| {
+            format!(
+                "Reflog: {} ({} <{}>)\nReflog message: {}\n",
+                line.selector, line.who.name, line.who.email, line.message
+            )
+        })
     }
 
     /// `commit` line (or oneline prefix) pieces: marks, id, parents /
@@ -200,8 +210,25 @@ impl HeaderFmt<'_> {
         s
     }
 
-    /// `commit <id>` line, then `log size <n>` (bytes of the rest of the
-    /// record) when `--log-size` is on, then the rest.
+    /// The `commit <id>` line and what belongs to it: the reflog entry and the signature.
+    fn first_lines(&self, oid: &Oid, c: &Commit, mark: &str, from: Option<&Oid>) -> String {
+        let id_line = self.id_line(oid, c, mark, from, false);
+        let mut s = if crate::cmd::ergonomics::should_use_color(None) {
+            format!("\x1b[33mcommit {id_line}\x1b[0m\n")
+        } else {
+            format!("commit {id_line}\n")
+        };
+        s.push_str(&self.reflog_lines());
+        if self.show_signature
+            && let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c)
+        {
+            s.push_str(&sig);
+        }
+        s
+    }
+
+    /// The first lines, then `log size <n>` (bytes of the rest of the record) when
+    /// `--log-size` is on, then the rest.
     fn with_commit_line(
         &self,
         oid: &Oid,
@@ -210,17 +237,7 @@ impl HeaderFmt<'_> {
         from: Option<&Oid>,
         rest: String,
     ) -> String {
-        let id_line = self.id_line(oid, c, mark, from, false);
-        let mut s = if crate::cmd::ergonomics::should_use_color(None) {
-            format!("\x1b[33mcommit {id_line}\x1b[0m\n")
-        } else {
-            format!("commit {id_line}\n")
-        };
-        if self.show_signature
-            && let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c)
-        {
-            s.push_str(&sig);
-        }
+        let mut s = self.first_lines(oid, c, mark, from);
         if self.log_size {
             s.push_str(&format!("log size {}\n", rest.len()));
         }
@@ -232,16 +249,16 @@ impl HeaderFmt<'_> {
         let commit_line = || {
             let mut s = String::new();
             if c.parents.len() > 1 && !matches!(self.pretty, Pretty::Raw) {
-                let ps: Vec<String> = c
-                    .parents
-                    .iter()
-                    .map(|p| {
-                        let min = self
-                            .abbrev
-                            .unwrap_or_else(|| crate::cmd::shared::default_abbrev_len(self.repo));
-                        abbrev_hex(self.repo, p, min)
-                    })
-                    .collect();
+                let ps: Vec<String> =
+                    c.parents
+                        .iter()
+                        .map(|p| {
+                            let min = self.abbrev.or(self.ctx.abbrev).unwrap_or_else(|| {
+                                crate::cmd::shared::default_abbrev_len(self.repo)
+                            });
+                            abbrev_hex(self.repo, p, min)
+                        })
+                        .collect();
                 s.push_str(&format!("Merge: {}\n", ps.join(" ")));
             }
             s
@@ -250,7 +267,7 @@ impl HeaderFmt<'_> {
             Pretty::Default => {
                 let mut s = commit_line();
                 s.push_str(&self.person("Author: ", &c.author));
-                s.push_str(&format!("Date:   {}\n", self.date.format(&c.author)));
+                s.push_str(&format!("Date:   {}\n", self.ctx.date.format(&c.author)));
                 s.push('\n');
                 s.push_str(&indented_message(&c.message));
                 self.with_commit_line(oid, c, mark, from, s)
@@ -275,25 +292,21 @@ impl HeaderFmt<'_> {
             Pretty::Fuller => {
                 let mut s = commit_line();
                 s.push_str(&self.person("Author:     ", &c.author));
-                s.push_str(&format!("AuthorDate: {}\n", self.date.format(&c.author)));
+                s.push_str(&format!(
+                    "AuthorDate: {}\n",
+                    self.ctx.date.format(&c.author)
+                ));
                 s.push_str(&self.person("Commit:     ", &c.committer));
-                s.push_str(&format!("CommitDate: {}\n", self.date.format(&c.committer)));
+                s.push_str(&format!(
+                    "CommitDate: {}\n",
+                    self.ctx.date.format(&c.committer)
+                ));
                 s.push('\n');
                 s.push_str(&indented_message(&c.message));
                 self.with_commit_line(oid, c, mark, from, s)
             }
             Pretty::Raw => {
-                let id_line = self.id_line(oid, c, mark, from, false);
-                let mut s = if crate::cmd::ergonomics::should_use_color(None) {
-                    format!("\x1b[33mcommit {id_line}\x1b[0m\n")
-                } else {
-                    format!("commit {id_line}\n")
-                };
-                if self.show_signature
-                    && let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c)
-                {
-                    s.push_str(&sig);
-                }
+                let mut s = self.first_lines(oid, c, mark, from);
                 s.push_str(&format!("tree {}\n", c.tree.to_hex()));
                 for p in &c.parents {
                     s.push_str(&format!("parent {}\n", p.to_hex()));
@@ -311,11 +324,11 @@ impl HeaderFmt<'_> {
                 s
             }
             Pretty::Oneline => {
-                let mut s = format!(
-                    "{} {}\n",
-                    self.id_line(oid, c, mark, from, true),
-                    crate::cmd::log_format::subject_line(&c.message)
-                );
+                let text = match &self.ctx.reflog {
+                    Some(line) => format!("{}: {}", line.selector, line.message),
+                    None => crate::cmd::log_format::subject_line(&c.message),
+                };
+                let mut s = format!("{} {text}\n", self.id_line(oid, c, mark, from, true));
                 if self.show_signature
                     && let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c)
                 {
@@ -364,13 +377,13 @@ pub(crate) fn format_commit_header(
     oid: &Oid,
     c: &Commit,
     spec: &str,
+    date: &DateStyle,
 ) -> CliResult<String> {
     let mut v = vec![format!("--pretty={spec}")];
     let pretty = take_pretty(&mut v)?;
     let h = HeaderFmt {
         repo,
         pretty,
-        date: DateMode::Default,
         decorate: false,
         abbrev: None,
         parents: false,
@@ -379,7 +392,10 @@ pub(crate) fn format_commit_header(
         mailmap: None,
         log_size: false,
         show_signature: false,
-        ctx: FmtCtx::default(),
+        ctx: FmtCtx {
+            date: date.clone(),
+            ..FmtCtx::default()
+        },
     };
     Ok(h.header(oid, c, "", None))
 }

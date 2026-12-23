@@ -185,7 +185,13 @@ fn commit_header(
         } else {
             p.clone()
         };
-        let text = crate::cmd::log_cmd::format_commit_header(repo, commit, &c, &spec)?;
+        let text = crate::cmd::log_cmd::format_commit_header(
+            repo,
+            commit,
+            &c,
+            &spec,
+            &Default::default(),
+        )?;
         out.write_all(text.as_bytes())?;
         // A blank line separates the message from the diff, except after
         // the one-line format.
