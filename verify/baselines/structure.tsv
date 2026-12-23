@@ -142,7 +142,7 @@ duplicate	crates/arks/src/cmd/merge_helpers.rs	20
 duplicate	crates/arks/src/cmd/merge_many.rs	50
 duplicate	crates/arks/src/cmd/merge_tree.rs	20
 duplicate	crates/arks/src/cmd/midx.rs	40
-duplicate	crates/arks/src/cmd/notes.rs	50
+duplicate	crates/arks/src/cmd/notes.rs	20
 duplicate	crates/arks/src/cmd/onboarding.rs	30
 duplicate	crates/arks/src/cmd/pack_objects/mod.rs	50
 duplicate	crates/arks/src/cmd/pack_objects/repack.rs	50
