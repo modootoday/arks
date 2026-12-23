@@ -12,7 +12,7 @@ use std::path::Path;
 /// `--abort` and `--skip` give up edits to tracked files, but no untracked file
 /// at a path that `target` has. A file that stands for a tracked directory is
 /// such an edit; it is removed, as is an ignored one.
-pub(super) fn refuse_untracked(
+pub(super) fn refuse_or_make_room(
     repo: &Repository,
     work: &Path,
     target: &Oid,
