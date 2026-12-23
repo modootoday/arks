@@ -77,6 +77,7 @@ pub mod merge_subtree;
 pub mod merge_tree;
 mod merge_unfinished;
 pub mod midx;
+pub(crate) mod mv_target;
 pub mod notes;
 pub mod opt_parse;
 pub(crate) mod other_format;
