@@ -3,7 +3,7 @@
 //! Notes live in a commit history under the notes ref (`refs/notes/commits`
 //! unless `--ref`, `GIT_NOTES_REF` or `core.notesRef` name another): each
 //! change writes a tree mapping object ids to note blobs (fan-out trees are
-//! read, flat trees are written) and a commit `Notes added by 'git notes
+//! read, flat trees are written, other entries stay) and a commit `Notes added by 'git notes
 //! <subcommand>'` on top of the previous one, as git does.
 //! Cite: <https://git-scm.com/docs/git-notes> (behaviour, not code).
 
@@ -12,11 +12,14 @@ use crate::cmd::porcelain_opts as t;
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
-use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeEntry, TreeMode};
+use arks_object::{Commit, ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::collections::BTreeMap;
+
+mod tree;
+use tree::{load, read_tree, write_tree};
 
 const USAGE: &str = "usage: git notes [--ref <notes-ref>] [list [<object>]]
    or: git notes [--ref <notes-ref>] add [-f] [--allow-empty] [--[no-]separator|--separator=<paragraph-break>] [--[no-]stripspace] [-m <msg> | -F <file> | (-c | -C) <object>] [<object>]
@@ -110,7 +113,7 @@ pub(crate) fn note_map(
     repo: &Repository,
     notes_ref: &str,
 ) -> CliResult<std::collections::HashMap<String, Oid>> {
-    Ok(load(repo, notes_ref)?.1.into_iter().collect())
+    Ok(load(repo, notes_ref)?.notes.into_iter().collect())
 }
 
 fn resolve_object(repo: &Repository, rev: Option<&String>) -> CliResult<Oid> {
@@ -119,86 +122,9 @@ fn resolve_object(repo: &Repository, rev: Option<&String>) -> CliResult<Oid> {
         .map_err(|_| CliError::fatal(format!("failed to resolve '{rev}' as a valid ref.")))
 }
 
-/// object hex -> note blob, read from the notes commit's tree (any fan-out).
-fn load(repo: &Repository, notes_ref: &str) -> CliResult<(Option<Oid>, BTreeMap<String, Oid>)> {
-    let Ok(tip) = repo.refs().resolve(notes_ref) else {
-        return Ok((None, BTreeMap::new()));
-    };
-    let obj = repo.get_object(&tip)?;
-    let tree = match obj.kind {
-        ObjectKind::Commit => Commit::decode(&obj.payload)?.tree,
-        ObjectKind::Tree => tip,
-        _ => {
-            return Err(CliError::fatal(format!(
-                "{notes_ref} does not point to a notes commit"
-            )));
-        }
-    };
-    let mut map = BTreeMap::new();
-    let mut stack = vec![(String::new(), tree)];
-    while let Some((prefix, t)) = stack.pop() {
-        let o = repo.get_object(&t)?;
-        for e in Tree::decode(&o.payload, repo.oid_kind())?.entries {
-            let name = format!("{prefix}{}", e.name);
-            if e.mode.is_tree() {
-                stack.push((name, e.oid));
-            } else {
-                map.insert(name, e.oid);
-            }
-        }
-    }
-    let parent = (obj.kind == ObjectKind::Commit).then_some(tip);
-    Ok((parent, map))
-}
-
-/// Write `notes` as a flat tree and a notes commit with `message`.
-fn store(
-    repo: &mut Repository,
-    notes_ref: &str,
-    parent: Option<Oid>,
-    notes: &BTreeMap<String, Oid>,
-    message: &str,
-) -> CliResult<()> {
-    let entries: Vec<TreeEntry> = notes
-        .iter()
-        .map(|(k, v)| TreeEntry {
-            mode: TreeMode::File,
-            name: k.clone(),
-            oid: *v,
-        })
-        .collect();
-    let tree = Tree::new(entries)?;
-    let format = repo.object_format();
-    let tree_oid = repo
-        .store_mut()
-        .put(format, &RawObject::new(ObjectKind::Tree, tree.encode()?))?;
-    let commit = Commit {
-        tree: tree_oid,
-        parents: parent.into_iter().collect(),
-        author: commit_signature()?,
-        committer: committer_signature()?,
-        gpgsig: None,
-        message: format!("{message}\n"),
-    };
-    let coid = repo.store_mut().put(
-        format,
-        &RawObject::new(ObjectKind::Commit, commit.encode()?),
-    )?;
-    let old = repo.refs().resolve(notes_ref).ok();
-    repo.refs_mut().update(notes_ref, &coid, old.as_ref())?;
-    let _ = crate::reflog::append_reflog(
-        repo,
-        notes_ref,
-        old.as_ref(),
-        &coid,
-        &format!("notes: {message}"),
-    );
-    Ok(())
-}
-
 fn list(notes_ref: &str, args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
-    let (_, notes) = load(&repo, notes_ref)?;
+    let notes = load(&repo, notes_ref)?.notes;
     if let Some(rev) = args.first() {
         let oid = resolve_object(&repo, Some(rev))?;
         return match notes.get(&oid.to_hex()) {
@@ -221,7 +147,7 @@ fn list(notes_ref: &str, args: &[String]) -> CliResult<()> {
 fn show(notes_ref: &str, args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
     let oid = resolve_object(&repo, args.first())?;
-    let (_, notes) = load(&repo, notes_ref)?;
+    let notes = load(&repo, notes_ref)?.notes;
     let Some(n) = notes.get(&oid.to_hex()) else {
         return Err(CliError::Exit(
             1,
@@ -303,8 +229,9 @@ fn add_like(notes_ref: &str, sub: &str, p: &Parsed) -> CliResult<()> {
     }
     let oid = resolve_object(&repo, pos.first())?;
     let key = oid.to_hex();
-    let (parent, mut notes) = load(&repo, notes_ref)?;
-    let existing = notes
+    let mut tree = load(&repo, notes_ref)?;
+    let existing = tree
+        .notes
         .get(&key)
         .map(|n| {
             repo.get_object(n)
@@ -412,12 +339,10 @@ fn add_like(notes_ref: &str, sub: &str, p: &Parsed) -> CliResult<()> {
     if note.is_empty() && !allow_empty {
         if existing.is_some() {
             eprintln!("Removing note for object {key}");
-            notes.remove(&key);
-            return store(
+            tree.notes.remove(&key);
+            return tree.store(
                 &mut repo,
                 notes_ref,
-                parent,
-                &notes,
                 &format!("Notes removed by 'git notes {sub}'"),
             );
         }
@@ -430,12 +355,10 @@ fn add_like(notes_ref: &str, sub: &str, p: &Parsed) -> CliResult<()> {
     let blob = repo
         .store_mut()
         .put(format, &RawObject::new(ObjectKind::Blob, note.into_bytes()))?;
-    notes.insert(key, blob);
-    store(
+    tree.notes.insert(key, blob);
+    tree.store(
         &mut repo,
         notes_ref,
-        parent,
-        &notes,
         &format!("Notes added by 'git notes {sub}'"),
     )
 }
@@ -475,7 +398,7 @@ fn copy(notes_ref: &str, p: &Parsed) -> CliResult<()> {
     let mut repo = open_repo()?;
     refuse_notes_contention(&repo, notes_ref)?;
     let force = p.on("force");
-    let (parent, mut notes) = load(&repo, notes_ref)?;
+    let mut tree = load(&repo, notes_ref)?;
     let mut pairs: Vec<(String, String)> = Vec::new();
     if p.on("stdin") || p.value("for-rewrite").is_some() {
         let mut s = String::new();
@@ -509,7 +432,7 @@ fn copy(notes_ref: &str, p: &Parsed) -> CliResult<()> {
     for (from, to) in pairs {
         let f = resolve_object(&repo, Some(&from))?;
         let t = resolve_object(&repo, Some(&to))?;
-        let Some(note) = notes.get(&f.to_hex()).copied() else {
+        let Some(note) = tree.notes.get(&f.to_hex()).copied() else {
             return Err(CliError::Exit(
                 1,
                 format!(
@@ -518,7 +441,7 @@ fn copy(notes_ref: &str, p: &Parsed) -> CliResult<()> {
                 ),
             ));
         };
-        if notes.contains_key(&t.to_hex()) && !force {
+        if tree.notes.contains_key(&t.to_hex()) && !force {
             return Err(CliError::Exit(
                 1,
                 format!(
@@ -527,22 +450,16 @@ fn copy(notes_ref: &str, p: &Parsed) -> CliResult<()> {
                 ),
             ));
         }
-        if notes.contains_key(&t.to_hex()) {
+        if tree.notes.contains_key(&t.to_hex()) {
             eprintln!("Overwriting existing notes for object {}", t.to_hex());
         }
-        notes.insert(t.to_hex(), note);
+        tree.notes.insert(t.to_hex(), note);
         changed = true;
     }
     if !changed {
         return Ok(());
     }
-    store(
-        &mut repo,
-        notes_ref,
-        parent,
-        &notes,
-        "Notes added by 'git notes copy'",
-    )
+    tree.store(&mut repo, notes_ref, "Notes added by 'git notes copy'")
 }
 
 fn remove(notes_ref: &str, p: &Parsed) -> CliResult<()> {
@@ -558,12 +475,12 @@ fn remove(notes_ref: &str, p: &Parsed) -> CliResult<()> {
     if targets.is_empty() && !p.on("stdin") {
         targets.push("HEAD".into());
     }
-    let (parent, mut notes) = load(&repo, notes_ref)?;
+    let mut tree = load(&repo, notes_ref)?;
     let mut removed = false;
     let mut missing = false;
     for rev in &targets {
         let oid = resolve_object(&repo, Some(rev))?;
-        if notes.remove(&oid.to_hex()).is_some() {
+        if tree.notes.remove(&oid.to_hex()).is_some() {
             eprintln!("Removing note for object {rev}");
             removed = true;
         } else if !ignore_missing {
@@ -572,13 +489,7 @@ fn remove(notes_ref: &str, p: &Parsed) -> CliResult<()> {
         }
     }
     if removed {
-        store(
-            &mut repo,
-            notes_ref,
-            parent,
-            &notes,
-            "Notes removed by 'git notes remove'",
-        )?;
+        tree.store(&mut repo, notes_ref, "Notes removed by 'git notes remove'")?;
     }
     if missing {
         return Err(CliError::silent(1));
@@ -590,8 +501,9 @@ fn prune(notes_ref: &str, p: &Parsed) -> CliResult<()> {
     let mut repo = open_repo()?;
     let dry = p.on("dry-run");
     let verbose = p.on("verbose") || dry;
-    let (parent, mut notes) = load(&repo, notes_ref)?;
-    let gone: Vec<String> = notes
+    let mut tree = load(&repo, notes_ref)?;
+    let gone: Vec<String> = tree
+        .notes
         .keys()
         .filter(|k| {
             Oid::from_hex(k)
@@ -605,18 +517,12 @@ fn prune(notes_ref: &str, p: &Parsed) -> CliResult<()> {
         if verbose {
             println!("{k}");
         }
-        notes.remove(k);
+        tree.notes.remove(k);
     }
     if gone.is_empty() || dry {
         return Ok(());
     }
-    store(
-        &mut repo,
-        notes_ref,
-        parent,
-        &notes,
-        "Notes removed by 'git notes prune'",
-    )
+    tree.store(&mut repo, notes_ref, "Notes removed by 'git notes prune'")
 }
 
 fn merge(notes_ref: &str, p: &Parsed) -> CliResult<()> {
@@ -715,30 +621,15 @@ fn merge_diverged(
     strategy: &str,
 ) -> CliResult<()> {
     let mut repo = open_repo()?;
-    let read = |repo: &Repository, c: Option<Oid>| -> CliResult<BTreeMap<String, Oid>> {
-        let Some(c) = c else {
-            return Ok(BTreeMap::new());
-        };
+    let read = |c: Oid| -> CliResult<_> {
         let tree = Commit::decode(&repo.get_object(&c)?.payload)?.tree;
-        let mut map = BTreeMap::new();
-        let mut stack = vec![(String::new(), tree)];
-        while let Some((prefix, t)) = stack.pop() {
-            let o = repo.get_object(&t)?;
-            for e in Tree::decode(&o.payload, repo.oid_kind())?.entries {
-                let name = format!("{prefix}{}", e.name);
-                if e.mode.is_tree() {
-                    stack.push((name, e.oid));
-                } else {
-                    map.insert(name, e.oid);
-                }
-            }
-        }
-        Ok(map)
+        read_tree(&repo, tree)
     };
     let base = arks_repo::merge_base_oid(&repo, &ours, &theirs)?;
-    let b = read(&repo, base)?;
-    let x = read(&repo, Some(ours))?;
-    let y = read(&repo, Some(theirs))?;
+    let b = base.map(read).transpose()?.unwrap_or_default().0;
+    // Entries that are no notes are taken from our side, as git does.
+    let (x, others) = read(ours)?;
+    let y = read(theirs)?.0;
     let mut keys: Vec<&String> = b.keys().chain(x.keys()).chain(y.keys()).collect();
     keys.sort();
     keys.dedup();
@@ -799,19 +690,8 @@ fn merge_diverged(
             out.insert(k.clone(), v);
         }
     }
-    let entries: Vec<TreeEntry> = out
-        .iter()
-        .map(|(k, v)| TreeEntry {
-            mode: TreeMode::File,
-            name: k.clone(),
-            oid: *v,
-        })
-        .collect();
+    let tree_oid = write_tree(&mut repo, &out, &others)?;
     let format = repo.object_format();
-    let tree_oid = repo.store_mut().put(
-        format,
-        &RawObject::new(ObjectKind::Tree, Tree::new(entries)?.encode()?),
-    )?;
     let commit = Commit {
         tree: tree_oid,
         parents: vec![ours, theirs],

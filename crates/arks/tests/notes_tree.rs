@@ -1,0 +1,139 @@
+//! `notes` keeps what other tools and other processes put under a notes ref.
+//!
+//! Skipped when `git` is not on PATH.
+
+use std::path::Path;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+const ARKS: &str = env!("CARGO_BIN_EXE_arks");
+
+fn command(program: &str, dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(program);
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        cmd.env_remove(name);
+    }
+    cmd.args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", dir.join("no-such-config"))
+        .env("XDG_CONFIG_HOME", dir.join("no-such-dir"))
+        .env("LC_ALL", "C")
+        .env("ARKS_PERSONALITY", "git")
+        .env("GIT_AUTHOR_NAME", "Notes Tester")
+        .env("GIT_AUTHOR_EMAIL", "notes@example.com")
+        .env("GIT_COMMITTER_NAME", "Notes Tester")
+        .env("GIT_COMMITTER_EMAIL", "notes@example.com")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+    cmd
+}
+
+fn run(program: &str, dir: &Path, args: &[&str]) -> Output {
+    command(program, dir, args).output().expect("spawn")
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = run("git", dir, args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{args:?}: {err}");
+    String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+}
+
+fn git_available() -> bool {
+    Command::new("git").arg("--version").output().is_ok()
+}
+
+fn repository(commits: usize) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "main", "."]);
+    for n in 1..=commits {
+        git(
+            dir.path(),
+            &["commit", "-q", "--allow-empty", "-m", &format!("c{n}")],
+        );
+    }
+    dir
+}
+
+/// A commit whose tree has `entries`: mode, content and path.
+fn tree_commit(dir: &Path, parent: Option<&str>, entries: &[(&str, &str, &str)]) -> String {
+    let index = dir.join(".git/notes-test-index");
+    let _ = std::fs::remove_file(&index);
+    let with_index = |args: &[&str]| {
+        let out = command("git", dir, args)
+            .env("GIT_INDEX_FILE", &index)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    };
+    for (mode, content, path) in entries {
+        std::fs::write(dir.join(".git/content"), content).unwrap();
+        let blob = git(dir, &["hash-object", "-w", "--no-filters", ".git/content"]);
+        let info = format!("{mode},{blob},{path}");
+        with_index(&["update-index", "--add", "--cacheinfo", &info]);
+    }
+    let tree = with_index(&["write-tree"]);
+    let mut args = vec!["commit-tree", &tree, "-m", "notes"];
+    if let Some(parent) = parent {
+        args.extend(["-p", parent]);
+    }
+    git(dir, &args)
+}
+
+#[test]
+fn entries_that_are_no_notes_stay_as_they_are() {
+    if !git_available() {
+        return;
+    }
+    let steps: &[&[&str]] = &[
+        &["notes", "list"],
+        &["notes", "add", "-m", "new", "HEAD"],
+        &["notes", "append", "-m", "more", "HEAD~2"],
+        &["notes", "copy", "HEAD~2", "HEAD~1"],
+        &["notes", "list"],
+        &["notes", "remove", "HEAD"],
+        &["notes", "prune", "-v"],
+        &["notes", "merge", "-s", "ours", "side"],
+        &["notes", "show", "HEAD~2"],
+    ];
+    let seen = ["git", ARKS].map(|program| {
+        let dir = repository(4);
+        let dir = dir.path();
+        let id = |rev: &str| git(dir, &["rev-parse", rev]);
+        let (old, upper) = (id("HEAD~2"), id("HEAD~3").to_uppercase());
+        let fan_out = format!("{}/{}", &old[..2], &old[2..]);
+        let inside = format!("{}/readme", &old[..2]);
+        let entries = [
+            ("100755", "old\n", fan_out.as_str()),
+            ("100644", "text\n", &inside),
+            ("100644", "upper\n", &upper),
+            ("100644", "text\n", "dir/readme"),
+            ("100755", "run\n", "run"),
+            ("120000", "run", "link"),
+        ];
+        let base = tree_commit(dir, None, &entries);
+        let mut other = entries[..5].to_vec();
+        other.push(("100644", "theirs\n", "theirs"));
+        let side = tree_commit(dir, Some(&base), &other);
+        git(dir, &["update-ref", "refs/notes/commits", &base]);
+        git(dir, &["update-ref", "refs/notes/side", &side]);
+        let mut seen = Vec::new();
+        for args in steps {
+            let out = run(program, dir, args);
+            seen.push((
+                *args,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                git(dir, &["ls-tree", "-r", "refs/notes/commits"]),
+            ));
+        }
+        seen
+    });
+    for (git, arks) in seen[0].iter().zip(&seen[1]) {
+        assert_eq!(git, arks);
+    }
+    assert!(seen[1].last().unwrap().3.contains("\tdir/readme"));
+}
