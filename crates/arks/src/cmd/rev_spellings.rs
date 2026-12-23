@@ -37,6 +37,17 @@ pub(crate) fn lookup_ref(repo: &Repository, name: &str) -> Option<(String, Oid)>
         .find_map(|full| repo.refs().resolve(&full).ok().map(|oid| (full, oid)))
 }
 
+/// `checkout`, `switch` and `restore --source` take a name that is a branch and a tag for
+/// the branch; `<name>~0` and all other forms follow gitrevisions.
+/// Cite: <https://git-scm.com/docs/git-checkout> (`<commit>`: "a name that, when prepended
+/// with "refs/heads/", is a valid ref").
+pub(crate) fn branch_or_rev(repo: &Repository, name: &str) -> CliResult<Oid> {
+    match repo.refs().resolve(&format!("refs/heads/{name}")) {
+        Ok(oid) => Ok(oid),
+        Err(_) => crate::cmd::shared::resolve_rev(repo, name),
+    }
+}
+
 /// A compiled `:/<text>` / `^{/<text>}` search text.
 struct Search {
     re: Bre,

@@ -1,6 +1,7 @@
 //! Branch / checkout / switch.
 
 use crate::cmd::opt_parse::{Mode, Parsed, parse, read_pathspec_file};
+use crate::cmd::rev_spellings::branch_or_rev;
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::unmerged_paths::{Unmerged, UnmergedPaths, check_options};
 use crate::error::{CliError, CliResult};
@@ -788,7 +789,7 @@ fn detach_to(rev: &str, force: bool) -> CliResult<()> {
     let mut repo = open_repo()?;
     let oid = crate::cmd::shared::peel_to_kind(
         &repo,
-        &resolve_rev(&repo, rev)?,
+        &branch_or_rev(&repo, rev)?,
         crate::cmd::shared::ObjKind::Commit,
         rev,
     )?;
@@ -854,7 +855,7 @@ pub(crate) fn restore_paths_mode(
             .collect())
     };
     let mut src_map = if let Some(rev) = source {
-        tree_files(&resolve_rev(&repo, rev)?)?
+        tree_files(&branch_or_rev(&repo, rev)?)?
     } else if staged {
         match repo.head_oid() {
             Ok(h) => tree_files(&h)?,
