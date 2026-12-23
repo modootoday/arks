@@ -18,6 +18,7 @@ fn with_env(cmd: &mut Command, dir: &Path) {
     cmd.current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("TERM", "xterm")
         .env("GIT_AUTHOR_NAME", "p")
         .env("GIT_AUTHOR_EMAIL", "p@example.invalid")
         .env("GIT_COMMITTER_NAME", "p")
@@ -388,6 +389,16 @@ fn observe(dir: &Path, out: &Output) -> String {
     s
 }
 
+/// Stock git's output without the sequence that clears the line before its last message:
+/// git 2.43.0 writes it into a pipe too, git 2.56.1 does not.
+fn without_clear_line(mut out: Output) -> Output {
+    let text = String::from_utf8(out.stderr).unwrap();
+    out.stderr = text
+        .replace("\r\x1b[KSuccessfully rebased", "Successfully rebased")
+        .into_bytes();
+    out
+}
+
 #[test]
 fn matches_stock_git_oracle() {
     if !Command::new("git")
@@ -433,6 +444,34 @@ fn matches_stock_git_oracle() {
         ok(d, &["checkout", "-q", "--detach"]);
     };
 
+    let files_on_side: Setup = |d| {
+        add_files(d);
+        ok(d, &["checkout", "-q", "-b", "side", "main~2"]);
+    };
+    // `topic` leaves main at its second commit.
+    let forked: Setup = |d| {
+        ok(d, &["checkout", "-q", "-b", "topic", "main~1"]);
+        commit_file(d, "t", "t1\n", "t1");
+    };
+    let forked_dirty: Setup = |d| {
+        ok(d, &["checkout", "-q", "-b", "topic", "main~1"]);
+        commit_file(d, "t", "t1\n", "t1");
+        fs::write(d.join("a"), "a\nx\n").unwrap();
+    };
+    // `lone` has no commit in common with main.
+    let lone: Setup = |d| {
+        ok(d, &["checkout", "-q", "--orphan", "lone"]);
+        ok(d, &["rm", "-q", "-r", "-f", "."]);
+        commit_file(d, "l", "1\n", "l1");
+        commit_file(d, "l", "1\n2\n", "l2");
+    };
+    let lone_from_main: Setup = |d| {
+        ok(d, &["checkout", "-q", "--orphan", "lone"]);
+        ok(d, &["rm", "-q", "-r", "-f", "."]);
+        commit_file(d, "l", "1\n", "l1");
+        ok(d, &["checkout", "-q", "main"]);
+    };
+
     let cases: &[(&str, Setup, &[&str])] = &[
         ("repro", none, &["--onto", "main~1", "main"]),
         ("repro-quiet", none, &["-q", "--onto", "main~1", "main"]),
@@ -473,6 +512,41 @@ fn matches_stock_git_oracle() {
             files_detached,
             &["--onto", "HEAD~2", "HEAD~1"],
         ),
+        (
+            "cut-middle-quiet",
+            files,
+            &["-q", "--onto", "main~2", "main~1"],
+        ),
+        (
+            "cut-middle-three-arg",
+            files_on_side,
+            &["--onto", "main~2", "main~1", "main"],
+        ),
+        ("fork-keep-base", forked, &["--keep-base", "main"]),
+        (
+            "fork-keep-base-quiet",
+            forked,
+            &["-q", "--keep-base", "main"],
+        ),
+        ("fork-onto-its-base", forked, &["--onto", "main~1", "main"]),
+        ("fork-onto-below", forked, &["--onto", "main~2", "main"]),
+        (
+            "fork-onto-below-quiet",
+            forked,
+            &["-q", "--onto", "main~2", "main"],
+        ),
+        ("fork-plain", forked, &["main"]),
+        ("root-onto", lone, &["--onto", "main", "--root"]),
+        ("root-onto-quiet", lone, &["-q", "--onto", "main", "--root"]),
+        (
+            "root-onto-branch",
+            lone_from_main,
+            &["--onto", "main", "--root", "lone"],
+        ),
+        ("nothing-quiet", topic, &["-q", "main"]),
+        ("nothing-dirty", dirty, &["--onto", "main", "main"]),
+        ("nothing-staged", staged, &["--onto", "main", "main"]),
+        ("nothing-dirty-fork", forked_dirty, &["--keep-base", "main"]),
     ];
 
     let tmp = tempfile::tempdir().unwrap();
@@ -491,7 +565,7 @@ fn matches_stock_git_oracle() {
         let theirs = tmp.path().join(format!("{name}-git"));
         base_repo(&theirs);
         setup(&theirs);
-        let theirs_seen = observe(&theirs, &stock_git(&theirs, &full));
+        let theirs_seen = observe(&theirs, &without_clear_line(stock_git(&theirs, &full)));
 
         if ours_seen != theirs_seen {
             failures.push(format!(
