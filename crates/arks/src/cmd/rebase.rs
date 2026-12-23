@@ -558,7 +558,10 @@ fn start(p: &Parsed) -> CliResult<()> {
                     crate::cmd::stash::autostash_pop()?;
                 }
             }
-            return Err(CliError::fatal("The pre-rebase hook refused to rebase."));
+            return Err(CliError::Exit(
+                1,
+                "error: The pre-rebase hook refused to rebase.".into(),
+            ));
         }
     }
     if up_to_date && o.force && !o.quiet {
