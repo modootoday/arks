@@ -2,7 +2,8 @@
 //! command itself.
 
 use super::apply::stash_apply;
-use super::{PushOpts, create_stash, entry, entry_index, stash_drop, store};
+use super::entry::Says;
+use super::{PushOpts, create_stash, entry, stash_drop, store};
 use crate::cmd::shared::abbrev_hex;
 use crate::error::CliResult;
 use crate::util::{open_repo, work_tree};
@@ -37,9 +38,9 @@ pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResul
 /// before the entry goes: one of the two names them at any time.
 pub(crate) fn autostash_take(keep: impl FnOnce(&Oid) -> CliResult<()>) -> CliResult<()> {
     let repo = open_repo()?;
-    let sel = entry_index(&repo, &[])?;
-    keep(&entry(&repo, &sel)?)?;
-    stash_drop(&repo, &sel, true)
+    let newest = entry(&repo, &[])?;
+    keep(&newest.commit)?;
+    stash_drop(&repo, &newest, true)
 }
 
 /// Make edits that were taken out the newest entry again.
@@ -49,9 +50,9 @@ pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> CliResult<()> {
 
 /// Re-apply the autostash entry; when it does not apply, keep it and say so.
 pub(crate) fn autostash_pop() -> CliResult<()> {
-    let popped = stash_apply(&[], true, false, false).and_then(|()| {
+    let popped = stash_apply(&[], Says::Nothing, false, false).and_then(|()| {
         let repo = open_repo()?;
-        Ok(stash_drop(&repo, &entry_index(&repo, &[])?, true)?)
+        Ok(stash_drop(&repo, &entry(&repo, &[])?, true)?)
     });
     match popped {
         Ok(()) => eprintln!("Applied autostash."),

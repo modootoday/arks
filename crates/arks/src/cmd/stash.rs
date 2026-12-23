@@ -21,7 +21,7 @@ mod staged;
 mod untracked;
 
 use self::apply::{Stop, apply_and_tell};
-use self::entry::{Sel, entry, entry_index};
+use self::entry::{Entry, Says, entry};
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
 use self::staged::ready_index;
 
@@ -30,7 +30,7 @@ pub(crate) use autostash::{
 };
 
 use crate::cmd::interactive_patch::cmd_stash_patch;
-use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature, resolve_rev};
+use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use crate::write_tree::write_tree_from_index;
@@ -129,9 +129,10 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                 },
                 Mode::default(),
             )?;
+            let says = Says::unless(p.on("quiet"));
             apply_and_tell(
                 &p.operands(),
-                p.on("quiet"),
+                says,
                 p.on("index"),
                 sub == "pop",
                 sub == "pop",
@@ -141,8 +142,9 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
         "drop" => {
             let p = parse("stash drop", rest, t::STASH__DROP, Mode::default())?;
             let repo = open_repo()?;
-            let sel = entry_index(&repo, &p.operands())?;
-            stash_drop(&repo, &sel, p.on("quiet"))
+            let named = entry(&repo, &p.operands())?;
+            named.refuse_unlisted()?;
+            stash_drop(&repo, &named, p.on("quiet"))
         }
         "clear" => {
             if let Some(a) = rest.iter().find(|a| *a != "--") {
@@ -166,20 +168,12 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
             let a = p.args();
             if a.len() != 1 {
                 return Err(CliError::Exit(
-                    1,
+                    128,
                     "\"git stash store\" requires one <commit> argument".into(),
                 ));
             }
             let repo = open_repo()?;
-            // Pin 2.39.5 stores any object name it can resolve (the
-            // stash-like check arrived in 2.43); an unknown name fails with 1.
-            let oid = if a[0].starts_with("stash@{") || a[0].starts_with("refs/stash@{") {
-                entry(&repo, &entry_index(&repo, &a)?)?
-            } else {
-                resolve_rev(&repo, &a[0]).map_err(|_| {
-                    CliError::Exit(1, format!("Cannot update refs/stash with {}", a[0]))
-                })?
-            };
+            let oid = entry::to_store(&repo, &a[0])?;
             let msg = p
                 .value("message")
                 .unwrap_or_else(|| "Created via \"git stash store\".".into());
@@ -739,7 +733,7 @@ fn clear_takes_nothing(arg: &str) -> CliError {
             format!("error: unknown option `{name}'\nusage: git stash clear"),
         ),
         None => CliError::Exit(
-            1,
+            128,
             "error: git stash clear with arguments is unimplemented".into(),
         ),
     }
@@ -756,18 +750,20 @@ fn stash_branch(args: &[String]) -> CliResult<()> {
     let name = args
         .first()
         .filter(|a| !a.starts_with('-'))
-        .ok_or_else(|| CliError::Exit(1, "No branch name specified".into()))?;
+        .ok_or_else(|| CliError::Exit(128, "No branch name specified".into()))?;
     let rest = &args[1..];
-    let base = {
+    let (listed, base) = {
         let repo = open_repo()?;
-        let w = entry(&repo, &entry_index(&repo, rest)?)?;
-        let c = crate::cmd::log_format::read_commit(&repo, &w)?;
-        *c.parents
+        let named = entry(&repo, rest)?;
+        let c = crate::cmd::log_format::read_commit(&repo, &named.commit)?;
+        let base = *c
+            .parents
             .first()
-            .ok_or_else(|| CliError::Msg("stash commit has no parent".into()))?
+            .ok_or_else(|| CliError::Msg("stash commit has no parent".into()))?;
+        (named.listed(), base)
     };
     crate::cmd::cmd_switch(&["-c".to_string(), name.clone(), base.to_hex()])?;
-    apply_and_tell(rest, false, true, true, false)
+    apply_and_tell(rest, Says::All, true, listed, false)
 }
 
 /// Tree of `entries` (path, blob, mode), written to the object store.
@@ -807,7 +803,7 @@ fn stash_show(args: &[String]) -> CliResult<()> {
         },
     )?;
     let mut repo = open_repo()?;
-    let w = entry(&repo, &entry_index(&repo, &p.operands())?)?;
+    let w = entry(&repo, &p.operands())?.commit;
     let c = crate::cmd::log_format::read_commit(&repo, &w)?;
     let base = *c
         .parents
@@ -858,7 +854,7 @@ fn apply_tracked(
     repo: &mut Repository,
     w: &Oid,
     wc: &Commit,
-    quiet: bool,
+    says: Says,
     with_index: bool,
 ) -> Result<bool, Stop> {
     let base = *wc
@@ -981,7 +977,14 @@ fn apply_tracked(
             index.entries.push(e);
         }
     }
-    let conflicted = write_merged(repo, &work, &merges, &eol_cfg, quiet, &mut index)?;
+    let conflicted = write_merged(
+        repo,
+        &work,
+        &merges,
+        &eol_cfg,
+        says != Says::All,
+        &mut index,
+    )?;
     if with_index && conflicted {
         // The index holds the unmerged versions; git leaves the staged changes out too.
         eprintln!("Index was not unstashed.");
@@ -990,6 +993,9 @@ fn apply_tracked(
     }
     sort_entries(&mut index.entries);
     write_index(repo, &index)?;
+    if says != Says::Nothing && changed.is_empty() {
+        println!("Already up to date.");
+    }
     Ok(conflicted)
 }
 
@@ -1040,9 +1046,8 @@ fn worktree_differs(
 
 /// Remove entry `n`: rewrite the `refs/stash` reflog without it and point
 /// `refs/stash` at the newest remaining entry (deleting it when none remain).
-fn stash_drop(repo: &Repository, sel: &Sel, quiet: bool) -> CliResult<()> {
-    let n = sel.n;
-    let w = entry(repo, sel)?;
+fn stash_drop(repo: &Repository, named: &Entry, quiet: bool) -> CliResult<()> {
+    let n = named.place(repo)?;
     let path = repo.common_dir().join("logs").join("refs").join("stash");
     let text = fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<&str> = text.lines().collect();
@@ -1074,7 +1079,7 @@ fn stash_drop(repo: &Repository, sel: &Sel, quiet: bool) -> CliResult<()> {
         }
     }
     if !quiet {
-        println!("Dropped {} ({})", sel.shown, w.to_hex());
+        println!("Dropped {} ({})", named.shown, named.commit.to_hex());
     }
     Ok(())
 }
