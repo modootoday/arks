@@ -372,7 +372,7 @@ fn a_deleted_file_is_not_written_over_something_else() {
     arks(r, &["add", "d"]);
     arks(r, &["commit", "-q", "-m", "two"]);
     let out = command("arks", r).args(["stash", "pop"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(128));
     assert_eq!(fs::read(r.join("d")).unwrap(), b"a file\n");
     assert_eq!(arks(r, &["status", "--porcelain"]), "");
     assert_eq!(arks(r, &["stash", "list"]).lines().count(), 1);
