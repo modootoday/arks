@@ -3,7 +3,7 @@ id: adr:root/20261222080057
 title: "1.x is equivalent to git, 2.x is 1.x with Kinetic on top"
 status: active
 created: 2026-12-22T08:00:57Z
-updated: 2026-12-22T08:00:57Z
+updated: 2026-12-23T12:04:04Z
 tags: [adr, governance, git-compat, symmetry, multi-branch, kinetic]
 rel:
   depends_on: [adr:root/20261222050535, adr:root/20261222061017, sot:root/product-intent, sot:root/git-compat-surface]
@@ -11,7 +11,7 @@ rel:
 
 # 1.x is equivalent to git, 2.x is 1.x with Kinetic on top
 
-Date: **2026-12-22 UTC**. Decided by the owner. This is the aim, not a statement about the present code: many differences from git are known and open.
+Date: **2026-12-22 UTC**. Decided by the owner, changed on **2026-12-23 UTC**. This is the aim, not a statement about the present code: many differences from git are known and open.
 
 ## Context
 
@@ -23,17 +23,18 @@ Date: **2026-12-22 UTC**. Decided by the owner. This is the aim, not a statement
 2. **2.x is 1.x with Kinetic on top.** What both lines share behaves the same and has the same text. Kinetic and the other additions of 2.x live in paths of their own ([[adr:root/20261222061017]], Decision 5) and do not change what a git command does.
 3. **A difference is open work.** It is written as "not yet as git", with git's behaviour, the version of git it was run with, and a way to repeat it. The words "on purpose" need a decision of the owner, listed below.
 4. **Which git.** The reference is stock git as run in the comparison, with its version named. Where two versions of git differ, the text says which one is followed.
-5. **Where git itself loses data by what looks like a fault,** nobody copies the loss and nobody decides alone: the case goes to the owner with a run. Until then arks keeps the data, and the text says "not yet as git".
-6. **Order.** Losses of data first, then missing commands and options, then results and exit status, then texts. A fix lands on both lines, as a pair.
+5. **A loss of data is no reason for a difference.** Where git loses data, arks does as git. Where git's result depends on a race between processes or on the memory at hand, arks follows git's rule, not the accident of one run: it keeps its locks, and no file or ref becomes unreadable. A case where git crashes or damages the repository itself goes to the owner with a run.
+6. **Order.** Losses of data that git does not have first, then missing commands and options, then results and exit status, then texts. A fix lands on both lines, as a pair.
 
 ## Differences the owner has decided
 
 | Case | git | arks |
 | --- | --- | --- |
-| `mv -k` with a directory that cannot be renamed because the target is not empty | exit 0; the directory is deleted with everything in it, also files that were never added (2.43.0, 2.47.3, 2.56.1). 2.34.1 ends with 0 as well and keeps the directory, but the index names a target that does not exist | ends with an error and keeps the directory |
 | 2.x called as `arks`: the additional title and forge part of `status`, and the refusal of commits with content that looks like a key | not there | stays; called as `git`, the output and result are git's |
 
 A new row needs a decision of the owner and a run.
+
+Until 2026-12-23 this record asked arks to keep data that git loses, and its table had a row for `mv -k`. The owner ended that exception. Code and tests that still follow it are open work like any other difference.
 
 ## Consequences
 
