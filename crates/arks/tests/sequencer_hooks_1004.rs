@@ -204,7 +204,7 @@ fn rebase_runs_checkout_commit_and_rewrite_hooks() {
     write_hook(&root, "pre-rebase", "exit 1");
     fs::write(root.join("base"), "local edit\n").unwrap();
     let (code, ran) = hooks_of(&root, &["rebase", "--autostash", "main", "topic"]);
-    assert_ne!(code, Some(0));
+    assert_eq!(code, Some(1));
     assert_eq!(ran, Vec::<String>::new());
     assert_eq!(out(&root, &["branch", "--show-current"]).trim(), "main");
     assert_eq!(out(&root, &["status", "--porcelain"]), " M base\n");

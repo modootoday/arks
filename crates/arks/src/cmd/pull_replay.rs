@@ -58,7 +58,10 @@ pub(crate) fn rebase_onto(upstream_rev: &str) -> CliResult<()> {
         )
         .is_err()
         {
-            return Err(CliError::fatal("The pre-rebase hook refused to rebase."));
+            return Err(CliError::Exit(
+                1,
+                "error: The pre-rebase hook refused to rebase.".into(),
+            ));
         }
     }
     let mut tips = vec![upstream];

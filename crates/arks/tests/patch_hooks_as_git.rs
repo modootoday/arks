@@ -108,13 +108,15 @@ fn compare(hooks: &[&str], cases: &[&str]) {
     if !stock_git() {
         return;
     }
+    let version = Command::new("git").arg("--version").output().unwrap();
+    let older = String::from_utf8_lossy(&version.stdout).contains(" 2.43.");
     let mut wrong = String::new();
     for hook in hooks {
         for case in cases {
-            let (mut git, mut arks) = (run("git", hook, case), run(ARKS, hook, case));
-            if hook.starts_with("pre-rebase") {
-                // Refused with 128 in git 2.43.0, with 1 in a later one.
-                (git.0, arks.0) = (git.0.map(|c| c.min(1)), arks.0.map(|c| c.min(1)));
+            let (mut git, arks) = (run("git", hook, case), run(ARKS, hook, case));
+            if hook.starts_with("pre-rebase") && older && (git.0, arks.0) == (Some(128), Some(1)) {
+                // Refused with 128 in git 2.43.0, with 1 in 2.56.1 and in arks.
+                git.0 = arks.0;
             }
             if git != arks {
                 wrong += &format!("== {hook}; {case}\ngit {git:?}\narks {arks:?}\n");
