@@ -127,6 +127,11 @@ fn encode_clone_config_value(v: &str) -> String {
 }
 
 pub fn cmd_clone(args: &[String]) -> CliResult<()> {
+    clone_new(args, false)
+}
+
+/// `clone`, or the clone of a submodule, for which `GIT_INDEX_FILE` does not count.
+pub(crate) fn clone_new(args: &[String], submodule: bool) -> CliResult<()> {
     let p = parse("clone", args, CLONE_OPTS, Mode::default())?;
     let operands = p.operands();
     if operands.is_empty() {
@@ -186,6 +191,10 @@ pub fn cmd_clone(args: &[String]) -> CliResult<()> {
                 dest.display()
             )));
         }
+    }
+    if !submodule {
+        let git_dir = p.value("separate-git-dir").map(PathBuf::from);
+        arks_repo::index_file_for_made(&cwd.join(git_dir.unwrap_or_else(|| dest.join(".git"))));
     }
     let local = arks_remote::LocalRemoteUrl::parse(&url).ok();
     match local {

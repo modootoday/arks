@@ -123,23 +123,12 @@ impl Repository {
 
     /// Path to the index file (callers use `arks-index`; this crate does not decode).
     ///
-    /// `GIT_INDEX_FILE` names an alternate index; `$GIT_DIR/index` is used when
-    /// it is unset or empty. A relative value is resolved against the work
-    /// tree root, where stock Git runs after its setup `chdir`.
-    /// Cite: <https://git-scm.com/docs/git#Documentation/git.txt-GITINDEXFILE>.
+    /// `GIT_INDEX_FILE` names another file for the repository that a command works on, see
+    /// [`crate::index_file_for_started_in`]; else it is `$GIT_DIR/index`.
     pub fn index_path(&self) -> PathBuf {
-        let index = match std::env::var_os("GIT_INDEX_FILE") {
-            Some(v) if !v.is_empty() => self.alternate_index_path(Path::new(&v)),
-            _ => self.git_dir.join("index"),
-        };
+        let index = crate::named_index::of(&self.git_dir, self.work_tree())
+            .unwrap_or_else(|| self.git_dir.join("index"));
         crate::index_stand_in::instead_of(&index).unwrap_or(index)
-    }
-
-    fn alternate_index_path(&self, named: &Path) -> PathBuf {
-        match self.work_tree() {
-            Some(root) if named.is_relative() => root.join(named),
-            _ => named.to_path_buf(),
-        }
     }
 
     pub fn store(&self) -> &FilesystemGitStore {
