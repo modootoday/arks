@@ -20,6 +20,7 @@ pub(crate) mod clean;
 pub mod clone;
 pub mod commit;
 mod commit_amend;
+mod commit_at_stop;
 mod commit_author;
 pub mod commit_graph;
 mod commit_paths;
