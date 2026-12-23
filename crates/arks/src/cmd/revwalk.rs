@@ -118,6 +118,15 @@ fn date(v: &str) -> CliResult<i64> {
         .ok_or_else(|| CliError::fatal(format!("unsupported date: {v}")))
 }
 
+/// A point in time written as in `<refname>@{<date>}`: the strict Git date
+/// forms first, then the human forms of [`approxidate`].
+/// Cite: <https://git-scm.com/docs/gitrevisions> (`<refname>@{<date>}`).
+pub(crate) fn reflog_selector_time(v: &str) -> Option<i64> {
+    crate::cmd::shared::parse_git_date(v)
+        .map(|(t, _)| t)
+        .or_else(|| approxidate(v, now()))
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
