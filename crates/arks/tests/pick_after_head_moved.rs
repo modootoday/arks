@@ -1,0 +1,320 @@
+//! `cherry-pick` and `revert` of several commits when `HEAD` moved after a stop.
+//!
+//! `--abort` goes back only from where the sequence left `HEAD`: another branch,
+//! or commits made by hand, stay. Git behaviour:
+//! <https://git-scm.com/docs/git-cherry-pick#_sequencer_subcommands>.
+#![cfg(unix)]
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const ARKS: &str = env!("CARGO_BIN_EXE_arks");
+
+/// The commits `first~2..first`, `middle~2..middle` and `last~2..last` conflict in
+/// `a` at their first, second and third commit, `twice` at all, `mixed` at its first
+/// and third one; `main` has a list to revert.
+const SETUP: &str = "set -e; git init -q -b main .
+s() { echo $1 > $1; git add $1; git commit -qm $1; }
+c() { echo 2 > a; git commit -qam conf-$1; }
+echo 1 > a; echo e > e; git add a e; git commit -qm base
+git checkout -q -b first; c f; s f2; s f3
+git checkout -q -b middle main; s m1; c m; s m3
+git checkout -q -b last main; s l1; s l2; c l
+git checkout -q -b twice main; for i in 2 7 8; do echo $i > a; git commit -qam t$i; done
+git checkout -q -b mixed main; c x; s x2; echo 7 > a; git commit -qam x3
+git checkout -q -b other main; s own; s work
+git checkout -q main; s r1; echo 5 > a; git commit -qam five; s r3; echo 3 > a; git commit -qam three
+git branch same; git tag start";
+
+/// The list, and at which of its commits it stops.
+const PICKS: &[(&str, &str)] = &[
+    ("cherry-pick", "first~3..first"),
+    ("cherry-pick", "middle~3..middle"),
+    ("cherry-pick", "last~3..last"),
+    ("cherry-pick", "middle~1"),
+    ("revert", "--no-edit main~1 main~2 main~3"),
+    ("revert", "--no-edit main~2 main~1 main~3"),
+    ("revert", "--no-edit main~1 main~3 main~2"),
+    ("revert", "--no-edit main~2"),
+    ("cherry-pick", "twice~3..twice"),
+    ("revert", "--no-edit twice twice~1 twice~2"),
+];
+
+/// What the user does before the next command. `edit` is made after it.
+const MOVES: &[&str] = &[
+    ":",
+    "echo 4 > a; git add a",
+    "echo 4 > a; git add a; $P checkout -q other",
+    "$P checkout -q -f other",
+    "echo 3 > a; git add a; $P checkout -q same",
+    "$P checkout -q -f same",
+    "$P checkout -q -f -b new",
+    "$P checkout -q -f --detach",
+    "echo 4 > a; git add a; $P commit -qm mine",
+    "echo 4 > a; git add a; $P commit -qm mine; echo 5 > a; $P commit -qam more",
+    "$P reset -q --hard",
+    "$P reset -q --hard HEAD~1",
+    "$P reset -q",
+    "$P checkout -q -f other; echo n > n; git add n",
+    "git update-ref HEAD HEAD~1",
+];
+
+const STATE: &str = "git symbolic-ref -q HEAD || echo detached; git log --format=%s -12
+for b in main same other; do echo $b; git log --format=%s -12 $b; done
+git ls-files -s; git status --porcelain --untracked-files=no; cat a e
+ls .git | grep -E '^(CHERRY_PICK|REVERT)_HEAD|^MERGE_|^sequencer'; cat .git/sequencer/todo
+git rev-parse HEAD | cmp -s - .git/sequencer/abort-safety || echo not at HEAD";
+
+/// Exit status, standard output and standard error.
+type Said = (Option<i32>, String, String);
+
+fn sh(dir: &Path, program: &str, script: &str) -> Said {
+    let out = Command::new("sh")
+        .args(["-c", script])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .env("P", program)
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "n")
+        .env("GIT_AUTHOR_EMAIL", "n@example.invalid")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_NAME", "n")
+        .env("GIT_COMMITTER_EMAIL", "n@example.invalid")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+        .env("GIT_EDITOR", "true")
+        .env("LC_ALL", "C")
+        .env("ARKS_PERSONALITY", "git")
+        .output()
+        .expect("run sh");
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (out.status.code(), text(&out.stdout), text(&out.stderr))
+}
+
+fn stock_git() -> bool {
+    let there = Command::new("git").arg("--version").output().is_ok();
+    if !there {
+        eprintln!("stock git not installed; skipped");
+    }
+    there
+}
+
+/// A stop, a move and an edit in `e`, then `command`: its status, whether it
+/// warned, and what is there.
+fn run(
+    program: &str,
+    (op, list): (&str, &str),
+    moved: &str,
+    end: &str,
+) -> (Option<i32>, bool, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (code, _, err) = sh(dir, program, SETUP);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, _, err) = sh(dir, program, &format!("$P {op} {list}"));
+    assert_eq!(code, Some(1), "{op} {list} stops: {err}");
+    let (code, _, err) = sh(dir, program, &format!("{moved}\necho mine >> e"));
+    assert_eq!(code, Some(0), "{moved}: {err}");
+    let (code, _, err) = sh(dir, program, &format!("$P {op} {end}"));
+    let warned = err.contains("You seem to have moved HEAD");
+    (code, warned, sh(dir, program, STATE).1)
+}
+
+fn compare(end: &str) {
+    if !stock_git() {
+        return;
+    }
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let jobs: Vec<_> = PICKS
+            .iter()
+            .map(|pick| {
+                scope.spawn(move || {
+                    let mut wrong = Vec::new();
+                    for moved in MOVES {
+                        let (git, arks) =
+                            (run("git", *pick, moved, end), run(ARKS, *pick, moved, end));
+                        if git != arks {
+                            wrong.push(format!(
+                                "{pick:?}; {moved}; {end}\ngit {git:#?}\narks {arks:#?}"
+                            ));
+                        }
+                    }
+                    wrong
+                })
+            })
+            .collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+    });
+    assert!(
+        wrong.is_empty(),
+        "{} differ:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn abort_as_git() {
+    compare("--abort");
+}
+
+#[test]
+fn quit_as_git() {
+    compare("--quit");
+}
+
+/// Without git: the tips of both branches and the edit after `--abort`.
+#[test]
+fn abort_keeps_the_branch_the_user_went_to() {
+    for (moved, tip) in [
+        ("$P checkout -q -f other", "work"),
+        ("echo 4 > a; git add a; $P commit -qm mine", "mine"),
+        ("$P reset -q --hard HEAD~1", "r3"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let script = format!(
+            "{}\n$P cherry-pick first~3..first && exit 9
+{moved}; echo mine >> e; $P cherry-pick --abort || exit 8
+$P log --format=%s -1; $P log --format=%s -1 other; $P log --format=%s -1 same; tail -n 1 e; ls .git/sequencer",
+            SETUP.replace("git ", "$P ")
+        );
+        let (_, out, err) = sh(dir, ARKS, &script);
+        let said: Vec<&str> = out.lines().rev().take(4).collect();
+        assert_eq!(said, ["mine", "three", "work", tip], "{moved}: {out}{err}");
+        assert!(err.contains("Not rewinding, check your HEAD!"), "{err}");
+    }
+}
+
+/// Lists that stop twice, with and without a commit between that applies.
+const TWICE: &[(&str, &str)] = &[
+    ("cherry-pick", "twice~3..twice"),
+    ("cherry-pick", "mixed~3..mixed"),
+    ("revert", "--no-edit twice twice~1 twice~2"),
+    ("revert", "--no-edit mixed main~1 mixed~2"),
+];
+
+/// From the first stop to the second one.
+const WAYS: &[&str] = &[
+    "echo 4 > a; git add a; $P OP --continue",
+    "$P OP --skip",
+    "echo 4 > a; git add a; $P commit -qm mine; $P OP --continue",
+    "$P checkout -q -f other; $P OP --continue",
+];
+
+/// A second stop, then `end`: its status, whether it warned, and what is there. The
+/// sequence has left `HEAD` where it stopped.
+fn after_a_second_stop(
+    program: &str,
+    (op, list): (&str, &str),
+    way: &str,
+    end: &str,
+) -> (String, Option<i32>, bool, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    sh(dir, "git", SETUP);
+    let (code, _, err) = sh(dir, program, &format!("$P {op} {list}"));
+    assert_eq!(code, Some(1), "{op} {list} stops: {err}");
+    let (code, _, err) = sh(dir, program, &way.replace("OP", op));
+    assert_eq!(code, Some(1), "{op} {list}; {way} stops: {err}");
+    let stop = sh(dir, "git", STATE).1;
+    assert!(!stop.contains("not at HEAD"), "{op} {list}; {way}: {stop}");
+    let (code, _, err) = sh(dir, program, &format!("echo mine >> e; $P {op} {end}"));
+    let warned = err.contains("You seem to have moved HEAD");
+    (stop, code, warned, sh(dir, "git", STATE).1)
+}
+
+#[test]
+fn abort_after_a_second_stop_goes_back_as_git() {
+    if !stock_git() {
+        return;
+    }
+    for list in TWICE {
+        for way in WAYS {
+            // On `other` the picks apply when the first of them is made again.
+            if list.0 == "cherry-pick" && way.contains("checkout") {
+                continue;
+            }
+            let git = after_a_second_stop("git", *list, way, "--abort");
+            let arks = after_a_second_stop(ARKS, *list, way, "--abort");
+            assert_eq!(
+                (git.1, git.2, git.3),
+                (arks.1, arks.2, arks.3),
+                "{list:?}; {way}"
+            );
+        }
+    }
+}
+
+/// `--continue` picks the stopped commit again after a commit by hand or a checkout:
+/// those ways are not compared.
+#[test]
+fn quit_after_a_second_stop_as_git() {
+    if !stock_git() {
+        return;
+    }
+    for list in TWICE {
+        for way in &WAYS[..2] {
+            let said = |program| after_a_second_stop(program, *list, way, "--quit");
+            assert_eq!(said("git"), said(ARKS), "{list:?}; {way}");
+        }
+    }
+}
+
+/// Without git: `--abort` after a second stop goes back to the start and says nothing.
+#[test]
+fn abort_after_a_second_stop_goes_back() {
+    for way in &WAYS[..3] {
+        for list in ["twice~3..twice", "mixed~3..mixed"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let script = format!(
+                "{}\n$P cherry-pick {list} && exit 9
+{} && exit 8; echo mine >> e; $P cherry-pick --abort || exit 7
+$P log --format=%s -1; cat a; tail -n 1 e; ls .git/sequencer",
+                SETUP.replace("git ", "$P "),
+                way.replace("OP", "cherry-pick").replace("git ", "$P ")
+            );
+            let (_, out, err) = sh(tmp.path(), ARKS, &script);
+            assert!(
+                out.ends_with("three\n3\nmine\n"),
+                "{list}; {way}: {out}{err}"
+            );
+            assert!(!err.contains("moved HEAD"), "{list}; {way}: {err}");
+        }
+    }
+}
+
+/// `switch` stays on the branch while a pick waits.
+#[test]
+fn switch_refuses() {
+    if !stock_git() {
+        return;
+    }
+    for pick in [
+        "cherry-pick first~3..first",
+        "cherry-pick middle~1",
+        "revert --no-edit main~2",
+    ] {
+        for to in [
+            "other",
+            "-c new",
+            "-f other",
+            "--detach HEAD",
+            "--orphan new",
+        ] {
+            let said = |program: &str| {
+                let tmp = tempfile::tempdir().unwrap();
+                sh(tmp.path(), program, SETUP);
+                sh(
+                    tmp.path(),
+                    program,
+                    &format!("$P {pick}; echo 4 > a; git add a"),
+                );
+                let (code, _, err) = sh(tmp.path(), program, &format!("$P switch {to}"));
+                (code, err, sh(tmp.path(), program, STATE).1)
+            };
+            assert_eq!(said("git"), said(ARKS), "{pick}; switch {to}");
+        }
+    }
+}
