@@ -14,6 +14,7 @@ mod extension;
 mod header;
 mod index;
 mod lock;
+mod saved;
 mod sparse;
 mod young;
 
@@ -29,6 +30,7 @@ pub use lock::{
     IndexLockGuard, hold_index_lock, index_lock_creations, index_lock_path, update_index_locked,
     write_index_locked,
 };
+pub use saved::SavedIndex;
 
 #[cfg(test)]
 mod tests;
