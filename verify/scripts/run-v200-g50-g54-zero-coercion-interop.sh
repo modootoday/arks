@@ -122,7 +122,8 @@ echo "[G50-G54 4/6] Running Clean-Room Unit & Integration Suites (G50-G54, G41-G
     --test g48_autonomous_swarm_e2e \
     --test cli_ux_governance \
     --test onboarding_cli \
-    --test serve_web_ui_cli
+    --test serve_web_ui_cli \
+    --test serve_keepalive_soak
 } 2>&1 | tee "$EVIDENCE_DIR/g50-g54-cargo-tests.log"
 
 ARKS_BIN="${CARGO_TARGET_DIR:-target}/debug/arks"
