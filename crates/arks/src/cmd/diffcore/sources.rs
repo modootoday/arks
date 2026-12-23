@@ -108,6 +108,10 @@ pub fn worktree_side_if_changed_at_with_ctx(
         fs::symlink_metadata(ctx.work.join(&e.path))
     };
     let Ok(meta) = meta else {
+        // Outside a sparse checkout no file is there: that is no deletion.
+        if e.is_skip_worktree() {
+            return Ok(None);
+        }
         return Ok(Some(None));
     };
     if e.mode == MODE_GITLINK {

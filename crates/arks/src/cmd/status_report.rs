@@ -117,7 +117,8 @@ fn check_worktree_entry(
         fs::symlink_metadata(ctx.work.join(&e.path))
     };
     let Ok(meta) = meta else {
-        return Ok(Some((e.path.clone(), 'D')));
+        // Outside a sparse checkout no file is there: that is no deletion.
+        return Ok((!e.is_skip_worktree()).then(|| (e.path.clone(), 'D')));
     };
     let ft = meta.file_type();
     if e.mode == 0o160000 {

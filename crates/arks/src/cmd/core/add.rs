@@ -134,6 +134,21 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let _lock = crate::index_lock::hold(&repo)?;
     let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let mut index = read_index(&repo)?;
+    if !p.on("sparse") {
+        let refused = outside(&work, &index.entries, &positional)?;
+        if !refused.is_empty() {
+            // The other paths are added all the same.
+            let rest: Vec<String> = args
+                .iter()
+                .filter(|a| !refused.contains(a))
+                .cloned()
+                .collect();
+            if refused.len() < positional.len() && rest.len() < args.len() {
+                cmd_add(&rest)?;
+            }
+            return Err(refuse_outside(&refused));
+        }
+    }
     let mut tracked_idxs: Vec<usize> = Vec::new();
     let mut new_paths: Vec<String> = Vec::new();
     let mut select_all_tracked = false;
@@ -306,13 +321,9 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     ignore.check()?;
     crate::cmd::other_names::refuse(&work, &new_paths)?;
     if select_all_tracked {
-        tracked_idxs.clear();
-        tracked_idxs.reserve(index.entries.len());
-        for (idx, e) in index.entries.iter().enumerate() {
-            if e.stage() == 0 {
-                tracked_idxs.push(idx);
-            }
-        }
+        let all = index.entries.iter().enumerate();
+        let stage0 = all.filter(|(_, e)| e.stage() == 0);
+        tracked_idxs = stage0.map(|(idx, _)| idx).collect();
     } else {
         tracked_idxs.sort_unstable();
         tracked_idxs.dedup();
@@ -324,14 +335,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     }
 
     if !ignored_named.is_empty() {
-        let mut msg =
-            String::from("The following paths are ignored by one of your .gitignore files:\n");
-        for r in &ignored_named {
-            msg.push_str(r);
-            msg.push('\n');
-        }
-        msg.push_str("hint: Use -f if you really want to add them.");
-        return Err(CliError::Exit(1, msg));
+        return Err(ignored(&ignored_named));
     }
 
     let mut repositories = {
@@ -368,7 +372,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                     fs::symlink_metadata(work.join(&existing.path))
                 };
                 let Ok(meta) = meta_res else {
-                    if !no_removal {
+                    // Outside a sparse checkout no file is there: that is no deletion.
+                    if !no_removal && !existing.is_skip_worktree() {
                         local_removals.push(existing.path.clone());
                     }
                     continue;
@@ -609,6 +614,58 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         write_index(&repo, &index)?;
     }
     super::add_repository::refuse(without_commit.as_deref(), false)
+}
+
+/// The named paths with only entries outside of the sparse checkout.
+fn outside<'a>(
+    work: &Path,
+    entries: &[IndexEntry],
+    named: &[&'a String],
+) -> CliResult<Vec<&'a String>> {
+    let mut refused = Vec::new();
+    if !entries.iter().any(IndexEntry::is_skip_worktree) {
+        return Ok(refused);
+    }
+    for spec in named {
+        let rel = pathspec_rel(work, spec)?;
+        let below = format!("{rel}/");
+        let mut of = entries
+            .iter()
+            .filter(|e| e.path == rel || e.path.starts_with(&below))
+            .peekable();
+        if !rel.is_empty() && of.peek().is_some() && of.all(IndexEntry::is_skip_worktree) {
+            refused.push(*spec);
+        }
+    }
+    Ok(refused)
+}
+
+/// The words of git-add(1) for paths that need `--sparse`.
+fn refuse_outside(refused: &[&String]) -> CliError {
+    let refused: String = refused.iter().map(|spec| format!("{spec}\n")).collect();
+    CliError::Exit(
+        1,
+        format!(
+            "The following paths and/or pathspecs matched paths that exist\n\
+             outside of your sparse-checkout definition, so will not be\n\
+             updated in the index:\n{refused}\
+             hint: If you intend to update such entries, try one of the following:\n\
+             hint: * Use the --sparse option.\n\
+             hint: * Disable or modify the sparsity rules.\n\
+             hint: Disable this message with \"git config advice.updateSparsePath false\""
+        ),
+    )
+}
+
+fn ignored(names: &[String]) -> CliError {
+    let names = names.join("\n");
+    CliError::Exit(
+        1,
+        format!(
+            "The following paths are ignored by one of your .gitignore files:\n{names}\n\
+             hint: Use -f if you really want to add them."
+        ),
+    )
 }
 
 /// On-disk extended flag of an intent-to-add entry (gitformat-index).
