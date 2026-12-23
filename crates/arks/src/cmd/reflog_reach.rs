@@ -50,12 +50,20 @@ pub(crate) fn ref_path(repo: &Repository, refname: &str) -> PathBuf {
 
 /// `path` as messages show it: `.git/...` for the repository of a work tree.
 pub(crate) fn shown(repo: &Repository, path: &Path) -> String {
-    let path = repo
-        .work_tree()
-        .and_then(|top| path.strip_prefix(top).ok())
-        .unwrap_or(path);
-    let path = path.display().to_string();
-    path.replace(std::path::MAIN_SEPARATOR, "/")
+    shown_below(repo.work_tree(), path)
+}
+
+/// `path` with slashes, and from `top` on if it is below it.
+pub(crate) fn shown_below(top: Option<&Path>, path: &Path) -> String {
+    // On Windows one of the two may be in the form `\\?\C:\...`.
+    let plain = |path: &Path| {
+        let text = path.display().to_string();
+        let text = text.replace(std::path::MAIN_SEPARATOR, "/");
+        text.strip_prefix("//?/").unwrap_or(&text).to_string()
+    };
+    let path = plain(path);
+    let below = top.and_then(|top| path.strip_prefix(&plain(top))?.strip_prefix('/'));
+    below.unwrap_or(&path).to_string()
 }
 
 /// Stops with status 128 when `HEAD` or `packed-refs` cannot be read, since then nothing is

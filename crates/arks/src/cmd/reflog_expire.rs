@@ -651,10 +651,7 @@ fn config_time(entry: &arks_config::ConfigEntry) -> CliResult<i64> {
     };
     let place = match &entry.origin {
         Some(file) => {
-            let here = std::env::current_dir().unwrap_or_default();
-            let file = file.strip_prefix(&here).unwrap_or(file);
-            let file = file.display().to_string();
-            let file = file.replace(std::path::MAIN_SEPARATOR, "/");
+            let file = reflog_reach::shown_below(std::env::current_dir().ok().as_deref(), file);
             format!("bad config variable '{key}' in file '{file}'")
         }
         None => format!("unable to parse '{key}' from command-line config"),
