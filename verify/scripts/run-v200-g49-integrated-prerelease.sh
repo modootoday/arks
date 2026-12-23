@@ -163,6 +163,7 @@ echo "[G49 6/6] Running v1.x Non-Regression Clean-Room Oracle & Server/Hub/Daemo
     --test daemon_cli \
     --test push_http_cli \
     --test serve_web_ui_cli \
+    --test serve_keepalive_soak \
     --test serve_lfs_cli \
     --test serve_ssh_smoke \
     --test serve_rulesets_e2e

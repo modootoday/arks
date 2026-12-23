@@ -81,7 +81,7 @@ cargo test -p arks-object write_loose_32_threads_identical_oid_no_race_or_tmp_le
 cargo test -p arks-server lfs_put_16_threads_identical_oid_no_race_or_tmp_leak -- --nocapture
 
 # W3: HTTP/1.1 Keep-Alive reuse + 256-request soak (strict fd_delta == 0 isolated)
-ARKS_STRICT_FD_DELTA_ZERO=1 cargo test -p arks --test serve_web_ui_cli serve_v160_keepalive_reuse_and_256_soak_fd_stable -- --test-threads=1 --nocapture
+ARKS_STRICT_FD_DELTA_ZERO=1 cargo test -p arks --test serve_keepalive_soak serve_v160_keepalive_reuse_and_256_soak_fd_stable -- --test-threads=1 --nocapture
 
 if [ -n "$RECEIPT_OUT" ]; then
   mkdir -p "$(dirname "$RECEIPT_OUT")"

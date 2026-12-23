@@ -460,6 +460,7 @@ echo "[G61-G70 9/12] Running G68 Enterprise Forge & Live Stack Suites..."
     --test g68_enterprise_id_ui_and_stack
   cargo test --locked -p arks \
     --test serve_web_ui_cli \
+    --test serve_keepalive_soak \
     --test serve_rulesets_e2e \
     --test serve_lfs_cli
 } 2>&1 | tee "$EVIDENCE_DIR/g68-enterprise-forge.log"
