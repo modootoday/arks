@@ -526,12 +526,11 @@ pub(crate) fn fmt_merge_msg(
         return Ok(out);
     }
     if message.is_none() {
-        // Group by source in order of first appearance; raw lines stand alone.
-        let mut groups: Vec<(bool, &str)> = Vec::new();
+        // Group by source in order of first appearance.
+        let mut groups: Vec<&str> = Vec::new();
         for e in &kept {
-            let key = (e.kind == Kind::Raw, e.src.as_str());
-            if !groups.contains(&key) {
-                groups.push(key);
+            if !groups.contains(&e.src.as_str()) {
+                groups.push(&e.src);
             }
         }
         let join = |one: &str, many: &str, names: &[&str]| -> String {
@@ -542,11 +541,7 @@ pub(crate) fn fmt_merge_msg(
             }
         };
         let mut parts = Vec::new();
-        for (raw, src) in &groups {
-            if *raw {
-                parts.push((*src).to_string());
-                continue;
-            }
+        for src in &groups {
             let names = |k: Kind| -> Vec<&str> {
                 kept.iter()
                     .filter(|e| e.kind == k && e.src == *src)
@@ -554,6 +549,10 @@ pub(crate) fn fmt_merge_msg(
                     .collect()
             };
             let mut sub = Vec::new();
+            // The source itself stands for its HEAD; alone it needs no name.
+            if !names(Kind::Raw).is_empty() {
+                sub.push("HEAD".to_string());
+            }
             for (k, one, many) in [
                 (Kind::Branch, "branch", "branches"),
                 (
@@ -568,6 +567,10 @@ pub(crate) fn fmt_merge_msg(
                 if !n.is_empty() {
                     sub.push(join(one, many, &n));
                 }
+            }
+            if sub == ["HEAD"] {
+                parts.push((*src).to_string());
+                continue;
             }
             let mut p = sub.join(", ");
             if *src != "." {
