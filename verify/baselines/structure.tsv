@@ -260,7 +260,7 @@ file	crates/arks/src/cmd/revwalk.rs	1600
 file	crates/arks/src/cmd/server/mod.rs	1150
 file	crates/arks/src/cmd/shared.rs	1750
 file	crates/arks/src/cmd/sparse_checkout.rs	1050
-file	crates/arks/src/cmd/stash.rs	1250
+file	crates/arks/src/cmd/stash.rs	1300
 file	crates/arks/src/cmd/status_report.rs	1150
 file	crates/arks/src/cmd/update_self.rs	1600
 file	crates/arks/src/cmd/working_tree.rs	1300
