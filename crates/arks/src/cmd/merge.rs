@@ -191,7 +191,7 @@ pub fn cmd_merge(args: &[String]) -> CliResult<()> {
         return Err(CliError::fatal("No remote for the current branch."));
     }
     drop(repo);
-    after_a_squash(|| merge_named(&positional, &o))
+    after_a_squash(o.squash, || merge_named(&positional, &o))
 }
 
 /// `--autostash`, else `merge.autostash`.
@@ -355,6 +355,18 @@ fn default_merge_message(
     Ok(msg)
 }
 
+fn nothing_to_merge(repo: &arks_repo::Repository, o: &MergeOpts) -> CliResult<()> {
+    if !o.quiet {
+        let squash = if o.squash { " (nothing to squash)" } else { "" };
+        println!("Already up to date.{squash}");
+    }
+    if o.squash {
+        // For `after_a_squash` this looks like a squash that stopped.
+        keep_as_entry(repo)?;
+    }
+    Ok(())
+}
+
 fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let say = |s: String| {
@@ -382,19 +394,14 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     }
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
     if up_to_date {
-        say(if o.squash {
-            "Already up to date. (nothing to squash)".to_string()
-        } else {
-            "Already up to date.".to_string()
-        });
-        return Ok(());
+        return nothing_to_merge(&repo, o);
     }
     if arks_repo::merge_base_oid(&repo, &head, &theirs)?.is_none() && !o.allow_unrelated {
         return Err(CliError::fatal("refusing to merge unrelated histories"));
     }
-    if o.autostash {
+    let fast_forward = o.ff != Ff::Never && is_ancestor(&repo, &head, &theirs)?;
+    if o.autostash && (fast_forward || o.ff != Ff::Only) {
         // Stash only once the merge is really going to happen.
-        let fast_forward = o.ff != Ff::Never && is_ancestor(&repo, &head, &theirs)?;
         drop(repo);
         let mut plain = o.clone();
         plain.autostash = false;

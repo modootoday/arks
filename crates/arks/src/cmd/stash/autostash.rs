@@ -11,6 +11,11 @@ use arks_repo::Repository;
 /// `--autostash` of rebase / merge: stash local changes as an entry named
 /// `autostash` and reset the work tree. Returns whether anything was stashed.
 pub(crate) fn autostash_push() -> CliResult<bool> {
+    autostash_push_if(|| Ok(()))
+}
+
+/// The same. `may` can refuse when there is something to stash; nothing has changed then.
+pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResult<bool> {
     let mut repo = open_repo()?;
     let o = PushOpts {
         message: Some("autostash".into()),
@@ -19,6 +24,7 @@ pub(crate) fn autostash_push() -> CliResult<bool> {
     let Some(c) = create_stash(&mut repo, &o)? else {
         return Ok(false);
     };
+    may()?;
     store(&repo, c.commit, "autostash")?;
     let work = work_tree(&repo)?;
     crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head)?;

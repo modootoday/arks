@@ -21,7 +21,9 @@ mod staged;
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
 use self::staged::staged_changes;
 
-pub(crate) use autostash::{autostash_pop, autostash_push, autostash_put, autostash_take};
+pub(crate) use autostash::{
+    autostash_pop, autostash_push, autostash_push_if, autostash_put, autostash_take,
+};
 
 use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature, resolve_rev};
