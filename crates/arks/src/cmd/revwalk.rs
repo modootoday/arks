@@ -1691,15 +1691,15 @@ mod tests {
     fn merge_bases_respects_shallow_boundary_and_is_deterministic() {
         let (_tmp, mut repo) = init_test_repo();
         let root = mk_test_commit(&mut repo, vec![], 1_700_000_000, "root");
-        // Equal timestamps on criss-cross bases a and b must produce deterministic OID-sorted order.
+        // With equal timestamps, a and b come in the order of the parents of the first commit,
+        // as `git merge-base --all` 2.43.0 lists them.
         let a = mk_test_commit(&mut repo, vec![root], 1_700_000_050, "a");
         let b = mk_test_commit(&mut repo, vec![root], 1_700_000_050, "b");
         let c1 = mk_test_commit(&mut repo, vec![a, b], 1_700_000_060, "c1");
         let c2 = mk_test_commit(&mut repo, vec![b, a], 1_700_000_060, "c2");
-        let mut expected = vec![a, b];
-        expected.sort_by_key(|o| o.to_hex());
         for _ in 0..8 {
-            assert_eq!(merge_bases(&repo, &c1, &c2).unwrap(), expected);
+            assert_eq!(merge_bases(&repo, &c1, &c2).unwrap(), vec![a, b]);
+            assert_eq!(merge_bases(&repo, &c2, &c1).unwrap(), vec![b, a]);
         }
 
         // Shallow boundary: mark `s` as shallow (cutting edge `s -> root`), while `other`
