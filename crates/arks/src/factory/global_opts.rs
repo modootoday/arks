@@ -60,6 +60,13 @@ fn finish_version_action(personality: Personality, rest: &[String]) -> GlobalPar
     ))
 }
 
+/// A directory of `-C` that cannot be entered ends every command with 128.
+fn cannot_change_to(dir: &str, why: &std::io::Error) -> ExitCode {
+    let why = crate::cmd::mail::plain_io(why);
+    eprintln!("fatal: cannot change to '{dir}': {why}");
+    ExitCode::from(128)
+}
+
 /// Parse leading global options, apply process-level Git/Kinetic overrides,
 /// and return either an immediate action or the extracted `(cmd, args, opts)`.
 pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> GlobalParseAction {
@@ -120,11 +127,7 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
             if !val.is_empty()
                 && let Err(e) = env::set_current_dir(&val)
             {
-                eprintln!("fatal: cannot change to '{val}': {e}");
-                return GlobalParseAction::Exit(ExitCodePolicy::map(
-                    personality,
-                    &[LayerOutcome::StubOrUsage],
-                ));
+                return GlobalParseAction::Exit(cannot_change_to(&val, &e));
             }
             continue;
         }
@@ -133,11 +136,7 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
         {
             args.remove(0);
             if let Err(e) = env::set_current_dir(val) {
-                eprintln!("fatal: cannot change to '{val}': {e}");
-                return GlobalParseAction::Exit(ExitCodePolicy::map(
-                    personality,
-                    &[LayerOutcome::StubOrUsage],
-                ));
+                return GlobalParseAction::Exit(cannot_change_to(val, &e));
             }
             continue;
         }
@@ -262,7 +261,7 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
     if opts.bare {
         crate::util::set_cli_bare();
         if !opts.explicit_git_dir && env::var_os("GIT_DIR").is_none_or(|v| v.is_empty()) {
-            crate::util::set_cli_git_dir(PathBuf::from("."));
+            crate::util::set_cli_git_dir(env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         }
     }
     if args.is_empty() {

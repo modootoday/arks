@@ -80,15 +80,32 @@ fn effective_work_tree() -> Option<PathBuf> {
 /// `core.worktree`, else the current directory for an explicit `--git-dir` / `GIT_DIR`,
 /// unless `core.bare` is true); every caller reads it from [`Repository::work_tree`].
 pub fn open_repo() -> CliResult<Repository> {
-    let repo = open_repo_unchecked()?;
+    let repo = open_repo_unchecked()?.ok_or_else(no_repository)?;
     // CFG-004 (M20 Cx-3): format v1 + unknown extensions.* MUST NOT proceed.
     // Cite: https://git-scm.com/docs/gitrepository-layout (Version 1)
     refuse_unknown_repo_extensions(&repo)?;
     Ok(repo)
 }
 
-/// [`open_repo`] without the refusal of unknown `extensions.*`.
-fn open_repo_unchecked() -> CliResult<Repository> {
+/// What git says where it finds no repository: it names an explicit git directory as it
+/// was given, and else says that it looked in the parent directories too.
+fn no_repository() -> CliError {
+    CliError::fatal(match effective_git_dir() {
+        Some(dir) => format!("not a git repository: '{}'", dir.display()),
+        None => "not a git repository (or any of the parent directories): .git".into(),
+    })
+}
+
+/// [`open_repo`], but with an error of the command's own where there is no repository.
+pub fn open_repo_or(none: CliError) -> CliResult<Repository> {
+    open_repo().map_err(|e| match e.to_string() == no_repository().to_string() {
+        true => none,
+        false => e,
+    })
+}
+
+/// [`open_repo`] without the refusal of unknown `extensions.*`. `None` is no repository.
+fn open_repo_unchecked() -> CliResult<Option<Repository>> {
     let cwd = cwd()?;
     let bare_option = CLI_BARE.load(std::sync::atomic::Ordering::Relaxed);
     let request = arks_repo::WorkTreeRequest {
@@ -101,12 +118,15 @@ fn open_repo_unchecked() -> CliResult<Repository> {
         bare_option,
         cwd,
     };
-    let repo = Repository::open_for_command(effective_git_dir().as_deref(), &request)?;
+    let repo = match Repository::open_for_command(effective_git_dir().as_deref(), &request) {
+        Err(arks_repo::RepoError::NotFound(_)) => return Ok(None),
+        opened => opened?,
+    };
     if repo.bare_and_worktree_conflict() {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| eprintln!("warning: core.bare and core.worktree do not make sense"));
     }
-    Ok(repo)
+    Ok(Some(repo))
 }
 
 /// [`open_repo`] for a command that also runs outside a repository (`diff` falls back to
@@ -127,7 +147,7 @@ fn open_repo_unchecked() -> CliResult<Repository> {
 /// compare two paths.
 pub fn open_repo_optional() -> CliResult<Option<Repository>> {
     match open_repo_unchecked() {
-        Ok(repo) if repo.validate_extensions().is_err() => {
+        Ok(Some(repo)) if repo.validate_extensions().is_err() => {
             let keys = repo.unknown_extensions();
             let mut report = format!(
                 "unknown repository {} found:",
@@ -145,7 +165,7 @@ pub fn open_repo_optional() -> CliResult<Option<Repository>> {
             remember_ignored_git_dir(&report);
             Ok(None)
         }
-        Ok(repo) => Ok(Some(repo)),
+        Ok(repo) => Ok(repo),
         Err(CliError::Exit(128, m))
             if m.starts_with(&format!("fatal: {}", arks_repo::NEWER_FORMAT_VERSION)) =>
         {

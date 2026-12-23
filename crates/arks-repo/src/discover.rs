@@ -16,40 +16,23 @@ pub enum GitDirKind {
     Bare,
 }
 
-/// The git directory a `.git` file names, read as stock git reads it
-/// (`read_gitfile_gently`, setup.c): the file starts with exactly `gitdir: `, trailing
-/// `\n` and `\r` are dropped, and the rest, unchanged, is the path, relative to the
-/// file's directory unless absolute. The fatal messages are git's: "invalid gitfile
-/// format", "no path in gitfile", "not a git repository".
+/// The git directory that the `.git` file `path` names: the text after `gitdir: `, relative
+/// to the directory of the file. The errors are those that git prints for such a file.
 pub(crate) fn read_git_file(path: &Path) -> Result<PathBuf, RepoError> {
-    let invalid = || RepoError::Fatal(format!("invalid gitfile format: {}", path.display()));
-    let bytes = fs::read(path).map_err(|_| invalid())?;
-    let Some(rest) = bytes.strip_prefix(b"gitdir: ") else {
-        return Err(invalid());
-    };
-    let len = rest.len()
-        - rest
-            .iter()
-            .rev()
-            .take_while(|&&b| b == b'\n' || b == b'\r')
-            .count();
-    if len == 0 {
-        return Err(RepoError::Fatal(format!(
-            "no path in gitfile: {}",
-            path.display()
-        )));
+    let refused = |why: &str| RepoError::Fatal(format!("{why}: {}", path.display()));
+    let bytes = fs::read(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let named = text
+        .strip_prefix("gitdir: ")
+        .ok_or_else(|| refused("invalid gitfile format"))?
+        .trim_end_matches(['\n', '\r']);
+    if named.is_empty() {
+        return Err(refused("no path in gitfile"));
     }
-    let named = PathBuf::from(String::from_utf8_lossy(&rest[..len]).into_owned());
-    let dir = if named.is_absolute() {
-        named
-    } else {
-        path.parent().unwrap_or(Path::new(".")).join(named)
-    };
+    let dir = path.parent().unwrap_or(Path::new("")).join(named);
     if !looks_like_git_dir(&dir) {
-        return Err(RepoError::Fatal(format!(
-            "not a git repository: {}",
-            dir.display()
-        )));
+        let text = format!("not a git repository: {}", dir.display());
+        return Err(RepoError::Fatal(text));
     }
     Ok(fs::canonicalize(&dir).unwrap_or(dir))
 }
@@ -180,21 +163,15 @@ pub fn discover(start: impl AsRef<Path>) -> Result<Discovery, RepoError> {
             });
         }
         let dot_git = cur.join(".git");
-        if dot_git.is_dir() {
-            if looks_like_git_dir(&dot_git) {
-                return Ok(Discovery {
-                    git_dir: dot_git,
-                    kind: GitDirKind::DotGitDir,
-                    work_tree: Some(cur),
-                });
-            }
-            return Err(RepoError::NotFound(format!(
-                ".git dir incomplete at {}",
-                dot_git.display()
-            )));
+        // A `.git` directory that is no repository does not end the search.
+        if looks_like_git_dir(&dot_git) {
+            return Ok(Discovery {
+                git_dir: dot_git,
+                kind: GitDirKind::DotGitDir,
+                work_tree: Some(cur),
+            });
         }
         if dot_git.is_file() {
-            // Read as stock git reads it; a malformed file is fatal there too.
             let git_dir = read_git_file(&dot_git)?;
             // `cur` is the checkout that held the `.git` file (worktree or submodule).
             return Ok(Discovery {

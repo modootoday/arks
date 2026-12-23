@@ -302,7 +302,7 @@ pub fn cmd_mailsplit(args: &[String]) -> CliResult<()> {
 }
 
 /// An io error as strerror text (without Rust's `(os error N)` tail).
-fn plain_io(e: &std::io::Error) -> String {
+pub(crate) fn plain_io(e: &std::io::Error) -> String {
     let s = e.to_string();
     match s.find(" (os error") {
         Some(i) => s[..i].to_string(),

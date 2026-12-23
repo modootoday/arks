@@ -84,7 +84,7 @@ pub fn dispatch_overlap(personality: Personality, leaf: &str, args: &[String]) -
     // personality keeps them instead of folding every failure into 1.
     if personality == Personality::Git && leaf == "config" {
         return FacadeOutcome {
-            exit: run_git_exact(leaf, args),
+            exit: run_git(leaf, args),
         };
     }
     let (mut mode, rest) = match personality {
@@ -97,40 +97,32 @@ pub fn dispatch_overlap(personality: Personality, leaf: &str, args: &[String]) -
         && is_git_config_invocation(&rest)
     {
         return FacadeOutcome {
-            exit: run_git_exact(leaf, &rest),
+            exit: run_git(leaf, &rest),
         };
     }
     if mode == PeerMode::Unified {
         mode = rank_parse(leaf, &rest);
     }
 
-    let mut outcomes = Vec::new();
-
-    match mode {
-        PeerMode::GitOnly => {
-            outcomes.push(run_git(leaf, &rest));
-        }
+    let exit = match mode {
+        PeerMode::GitOnly => run_git(leaf, &rest),
         PeerMode::ForgeOnly => {
-            outcomes.push(run_forge(leaf, &rest));
+            super::exit_code::ExitCodePolicy::map(personality, &[run_forge(leaf, &rest)])
         }
         PeerMode::Unified => {
             // status|config|repo under arks: run Git path and note how to query Forge directly.
             // Keep Forge skipped in unified mode so local Git exit codes stay faithful.
             println!("=== Git ({leaf}) ===");
-            let g = run_git(leaf, &rest);
-            let git_ok = g == LayerOutcome::Success;
-            outcomes.push(g);
-            if git_ok {
+            let exit = run_git(leaf, &rest);
+            if exit == ExitCode::SUCCESS {
                 println!("=== Forge ({leaf}) ===");
                 println!(
                     "note: arks {leaf}: run `arks {leaf} --forge-only` or `ARKS_PERSONALITY=gh arks {leaf}` for forge details"
                 );
             }
-            outcomes.push(LayerOutcome::Skipped);
+            exit
         }
-    }
-
-    let exit = super::exit_code::ExitCodePolicy::map(personality, &outcomes);
+    };
     FacadeOutcome { exit }
 }
 
@@ -169,53 +161,22 @@ fn rank_parse(leaf: &str, args: &[String]) -> PeerMode {
     }
 }
 
-fn run_git(leaf: &str, args: &[String]) -> LayerOutcome {
-    let emit_json = leaf == "status" && crate::factory::core::wants_json_flag(args);
-    match dispatch_git_leaf(leaf, args) {
-        Ok(()) => LayerOutcome::Success,
-        Err(err @ CliError::Usage(_)) | Err(err @ CliError::NotImplemented(_)) => {
-            if emit_json {
-                println!("{}", crate::error::format_json_error(&err));
-            } else {
-                eprintln!("error: {err}");
-            }
-            // Preserve Claimed git failure class → Failed (maps to 1 under git/arks OR).
-            LayerOutcome::Failed
-        }
-        Err(ref err @ CliError::NotFound(_)) | Err(ref err @ CliError::Msg(_)) => {
-            if emit_json {
-                println!("{}", crate::error::format_json_error(err));
-            } else {
-                eprintln!("error: {err}");
-            }
-            LayerOutcome::Failed
-        }
-        Err(CliError::Exit(0, ref m)) if m.is_empty() => LayerOutcome::Success,
-        Err(ref err @ CliError::Exit(_, ref m)) => {
-            if emit_json {
-                println!("{}", crate::error::format_json_error(err));
-            } else if !m.is_empty() {
-                eprintln!("{m}");
-            }
-            LayerOutcome::Failed
-        }
+/// Run the git side and answer with the status of the command itself.
+fn run_git(leaf: &str, args: &[String]) -> ExitCode {
+    let json = leaf == "status" && crate::factory::core::wants_json_flag(args);
+    let Err(err) = dispatch_git_leaf(leaf, args) else {
+        return ExitCode::SUCCESS;
+    };
+    let (code, text) = match &err {
+        CliError::Exit(code, m) => (*code, m.clone()),
+        other => (1, format!("error: {other}")),
+    };
+    if json && code != 0 {
+        println!("{}", crate::error::format_json_error(&err));
+    } else if !text.is_empty() {
+        eprintln!("{text}");
     }
-}
-
-fn run_git_exact(leaf: &str, args: &[String]) -> ExitCode {
-    match dispatch_git_leaf(leaf, args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(CliError::Exit(code, m)) => {
-            if !m.is_empty() {
-                eprintln!("{m}");
-            }
-            ExitCode::from(code)
-        }
-        Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::from(1)
-        }
-    }
+    ExitCode::from(code)
 }
 
 fn run_forge(leaf: &str, args: &[String]) -> LayerOutcome {
