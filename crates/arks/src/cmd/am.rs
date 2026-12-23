@@ -22,6 +22,8 @@ use arks_store::ObjectStore;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod moved;
+
 #[derive(Clone, Default)]
 struct Opts {
     three_way: bool,
@@ -173,32 +175,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
                 drop(repo);
                 resume(&dir, false)
             }
-            "abort" => {
-                let repo = open_repo()?;
-                let orig = fs::read_to_string(dir.join("orig-head"))?;
-                let orig = crate::cmd::shared::resolve_rev(&repo, orig.trim())?;
-                let work = work_tree(&repo)?;
-                crate::cmd::merge_reset::merge_reset_tree(
-                    &repo,
-                    &work,
-                    &orig,
-                    "failed to clean index",
-                )?;
-                let head = repo.head_oid()?;
-                if head != orig {
-                    let mut r = open_repo()?;
-                    match r.head_target()? {
-                        arks_refs::RefTarget::Symbolic(b) => {
-                            r.refs_mut().update(&b, &orig, Some(&head))?
-                        }
-                        arks_refs::RefTarget::Direct(_) => {
-                            r.refs_mut().update("HEAD", &orig, None)?
-                        }
-                    }
-                }
-                fs::remove_dir_all(&dir)?;
-                Ok(())
-            }
+            "abort" => moved::abort(&dir),
             "quit" => {
                 fs::remove_dir_all(&dir)?;
                 Ok(())
@@ -292,6 +269,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
     fs::write(dir.join("next"), "1\n")?;
     fs::write(dir.join("last"), format!("{}\n", messages.len()))?;
     fs::write(dir.join("applying"), "")?;
+    moved::head_is_ours(&dir, &repo)?;
     write_opts(&dir, &o)?;
     {
         let mut r = open_repo()?;
@@ -471,7 +449,11 @@ fn resume(dir: &Path, commit_stopped: bool) -> CliResult<()> {
         let raw = fs::read_to_string(dir.join(format!("{n:04}")))?;
         let msgs = parse_mailbox(&raw).map_err(|e| CliError::fatal(e.to_string()))?;
         if let Some(msg) = msgs.first() {
-            am_one(msg, n, &o)?;
+            let applied = am_one(msg, n, &o);
+            // Also at a stop: `--continue` or the user may have moved `HEAD` before it.
+            let noted = moved::head_is_ours(dir, &open_repo()?);
+            applied?;
+            noted?;
         }
         bump(dir)?;
     }
