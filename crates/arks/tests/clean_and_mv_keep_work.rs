@@ -426,6 +426,39 @@ fn mv_refuses_two_sources_for_one_target() {
     }
 }
 
+/// A link that leads nowhere is in the way like every other file (#1457).
+#[cfg(unix)]
+#[test]
+fn mv_does_not_replace_a_link_that_leads_nowhere() {
+    if !git_available() {
+        return;
+    }
+    let setup = |r: &Path| {
+        write(r, "m", "m\n");
+        write(r, "n", "n\n");
+        write(r, "s/f", "s\n");
+        write(r, "dst/other", "o\n");
+        commit_all(r);
+        for link in ["l", "dst/m"] {
+            std::os::unix::fs::symlink("none", r.join(link)).unwrap();
+        }
+    };
+    for (args, link, stays) in [
+        (&["mv", "m", "l"][..], "l", true),
+        (&["mv", "-k", "m", "l"], "l", true),
+        (&["mv", "s", "l"], "l", true),
+        (&["mv", "-f", "s", "l"], "l", true),
+        (&["mv", "m", "dst"], "dst/m", true),
+        (&["mv", "m", "n", "dst"], "dst/m", true),
+        (&["mv", "-k", "m", "n", "dst"], "dst/m", true),
+        (&["mv", "-f", "m", "l"], "l", false),
+        (&["mv", "-f", "m", "dst"], "dst/m", false),
+    ] {
+        let left = same_as_git(&setup, args);
+        assert_eq!(left.contains(link), stays, "{args:?}: {left:?}");
+    }
+}
+
 /// The files of two directories count one by one, and a target that exists
 /// already is overwritten with `-f`, by the second source as well.
 #[test]

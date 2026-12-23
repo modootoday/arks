@@ -2,6 +2,7 @@
 
 use crate::cmd::branch::restore_paths_mode;
 use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed};
+use crate::cmd::mv_target;
 use crate::cmd::shared::{head_blob_map, resolve_rev};
 use crate::cmd::unmerged_paths::{Unmerged, check_options};
 use crate::error::{CliError, CliResult};
@@ -877,10 +878,10 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
             Some("not under version control")
         } else if src == dst || dst.starts_with(&prefix) {
             Some("can not move directory into itself")
-        } else if !same_entry && abs_dst.exists() && (abs_src.is_dir() || !force) {
-            Some("destination exists")
-        } else {
+        } else if same_entry || !mv_target::is_taken(&abs_dst) {
             None
+        } else {
+            mv_target::refuse_taken(abs_src.is_dir(), force)
         };
         if let Some(why) = err {
             if keep_going {
@@ -1002,7 +1003,7 @@ fn claim_targets(
     targets: &mut HashSet<String>,
 ) -> Option<String> {
     let is_dir = abs_src.is_dir();
-    if !is_dir && abs_dst.exists() {
+    if !is_dir && mv_target::is_taken(abs_dst) {
         return None;
     }
     let mut clash = None;
