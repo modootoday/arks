@@ -1586,6 +1586,7 @@ fn commit_staged(
             ));
         }
         if stopped.is_none() {
+            crate::cmd::commit::scan_staged_commit_secrets(repo, &tree, head.as_ref())?;
             return amend(repo, dir, o, at, tree, "continue").map_err(failed);
         }
         // The stop of a squash: its commit takes the place of HEAD.
@@ -1615,6 +1616,7 @@ fn commit_staged(
         Some("fixup-c") => Kind::FixupReword,
         _ => Kind::Pick,
     };
+    crate::cmd::commit::scan_staged_commit_secrets(repo, &tree, head.as_ref())?;
     match commit_step(repo, dir, &oid, &c, tree, head, kind, o, At::Continue) {
         Ok(()) | Err(Stop::Pause) => Ok(()),
         // Still stopped: the next `--continue` commits the same result.

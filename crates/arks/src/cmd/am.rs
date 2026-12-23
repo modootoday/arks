@@ -393,7 +393,7 @@ fn read_opts(dir: &Path) -> Opts {
 fn resume(dir: &Path, commit_stopped: bool) -> CliResult<()> {
     let o = read_opts(dir);
     if commit_stopped {
-        let repo = open_repo()?;
+        let mut repo = open_repo()?;
         let index = read_index(&repo)?;
         if index.entries.iter().any(|e| e.stage() != 0) {
             return Err(CliError::Exit(
@@ -422,6 +422,11 @@ fn resume(dir: &Path, commit_stopped: bool) -> CliResult<()> {
                 ),
             ));
         }
+        let format = repo.object_format();
+        let tree =
+            crate::write_tree::write_tree_from_index(repo.store_mut(), &index.entries, format)?;
+        let head = repo.head_oid().ok();
+        crate::cmd::commit::scan_staged_commit_secrets(&repo, &tree, head.as_ref())?;
         let mut deltas = Vec::new();
         let mut paths: Vec<&String> = head_map.keys().chain(staged.keys()).collect();
         paths.sort();

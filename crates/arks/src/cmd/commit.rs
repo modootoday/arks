@@ -629,10 +629,7 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
 
 const MAX_COMMIT_SECRET_FINDINGS: usize = 64;
 
-fn should_secret_scan_commit(repo: &Repository, o: &Opts) -> bool {
-    if o.dry_run || o.allow_empty {
-        return false;
-    }
+fn should_secret_scan_commit(repo: &Repository) -> bool {
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     if let Some(explicit) = cfg.get_bool("arks.secretScan") {
         return explicit;
@@ -648,13 +645,14 @@ fn should_secret_scan_commit(repo: &Repository, o: &Opts) -> bool {
     personality == crate::factory::Personality::Arks
 }
 
-fn scan_staged_commit_secrets(
+/// A commit that the user makes, also with `--continue`, may not add a key or a
+/// password: `tree` is looked at where it differs from `head`.
+pub(super) fn scan_staged_commit_secrets(
     repo: &Repository,
-    o: &Opts,
     tree: &Oid,
     head: Option<&Oid>,
 ) -> CliResult<()> {
-    if !should_secret_scan_commit(repo, o) {
+    if !should_secret_scan_commit(repo) {
         return Ok(());
     }
     let mut new_entries = Vec::new();
@@ -828,7 +826,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
             .chain(merge_heads.iter().copied())
             .collect(),
     };
-    scan_staged_commit_secrets(&repo, &o, &tree, head.as_ref())?;
+    scan_staged_commit_secrets(&repo, &tree, head.as_ref())?;
     // Message.
     let Some(seed) = seed else {
         return Err(CliError::Exit(
