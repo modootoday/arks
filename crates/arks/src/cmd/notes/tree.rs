@@ -75,6 +75,20 @@ pub(super) fn read_tree(repo: &Repository, tree: Oid) -> CliResult<(NoteMap, Oth
     Ok((notes, others))
 }
 
+/// Both texts with an empty line between them; an empty one leaves the other as it is.
+pub(super) fn concatenated(mut first: Vec<u8>, second: Vec<u8>) -> Vec<u8> {
+    if first.is_empty() || second.is_empty() {
+        first.extend(second);
+        return first;
+    }
+    if first.ends_with(b"\n") {
+        first.pop();
+    }
+    first.extend_from_slice(b"\n\n");
+    first.extend(second);
+    first
+}
+
 /// Write the notes as one flat tree, with the other entries where they were.
 pub(super) fn write_tree(
     repo: &mut Repository,
