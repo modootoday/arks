@@ -26,6 +26,7 @@
 mod ancestry;
 mod discover;
 mod error;
+mod path_merge;
 mod repo;
 mod tree;
 
@@ -38,5 +39,6 @@ pub use discover::{
     resolve_common_dir,
 };
 pub use error::RepoError;
+pub use path_merge::{PathEntries, PathMergeStop, commit_entries, merge_commit_paths, merge_paths};
 pub use repo::Repository;
 pub use tree::{commit_tree_map, flatten_tree, flatten_tree_entries, head_blob_map, tree_blob_map};

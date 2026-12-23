@@ -13,9 +13,8 @@ use super::{
 use crate::http::{HttpRequest, HttpResponse};
 use crate::ref_gate::{GatedRefUpdate, apply_gated_ref_update_interactive};
 use arks_object::{Commit, ObjectKind, RawObject, Signature, TreeMode};
-use arks_repo::{Repository, commit_tree_map};
+use arks_repo::{PathEntries, Repository, commit_entries, commit_tree_map};
 use arks_store::ObjectStore;
-use std::collections::BTreeMap;
 
 fn is_safe_repo_path(path: &str) -> bool {
     !path.is_empty()
@@ -172,6 +171,15 @@ pub fn handle_create_file(
     commit_single_file(repo, ctx, rev, path, &content, &msg, &author, req)
 }
 
+/// Put `content` at `path`. An executable file stays executable.
+fn put_file(files: &mut PathEntries, path: &str, content: arks_oid::Oid) {
+    let mode = match files.get(path) {
+        Some((TreeMode::Executable, _)) => TreeMode::Executable,
+        _ => TreeMode::File,
+    };
+    files.insert(path.to_string(), (mode, content));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_single_file(
     repo: &mut Repository,
@@ -202,7 +210,7 @@ fn commit_single_file(
             "<div class=\"card\"><div class=\"card-body\">Target branch not found.</div></div>",
         );
     };
-    let Ok(existing) = commit_tree_map(repo, &base_oid) else {
+    let Ok(mut files) = commit_entries(repo, &base_oid) else {
         return render_page(
             500,
             ctx,
@@ -227,11 +235,7 @@ fn commit_single_file(
         );
     };
 
-    let mut files: BTreeMap<String, (TreeMode, arks_oid::Oid)> = existing
-        .into_iter()
-        .map(|(p, oid)| (p, (TreeMode::File, oid)))
-        .collect();
-    files.insert(rel_path.to_string(), (TreeMode::File, blob_oid));
+    put_file(&mut files, rel_path, blob_oid);
 
     let Ok(tree_oid) = write_nested_tree(repo, &files) else {
         return render_page(
@@ -462,10 +466,10 @@ pub fn handle_delete_file(
             "Target branch not found.",
         );
     };
-    let Ok(mut tree_map) = commit_tree_map(repo, &parent_oid) else {
+    let Ok(mut files) = commit_entries(repo, &parent_oid) else {
         return render_page(500, ctx, ActiveTab::Code, "Error", "Failed to read tree.");
     };
-    if tree_map.remove(rel_path).is_none() {
+    if files.remove(rel_path).is_none() {
         return render_page(
             404,
             ctx,
@@ -474,10 +478,6 @@ pub fn handle_delete_file(
             "File not found in branch.",
         );
     }
-    let files: BTreeMap<String, (TreeMode, arks_oid::Oid)> = tree_map
-        .into_iter()
-        .map(|(p, oid)| (p, (TreeMode::File, oid)))
-        .collect();
     let Ok(new_tree) = write_nested_tree(repo, &files) else {
         return render_page(500, ctx, ActiveTab::Code, "Error", "Failed to write tree.");
     };
@@ -582,10 +582,10 @@ pub fn handle_upload_file(
         .unwrap_or("Web Uploader");
     let ref_name = format!("refs/heads/{rev}");
     let parent_oid = repo.refs().resolve(&ref_name).ok();
-    let existing = parent_oid
-        .as_ref()
-        .and_then(|p| commit_tree_map(repo, p).ok())
-        .unwrap_or_default();
+    let files = parent_oid.map(|parent| commit_entries(repo, &parent));
+    let Ok(mut files) = files.unwrap_or_else(|| Ok(PathEntries::new())) else {
+        return render_page(500, ctx, ActiveTab::Code, "Error", "Failed to read tree.");
+    };
     let fmt = repo.object_format();
     let Ok(blob_oid) = repo.store_mut().put(
         fmt,
@@ -596,11 +596,7 @@ pub fn handle_upload_file(
     ) else {
         return render_page(500, ctx, ActiveTab::Code, "Error", "Failed to write blob.");
     };
-    let mut files: BTreeMap<String, (TreeMode, arks_oid::Oid)> = existing
-        .into_iter()
-        .map(|(p, oid)| (p, (TreeMode::File, oid)))
-        .collect();
-    files.insert(rel_path.to_string(), (TreeMode::File, blob_oid));
+    put_file(&mut files, rel_path, blob_oid);
     let Ok(new_tree) = write_nested_tree(repo, &files) else {
         return render_page(500, ctx, ActiveTab::Code, "Error", "Failed to write tree.");
     };
@@ -834,4 +830,79 @@ pub fn handle_create_tag(
         );
     }
     ctx.redirect("/tags")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::merge::tests::{commit, entry, repository};
+    use super::*;
+    use TreeMode::{Executable, File, Gitlink, Symlink};
+
+    fn context() -> RepoContext {
+        RepoContext {
+            name: "r".into(),
+            description: String::new(),
+            default_branch: "main".into(),
+            branches: Vec::new(),
+            tags: Vec::new(),
+            clone_url: "http://127.0.0.1/".into(),
+            has_lfs: false,
+            mount: crate::web::core::ctx::MountPrefix::root(),
+            session: None,
+            csrf_override: None,
+            htmx: crate::web::core::ctx::HtmxInfo::default(),
+            store: None,
+        }
+    }
+
+    #[test]
+    fn an_empty_repository_takes_its_first_upload() {
+        let (_dir, mut repo) = repository();
+        let new = entry(&mut repo, File, "new");
+        let body = b"path=d/f&content=new".to_vec();
+        let req = HttpRequest::new("POST", "/", "", body);
+        let response = handle_upload_file(&mut repo, &context(), "main", &req);
+        assert_eq!(response.status, 303);
+        let tip = repo.refs().resolve("refs/heads/main").unwrap();
+        let entries = commit_entries(&repo, &tip).unwrap();
+        assert_eq!(entries, PathEntries::from([("d/f".to_string(), new)]));
+    }
+
+    #[test]
+    fn a_change_of_one_file_leaves_the_other_entries_alone() {
+        let (_dir, mut repo) = repository();
+        let link = entry(&mut repo, Symlink, "run");
+        let run = entry(&mut repo, Executable, "x\n");
+        let text = entry(&mut repo, File, "f\n");
+        let sub = (Gitlink, arks_oid::Oid::from_hex(&"1".repeat(40)).unwrap());
+        let start = [("l", link), ("run", run), ("d/f", text), ("sub", sub)];
+        let start = commit(&mut repo, &[], &start);
+        let ctx = context();
+        let new = entry(&mut repo, File, "new").1;
+        let before = commit_entries(&repo, &start).unwrap();
+        for (action, path, after) in [
+            ("save", "d/f", Some((File, new))),
+            ("save", "run", Some((Executable, new))),
+            ("upload", "run", Some((Executable, new))),
+            ("upload", "d/g", Some((File, new))),
+            ("delete", "d/f", None),
+        ] {
+            let main = "refs/heads/main";
+            repo.refs_mut().update(main, &start, None).unwrap();
+            let body = format!("path={path}&content=new");
+            let req = HttpRequest::new("POST", "/", "", body.into_bytes());
+            let response = match action {
+                "save" => handle_save_file(&mut repo, &ctx, "main", path, &req),
+                "upload" => handle_upload_file(&mut repo, &ctx, "main", &req),
+                _ => handle_delete_file(&mut repo, &ctx, "main", path, &req),
+            };
+            assert_eq!(response.status, 303, "{action} {path}");
+            let mut expected = before.clone();
+            expected.remove(path);
+            expected.extend(after.map(|entry| (path.to_string(), entry)));
+            let tip = repo.refs().resolve(main).unwrap();
+            let entries = commit_entries(&repo, &tip).unwrap();
+            assert_eq!(entries, expected, "{action} {path}");
+        }
+    }
 }
