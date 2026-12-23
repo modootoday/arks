@@ -339,7 +339,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         return Err(CliError::Exit(1, msg));
     }
 
-    let repositories = {
+    let mut repositories = {
         let warn = p.flag("warn-embedded-repo") != Some(false);
         super::add_repository::entries(&repo, &work, &mut new_paths, warn, intent)?
     };
@@ -348,8 +348,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     // A submodule is recorded as the commit it has checked out, never as its files.
     tracked_idxs.retain(|&idx| {
         let staged = crate::cmd::submodule_state::staged_gitlink(&work, &index.entries[idx]);
-        if let Some(Some(entry)) = &staged {
-            updates.insert(entry.path.clone(), entry.clone());
+        if staged.is_some() && !intent {
+            repositories.take_commit(&work, &index.entries[idx], &mut updates);
         }
         staged.is_none()
     });
@@ -508,18 +508,10 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     if dry_run {
         return super::add_repository::refuse(without_commit.as_deref(), false);
     }
-    for rel in intents {
-        // `-N`: an empty-blob entry flagged intent-to-add (index v3 extended flag).
-        let meta = fs::symlink_metadata(work.join(&rel))?;
-        let mut e = crate::cmd::working_tree::stat_entry(
-            &rel,
-            RawObject::new(ObjectKind::Blob, Vec::new()).oid(repo.object_format())?,
-            &meta,
-        );
-        e.size = 0;
-        e.flags |= arks_index::CE_EXTENDED;
-        e.flags_extended = Some(INTENT_TO_ADD);
-        updates.insert(rel, e);
+    if intent {
+        // The content and the mode of a tracked file are not staged with `-N`.
+        dirty.clear();
+        super::add_intent::stage(&repo, &work, intents, &mut updates)?;
     }
     if !dirty.is_empty() {
         let objects_dir = repo.store().objects_dir().to_path_buf();

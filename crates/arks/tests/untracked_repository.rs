@@ -278,6 +278,67 @@ fn add_with_intent_records_the_repository() {
     }
 }
 
+/// What `-N` has put into the index is staged by a later `add`, which needs a commit then.
+/// `-N` itself leaves a repository that the index has.
+#[test]
+fn add_after_intent_takes_the_commit() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let of = |program: &str, layout: &str, tracked: bool, args: &[&str]| {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        prepare(root, layout);
+        if tracked {
+            // The index has the commit before the present one.
+            git(root, &["add", "n"]);
+            git(root, &["commit", "-q", "-m", "n"]);
+            git(
+                &root.join("n"),
+                &["commit", "-q", "-a", "--allow-empty", "-m", "2"],
+            );
+        } else {
+            // Stock git before 2.56 has no such entry without a commit, so arks makes it.
+            let out = run(ARKS, root, &["add", "-N", "n"]);
+            assert_eq!(out.status.code(), Some(0));
+        }
+        let out = run(program, root, args);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let err: Vec<String> = err
+            .lines()
+            .filter(|l| !l.starts_with("hint:") && !l.contains("unable to index file"))
+            .map(String::from)
+            .collect();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            err,
+            git(root, &["ls-files", "-s"]),
+            git(root, &["diff", "--cached", "--name-only"]),
+        )
+    };
+    for (layout, tracked, args) in [
+        ("commit", false, &["add", "n"][..]),
+        ("commit", false, &["add", "."]),
+        ("commit", false, &["add", "-u"]),
+        ("no commit", false, &["add", "n"]),
+        ("no commit", false, &["add", "."]),
+        ("no commit", false, &["add", "-v", "."]),
+        ("no commit", false, &["add", "-n", "."]),
+        ("no commit", false, &["add", "-u"]),
+        ("no commit", false, &["add", "--ignore-errors", "."]),
+        ("commit", true, &["add", "-N", "."]),
+        ("commit", true, &["add", "-N", "n"]),
+        ("commit", true, &["add", "n"]),
+    ] {
+        assert_eq!(
+            of(ARKS, layout, tracked, args),
+            of("git", layout, tracked, args),
+            "[{layout}, tracked {tracked}] {args:?} (left: arks)"
+        );
+    }
+}
+
 /// Naming the repository or a file in it. The layouts without `n` have no such path.
 #[test]
 fn add_of_the_repository_by_name() {
