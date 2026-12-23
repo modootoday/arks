@@ -9,7 +9,7 @@ use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 /// `arks cherry [<upstream> [<head>]]`
@@ -318,41 +318,23 @@ pub fn cmd_stripspace(args: &[String]) -> CliResult<()> {
         .unwrap_or_else(|| "#".into());
     let mut input = Vec::new();
     io::stdin().read_to_end(&mut input)?;
-    let input = String::from_utf8_lossy(&input).into_owned();
-    let mut out = String::new();
-    if comment_lines {
-        let body = input.strip_suffix('\n').unwrap_or(&input);
-        if !input.is_empty() {
-            for line in body.split('\n') {
-                if line.is_empty() {
-                    out.push_str(&cc);
-                } else {
-                    out.push_str(&format!("{cc} {line}"));
-                }
-                out.push('\n');
+    let out = if comment_lines {
+        let mut out = Vec::new();
+        for line in input.split_inclusive(|b| *b == b'\n') {
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            out.extend_from_slice(cc.as_bytes());
+            if !line.is_empty() && !line.starts_with(b"\t") {
+                out.push(b' ');
             }
+            out.extend_from_slice(line);
+            out.push(b'\n');
         }
-        print!("{out}");
-        return Ok(());
-    }
-    let mut blank_run = false;
-    for line in input.lines() {
-        if strip_comments && line.starts_with(cc.as_str()) {
-            continue;
-        }
-        let l = line.trim_end();
-        if l.is_empty() {
-            blank_run = !out.is_empty();
-            continue;
-        }
-        if blank_run {
-            out.push('\n');
-            blank_run = false;
-        }
-        out.push_str(l);
-        out.push('\n');
-    }
-    print!("{out}");
+        out
+    } else {
+        let comment = strip_comments.then_some(cc.as_bytes());
+        crate::cmd::trailers::stripspace_bytes(&input, comment)
+    };
+    io::stdout().write_all(&out)?;
     Ok(())
 }
 

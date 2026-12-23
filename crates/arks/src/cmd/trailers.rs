@@ -368,23 +368,32 @@ pub fn process(input: &str, new: &[NewTrailer], opts: &Opts) -> String {
 /// drop leading and trailing blank lines; with `strip_comments`, drop lines
 /// starting with `#`. Non-empty output ends with a newline.
 pub fn stripspace(text: &str, strip_comments: bool) -> String {
-    let mut out = String::new();
+    let comment: Option<&[u8]> = strip_comments.then_some(b"#");
+    String::from_utf8_lossy(&stripspace_bytes(text.as_bytes(), comment)).into_owned()
+}
+
+/// [`stripspace`] for a text in any encoding; lines that start with `comment` go. Only space, tab and carriage return are taken
+/// from the end of a line; a wide space (U+3000) for example stays, as in git.
+pub fn stripspace_bytes(text: &[u8], comment: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
     let mut pending_blank = false;
-    for line in text.lines() {
-        if strip_comments && line.starts_with('#') {
+    for line in text.split(|b| *b == b'\n') {
+        if comment.is_some_and(|comment| line.starts_with(comment)) {
             continue;
         }
-        let l = line.trim_end();
-        if l.is_empty() {
+        let end = line
+            .iter()
+            .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r'));
+        let Some(end) = end else {
             pending_blank = !out.is_empty();
             continue;
-        }
+        };
         if pending_blank {
-            out.push('\n');
+            out.push(b'\n');
             pending_blank = false;
         }
-        out.push_str(l);
-        out.push('\n');
+        out.extend_from_slice(&line[..=end]);
+        out.push(b'\n');
     }
     out
 }
@@ -566,5 +575,11 @@ mod tests {
     fn stripspace_rules() {
         assert_eq!(stripspace("\n\na  \n\n\n# c\nb\n\n", true), "a\n\nb\n");
         assert_eq!(stripspace("# c\n", false), "# c\n");
+        assert_eq!(stripspace("a \t\r\r\n\r\nb", false), "a\n\nb\n");
+        assert_eq!(
+            stripspace("a\u{3000}\n\u{a0}\n", false),
+            "a\u{3000}\n\u{a0}\n"
+        );
+        assert_eq!(stripspace_bytes(b"\xe9 \n\x0b\n", None), b"\xe9\n\x0b\n");
     }
 }
