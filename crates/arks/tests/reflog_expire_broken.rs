@@ -104,7 +104,6 @@ fn a_ref_that_cannot_be_read_does_not_empty_a_log() {
     }
 }
 
-/// A symbolic ref to a branch that does not exist is no error.
 /// The commit that was reset away has a branch whose name, or that of its directory, is not
 /// UTF-8. Its entries in the log of `HEAD` stay, also when the file has no id in it.
 #[cfg(target_os = "linux")]
@@ -129,6 +128,7 @@ fn a_loose_ref_with_a_name_in_another_encoding_counts() {
     }
 }
 
+/// A symbolic ref to a branch that does not exist is no error.
 #[test]
 fn a_dangling_symbolic_ref_changes_nothing() {
     let (_dir, root) = repo();
