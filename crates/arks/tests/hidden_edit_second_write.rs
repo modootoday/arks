@@ -42,7 +42,10 @@ fn hide_an_edit(dir: &Path) {
     };
     set_time("g");
     // The time of the inode cannot be set.
-    sh(dir, "git config core.trustctime false; git add g; echo 5 > g");
+    sh(
+        dir,
+        "git config core.trustctime false; git add g; echo 5 > g",
+    );
     set_time("g");
     set_time(".git/index");
     // Without the time of the index nothing shows the edit.
@@ -51,10 +54,39 @@ fn hide_an_edit(dir: &Path) {
     assert!(entry.contains("size: 2\t"), "{entry}");
 }
 
+fn stock_git() -> bool {
+    let there = Command::new("git").arg("--version").output().is_ok();
+    if !there {
+        eprintln!("stock git not installed; skipped");
+    }
+    there
+}
+
+/// The hook writes the index, and the command writes it again.
+#[test]
+fn git_sees_the_edit_after_a_hook_has_staged_a_file() {
+    if !stock_git() {
+        return;
+    }
+    for program in ["git", "$P"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        sh(
+            dir,
+            "set -e; git init -q -b main .; echo 1 > f; echo 1 > g; git add .; git commit -qm base
+             mkdir -p .git/hooks; printf '#!/bin/sh\necho h > h; git add h\n' > .git/hooks/pre-commit
+             chmod +x .git/hooks/pre-commit; echo 2 > f; git add f",
+        );
+        hide_an_edit(dir);
+        sh(dir, &format!("{program} commit -qm x"));
+        let seen = sh(dir, "git status --porcelain g; git show HEAD:f HEAD:g");
+        assert_eq!(seen, " M g\n2\n1\n", "{program}");
+    }
+}
+
 #[test]
 fn git_sees_the_edit_after_stash_index() {
-    if Command::new("git").arg("--version").output().is_err() {
-        eprintln!("stock git not installed; skipped");
+    if !stock_git() {
         return;
     }
     let row = |staged: &str, command: &str| {
