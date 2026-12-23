@@ -10,6 +10,7 @@ use crate::util::read_index;
 use arks_index::Index;
 use arks_repo::Repository;
 use std::fs;
+use std::path::Path;
 
 /// The user leaves a merge, cherry-pick or revert without its result; edits
 /// that wait for its end become a stash entry. A rebase or `am` goes on.
@@ -46,6 +47,8 @@ pub(crate) fn refuse_switch(repo: &Repository) -> CliResult<()> {
         ("while cherry-picking", "cherry-pick")
     } else if git.join("REVERT_HEAD").is_file() {
         ("while reverting", "revert")
+    } else if let Some(waiting) = sequence(&git.join("sequencer/todo")) {
+        waiting
     } else {
         if git.join("BISECT_START").is_file() {
             eprintln!("warning: you are switching branch while bisecting");
@@ -55,6 +58,17 @@ pub(crate) fn refuse_switch(repo: &Repository) -> CliResult<()> {
     Err(CliError::fatal(format!(
         "cannot switch branch {state}\nConsider \"git {command} --quit\" or \"git worktree add\"."
     )))
+}
+
+/// The kind of a sequence that has commits left when none of them is stopped:
+/// the user made the commit without `--continue`.
+fn sequence(todo: &Path) -> Option<(&'static str, &'static str)> {
+    let todo = fs::read_to_string(todo).ok()?;
+    match todo.split_whitespace().next()? {
+        "pick" | "p" => Some(("while cherry-picking", "cherry-pick")),
+        "revert" => Some(("while reverting", "revert")),
+        _ => None,
+    }
 }
 
 /// A checkout that is not forced needs an index without conflicts.

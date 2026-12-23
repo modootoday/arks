@@ -28,6 +28,8 @@ const STARTS: &[&str] = &[
     "git format-patch -q -1 side --stdout > .git/p; git am -q .git/p",
     "git bisect start",
     "git cherry-pick side; git cherry-pick --quit",
+    "git cherry-pick side clean; echo 5 > a; git add a; git commit -qm five",
+    "git revert --no-edit HEAD~1 HEAD; echo 5 > a; git add a; git commit -qm five",
 ];
 
 const LEAVES: &[&str] = &[
