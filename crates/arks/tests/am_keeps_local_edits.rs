@@ -153,3 +153,73 @@ fn am_skip_and_abort_keep_an_unrelated_local_edit() {
         );
     }
 }
+
+/// As in Git, a patched file that is missing is written back and patched.
+#[test]
+fn am_writes_a_missing_file_back() {
+    let (_dir, root, mbox) = repo_and_series(false);
+    fs::remove_file(root.join("a")).unwrap();
+    out(&root, &["am", mbox.to_str().unwrap()]);
+    assert_eq!(subject(&root), "side: a");
+    assert_eq!(read(&root, "a"), "a1\nside\na3\na4\na5\na6\na7\na8\n");
+    assert_eq!(out(&root, &["status", "--porcelain"]), "");
+}
+
+/// The state after `script`, with exit status. `P` is arks or stock git.
+#[cfg(unix)]
+fn after(root: &Path, program: &str, script: &str) -> (Option<i32>, String) {
+    let state = "cat a c other; ls; git ls-files -s; git log --format=%s; git status --porcelain
+ls -d .git/rebase-apply";
+    let out = Command::new("sh")
+        .args(["-c", &format!("{script}\nr=$?; {state}; exit $r")])
+        .current_dir(root)
+        .env("P", program)
+        .env("ARKS_PERSONALITY", "git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Am Tester")
+        .env("GIT_AUTHOR_EMAIL", "am@example.com")
+        .env("GIT_COMMITTER_NAME", "Am Tester")
+        .env("GIT_COMMITTER_EMAIL", "am@example.com")
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (out.status.code(), text)
+}
+
+#[cfg(unix)]
+#[test]
+fn matches_stock_git() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    for edit in [
+        "echo wip >> a",
+        "echo wip >> c",
+        "echo wip >> other",
+        "echo wip >> a; echo wip >> other",
+        "chmod +x a",
+        "rm a",
+        "touch a",
+        "rm other",
+        "rm other; mkdir other; echo wip > other/f",
+        "rm other; ln -s a other",
+        "rm other; ln -s nowhere other",
+    ] {
+        for am in ["am", "am -3"] {
+            for then in ["--abort", "--skip", "--quit"] {
+                let run = |program: &str| {
+                    let (_dir, root, mbox) = repo_and_series(false);
+                    let start = format!("{edit}; $P {am} -q {} > .git/out 2>&1", mbox.display());
+                    let stopped = after(&root, program, &start);
+                    let end = format!("$P am {then} > .git/out 2>&1");
+                    (stopped, after(&root, program, &end))
+                };
+                let (git, arks) = (run("git"), run(env!("CARGO_BIN_EXE_arks")));
+                assert_eq!(arks, git, "{edit}; {am}; {then}");
+            }
+        }
+    }
+}
