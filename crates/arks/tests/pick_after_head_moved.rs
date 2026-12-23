@@ -514,3 +514,73 @@ fn status_names_the_list() {
         }
     }
 }
+
+/// A second list is refused, with staged work or without. The one that waits keeps
+/// every byte, and `--abort` means that one.
+#[test]
+fn a_refused_second_list_leaves_the_first() {
+    if !stock_git() {
+        return;
+    }
+    let ends = |program: &str, work: &str, second: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        sh(tmp.path(), program, SETUP);
+        sh(tmp.path(), program, "$P cherry-pick middle~3..middle");
+        sh(tmp.path(), program, work);
+        let see = || sh(tmp.path(), "git", "cd .git/sequencer; ls; cat *").1;
+        let before = see();
+        let refused = sh(tmp.path(), program, second);
+        assert!(!before.is_empty() && before == see(), "{program} {second}");
+        let abort = sh(tmp.path(), program, "$P cherry-pick --abort");
+        (refused.0, abort.0, sh(tmp.path(), "git", STATE).1)
+    };
+    for work in ["echo r > a; git add a", "echo r > e; git add e", ":"] {
+        for second in [
+            "$P cherry-pick first~3..first",
+            "$P cherry-pick -n first~3..first",
+            "$P revert --no-edit main~2..main",
+        ] {
+            let git = ends("git", work, second);
+            assert_eq!(git, ends(ARKS, work, second), "{work}; {second}");
+            assert_eq!(git.0, Some(128), "{work}; {second}");
+        }
+    }
+}
+
+/// The first pick is made and the second refused: the list stays, as in git. So does a
+/// list of `-n` that stops over staged work.
+#[test]
+fn a_later_refusal_leaves_the_list_as_git() {
+    if !stock_git() {
+        return;
+    }
+    let ends = |program: &str, before: &str, list: &str, then: &str, end: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        sh(tmp.path(), program, SETUP);
+        sh(tmp.path(), program, before);
+        let refused = sh(tmp.path(), program, &format!("$P cherry-pick {list}"));
+        sh(tmp.path(), program, then);
+        let state = sh(tmp.path(), "git", STATE).1;
+        let ended = sh(tmp.path(), program, &format!("$P cherry-pick {end}"));
+        let after = sh(tmp.path(), "git", &format!("{STATE}; cat m1 m3 n")).1;
+        if list.starts_with("-n") && end == "--quit" {
+            // What the first commit adds is staged and on disk.
+            assert!(after.contains("\nA  m1\n"), "{program}: {after}");
+        }
+        (refused.0, state, ended.0, after)
+    };
+    let staged = "echo r > e; git add e; echo n > n; git add n";
+    for end in ["--abort", "--quit"] {
+        for (before, list, then) in [
+            ("echo mine > m3", "last~2 last~1 middle", staged),
+            ("echo mine > m3", "last~2 last~1 middle", "echo r > e"),
+            (staged, "-n middle~3..middle", ":"),
+            ("echo r > e", "-n middle~3..middle", ":"),
+        ] {
+            let git = ends("git", before, list, then, end);
+            assert!(git.1.contains("sequencer"), "{list}: {}", git.1);
+            let arks = ends(ARKS, before, list, then, end);
+            assert_eq!(git, arks, "{before}; {list}; {then}; {end}");
+        }
+    }
+}
