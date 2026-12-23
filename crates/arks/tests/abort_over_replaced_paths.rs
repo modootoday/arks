@@ -14,7 +14,9 @@ const ARKS: &str = env!("CARGO_BIN_EXE_arks");
 
 /// `other` deletes `gone/x` and `deep/e/x`, changes `b` and `d/x`, and adds
 /// `new/x`; `a` and `c/x` conflict; nobody touches `keep/x`.
+/// With `core.ignorecase`, as on macOS, `reset --keep` of git gives up a staged file.
 const SETUP: &str = "set -e; git init -q -b main .; git config core.autocrlf false
+git config core.ignorecase false
 mkdir c d gone deep deep/e keep; for f in a b c/x d/x gone/x deep/e/x keep/x; do echo 1 > $f; done
 git add .; git commit -qm base
 git checkout -q -b other; for f in a b c/x d/x; do echo 2 > $f; done; mkdir new; echo 2 > new/x
