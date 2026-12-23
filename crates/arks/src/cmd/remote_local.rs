@@ -725,10 +725,12 @@ pub(crate) fn fetch_local(
                 .iter()
                 .filter(|e| e.origin != Origin::Opportunistic && e.merge == pass)
             {
-                let label = match kind_of(&e.src) {
+                let tracking = e.src.strip_prefix("refs/remotes/");
+                let label = match (kind_of(&e.src), tracking) {
                     _ if e.src == "HEAD" => String::new(),
-                    "ref" => format!("'{}' of ", e.src),
-                    k => format!("{k} '{}' of ", short_ref(&e.src)),
+                    (_, Some(b)) => format!("remote-tracking branch '{b}' of "),
+                    ("ref", _) => format!("'{}' of ", e.src),
+                    (k, _) => format!("{k} '{}' of ", short_ref(&e.src)),
                 };
                 let tag = if e.merge { "" } else { "not-for-merge" };
                 body.push_str(&format!("{}\t{tag}\t{label}{shown}\n", e.oid.to_hex()));
