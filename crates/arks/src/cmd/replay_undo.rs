@@ -16,17 +16,25 @@ use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::time::SystemTime;
 
 /// `HEAD`, the index and the work tree before a replay.
 pub(crate) struct Before {
     branch: String,
     head: Oid,
-    index: Option<Vec<u8>>,
+    /// The index file and its time. The time comes back too: entries as young
+    /// as the index are recognised by it.
+    index: Option<(Vec<u8>, Option<SystemTime>)>,
     /// Paths whose content the replay may change: what `head` has there, and
     /// what the replay may write there.
     paths: BTreeMap<String, (Option<TreeFile>, Vec<TreeFile>)>,
     /// Paths that `head` does not track and that existed before.
     present: BTreeSet<String>,
+}
+
+fn index_with_time(path: &Path) -> Option<(Vec<u8>, Option<SystemTime>)> {
+    let time = fs::metadata(path).and_then(|m| m.modified()).ok();
+    Some((fs::read(path).ok()?, time))
 }
 
 impl Before {
@@ -73,7 +81,7 @@ impl Before {
         Ok(Self {
             branch,
             head,
-            index: fs::read(repo.index_path()).ok(),
+            index: index_with_time(&repo.index_path()),
             paths,
             present,
         })
@@ -143,8 +151,15 @@ impl Before {
     fn put_back_index(&self, repo: &Repository) -> CliResult<()> {
         let path = repo.index_path();
         match &self.index {
-            Some(bytes) if fs::read(&path).ok().as_ref() != Some(bytes) => {
-                Ok(arks_index::write_index_locked(&path, bytes)?)
+            Some((bytes, time)) if fs::read(&path).ok().as_ref() != Some(bytes) => {
+                arks_index::write_index_locked(&path, bytes)?;
+                if let Some(time) = time {
+                    fs::File::options()
+                        .write(true)
+                        .open(&path)?
+                        .set_modified(*time)?;
+                }
+                Ok(())
             }
             _ => Ok(()),
         }

@@ -7,6 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::SystemTime;
 use tempfile::TempDir;
 
 fn arks(cwd: &Path, args: &[&str]) -> Output {
@@ -116,7 +117,7 @@ fn base() -> (TempDir, PathBuf) {
     (dir, root)
 }
 
-struct State(String, String, String, Vec<u8>);
+struct State(String, String, String, Vec<u8>, SystemTime);
 
 fn state(root: &Path) -> State {
     State(
@@ -124,6 +125,10 @@ fn state(root: &Path) -> State {
         out(root, &["symbolic-ref", "HEAD"]),
         out(root, &["status", "--porcelain"]),
         fs::read(root.join(".git/index")).unwrap(),
+        fs::metadata(root.join(".git/index"))
+            .unwrap()
+            .modified()
+            .unwrap(),
     )
 }
 
@@ -133,6 +138,8 @@ fn assert_same(root: &Path, before: &State) {
     assert_eq!(now.1, before.1, "HEAD");
     assert_eq!(now.2, before.2, "status");
     assert!(now.3 == before.3, "the index file");
+    // Entries as young as the index are recognised by its time (#1338).
+    assert_eq!(now.4, before.4, "the time of the index file");
 }
 
 fn log(root: &Path) -> String {
