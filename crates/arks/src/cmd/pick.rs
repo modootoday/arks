@@ -973,7 +973,6 @@ fn skip(op: Op) -> CliResult<()> {
     run_todo(&todo[1..], &opts)
 }
 
-/// `--continue`: commit the resolved pick, then run the rest of the todo.
 /// What `--continue` gives to `commit`: the message is there, without an editor.
 fn commit_args(o: &Opts) -> Vec<String> {
     let mut args = vec!["--no-edit".to_string(), "--cleanup=strip".to_string()];
@@ -997,6 +996,7 @@ fn changes_in_the_way(op: Op) -> CliError {
     )
 }
 
+/// `--continue`: commit the resolved pick, then run the rest of the todo.
 fn resume(op: Op) -> CliResult<()> {
     let mut repo = open_repo()?;
     let seq = sequencer_dir(&repo);

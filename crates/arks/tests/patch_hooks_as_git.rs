@@ -131,6 +131,63 @@ fn the_hooks_around_a_patch_as_git() {
     compare(HOOKS, CASES);
 }
 
+/// `pre-applypatch` ends while another program holds the lock of the index.
+const LOCKED: &[&str] = &[
+    "echo other > \"${GIT_INDEX_FILE:-.git/index}.lock\"",
+    "echo n > n; git add n; echo other > \"${GIT_INDEX_FILE:-.git/index}.lock\"",
+];
+
+const LOCKED_CASES: &[(&str, &str)] = &[
+    ("$P am -q .git/p/*", "am"),
+    ("$P am -q -3 .git/p/*", "am"),
+    (
+        "cp .git/index .git/own.idx; export GIT_INDEX_FILE=.git/own.idx; $P am -q .git/p/*",
+        "am",
+    ),
+    (
+        "git checkout -q side => $P rebase -q --apply main",
+        "rebase",
+    ),
+    (
+        "git checkout -q taken; $P am -q -3 .git/p/*; echo z > a; git add a => $P am --continue",
+        "am",
+    ),
+    (
+        "git checkout -q side; $P rebase -q --apply taken; echo z > a; git add a => $P rebase --continue",
+        "rebase",
+    ),
+];
+
+/// The lock stays, there is no commit, and `--continue` works when the lock is gone.
+#[test]
+fn a_held_lock_stops_before_the_commit() {
+    if !stock_git() {
+        return;
+    }
+    for script in LOCKED {
+        for (case, command) in LOCKED_CASES {
+            let said = ["git", ARKS].iter().map(|program| {
+                let hook = format!("pre-applypatch:{script}");
+                let case = format!(
+                    "{case}; echo \"=> $?\" > .git/seen; cat .git/*.lock >> .git/seen
+                     git log --format=%s -1 >> .git/seen; git ls-files -s >> .git/seen
+                     rm -r .git/*.lock .git/hooks; $P {command} --continue"
+                );
+                run(program, &hook, &case)
+            });
+            let said: Vec<_> = said.collect();
+            let ctx = format!("{script}; {case}: {said:?}");
+            assert!(said.iter().all(|s| *s == said[0]), "{ctx}");
+            let refused = if *command == "am" {
+                "=> 128\nother\n"
+            } else {
+                "=> 1\nother\n"
+            };
+            assert!(said[0].1.contains(refused), "{ctx}");
+        }
+    }
+}
+
 /// Fixed values, for a run without git.
 #[test]
 fn the_apply_backend_runs_the_patch_hooks() {
