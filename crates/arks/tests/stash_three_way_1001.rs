@@ -114,7 +114,7 @@ fn stash_pop_conflict_keeps_the_entry_and_records_stages() {
         "{stdout}"
     );
     assert!(
-        String::from_utf8_lossy(&pop.stderr)
+        String::from_utf8_lossy(&pop.stdout)
             .contains("The stash entry is kept in case you need it again.")
     );
     assert_eq!(
@@ -144,7 +144,7 @@ fn stash_pop_still_refuses_when_the_path_has_local_changes() {
     fs::write(root.join("a"), numbered(Some((15, "local-15")))).unwrap();
 
     let pop = arks(&root, &["stash", "pop"]);
-    assert_eq!(pop.status.code(), Some(1));
+    assert_eq!(pop.status.code(), Some(128));
     assert!(
         String::from_utf8_lossy(&pop.stderr).contains("would be overwritten by merge"),
         "{}",

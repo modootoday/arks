@@ -56,10 +56,10 @@ fn arks(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// The staged changes are refused. git 2.43.0 ends with 1, git 2.56.1
-/// with 128, with the same message; arks always ends with 1.
+/// The staged changes are refused. git 2.56.1 ends with 128, and so does arks;
+/// git 2.43.0 ends with 1, with the same message.
 fn assert_refused(tool: &str, status: Option<i32>, ctx: &str) {
-    let allowed: &[i32] = if tool == "arks" { &[1] } else { &[1, 128] };
+    let allowed: &[i32] = if tool == "arks" { &[128] } else { &[1, 128] };
     assert!(
         status.is_some_and(|s| allowed.contains(&s)),
         "{ctx}: status {status:?}"
