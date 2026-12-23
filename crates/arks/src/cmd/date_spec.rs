@@ -264,8 +264,13 @@ fn human(sig: &Signature, now: i64, local: bool) -> String {
 /// and `O` of the GNU C library in the C locale. What is no conversion stays as it is.
 ///
 /// Cite: <https://www.gnu.org/software/libc/manual/html_node/Formatting-Calendar-Time.html>.
+///
+/// A time without a date is shown as the start of 1970 in UTC.
 pub fn strftime(fmt: &str, ts: i64, tz: &str) -> String {
-    strftime_in(fmt, ts, tz, "")
+    match has_date(ts, tz) {
+        true => strftime_in(fmt, ts, tz, ""),
+        false => strftime_in(fmt, 0, "+0000", ""),
+    }
 }
 
 /// [`strftime`] with the name of the zone, which `%Z` shows. The time has to have a date.
@@ -609,6 +614,17 @@ mod tests {
         let shown = |form: &str| strftime(form, 1_483_228_800, "+0000").len();
         assert_eq!(shown("%5000Y"), 5000);
         assert_eq!(shown("%99999999999999999999Y"), MAX_WIDTH);
+    }
+
+    #[test]
+    fn every_number_can_be_formatted() {
+        let shown = |at: i64, zone: &str| strftime("%Y-%m-%d %H:%M %z", at, zone);
+        for at in [i64::MAX, i64::MIN, 2 * LAST_SECOND, -2 * LAST_SECOND] {
+            for zone in ["+0000", "+1400", "-1200"] {
+                assert_eq!(shown(at, zone), "1970-01-01 00:00 +0000", "{at} {zone}");
+            }
+        }
+        assert_eq!(shown(LAST_SECOND + 1, "+0000"), "1970-01-01 00:00 +0000");
     }
 
     #[test]
