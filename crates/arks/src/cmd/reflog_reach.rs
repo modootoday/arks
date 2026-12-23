@@ -116,29 +116,58 @@ pub(crate) fn reason(e: &std::io::Error) -> String {
     }
 }
 
-/// The names of the refs with a file of their own below `dir`, which is `name`. A file that
-/// goes away meanwhile is none.
-fn loose_refs(dir: &Path, name: &str, out: &mut BTreeSet<String>) -> Result<(), String> {
-    let failed = |e: &std::io::Error| format!("cannot read {name}: {}", reason(e));
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(failed(&e)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| failed(&e))?;
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if file.ends_with(".lock") || file.starts_with('.') {
-            continue;
+/// The loose refs. One whose name is not UTF-8 cannot be asked for by its name, so there is
+/// the id in its file.
+#[derive(Default)]
+struct LooseRefs {
+    names: BTreeSet<String>,
+    ids: HashSet<Oid>,
+}
+
+impl LooseRefs {
+    /// Add those in the directory `dir`, which is called `name`. `utf8` says whether that is
+    /// its whole name.
+    fn add(&mut self, dir: &Path, name: &str, utf8: bool) -> Result<(), String> {
+        let failed = |e: &std::io::Error| format!("cannot read {name}: {}", reason(e));
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(failed(&e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| failed(&e))?;
+            let file = entry.file_name();
+            let utf8 = utf8 && file.to_str().is_some();
+            let file = file.to_string_lossy();
+            if file.ends_with(".lock") || file.starts_with('.') {
+                continue;
+            }
+            let child = format!("{name}/{file}");
+            if entry.path().is_dir() {
+                self.add(&entry.path(), &child, utf8)?;
+            } else if utf8 {
+                self.names.insert(child);
+            } else {
+                self.ids.extend(id_in(&entry.path(), &child)?);
+            }
         }
-        let child = format!("{name}/{file}");
-        if entry.path().is_dir() {
-            loose_refs(&entry.path(), &child, out)?;
-        } else {
-            out.insert(child);
-        }
+        Ok(())
     }
-    Ok(())
+}
+
+/// The id in the file of a ref. What a symbolic ref names is a ref of its own.
+fn id_in(file: &Path, name: &str) -> Result<Option<Oid>, String> {
+    let text = match fs::read(file) {
+        Ok(text) => String::from_utf8_lossy(&text).into_owned(),
+        // Packed or deleted meanwhile.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {name}: {}", reason(&e))),
+    };
+    if text.starts_with("ref:") {
+        return Ok(None);
+    }
+    let id = Oid::from_hex(text.trim_end());
+    id.map(Some).map_err(|e| format!("cannot read {name}: {e}"))
 }
 
 /// What every ref names, or why that is not known. A symbolic ref to a branch that does not
@@ -151,14 +180,14 @@ fn all_tips(repo: &Repository) -> Result<HashSet<Oid>, String> {
     }
     // `pack-refs` writes the packed ref before it removes the file. In this order a ref
     // that moves meanwhile is seen in one of the two places.
-    let mut loose = BTreeSet::new();
-    loose_refs(&repo.common_dir().join("refs"), "refs", &mut loose)?;
+    let mut loose = LooseRefs::default();
+    loose.add(&repo.common_dir().join("refs"), "refs", true)?;
     if repo.git_dir() != repo.common_dir() {
-        loose_refs(&repo.git_dir().join("refs"), "refs", &mut loose)?;
+        loose.add(&repo.git_dir().join("refs"), "refs", true)?;
     }
     let packed = packed_refs(repo).map_err(|e| e.to_string())?;
-    let mut tips = HashSet::new();
-    for name in &loose {
+    let mut tips = loose.ids;
+    for name in &loose.names {
         match repo.refs().resolve(name) {
             Ok(oid) => drop(tips.insert(oid)),
             Err(
@@ -167,7 +196,9 @@ fn all_tips(repo: &Repository) -> Result<HashSet<Oid>, String> {
             Err(e) => return Err(format!("cannot read {name}: {e}")),
         }
     }
-    let only_packed = packed.iter().filter(|(name, _)| !loose.contains(*name));
+    let only_packed = packed
+        .iter()
+        .filter(|(name, _)| !loose.names.contains(*name));
     tips.extend(only_packed.map(|(_, oid)| *oid));
     Ok(tips)
 }

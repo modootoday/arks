@@ -105,6 +105,30 @@ fn a_ref_that_cannot_be_read_does_not_empty_a_log() {
 }
 
 /// A symbolic ref to a branch that does not exist is no error.
+/// The commit that was reset away has a branch whose name, or that of its directory, is not
+/// UTF-8. Its entries in the log of `HEAD` stay, also when the file has no id in it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_loose_ref_with_a_name_in_another_encoding_counts() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    for path in [&b"caf\xe9"[..], b"caf\xe9/x"] {
+        for garbage in [false, true] {
+            for command in COMMANDS {
+                let (_dir, root) = repo();
+                let before = logs(&root);
+                let file = root.join(".git/refs/heads").join(OsStr::from_bytes(path));
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let id = arks(&root, 0, &["rev-parse", "HEAD@{1}"]).stdout;
+                let text = if garbage { b"garbage\n" } else { &id[..] };
+                fs::write(&file, text).unwrap();
+                arks(&root, 0, command);
+                assert_eq!(logs(&root)[0], before[0], "{command:?} {garbage}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_dangling_symbolic_ref_changes_nothing() {
     let (_dir, root) = repo();
