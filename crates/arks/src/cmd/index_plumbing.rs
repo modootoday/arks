@@ -1334,6 +1334,8 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     if update && let Some(w) = work.as_ref() {
+        let links = crate::cmd::submodule_state::gitlink_paths(&old.entries);
+        crate::cmd::submodule_state::remove_gitlink_dirs(w, &links, &writes);
         for (p, v) in &writes {
             let abs = w.join(p);
             match v {
@@ -1352,6 +1354,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                         *e = fresh;
                     }
                 }
+                None if links.contains(p) => {}
                 None => {
                     if abs.is_file() || abs.is_symlink() {
                         let _ = fs::remove_file(&abs);
