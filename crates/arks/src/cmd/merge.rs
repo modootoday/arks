@@ -415,7 +415,8 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     if o.ff == Ff::Only {
         return Err(CliError::fatal("Not possible to fast-forward, aborting."));
     }
-    refuse_dirty_tracked(&repo, &touched_paths(&repo, o, &head, &theirs)?)?;
+    let touched = touched_paths(&mut repo, o, &head, &theirs)?;
+    refuse_dirty_tracked(&repo, &touched)?;
     let strategy = o.strategy.clone().unwrap_or_else(|| "ort".to_string());
     let work = work_tree(&repo)?;
     let mut trivial = false;
@@ -771,17 +772,17 @@ fn refuse_dirty_tracked(
 /// Paths whose blob or file mode differs between the trees of `a` and `b`, except those
 /// that `b` left as they are in `base`: there the merge keeps the file of `a`.
 fn touched_paths(
-    repo: &arks_repo::Repository,
+    repo: &mut arks_repo::Repository,
     o: &MergeOpts,
     a: &arks_oid::Oid,
     b: &arks_oid::Oid,
 ) -> CliResult<std::collections::HashSet<String>> {
     let base = match o.subtree_shift {
         Some(_) => None,
-        None => arks_repo::merge_base_oid(repo, a, b)?,
+        None => crate::cmd::merge_engine::merge_base_tree(repo, a, b)?,
     };
     let base = match base {
-        Some(oid) => crate::cmd::switch_tree::commit_files(repo, &oid)?,
+        Some(tree) => crate::cmd::switch_tree::commit_files(repo, &tree)?,
         None => Default::default(),
     };
     let x = crate::cmd::switch_tree::commit_files(repo, a)?;
