@@ -146,8 +146,12 @@ fn replay_detached(branch: &str, head: Oid, upstream: Oid, commits: &[Oid]) -> C
     crate::cmd::hooks::run_post_checkout_best_effort(&open_repo()?, &head, &upstream);
     let mut rewritten: Vec<(Oid, Oid)> = Vec::new();
     for oid in commits {
+        let before = open_repo()?.head_oid()?;
         cherry_pick_oid(oid, false)?;
-        rewritten.push((*oid, open_repo()?.head_oid()?));
+        let new = open_repo()?.head_oid()?;
+        if new != before {
+            rewritten.push((*oid, new));
+        }
     }
     let mut repo = open_repo()?;
     let new = repo.head_oid()?;
