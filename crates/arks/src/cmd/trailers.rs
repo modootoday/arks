@@ -372,8 +372,9 @@ pub fn stripspace(text: &str, strip_comments: bool) -> String {
     String::from_utf8_lossy(&stripspace_bytes(text.as_bytes(), comment)).into_owned()
 }
 
-/// [`stripspace`] for a text in any encoding; lines that start with `comment` go. Only space, tab and carriage return are taken
-/// from the end of a line; a wide space (U+3000) for example stays, as in git.
+/// [`stripspace`] for a text in any encoding; lines that start with `comment` go. Only space,
+/// tab and carriage return are taken from the end of a line; a wide space (U+3000) for example
+/// stays, as in git.
 pub fn stripspace_bytes(text: &[u8], comment: Option<&[u8]>) -> Vec<u8> {
     let mut out = Vec::new();
     let mut pending_blank = false;
