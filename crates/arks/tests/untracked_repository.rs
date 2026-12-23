@@ -71,6 +71,7 @@ const LAYOUTS: &[&str] = &[
     "ignored",
     "tracked inside",
     "not a repository",
+    "damaged HEAD",
     "gitdir of nothing",
     "bare",
 ];
@@ -107,6 +108,10 @@ fn prepare(root: &Path, layout: &str) {
         }
         "not a repository" => {
             write(root, "n/own", "word\n");
+            write(root, "n/.git/HEAD", "word\n");
+        }
+        "damaged HEAD" => {
+            repository(&root.join("n"), true);
             write(root, "n/.git/HEAD", "word\n");
         }
         "gitdir of nothing" => {
