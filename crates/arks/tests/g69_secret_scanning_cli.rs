@@ -513,3 +513,34 @@ fn g69_git_personality_preserves_stock_commit_unless_opted_in() {
     );
     assert!(String::from_utf8_lossy(&blocked_cfg.stderr).contains("gitlab_pat"));
 }
+
+/// The check looks at what is committed, also when a `pre-commit` hook staged it.
+#[cfg(unix)]
+#[test]
+fn the_check_sees_what_the_pre_commit_hook_stages() {
+    use std::os::unix::fs::PermissionsExt;
+    let with_key = format!("key = {}\n", syn_aws());
+    for (staged, by_hook, commits) in [
+        ("clean\n", with_key.as_str(), false),
+        (&with_key, "clean\n", true),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        assert_ok(&run_arks(dir, &["init", "-q"], &[]), "init");
+        fs::write(dir.join(".git/formatted"), by_hook).unwrap();
+        fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        let hook = dir.join(".git/hooks/pre-commit");
+        let body = format!(
+            "#!/bin/sh\ncat .git/formatted > f; '{}' add f\n",
+            arks_bin()
+        );
+        fs::write(&hook, body).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("f"), staged).unwrap();
+        assert_ok(&run_arks(dir, &["add", "f"], &[]), "add");
+        let out = run_arks(dir, &["commit", "-m", "one"], &[]);
+        assert_eq!(out.status.success(), commits, "{out:?}");
+        let head = run_arks(dir, &["rev-parse", "-q", "--verify", "HEAD"], &[]);
+        assert_eq!(head.status.success(), commits);
+    }
+}

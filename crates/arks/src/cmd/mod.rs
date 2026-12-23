@@ -20,6 +20,7 @@ pub mod clone;
 pub mod commit;
 pub mod commit_graph;
 mod commit_paths;
+mod commit_staged;
 pub mod config;
 pub mod core;
 pub mod credential;
