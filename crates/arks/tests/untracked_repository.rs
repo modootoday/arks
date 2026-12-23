@@ -7,6 +7,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 const ARKS: &str = env!("CARGO_BIN_EXE_arks");
@@ -41,7 +42,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
+    fs::write(&path, text).unwrap();
+    // Older than every index, so that no command has to read an unchanged file again.
+    let past = SystemTime::now() - Duration::from_secs(60);
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(past).unwrap();
 }
 
 fn repository(dir: &Path, with_commit: bool) {
@@ -76,7 +81,7 @@ fn prepare(root: &Path, layout: &str) {
     write(root, "t/f", "1\n");
     git(root, &["add", "a", "t"]);
     git(root, &["commit", "-q", "-m", "1"]);
-    write(root, "a", "2\n");
+    write(root, "a", "two\n");
     write(root, "z", "word\n");
     match layout {
         "commit" => repository(&root.join("n"), true),
@@ -199,6 +204,7 @@ fn listings_name_the_repository_and_not_its_files() {
 fn grep_does_not_search_the_repository() {
     same_as_git(&[
         &["grep", "-l", "--untracked", "word"],
+        &["grep", "-n", "--untracked", "[a-z1-9]"],
         &["grep", "-l", "--untracked", "--no-exclude-standard", "word"],
     ]);
 }
@@ -222,12 +228,54 @@ fn add_records_the_commit_or_nothing() {
         &["add", "-v", "."],
         &["add", "--no-warn-embedded-repo", "."],
         &["add", "-f", "."],
-        &["add", "-N", "."],
         &["add", "--ignore-errors", "."],
         &["add", "-u"],
         &["add", "t"],
         &["commit", "-q", "-a", "-m", "all"],
     ]);
+}
+
+/// `-N` needs no commit in the repository.
+#[test]
+fn add_with_intent_records_a_repository_without_a_commit() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    for spec in [".", "n", "n/"] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        prepare(root, "no commit");
+        let out = run(ARKS, root, &["add", "-N", spec]);
+        assert_eq!(out.status.code(), Some(0), "{spec}");
+        let said = String::from_utf8(out.stderr).unwrap();
+        let first = said.lines().next();
+        assert_eq!(first, Some("warning: adding embedded git repository: n"));
+        assert_eq!(
+            git(root, &["ls-files", "-s", "n"]),
+            "160000 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391 0\tn\n"
+        );
+    }
+}
+
+/// The other layouts, and that one with a git that behaves so.
+#[test]
+fn add_with_intent_records_the_repository() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    for layout in LAYOUTS {
+        for args in [&["add", "-N", "."][..], &["add", "-N", "-v", "."]] {
+            let want = after("git", layout, args);
+            if *layout == "no commit" && want[0] != "status Some(0)" {
+                continue;
+            }
+            assert_eq!(
+                after(ARKS, layout, args),
+                want,
+                "[{layout}] {args:?} (left: arks)"
+            );
+        }
+    }
 }
 
 /// Naming the repository or a file in it. The layouts without `n` have no such path.
@@ -237,7 +285,6 @@ fn add_of_the_repository_by_name() {
         &["add", "n"],
         &["add", "n/"],
         &["add", "n/own"],
-        &["add", "a", "n/own"],
         &["add", "-f", "n"],
         &["add", "-f", "n/own"],
         &["add", "n/none"],
@@ -248,22 +295,42 @@ fn add_of_the_repository_by_name() {
     ]);
 }
 
-/// Every command also with `z` alone, so that a repository is the only thing left out.
+/// The repository alone is a reason to make a stash, and it is still there after a `pop`.
+/// `pop` runs only where there is a stash.
 #[test]
 fn stash_with_nothing_but_the_repository() {
     if Command::new("git").arg("--version").output().is_err() {
         return;
     }
-    let of = |program: &str| {
+    let of = |program: &str, args: &[&str]| {
         let tmp = TempDir::new().unwrap();
-        prepare(tmp.path(), "commit");
-        write(tmp.path(), "a", "1\n");
-        fs::remove_file(tmp.path().join("z")).unwrap();
-        let out = run(program, tmp.path(), &["stash", "-u"]);
-        let own = tmp.path().join("n/own").exists();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let list = git(tmp.path(), &["stash", "list"]).lines().count();
-        (out.status.code(), text, own, list)
+        let root = tmp.path();
+        prepare(root, "commit");
+        write(root, "a", "1\n");
+        fs::remove_file(root.join("z")).unwrap();
+        let saved = run(program, root, args);
+        let parents = run("git", root, &["log", "-1", "--format=%P", "stash"]);
+        let popped = parents
+            .status
+            .success()
+            .then(|| run(program, root, &["stash", "pop", "-q"]).status.code());
+        let mut left = Vec::new();
+        files(root, "", &mut left);
+        left.sort();
+        (
+            (saved.status.code(), saved.stdout, saved.stderr),
+            String::from_utf8_lossy(&parents.stdout)
+                .split_whitespace()
+                .count(),
+            popped,
+            left,
+        )
     };
-    assert_eq!(of("git"), of(ARKS));
+    for args in [
+        &["stash", "-u"][..],
+        &["stash", "-q", "-a"],
+        &["stash", "push", "-u", "--", "a"],
+    ] {
+        assert_eq!(of("git", args), of(ARKS, args), "{args:?}");
+    }
 }

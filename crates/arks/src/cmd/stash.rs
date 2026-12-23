@@ -251,7 +251,8 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     let matches = |p: &str| crate::cmd::log_format::path_in_specs(p, &specs);
     let indexed: std::collections::HashSet<String> =
         index.entries.iter().map(|e| e.path.clone()).collect();
-    let untracked = untracked::to_save(&work, &index.entries, o.untracked, matches)?;
+    let (untracked, any_untracked) =
+        untracked::to_save(&work, &index.entries, o.untracked, matches)?;
     let head_map = commit_entry_map(repo, &head)?;
     for s in &specs {
         let hit = indexed
@@ -366,7 +367,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     }
     tracked.sort();
     tracked.dedup();
-    if tracked.len() == beside && untracked.is_empty() {
+    if tracked.len() == beside && !any_untracked {
         return Ok(None);
     }
     let w_tree = tree_of(repo, &w_entries)?;
@@ -396,7 +397,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     };
     let i_commit = commit(repo, i_tree, vec![head], format!("index on {base}\n"))?;
     let mut parents = vec![head, i_commit];
-    if !untracked.is_empty() {
+    if any_untracked {
         let mut u_entries = Vec::with_capacity(untracked.len());
         for p in &untracked {
             let abs = work.join(p);
