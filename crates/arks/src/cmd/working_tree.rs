@@ -1,6 +1,7 @@
 //! Working-tree / index path ops: restore, reset, diff, rm, mv, clean.
 
 use crate::cmd::branch::restore_paths_mode;
+use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed};
 use crate::cmd::shared::{head_blob_map, resolve_rev};
 use crate::cmd::unmerged_paths::{Unmerged, check_options};
 use crate::error::{CliError, CliResult};
@@ -170,8 +171,8 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         }
         return Ok(());
     }
-    if mode == "keep" || mode == "merge" {
-        crate::cmd::merge_reset::keep_or_merge_check(&repo, &work, &target, mode == "keep", &rev)?;
+    if mode == "keep" {
+        keep_or_merge_check(&repo, &work, &target, true, &reset_failed(&rev))?;
     }
     let prior_index = read_index(&repo).map(|i| i.entries).unwrap_or_default();
     let old = repo.head_oid().ok();
@@ -179,10 +180,11 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     // (e.g. symlink directory escape or conflict) never leaves HEAD silently moved.
     match mode {
         "keep" => {
+            prepare_keep(&repo, &work, &target)?;
             crate::cmd::switch_tree::two_way_switch(&repo, &work, old.as_ref(), &target)?;
         }
         "merge" => {
-            crate::cmd::merge_reset::merge_reset_tree(&repo, &work, &target)?;
+            merge_reset_tree(&repo, &work, &target, &reset_failed(&rev))?;
         }
         "hard" => {
             reset_tree_paths(&repo, &work, &target, &prior_index, &rev)?;
