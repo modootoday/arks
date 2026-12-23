@@ -263,7 +263,7 @@ file	crates/arks/src/cmd/sparse_checkout.rs	1050
 file	crates/arks/src/cmd/stash.rs	1250
 file	crates/arks/src/cmd/status_report.rs	1150
 file	crates/arks/src/cmd/update_self.rs	1600
-file	crates/arks/src/cmd/working_tree.rs	1500
+file	crates/arks/src/cmd/working_tree.rs	1350
 file	crates/arks/src/cmd/worktree.rs	1150
 file	crates/arks/src/factory/effects.rs	1150
 file	crates/arks/src/factory/layers/git_porcelain.rs	1200
