@@ -1295,11 +1295,8 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         }
         return Ok(());
     }
-    if o.apply && !o.quiet {
-        println!(
-            "Applying: {}",
-            crate::cmd::log_format::subject_line(&c.message)
-        );
+    if o.apply {
+        commit::begin_patch(&repo, dir, oid, &c, o).map_err(Stop::Fail)?;
     }
     let empty_tree = put(&mut repo, ObjectKind::Tree, Vec::new()).map_err(refuse)?;
     let parent_tree = match parent {

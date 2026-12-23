@@ -92,6 +92,7 @@ pub mod pack_objects;
 pub mod pack_refs;
 pub mod pack_transport;
 pub mod patch;
+mod patch_hooks;
 pub mod patch_id;
 pub(crate) mod pathspec;
 pub(crate) mod pathspec_args;

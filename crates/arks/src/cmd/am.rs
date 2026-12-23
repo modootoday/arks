@@ -10,6 +10,7 @@
 
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::patch::{parse_rfc2822_date, three_way_tip};
+use crate::cmd::patch_hooks;
 use crate::cmd::replay::{PathDelta, put_blob};
 use crate::cmd::shared::{commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
@@ -304,6 +305,7 @@ fn read_num(dir: &Path, name: &str) -> CliResult<usize> {
 }
 
 fn bump(dir: &Path) -> CliResult<()> {
+    patch_hooks::forget(dir);
     let n = read_num(dir, "next")?;
     fs::write(dir.join("next"), format!("{}\n", n + 1))?;
     Ok(())
@@ -587,6 +589,21 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             "{out}Patch failed at {n:04} {subject}\nWhen you have resolved this problem, run \"git am --continue\".\nIf you prefer to skip this patch, run \"git am --skip\" instead.\nTo restore the original branch and stop patching, run \"git am --abort\"."
         )
     };
+    if files.is_empty() && !had_files {
+        match o.empty.as_str() {
+            "drop" => return Ok(()),
+            "keep" => {}
+            _ => {
+                println!("Patch is empty.");
+                return Err(CliError::Exit(
+                    128,
+                    "When you have resolved this problem, run \"git am --continue\".\nIf you prefer to skip this patch, run \"git am --skip\" instead.\nTo record the empty patch as an empty commit, run \"git am --allow-empty\".\nTo restore the original branch and stop patching, run \"git am --abort\".".into(),
+                ));
+            }
+        }
+    }
+    let message = full_message(msg, o)?;
+    patch_hooks::before_patch(&repo, &state_dir(&repo), o.no_verify, &message)?;
     // A file the patch touches must match the index: the patched result is
     // written over the working-tree file, so a local edit there would be lost
     // (#1000). Git stops the same way (git-am(1), git-apply(1) `--index`).
@@ -611,19 +628,6 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             128,
             "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
         ));
-    }
-    if files.is_empty() && !had_files {
-        match o.empty.as_str() {
-            "drop" => return Ok(()),
-            "keep" => {}
-            _ => {
-                println!("Patch is empty.");
-                return Err(CliError::Exit(
-                    128,
-                    "When you have resolved this problem, run \"git am --continue\".\nIf you prefer to skip this patch, run \"git am --skip\" instead.\nTo record the empty patch as an empty commit, run \"git am --allow-empty\".\nTo restore the original branch and stop patching, run \"git am --abort\".".into(),
-                ));
-            }
-        }
     }
     let mut deltas = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
@@ -801,58 +805,17 @@ fn commit_message(
         committer.timestamp = author.timestamp;
         committer.timezone = author.timezone.clone();
     }
-    let mut message = full_message(msg, o)?;
     let repo = open_repo()?;
-    // applypatch-msg <file>: may edit the proposed message; a failure stops
-    // the patch (githooks(5)).
-    let dir = state_dir(&repo);
-    let msg_file = if dir.is_dir() {
-        dir.join("final-commit")
-    } else {
-        repo.git_dir().join("AM_FINAL_COMMIT")
+    let message = match patch_hooks::message(&state_dir(&repo)) {
+        Some(message) => message,
+        None => full_message(msg, o)?,
     };
-    fs::write(&msg_file, &message)?;
-    let work = crate::util::work_tree(&repo).ok();
-    let msg_arg = crate::cmd::hooks::format_hook_arg_path(work.as_deref(), &msg_file);
-    let checked = crate::cmd::hooks::run_sync_hook_with_args(
-        &repo,
-        o.no_verify,
-        "applypatch-msg",
-        &[msg_arg.as_str()],
-        None,
-    );
-    if checked.is_ok()
-        && let Ok(edited) = fs::read_to_string(&msg_file)
-    {
-        message = edited;
-    }
-    if !dir.is_dir() {
-        let _ = fs::remove_file(&msg_file);
-    }
-    // git am stops without a message of its own; the hook has spoken.
-    checked.map_err(|_| CliError::silent(1))?;
     drop(repo);
-    // pre-applypatch: after the patch is applied, before the commit.
     let no_verify = o.no_verify;
-    let pre_applypatch = move || -> CliResult<()> {
-        crate::cmd::hooks::run_sync_hook_with_args(
-            &open_repo()?,
-            no_verify,
-            "pre-applypatch",
-            &[],
-            None,
-        )
-        .map_err(|_| CliError::silent(1))
-    };
+    let pre_applypatch = move || patch_hooks::before_commit(&open_repo()?, no_verify);
     let post_applypatch = || {
         if let Ok(repo) = open_repo() {
-            let _ = crate::cmd::hooks::run_sync_hook_with_args(
-                &repo,
-                false,
-                "post-applypatch",
-                &[],
-                None,
-            );
+            patch_hooks::after_commit(&repo);
         }
     };
     // git am reports `Applying: <subject>` instead of a commit summary.
