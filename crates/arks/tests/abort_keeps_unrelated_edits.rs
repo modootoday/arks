@@ -189,6 +189,9 @@ fn merge_abort_writes_files_in_checkout_form() {
 #[test]
 fn merge_abort_converts_by_the_attributes_it_restores() {
     let (_dir, root) = conflicting_branches_with_a_local_edit();
+    // The system configuration may ask for CRLF, as on Windows.
+    let lf = ["config", "core.autocrlf", "false"];
+    ok(&run_arks(&root, &lf), "config");
     fs::write(root.join("keep"), "k1\nk2\nk3\n").unwrap();
     ok(&run_arks(&root, &["switch", "side"]), "switch side");
     fs::write(root.join(".gitattributes"), "a text eol=crlf\n").unwrap();
