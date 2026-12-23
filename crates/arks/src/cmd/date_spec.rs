@@ -157,7 +157,40 @@ fn local_time(ts: i64) -> (i64, String) {
     (offset, name)
 }
 
-#[cfg(not(unix))]
+/// As on Unix, from the C library that git uses too, so that `TZ` is read as it reads it. The
+/// library knows the years 1970 to 3000; other times get the zone of the nearest of them.
+#[cfg(windows)]
+fn local_time(ts: i64) -> (i64, String) {
+    unsafe extern "C" {
+        fn wcsftime(to: *mut u16, size: usize, format: *const u16, tm: *const libc::tm) -> usize;
+    }
+    let ts = ts.clamp(0, 32_535_215_999);
+    let format = [u16::from(b'%'), u16::from(b'Z'), 0];
+    let mut name = [0u16; 128];
+    // SAFETY: `tm` may be all zeros and all pointers are valid for the calls; `name` is not
+    // filled beyond its length, which the library returns.
+    let (tm, length) = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_s(&mut tm, &ts) != 0 {
+            return (0, "UTC".to_string());
+        }
+        let length = wcsftime(name.as_mut_ptr(), name.len(), format.as_ptr(), &tm);
+        (tm, length)
+    };
+    // The local day is that of UTC, the one before or the one after.
+    let utc = civil(ts, "+0000");
+    let days = match (i64::from(tm.tm_wday) - i64::from(utc.wd)).rem_euclid(7) {
+        6 => -1,
+        days => days,
+    };
+    let seconds = |h: i64, m: i64, s: i64| (h * 60 + m) * 60 + s;
+    let local = seconds(tm.tm_hour.into(), tm.tm_min.into(), tm.tm_sec.into());
+    let utc = seconds(utc.h.into(), utc.mi.into(), utc.s.into());
+    let name = String::from_utf16_lossy(&name[..length]);
+    (days * 86_400 + local - utc, name)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn local_time(_ts: i64) -> (i64, String) {
     (0, "UTC".to_string())
 }
