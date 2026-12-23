@@ -29,7 +29,7 @@ use std::path::PathBuf;
 
 mod left;
 
-pub(crate) use left::{leave, left_by_checkout, refuse_switch};
+pub(crate) use left::{leave, left_by_checkout, refuse_switch, waiting};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -134,36 +134,34 @@ fn run(op: Op, args: &[String]) -> CliResult<()> {
         return Err(usage(op));
     }
     let repo = open_repo()?;
-    if sequencer_dir(&repo).is_dir() {
-        return Err(CliError::Exit(
-            128,
-            format!(
-                "error: {} is already in progress\nhint: try \"git {} (--continue | --abort | --quit)\"\nfatal: {} failed",
-                op.name(),
-                op.name(),
-                op.name()
-            ),
-        ));
+    let commits = pick_list(&repo, op, &revs)?;
+    if commits.is_empty() {
+        return Err(failed(op, "empty commit set passed"));
+    }
+    if commits.len() > 1 {
+        left::refuse_second_list(&repo)?;
+    }
+    if !opts.no_commit {
+        left::refuse_unmerged(&repo, op)?;
     }
     crate::cmd::replay::refuse_exclusive_sequencer_state(
         &repo,
         crate::cmd::replay::SequencerOp::CherryPick,
     )?;
-    let commits = pick_list(&repo, op, &revs)?;
-    if commits.is_empty() {
-        return Err(failed(op, "empty commit set passed"));
-    }
     let head = repo.head_oid()?;
     drop(repo);
     let todo: Vec<(Op, Oid)> = commits.into_iter().map(|c| (op, c)).collect();
-    if todo.len() > 1 {
-        let repo = open_repo()?;
-        let dir = sequencer_dir(&repo);
-        fs::create_dir_all(&dir)?;
-        fs::write(dir.join("head"), format!("{}\n", head.to_hex()))?;
-        fs::write(dir.join("abort-safety"), format!("{}\n", head.to_hex()))?;
-        write_opts(&dir, &opts)?;
+    if let [(op, oid)] = todo.as_slice() {
+        // A list that waits goes on after this one commit.
+        return left::note_head(pick_one(*op, oid, &opts));
     }
+    let repo = open_repo()?;
+    let dir = sequencer_dir(&repo);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("head"), format!("{}\n", head.to_hex()))?;
+    fs::write(dir.join("abort-safety"), format!("{}\n", head.to_hex()))?;
+    write_opts(&dir, &opts)?;
+    drop(repo);
     run_todo(&todo, &opts)
 }
 
@@ -771,16 +769,16 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     let originally_empty = parent_tree == c.tree;
     if tree == head_c.tree && !(o.keep_redundant || (originally_empty && o.allow_empty)) {
         fs::write(git_dir.join("MERGE_MSG"), &msg)?;
-        write_head_file(true)?;
+        write_head_file(op == Op::Pick)?;
         drop(repo);
         let repo = open_repo()?;
         crate::cmd::status_report::print_long_status(&repo)?;
-        let n = op.name();
+        if op == Op::Revert {
+            return Err(CliError::silent(1));
+        }
         return Err(CliError::Exit(
             1,
-            format!(
-                "The previous {n} is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n"
-            ),
+            "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n".into(),
         ));
     }
     commit_result(&mut repo, op, oid, &c, tree, head, msg, o)
@@ -951,6 +949,7 @@ fn abort(op: Op) -> CliResult<()> {
     let head = repo.head_oid()?;
     let work = work_tree(&repo)?;
     merge_reset_tree(&repo, &work, &target, &reset_failed(&target.to_hex()))?;
+    left::set_orig_head(&repo, &head)?;
     if head != target {
         update_head(&repo, &head, &target, "cherry-pick: abort")?;
     }
@@ -961,13 +960,14 @@ fn abort(op: Op) -> CliResult<()> {
 fn skip(op: Op) -> CliResult<()> {
     let repo = open_repo()?;
     if stopped_op(&repo) != Some(op) {
-        return Err(failed(op, &format!("no {} in progress", op.name())));
+        left::may_skip(&repo, op)?;
     }
     let head = repo.head_oid()?;
     let work = work_tree(&repo)?;
     let (failed, verb) = (reset_failed(&head.to_hex()), op.name());
     let fatal = format!("{failed}\nerror: failed to skip the commit\nfatal: {verb} failed");
     merge_reset_tree(&repo, &work, &head, &fatal)?;
+    left::set_orig_head(&repo, &head)?;
     for f in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG", "AUTO_MERGE"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
@@ -990,8 +990,10 @@ fn resume(op: Op) -> CliResult<()> {
     if stopped.is_none() && !seq.is_dir() {
         return Err(failed(op, "no cherry-pick or revert in progress"));
     }
+    left::refuse_other_list(&repo, op)?;
     let opts = read_opts(&seq);
-    let mut rest: &[(Op, Oid)] = &todo;
+    // The first of the list is the one that stopped: picked now, or left by the user.
+    let rest = todo.get(1..).unwrap_or_default().to_vec();
     if let Some(sop) = stopped {
         let index = read_index(&repo)?;
         if index.entries.iter().any(|e| e.stage() != 0) {
@@ -1013,21 +1015,21 @@ fn resume(op: Op) -> CliResult<()> {
         let format = repo.object_format();
         let tree =
             crate::write_tree::write_tree_from_index(repo.store_mut(), &index.entries, format)?;
+        if tree == crate::cmd::log_format::read_commit(&repo, &head)?.tree {
+            return Err(left::nothing_left(&repo, sop)?);
+        }
         let mut o = opts.clone();
         o.cleanup = Some("verbatim".into());
         o.edit = false;
         commit_result(&mut repo, sop, &picked, &c, tree, head, msg, &o)?;
-        if rest.first().map(|(_, x)| *x) == Some(picked) {
-            rest = &rest[1..];
-        }
+    } else {
+        left::refuse_staged(&repo, op)?;
     }
     if rest.is_empty() {
         let repo = open_repo()?;
         let _ = fs::remove_dir_all(sequencer_dir(&repo));
         return Ok(());
     }
-    let rest = rest.to_vec();
-    drop(repo);
     run_todo(&rest, &opts)
 }
 
