@@ -990,13 +990,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
             .get(&format!("submodule.{}.url", m.name))
             .unwrap_or_else(|| sp.resolve_url(&m.url));
         let abs = sp.work.join(&e.path);
-        let mut just_cloned = false;
-        if open_populated(sp, &e.path).is_none() {
-            clone_submodule(sp, m, &e.path, &url, None, o, &display)?;
-            just_cloned = true;
-        }
-        let sub = open_populated(sp, &e.path)
-            .ok_or_else(|| CliError::fatal(format!("Unable to find submodule '{display}'")))?;
+        let (sub, just_cloned) = open_or_clone(sp, m, &e.path, &url, o, &display)?;
         let head = sub.head_oid().ok();
         if o.remote && !o.no_fetch && !just_cloned {
             in_dir(&abs, || crate::cmd::fetch::cmd_fetch(&["-q".to_string()])).map_err(|_| {
@@ -1108,6 +1102,37 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         }
     }
     Ok(())
+}
+
+/// The repository of a submodule that is updated, and whether it was made just now. Files that
+/// stand beside a `.git` without a commit belong to something else: nothing is checked out there.
+fn open_or_clone(
+    sp: &Super,
+    m: &Module,
+    path: &str,
+    url: &str,
+    o: &UpdateOpts,
+    display: &str,
+) -> CliResult<(Repository, bool)> {
+    let no_revision = || {
+        CliError::fatal(format!(
+            "Unable to find current revision in submodule path '{display}'"
+        ))
+    };
+    if let Some(sub) = open_populated(sp, path) {
+        return match sub.head_oid() {
+            Ok(_) => Ok((sub, false)),
+            Err(_) => Err(no_revision()),
+        };
+    }
+    let taken = fs::symlink_metadata(sp.work.join(path).join(".git")).is_ok();
+    if taken && sp.module_dir(&m.name).join("HEAD").is_file() {
+        return Err(no_revision());
+    }
+    clone_submodule(sp, m, path, url, None, o, display)?;
+    let sub = open_populated(sp, path)
+        .ok_or_else(|| CliError::fatal(format!("Unable to find submodule '{display}'")))?;
+    Ok((sub, true))
 }
 
 /// `update --remote`: the submodule's remote-tracking branch named by

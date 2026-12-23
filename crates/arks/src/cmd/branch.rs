@@ -537,6 +537,12 @@ pub fn cmd_switch(args: &[String]) -> CliResult<()> {
             "usage: git switch [<options>] [<branch>]".into(),
         ));
     }
+    let edits_only = p.on("discard-changes") && !p.on("force");
+    if let Some(to) = positional.first().filter(|_| edits_only) {
+        let ignored_too = p.flag("overwrite-ignore") == Some(false);
+        let to = expand_previous(to)?;
+        crate::cmd::submodule_state::refuse_untracked(&open_repo()?, &to, ignored_too)?;
+    }
     if let Some((name, force_create)) = create {
         let start = positional.first().cloned();
         return create_and_switch(&name, start.as_deref(), force_create, &o);
@@ -939,7 +945,9 @@ pub(crate) fn restore_paths_mode(
                 }
             }
             None => {
-                if worktree && (abs.is_file() || abs.is_symlink()) {
+                if worktree && idx_map.get(&rel).is_some_and(|(_, m)| *m == 0o160000) {
+                    crate::cmd::submodule_state::restore_without(&work, &rel, src_map.keys());
+                } else if worktree && (abs.is_file() || abs.is_symlink()) {
                     fs::remove_file(&abs)?;
                 }
                 if staged {
