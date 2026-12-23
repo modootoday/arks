@@ -6,10 +6,11 @@
 //! Primary: <https://git-scm.com/docs/git-stash> (`--index`),
 //! <https://git-scm.com/docs/git-apply> (`--cached`).
 
+use super::apply::Stop;
 use super::put;
 use crate::cmd::core::INTENT_TO_ADD;
 use crate::cmd::diffcore::{Content, DiffDriver, xdiff};
-use crate::error::{CliError, CliResult};
+use crate::error::CliResult;
 use arks_index::{Index, IndexEntry};
 use arks_object::{FilePatch, Hunk, HunkLine, ObjectKind, apply_hunks};
 use arks_oid::Oid;
@@ -21,24 +22,18 @@ pub(super) type Blob = (Oid, u32);
 pub(super) type Entries = HashMap<String, Blob>;
 
 /// What `--index` brings back, with the index ready for it. `base` and `stashed` are the
-/// two sides of the staged change of the entry; a refused `pop` says that it is kept.
+/// two sides of the staged change of the entry.
 pub(super) fn ready_index(
     repo: &mut Repository,
     [base, stashed, head]: [&Entries; 3],
     index: &mut Index,
-    pop: bool,
-) -> CliResult<Vec<(String, Option<Blob>)>> {
+) -> Result<Vec<(String, Option<Blob>)>, Stop> {
     let now = staged_entries(index);
-    let ready = staged_changes(repo, base, stashed, &now).and_then(|staged| {
-        if !staged.is_empty() {
-            make_room(repo, head, index)?;
-        }
-        Ok(staged)
-    });
-    if pop && ready.is_err() {
-        println!("The stash entry is kept in case you need it again.");
+    let staged = staged_changes(repo, base, stashed, &now)?;
+    if !staged.is_empty() {
+        make_room(repo, head, index)?;
     }
-    ready
+    Ok(staged)
 }
 
 /// What is staged: neither an unmerged path nor one that is only marked with `add -N`.
@@ -58,7 +53,7 @@ fn staged_changes(
     base: &Entries,
     stashed: &Entries,
     index: &Entries,
-) -> CliResult<Vec<(String, Option<Blob>)>> {
+) -> Result<Vec<(String, Option<Blob>)>, Stop> {
     let mut out = Vec::new();
     // The index holds exactly the staged changes already: git leaves it alone.
     if index == stashed {
@@ -86,15 +81,14 @@ fn staged_changes(
     if refused.is_empty() {
         return Ok(out);
     }
-    Err(CliError::Exit(
-        1,
-        format!("{refused}error: conflicts in index. Try without --index."),
-    ))
+    Err(Stop::Before(format!(
+        "{refused}error: conflicts in index. Try without --index."
+    )))
 }
 
 /// Before staged changes come back, git makes the index equal to `head`. When something
 /// else was staged, it refuses after that: the files stay, what was staged is gone.
-fn make_room(repo: &Repository, head: &Entries, index: &mut Index) -> CliResult<()> {
+fn make_room(repo: &Repository, head: &Entries, index: &mut Index) -> Result<(), Stop> {
     let before = staged_entries(index);
     index
         .entries
@@ -118,13 +112,10 @@ fn make_room(repo: &Repository, head: &Entries, index: &mut Index) -> CliResult<
     if others.is_empty() {
         return Ok(());
     }
-    Err(CliError::Exit(
-        1,
-        format!(
-            "error: Your local changes to the following files would be overwritten by merge:\n  {}\nIndex was not unstashed.",
-            others.join(" ")
-        ),
-    ))
+    Err(Stop::Refused(format!(
+        "error: Your local changes to the following files would be overwritten by merge:\n  {}\nIndex was not unstashed.",
+        others.join(" ")
+    )))
 }
 
 /// Apply the change from `b` to `t` to the entry `ours`, which is another one than `b`.

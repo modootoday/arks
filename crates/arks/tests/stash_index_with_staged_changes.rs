@@ -85,7 +85,6 @@ fn run(program: &str, stashed: &str, now: &str, verb: &str) -> (bool, String) {
     );
     assert_eq!(code, Some(0), "{err}");
     let (code, ..) = sh(dir, program, &format!("$P stash {verb} -q --index"));
-    // A refusal is 1 in git 2.43.0 and 128 in 2.56.1.
     (code == Some(0), sh(dir, "git", STATE).1)
 }
 
@@ -107,4 +106,126 @@ fn other_staged_changes_as_git() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// What a refusal says: the entry, what the user has, the command.
+const REFUSED: &[(&str, &str, &str)] = &[
+    // Something else is staged.
+    (
+        "echo 2 > f; git add f",
+        "echo 5 > g; git add g",
+        "pop --index",
+    ),
+    (
+        "echo 2 > f; git add f",
+        "echo 5 > g; git add g",
+        "pop -q --index",
+    ),
+    (
+        "echo 2 > f; git add f",
+        "echo 5 > g; git add g",
+        "apply --index",
+    ),
+    ("echo 2 > f; git add f", "echo 5 > g; git add g", "branch b"),
+    // The staged change does not fit.
+    (
+        "echo 2 > f; git add f",
+        "echo 5 > f; git add f",
+        "pop --index",
+    ),
+    (
+        "echo 2 > f; git add f",
+        "echo 5 > f; git add f",
+        "pop -q --index",
+    ),
+    (
+        "echo 2 > f; git add f",
+        "echo 5 > f; git add f",
+        "apply --index",
+    ),
+    ("echo 2 > f; git add f", "echo 5 > f; git add f", "branch b"),
+    // A file of the entry is edited.
+    ("echo 2 > f; git add f", "echo 5 > f", "pop --index"),
+    ("echo 2 > f; git add f", "echo 5 > f", "pop"),
+    ("echo 2 > f; git add f", "echo 5 > f", "pop -q"),
+    ("echo 2 > f", "echo 5 > f", "apply --index"),
+    ("echo 2 > f", "echo 5 > f", "apply"),
+    ("echo 2 > f", "echo 5 > f", "branch b"),
+    // The untracked files come back also then, and one that is there stays.
+    ("echo 2 > f; echo n > n", "echo 5 > f", "pop"),
+    (
+        "echo 2 > f; git add f; echo n > n",
+        "echo 5 > g; git add g",
+        "pop --index",
+    ),
+    ("echo 2 > f; echo n > n", "echo m > n", "pop"),
+    ("echo 2 > f; echo n > n", "echo m > n", "pop -q --index"),
+    ("echo 2 > f; echo n > n", "echo 5 > f; echo m > n", "apply"),
+    // The index has an unmerged file.
+    ("echo 2 > f", UNMERGED, "pop --index"),
+    ("echo 2 > f", UNMERGED, "pop -q"),
+    ("echo 2 > f", UNMERGED, "apply"),
+];
+
+const UNMERGED: &str = "git checkout -q -b side; echo 6 > g; git commit -qam side; \
+    git checkout -q main; echo 7 > g; git commit -qam main; ! git merge side > out; rm out";
+
+#[test]
+fn a_refusal_ends_with_128_and_says_what_git_says() {
+    if !stock_git() {
+        return;
+    }
+    let newest = !sh(Path::new("."), "git", "git --version")
+        .1
+        .contains(" 2.43.");
+    let mut wrong = String::new();
+    for (stashed, now, command) in REFUSED {
+        let [git, arks] = ["git", ARKS].map(|program| {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let setup = format!("{SETUP}\n{stashed}; git stash -q -u\n{now}");
+            let (code, _, err) = sh(dir, "git", &setup);
+            assert_eq!(code, Some(0), "{setup}: {err}");
+            let said = sh(dir, program, &format!("$P stash {command}"));
+            (said, sh(dir, "git", STATE).1)
+        });
+        let ((git_code, git_out, mut git_err), git_state) = git;
+        let ((code, out, err), state) = arks;
+        if !newest && *now == UNMERGED {
+            // Only the newer git gives a reason on standard error.
+            git_err = "error: could not write index\n".into();
+        }
+        let status = code == Some(128) && matches!(git_code, Some(1 | 128));
+        if !status || (&out, &err, &state) != (&git_out, &git_err, &git_state) {
+            wrong += &format!(
+                "== {stashed}; {now}; {command}\n\
+                 git {git_code:?} {git_out:?} {git_err:?} {git_state:?}\n\
+                 arks {code:?} {out:?} {err:?} {state:?}\n"
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A conflict in the files is no refusal.
+#[test]
+fn a_conflict_ends_with_1() {
+    if !stock_git() {
+        return;
+    }
+    for command in ["pop", "pop --index", "apply"] {
+        for program in ["git", ARKS] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let setup = format!("{SETUP}\necho 2 > f; git stash -q\necho 5 > f; git commit -qam c");
+            assert_eq!(sh(dir, "git", &setup).0, Some(0));
+            let (code, out, _) = sh(dir, program, &format!("$P stash {command}"));
+            assert_eq!(code, Some(1), "{program} {command}: {out}");
+            assert_eq!(
+                out.ends_with("The stash entry is kept in case you need it again.\n"),
+                command.starts_with("pop"),
+                "{program} {command}: {out}"
+            );
+        }
+    }
 }
