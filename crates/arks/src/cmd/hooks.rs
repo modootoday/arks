@@ -508,13 +508,16 @@ pub(crate) fn run_prepare_commit_msg_hook_with_env(
     let Some(hook_path) = executable_hook_path(repo, "prepare-commit-msg")? else {
         return Ok(());
     };
-    let nonce = TEMP_HOOK_NONCE.fetch_add(1, Ordering::Relaxed);
-    let msg_path = repo.git_dir().join(format!(
-        "KINETIC_COMMIT_EDITMSG_{}_{nonce}",
-        std::process::id()
-    ));
-    let _guard = TempMsgFileGuard {
-        path: msg_path.clone(),
+    // A command of git gives the hook the usual file; the lanes run side by side.
+    let (msg_path, _guard) = if extra_envs.is_empty() {
+        (repo.git_dir().join("COMMIT_EDITMSG"), None)
+    } else {
+        let nonce = TEMP_HOOK_NONCE.fetch_add(1, Ordering::Relaxed);
+        let path = repo.git_dir().join(format!(
+            "KINETIC_COMMIT_EDITMSG_{}_{nonce}",
+            std::process::id()
+        ));
+        (path.clone(), Some(TempMsgFileGuard { path }))
     };
     fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
     let work = work_tree(repo).ok();
