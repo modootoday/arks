@@ -9,6 +9,7 @@
 //! Primary: <https://git-scm.com/docs/git-commit>.
 
 use crate::cmd::commit_amend::{leaves_nothing, show_nothing};
+use crate::cmd::commit_at_stop;
 use crate::cmd::commit_author::GivenAuthor;
 use crate::cmd::commit_paths::{
     check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
@@ -183,7 +184,8 @@ fn opts_from(p: &Parsed) -> CliResult<Opts> {
     }
     let amend = p.on("amend");
     let reset_author = p.on("reset-author");
-    if reset_author && reuse.is_none() && !amend {
+    let picking = || open_repo().and_then(|repo| commit_at_stop::picked(&repo));
+    if reset_author && reuse.is_none() && !amend && picking()?.is_none() {
         return Err(fatal(
             "--reset-author can be used only with -C, -c or --amend.",
         ));
@@ -714,6 +716,9 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         Mode::default(),
     )?;
     let o = opts_from(&p)?;
+    if o.amend {
+        commit_at_stop::refuse_amend(&open_repo()?)?;
+    }
     // REF-009 (M20 Cx-4): early refuse when reflog lock held (commit appends logs).
     {
         let repo = open_repo()?;
@@ -875,9 +880,13 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     }
     crate::cmd::hooks::run_commit_msg_hook(&repo, o.no_verify, &mut message)?;
     // Author.
-    let mut author: Signature = match (&o.reuse, &prev, o.reset_author) {
-        (Some((rev, _)), _, false) => read_commit(&repo, rev)?.1.author,
-        (None, Some(c), false) => c.author.clone(),
+    let picked = commit_at_stop::picked(&repo)?;
+    let mut author: Signature = match (&o.reuse, picked.as_ref(), prev.as_ref()) {
+        _ if o.reset_author => commit_signature()?,
+        // The author of a stopped pick stays, also with `-C`.
+        (_, Some(c), _) => c.author.clone(),
+        (Some((rev, _)), None, _) => read_commit(&repo, rev)?.1.author,
+        (None, None, Some(c)) => c.author.clone(),
         _ => commit_signature()?,
     };
     given.apply(&mut author);
@@ -902,6 +911,8 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         "commit (amend)"
     } else if !merge_heads.is_empty() {
         "commit (merge)"
+    } else if picked.is_some() {
+        "commit (cherry-pick)"
     } else if parents.is_empty() {
         "commit (initial)"
     } else {
@@ -911,14 +922,13 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     move_head(&mut repo, head.as_ref(), &coid, &reflog_msg)?;
     *before = None;
     crate::cmd::rerere::auto_rerere(&repo, None)?;
-    let picking = repo.git_dir().join("CHERRY_PICK_HEAD").is_file();
     crate::cmd::pick::leave(&repo, false);
     for f in ["MERGE_HEAD", "SQUASH_MSG", "MERGE_MSG", "MERGE_MODE"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
     if !o.quiet {
         // Git shows the date of the author when it was given or comes from a commit.
-        let taken = o.reuse.is_some() || prev.is_some() || picking;
+        let taken = o.reuse.is_some() || prev.is_some() || picked.is_some();
         let show = o.date.is_some() || taken && !o.reset_author;
         print_commit_summary_dated(&repo, &coid, Some(show))?;
     }
