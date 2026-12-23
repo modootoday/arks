@@ -15,14 +15,14 @@
 use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
-use arks_repo::Repository;
+use arks_repo::{PathMergeStop, Repository};
 use arks_store::ObjectStore;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Path → (mode, blob oid) for every non-tree entry of a commit.
-pub(crate) type Flat = BTreeMap<String, (TreeMode, Oid)>;
+pub(crate) use arks_repo::PathEntries as Flat;
 
 /// Locate the Git directory for `owner/name` under `root`.
 pub(crate) fn repo_dir(root: &Path, owner: &str, name: &str) -> Option<PathBuf> {
@@ -259,6 +259,11 @@ impl GitRepo {
         arks_repo::merge_base_oid(&self.repo, a, b).ok().flatten()
     }
 
+    /// The merge of two commits from all of their merge bases.
+    pub fn merge_commits(&self, a: &Oid, b: &Oid) -> Result<Result<Flat, PathMergeStop>, String> {
+        arks_repo::merge_commit_paths(&self.repo, a, b).map_err(err)
+    }
+
     /// Commits on `head` that are not on `base` (oldest first).
     pub fn range(&self, base: &Oid, head: &Oid) -> Vec<(Oid, Commit)> {
         let exclude = arks_repo::ancestor_set(&self.repo, *base).unwrap_or_default();
@@ -397,38 +402,10 @@ impl GitRepo {
     }
 }
 
-/// Path-level 3-way merge (the `git read-tree -m` trivial cases): a path changed
-/// on one side only takes that side; identical changes agree; a path changed
-/// differently on both sides is a conflict.
+/// The merge of one change: a path changed on one side only takes that side, a path
+/// changed differently on both sides is a conflict.
 pub(crate) fn merge_flat(base: &Flat, ours: &Flat, theirs: &Flat) -> Result<Flat, Vec<String>> {
-    let paths: BTreeSet<&String> = base
-        .keys()
-        .chain(ours.keys())
-        .chain(theirs.keys())
-        .collect();
-    let mut out = Flat::new();
-    let mut conflicts = Vec::new();
-    for p in paths {
-        let (b, o, t) = (base.get(p), ours.get(p), theirs.get(p));
-        let pick = if o == t {
-            o
-        } else if o == b {
-            t
-        } else if t == b {
-            o
-        } else {
-            conflicts.push(p.clone());
-            continue;
-        };
-        if let Some(v) = pick {
-            out.insert(p.clone(), *v);
-        }
-    }
-    if conflicts.is_empty() {
-        Ok(out)
-    } else {
-        Err(conflicts)
-    }
+    arks_repo::merge_paths(std::slice::from_ref(base), ours, theirs)
 }
 
 /// One changed path between two flat trees.
@@ -640,10 +617,16 @@ mod tests {
         assert_eq!(hunks("", "x\n"), "@@ -0,0 +1 @@\n+x\n");
     }
 
+    fn scratch(name: &str) -> PathBuf {
+        let name = format!("arks-forge-git-{name}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&root);
+        root
+    }
+
     #[test]
     fn bare_repo_roundtrip_and_merge() {
-        let root = std::env::temp_dir().join(format!("arks-forge-git-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = scratch("roundtrip");
         let dir = init_bare(&root, "o", "r", "main").unwrap();
         assert_eq!(repo_dir(&root, "o", "r"), Some(dir.clone()));
         let mut g = GitRepo::open(&dir).unwrap();
@@ -678,11 +661,41 @@ mod tests {
         let base = g.flatten(&c1).unwrap();
         let merged = merge_flat(&base, &base, &f).unwrap();
         assert_eq!(merged, f);
+        assert_eq!(g.merge_commits(&c1, &c3).unwrap().unwrap(), f);
+        let file = ("other.txt".into(), b"o\n".to_vec());
+        let c4 = g.commit_files("other", &[file], "o", "u", 4).unwrap();
+        let stop = g.merge_commits(&c3, &c4).unwrap();
+        assert_eq!(stop, Err(PathMergeStop::Unrelated));
         let diff = unified(&g, &changes(&base, &f)).unwrap();
         assert!(
             diff.contains("+++ b/src/a.rs\n@@ -0,0 +1 @@\n+fn a() {}\n"),
             "{diff}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_keeps_modes_links_and_submodules() {
+        let root = scratch("modes");
+        let dir = init_bare(&root, "o", "r", "main").unwrap();
+        let mut g = GitRepo::open(&dir).unwrap();
+        let blob = g.write_blob(b"run").unwrap();
+        let sub = Oid::from_hex(&"1".repeat(40)).unwrap();
+        let mut all = Flat::from([
+            ("l".to_string(), (TreeMode::Symlink, blob)),
+            ("run".to_string(), (TreeMode::Executable, blob)),
+            ("sub".to_string(), (TreeMode::Gitlink, sub)),
+        ]);
+        let tree = g.write_flat(&all).unwrap();
+        let start = g.write_commit(tree, vec![], "start", "u", 1).unwrap();
+        let mut tips = Vec::new();
+        for branch in ["main", "topic"] {
+            g.set_branch(branch, &start).unwrap();
+            let file = (branch.to_string(), b"run".to_vec());
+            tips.push(g.commit_files(branch, &[file], branch, "u", 2).unwrap());
+            all.insert(branch.to_string(), (TreeMode::File, blob));
+        }
+        assert_eq!(g.merge_commits(&tips[0], &tips[1]).unwrap(), Ok(all));
         let _ = fs::remove_dir_all(&root);
     }
 }

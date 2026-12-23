@@ -77,7 +77,7 @@ fn stats(st: &HubStore, p: &Pull) -> Option<Stats> {
     let g = GitRepo::open(&t.base_dir).ok()?;
     let mb = g.merge_base(&base, &head).unwrap_or(base);
     let (old, new) = (g.flatten(&mb).ok()?, g.flatten(&head).ok()?);
-    let cur = g.flatten(&base).ok()?;
+    let mergeable = g.merge_commits(&base, &head).ok()?.is_ok();
     let mut files = Vec::new();
     let (mut adds, mut dels) = (0, 0);
     for c in git::changes(&old, &new) {
@@ -111,7 +111,7 @@ fn stats(st: &HubStore, p: &Pull) -> Option<Stats> {
         additions: adds,
         deletions: dels,
         files,
-        mergeable: Some(git::merge_flat(&old, &cur, &new).is_ok()),
+        mergeable: Some(mergeable),
     })
 }
 
@@ -277,10 +277,9 @@ fn do_merge(
     {
         import_head(st, &p, &base_dir)?;
         let mut g = GitRepo::open(&base_dir)?;
-        let mb = g.merge_base(&base, &head).unwrap_or(base);
-        let (fb, fo, fh) = (g.flatten(&mb)?, g.flatten(&base)?, g.flatten(&head)?);
-        let Ok(merged) = git::merge_flat(&fb, &fo, &fh) else {
-            return Ok(Err("Pull Request is not mergeable".into()));
+        let merged = match g.merge_commits(&base, &head)? {
+            Ok(merged) => merged,
+            Err(stop) => return Ok(Err(format!("Pull Request is not mergeable: {stop}"))),
         };
         let when = now_secs() as i64;
         let who = st.actor.clone();
@@ -311,11 +310,12 @@ fn do_merge(
             }
             _ => {
                 let mut cur = base;
-                let mut cur_flat = fo.clone();
-                for (o, c) in g.range(&mb, &head) {
-                    let parent = c.parents.first().copied().unwrap_or(mb);
-                    let (pf, cf) = (g.flatten(&parent)?, g.flatten(&o)?);
-                    let Ok(next) = git::merge_flat(&pf, &cur_flat, &cf) else {
+                let mut cur_flat = g.flatten(&base)?;
+                for (o, c) in g.range(&base, &head) {
+                    let parent = c.parents.first().map(|parent| g.flatten(parent));
+                    let parent = parent.transpose()?.unwrap_or_default();
+                    let cf = g.flatten(&o)?;
+                    let Ok(next) = git::merge_flat(&parent, &cur_flat, &cf) else {
                         return Ok(Err("Pull Request is not mergeable (rebase conflict)".into()));
                     };
                     let tree = g.write_flat(&next)?;
@@ -405,16 +405,16 @@ fn update_branch(st: &mut HubStore, idx: usize, v: &Value) -> Result<Resp, Strin
             json!({"message": "There are no new commits on the base branch."}),
         ));
     }
-    let mb = g.merge_base(&base, &head).unwrap_or(base);
     let who = st.actor.clone();
     let when = now_secs() as i64;
     let rebase = str_field(v, "update_method") == Some("rebase");
     let new_head = if rebase {
         let mut cur = base;
         let mut cur_flat = g.flatten(&base)?;
-        for (o, c) in g.range(&mb, &head) {
-            let parent = c.parents.first().copied().unwrap_or(mb);
-            let Ok(next) = git::merge_flat(&g.flatten(&parent)?, &cur_flat, &g.flatten(&o)?) else {
+        for (o, c) in g.range(&base, &head) {
+            let parent = c.parents.first().map(|parent| g.flatten(parent));
+            let parent = parent.transpose()?.unwrap_or_default();
+            let Ok(next) = git::merge_flat(&parent, &cur_flat, &g.flatten(&o)?) else {
                 return Ok((
                     422,
                     json!({"message": "merge conflict between base and head"}),
@@ -432,12 +432,12 @@ fn update_branch(st: &mut HubStore, idx: usize, v: &Value) -> Result<Resp, Strin
         }
         cur
     } else {
-        let Ok(merged) = git::merge_flat(&g.flatten(&mb)?, &g.flatten(&head)?, &g.flatten(&base)?)
-        else {
-            return Ok((
-                422,
-                json!({"message": "merge conflict between base and head"}),
-            ));
+        let merged = match g.merge_commits(&head, &base)? {
+            Ok(merged) => merged,
+            Err(stop) => {
+                let message = format!("merge conflict between base and head: {stop}");
+                return Ok((422, json!({"message": message})));
+            }
         };
         let tree = g.write_flat(&merged)?;
         g.write_commit(
