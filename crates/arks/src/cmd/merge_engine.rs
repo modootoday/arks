@@ -213,6 +213,7 @@ pub(crate) fn merge_trees_worktree(
         }
     }
 
+    keep_skip_worktree_marks(repo, &mut entries)?;
     sort_entries(&mut entries);
     let index = Index {
         version: 2,
@@ -748,6 +749,22 @@ fn walk_tree(
                 };
                 out.insert(path, Side { mode, oid: e.oid });
             }
+        }
+    }
+    Ok(())
+}
+
+/// A file outside a sparse checkout stays out when the merge does not change it. Without its
+/// mark it would count as deleted.
+fn keep_skip_worktree_marks(repo: &Repository, entries: &mut [IndexEntry]) -> CliResult<()> {
+    let before = crate::util::read_index(repo)?.entries.into_iter();
+    let marked = before.filter(|e| e.stage() == 0 && e.is_skip_worktree());
+    let marked: BTreeMap<String, IndexEntry> = marked.map(|e| (e.path.clone(), e)).collect();
+    for entry in entries.iter_mut().filter(|e| e.stage() == 0) {
+        if let Some(old) = marked.get(&entry.path)
+            && (old.oid, old.mode) == (entry.oid, entry.mode)
+        {
+            *entry = old.clone();
         }
     }
     Ok(())
