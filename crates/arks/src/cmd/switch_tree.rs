@@ -158,7 +158,8 @@ fn move_gitlinks(
             flags_extended: None,
             path: p.clone(),
         };
-        match index.entries.iter_mut().find(|e| &e.path == p) {
+        let at = index.entries.partition_point(|e| e.path < *p);
+        match index.entries.get_mut(at).filter(|e| e.path == *p) {
             Some(e) => *e = entry,
             None => inserts.push(entry),
         }
