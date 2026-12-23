@@ -5,6 +5,7 @@ mod add_intent;
 mod add_pathspec;
 mod add_repository;
 mod add_shown;
+mod required_filter;
 mod status;
 
 pub use add::cmd_add;
@@ -1010,6 +1011,24 @@ pub(crate) fn apply_clean_filter_for_repo(
     payload: &[u8],
 ) -> CliResult<Option<Vec<u8>>> {
     let attrs = crate::cmd::attr::Attributes::load(work, repo.common_dir(), rel).for_path(rel);
+    match attrs.get("filter") {
+        Some(crate::cmd::attr::AttrValue::Value(name)) if !name.is_empty() && name != "lfs" => {
+            let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+            required_filter::check(&config, name, rel, || {
+                clean_filter_output(&attrs, repo, work, rel, payload)
+            })
+        }
+        _ => clean_filter_output(&attrs, repo, work, rel, payload),
+    }
+}
+
+fn clean_filter_output(
+    attrs: &std::collections::BTreeMap<String, crate::cmd::attr::AttrValue>,
+    repo: &Repository,
+    work: &Path,
+    rel: &str,
+    payload: &[u8],
+) -> CliResult<Option<Vec<u8>>> {
     let name = match attrs.get("filter") {
         Some(crate::cmd::attr::AttrValue::Value(v)) if !v.is_empty() => v.as_str(),
         _ => return Ok(None),

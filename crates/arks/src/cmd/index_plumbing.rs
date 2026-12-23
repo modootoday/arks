@@ -902,8 +902,7 @@ fn write_converted_worktree_file(
         return Ok(());
     }
     let blob = repo.get_object(oid)?;
-    let smudged = arks_remote::smudge_worktree_blob(repo, work, rel, &blob.payload)
-        .map_err(|e| CliError::Msg(e.to_string()))?;
+    let smudged = arks_remote::smudge_worktree_blob(repo, work, rel, &blob.payload)?;
     let out = crate::cmd::attr::EolConfig::load(repo.common_dir()).normalize_checkout(
         work,
         repo.common_dir(),

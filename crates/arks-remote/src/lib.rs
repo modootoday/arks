@@ -39,6 +39,7 @@ mod dumb;
 mod error;
 mod feed;
 mod fetch;
+mod filter_required;
 mod git;
 mod http;
 pub mod kinetic;
@@ -48,6 +49,7 @@ mod ls_remote;
 mod os_store;
 mod push;
 mod shallow;
+mod smudge_rules;
 mod ssh;
 pub mod ssh_agent;
 pub mod ssh_config;
@@ -81,6 +83,7 @@ pub use fetch::{
     fetch_object_info_v2_http, fetch_remote, fetch_remote_with, fetch_ssh, fetch_ssh_with,
     validate_claimed_filter,
 };
+pub use filter_required::filter_required;
 pub use http::{UreqTransport, http_get};
 pub use kinetic::{
     FabricDraftClientSummary, FabricHeadClientEntry, FabricRecoverClientResponse,
