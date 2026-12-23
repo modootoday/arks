@@ -272,7 +272,7 @@ function	crates/arks/src/cmd/working_tree.rs::cmd_reset	200
 function	crates/arks/src/cmd/working_tree.rs::cmd_rm	200
 function	crates/arks/src/cmd/worktree.rs::wt_add	300
 function	crates/arks/src/factory/git_dispatch.rs::dispatch_git_leaf	250
-function	crates/arks/src/factory/global_opts.rs::parse_global_options	250
+function	crates/arks/src/factory/global_opts.rs::parse_global_options	200
 function	crates/arks/src/factory/layers/forge_overlap.rs::CommandLayer for ForgeClientLayer::register	300
 name	crates/arks-hub/src/leaves/common	1
 name	crates/arks-hub/src/leaves/misc	1

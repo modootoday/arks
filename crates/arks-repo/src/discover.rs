@@ -16,6 +16,27 @@ pub enum GitDirKind {
     Bare,
 }
 
+/// The git directory that the `.git` file `path` names: the text after `gitdir: `, relative
+/// to the directory of the file. The errors are those that git prints for such a file.
+pub fn read_git_file(path: &Path) -> Result<PathBuf, RepoError> {
+    let refused = |why: &str| RepoError::Fatal(format!("{why}: {}", path.display()));
+    let bytes = fs::read(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let named = text
+        .strip_prefix("gitdir: ")
+        .ok_or_else(|| refused("invalid gitfile format"))?
+        .trim_end_matches(['\n', '\r']);
+    if named.is_empty() {
+        return Err(refused("no path in gitfile"));
+    }
+    let dir = path.parent().unwrap_or(Path::new("")).join(named);
+    if !looks_like_git_dir(&dir) {
+        let text = format!("not a git repository: {}", dir.display());
+        return Err(RepoError::Fatal(text));
+    }
+    Ok(fs::canonicalize(&dir).unwrap_or(dir))
+}
+
 /// Parse a `.git` file body (`gitdir: <path>`). Relative paths resolve against `file_parent`.
 pub fn parse_gitdir_file(contents: &str, file_parent: &Path) -> Result<PathBuf, RepoError> {
     for line in contents.lines() {
@@ -142,34 +163,22 @@ pub fn discover(start: impl AsRef<Path>) -> Result<Discovery, RepoError> {
             });
         }
         let dot_git = cur.join(".git");
-        if dot_git.is_dir() {
-            if looks_like_git_dir(&dot_git) {
-                return Ok(Discovery {
-                    git_dir: dot_git,
-                    kind: GitDirKind::DotGitDir,
-                    work_tree: Some(cur),
-                });
-            }
-            return Err(RepoError::NotFound(format!(
-                ".git dir incomplete at {}",
-                dot_git.display()
-            )));
+        // A `.git` directory that is no repository does not end the search.
+        if looks_like_git_dir(&dot_git) {
+            return Ok(Discovery {
+                git_dir: dot_git,
+                kind: GitDirKind::DotGitDir,
+                work_tree: Some(cur),
+            });
         }
         if dot_git.is_file() {
-            let text = fs::read_to_string(&dot_git).map_err(|e| RepoError::Io(e.to_string()))?;
-            let git_dir = parse_gitdir_file(&text, &cur)?;
-            if looks_like_git_dir(&git_dir) {
-                // `cur` is the checkout that held the `.git` file (worktree or submodule).
-                return Ok(Discovery {
-                    git_dir,
-                    kind: GitDirKind::DotGitFile,
-                    work_tree: Some(cur),
-                });
-            }
-            return Err(RepoError::NotFound(format!(
-                "gitdir from .git file incomplete: {}",
-                git_dir.display()
-            )));
+            let git_dir = read_git_file(&dot_git)?;
+            // `cur` is the checkout that held the `.git` file (worktree or submodule).
+            return Ok(Discovery {
+                git_dir,
+                kind: GitDirKind::DotGitFile,
+                work_tree: Some(cur),
+            });
         }
         match cur.parent() {
             Some(parent) if parent != cur && !ceilings.iter().any(|c| c == parent) => {

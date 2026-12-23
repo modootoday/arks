@@ -330,10 +330,13 @@ pub fn cmd_hash_object(args: &[String]) -> CliResult<()> {
                 }
                 let obj = RawObject::new(k, payload);
                 if write {
-                    let r = repo
-                        .as_mut()
-                        .ok_or_else(|| CliError::fatal("not a git repository"))?;
-                    r.store_mut().put(format, &obj)?
+                    let mut r = match repo.take() {
+                        Some(r) => r,
+                        None => open_repo()?,
+                    };
+                    let oid = r.store_mut().put(format, &obj)?;
+                    repo = Some(r);
+                    oid
                 } else {
                     obj.oid(format)?
                 }

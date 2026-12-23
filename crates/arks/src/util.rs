@@ -67,16 +67,34 @@ fn effective_work_tree() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// What git says where it finds no repository: it names an explicit git directory as it
+/// was given, and else says that it looked in the parent directories too.
+fn no_repository() -> CliError {
+    CliError::fatal(match effective_git_dir() {
+        Some(dir) => format!("not a git repository: '{}'", dir.display()),
+        None => "not a git repository (or any of the parent directories): .git".into(),
+    })
+}
+
+/// [`open_repo`], but with an error of the command's own where there is no repository.
+pub fn open_repo_or(none: CliError) -> CliResult<Repository> {
+    open_repo().map_err(|e| match e.to_string() == no_repository().to_string() {
+        true => none,
+        false => e,
+    })
+}
+
 pub fn open_repo() -> CliResult<Repository> {
-    let repo = if let Some(gd) = effective_git_dir() {
-        let abs = if gd.is_absolute() {
-            gd
-        } else {
-            cwd()?.join(gd)
-        };
-        Repository::open(abs)?
-    } else {
-        Repository::discover(cwd()?)?
+    let opened = match effective_git_dir() {
+        Some(dir) => match cwd()?.join(dir) {
+            file if file.is_file() => arks_repo::read_git_file(&file).and_then(Repository::open),
+            dir => Repository::open(dir),
+        },
+        None => Repository::discover(cwd()?),
+    };
+    let repo = match opened {
+        Err(arks_repo::RepoError::NotFound(_)) => return Err(no_repository()),
+        opened => opened?,
     };
     // CFG-004 (M20 Cx-3): format v1 + unknown extensions.* MUST NOT proceed.
     // Cite: https://git-scm.com/docs/gitrepository-layout (Version 1)
