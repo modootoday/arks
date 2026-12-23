@@ -941,7 +941,7 @@ fn abort(op: Op) -> CliResult<()> {
     };
     let head = repo.head_oid()?;
     let work = work_tree(&repo)?;
-    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &target)?;
+    crate::cmd::merge_reset::merge_reset_tree(&repo, &work, &target)?;
     if head != target {
         update_head(&repo, &head, &target, "cherry-pick: abort")?;
     }
@@ -956,7 +956,7 @@ fn skip(op: Op) -> CliResult<()> {
     }
     let head = repo.head_oid()?;
     let work = work_tree(&repo)?;
-    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head)?;
+    crate::cmd::merge_reset::merge_reset_tree(&repo, &work, &head)?;
     for f in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG", "AUTO_MERGE"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
