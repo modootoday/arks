@@ -128,6 +128,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         }
     }
     // MISC-005 (M19 Cx-2): parallel reset --hard contends on index.lock.
+    crate::cmd::merge_unfinished::refuse_reset(&repo, mode)?;
     if mode != "soft" {
         let mut lock = repo.index_path().into_os_string();
         lock.push(".lock");
@@ -222,6 +223,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             let _ = fs::remove_file(repo.git_dir().join(f));
         }
     }
+    crate::cmd::merge_autostash::keep_as_entry(&repo)?;
     if mode == "soft" || mode == "keep" || mode == "merge" {
         return Ok(());
     }

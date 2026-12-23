@@ -1038,5 +1038,5 @@ fn commit_with_index_snapshot(
             Some(rewritten.as_bytes()),
         );
     }
-    Ok(())
+    crate::cmd::merge_autostash::bring_back(&repo)
 }

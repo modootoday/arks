@@ -1,0 +1,124 @@
+//! `merge --autostash`: where the user's edits are while a merge is stopped.
+//!
+//! A merge that ends puts them back. One that stops, for a conflict,
+//! `--no-commit` or `--squash`, sets them aside in `MERGE_AUTOSTASH`: they stay
+//! out of the merge commit, and whatever ends the merge brings them back.
+//!
+//! Cite: <https://git-scm.com/docs/git-merge#Documentation/git-merge.txt---autostash>
+
+use crate::cmd::log_format::read_commit;
+use crate::cmd::stash::{autostash_pop, autostash_push_if, autostash_put, autostash_take};
+use crate::error::{CliError, CliResult};
+use crate::util::{open_repo, read_index};
+use arks_oid::Oid;
+use arks_repo::Repository;
+use std::fs;
+use std::path::PathBuf;
+
+/// Run `merge` with the edits stashed. `squash` says that it is a squash which
+/// does not fast-forward: that one stops without a `MERGE_HEAD`.
+///
+/// There is one place for edits that wait. When those of a `--squash` are in it and
+/// there are new ones, git 2.56 refuses; 2.43 drops the first.
+pub(crate) fn around(squash: bool, merge: impl FnOnce() -> CliResult<()>) -> CliResult<()> {
+    let repo = open_repo()?;
+    let pushed = autostash_push_if(|| {
+        if aside(&repo).is_file() {
+            return Err(CliError::fatal(
+                "update_ref failed for ref 'MERGE_AUTOSTASH': cannot lock ref 'MERGE_AUTOSTASH': reference already exists",
+            ));
+        }
+        Ok(())
+    })?;
+    let result = merge();
+    let stopped = has_stopped(&repo, squash, &result)?;
+    if stopped && pushed {
+        autostash_take(|edits| Ok(fs::write(aside(&repo), format!("{}\n", edits.to_hex()))?))?;
+    }
+    if stopped && aside(&repo).is_file() {
+        println!("When finished, apply stashed changes with `git stash pop`");
+    } else if pushed {
+        drop(repo);
+        autostash_pop()?;
+    }
+    result
+}
+
+/// Run a merge while the edits of a `--squash` that is not committed may wait. A merge
+/// that ends brings them back, one that stops lets them wait, and any other one makes a
+/// stash entry of them, unless it could not even start.
+pub(crate) fn after_a_squash(squash: bool, merge: impl FnOnce() -> CliResult<()>) -> CliResult<()> {
+    let repo = open_repo()?;
+    if !aside(&repo).is_file() {
+        return merge();
+    }
+    let before = repo.head_oid().ok();
+    let result = merge();
+    let repo = open_repo()?;
+    if matches!(result, Err(CliError::Exit(128, _))) || has_stopped(&repo, squash, &result)? {
+        return result;
+    }
+    if repo.head_oid().ok() == before {
+        keep_as_entry(&repo)?;
+    } else {
+        bring_back(&repo)?;
+    }
+    result
+}
+
+fn has_stopped(repo: &Repository, squash: bool, result: &CliResult<()>) -> CliResult<bool> {
+    Ok(repo.git_dir().join("MERGE_HEAD").is_file()
+        || (squash && result.is_ok())
+        || has_conflict(repo)?)
+}
+
+/// The merge is over, by a commit or an abort: the edits come back.
+pub(crate) fn bring_back(repo: &Repository) -> CliResult<()> {
+    if put_into_stash(repo)? {
+        autostash_pop()?;
+    }
+    Ok(())
+}
+
+/// `merge --abort` was refused. git has taken the edits out by then and does not put
+/// them back: the merge goes on without them.
+pub(crate) fn forget(repo: &Repository) {
+    let _ = fs::remove_file(aside(repo));
+}
+
+/// The merge was given up without its result: the edits become a stash entry.
+pub(crate) fn keep_as_entry(repo: &Repository) -> CliResult<()> {
+    if put_into_stash(repo)? {
+        eprintln!(
+            "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
+        );
+    }
+    Ok(())
+}
+
+/// The file goes only after the entry is there. As in git, `gc` can have removed
+/// the commit meanwhile; then there is nothing to put back.
+fn put_into_stash(repo: &Repository) -> CliResult<bool> {
+    let Ok(text) = fs::read_to_string(aside(repo)) else {
+        return Ok(false);
+    };
+    let edits = Oid::from_hex(text.trim())?;
+    let is_stash = read_commit(repo, &edits).is_ok_and(|c| c.parents.len() > 1);
+    if !is_stash {
+        let hex = edits.to_hex();
+        eprintln!("fatal: '{hex}' is not a stash-like commit\nerror: cannot store {hex}");
+        fs::remove_file(aside(repo))?;
+        return Ok(false);
+    }
+    autostash_put(repo, edits)?;
+    fs::remove_file(aside(repo))?;
+    Ok(true)
+}
+
+fn aside(repo: &Repository) -> PathBuf {
+    repo.git_dir().join("MERGE_AUTOSTASH")
+}
+
+fn has_conflict(repo: &Repository) -> CliResult<bool> {
+    Ok(read_index(repo)?.entries.iter().any(|e| e.stage() != 0))
+}

@@ -259,7 +259,7 @@ file	crates/arks/src/cmd/revwalk.rs	1500
 file	crates/arks/src/cmd/server/mod.rs	1150
 file	crates/arks/src/cmd/shared.rs	1700
 file	crates/arks/src/cmd/sparse_checkout.rs	1050
-file	crates/arks/src/cmd/stash.rs	1300
+file	crates/arks/src/cmd/stash.rs	1250
 file	crates/arks/src/cmd/status_report.rs	1150
 file	crates/arks/src/cmd/update_self.rs	1600
 file	crates/arks/src/cmd/working_tree.rs	1300
@@ -461,7 +461,6 @@ function	crates/arks/src/cmd/maint.rs::run_repack	350
 function	crates/arks/src/cmd/matrix_cmds/metadata.rs::cmd_check_attr	200
 function	crates/arks/src/cmd/mcp/transport.rs::handle_http_connection	600
 function	crates/arks/src/cmd/mcp/transport.rs::read_stdio_message	200
-function	crates/arks/src/cmd/merge.rs::cmd_merge	200
 function	crates/arks/src/cmd/merge.rs::merge_one	400
 function	crates/arks/src/cmd/onboarding.rs::cmd_doctor	300
 function	crates/arks/src/cmd/onboarding.rs::cmd_shim	200

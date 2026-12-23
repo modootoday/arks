@@ -19,6 +19,7 @@ use arks_repo::Repository;
 use arks_store::ObjectStore;
 
 /// The `git merge` options a several-head merge honours.
+#[derive(Clone)]
 pub(crate) struct ManyOpts {
     pub strategy: Option<String>,
     pub quiet: bool,
@@ -29,6 +30,7 @@ pub(crate) struct ManyOpts {
     pub ff_only: bool,
     pub into_name: Option<String>,
     pub log: Option<usize>,
+    pub autostash: bool,
 }
 
 /// Whether a single-head merge is "really trivial" (no path changed on both
@@ -117,6 +119,14 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
             128,
             "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint: \nhint: \tgit merge --no-ff\nhint: \nhint: or:\nhint: \nhint: \tgit rebase\nhint: \nhint: Disable this message with \"git config advice.diverging false\"\nfatal: Not possible to fast-forward, aborting.".into(),
         ));
+    }
+    if o.autostash {
+        drop(repo);
+        let mut plain = o.clone();
+        plain.autostash = false;
+        let merge = || merge_heads(names, &plain).map(|_| ());
+        crate::cmd::merge_autostash::around(o.squash, merge)?;
+        return Ok(ManyOutcome::Done);
     }
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
     let (tree, head_ff) = match strategy.as_str() {

@@ -217,6 +217,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     let rebase_autostash = p
         .flag("autostash")
         .unwrap_or_else(|| cfg.get_bool("rebase.autostash").unwrap_or(false));
+    crate::cmd::merge_unfinished::refuse_pull(&repo)?;
     if rebase {
         // git-pull --rebase refuses a dirty tree before fetching.
         if repo.head_oid().is_err() && !crate::util::read_index(&repo)?.entries.is_empty() {
@@ -347,26 +348,35 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     let autostash = p
         .flag("autostash")
         .unwrap_or_else(|| cfg.get_bool("merge.autostash").unwrap_or(false));
-    let stashed = autostash && worktree_dirty(&repo)?;
-    if stashed {
-        crate::cmd::stash::cmd_stash(&[
-            "push".into(),
-            "-q".into(),
-            "-m".into(),
-            "autostash".into(),
-        ])?;
-        let stash = open_repo()?.refs().resolve("refs/stash")?;
-        println!(
-            "Created autostash: {}",
-            crate::cmd::shared::abbrev_hex(&repo, &stash, 7)
-        );
+    crate::cmd::merge_unfinished::refuse_merge(&repo)?;
+    let (up_to_date, fast_forward) = how_heads_relate(&repo, head.as_ref(), &heads, no_ff)?;
+    let squash = p.on("squash") && !up_to_date;
+    let merge = || {
+        crate::cmd::merge_autostash::after_a_squash(squash, || {
+            merge_heads(&p, &repo, &heads, head, &msg, ff_only, no_ff)
+        })
+    };
+    if !autostash || up_to_date || (ff_only && !fast_forward) {
+        return merge();
     }
-    let res = merge_heads(&p, &repo, &heads, head, &msg, ff_only, no_ff);
-    if stashed {
-        crate::cmd::stash::cmd_stash(&["pop".into(), "-q".into()])?;
-        eprintln!("Applied autostash.");
-    }
-    res
+    crate::cmd::merge_autostash::around(squash && !fast_forward, merge)
+}
+
+/// Whether there is nothing to merge, and whether HEAD can fast-forward.
+fn how_heads_relate(
+    repo: &arks_repo::Repository,
+    head: Option<&arks_oid::Oid>,
+    heads: &[MergeHead],
+    no_ff: bool,
+) -> CliResult<(bool, bool)> {
+    use crate::cmd::shared::is_ancestor;
+    Ok(match (head, heads) {
+        (Some(h), [one]) => (
+            is_ancestor(repo, &one.oid, h)?,
+            !no_ff && is_ancestor(repo, h, &one.oid)?,
+        ),
+        (head, _) => (false, head.is_none()),
+    })
 }
 
 /// `--verify-signatures`: every commit to merge has a signature.
