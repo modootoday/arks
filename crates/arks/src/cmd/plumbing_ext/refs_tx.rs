@@ -413,7 +413,6 @@ fn reflog_line(
     if !msg.is_empty() {
         return crate::reflog::append_reflog(repo, refname, old, new, msg);
     }
-    crate::reflog::refuse_if_reflog_locked(repo, refname)?;
     let sig = crate::cmd::shared::committer_signature()?;
     let zero = "0".repeat(new.to_hex().len());
     let line = format!(
@@ -425,19 +424,5 @@ fn reflog_line(
         sig.timestamp,
         sig.timezone
     );
-    let path = if refname.starts_with("refs/") {
-        repo.common_dir().join("logs").join(refname)
-    } else {
-        repo.git_dir().join("logs").join(refname)
-    };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    use std::io::Write;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?
-        .write_all(line.as_bytes())?;
-    Ok(())
+    crate::reflog::append_line(repo, refname, &line)
 }

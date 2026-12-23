@@ -173,8 +173,8 @@ fn a_locked_ref_stays_loose() {
     assert!(!heads.join("free.lock").exists());
 }
 
-fn assert_nothing_changes(root: &Path, reason: &str) {
-    for args in [&["pack-refs", "--all"][..], &["gc"]] {
+fn assert_nothing_changes(root: &Path, pack_refs: &str, gc: &str) {
+    for (args, reason) in [(&["pack-refs", "--all"][..], pack_refs), (&["gc"], gc)] {
         let out = run(ARKS, root, args);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{args:?}");
@@ -205,7 +205,12 @@ fn a_file_that_git_refuses_stays_as_it_is() {
         fs::write(&path, &text).unwrap();
         let out = run("git", tmp.path(), &["pack-refs", "--all"]);
         assert!(!out.status.success(), "git accepts {name}");
-        assert_nothing_changes(tmp.path(), "unexpected line");
+        // `gc` has git's words for it.
+        let gc = match name {
+            "no last break" => "unterminated line",
+            _ => "unexpected line",
+        };
+        assert_nothing_changes(tmp.path(), "unexpected line", gc);
         assert_eq!(fs::read(&path).unwrap(), text, "{name}");
     }
 }
@@ -224,7 +229,7 @@ fn a_file_that_cannot_be_read_stays_as_it_is() {
     if fs::read(&path).is_ok() {
         return; // root reads every file
     }
-    assert_nothing_changes(tmp.path(), "packed-refs");
+    assert_nothing_changes(tmp.path(), "packed-refs", "packed-refs");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(fs::read(&path).unwrap(), text);
 }
