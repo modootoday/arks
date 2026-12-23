@@ -248,7 +248,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     if p.on("verify-signatures") {
         refuse_unsigned(&repo, &heads)?;
     }
-    let head = repo.head_oid().ok();
+    let head = head_if_born(&repo)?;
     if head.is_none() {
         return match heads.as_slice() {
             [one] => start_branch(&repo, &one.oid),
@@ -467,16 +467,27 @@ fn of_a_merge(e: CliError) -> CliError {
     CliError::Msg(lines.collect::<Vec<_>>().join("\n"))
 }
 
+/// The commit of `HEAD`, or `None` for a branch without any. A branch that is there and
+/// cannot be read is an error.
+fn head_if_born(repo: &arks_repo::Repository) -> CliResult<Option<Oid>> {
+    match repo.refs().resolve("HEAD") {
+        Ok(oid) => Ok(Some(oid)),
+        Err(arks_refs::RefsError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// The first commits of a branch without any: it starts at `theirs`, whatever the
 /// options say about a merge or a rebase. Staged files that `theirs` lacks stay.
 fn start_branch(repo: &arks_repo::Repository, theirs: &Oid) -> CliResult<()> {
     let work = crate::util::work_tree(repo)?;
     crate::cmd::switch_tree::two_way_switch(repo, &work, None, theirs).map_err(of_a_merge)?;
     let mut repo_mut = open_repo()?;
-    let RefTarget::Symbolic(branch) = repo.head_target()? else {
-        return Ok(());
-    };
-    repo_mut.refs_mut().update(&branch, theirs, None)?;
+    let mut branch = "HEAD".to_string();
+    while let Ok(RefTarget::Symbolic(next)) = repo.refs().read(&branch) {
+        branch = next;
+    }
+    repo_mut.refs_mut().update_if_absent(&branch, theirs)?;
     crate::reflog::append_head_and_branch(repo, &branch, None, theirs, "initial pull")
 }
 
