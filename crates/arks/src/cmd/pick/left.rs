@@ -3,10 +3,11 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-cherry-pick#_sequencer_subcommands>
 
-use super::{Op, sequencer_dir};
+use super::{Op, failed, sequencer_dir, stopped_op};
 use crate::cmd::switch_tree::commit_files;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, quiet, read_index};
+use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs;
 
@@ -115,4 +116,82 @@ pub(super) fn refuse_staged(repo: &Repository, op: Op) -> CliResult<()> {
             "error: your local changes would be overwritten by {name}.\nhint: commit your changes or stash them to proceed.\nfatal: {name} failed"
         ),
     ))
+}
+
+/// What the list that waits is made of: picks or reverts.
+fn waiting_op(repo: &Repository) -> Option<Op> {
+    let todo = fs::read_to_string(sequencer_dir(repo).join("todo")).ok()?;
+    match todo.split_whitespace().next()? {
+        "pick" | "p" => Some(Op::Pick),
+        "revert" => Some(Op::Revert),
+        _ => None,
+    }
+}
+
+/// Only one list at a time.
+pub(super) fn refuse_second_list(repo: &Repository) -> CliResult<()> {
+    if !sequencer_dir(repo).is_dir() {
+        return Ok(());
+    }
+    let name = waiting_op(repo).unwrap_or(Op::Pick).name();
+    let skip = match stopped_op(repo) {
+        Some(_) => "--skip | ",
+        None => "",
+    };
+    Err(CliError::Exit(
+        128,
+        format!(
+            "error: {name} is already in progress\nhint: try \"git {name} (--continue | {skip}--abort | --quit)\"\nfatal: {name} failed"
+        ),
+    ))
+}
+
+/// Nothing is picked over a conflict that is still open.
+pub(super) fn refuse_unmerged(repo: &Repository, op: Op) -> CliResult<()> {
+    if read_index(repo)?.entries.iter().all(|e| e.stage() == 0) {
+        return Ok(());
+    }
+    let doing = match op {
+        Op::Pick => "Cherry-picking",
+        Op::Revert => "Reverting",
+    };
+    Err(failed(
+        op,
+        &format!(
+            "{doing} is not possible because you have unmerged files.\nhint: Fix them up in the work tree, and then use 'git add/rm <file>'\nhint: as appropriate to mark resolution and make a commit."
+        ),
+    ))
+}
+
+/// `revert --continue` does not go on with a list of picks, nor the other way.
+pub(super) fn refuse_other_list(repo: &Repository, op: Op) -> CliResult<()> {
+    match waiting_op(repo) {
+        Some(other) if other != op => Err(failed(
+            op,
+            &format!("cannot {} during a {}.", op.name(), other.name()),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `--skip` when no commit is stopped: only if the user made none since.
+pub(super) fn may_skip(repo: &Repository, op: Op) -> CliResult<()> {
+    let name = op.name();
+    if waiting_op(repo) != Some(op) {
+        return Err(failed(op, &format!("no {name} in progress")));
+    }
+    if head_moved(repo) {
+        return Err(failed(
+            op,
+            &format!(
+                "there is nothing to skip\nhint: have you committed already?\nhint: try \"git {name} --continue\""
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn set_orig_head(repo: &Repository, head: &Oid) -> CliResult<()> {
+    let file = repo.git_dir().join("ORIG_HEAD");
+    Ok(fs::write(file, format!("{}\n", head.to_hex()))?)
 }
