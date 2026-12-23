@@ -131,6 +131,9 @@ pub(super) fn commit_step(
     before_commit(repo, dir, o, &mut message, !edited).map_err(fail)?;
     if edited {
         edit_message(repo, o, &mut message).map_err(fail)?;
+    } else if o.signoff && !o.apply && (run.is_none() || !more) {
+        // As git: a signed message is cleaned, also of what the hook has added.
+        message = cleanup(&message, Cleanup::Whitespace, false);
     }
     // A squash or fixup keeps the authorship of the commit it melds into.
     let mut author = match (&head_commit, squashing) {
@@ -228,18 +231,22 @@ pub(super) fn begin_patch(
     c: &Commit,
     o: &Opts,
 ) -> CliResult<()> {
-    if !o.quiet {
-        println!(
-            "Applying: {}",
-            crate::cmd::log_format::subject_line(&c.message)
-        );
-    }
     let mut message = step_message(dir, o, Kind::Pick, c)?;
     if !message.ends_with('\n') {
         message.push('\n');
     }
     patch_hooks::before_patch(repo, dir, false, &message)
-        .inspect_err(|_| record_stopped(repo.git_dir(), dir, oid, c, Kind::Pick))
+        .inspect_err(|_| record_stopped(repo.git_dir(), dir, oid, c, Kind::Pick))?;
+    if !o.quiet {
+        println!("Applying: {}", patch_subject(dir, c));
+    }
+    Ok(())
+}
+
+/// The subject of the patch, which `applypatch-msg` can have changed.
+pub(super) fn patch_subject(dir: &Path, c: &Commit) -> String {
+    let left = patch_hooks::message(dir);
+    crate::cmd::log_format::subject_line(left.as_ref().unwrap_or(&c.message))
 }
 
 /// The hooks before a commit; `named` says that git names the failing hook.
