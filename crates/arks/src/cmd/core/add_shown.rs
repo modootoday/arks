@@ -3,7 +3,7 @@
 use arks_index::IndexEntry;
 
 /// Name each path: tracked updates and removals first, then new files, each in path order.
-/// New files are named up to the path where the command `stops`.
+/// Paths are named up to the one where the command `stops`; with a `/` that is a new one.
 pub(super) fn name_paths<'a>(
     entries: &[IndexEntry],
     added: impl Iterator<Item = &'a String>,
@@ -16,7 +16,11 @@ pub(super) fn name_paths<'a>(
             (new, path, "add")
         })
         .chain(removed.map(|path| (false, path, "remove")))
-        .filter(|(new, path, _)| !new || stops.is_none_or(|end| path.as_str() < end))
+        .filter(|(new, path, _)| match stops {
+            Some(end) if *new == end.ends_with('/') => path.as_str() < end,
+            Some(_) => !new,
+            None => true,
+        })
         .collect();
     shown.sort();
     for (_, path, what) in shown {

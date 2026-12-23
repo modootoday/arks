@@ -441,7 +441,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         return Err(CliError::Exit(1, msg));
     }
 
-    let repositories = {
+    let mut repositories = {
         let warn = p.flag("warn-embedded-repo") != Some(false);
         super::add_repository::entries(&repo, &work, &mut new_paths, warn, intent)?
     };
@@ -455,17 +455,11 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         if e.mode != 0o160000 {
             return true;
         }
-        let abs = work.join(&e.path);
-        if !fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
+        if !fs::symlink_metadata(work.join(&e.path)).is_ok_and(|m| m.file_type().is_dir()) {
             return true;
         }
-        if let Some(head) = crate::cmd::submodule_state::open_submodule_repo(&abs)
-            .and_then(|sub| sub.head_oid().ok())
-            && head != e.oid
-        {
-            let mut bumped = e.clone();
-            bumped.oid = head;
-            updates.insert(bumped.path.clone(), bumped);
+        if !intent {
+            repositories.take_commit(&work, e, &mut updates);
         }
         false
     });
@@ -627,18 +621,10 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     if dry_run {
         return super::add_repository::refuse(without_commit.as_deref(), false);
     }
-    for rel in intents {
-        // `-N`: an empty-blob entry flagged intent-to-add (index v3 extended flag).
-        let meta = fs::symlink_metadata(work.join(&rel))?;
-        let mut e = crate::cmd::working_tree::stat_entry(
-            &rel,
-            RawObject::new(ObjectKind::Blob, Vec::new()).oid(repo.object_format())?,
-            &meta,
-        );
-        e.size = 0;
-        e.flags |= arks_index::CE_EXTENDED;
-        e.flags_extended = Some(INTENT_TO_ADD);
-        updates.insert(rel, e);
+    if intent {
+        // The content and the mode of a tracked file are not staged with `-N`.
+        dirty.clear();
+        super::add_intent::stage(&repo, &work, intents, &mut updates)?;
     }
     if !dirty.is_empty() {
         let objects_dir = repo.store().objects_dir().to_path_buf();
