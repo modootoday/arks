@@ -638,14 +638,16 @@ fn cherry_pick_and_revert_keep_a_refused_step() {
     });
     assert_eq!(todo, strings(&["pick two", "pick three", "pick four"]));
 
-    let r = Repo::new(Tool::Arks);
-    r.ok(&["checkout", "-q", "main"]);
-    let base = r.ok(&["rev-parse", "main"]);
-    r.block();
-    assert_ne!(r.run(&["cherry-pick", "main~1..topic"]).0, 0);
-    r.unblock();
-    assert_eq!(r.run(&["cherry-pick", "--continue"]).0, 0);
-    assert_eq!(r.subjects(&format!("{}..main", base.trim())), ALL);
+    // `--continue` goes on after the refused commit.
+    same(|r| {
+        r.ok(&["checkout", "-q", "main"]);
+        let base = r.ok(&["rev-parse", "main"]);
+        r.block();
+        assert_ne!(r.run(&["cherry-pick", "main~1..topic"]).0, 0);
+        r.unblock();
+        let (code, _) = r.run(&["cherry-pick", "--continue"]);
+        (code, r.subjects(&format!("{}..main", base.trim())))
+    });
 
     // `revert` of four and three: three brings `new` back.
     let todo = same(|r| {
