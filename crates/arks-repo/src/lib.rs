@@ -31,7 +31,10 @@ mod repo;
 mod tree;
 mod work_tree;
 
-pub use ancestry::{ancestor_set, first_parent_set, is_ancestor_first_parent, merge_base_oid};
+pub use ancestry::{
+    CommitGraph, ancestor_set, first_parent_set, is_ancestor_first_parent, merge_base_oid,
+    merge_bases, merge_bases_of_many,
+};
 pub use discover::{
     Discovery, GitDirKind, discover, discover_git_dir, parse_commondir, parse_gitdir_file,
     resolve_common_dir,

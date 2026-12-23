@@ -158,8 +158,8 @@ pub(crate) fn merge_shifted(
     labels: &crate::cmd::merge_engine::MergeLabels,
 ) -> CliResult<crate::cmd::merge_engine::MergeResult> {
     use crate::cmd::merge_strategies::{empty_tree, tree_of};
-    let base_tree = match arks_repo::merge_base_oid(repo, ours, theirs)? {
-        Some(b) => tree_of(repo, &b)?,
+    let base_tree = match crate::cmd::merge_engine::merge_base_tree(repo, ours, theirs)? {
+        Some(tree) => tree,
         None => empty_tree(repo)?,
     };
     let ours_tree = tree_of(repo, ours)?;
