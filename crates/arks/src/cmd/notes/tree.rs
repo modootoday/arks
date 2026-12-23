@@ -6,7 +6,7 @@ use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, Tre
 use arks_oid::Oid;
 use arks_refs::RefsError;
 use arks_repo::Repository;
-use arks_store::ObjectStore;
+use arks_store::{FilesystemGitStore, ObjectStore};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Object id in hex -> note blob.
@@ -53,10 +53,11 @@ pub(super) fn load(repo: &Repository, notes_ref: &str) -> CliResult<Notes> {
 }
 
 /// The notes below `tree`, in any fan-out, and the entries that are no notes.
+/// An object that has a note at more than one path gets the texts of all.
 pub(super) fn read_tree(repo: &Repository, tree: Oid) -> CliResult<(NoteMap, Others)> {
     let width = repo.oid_kind().digest_len() * 2;
     let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
-    let (mut notes, mut others) = (NoteMap::new(), Others::new());
+    let (mut found, mut others) = (Vec::new(), Others::new());
     let mut stack = vec![(String::new(), String::new(), tree)];
     while let Some((dir, digits, tree)) = stack.pop() {
         let raw = repo.get_object(&tree)?;
@@ -66,13 +67,48 @@ pub(super) fn read_tree(repo: &Repository, tree: Oid) -> CliResult<(NoteMap, Oth
             if e.mode.is_tree() && e.name.len() == 2 && hex(&e.name) && all.len() < width {
                 stack.push((format!("{path}/"), all, e.oid));
             } else if !e.mode.is_tree() && all.len() == width && hex(&e.name) {
-                notes.insert(all.to_ascii_lowercase(), e.oid);
+                found.push((dir.len(), all.to_ascii_lowercase(), e.oid));
             } else {
                 others.insert(path, (e.mode, e.oid));
             }
         }
     }
+    // Git puts the text with the longest path first (observed with 2.43.0).
+    found.sort_by_key(|(depth, ..)| std::cmp::Reverse(*depth));
+    let mut notes = NoteMap::new();
+    for (_, key, note) in found {
+        let note = match notes.get(&key) {
+            Some(first) => join(repo, first, &note)?,
+            None => note,
+        };
+        notes.insert(key, note);
+    }
     Ok((notes, others))
+}
+
+/// One note with the text of both, an empty line between them.
+fn join(repo: &Repository, first: &Oid, second: &Oid) -> CliResult<Oid> {
+    if first == second {
+        return Ok(*first);
+    }
+    let text = |note| Ok::<_, CliError>(repo.get_object(note)?.payload);
+    let raw = RawObject::new(ObjectKind::Blob, concatenated(text(first)?, text(second)?));
+    let mut store = FilesystemGitStore::open(repo.store().objects_dir());
+    Ok(store.put(repo.object_format(), &raw)?)
+}
+
+/// Both texts with an empty line between them; an empty one leaves the other as it is.
+pub(super) fn concatenated(mut first: Vec<u8>, second: Vec<u8>) -> Vec<u8> {
+    if first.is_empty() || second.is_empty() {
+        first.extend(second);
+        return first;
+    }
+    if first.ends_with(b"\n") {
+        first.pop();
+    }
+    first.extend_from_slice(b"\n\n");
+    first.extend(second);
+    first
 }
 
 /// Write the notes as one flat tree, with the other entries where they were.
