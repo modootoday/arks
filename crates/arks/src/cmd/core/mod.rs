@@ -667,6 +667,8 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
                             .clamp(4, hex_len),
                     );
                     verify = true;
+                } else if let Some(limit) = crate::cmd::date_text::age_limit(x) {
+                    println!("{limit}");
                 } else if x.starts_with('-') && x.len() > 1 && !x.starts_with("^") {
                     return Err(CliError::NotImplemented(format!("unsupported option: {x}")));
                 } else {

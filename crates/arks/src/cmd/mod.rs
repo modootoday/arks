@@ -27,6 +27,7 @@ pub mod credential_cache;
 pub mod credential_os;
 pub mod daemon;
 pub mod date_spec;
+pub(crate) mod date_text;
 pub mod diff_cmd;
 pub mod diff_render;
 pub mod diffcore;

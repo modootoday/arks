@@ -222,7 +222,7 @@ file	crates/arks-vfs/src/projection/mod.rs	1800
 file	crates/arks-vfs/src/watcher.rs	1350
 file	crates/arks/src/cmd/add_patch.rs	1400
 file	crates/arks/src/cmd/blame/engine.rs	1050
-file	crates/arks/src/cmd/blame/mod.rs	1150
+file	crates/arks/src/cmd/blame/mod.rs	1100
 file	crates/arks/src/cmd/branch.rs	1050
 file	crates/arks/src/cmd/bridge/filter_branch/mod.rs	1050
 file	crates/arks/src/cmd/bridge/send_email/mod.rs	1150
@@ -256,9 +256,9 @@ file	crates/arks/src/cmd/pick.rs	1100
 file	crates/arks/src/cmd/plumbing.rs	1050
 file	crates/arks/src/cmd/rebase.rs	2000
 file	crates/arks/src/cmd/remote_local.rs	1100
-file	crates/arks/src/cmd/revwalk.rs	1600
+file	crates/arks/src/cmd/revwalk.rs	1500
 file	crates/arks/src/cmd/server/mod.rs	1150
-file	crates/arks/src/cmd/shared.rs	1750
+file	crates/arks/src/cmd/shared.rs	1700
 file	crates/arks/src/cmd/sparse_checkout.rs	1050
 file	crates/arks/src/cmd/stash.rs	1300
 file	crates/arks/src/cmd/status_report.rs	1150
