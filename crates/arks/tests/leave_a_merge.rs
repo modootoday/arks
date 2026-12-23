@@ -27,6 +27,7 @@ const STARTS: &[&str] = &[
     "git rebase side",
     "git format-patch -q -1 side --stdout > .git/p; git am -q .git/p",
     "git bisect start",
+    "git cherry-pick side; git cherry-pick --quit",
 ];
 
 const LEAVES: &[&str] = &[
@@ -39,6 +40,9 @@ const LEAVES: &[&str] = &[
     "$P checkout main",
     "$P checkout -b new",
     "$P checkout -B new old",
+    "$P checkout -B new",
+    "$P checkout -q -b new",
+    "$P checkout --no-guess -b new",
     "$P checkout --orphan new",
     "$P checkout -b old",
     "$P switch old",
@@ -46,6 +50,9 @@ const LEAVES: &[&str] = &[
     "$P switch --discard-changes main",
     "$P switch -c new",
     "$P switch -C old",
+    "$P switch -f -C new",
+    "$P switch --discard-changes -c new",
+    "$P switch -m -c new",
     "$P switch --orphan new",
     "$P switch --detach",
     "$P switch -f --detach",
