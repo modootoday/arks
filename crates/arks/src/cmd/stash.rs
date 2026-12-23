@@ -282,6 +282,8 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     // pathspec, and with --staged, the index state is kept.
     let mut w_entries = Vec::with_capacity(index.entries.len());
     let mut tracked = Vec::new();
+    // What stands in the place of a submodule: recorded with other changes, no reason to save alone.
+    let mut beside = 0;
     for e in &index.entries {
         let staged_change = head_map.get(&e.path) != Some(&(e.oid, e.mode));
         if o.staged || !matches(&e.path) {
@@ -312,13 +314,17 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             ent.size = bytes.len().min(u32::MAX as usize) as u32;
             ent.oid = put(repo, ObjectKind::Blob, bytes)?;
             ent.mode = 0o120000;
+            beside += usize::from(e.mode == 0o160000 && !staged_change);
             if staged_change || ent.oid != e.oid || ent.mode != e.mode {
                 tracked.push(e.path.clone());
             }
             w_entries.push(ent);
             continue;
         }
-        if e.mode == 0o160000 {
+        let file_for_submodule = e.mode == 0o160000
+            && meta.is_file()
+            && crate::cmd::submodule_state::in_directories(&work, &e.path);
+        if e.mode == 0o160000 && !file_for_submodule {
             if staged_change {
                 tracked.push(e.path.clone());
             }
@@ -329,8 +335,9 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             continue;
         }
         let mut ent = e.clone();
-        let symlink_replaced_by_file = check_symlinks && e.mode == 0o120000;
-        if symlink_replaced_by_file || !crate::cmd::shared::index_stat_matches(e, &meta) {
+        beside += usize::from(file_for_submodule && !staged_change);
+        let replaced_by_file = file_for_submodule || (check_symlinks && e.mode == 0o120000);
+        if replaced_by_file || !crate::cmd::shared::index_stat_matches(e, &meta) {
             let raw = fs::read(&abs)?;
             let bytes = if e.mode == 0o120000 && !check_symlinks {
                 raw.clone()
@@ -342,7 +349,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             ent.size = raw.len().min(u32::MAX as usize) as u32;
             ent.oid = put(repo, ObjectKind::Blob, bytes)?;
         }
-        if symlink_replaced_by_file {
+        if replaced_by_file {
             ent.mode = if check_filemode {
                 crate::cmd::shared::file_mode(&meta)
             } else {
@@ -366,7 +373,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     }
     tracked.sort();
     tracked.dedup();
-    if tracked.is_empty() && untracked.is_empty() {
+    if tracked.len() == beside && untracked.is_empty() {
         return Ok(None);
     }
     let w_tree = tree_of(repo, &w_entries)?;
@@ -475,7 +482,16 @@ fn checkout_blob(
     match side {
         Some((oid, mode)) => {
             crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
-            if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir()) {
+            if mode == 0o160000 {
+                crate::cmd::submodule_state::write_gitlink_dir(&abs, &oid, true, true)?;
+                let meta = fs::symlink_metadata(&abs)?;
+                let mut e = crate::cmd::working_tree::stat_entry(path, oid, &meta);
+                e.mode = mode;
+                return Ok(Some(e));
+            }
+            // An empty directory, such as that of a submodule, makes room for a file.
+            let is_dir = fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_dir());
+            if is_dir && fs::remove_dir(&abs).is_err() {
                 return Err(CliError::Msg(format!("{path}: directory in the way")));
             }
             let _ = fs::remove_file(&abs);
@@ -1092,6 +1108,10 @@ fn worktree_differs(
                 eol_cfg.worktree_blob_oid(repo, work, path, Some(&o), &raw)?
             };
             Ok(cur != o)
+        }
+        (Ok(meta), Some((o, 0o160000))) if meta.is_dir() => {
+            let same = crate::cmd::submodule_state::write_gitlink_dir(&abs, &o, false, false)?;
+            Ok(!same)
         }
         (Ok(_), Some(_)) => Ok(true),
     }

@@ -387,8 +387,14 @@ fatal: Could not reset index file to revision '{rev}'.",
         }
     }
     // Prior tracked paths absent from the target are removed (incl. staged new files).
+    let links = crate::cmd::submodule_state::gitlink_paths(&read_index(repo)?.entries);
     for p in prior_paths {
         if !target_files.contains_key(p) {
+            if links.contains(p) {
+                let needed = crate::cmd::submodule_state::any_below(p, target_files.keys());
+                crate::cmd::submodule_state::remove_gitlink_dir(work, p, needed);
+                continue;
+            }
             let abs = work.join(p);
             if fs::symlink_metadata(&abs)
                 .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
@@ -413,6 +419,8 @@ fatal: Could not reset index file to revision '{rev}'.",
             extensions: Vec::new(),
         },
     )?;
+    let own = target_files.iter().filter(|(_, f)| f.mode == 0o160000);
+    crate::cmd::submodule_state::make_room(work, own.map(|(path, f)| (path, &f.oid)))?;
     arks_remote::checkout_commit(repo, work, target)?;
     if !protected.is_empty() {
         for (path, bytes) in &kept_files {
@@ -651,6 +659,7 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
                     0,
                 )
                 .is_dirty()
+                    || crate::cmd::submodule_state::holds_other_files(&abs)
             } else {
                 abs.is_file() && {
                     let meta = fs::metadata(&abs)?;
@@ -742,6 +751,9 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
                 )));
             }
         }
+    }
+    if !cached {
+        crate::cmd::submodule_state::refuse_to_remove(&work, &index.entries, &targets)?;
     }
     for t in &targets {
         if !quiet {
