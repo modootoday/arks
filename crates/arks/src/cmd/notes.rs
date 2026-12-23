@@ -10,6 +10,7 @@
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::porcelain_opts as t;
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
+use crate::cmd::trailers::stripspace_bytes;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_object::{Commit, ObjectKind, RawObject};
@@ -19,7 +20,7 @@ use arks_store::ObjectStore;
 use std::collections::BTreeMap;
 
 mod tree;
-use tree::{load, not_moved, read_tree, write_tree};
+use tree::{concatenated, load, not_moved, read_tree, write_tree};
 
 const USAGE: &str = "usage: git notes [--ref <notes-ref>] [list [<object>]]
    or: git notes [--ref <notes-ref>] add [-f] [--allow-empty] [--[no-]separator|--separator=<paragraph-break>] [--[no-]stripspace] [-m <msg> | -F <file> | (-c | -C) <object>] [<object>]
@@ -162,7 +163,7 @@ fn show(notes_ref: &str, args: &[String]) -> CliResult<()> {
 
 /// The note text from `-m` / `-F` / `-c` / `-C` in argv order.
 struct Given {
-    parts: Vec<(String, bool)>,
+    parts: Vec<(Vec<u8>, bool)>,
     edit: bool,
 }
 
@@ -177,14 +178,14 @@ fn given_message(repo: &Repository, p: &Parsed) -> CliResult<Given> {
             continue;
         };
         match *key {
-            "message" => parts.push((v.clone(), false)),
+            "message" => parts.push((v.clone().into_bytes(), false)),
             "file" => {
                 let text = if v == "-" {
-                    let mut s = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+                    let mut s = Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut s)?;
                     s
                 } else {
-                    std::fs::read_to_string(v).map_err(|e| {
+                    std::fs::read(v).map_err(|e| {
                         CliError::fatal(format!("could not open or read '{v}': {e}"))
                     })?
                 };
@@ -200,7 +201,7 @@ fn given_message(repo: &Repository, p: &Parsed) -> CliResult<Given> {
                         "cannot read note data from non-blob object '{v}'."
                     )));
                 }
-                parts.push((String::from_utf8_lossy(&obj.payload).into_owned(), true));
+                parts.push((obj.payload, true));
                 if *key == "reedit-message" {
                     edit = true;
                 }
@@ -209,12 +210,6 @@ fn given_message(repo: &Repository, p: &Parsed) -> CliResult<Given> {
         }
     }
     Ok(Given { parts, edit })
-}
-
-/// git's stripspace without comment removal: trailing whitespace off,
-/// blank-line runs collapsed, leading/trailing blank lines dropped.
-fn stripspace(s: &str) -> String {
-    crate::cmd::trailers::cleanup(s, crate::cmd::trailers::Cleanup::Whitespace, false)
 }
 
 fn add_like(notes_ref: &str, sub: &str, p: &Parsed) -> CliResult<()> {
@@ -233,10 +228,7 @@ fn add_like(notes_ref: &str, sub: &str, p: &Parsed) -> CliResult<()> {
     let existing = tree
         .notes
         .get(&key)
-        .map(|n| {
-            repo.get_object(n)
-                .map(|o| String::from_utf8_lossy(&o.payload).into_owned())
-        })
+        .map(|n| repo.get_object(n).map(|o| o.payload))
         .transpose()?;
     let given = given_message(&repo, p)?;
     if sub == "edit" && !given.parts.is_empty() {
@@ -267,73 +259,46 @@ fn add_like(notes_ref: &str, sub: &str, p: &Parsed) -> CliResult<()> {
             _ => Some("\n".into()),
         }
     };
-    let join = |parts: &[String]| -> String {
-        let mut out = String::new();
-        for (i, part) in parts.iter().enumerate() {
-            if i > 0
-                && let Some(s) = &sep
-            {
-                out.push_str(s);
-            }
-            out.push_str(part);
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
+    // The separator stands between two texts only.
+    let join = |mut out: Vec<u8>, part: &[u8]| -> Vec<u8> {
+        if let Some(s) = sep.as_ref().filter(|_| !out.is_empty()) {
+            out.extend_from_slice(s.as_bytes());
         }
+        out.extend_from_slice(part);
         out
     };
-    let mut parts: Vec<String> = Vec::new();
+    // `-m` and `-F` clean all that is there so far, `-c` and `-C` only with `--stripspace`.
+    let asked = p.flag("stripspace") == Some(true);
+    let mut message = Vec::new();
     for (text, verbatim) in &given.parts {
-        let t = if strip && !verbatim {
-            stripspace(text)
-        } else {
-            text.clone()
-        };
-        if !t.trim().is_empty() || !strip {
-            parts.push(t);
+        message = join(message, text);
+        if strip && (asked || !verbatim) {
+            message = stripspace_bytes(&message, None);
         }
     }
     let mut note = if given.parts.is_empty() || given.edit {
         // The editor starts from the existing note (add -f, append, edit).
         let start = if given.parts.is_empty() {
             match sub {
-                "append" => String::new(),
+                "append" => Vec::new(),
                 _ => existing.clone().unwrap_or_default(),
             }
         } else {
-            join(&parts)
+            message
         };
         let edited = run_editor(&repo, &start)?;
-        crate::cmd::trailers::cleanup(&edited, crate::cmd::trailers::Cleanup::Strip, true)
-    } else if parts.is_empty() {
-        String::new()
+        stripspace_bytes(&edited, Some(b"#"))
     } else {
-        let joined = join(&parts);
-        if strip || given.parts.iter().all(|(_, v)| *v) {
-            joined
-        } else {
-            joined.trim_end_matches('\n').to_string()
-        }
+        message
     };
-    if !strip && given.parts.len() == 1 && !given.edit {
-        note = given.parts[0].0.clone();
-    }
     if sub == "append"
         && let Some(old) = &existing
     {
-        if !note.is_empty() {
-            let mut combined = old.clone();
-            if !combined.ends_with('\n') {
-                combined.push('\n');
-            }
-            if let Some(s) = &sep {
-                combined.push_str(s);
-            }
-            combined.push_str(&note);
-            note = combined;
+        note = if note.is_empty() {
+            old.clone()
         } else {
-            note = old.clone();
-        }
+            join(old.clone(), &note)
+        };
     }
     let allow_empty = p.on("allow-empty");
     if note.is_empty() && !allow_empty {
@@ -354,7 +319,7 @@ fn add_like(notes_ref: &str, sub: &str, p: &Parsed) -> CliResult<()> {
     let format = repo.object_format();
     let blob = repo
         .store_mut()
-        .put(format, &RawObject::new(ObjectKind::Blob, note.into_bytes()))?;
+        .put(format, &RawObject::new(ObjectKind::Blob, note))?;
     tree.notes.insert(key, blob);
     tree.store(
         &mut repo,
@@ -363,7 +328,7 @@ fn add_like(notes_ref: &str, sub: &str, p: &Parsed) -> CliResult<()> {
     )
 }
 
-fn run_editor(repo: &Repository, start: &str) -> CliResult<String> {
+fn run_editor(repo: &Repository, start: &[u8]) -> CliResult<Vec<u8>> {
     let path = repo.git_dir().join("NOTES_EDITMSG");
     std::fs::write(&path, start)?;
     if let Some(editor) = ["ARKS_EDITOR", "GIT_EDITOR", "EDITOR"]
@@ -389,7 +354,7 @@ fn run_editor(repo: &Repository, start: &str) -> CliResult<String> {
             "notes: no message given and no editor (set GIT_EDITOR / ARKS_EDITOR / EDITOR)".into(),
         ));
     }
-    let text = std::fs::read_to_string(&path)?;
+    let text = std::fs::read(&path)?;
     let _ = std::fs::remove_file(&path);
     Ok(text)
 }
@@ -607,6 +572,7 @@ fn merge(notes_ref: &str, p: &Parsed) -> CliResult<()> {
             o,
             theirs,
             p.value("strategy").as_deref().unwrap_or("manual"),
+            quiet,
         ),
     }
 }
@@ -619,6 +585,7 @@ fn merge_diverged(
     ours: Oid,
     theirs: Oid,
     strategy: &str,
+    quiet: bool,
 ) -> CliResult<()> {
     let mut repo = open_repo()?;
     let read = |c: Oid| -> CliResult<_> {
@@ -641,43 +608,42 @@ fn merge_diverged(
         } else if xx == bb {
             yy.copied()
         } else {
+            let what = match strategy {
+                "ours" => "Using local notes",
+                "theirs" => "Using remote notes",
+                "union" => "Concatenating local and remote notes",
+                "cat_sort_uniq" => "Concatenating unique lines in local and remote notes",
+                _ => "",
+            };
+            if !quiet && !what.is_empty() {
+                println!("{what} for {k}");
+            }
             match strategy {
                 "ours" => xx.copied(),
                 "theirs" => yy.copied(),
                 "union" | "cat_sort_uniq" => {
-                    eprintln!("Concatenating local and remote notes for {k}");
-                    let text = |o: Option<&Oid>| -> CliResult<String> {
+                    let text = |o: Option<&Oid>| -> CliResult<Vec<u8>> {
                         Ok(match o {
-                            Some(o) => {
-                                String::from_utf8_lossy(&repo.get_object(o)?.payload).into_owned()
-                            }
-                            None => String::new(),
+                            Some(o) => repo.get_object(o)?.payload,
+                            None => Vec::new(),
                         })
                     };
                     let (tx, ty) = (text(xx)?, text(yy)?);
                     let joined = if strategy == "union" {
-                        let mut j = tx.clone();
-                        if !j.is_empty() && !j.ends_with('\n') {
-                            j.push('\n');
-                        }
-                        if !j.is_empty() && !ty.is_empty() {
-                            j.push('\n');
-                        }
-                        j.push_str(&ty);
-                        j
+                        concatenated(tx, ty)
                     } else {
-                        let mut lines: Vec<&str> = tx.lines().chain(ty.lines()).collect();
-                        lines.sort();
+                        let lines = [&tx, &ty]
+                            .into_iter()
+                            .flat_map(|t| t.split(|b| *b == b'\n'));
+                        let mut lines: Vec<&[u8]> = lines.filter(|l| !l.is_empty()).collect();
+                        lines.sort_unstable();
                         lines.dedup();
-                        let mut j = lines.join("\n");
-                        j.push('\n');
-                        j
+                        let ended = lines.into_iter().flat_map(|l| [l, b"\n"]);
+                        ended.collect::<Vec<_>>().concat()
                     };
                     let format = repo.object_format();
-                    Some(repo.store_mut().put(
-                        format,
-                        &RawObject::new(ObjectKind::Blob, joined.into_bytes()),
-                    )?)
+                    let raw = RawObject::new(ObjectKind::Blob, joined);
+                    Some(repo.store_mut().put(format, &raw)?)
                 }
                 _ => {
                     return Err(CliError::NotImplemented(format!(
