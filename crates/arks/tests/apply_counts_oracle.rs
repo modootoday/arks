@@ -57,6 +57,7 @@ fn applied(
     patch: &str,
     args: &[&str],
 ) -> (Option<i32>, Option<usize>, [String; 3]) {
+    let _ = fs::remove_file(dir.join("e"));
     git(dir, &["checkout-index", "-f", "-a"]);
     let before = git(dir, &["write-tree"]);
     fs::write(dir.join("../p"), patch).unwrap();
@@ -125,6 +126,12 @@ fn headers_in_other_places_are_taken_as_by_git() {
         ),
         format!("{HEAD}text\n"),
         "diff --git a/f b/f\nindex 0..1 100644\n".to_owned(),
+        "diff --git a/f b/f\nold mode 100644\nnew mode 100755".to_owned(),
+        "diff --git a/f b/f\ndeleted file mode 100644".to_owned(),
+        "diff --git a/f b/e\nrename from f\nrename to e\n".to_owned(),
+        "diff --git a/f b/e\nrename from f\nrename to e".to_owned(),
+        "diff --git a/f b/e\nrename from f\n".to_owned(),
+        "diff --git a/f b/e\nrename to e\n".to_owned(),
     ];
     for patch in &patches {
         for args in [&["--cached"][..], &["--recount"], &["--check"], &["-R"]] {
@@ -164,4 +171,153 @@ fn a_file_with_other_line_ends_is_unchanged_after_apply_cached() {
     assert_eq!(code, Some(0), "{text}");
     let status = git(&dir, &["status", "--porcelain", "f"]);
     assert_eq!(status, "A  f\n");
+}
+
+/// Patches of `f` without a line end behind the last line.
+const CUT: [&str; 6] = [
+    "--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n 1\n 2\n-3\n+x\n\\ No newline at end of file",
+    "diff --git a/f b/f\nold mode 100644\nnew mode 100755",
+    "diff --git a/f b/e\nsimilarity index 100%\nrename from f\nrename to e",
+    "diff --git a/z b/z\nnew file mode 100644",
+    "diff --git a/z b/z\nnew file mode 100644\nindex 0000000..e69de29",
+    "",
+];
+
+#[test]
+fn a_patch_without_a_last_line_end_is_kept_apart_from_the_next() {
+    let Some(outer) = repository() else {
+        return;
+    };
+    let dir = outer.path().join("r");
+    let base = git(&dir, &["write-tree"]);
+    let next = [
+        "diff --git a/g b/h\nsimilarity index 100%\nrename from g\nrename to h\n",
+        "diff --git a/g b/g\nold mode 100644\nnew mode 100755\n",
+        "diff --git a/n b/n\nnew file mode 100755\nindex 0000000..e69de29\n",
+        "--- a/g\n+++ b/g\n@@ -1,3 +1,3 @@\n 1\n-2\n+two\n 3\n",
+    ];
+    for (first, second) in CUT.iter().flat_map(|cut| next.map(|next| (cut, next))) {
+        fs::write(dir.join("../1"), first).unwrap();
+        fs::write(dir.join("../2"), second).unwrap();
+        for from_input in [false, true] {
+            let result = |program: &str| {
+                git(&dir, &["read-tree", "--reset", base.trim()]);
+                let mut apply = Command::new(program);
+                apply.args([
+                    "apply",
+                    "--cached",
+                    if from_input { "-" } else { "../1" },
+                    "../2",
+                ]);
+                apply.stdin(fs::File::open(dir.join("../1")).unwrap());
+                let out = apply.current_dir(&dir).output().unwrap();
+                (out.status.code(), git(&dir, &["ls-files", "-s"]))
+            };
+            let expected = result("git");
+            let is_read = first.contains("\\ No newline") || first.contains("index 0");
+            let code = if is_read { 0 } else { 128 };
+            assert_eq!(expected.0, Some(code), "{first}\n{second}");
+            assert_eq!(
+                result(ARKS),
+                expected,
+                "input: {from_input}\n{first}\n{second}"
+            );
+        }
+    }
+}
+
+#[test]
+fn patches_are_applied_in_the_order_of_the_arguments() {
+    let Some(outer) = repository() else {
+        return;
+    };
+    let dir = outer.path().join("r");
+    let hunk = |old: &str, new: &str| format!("{HEAD}@@ -1,3 +1,3 @@\n 1\n-{old}\n+{new}\n 3\n");
+    fs::write(dir.join("../1"), hunk("2", "two")).unwrap();
+    fs::write(dir.join("../2"), hunk("two", "zwei")).unwrap();
+    let both = [
+        ("2", &["apply", "../1", "-"][..], "../2"),
+        ("2", &["apply", "-", "../2"], "../1"),
+        ("zwei", &["apply", "-R", "../2", "../1"], "../1"),
+        ("zwei", &["apply", "-R", "../1", "../2"], "../1"),
+    ];
+    for (line, args, input) in both {
+        let result = |program: &str| {
+            fs::write(dir.join("f"), format!("1\n{line}\n3\n")).unwrap();
+            let mut apply = Command::new(program);
+            apply.args(args).current_dir(&dir);
+            apply.stdin(fs::File::open(dir.join(input)).unwrap());
+            let code = apply.output().unwrap().status.code();
+            (code, fs::read_to_string(dir.join("f")).unwrap())
+        };
+        let expected = result("git");
+        let is_applied = args[1..] != ["-R", "../1", "../2"];
+        assert_eq!(expected.0, Some(i32::from(!is_applied)), "{args:?}");
+        assert_eq!(result(ARKS), expected, "{args:?}");
+    }
+}
+
+#[test]
+fn an_entry_of_apply_cached_is_clean_when_the_file_has_the_content() {
+    let commands: [&[&str]; 7] = [
+        &["status", "--porcelain"],
+        &["diff", "--quiet"],
+        &["diff", "--stat"],
+        &["checkout", "-q", "same"],
+        &["checkout", "-q", "patched"],
+        &["checkout", "-q", "other"],
+        &["stash", "push", "-q"],
+    ];
+    for command in commands {
+        let result = |program: &str| {
+            let outer = repository()?;
+            let dir = outer.path().join("r");
+            for (key, value) in [("user.name", "t"), ("user.email", "t@example.com")] {
+                git(&dir, &["config", key, value]);
+            }
+            git(&dir, &["commit", "-q", "-m", "base"]);
+            git(&dir, &["branch", "work"]);
+            for (branch, file, text) in [
+                ("same", "g", "g\n"),
+                ("patched", "f", "1\ntwo\n3\n"),
+                ("other", "f", "other\n"),
+            ] {
+                git(&dir, &["checkout", "-q", "-b", branch, "work"]);
+                fs::write(dir.join(file), text).unwrap();
+                git(&dir, &["commit", "-q", "-a", "-m", branch]);
+            }
+            git(&dir, &["checkout", "-q", "work"]);
+            let patch = format!("{HEAD}@@ -1,3 +1,3 @@\n 1\n-2\n+two\n 3\n");
+            fs::write(dir.join("../p"), patch).unwrap();
+            fs::write(dir.join("f"), "1\ntwo\n3\n").unwrap();
+            let applied = run(program, &dir, &["apply", "--cached", "../p"]);
+            assert_eq!(applied, (Some(0), String::new()), "{program}");
+            let (code, mut text) = run(program, &dir, command);
+            if code != Some(0) {
+                // Both name the file; arks adds a code to the message.
+                assert!(text.contains("\tf\n"), "{program}: {text}");
+                text.clear();
+            }
+            let state = [
+                fs::read_to_string(dir.join("f")).unwrap(),
+                git(&dir, &["ls-files", "-s"]),
+                git(&dir, &["status", "--porcelain"]),
+                git(&dir, &["branch", "--show-current"]),
+                run(
+                    "git",
+                    &dir,
+                    &["rev-parse", "-q", "--verify", "stash^{tree}"],
+                )
+                .1,
+                run(
+                    "git",
+                    &dir,
+                    &["rev-parse", "-q", "--verify", "stash^2^{tree}"],
+                )
+                .1,
+            ];
+            Some((code, text, state))
+        };
+        assert_eq!(result(ARKS), result("git"), "{command:?}");
+    }
 }
