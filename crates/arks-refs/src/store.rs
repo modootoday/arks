@@ -161,14 +161,30 @@ impl FilesystemRefStore {
     }
 
     fn read_loose_or_packed(&self, name: &str, path: &Path) -> Result<RefTarget, RefsError> {
+        self.read_files(name, path, &mut || {})
+    }
+
+    /// `between` runs after each look at the loose ref, so that a test can do the work of
+    /// another program there.
+    fn read_files(
+        &self,
+        name: &str,
+        path: &Path,
+        between: &mut dyn FnMut(),
+    ) -> Result<RefTarget, RefsError> {
         if let Some(t) = read_loose_at(path)? {
             return Ok(t);
         }
+        between();
         // Per-worktree refs and reftable repositories never fall back to shared `packed-refs`.
         if !Self::is_per_worktree_ref(name) && !self.is_reftable() {
             let packed = self.read_packed_map()?;
             if let Some(oid) = packed.get(name) {
                 return Ok(RefTarget::Direct(*oid));
+            }
+            // It can have become loose since the first look.
+            if let Some(t) = read_loose_at(path)? {
+                return Ok(t);
             }
         }
         Err(RefsError::NotFound(name.to_string()))
@@ -618,9 +634,11 @@ impl FilesystemRefStore {
                 if !full.starts_with(prefix) {
                     continue;
                 }
-                let oid = match parse_loose_file(&entry.path())? {
-                    RefTarget::Direct(oid) => oid,
-                    RefTarget::Symbolic(_) => self.resolve(&full)?,
+                let oid = match read_loose_at(&entry.path())? {
+                    Some(RefTarget::Direct(oid)) => oid,
+                    Some(RefTarget::Symbolic(_)) => self.resolve(&full)?,
+                    // `pack-refs` or a deletion was faster.
+                    None => continue,
                 };
                 out.push((full, oid));
             }
@@ -685,24 +703,36 @@ impl FilesystemRefStore {
             }
             return self.reftable_stack().list_refs(prefix);
         }
-        let mut map: HashMap<String, Oid> = self.read_packed_map()?;
+        self.list_files(prefix, &mut || {})
+    }
+
+    /// The loose refs come first. `pack-refs` writes a ref to `packed-refs` before it removes
+    /// the loose file, so in this order a ref is found in one place or in both (#1527).
+    /// Cite: <https://git-scm.com/docs/git-pack-refs>.
+    ///
+    /// `between` runs between the two readings, so that a test can do the work of another
+    /// program there.
+    fn list_files(
+        &self,
+        prefix: &str,
+        between: &mut dyn FnMut(),
+    ) -> Result<Vec<(String, Oid)>, RefsError> {
         let shared_refs = self.shared_root().join("refs");
-        if shared_refs.is_dir() {
-            for (name, oid) in self.list_loose_under(prefix, &shared_refs, "refs")? {
-                map.insert(name, oid);
-            }
-        }
+        let mut loose = self.list_loose_under(prefix, &shared_refs, "refs")?;
         // Per-worktree ref namespaces under private git_dir (when linked).
         if self.common_dir.is_some() {
             let private_refs = self.git_dir.join("refs");
-            if private_refs.is_dir() {
-                for (name, oid) in self.list_loose_under(prefix, &private_refs, "refs")? {
-                    if Self::is_per_worktree_ref(&name) {
-                        map.insert(name, oid);
-                    }
-                }
-            }
+            let private = self.list_loose_under(prefix, &private_refs, "refs")?;
+            loose.extend(
+                private
+                    .into_iter()
+                    .filter(|(name, _)| Self::is_per_worktree_ref(name)),
+            );
         }
+        between();
+        let mut map: HashMap<String, Oid> = self.read_packed_map()?;
+        // A loose ref is newer than its packed value.
+        map.extend(loose);
         let head_path = self.git_dir.join("HEAD");
         if (prefix.is_empty() || "HEAD".starts_with(prefix))
             && head_path.is_file()
@@ -800,11 +830,6 @@ fn resolve_reftable_value(
         }
     }
     None
-}
-
-fn parse_loose_file(path: &Path) -> Result<RefTarget, RefsError> {
-    let bytes = std::fs::read(path).map_err(|e| RefsError::Io(e.to_string()))?;
-    crate::loose::parse_ref_contents(&bytes)
 }
 
 #[cfg(test)]
@@ -1453,5 +1478,64 @@ mod tests {
             rstore.update_if_absent("refs/heads/r/child", &oid(9)),
             Err(RefsError::LockFailed(_))
         ));
+    }
+
+    /// Another program packs all refs, or deletes one, between the two readings.
+    fn beside(
+        work: impl Fn(&mut FilesystemRefStore),
+        check: impl Fn(&FilesystemRefStore, &mut dyn FnMut()),
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        for (name, n) in [
+            ("refs/heads/a", 1),
+            ("refs/tags/deep/b", 2),
+            ("refs/tags/c", 3),
+        ] {
+            store.update(name, &oid(n), None).unwrap();
+        }
+        let mut other = init_repo(tmp.path());
+        check(&store, &mut || work(&mut other));
+    }
+
+    #[test]
+    fn a_ref_that_is_packed_meanwhile_is_listed_and_read() {
+        let pack = |other: &mut FilesystemRefStore| {
+            assert_eq!(other.pack_refs_all().unwrap(), 3);
+            assert!(!other.git_dir().join("refs/tags/c").exists());
+        };
+        beside(pack, |store, between| {
+            let refs = store.list_files("refs/", between).unwrap();
+            let want = [
+                ("refs/heads/a", 1),
+                ("refs/tags/c", 3),
+                ("refs/tags/deep/b", 2),
+            ];
+            assert_eq!(refs, want.map(|(name, n)| (name.to_string(), oid(n))));
+        });
+        // It is made between the look at the loose ref and the one at `packed-refs`.
+        beside(
+            |other| other.update("refs/tags/new", &oid(4), None).unwrap(),
+            |store, between| {
+                let path = store.ref_path("refs/tags/new");
+                let read = store.read_files("refs/tags/new", &path, between);
+                assert_eq!(read.unwrap(), RefTarget::Direct(oid(4)));
+            },
+        );
+    }
+
+    #[test]
+    fn a_ref_that_is_deleted_meanwhile_has_no_older_value() {
+        let delete = |other: &mut FilesystemRefStore| {
+            other.pack_refs_all().unwrap();
+            other.update("refs/tags/c", &oid(9), None).unwrap();
+            other.delete("refs/tags/c", None).unwrap();
+        };
+        beside(delete, |store, between| {
+            let refs = store.list_files("refs/tags/c", between).unwrap();
+            // The value from before the deletion, which was there at the first reading.
+            assert_eq!(refs, [("refs/tags/c".to_string(), oid(3))]);
+            assert_eq!(store.list_refs("refs/tags/c").unwrap(), []);
+        });
     }
 }

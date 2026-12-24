@@ -235,16 +235,7 @@ fn backup_single_repo(
         }
     }
     // 2. Snapshot top-level metadata & refs (`HEAD`, `config`, `description`, `packed-refs`, `refs/`).
-    for name in ["HEAD", "config", "description", "packed-refs"] {
-        let src = repo_dir.join(name);
-        if src.is_file() {
-            copy_file_hashed(&src, &dst_dir.join(name), payload_root, files)?;
-        }
-    }
-    let refs_dir = repo_dir.join("refs");
-    if refs_dir.is_dir() {
-        copy_dir_recursive(&refs_dir, &dst_dir.join("refs"), payload_root, files)?;
-    }
+    copy_refs(repo_dir, dst_dir, payload_root, files, &mut || {})?;
     // 3. Snapshot objects: packfiles BEFORE loose objects (crash-consistent reachability).
     let objects_dir = repo_dir.join("objects");
     if objects_dir.is_dir() {
@@ -383,6 +374,29 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// `refs/` first, then `packed-refs`: a ref that `pack-refs` moves meanwhile is then in one of
+/// the two (#1527). `between` runs between them, so that a test can do that move.
+fn copy_refs(
+    repo_dir: &Path,
+    dst_dir: &Path,
+    payload_root: &Path,
+    files: &mut Vec<ManifestFile>,
+    between: &mut dyn FnMut(),
+) -> Result<(), ServerError> {
+    let refs_dir = repo_dir.join("refs");
+    if refs_dir.is_dir() {
+        copy_dir_recursive(&refs_dir, &dst_dir.join("refs"), payload_root, files)?;
+    }
+    between();
+    for name in ["HEAD", "config", "description", "packed-refs"] {
+        let src = repo_dir.join(name);
+        if src.is_file() {
+            copy_file_hashed(&src, &dst_dir.join(name), payload_root, files)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,6 +411,31 @@ mod tests {
             b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_ref_that_is_packed_meanwhile_is_in_the_backup() {
+        let (src, bak) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        init_bare(src.path());
+        let oid = arks_oid::Oid::from_hex(&"1".repeat(40)).unwrap();
+        let mut repo = Repository::open(src.path()).unwrap();
+        repo.refs_mut()
+            .update("refs/heads/topic", &oid, None)
+            .unwrap();
+        copy_refs(
+            src.path(),
+            bak.path(),
+            bak.path(),
+            &mut Vec::new(),
+            &mut || {
+                repo.refs_mut().pack_refs_all().unwrap();
+                assert!(!src.path().join("refs/heads/topic").exists());
+            },
+        )
+        .unwrap();
+        fs::create_dir_all(bak.path().join("objects")).unwrap();
+        let copy = Repository::open(bak.path()).unwrap();
+        assert_eq!(copy.refs().resolve("refs/heads/topic").unwrap(), oid);
     }
 
     #[test]
