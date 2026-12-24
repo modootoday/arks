@@ -54,6 +54,7 @@ pub(super) fn cmd_status(args_in: &[String], amend: bool) -> CliResult<()> {
     // `--porcelain` when no format was chosen.
     // Cite: https://git-scm.com/docs/git-status
     use crate::cmd::opt_parse::{Item, Mode, parse};
+    use crate::cmd::status_report::RenameChoice;
     let is_arks_personality =
         crate::factory::personality::resolve_personality(std::env::args().next().as_deref())
             == Ok(crate::factory::personality::Personality::Arks);
@@ -90,9 +91,14 @@ pub(super) fn cmd_status(args_in: &[String], amend: bool) -> CliResult<()> {
         V2,
     }
     let mut format = Fmt::Unset;
+    let mut renames = RenameChoice::default();
     for it in &p.items {
         if let Item::Opt { key, val, neg } = it {
             match (*key, *neg) {
+                ("no-renames", off) => renames.renames = Some(off),
+                ("find-renames", _) => {
+                    renames.find = Some(RenameChoice::score(val.as_deref()));
+                }
                 ("short", false) => format = Fmt::Short,
                 ("long", false) => format = Fmt::Long,
                 ("short" | "long" | "porcelain", true) => format = Fmt::Unset,
@@ -189,7 +195,7 @@ pub(super) fn cmd_status(args_in: &[String], amend: bool) -> CliResult<()> {
     } else {
         Untracked::Normal
     };
-    let mut d = collect_with_options(&repo, mode, ignore_submodules, amend)?;
+    let mut d = collect_with_options(&repo, mode, ignore_submodules, amend, renames)?;
     if show_ignored && mode != Untracked::No {
         d.ignored = crate::cmd::status_report::collect_ignored(&repo, ignored_matching)?;
     }
@@ -369,7 +375,7 @@ pub(super) fn cmd_status(args_in: &[String], amend: bool) -> CliResult<()> {
                 };
                 format!("{}{}", paint(*x, green), paint(*y, red))
             };
-            if *x == 'R'
+            if matches!(x, 'R' | 'C')
                 && let Some((old, _)) = d.staged_renames.get(*p)
             {
                 if nul {
@@ -698,13 +704,13 @@ fn write_porcelain_v2(
             } else {
                 "N...".to_string()
             };
-            if *x == 'R'
+            if matches!(x, 'R' | 'C')
                 && let Some((old, score)) = d.staged_renames.get(&p)
             {
                 let sep = if nul { '\0' } else { '\t' };
                 writeln!(
                     out,
-                    "2 {x}{y} {sub_field} {mh:06o} {mi:06o} {mw:06o} {hh} {hi} R{score} {p}{sep}{old}"
+                    "2 {x}{y} {sub_field} {mh:06o} {mi:06o} {mw:06o} {hh} {hi} {x}{score} {p}{sep}{old}"
                 )?;
             } else {
                 writeln!(

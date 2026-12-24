@@ -44,6 +44,7 @@ fn is_changed(sub: &Repository, recorded: &Oid) -> CliResult<bool> {
         Some(IgnoreSubmodules::All),
         0,
         false,
+        crate::cmd::status_report::RenameChoice::default(),
     )?;
     let is_clean = state.staged.is_empty()
         && state.unstaged.is_empty()

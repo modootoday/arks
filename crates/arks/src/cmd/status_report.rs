@@ -12,6 +12,9 @@
 
 mod closing;
 mod picks;
+mod renames;
+
+pub use renames::RenameChoice;
 
 use crate::cmd::shared::{
     collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, file_mode,
@@ -45,9 +48,9 @@ pub struct StatusData {
     pub head_abbrev: Option<String>,
     /// No commit on the current branch yet, or none before the one to amend.
     pub initial: bool,
-    /// Index vs HEAD: path -> `A` / `M` / `D` / `R` / `T`.
+    /// Index vs HEAD: path -> `A` / `M` / `D` / `R` / `C` / `T`.
     pub staged: BTreeMap<String, char>,
-    /// Staged renames: `new_path -> (old_path, score_pct)`.
+    /// Staged renames and copies: `new_path -> (old_path, score_pct)`.
     pub staged_renames: BTreeMap<String, (String, u32)>,
     /// Working tree vs index: path -> `M` / `D` / `T`.
     pub unstaged: BTreeMap<String, char>,
@@ -427,7 +430,7 @@ fn diff_head_vs_sparse_index(
 }
 
 pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
-    collect_inner(repo, mode, None, 0, false)
+    collect_inner(repo, mode, None, 0, false, RenameChoice::default())
 }
 
 pub fn collect_with_options(
@@ -435,93 +438,9 @@ pub fn collect_with_options(
     mode: Untracked,
     ignore_submodules: Option<IgnoreSubmodules>,
     amend: bool,
+    renames: RenameChoice,
 ) -> CliResult<StatusData> {
-    collect_inner(repo, mode, ignore_submodules, 0, amend)
-}
-
-fn detect_staged_renames(
-    repo: &Repository,
-    head_oid: Option<&Oid>,
-    entries: &[arks_index::IndexEntry],
-    cfg: &arks_config::ConfigSet,
-    staged: &mut BTreeMap<String, char>,
-) -> CliResult<BTreeMap<String, (String, u32)>> {
-    let mut renames = BTreeMap::new();
-    let enabled = cfg
-        .get("status.renames")
-        .or_else(|| cfg.get("diff.renames"))
-        .map(|v| {
-            !matches!(
-                v.to_ascii_lowercase().as_str(),
-                "false" | "no" | "off" | "0"
-            )
-        })
-        .unwrap_or(true);
-    if !enabled {
-        return Ok(renames);
-    }
-    let has_del = staged.values().any(|&c| c == 'D');
-    let has_add = staged.values().any(|&c| c == 'A');
-    if !has_del || !has_add {
-        return Ok(renames);
-    }
-    let Some(h) = head_oid else {
-        return Ok(renames);
-    };
-    let head_tree = commit_tree_fast(repo, h)?;
-    let head_flat = crate::cmd::diffcore::flat_tree(repo, &head_tree)?;
-    let idx_map: std::collections::HashMap<&str, &arks_index::IndexEntry> = entries
-        .iter()
-        .filter(|e| e.stage() == 0 && !e.is_sparse_dir())
-        .map(|e| (e.path.as_str(), e))
-        .collect();
-
-    let mut pairs = Vec::new();
-    for (p, &code) in staged.iter() {
-        match code {
-            'D' => {
-                if let Some(&(mode, oid)) = head_flat.get(p) {
-                    pairs.push(crate::cmd::diffcore::Pair::new(
-                        Some(crate::cmd::diffcore::Side::blob(p, mode, oid)),
-                        None,
-                    ));
-                }
-            }
-            'A' => {
-                if let Some(e) = idx_map.get(p.as_str()) {
-                    pairs.push(crate::cmd::diffcore::Pair::new(
-                        None,
-                        Some(crate::cmd::diffcore::Side::blob(p, e.mode, e.oid)),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    if pairs.is_empty() {
-        return Ok(renames);
-    }
-    let content = crate::cmd::diffcore::Content::new(repo);
-    let mut opts = crate::cmd::diffcore::options::DiffOptions {
-        detect: crate::cmd::diffcore::options::Detect::Renames,
-        ..Default::default()
-    };
-    let limit = |key| crate::cmd::diff_cmd::rename_limit(cfg, key);
-    let general = limit("diff.renamelimit")?;
-    opts.rename_limit = limit("status.renamelimit")?.or(general);
-    crate::cmd::diffcore::rename::detect(&content, &opts, &mut pairs, &[], None)?;
-    for pair in pairs {
-        if pair.status == Some('R')
-            && let (Some(old), Some(new)) = (pair.old, pair.new)
-        {
-            let pct = ((pair.score as u64 * 100) / crate::cmd::diffcore::options::MAX_SCORE as u64)
-                .min(100) as u32;
-            staged.remove(&old.path);
-            staged.insert(new.path.clone(), 'R');
-            renames.insert(new.path, (old.path, pct));
-        }
-    }
-    Ok(renames)
+    collect_inner(repo, mode, ignore_submodules, 0, amend, renames)
 }
 
 pub(crate) fn collect_inner(
@@ -530,6 +449,7 @@ pub(crate) fn collect_inner(
     cli_ignore_submodules: Option<IgnoreSubmodules>,
     depth: u8,
     amend: bool,
+    renames: RenameChoice,
 ) -> CliResult<StatusData> {
     let work = work_tree(repo)?;
     let cwd_opt = crate::util::cwd().ok();
@@ -649,11 +569,11 @@ pub(crate) fn collect_inner(
         }
     }
 
-    let staged_renames = detect_staged_renames(
+    let staged_renames = renames::detect(
         repo,
         head_oid.as_ref(),
         &index.entries,
-        &repo_cfg,
+        &renames.options(&repo_cfg)?,
         &mut staged,
     )?;
 
@@ -960,6 +880,7 @@ fn label(code: char) -> &'static str {
         'A' => "new file:",
         'D' => "deleted:",
         'R' => "renamed:",
+        'C' => "copied:",
         'T' => "typechange:",
         _ => "modified:",
     }
@@ -1017,7 +938,7 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
             )?;
         }
         for (p, c) in &d.staged {
-            if *c == 'R'
+            if matches!(c, 'R' | 'C')
                 && let Some((old, _)) = d.staged_renames.get(p)
             {
                 writeln!(
