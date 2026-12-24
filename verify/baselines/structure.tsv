@@ -272,10 +272,9 @@ function	crates/arks-config/src/policy.rs::RepoPolicy::render_skill_banner	200
 function	crates/arks-hub/src/forge/discussion.rs::route	200
 function	crates/arks-hub/src/forge/issues.rs::route	250
 function	crates/arks-hub/src/forge/project.rs::route	300
-function	crates/arks-hub/src/forge/pulls.rs::do_merge	200
 function	crates/arks-hub/src/forge/pulls.rs::route	350
 function	crates/arks-hub/src/forge/releases.rs::route	250
-function	crates/arks-hub/src/forge/repos.rs::route	350
+function	crates/arks-hub/src/forge/repos.rs::route	300
 function	crates/arks-hub/src/forge/search.rs::issue_like_match	250
 function	crates/arks-hub/src/leaves/actions.rs::run	250
 function	crates/arks-hub/src/leaves/issue.rs::artifact	400
