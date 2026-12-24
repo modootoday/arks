@@ -162,7 +162,7 @@ pub fn cmd_request_pull(args: &[String]) -> CliResult<()> {
     use std::io::Write;
     std::io::stdout().flush()?;
     crate::cmd::cmd_shortlog(&[format!("^{}", base.to_hex()), end.to_hex()])?;
-    crate::cmd::pull::print_diffstat(&repo, &base, &end)?;
+    crate::cmd::merge::print_merge_diffstat(&repo, &base, &end)?;
     if p.on("-p") {
         println!();
         std::io::stdout().flush()?;
