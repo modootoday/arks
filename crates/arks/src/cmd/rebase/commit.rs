@@ -462,6 +462,17 @@ fn record_rewritten(dir: &Path, melded: Option<Oid>, old: &Oid, new: &Oid) {
     let _ = fs::write(&path, lines.join("\n") + "\n");
 }
 
+/// The commits that `post-rewrite` is told: the old and the new id of each.
+pub(super) fn rewritten(dir: &Path) -> Vec<(Oid, Oid)> {
+    read_lines(&dir.join("rewritten-list"))
+        .iter()
+        .filter_map(|l| {
+            let (old, new) = l.split_once(' ')?;
+            Some((Oid::from_hex(old).ok()?, Oid::from_hex(new).ok()?))
+        })
+        .collect()
+}
+
 /// The rewritten commit `from` was replaced by `to`.
 pub(super) fn follow_rewritten(dir: &Path, from: &Oid, to: &Oid) {
     let suffix = format!(" {}", from.to_hex());

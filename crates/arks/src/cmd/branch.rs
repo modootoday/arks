@@ -1,5 +1,6 @@
 //! Branch / checkout / switch.
 
+use crate::cmd::hook_points;
 use crate::cmd::opt_parse::{Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::pick::{left_by_checkout, refuse_switch};
 use crate::cmd::rev_spellings::branch_or_rev;
@@ -306,7 +307,7 @@ fn checkout_paths(
     overlay: bool,
     unmerged: Unmerged,
 ) -> CliResult<()> {
-    CHECKOUT_PATH_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+    hook_points::checks_out_paths();
     let refs: Vec<&String> = paths.iter().collect();
     restore_paths_mode(&refs, source.is_some(), true, source, overlay, unmerged)
 }
@@ -327,47 +328,8 @@ fn pathspecs_from(p: &Parsed, mut paths: Vec<String>) -> CliResult<Vec<String>> 
     Ok(paths)
 }
 
-/// Set while a `checkout` works in path mode (`checkout [<tree-ish>] -- <paths>`).
-static CHECKOUT_PATH_MODE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// HEAD as `post-checkout` wants it: the commit id, or all zeros when unborn.
-fn head_for_post_checkout() -> String {
-    match open_repo() {
-        Ok(repo) => match repo.head_oid() {
-            Ok(oid) => oid.to_hex(),
-            Err(_) => "0".repeat(repo.oid_kind().hex_len()),
-        },
-        Err(_) => "0".repeat(40),
-    }
-}
-
-/// Run `inner`, then `post-checkout <old-head> <new-head> <flag>` when it
-/// succeeded: flag 1 for a branch checkout, 0 for a path checkout. The hook's
-/// exit status becomes the command's (githooks(5)).
-fn with_post_checkout(inner: impl FnOnce() -> CliResult<()>) -> CliResult<()> {
-    use std::sync::atomic::Ordering;
-    let old = head_for_post_checkout();
-    CHECKOUT_PATH_MODE.store(false, Ordering::Relaxed);
-    inner()?;
-    let flag = if CHECKOUT_PATH_MODE.swap(false, Ordering::Relaxed) {
-        "0"
-    } else {
-        "1"
-    };
-    let new = head_for_post_checkout();
-    let repo = open_repo()?;
-    crate::cmd::hooks::run_sync_hook_with_args(
-        &repo,
-        false,
-        "post-checkout",
-        &[old.as_str(), new.as_str(), flag],
-        None,
-    )
-}
-
 pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
-    with_post_checkout(|| checkout_inner(args))
+    hook_points::with_post_checkout(|| checkout_inner(args))
 }
 
 pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
@@ -556,7 +518,7 @@ fn checkout_orphan(name: &str, start_point: Option<&str>) -> CliResult<()> {
 }
 
 pub fn cmd_switch(args: &[String]) -> CliResult<()> {
-    with_post_checkout(|| switch_inner(args))
+    hook_points::with_post_checkout(|| switch_inner(args))
 }
 
 fn switch_inner(args: &[String]) -> CliResult<()> {

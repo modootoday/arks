@@ -17,6 +17,7 @@ use crate::cmd::commit_paths::{
 use crate::cmd::commit_staged::{after_pre_commit, keep_tree, move_head, staged, tree_of};
 use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_dated};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
+use crate::cmd::hook_points;
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
 use crate::cmd::sign::{sign_commit, want_sign_commit};
@@ -414,6 +415,29 @@ fn message_source<'a>(
     }
 }
 
+/// `prepare-commit-msg <file> [<source> [<commit>]]`: before the editor, and not skipped
+/// by `--no-verify` (githooks(5)).
+fn prepare_message(repo: &Repository, o: &Opts, seed: &Seed, text: &mut String) -> CliResult<()> {
+    let (source, sha) = message_source(repo, o, seed);
+    crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(repo, false, text, source, sha, &[])
+}
+
+fn author_before_options(
+    repo: &Repository,
+    o: &Opts,
+    picked: Option<&Commit>,
+    prev: Option<&Commit>,
+) -> CliResult<Signature> {
+    Ok(match (&o.reuse, picked, prev) {
+        _ if o.reset_author => commit_signature()?,
+        // The author of a stopped pick stays, also with `-C`.
+        (_, Some(c), _) => c.author.clone(),
+        (Some((rev, _)), None, _) => read_commit(repo, rev)?.1.author,
+        (None, None, Some(c)) => c.author.clone(),
+        _ => commit_signature()?,
+    })
+}
+
 fn index_map(entries: &[arks_index::IndexEntry]) -> std::collections::BTreeMap<String, Oid> {
     entries
         .iter()
@@ -724,17 +748,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
             .collect::<CliResult<Vec<_>>>()?;
         text = trailers::process(&text, &new, &trailers::Opts::default());
     }
-    // prepare-commit-msg <file> [<source> [<commit>]]: runs before the editor
-    // and is not skipped by --no-verify (githooks(5)).
-    let (source, sha) = message_source(&repo, &o, &seed);
-    crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
-        &repo,
-        false,
-        &mut text,
-        source,
-        sha,
-        &[],
-    )?;
+    prepare_message(&repo, &o, &seed, &mut text)?;
     let edited = seed.editor && editor_command().is_some();
     if seed.editor {
         let raw = run_editor(&repo, &text, o.cleanup)?;
@@ -760,14 +774,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     }
     // Author.
     let picked = commit_at_stop::picked(&repo)?;
-    let mut author: Signature = match (&o.reuse, picked.as_ref(), prev.as_ref()) {
-        _ if o.reset_author => commit_signature()?,
-        // The author of a stopped pick stays, also with `-C`.
-        (_, Some(c), _) => c.author.clone(),
-        (Some((rev, _)), None, _) => read_commit(&repo, rev)?.1.author,
-        (None, None, Some(c)) => c.author.clone(),
-        _ => commit_signature()?,
-    };
+    let mut author = author_before_options(&repo, &o, picked.as_ref(), prev.as_ref())?;
     given.apply(&mut author);
     let committer = committer_signature()?;
     let subject = message.lines().next().unwrap_or("").to_owned();
@@ -811,18 +818,6 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         let show = o.date.is_some() || taken && !o.reset_author;
         print_commit_summary_dated(&repo, &coid, Some(show))?;
     }
-    // post-commit and post-rewrite cannot affect the commit and are not
-    // skipped by --no-verify (githooks(5)).
-    crate::cmd::hooks::run_post_commit_hook_best_effort(&repo, false, &[]);
-    if let (Some(_), Some(old)) = (&prev, &head) {
-        let rewritten = format!("{} {}\n", old.to_hex(), coid.to_hex());
-        let _ = crate::cmd::hooks::run_sync_hook_with_args(
-            &repo,
-            false,
-            "post-rewrite",
-            &["amend"],
-            Some(rewritten.as_bytes()),
-        );
-    }
+    hook_points::after_commit(&repo, head.as_ref().filter(|_| o.amend), &coid);
     crate::cmd::merge_autostash::bring_back(&repo)
 }

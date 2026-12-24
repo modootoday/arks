@@ -17,9 +17,11 @@ mod commit;
 mod conflict;
 mod root;
 mod squash;
+mod start;
 mod start_dir;
 mod state;
 
+use crate::cmd::hook_points;
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, resolve_rev};
@@ -31,8 +33,11 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use commit::{At, amend, commit_step, follow_rewritten, remove_commit_files, settle_run};
+use commit::{
+    At, amend, commit_step, follow_rewritten, remove_commit_files, rewritten, settle_run,
+};
 use squash::{Run, end_run, melds};
+use start::{go_back, tell_skipped};
 use state::{
     begin_step, forget_stop, line_commit, read_lines, read_oid, record_stopped, write_state,
     write_todo,
@@ -378,21 +383,13 @@ fn start(p: &Parsed) -> CliResult<()> {
         stashed = crate::cmd::stash::autostash_push()?;
         repo = open_repo()?;
     }
-    // Where HEAD was before `rebase <upstream> <branch>` switched, so a
-    // refusing pre-rebase hook can put it back.
-    let mut switched_from: Option<String> = None;
+    let mut switched_from = None;
     if let Some(b) = &branch_arg {
         drop(repo);
         let r = open_repo()?;
-        let head_name = match r.head_target()? {
-            RefTarget::Symbolic(s) => s,
-            RefTarget::Direct(_) => String::new(),
-        };
-        if head_name != format!("refs/heads/{b}") {
-            switched_from = Some(match head_name.strip_prefix("refs/heads/") {
-                Some(short) => short.to_string(),
-                None => r.head_oid()?.to_hex(),
-            });
+        let from = hook_points::where_head_is(&r)?;
+        if from != format!("refs/heads/{b}") {
+            switched_from = Some(from);
             drop(r);
             crate::cmd::branch::checkout_inner(&["-q".into(), b.clone()])?;
         }
@@ -529,40 +526,18 @@ fn start(p: &Parsed) -> CliResult<()> {
         }
         return Ok(());
     }
-    // pre-rebase <upstream> [<branch>] gates the rebase before anything is
-    // touched; `--no-verify` skips it (githooks(5)).
-    {
-        let upstream_name = match (&upstream_arg, root) {
-            (Some(u), _) => u.as_str(),
-            (None, true) => "--root",
-            (None, false) => "@{upstream}",
-        };
-        let mut hook_args = vec![upstream_name];
-        if let Some(b) = &branch_arg {
-            hook_args.push(b.as_str());
-        }
-        if crate::cmd::hooks::run_sync_hook_with_args(
-            &repo,
-            p.on("no-verify"),
-            "pre-rebase",
-            &hook_args,
-            None,
-        )
-        .is_err()
-        {
-            // Nothing may have changed when the hook says no.
-            if let Some(from) = switched_from {
-                drop(repo);
-                crate::cmd::branch::checkout_inner(&["-q".into(), from])?;
-                if stashed {
-                    crate::cmd::stash::autostash_pop()?;
-                }
-            }
-            return Err(CliError::Exit(
-                1,
-                "error: The pre-rebase hook refused to rebase.".into(),
-            ));
-        }
+    if !hook_points::pre_rebase_agrees(
+        &repo,
+        p.on("no-verify"),
+        upstream_arg.as_deref(),
+        root,
+        branch_arg.as_deref(),
+    ) {
+        go_back(repo, switched_from, stashed)?;
+        return Err(CliError::Exit(
+            1,
+            "error: The pre-rebase hook refused to rebase.".into(),
+        ));
     }
     if up_to_date && o.force && !o.quiet {
         println!("Current branch {branch_label} is up to date, rebase forced.");
@@ -579,17 +554,7 @@ fn start(p: &Parsed) -> CliResult<()> {
             print_stat(&repo, &m, &onto, false)?;
         }
     }
-    for c in &skipped {
-        eprintln!(
-            "warning: skipped previously applied commit {}",
-            abbrev_hex(&repo, c, 7)
-        );
-    }
-    if !skipped.is_empty() {
-        eprintln!(
-            "hint: use --reapply-cherry-picks to include skipped commits\nhint: Disable this message with \"git config advice.skippedCherryPicks false\""
-        );
-    }
+    tell_skipped(&repo, &skipped);
     // Build the todo list (applying --autosquash / rebase.autoSquash when interactive).
     let mut todo = Vec::new();
     let others: Vec<(String, Oid)> = if o.update_refs {
@@ -1493,13 +1458,7 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
         }
     }
     let autostash = dir.join("autostash").exists();
-    let rewritten: Vec<(Oid, Oid)> = read_lines(&dir.join("rewritten-list"))
-        .iter()
-        .filter_map(|l| {
-            let (old, new) = l.split_once(' ')?;
-            Some((Oid::from_hex(old).ok()?, Oid::from_hex(new).ok()?))
-        })
-        .collect();
+    let rewritten = rewritten(dir);
     fs::remove_dir_all(dir)?;
     crate::cmd::hooks::run_post_rewrite_best_effort(&repo, "rebase", &rewritten);
     let _ = fs::write(

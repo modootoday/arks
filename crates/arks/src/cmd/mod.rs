@@ -45,6 +45,7 @@ pub mod git_replay;
 pub mod grep;
 pub mod gui;
 pub mod history;
+mod hook_points;
 pub mod hooks;
 pub mod host_skew;
 pub mod ignore;
