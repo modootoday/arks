@@ -189,17 +189,21 @@ fn a_change_in_the_index_stops_the_mail() {
     let Some(dir) = repository(outer.path(), BASE, THEIRS, OURS) else {
         return;
     };
-    fs::write(dir.join("k"), "k\nstaged\n").unwrap();
-    git(&dir, &["add", "k"]);
-    let before = state(&dir);
-    let (code, _) = run(ARKS, &dir, &["am", "-3", "../mail"]);
-    assert_eq!(code, Some(128));
-    assert_eq!(state(&dir), before);
-    let (code, _) = run("git", &dir, &["am", "-3", "../mail"]);
-    assert_eq!(code, Some(128));
-    // Git waits for the next command here; the files and the index are the same.
-    let after = state(&dir);
-    assert_eq!(after[..after.len() - 1], before[..before.len() - 1]);
+    let stage = |dir: &Path| {
+        fs::write(dir.join("k"), "k\nstaged\n").unwrap();
+        git(dir, &["add", "k"]);
+    };
+    for then in [
+        "--continue",
+        "--allow-empty",
+        "--skip",
+        "--abort",
+        "--quit",
+        "--show-current-patch=diff",
+    ] {
+        let seen = compare(&dir, "k staged", &stage, then);
+        assert!(seen.contains(&"stopped: true".into()), "{seen:?}");
+    }
 }
 
 #[test]
@@ -405,7 +409,7 @@ fn an_edit_that_the_merge_leaves_alone_is_kept() {
             let edit = |dir: &Path| fs::write(dir.join(edited), "edited\n").unwrap();
             for then in ["--continue", "--abort"] {
                 let seen = compare(&dir, &format!("edit in {edited}"), &edit, then);
-                let is_refused = seen[0] == "Some(128)" && !seen.iter().any(|l| l.contains("UU"));
+                let is_refused = seen[0] == "Some(128)" && !seen.iter().any(|l| l.contains("UU a"));
                 assert_eq!(is_refused, is_written, "{edited} {a}");
             }
         }

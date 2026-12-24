@@ -117,6 +117,10 @@ fn state_dir(repo: &Repository) -> PathBuf {
     repo.git_dir().join("rebase-apply")
 }
 
+/// In the state directory while a change in the index has stopped a mail before it was read.
+/// What is staged then is not the mail, so `--continue` must not commit it.
+const NOT_BEGUN: &str = "not-begun";
+
 fn not_resuming() -> CliError {
     CliError::fatal("Resolve operation not in progress, we are not resuming.")
 }
@@ -142,6 +146,18 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
             return Err(not_resuming());
         }
         drop(repo);
+        let missing = match a {
+            "continue" | "resolved" | "allow-empty" => {
+                Some("cannot resume: .git/rebase-apply/final-commit does not exist.")
+            }
+            "show-current-patch" if p.value(a).as_deref() == Some("diff") => {
+                Some("failed to read '.git/rebase-apply/patch': No such file or directory")
+            }
+            _ => None,
+        };
+        if let Some(text) = missing.filter(|_| dir.join(NOT_BEGUN).exists()) {
+            return Err(CliError::fatal(text));
+        }
         return match a {
             "continue" | "resolved" => resume(&dir, true),
             "allow-empty" => {
@@ -172,8 +188,9 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
                 drop(repo);
                 resume(&dir, false)
             }
-            "abort" => moved::abort(&dir),
-            "quit" => {
+            "abort" if !dir.join(NOT_BEGUN).exists() => moved::abort(&dir),
+            // Before a mail was read there is nothing to go back from: what is staged stays.
+            "abort" | "quit" => {
                 fs::remove_dir_all(&dir)?;
                 Ok(())
             }
@@ -308,6 +325,7 @@ fn read_num(dir: &Path, name: &str) -> CliResult<usize> {
 
 fn bump(dir: &Path) -> CliResult<()> {
     patch_hooks::forget(dir);
+    let _ = fs::remove_file(dir.join(NOT_BEGUN));
     let n = read_num(dir, "next")?;
     fs::write(dir.join("next"), format!("{}\n", n + 1))?;
     Ok(())
@@ -615,7 +633,8 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
         Err(_) => index.entries.iter().map(|e| e.path.clone()).collect(),
     };
     if !dirty.is_empty() {
-        let _ = fs::remove_dir_all(state_dir(&repo));
+        // The mails stay for `--skip`, `--abort` and `--quit`.
+        fs::write(state_dir(&repo).join(NOT_BEGUN), "")?;
         return Err(CliError::fatal(format!(
             "Dirty index: cannot apply patches (dirty: {})",
             dirty.join(" ")

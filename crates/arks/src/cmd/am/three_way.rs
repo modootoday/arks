@@ -219,6 +219,9 @@ fn tree(repo: &mut Repository, files: &Files) -> CliResult<Oid> {
     if files.is_empty() {
         return empty_tree(repo);
     }
+    if let Some(path) = files.keys().find(|path| path.split('/').any(str::is_empty)) {
+        return Err(CliError::Msg(format!("invalid path '{path}'")));
+    }
     let entries: Vec<_> = files.iter().map(|(p, s)| entry_for(p, s, 0)).collect();
     let format = repo.object_format();
     crate::write_tree::write_tree_from_index(repo.store_mut(), &entries, format)
@@ -271,7 +274,11 @@ pub(super) fn merge(
         }
     }
     say("Falling back to patching base and 3-way merge...");
-    let (base, theirs) = (tree(repo, &sides.base)?, tree(repo, &sides.theirs)?);
+    let base = tree(repo, &sides.base);
+    let (base, theirs) = match base.and_then(|base| Ok((base, tree(repo, &sides.theirs)?))) {
+        Ok(trees) => trees,
+        Err(why) => return Ok(Merged::Stopped(format!("error: {why}\n{NO_BASE}"))),
+    };
     let result = merge_trees_in_memory(repo, &base, &ours, &theirs)?;
     if let Some(merged) = result.tree {
         for path in &result.auto_merged {
