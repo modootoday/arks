@@ -96,6 +96,9 @@ pub fn receive_pack_with(
     policy: Option<&dyn PushPolicy>,
 ) -> Result<Vec<u8>, ServerError> {
     let (commands, push_options, pack) = split_commands(body)?;
+    if commands.is_empty() {
+        return Ok(Vec::new());
+    }
 
     // Fail closed on corrupted or archived ForgeStore before touching objects/refs.
     let store_check = crate::web_ui::store::ForgeStore::load_shared(repo.common_dir());
@@ -683,16 +686,7 @@ fn split_commands(body: &[u8]) -> Result<SplitCommands, ServerError> {
                 Packet::Data(payload) => {
                     let line = decode_text_line(&payload)
                         .map_err(|e| ServerError::Protocol(e.to_string()))?;
-                    let line = line.trim_end_matches('\n');
-                    if let Some(rest) = line.strip_prefix("push-option ") {
-                        push_options.push(rest.to_string());
-                    } else if line == "push-option" {
-                        push_options.push(String::new());
-                    } else {
-                        return Err(ServerError::Protocol(format!(
-                            "expected push-option line, got {line}"
-                        )));
-                    }
+                    push_options.push(line);
                 }
                 _ => {}
             }
