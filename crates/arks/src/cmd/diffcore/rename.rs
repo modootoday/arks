@@ -4,10 +4,13 @@
 //! Similarity follows the documented measure: the share of the larger
 //! file that is common content, counted over chunks that end at a newline
 //! or after 64 bytes (CR before LF ignored in text). Exact (same object)
-//! renames are found first; remaining created files are matched to the
-//! most similar source above the score threshold. A deleted source used
-//! once is a rename; further uses (and modified or, with
-//! `--find-copies-harder`, unmodified sources) are copies.
+//! renames are found first. Without `-C` and `-B` a file that keeps its name
+//! in another directory comes next, when it is similar enough; the remaining
+//! created files are matched to the most similar source above the score
+//! threshold. Without `-C` a source is used once. With it the last use of a
+//! deleted source is the rename; the others (and modified or, with
+//! `--find-copies-harder`, unmodified sources) are copies. What the documents
+//! leave open is measured with git 2.43.0 and 2.56.1.
 //!
 //! Primary: <https://git-scm.com/docs/gitdiffcore>,
 //! <https://git-scm.com/docs/diff-options> (`-M`, `-C`, `-B`, `-l`).
@@ -17,7 +20,24 @@ use super::similarity::{Pieces, count_changes, out_of_reach};
 use super::{Content, Pair, Side};
 use crate::error::CliResult;
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+/// The name of a file without its directory.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The content in `cell`, read with `load` at the first call.
+fn once(
+    cell: &OnceCell<Rc<Vec<u8>>>,
+    load: impl FnOnce() -> CliResult<Rc<Vec<u8>>>,
+) -> CliResult<&[u8]> {
+    if cell.get().is_none() {
+        let _ = cell.set(load()?);
+    }
+    Ok(cell.get().map(|bytes| bytes.as_slice()).unwrap_or_default())
+}
 
 /// Detect renames / copies in place (and `-B` rewrites).
 pub fn detect(
@@ -78,6 +98,7 @@ pub fn detect(
     }
     // (dst index, src index, score)
     let mut matched: HashMap<usize, (usize, u32)> = HashMap::new();
+    let mut used: HashSet<usize> = HashSet::new();
     // Exact matches first (same object id and file type).
     for &d in &dsts {
         let ds = pairs[d].new.clone().unwrap_or_else(|| unreachable!());
@@ -91,108 +112,133 @@ pub fn detect(
                 continue;
             }
             if c.oid(&s.side)? == doid {
-                // Prefer a source with the same basename, then a deleted one.
-                let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
-                let better = match best {
-                    None => true,
-                    Some(b) => {
-                        let bb = base(&srcs[b].side.path) == base(&ds.path);
-                        let sb = base(&s.side.path) == base(&ds.path);
-                        (sb && !bb)
-                            || (sb == bb && s.deleted.is_some() && srcs[b].deleted.is_none())
-                    }
+                // Prefer a source that is not used yet, then a deleted one, then one with
+                // the same name.
+                let rank = |si: usize| {
+                    let same_name = file_name(&srcs[si].side.path) == file_name(&ds.path);
+                    (!used.contains(&si), srcs[si].deleted.is_some(), same_name)
                 };
+                let better = best.is_none_or(|b| rank(si) > rank(b));
                 if better {
                     best = Some(si);
                 }
             }
         }
-        if let Some(si) = best {
+        if let Some(si) = best.filter(|si| copies || !used.contains(si)) {
             matched.insert(d, (si, MAX_SCORE));
+            used.insert(si);
+        }
+    }
+    // Each content is read, and its pieces are made, once and only when a pair needs them.
+    let old: Vec<OnceCell<Rc<Vec<u8>>>> = srcs.iter().map(|_| OnceCell::new()).collect();
+    let new: Vec<OnceCell<Rc<Vec<u8>>>> = dsts.iter().map(|_| OnceCell::new()).collect();
+    let old_pieces: Vec<OnceCell<Pieces<'_>>> = old.iter().map(|_| OnceCell::new()).collect();
+    let new_pieces: Vec<OnceCell<Pieces<'_>>> = new.iter().map(|_| OnceCell::new()).collect();
+    let score_of = |si: usize, d: usize| -> CliResult<u32> {
+        let (s, Some(ds)) = (&srcs[si], &pairs[d].new) else {
+            return Ok(0);
+        };
+        // Links and submodules are paired only when they are the same.
+        if [s.side.mode, ds.mode]
+            .iter()
+            .any(|mode| mode & 0o170000 != 0o100000)
+        {
+            return Ok(0);
+        }
+        let at = dsts.partition_point(|other| *other < d);
+        let sb = once(&old[si], || c.bytes(&s.side))?;
+        let db = once(&new[at], || c.bytes(ds))?;
+        if !o.rename_empty && (sb.is_empty() || db.is_empty()) {
+            return Ok(0);
+        }
+        let need = if s.deleted.is_some() {
+            o.rename_score
+        } else {
+            o.copy_score
+        };
+        if sb != db && out_of_reach(sb, db, need) {
+            return Ok(0);
+        }
+        let score = old_pieces[si]
+            .get_or_init(|| Pieces::of(sb))
+            .similarity_to(new_pieces[at].get_or_init(|| Pieces::of(db)), need);
+        Ok(if score >= need { score } else { 0 })
+    };
+    let left = |matched: &HashMap<usize, (usize, u32)>, used: &HashSet<usize>| {
+        let dsts: Vec<usize> = dsts
+            .iter()
+            .copied()
+            .filter(|d| !matched.contains_key(d))
+            .collect();
+        let srcs: Vec<usize> = (0..srcs.len())
+            .filter(|si| copies || !used.contains(si))
+            .collect();
+        (dsts, srcs)
+    };
+    // The same name in another directory, when only one file on each side has it.
+    if !copies && o.break_rewrites.is_none() {
+        let (dsts, from) = left(&matched, &used);
+        let mut names: HashMap<&str, (Vec<usize>, Vec<usize>)> = HashMap::new();
+        for &si in &from {
+            let place = names.entry(file_name(&srcs[si].side.path)).or_default();
+            place.0.push(si);
+        }
+        for &d in &dsts {
+            if let Some(place) = names.get_mut(file_name(pairs[d].path())) {
+                place.1.push(d);
+            }
+        }
+        let need = o.rename_score + (MAX_SCORE - o.rename_score) / 2;
+        for (from, to) in names.values() {
+            let ([si], [d]) = (&from[..], &to[..]) else {
+                continue;
+            };
+            let score = score_of(*si, *d)?;
+            if score > 0 && score >= need {
+                matched.insert(*d, (*si, score));
+                used.insert(*si);
+            }
         }
     }
     // Inexact matches.
     let limit = o.rename_limit.unwrap_or(1000);
-    let rem: Vec<usize> = dsts
-        .iter()
-        .copied()
-        .filter(|d| !matched.contains_key(d))
-        .collect();
-    let min_score = if copies {
-        o.copy_score.min(o.rename_score)
-    } else {
-        o.rename_score
-    };
-    if !rem.is_empty() && (limit == 0 || rem.len() * srcs.len() <= limit * limit) {
+    let (rem, from) = left(&matched, &used);
+    if !rem.is_empty() && (limit == 0 || rem.len() * from.len() <= limit * limit) {
         let mut cands: Vec<(u32, usize, usize)> = Vec::new();
-        // The pieces of each content are made once, when the sizes let it be compared at all.
-        let contents = srcs
-            .iter()
-            .map(|s| c.bytes(&s.side))
-            .collect::<CliResult<Vec<_>>>()?;
-        let old: Vec<OnceCell<Pieces<'_>>> = srcs.iter().map(|_| OnceCell::new()).collect();
         for &d in &rem {
-            let ds = pairs[d].new.clone().unwrap_or_else(|| unreachable!());
-            let db = c.bytes(&ds)?;
-            if !o.rename_empty && db.is_empty() {
-                continue;
-            }
-            let new = OnceCell::new();
-            for (si, s) in srcs.iter().enumerate() {
-                if s.side.mode & 0o170000 != ds.mode & 0o170000 {
-                    continue;
-                }
-                let sb = &contents[si];
-                if sb.is_empty() && !o.rename_empty {
-                    continue;
-                }
-                let need = if s.deleted.is_some() {
-                    o.rename_score
-                } else {
-                    o.copy_score
-                };
-                if *sb != db && out_of_reach(sb, &db, need) {
-                    continue;
-                }
-                let score = old[si]
-                    .get_or_init(|| Pieces::of(sb))
-                    .similarity_to(new.get_or_init(|| Pieces::of(&db)), need);
-                if score >= need && score > 0 {
+            for &si in &from {
+                let score = score_of(si, d)?;
+                if score > 0 {
                     cands.push((score, d, si));
                 }
             }
         }
-        let _ = min_score;
         // Best score first; ties keep the earlier destination / source.
         cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        for (score, d, si) in cands {
-            if matched.contains_key(&d) {
-                continue;
+        // Every source once, then again for copies.
+        for again in [false, true] {
+            for &(score, d, si) in &cands {
+                if !matched.contains_key(&d) && (again && copies || !used.contains(&si)) {
+                    matched.insert(d, (si, score));
+                    used.insert(si);
+                }
             }
-            matched.insert(d, (si, score));
         }
     }
     if matched.is_empty() {
         return Ok(());
     }
-    // Rename for the first use (in destination order) of a deleted
-    // source, copies for every other use.
-    let mut used: HashMap<usize, bool> = HashMap::new();
+    // The last use (in destination order) of a deleted source is the rename.
+    let mut renamed: HashSet<usize> = HashSet::new();
     let mut drop: Vec<usize> = Vec::new();
     let mut order: Vec<usize> = matched.keys().copied().collect();
-    order.sort_by(|a, b| pairs[*a].path().cmp(pairs[*b].path()));
+    order.sort_by(|a, b| pairs[*b].path().cmp(pairs[*a].path()));
     for d in order {
         let (si, score) = matched[&d];
         let src = &srcs[si];
-        let rename = src.deleted.is_some() && !used.contains_key(&si);
-        if rename {
-            used.insert(si, true);
-            if let Some(di) = src.deleted {
-                drop.push(di);
-            }
-        }
-        if !rename && !copies {
-            continue;
+        let rename = src.deleted.is_some() && renamed.insert(si);
+        if let Some(di) = src.deleted.filter(|_| rename) {
+            drop.push(di);
         }
         let p = &mut pairs[d];
         p.old = Some(src.side.clone());
