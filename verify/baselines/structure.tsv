@@ -27,7 +27,8 @@ duplicate	crates/arks-lease/src/durable.rs	20
 duplicate	crates/arks-object/src/tree.rs	30
 duplicate	crates/arks-pack/src/pack/decode.rs	40
 duplicate	crates/arks-refs/src/reftable/stack.rs	30
-duplicate	crates/arks-remote/src/checkout.rs	340
+duplicate	crates/arks-remote/src/checkout.rs	300
+duplicate	crates/arks-remote/src/checkout/missing.rs	20
 duplicate	crates/arks-remote/src/config.rs	50
 duplicate	crates/arks-remote/src/credential.rs	10
 duplicate	crates/arks-remote/src/git.rs	30
@@ -102,7 +103,7 @@ file	crates/arks-hub/src/leaves/jq.rs	1250
 file	crates/arks-hub/src/leaves/misc.rs	1550
 file	crates/arks-hub/src/leaves/pr.rs	1850
 file	crates/arks-hub/src/leaves/repo.rs	1250
-file	crates/arks-remote/src/checkout.rs	1500
+file	crates/arks-remote/src/checkout.rs	1450
 file	crates/arks-remote/src/credential.rs	1450
 file	crates/arks-server/src/ref_gate.rs	1050
 file	crates/arks-server/src/ssh_serve.rs	2250
