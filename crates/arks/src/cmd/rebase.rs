@@ -1585,13 +1585,9 @@ fn skip(dir: &Path) -> CliResult<()> {
     let mut repo = open_repo()?;
     let work = work_tree(&repo)?;
     if let Ok(h) = repo.head_oid() {
-        changes::refuse_or_make_room(&repo, &work, &h, "could not discard worktree changes")?;
-        crate::cmd::working_tree::hard_reset_tree(
-            &repo,
-            &work,
-            &h,
-            Refusal::All("could not discard worktree changes"),
-        )?;
+        let last = "could not discard worktree changes";
+        changes::refuse_or_make_room(&repo, &work, &h, last)?;
+        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h, Refusal::All(last))?;
     }
     remove_commit_files(&repo);
     check::go_on(dir)?;
@@ -1611,8 +1607,7 @@ fn abort(dir: &Path) -> CliResult<()> {
     let work = work_tree(&repo)?;
     let back = format!("could not move back to {}", orig.to_hex());
     changes::refuse_or_make_room(&repo, &work, &orig, &back)?;
-    let last = format!("could not move back to {}", orig.to_hex());
-    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &orig, Refusal::All(&last))?;
+    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &orig, Refusal::All(&back))?;
     let head = repo.head_oid().ok();
     if head_name.starts_with("refs/") {
         refs::restore_branch(&mut repo, &head_name, &orig)?;
