@@ -1,7 +1,8 @@
 //! The stash as `--autostash` uses it: one entry, made and taken back by the
 //! command itself.
 
-use super::{PushOpts, create_stash, entry, entry_index, stash_apply, stash_drop, store};
+use super::apply::stash_apply;
+use super::{PushOpts, create_stash, entry, entry_index, stash_drop, store};
 use crate::cmd::shared::abbrev_hex;
 use crate::error::CliResult;
 use crate::util::{open_repo, work_tree};
@@ -50,7 +51,7 @@ pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> CliResult<()> {
 pub(crate) fn autostash_pop() -> CliResult<()> {
     let popped = stash_apply(&[], true, false, false).and_then(|()| {
         let repo = open_repo()?;
-        stash_drop(&repo, &entry_index(&repo, &[])?, true)
+        Ok(stash_drop(&repo, &entry_index(&repo, &[])?, true)?)
     });
     match popped {
         Ok(()) => eprintln!("Applied autostash."),

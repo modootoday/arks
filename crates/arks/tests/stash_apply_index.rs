@@ -56,10 +56,10 @@ fn arks(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// The staged changes are refused. git 2.43.0 ends with 1, git 2.56.1
-/// with 128, with the same message; arks always ends with 1.
+/// The staged changes are refused. git 2.56.1 ends with 128, and so does arks;
+/// git 2.43.0 ends with 1, with the same message.
 fn assert_refused(tool: &str, status: Option<i32>, ctx: &str) {
-    let allowed: &[i32] = if tool == "arks" { &[1] } else { &[1, 128] };
+    let allowed: &[i32] = if tool == "arks" { &[128] } else { &[1, 128] };
     assert!(
         status.is_some_and(|s| allowed.contains(&s)),
         "{ctx}: status {status:?}"
@@ -317,7 +317,8 @@ fn a_staged_file_mode_does_not_bring_the_old_content() {
     }
 }
 
-/// A stash with staged changes and an index with other ones: refused, and the entry stays.
+/// A stash with staged changes and an index with other ones: refused. The entry stays, and
+/// what was staged is gone from the index.
 #[test]
 fn other_staged_changes_are_refused() {
     for change in ["changed", "new", "deleted"] {
@@ -361,6 +362,7 @@ fn other_staged_changes_are_refused() {
                 );
                 assert_eq!(fs::read_to_string(r.join("f")).unwrap(), BASE, "{ctx}");
                 assert_eq!(arks(r, &["show", ":f"]), BASE, "{ctx}");
+                assert_eq!(arks(r, &["diff", "--cached"]), "", "{ctx}");
                 assert_eq!(arks(r, &["stash", "list"]).lines().count(), 1, "{ctx}");
             }
         }

@@ -6,12 +6,13 @@
 //! Primary: <https://git-scm.com/docs/git-stash> (`--index`),
 //! <https://git-scm.com/docs/git-apply> (`--cached`).
 
+use super::apply::Stop;
 use super::put;
 use crate::cmd::attr::{AttrValue, Attributes};
 use crate::cmd::core::INTENT_TO_ADD;
 use crate::cmd::diffcore::xdiff;
-use crate::error::{CliError, CliResult};
-use arks_index::Index;
+use crate::error::CliResult;
+use arks_index::{Index, IndexEntry};
 use arks_object::{FilePatch, Hunk, HunkLine, ObjectKind, apply_hunks};
 use arks_oid::Oid;
 use arks_repo::Repository;
@@ -21,23 +22,40 @@ use std::collections::HashMap;
 pub(super) type Blob = (Oid, u32);
 pub(super) type Entries = HashMap<String, Blob>;
 
+/// What `--index` brings back, with the index ready for it. `base` and `stashed` are the
+/// two sides of the staged change of the entry.
+pub(super) fn ready_index(
+    repo: &mut Repository,
+    [base, stashed, head]: [&Entries; 3],
+    index: &mut Index,
+) -> Result<Vec<(String, Option<Blob>)>, Stop> {
+    let now = staged_entries(index);
+    let staged = staged_changes(repo, base, stashed, &now)?;
+    if !staged.is_empty() {
+        make_room(repo, head, index)?;
+    }
+    Ok(staged)
+}
+
+/// What is staged: neither an unmerged path nor one that is only marked with `add -N`.
+fn staged_entries(index: &Index) -> Entries {
+    let staged = index.entries.iter().filter(|e| is_staged(e));
+    staged.map(|e| (e.path.clone(), (e.oid, e.mode))).collect()
+}
+
+fn is_staged(e: &IndexEntry) -> bool {
+    e.stage() == 0 && e.flags_extended.unwrap_or(0) & INTENT_TO_ADD == 0
+}
+
 /// Path and new entry of every staged change, `None` for a path that leaves the index;
 /// or the refusal of git-stash(1), before anything changes.
-pub(super) fn staged_changes(
+fn staged_changes(
     repo: &mut Repository,
     base: &Entries,
     stashed: &Entries,
-    head: &Entries,
-    index: &Index,
-) -> CliResult<Vec<(String, Option<Blob>)>> {
+    index: &Entries,
+) -> Result<Vec<(String, Option<Blob>)>, Stop> {
     let mut out = Vec::new();
-    // A path that is only marked with `add -N` has nothing staged.
-    let index: &Entries = &index
-        .entries
-        .iter()
-        .filter(|e| e.stage() == 0 && e.flags_extended.unwrap_or(0) & INTENT_TO_ADD == 0)
-        .map(|e| (e.path.clone(), (e.oid, e.mode)))
-        .collect();
     // The index holds exactly the staged changes already: git leaves it alone.
     if index == stashed {
         return Ok(out);
@@ -62,40 +80,43 @@ pub(super) fn staged_changes(
         }
     }
     if refused.is_empty() {
-        let others = if out.is_empty() {
-            Vec::new()
-        } else {
-            different(head, index)
-        };
-        if others.is_empty() {
-            return Ok(out);
-        }
-        // git takes a stash with staged changes only onto an index without any.
-        return Err(CliError::Exit(
-            1,
-            format!(
-                "error: Your local changes to the following files would be overwritten by merge:\n  {}\nIndex was not unstashed.",
-                others.join(" ")
-            ),
-        ));
+        return Ok(out);
     }
-    Err(CliError::Exit(
-        1,
-        format!("{refused}error: conflicts in index. Try without --index."),
-    ))
+    Err(Stop::Before(format!(
+        "{refused}error: conflicts in index. Try without --index."
+    )))
 }
 
-/// The paths that differ between the two, sorted.
-fn different<'a>(head: &'a Entries, index: &'a Entries) -> Vec<&'a str> {
-    let mut paths: Vec<&str> = head
+/// Before staged changes come back, git makes the index equal to `head`. When something
+/// else was staged, it refuses after that: the files stay, what was staged is gone.
+fn make_room(repo: &Repository, head: &Entries, index: &mut Index) -> Result<(), Stop> {
+    let before = staged_entries(index);
+    index
+        .entries
+        .retain(|e| is_staged(e) && head.get(&e.path) == Some(&(e.oid, e.mode)));
+    let mut others: Vec<&str> = before
         .keys()
-        .chain(index.keys())
-        .filter(|p| head.get(*p) != index.get(*p))
+        .chain(head.keys())
+        .filter(|p| before.get(*p) != head.get(*p))
         .map(String::as_str)
         .collect();
-    paths.sort_unstable();
-    paths.dedup();
-    paths
+    others.sort_unstable();
+    others.dedup();
+    for p in &others {
+        if let Some((oid, mode)) = head.get(*p) {
+            let entry = crate::cmd::working_tree::index_entry_for(repo, p, *oid, *mode)?;
+            index.entries.push(entry);
+        }
+    }
+    arks_index::sort_entries(&mut index.entries);
+    crate::util::write_index(repo, index)?;
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err(Stop::Refused(format!(
+        "error: Your local changes to the following files would be overwritten by merge:\n  {}\nIndex was not unstashed.",
+        others.join(" ")
+    )))
 }
 
 /// Apply the change from `b` to `t` to the entry `ours`, which is another one than `b`.
