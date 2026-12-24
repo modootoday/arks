@@ -422,6 +422,50 @@ fn a_file_added_with_intent_stops_the_command() {
     }
 }
 
+/// A file that became a directory, and a directory that became a file, both staged.
+#[test]
+fn a_staged_swap_of_a_file_and_a_directory_is_taken_and_kept() {
+    let to_directory: Setup = |root| {
+        fs::remove_file(root.join("b.txt")).unwrap();
+        fs::create_dir_all(root.join("b.txt/e")).unwrap();
+        fs::write(root.join("b.txt/e/in"), "new\n").unwrap();
+        ok(root, &["add", "-A", "."]);
+    };
+    let to_file: Setup = |root| {
+        fs::remove_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d"), "new\n").unwrap();
+        ok(root, &["add", "-A", "."]);
+    };
+    for setup in [to_directory, to_file] {
+        for args in [
+            &["stash"][..],
+            &["stash", "push", "-k"],
+            &["stash", "push", "-k", "-u"],
+            &["stash", "push", "-k", "--", "."],
+            &["stash", "push", "--", "."],
+        ] {
+            assert_eq!(push_after(setup, "", args).message, "", "{args:?}");
+        }
+    }
+    let kept = |program: &str, setup: Setup, args: &[&str]| {
+        let tmp = TempDir::new().unwrap();
+        let root = &tmp.path().join("r");
+        repository(root);
+        setup(root);
+        run(program, root, args);
+        ok(root, &["status", "--porcelain", "-uall"])
+    };
+    for args in [&["stash", "push", "-k"][..], &["reset", "--hard"]] {
+        for setup in [to_directory, to_file] {
+            let arks = kept(ARKS, setup, args);
+            assert_eq!(arks.is_empty(), args[0] == "reset", "{arks}");
+            if Command::new("git").arg("--version").output().is_ok() {
+                assert_eq!(arks, kept("git", setup, args), "{args:?}");
+            }
+        }
+    }
+}
+
 /// `n` has only files that the entry takes away, and the command was started there.
 #[test]
 fn the_start_directory_may_go_away() {

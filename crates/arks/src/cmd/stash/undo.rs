@@ -216,6 +216,8 @@ pub(super) fn keep_index(
     if let Some(unknown) = selection.as_ref().and_then(unknown_to_git) {
         return Err(CliError::Exit(128, unknown));
     }
+    // What goes away makes room first: a file can stand where a directory was.
+    back.sort_by_key(|path| entries.contains_key(path));
     for path in back {
         let mark = now.get(&path).filter(|e| marked(e));
         let mark = mark.filter(|e| side(Some(e)) == side(entries.get(&path)));
