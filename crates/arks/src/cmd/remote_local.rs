@@ -10,6 +10,7 @@
 
 use crate::cmd::delete_ref::{delete_ref_and_log, delete_stale_ref};
 use crate::cmd::shared::{abbrev_hex, is_ancestor};
+use crate::cmd::stale_refs::{dangling_after, is_symbolic};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
@@ -490,12 +491,19 @@ pub(crate) fn fetch_local(
                     continue;
                 };
                 let exists = remote_refs.iter().any(|(r, _)| *r == srcname);
-                if !exists && !excluded(&srcname) && !pruned.iter().any(|(p, _)| p == n) {
+                if !exists
+                    && !excluded(&srcname)
+                    && !pruned.iter().any(|(p, _)| p == n)
+                    && !is_symbolic(&repo, n)
+                {
                     pruned.push((n.clone(), *oid));
                 }
             }
         }
     }
+
+    let gone: Vec<String> = pruned.iter().map(|(n, _)| n.clone()).collect();
+    let dangling = dangling_after(&repo, &gone, o.dry_run)?;
 
     // Decide every update.
     let mut outcomes: Vec<Outcome> = Vec::new();
@@ -580,6 +588,7 @@ pub(crate) fn fetch_local(
         ));
         porcelain.push(format!("- {} {zero} {n}", oid.to_hex()));
     }
+    lines.extend(dangling.iter().map(|line| format!("   {line}")));
     for (e, out) in plan.iter().zip(&outcomes) {
         let s = short_ref(&e.src);
         let d = e.dst.as_deref().map(short_ref).unwrap_or("FETCH_HEAD");
@@ -664,6 +673,9 @@ pub(crate) fn fetch_local(
         let mut out = std::io::stdout().lock();
         for l in &porcelain {
             writeln!(out, "{l}")?;
+        }
+        for l in dangling.iter().filter(|_| !o.quiet) {
+            eprintln!("   {l}");
         }
     } else if !o.quiet && !lines.is_empty() {
         eprintln!("From {}", display_url(url));

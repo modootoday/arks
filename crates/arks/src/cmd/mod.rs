@@ -224,6 +224,7 @@ pub use plumbing::{
 };
 pub mod ergonomics;
 mod onboarding;
+mod stale_refs;
 pub use ergonomics::cmd_migrate;
 pub use onboarding::{cmd_completion, cmd_doctor, cmd_shim};
 pub use pull::cmd_pull;
