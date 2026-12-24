@@ -36,7 +36,7 @@ use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
 pub(crate) use self::patch::push_patch_stash;
 use self::selected::{Selected, kind};
 use self::staged::ready_index;
-use self::work_tree_entry::work_tree_entry;
+use self::work_tree_entry::{new_entry, work_tree_entry};
 
 pub(crate) use autostash::{
     autostash_apply, autostash_place, autostash_pop, autostash_put, autostash_set_aside,
@@ -317,12 +317,22 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         }
         w_entries.extend(found.entry);
     }
-    // Paths staged for deletion inside the pathspec.
+    // Paths staged for deletion inside the pathspec. Their files can be there still
+    // (`rm --cached`), with content that is nowhere else.
     for p in head_map.keys() {
-        if !indexed.contains(p) && matches(p) {
-            tracked.push(p.clone());
+        if indexed.contains(p) || !matches(p) {
+            continue;
+        }
+        tracked.push(p.clone());
+        // A file counts only when every directory above it is there.
+        let there = !o.staged && crate::cmd::submodule_state::in_directories(&work, p);
+        let file = there.then(|| new_entry(repo, &work, p)).flatten();
+        if let Some(e) = file {
+            w_entries
+                .extend(work_tree_entry(repo, &work, &e, true, &eol_cfg, records, flags)?.entry);
         }
     }
+    sort_entries(&mut w_entries);
     tracked.sort();
     tracked.dedup();
     if tracked.len() == beside && !any_untracked {
@@ -478,6 +488,8 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         let head = commit_entry_map(&repo, &head)?;
         return undo::undo(&mut repo, &work, o, &head);
     }
+    // Before the reset: a file of `HEAD` can come back in the place of one of these.
+    untracked::remove_saved(&repo, &work, o, &c.untracked)?;
     if !o.staged {
         // It refuses to touch an edit that the entry cannot hold (`update-index
         // --assume-unchanged` and `--skip-worktree`).
@@ -537,7 +549,6 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         write_index(&repo, &index)?;
     }
     drop(lock);
-    untracked::remove_saved(&repo, &work, o, &c.untracked)?;
     if o.pathspecs.is_empty() {
         crate::cmd::operation::end(&repo, false)?;
     }
