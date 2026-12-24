@@ -108,6 +108,37 @@ chmod +x .git/hooks/pre-commit";
     }
 }
 
+/// In a clone of depth 1 the parent of the commit is not there: git takes the commit for
+/// a first one.
+#[test]
+fn an_amend_in_a_shallow_clone_answers_as_git() {
+    let origin = repo("");
+    let url = format!("file://{}", origin.path().display());
+    for (more, code, parents) in [
+        ("echo 3 > k; git add k", 0, "0\n"),
+        ("git rm -rq --cached .", 1, "1\n"),
+    ] {
+        let run = |program: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let made = sh(
+                dir.path(),
+                &format!("set -e; git clone -q --depth 1 '{url}' .; {more}"),
+            );
+            assert_eq!(made.0, Some(0), "{more}: {made:?}");
+            let before = state(dir.path());
+            let (code, _, err) = sh(dir.path(), &format!("{program} commit --amend --no-edit"));
+            let after = state(dir.path());
+            assert_eq!(code == Some(1), before == after, "{program}: {more}: {err}");
+            let kept = sh(dir.path(), "git cat-file commit HEAD | grep -c ^parent");
+            let checked = sh(dir.path(), "git fsck --connectivity-only --no-dangling");
+            (code, err, after, kept.1, checked)
+        };
+        let git = run("git");
+        assert_eq!((git.0, git.3.as_str()), (Some(code), parents), "{more}");
+        assert_eq!(run("$P"), git, "{more}");
+    }
+}
+
 #[test]
 fn what_a_hook_stages_does_not_save_an_amend_that_leaves_nothing() {
     let dir = repo(
