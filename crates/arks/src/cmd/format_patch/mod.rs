@@ -12,9 +12,11 @@
 //! Cite: <https://git-scm.com/docs/git-format-patch>,
 //! <https://git-scm.com/docs/git-patch-id> (behaviour, not code).
 
+mod change;
 pub(crate) mod mail_header;
 mod wrap;
 
+use self::change::{Part, change_text};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::shared::{committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -45,6 +47,8 @@ struct Opts {
     subject_prefix: String,
     keep_subject: bool,
     no_binary: bool,
+    /// The options that `git diff` has as well.
+    of_diff: Vec<String>,
     zero_commit: bool,
     ignore_in_upstream: bool,
     no_stat: bool,
@@ -92,6 +96,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
             .unwrap_or_else(|| "PATCH".into()),
         keep_subject: p.on("keep-subject"),
         no_binary: p.on("no-binary"),
+        of_diff: change::options_of_diff(p),
         zero_commit: p.on("zero-commit"),
         ignore_in_upstream: p.on("ignore-if-in-upstream"),
         no_stat: p.on("no-stat"),
@@ -298,25 +303,10 @@ pub fn cmd_format_patch(args: &[String]) -> CliResult<()> {
         ));
     };
     let mut commits = commits;
-    if let (true, Some(u)) = (o.ignore_in_upstream, upstream) {
-        // Drop commits whose patch id appears on the upstream side.
-        let ours = arks_repo::ancestor_set(&repo, *commits.last().unwrap_or(&u))?;
-        let mut theirs = HashSet::new();
-        for (oid, c) in crate::cmd::log_format::walk(&repo, &[u], &[], false)? {
-            if ours.contains(&oid) {
-                break;
-            }
-            if c.parents.len() <= 1 {
-                theirs.insert(patch_id(&repo, &oid)?);
-            }
-        }
-        let mut kept = Vec::new();
-        for c in commits {
-            if !theirs.contains(&patch_id(&repo, &c)?) {
-                kept.push(c);
-            }
-        }
-        commits = kept;
+    if let (true, Some(u)) = (o.ignore_in_upstream, upstream)
+        && let Some(tip) = commits.last().copied()
+    {
+        commits = crate::cmd::rebase::upstream::part(&repo, commits, u, tip, true)?.1;
     }
     if commits.is_empty() {
         return Ok(());
@@ -537,105 +527,10 @@ fn reroll_sections(
     Ok(out)
 }
 
-/// The commit's patch text (`--stat` and/or `-p`), git's mail layout.
-fn diff_text(
-    repo: &Repository,
-    oid: &Oid,
-    c: &Commit,
-    stat: bool,
-    patch: bool,
-    no_binary: bool,
-) -> CliResult<Vec<u8>> {
-    use crate::cmd::diff_render::{DiffFormat, changes_between, render};
-    let old = match c.parents.first() {
-        Some(p) => crate::cmd::shared::tree_blob_map(repo, p)?,
-        None => Default::default(),
-    };
-    let new = crate::cmd::shared::tree_blob_map(repo, oid)?;
-    let changes = changes_between(&old, &new, None);
-    // format-patch writes binary contents unless `--no-binary` is given
-    // (<https://git-scm.com/docs/git-format-patch>), so `git am` can apply.
-    let fmt = DiffFormat {
-        stat,
-        patch,
-        binary: !no_binary,
-        ..Default::default()
-    };
-    // The contents of files are bytes in any encoding.
-    let mut text = Vec::new();
-    render(&mut text, repo, &fmt, &changes)?;
-    if stat {
-        // `--summary` lines follow the stat in a mail.
-        let before = match c.parents.first() {
-            Some(p) => mode_map(repo, &read_commit(repo, p)?.tree)?,
-            None => Default::default(),
-        };
-        let after = mode_map(repo, &c.tree)?;
-        text.extend_from_slice(summary_lines(&before, &after).as_bytes());
-    }
-    Ok(text)
-}
-
-fn mode_map(
-    repo: &Repository,
-    tree: &Oid,
-) -> CliResult<std::collections::BTreeMap<String, (Oid, String)>> {
-    let mut out = std::collections::BTreeMap::new();
-    let mut stack = vec![(String::new(), *tree)];
-    while let Some((prefix, t)) = stack.pop() {
-        let obj = repo.get_object(&t)?;
-        for e in arks_object::Tree::decode(&obj.payload, repo.oid_kind())?.entries {
-            let name = format!("{prefix}{}", e.name);
-            if e.mode.is_tree() {
-                stack.push((format!("{name}/"), e.oid));
-            } else {
-                out.insert(name, (e.oid, e.mode.as_str().to_string()));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn summary_lines(
-    a: &std::collections::BTreeMap<String, (Oid, String)>,
-    b: &std::collections::BTreeMap<String, (Oid, String)>,
-) -> String {
-    let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
-    keys.sort();
-    keys.dedup();
-    let mut s = String::new();
-    for k in keys {
-        match (a.get(k), b.get(k)) {
-            (None, Some((_, m))) => s.push_str(&format!(" create mode {m} {k}\n")),
-            (Some((_, m)), None) => s.push_str(&format!(" delete mode {m} {k}\n")),
-            (Some((_, x)), Some((_, y))) if x != y => {
-                s.push_str(&format!(" mode change {x} => {y} {k}\n"))
-            }
-            _ => {}
-        }
-    }
-    s
-}
-
-/// `git patch-id`: SHA-1 of the patch with `index` and `@@` lines dropped and
-/// all whitespace removed (single-file and concatenated multi-file form).
-fn patch_id(repo: &Repository, oid: &Oid) -> CliResult<String> {
-    let c = read_commit(repo, oid)?;
-    let text = diff_text(repo, oid, &c, false, true, false)?;
-    let mut acc = Vec::new();
-    for l in text.split(|b| *b == b'\n') {
-        if l.starts_with(b"index ") || l.starts_with(b"@@") {
-            continue;
-        }
-        acc.extend(l.iter().filter(|b| !b.is_ascii_whitespace()));
-    }
-    Ok(sha1_hex(&acc))
-}
-
-fn sha1_hex(bytes: &[u8]) -> String {
-    arks_hash::hash_bytes(arks_hash::ObjectFormat::Sha1, bytes)
-        .map(|d| d.as_bytes().iter().map(|b| format!("{b:02x}")).collect())
-        .unwrap_or_default()
+/// The tree of the first parent, the old side of the change a commit makes.
+fn parent_tree(repo: &Repository, c: &Commit) -> CliResult<Option<Oid>> {
+    let parent = c.parents.first().map(|p| read_commit(repo, p));
+    Ok(parent.transpose()?.map(|p| p.tree))
 }
 
 /// `base-commit:` plus one `prerequisite-patch-id:` per commit between the
@@ -666,22 +561,16 @@ fn base_section(repo: &Repository, base: &Oid, commits: &[Oid]) -> CliResult<Str
     }
     prereq.reverse();
     for p in prereq {
-        out.push_str(&format!("prerequisite-patch-id: {}\n", patch_id(repo, &p)?));
+        let commit = read_commit(repo, &p)?;
+        if let Some(id) = crate::cmd::patch_id::of_commit_with_renames(repo, &commit)? {
+            out.push_str(&format!("prerequisite-patch-id: {id}\n"));
+        }
     }
     Ok(out)
 }
 
 fn rfc2822(sig: &arks_object::Signature) -> String {
     crate::cmd::log_format::DateMode::Rfc2822.format(sig)
-}
-
-/// Does the commit have the files of its parent, or none if it is the first?
-fn is_without_change(repo: &Repository, commit: &Commit) -> CliResult<bool> {
-    let Some(parent) = commit.parents.first() else {
-        return Ok(mode_map(repo, &commit.tree)?.is_empty());
-    };
-    let parent = read_commit(repo, parent)?;
-    Ok(parent.tree == commit.tree)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -745,19 +634,29 @@ fn render_patch(
     }
     out.push_str(&mail_header::extra_headers(o));
     let (mut out, mut text) = (out.into_bytes(), text.into_bytes());
+    let before = parent_tree(repo, commit)?;
+    let part = Part::Patch {
+        binary: !o.no_binary,
+    };
+    let patch = change_text(repo, before.as_ref(), &commit.tree, part, &o.of_diff)?;
     // Nothing follows the message then, so that `am` can tell it from a damaged mail.
-    let is_bare = reroll.is_empty() && is_without_change(repo, commit)?;
+    let is_bare = reroll.is_empty() && patch.is_empty();
     if o.no_stat && reroll.is_empty() && !is_bare {
         text.push(b'\n');
     } else if !is_bare {
         text.extend_from_slice(b"---\n");
         text.extend_from_slice(reroll);
         if !o.no_stat {
-            text.extend(diff_text(repo, oid, commit, true, false, o.no_binary)?);
+            text.extend(change_text(
+                repo,
+                before.as_ref(),
+                &commit.tree,
+                Part::Stat,
+                &o.of_diff,
+            )?);
             text.push(b'\n');
         }
     }
-    let patch = diff_text(repo, oid, commit, false, true, o.no_binary)?;
     let mut tail = String::new();
     if let Some(b) = base {
         tail.push_str(&format!("\n{b}"));
@@ -768,9 +667,7 @@ fn render_patch(
     match &o.attach {
         None => {
             out.push(b'\n');
-            out.append(&mut text);
-            out.extend_from_slice(&patch);
-            out.extend_from_slice(tail.as_bytes());
+            Ok([&out[..], &text, &patch, tail.as_bytes()].concat())
         }
         Some(boundary) => {
             let b = boundary
@@ -792,16 +689,12 @@ fn render_patch(
                 out.extend_from_slice(format!(
                 "\n--{b}\nContent-Type: text/x-patch; name=\"{file_name}\"\nContent-Transfer-Encoding: 8bit\nContent-Disposition: {}; filename=\"{file_name}\"\n\n",
                 if o.inline { "inline" } else { "attachment" }).as_bytes());
-                out.extend_from_slice(&patch);
             }
             // A MIME message carries no `-- ` signature.
-            out.extend_from_slice(format!("\n--{b}--\n\n\n").as_bytes());
-            if let Some(b) = base {
-                out.extend_from_slice(b.as_bytes());
-            }
+            let end = format!("\n--{b}--\n\n\n{}", base.unwrap_or_default());
+            Ok([&out[..], &patch, end.as_bytes()].concat())
         }
     }
-    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -902,27 +795,19 @@ fn render_cover(
     }
     // Diffstat of the whole series with --summary lines.
     let first = read_commit(repo, &commits[0])?;
-    let from_tree = match first.parents.first() {
-        Some(p) => crate::cmd::shared::tree_blob_map(repo, p)?,
-        None => Default::default(),
-    };
-    let to_tree = crate::cmd::shared::tree_blob_map(repo, &tip)?;
-    let changes = crate::cmd::diff_render::changes_between(&from_tree, &to_tree, None);
-    let fmt = crate::cmd::diff_render::DiffFormat {
-        stat: true,
-        ..Default::default()
-    };
-    let mut buf = Vec::new();
-    crate::cmd::diff_render::render(&mut buf, repo, &fmt, &changes)?;
-    out.push_str(&String::from_utf8_lossy(&buf));
-    let before = match first.parents.first() {
-        Some(p) => mode_map(repo, &read_commit(repo, p)?.tree)?,
-        None => Default::default(),
-    };
-    let after = mode_map(repo, &read_commit(repo, &tip)?.tree)?;
-    out.push_str(&summary_lines(&before, &after));
-    out.push('\n');
+    let old = parent_tree(repo, &first)?;
+    let new = read_commit(repo, &tip)?.tree;
     let mut out = out.into_bytes();
+    if old.is_some() {
+        out.extend(change_text(
+            repo,
+            old.as_ref(),
+            &new,
+            Part::Stat,
+            &o.of_diff,
+        )?);
+        out.push(b'\n');
+    }
     out.extend_from_slice(reroll);
     if let Some(b) = base {
         // A blank line separates the base information from what precedes.
