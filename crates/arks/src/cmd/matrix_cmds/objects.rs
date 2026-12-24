@@ -82,6 +82,9 @@ pub fn cmd_prune(args: &[String]) -> CliResult<()> {
     // meanwhile is not in the list.
     let loose = crate::cmd::plumbing_ext::loose_objects(&repo);
     crate::cmd::plumbing_ext::moment::reached("loose objects listed");
+    if !loose.is_empty() {
+        crate::cmd::plumbing_ext::refuse_damaged_index(&repo, "unable to mark recent objects")?;
+    }
     let reachable = crate::cmd::plumbing_ext::reachable_all(&repo, &tips)?;
     let mut out = String::new();
     for (oid, path) in loose {
