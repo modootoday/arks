@@ -6,6 +6,9 @@
 //! compared by content. Writing the index gives it a new time, so an entry
 //! taken over from the old index would look old enough from then on. Such an
 //! entry is written with the size 0 unless its file still has its content.
+//! The size 0 is only in the file. A command that writes the index again from
+//! memory still has the size, and the file is young by then, so an entry with
+//! the size 0 in the present file is compared again, however old it is.
 //! Primary: <https://git-scm.com/docs/racy-git>.
 
 use crate::entry::IndexEntry;
@@ -20,14 +23,14 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 /// `160000`, a submodule: its entry has no file content.
-const MODE_GITLINK: u32 = 0o160_000;
+pub(crate) const MODE_GITLINK: u32 = 0o160_000;
 
 impl Index {
     /// Write the index under `index.lock`. For an entry that is taken over
-    /// from the present index file and as young as it, `unchanged` says
-    /// whether an edit of its file would be hidden: `false` when the content
-    /// differs or cannot be compared. Such an entry gets the size 0, so that
-    /// the next reader compares the content.
+    /// from the present index file and as young as it, or that has the size 0
+    /// there, `unchanged` says whether an edit of its file would be hidden:
+    /// `false` when the content differs or cannot be compared. Such an entry
+    /// gets the size 0, so that the next reader compares the content.
     pub fn write_path_checked(
         &self,
         path: &Path,
@@ -66,6 +69,11 @@ impl Index {
             self.keep_taken_over(&mut doubtful, path, hash_kind);
             doubtful.retain(|&i| !unchanged(&self.entries[i]));
         }
+        let marked = self.marked_in(path, hash_kind).into_iter();
+        doubtful.extend(marked.filter(|&i| {
+            let e = &self.entries[i];
+            can_hide_an_edit(e) && !unchanged(e)
+        }));
         if doubtful.is_empty() {
             return Cow::Borrowed(self);
         }
@@ -87,11 +95,7 @@ impl Index {
         (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
-                e.stage() == 0
-                    && u64::from(e.mtime_sec) >= written
-                    && e.size != 0
-                    && !e.is_skip_worktree()
-                    && e.mode != MODE_GITLINK
+                u64::from(e.mtime_sec) >= written && can_hide_an_edit(e)
             })
             .collect()
     }
@@ -115,11 +119,20 @@ impl Index {
     }
 }
 
+/// An entry of a file whose stat data readers trust.
+fn can_hide_an_edit(e: &IndexEntry) -> bool {
+    e.stage() == 0 && e.size != 0 && !e.is_skip_worktree() && e.mode != MODE_GITLINK
+}
+
 fn same_stat(a: &IndexEntry, b: &IndexEntry) -> bool {
+    a.size == b.size && same_but_size(a, b)
+}
+
+pub(crate) fn same_but_size(a: &IndexEntry, b: &IndexEntry) -> bool {
     let stat = |e: &IndexEntry| {
         (
             (e.ctime_sec, e.ctime_nsec, e.mtime_sec, e.mtime_nsec),
-            (e.dev, e.ino, e.uid, e.gid, e.size),
+            (e.dev, e.ino, e.uid, e.gid),
         )
     };
     a.oid == b.oid && stat(a) == stat(b)
@@ -197,6 +210,39 @@ mod tests {
         fresh.ino = 9;
         assert_eq!(sizes(vec![entry("a", WRITTEN)], vec![fresh], false), [7]);
         assert_eq!(sizes(vec![], vec![entry("a", WRITTEN)], false), [7]);
+    }
+
+    /// The second write from the same memory finds a file that is young, and in which
+    /// the entry has the size 0. That is also so when something else wrote the file.
+    #[test]
+    fn an_entry_with_size_0_in_the_file_is_compared_again() {
+        let sizes = |path: &Path| -> Vec<u32> {
+            let read = Index::read_path(path, OidKind::Sha1).unwrap();
+            read.entries.iter().map(|e| e.size).collect()
+        };
+        for version in [2, 4] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("index");
+            let mut memory = index(vec![entry("a", WRITTEN), entry("a-long/name", WRITTEN)]);
+            memory.version = version;
+            let write = |i: &Index, unchanged: bool| {
+                i.write_path_checked(&path, OidKind::Sha1, None, &|_| unchanged)
+                    .unwrap();
+            };
+            write(&memory, false);
+            assert_eq!(sizes(&path), [7, 7]);
+            let time = SystemTime::UNIX_EPOCH + Duration::new(u64::from(WRITTEN), 999);
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+            let mut other = memory.clone();
+            other.entries.push(entry("b", WRITTEN - 1));
+            write(&other, false);
+            assert_eq!(sizes(&path), [0, 0, 7]);
+            write(&memory, false);
+            assert_eq!(sizes(&path), [0, 0]);
+            write(&memory, true);
+            assert_eq!(sizes(&path), [7, 7]);
+        }
     }
 
     #[test]
