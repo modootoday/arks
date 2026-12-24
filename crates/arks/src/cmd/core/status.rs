@@ -43,7 +43,8 @@ fn quote_status_path(p: &str, quote_spaces: bool, quote_utf8: bool) -> String {
     s
 }
 
-pub fn cmd_status(args_in: &[String]) -> CliResult<()> {
+/// With `amend`, what `commit --amend` would record.
+pub(super) fn cmd_status(args_in: &[String], amend: bool) -> CliResult<()> {
     // Optional locks: stock Git may refresh the index under `index.lock` unless
     // `--no-optional-locks` / `GIT_OPTIONAL_LOCKS=0` (IDX-002 background status
     // vs writers; AGENT-006 / IDX-008 agent readers). arks status is read-only
@@ -188,7 +189,7 @@ pub fn cmd_status(args_in: &[String]) -> CliResult<()> {
     } else {
         Untracked::Normal
     };
-    let mut d = collect_with_options(&repo, mode, ignore_submodules)?;
+    let mut d = collect_with_options(&repo, mode, ignore_submodules, amend)?;
     if show_ignored && mode != Untracked::No {
         d.ignored = crate::cmd::status_report::collect_ignored(&repo, ignored_matching)?;
     }
@@ -425,7 +426,7 @@ pub fn cmd_status(args_in: &[String]) -> CliResult<()> {
         }
         out.extend_from_slice(summary.as_bytes());
         if verbose > 0 {
-            write_status_verbose(&mut out, &repo, verbose)?;
+            write_status_verbose(&mut out, &repo, &d, verbose)?;
         }
     }
     if nul && porcelain {
@@ -466,7 +467,12 @@ fn split_status_summary(long: &str, has_summary: bool) -> (String, String) {
 /// `status -v`: the staged diff after the long status; `-vv` adds the
 /// unstaged diff, each part under its section title, with the mnemonic
 /// `c/` (HEAD), `i/` (index) and `w/` (work tree) prefixes.
-fn write_status_verbose(out: &mut Vec<u8>, repo: &Repository, level: usize) -> CliResult<()> {
+fn write_status_verbose(
+    out: &mut Vec<u8>,
+    repo: &Repository,
+    d: &crate::cmd::status_report::StatusData,
+    level: usize,
+) -> CliResult<()> {
     use crate::cmd::diff_render::{DiffFormat, changes_between, render};
     let fmt = DiffFormat {
         patch: true,
@@ -479,7 +485,10 @@ fn write_status_verbose(out: &mut Vec<u8>, repo: &Repository, level: usize) -> C
         .filter(|e| e.stage() == 0)
         .map(|e| (e.path.clone(), e.oid))
         .collect();
-    let head = crate::cmd::shared::head_blob_map(repo).unwrap_or_default();
+    let head = match &d.base {
+        Some(base) => crate::cmd::replay::tree_map(repo, base)?,
+        None => Default::default(),
+    };
     let staged = changes_between(&head, &index, None);
     let mut part = Vec::new();
     render(&mut part, repo, &fmt, &staged)?;
@@ -579,7 +588,7 @@ fn write_porcelain_v2(
         writeln!(out, "# stash {stash_entries}")?;
     }
     let mut head: std::collections::HashMap<String, (u32, Oid)> = Default::default();
-    if let Ok(h) = repo.head_oid() {
+    if let Some(h) = d.base {
         let tree = crate::cmd::log_format::read_commit(repo, &h)?.tree;
         let mut v = Vec::new();
         crate::cmd::plumbing::flatten_tree_to_index(repo, &tree, "", &mut v)?;

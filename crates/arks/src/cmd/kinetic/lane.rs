@@ -1516,7 +1516,7 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
         }
         let mut author_sig = default_author_signature(&repo);
         if let Some(ref spec) = author_flag {
-            let (n, e) = crate::cmd::commit::author_from_arg(&repo, spec)?;
+            let (n, e) = crate::cmd::commit_author::author_from_arg(&repo, spec)?;
             author_sig.name = n;
             author_sig.email = e;
         }
@@ -1698,7 +1698,7 @@ fn cmd_lane_commit(args: &[String]) -> CliResult<()> {
 
     let mut author_sig = default_author_signature(&repo);
     let author_explicit = if let Some(ref spec) = author_flag {
-        let (n, e) = crate::cmd::commit::author_from_arg(&repo, spec)?;
+        let (n, e) = crate::cmd::commit_author::author_from_arg(&repo, spec)?;
         author_sig.name = n;
         author_sig.email = e;
         true
