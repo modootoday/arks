@@ -8,7 +8,7 @@
 #[cfg(all(test, unix))]
 mod beside_another_program;
 
-use crate::cmd::plumbing_ext::{moment, old_packs};
+use crate::cmd::plumbing_ext::{flush_setting, moment, old_packs};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
 use arks_lease::{DurableLeaseStore, LeaseError, maint_scope};
@@ -16,9 +16,10 @@ use arks_object::{ObjectKind, RawObject};
 use arks_oid::{Oid, OidHashMap, OidHashSet, OidPrefixBuildHasher};
 use arks_pack::{NameHashVersion, PackIndex, PackIndexView};
 use arks_store::ObjectStore;
+use arks_store::pack_files::{PackContent, clear_leftovers, place_pack, place_whole, remove_pack};
 use std::collections::HashSet;
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const HOLDER: &str = "arks-maint";
 const TTL_SECS: u64 = 120;
@@ -123,6 +124,7 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
     })?;
     if let Some(cut) = cutoff {
         let repo = open_repo()?;
+        clear_leftovers(repo.store().objects_dir(), unix_time(cut));
         // First the loose objects, then what is reachable: an object that another program
         // writes meanwhile is not in the list.
         let loose = crate::cmd::plumbing_ext::loose_objects(&repo);
@@ -427,7 +429,7 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
                 repack_for_task(task)?;
                 let has_packs = fs::read_dir(&pack_dir).is_ok_and(|rd| {
                     rd.flatten()
-                        .any(|e| e.file_name().to_string_lossy().ends_with(".pack"))
+                        .any(|e| e.file_name().to_string_lossy().ends_with(".idx"))
                 });
                 if has_packs {
                     crate::cmd::midx::cmd_multi_pack_index(&["write".to_string()])?;
@@ -658,16 +660,22 @@ struct RepackOpts {
     threads: Option<usize>,
 }
 
-fn remove_stale_midx_files(pack_dir: &std::path::Path) {
-    let _ = fs::remove_file(pack_dir.join("multi-pack-index"));
-    if let Ok(rd) = fs::read_dir(pack_dir) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with("multi-pack-index-") && n.ends_with(".bitmap") {
-                let _ = fs::remove_file(e.path());
-            }
+/// Remove the multi-pack-index with its bitmaps and reverse indexes.
+///
+/// It names the packs it covers, so it goes before any of them does: a pack
+/// directory without it is sound, one with a stale index is not.
+fn remove_midx_files(pack_dir: &std::path::Path) -> CliResult<()> {
+    match fs::remove_file(pack_dir.join("multi-pack-index")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    for e in fs::read_dir(pack_dir)?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("multi-pack-index-") && (n.ends_with(".bitmap") || n.ends_with(".rev")) {
+            let _ = fs::remove_file(e.path());
         }
     }
+    Ok(())
 }
 
 /// What the packs hold that stay: all, or with `all` the kept ones. A pack can have gone away
@@ -680,6 +688,11 @@ fn in_staying_packs(packs: &[(std::path::PathBuf, bool, PackIndexView)], all: bo
         }
     }
     held
+}
+
+/// Seconds since 1970 as a time of the file system.
+pub(crate) fn unix_time(seconds: i64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds.max(0).unsigned_abs())
 }
 
 fn run_repack(o: &RepackOpts) -> CliResult<()> {
@@ -888,26 +901,19 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             let _ = write!(hex, "{b:02x}");
         }
         let new_base = pack_dir.join(format!("pack-{hex}"));
-        let pack_path = new_base.with_extension("pack");
-        let idx_path = new_base.with_extension("idx");
         let index = PackIndex::from_entries(format, written.entries, written.checksum)?;
         let idx_bytes = index.encode()?;
-        fs::create_dir_all(&pack_dir)?;
-        written.temp_pack.persist(&pack_path)?;
-        if !idx_path.is_file() {
-            fs::write(&idx_path, &idx_bytes)?;
-        }
         let write_rev_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()))
             .get("pack.writeReverseIndex")
             .is_some_and(|v| {
                 matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
             });
-        if (o.write_bitmap && !o.write_midx) || write_rev_cfg {
-            fs::write(
-                new_base.with_extension("rev"),
-                arks_pack::encode_rev(&index),
-            )?;
-        }
+        let rev = ((o.write_bitmap && !o.write_midx) || write_rev_cfg)
+            .then(|| arks_pack::encode_rev(&index));
+        let others: Vec<(&str, &[u8])> = rev.iter().map(|r| ("rev", &r[..])).collect();
+        let flush = flush_setting(Some(repo.common_dir()));
+        let pack = PackContent::Written(written.temp_pack);
+        place_pack(&new_base, pack, &others, &idx_bytes, flush)?;
         old_packs::refuse_incomplete(&repo, &new_base, index.entries.len())?;
         moment::reached("pack written");
         if o.delete {
@@ -917,16 +923,12 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                     repo.store_mut().put(format, &obj)?;
                 }
                 repo.store().release_pack_readers();
+                remove_midx_files(&pack_dir)?;
                 for (base, kept, _) in &packs {
                     if *kept || *base == new_base {
                         continue;
                     }
-                    for ext in ["pack", "idx", "rev", "bitmap", "mtimes", "promisor"] {
-                        let _ = fs::remove_file(base.with_extension(ext));
-                    }
-                }
-                if !o.write_midx {
-                    remove_stale_midx_files(&pack_dir);
+                    remove_pack(base);
                 }
             }
             let in_others = in_staying_packs(&packs, o.all);
@@ -1017,7 +1019,12 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 })
                 .collect();
             let bitmap = crate::cmd::pack_bitmap::encode(&repo, &index, &kinds)?;
-            fs::write(new_base.with_extension("bitmap"), bitmap)?;
+            place_whole(
+                &new_base.with_extension("bitmap"),
+                "bitmap",
+                &bitmap,
+                flush.metadata,
+            )?;
         }
         Ok(())
     })();

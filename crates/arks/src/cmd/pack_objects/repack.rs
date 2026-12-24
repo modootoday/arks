@@ -1,8 +1,8 @@
 //! Reusable source-pack scanning and streaming repack builder (`build_repack_pack`).
 
 use super::writer::{
-    MAX_SCRATCH_CAP, STREAM_COPY_CHUNK, TempPackFile, compute_write_order, find_deltas_parallel,
-    kind_rank, load_entries_parallel, stream_entries_batched,
+    MAX_SCRATCH_CAP, STREAM_COPY_CHUNK, compute_write_order, find_deltas_parallel, kind_rank,
+    load_entries_parallel, stream_entries_batched,
 };
 use crate::error::{CliError, CliResult};
 use arks_object::ObjectKind;
@@ -12,6 +12,7 @@ use arks_pack::{
     StreamingPackWriter, scan_reusable_entries, scan_reusable_entries_file,
 };
 use arks_repo::Repository;
+use arks_store::pack_files::TempFile;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -30,7 +31,7 @@ pub(crate) struct SourcePack<'a> {
 /// Completed streaming repack output: RAII temp pack ready for atomic rename,
 /// pack index entries, pack trailer checksum, and optional object kinds map.
 pub(crate) struct RepackWritten {
-    pub temp_pack: TempPackFile,
+    pub temp_pack: TempFile,
     pub entries: Vec<PackIndexEntry>,
     pub checksum: Vec<u8>,
     pub kinds: OidHashMap<ObjectKind>,
@@ -310,7 +311,7 @@ pub(crate) fn build_repack_pack(
                     }
                     PackScan::Mem(_) => None,
                 };
-                let (tmp, file) = TempPackFile::create(pack_dir)?;
+                let (tmp, file) = TempFile::create(pack_dir, "pack")?;
                 let count = u32::try_from(accepted_count)
                     .map_err(|_| arks_pack::PackError::CountOverflow)?;
                 let mut writer = StreamingPackWriter::new(file, format, count, eff_level)?;
@@ -380,7 +381,7 @@ pub(crate) fn build_repack_pack(
                 }
                 PackScan::Mem(_) => None,
             };
-            let (tmp, file) = TempPackFile::create(pack_dir)?;
+            let (tmp, file) = TempFile::create(pack_dir, "pack")?;
             let mut writer = StreamingPackWriter::new(file, format, count, eff_level)?;
             let mut out_offsets = vec![0u64; n];
             let mut kinds = if collect_kinds {
@@ -605,7 +606,7 @@ pub(crate) fn build_repack_pack(
         }
     }
 
-    let (tmp, file) = TempPackFile::create(pack_dir)?;
+    let (tmp, file) = TempFile::create(pack_dir, "pack")?;
     let mut writer = StreamingPackWriter::new(file, format, count, eff_level)?;
     let mut kinds = if collect_kinds {
         OidHashMap::with_capacity_and_hasher(total_count, OidPrefixBuildHasher)

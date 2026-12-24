@@ -42,6 +42,7 @@ use arks_protocol::{
 };
 use arks_repo::Repository;
 use arks_store::ObjectStore;
+use arks_store::pack_files::Flush;
 use std::collections::HashSet;
 
 const UPLOAD_AD: &str = "application/x-git-upload-pack-advertisement";
@@ -68,6 +69,8 @@ pub struct FetchOptions {
     /// point into the fetched history, `Some(true)` fetches every advertised
     /// tag (`--tags`, and `git clone`), `Some(false)` fetches none (`--no-tags`).
     pub tags: Option<bool>,
+    /// What of a received pack is flushed to the disk (`core.fsync`).
+    pub pack_flush: Flush,
     /// Protocol v2 `server-option=<val>` strings sent in the capability section.
     pub server_options: Vec<String>,
     /// Protocol v2 `want-ref <refname>` targets used when the server advertises `ref-in-want`.
@@ -576,6 +579,7 @@ fn apply_fetch_v2<P: V2Peer>(
     opts: &FetchOptions,
     peer: &mut P,
 ) -> Result<FetchOutcome, RemoteError> {
+    repo.store_mut().set_pack_flush(opts.pack_flush);
     if let Some(depth) = opts.depth
         && depth == 0
     {
@@ -902,6 +906,7 @@ where
         Option<&str>,
     ) -> Result<Vec<u8>, RemoteError>,
 {
+    repo.store_mut().set_pack_flush(opts.pack_flush);
     if let Some(depth) = opts.depth
         && depth == 0
     {

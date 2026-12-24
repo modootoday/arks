@@ -10,6 +10,7 @@ use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
 use arks_pack::PackIndexView;
 use arks_repo::Repository;
+use arks_store::pack_files::Flush;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, ErrorKind, Read, Seek, SeekFrom};
@@ -394,6 +395,12 @@ impl<'a> Table<'a> {
         let high = u64::from(self.word(at)?);
         Some(high << 32 | u64::from(self.word(at.checked_add(4)?)?))
     }
+}
+
+/// What of a pack is flushed to the disk before the pack gets its name: `core.fsync`.
+pub(crate) fn flush_setting(common_dir: Option<&Path>) -> Flush {
+    let config = arks_config::ConfigSet::load(common_dir);
+    Flush::from_setting(config.get("core.fsync").as_deref())
 }
 
 #[cfg(test)]

@@ -261,6 +261,7 @@ fn clone_network(p: &Parsed, url: &str, dest: &Path) -> CliResult<()> {
         depth,
         filter,
         tags: no_tags.then_some(false),
+        pack_flush: crate::cmd::plumbing_ext::flush_setting(None),
         ..Default::default()
     };
     let mut extra: Vec<String> = p.values("config");

@@ -13,7 +13,6 @@ mod repack;
 mod writer;
 
 pub(crate) use repack::{SourcePack, build_repack_pack};
-pub(crate) use writer::TempPackFile;
 
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::cmd::revwalk::{self, RevOpts};
