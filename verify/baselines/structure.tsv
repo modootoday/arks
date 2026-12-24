@@ -225,7 +225,6 @@ file	crates/arks/src/cmd/blame/mod.rs	1100
 file	crates/arks/src/cmd/branch.rs	1050
 file	crates/arks/src/cmd/bridge/filter_branch/mod.rs	1050
 file	crates/arks/src/cmd/bridge/send_email/mod.rs	1150
-file	crates/arks/src/cmd/commit.rs	1050
 file	crates/arks/src/cmd/commit_graph.rs	1150
 file	crates/arks/src/cmd/core/mod.rs	1200
 file	crates/arks/src/cmd/diffcore/emit.rs	1950
@@ -385,7 +384,7 @@ function	crates/arks/src/cmd/bridge/filter_branch/mod.rs::<'a>Rewrite<'a>::rewri
 function	crates/arks/src/cmd/bridge/send_email/mod.rs::run	550
 function	crates/arks/src/cmd/bridge/tools.rs::builtins	350
 function	crates/arks/src/cmd/bundle.rs::bundle_create	200
-function	crates/arks/src/cmd/commit.rs::commit_with_index_snapshot	300
+function	crates/arks/src/cmd/commit.rs::commit_with_index_snapshot	250
 function	crates/arks/src/cmd/commit_graph.rs::write_cmd	250
 function	crates/arks/src/cmd/config/mod.rs::cmd_config	200
 function	crates/arks/src/cmd/core/add.rs::cmd_add	750

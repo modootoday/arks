@@ -126,6 +126,7 @@ fn open_repo_unchecked() -> CliResult<Option<Repository>> {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| eprintln!("warning: core.bare and core.worktree do not make sense"));
     }
+    arks_repo::index_file_for_started_in(repo.git_dir());
     Ok(Some(repo))
 }
 

@@ -315,6 +315,7 @@ fn wt_add(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     let linked = Repository::open(&admin)?;
+    arks_repo::index_file_for_made(linked.git_dir());
     arks_remote::checkout_commit(&linked, &abs_path, &oid)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     register_worktree_in_kinetic_if_enabled(&repo, &id, &abs_path, &oid)?;
