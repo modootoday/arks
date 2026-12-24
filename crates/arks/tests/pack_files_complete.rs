@@ -282,14 +282,12 @@ fn an_empty_index_of_the_same_pack_loses_nothing() {
     }
 }
 
-/// What an unusable `.idx` hides is not taken for something that is not there: what hangs
-/// below it stays.
-#[test]
-fn an_unusable_index_stops_what_deletes() {
+/// A repository whose commit `rev` is in a pack of its own; the rest is loose. With the
+/// `.idx` of that pack and what it holds.
+fn commit_in_a_pack(rev: &str) -> (TempDir, PathBuf, Vec<u8>) {
     let tmp = repository(300);
     let dir = tmp.path();
-    // Commit 5 is only named by the reflog. It alone goes into a pack; the rest is loose.
-    let commit = ok("git", dir, "rev-parse v1^{commit}");
+    let commit = ok("git", dir, &format!("rev-parse {rev}^{{commit}}"));
     let commit = commit.trim();
     ok("git", dir, "tag -d v1");
     let mut child = command("git", dir, "pack-objects -q .git/objects/pack/pack")
@@ -302,12 +300,124 @@ fn an_unusable_index_stops_what_deletes() {
     let name = String::from_utf8(out.stdout).unwrap();
     let idx = pack_dir(dir).join(format!("pack-{}.idx", name.trim()));
     let whole = fs::read(&idx).unwrap();
-    let before = objects(dir);
     let loose = dir
         .join(".git/objects")
         .join(&commit[..2])
         .join(&commit[2..]);
     fs::remove_file(loose).unwrap();
+    // Git's file cannot be written; this one can.
+    fs::remove_file(&idx).unwrap();
+    fs::write(&idx, &whole).unwrap();
+    (tmp, idx, whole)
+}
+
+/// Some commands stop at an unusable `.idx`, as with git. The others remove the pack with the
+/// old ones, and what only the reflog names goes with it.
+#[test]
+fn a_pack_with_an_unusable_index_is_treated_as_by_git() {
+    for (rev, needed) in [("v1", false), ("main", true)] {
+        let (tmp, idx, whole) = commit_in_a_pack(rev);
+        let pack = Path::new(idx.file_name().unwrap()).with_extension("pack");
+        for (bad, keep) in [(0, false), (500, false), (0, true)] {
+            fs::write(&idx, &whole[..bad]).unwrap();
+            if keep {
+                fs::write(idx.with_extension("keep"), b"").unwrap();
+            }
+            for line in [
+                "gc",
+                "gc --no-prune",
+                "gc --no-cruft",
+                "gc --no-cruft --no-prune",
+                "gc --prune=now",
+                "-c gc.pruneExpire=now gc",
+                "repack -a -d",
+                "repack -A -d",
+                "repack -a -d -k",
+                "repack -a -d --keep-pack=PACK",
+                "repack -A -d --keep-pack=PACK",
+                "repack -A -d --unpack-unreachable=now",
+                "prune",
+            ] {
+                let line = line.replace("PACK", pack.to_str().unwrap());
+                let seen = ["git", ARKS].map(|program| {
+                    let copy = copy_of(&tmp);
+                    let (code, _) = run(program, copy.path(), &line);
+                    let stays = pack_dir(copy.path()).join(&pack).exists();
+                    (code, stays, objects(copy.path()))
+                });
+                assert_eq!(seen[0], seen[1], "{line}, {rev}, {bad}, keep {keep}");
+                let goes = !needed
+                    && !keep
+                    && (line.ends_with("gc --prune=now") || line.ends_with("now gc"));
+                let goes = goes || !needed && !keep && line == "repack -a -d";
+                assert_eq!(seen[1].1, !goes, "{line}, {rev}, {bad}, keep {keep}");
+            }
+        }
+    }
+}
+
+/// The packs of git are read-only; `gc` deletes them as well once their objects are in a new one.
+#[test]
+fn a_gc_deletes_the_old_packs_of_git() {
+    let tmp = repository(300);
+    let dir = tmp.path();
+    ok("git", dir, "-c pack.writeReverseIndex=true gc -q");
+    let files = || -> Vec<PathBuf> {
+        let entries = fs::read_dir(pack_dir(dir)).unwrap();
+        let mut all: Vec<_> = entries.map(|e| e.unwrap().path()).collect();
+        all.sort();
+        all
+    };
+    let old = files();
+    for kind in ["pack", "idx", "rev"] {
+        let file = old
+            .iter()
+            .find(|f| f.extension().is_some_and(|e| e == kind));
+        let file = file.unwrap_or_else(|| panic!("no .{kind} in {old:?}"));
+        assert!(fs::metadata(file).unwrap().permissions().readonly());
+    }
+    ok("git", dir, "commit -q --allow-empty -m another");
+    let before = objects(dir);
+    ok(ARKS, dir, "gc");
+    let new = files();
+    assert!(
+        new.iter()
+            .any(|f| f.extension().is_some_and(|e| e == "pack"))
+    );
+    let left: Vec<_> = old.iter().filter(|f| new.contains(f)).collect();
+    assert!(left.is_empty(), "still there: {left:?}");
+    nothing_lost(dir, &before, "gc");
+}
+
+/// Only the file name of a pack, with `.pack`, counts for `--keep-pack`.
+#[test]
+fn keep_pack_takes_the_whole_file_name() {
+    let (tmp, idx, _) = commit_in_a_pack("v1");
+    let stem = idx.file_stem().unwrap().to_str().unwrap();
+    for (name, stays) in [
+        (format!("{stem}.pack"), true),
+        (stem.to_string(), false),
+        (format!("{stem}.pack.pack"), false),
+    ] {
+        for program in ["git", ARKS] {
+            let copy = copy_of(&tmp);
+            let line = format!("repack -a -d --keep-pack={name}");
+            ok(program, copy.path(), &line);
+            let pack = pack_dir(copy.path()).join(format!("{stem}.pack"));
+            assert_eq!(pack.exists(), stays, "{program} {line}");
+        }
+    }
+}
+
+/// What an unusable `.idx` hides is not taken for something that is not there: what hangs
+/// below it stays.
+#[test]
+fn an_unusable_index_stops_what_deletes() {
+    // Commit 5 is only named by the reflog.
+    let (tmp, idx, whole) = commit_in_a_pack("v1");
+    let dir = tmp.path();
+    fs::write(&idx, &whole).unwrap();
+    let before = objects(dir);
     fs::remove_file(&idx).unwrap();
     for bad in [&whole[..0], &whole[..500]] {
         fs::write(&idx, bad).unwrap();
