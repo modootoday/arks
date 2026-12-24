@@ -33,6 +33,7 @@ use self::selected::{Selected, kind};
 use self::staged::ready_index;
 use self::work_tree_entry::work_tree_entry;
 use crate::cmd::interactive_patch::cmd_stash_patch;
+use crate::cmd::marked;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -242,10 +243,11 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         .head_oid()
         .map_err(|_| CliError::fatal("You do not have the initial commit yet"))?;
     let work = work_tree(repo)?;
-    let index = read_index(repo)?;
+    let mut index = read_index(repo)?;
     if index.entries.iter().any(|e| e.stage() != 0) {
         return Err(CliError::fatal("could not save index tree"));
     }
+    marked::look_at_present_files(repo, &work, &mut index.entries);
     let head_map = commit_entry_map(repo, &head)?;
     let selected = Selected::new(repo, &work, &index, o)?;
     let (untracked, any_untracked) =
@@ -273,6 +275,16 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         let staged_change = head_map.get(&e.path) != Some(&(e.oid, e.mode));
         if o.staged || !matches(&e.path) {
             if o.staged && staged_change && matches(&e.path) {
+                tracked.push(e.path.clone());
+            }
+            w_entries.push(e.clone());
+            continue;
+        }
+        // A skip-worktree entry has no file by design (sparse checkout):
+        // its work tree state is the index state, not a deletion. An
+        // assume-unchanged entry is taken as clean in the same way (#1013).
+        if marked::is_marked(e) {
+            if staged_change {
                 tracked.push(e.path.clone());
             }
             w_entries.push(e.clone());

@@ -1,0 +1,191 @@
+//! Files that Git does not look at, under `reset --hard` and `stash push`: git-update-index(1),
+//! "Using assume-unchanged bit" and "Skip-worktree bit", and `sparse.expectFilesOutsideOfPatterns`
+//! in git-config(1). Each case has fixed values, and is compared with stock git where that is
+//! installed.
+
+use std::fs::{self, File, FileTimes};
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
+use tempfile::TempDir;
+
+const ARKS: &str = env!("CARGO_BIN_EXE_arks");
+
+fn run(program: &str, root: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new(program);
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        cmd.env_remove(name);
+    }
+    cmd.args(args)
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("no-such-config"))
+        .env("LC_ALL", "C")
+        .env("ARKS_PERSONALITY", "git")
+        .env("GIT_AUTHOR_NAME", "Mark Tester")
+        .env("GIT_AUTHOR_EMAIL", "mark@example.com")
+        .env("GIT_COMMITTER_NAME", "Mark Tester")
+        .env("GIT_COMMITTER_EMAIL", "mark@example.com")
+        .output()
+        .expect("spawn")
+}
+
+fn ok(root: &Path, args: &[&str]) -> String {
+    let out = run(ARKS, root, args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{args:?}: {err}");
+    String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+}
+
+fn write(root: &Path, name: &str, text: &str) {
+    fs::write(root.join(name), format!("{text}\n")).unwrap();
+}
+
+fn read(root: &Path, name: &str) -> String {
+    let text = fs::read_to_string(root.join(name)).unwrap_or_else(|_| "none".to_string());
+    text.trim_end().to_string()
+}
+
+/// A commit with `x`, `y` and `d/x`, each with the content `one`.
+fn repository(root: &Path) {
+    fs::create_dir_all(root.join("d")).unwrap();
+    ok(root, &["init", "-q", "-b", "main", "."]);
+    for name in ["x", "y", "d/x"] {
+        write(root, name, "one");
+    }
+    ok(root, &["add", "."]);
+    ok(root, &["commit", "-q", "-m", "one"]);
+}
+
+fn has_git() -> bool {
+    Command::new("git").arg("--version").output().is_ok()
+}
+
+/// What `args` leave of `x`, which has the mark `mark` and is in the state `state`: the status,
+/// `x` and `y` in the work tree, the mark, and `x` in the index.
+fn left(program: &str, mark: &str, state: &str, args: &[&str]) -> String {
+    let tmp = TempDir::new().unwrap();
+    let root = &tmp.path().join("r");
+    repository(root);
+    let (staged, file) = state.split_once(' ').unwrap();
+    if staged == "staged" {
+        write(root, "x", "staged");
+        ok(root, &["add", "x"]);
+    }
+    ok(root, &["update-index", mark, "x"]);
+    match file {
+        "edited" => write(root, "x", "edited by hand"),
+        "gone" => fs::remove_file(root.join("x")).unwrap(),
+        "touched" => {
+            let file = File::options().write(true).open(root.join("x")).unwrap();
+            let time = SystemTime::now() - Duration::from_secs(100_000);
+            file.set_times(FileTimes::new().set_modified(time)).unwrap();
+        }
+        _ => {}
+    }
+    write(root, "y", "edited by hand");
+    let out = run(program, root, args);
+    let mark = ok(root, &["ls-files", "-v", "x"]);
+    format!(
+        "{} x={} y={} {} {}",
+        out.status.code().unwrap(),
+        read(root, "x"),
+        read(root, "y"),
+        &mark[..1],
+        ok(root, &["show", ":x"]),
+    )
+}
+
+fn check(mark: &str, state: &str, args: &[&str], expected: &str) {
+    let got = left(ARKS, mark, state, args);
+    assert_eq!(got, expected, "{mark}, {state}, {args:?}");
+    if has_git() {
+        let git = left("git", mark, state, args);
+        // A refused `stash push` ends with 1 in git 2.43.0 and with 128 in 2.56.1.
+        let git = git
+            .strip_prefix("1 ")
+            .map_or(git.clone(), |rest| format!("128 {rest}"));
+        assert_eq!(got, git, "{mark}, {state}, {args:?}: git");
+    }
+}
+
+#[test]
+fn an_edit_of_a_marked_file_stays_or_the_command_is_refused() {
+    for args in [&["reset", "-q", "--hard"][..], &["stash", "push", "-q"]] {
+        let skip = "--skip-worktree";
+        check(
+            skip,
+            "as-in-head edited",
+            args,
+            "0 x=edited by hand y=one S one",
+        );
+        for mark in [skip, "--assume-unchanged"] {
+            let bit = if mark == skip { 'S' } else { 'h' };
+            for (file, content) in [("edited", "edited by hand"), ("touched", "staged")] {
+                let expected = format!("128 x={content} y=edited by hand {bit} staged");
+                check(mark, &format!("staged {file}"), args, &expected);
+            }
+        }
+    }
+}
+
+/// What is staged is in the entry, or is given up by `reset --hard`, so there is nothing to keep.
+#[test]
+fn a_marked_file_as_it_was_staged_or_gone_is_no_reason_to_refuse() {
+    for args in [&["reset", "-q", "--hard"][..], &["stash", "push", "-q"]] {
+        for file in ["staged same", "staged gone"] {
+            check("--skip-worktree", file, args, "0 x=one y=one S one");
+            check("--assume-unchanged", file, args, "0 x=one y=one H one");
+        }
+        check(
+            "--skip-worktree",
+            "as-in-head gone",
+            args,
+            "0 x=none y=one S one",
+        );
+    }
+}
+
+/// `d` is outside the patterns, and `d/x` is there all the same, edited.
+fn sparse(program: &str, expect_files: bool, args: &[&str]) -> (String, String) {
+    let tmp = TempDir::new().unwrap();
+    let root = &tmp.path().join("r");
+    repository(root);
+    ok(root, &["sparse-checkout", "set", "--no-cone", "/x", "/y"]);
+    assert_eq!(read(root, "d/x"), "none");
+    if expect_files {
+        ok(
+            root,
+            &["config", "sparse.expectFilesOutsideOfPatterns", "true"],
+        );
+    }
+    fs::create_dir_all(root.join("d")).unwrap();
+    write(root, "d/x", "edited by hand");
+    write(root, "y", "edited by hand");
+    let out = run(program, root, args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{args:?}: {err}");
+    (ok(root, &["show", "stash:d/x"]), read(root, "d/x"))
+}
+
+#[test]
+fn an_edit_outside_the_sparse_patterns_is_in_the_entry() {
+    for args in [
+        &["stash", "push"][..],
+        &["stash", "push", "-k"],
+        &["stash", "push", "--", "."],
+    ] {
+        for program in [ARKS, "git"] {
+            if program == ARKS || has_git() {
+                let (entry, _) = sparse(program, false, args);
+                assert_eq!(entry, "edited by hand", "{program} {args:?}");
+            }
+        }
+    }
+    for program in [ARKS, "git"] {
+        if program == ARKS || has_git() {
+            let (entry, file) = sparse(program, true, &["stash", "push"]);
+            assert_eq!((&*entry, &*file), ("one", "edited by hand"), "{program}");
+        }
+    }
+}

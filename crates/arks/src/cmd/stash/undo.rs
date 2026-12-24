@@ -12,6 +12,7 @@ use super::untracked;
 use super::work_tree_entry::{new_entry, work_tree_entry};
 use super::{PushOpts, checkout_blob, stash_repo_flags};
 use crate::cmd::attr::EolConfig;
+use crate::cmd::marked::{is_marked, look_at_present_files};
 use crate::cmd::pathspec::{Everything, Kind, Pathspec, Selection};
 use crate::cmd::pathspec_args;
 use crate::error::{CliError, CliResult};
@@ -133,7 +134,7 @@ fn add(
     let mut changed = false;
     for path in added {
         let known = now.get(path).cloned();
-        if known.as_ref().is_some_and(marked) {
+        if known.as_ref().is_some_and(is_marked) {
             continue;
         }
         let Some(e) = known.clone().or_else(|| new_entry(repo, work, path)) else {
@@ -172,7 +173,7 @@ fn refusal(
                     "error: {path}: already exists in working directory"
                 ));
             }
-            Some(e) if marked(e) => {
+            Some(e) if is_marked(e) => {
                 let mut unmarked = e.clone();
                 (unmarked.mtime_sec, unmarked.mtime_nsec) = (0, 0);
                 let found = work_tree_entry(repo, work, &unmarked, false, eol_cfg, flags)?;
@@ -186,11 +187,6 @@ fn refusal(
     Ok((!lines.is_empty()).then(|| lines.join("\n")))
 }
 
-/// Git does not look at the file of such an entry.
-fn marked(e: &IndexEntry) -> bool {
-    e.is_skip_worktree() || e.is_assume_unchanged()
-}
-
 /// Bring the index back that was stashed, and the selected files (all without `spec`) as they
 /// are in it.
 pub(super) fn keep_index(
@@ -202,7 +198,9 @@ pub(super) fn keep_index(
     let eol_cfg = EolConfig::load(repo.common_dir());
     let attributes = pathspec_args::attributes(repo, work, stashed);
     let mut entries = by_path(stashed);
-    let now = by_path(&read_index(repo)?);
+    let mut now = read_index(repo)?;
+    look_at_present_files(repo, work, &mut now.entries);
+    let now = by_path(&now);
     let mut paths = now.clone();
     paths.extend(entries.clone());
     let mut selection = spec.map(|spec| spec.clone().selection());
@@ -219,7 +217,7 @@ pub(super) fn keep_index(
     // What goes away makes room first: a file can stand where a directory was.
     back.sort_by_key(|path| entries.contains_key(path));
     for path in back {
-        let mark = now.get(&path).filter(|e| marked(e));
+        let mark = now.get(&path).filter(|e| is_marked(e));
         let mark = mark.filter(|e| side(Some(e)) == side(entries.get(&path)));
         let entry = match mark {
             Some(e) if e.is_skip_worktree() => Some(e.clone()),
