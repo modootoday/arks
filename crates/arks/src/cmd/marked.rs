@@ -110,6 +110,10 @@ pub(crate) enum Refusal<'a> {
     Reset(&'a str),
     /// It lists the files and ends with this line.
     All(&'a str),
+    /// The autostash of another command, which lists them too. Unlike `reset --hard` it leaves
+    /// the file of an assume-unchanged entry that stays the same (measured, git 2.43.0 and
+    /// 2.56.1).
+    Autostash,
 }
 
 impl Refusal<'_> {
@@ -118,16 +122,20 @@ impl Refusal<'_> {
             return Ok(());
         };
         let first = format!("error: Entry '{first}' not uptodate. Cannot merge.");
+        let list = |last| {
+            format!(
+                "error: Your local changes to the following files would be overwritten by reset:\n\t{}\n\
+                 Please commit your changes or stash them before you reset.\nAborting\nfatal: {last}",
+                touched.join("\n\t")
+            )
+        };
         let text = match self {
             Self::First => first,
             Self::Reset(rev) => {
                 format!("{first}\nfatal: Could not reset index file to revision '{rev}'.")
             }
-            Self::All(last) => format!(
-                "error: Your local changes to the following files would be overwritten by reset:\n\t{}\n\
-                 Please commit your changes or stash them before you reset.\nAborting\nfatal: {last}",
-                touched.join("\n\t")
-            ),
+            Self::All(last) => list(last),
+            Self::Autostash => list("could not reset --hard"),
         };
         Err(CliError::Exit(128, text))
     }
@@ -136,8 +144,8 @@ impl Refusal<'_> {
 /// The marked entries under `reset --hard`. Git leaves the file of such an entry to the user
 /// (#1013, #1553).
 pub(crate) struct Marks {
-    /// Skip-worktree entries that the target has as well: neither the entry nor the file is
-    /// touched, whatever stands in its place.
+    /// Entries that the target has as well, those with the skip-worktree bit and for the
+    /// autostash all: neither the entry nor the file is touched, whatever stands in its place.
     pub leave: HashMap<String, IndexEntry>,
     /// Entries that get their bit back: whether that is skip-worktree or assume-unchanged.
     bits: HashMap<String, bool>,
@@ -165,10 +173,13 @@ impl Marks {
             if !same && is_touched(repo, work, e) {
                 touched.push(e.path.as_str());
             }
-            match (same, e.is_skip_worktree()) {
+            let stays = e.is_skip_worktree() || matches!(refusal, Refusal::Autostash);
+            match (same, stays) {
                 (true, true) => drop(marks.leave.insert(e.path.clone(), e.clone())),
                 (true, false) => drop(marks.bits.insert(e.path.clone(), false)),
-                (false, true) if !sparse => drop(marks.bits.insert(e.path.clone(), true)),
+                (false, _) if e.is_skip_worktree() && !sparse => {
+                    marks.bits.insert(e.path.clone(), true);
+                }
                 _ => {}
             }
         }

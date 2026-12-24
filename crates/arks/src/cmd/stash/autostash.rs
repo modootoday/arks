@@ -29,10 +29,9 @@ pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResul
     };
     may()?;
     let work = work_tree(&repo)?;
-    let refusal = Refusal::All("could not reset --hard");
-    crate::cmd::working_tree::may_reset_hard(&repo, &work, &c.head, refusal)?;
+    crate::cmd::working_tree::may_reset_hard(&repo, &work, &c.head, Refusal::Autostash)?;
     store(&repo, c.commit, "autostash")?;
-    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head, refusal)?;
+    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head, Refusal::Autostash)?;
     println!("Created autostash: {}", abbrev_hex(&repo, &c.commit, 7));
     Ok(true)
 }
