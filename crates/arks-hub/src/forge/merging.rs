@@ -349,3 +349,7 @@ pub(super) fn try_auto_merge(st: &mut HubStore, owner: &str, repo: &str) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests_merging.rs"]
+mod tests;
