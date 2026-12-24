@@ -8,11 +8,11 @@
 //! `-z`, `--branch`, `-u`, `-v`).
 //! Primary: <https://git-scm.com/docs/git-commit>.
 
+use crate::cmd::commit_amend::{leaves_nothing, show_nothing};
+use crate::cmd::commit_author::GivenAuthor;
 use crate::cmd::commit_paths::{partial_commit_blocker, stage_named_paths, unmerged_files};
-use crate::cmd::commit_staged::{
-    after_pre_commit, is_at_head, keep_tree, move_head, staged, tree_of,
-};
-use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary};
+use crate::cmd::commit_staged::{after_pre_commit, keep_tree, move_head, staged, tree_of};
+use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_dated};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
@@ -67,34 +67,6 @@ fn read_commit(repo: &Repository, rev: &str) -> CliResult<(Oid, Commit)> {
         return Err(fatal(format!("could not lookup commit '{rev}'")));
     }
     Ok((oid, Commit::decode(&obj.payload)?))
-}
-
-/// `--author=<author>`: `Name <email>`, or a pattern matched against the
-/// authors of commits reachable from HEAD (first match wins).
-fn author_from_arg(repo: &Repository, spec: &str) -> CliResult<(String, String)> {
-    if let Some((n, rest)) = spec.split_once('<')
-        && let Some(e) = rest.strip_suffix('>')
-    {
-        return Ok((n.trim().to_string(), e.trim().to_string()));
-    }
-    if let Ok(head) = repo.head_oid() {
-        let mut queue = vec![head];
-        let mut seen = std::collections::HashSet::new();
-        while let Some(o) = queue.pop() {
-            if !seen.insert(o) {
-                continue;
-            }
-            let c = crate::cmd::log_format::read_commit(repo, &o)?;
-            let ident = format!("{} <{}>", c.author.name, c.author.email);
-            if ident.contains(spec) {
-                return Ok((c.author.name.clone(), c.author.email.clone()));
-            }
-            queue.extend(c.parents.iter().rev().copied());
-        }
-    }
-    Err(fatal(format!(
-        "--author '{spec}' is not 'Name <email>' and matches no existing author"
-    )))
 }
 
 /// The commit message seed and whether the editor runs on it.
@@ -594,7 +566,11 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
                 }
             }
         }
-        crate::cmd::core::cmd_status(&st)?;
+        if o.amend {
+            crate::cmd::core::amend_status(&st)?;
+        } else {
+            crate::cmd::core::cmd_status(&st)?;
+        }
         Ok(committable)
     })()?;
     if committable {
@@ -646,6 +622,8 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     if o.amend && head.is_none() {
         return Err(fatal("You have nothing to amend."));
     }
+    // A bad `--author` or `--date` counts before the hook.
+    let given = GivenAuthor::read(o.author.as_deref(), o.date.as_deref())?;
     let reword = o.fixup.as_deref().is_some_and(|f| f.starts_with("reword:"));
     let (mut entries, mut index) = if reword {
         // `--fixup=reword:` records only a message: the tree stays HEAD's.
@@ -672,12 +650,20 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         })
         .unwrap_or_default();
     let (mut tree, mut cache_tree) = tree_of(&mut repo, &entries)?;
-    let may_be_empty = o.amend || !merge_heads.is_empty() || o.allow_empty || reword;
+    let may_be_empty = !merge_heads.is_empty() || o.allow_empty || reword;
     let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
     let whole = o.pathspecs.is_empty();
     let after = after_pre_commit(&repo, o.no_verify, paths.then_some(&entries[..]), whole)?;
+    let prev = match head.filter(|_| o.amend) {
+        Some(h) => Some(crate::cmd::log_format::read_commit(&repo, &h)?),
+        None => None,
+    };
+    // A file or a commit that cannot be read counts before "nothing to commit".
+    let seed = message_seed(&repo, &o, prev.as_ref())?;
     // What was staged before the hook, against the commit that is there now.
-    if !may_be_empty && is_at_head(&repo, tree, entries.is_empty())? {
+    let nothing =
+        !may_be_empty && leaves_nothing(&repo, head.filter(|_| o.amend), tree, entries.is_empty())?;
+    if nothing {
         // git prints the status (what is not staged) and exits 1. For named paths that
         // is the state on top of HEAD; the index comes back with the error.
         if paths {
@@ -685,7 +671,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
             index.entries = entries;
             crate::util::write_index(&repo, &index)?;
         }
-        crate::cmd::core::cmd_status(&[])?;
+        show_nothing(o.amend)?;
         return Err(CliError::silent(1));
     }
     if let (Some(after), false) = (after, reword) {
@@ -696,10 +682,6 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         // Now: while the other hooks or the editor run, somebody may stage more.
         keep_tree(&repo, index, tree, &cache_tree);
     }
-    let prev = match head.filter(|_| o.amend) {
-        Some(h) => Some(crate::cmd::log_format::read_commit(&repo, &h)?),
-        None => None,
-    };
     let parents: Vec<Oid> = match &prev {
         Some(c) => c.parents.clone(),
         None => head
@@ -708,7 +690,6 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
             .collect(),
     };
     // Message.
-    let seed = message_seed(&repo, &o, prev.as_ref())?;
     let Some(seed) = seed else {
         return Err(CliError::Exit(
             1,
@@ -764,17 +745,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         (None, Some(c), false) => c.author.clone(),
         _ => commit_signature()?,
     };
-    if let Some(spec) = &o.author {
-        let (n, e) = author_from_arg(&repo, spec)?;
-        author.name = n;
-        author.email = e;
-    }
-    if let Some(d) = &o.date {
-        let (ts, tz) = crate::cmd::date_text::author_date(d)
-            .map_err(|text| fatal(format!("invalid date format: {text}")))?;
-        author.timestamp = ts;
-        author.timezone = tz;
-    }
+    given.apply(&mut author);
     let committer = committer_signature()?;
     let subject = message.lines().next().unwrap_or("").to_owned();
     let (do_sign, sign_key) = want_sign_commit(&sign_args(&p), &repo)?;
@@ -805,12 +776,16 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     move_head(&mut repo, head.as_ref(), &coid, &reflog_msg)?;
     *before = None;
     crate::cmd::rerere::auto_rerere(&repo, None)?;
+    let picking = repo.git_dir().join("CHERRY_PICK_HEAD").is_file();
     crate::cmd::pick::leave(&repo, false);
     for f in ["MERGE_HEAD", "SQUASH_MSG", "MERGE_MSG", "MERGE_MODE"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
     if !o.quiet {
-        print_commit_summary(&repo, &coid)?;
+        // Git shows the date of the author when it was given or comes from a commit.
+        let taken = o.reuse.is_some() || prev.is_some() || picking;
+        let show = o.date.is_some() || taken && !o.reset_author;
+        print_commit_summary_dated(&repo, &coid, Some(show))?;
     }
     crate::cmd::merge_autostash::bring_back(&repo)
 }

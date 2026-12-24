@@ -19,6 +19,8 @@ pub mod cat_file;
 pub(crate) mod clean;
 pub mod clone;
 pub mod commit;
+mod commit_amend;
+mod commit_author;
 pub mod commit_graph;
 mod commit_paths;
 mod commit_staged;
