@@ -390,7 +390,7 @@ pub fn cmd_format_patch(args: &[String]) -> CliResult<()> {
         } else {
             format!("{file_version}0000-cover-letter{}", o.suffix)
         };
-        rendered.push((name, body.into_bytes()));
+        rendered.push((name, body));
     }
     for (n, oid) in commits.iter().enumerate() {
         let num = o.start_number + n;
@@ -431,7 +431,7 @@ pub fn cmd_format_patch(args: &[String]) -> CliResult<()> {
             } else {
                 None
             },
-            if o.cover_letter { "" } else { &reroll.patch },
+            if o.cover_letter { &[] } else { &reroll.patch },
         )?;
         rendered.push((name, body));
     }
@@ -489,8 +489,8 @@ fn read_commit(repo: &Repository, oid: &Oid) -> CliResult<Commit> {
 /// single patch (after its `---` line).
 #[derive(Default)]
 struct RerollSections {
-    cover: String,
-    patch: String,
+    cover: Vec<u8>,
+    patch: Vec<u8>,
 }
 
 fn reroll_sections(
@@ -522,15 +522,17 @@ fn reroll_sections(
     if let Some(prev) = &o.interdiff {
         let title = embed::title("Interdiff", reroll);
         let diff = embed::interdiff(repo, prev, &tip, !o.no_binary)?;
-        out.cover.push_str(&format!("{title}\n{diff}"));
-        out.patch
-            .push_str(&format!("{title}\n{}\n", embed::indent(&diff)));
+        let title = format!("{title}\n").into_bytes();
+        out.cover.extend([&title[..], &diff].concat());
+        let inner = embed::indent(&diff);
+        out.patch.extend([&title[..], &inner, b"\n"].concat());
     }
     if let Some(prev) = &o.range_diff {
         let title = embed::title("Range-diff", reroll);
         let rd = embed::range_diff(repo, prev, origin.as_ref(), commits, o.creation_factor)?;
-        out.cover.push_str(&format!("{title}\n{rd}"));
-        out.patch.push_str(&format!("{title}\n{rd}\n"));
+        let title = format!("{title}\n").into_bytes();
+        out.cover.extend([&title[..], &rd].concat());
+        out.patch.extend([&title[..], &rd, b"\n"].concat());
     }
     Ok(out)
 }
@@ -692,7 +694,7 @@ fn render_patch(
     ids: &(Option<String>, Option<String>, Option<String>),
     file_name: &str,
     base: Option<&str>,
-    reroll: &str,
+    reroll: &[u8],
 ) -> CliResult<Vec<u8>> {
     if commit.parents.len() > 1 {
         return Err(CliError::NotImplemented(
@@ -749,7 +751,7 @@ fn render_patch(
         text.push(b'\n');
     } else if !is_bare {
         text.extend_from_slice(b"---\n");
-        text.extend_from_slice(reroll.as_bytes());
+        text.extend_from_slice(reroll);
         if !o.no_stat {
             text.extend(diff_text(repo, oid, commit, true, false, o.no_binary)?);
             text.push(b'\n');
@@ -811,8 +813,8 @@ fn render_cover(
     version: &str,
     ids: &(Option<String>, Option<String>, Option<String>),
     base: Option<&str>,
-    reroll: &str,
-) -> CliResult<String> {
+    reroll: &[u8],
+) -> CliResult<Vec<u8>> {
     let tip = *commits.last().unwrap_or(&commits[0]);
     let me = committer_signature()?;
     let total = commits.len() + o.start_number - 1;
@@ -920,14 +922,15 @@ fn render_cover(
     let after = mode_map(repo, &read_commit(repo, &tip)?.tree)?;
     out.push_str(&summary_lines(&before, &after));
     out.push('\n');
-    out.push_str(reroll);
+    let mut out = out.into_bytes();
+    out.extend_from_slice(reroll);
     if let Some(b) = base {
         // A blank line separates the base information from what precedes.
-        out.push('\n');
-        out.push_str(b);
+        out.push(b'\n');
+        out.extend_from_slice(b.as_bytes());
     }
     if let Some(sig) = &o.signature {
-        out.push_str(&format!("-- \n{}\n\n", sig.trim_end_matches('\n')));
+        out.extend(format!("-- \n{}\n\n", sig.trim_end_matches('\n')).bytes());
     }
     Ok(out)
 }

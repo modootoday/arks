@@ -187,3 +187,36 @@ fn check_shows_the_bytes_of_the_line() {
         );
     }
 }
+
+#[test]
+fn range_diff_sees_a_change_in_such_a_byte() {
+    let lines = |last: &[u8]| {
+        let text: String = (1..=40).map(|n| format!("{n}\n")).collect();
+        [text.as_bytes(), last].concat()
+    };
+    let (_outer, dir) = repository(&[b"0\n", &lines(b"caf\xe9\n")]);
+    arks(&dir, &["branch", "old"]);
+    fs::write(dir.join("f"), lines(b"caf\xe8\n")).unwrap();
+    arks(&dir, &["commit", "-qa", "--amend", "--no-edit"]);
+    let changed: [&[u8]; 2] = [b"-+caf\xe9\n", b"++caf\xe8\n"];
+    let interdiff: [&[u8]; 2] = [b"\n  -caf\xe9\n", b"\n  +caf\xe8\n"];
+    let mail = ["format-patch", "--stdout", "-1"];
+    let rows: [(&[&str], [&[u8]; 2]); 4] = [
+        (&["range-diff", "old~1..old", "main~1..main"], changed),
+        (
+            &["range-diff", "--no-dual-color", "old~1", "old", "main"],
+            changed,
+        ),
+        (&[&mail[..], &["--range-diff=old"]].concat(), changed),
+        (&[&mail[..], &["--interdiff=old"]].concat(), interdiff),
+    ];
+    for (args, parts) in rows {
+        let text = arks(&dir, args);
+        for part in parts {
+            assert!(has(&text, part), "{args:?}: {}", text.escape_ascii());
+        }
+        assert!(!has(&text, b"\xef\xbf\xbd"), "{args:?}");
+    }
+    let same = arks(&dir, &["range-diff", "main~1..main", "main~1..main"]);
+    assert!(same.is_empty() || has(&same, b" = "));
+}

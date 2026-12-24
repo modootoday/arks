@@ -34,7 +34,7 @@ fn resolve(repo: &Repository, rev: &str) -> CliResult<Oid> {
 }
 
 /// The patch from `previous` to `tip` (format-patch's diff options).
-pub fn interdiff(repo: &Repository, previous: &str, tip: &Oid, binary: bool) -> CliResult<String> {
+pub fn interdiff(repo: &Repository, previous: &str, tip: &Oid, binary: bool) -> CliResult<Vec<u8>> {
     let from = resolve(repo, previous)?;
     let tree =
         |o: &Oid| -> CliResult<Oid> { Ok(crate::cmd::log_format::read_commit(repo, o)?.tree) };
@@ -50,7 +50,7 @@ pub fn interdiff(repo: &Repository, previous: &str, tip: &Oid, binary: bool) -> 
     diffcore::transform(&content, &o, &mut pairs)?;
     let mut buf = Vec::new();
     emit(&mut buf, &content, &o, EmitCtx::default(), &pairs)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(buf)
 }
 
 /// The range-diff of `previous` against the series `commits` whose base is
@@ -61,7 +61,7 @@ pub fn range_diff(
     origin: Option<&Oid>,
     commits: &[Oid],
     creation_factor: i64,
-) -> CliResult<String> {
+) -> CliResult<Vec<u8>> {
     let old = if previous.contains("..") {
         match range_side(repo, previous)? {
             Some(side) => series(repo, &side, &[])?,
@@ -92,12 +92,14 @@ pub fn range_diff(
     };
     let mut buf = Vec::new();
     render(repo, &old, commits, &opts, &mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(buf)
 }
 
 /// Lines indented by two spaces (the interdiff inside a single patch).
-pub fn indent(text: &str) -> String {
-    text.lines().map(|l| format!("  {l}\n")).collect()
+pub fn indent(text: &[u8]) -> Vec<u8> {
+    text.split_inclusive(|b| *b == b'\n')
+        .flat_map(|line| [b"  ", line].concat())
+        .collect()
 }
 
 #[cfg(test)]
