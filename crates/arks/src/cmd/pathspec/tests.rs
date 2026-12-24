@@ -26,6 +26,7 @@ const ICASE: Settings = Settings {
 fn spec(cwd: &str, settings: Settings, args: &[&str]) -> Result<Pathspec, String> {
     let args: Vec<String> = args.iter().map(ToString::to_string).collect();
     let place = Place {
+        everything: Everything::Directory,
         cwd,
         top: "/top",
         below_top: &|p| match p.strip_prefix("/top")? {

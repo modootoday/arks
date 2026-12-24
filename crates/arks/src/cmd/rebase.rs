@@ -651,7 +651,7 @@ fn start(p: &Parsed) -> CliResult<()> {
         fs::write(&path, t)?;
         fs::write(dir.join("end"), format!("{}\n", kept.len()))?;
     }
-    if stashed || (dirty.is_some() && crate::cmd::stash::autostash_push()?) {
+    if stashed || (dirty.is_some() && state::set_edits_aside(&dir)?) {
         fs::write(dir.join("autostash"), "")?;
     }
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);

@@ -5,7 +5,7 @@ use super::apply::stash_apply;
 use super::entry::Says;
 use super::{PushOpts, create_stash, entry, stash_drop, store};
 use crate::cmd::shared::abbrev_hex;
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
@@ -23,7 +23,7 @@ pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResul
         message: Some("autostash".into()),
         ..PushOpts::default()
     };
-    let Some(c) = create_stash(&mut repo, &o)? else {
+    let Some(c) = create_stash(&mut repo, &o).map_err(refused)? else {
         return Ok(false);
     };
     may()?;
@@ -32,6 +32,16 @@ pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResul
     crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head)?;
     println!("Created autostash: {}", abbrev_hex(&repo, &c.commit, 7));
     Ok(true)
+}
+
+/// The command says that it stops there when the work tree cannot be recorded.
+fn refused(why: CliError) -> CliError {
+    match why {
+        CliError::Exit(128, text) if text.ends_with("Cannot save the current worktree state") => {
+            CliError::Exit(128, format!("{text}\nfatal: Cannot autostash"))
+        }
+        other => other,
+    }
 }
 
 /// Take the newest entry out of the stash. `keep` notes its commit, which holds the edits,
