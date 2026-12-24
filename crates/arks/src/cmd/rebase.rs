@@ -1467,22 +1467,22 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
         format!("{}\n", orig.to_hex()),
     );
     // Before the other branches: one that has moved keeps the rebase in progress, and the
-    // edits are back all the same.
+    // edits are back all the same. The note goes first: a second `--continue` must not take
+    // the next entry of the stash.
     let mut put_back = Ok(());
     if autostash.exists() {
+        fs::remove_file(&autostash)?;
         drop(repo);
         put_back = crate::cmd::stash::autostash_pop();
-        fs::remove_file(&autostash)?;
         repo = open_repo()?;
     }
     say();
     let updated = refs::move_others(&mut repo, dir)?;
     fs::remove_dir_all(dir)?;
-    put_back?;
     if !updated.is_empty() && !o.quiet {
         eprintln!("{updated}");
     }
-    Ok(())
+    put_back
 }
 
 /// `--continue`: commit what the stop left staged (if anything), then run the

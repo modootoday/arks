@@ -43,11 +43,10 @@ pub(super) fn finish_branch(
     onto: &str,
     apply: bool,
 ) -> CliResult<()> {
-    let now = repo.refs().resolve(name).ok();
-    // The apply backend of git does not look; a `--continue` after a refused
-    // `--update-refs` finds the branch moved already.
-    let old = if apply || now.as_ref() == Some(head) {
-        now
+    // The apply backend of git does not look. The others find the branch moved when an earlier
+    // `--continue` ended at a branch of `--update-refs`: only `--abort` and `--quit` are left.
+    let old = if apply {
+        repo.refs().resolve(name).ok()
     } else {
         Some(*orig)
     };
