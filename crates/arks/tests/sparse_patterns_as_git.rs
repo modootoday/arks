@@ -147,6 +147,23 @@ fn a_linked_work_tree() {
     compare(&rows.collect::<Vec<_>>());
 }
 
+/// The settings of the only work tree go to `config.worktree` too, and what belongs to the main
+/// work tree alone goes with them.
+#[test]
+fn a_single_work_tree() {
+    let show = "git config --show-origin --get-regexp 'sparse|worktree|bare' | sed 's#[^ ]*/w\\?r*/##' | sort";
+    let rows = [
+        format!("$P sparse-checkout set in; {show}"),
+        format!("$P sparse-checkout set --no-cone /in/; {show}"),
+        format!("$P sparse-checkout init; $P sparse-checkout disable; {show}"),
+        format!("git config core.sparseCheckout false; $P sparse-checkout set in; {show}"),
+        "git config core.worktree ../../r; $P sparse-checkout set in; git config -f .git/config core.worktree; git config -f .git/config.worktree core.worktree; $P -C .git status --short 2>&1".to_string(),
+        "git clone -q --bare . ../b; git -C ../b worktree add -q ../w; cd ../w; $P sparse-checkout set in; git -C ../b rev-parse --is-bare-repository; git config -f ../b/config core.bare; git config -f ../b/config.worktree core.bare; $P status --short".to_string(),
+    ];
+    let rows = rows.iter().map(|c| (String::new(), c.as_str()));
+    compare(&rows.collect::<Vec<_>>());
+}
+
 /// The file of a conflict outside stays until the user is done with it.
 #[test]
 fn a_conflict_outside() {
