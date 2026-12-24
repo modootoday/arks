@@ -124,6 +124,77 @@ fn with_copies_the_last_use_is_the_rename() {
     assert_eq!(pairs(&old, &new, "-M"), "R100 a/f b/a, A b/f, A b/z");
 }
 
+/// A deleted file has one turn before the files that still exist. After that the best one wins.
+#[test]
+fn with_copies_a_deleted_file_comes_first_once() {
+    let far = || like(170, "z");
+    let near = || ("near", like(190, "n"));
+    let less = like(166, "k");
+    let more = far()[..9 * 176].to_string() + &lines("k", 24);
+    for (kept, options, taken, free) in [
+        (&less, "-C", "C085 old far", "R085 old far"),
+        (&more, "-C", "C088 kept far", "R085 old far"),
+    ] {
+        let old = [("kept", kept.clone()), ("old", lines("a", 200))];
+        let changed = || ("kept", format!("{kept}more\n"));
+        let new = [near(), ("far", far()), changed()];
+        let expected = format!("{taken}, M kept, R095 old near");
+        assert_eq!(pairs(&old, &new, options), expected);
+        let new = [("far", far()), changed()];
+        assert_eq!(pairs(&old, &new, options), format!("{free}, M kept"));
+    }
+}
+
+#[test]
+fn of_files_with_the_same_content_the_first_with_most_reasons_is_taken() {
+    let text = || lines("a", 200);
+    let changed = || text() + "more\n";
+    // `z` still exists; `a` was deleted.
+    let old = [("a", text()), ("z", text())];
+    let new = [("n1", text()), ("n2", text()), ("z", changed())];
+    assert_eq!(pairs(&old, &new, "-C"), "C100 a n1, R100 a n2, M z");
+    // `a` still exists; `z` was deleted.
+    let new = [("a", changed()), ("n1", text()), ("n2", text())];
+    assert_eq!(pairs(&old, &new, "-C"), "M a, R100 z n1, C100 a n2");
+    // The same name is worth as much as being free.
+    let old = [("d/n", text()), ("z", text())];
+    let new = [("d/n", changed()), ("e/n", text())];
+    assert_eq!(pairs(&old, &new, "-C"), "M d/n, C100 d/n e/n, D z");
+}
+
+#[test]
+fn of_files_that_are_equally_alike_the_same_name_is_taken() {
+    let old = [("d/n", lines("a", 200))];
+    let new = [("c", like(120, "p")), ("e/n", like(120, "q"))];
+    assert_eq!(pairs(&old, &new, "-M"), "A c, R060 d/n e/n");
+}
+
+/// Four sources are remembered for each new file. A better one takes the place of the first of
+/// the least alike.
+#[test]
+fn a_new_file_has_four_sources_to_choose_from() {
+    let source = |kept, name: &'static str| (name, like(kept, name));
+    let new = ["n0", "n1", "n2", "n3", "n4"].map(|name| (name, like(120, "z")));
+    let old = ["b", "c", "d", "e", "f"].map(|name| source(120, name));
+    let first = "R060 b n0, R060 c n1, R060 d n2, R060 e n3";
+    let renames = format!("D f, {first}, A n4");
+    assert_eq!(pairs(&old, &new, "-M"), renames);
+    let old = [source(110, "b"), source(110, "c"), source(120, "d")];
+    let old = [&old[..], &[source(110, "e"), source(120, "f")]].concat();
+    let expected = "D b, R060 f n0, R060 d n1, R055 c n2, R055 e n3";
+    assert_eq!(pairs(&old, &new[..4], "-M"), expected);
+    // One that is not alike enough takes a place too.
+    for (kept, first, second) in [
+        ([60, 120, 60, 60, 120], "f", "c"),
+        ([60, 120, 80, 40, 120], "c", "f"),
+    ] {
+        let names = ["b", "c", "d", "e", "f"];
+        let old = [0, 1, 2, 3, 4].map(|n| source(kept[n], names[n]));
+        let expected = format!("D b, D d, D e, R060 {first} n0, R060 {second} n1");
+        assert_eq!(pairs(&old, &new[..2], "-M"), expected);
+    }
+}
+
 #[test]
 fn a_changed_line_end_is_not_another_line() {
     let old = [("a/f", lines("a", 200))];

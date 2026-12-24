@@ -7,10 +7,11 @@
 //! renames are found first. Without `-C` and `-B` a file that keeps its name
 //! in another directory comes next, when it is similar enough; the remaining
 //! created files are matched to the most similar source above the score
-//! threshold. Without `-C` a source is used once. With it the last use of a
-//! deleted source is the rename; the others (and modified or, with
-//! `--find-copies-harder`, unmodified sources) are copies. What the documents
-//! leave open is measured with git 2.43.0 and 2.56.1.
+//! threshold. Without `-C` a source is used once. With it every deleted source
+//! has one turn first; after that the best one is taken, also a modified or, with
+//! `--find-copies-harder`, an unmodified file. The last use of a deleted source is
+//! the rename, the others are copies. What the documents leave open is measured
+//! with git 2.43.0 and 2.56.1.
 //!
 //! Primary: <https://git-scm.com/docs/gitdiffcore>,
 //! <https://git-scm.com/docs/diff-options> (`-M`, `-C`, `-B`, `-l`).
@@ -20,11 +21,15 @@ use super::similarity::{Pieces, count_changes, out_of_reach};
 use super::{Content, Pair, Side};
 use crate::error::CliResult;
 use std::cell::{Cell, OnceCell};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// How many files on each side are compared with all of the other one (`-l`).
 const DEFAULT_LIMIT: usize = 1000;
+
+/// So many sources are remembered for a created file; the others are left out.
+const BEST_SOURCES: usize = 4;
 
 #[derive(Clone, Copy, Default)]
 struct LeftOut {
@@ -91,6 +96,14 @@ struct Src {
     side: Side,
     /// The pair of a deleted file.
     deleted: Option<usize>,
+    /// The file is deleted or modified.
+    changed: bool,
+}
+
+impl Src {
+    fn has_name_of(&self, path: &str) -> bool {
+        file_name(&self.side.path) == file_name(path)
+    }
 }
 
 /// The deleted files, and with `-C` the modified ones.
@@ -105,10 +118,69 @@ fn changed_sources(pairs: &[Pair], copies: bool) -> Vec<Src> {
             srcs.push(Src {
                 side: side.clone(),
                 deleted,
+                changed: true,
             });
         }
     }
     srcs
+}
+
+/// Gives each of the created files `dsts` a source with the same content and file type.
+fn match_same_content(
+    c: &Content<'_>,
+    o: &DiffOptions,
+    pairs: &[Pair],
+    dsts: &[usize],
+    srcs: &[Src],
+    used: &mut HashSet<usize>,
+) -> CliResult<HashMap<usize, (usize, u32)>> {
+    let mut matched = HashMap::new();
+    for &d in dsts {
+        let Some(new) = &pairs[d].new else {
+            continue;
+        };
+        let oid = c.oid(new)?;
+        if !o.rename_empty && c.bytes(new)?.is_empty() {
+            continue;
+        }
+        // One point for a source without a use and one for the same name; the first of the
+        // best wins.
+        let mut best: Option<(u8, usize)> = None;
+        for (si, s) in srcs.iter().enumerate() {
+            let free = !used.contains(&si);
+            if !free && o.detect != Detect::Copies
+                || s.side.mode & 0o170000 != new.mode & 0o170000
+                || c.oid(&s.side)? != oid
+            {
+                continue;
+            }
+            let points = u8::from(free) + u8::from(s.has_name_of(&new.path));
+            if best.is_none_or(|(most, _)| points > most) {
+                best = Some((points, si));
+            }
+        }
+        if let Some((_, si)) = best {
+            matched.insert(d, (si, MAX_SCORE));
+            used.insert(si);
+        }
+    }
+    Ok(matched)
+}
+
+/// The score, and whether the name is the same.
+type Alike = (u32, bool);
+
+/// Puts a source into `best`. When that is full, a better one takes the place of the first of
+/// the least alike ones.
+fn keep_best(best: &mut Vec<(Alike, usize)>, alike: Alike, source: usize) {
+    if best.len() < BEST_SOURCES {
+        best.push((alike, source));
+        return;
+    }
+    let least = (0..best.len()).min_by_key(|&at| best[at].0);
+    if let Some(at) = least.filter(|&at| best[at].0 < alike) {
+        best[at] = (alike, source);
+    }
 }
 
 /// Writes the source and the score that were found for a file (`matched`) into its pair, and
@@ -162,7 +234,6 @@ pub fn detect(
         return Ok(());
     }
     let mut srcs = changed_sources(pairs, copies);
-    let changed = srcs.len();
     if copies && o.find_copies_harder {
         // The list can have the changed files too, and each file counts once.
         let known: HashSet<String> = srcs.iter().map(|s| s.side.path.clone()).collect();
@@ -170,49 +241,32 @@ pub fn detect(
         srcs.extend(others.map(|s| Src {
             side: s.clone(),
             deleted: None,
+            changed: false,
         }));
+        srcs.sort_by(|a, b| a.side.path.cmp(&b.side.path));
     }
     if srcs.is_empty() {
         return Ok(());
     }
-    // (dst index, src index, score)
-    let mut matched: HashMap<usize, (usize, u32)> = HashMap::new();
-    let mut used: HashSet<usize> = HashSet::new();
-    // Exact matches first (same object id and file type).
-    for &d in &dsts {
-        let ds = pairs[d].new.clone().unwrap_or_else(|| unreachable!());
-        let doid = c.oid(&ds)?;
-        if !o.rename_empty && c.bytes(&ds)?.is_empty() {
-            continue;
-        }
-        let mut best: Option<usize> = None;
-        for (si, s) in srcs.iter().enumerate() {
-            if s.side.mode & 0o170000 != ds.mode & 0o170000 {
-                continue;
-            }
-            if c.oid(&s.side)? == doid {
-                // Prefer a source that is not used yet, then a deleted one, then one with
-                // the same name.
-                let rank = |si: usize| {
-                    let same_name = file_name(&srcs[si].side.path) == file_name(&ds.path);
-                    (!used.contains(&si), srcs[si].deleted.is_some(), same_name)
-                };
-                let better = best.is_none_or(|b| rank(si) > rank(b));
-                if better {
-                    best = Some(si);
-                }
-            }
-        }
-        if let Some(si) = best.filter(|si| copies || !used.contains(si)) {
-            matched.insert(d, (si, MAX_SCORE));
-            used.insert(si);
-        }
-    }
+    // A file that still exists counts as used from the start.
+    let mut used: HashSet<usize> = (0..srcs.len())
+        .filter(|&si| srcs[si].deleted.is_none())
+        .collect();
+    // Destination to source and score; the same content comes first.
+    let mut matched = match_same_content(c, o, pairs, &dsts, &srcs, &mut used)?;
     // Each content is read, and its pieces are made, once and only when a pair needs them.
     let old: Vec<OnceCell<Rc<Vec<u8>>>> = srcs.iter().map(|_| OnceCell::new()).collect();
     let new: Vec<OnceCell<Rc<Vec<u8>>>> = dsts.iter().map(|_| OnceCell::new()).collect();
     let old_pieces: Vec<OnceCell<Pieces<'_>>> = old.iter().map(|_| OnceCell::new()).collect();
     let new_pieces: Vec<OnceCell<Pieces<'_>>> = new.iter().map(|_| OnceCell::new()).collect();
+    // The score that a source needs.
+    let needed_by = |si: usize| {
+        if srcs[si].deleted.is_some() {
+            o.rename_score
+        } else {
+            o.copy_score
+        }
+    };
     let score_of = |si: usize, d: usize| -> CliResult<u32> {
         let (s, Some(ds)) = (&srcs[si], &pairs[d].new) else {
             return Ok(0);
@@ -230,18 +284,13 @@ pub fn detect(
         if !o.rename_empty && (sb.is_empty() || db.is_empty()) {
             return Ok(0);
         }
-        let need = if s.deleted.is_some() {
-            o.rename_score
-        } else {
-            o.copy_score
-        };
+        let need = needed_by(si);
         if sb != db && out_of_reach(sb, db, need) {
             return Ok(0);
         }
-        let score = old_pieces[si]
+        Ok(old_pieces[si]
             .get_or_init(|| Pieces::of(sb))
-            .similarity_to(new_pieces[at].get_or_init(|| Pieces::of(db)), need);
-        Ok(if score >= need { score } else { 0 })
+            .similarity_to(new_pieces[at].get_or_init(|| Pieces::of(db)), need))
     };
     let left = |matched: &HashMap<usize, (usize, u32)>, used: &HashSet<usize>| {
         let dsts: Vec<usize> = dsts
@@ -288,7 +337,7 @@ pub fn detect(
     let mut compare = !rem.is_empty();
     if compare && !fits(&from) {
         let needed = rem.len().max(from.len());
-        from.retain(|&si| si < changed);
+        from.retain(|&si| srcs[si].changed);
         compare = copies && o.find_copies_harder && fits(&from);
         if !o.quiet {
             let before = LEFT_OUT.get();
@@ -299,20 +348,22 @@ pub fn detect(
         }
     }
     if compare {
-        let mut cands: Vec<(u32, usize, usize)> = Vec::new();
+        let mut cands: Vec<(Alike, usize, usize)> = Vec::new();
         for &d in &rem {
+            let mut best: Vec<(Alike, usize)> = Vec::with_capacity(BEST_SOURCES);
             for &si in &from {
-                let score = score_of(si, d)?;
-                if score > 0 {
-                    cands.push((score, d, si));
-                }
+                // One that is not alike enough takes a place too.
+                let alike = (score_of(si, d)?, srcs[si].has_name_of(pairs[d].path()));
+                keep_best(&mut best, alike, si);
             }
+            best.retain(|&((score, _), si)| score > 0 && score >= needed_by(si));
+            cands.extend(best.into_iter().map(|(alike, si)| (alike, d, si)));
         }
-        // Best score first; ties keep the earlier destination / source.
-        cands.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        // Every source once, then again for copies.
+        // The most alike first, then the earlier destination; the order in `best` stays.
+        cands.sort_by_key(|&(alike, d, _)| (Reverse(alike), d));
+        // One turn for each deleted source, then all sources for copies.
         for again in [false, true] {
-            for &(score, d, si) in &cands {
+            for &((score, _), d, si) in &cands {
                 if !matched.contains_key(&d) && (again && copies || !used.contains(&si)) {
                     matched.insert(d, (si, score));
                     used.insert(si);
