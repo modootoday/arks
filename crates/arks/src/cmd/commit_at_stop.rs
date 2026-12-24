@@ -22,8 +22,14 @@ pub(crate) fn picked(repo: &Repository) -> CliResult<Option<Commit>> {
 
 /// HEAD is not the commit that has stopped, so there is nothing to amend.
 pub(crate) fn refuse_amend(repo: &Repository) -> CliResult<()> {
-    for (file, what) in [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick")] {
-        if repo.git_dir().join(file).is_file() {
+    let dir = repo.git_dir();
+    // A rebase that stops at a commit without changes names it in both files.
+    let at = |file: &str| fs::read_to_string(dir.join(file)).ok();
+    let of_rebase = dir.join("rebase-merge").is_dir()
+        && at("CHERRY_PICK_HEAD").is_some_and(|c| at("REBASE_HEAD") == Some(c));
+    let pick = if of_rebase { "rebase" } else { "cherry-pick" };
+    for (file, what) in [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", pick)] {
+        if dir.join(file).is_file() {
             return Err(CliError::fatal(format!(
                 "You are in the middle of a {what} -- cannot amend."
             )));
