@@ -191,6 +191,10 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
             args.remove(0);
             continue;
         }
+        if crate::cmd::pathspec_args::take_global_option(&first) {
+            args.remove(0);
+            continue;
+        }
         if matches!(
             first.as_str(),
             "--no-pager"
@@ -198,10 +202,6 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
                 | "-p"
                 | "--paginate"
                 | "--no-optional-locks"
-                | "--literal-pathspecs"
-                | "--glob-pathspecs"
-                | "--noglob-pathspecs"
-                | "--icase-pathspecs"
                 | "--no-replace-objects"
         ) {
             args.remove(0);

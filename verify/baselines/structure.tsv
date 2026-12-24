@@ -133,7 +133,7 @@ file	crates/arks/src/cmd/server/mod.rs	1150
 file	crates/arks/src/cmd/shared.rs	1300
 file	crates/arks/src/cmd/stash.rs	1150
 file	crates/arks/src/cmd/submodule.rs	2200
-file	crates/arks/src/cmd/working_tree.rs	1200
+file	crates/arks/src/cmd/working_tree.rs	1150
 file	crates/arks/src/cmd/worktree.rs	1100
 function	crates/arks-agent/src/skills.rs::cmd_install_or_doctor	200
 function	crates/arks-hub/src/forge/discussion.rs::route	200
@@ -262,7 +262,6 @@ function	crates/arks/src/cmd/tag.rs::cmd_tag	250
 function	crates/arks/src/cmd/working_tree.rs::cmd_clean	200
 function	crates/arks/src/cmd/working_tree.rs::cmd_mv	200
 function	crates/arks/src/cmd/working_tree.rs::cmd_reset	200
-function	crates/arks/src/cmd/working_tree.rs::cmd_rm	200
 function	crates/arks/src/cmd/worktree.rs::wt_add	300
 function	crates/arks/src/factory/git_dispatch.rs::dispatch_git_leaf	250
 function	crates/arks/src/factory/global_opts.rs::parse_global_options	200
