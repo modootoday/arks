@@ -8,7 +8,7 @@
 #[cfg(all(test, unix))]
 mod beside_another_program;
 
-use crate::cmd::plumbing_ext::{flush_setting, moment, old_packs};
+use crate::cmd::plumbing_ext::{flush_setting, moment, old_packs, refuse_damaged_index};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
 use arks_lease::{DurableLeaseStore, LeaseError, maint_scope};
@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::time::{Duration, SystemTime};
 
+const UNUSABLE_INDEX: &str = "cannot open pack index";
 const HOLDER: &str = "arks-maint";
 const TTL_SECS: u64 = 120;
 
@@ -103,6 +104,7 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
             ));
         }
     }
+    refuse_damaged_index(&repo, UNUSABLE_INDEX)?;
     // `gc` starts with `reflog expire --all` (git-gc(1)).
     crate::cmd::reflog_expire::expire_for_gc(&repo)?;
     drop(repo);
@@ -197,6 +199,15 @@ pub fn cmd_repack(args: &[String]) -> CliResult<()> {
     let on = |n: &str| items.on(n);
     let keep_packs = items.values("keep-pack");
     let cruft = on("cruft");
+    // These look at the objects that nothing uses as well.
+    let looks_at_all = on("-A")
+        || cruft
+        || on("keep-unreachable")
+        || items.value("unpack-unreachable").is_some()
+        || items.value("geometric").is_some();
+    if on("-d") && looks_at_all {
+        refuse_damaged_index(&open_repo()?, UNUSABLE_INDEX)?;
+    }
     let parse_usize = |k: &str| items.value(k).and_then(|v| v.parse::<usize>().ok());
     let name_hash_version = match items.value("name-hash-version") {
         Some(v) => Some(crate::cmd::pack_objects::parse_name_hash_version(&v)?),
@@ -458,14 +469,19 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
 /// Pack everything in use into one pack. What nothing uses becomes loose, as
 /// with `gc`, and stays until `gc` or `prune` find it old enough.
 fn repack_for_task(task: &str) -> CliResult<()> {
-    let done = run_repack(&RepackOpts {
-        all: true,
-        loosen_unreachable: true,
-        delete: true,
-        quiet: true,
-        ..RepackOpts::default()
-    });
-    done.map_err(|e| match e {
+    let run = || {
+        if task == "gc" {
+            refuse_damaged_index(&open_repo()?, UNUSABLE_INDEX)?;
+        }
+        run_repack(&RepackOpts {
+            all: true,
+            loosen_unreachable: true,
+            delete: true,
+            quiet: true,
+            ..RepackOpts::default()
+        })
+    };
+    run().map_err(|e| match e {
         CliError::Exit(128, text) => {
             CliError::Exit(1, format!("{text}\nerror: task '{task}' failed"))
         }

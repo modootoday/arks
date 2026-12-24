@@ -397,6 +397,23 @@ impl<'a> Table<'a> {
     }
 }
 
+/// Stop with `why` when a pack has an `.idx` that cannot be used: what it holds is not
+/// known then, and neither is what hangs below that. Asked before anything is removed.
+pub(crate) fn refuse_damaged_index(repo: &Repository, why: &str) -> CliResult<()> {
+    let hash_len = repo.object_format().digest_len();
+    for idx in idx_files(repo)? {
+        let bytes = match fs::read(&idx) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            read => read.map_err(|e| refusal(&idx, e))?,
+        };
+        if Table::new(&bytes, hash_len).is_none() && idx.with_extension("pack").exists() {
+            eprintln!("error: index file {} is corrupt", idx.display());
+            return Err(CliError::fatal(why));
+        }
+    }
+    Ok(())
+}
+
 /// What of a pack is flushed to the disk before the pack gets its name: `core.fsync`.
 pub(crate) fn flush_setting(common_dir: Option<&Path>) -> Flush {
     let config = arks_config::ConfigSet::load(common_dir);
