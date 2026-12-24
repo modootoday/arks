@@ -164,12 +164,13 @@ pub fn detect(
     let mut srcs = changed_sources(pairs, copies);
     let changed = srcs.len();
     if copies && o.find_copies_harder {
-        for s in unchanged {
-            srcs.push(Src {
-                side: s.clone(),
-                deleted: None,
-            });
-        }
+        // The list can have the changed files too, and each file counts once.
+        let known: HashSet<String> = srcs.iter().map(|s| s.side.path.clone()).collect();
+        let others = unchanged.iter().filter(|s| !known.contains(&s.path));
+        srcs.extend(others.map(|s| Src {
+            side: s.clone(),
+            deleted: None,
+        }));
     }
     if srcs.is_empty() {
         return Ok(());
