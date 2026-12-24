@@ -5,14 +5,14 @@
 //! `sparse.expectFilesOutsideOfPatterns`). What `reset --hard` refuses is measured with git
 //! 2.43.0 and 2.56.1.
 
-use crate::cmd::attr::EolConfig;
-use crate::cmd::shared::{file_times, index_file_mtime};
+use crate::cmd::diffcore::sources::is_as_recorded;
 use crate::cmd::switch_tree::TreeFile;
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
 use arks_index::{CE_VALID, IndexEntry};
 use arks_repo::Repository;
 use std::collections::HashMap;
+use std::fs::Metadata;
 use std::path::Path;
 
 /// Whether the file of `e` is not looked at.
@@ -31,35 +31,71 @@ pub(crate) fn look_at_present_files(repo: &Repository, work: &Path, entries: &mu
         return;
     }
     for e in entries.iter_mut().filter(|e| e.is_skip_worktree()) {
-        let there = work.join(&e.path).symlink_metadata();
-        if there.is_ok_and(|m| !m.is_dir()) {
+        if own_file(work, &e.path).is_some_and(|file| file.in_place && !file.meta.is_dir()) {
             crate::cmd::sparse_checkout::set_skip_worktree(e, false);
         }
     }
 }
 
-/// Whether `reset` finds the file of a marked entry changed. Size and time decide, so a file
-/// that was only touched counts as changed; one that is gone does not. The content is read when
-/// the time cannot tell ([racy-git](https://git-scm.com/docs/racy-git)).
-pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
-    let file = work.join(&e.path);
-    let Ok(meta) = file.symlink_metadata() else {
+/// The file of an entry.
+struct OwnFile {
+    meta: Metadata,
+    /// Every directory above it is a directory of this work tree.
+    in_place: bool,
+}
+
+fn own_file(work: &Path, path: &str) -> Option<OwnFile> {
+    let meta = work.join(path).symlink_metadata().ok()?;
+    let mut above = path.match_indices('/').map(|(end, _)| &path[..end]);
+    let in_place = above.all(|dir| work.join(dir).symlink_metadata().is_ok_and(|m| m.is_dir()));
+    Some(OwnFile { meta, in_place })
+}
+
+/// Whether `reset` finds the file of a marked entry changed. What the index records of the
+/// file decides, so one that was only touched counts as changed; one that is gone does not.
+/// The content is read when the time cannot tell
+/// ([racy-git](https://git-scm.com/docs/racy-git)).
+fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
+    let Some(file) = own_file(work, &e.path) else {
         return false;
     };
-    let (_, _, sec, nsec) = file_times(&meta);
-    let size = meta.len().min(u64::from(u32::MAX)) as u32;
-    if meta.is_dir() || (e.size, e.mtime_sec, e.mtime_nsec) != (size, sec, nsec) {
-        return true;
+    let mut plain = e.clone();
+    plain.flags &= !CE_VALID;
+    crate::cmd::sparse_checkout::set_skip_worktree(&mut plain, false);
+    let same = file.in_place && is_as_recorded(repo, work, &plain, &file.meta).unwrap_or(false);
+    !same
+}
+
+/// How a command words its refusal.
+#[derive(Clone, Copy)]
+pub(crate) enum Refusal<'a> {
+    /// It names the first file.
+    First,
+    /// The same, and `reset` adds the revision.
+    Reset(&'a str),
+    /// It lists the files and ends with this line.
+    All(&'a str),
+}
+
+impl Refusal<'_> {
+    fn of(self, touched: &[&str]) -> CliResult<()> {
+        let Some(first) = touched.first() else {
+            return Ok(());
+        };
+        let first = format!("error: Entry '{first}' not uptodate. Cannot merge.");
+        let text = match self {
+            Self::First => first,
+            Self::Reset(rev) => {
+                format!("{first}\nfatal: Could not reset index file to revision '{rev}'.")
+            }
+            Self::All(last) => format!(
+                "error: Your local changes to the following files would be overwritten by reset:\n\t{}\n\
+                 Please commit your changes or stash them before you reset.\nAborting\nfatal: {last}",
+                touched.join("\n\t")
+            ),
+        };
+        Err(CliError::Exit(128, text))
     }
-    if index_file_mtime(repo).is_some_and(|index| (sec, nsec) < index) {
-        return false;
-    }
-    let Ok(bytes) = std::fs::read(&file) else {
-        return true;
-    };
-    let eol = EolConfig::load(repo.common_dir());
-    let found = eol.worktree_blob_oid(repo, work, &e.path, Some(&e.oid), &bytes);
-    !meta.is_symlink() && found.ok() != Some(e.oid)
 }
 
 /// The marked entries under `reset --hard`. Git leaves the file of such an entry to the user
@@ -79,26 +115,20 @@ impl Marks {
         work: &Path,
         prior: &[IndexEntry],
         target: &HashMap<String, TreeFile>,
-        rev: &str,
+        refusal: Refusal,
     ) -> CliResult<Self> {
         let mut marks = Self {
             leave: HashMap::new(),
             bits: HashMap::new(),
         };
+        let mut touched = Vec::new();
         // A sparse checkout puts the bits of the changed entries back itself.
         let sparse = crate::cmd::sparse_checkout::is_sparse(repo);
         for e in prior.iter().filter(|e| e.stage() == 0 && is_marked(e)) {
             let to = target.get(&e.path);
             let same = to.is_some_and(|f| f.oid == e.oid && f.mode == e.mode);
             if !same && is_touched(repo, work, e) {
-                return Err(CliError::Exit(
-                    128,
-                    format!(
-                        "error: Entry '{}' not uptodate. Cannot merge.
-fatal: Could not reset index file to revision '{rev}'.",
-                        e.path
-                    ),
-                ));
+                touched.push(e.path.as_str());
             }
             match (same, e.is_skip_worktree()) {
                 (true, true) => drop(marks.leave.insert(e.path.clone(), e.clone())),
@@ -107,6 +137,7 @@ fatal: Could not reset index file to revision '{rev}'.",
                 _ => {}
             }
         }
+        refusal.of(&touched)?;
         Ok(marks)
     }
 

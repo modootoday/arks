@@ -81,6 +81,19 @@ fn left(program: &str, mark: &str, state: &str, args: &[&str]) -> String {
             let time = SystemTime::now() - Duration::from_secs(100_000);
             file.set_times(FileTimes::new().set_modified(time)).unwrap();
         }
+        // As long as before and with the same time; the wait is for a git that compares seconds.
+        "same-size" => {
+            let time = fs::metadata(root.join("x")).unwrap().modified().unwrap();
+            std::thread::sleep(Duration::from_millis(1100));
+            write(root, "x", "manual");
+            let file = File::options().write(true).open(root.join("x")).unwrap();
+            file.set_times(FileTimes::new().set_modified(time)).unwrap();
+        }
+        #[cfg(unix)]
+        "executable" => {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.join("x"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
         _ => {}
     }
     write(root, "y", "edited by hand");
@@ -160,6 +173,95 @@ fn a_marked_file_is_not_written_at_all() {
                 assert_eq!(read(root, "y"), "one", "{what}");
             }
         }
+    }
+}
+
+/// The size and the time of the file are as recorded, and it is another file all the same.
+#[cfg(unix)]
+#[test]
+fn a_change_that_size_and_time_do_not_show_is_a_change() {
+    for args in [&["reset", "-q", "--hard"][..], &["stash", "push", "-q"]] {
+        for (mark, bit) in [("--skip-worktree", 'S'), ("--assume-unchanged", 'h')] {
+            for (file, content) in [("same-size", "manual"), ("executable", "staged")] {
+                let expected = format!("128 x={content} y=edited by hand {bit} staged");
+                check(mark, &format!("staged {file}"), args, &expected);
+            }
+        }
+    }
+}
+
+/// `x` is staged, marked and edited, `other` has another `x`. What the command leaves: the
+/// status, `x` in the work tree, the mark, the branch, and the number of entries in the stash.
+fn left_by(program: &str, args: &[&str]) -> String {
+    let tmp = TempDir::new().unwrap();
+    let root = &tmp.path().join("r");
+    repository(root);
+    ok(root, &["checkout", "-q", "-b", "other"]);
+    write(root, "y", "other");
+    ok(root, &["commit", "-q", "-a", "-m", "other"]);
+    ok(root, &["checkout", "-q", "main"]);
+    write(root, "x", "staged");
+    ok(root, &["add", "x"]);
+    ok(root, &["update-index", "--skip-worktree", "x"]);
+    write(root, "x", "edited by hand");
+    let out = run(program, root, args);
+    format!(
+        "{} x={} {} {} {}",
+        out.status.code().unwrap(),
+        read(root, "x"),
+        &ok(root, &["ls-files", "-v", "x"])[..1],
+        ok(root, &["symbolic-ref", "--short", "HEAD"]),
+        ok(root, &["stash", "list"]).lines().count(),
+    )
+}
+
+#[test]
+fn the_other_commands_are_refused_before_they_change_anything() {
+    for args in [
+        &["checkout", "-q", "-f", "main"][..],
+        &["checkout", "-q", "-f", "other"],
+        &["switch", "-q", "--discard-changes", "other"],
+        &["merge", "-q", "--autostash", "other"],
+        &["rebase", "-q", "--autostash", "other"],
+    ] {
+        let expected = "128 x=edited by hand S main 0";
+        assert_eq!(left_by(ARKS, args), expected, "{args:?}");
+        if has_git() {
+            assert_eq!(left_by("git", args), expected, "{args:?}: git");
+        }
+    }
+}
+
+/// A refused `rebase --abort` leaves the rebase stopped, so it can be called again.
+#[test]
+fn a_refused_abort_can_be_called_again() {
+    for program in [ARKS, "git"] {
+        if program != ARKS && !has_git() {
+            continue;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = &tmp.path().join("r");
+        repository(root);
+        ok(root, &["checkout", "-q", "-b", "other"]);
+        write(root, "y", "other");
+        ok(root, &["commit", "-q", "-a", "-m", "other"]);
+        ok(root, &["checkout", "-q", "main"]);
+        write(root, "y", "main");
+        ok(root, &["commit", "-q", "-a", "-m", "main"]);
+        assert!(!run(program, root, &["rebase", "other"]).status.success());
+        write(root, "x", "staged");
+        ok(root, &["add", "x"]);
+        ok(root, &["update-index", "--skip-worktree", "x"]);
+        write(root, "x", "edited by hand");
+        let refused = run(program, root, &["rebase", "--abort"]);
+        assert_eq!(refused.status.code(), Some(128), "{program}");
+        assert_eq!(read(root, "x"), "edited by hand", "{program}");
+        ok(root, &["update-index", "--no-skip-worktree", "x"]);
+        let again = run(program, root, &["rebase", "--abort"]);
+        assert!(again.status.success(), "{program}");
+        assert_eq!(ok(root, &["symbolic-ref", "--short", "HEAD"]), "main");
+        assert_eq!(read(root, "x"), "one", "{program}");
+        assert_eq!(read(root, "y"), "main", "{program}");
     }
 }
 
