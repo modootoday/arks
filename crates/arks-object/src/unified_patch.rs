@@ -41,6 +41,8 @@ pub struct FilePatch {
     pub old_path: Option<String>,
     pub new_path: Option<String>,
     pub new_mode: Option<u32>,
+    /// Octal mode that the patch names for the file before it.
+    pub old_mode: Option<u32>,
     pub hunks: Vec<Hunk>,
     pub binary: bool,
     /// Abbreviated pre-/post-image blob ids from the `index <a>..<b>` line.
@@ -78,6 +80,7 @@ impl FilePatch {
             old_path: self.new_path.clone(),
             new_path: self.old_path.clone(),
             new_mode: self.new_mode,
+            old_mode: self.new_mode,
             binary: self.binary,
             index_oids: self
                 .index_oids
@@ -166,6 +169,7 @@ pub fn parse_unified_diff(text: &[u8]) -> Result<Vec<FilePatch>, ObjectError> {
             old_path: None,
             new_path: None,
             new_mode: None,
+            old_mode: None,
             hunks: Vec::new(),
             binary: false,
             index_oids: None,
@@ -189,8 +193,11 @@ pub fn parse_unified_diff(text: &[u8]) -> Result<Vec<FilePatch>, ObjectError> {
                 if let Some(m) = ls.strip_prefix("new file mode ") {
                     creating = true;
                     fp.new_mode = u32::from_str_radix(m.trim(), 8).ok();
-                } else if ls.starts_with("deleted file mode ") {
+                } else if let Some(m) = ls.strip_prefix("deleted file mode ") {
                     deleting = true;
+                    fp.old_mode = u32::from_str_radix(m.trim(), 8).ok();
+                } else if let Some(m) = ls.strip_prefix("old mode ") {
+                    fp.old_mode = u32::from_str_radix(m.trim(), 8).ok();
                 } else if let Some(m) = ls.strip_prefix("new mode ") {
                     fp.new_mode = u32::from_str_radix(m.trim(), 8).ok();
                 } else if let Some(p) = ls
@@ -216,12 +223,15 @@ pub fn parse_unified_diff(text: &[u8]) -> Result<Vec<FilePatch>, ObjectError> {
                         Some(x) => fp.new_path = Some(x),
                     }
                 } else if let Some(rest) = ls.strip_prefix("index ") {
-                    let ids = rest.split_whitespace().next().unwrap_or("");
+                    let mut words = rest.split_whitespace();
+                    let ids = words.next().unwrap_or("");
+                    if let Some(m) = words.next() {
+                        fp.old_mode = u32::from_str_radix(m, 8).ok();
+                    }
                     if let Some((a, b)) = ids.split_once("..") {
                         fp.index_oids = Some((a.to_string(), b.to_string()));
                     }
-                } else if !ls.starts_with("old mode ")
-                    && !ls.starts_with("similarity index ")
+                } else if !ls.starts_with("similarity index ")
                     && !ls.starts_with("dissimilarity index ")
                 {
                     break;

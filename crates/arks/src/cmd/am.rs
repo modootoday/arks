@@ -10,21 +10,19 @@
 
 use crate::cmd::apply_counts::{Reading, checked};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
-use crate::cmd::patch::{parse_rfc2822_date, three_way_tip};
+use crate::cmd::patch::parse_rfc2822_date;
 use crate::cmd::patch_hooks;
 use crate::cmd::replay::{PathDelta, put_blob};
 use crate::cmd::shared::{commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, work_tree, write_index};
-use arks_object::{
-    FilePatch, MailMessage, ObjectKind, RawObject, apply_hunks, parse_mailbox, parse_unified_diff,
-};
+use crate::util::{open_repo, read_index, work_tree};
+use arks_object::{FilePatch, MailMessage, apply_hunks, parse_mailbox, parse_unified_diff};
 use arks_repo::Repository;
-use arks_store::ObjectStore;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 mod moved;
+mod three_way;
 
 #[derive(Clone, Default)]
 struct Opts {
@@ -115,9 +113,6 @@ fn options(p: &Parsed) -> CliResult<Opts> {
     Ok(o)
 }
 
-/// A `--3way` conflict: path, base, ours, theirs.
-type Conflict = (String, Vec<u8>, Vec<u8>, Vec<u8>);
-
 fn state_dir(repo: &Repository) -> PathBuf {
     repo.git_dir().join("rebase-apply")
 }
@@ -159,7 +154,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
                 let head_map = crate::cmd::shared::head_blob_map(&repo)?;
                 drop(repo);
                 if let Some(m) = msgs.first() {
-                    commit_message(m, &o, &head_map, &[])?;
+                    commit_message(m, &o, &head_map, &[], None)?;
                 }
                 bump(&dir)?;
                 resume(&dir, false)
@@ -420,7 +415,11 @@ fn resume(dir: &Path, commit_stopped: bool) -> CliResult<()> {
             .iter()
             .map(|e| (e.path.clone(), e.oid))
             .collect();
-        if staged == head_map {
+        let is_same = |head| {
+            let staged = crate::cmd::merge_strategies::staged_changes(&repo, &head);
+            staged.map(|paths| paths.is_empty())
+        };
+        if staged == head_map && repo.head_oid().map_or(Ok(true), is_same)? {
             return Err(CliError::Exit(
                 128,
                 format!(
@@ -451,7 +450,7 @@ fn resume(dir: &Path, commit_stopped: bool) -> CliResult<()> {
         if !o.quiet {
             println!("Applying: {}", message_subject(msg, &o));
         }
-        commit_message(msg, &o, &head_map, &deltas)?;
+        commit_message(msg, &o, &head_map, &deltas, None)?;
         bump(dir)?;
     }
     let last = read_num(dir, "last")?;
@@ -568,6 +567,44 @@ fn read_patch(msg: &MailMessage, o: &Opts) -> Result<Vec<FilePatch>, String> {
     parse_unified_diff(&text).map_err(|e| format!("error: {e}"))
 }
 
+/// Whether every file of the patch can be changed as it is in `HEAD`, and nothing is in the place
+/// of a new one.
+fn applies(
+    repo: &Repository,
+    files: &[FilePatch],
+    head_map: &std::collections::HashMap<String, arks_oid::Oid>,
+) -> CliResult<bool> {
+    let frees = |path: &String| {
+        let mut others = files.iter().filter(|fp| fp.old_path.as_ref() == Some(path));
+        others.any(|fp| fp.new_path.as_ref() != Some(path))
+    };
+    let work = work_tree(repo)?;
+    for fp in files {
+        let is_taken = |new: &&String| {
+            if head_map.contains_key(*new) {
+                return fp.old_path.as_ref() != Some(new) && !frees(new);
+            }
+            work.join(new).symlink_metadata().is_ok()
+        };
+        let base = fp.old_path.as_ref().and_then(|p| head_map.get(p));
+        if fp.binary
+            || fp.old_path.is_some() && base.is_none()
+            || fp.new_path.as_ref().is_some_and(|new| is_taken(&new))
+        {
+            return Ok(false);
+        }
+        let bytes = match base {
+            Some(oid) => repo.get_object(oid)?.payload,
+            None => Vec::new(),
+        };
+        match apply_hunks(&bytes, fp) {
+            Ok(new) if fp.new_path.is_some() || new.is_empty() => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// Apply and commit one mailbox message on top of HEAD.
 fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
     let mut repo = open_repo()?;
@@ -650,7 +687,9 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
         .collect();
     mismatched.sort();
     mismatched.dedup();
-    if !mismatched.is_empty() {
+    // With `-3` the merge finds out which of them it would write over.
+    let edited = !mismatched.is_empty();
+    if edited && !o.three_way {
         for p in &mismatched {
             eprintln!("error: {p}: does not match index");
         }
@@ -660,8 +699,23 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
         ));
     }
+    if o.three_way && (edited || !applies(&repo, &files, &head_map)?) {
+        let stopped = |errors: String| {
+            println!("{}", stop_hints(""));
+            let hint = "hint: Use 'git am --show-current-patch=diff' to see the failed patch";
+            CliError::Exit(128, format!("{errors}\n{hint}"))
+        };
+        return match three_way::merge(&mut repo, &files, &subject, o.quiet)? {
+            three_way::Merged::Nothing => Ok(()),
+            three_way::Merged::Stopped(errors) => Err(stopped(errors)),
+            three_way::Merged::Clean(change) => {
+                drop(repo);
+                let write = || change.write()?.map_err(stopped);
+                commit_message(msg, o, &head_map, &change.deltas, Some(&write))
+            }
+        };
+    }
     let mut deltas = Vec::new();
-    let mut conflicts: Vec<Conflict> = Vec::new();
     for fp in &files {
         let shown = fp.display_path().to_string();
         let base = fp.old_path.as_ref().and_then(|p| head_map.get(p)).copied();
@@ -679,53 +733,21 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             Ok(b) if is_left(&b) => return Err(leaves_contents(&shown, &stop_hints(""))),
             Ok(b) => b,
             Err(line) => {
-                let pre = fp.index_oids.as_ref().and_then(|(a, _)| {
-                    crate::cmd::shared::resolve_rev(&repo, a)
-                        .ok()
-                        .and_then(|oid| repo.get_object(&oid).ok())
-                        .filter(|obj| obj.kind == ObjectKind::Blob)
-                        .map(|obj| obj.payload)
-                });
-                match (o.three_way, pre, three_way_tip(&repo, fp)) {
-                    (true, Some(pre), Some(theirs)) => {
-                        let labels = crate::cmd::merge_engine::MergeLabels {
-                            ours: "HEAD".into(),
-                            base: "base".into(),
-                            theirs: subject.clone(),
-                            diff3: false,
-                            favor: crate::cmd::merge_engine::Favor::None,
-                        };
-                        let (merged, conflicted) = crate::cmd::merge_engine::merge_text(
-                            &pre,
-                            &base_bytes,
-                            &theirs,
-                            &labels,
-                        );
-                        if conflicted {
-                            conflicts.push((shown.clone(), pre, base_bytes.clone(), theirs));
-                            continue;
-                        }
-                        merged
-                    }
-                    _ => {
-                        if o.reject && fp.new_path.is_none() {
-                            eprintln!("error: patch failed: {shown}:{line}");
-                            return Err(leaves_contents(&shown, &stop_hints("")));
-                        }
-                        if o.reject {
-                            reject_file(&repo, fp, &base_bytes, &shown)?;
-                        }
-                        eprintln!(
-                            "error: patch failed: {shown}:{line}\nerror: {shown}: patch does not apply"
-                        );
-                        println!("{}", stop_hints(""));
-                        return Err(CliError::Exit(
-                            128,
-                            "hint: Use 'git am --show-current-patch=diff' to see the failed patch"
-                                .into(),
-                        ));
-                    }
+                if o.reject && fp.new_path.is_none() {
+                    eprintln!("error: patch failed: {shown}:{line}");
+                    return Err(leaves_contents(&shown, &stop_hints("")));
                 }
+                if o.reject {
+                    reject_file(&repo, fp, &base_bytes, &shown)?;
+                }
+                eprintln!(
+                    "error: patch failed: {shown}:{line}\nerror: {shown}: patch does not apply"
+                );
+                println!("{}", stop_hints(""));
+                return Err(CliError::Exit(
+                    128,
+                    "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
+                ));
             }
         };
         let tip = match &fp.new_path {
@@ -756,60 +778,8 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             }
         }
     }
-    if !conflicts.is_empty() {
-        println!("Using index info to reconstruct a base tree...");
-        for (p, _, _, _) in &conflicts {
-            println!("M\t{p}");
-        }
-        println!("Falling back to patching base and 3-way merge...");
-        let work = work_tree(&repo)?;
-        let mut index = read_index(&repo)?;
-        for (p, base, ours, theirs) in &conflicts {
-            println!("Auto-merging {p}");
-            println!("CONFLICT (content): Merge conflict in {p}");
-            let labels = crate::cmd::merge_engine::MergeLabels {
-                ours: "HEAD".into(),
-                base: "base".into(),
-                theirs: subject.clone(),
-                diff3: false,
-                favor: crate::cmd::merge_engine::Favor::None,
-            };
-            let (merged, _) = crate::cmd::merge_engine::merge_text(base, ours, theirs, &labels);
-            fs::write(work.join(p), &merged)?;
-            index.entries.retain(|e| &e.path != p);
-            for (stage, bytes) in [(1u16, base), (2, ours), (3, theirs)] {
-                let format = repo.object_format();
-                let oid = repo
-                    .store_mut()
-                    .put(format, &RawObject::new(ObjectKind::Blob, bytes.clone()))?;
-                index.entries.push(arks_index::IndexEntry {
-                    ctime_sec: 0,
-                    ctime_nsec: 0,
-                    mtime_sec: 0,
-                    mtime_nsec: 0,
-                    dev: 0,
-                    ino: 0,
-                    mode: 0o100644,
-                    uid: 0,
-                    gid: 0,
-                    size: 0,
-                    oid,
-                    flags: (p.len().min(0x0fff)) as u16 | (stage << 12),
-                    flags_extended: None,
-                    path: p.clone(),
-                });
-            }
-        }
-        arks_index::sort_entries(&mut index.entries);
-        write_index(&repo, &index)?;
-        println!("{}", stop_hints(""));
-        return Err(CliError::Exit(
-            128,
-            "error: Failed to merge in the changes.\nhint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
-        ));
-    }
     drop(repo);
-    commit_message(msg, o, &head_map, &deltas)
+    commit_message(msg, o, &head_map, &deltas, None)
 }
 
 fn commit_message(
@@ -817,6 +787,7 @@ fn commit_message(
     o: &Opts,
     head_map: &std::collections::HashMap<String, arks_oid::Oid>,
     deltas: &[PathDelta],
+    write: Option<&dyn Fn() -> CliResult<()>>,
 ) -> CliResult<()> {
     let mut author = commit_signature()?;
     if let (Some(name), Some(email)) = (&msg.author_name, &msg.author_email) {
@@ -866,8 +837,11 @@ fn commit_message(
             ));
         }
     }
+    if let Some(write) = write {
+        write()?;
+    }
     if deltas.is_empty() {
-        // Every file was filtered out (--include / --exclude): an empty commit.
+        // Only modes change, or every file was filtered out (--include / --exclude).
         pre_applypatch()?;
         crate::cmd::replay::commit_tree(head_map, message, author, committer)?;
         post_applypatch();
