@@ -24,6 +24,7 @@ use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 /// Default `-- ` signature and MIME boundary suffix: the peer Git version arks is pinned to. git-format-patch(1)
@@ -354,7 +355,7 @@ pub fn cmd_format_patch(args: &[String]) -> CliResult<()> {
             Some(base_section(&repo, &base, &commits)?)
         }
     };
-    let mut rendered: Vec<(String, String)> = Vec::new();
+    let mut rendered: Vec<(String, Vec<u8>)> = Vec::new();
     let messages = total + usize::from(o.cover_letter);
     let own_ids: Vec<Option<String>> = (0..messages)
         .map(|k| {
@@ -389,7 +390,7 @@ pub fn cmd_format_patch(args: &[String]) -> CliResult<()> {
         } else {
             format!("{file_version}0000-cover-letter{}", o.suffix)
         };
-        rendered.push((name, body));
+        rendered.push((name, body.into_bytes()));
     }
     for (n, oid) in commits.iter().enumerate() {
         let num = o.start_number + n;
@@ -439,12 +440,14 @@ pub fn cmd_format_patch(args: &[String]) -> CliResult<()> {
         // Patches after the first are separated by a blank line (the cover
         // letter is not part of that sequence).
         let skip = usize::from(o.cover_letter);
+        let mut out = std::io::stdout().lock();
         for (k, (_, body)) in rendered.into_iter().enumerate() {
             if k > skip {
-                println!();
+                writeln!(out)?;
             }
-            print!("{body}");
+            out.write_all(&body)?;
         }
+        out.flush()?;
         return Ok(());
     }
     if let Some(dir) = &o.out_dir {
@@ -540,7 +543,7 @@ fn diff_text(
     stat: bool,
     patch: bool,
     no_binary: bool,
-) -> CliResult<String> {
+) -> CliResult<Vec<u8>> {
     use crate::cmd::diff_render::{DiffFormat, changes_between, render};
     let old = match c.parents.first() {
         Some(p) => crate::cmd::shared::tree_blob_map(repo, p)?,
@@ -556,9 +559,9 @@ fn diff_text(
         binary: !no_binary,
         ..Default::default()
     };
-    let mut buf = Vec::new();
-    render(&mut buf, repo, &fmt, &changes)?;
-    let mut text = String::from_utf8_lossy(&buf).to_string();
+    // The contents of files are bytes in any encoding.
+    let mut text = Vec::new();
+    render(&mut text, repo, &fmt, &changes)?;
     if stat {
         // `--summary` lines follow the stat in a mail.
         let before = match c.parents.first() {
@@ -566,7 +569,7 @@ fn diff_text(
             None => Default::default(),
         };
         let after = mode_map(repo, &c.tree)?;
-        text.push_str(&summary_lines(&before, &after));
+        text.extend_from_slice(summary_lines(&before, &after).as_bytes());
     }
     Ok(text)
 }
@@ -618,11 +621,11 @@ fn patch_id(repo: &Repository, oid: &Oid) -> CliResult<String> {
     let c = read_commit(repo, oid)?;
     let text = diff_text(repo, oid, &c, false, true, false)?;
     let mut acc = Vec::new();
-    for l in text.lines() {
-        if l.starts_with("index ") || l.starts_with("@@") {
+    for l in text.split(|b| *b == b'\n') {
+        if l.starts_with(b"index ") || l.starts_with(b"@@") {
             continue;
         }
-        acc.extend(l.bytes().filter(|b| !b.is_ascii_whitespace()));
+        acc.extend(l.iter().filter(|b| !b.is_ascii_whitespace()));
     }
     Ok(sha1_hex(&acc))
 }
@@ -690,7 +693,7 @@ fn render_patch(
     file_name: &str,
     base: Option<&str>,
     reroll: &str,
-) -> CliResult<String> {
+) -> CliResult<Vec<u8>> {
     if commit.parents.len() > 1 {
         return Err(CliError::NotImplemented(
             "format-patch of merge commits is not implemented".into(),
@@ -739,18 +742,18 @@ fn render_patch(
         out.push_str(mail_header::MIME_8BIT);
     }
     out.push_str(&mail_header::extra_headers(o));
+    let (mut out, mut text) = (out.into_bytes(), text.into_bytes());
     // Nothing follows the message then, so that `am` can tell it from a damaged mail.
     let is_bare = reroll.is_empty() && is_without_change(repo, commit)?;
     if o.no_stat && reroll.is_empty() && !is_bare {
-        text.push('\n');
-    } else if o.no_stat && !is_bare {
-        text.push_str("---\n");
-        text.push_str(reroll);
+        text.push(b'\n');
     } else if !is_bare {
-        text.push_str("---\n");
-        text.push_str(reroll);
-        text.push_str(&diff_text(repo, oid, commit, true, false, o.no_binary)?);
-        text.push('\n');
+        text.extend_from_slice(b"---\n");
+        text.extend_from_slice(reroll.as_bytes());
+        if !o.no_stat {
+            text.extend(diff_text(repo, oid, commit, true, false, o.no_binary)?);
+            text.push(b'\n');
+        }
     }
     let patch = diff_text(repo, oid, commit, false, true, o.no_binary)?;
     let mut tail = String::new();
@@ -762,39 +765,37 @@ fn render_patch(
     }
     match &o.attach {
         None => {
-            out.push('\n');
-            out.push_str(&text);
-            out.push_str(&patch);
-            out.push_str(&tail);
+            out.push(b'\n');
+            out.append(&mut text);
+            out.extend_from_slice(&patch);
+            out.extend_from_slice(tail.as_bytes());
         }
         Some(boundary) => {
             let b = boundary
                 .clone()
                 .map(|x| format!("------------{x}"))
                 .unwrap_or_else(|| format!("------------{SIGNATURE_VERSION}"));
-            out.push_str("MIME-Version: 1.0\n");
-            out.push_str(&format!(
-                "Content-Type: multipart/mixed; boundary=\"{b}\"\n\n"
-            ));
-            out.push_str("This is a multi-part message in MIME format.\n");
-            out.push_str(&format!(
-                "--{b}\nContent-Type: text/plain; charset=UTF-8; format=fixed\nContent-Transfer-Encoding: 8bit\n\n"
-            ));
+            out.extend_from_slice(b"MIME-Version: 1.0\n");
+            out.extend_from_slice(
+                format!("Content-Type: multipart/mixed; boundary=\"{b}\"\n\n").as_bytes(),
+            );
+            out.extend_from_slice(b"This is a multi-part message in MIME format.\n");
+            out.extend_from_slice(format!(
+                "--{b}\nContent-Type: text/plain; charset=UTF-8; format=fixed\nContent-Transfer-Encoding: 8bit\n\n").as_bytes());
             if is_bare && !text.is_empty() {
-                out.push('\n');
+                out.push(b'\n');
             }
-            out.push_str(&text);
+            out.append(&mut text);
             if !is_bare {
-                out.push_str(&format!(
+                out.extend_from_slice(format!(
                 "\n--{b}\nContent-Type: text/x-patch; name=\"{file_name}\"\nContent-Transfer-Encoding: 8bit\nContent-Disposition: {}; filename=\"{file_name}\"\n\n",
-                if o.inline { "inline" } else { "attachment" }
-            ));
-                out.push_str(&patch);
+                if o.inline { "inline" } else { "attachment" }).as_bytes());
+                out.extend_from_slice(&patch);
             }
             // A MIME message carries no `-- ` signature.
-            out.push_str(&format!("\n--{b}--\n\n\n"));
+            out.extend_from_slice(format!("\n--{b}--\n\n\n").as_bytes());
             if let Some(b) = base {
-                out.push_str(b);
+                out.extend_from_slice(b.as_bytes());
             }
         }
     }
