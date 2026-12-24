@@ -86,11 +86,12 @@ pub(crate) fn refuse_out_of_place<'a>(
     Ok(())
 }
 
-/// Whether `reset` finds the file of a marked entry changed. What the index records of the
-/// file decides, so one that was only touched counts as changed; one that is gone does not.
+/// Whether `reset` and `stash push -- <path>` find the file of a marked entry changed. What the
+/// index records of the file decides, so one that was only touched counts as changed; one that is
+/// gone does not.
 /// The content is read when the time cannot tell
 /// ([racy-git](https://git-scm.com/docs/racy-git)).
-fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
+pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
     let Some(file) = own_file(work, &e.path) else {
         return false;
     };
@@ -114,6 +115,9 @@ pub(crate) enum Refusal<'a> {
     /// the file of an assume-unchanged entry that stays the same (measured, git 2.43.0 and
     /// 2.56.1).
     Autostash,
+    /// `pull --rebase` goes to upstream, which git does with this command. It leaves what the
+    /// autostash leaves.
+    Pull(&'static str),
 }
 
 impl Refusal<'_> {
@@ -130,6 +134,18 @@ impl Refusal<'_> {
             )
         };
         let text = match self {
+            Self::Pull(command) => {
+                let before = match command {
+                    "merge" => "merge",
+                    _ => "switch branches",
+                };
+                let text = format!(
+                    "error: Your local changes to the following files would be overwritten by {command}:\n\t{}\n\
+                     Please commit your changes or stash them before you {before}.\nAborting",
+                    touched.join("\n\t")
+                );
+                return Err(CliError::Exit(1, text));
+            }
             Self::First => first,
             Self::Reset(rev) => {
                 format!("{first}\nfatal: Could not reset index file to revision '{rev}'.")
@@ -144,8 +160,9 @@ impl Refusal<'_> {
 /// The marked entries under `reset --hard`. Git leaves the file of such an entry to the user
 /// (#1013, #1553).
 pub(crate) struct Marks {
-    /// Entries that the target has as well, those with the skip-worktree bit and for the
-    /// autostash all: neither the entry nor the file is touched, whatever stands in its place.
+    /// Entries that the target has as well, those with the skip-worktree bit, those whose file is
+    /// as recorded, and for the autostash all: neither the entry nor the file is touched, whatever
+    /// stands in its place.
     pub leave: HashMap<String, IndexEntry>,
     /// Entries that get their bit back: whether that is skip-worktree or assume-unchanged.
     bits: HashMap<String, bool>,
@@ -170,10 +187,14 @@ impl Marks {
         for e in prior.iter().filter(|e| e.stage() == 0 && is_marked(e)) {
             let to = target.get(&e.path);
             let same = to.is_some_and(|f| f.oid == e.oid && f.mode == e.mode);
-            if !same && is_touched(repo, work, e) {
+            let is_touched = is_touched(repo, work, e);
+            if !same && is_touched {
                 touched.push(e.path.as_str());
             }
-            let stays = e.is_skip_worktree() || matches!(refusal, Refusal::Autostash);
+            // A file that is as the index records it is not written again.
+            let is_recorded = !is_touched && own_file(work, &e.path).is_some();
+            let is_left = matches!(refusal, Refusal::Autostash | Refusal::Pull(_));
+            let stays = e.is_skip_worktree() || is_left || is_recorded;
             match (same, stays) {
                 (true, true) => drop(marks.leave.insert(e.path.clone(), e.clone())),
                 (true, false) => drop(marks.bits.insert(e.path.clone(), false)),

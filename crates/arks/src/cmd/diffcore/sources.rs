@@ -68,9 +68,12 @@ pub fn index_side(e: &IndexEntry) -> Side {
 
 /// git `ie_match_stat` (core.checkStat=default).
 pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata) -> bool {
-    if !crate::cmd::shared::index_stat_matches(e, meta) {
-        return false;
-    }
+    crate::cmd::shared::index_stat_matches(e, meta) && is_same_file(e, meta)
+}
+
+/// Whether the file is the one that the entry was recorded from, by its change time, its number
+/// and its owner.
+fn is_same_file(e: &IndexEntry, meta: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -82,6 +85,7 @@ pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata) -> bool {
     }
     #[cfg(not(unix))]
     {
+        let _ = (e, meta);
         true
     }
 }
@@ -212,11 +216,18 @@ pub(crate) fn is_as_recorded(
     meta: &fs::Metadata,
 ) -> CliResult<bool> {
     let ctx = WorktreeSourceCtx::load(repo, work);
-    if !stat_clean(e, meta) {
+    let (_, _, sec, nsec) = crate::cmd::shared::file_times(meta);
+    let size = meta.len().min(u32::MAX as u64) as u32;
+    let is_same = (e.size, e.mtime_sec, e.mtime_nsec) == (size, sec, nsec);
+    // Some commands write an entry without looking at the file again (`clone`, `reset --hard`):
+    // it has no number then, and only the content can tell.
+    let is_recorded = !cfg!(unix) || (e.dev, e.ino) != (0, 0);
+    if is_recorded && (!is_same || !is_same_file(e, meta)) {
         return Ok(false);
     }
-    let changed =
-        worktree_side_if_changed_at_with_ctx(repo, &ctx, false, e, true, ctx.index_mtime)?;
+    // The time tells nothing about a file of the second in which the index was written.
+    let index_mtime = ctx.index_mtime.map(|(sec, _)| (sec, 0));
+    let changed = worktree_side_if_changed_at_with_ctx(repo, &ctx, false, e, true, index_mtime)?;
     Ok(changed.is_none())
 }
 

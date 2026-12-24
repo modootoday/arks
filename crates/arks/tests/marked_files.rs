@@ -142,6 +142,20 @@ fn an_edit_of_a_marked_file_stays_or_the_command_is_refused() {
     }
 }
 
+/// With paths the file has to be as the index records it, also when only its time is new.
+#[test]
+fn stash_push_with_paths_is_refused_over_a_touched_file() {
+    for (mark, bit) in [("--skip-worktree", 'S'), ("--assume-unchanged", 'h')] {
+        for args in [
+            &["stash", "push", "-q", "--", "."][..],
+            &["stash", "push", "-q", "-k", "--", "."],
+        ] {
+            let expected = format!("128 x=staged y=edited by hand {bit} staged");
+            check(mark, "staged touched", args, &expected);
+        }
+    }
+}
+
 /// The file is not written, so its mode stays, and it need not be readable.
 #[cfg(unix)]
 #[test]
@@ -187,6 +201,40 @@ fn a_change_that_size_and_time_do_not_show_is_a_change() {
                 check(mark, &format!("staged {file}"), args, &expected);
             }
         }
+    }
+}
+
+/// In the second in which the index was written the time does not tell, so the content does.
+#[test]
+fn an_edit_of_the_same_second_is_an_edit_without_the_change_time() {
+    let commands = [&["reset", "-q", "--hard"][..], &["stash", "push", "-q"]];
+    for (args, program) in commands.iter().flat_map(|c| [(c, ARKS), (c, "git")]) {
+        if program != ARKS && !has_git() {
+            continue;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = &tmp.path().join("r");
+        repository(root);
+        ok(root, &["config", "core.trustctime", "false"]);
+        write(root, "x", "staged");
+        ok(root, &["add", "x"]);
+        ok(root, &["update-index", "--assume-unchanged", "x"]);
+        // The second of the index is that of the file.
+        let time = fs::metadata(root.join("x")).unwrap().modified().unwrap();
+        let since = time.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let end = Duration::new(since.as_secs(), 999_999_000);
+        let index = File::options().write(true).open(root.join(".git/index"));
+        let end = SystemTime::UNIX_EPOCH + end;
+        index
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(end))
+            .unwrap();
+        write(root, "x", "manual");
+        let file = File::options().write(true).open(root.join("x")).unwrap();
+        file.set_times(FileTimes::new().set_modified(time)).unwrap();
+        let out = run(program, root, args);
+        assert!(!out.status.success(), "{program} {args:?}: {out:?}");
+        assert_eq!(read(root, "x"), "manual", "{program} {args:?}");
     }
 }
 
@@ -240,7 +288,9 @@ fn the_autostash_leaves_an_edit_of_a_marked_file() {
         &["rebase", "-q", "--autostash", "other"],
         &["pull", "-q", "--rebase", "--autostash", ".", "other"],
     ];
-    for (args, program) in commands.iter().flat_map(|c| [(c, ARKS), (c, "git")]) {
+    let marks = ["--assume-unchanged", "--skip-worktree"];
+    let cases = commands.iter().flat_map(|c| marks.map(|mark| (c, mark)));
+    for ((args, mark), program) in cases.flat_map(|c| [(c, ARKS), (c, "git")]) {
         if program != ARKS && !has_git() {
             continue;
         }
@@ -252,7 +302,7 @@ fn the_autostash_leaves_an_edit_of_a_marked_file() {
         ok(root, &["add", "new"]);
         ok(root, &["commit", "-q", "-m", "other"]);
         ok(root, &["checkout", "-q", "main"]);
-        ok(root, &["update-index", "--assume-unchanged", "x"]);
+        ok(root, &["update-index", mark, "x"]);
         write(root, "x", "edited by hand");
         write(root, "y", "stashed");
         let out = run(program, root, args);
@@ -311,6 +361,47 @@ fn a_marked_file_as_it_was_staged_or_gone_is_no_reason_to_refuse() {
             args,
             "0 x=none y=one S one",
         );
+    }
+}
+
+/// `x` was written by a command, not by the user, and has the mark since then.
+#[test]
+fn a_file_that_a_command_wrote_is_no_reason_to_refuse() {
+    let commands = [
+        &["reset", "-q", "--hard", "HEAD~1"][..],
+        &["checkout", "-q", "-f", "HEAD~1"],
+    ];
+    for (args, program) in commands.iter().flat_map(|c| [(c, ARKS), (c, "git")]) {
+        if program != ARKS && !has_git() {
+            continue;
+        }
+        for (mark, bit) in [("--skip-worktree", "S"), ("--assume-unchanged", "H")] {
+            for file in ["as written", "edited"] {
+                let tmp = TempDir::new().unwrap();
+                let root = &tmp.path().join("r");
+                repository(root);
+                write(root, "x", "two");
+                ok(root, &["commit", "-q", "-a", "-m", "two"]);
+                for commit in ["HEAD~1", "HEAD@{1}"] {
+                    let out = run(program, root, &["reset", "-q", "--hard", commit]);
+                    assert!(out.status.success(), "{program} {commit}");
+                }
+                ok(root, &["update-index", mark, "x"]);
+                let what = format!("{program} {args:?} {mark} {file}");
+                if file == "edited" {
+                    write(root, "x", "edited by hand");
+                    let out = run(program, root, args);
+                    assert_eq!(out.status.code(), Some(128), "{what}");
+                    assert_eq!(read(root, "x"), "edited by hand", "{what}");
+                    continue;
+                }
+                let out = run(program, root, args);
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{what}: {err}");
+                assert_eq!(read(root, "x"), "one", "{what}");
+                assert_eq!(&ok(root, &["ls-files", "-v", "x"])[..1], bit, "{what}");
+            }
+        }
     }
 }
 
@@ -387,5 +478,51 @@ fn a_pull_with_rebase_goes_on_in_a_sparse_checkout() {
     assert_eq!(pulled(ARKS), expected);
     if has_git() {
         assert_eq!(pulled("git"), expected, "git");
+    }
+}
+
+/// Upstream changes the marked file: an edit stays, and a file as the index records it is replaced.
+#[test]
+fn a_pull_with_rebase_is_refused_over_a_marked_file_that_upstream_changes() {
+    let pulled = |program: &str, bit: &str, edit: bool, diverged: bool| {
+        let tmp = TempDir::new().unwrap();
+        let root = &tmp.path().join("r");
+        repository(root);
+        ok(root, &["checkout", "-q", "-b", "other"]);
+        write(root, "x", "other");
+        ok(root, &["commit", "-q", "-a", "-m", "other"]);
+        ok(root, &["checkout", "-q", "main"]);
+        if diverged {
+            write(root, "mine", "main");
+            ok(root, &["add", "mine"]);
+            ok(root, &["commit", "-q", "-m", "main"]);
+        }
+        ok(root, &["update-index", bit, "x"]);
+        if edit {
+            write(root, "x", "edited by hand");
+        }
+        write(root, "y", "edited too");
+        let args = ["pull", "-q", "--rebase", "--autostash", ".", "other"];
+        let status = run(program, root, &args).status.code().unwrap();
+        let head = ok(root, &["log", "--format=%s", "-2"]).replace('\n', ",");
+        let marked = ok(root, &["ls-files", "-v", "x"]);
+        let (x, y) = (read(root, "x"), read(root, "y"));
+        let stashes = ok(root, &["stash", "list"]);
+        format!("{status} x={x} y={y} {marked} {head} [{stashes}]")
+    };
+    for diverged in [false, true] {
+        for (bit, edit, code) in [
+            ("--assume-unchanged", true, "1 x=edited by hand"),
+            ("--skip-worktree", true, "1 x=edited by hand"),
+            ("--assume-unchanged", false, "0 x=other"),
+            ("--skip-worktree", false, "0 x=other"),
+        ] {
+            let row = format!("{bit} edit={edit} diverged={diverged}");
+            let mine = pulled(ARKS, bit, edit, diverged);
+            assert!(mine.starts_with(code), "{row}: {mine}");
+            if has_git() {
+                assert_eq!(mine, pulled("git", bit, edit, diverged), "{row}");
+            }
+        }
     }
 }
