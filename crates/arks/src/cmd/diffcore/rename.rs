@@ -13,69 +13,11 @@
 //! <https://git-scm.com/docs/diff-options> (`-M`, `-C`, `-B`, `-l`).
 
 use super::options::{Detect, DiffOptions, MAX_SCORE};
+use super::similarity::{Pieces, count_changes, out_of_reach};
 use super::{Content, Pair, Side};
 use crate::error::CliResult;
+use std::cell::OnceCell;
 use std::collections::HashMap;
-
-/// Chunk histogram of a blob: chunk bytes -> total bytes.
-fn chunks(b: &[u8]) -> HashMap<&[u8], u64> {
-    let text = !super::xdiff::is_binary(b);
-    let mut m: HashMap<&[u8], u64> = HashMap::new();
-    let mut start = 0;
-    let mut i = 0;
-    let mut len = 0u64;
-    while i < b.len() {
-        let c = b[i];
-        i += 1;
-        if text && c == b'\r' && b.get(i) == Some(&b'\n') {
-            // Counted as part of the chunk key, not its size.
-            continue;
-        }
-        len += 1;
-        if c == b'\n' || i - start >= 64 {
-            *m.entry(&b[start..i]).or_default() += len;
-            start = i;
-            len = 0;
-        }
-    }
-    if start < b.len() {
-        *m.entry(&b[start..]).or_default() += len;
-    }
-    m
-}
-
-/// `(copied bytes of src, bytes added in dst)`.
-pub fn count_changes(src: &[u8], dst: &[u8]) -> (u64, u64) {
-    let (a, b) = (chunks(src), chunks(dst));
-    let mut copied = 0;
-    let mut added = 0;
-    for (k, &db) in &b {
-        let sb = a.get(k).copied().unwrap_or(0);
-        if sb < db {
-            copied += sb;
-            added += db - sb;
-        } else {
-            copied += db;
-        }
-    }
-    (copied, added)
-}
-
-/// Similarity score of `dst` against `src` (0..=MAX_SCORE), or 0 when the
-/// sizes alone rule out reaching `min`.
-pub fn similarity(src: &[u8], dst: &[u8], min: u32) -> u32 {
-    let (ss, ds) = (src.len() as u64, dst.len() as u64);
-    let base = ss.max(ds);
-    let delta = ss.abs_diff(ds);
-    if base == 0 {
-        return MAX_SCORE;
-    }
-    if base * ((MAX_SCORE - min) as u64) < delta * (MAX_SCORE as u64) {
-        return 0;
-    }
-    let (copied, _) = count_changes(src, dst);
-    (copied * MAX_SCORE as u64 / base) as u32
-}
 
 /// Detect renames / copies in place (and `-B` rewrites).
 pub fn detect(
@@ -183,17 +125,24 @@ pub fn detect(
     };
     if !rem.is_empty() && (limit == 0 || rem.len() * srcs.len() <= limit * limit) {
         let mut cands: Vec<(u32, usize, usize)> = Vec::new();
+        // The pieces of each content are made once, when the sizes let it be compared at all.
+        let contents = srcs
+            .iter()
+            .map(|s| c.bytes(&s.side))
+            .collect::<CliResult<Vec<_>>>()?;
+        let old: Vec<OnceCell<Pieces<'_>>> = srcs.iter().map(|_| OnceCell::new()).collect();
         for &d in &rem {
             let ds = pairs[d].new.clone().unwrap_or_else(|| unreachable!());
             let db = c.bytes(&ds)?;
             if !o.rename_empty && db.is_empty() {
                 continue;
             }
+            let new = OnceCell::new();
             for (si, s) in srcs.iter().enumerate() {
                 if s.side.mode & 0o170000 != ds.mode & 0o170000 {
                     continue;
                 }
-                let sb = c.bytes(&s.side)?;
+                let sb = &contents[si];
                 if sb.is_empty() && !o.rename_empty {
                     continue;
                 }
@@ -202,7 +151,12 @@ pub fn detect(
                 } else {
                     o.copy_score
                 };
-                let score = similarity(&sb, &db, need);
+                if *sb != db && out_of_reach(sb, &db, need) {
+                    continue;
+                }
+                let score = old[si]
+                    .get_or_init(|| Pieces::of(sb))
+                    .similarity_to(new.get_or_init(|| Pieces::of(&db)), need);
                 if score >= need && score > 0 {
                     cands.push((score, d, si));
                 }

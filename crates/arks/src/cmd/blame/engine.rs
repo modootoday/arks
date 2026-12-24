@@ -498,7 +498,7 @@ impl<'a> Engine<'a> {
                 max
             } else {
                 let src = self.repo.store().get_shared(oid)?;
-                crate::cmd::diffcore::rename::similarity(&src.payload, &dst.payload, min)
+                crate::cmd::diffcore::similarity::similarity(&src.payload, &dst.payload, min)
             };
             if score >= min && best.as_ref().is_none_or(|b| score > b.0) {
                 best = Some((score, p.clone(), *oid));
