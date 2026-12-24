@@ -312,6 +312,9 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     }
     if !o.staged {
         work_tree_entry::refuse_later_files(&work, &index.entries)?;
+        let chosen = index.entries.iter().filter(|e| matches(&e.path));
+        let is_staged = |e: &IndexEntry| head_map.get(&e.path) != Some(&(e.oid, e.mode));
+        marked::refuse_out_of_place(repo, &work, chosen, is_staged)?;
     }
     let w_tree = tree_of(repo, &w_entries)?;
     let h_commit = crate::cmd::log_format::read_commit(repo, &head)?;
