@@ -422,6 +422,57 @@ fn a_file_added_with_intent_stops_the_command() {
     }
 }
 
+/// `--autostash` beside such a file: nothing is changed, and nothing is in progress.
+#[test]
+fn a_file_added_with_intent_stops_an_autostash() {
+    for args in [
+        &["rebase", "--autostash", "other"][..],
+        &["rebase", "--autostash", "other", "topic"],
+        &["merge", "--autostash", "other"],
+        &["pull", "--rebase", "--autostash", ".", "other"],
+    ] {
+        for program in [ARKS, "git"] {
+            if Command::new(program).arg("--version").output().is_err() {
+                continue;
+            }
+            let tmp = TempDir::new().unwrap();
+            let root = &tmp.path().join("r");
+            repository(root);
+            ok(root, &["branch", "topic"]);
+            ok(root, &["checkout", "-q", "-b", "other"]);
+            ok(root, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+            ok(root, &["checkout", "-q", "-"]);
+            fs::write(root.join("later"), "new\n").unwrap();
+            ok(root, &["add", "-N", "later"]);
+            fs::write(root.join("a.txt"), "edited\n").unwrap();
+            let state = || {
+                [
+                    "rev-parse HEAD",
+                    "symbolic-ref HEAD",
+                    "ls-files -s",
+                    "stash list",
+                ]
+                .map(|c| ok(root, &c.split(' ').collect::<Vec<_>>()))
+            };
+            let before = state();
+            let out = run(program, root, args);
+            let what = format!("{program} {args:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{what}");
+            assert!(
+                err.contains("Cannot save the current worktree state\nfatal: Cannot autostash"),
+                "{what}: {err}"
+            );
+            assert_eq!(state(), before, "{what}");
+            let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+            assert_eq!((&*read("a.txt"), &*read("later")), ("edited\n", "new\n"));
+            for left in ["rebase-merge", "rebase-apply", "MERGE_AUTOSTASH"] {
+                assert!(!root.join(".git").join(left).exists(), "{what}: {left}");
+            }
+        }
+    }
+}
+
 /// A file that became a directory, and a directory that became a file, both staged.
 #[test]
 fn a_staged_swap_of_a_file_and_a_directory_is_taken_and_kept() {
