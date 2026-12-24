@@ -133,7 +133,7 @@ struct FileHeader {
     lines: usize,
     /// It says something without a hunk as well: a mode, another name, a new or a deleted file.
     is_change: bool,
-    /// It names only one side of a rename or a copy, and no line `+++` names the other.
+    /// It names only one side of a file that is neither new nor deleted.
     lacks_name: bool,
 }
 
@@ -165,9 +165,10 @@ impl FileHeader {
             end += 1;
         }
         let has = |start: &str| (1..end).any(|at| is(at, start));
-        let one_of = |from: &str, to: &str| has(from) != has(to);
-        let lacks_name = !has("+++ ")
-            && (one_of("rename from ", "rename to ") || one_of("copy from ", "copy to "));
+        let names_old = ["--- ", "rename from ", "copy from "].into_iter().any(has);
+        let names_new = ["+++ ", "rename to ", "copy to "].into_iter().any(has);
+        let has_one_side = has("new file mode ") || has("deleted file mode ");
+        let lacks_name = names_old != names_new && !has_one_side;
         let is_binary = is(end, "Binary files ") || is_whole(end) && is(end, "GIT binary patch");
         (end > 1).then_some(Self {
             lines: end + usize::from(is_binary),
@@ -198,7 +199,8 @@ pub(super) fn checked(patch: &[u8], reading: Reading<'_>) -> Result<Vec<u8>, Str
     while let Some(line) = lines.get(at) {
         let place = |line: usize| format!("{name}:{}", line + 1 + twice);
         let corrupt = |line: usize| format!("error: corrupt patch at {}", place(line));
-        let header = Header::read(line);
+        // Git does not read a last header that has no line end.
+        let header = Header::read(line).filter(|_| line.ends_with(b"\n"));
         if in_file && line.starts_with(b"@@ -") {
             let header = header.ok_or_else(|| corrupt(at))?;
             let fitting = recount.then(|| counted(&header, &lines[at + 1..]));
