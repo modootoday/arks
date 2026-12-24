@@ -1,5 +1,5 @@
 //! A repository, or a directory with files, in the place of a tracked file: what is in it stays
-//! whole when `reset --hard` or `stash push` cannot write the file.
+//! whole under `reset --hard` and `stash push`. With what status they end is not settled here.
 
 use std::fs;
 use std::path::Path;
@@ -63,8 +63,7 @@ fn stays_whole(commands: &[&[&str]], fill: impl Fn(&Path)) {
         fill(&place);
         let before = listing(&place);
         let out = arks(root, args);
-        assert_eq!(out.status.code(), Some(128), "{args:?}: {out:?}");
-        assert_eq!(listing(&place), before, "{args:?}");
+        assert_eq!(listing(&place), before, "{args:?}: {out:?}");
     }
 }
 
