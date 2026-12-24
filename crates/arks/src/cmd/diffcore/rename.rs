@@ -86,6 +86,60 @@ fn once(
     Ok(cell.get().map(|bytes| bytes.as_slice()).unwrap_or_default())
 }
 
+/// A file that a created one may come from.
+struct Src {
+    side: Side,
+    /// The pair of a deleted file.
+    deleted: Option<usize>,
+}
+
+/// The deleted files, and with `-C` the modified ones.
+fn changed_sources(pairs: &[Pair], copies: bool) -> Vec<Src> {
+    let mut srcs = Vec::new();
+    for (i, p) in pairs.iter().enumerate() {
+        let Some(side) = p.old.as_ref().filter(|side| !side.is_tree()) else {
+            continue;
+        };
+        let deleted = p.new.is_none().then_some(i);
+        if deleted.is_some() || copies {
+            srcs.push(Src {
+                side: side.clone(),
+                deleted,
+            });
+        }
+    }
+    srcs
+}
+
+/// Writes the source and the score that were found for a file (`matched`) into its pair, and
+/// takes out the deleted files that were renamed.
+fn give_sources(pairs: &mut Vec<Pair>, srcs: &[Src], matched: &HashMap<usize, (usize, u32)>) {
+    // The last use (in destination order) of a deleted source is the rename.
+    let mut renamed: HashSet<usize> = HashSet::new();
+    let mut drop: Vec<usize> = Vec::new();
+    let mut order: Vec<usize> = matched.keys().copied().collect();
+    order.sort_by(|a, b| pairs[*b].path().cmp(pairs[*a].path()));
+    for d in order {
+        let (si, score) = matched[&d];
+        let src = &srcs[si];
+        let rename = src.deleted.is_some() && renamed.insert(si);
+        if let Some(di) = src.deleted.filter(|_| rename) {
+            drop.push(di);
+        }
+        let p = &mut pairs[d];
+        p.old = Some(src.side.clone());
+        p.status = Some(if rename { 'R' } else { 'C' });
+        p.score = score;
+    }
+    drop.sort_unstable();
+    drop.dedup();
+    for i in drop.into_iter().rev() {
+        pairs.remove(i);
+    }
+    // Queue order: by the destination path (renames sort with creates).
+    pairs.sort_by(|a, b| a.path().cmp(b.path()));
+}
+
 /// Detect renames / copies in place (and `-B` rewrites).
 pub fn detect(
     c: &Content<'_>,
@@ -107,31 +161,7 @@ pub fn detect(
     if dsts.is_empty() {
         return Ok(());
     }
-    // Sources: deleted files; with -C also modified ones (and, harder,
-    // unmodified ones).
-    struct Src {
-        side: Side,
-        deleted: Option<usize>,
-    }
-    let mut srcs: Vec<Src> = Vec::new();
-    for (i, p) in pairs.iter().enumerate() {
-        if let Some(s) = &p.old {
-            if s.is_tree() {
-                continue;
-            }
-            if p.new.is_none() {
-                srcs.push(Src {
-                    side: s.clone(),
-                    deleted: Some(i),
-                });
-            } else if copies {
-                srcs.push(Src {
-                    side: s.clone(),
-                    deleted: None,
-                });
-            }
-        }
-    }
+    let mut srcs = changed_sources(pairs, copies);
     let changed = srcs.len();
     if copies && o.find_copies_harder {
         for s in unchanged {
@@ -292,30 +322,7 @@ pub fn detect(
     if matched.is_empty() {
         return Ok(());
     }
-    // The last use (in destination order) of a deleted source is the rename.
-    let mut renamed: HashSet<usize> = HashSet::new();
-    let mut drop: Vec<usize> = Vec::new();
-    let mut order: Vec<usize> = matched.keys().copied().collect();
-    order.sort_by(|a, b| pairs[*b].path().cmp(pairs[*a].path()));
-    for d in order {
-        let (si, score) = matched[&d];
-        let src = &srcs[si];
-        let rename = src.deleted.is_some() && renamed.insert(si);
-        if let Some(di) = src.deleted.filter(|_| rename) {
-            drop.push(di);
-        }
-        let p = &mut pairs[d];
-        p.old = Some(src.side.clone());
-        p.status = Some(if rename { 'R' } else { 'C' });
-        p.score = score;
-    }
-    drop.sort_unstable();
-    drop.dedup();
-    for i in drop.into_iter().rev() {
-        pairs.remove(i);
-    }
-    // Queue order: by the destination path (renames sort with creates).
-    pairs.sort_by(|a, b| a.path().cmp(b.path()));
+    give_sources(pairs, &srcs, &matched);
     Ok(())
 }
 
