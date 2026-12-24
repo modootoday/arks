@@ -2,7 +2,7 @@
 //! and the path itself. The messages are those of stock git 2.43.0 and 2.56.1.
 
 use super::wildcard::Wildcard;
-use super::{AttrValue, Item, Pathspec, PathspecError, Place, Requirement, Settings};
+use super::{AttrValue, Everything, Item, Pathspec, PathspecError, Place, Requirement, Settings};
 use std::path::Path;
 
 fn refuse<T>(message: impl Into<String>) -> Result<T, PathspecError> {
@@ -32,9 +32,15 @@ pub(super) fn pathspec(
         items.push(item(arg, Magic::read(arg, settings)?, place)?);
     }
     if items.iter().all(|item| item.exclude) {
-        // Only exclusions: from everything in the current directory. That is what `rm`,
-        // `ls-files`, `grep` and `clean` do.
-        items.push(item(".", Magic::default(), place)?);
+        let magic = Magic {
+            top: place.everything == Everything::WorkTree,
+            ..Magic::default()
+        };
+        let name = if magic.top { "" } else { "." };
+        let mut all = item(name, magic, place)?;
+        all.typed = ".".to_string();
+        all.at_top = ".".to_string();
+        items.push(all);
     }
     Ok(Pathspec { items })
 }

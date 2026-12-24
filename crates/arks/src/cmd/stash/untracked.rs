@@ -10,15 +10,12 @@ use arks_repo::Repository;
 use std::fs;
 use std::path::Path;
 
-/// The files that go into the stash. An untracked repository stays where it is, with all its
-/// files, and is named; it is still a reason to make a stash. The second value says whether
-/// there is such a reason.
-pub(super) fn to_save(
+/// The untracked files of the work tree. A repository among them ends with `/`.
+pub(super) fn list(
     work: &Path,
     entries: &[IndexEntry],
     which: Untracked,
-    selected: &mut Selected<'_>,
-) -> CliResult<(Vec<String>, bool)> {
+) -> CliResult<Vec<String>> {
     let mut paths = Vec::new();
     if which != Untracked::None {
         let ignore_rules = which == Untracked::NotIgnored;
@@ -30,16 +27,32 @@ pub(super) fn to_save(
             ignore_rules,
         )?;
     }
-    paths.retain(|p| selected.untracked(p));
-    let any = !paths.is_empty();
-    let (repositories, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.ends_with('/'));
-    for path in repositories {
-        eprintln!("Ignoring path {path}");
-    }
-    Ok((files, any))
+    Ok(paths)
 }
 
-/// Remove the files that are in the stash now, and the directories that are empty then.
+/// The files to record. An untracked repository stays where it is, with all its files, and is
+/// named; it is still a reason to make a stash. The second value says whether there is such a
+/// reason.
+pub(super) fn to_save(
+    work: &Path,
+    entries: &[IndexEntry],
+    which: Untracked,
+    selected: &Selected<'_>,
+) -> CliResult<(Vec<String>, bool)> {
+    let mut paths = list(work, entries, which)?;
+    paths.retain(|path| selected.has_untracked(path));
+    let any = !paths.is_empty();
+    paths.retain(|path| {
+        let repository = path.ends_with('/');
+        if repository {
+            eprintln!("Ignoring path {path}");
+        }
+        !repository
+    });
+    Ok((paths, any))
+}
+
+/// Remove the files that git takes out when the stash is stored, and the directories that are empty then.
 pub(super) fn remove_saved(
     repo: &Repository,
     work: &Path,
@@ -51,7 +64,7 @@ pub(super) fn remove_saved(
         let _ = fs::remove_file(&abs);
         remove_empty_parents(work, &abs);
     }
-    if o.untracked != Untracked::None && o.pathspecs.is_empty() {
+    if o.untracked != Untracked::None {
         let all = o.untracked == Untracked::All;
         let index = read_index(repo)?;
         crate::cmd::clean::remove_empty_directories(work, &index.entries, all);

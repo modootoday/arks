@@ -745,22 +745,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
 }
 
 fn sparse_path_refusal(paths: &[String]) -> CliError {
-    let mut msg = String::from(
-        "The following paths and/or pathspecs matched paths that exist\n\
-         outside of your sparse-checkout definition, so will not be\n\
-         updated in the index:\n",
-    );
-    for p in paths {
-        msg.push_str(p);
-        msg.push('\n');
-    }
-    msg.push_str(
-        "hint: If you intend to update such entries, try one of the following:\n\
-         hint: * Use the --sparse option.\n\
-         hint: * Disable or modify the sparsity rules.\n\
-         hint: Disable this message with \"git config advice.updateSparsePath false\"",
-    );
-    CliError::Exit(1, msg)
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    CliError::Exit(1, crate::cmd::pathspec_args::sparse_path_message(&paths))
 }
 
 /// On-disk extended flag of an intent-to-add entry (gitformat-index).

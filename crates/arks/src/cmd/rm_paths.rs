@@ -1,6 +1,6 @@
 //! Which paths `rm` removes.
 
-use super::pathspec::{Found, Kind};
+use super::pathspec::{Everything, Found, Kind};
 use super::pathspec_args;
 use crate::error::{CliError, CliResult};
 use arks_index::Index;
@@ -17,7 +17,7 @@ pub(super) fn selected(
     recursive: bool,
     ignore_unmatch: bool,
 ) -> CliResult<Vec<String>> {
-    let spec = pathspec_args::read(work, args)?;
+    let spec = pathspec_args::read(work, args, Everything::Directory)?;
     let attributes = pathspec_args::attributes(repo, work, index);
     let mut selection = spec.selection();
     let mut paths: Vec<(&str, Kind)> = index
