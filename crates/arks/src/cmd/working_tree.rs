@@ -516,49 +516,8 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     let mut index = read_index(&repo)?;
-    let mut targets: Vec<String> = Vec::new();
-    for p in &paths {
-        let rel = crate::cmd::core::pathspec_rel(&work, p)?;
-        let prefix = if rel.is_empty() {
-            String::new()
-        } else {
-            format!("{rel}/")
-        };
-        let glob = [rel.clone()];
-        let mut hits: Vec<String> = index
-            .entries
-            .iter()
-            .filter(|e| {
-                e.path == rel
-                    || rel.is_empty()
-                    || e.path.starts_with(&prefix)
-                    || (rel.contains(['*', '?', '['])
-                        && crate::cmd::log_format::path_in_specs(&e.path, &glob))
-            })
-            .map(|e| e.path.clone())
-            .collect();
-        hits.dedup();
-        if hits.is_empty() {
-            if ignore_unmatch {
-                continue;
-            }
-            return Err(CliError::fatal(format!(
-                "pathspec '{p}' did not match any files"
-            )));
-        }
-        if rel.contains(['*', '?', '[']) && !hits.contains(&rel) {
-            targets.extend(hits);
-            continue;
-        }
-        if !recursive && !hits.contains(&rel) {
-            return Err(CliError::fatal(format!(
-                "not removing '{p}' recursively without -r"
-            )));
-        }
-        targets.extend(hits);
-    }
-    targets.sort();
-    targets.dedup();
+    let targets =
+        super::rm_paths::selected(&repo, &work, &index, &paths, recursive, ignore_unmatch)?;
     if !force {
         let head = head_blob_map(&repo)?;
         let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());

@@ -69,6 +69,19 @@ pub struct Attributes {
 
 impl Attributes {
     pub fn load(work: &Path, git_dir: &Path, rel: &str) -> Self {
+        Self::load_with(work, git_dir, rel, &|name| {
+            fs::read_to_string(work.join(name)).ok()
+        })
+    }
+
+    /// [`Self::load`] with a reader for the `.gitattributes` files of the work tree, which
+    /// gets their path below `work`. [`Self::order`] does not use it.
+    pub(crate) fn load_with(
+        work: &Path,
+        git_dir: &Path,
+        rel: &str,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> Self {
         let mut a = Attributes {
             lines: Vec::new(),
             macros: BTreeMap::new(),
@@ -120,9 +133,13 @@ impl Attributes {
         if let Some(g) = &global {
             a.add_file(g, "", false);
         }
-        a.add_file(&work.join(".gitattributes"), "", true);
+        if let Some(text) = read(".gitattributes") {
+            a.add_text(&text, "", true);
+        }
         for d in &subdirs {
-            a.add_file(&work.join(d).join(".gitattributes"), d, false);
+            if let Some(text) = read(&format!("{d}/.gitattributes")) {
+                a.add_text(&text, d, false);
+            }
         }
         a.add_file(&info, "", true);
         a
@@ -160,6 +177,10 @@ impl Attributes {
         let Ok(text) = fs::read_to_string(path) else {
             return;
         };
+        self.add_text(&text, base, macros_ok);
+    }
+
+    fn add_text(&mut self, text: &str, base: &str, macros_ok: bool) {
         for raw in text.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
