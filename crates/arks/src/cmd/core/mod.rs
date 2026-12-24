@@ -11,7 +11,6 @@ pub use add::cmd_add;
 pub(crate) use add::{
     INTENT_TO_ADD, is_forbidden_dotgit_path, path_rel, pathspec_rel, refuse_empty_pathspec,
 };
-pub use status::cmd_status;
 
 use crate::cmd::shared::{committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -879,6 +878,15 @@ fn summary_subject(msg: &str) -> String {
         .map(str::trim_end)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+pub fn cmd_status(args: &[String]) -> CliResult<()> {
+    status::cmd_status(args, false)
+}
+
+/// The status that `commit --amend` shows, against the parent of `HEAD`.
+pub(crate) fn amend_status(args: &[String]) -> CliResult<()> {
+    status::cmd_status(args, true)
 }
 
 /// git `print_commit_summary`; the author date shows when it differs from the committer date (amend,

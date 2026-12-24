@@ -435,6 +435,7 @@ pub fn inspect_submodule(
         untracked_mode,
         Some(IgnoreSubmodules::None),
         depth + 1,
+        false,
     ) {
         Ok(st) => (
             !st.staged.is_empty() || !st.unstaged.is_empty() || !st.unmerged.is_empty(),

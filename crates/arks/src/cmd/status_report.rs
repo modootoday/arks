@@ -10,6 +10,7 @@
 //! Partial: upstream ahead/behind lines and in-progress operation notes
 //! (merge, rebase, cherry-pick) are not printed.
 
+mod closing;
 mod picks;
 
 use crate::cmd::shared::{
@@ -35,10 +36,14 @@ const MAX_TREE_DEPTH: usize = 4096;
 
 /// Snapshot of the three-way status.
 pub struct StatusData {
+    /// For `commit --amend`.
+    pub amend: bool,
+    /// The commit that the index is compared with: `HEAD`, or its parent for `amend`.
+    pub base: Option<Oid>,
     /// `Some(name)` on a branch, `None` when detached.
     pub branch: Option<String>,
     pub head_abbrev: Option<String>,
-    /// No commit on the current branch yet.
+    /// No commit on the current branch yet, or none before the one to amend.
     pub initial: bool,
     /// Index vs HEAD: path -> `A` / `M` / `D` / `R` / `T`.
     pub staged: BTreeMap<String, char>,
@@ -422,15 +427,16 @@ fn diff_head_vs_sparse_index(
 }
 
 pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
-    collect_inner(repo, mode, None, 0)
+    collect_inner(repo, mode, None, 0, false)
 }
 
 pub fn collect_with_options(
     repo: &Repository,
     mode: Untracked,
     ignore_submodules: Option<IgnoreSubmodules>,
+    amend: bool,
 ) -> CliResult<StatusData> {
-    collect_inner(repo, mode, ignore_submodules, 0)
+    collect_inner(repo, mode, ignore_submodules, 0, amend)
 }
 
 fn detect_staged_renames(
@@ -527,6 +533,7 @@ pub(crate) fn collect_inner(
     mode: Untracked,
     cli_ignore_submodules: Option<IgnoreSubmodules>,
     depth: u8,
+    amend: bool,
 ) -> CliResult<StatusData> {
     let work = work_tree(repo)?;
     let cwd_opt = crate::util::cwd().ok();
@@ -545,7 +552,7 @@ pub(crate) fn collect_inner(
         ),
         RefTarget::Direct(o) => (None, Some(crate::cmd::shared::abbrev_hex(repo, &o, 7))),
     };
-    let head_oid = repo.head_oid().ok();
+    let head_oid = crate::cmd::commit_amend::status_base(repo, amend)?;
     let initial = head_oid.is_none();
     let mut staged = BTreeMap::new();
     let mut unstaged = BTreeMap::new();
@@ -841,6 +848,8 @@ pub(crate) fn collect_inner(
             .unwrap_or_default()
     };
     Ok(StatusData {
+        amend,
+        base: head_oid,
         prefix,
         branch,
         head_abbrev,
@@ -996,15 +1005,19 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
         ("", "", "")
     };
     if d.initial {
-        writeln!(out, "\nNo commits yet\n")?;
+        writeln!(out, "\n{}\n", closing::no_commit(d.amend))?;
     }
+    let source = if d.amend { " --source=HEAD^1" } else { "" };
     if !d.staged.is_empty() {
         writeln!(out, "Changes to be committed:")?;
         if !plain {
         } else if d.initial {
             writeln!(out, "  (use \"git rm --cached <file>...\" to unstage)")?;
         } else {
-            writeln!(out, "  (use \"git restore --staged <file>...\" to unstage)")?;
+            writeln!(
+                out,
+                "  (use \"git restore{source} --staged <file>...\" to unstage)"
+            )?;
         }
         for (p, c) in &d.staged {
             if *c == 'R'
@@ -1026,7 +1039,10 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
     if !d.unmerged.is_empty() {
         writeln!(out, "Unmerged paths:")?;
         if plain && !d.initial {
-            writeln!(out, "  (use \"git restore --staged <file>...\" to unstage)")?;
+            writeln!(
+                out,
+                "  (use \"git restore{source} --staged <file>...\" to unstage)"
+            )?;
         }
         if d.unmerged.values().any(|w| w.contains("deleted")) {
             writeln!(
@@ -1097,35 +1113,7 @@ pub fn write_long(out: &mut impl Write, d: &StatusData, mode: Untracked) -> CliR
         }
         writeln!(out)?;
     }
-    if !d.staged.is_empty() && mode == Untracked::No {
-        writeln!(
-            out,
-            "Untracked files not listed (use -u option to show untracked files)"
-        )?;
-    }
-    if d.staged.is_empty() {
-        if !d.unstaged.is_empty() || !d.unmerged.is_empty() {
-            writeln!(
-                out,
-                "no changes added to commit (use \"git add\" and/or \"git commit -a\")"
-            )?;
-        } else if !d.untracked.is_empty() {
-            writeln!(
-                out,
-                "nothing added to commit but untracked files present (use \"git add\" to track)"
-            )?;
-        } else if d.initial {
-            writeln!(
-                out,
-                "nothing to commit (create/copy files and use \"git add\" to track)"
-            )?;
-        } else if mode == Untracked::No {
-            writeln!(out, "nothing to commit (use -u to show untracked files)")?;
-        } else {
-            writeln!(out, "nothing to commit, working tree clean")?;
-        }
-    }
-    Ok(())
+    closing::last_line(out, d, mode)
 }
 
 /// Collect + print the long status (used after `stash apply`/`pop`).

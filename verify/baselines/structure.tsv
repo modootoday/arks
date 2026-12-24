@@ -487,7 +487,6 @@ function	crates/arks/src/cmd/server/mod.rs::cmd_serve	450
 function	crates/arks/src/cmd/server/mod.rs::run_serve_http_listener	250
 function	crates/arks/src/cmd/stash.rs::create_stash	250
 function	crates/arks/src/cmd/status_report.rs::collect_inner	350
-function	crates/arks/src/cmd/status_report.rs::write_long	200
 function	crates/arks/src/cmd/submodule/add_admin.rs::sm_add	200
 function	crates/arks/src/cmd/switch_tree.rs::two_way_switch	300
 function	crates/arks/src/cmd/tag.rs::cmd_describe	300
