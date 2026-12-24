@@ -110,7 +110,7 @@ fn read_in(
     let place = Place {
         everything,
         cwd: &cwd,
-        top: &top.display().to_string(),
+        top: &shown(&top),
         below_top: &|path| below_top(&top, path),
     };
     // On Windows a `\` in an argument separates names, as in the other commands here.
@@ -120,6 +120,16 @@ fn read_in(
         .map(|a| a.replace('\\', "/"))
         .collect::<Vec<_>>()[..];
     Pathspec::parse(args, &place, &settings).map_err(|e| CliError::fatal(e.to_string()))
+}
+
+/// The directory as Git for Windows writes it in a message, `C:/r`; elsewhere as it is.
+fn shown(directory: &Path) -> String {
+    let text = directory.display().to_string();
+    if cfg!(windows) {
+        super::diffcore::strip_windows_verbatim_str(&text).replace('\\', "/")
+    } else {
+        text
+    }
 }
 
 /// The attributes of a path. gitattributes(5): "If the .gitattributes file is missing from
