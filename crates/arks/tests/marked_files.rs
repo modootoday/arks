@@ -129,6 +129,40 @@ fn an_edit_of_a_marked_file_stays_or_the_command_is_refused() {
     }
 }
 
+/// The file is not written, so its mode stays, and it need not be readable.
+#[cfg(unix)]
+#[test]
+fn a_marked_file_is_not_written_at_all() {
+    use std::os::unix::fs::PermissionsExt;
+    for args in [&["reset", "-q", "--hard"][..], &["stash", "push", "-q"]] {
+        for mode in [0o755, 0o000] {
+            for program in [ARKS, "git"] {
+                if program != ARKS && !has_git() {
+                    continue;
+                }
+                let tmp = TempDir::new().unwrap();
+                let root = &tmp.path().join("r");
+                repository(root);
+                ok(root, &["update-index", "--skip-worktree", "x"]);
+                for name in ["x", "y"] {
+                    write(root, name, "edited by hand");
+                }
+                let x = root.join("x");
+                fs::set_permissions(&x, fs::Permissions::from_mode(mode)).unwrap();
+                let out = run(program, root, args);
+                let what = format!("{program} {args:?} {mode:o}");
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{what}: {err}");
+                let now = fs::metadata(&x).unwrap().permissions();
+                assert_eq!(now.mode() & 0o777, mode, "{what}");
+                fs::set_permissions(&x, fs::Permissions::from_mode(0o644)).unwrap();
+                assert_eq!(read(root, "x"), "edited by hand", "{what}");
+                assert_eq!(read(root, "y"), "one", "{what}");
+            }
+        }
+    }
+}
+
 /// What is staged is in the entry, or is given up by `reset --hard`, so there is nothing to keep.
 #[test]
 fn a_marked_file_as_it_was_staged_or_gone_is_no_reason_to_refuse() {

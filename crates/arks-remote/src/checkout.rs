@@ -26,6 +26,17 @@ mod room;
 
 /// Write `commit`'s tree into `work` and replace the index to match.
 pub fn checkout_commit(repo: &Repository, work: &Path, commit: &Oid) -> Result<(), RemoteError> {
+    checkout_commit_except(repo, work, commit, &HashMap::new())
+}
+
+/// The same, but the files of `leave` are not looked at and not written, and their entries go
+/// into the index as they are.
+pub fn checkout_commit_except(
+    repo: &Repository,
+    work: &Path,
+    commit: &Oid,
+    leave: &HashMap<String, IndexEntry>,
+) -> Result<(), RemoteError> {
     let obj = repo
         .store()
         .get_shared(commit)
@@ -37,7 +48,7 @@ pub fn checkout_commit(repo: &Repository, work: &Path, commit: &Oid) -> Result<(
         )));
     }
     let parsed = Commit::decode(&obj.payload).map_err(|e| RemoteError::Msg(e.to_string()))?;
-    checkout_tree(repo, work, &parsed.tree)
+    checkout_tree_except(repo, work, &parsed.tree, leave)
 }
 
 /// Collect missing object OIDs needed to materialize `commit`'s HEAD tree.
@@ -138,6 +149,15 @@ fn root_gitattributes(repo: &Repository, tree: &Oid) -> Option<String> {
 
 /// Write a tree into `work` and replace the index to match.
 pub fn checkout_tree(repo: &Repository, work: &Path, tree: &Oid) -> Result<(), RemoteError> {
+    checkout_tree_except(repo, work, tree, &HashMap::new())
+}
+
+fn checkout_tree_except(
+    repo: &Repository,
+    work: &Path,
+    tree: &Oid,
+    leave: &HashMap<String, IndexEntry>,
+) -> Result<(), RemoteError> {
     let mut policy = CheckoutPolicy::load(repo, work);
     // The attributes that apply are the ones being checked out: on a clone
     // the work tree has no `.gitattributes` yet, and on a switch it still
@@ -164,6 +184,13 @@ pub fn checkout_tree(repo: &Repository, work: &Path, tree: &Oid) -> Result<(), R
         &mut dir_prefixes_ci,
         &mut gitlink_rels,
     )?;
+    for job in &mut jobs {
+        if let CheckoutJob::Write { rel, .. } = job
+            && let Some(entry) = leave.get(rel)
+        {
+            *job = CheckoutJob::Keep(entry.clone());
+        }
+    }
     for link_ci in &symlink_paths_ci {
         if dir_prefixes_ci.contains(link_ci) {
             return Err(RemoteError::Protocol(format!(
