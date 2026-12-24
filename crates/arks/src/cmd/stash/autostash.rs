@@ -55,10 +55,30 @@ pub(crate) fn autostash_take(keep: impl FnOnce(&Oid) -> CliResult<()>) -> CliRes
     stash_drop(&repo, &newest, true)
 }
 
-/// Make edits that were taken out the newest entry again.
-pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> CliResult<()> {
-    store(repo, edits, "autostash")
+/// Make edits that were taken out the newest entry again. As in git, what was stopped ends
+/// also when `refs/stash` is locked; then only the commit has the edits, and its name is told.
+pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> bool {
+    let stored = store(repo, edits, "autostash").is_ok();
+    if !stored {
+        eprintln!("error: cannot store {}", edits.to_hex());
+    }
+    stored
 }
+
+/// Bring back edits that were taken out. They become an entry only when they do not apply.
+pub(crate) fn autostash_apply(repo: &Repository, edits: Oid) {
+    let commit = format!("{}^0", edits.to_hex());
+    let applied = stash_apply(&[commit], Says::Nothing, false, false);
+    if applied.is_ok() {
+        eprintln!("Applied autostash.");
+    } else if autostash_put(repo, edits) {
+        eprintln!("{NOT_APPLIED}");
+    }
+}
+
+const NOT_APPLIED: &str = "Applying autostash resulted in conflicts.
+Your changes are safe in the stash.
+You can run \"git stash pop\" or \"git stash drop\" at any time.";
 
 /// Where the newest entry with the name `autostash` is in the stash.
 pub(crate) fn autostash_place(repo: &Repository) -> Option<usize> {
@@ -74,9 +94,7 @@ pub(crate) fn autostash_pop() -> CliResult<()> {
     });
     match popped {
         Ok(()) => eprintln!("Applied autostash."),
-        Err(_) => eprintln!(
-            "Applying autostash resulted in conflicts.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
-        ),
+        Err(_) => eprintln!("{NOT_APPLIED}"),
     }
     Ok(())
 }

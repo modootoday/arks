@@ -1467,19 +1467,15 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
     );
     // Before the other branches: one that has moved keeps the rebase in progress, and the
     // edits are back all the same.
-    let mut put_back = Ok(());
-    if autostash::put_into_stash(&repo, dir)? {
-        drop(repo);
-        put_back = crate::cmd::stash::autostash_pop();
-        repo = open_repo()?;
-    }
+    autostash::bring_back(&repo, dir)?;
+    let mut repo = open_repo()?;
     say();
     let updated = refs::move_others(&mut repo, dir)?;
     fs::remove_dir_all(dir)?;
     if !updated.is_empty() && !o.quiet {
         eprintln!("{updated}");
     }
-    put_back
+    Ok(())
 }
 
 /// `--continue`: commit what the stop left staged (if anything), then run the
@@ -1618,14 +1614,10 @@ fn abort(dir: &Path) -> CliResult<()> {
     } else {
         repo.refs_mut().update("HEAD", &orig, None)?;
     }
-    let edits = autostash::put_into_stash(&repo, dir)?;
+    autostash::bring_back(&repo, dir)?;
     fs::remove_dir_all(dir)?;
     for f in ["MERGE_MSG", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REBASE_HEAD"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
-    }
-    drop(repo);
-    if edits {
-        crate::cmd::stash::autostash_pop()?;
     }
     Ok(())
 }

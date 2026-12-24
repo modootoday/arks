@@ -44,6 +44,15 @@ const DAMAGE: &[&str] = &[
     "cut -c1-20 .git/rebase-merge/autostash > .git/x; mv .git/x .git/rebase-merge/autostash",
 ];
 
+/// Another program holds the lock of the stash while the rebase ends.
+const LOCK: &str = ": > .git/refs/stash.lock";
+const UNLOCK: &str = "rm .git/refs/stash.lock";
+
+/// A rebase that stops at `edit`; at its end the edits do not apply.
+const NOT_APPLYING: &str = "git checkout -q main; echo main > k; git commit -qam k
+git checkout -q topic; echo edit > k
+GIT_SEQUENCE_EDITOR='sed -i.bak 1s/pick/edit/' $P rebase -i --autostash -X theirs main";
+
 const ENDS: &[&str] = &[
     "$P rebase --continue",
     "$P rebase --skip",
@@ -84,7 +93,14 @@ fn run(program: &str, commands: &[&str]) -> String {
         let (code, text) = sh(dir, program, command);
         let said =
             |l: &&str| l.starts_with("stash@") || l.contains("utostash") && !l.contains("Created");
-        let said: Vec<&str> = text.split(['\n', '\r']).filter(said).collect();
+        let mut said: Vec<&str> = text.split(['\n', '\r']).filter(said).collect();
+        if text.contains("cannot store ") {
+            said.push("cannot store");
+        }
+        // Newer versions of git use other words for this.
+        if text.contains("resulted in conflicts.") {
+            said = vec!["it does not apply"];
+        }
         // Which status `stash drop` and `pop` have without an entry differs between versions.
         let code = code.filter(|_| command.contains("rebase"));
         all += &format!("$ {command}\n{}\n=> {code:?}\n", said.join("\n"));
@@ -161,6 +177,33 @@ fn a_damaged_note_does_not_keep_the_rebase_open() {
     }
 }
 
+/// Edits that apply need no entry of the stash. Others are only in their commit then, which
+/// the start of the rebase has named.
+#[test]
+fn a_locked_stash_does_not_keep_the_rebase_open() {
+    if !stock_git() {
+        return;
+    }
+    let state = run(ARKS, &[EDIT, LOCK, ENDS[0], UNLOCK]);
+    assert!(state.contains("\nApplied autostash.\n"), "{state}");
+    assert!(state.ends_with("base\nedit\nz\n"), "{state}");
+
+    let start = format!("{NOT_APPLYING} > .git/said 2>&1");
+    let back = "$P reset -q --hard; $P checkout -q main~1
+$P stash apply -q $(sed -n 's/^Created autostash: //p' .git/said)";
+    for end in [ENDS[0], ENDS[3]] {
+        let state = run(ARKS, &[&start, LOCK, end, UNLOCK]);
+        assert!(
+            state.contains("\ncannot store\n=> Some(0)\n"),
+            "{end}: {state}"
+        );
+        assert!(!state.contains("stash@"), "{end}: {state}");
+        assert!(!state.contains("rebase-merge"), "{end}: {state}");
+        let state = run(ARKS, &[&start, LOCK, end, UNLOCK, back]);
+        assert!(state.ends_with("\nedit\nz\n"), "{end}: {state}");
+    }
+}
+
 #[test]
 fn matches_stock_git() {
     if !stock_git() {
@@ -173,6 +216,9 @@ fn matches_stock_git() {
         cases.push(vec![PUSH, EDIT, "$P stash list", end]);
         cases.push(vec![CONFLICT, PUSH, end]);
         cases.push(vec![APPLY, end]);
+        cases.push(vec![EDIT, LOCK, end, UNLOCK, end]);
+        cases.push(vec![NOT_APPLYING, end]);
+        cases.push(vec![NOT_APPLYING, LOCK, end, UNLOCK]);
     }
     cases.push(vec![
         "echo edit > k; $P rebase --autostash --exec '$P stash list' main~1",
