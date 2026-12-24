@@ -50,7 +50,7 @@ pub(super) fn line_log_select(
         return Ok(HashMap::new());
     };
     let pairs: Vec<(Oid, Commit)> = list.iter().map(|w| (w.oid, w.commit.clone())).collect();
-    let shown = crate::cmd::line_log::filter(repo, &pairs, tip, &specs, opts.rev.first_parent)?;
+    let shown = crate::cmd::line_log::filter(repo, &pairs, tip, &specs, opts.rev.first_parent, d)?;
     let mut patches = HashMap::new();
     let mut keep = Vec::new();
     let mut all: Vec<Option<Walked>> = list.drain(..).map(Some).collect();

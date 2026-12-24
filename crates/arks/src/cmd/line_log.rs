@@ -3,7 +3,7 @@
 //! Each `-L <start>,<end>:<file>` or `-L :<funcname>:<file>` is resolved
 //! against the file in the first tip. Walking the commits newest first, a
 //! commit's ranges are mapped onto each parent through a line diff
-//! (following whole-file renames); a commit is shown when one of its ranges
+//! (following whole-file renames, with the rename options and settings of `log`); a commit is shown when one of its ranges
 //! changed, with a patch limited to the tracked lines (the whole range as
 //! context). A merge whose ranges are unchanged against one parent hands
 //! them to that parent only and is not shown; otherwise it is shown without
@@ -12,6 +12,8 @@
 //! Primary: <https://git-scm.com/docs/git-log#Documentation/git-log.txt--Lltstartgtltendgtltfilegt>,
 //! <https://git-scm.com/docs/line-range-format>.
 
+use crate::cmd::diffcore;
+use crate::cmd::diffcore::options::DiffOptions;
 use crate::cmd::diffcore::xdiff::{LineOpts, Op, diff_lines, split_lines};
 use crate::cmd::line_range::{parse_all, split_log_arg};
 use crate::cmd::log_format::read_commit;
@@ -128,37 +130,35 @@ fn added_text(path: &str, lines: &[Vec<u8>], ranges: &[(usize, usize)]) -> Strin
     t
 }
 
-/// Whole-file rename source of `path` in `parent` (most similar deleted file).
-fn rename_source(
+/// The deleted files that the tracked files made by `child` are renames of, by the new name.
+///
+/// The files that are not tracked take no part, and with `-C` a file that still exists is no
+/// source (measured with git 2.43.0 and 2.56.1).
+fn rename_sources(
     repo: &Repository,
     parent: &Commit,
     child: &Commit,
-    path: &str,
-) -> CliResult<Option<String>> {
-    let pf = crate::cmd::diffcore::flat_tree(repo, &parent.tree)?;
-    let cf = crate::cmd::diffcore::flat_tree(repo, &child.tree)?;
-    let Some((_, dst_oid)) = cf.get(path) else {
-        return Ok(None);
+    ranges: &Ranges,
+    options: &DiffOptions,
+) -> CliResult<HashMap<String, String>> {
+    let (old, new) = (Some(&parent.tree), Some(&child.tree));
+    let mut pairs = diffcore::tree_pairs(repo, old, new, true, false, &[])?;
+    pairs.retain(|pair| match (&pair.old, &pair.new) {
+        (None, Some(new)) => ranges.contains_key(&new.path),
+        (Some(_), None) => true,
+        _ => false,
+    });
+    let search = DiffOptions {
+        break_rewrites: None,
+        ..options.clone()
     };
-    let dst = repo.get_object(dst_oid)?.payload;
-    let max = crate::cmd::diffcore::options::MAX_SCORE;
-    let min = max / 2;
-    let mut best: Option<(u32, String)> = None;
-    for (p, (mode, oid)) in &pf {
-        if cf.contains_key(p) || (mode & 0o170000) == 0o160000 {
-            continue;
-        }
-        let score = if oid == dst_oid {
-            max
-        } else {
-            let src = repo.get_object(oid)?.payload;
-            crate::cmd::diffcore::similarity::similarity(&src, &dst, min)
-        };
-        if score >= min && best.as_ref().is_none_or(|b| score > b.0) {
-            best = Some((score, p.clone()));
-        }
-    }
-    Ok(best.map(|b| b.1))
+    let content = diffcore::Content::new(repo);
+    diffcore::rename::detect(&content, &search, &mut pairs, &[], None)?;
+    let renamed = pairs.into_iter().filter_map(|pair| {
+        let (old, new) = (pair.old?, pair.new?);
+        Some((new.path, old.path))
+    });
+    Ok(renamed.collect())
 }
 
 /// Map `ranges` of `child` onto `parent`: (parent ranges, patch text when
@@ -168,7 +168,9 @@ fn map_to_parent(
     child: &Commit,
     parent: &Commit,
     ranges: &Ranges,
+    options: &DiffOptions,
 ) -> CliResult<(Ranges, Option<String>)> {
+    let mut sources: Option<HashMap<String, String>> = None;
     let mut mapped = Ranges::new();
     let mut text = String::new();
     let mut changed = false;
@@ -178,7 +180,12 @@ fn map_to_parent(
         };
         let ppath = match blob_lines(repo, parent, path)? {
             Some(_) => Some(path.clone()),
-            None => rename_source(repo, parent, child, path)?,
+            None => {
+                if sources.is_none() {
+                    sources = Some(rename_sources(repo, parent, child, ranges, options)?);
+                }
+                sources.as_ref().and_then(|of| of.get(path).cloned())
+            }
         };
         let Some(ppath) = ppath else {
             changed = true;
@@ -320,6 +327,7 @@ pub fn filter(
     tip: Oid,
     specs: &[(String, String)],
     first_parent: bool,
+    options: &DiffOptions,
 ) -> CliResult<Vec<Shown>> {
     let tip_commit = read_commit(repo, &tip)?;
     let mut data: HashMap<Oid, Ranges> = HashMap::new();
@@ -362,7 +370,7 @@ pub fn filter(
         let mut maps = Vec::new();
         for p in &parents {
             let pc = read_commit(repo, p)?;
-            maps.push((*p, map_to_parent(repo, commit, &pc, &d)?));
+            maps.push((*p, map_to_parent(repo, commit, &pc, &d, options)?));
         }
         if parents.len() == 1 {
             let (p, (r, t)) = maps.pop().expect("one parent");

@@ -1,6 +1,6 @@
-//! `log --follow` and `blame` look for the file that one new file was made from (#1619).
+//! `log --follow`, `log -L` and `blame` look for the file that one new file was made from (#1619).
 //!
-//! Primary: <https://git-scm.com/docs/git-log> (`--follow`),
+//! Primary: <https://git-scm.com/docs/git-log> (`--follow`, `-L`),
 //! <https://git-scm.com/docs/git-blame>. The rows are measured with git 2.43.0 and 2.56.1.
 
 use std::fs;
@@ -138,6 +138,67 @@ fn follow_goes_on_in_the_file_that_was_copied() {
             assert_eq!(followed(&old, &new, options), expected);
         }
     }
+}
+
+/// The names in the patches of `log -L` for the lines of `f`, the newest commit first. The rest
+/// of the output is not the same in the two versions of git.
+fn traced(old: Files, new: Files, before: &str, options: &str) -> String {
+    let tmp = repository(old, new);
+    let root = tmp.path();
+    assert_eq!(run(ARKS, root, &["commit", "-q", "-m", "two"]).0, Some(0));
+    let args = format!("{before}log -L1,30:f --format=%s{options}");
+    let names = |program: &str| {
+        let (code, out) = run(program, root, &Vec::from_iter(args.split(' ')));
+        assert_eq!(code, Some(0), "{program} {args}: {out}");
+        let names = out.lines().filter_map(|line| {
+            let name = line.strip_prefix("--- ").or(line.strip_prefix("+++ "))?;
+            Some(name.to_string())
+        });
+        Vec::from_iter(names).join(" ")
+    };
+    let mine = names(ARKS);
+    if has_git() {
+        assert_eq!(mine, names("git"), "{args}");
+    }
+    mine
+}
+
+#[test]
+fn line_history_goes_on_in_the_old_file_as_the_options_say() {
+    let (stops, goes_on) = ("/dev/null b/f", "a/o b/f /dev/null b/o");
+    let changed_ends = lines("a", 200).replace('\n', "\r\n");
+    let old = [("o", lines("a", 200))];
+    // Another new file that is more like the old one does not take it away.
+    let new = [("f", changed_ends), ("near", like(190, "n"))];
+    for (before, options, expected) in [
+        ("", "", goes_on),
+        ("", " -C", goes_on),
+        ("", " --no-renames", stops),
+        ("", " -M95%", stops),
+        ("", " -C95%", stops),
+        ("", " -M95% -C", goes_on),
+        ("", " --no-renames -M", goes_on),
+        ("-c diff.renames=false ", "", stops),
+        ("-c diff.renames=false ", " -M", goes_on),
+    ] {
+        assert_eq!(
+            traced(&old, &new, before, options),
+            expected,
+            "{before}{options}"
+        );
+    }
+}
+
+#[test]
+fn line_history_prefers_a_file_that_kept_its_name() {
+    let old = [("d/f", like(180, "z")), ("g", lines("a", 200))];
+    let new = [("f", like(194, "q"))];
+    assert_eq!(traced(&old, &new, "", ""), "/dev/null b/d/f");
+    assert_eq!(traced(&old, &new, "", " -C"), "/dev/null b/g");
+    // A file that still exists is no source, also with `-C`.
+    let old = [("k", lines("a", 200))];
+    let new = [("k", lines("a", 200) + "more\n"), ("f", like(180, "z"))];
+    assert_eq!(traced(&old, &new, "", " -C"), "/dev/null b/f");
 }
 
 #[test]

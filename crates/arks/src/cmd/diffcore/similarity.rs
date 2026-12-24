@@ -90,15 +90,6 @@ pub fn count_changes(src: &[u8], dst: &[u8]) -> (u64, u64) {
     Pieces::of(src).changes_to(&Pieces::of(dst))
 }
 
-/// How alike two contents are, from 0 to [`MAX_SCORE`]. The answer may be 0 when
-/// the sizes alone rule out a score of `min`.
-pub fn similarity(src: &[u8], dst: &[u8], min: u32) -> u32 {
-    if src != dst && out_of_reach(src, dst, min) {
-        return 0;
-    }
-    Pieces::of(src).similarity_to(&Pieces::of(dst), min)
-}
-
 /// Whether the sizes of two different contents rule out a score of `min`.
 pub fn out_of_reach(src: &[u8], dst: &[u8], min: u32) -> bool {
     score(src.len().min(dst.len()) as u64, src, dst) < min
@@ -133,6 +124,13 @@ mod tests {
 
     const TEN: &[u8] =
         b"line 0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\n";
+
+    fn similarity(src: &[u8], dst: &[u8], min: u32) -> u32 {
+        if src != dst && out_of_reach(src, dst, min) {
+            return 0;
+        }
+        Pieces::of(src).similarity_to(&Pieces::of(dst), min)
+    }
 
     /// The similarity index in percent, as `diff -M` prints it.
     fn percent(src: &[u8], dst: &[u8]) -> u32 {
