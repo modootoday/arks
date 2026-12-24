@@ -4,6 +4,7 @@
 //! Primary: <https://git-scm.com/docs/git-sparse-checkout>
 
 use crate::cmd::marked::Presence;
+use crate::cmd::shared::file_times;
 use crate::cmd::sparse_rules::SparseRules;
 pub(crate) use crate::cmd::sparse_settings::is_sparse;
 use crate::cmd::sparse_settings::{self as settings, is_cone, pattern_file};
@@ -135,7 +136,7 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
 /// Write the settings and the patterns, and bring the index and the work tree in line.
 /// `None` keeps the patterns that are there.
 fn sparse_write(pats: Option<&[String]>, cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
-    let mut repo = open_repo()?;
+    let repo = open_repo()?;
     // SPARSE-001 (M20 Cx-3): concurrent sparse-checkout cone file rewrite.
     // Cite: https://git-scm.com/docs/git-sparse-checkout + layout info/sparse-checkout
     let sparse_lock = repo.git_dir().join("info/sparse-checkout.lock");
@@ -187,45 +188,93 @@ fn sparse_write(pats: Option<&[String]>, cone: bool, sparse_index: Option<bool>)
         let included = rules.includes(&entry.path);
         let abs = work.join(&entry.path);
         if !included {
+            if entry.mode == 0o160000 {
+                continue;
+            }
             // Files with local changes stay (git warns and leaves them).
-            let dirty = match fs::symlink_metadata(&abs) {
-                Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
-                    let path = &entry.path;
-                    !worktree_clean(&repo, &work, &eol_cfg, records, path, Some(&*entry))
-                        .unwrap_or(false)
-                }
-                _ => false,
-            };
-            if dirty {
+            if is_worktree_entry_dirty(&repo, &work, &eol_cfg, records, entry, &abs) {
                 continue;
             }
             set_skip_worktree(entry, true);
-            if abs.is_file() {
+            if fs::symlink_metadata(&abs)
+                .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+            {
                 let _ = fs::remove_file(&abs);
                 remove_empty_parents(&work, &abs);
             }
         } else {
-            let was_skipped = entry
-                .flags_extended
-                .is_some_and(|e| e & CE_SKIP_WORKTREE != 0);
+            let was_skipped = entry.is_skip_worktree();
             set_skip_worktree(entry, false);
-            if was_skipped && !abs.exists() {
-                if let Some(parent) = abs.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let payload = repo.get_object(&entry.oid)?.payload;
-                if entry.mode == 0o120000 {
-                    fs::write(&abs, payload)?;
-                } else {
-                    let out =
-                        eol_cfg.normalize_checkout(&work, repo.common_dir(), &entry.path, &payload);
-                    fs::write(&abs, out.as_ref())?;
-                }
+            if was_skipped {
+                materialize_entry(&repo, &work, &eol_cfg, entry)?;
             }
         }
     }
     write_index(&repo, &index)?;
-    let _ = &mut repo;
+    Ok(())
+}
+
+fn is_worktree_entry_dirty(
+    repo: &arks_repo::Repository,
+    work: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
+    records: crate::cmd::file_record::FileRecords,
+    entry: &IndexEntry,
+    abs: &Path,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(abs) else {
+        return false;
+    };
+    (meta.is_file() || meta.file_type().is_symlink())
+        && !worktree_clean(repo, work, eol_cfg, records, &entry.path, Some(entry)).unwrap_or(false)
+}
+
+fn materialize_entry(
+    repo: &arks_repo::Repository,
+    work: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
+    entry: &mut IndexEntry,
+) -> CliResult<()> {
+    if entry.mode == 0o160000 {
+        return Ok(());
+    }
+    let abs = work.join(&entry.path);
+    if fs::symlink_metadata(&abs).is_ok() {
+        return Ok(());
+    }
+    if let Some(parent) = abs.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let payload = repo.get_object(&entry.oid)?.payload;
+    if entry.mode == 0o120000 {
+        crate::cmd::entry_mode::write_link(repo, &abs, &payload)?;
+    } else {
+        let out = eol_cfg.normalize_checkout(work, repo.common_dir(), &entry.path, &payload);
+        fs::write(&abs, out.as_ref())?;
+        #[cfg(unix)]
+        if entry.mode == 0o100755 {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&abs)?.permissions();
+            perms.set_mode(perms.mode() | 0o111);
+            fs::set_permissions(&abs, perms)?;
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
+        let (cs, cn, ms, mn) = file_times(&meta);
+        entry.ctime_sec = cs;
+        entry.ctime_nsec = cn;
+        entry.mtime_sec = ms;
+        entry.mtime_nsec = mn;
+        entry.size = meta.len().min(u32::MAX as u64) as u32;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            entry.dev = meta.dev() as u32;
+            entry.ino = meta.ino() as u32;
+            entry.uid = meta.uid();
+            entry.gid = meta.gid();
+        }
+    }
     Ok(())
 }
 
@@ -481,23 +530,32 @@ fn sparse_list() -> CliResult<()> {
 }
 
 fn sparse_disable() -> CliResult<()> {
-    let mut repo = open_repo()?;
+    let repo = open_repo()?;
     let _lock = crate::index_lock::keep(&repo)?;
-    settings::set(&repo, "core.sparseCheckout", false)?;
     let work = work_tree(&repo)?;
+    let had_index = repo.index_path().is_file();
     let mut index = read_index(&repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     for entry in &mut index.entries {
         if entry.stage() != 0 {
             continue;
         }
+        let was_skipped = entry.is_skip_worktree();
         set_skip_worktree(entry, false);
+        if was_skipped {
+            materialize_entry(&repo, &work, &eol_cfg, entry)?;
+        }
     }
-    write_index(&repo, &index)?;
-    // Restore skipped files from HEAD when present.
-    if let Ok(head) = repo.head_oid() {
-        arks_remote::checkout_commit(&repo, &work, &head)?;
+    for key in [
+        "core.sparseCheckout",
+        "core.sparseCheckoutCone",
+        "index.sparse",
+    ] {
+        settings::set(&repo, key, false)?;
     }
-    let _ = &mut repo;
+    if had_index || !index.entries.is_empty() {
+        write_index(&repo, &index)?;
+    }
     Ok(())
 }
 

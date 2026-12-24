@@ -144,6 +144,21 @@ fn a_linked_work_tree() {
     compare(&rows.collect::<Vec<_>>());
 }
 
+/// Turning the sparse checkout off brings the files back and leaves every edit alone.
+#[test]
+fn disable_keeps_edits() {
+    let before = "chmod +x out/g; ln -s f out/link; git add out; git commit -qm more; git sparse-checkout set in; echo mine >in/a; echo staged >t.txt; git add t.txt; mkdir -p out; echo own >out/f".to_string();
+    let modes = "ls out; test -x out/g; echo $?; readlink out/link";
+    let rows = [
+        format!("$P sparse-checkout disable; {modes}"),
+        format!("$P sparse-checkout set in out; {modes}"),
+        "rm t.txt; mkdir t.txt; echo mine >t.txt/n; $P sparse-checkout disable".to_string(),
+        "$P sparse-checkout disable; git config --get-regexp sparse | sort".to_string(),
+    ];
+    let rows = rows.iter().map(|c| (before.clone(), c.as_str()));
+    compare(&rows.collect::<Vec<_>>());
+}
+
 /// The settings of the only work tree go to `config.worktree` too, and what belongs to the main
 /// work tree alone goes with them.
 #[test]
