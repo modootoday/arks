@@ -33,6 +33,8 @@ pub struct MailMessage {
     pub date: Option<String>,
     /// The raw text of this message (headers, body and diff).
     pub raw: String,
+    /// What follows the commit message, from the line on that ends it; empty for none.
+    pub patch: String,
 }
 
 /// Split a mailbox (one or more format-patch messages) and read each
@@ -54,7 +56,8 @@ pub fn parse_mailbox(text: &str) -> Result<Vec<MailMessage>, ObjectError> {
         ));
     }
     let mut out = Vec::new();
-    for lines in chunks {
+    let count = chunks.len();
+    for (at, lines) in chunks.into_iter().enumerate() {
         let mut i = 1;
         let mut author_name = None;
         let mut author_email = None;
@@ -88,10 +91,17 @@ pub fn parse_mailbox(text: &str) -> Result<Vec<MailMessage>, ObjectError> {
             i += 1;
         }
         let mut body = Vec::new();
-        while i < lines.len() && lines[i] != "---" && !lines[i].starts_with("diff --git ") {
+        while i < lines.len() && !begins_patch(lines[i]) {
             body.push(lines[i]);
             i += 1;
         }
+        // A mail that is cut off can end inside a line.
+        let is_whole = at + 1 < count || text.ends_with('\n');
+        let end = if is_whole { "\n" } else { "" };
+        let patch = match &lines[i..] {
+            [] => String::new(),
+            lines => lines.join("\n") + end,
+        };
         while body.last().is_some_and(|l| l.trim().is_empty()) {
             body.pop();
         }
@@ -100,14 +110,14 @@ pub fn parse_mailbox(text: &str) -> Result<Vec<MailMessage>, ObjectError> {
         } else {
             ensure_nl(format!("{subject}\n\n{}", body.join("\n")))
         };
-        let mut raw = lines.join("\n");
-        raw.push('\n');
+        let raw = lines.join("\n") + end;
         out.push(MailMessage {
             message,
             author_name,
             author_email,
             date,
             raw,
+            patch,
         });
     }
     Ok(out)
@@ -175,6 +185,12 @@ pub fn parse_patch(text: &str) -> Result<ParsedPatch, ObjectError> {
         author_email,
         files,
     })
+}
+
+/// The line ends the commit message of a mail (git-am(1), "DISCUSSION").
+fn begins_patch(line: &str) -> bool {
+    let starts = ["--- ", "diff -", "Index: "];
+    line == "---" || starts.iter().any(|start| line.starts_with(start))
 }
 
 fn ensure_nl(mut message: String) -> String {
