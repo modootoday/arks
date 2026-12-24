@@ -389,6 +389,44 @@ fn a_gc_deletes_the_old_packs_of_git() {
     nothing_lost(dir, &before, "gc");
 }
 
+/// A pack with a `.keep` stays also when `repack` copies what it holds, and one that
+/// `--keep-pack` names stays and is not copied.
+#[test]
+fn a_pack_to_be_kept_stays_when_its_objects_are_copied() {
+    for rev in ["v1", "main"] {
+        let (tmp, idx, _) = commit_in_a_pack(rev);
+        let pack = Path::new(idx.file_name().unwrap()).with_extension("pack");
+        fs::write(idx.with_extension("keep"), b"").unwrap();
+        for line in [
+            "repack -a -d",
+            "repack -a -d -b",
+            "repack -d --pack-kept-objects",
+            "repack -a -d --pack-kept-objects",
+            "repack -a -d --pack-kept-objects --keep-pack=PACK",
+            "repack -a -d -k --pack-kept-objects",
+            "repack -A -d --pack-kept-objects",
+            "repack --cruft -d --pack-kept-objects",
+            "-c repack.packKeptObjects=true repack -a -d",
+            "-c repack.packKeptObjects=true repack -a -d --no-pack-kept-objects",
+            "-c repack.packKeptObjects=false repack -a -d -b",
+            "-c repack.packKeptObjects=true gc",
+        ] {
+            let line = line.replace("PACK", pack.to_str().unwrap());
+            let seen = ["git", ARKS].map(|program| {
+                let copy = copy_of(&tmp);
+                ok(program, copy.path(), &line);
+                let kept = pack_dir(copy.path()).join(&pack);
+                assert!(kept.exists(), "{program} {line}, {rev}");
+                let all = objects(copy.path());
+                fs::remove_file(kept.with_extension("idx")).unwrap();
+                fs::remove_file(kept).unwrap();
+                (all, objects(copy.path()))
+            });
+            assert_eq!(seen[0], seen[1], "{line}, {rev}");
+        }
+    }
+}
+
 /// Only the file name of a pack, with `.pack`, counts for `--keep-pack`.
 #[test]
 fn keep_pack_takes_the_whole_file_name() {

@@ -1,6 +1,8 @@
 //! What `repack` asks before it deletes the packs it replaces, and what goes first.
 
-use super::packs::{Packs, is_complete, is_intact, is_sound, is_to_stay, refuse_damaged_index};
+use super::packs::{
+    Packs, is_complete, is_intact, is_named, is_sound, is_to_stay, refuse_damaged_index,
+};
 use super::promised::Promised;
 use crate::error::{CliError, CliResult};
 use arks_object::RawObject;
@@ -15,6 +17,27 @@ use std::path::{Path, PathBuf};
 
 fn unable_to_read(oid: &Oid) -> CliError {
     CliError::fatal(format!("unable to read {}", oid.to_hex()))
+}
+
+/// The packs with a `.keep` whose objects go into the new pack too, while they stay as they
+/// are: with `--pack-kept-objects` or `repack.packKeptObjects`, else for a bitmap of one pack.
+pub(crate) fn copied_and_kept(
+    repo: &Repository,
+    packs: &Packs,
+    asked: Option<bool>,
+    for_bitmap: bool,
+    keep_packs: &[String],
+) -> HashSet<PathBuf> {
+    let config = || arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let asked = asked.or_else(|| config().get_bool("repack.packKeptObjects"));
+    if !asked.unwrap_or(for_bitmap) {
+        return HashSet::new();
+    }
+    let bases = packs.usable.iter().map(|pack| &pack.base);
+    bases
+        .filter(|base| base.with_extension("keep").is_file() && !is_named(base, keep_packs))
+        .cloned()
+        .collect()
 }
 
 /// Those of the `old` packs that are damaged or no longer there. Everything in
