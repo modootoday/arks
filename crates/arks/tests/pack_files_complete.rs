@@ -162,6 +162,17 @@ fn a_pack_without_its_index_is_passed_over() {
     }
 }
 
+fn remove_locks(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            remove_locks(&path);
+        } else if path.extension().is_some_and(|e| e == "lock") {
+            fs::remove_file(&path).unwrap();
+        }
+    }
+}
+
 /// Each of `lines` is killed later at every round, then `gc` and others run.
 fn killed_and_then_gc(lines: &[&str]) {
     let first_pack = |dir: &Path| {
@@ -192,13 +203,13 @@ fn killed_and_then_gc(lines: &[&str]) {
             let over = child.try_wait().unwrap().is_some();
             let _ = child.kill();
             child.wait().unwrap();
+            // The locks of the killed command are not the subject here.
+            remove_locks(&dir.join(".git"));
             nothing_lost(dir, &before, &format!("{line}, killed after {wait} ms"));
             if over {
                 break;
             }
         }
-        // A lock of the killed command is not the subject here.
-        let _ = fs::remove_file(dir.join(".git/packed-refs.lock"));
         for next in ["gc", "repack -a -d", "prune"] {
             let (code, text) = run(ARKS, dir, next);
             let what = format!("{line}, killed, then {next}");
