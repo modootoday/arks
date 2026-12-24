@@ -227,7 +227,8 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
     let old_side = p.old.as_ref().filter(|s| !s.is_tree());
     let new_side = p.new.as_ref().filter(|s| !s.is_tree());
     match (old_side, new_side) {
-        (Some(os), Some(ns)) if os.mode == MODE_GITLINK && ns.mode == MODE_GITLINK => {
+        // Git does not count a submodule at the same commit, whatever is changed in it.
+        (Some(os), Some(ns)) if (os.mode, os.oid) == (MODE_GITLINK, ns.oid) => {
             Ok(Stat::Lines(0, 0))
         }
         (None, None) => Ok(Stat::Lines(0, 0)),
@@ -259,7 +260,8 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
             // Diffstat decides binary-ness from the attribute and the
             // content (`-a` is ignored).
             if pair_is_binary(c, p, &a, &b) {
-                return Ok(Stat::Binary(a.len(), b.len()));
+                let (a, b) = if a == b { (0, 0) } else { (a.len(), b.len()) };
+                return Ok(Stat::Binary(a, b));
             }
             if a.as_slice() == b.as_slice() {
                 return Ok(Stat::Lines(0, 0));
@@ -773,6 +775,10 @@ fn write_stat<W: Write>(
                     }
                 }
                 out.raw(b"\n")?;
+            }
+            // Equal contents, as after a rename or a change of the mode.
+            Stat::Binary(0, 0) => {
+                out.line("", &format!("{lead} {:>number_width$}", "Bin"))?;
             }
             Stat::Binary(a, b) => {
                 let bin = format!("{:>number_width$}", "Bin");

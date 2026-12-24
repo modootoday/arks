@@ -356,6 +356,17 @@ fn issue_853_classic_diff_submodule_dirty_untracked_and_log_parity() {
         "arks diff --submodule=log",
     );
     assert_eq!(arks_log, git_log);
+    for args in [
+        &["diff", "--stat"][..],
+        &["diff", "--numstat"],
+        &["diff", "--shortstat"],
+        &["diff", "HEAD", "--stat"],
+        &["diff-files", "--stat"],
+    ] {
+        let git_out = ok_stdout(&run_git(&ws, args), &format!("git {args:?}"));
+        let arks_out = ok_stdout(&run_arks(&ws, args), &format!("arks {args:?}"));
+        assert_eq!(arks_out, git_out, "moved submodule `{args:?}`");
+    }
 }
 
 #[test]
