@@ -43,6 +43,8 @@ pub(super) fn pathspec(
 #[derive(Default)]
 struct Magic {
     name: Option<String>,
+    /// The long form of the magic, without the parentheses.
+    words: String,
     top: bool,
     literal: bool,
     glob: bool,
@@ -62,7 +64,11 @@ impl Magic {
         let name = if let Some(long) = arg.strip_prefix(":(") {
             magic.long(arg, long)?
         } else if let Some(short) = arg.strip_prefix(':') {
-            magic.short(arg, short)?
+            let name = magic.short(arg, short)?;
+            let words = [(magic.top, "top"), (magic.exclude, "exclude")];
+            let words = words.iter().filter(|w| w.0).map(|w| w.1);
+            magic.words = words.collect::<Vec<_>>().join(",");
+            name
         } else {
             arg
         };
@@ -97,6 +103,7 @@ impl Magic {
     fn long<'a>(&mut self, arg: &str, text: &'a str) -> Result<&'a str, PathspecError> {
         let end = text.find(')');
         let words = &text[..end.unwrap_or(text.len())];
+        self.words = words.into();
         let mut from = 0;
         for (i, c) in words.char_indices().chain([(words.len(), ',')]) {
             if c == ',' && !words[..i].ends_with('\\') || i == words.len() {
@@ -220,8 +227,16 @@ fn item(arg: &str, magic: Magic, place: &Place<'_>) -> Result<Item, PathspecErro
     let pattern = &name[fixed..];
     let wildcard = (!magic.literal && Wildcard::is_in(pattern))
         .then(|| Wildcard::new(pattern, magic.glob, magic.icase));
+    let at_top = match &magic.name {
+        Some(_) => {
+            let comma = if magic.words.is_empty() { "" } else { "," };
+            format!(":({}{comma}prefix:{fixed}){name}", magic.words)
+        }
+        None => arg.to_string(),
+    };
     Ok(Item {
         typed: arg.to_string(),
+        at_top,
         exclude: magic.exclude,
         wildcard,
         name,

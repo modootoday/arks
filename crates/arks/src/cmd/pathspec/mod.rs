@@ -88,6 +88,8 @@ pub(crate) struct Pathspec {
 struct Item {
     /// As typed, for messages.
     typed: String,
+    /// The same argument for a command that runs at the top of the work tree.
+    at_top: String,
     exclude: bool,
     /// The path below the top of the work tree; a trailing `/` asks for a directory, and
     /// the empty name is the top itself.
@@ -158,23 +160,33 @@ impl Pathspec {
         parse::pathspec(args, place, settings)
     }
 
+    /// Whether `path` is selected when every match counts, also after the name of an argument
+    /// was found.
+    pub(crate) fn matches(&self, path: &str, kind: Kind, attributes: &AttributesOf<'_>) -> bool {
+        let any = |exclude| {
+            let mut items = self.items.iter().filter(|item| item.exclude == exclude);
+            items.any(|item| item.find(path, kind, attributes).is_some())
+        };
+        any(false) && !any(true)
+    }
+
     /// Begin to choose among the paths of an index.
-    pub(crate) fn selection(&self) -> Selection<'_> {
+    pub(crate) fn selection(self) -> Selection {
         Selection {
-            spec: self,
             seen: vec![None; self.items.len()],
+            items: self.items,
         }
     }
 }
 
 /// The choice among the paths of an index, with what each argument has found so far.
-pub(crate) struct Selection<'a> {
-    spec: &'a Pathspec,
+pub(crate) struct Selection {
+    items: Vec<Item>,
     /// For each argument the last of [`Found`] that applied to a path.
     seen: Vec<Option<Found>>,
 }
 
-impl Selection<'_> {
+impl Selection {
     /// Whether `path` is selected. To be called once for each path, in the order of the
     /// index.
     pub(crate) fn take(&mut self, path: &str, kind: Kind, attributes: &AttributesOf<'_>) -> bool {
@@ -190,7 +202,7 @@ impl Selection<'_> {
         attributes: &AttributesOf<'_>,
     ) -> bool {
         let mut any = false;
-        for (item, seen) in self.spec.items.iter().zip(&mut self.seen) {
+        for (item, seen) in self.items.iter().zip(&mut self.seen) {
             let done = item.wildcard.is_none() && *seen == Some(Found::Name);
             if item.exclude != exclude || done {
                 continue;
@@ -202,12 +214,21 @@ impl Selection<'_> {
         any
     }
 
+    /// The first argument that selects and has found nothing, or `None`. It is written for a
+    /// command at the top of the work tree, `:(icase,prefix:2)d/x` for `:(icase)x` in `d`:
+    /// that is what `git stash` 2.56.1 prints.
+    pub(crate) fn first_without_a_path(&self) -> Option<&str> {
+        let mut all = self.items.iter().zip(&self.seen);
+        let missing = all.find(|(item, seen)| !item.exclude && seen.is_none());
+        missing.map(|(item, _)| item.at_top.as_str())
+    }
+
     /// The arguments as typed (`.` when there are only exclusions), with what each found
     /// before the exclusions; `Below` when it found paths in a directory and no others. An
     /// exclusion is in the list, with nothing found, only when no argument found anything:
     /// stock git then names it in its message as well.
     pub(crate) fn outcomes(&self) -> impl Iterator<Item = (&str, Option<Found>)> {
-        let all = self.spec.items.iter().zip(&self.seen);
+        let all = self.items.iter().zip(&self.seen);
         let nothing = all
             .clone()
             .all(|(item, seen)| item.exclude || seen.is_none());
