@@ -232,6 +232,38 @@ fn the_other_commands_are_refused_before_they_change_anything() {
     }
 }
 
+/// The commit of `other` has nothing to do with `x`, and the autostash has nothing to do in it.
+#[test]
+fn the_autostash_leaves_an_edit_of_a_marked_file() {
+    let commands = [
+        &["merge", "-q", "--autostash", "other"][..],
+        &["rebase", "-q", "--autostash", "other"],
+        &["pull", "-q", "--rebase", "--autostash", ".", "other"],
+    ];
+    for (args, program) in commands.iter().flat_map(|c| [(c, ARKS), (c, "git")]) {
+        if program != ARKS && !has_git() {
+            continue;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = &tmp.path().join("r");
+        repository(root);
+        ok(root, &["checkout", "-q", "-b", "other"]);
+        write(root, "new", "other");
+        ok(root, &["add", "new"]);
+        ok(root, &["commit", "-q", "-m", "other"]);
+        ok(root, &["checkout", "-q", "main"]);
+        ok(root, &["update-index", "--assume-unchanged", "x"]);
+        write(root, "x", "edited by hand");
+        write(root, "y", "stashed");
+        let out = run(program, root, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{program} {args:?}: {err}");
+        assert_eq!(read(root, "x"), "edited by hand", "{program} {args:?}");
+        assert_eq!(read(root, "y"), "stashed", "{program} {args:?}");
+        assert_eq!(read(root, "new"), "other", "{program} {args:?}");
+    }
+}
+
 /// A refused `rebase --abort` leaves the rebase stopped, so it can be called again.
 #[test]
 fn a_refused_abort_can_be_called_again() {
