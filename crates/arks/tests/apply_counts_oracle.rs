@@ -132,6 +132,15 @@ fn headers_in_other_places_are_taken_as_by_git() {
         "diff --git a/f b/e\nrename from f\nrename to e".to_owned(),
         "diff --git a/f b/e\nrename from f\n".to_owned(),
         "diff --git a/f b/e\nrename to e\n".to_owned(),
+        format!("diff --git a/f b/f\n--- a/f\n{hunk}"),
+        format!("diff --git a/f b/f\n+++ b/f\n{hunk}"),
+        format!("diff --git a/f b/f\nold mode 100644\nnew mode 100755\n--- a/f\n{hunk}"),
+        format!("diff --git a/f b/e\nrename to e\n--- a/f\n{hunk}"),
+        format!("diff --git a/f b/e\nrename from f\n+++ b/e\n{hunk}"),
+        format!("diff --git a/f b/e\nrename to e\n+++ b/e\n{hunk}"),
+        "diff --git a/e b/e\nnew file mode 100644\n+++ b/e\n@@ -0,0 +1 @@\n+1\n".to_owned(),
+        format!("{HEAD}{hunk}text\n@@ -9 +9 @@"),
+        format!("{HEAD}@@ -1,3 +1,3 @@"),
     ];
     for patch in &patches {
         for args in [&["--cached"][..], &["--recount"], &["--check"], &["-R"]] {
