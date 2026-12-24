@@ -25,7 +25,8 @@ pub(crate) fn user_json(st: &HubStore, login: &str) -> Value {
 
 fn pushed_at(st: &HubStore, r: &Repo) -> Option<i64> {
     let g = GitRepo::open(&st.git_dir(&r.owner, &r.name)?).ok()?;
-    g.branches()
+    let branches = g.branches().ok()?;
+    branches
         .iter()
         .filter_map(|(_, o)| g.commit(o).ok())
         .map(|c| c.committer.timestamp)
@@ -35,10 +36,11 @@ fn pushed_at(st: &HubStore, r: &Repo) -> Option<i64> {
 pub(crate) fn repo_json(st: &HubStore, r: &Repo) -> Value {
     let full = r.full_name();
     let git_dir = st.git_dir(&r.owner, &r.name);
-    let empty = git_dir
-        .as_ref()
-        .and_then(|d| GitRepo::open(d).ok())
-        .is_none_or(|g| g.branches().is_empty());
+    // One that cannot be read now is not called empty.
+    let empty = git_dir.as_ref().is_none_or(|d| {
+        let branches = GitRepo::open(d).and_then(|g| g.branches());
+        branches.is_ok_and(|all| all.is_empty())
+    });
     let clone_url = match (&st.git_url, &git_dir) {
         (Some(base), _) => Value::String(format!("{}/{full}.git", base.trim_end_matches('/'))),
         (None, Some(d)) => Value::String(d.display().to_string()),
@@ -494,9 +496,9 @@ fn fork(st: &mut HubStore, owner: &str, name: &str, v: &Value) -> Result<Resp, S
             .unwrap_or(false)
         {
             let mut g = GitRepo::open(&to)?;
-            for (b, _) in g.branches() {
+            for (b, _) in g.branches()? {
                 if b != r.default_branch {
-                    let _ = g.delete_branch(&b);
+                    g.delete_ref(&format!("refs/heads/{b}"))?;
                 }
             }
         }
@@ -531,15 +533,15 @@ fn merge_upstream(st: &mut HubStore, owner: &str, name: &str, v: &Value) -> Resu
         ));
     };
     let src = GitRepo::open(&src_dir)?;
-    let Some(tip) = src.resolve(&branch) else {
+    let Some(tip) = src.find(&branch)? else {
         return Ok(invalid(format!("branch {branch:?} not found in {source}")));
     };
     git::union_objects(&src_dir, &dst_dir)?;
     let mut dst = GitRepo::open(&dst_dir)?;
-    let cur = dst.resolve(&branch);
+    let cur = dst.branch_tip(&branch)?;
     let kind = match cur {
         Some(c) if c == tip => "none",
-        Some(c) if dst.is_ancestor(&c, &tip) => "fast-forward",
+        Some(c) if dst.is_ancestor(&c, &tip)? => "fast-forward",
         Some(_) if !force => {
             return Ok((
                 409,
@@ -550,8 +552,11 @@ fn merge_upstream(st: &mut HubStore, owner: &str, name: &str, v: &Value) -> Resu
         Some(_) => "hard-reset",
         None => "create",
     };
-    if kind != "none" {
-        dst.set_branch(&branch, &tip)?;
+    if kind != "none" && !dst.move_branch(&branch, &tip, cur.as_ref())? {
+        return Ok((
+            409,
+            json!({"message": format!("branch {branch:?} was modified, try again")}),
+        ));
     }
     Ok((
         200,
@@ -594,7 +599,7 @@ fn generate(st: &mut HubStore, owner: &str, name: &str, v: &Value) -> Result<Res
             .get("include_all_branches")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        for (b, tip) in s.branches() {
+        for (b, tip) in s.branches()? {
             if !all && b != src.default_branch {
                 continue;
             }
@@ -657,7 +662,7 @@ fn contents(st: &HubStore, r: &Repo, path: &str, rev: Option<&str>) -> Result<Re
     };
     let g = GitRepo::open(&dir)?;
     let rev = rev.unwrap_or(&r.default_branch);
-    let Some(commit) = g.resolve(rev) else {
+    let Some(commit) = g.find(rev)? else {
         return Ok((
             404,
             json!({"message": format!("No commit found for the ref {rev}")}),
@@ -804,7 +809,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
             if let Some(b) = str_field(&v, "default_branch") {
                 if let Some(d) = st.git_dir(&cur.owner, &cur.name) {
                     let g = GitRepo::open(&d)?;
-                    if g.resolve(b).is_none() && !g.branches().is_empty() {
+                    if g.find(b)?.is_none() && !g.branches()?.is_empty() {
                         return Ok(Some(invalid(format!("branch {b:?} does not exist"))));
                     }
                     std::fs::write(d.join("HEAD"), format!("ref: refs/heads/{b}\n"))
@@ -864,7 +869,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
             };
             let g = GitRepo::open(&d)?;
             let items: Vec<Value> = g
-                .branches()
+                .branches()?
                 .iter()
                 .map(|(b, o)| branch_json(st, &r, &g, b, o))
                 .collect();
@@ -877,7 +882,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
             };
             let g = GitRepo::open(&d)?;
             Ok(Some(
-                match g.branches().into_iter().find(|(n, _)| *n == b) {
+                match g.branches()?.into_iter().find(|(n, _)| *n == b) {
                     Some((n, o)) => (200, branch_json(st, &r, &g, &n, &o)),
                     None => (404, json!({"message": "Branch not found"})),
                 },
@@ -891,32 +896,26 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                 return Ok(Some((409, json!({"message": "Git Repository is empty."}))));
             };
             let mut g = GitRepo::open(&d)?;
-            let Some(oid) = g.resolve(sha) else {
+            let Some(oid) = g.find(sha)? else {
                 return Ok(Some(invalid(format!("object {sha} does not exist"))));
             };
-            if g.resolve(rf).is_some() {
+            if !g.move_branch(rf, &oid, None)? {
                 return Ok(Some(invalid("Reference already exists")));
             }
-            g.set_branch(rf, &oid)?;
             Ok(Some((
                 201,
                 json!({"ref": rf, "object": {"sha": oid.to_hex(), "type": "commit"}}),
             )))
         }
         ("DELETE", ["git", "refs", kind @ ("heads" | "tags"), b @ ..]) => {
-            let b = b.join("/");
+            let full = format!("refs/{kind}/{}", b.join("/"));
             let Some(d) = st.git_dir(&owner, &name) else {
                 return Ok(Some(not_found()));
             };
-            let mut g = GitRepo::open(&d)?;
-            let res = if *kind == "heads" {
-                g.delete_branch(&b)
+            Ok(Some(if GitRepo::open(&d)?.delete_ref(&full)? {
+                no_content()
             } else {
-                g.delete_tag(&b)
-            };
-            Ok(Some(match res {
-                Ok(()) => no_content(),
-                Err(_) => (422, json!({"message": "Reference does not exist"})),
+                (422, json!({"message": "Reference does not exist"}))
             }))
         }
         ("GET", ["commits"]) => {
@@ -931,7 +930,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                 .query_param("per_page")
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(30usize);
-            let Some(tip) = g.resolve(&rev) else {
+            let Some(tip) = g.find(&rev)? else {
                 return Ok(Some(not_found()));
             };
             let full = r.full_name();
@@ -947,7 +946,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                 return Ok(Some(not_found()));
             };
             let g = GitRepo::open(&d)?;
-            let Some(oid) = g.resolve(rf) else {
+            let Some(oid) = g.find(rf)? else {
                 return Ok(Some((
                     422,
                     json!({"message": format!("No commit found for SHA: {rf}")}),
@@ -990,7 +989,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                 return Ok(Some(not_found()));
             };
             let g = GitRepo::open(&d)?;
-            let Some(tip) = g.resolve(&rev) else {
+            let Some(tip) = g.find(&rev)? else {
                 return Ok(Some(not_found()));
             };
             let prefix = format!(

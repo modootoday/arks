@@ -14,9 +14,10 @@
 
 use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use arks_oid::Oid;
-use arks_refs::RefTarget;
-use arks_repo::{PathMergeStop, Repository};
-use arks_store::ObjectStore;
+use arks_refs::{RefTarget, RefsError};
+use arks_repo::{PathMergeStop, RepoError, Repository};
+use arks_store::{ObjectStore, StoreError};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -105,6 +106,14 @@ fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+fn full_name(branch: &str) -> String {
+    if branch.starts_with("refs/") {
+        branch.to_string()
+    } else {
+        format!("refs/heads/{branch}")
+    }
+}
+
 impl GitRepo {
     pub fn open(dir: &Path) -> Result<Self, String> {
         Ok(Self {
@@ -120,51 +129,68 @@ impl GitRepo {
         }
     }
 
-    pub fn branches(&self) -> Vec<(String, Oid)> {
-        self.repo
-            .refs()
-            .list_refs("refs/heads/")
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(n, o)| (n.trim_start_matches("refs/heads/").to_string(), o))
-            .collect()
+    pub fn branches(&self) -> Result<Vec<(String, Oid)>, String> {
+        let refs = self.repo.refs().list_refs("refs/heads/").map_err(err)?;
+        let short = |name: String| name.trim_start_matches("refs/heads/").to_string();
+        Ok(refs.into_iter().map(|(n, o)| (short(n), o)).collect())
     }
 
     /// Resolve a branch, tag, `refs/…` name, `HEAD`, or a full object id to a commit.
-    pub fn resolve(&self, rev: &str) -> Option<Oid> {
-        let refs = self.repo.refs();
+    /// `None` when there is no such name or id, or when it leads to no commit. An error when
+    /// it cannot be read or names an object that is not there: nobody may write by that.
+    pub fn find(&self, rev: &str) -> Result<Option<Oid>, String> {
         let rev = rev.trim();
-        let direct = if rev.is_empty() || rev == "HEAD" {
-            refs.resolve("HEAD").ok()
-        } else {
-            [
-                rev.to_string(),
-                format!("refs/heads/{rev}"),
-                format!("refs/tags/{rev}"),
-            ]
-            .iter()
-            .find_map(|n| refs.resolve(n).ok())
-            .or_else(|| Oid::from_hex(rev).ok())
-        }?;
-        self.peel_commit(direct)
-    }
-
-    fn peel_commit(&self, mut oid: Oid) -> Option<Oid> {
-        for _ in 0..8 {
-            let obj = self.repo.get_object(&oid).ok()?;
-            match obj.kind {
-                ObjectKind::Commit => return Some(oid),
-                ObjectKind::Tag => {
-                    let text = String::from_utf8_lossy(&obj.payload).into_owned();
-                    oid = text
-                        .lines()
-                        .find_map(|l| l.strip_prefix("object "))
-                        .and_then(|h| Oid::from_hex(h.trim()).ok())?;
-                }
-                _ => return None,
+        let short = [format!("refs/heads/{rev}"), format!("refs/tags/{rev}")];
+        let names = match rev {
+            "" | "HEAD" => vec!["HEAD".to_string()],
+            _ if rev.starts_with("refs/") => vec![rev.to_string()],
+            // `ORIG_HEAD` and others lie beside `HEAD`; a branch can end like them.
+            _ if rev.ends_with("_HEAD") => [&[rev.to_string()][..], &short].concat(),
+            _ => short.to_vec(),
+        };
+        for name in names {
+            match self.repo.refs().resolve(&name) {
+                Ok(oid) => return self.peel_commit(oid),
+                Err(RefsError::NotFound(_) | RefsError::InvalidRefname(_)) => {}
+                Err(e) => return Err(err(e)),
             }
         }
-        None
+        let Ok(oid) = Oid::from_hex(rev) else {
+            return Ok(None);
+        };
+        match self.repo.get_object(&oid) {
+            Err(RepoError::Store(StoreError::NotFound(_))) => Ok(None),
+            _ => self.peel_commit(oid),
+        }
+    }
+
+    /// The commit of a branch, or `None` when there is no such branch. A branch or a commit
+    /// that cannot be read is an error, so that nobody takes it for a missing one.
+    pub fn branch_tip(&self, branch: &str) -> Result<Option<Oid>, String> {
+        match self.repo.refs().resolve(&full_name(branch)) {
+            Ok(oid) => self.commit(&oid).map(|_| Some(oid)),
+            Err(RefsError::NotFound(_) | RefsError::InvalidRefname(_)) => Ok(None),
+            Err(e) => Err(err(e)),
+        }
+    }
+
+    fn peel_commit(&self, mut oid: Oid) -> Result<Option<Oid>, String> {
+        for _ in 0..8 {
+            let obj = self.repo.get_object(&oid).map_err(err)?;
+            match obj.kind {
+                ObjectKind::Commit => return Ok(Some(oid)),
+                ObjectKind::Tag => {
+                    let text = String::from_utf8_lossy(&obj.payload).into_owned();
+                    let named = text.lines().find_map(|l| l.strip_prefix("object "));
+                    let Some(next) = named.and_then(|h| Oid::from_hex(h.trim()).ok()) else {
+                        return Ok(None);
+                    };
+                    oid = next;
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 
     pub fn commit(&self, oid: &Oid) -> Result<Commit, String> {
@@ -220,43 +246,62 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Commits reachable from `tips`, newest committer time first.
+    /// Commits reachable from `tips`, newest committer time first. What cannot be read is
+    /// left out; [`Self::whole_range`] is for those that write by the answer.
     pub fn log(&self, tips: &[Oid], limit: usize) -> Vec<(Oid, Commit)> {
-        let mut seen = HashSet::new();
+        self.log_or_part(tips, limit).0
+    }
+
+    /// [`Self::log`], and whether something was left out.
+    pub fn log_or_part(&self, tips: &[Oid], limit: usize) -> (Vec<(Oid, Commit)>, bool) {
+        let part = Cell::new(false);
+        let read = |oid: &Oid| {
+            let commit = self.commit(oid).ok();
+            part.set(part.get() || commit.is_none());
+            Ok(commit)
+        };
+        let found = self.walk(tips, limit, &HashSet::new(), &read);
+        (found.unwrap_or_default(), part.get())
+    }
+
+    fn walk(
+        &self,
+        tips: &[Oid],
+        limit: usize,
+        exclude: &HashSet<Oid>,
+        read: &dyn Fn(&Oid) -> Result<Option<Commit>, String>,
+    ) -> Result<Vec<(Oid, Commit)>, String> {
+        let mut seen = exclude.clone();
         let mut frontier: Vec<(i64, Oid, Commit)> = Vec::new();
-        for t in tips {
-            if seen.insert(*t)
-                && let Ok(c) = self.commit(t)
-            {
-                frontier.push((c.committer.timestamp, *t, c));
-            }
-        }
+        let mut next = tips.to_vec();
         let mut out = Vec::new();
-        while out.len() < limit {
-            let Some(i) = (0..frontier.len()).max_by_key(|i| frontier[*i].0) else {
-                break;
-            };
-            let (_, oid, c) = frontier.swap_remove(i);
-            for p in &c.parents {
-                if seen.insert(*p)
-                    && let Ok(pc) = self.commit(p)
+        loop {
+            for oid in next {
+                if seen.insert(oid)
+                    && let Some(c) = read(&oid)?
                 {
-                    frontier.push((pc.committer.timestamp, *p, pc));
+                    frontier.push((c.committer.timestamp, oid, c));
                 }
             }
+            let newest = (0..frontier.len()).max_by_key(|i| frontier[*i].0);
+            let Some(i) = newest.filter(|_| out.len() < limit) else {
+                return Ok(out);
+            };
+            let (_, oid, c) = frontier.swap_remove(i);
+            let ends = self.repo.is_shallow_commit(&oid);
+            next = if ends { Vec::new() } else { c.parents.clone() };
             out.push((oid, c));
         }
-        out
     }
 
-    pub fn is_ancestor(&self, a: &Oid, b: &Oid) -> bool {
-        arks_repo::ancestor_set(&self.repo, *b)
-            .map(|s| s.contains(a))
-            .unwrap_or(false)
+    /// Whether the commit `b` has `a` in its history.
+    pub fn is_ancestor(&self, a: &Oid, b: &Oid) -> Result<bool, String> {
+        let history = arks_repo::ancestor_set(&self.repo, *b).map_err(err)?;
+        Ok(history.contains(a))
     }
 
-    pub fn merge_base(&self, a: &Oid, b: &Oid) -> Option<Oid> {
-        arks_repo::merge_base_oid(&self.repo, a, b).ok().flatten()
+    pub fn merge_base(&self, a: &Oid, b: &Oid) -> Result<Option<Oid>, String> {
+        arks_repo::merge_base_oid(&self.repo, a, b).map_err(err)
     }
 
     /// The merge of two commits from all of their merge bases.
@@ -264,16 +309,28 @@ impl GitRepo {
         arks_repo::merge_commit_paths(&self.repo, a, b).map_err(err)
     }
 
-    /// Commits on `head` that are not on `base` (oldest first).
-    pub fn range(&self, base: &Oid, head: &Oid) -> Vec<(Oid, Commit)> {
-        let exclude = arks_repo::ancestor_set(&self.repo, *base).unwrap_or_default();
-        let mut out: Vec<(Oid, Commit)> = self
-            .log(&[*head], 10_000)
-            .into_iter()
-            .filter(|(o, _)| !exclude.contains(o))
-            .collect();
+    /// Commits on `head` that are not on `base` (oldest first), to show them: the newest
+    /// 10,000.
+    pub fn range(&self, base: &Oid, head: &Oid) -> Result<Vec<(Oid, Commit)>, String> {
+        self.newest_of_range(base, head, 10_000)
+    }
+
+    /// [`Self::range`] without an end, for those that write by the answer.
+    pub fn whole_range(&self, base: &Oid, head: &Oid) -> Result<Vec<(Oid, Commit)>, String> {
+        self.newest_of_range(base, head, usize::MAX)
+    }
+
+    fn newest_of_range(
+        &self,
+        base: &Oid,
+        head: &Oid,
+        limit: usize,
+    ) -> Result<Vec<(Oid, Commit)>, String> {
+        let exclude = arks_repo::ancestor_set(&self.repo, *base).map_err(err)?;
+        let read = |oid: &Oid| self.commit(oid).map(Some);
+        let mut out = self.walk(&[*head], limit, &exclude, &read)?;
         out.reverse();
-        out
+        Ok(out)
     }
 
     fn put(&mut self, kind: ObjectKind, payload: Vec<u8>) -> Result<Oid, String> {
@@ -357,24 +414,55 @@ impl GitRepo {
         self.put(ObjectKind::Commit, c.encode().map_err(err)?)
     }
 
-    /// Point `refs/heads/<branch>` (or a full `refs/…` name) at `oid`.
+    /// Point `refs/heads/<branch>` (or a full `refs/…` name) at `oid`, whatever it held.
     pub fn set_branch(&mut self, branch: &str, oid: &Oid) -> Result<(), String> {
-        let name = if branch.starts_with("refs/") {
-            branch.to_string()
-        } else {
-            format!("refs/heads/{branch}")
-        };
+        let name = full_name(branch);
         self.repo.refs_mut().update(&name, oid, None).map_err(err)
     }
 
-    pub fn delete_branch(&mut self, branch: &str) -> Result<(), String> {
-        let name = format!("refs/heads/{branch}");
-        self.repo.refs_mut().delete(&name, None).map_err(err)
+    /// Point a branch (or a full `refs/…` name) at `new` when it still holds `old`; `None`
+    /// is for one that must not be there yet. `false`: it holds something else, and stays.
+    /// A symbolic ref stays, and the ref that it names is moved.
+    pub fn move_branch(
+        &mut self,
+        branch: &str,
+        new: &Oid,
+        old: Option<&Oid>,
+    ) -> Result<bool, String> {
+        let mut name = full_name(branch);
+        if old.is_some() {
+            for _ in 0..5 {
+                match self.repo.refs().read(&name) {
+                    Ok(RefTarget::Symbolic(next)) => name = next,
+                    Ok(RefTarget::Direct(_)) | Err(RefsError::NotFound(_)) => break,
+                    Err(e) => return Err(err(e)),
+                }
+            }
+        }
+        let done = match old {
+            Some(old) => self.repo.refs_mut().update(&name, new, Some(old)),
+            None => self.repo.refs_mut().update_if_absent(&name, new),
+        };
+        match done {
+            Ok(()) => Ok(true),
+            Err(RefsError::UpdateRejected { .. }) => Ok(false),
+            Err(e) => Err(err(e)),
+        }
     }
 
-    pub fn delete_tag(&mut self, tag: &str) -> Result<(), String> {
-        let name = format!("refs/tags/{tag}");
-        self.repo.refs_mut().delete(&name, None).map_err(err)
+    /// Delete a branch when it still holds `old`.
+    pub fn delete_branch_at(&mut self, branch: &str, old: &Oid) -> Result<(), String> {
+        let name = full_name(branch);
+        self.repo.refs_mut().delete(&name, Some(old)).map_err(err)
+    }
+
+    /// Delete a ref by its full name. `false`: there is none.
+    pub fn delete_ref(&mut self, name: &str) -> Result<bool, String> {
+        match self.repo.refs_mut().delete(name, None) {
+            Ok(()) => Ok(true),
+            Err(RefsError::NotFound(_) | RefsError::InvalidRefname(_)) => Ok(false),
+            Err(e) => Err(err(e)),
+        }
     }
 
     /// Add files on top of `branch` (creating it when absent) as one commit.
@@ -386,7 +474,7 @@ impl GitRepo {
         who: &str,
         when: i64,
     ) -> Result<Oid, String> {
-        let parent = self.resolve(branch);
+        let parent = self.branch_tip(branch)?;
         let mut flat = match parent {
             Some(p) => self.flatten(&p)?,
             None => Flat::new(),
@@ -396,8 +484,11 @@ impl GitRepo {
             flat.insert(path.clone(), (TreeMode::File, oid));
         }
         let tree = self.write_flat(&flat)?;
-        let c = self.write_commit(tree, parent.into_iter().collect(), message, who, when)?;
-        self.set_branch(branch, &c)?;
+        let parents = parent.into_iter().collect();
+        let c = self.write_commit(tree, parents, message, who, when)?;
+        if !self.move_branch(branch, &c, parent.as_ref())? {
+            return Err(format!("branch {branch:?} was modified"));
+        }
         Ok(c)
     }
 }
@@ -590,6 +681,14 @@ pub(crate) fn hunks(a: &str, b: &str) -> String {
     out
 }
 
+#[cfg(test)]
+impl GitRepo {
+    /// [`Self::find`] in a repository that can be read.
+    pub fn resolve(&self, rev: &str) -> Option<Oid> {
+        self.find(rev).unwrap()
+    }
+}
+
 /// Breadth-first reachable object closure check helper for tests.
 #[cfg(test)]
 pub(crate) fn reachable_count(g: &GitRepo, tip: &Oid) -> usize {
@@ -641,7 +740,7 @@ mod tests {
             .unwrap();
         let c2 = g.commit_files("topic", &[], "noop", "u", 2).unwrap();
         assert_eq!(g.resolve("main"), Some(c1));
-        assert!(g.is_ancestor(&c1, &c2) || g.resolve("topic") == Some(c2));
+        assert!(g.is_ancestor(&c2, &c2).unwrap() && g.resolve("topic") == Some(c2));
         g.set_branch("topic", &c1).unwrap();
         let c3 = g
             .commit_files(
@@ -652,7 +751,7 @@ mod tests {
                 3,
             )
             .unwrap();
-        assert!(g.is_ancestor(&c1, &c3));
+        assert!(g.is_ancestor(&c1, &c3).unwrap());
         assert_eq!(reachable_count(&g, &c3), 2);
         let f = g.flatten(&c3).unwrap();
         assert!(f.contains_key("src/a.rs"));

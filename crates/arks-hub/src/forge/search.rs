@@ -10,6 +10,7 @@ use super::git::GitRepo;
 use super::{Req, RouteResult, iso8601, segments};
 use crate::store::{HubStore, Issue, Pull, Repo};
 use serde_json::{Value, json};
+use std::cell::Cell;
 
 pub(crate) fn decode(s: &str) -> String {
     crate::serve::urlencoding_lite_decode(s)
@@ -134,7 +135,13 @@ enum Item<'a> {
     Pull(&'a Pull),
 }
 
-fn issue_like_match(st: &HubStore, q: &Query, it: &Item<'_>) -> bool {
+/// What was found, or nothing when it could not be read: then the search is not complete.
+fn read<T>(partial: &Cell<bool>, found: Result<T, String>) -> Option<T> {
+    partial.set(partial.get() || found.is_err());
+    found.ok()
+}
+
+fn issue_like_match(st: &HubStore, q: &Query, it: &Item<'_>, partial: &Cell<bool>) -> bool {
     let (
         owner,
         repo,
@@ -303,9 +310,10 @@ fn issue_like_match(st: &HubStore, q: &Query, it: &Item<'_>) -> bool {
             "status" => match it {
                 Item::Pull(p) => {
                     let sha = super::status::key(st, &p.owner, &p.repo, &p.head);
-                    super::status::combined_state(&super::status::latest(
-                        st, &p.owner, &p.repo, &sha,
-                    )) == v
+                    read(partial, sha).is_some_and(|sha| {
+                        let all = super::status::latest(st, &p.owner, &p.repo, &sha);
+                        super::status::combined_state(&all) == v
+                    })
                 }
                 Item::Issue(_) => false,
             },
@@ -336,15 +344,15 @@ fn issue_like_match(st: &HubStore, q: &Query, it: &Item<'_>) -> bool {
     terms_hit(q, &in_fields)
 }
 
-fn repo_match(st: &HubStore, q: &Query, r: &Repo) -> bool {
+fn repo_match(st: &HubStore, q: &Query, r: &Repo, partial: &Cell<bool>) -> bool {
     let full = r.full_name();
     let readme = st
         .git_dir(&r.owner, &r.name)
-        .and_then(|d| GitRepo::open(&d).ok())
+        .and_then(|d| read(partial, GitRepo::open(&d)))
         .and_then(|g| {
-            let tip = g.resolve(&r.default_branch)?;
-            let (_, o) = g.lookup(&tip, "README.md").ok()??;
-            g.blob(&o).ok()
+            let tip = read(partial, g.find(&r.default_branch))??;
+            let (_, o) = read(partial, g.lookup(&tip, "README.md"))??;
+            read(partial, g.blob(&o))
         })
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
@@ -433,7 +441,7 @@ fn language_of(path: &str) -> &'static str {
     }
 }
 
-fn code_search(st: &HubStore, q: &Query, limit: usize) -> Vec<Value> {
+fn code_search(st: &HubStore, q: &Query, limit: usize, partial: &Cell<bool>) -> Vec<Value> {
     let mut out = Vec::new();
     for r in &st.db.repos {
         let full = r.full_name();
@@ -447,21 +455,21 @@ fn code_search(st: &HubStore, q: &Query, limit: usize) -> Vec<Value> {
         }
         let Some(g) = st
             .git_dir(&r.owner, &r.name)
-            .and_then(|d| GitRepo::open(&d).ok())
+            .and_then(|d| read(partial, GitRepo::open(&d)))
         else {
             continue;
         };
-        let Some(tip) = g.resolve(&r.default_branch) else {
+        let Some(tip) = read(partial, g.find(&r.default_branch)).flatten() else {
             continue;
         };
-        let Ok(files) = g.flatten(&tip) else {
+        let Some(files) = read(partial, g.flatten(&tip)) else {
             continue;
         };
         for (path, (mode, oid)) in files {
             if mode == arks_object::TreeMode::Gitlink {
                 continue;
             }
-            let Ok(bytes) = g.blob(&oid) else {
+            let Some(bytes) = read(partial, g.blob(&oid)) else {
                 continue;
             };
             if bytes.contains(&0) {
@@ -537,18 +545,21 @@ fn code_search(st: &HubStore, q: &Query, limit: usize) -> Vec<Value> {
     out
 }
 
-fn commit_search(st: &HubStore, q: &Query, limit: usize) -> Vec<Value> {
+fn commit_search(st: &HubStore, q: &Query, limit: usize, partial: &Cell<bool>) -> Vec<Value> {
     let mut out = Vec::new();
     for r in &st.db.repos {
         let full = r.full_name();
         let Some(g) = st
             .git_dir(&r.owner, &r.name)
-            .and_then(|d| GitRepo::open(&d).ok())
+            .and_then(|d| read(partial, GitRepo::open(&d)))
         else {
             continue;
         };
-        let tips: Vec<arks_oid::Oid> = g.branches().into_iter().map(|(_, o)| o).collect();
-        for (oid, c) in g.log(&tips, 10_000) {
+        let branches = read(partial, g.branches()).unwrap_or_default();
+        let tips: Vec<arks_oid::Oid> = branches.into_iter().map(|(_, o)| o).collect();
+        let (commits, part) = g.log_or_part(&tips, 10_000);
+        partial.set(partial.get() || part);
+        for (oid, c) in commits {
             let hex = oid.to_hex();
             let ok = q.quals.iter().all(|(neg, k, v)| {
                 let v = v.as_str();
@@ -626,12 +637,13 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
         .unwrap_or(100usize);
     let order_asc = req.query_param("order").as_deref() == Some("asc");
     let sort = req.query_param("sort");
+    let partial = Cell::new(false);
     let items: Vec<Value> = match *kind {
         "repositories" | "repos" => st
             .db
             .repos
             .iter()
-            .filter(|r| repo_match(st, &q, r))
+            .filter(|r| repo_match(st, &q, r, &partial))
             .take(limit)
             .map(|r| super::repos::repo_json(st, r))
             .collect(),
@@ -651,7 +663,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                     .db
                     .issues
                     .iter()
-                    .filter(|i| issue_like_match(st, &q, &Item::Issue(i)))
+                    .filter(|i| issue_like_match(st, &q, &Item::Issue(i), &partial))
                 {
                     let mut j = super::issues::issue_json(st, i);
                     j["is_pull_request"] = json!(false);
@@ -663,7 +675,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                     .db
                     .pulls
                     .iter()
-                    .filter(|p| issue_like_match(st, &q, &Item::Pull(p)))
+                    .filter(|p| issue_like_match(st, &q, &Item::Pull(p), &partial))
                 {
                     let mut j = super::pulls::pull_json(st, p);
                     j["pull_request"] = json!({"url": j["url"], "merged_at": j["merged_at"]});
@@ -683,9 +695,9 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
             }
             v.into_iter().take(limit).map(|x| x.2).collect()
         }
-        "code" => code_search(st, &q, limit),
+        "code" => code_search(st, &q, limit, &partial),
         "commits" => {
-            let mut v = commit_search(st, &q, limit);
+            let mut v = commit_search(st, &q, limit, &partial);
             if order_asc && sort.is_some() {
                 v.reverse();
             }
@@ -700,7 +712,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
     };
     Ok(Some((
         200,
-        json!({"total_count": items.len(), "incomplete_results": false, "items": items}),
+        json!({"total_count": items.len(), "incomplete_results": partial.get(), "items": items}),
     )))
 }
 

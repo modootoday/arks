@@ -401,16 +401,17 @@ fn fill(base: &str, head: &str, mode: &str) -> Result<(String, String), Fail> {
     let local =
         Local::discover().ok_or_else(|| Fail::Usage("--fill needs a local repository".into()))?;
     let g = &local.repo;
-    let (Some(b), Some(h)) = (
-        g.resolve(base)
-            .or_else(|| g.resolve(&format!("refs/remotes/origin/{base}"))),
-        g.resolve(head),
-    ) else {
+    let find = |rev: &str| g.find(rev).map_err(Fail::Api);
+    let from = match find(base)? {
+        Some(from) => Some(from),
+        None => find(&format!("refs/remotes/origin/{base}"))?,
+    };
+    let (Some(b), Some(h)) = (from, find(head)?) else {
         return usage(format!(
             "could not find local commits between {base} and {head}"
         ));
     };
-    let commits = g.range(&b, &h);
+    let commits = g.range(&b, &h).map_err(Fail::Api)?;
     if commits.is_empty() {
         return usage(format!("no commits between {base} and {head}"));
     }

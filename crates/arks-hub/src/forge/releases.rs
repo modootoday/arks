@@ -11,6 +11,8 @@ use super::{
     Req, Resp, RouteResult, invalid, iso8601, next_id, no_content, not_found, segments, str_field,
 };
 use crate::store::{HubStore, Release, ReleaseAsset, now_secs};
+use arks_object::Commit;
+use arks_oid::Oid;
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::fs;
@@ -93,7 +95,7 @@ fn generate_notes(
     tag: &str,
     target: &str,
     previous: Option<&str>,
-) -> (String, String) {
+) -> Result<(String, String), String> {
     let full = format!("{owner}/{repo}");
     let prev = previous.map(str::to_string).or_else(|| {
         st.db
@@ -125,14 +127,9 @@ fn generate_notes(
         prs += 1;
     }
     if prs == 0
-        && let Some(g) = st.git_dir(owner, repo).and_then(|d| GitRepo::open(&d).ok())
-        && let Some(tip) = g.resolve(target).or_else(|| g.resolve(tag))
+        && let Some(dir) = st.git_dir(owner, repo)
     {
-        let commits = match prev.as_deref().and_then(|p| g.resolve(p)) {
-            Some(base) => g.range(&base, &tip),
-            None => g.log(&[tip], 200).into_iter().rev().collect(),
-        };
-        for (o, c) in commits {
+        for (o, c) in commits_since(&GitRepo::open(&dir)?, prev.as_deref(), target, tag)? {
             lines.push(format!(
                 "* {} ({}) by {}",
                 c.subject(),
@@ -154,23 +151,55 @@ fn generate_notes(
             st.public_base
         )),
     }
-    (tag.to_string(), lines.join("\n"))
+    Ok((tag.to_string(), lines.join("\n")))
+}
+
+/// The commits of a release, oldest first; none when neither `target` nor `tag` is there.
+fn commits_since(
+    g: &GitRepo,
+    prev: Option<&str>,
+    target: &str,
+    tag: &str,
+) -> Result<Vec<(Oid, Commit)>, String> {
+    let tip = match g.find(target)? {
+        Some(tip) => Some(tip),
+        None => g.find(tag)?,
+    };
+    let Some(tip) = tip else {
+        return Ok(Vec::new());
+    };
+    match prev.map(|p| g.find(p)).transpose()?.flatten() {
+        Some(base) => g.range(&base, &tip),
+        None => Ok(g.log(&[tip], 200).into_iter().rev().collect()),
+    }
 }
 
 /// Tag annotation (or commit message) for `notes_from_tag`.
-fn tag_message(st: &HubStore, owner: &str, repo: &str, tag: &str) -> Option<String> {
-    let dir = st.git_dir(owner, repo)?;
+fn tag_message(
+    st: &HubStore,
+    owner: &str,
+    repo: &str,
+    tag: &str,
+) -> Result<Option<String>, String> {
+    let Some(dir) = st.git_dir(owner, repo) else {
+        return Ok(None);
+    };
     let raw = fs::read_to_string(dir.join("refs/tags").join(tag)).ok();
-    let g = GitRepo::open(&dir).ok()?;
-    let oid = raw
-        .and_then(|s| arks_oid::Oid::from_hex(s.trim()).ok())
-        .or_else(|| g.resolve(&format!("refs/tags/{tag}")))?;
-    let obj = g.blob(&oid).ok()?;
+    let g = GitRepo::open(&dir)?;
+    let oid = match raw.and_then(|s| Oid::from_hex(s.trim()).ok()) {
+        Some(oid) => Some(oid),
+        None => g.find(&format!("refs/tags/{tag}"))?,
+    };
+    let Some(oid) = oid else {
+        return Ok(None);
+    };
+    let obj = g.blob(&oid)?;
     let text = String::from_utf8_lossy(&obj).into_owned();
     if text.starts_with("object ") {
-        return text.split_once("\n\n").map(|(_, m)| m.trim().to_string());
+        let message = text.split_once("\n\n");
+        return Ok(message.map(|(_, m)| m.trim().to_string()));
     }
-    g.commit(&oid).ok().map(|c| c.message.trim().to_string())
+    Ok(Some(g.commit(&oid)?.message.trim().to_string()))
 }
 
 /// Create the tag at `target` when it is missing (Git content only).
@@ -186,14 +215,14 @@ fn ensure_tag(
         return Ok(verify.then(|| format!("tag {tag} doesn't exist in the repository")));
     };
     let mut g = GitRepo::open(&dir)?;
-    if g.resolve(&format!("refs/tags/{tag}")).is_some() {
+    if g.find(&format!("refs/tags/{tag}"))?.is_some() {
         return Ok(None);
     }
     if verify {
         return Ok(Some(format!("tag {tag} doesn't exist in the repository")));
     }
-    if let Some(oid) = g.resolve(target) {
-        g.set_branch(&format!("refs/tags/{tag}"), &oid)?;
+    if let Some(oid) = g.find(target)? {
+        g.move_branch(&format!("refs/tags/{tag}"), &oid, None)?;
     }
     Ok(None)
 }
@@ -286,7 +315,7 @@ fn create(st: &mut HubStore, owner: &str, repo: &str, v: &Value) -> Result<Resp,
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if want_notes {
-        let (name, notes) = generate_notes(st, owner, repo, &tag, &target, None);
+        let (name, notes) = generate_notes(st, owner, repo, &tag, &target, None)?;
         if r.name.is_empty() {
             r.name = name;
         }
@@ -300,7 +329,7 @@ fn create(st: &mut HubStore, owner: &str, repo: &str, v: &Value) -> Result<Resp,
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        r.body = tag_message(st, owner, repo, &tag).unwrap_or_default();
+        r.body = tag_message(st, owner, repo, &tag)?.unwrap_or_default();
     }
     if r.name.is_empty() {
         r.name = tag.clone();
@@ -358,7 +387,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                 tag,
                 target,
                 str_field(&v, "previous_tag_name"),
-            );
+            )?;
             Ok(Some((200, json!({"name": name, "body": body}))))
         }
         ("GET", ["latest"]) => Ok(Some(
