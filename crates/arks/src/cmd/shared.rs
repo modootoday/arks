@@ -868,7 +868,7 @@ pub(crate) fn collect_untracked_with(
     dir: &Path,
     entries: &[arks_index::IndexEntry],
     out: &mut Vec<String>,
-    ignore: Option<&mut crate::cmd::ignore::Ignore>,
+    mut ignore: Option<&mut crate::cmd::ignore::Ignore>,
 ) -> CliResult<()> {
     let before = out.len();
     let mut rel_buf = dir
@@ -889,7 +889,10 @@ pub(crate) fn collect_untracked_with(
     } else {
         index_slice_under_dir(entries, &rel_buf)
     };
-    collect_untracked_rec(dir, &mut rel_buf, slice, out, ignore)?;
+    collect_untracked_rec(dir, &mut rel_buf, slice, out, ignore.as_deref_mut())?;
+    if let Some(ignore) = ignore {
+        ignore.check()?;
+    }
     out[before..].sort();
     Ok(())
 }

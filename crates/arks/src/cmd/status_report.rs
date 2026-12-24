@@ -457,6 +457,7 @@ pub fn collect_ignored(repo: &Repository) -> CliResult<Vec<String>> {
     let mut ig = crate::cmd::ignore::Ignore::new(&work);
     let mut out = Vec::new();
     ignored_rec(&work, &work, &indexed, &mut ig, &mut out)?;
+    ig.check()?;
     out.sort();
     Ok(out)
 }
