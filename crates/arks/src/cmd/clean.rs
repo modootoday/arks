@@ -475,6 +475,7 @@ mod tests {
             paths: None,
         }
         .entries(&[])
+        .unwrap()
     }
 
     fn remove(entries: &[Entry], work: &Path) -> bool {
