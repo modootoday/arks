@@ -4,6 +4,7 @@
 //! Fs-1: FF + `--no-ff` when FF-capable.
 //! Fs-2: diverged three-way merge (clean or conflicted index).
 
+use crate::cmd::hook_points;
 use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, forget, keep_as_entry};
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -444,7 +445,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         if o.stat && !o.quiet {
             print_merge_diffstat(&repo, &head, &theirs)?;
         }
-        run_post_merge(&repo, o.squash);
+        hook_points::post_merge(&repo, o.squash);
         return Ok(());
     }
     if o.ff == Ff::Only {
@@ -645,41 +646,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         }
         return Ok(());
     }
-    // pre-merge-commit gates the merge commit (skipped by --no-verify);
-    // prepare-commit-msg then sees the message with source `merge`. When
-    // either refuses, the merge stays in progress, as in Git.
-    let hooks = crate::cmd::hooks::run_sync_hook_with_args(
-        &repo,
-        o.no_verify,
-        "pre-merge-commit",
-        &[],
-        None,
-    )
-    .and_then(|()| {
-        crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
-            &repo,
-            false,
-            &mut msg,
-            "merge",
-            None,
-            &[],
-        )
-    });
-    if hooks.is_err() {
-        std::fs::write(
-            repo.git_dir().join("MERGE_HEAD"),
-            format!("{}\n", theirs.to_hex()),
-        )?;
-        std::fs::write(repo.git_dir().join("MERGE_MSG"), &msg)?;
-        std::fs::write(
-            repo.git_dir().join("MERGE_MODE"),
-            if o.ff == Ff::Never { "no-ff" } else { "" },
-        )?;
-        return Err(CliError::Exit(
-            1,
-            "Not committing merge; use 'git commit' to complete the merge.".into(),
-        ));
-    }
+    hook_points::before_merge_commit(&repo, o.no_verify, &mut msg, &theirs, o.ff == Ff::Never)?;
     if o.signoff {
         msg = crate::cmd::core::add_signoff(&msg);
     }
@@ -756,20 +723,8 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     if o.stat && !o.quiet {
         print_merge_diffstat(&repo, &head, &coid)?;
     }
-    run_post_merge(&repo, false);
+    hook_points::post_merge(&repo, false);
     Ok(())
-}
-
-/// `post-merge <squash>`: after a merge that updated the work tree; its exit
-/// status does not affect the merge (githooks(5)).
-fn run_post_merge(repo: &arks_repo::Repository, squash: bool) {
-    let _ = crate::cmd::hooks::run_sync_hook_with_args(
-        repo,
-        false,
-        "post-merge",
-        &[if squash { "1" } else { "0" }],
-        None,
-    );
 }
 
 /// `.git/SQUASH_MSG` after `--squash`: the squashed commits, newest first.

@@ -248,7 +248,7 @@ file	crates/arks/src/cmd/mcp/tools.rs	1200
 file	crates/arks/src/cmd/mcp/transport.rs	1300
 file	crates/arks/src/cmd/merge_engine.rs	1050
 file	crates/arks/src/cmd/onboarding.rs	1100
-file	crates/arks/src/cmd/pick.rs	1100
+file	crates/arks/src/cmd/pick.rs	1050
 file	crates/arks/src/cmd/plumbing.rs	1050
 file	crates/arks/src/cmd/rebase.rs	1700
 file	crates/arks/src/cmd/remote_local.rs	1100
@@ -382,7 +382,7 @@ function	crates/arks/src/cmd/bridge/filter_branch/mod.rs::<'a>Rewrite<'a>::rewri
 function	crates/arks/src/cmd/bridge/send_email/mod.rs::run	550
 function	crates/arks/src/cmd/bridge/tools.rs::builtins	350
 function	crates/arks/src/cmd/bundle.rs::bundle_create	200
-function	crates/arks/src/cmd/commit.rs::commit_with_index_snapshot	250
+function	crates/arks/src/cmd/commit.rs::commit_with_index_snapshot	200
 function	crates/arks/src/cmd/commit_graph.rs::write_cmd	250
 function	crates/arks/src/cmd/config/mod.rs::cmd_config	200
 function	crates/arks/src/cmd/core/add.rs::cmd_add	750

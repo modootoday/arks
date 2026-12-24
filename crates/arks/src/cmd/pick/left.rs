@@ -3,7 +3,7 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-cherry-pick#_sequencer_subcommands>
 
-use super::{Op, failed, sequencer_dir, stopped_op};
+use super::{Op, Opts, failed, sequencer_dir, stopped_op};
 use crate::cmd::switch_tree::commit_files;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, quiet, read_index};
@@ -215,4 +215,27 @@ pub(super) fn may_skip(repo: &Repository, op: Op) -> CliResult<()> {
 pub(super) fn set_orig_head(repo: &Repository, head: &Oid) -> CliResult<()> {
     let file = repo.git_dir().join("ORIG_HEAD");
     Ok(fs::write(file, format!("{}\n", head.to_hex()))?)
+}
+
+/// What `--continue` gives to `commit`: the message is there, without an editor.
+pub(super) fn commit_args(o: &Opts) -> Vec<String> {
+    let mut args = vec!["--no-edit".to_string(), "--cleanup=strip".to_string()];
+    args.extend(o.sign_args.iter().cloned());
+    if o.allow_empty_message {
+        args.push("--allow-empty-message".into());
+    }
+    if crate::util::quiet() {
+        args.push("--quiet".into());
+    }
+    args
+}
+
+pub(super) fn changes_in_the_way(op: Op) -> CliError {
+    let name = op.name();
+    CliError::Exit(
+        128,
+        format!(
+            "error: your local changes would be overwritten by {name}.\nhint: commit your changes or stash them to proceed.\nfatal: {name} failed"
+        ),
+    )
 }

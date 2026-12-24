@@ -567,7 +567,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     let idx_dirty = index.entries.iter().any(|e| e.stage() != 0 || staged(e))
         || head_map.len() != index.entries.iter().filter(|e| e.stage() == 0).count();
     if idx_dirty && !o.no_commit {
-        return Err(changes_in_the_way(op));
+        return Err(left::changes_in_the_way(op));
     }
     // `--ff`: the commit's parent is HEAD, so HEAD simply moves to it.
     if op == Op::Pick && o.ff && parent == Some(head) {
@@ -973,29 +973,6 @@ fn skip(op: Op) -> CliResult<()> {
     run_todo(&todo[1..], &opts)
 }
 
-/// What `--continue` gives to `commit`: the message is there, without an editor.
-fn commit_args(o: &Opts) -> Vec<String> {
-    let mut args = vec!["--no-edit".to_string(), "--cleanup=strip".to_string()];
-    args.extend(o.sign_args.iter().cloned());
-    if o.allow_empty_message {
-        args.push("--allow-empty-message".into());
-    }
-    if crate::util::quiet() {
-        args.push("--quiet".into());
-    }
-    args
-}
-
-fn changes_in_the_way(op: Op) -> CliError {
-    let name = op.name();
-    CliError::Exit(
-        128,
-        format!(
-            "error: your local changes would be overwritten by {name}.\nhint: commit your changes or stash them to proceed.\nfatal: {name} failed"
-        ),
-    )
-}
-
 /// `--continue`: commit the resolved pick, then run the rest of the todo.
 fn resume(op: Op) -> CliResult<()> {
     let mut repo = open_repo()?;
@@ -1028,13 +1005,12 @@ fn resume(op: Op) -> CliResult<()> {
             return Err(left::nothing_left(&repo, sop)?);
         }
         drop(repo);
-        crate::cmd::commit::cmd_commit(&commit_args(&opts))?;
+        crate::cmd::commit::cmd_commit(&left::commit_args(&opts))?;
         let repo = open_repo()?;
         let made = crate::cmd::log_format::read_commit(&repo, &repo.head_oid()?)?;
         if made.tree != tree && !rest.is_empty() {
-            // The hook has staged something. As git: the commit has it, and the list
-            // waits for one more `--continue`.
-            return Err(changes_in_the_way(op));
+            // The hook has staged more: it is in the commit, and the list waits, as in git.
+            return Err(left::changes_in_the_way(op));
         }
     } else {
         left::refuse_staged(&repo, op)?;
