@@ -8,6 +8,7 @@
 //! is merged with its pre-image blob and conflicts land in the index.
 //! Cite: <https://git-scm.com/docs/git-am> (behaviour, not code).
 
+use crate::cmd::apply_counts::{Reading, checked};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::patch::{parse_rfc2822_date, three_way_tip};
 use crate::cmd::patch_hooks;
@@ -16,7 +17,7 @@ use crate::cmd::shared::{commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_object::{
-    MailMessage, ObjectKind, RawObject, apply_hunks, parse_mailbox, parse_unified_diff,
+    FilePatch, MailMessage, ObjectKind, RawObject, apply_hunks, parse_mailbox, parse_unified_diff,
 };
 use arks_repo::Repository;
 use arks_store::ObjectStore;
@@ -235,9 +236,9 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
         }
     }
     // Read the mailbox(es).
-    let mut text = String::new();
+    let mut texts = Vec::new();
     if files.is_empty() {
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+        texts.push(std::io::read_to_string(std::io::stdin())?);
     }
     for f in &files {
         let path = PathBuf::from(f);
@@ -248,9 +249,11 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
         }
         let bytes = fs::read(&path)
             .map_err(|e| CliError::fatal(format!("could not open '{f}' for reading: {e}")))?;
-        text.push_str(&String::from_utf8_lossy(&bytes));
+        texts.push(String::from_utf8_lossy(&bytes).into_owned());
     }
-    if text.trim().is_empty() {
+    // Each for itself: one that is cut off must not take in the next.
+    texts.retain(|text| !text.trim().is_empty());
+    if texts.is_empty() {
         // Nothing to apply: git records ORIG_HEAD and succeeds.
         if let Ok(h) = repo.head_oid() {
             let mut r = open_repo()?;
@@ -258,8 +261,12 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
         }
         return Ok(());
     }
-    let messages =
-        parse_mailbox(&text).map_err(|_| CliError::fatal("Patch format detection failed."))?;
+    let mut messages = Vec::new();
+    for text in &texts {
+        let read =
+            parse_mailbox(text).map_err(|_| CliError::fatal("Patch format detection failed."))?;
+        messages.extend(read);
+    }
     // Split into the state directory first, as git does.
     fs::create_dir_all(&dir)?;
     let head = repo.head_oid()?;
@@ -517,11 +524,7 @@ fn full_message(msg: &MailMessage, o: &Opts) -> CliResult<String> {
         body = body.lines().skip(i + 1).collect::<Vec<_>>().join("\n");
         body = body.trim_start_matches('\n').to_string();
     }
-    let mut m = if body.trim().is_empty() {
-        format!("{subject}\n")
-    } else {
-        format!("{subject}\n\n{}\n", body.trim_end_matches('\n'))
-    };
+    let mut m = crate::cmd::trailers::stripspace(&format!("{subject}\n\n{body}"), false);
     if o.message_id
         && let Some(id) = msg.raw.lines().take_while(|l| !l.is_empty()).find_map(|l| {
             l.strip_prefix("Message-ID: ")
@@ -543,6 +546,23 @@ fn deleted(work: &std::path::Path, path: &str) -> bool {
     at(path.as_ref()).is_err() && above.all(|dir| at(dir).map_or(true, |m| m.is_dir()))
 }
 
+/// What the patch of a mail changes; the same patches are refused as by `apply`.
+fn read_patch(msg: &MailMessage, o: &Opts) -> Result<Vec<FilePatch>, String> {
+    let reading = Reading {
+        name: ".git/rebase-apply/patch",
+        recount: false,
+        is_applied: true,
+    };
+    let text = checked(msg.patch.as_bytes(), reading)?;
+    if text.is_empty() {
+        let error = "error: No valid patches in input (allow with \"--allow-empty\")";
+        return Err(error.into());
+    }
+    let text = crate::cmd::apply::rewrite_patch_paths(&text, o.strip, o.directory.as_deref());
+    let text = text.map_err(|e| e.to_string())?;
+    parse_unified_diff(&text).map_err(|e| format!("error: {e}"))
+}
+
 /// Apply and commit one mailbox message on top of HEAD.
 fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
     let mut repo = open_repo()?;
@@ -559,6 +579,8 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             dirty.join(" ")
         )));
     }
+    // The file that an error names, and that the user can look at or apply by hand.
+    fs::write(state_dir(&repo).join("patch"), &msg.patch)?;
     let subject = message_subject(msg, o);
     if !o.quiet {
         println!("Applying: {subject}");
@@ -575,20 +597,39 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             ));
         }
     }
-    let filtered_out = |files: &Vec<arks_object::FilePatch>| files.is_empty();
-    let raw = crate::cmd::apply::rewrite_patch_paths(
-        msg.raw.as_bytes(),
-        o.strip,
-        o.directory.as_deref(),
-    )?;
-    let mut files = parse_unified_diff(&raw).unwrap_or_default();
-    let had_files = !filtered_out(&files);
-    files.retain(|fp| crate::cmd::apply::path_selected(fp.display_path(), &o.rules));
     let stop_hints = |out: &str| {
         format!(
             "{out}Patch failed at {n:04} {subject}\nWhen you have resolved this problem, run \"git am --continue\".\nIf you prefer to skip this patch, run \"git am --skip\" instead.\nTo restore the original branch and stop patching, run \"git am --abort\"."
         )
     };
+    if msg.patch.is_empty() {
+        match o.empty.as_str() {
+            "drop" => return Ok(()),
+            "keep" => {}
+            _ => {
+                println!("Patch is empty.");
+                return Err(CliError::Exit(
+                    128,
+                    "When you have resolved this problem, run \"git am --continue\".\nIf you prefer to skip this patch, run \"git am --skip\" instead.\nTo record the empty patch as an empty commit, run \"git am --allow-empty\".\nTo restore the original branch and stop patching, run \"git am --abort\".".into(),
+                ));
+            }
+        }
+    }
+    let message = full_message(msg, o)?;
+    patch_hooks::before_patch(&repo, &state_dir(&repo), o.no_verify, &message)?;
+    let mut files = if msg.patch.is_empty() {
+        Vec::new()
+    } else {
+        read_patch(msg, o).map_err(|e| {
+            eprintln!("{e}");
+            println!("{}", stop_hints(""));
+            CliError::Exit(
+                128,
+                "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
+            )
+        })?
+    };
+    files.retain(|fp| crate::cmd::apply::path_selected(fp.display_path(), &o.rules));
     // A file the patch touches must match the index: the patched result is
     // written over the working-tree file, so a local edit there would be lost
     // (#1000, #1473). Git stops the same way (git-am(1), git-apply(1) `--index`).
@@ -614,21 +655,6 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
         ));
     }
-    if files.is_empty() && !had_files {
-        match o.empty.as_str() {
-            "drop" => return Ok(()),
-            "keep" => {}
-            _ => {
-                println!("Patch is empty.");
-                return Err(CliError::Exit(
-                    128,
-                    "When you have resolved this problem, run \"git am --continue\".\nIf you prefer to skip this patch, run \"git am --skip\" instead.\nTo record the empty patch as an empty commit, run \"git am --allow-empty\".\nTo restore the original branch and stop patching, run \"git am --abort\".".into(),
-                ));
-            }
-        }
-    }
-    let message = full_message(msg, o)?;
-    patch_hooks::before_patch(&repo, &state_dir(&repo), o.no_verify, &message)?;
     let mut deltas = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
     for fp in &files {
@@ -643,7 +669,9 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
         } else {
             apply_hunks(&base_bytes, fp)
         };
+        let is_left = |content: &[u8]| fp.new_path.is_none() && !content.is_empty();
         let new_bytes = match applied {
+            Ok(b) if is_left(&b) => return Err(leaves_contents(&shown, &stop_hints(""))),
             Ok(b) => b,
             Err(line) => {
                 let pre = fp.index_oids.as_ref().and_then(|(a, _)| {
@@ -675,6 +703,10 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
                         merged
                     }
                     _ => {
+                        if o.reject && fp.new_path.is_none() {
+                            eprintln!("error: patch failed: {shown}:{line}");
+                            return Err(leaves_contents(&shown, &stop_hints("")));
+                        }
                         if o.reject {
                             reject_file(&repo, fp, &base_bytes, &shown)?;
                         }
@@ -846,6 +878,16 @@ fn commit_message(
     )?;
     post_applypatch();
     Ok(())
+}
+
+/// A patch removes the file `path`, but not all of its lines: nothing is written.
+fn leaves_contents(path: &str, stop_hints: &str) -> CliError {
+    eprintln!("error: removal patch leaves file contents\nerror: {path}: patch does not apply");
+    println!("{stop_hints}");
+    CliError::Exit(
+        128,
+        "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
+    )
 }
 
 /// `--reject`: apply the hunks that apply to the work tree and write the
