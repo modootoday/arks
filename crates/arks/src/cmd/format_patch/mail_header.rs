@@ -11,9 +11,10 @@
 //! points and the MIME trigger follow stock Git 2.39.5 output observed in the
 //! clean-room image (the `.git/i18n` lines of the CLI flag corpus).
 
-/// Longest line an encoded `Subject:` / `From:` header reaches (RFC 2047 §2).
 use super::wrap::{Lead, wrap};
+use super::{Opts, ThreadIds};
 
+/// Longest line an encoded `Subject:` / `From:` header reaches (RFC 2047 §2).
 const ENCODED_LINE_MAX: usize = 76;
 /// Column a plain `Subject:` is folded at.
 const FOLD_WIDTH: usize = 78;
@@ -124,6 +125,68 @@ pub fn address(field: &str, ident: &str, encode: bool) -> String {
         _ => ident.to_string(),
     };
     format!("{head}{value}\n")
+}
+
+pub(super) fn thread_headers(
+    own: Vec<Option<String>>,
+    in_reply_to: Option<&str>,
+    deep: bool,
+    cover: bool,
+) -> Vec<ThreadIds> {
+    let mut chain: Vec<String> = in_reply_to.map(str::to_string).into_iter().collect();
+    let mut out = Vec::new();
+    for (k, id) in own.into_iter().enumerate() {
+        let irt = chain.last().cloned();
+        let refs = (!chain.is_empty()).then(|| chain.join("\n\t"));
+        if let Some(id) = &id
+            && (deep || (cover && k == 0) || chain.is_empty())
+        {
+            chain.push(id.clone());
+        }
+        out.push((id, irt, refs));
+    }
+    out
+}
+
+/// An `--in-reply-to` value as a message id: trimmed and in angle brackets.
+pub(super) fn message_id(v: &str) -> String {
+    let v = v.trim();
+    let open = if v.starts_with('<') { "" } else { "<" };
+    let close = if v.ends_with('>') { "" } else { ">" };
+    format!("{open}{v}{close}")
+}
+
+pub(super) fn header_block(
+    o: &Opts,
+    ids: &(Option<String>, Option<String>, Option<String>),
+) -> String {
+    let mut s = String::new();
+    if let Some(id) = &ids.0 {
+        s.push_str(&format!("Message-Id: {id}\n"));
+    }
+    if let Some(irt) = &ids.1 {
+        s.push_str(&format!("In-Reply-To: {irt}\n"));
+    }
+    if let Some(r) = &ids.2 {
+        s.push_str(&format!("References: {r}\n"));
+    }
+    let _ = o;
+    s
+}
+
+pub(super) fn extra_headers(o: &Opts) -> String {
+    let mut s = String::new();
+    for h in &o.headers {
+        s.push_str(h);
+        s.push('\n');
+    }
+    if !o.to.is_empty() {
+        s.push_str(&format!("To: {}\n", o.to.join(",\n    ")));
+    }
+    if !o.cc.is_empty() {
+        s.push_str(&format!("Cc: {}\n", o.cc.join(",\n    ")));
+    }
+    s
 }
 
 #[cfg(test)]
