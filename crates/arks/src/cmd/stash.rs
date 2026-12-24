@@ -35,7 +35,7 @@ pub(crate) use autostash::{
 };
 
 use crate::cmd::interactive_patch::cmd_stash_patch;
-use crate::cmd::marked;
+use crate::cmd::marked::{self, Refusal};
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -487,7 +487,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         // It refuses to touch an edit that the entry cannot hold (`update-index
         // --assume-unchanged` and `--skip-worktree`).
         let stashed = read_index(&repo)?;
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head)?;
+        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head, Refusal::Reset("HEAD"))?;
         if o.keep_index {
             undo::keep_index(&repo, &work, &stashed, None)?;
         }

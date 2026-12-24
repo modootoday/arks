@@ -1,7 +1,7 @@
 //! Working-tree / index path ops: restore, reset, diff, rm, mv, clean.
 
 use crate::cmd::branch::restore_paths_mode;
-use crate::cmd::marked;
+use crate::cmd::marked::{self, Refusal};
 use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed};
 use crate::cmd::mv_target;
 use crate::cmd::shared::{head_blob_map, resolve_rev};
@@ -190,7 +190,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             merge_reset_tree(&repo, &work, &target, &reset_failed(&rev))?;
         }
         "hard" => {
-            reset_tree_paths(&repo, &work, &target, &prior_index, &rev)?;
+            reset_tree_paths(&repo, &work, &target, &prior_index, Refusal::Reset(&rev))?;
         }
         _ => {}
     }
@@ -311,9 +311,27 @@ fn intent_entries(
 /// Make the index and working tree match `target` (the tree half of
 /// `reset --hard`): tracked paths absent from `target` are removed, every
 /// tracked file is rewritten, untracked files are left alone.
-pub(crate) fn hard_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> CliResult<()> {
+pub(crate) fn hard_reset_tree(
+    repo: &Repository,
+    work: &Path,
+    target: &Oid,
+    refusal: Refusal,
+) -> CliResult<()> {
     let prior = read_index(repo).map(|i| i.entries).unwrap_or_default();
-    reset_tree_paths(repo, work, target, &prior, &target.to_hex())
+    reset_tree_paths(repo, work, target, &prior, refusal)
+}
+
+/// Whether [`hard_reset_tree`] is refused, before anything else is done.
+pub(crate) fn may_reset_hard(
+    repo: &Repository,
+    work: &Path,
+    target: &Oid,
+    refusal: Refusal,
+) -> CliResult<()> {
+    let mut prior = read_index(repo)?.entries;
+    marked::look_at_present_files(repo, work, &mut prior);
+    let files = crate::cmd::switch_tree::commit_files(repo, target)?;
+    marked::Marks::before_reset(repo, work, &prior, &files, refusal).map(drop)
 }
 
 fn reset_tree_paths(
@@ -321,14 +339,14 @@ fn reset_tree_paths(
     work: &Path,
     target: &Oid,
     prior: &[IndexEntry],
-    rev: &str,
+    refusal: Refusal,
 ) -> CliResult<()> {
     let mut prior = prior.to_vec();
     marked::look_at_present_files(repo, work, &mut prior);
     let prior_paths: Vec<String> = prior.iter().map(|e| e.path.clone()).collect();
     let prior_paths = prior_paths.as_slice();
     let target_files = crate::cmd::switch_tree::commit_files(repo, target)?;
-    let marks = marked::Marks::before_reset(repo, work, &prior, &target_files, rev)?;
+    let marks = marked::Marks::before_reset(repo, work, &prior, &target_files, refusal)?;
     let prior_set: HashSet<&str> = prior_paths.iter().map(String::as_str).collect();
     // Fail closed BEFORE removing prior paths or writing index if any target path
     // would traverse an untracked symlink ancestor inside the worktree.

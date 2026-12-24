@@ -259,6 +259,22 @@ pub fn worktree_side_if_changed_at_with_ctx(
     Ok(Some(Some(side)))
 }
 
+/// Whether the file with `meta` is the one that the entry describes, by what the index records
+/// of it and by its mode. The content is read only when the time cannot tell.
+pub(crate) fn is_as_recorded(
+    repo: &Repository,
+    work: &Path,
+    e: &IndexEntry,
+    meta: &fs::Metadata,
+) -> CliResult<bool> {
+    let ctx = DiffWorktreeCtx::load(repo)?;
+    if !stat_clean(e, meta, ctx.ctime) {
+        return Ok(false);
+    }
+    let changed = worktree_side_if_changed_at_with_ctx(repo, work, &ctx, false, e, true)?;
+    Ok(changed.is_none())
+}
+
 /// Work-tree side of an index entry (`None`: file gone). With `refresh`,
 /// stat-dirty files are hashed and keep the index id when unchanged.
 #[allow(dead_code)]

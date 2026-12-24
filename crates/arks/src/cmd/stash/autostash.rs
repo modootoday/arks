@@ -4,6 +4,7 @@
 use super::apply::stash_apply;
 use super::entry::Says;
 use super::{PushOpts, create_stash, entry, stash_drop, store};
+use crate::cmd::marked::Refusal;
 use crate::cmd::shared::abbrev_hex;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -27,9 +28,11 @@ pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResul
         return Ok(false);
     };
     may()?;
-    store(&repo, c.commit, "autostash")?;
     let work = work_tree(&repo)?;
-    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head)?;
+    let refusal = Refusal::All("could not reset --hard");
+    crate::cmd::working_tree::may_reset_hard(&repo, &work, &c.head, refusal)?;
+    store(&repo, c.commit, "autostash")?;
+    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head, refusal)?;
     println!("Created autostash: {}", abbrev_hex(&repo, &c.commit, 7));
     Ok(true)
 }
