@@ -2,7 +2,7 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-stash> (`--include-untracked`, `--all`).
 
-use super::{PushOpts, Untracked, remove_empty_parents};
+use super::{PushOpts, Selected, Untracked, remove_empty_parents};
 use crate::error::CliResult;
 use crate::util::read_index;
 use arks_index::IndexEntry;
@@ -17,7 +17,7 @@ pub(super) fn to_save(
     work: &Path,
     entries: &[IndexEntry],
     which: Untracked,
-    selected: impl Fn(&str) -> bool,
+    selected: &mut Selected<'_>,
 ) -> CliResult<(Vec<String>, bool)> {
     let mut paths = Vec::new();
     if which != Untracked::None {
@@ -30,7 +30,7 @@ pub(super) fn to_save(
             ignore_rules,
         )?;
     }
-    paths.retain(|p| selected(p));
+    paths.retain(|p| selected.untracked(p));
     let any = !paths.is_empty();
     let (repositories, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.ends_with('/'));
     for path in repositories {

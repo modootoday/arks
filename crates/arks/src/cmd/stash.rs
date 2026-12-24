@@ -17,12 +17,14 @@ mod apply;
 mod autostash;
 mod entry;
 mod merge;
+mod selected;
 mod staged;
 mod untracked;
 
 use self::apply::{Stop, apply_and_tell};
 use self::entry::{Entry, Says, entry};
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
+use self::selected::Selected;
 use self::staged::ready_index;
 
 pub(crate) use autostash::{
@@ -230,13 +232,8 @@ struct Created {
     tracked: Vec<String>,
     /// Untracked (and with `-a` ignored) files recorded in the third parent.
     untracked: Vec<String>,
-}
-
-fn pathspec_rel_all(work: &Path, specs: &[String]) -> CliResult<Vec<String>> {
-    specs
-        .iter()
-        .map(|s| crate::cmd::core::pathspec_rel(work, s))
-        .collect()
+    /// An argument that names neither a tracked nor an untracked file.
+    names_nothing: Option<String>,
 }
 
 /// Build the stash commits (`I`, optional `U`, `W`) without touching refs,
@@ -250,28 +247,14 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     if index.entries.iter().any(|e| e.stage() != 0) {
         return Err(CliError::fatal("could not save index tree"));
     }
-    let specs = pathspec_rel_all(&work, &o.pathspecs)?;
-    let matches = |p: &str| crate::cmd::log_format::path_in_specs(p, &specs);
+    let head_map = commit_entry_map(repo, &head)?;
+    let mut selected = Selected::new(repo, &work, &index, &head_map, o)?;
+    let (untracked, any_untracked) =
+        untracked::to_save(&work, &index.entries, o.untracked, &mut selected)?;
+    let chosen = selected.done();
+    let matches = |p: &str| chosen.recorded(p);
     let indexed: std::collections::HashSet<String> =
         index.entries.iter().map(|e| e.path.clone()).collect();
-    let (untracked, any_untracked) =
-        untracked::to_save(&work, &index.entries, o.untracked, matches)?;
-    let head_map = commit_entry_map(repo, &head)?;
-    for s in &specs {
-        let hit = indexed
-            .iter()
-            .chain(head_map.keys())
-            .chain(untracked.iter())
-            .any(|p| crate::cmd::log_format::path_in_specs(p, std::slice::from_ref(s)));
-        if !hit {
-            return Err(CliError::Exit(
-                1,
-                format!(
-                    "error: pathspec '{s}' did not match any file(s) known to git\nDid you forget to 'git add'?"
-                ),
-            ));
-        }
-    }
     let i_tree = tree_of(repo, &index.entries)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let (check_filemode, check_symlinks) = stash_repo_flags(repo);
@@ -373,6 +356,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     if tracked.len() == beside && !any_untracked {
         return Ok(None);
     }
+    tracked.retain(|p| chosen.taken_out(p));
     let w_tree = tree_of(repo, &w_entries)?;
     let h_commit = crate::cmd::log_format::read_commit(repo, &head)?;
     let branch = match repo.head_target()? {
@@ -443,6 +427,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         head,
         tracked,
         untracked,
+        names_nothing: chosen.names_nothing,
     }))
 }
 
@@ -555,6 +540,15 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         return Ok(());
     };
     store(&repo, c.commit, &c.message)?;
+    if !o.quiet {
+        println!("Saved working directory and index state {}", c.message);
+    }
+    // As git: the entry is there now, and nothing is taken out of the work tree.
+    if let Some(arg) = c.names_nothing.filter(|_| !o.staged) {
+        return Err(CliError::fatal(format!(
+            "pathspec '{arg}' did not match any files"
+        )));
+    }
     let work = work_tree(&repo)?;
     let head = c.head;
     if o.pathspecs.is_empty() && !o.staged && !o.keep_index {
@@ -625,11 +619,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         sort_entries(&mut index.entries);
         write_index(&repo, &index)?;
     }
-    untracked::remove_saved(&repo, &work, o, &c.untracked)?;
-    if !o.quiet {
-        println!("Saved working directory and index state {}", c.message);
-    }
-    Ok(())
+    untracked::remove_saved(&repo, &work, o, &c.untracked)
 }
 
 /// Path → (blob, mode) of a commit's tree.

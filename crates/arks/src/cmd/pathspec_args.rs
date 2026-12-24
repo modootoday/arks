@@ -69,6 +69,20 @@ fn setting(name: &'static str) -> CliResult<bool> {
 
 /// Read the path arguments of a command that runs in the work tree `work`.
 pub(crate) fn read(work: &Path, args: &[String]) -> CliResult<Pathspec> {
+    read_in(work, &cwd()?, args)
+}
+
+/// [`read`] once more, for a step that git runs at the top of the work tree. There an
+/// argument under `--literal-pathspecs` loses the directory that the command was started in
+/// (measured with `stash push`, git 2.43.0 and 2.56.1); any other keeps it.
+pub(crate) fn read_again_at_top(work: &Path, args: &[String]) -> CliResult<Pathspec> {
+    if setting(LITERAL)? {
+        return read_in(work, work, args);
+    }
+    read(work, args)
+}
+
+fn read_in(work: &Path, cwd: &Path, args: &[String]) -> CliResult<Pathspec> {
     for arg in args {
         super::core::refuse_empty_pathspec(arg)?;
     }
@@ -80,7 +94,7 @@ pub(crate) fn read(work: &Path, args: &[String]) -> CliResult<Pathspec> {
     };
     let top = real(work);
     // Outside of the work tree (`--work-tree`), stock git reads the arguments at its top.
-    let cwd = real(&cwd()?);
+    let cwd = real(cwd);
     let cwd = cwd.strip_prefix(&top).map(slashed).unwrap_or_default();
     let place = Place {
         cwd: &cwd,
