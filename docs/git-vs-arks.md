@@ -41,7 +41,8 @@ Side-by-side comparison of stock **Git** and **arks**. Every **Verified** row is
 | History & repo ops (`replay`, `maintenance`, `subtree`, `replace`, `--bundle-uri`) | Yes | Supported including local + HTTP(S) bundle-uri and server v2 advertise | **Verified** |
 | Reference backends (`files` and `reftable`) | Yes | `files ↔ reftable` round-trip verified by stock `git fsck` | **Verified** |
 | Native Git LFS client and server | External `git-lfs` | Native LFS Batch/object client & `arks serve` LFS server with write/archive guards | **Verified** |
-| Object integrity & SHA-256 repos | SHA-1 + SHA-256 | `fsck` mismatch refuse, SHA-1 collision detect-and-refuse, `init --object-format=sha256` | **Verified** (collision immunity impossible) |
+| Object integrity | SHA-1 + SHA-256 | `fsck` mismatch refuse, SHA-1 collision detect-and-refuse | **Verified** (collision immunity impossible) |
+| SHA-256 repositories | Yes | `init --object-format=sha256`, `commit`, `checkout`, `merge`, `fetch` and `push` work. `reset --hard <commit>`, `clone <path>`, `worktree add`, `stash push` and `pull --rebase --autostash` fail; `reset --hard` may already have deleted files then. In 1.3.16 and 2.2.5 `gc`, `repack` and `maintenance run` delete objects that are in use. Use Git for these commands; `stash push` needs a recent Git (2.56.1 works, 2.43.0 does not) | Partial ([#1259](https://github.com/modootoday/arks/issues/1259)) |
 | Server `proc-receive` hook | Yes | Advertise, divert, ok/ng + rewrite, concurrent lock | **Verified** |
 | Desktop GUIs (`gitk`, `git-gui`) | Separate tools | External handoff refuse | **Out of scope** |
 | `scalar` / cloud-sync `.git` | Companion / hazard | `scalar` refuses; cloud-sync over `.git` unsupported | **Out of scope** |
