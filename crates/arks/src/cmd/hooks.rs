@@ -273,6 +273,7 @@ pub(crate) fn hook_command(path: &Path) -> Command {
     #[cfg(not(windows))]
     let mut c = Command::new(path);
     crate::util::apply_global_child_env(&mut c);
+    super::pathspec_args::export_options(&mut c);
     c
 }
 
