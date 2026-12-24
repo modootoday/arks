@@ -231,9 +231,9 @@ fn an_edit_comes_back_when_pre_rebase_refuses() {
             let (_dir, root) = repo();
             write_hook(&root, "pre-rebase", "exit 1");
             let state = || {
-                let head = ["rev-parse", "--symbolic-full-name", "HEAD"];
-                let commit = out(&root, &["rev-parse", "HEAD", "topic", "main"]);
-                format!("{}{commit}", out(&root, &head))
+                let branch = out(&root, &["branch", "--show-current"]);
+                let commits = out(&root, &["rev-parse", "HEAD", "topic", "main"]);
+                format!("{branch}|{commits}")
             };
             out(&root, &["checkout", "-q", at]);
             let before = state();
