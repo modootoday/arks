@@ -492,10 +492,9 @@ fn mv_compares_the_targets_that_git_compares() {
     assert_eq!(got.files, git.files);
 }
 
-/// Not yet as Git, which leaves out what `:!` names: the command refuses, so
-/// that it does not delete the file.
+/// What `:!` names stays.
 #[test]
-fn clean_refuses_pathspec_magic() {
+fn clean_leaves_out_what_an_exclusion_names() {
     if !git_available() {
         return;
     }
@@ -504,13 +503,9 @@ fn clean_refuses_pathspec_magic() {
         write(r, "other", "plain\n");
     };
     for spec in [":!keep", ":(exclude)keep", ":^keep"] {
-        let args = ["clean", "-f", ".", spec];
-        let git = after("git", &setup, "", &args);
-        assert!(git.files.contains("keep: plain\n"), "{git:?}");
-        let got = after(env!("CARGO_BIN_EXE_arks"), &setup, "", &args);
-        assert_eq!(got.code, Some(128), "{spec}: {got:?}");
-        assert!(got.files.contains("keep: plain\n"), "{spec}: {got:?}");
-        assert!(got.files.contains("other: plain\n"), "{spec}: {got:?}");
+        let left = same_as_git(&setup, &["clean", "-f", ".", spec]);
+        assert!(left.contains("keep: plain\n"), "{spec}: {left:?}");
+        assert!(!left.contains("other: plain\n"), "{spec}: {left:?}");
     }
 }
 

@@ -75,6 +75,37 @@ pub(crate) enum Found {
     Name,
 }
 
+/// What the arguments say about a directory, for a command that goes through the work tree.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OnDirectory {
+    /// An argument matches the directory with a `/` at its end: `dir/`, or wildcards.
+    pub matches: bool,
+    /// An argument names it without a `/`, or a directory above it.
+    pub covers: bool,
+    /// An argument may select something below it that it does not name itself.
+    pub leads: bool,
+    /// The same, but the argument is one with `icase` that begins further down, in the current
+    /// directory. That leads through a directory with tracked files only.
+    pub leads_down: bool,
+    /// An argument, as far as its first wildcard, begins with the name of the directory, or the
+    /// name with it. No `/` has to follow: `ab` and `a` begin alike.
+    pub begins_alike: bool,
+    /// An exclusion applies to the directory.
+    pub excluded: bool,
+    /// An exclusion applies to it or may apply to something below it.
+    pub exclusion: bool,
+}
+
+impl OnDirectory {
+    /// For a command without arguments.
+    pub(crate) fn covered() -> Self {
+        OnDirectory {
+            covers: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// The attributes of a path, asked for only by `:(attr:...)`.
 pub(crate) type AttributesOf<'a> = dyn Fn(&str) -> BTreeMap<String, AttrValue> + 'a;
 
@@ -108,6 +139,8 @@ struct Item {
     /// The leading bytes of `name` that are compared as they are: the part of the current
     /// directory that the argument did not leave with `..`. It ends after a `/`.
     fixed: usize,
+    /// The length of `name` up to the first wildcard.
+    plain: usize,
     icase: bool,
     /// Matches what follows the fixed part.
     wildcard: Option<Wildcard>,
@@ -160,6 +193,44 @@ impl Item {
     }
 }
 
+impl Item {
+    fn same(&self, a: &[u8], b: &[u8]) -> bool {
+        if self.icase {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    }
+
+    /// Whether the argument matches the directory `path`, which ends with a `/`, and whether
+    /// it names it without the `/` or names one above it.
+    fn on_directory(&self, path: &str, attributes: &AttributesOf<'_>) -> (bool, bool) {
+        let bare = &path[..path.len() - 1];
+        let covers = self.find(bare, Kind::File, attributes);
+        let covers = matches!(covers, Some(Found::Below | Found::Name));
+        let (fixed, name) = self.name.as_bytes().split_at(self.fixed);
+        let matches = path.as_bytes().strip_prefix(fixed).is_some_and(|path| {
+            self.same(name, path) || self.wildcard.as_ref().is_some_and(|w| w.matches(path))
+        });
+        (matches, covers)
+    }
+
+    /// Whether the argument may select something below the directory `path`, which ends with
+    /// a `/`. With wildcards only what stands before them counts.
+    fn leads_into(&self, path: &[u8]) -> bool {
+        self.begins_alike(path) && (self.wildcard.is_some() || self.plain > path.len())
+    }
+
+    /// Whether the shorter one of `path` and the name up to its first wildcard is the beginning
+    /// of the other.
+    fn begins_alike(&self, path: &[u8]) -> bool {
+        let name = &self.name.as_bytes()[..self.plain];
+        let length = name.len().min(path.len());
+        let fixed = self.fixed.min(length);
+        name[..fixed] == path[..fixed] && self.same(&name[fixed..length], &path[fixed..length])
+    }
+}
+
 impl Pathspec {
     /// Read the arguments. A command without any argument does not come here: the
     /// commands differ in what that means.
@@ -179,6 +250,53 @@ impl Pathspec {
             items.any(|item| item.find(path, kind, attributes).is_some())
         };
         any(false) && !any(true)
+    }
+
+    /// The directory, with a `/` at its end, that everything selected lies in, as far as the
+    /// arguments show it before their first wildcard; empty for the top. An exclusion does not
+    /// count (measured with `clean`, git 2.56.1; with 2.43.0 the first argument counts also
+    /// when it is an exclusion).
+    pub(crate) fn start(&self) -> &str {
+        let mut start: Option<&str> = None;
+        for item in self.items.iter().filter(|item| !item.exclude) {
+            let name = &item.name[..if item.icase { item.fixed } else { item.plain }];
+            start = Some(match start {
+                Some(start) => {
+                    let pairs = start.bytes().zip(name.bytes());
+                    &start[..pairs.take_while(|(a, b)| a == b).count()]
+                }
+                None => name,
+            });
+        }
+        let start = start.unwrap_or_default();
+        &start[..start.rfind('/').map_or(0, |i| i + 1)]
+    }
+
+    /// What the arguments say about the directory `path`.
+    pub(crate) fn on_directory(&self, path: &str, attributes: &AttributesOf<'_>) -> OnDirectory {
+        let mut on = OnDirectory::default();
+        let start = self.start();
+        let with_slash = format!("{path}/");
+        if !start.starts_with(&with_slash) && !with_slash.starts_with(start) {
+            return on;
+        }
+        for item in &self.items {
+            let (matches, covers) = item.on_directory(&with_slash, attributes);
+            let leads = item.leads_into(with_slash.as_bytes());
+            on.begins_alike |= item.begins_alike(path.as_bytes());
+            if item.exclude {
+                on.excluded |= matches || covers;
+                on.exclusion |= matches || covers || leads;
+            } else {
+                on.matches |= matches;
+                on.covers |= covers;
+                // What names the directory itself does not lead into it as well.
+                let down = item.icase && with_slash.len() < item.fixed;
+                on.leads |= leads && !covers && !down;
+                on.leads_down |= leads && !covers && down;
+            }
+        }
+        on
     }
 
     /// Begin to choose among the paths of an index.
