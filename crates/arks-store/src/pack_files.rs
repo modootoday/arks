@@ -241,6 +241,18 @@ pub fn clear_leftovers(objects_dir: &Path, until: SystemTime) {
     }
 }
 
+/// Whether `bytes` are a whole `.idx` of version 1. That one has no signature: 256 counts,
+/// then an offset and a name for each object, then two checksums.
+pub(crate) fn is_index_version_1(bytes: &[u8]) -> bool {
+    let Some(last) = bytes.get(1020..1024) else {
+        return false;
+    };
+    let count = last.iter().fold(0, |n, b| (n << 8) | usize::from(*b));
+    [20, 32]
+        .into_iter()
+        .any(|hash| bytes.len() == 1024 + count * (4 + hash) + 2 * hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +377,18 @@ mod tests {
         fs::write(named(&base, "pack"), b"pack").unwrap();
         remove_pack(&base);
         assert_eq!(names(dir.path()), ["pack-1.idx", "pack-1.pack"]);
+    }
+
+    #[test]
+    fn only_a_whole_index_of_version_1_is_one() {
+        let mut idx = vec![0; 1024 + 24 + 40];
+        idx[1023] = 1;
+        assert!(is_index_version_1(&idx));
+        assert!(!is_index_version_1(&idx[..1040]));
+        assert!(!is_index_version_1(b""));
+        assert!(!is_index_version_1(b"not an index"));
+        let empty = vec![0; 1024 + 40];
+        assert!(is_index_version_1(&empty));
     }
 
     #[test]

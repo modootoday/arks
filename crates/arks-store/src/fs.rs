@@ -4,7 +4,7 @@
 //! <https://git-scm.com/docs/gitformat-loose>,
 //! <https://git-scm.com/docs/gitformat-pack>
 
-use crate::pack_files::{Flush, PackContent, place_pack};
+use crate::pack_files::{Flush, PackContent, is_index_version_1, place_pack};
 use crate::{ObjectStore, StoreError};
 use arks_hash::ObjectFormat;
 use arks_object::{ObjectError, RawObject, loose_rel_path, read_loose_hot, write_loose};
@@ -812,6 +812,7 @@ impl FilesystemGitStore {
             }
             let pack_path = entry.path();
             let idx_path = pack_path.with_extension("idx");
+            // Without its `.idx` a pack is not finished yet, or was never finished.
             if idx_path.is_file() {
                 if let Ok(reader) = PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha1)
                     .or_else(|_| PackReader::open(&pack_path, &idx_path, ObjectFormat::Sha256))
@@ -824,23 +825,18 @@ impl FilesystemGitStore {
                     // Retiring pack or index unlinked mid-scan by concurrent `git gc` (#957).
                     continue;
                 }
-                // Both files still exist (e.g. `.idx` v1 or corrupt `.idx`); record the name
-                // so `reprepare_after_change` does not load the same set again.
+                // Both files still exist; record the name so `reprepare_after_change` does not
+                // load the same set again. An `.idx` that is damaged counts as none.
                 seen_pack_names.push(name.to_string());
-            }
-            // Fallback for orphan `.pack` files lacking a valid `.idx` v2 sibling.
-            let bytes = match fs::read(&pack_path) {
-                Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(StoreError::Io(e.to_string())),
-            };
-            let decoded = match DecodedPack::decode(&bytes, ObjectFormat::Sha1) {
-                Ok(d) => d,
-                Err(_) => DecodedPack::decode(&bytes, ObjectFormat::Sha256)
-                    .map_err(|e| StoreError::Io(e.to_string()))?,
-            };
-            for resolved in decoded.objects {
-                orphan_objects.insert(resolved.oid, Arc::new(resolved.object));
+                if fs::read(&idx_path).is_ok_and(|idx| is_index_version_1(&idx))
+                    && let Ok(bytes) = fs::read(&pack_path)
+                    && let Ok(decoded) = DecodedPack::decode(&bytes, ObjectFormat::Sha1)
+                        .or_else(|_| DecodedPack::decode(&bytes, ObjectFormat::Sha256))
+                {
+                    for resolved in decoded.objects {
+                        orphan_objects.insert(resolved.oid, Arc::new(resolved.object));
+                    }
+                }
             }
         }
         // Largest pack first so the main pack hits on iteration 0.
