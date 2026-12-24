@@ -5,6 +5,7 @@
 //! <https://git-scm.com/docs/git-hash-object>.
 
 mod diag_merge;
+pub(crate) mod moment;
 mod objects_pack;
 pub(crate) mod old_packs;
 mod packs;

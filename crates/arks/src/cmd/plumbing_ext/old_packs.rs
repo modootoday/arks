@@ -1,6 +1,6 @@
 //! What `repack` asks before it deletes the packs it replaces.
 
-use super::packs::{Packs, is_intact, is_sound};
+use super::packs::{Packs, is_complete, is_intact, is_sound};
 use super::promised::Promised;
 use crate::error::{CliError, CliResult};
 use arks_object::RawObject;
@@ -9,14 +9,14 @@ use arks_pack::{PackIndexEntry, PackIndexView};
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn unable_to_read(oid: &Oid) -> CliError {
     CliError::fatal(format!("unable to read {}", oid.to_hex()))
 }
 
-/// Those of the `old` packs that are damaged. Everything in use there can be
-/// read, and has to be unpacked instead of copied.
+/// Those of the `old` packs that are damaged or no longer there. Everything in
+/// use there can be read, and has to be unpacked instead of copied.
 pub(crate) fn damaged<'a>(
     repo: &Repository,
     old: impl Iterator<Item = (&'a PathBuf, &'a PackIndexView)>,
@@ -24,7 +24,7 @@ pub(crate) fn damaged<'a>(
 ) -> CliResult<Vec<PathBuf>> {
     let mut out = Vec::new();
     for (base, view) in old {
-        if is_intact(repo, base)? {
+        if is_intact(repo, base, view)? == Some(true) {
             continue;
         }
         if let Some(oid) = view.iter_oids().find(|x| used(x) && !is_sound(repo, x)) {
@@ -69,4 +69,19 @@ pub(crate) fn refuse_unread(
         }
     }
     Ok(())
+}
+
+/// The last look before the old packs are deleted: the new one, as it is on the
+/// disk, holds `count` objects.
+pub(crate) fn refuse_incomplete(repo: &Repository, base: &Path, count: usize) -> CliResult<()> {
+    let why = match is_complete(repo, base, count) {
+        Ok(true) => return Ok(()),
+        Ok(false) => "it does not have all objects".to_string(),
+        Err(e) => e.to_string(),
+    };
+    let pack = base.with_extension("pack");
+    Err(CliError::fatal(format!(
+        "the new pack '{}' cannot be used, the old ones stay: {why}",
+        pack.display()
+    )))
 }
