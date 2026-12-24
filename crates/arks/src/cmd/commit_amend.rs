@@ -1,0 +1,49 @@
+//! What `commit --amend` compares with: the commit that it replaces does not count, its
+//! first parent does (git-commit(1), "--amend").
+
+use crate::cmd::commit_staged::is_at_head;
+use crate::cmd::log_format::read_commit;
+use crate::error::CliResult;
+use arks_oid::Oid;
+use arks_repo::Repository;
+
+const WOULD_BE_EMPTY: &str = "\
+You asked to amend the most recent commit, but doing so would make
+it empty. You can repeat your command with --allow-empty, or you can
+remove the commit entirely with \"git reset HEAD^\".";
+
+/// The commit that a status compares the index with; `None` stands for no files.
+pub(crate) fn status_base(repo: &Repository, amend: bool) -> CliResult<Option<Oid>> {
+    let head = repo.head_oid().ok();
+    match head.filter(|_| amend) {
+        Some(head) => Ok(read_commit(repo, &head)?.parents.first().copied()),
+        None => Ok(head),
+    }
+}
+
+/// Would a commit of `tree` change nothing? With `amended` it takes the place of that
+/// commit; a merge may stay without a change. `no_file`: there is no file in `tree`.
+pub(super) fn leaves_nothing(
+    repo: &Repository,
+    amended: Option<Oid>,
+    tree: Oid,
+    no_file: bool,
+) -> CliResult<bool> {
+    let Some(amended) = amended else {
+        return is_at_head(repo, tree, no_file);
+    };
+    match read_commit(repo, &amended)?.parents[..] {
+        [] => Ok(no_file),
+        [parent] => Ok(read_commit(repo, &parent)?.tree == tree),
+        _ => Ok(false),
+    }
+}
+
+/// The status in place of the commit that would change nothing.
+pub(super) fn show_nothing(amend: bool) -> CliResult<()> {
+    if !amend {
+        return crate::cmd::core::cmd_status(&[]);
+    }
+    eprintln!("{WOULD_BE_EMPTY}");
+    crate::cmd::core::amend_status(&["--long".into()])
+}
