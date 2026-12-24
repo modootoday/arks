@@ -646,9 +646,13 @@ struct RepackOpts {
     threads: Option<usize>,
 }
 
-/// Seconds since 1970 as a time of the file system.
+/// Seconds since 1970 as a time of the file system. `now` as an expiry date is later than any
+/// time that Windows knows; there it is the end of the year 9999.
 pub(crate) fn unix_time(seconds: i64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds.max(0).unsigned_abs())
+    let after = |seconds: u64| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds));
+    after(seconds.max(0).unsigned_abs())
+        .or_else(|| after(253_402_300_799))
+        .unwrap_or_else(SystemTime::now)
 }
 
 fn run_repack(o: &RepackOpts) -> CliResult<()> {
