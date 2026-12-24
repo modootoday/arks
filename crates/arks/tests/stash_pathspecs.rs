@@ -118,6 +118,11 @@ fn push_by(program: &str, setup: Setup, dir: &str, args: &[&str]) -> Left {
             "{args:?}: {status:?} {err}"
         );
         let top = root.canonicalize().unwrap().display().to_string();
+        // Both write `C:/r` on Windows, where this is `\\?\C:\r`.
+        let top = match top.strip_prefix(r"\\?\") {
+            Some(top) => top.replace('\\', "/"),
+            None => top,
+        };
         let err = err.trim_end().replace(&top, "<top>");
         err.replace("prefix:", "").replace(":(,", ":(")
     };
@@ -352,7 +357,8 @@ fn an_edit_of_a_marked_file_stays() {
         fs::write(&file, if staged { "staged\n" } else { "one\n" }).unwrap();
         ok(root, &["add", "a.txt"]);
         ok(root, &["update-index", mark, "a.txt"]);
-        fs::write(&file, "edited\n").unwrap();
+        // Not as long as before: within a second git tells an edit by the length alone.
+        fs::write(&file, "edited later\n").unwrap();
         let status = run(program, root, args).status;
         let left = fs::read_to_string(&file).unwrap();
         (status.success(), left)
@@ -371,7 +377,7 @@ fn an_edit_of_a_marked_file_stays() {
         ("--assume-unchanged", true, &keep),
     ];
     for (mark, staged, args) in rows {
-        let expected = (!staged, "edited\n".to_string());
+        let expected = (!staged, "edited later\n".to_string());
         for program in [ARKS, "git"] {
             if Command::new(program).arg("--version").output().is_ok() {
                 let left = push(program, mark, staged, args);
