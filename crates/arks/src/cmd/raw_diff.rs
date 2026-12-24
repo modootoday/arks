@@ -304,10 +304,20 @@ fn resolve_cwd_context(repo: &Repository, o: &mut Opts) -> CliResult<()> {
     Ok(())
 }
 
+/// `diff.renameLimit` counts without `-l`.
+fn configured_limit(repo: &Repository, o: &mut Opts) -> CliResult<()> {
+    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let limit = crate::cmd::diff_cmd::rename_limit(&config, "diff.renamelimit")?;
+    o.diff.rename_limit = o.diff.rename_limit.or(limit);
+    Ok(())
+}
+
 pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
+    let _note = diffcore::rename::LimitNote::start();
     let mut o = parse(args)?;
     defaults(&mut o);
     let repo = open_repo()?;
+    configured_limit(&repo, &mut o)?;
     let c = Content::new(&repo);
     let ctx = EmitCtx {
         raw_full: true,
@@ -408,9 +418,11 @@ pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
 }
 
 pub fn cmd_diff_index(args: &[String]) -> CliResult<()> {
+    let _note = diffcore::rename::LimitNote::start();
     let mut o = parse(args)?;
     defaults(&mut o);
     let repo = open_repo()?;
+    configured_limit(&repo, &mut o)?;
     let rev = o.revs.first().cloned().ok_or_else(|| {
         CliError::Usage(
             "git diff-index [-m] [--cached] [--merge-base] [<common-diff-options>] <tree-ish> [<path>...]"
@@ -490,6 +502,7 @@ pub fn cmd_diff_index(args: &[String]) -> CliResult<()> {
 }
 
 pub fn cmd_diff_files(args: &[String]) -> CliResult<()> {
+    let _note = diffcore::rename::LimitNote::start();
     let mut o = parse(args)?;
     defaults(&mut o);
     if o.cached {
@@ -500,6 +513,7 @@ pub fn cmd_diff_files(args: &[String]) -> CliResult<()> {
     let specs: Vec<String> = std::mem::take(&mut o.revs);
     o.specs.extend(specs);
     let repo = open_repo()?;
+    configured_limit(&repo, &mut o)?;
     resolve_cwd_context(&repo, &mut o)?;
     let work = work_tree(&repo)?;
     let wt_ctx = DiffWorktreeCtx::load(&repo)?;

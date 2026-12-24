@@ -506,13 +506,9 @@ fn detect_staged_renames(
         detect: crate::cmd::diffcore::options::Detect::Renames,
         ..Default::default()
     };
-    if let Some(n) = cfg
-        .get("status.renameLimit")
-        .or_else(|| cfg.get("diff.renamelimit"))
-        .and_then(|v| v.parse().ok())
-    {
-        opts.rename_limit = Some(n);
-    }
+    let limit = |key| crate::cmd::diff_cmd::rename_limit(cfg, key);
+    let general = limit("diff.renamelimit")?;
+    opts.rename_limit = limit("status.renamelimit")?.or(general);
     crate::cmd::diffcore::rename::detect(&content, &opts, &mut pairs, &[])?;
     for pair in pairs {
         if pair.status == Some('R')

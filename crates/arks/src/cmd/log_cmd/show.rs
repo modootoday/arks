@@ -22,6 +22,7 @@ use std::io::{self, Write};
 
 pub fn cmd_show(args: &[String]) -> CliResult<()> {
     // Cite: https://git-scm.com/docs/git-show
+    let _note = crate::cmd::diffcore::rename::LimitNote::start();
     let mut parsed = parse_opts(args, "show")?;
     let opts = &mut parsed.0;
     if !opts.diff.any_format() && !opts.diff.no_output {
