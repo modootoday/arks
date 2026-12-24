@@ -512,7 +512,7 @@ pub fn fetch_and_merge_history_notes(
         .update(INCOMING_NOTES_REF, &remote_oid, None)?;
     let sig = default_signature(repo);
     let merge_res = merge_history_notes_refs(repo, HISTORY_NOTES_REF, INCOMING_NOTES_REF, sig);
-    let _ = crate::cmd::remote_local::delete_ref_any(repo, INCOMING_NOTES_REF);
+    let _ = crate::cmd::delete_ref::delete_ref_any(repo, INCOMING_NOTES_REF);
     let merge_report = merge_res.map_err(|e| CliError::Msg(e.to_string()))?;
 
     let mut imported = 0usize;
@@ -569,7 +569,7 @@ pub fn auto_sync_notes_after_fetch(
         {
             let sig = default_signature(repo);
             let _ = merge_history_notes_refs(repo, HISTORY_NOTES_REF, PRE_FETCH_NOTES_REF, sig);
-            let _ = crate::cmd::remote_local::delete_ref_any(repo, PRE_FETCH_NOTES_REF);
+            let _ = crate::cmd::delete_ref::delete_ref_any(repo, PRE_FETCH_NOTES_REF);
         }
         if is_kinetic_enabled(repo.common_dir())
             && let Ok(kstore) = KineticStore::open(repo.common_dir())

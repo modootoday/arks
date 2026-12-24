@@ -1180,7 +1180,7 @@ fn sync_git_refs_and_worktree(
             continue;
         }
         if !target_view.refs.contains_key(&live_name) {
-            crate::cmd::remote_local::delete_ref_any(repo, &live_name)?;
+            crate::cmd::delete_ref::delete_ref_any(repo, &live_name)?;
         }
     }
 

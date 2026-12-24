@@ -6,9 +6,10 @@
 //! Primary: <https://git-scm.com/docs/git-remote>,
 //! <https://git-scm.com/docs/git-config#_configuration_file> (syntax).
 
+use crate::cmd::delete_ref::{delete_renamed_ref, delete_stale_ref};
 use crate::cmd::fetch::{configured_source, remote_names};
 use crate::cmd::opt_parse::{Mode, Takes::*, o, parse};
-use crate::cmd::remote_local::{delete_ref_any, parse_refspec};
+use crate::cmd::remote_local::parse_refspec;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
@@ -436,7 +437,7 @@ fn remote_rename(args: &[String]) -> CliResult<()> {
         }
         let renamed = format!("{to}{}", &n[from.len()..]);
         repo.refs_mut().update(&renamed, &oid, None)?;
-        delete_ref_any(&mut repo, &n)?;
+        delete_renamed_ref(&mut repo, &n)?;
     }
     if let Some(t) = head_target {
         let _ = fs::remove_file(repo.common_dir().join(format!("{from}HEAD")));
@@ -480,7 +481,7 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
         for (n, _) in &local {
             let maps = spec.map_dst(n).is_some() || spec.dst.as_deref() == Some(n.as_str());
             if maps && n.starts_with("refs/remotes/") {
-                delete_ref_any(&mut repo, n)?;
+                delete_stale_ref(&mut repo, n)?;
             }
         }
     }
@@ -767,7 +768,7 @@ fn remote_prune(args: &[String]) -> CliResult<()> {
             if p.on("dry-run") {
                 println!(" * [would prune] {short}");
             } else {
-                delete_ref_any(&mut repo, n)?;
+                delete_stale_ref(&mut repo, n)?;
                 println!(" * [pruned] {short}");
             }
         }

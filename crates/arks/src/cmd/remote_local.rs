@@ -8,6 +8,7 @@
 //! Output shapes (`From`, `To`, summary column, porcelain flags) follow the
 //! OUTPUT sections of those pages and observed stock git output.
 
+use crate::cmd::delete_ref::{delete_ref_and_log, delete_stale_ref};
 use crate::cmd::shared::{abbrev_hex, is_ancestor};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
@@ -178,51 +179,6 @@ pub(crate) fn advertised_refs(src: &Repository) -> CliResult<Vec<(String, Oid)>>
         refs.insert(0, ("HEAD".to_string(), h));
     }
     Ok(refs)
-}
-
-/// Delete `name`, rewriting `packed-refs` when the ref is (also) packed.
-/// Cite: <https://git-scm.com/docs/gitrepository-layout> (`packed-refs`).
-pub(crate) fn delete_ref_any(repo: &mut Repository, name: &str) -> CliResult<()> {
-    let loose = repo.common_dir().join(name);
-    if loose.is_file() {
-        repo.refs_mut().delete(name, None)?;
-    }
-    let packed = repo.common_dir().join("packed-refs");
-    let Ok(text) = fs::read_to_string(&packed) else {
-        return Ok(());
-    };
-    let mut out = String::with_capacity(text.len());
-    let mut skipping = false;
-    let mut changed = false;
-    for line in text.split_inclusive('\n') {
-        if line.starts_with('^') {
-            if !skipping {
-                out.push_str(line);
-            }
-            continue;
-        }
-        skipping = line
-            .trim_end()
-            .split_once(' ')
-            .is_some_and(|(_, n)| n == name);
-        if skipping {
-            changed = true;
-        } else {
-            out.push_str(line);
-        }
-    }
-    if changed {
-        let lock = repo.common_dir().join("packed-refs.lock");
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)
-            .map_err(|e| CliError::fatal(format!("Unable to create '{}': {e}", lock.display())))?;
-        f.write_all(out.as_bytes())?;
-        drop(f);
-        fs::rename(&lock, &packed)?;
-    }
-    Ok(())
 }
 
 /// Annotated tag target (`object <hex>` header).
@@ -602,7 +558,7 @@ pub(crate) fn fetch_local(
 
     if apply {
         for (n, _) in &pruned {
-            delete_ref_any(&mut repo, n)?;
+            delete_stale_ref(&mut repo, n)?;
         }
         for (e, out) in plan.iter().zip(&outcomes) {
             let Some(dst) = &e.dst else { continue };
@@ -909,12 +865,17 @@ pub(crate) fn push_local(
             .collect();
         arks_remote::copy_objects(&repo, &mut dst_repo, &tips)
             .map_err(|e| CliError::Msg(e.to_string()))?;
-        for (u, s) in updates.iter().zip(&statuses) {
-            match (s, u.new) {
+        for (u, s) in updates.iter().zip(&mut statuses) {
+            match (&*s, u.new) {
                 (PushStatus::New | PushStatus::FastForward(_) | PushStatus::Forced(_), Some(n)) => {
                     dst_repo.refs_mut().update(&u.dst, &n, None)?;
                 }
-                (PushStatus::Deleted, _) => delete_ref_any(&mut dst_repo, &u.dst)?,
+                (PushStatus::Deleted, _) => {
+                    if let Err(e) = delete_ref_and_log(&mut dst_repo, &u.dst) {
+                        eprintln!("error: {e}");
+                        *s = PushStatus::RemoteRejected("failed to update refs".into());
+                    }
+                }
                 _ => {}
             }
         }

@@ -331,7 +331,7 @@ fn cmd_disable(args: &[String]) -> CliResult<()> {
         // Already disabled via marker; still clean any residual keep-refs before purge.
         if let Ok(keeps) = repo.refs().list_refs(KEEP_REF_PREFIX) {
             for (ref_name, _) in keeps {
-                if crate::cmd::remote_local::delete_ref_any(&mut repo, &ref_name).is_ok() {
+                if crate::cmd::delete_ref::delete_ref_any(&mut repo, &ref_name).is_ok() {
                     unpinned_keep_refs += 1;
                 }
             }
