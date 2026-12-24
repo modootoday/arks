@@ -109,22 +109,20 @@ fn header(old: Option<&str>, new: &str) -> String {
     }
 }
 
-fn push_line(out: &mut String, mark: char, line: &[u8]) {
+fn push_line(out: &mut Vec<u8>, mark: u8, line: &[u8]) {
     out.push(mark);
-    out.push_str(&String::from_utf8_lossy(
-        line.strip_suffix(b"\n").unwrap_or(line),
-    ));
-    out.push('\n');
+    out.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
+    out.push(b'\n');
 }
 
 /// The ranges of `path` shown as added (root commits, `show -L`). Like
 /// git, only the first range of the file is printed.
-fn added_text(path: &str, lines: &[Vec<u8>], ranges: &[(usize, usize)]) -> String {
-    let mut t = header(None, path);
+fn added_text(path: &str, lines: &[Vec<u8>], ranges: &[(usize, usize)]) -> Vec<u8> {
+    let mut t = header(None, path).into_bytes();
     for (b, e) in ranges.iter().take(1) {
-        t.push_str(&format!("@@ -0,0 +{},{} @@\n", b + 1, e - b));
+        t.extend(format!("@@ -0,0 +{},{} @@\n", b + 1, e - b).bytes());
         for l in &lines[*b..*e] {
-            push_line(&mut t, '+', l);
+            push_line(&mut t, b'+', l);
         }
     }
     t
@@ -169,10 +167,10 @@ fn map_to_parent(
     parent: &Commit,
     ranges: &Ranges,
     options: &DiffOptions,
-) -> CliResult<(Ranges, Option<String>)> {
+) -> CliResult<(Ranges, Option<Vec<u8>>)> {
     let mut sources: Option<HashMap<String, String>> = None;
     let mut mapped = Ranges::new();
-    let mut text = String::new();
+    let mut text = Vec::new();
     let mut changed = false;
     for (path, rs) in ranges {
         let Some(clines) = blob_lines(repo, child, path)? else {
@@ -189,7 +187,7 @@ fn map_to_parent(
         };
         let Some(ppath) = ppath else {
             changed = true;
-            text.push_str(&added_text(path, &clines, rs));
+            text.extend(added_text(path, &clines, rs));
             continue;
         };
         let plines = blob_lines(repo, parent, &ppath)?.unwrap_or_default();
@@ -229,7 +227,7 @@ fn map_to_parent(
             }
         }
         let mut new_rs = Vec::new();
-        let mut file_text = String::new();
+        let mut file_text = Vec::new();
         for &(s, e) in rs {
             let mut lo = usize::MAX;
             let mut hi = 0usize;
@@ -271,36 +269,37 @@ fn map_to_parent(
                 continue;
             }
             changed = true;
-            file_text.push_str(&format!(
-                "@@ -{},{} +{},{} @@\n",
-                ps + 1,
-                pe - ps,
-                s + 1,
-                e - s
-            ));
+            let counts = (ps + 1, pe - ps, s + 1, e - s);
+            file_text.extend(
+                format!(
+                    "@@ -{},{} +{},{} @@\n",
+                    counts.0, counts.1, counts.2, counts.3
+                )
+                .bytes(),
+            );
             let sub = diff_lines(&a[ps..pe], &b[s..e], &LineOpts::default());
             let (mut x, mut y) = (ps, s);
             for op in sub {
                 match op {
                     Op::Eq => {
-                        push_line(&mut file_text, ' ', b[y]);
+                        push_line(&mut file_text, b' ', b[y]);
                         x += 1;
                         y += 1;
                     }
                     Op::Del => {
-                        push_line(&mut file_text, '-', a[x]);
+                        push_line(&mut file_text, b'-', a[x]);
                         x += 1;
                     }
                     Op::Ins => {
-                        push_line(&mut file_text, '+', b[y]);
+                        push_line(&mut file_text, b'+', b[y]);
                         y += 1;
                     }
                 }
             }
         }
         if !file_text.is_empty() {
-            text.push_str(&header(Some(&ppath), path));
-            text.push_str(&file_text);
+            text.extend(header(Some(&ppath), path).bytes());
+            text.append(&mut file_text);
         }
         merge_ranges(&mut new_rs);
         if !new_rs.is_empty() {
@@ -316,7 +315,7 @@ fn map_to_parent(
 /// One commit `log -L` shows, with its patch text (`None` for merges).
 pub struct Shown {
     pub index: usize,
-    pub patch: Option<String>,
+    pub patch: Option<Vec<u8>>,
 }
 
 /// Filter the walked commits (newest first) down to those that change the
@@ -353,13 +352,13 @@ pub fn filter(
             parents.truncate(1);
         }
         if parents.is_empty() {
-            let mut t = String::new();
+            let mut t = Vec::new();
             for (path, rs) in &d {
                 if rs.is_empty() {
                     continue;
                 }
                 let lines = blob_lines(repo, commit, path)?.unwrap_or_default();
-                t.push_str(&added_text(path, &lines, rs));
+                t.extend(added_text(path, &lines, rs));
             }
             shown.push(Shown {
                 index: i,
@@ -403,18 +402,18 @@ pub fn show_text(
     repo: &Repository,
     commit: &Commit,
     specs: &[(String, String)],
-) -> CliResult<String> {
+) -> CliResult<Vec<u8>> {
     if commit.parents.len() > 1 {
-        return Ok(String::new());
+        return Ok(Vec::new());
     }
     let ranges = initial_ranges(repo, commit, specs)?;
-    let mut t = String::new();
+    let mut t = Vec::new();
     for (path, rs) in &ranges {
         if rs.is_empty() {
             continue;
         }
         let lines = blob_lines(repo, commit, path)?.unwrap_or_default();
-        t.push_str(&added_text(path, &lines, rs));
+        t.extend(added_text(path, &lines, rs));
     }
     Ok(t)
 }
@@ -434,6 +433,6 @@ mod tests {
     fn added_hunks() {
         let lines = vec![b"a\n".to_vec(), b"b\n".to_vec(), b"c\n".to_vec()];
         let t = added_text("f", &lines, &[(1, 3), (0, 1)]);
-        assert!(t.ends_with("@@ -0,0 +2,2 @@\n+b\n+c\n"));
+        assert!(t.ends_with(b"@@ -0,0 +2,2 @@\n+b\n+c\n"));
     }
 }

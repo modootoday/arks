@@ -481,7 +481,7 @@ impl Printer<'_> {
     }
 
     /// Render the diff part of a record (after the header).
-    fn diff_text(&self, diff: &RecordDiff, force_sep: bool) -> CliResult<String> {
+    fn diff_text(&self, diff: &RecordDiff, force_sep: bool) -> CliResult<Vec<u8>> {
         if let RecordDiff::Text(t) = diff {
             return Ok(t.clone());
         }
@@ -501,35 +501,30 @@ impl Printer<'_> {
             emit(&mut std::io::sink(), self.content, d, EmitCtx::default(), p)?;
         }
         if !written || (empty && !force_sep) {
-            return Ok(String::new());
+            return Ok(Vec::new());
         }
-        let mut text = String::new();
+        // The contents of files are bytes in any encoding.
+        let mut text = Vec::new();
         let is_combined = matches!(diff, RecordDiff::Combined(..));
         // Merges' combined output keeps the blank line even after --oneline.
         if (is_combined || !matches!(self.opts.pretty, Pretty::Oneline)) && !self.format_is_empty()
         {
-            text.push_str(&d.line_prefix);
+            text.extend_from_slice(d.line_prefix.as_bytes());
             if !is_combined && d.stat && d.patch && !d.name_only && !d.name_status {
-                text.push_str("---");
+                text.extend_from_slice(b"---");
             }
-            text.push(if empty {
-                self.record_end().into()
-            } else {
-                '\n'
-            });
+            text.push(if empty { self.record_end() } else { b'\n' });
         }
-        let mut buf = Vec::new();
         match diff {
             RecordDiff::None | RecordDiff::Text(_) => {}
-            RecordDiff::Pairs(p) => emit(&mut buf, self.content, d, EmitCtx::default(), p)?,
+            RecordDiff::Pairs(p) => emit(&mut text, self.content, d, EmitCtx::default(), p)?,
             RecordDiff::Remerge(p, msgs) => {
                 let mut b = Vec::new();
                 emit(&mut b, self.content, d, EmitCtx::default(), p)?;
-                let t = crate::cmd::remerge::annotate(&String::from_utf8_lossy(&b), msgs);
-                buf.extend_from_slice(t.as_bytes());
+                text.extend(crate::cmd::remerge::annotate(b, msgs));
             }
             RecordDiff::Combined(e, mode, fp) => combined::emit(
-                &mut buf,
+                &mut text,
                 self.content,
                 d,
                 *mode,
@@ -539,7 +534,6 @@ impl Printer<'_> {
                 e,
             )?,
         }
-        text.push_str(&String::from_utf8_lossy(&buf));
         Ok(text)
     }
 
@@ -574,7 +568,7 @@ impl Printer<'_> {
         {
             *last = self.record_end();
         }
-        text.extend_from_slice(diff_text.as_bytes());
+        text.extend(diff_text);
         if self.opts.graph {
             // `show --graph`: every record is a lone commit.
             for (i, line) in text.split_inclusive(|b| *b == b'\n').enumerate() {
@@ -599,7 +593,7 @@ impl Printer<'_> {
         &mut self,
         out: &mut impl Write,
         header: &[u8],
-        diff_text: &str,
+        diff_text: &[u8],
     ) -> CliResult<()> {
         let terminator = self.uses_terminator();
         let format_is_empty = self.format_is_empty();
@@ -652,9 +646,9 @@ impl Printer<'_> {
             }
             out.write_all(&end)?;
         }
-        for line in diff_text.split_inclusive('\n') {
+        for line in diff_text.split_inclusive(|b| *b == b'\n') {
             out.write_all(g.next_row().as_bytes())?;
-            out.write_all(line.as_bytes())?;
+            out.write_all(line)?;
         }
         Ok(())
     }
@@ -668,7 +662,7 @@ pub(super) enum RecordDiff {
     /// formats describe.
     Combined(Vec<combined::Entry>, combined::Mode, Vec<Pair>),
     /// Pre-rendered text after the header (`-L` patches).
-    Text(String),
+    Text(Vec<u8>),
     /// `--remerge-diff` pairs and their conflict messages.
     Remerge(Vec<Pair>, Vec<(String, String)>),
 }

@@ -919,11 +919,8 @@ fn check<W: Write>(
                             "",
                             &format!("{}:{bi}: {}.", quote_path(p.path()), errs.join(", ")),
                         )?;
-                        let mut l = String::from("+");
-                        l.push_str(&String::from_utf8_lossy(
-                            line.strip_suffix(b"\n").unwrap_or(line),
-                        ));
-                        out.line("", &l)?;
+                        let text = line.strip_suffix(b"\n").unwrap_or(line);
+                        out.raw(&[out.prefix.as_bytes(), b"+", text, b"\n"].concat())?;
                     } else if conflict {
                         bad = true;
                         out.line(
