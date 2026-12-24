@@ -3,14 +3,15 @@
 //!
 //! With Git content the forge really merges: trees combine by the path-level
 //! 3-way rule of [`super::git::merge_flat`] (a path changed on both sides is a
-//! conflict → not mergeable) and the base branch moves. Without Git content a
-//! merge is metadata-only, as before. Active rulesets gate merges
+//! conflict → not mergeable) and the base branch moves, see [`super::merging`].
+//! Without both branches there is no merge. Active rulesets gate merges
 //! ([`super::rules::merge_blockers`]) unless the admin bypass is requested.
 
 use super::git::{self, GitRepo};
 use super::issues::{
     comments_route, ensure_labels, labels_json, milestone_arg, milestone_json, strings,
 };
+use super::merging::{Merge, both_tips, merge, replay, settle, settle_all, tips, try_auto_merge};
 use super::{
     Req, Resp, RouteResult, invalid, iso8601, next_id, no_content, not_found, segments, str_field,
 };
@@ -19,47 +20,11 @@ use arks_oid::Oid;
 use serde_json::{Value, json};
 
 /// Head repository and branch of a pull (`owner:branch` names a fork's branch).
-fn head_of(p: &Pull) -> (String, String, String) {
+pub(super) fn head_of(p: &Pull) -> (String, String, String) {
     match p.head.split_once(':') {
         Some((o, b)) => (o.to_string(), p.repo.clone(), b.to_string()),
         None => (p.owner.clone(), p.repo.clone(), p.head.clone()),
     }
-}
-
-struct Tips {
-    base_dir: std::path::PathBuf,
-    base: Option<Oid>,
-    head: Option<Oid>,
-}
-
-fn tips(st: &HubStore, p: &Pull) -> Option<Tips> {
-    let base_dir = st.git_dir(&p.owner, &p.repo)?;
-    let g = GitRepo::open(&base_dir).ok()?;
-    let (ho, hr, hb) = head_of(p);
-    let head = if ho == p.owner {
-        g.resolve(&format!("refs/heads/{hb}"))
-    } else {
-        let hd = st.git_dir(&ho, &hr)?;
-        GitRepo::open(&hd)
-            .ok()?
-            .resolve(&format!("refs/heads/{hb}"))
-    };
-    Some(Tips {
-        base: g.resolve(&format!("refs/heads/{}", p.base)),
-        head,
-        base_dir,
-    })
-}
-
-/// Ensure a fork head's objects are present in the base repository.
-fn import_head(st: &HubStore, p: &Pull, base_dir: &std::path::Path) -> Result<(), String> {
-    let (ho, hr, _) = head_of(p);
-    if ho != p.owner
-        && let Some(hd) = st.git_dir(&ho, &hr)
-    {
-        git::union_objects(&hd, base_dir)?;
-    }
-    Ok(())
 }
 
 struct Stats {
@@ -70,14 +35,14 @@ struct Stats {
     mergeable: Option<bool>,
 }
 
-fn stats(st: &HubStore, p: &Pull) -> Option<Stats> {
-    let t = tips(st, p)?;
-    let (base, head) = (t.base?, t.head?);
-    import_head(st, p, &t.base_dir).ok()?;
-    let g = GitRepo::open(&t.base_dir).ok()?;
-    let mb = g.merge_base(&base, &head).unwrap_or(base);
-    let (old, new) = (g.flatten(&mb).ok()?, g.flatten(&head).ok()?);
-    let mergeable = g.merge_commits(&base, &head).ok()?.is_ok();
+/// `None`: a branch is not there.
+fn stats(st: &HubStore, p: &Pull) -> Result<Option<Stats>, String> {
+    let Some((g, base, head)) = both_tips(st, p)? else {
+        return Ok(None);
+    };
+    let mb = g.merge_base(&base, &head)?.unwrap_or(base);
+    let (old, new) = (g.flatten(&mb)?, g.flatten(&head)?);
+    let mergeable = g.merge_commits(&base, &head)?.is_ok();
     let mut files = Vec::new();
     let (mut adds, mut dels) = (0, 0);
     for c in git::changes(&old, &new) {
@@ -106,22 +71,23 @@ fn stats(st: &HubStore, p: &Pull) -> Option<Stats> {
             "changes": a + d, "patch": body, "sha": c.new.map(|n| n.1.to_hex())}),
         );
     }
-    Some(Stats {
-        commits: g.range(&base, &head).len(),
+    Ok(Some(Stats {
+        commits: g.range(&base, &head)?.len(),
         additions: adds,
         deletions: dels,
         files,
         mergeable: Some(mergeable),
-    })
+    }))
 }
 
 pub(crate) fn pull_json(st: &HubStore, p: &Pull) -> Value {
     let full = format!("{}/{}", p.owner, p.repo);
     let (ho, hr, hb) = head_of(p);
-    let t = tips(st, p);
+    // What cannot be read now is not known now: no numbers, `mergeable` is null.
+    let t = tips(st, p).ok().flatten();
     let sha = |o: Option<Oid>| o.map(|o| o.to_hex());
     let s = if p.state == "open" {
-        stats(st, p)
+        stats(st, p).ok().flatten()
     } else {
         None
     };
@@ -156,8 +122,8 @@ pub(crate) fn pull_json(st: &HubStore, p: &Pull) -> Value {
         "projects": p.projects,
         "maintainer_can_modify": p.maintainer_can_modify,
         "auto_merge": p.auto_merge.as_ref().map(|m| json!({"merge_method": m, "enabled_by": {"login": p.user}})),
-        "merge_commit_sha": p.merge_commit_sha,
-        "merged_by": p.merged_by.as_ref().map(|m| json!({"login": m})),
+        "merge_commit_sha": p.merge_commit_sha.as_ref().filter(|_| p.merged),
+        "merged_by": p.merged_by.as_ref().filter(|_| p.merged).map(|m| json!({"login": m})),
         "commits": s.as_ref().map(|s| s.commits).unwrap_or(0),
         "additions": s.as_ref().map(|s| s.additions).unwrap_or(0),
         "deletions": s.as_ref().map(|s| s.deletions).unwrap_or(0),
@@ -187,7 +153,7 @@ fn find(st: &HubStore, owner: &str, repo: &str, n: u64) -> Option<usize> {
         .position(|p| p.owner == owner && p.repo == repo && p.number == n)
 }
 
-fn approvals(st: &HubStore, p: &Pull) -> usize {
+pub(super) fn approvals(st: &HubStore, p: &Pull) -> usize {
     let mut latest: std::collections::BTreeMap<&str, &str> = Default::default();
     for r in st
         .db
@@ -202,189 +168,10 @@ fn approvals(st: &HubStore, p: &Pull) -> usize {
     latest.values().filter(|s| **s == "APPROVED").count()
 }
 
-/// Merge `p` with `method`; `Ok(Err(msg))` is a refused merge (HTTP 405).
-fn do_merge(
-    st: &mut HubStore,
-    idx: usize,
-    method: &str,
-    title: Option<&str>,
-    message: Option<&str>,
-    admin: bool,
-    expect: Option<&str>,
-) -> Result<Result<Value, String>, String> {
-    let p = st.db.pulls[idx].clone();
-    if p.state != "open" || p.merged {
-        return Ok(Err("Pull Request is not open".into()));
-    }
-    if p.draft {
-        return Ok(Err("Pull Request is still a draft".into()));
-    }
-    let repo = st.find_repo(&p.owner, &p.repo).cloned();
-    if let Some(r) = &repo {
-        let allowed = match method {
-            "merge" => r.allow_merge_commit,
-            "squash" => r.allow_squash_merge,
-            "rebase" => r.allow_rebase_merge,
-            _ => return Ok(Err(format!("invalid merge method {method:?}"))),
-        };
-        if !allowed {
-            return Ok(Err(format!(
-                "{method} merges are not allowed on this repository"
-            )));
-        }
-    }
-    let t = tips(st, &p);
-    let head_sha = t.as_ref().and_then(|t| t.head).map(|o| o.to_hex());
-    if let (Some(want), Some(have)) = (expect, &head_sha)
-        && want != have
-    {
-        return Ok(Err(format!(
-            "Head branch was modified. Review and try the merge again ({have})"
-        )));
-    }
-    if !admin {
-        let sha = head_sha
-            .clone()
-            .unwrap_or_else(|| super::status::key(st, &p.owner, &p.repo, &p.head));
-        let latest = super::status::latest(st, &p.owner, &p.repo, &sha);
-        let ok = |ctx: &str| {
-            latest
-                .iter()
-                .any(|s| s.context == ctx && s.state == "success")
-        };
-        let why = super::rules::merge_blockers(
-            st,
-            &p.owner,
-            &p.repo,
-            &p.base,
-            approvals(st, &p),
-            &ok,
-            method,
-        );
-        if !why.is_empty() {
-            return Ok(Err(format!(
-                "Repository rule violations found\n{}",
-                why.join("\n")
-            )));
-        }
-    }
-    let mut merge_sha = format!("local-merge-{}", p.number);
-    if let Some(Tips {
-        base_dir,
-        base: Some(base),
-        head: Some(head),
-    }) = t
-    {
-        import_head(st, &p, &base_dir)?;
-        let mut g = GitRepo::open(&base_dir)?;
-        let merged = match g.merge_commits(&base, &head)? {
-            Ok(merged) => merged,
-            Err(stop) => return Ok(Err(format!("Pull Request is not mergeable: {stop}"))),
-        };
-        let when = now_secs() as i64;
-        let who = st.actor.clone();
-        let subject = title.map(str::to_string).unwrap_or_else(|| match method {
-            "squash" => format!("{} (#{})", p.title, p.number),
-            _ => format!("Merge pull request #{} from {}", p.number, p.head),
-        });
-        let body = message.map(str::to_string).unwrap_or_else(|| {
-            if method == "merge" {
-                p.title.clone()
-            } else {
-                String::new()
-            }
-        });
-        let msg = if body.is_empty() {
-            subject.clone()
-        } else {
-            format!("{subject}\n\n{body}")
-        };
-        let new_tip = match method {
-            "merge" => {
-                let tree = g.write_flat(&merged)?;
-                g.write_commit(tree, vec![base, head], &msg, &who, when)?
-            }
-            "squash" => {
-                let tree = g.write_flat(&merged)?;
-                g.write_commit(tree, vec![base], &msg, &who, when)?
-            }
-            _ => {
-                let mut cur = base;
-                let mut cur_flat = g.flatten(&base)?;
-                for (o, c) in g.range(&base, &head) {
-                    let parent = c.parents.first().map(|parent| g.flatten(parent));
-                    let parent = parent.transpose()?.unwrap_or_default();
-                    let cf = g.flatten(&o)?;
-                    let Ok(next) = git::merge_flat(&parent, &cur_flat, &cf) else {
-                        return Ok(Err("Pull Request is not mergeable (rebase conflict)".into()));
-                    };
-                    let tree = g.write_flat(&next)?;
-                    cur = g.write_commit(
-                        tree,
-                        vec![cur],
-                        &c.message,
-                        &c.author.name,
-                        c.author.timestamp,
-                    )?;
-                    cur_flat = next;
-                }
-                cur
-            }
-        };
-        g.set_branch(&p.base, &new_tip)?;
-        merge_sha = new_tip.to_hex();
-        let (ho, _, hb) = head_of(&p);
-        if repo.as_ref().is_some_and(|r| r.delete_branch_on_merge) && ho == p.owner && hb != p.base
-        {
-            let _ = g.delete_branch(&hb);
-        }
-    }
-    let now = now_secs();
-    let pm = &mut st.db.pulls[idx];
-    pm.merged = true;
-    pm.state = "closed".into();
-    pm.merged_at = Some(now);
-    pm.closed_at = Some(now);
-    pm.updated_at = now;
-    pm.merged_by = Some(st.actor.clone());
-    pm.merge_commit_sha = Some(merge_sha.clone());
-    pm.auto_merge = None;
-    Ok(Ok(json!({
-        "sha": merge_sha,
-        "merged": true,
-        "message": "Pull Request successfully merged",
-        "number": p.number,
-        "state": "closed",
-        "merge_method": method,
-    })))
-}
-
-/// Merge every open pull of `owner/repo` with auto-merge enabled whose
-/// requirements now pass (called after statuses and reviews change).
-pub(crate) fn try_auto_merge(st: &mut HubStore, owner: &str, repo: &str) -> Result<(), String> {
-    let pending: Vec<(usize, String)> = st
-        .db
-        .pulls
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.owner == owner && p.repo == repo && p.state == "open")
-        .filter_map(|(i, p)| p.auto_merge.clone().map(|m| (i, m)))
-        .collect();
-    for (i, m) in pending {
-        let _ = do_merge(st, i, &m, None, None, false, None)?;
-    }
-    Ok(())
-}
-
 fn update_branch(st: &mut HubStore, idx: usize, v: &Value) -> Result<Resp, String> {
     let p = st.db.pulls[idx].clone();
     let (ho, hr, hb) = head_of(&p);
-    let Some(Tips {
-        base_dir,
-        base: Some(base),
-        head: Some(head),
-    }) = tips(st, &p)
-    else {
+    let Some((mut g, base, head)) = both_tips(st, &p)? else {
         return Ok((
             422,
             json!({"message": "pull request has no Git content on this forge"}),
@@ -398,8 +185,7 @@ fn update_branch(st: &mut HubStore, idx: usize, v: &Value) -> Result<Resp, Strin
             json!({"message": "expected head sha didn't match current head ref."}),
         ));
     }
-    let mut g = GitRepo::open(&base_dir)?;
-    if g.is_ancestor(&base, &head) {
+    if g.is_ancestor(&base, &head)? {
         return Ok((
             422,
             json!({"message": "There are no new commits on the base branch."}),
@@ -409,28 +195,13 @@ fn update_branch(st: &mut HubStore, idx: usize, v: &Value) -> Result<Resp, Strin
     let when = now_secs() as i64;
     let rebase = str_field(v, "update_method") == Some("rebase");
     let new_head = if rebase {
-        let mut cur = base;
-        let mut cur_flat = g.flatten(&base)?;
-        for (o, c) in g.range(&base, &head) {
-            let parent = c.parents.first().map(|parent| g.flatten(parent));
-            let parent = parent.transpose()?.unwrap_or_default();
-            let Ok(next) = git::merge_flat(&parent, &cur_flat, &g.flatten(&o)?) else {
-                return Ok((
-                    422,
-                    json!({"message": "merge conflict between base and head"}),
-                ));
-            };
-            let tree = g.write_flat(&next)?;
-            cur = g.write_commit(
-                tree,
-                vec![cur],
-                &c.message,
-                &c.author.name,
-                c.author.timestamp,
-            )?;
-            cur_flat = next;
-        }
-        cur
+        let Some(tip) = replay(&mut g, &base, &head)? else {
+            return Ok((
+                422,
+                json!({"message": "merge conflict between base and head"}),
+            ));
+        };
+        tip
     } else {
         let merged = match g.merge_commits(&head, &base)? {
             Ok(merged) => merged,
@@ -448,11 +219,19 @@ fn update_branch(st: &mut HubStore, idx: usize, v: &Value) -> Result<Resp, Strin
             when,
         )?
     };
-    if ho == p.owner {
-        g.set_branch(&hb, &new_head)?;
-    } else if let Some(hd) = st.git_dir(&ho, &hr) {
-        git::union_objects(&base_dir, &hd)?;
-        GitRepo::open(&hd)?.set_branch(&hb, &new_head)?;
+    let moved = if ho == p.owner {
+        g.move_branch(&hb, &new_head, Some(&head))?
+    } else if let (Some(from), Some(to)) = (st.git_dir(&p.owner, &p.repo), st.git_dir(&ho, &hr)) {
+        git::union_objects(&from, &to)?;
+        GitRepo::open(&to)?.move_branch(&hb, &new_head, Some(&head))?
+    } else {
+        false
+    };
+    if !moved {
+        return Ok((
+            422,
+            json!({"message": "Head branch was modified. Review and try again."}),
+        ));
     }
     Ok((
         202,
@@ -529,10 +308,7 @@ fn revert(st: &mut HubStore, idx: usize, v: &Value) -> Result<Resp, String> {
         return Ok(invalid("pull request has no Git content to revert"));
     };
     let mut g = GitRepo::open(&dir)?;
-    let (Ok(m), Some(base_tip)) = (
-        Oid::from_hex(&sha),
-        g.resolve(&format!("refs/heads/{}", p.base)),
-    ) else {
+    let (Ok(m), Some(base_tip)) = (Oid::from_hex(&sha), g.branch_tip(&p.base)?) else {
         return Ok(invalid("merge commit not found"));
     };
     let mc = g.commit(&m)?;
@@ -561,7 +337,9 @@ fn revert(st: &mut HubStore, idx: usize, v: &Value) -> Result<Resp, String> {
         &st.actor.clone(),
         now_secs() as i64,
     )?;
-    g.set_branch(&branch, &c)?;
+    if !g.move_branch(&branch, &c, None)? {
+        return Ok(invalid(format!("branch {branch:?} already exists")));
+    }
     let body = str_field(v, "body")
         .map(str::to_string)
         .unwrap_or_else(|| format!("Reverts {}/{}#{}", p.owner, p.repo, p.number));
@@ -577,17 +355,10 @@ fn revert(st: &mut HubStore, idx: usize, v: &Value) -> Result<Resp, String> {
 }
 
 fn diff_text(st: &HubStore, p: &Pull, patch: bool) -> Result<Option<String>, String> {
-    let Some(Tips {
-        base_dir,
-        base: Some(base),
-        head: Some(head),
-    }) = tips(st, p)
-    else {
+    let Some((g, base, head)) = both_tips(st, p)? else {
         return Ok(None);
     };
-    import_head(st, p, &base_dir)?;
-    let g = GitRepo::open(&base_dir)?;
-    let mb = g.merge_base(&base, &head).unwrap_or(base);
+    let mb = g.merge_base(&base, &head)?.unwrap_or(base);
     if !patch {
         return Ok(Some(git::unified(
             &g,
@@ -595,7 +366,7 @@ fn diff_text(st: &HubStore, p: &Pull, patch: bool) -> Result<Option<String>, Str
         )?));
     }
     let mut out = String::new();
-    for (o, c) in g.range(&mb, &head) {
+    for (o, c) in g.range(&mb, &head)? {
         let parent = c.parents.first().copied().unwrap_or(mb);
         let subject = c.message.lines().next().unwrap_or("");
         out.push_str(&format!(
@@ -625,6 +396,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
     }
     let v = req.json();
     let rest = &seg[3..];
+    settle_all(st, &owner, &repo);
     match (req.method, rest) {
         ("GET", []) => {
             let state = req.query_param("state").unwrap_or_else(|| "open".into());
@@ -709,6 +481,8 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                 }
                 ("GET", []) => Ok(Some((200, pull_json(st, &p)))),
                 ("PATCH", []) => {
+                    // Before the change: it can take away what `settle` knows a merge by.
+                    settle(st, idx)?;
                     let ms = match milestone_arg(st, &owner, &repo, &v) {
                         Ok(m) => m,
                         Err(e) => return Ok(Some(invalid(e))),
@@ -732,6 +506,9 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                         pm.state = s.into();
                     }
                     if let Some(b) = str_field(&v, "base") {
+                        if !pm.merged {
+                            pm.merge_commit_sha = None;
+                        }
                         pm.base = b.into();
                     }
                     if let Some(d) = v.get("draft").and_then(Value::as_bool) {
@@ -779,22 +556,15 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                 }
                 ("GET", ["files"]) => Ok(Some((
                     200,
-                    Value::Array(stats(st, &p).map(|s| s.files).unwrap_or_default()),
+                    Value::Array(stats(st, &p)?.map(|s| s.files).unwrap_or_default()),
                 ))),
                 ("GET", ["commits"]) => {
-                    let Some(Tips {
-                        base_dir,
-                        base: Some(base),
-                        head: Some(head),
-                    }) = tips(st, &p)
-                    else {
+                    let Some((g, base, head)) = both_tips(st, &p)? else {
                         return Ok(Some((200, json!([]))));
                     };
-                    import_head(st, &p, &base_dir)?;
-                    let g = GitRepo::open(&base_dir)?;
                     let full = format!("{owner}/{repo}");
                     let items: Vec<Value> = g
-                        .range(&base, &head)
+                        .range(&base, &head)?
                         .iter()
                         .map(|(o, c)| super::repos::commit_json(st, &full, o, c))
                         .collect();
@@ -838,8 +608,8 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                     st.db.reviews.push(r.clone());
                     let actor = st.actor.clone();
                     st.db.pulls[idx].reviewers.retain(|x| *x != actor);
-                    try_auto_merge(st, &owner, &repo)?;
                     st.save()?;
+                    try_auto_merge(st, &owner, &repo);
                     Ok(Some((200, review_json(&r))))
                 }
                 (m @ ("POST" | "DELETE"), ["requested_reviewers"]) => {
@@ -913,27 +683,23 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                 ("PUT", ["merge"]) => {
                     let method = str_field(&v, "merge_method").unwrap_or("merge").to_string();
                     let admin = v.get("admin").and_then(Value::as_bool).unwrap_or(false);
-                    match do_merge(
-                        st,
-                        idx,
-                        &method,
-                        str_field(&v, "commit_title"),
-                        str_field(&v, "commit_message"),
+                    let how = Merge {
+                        method: &method,
+                        title: str_field(&v, "commit_title"),
+                        message: str_field(&v, "commit_message"),
                         admin,
-                        str_field(&v, "sha"),
-                    )? {
-                        Ok(body) => {
-                            st.save()?;
-                            Ok(Some((200, body)))
-                        }
+                        expect: str_field(&v, "sha"),
+                    };
+                    match merge(st, idx, &how)? {
+                        Ok(body) => Ok(Some((200, body))),
                         Err(why) => Ok(Some((405, json!({"message": why})))),
                     }
                 }
                 ("PUT", ["auto-merge"]) => {
                     let method = str_field(&v, "merge_method").unwrap_or("merge").to_string();
                     st.db.pulls[idx].auto_merge = Some(method);
-                    try_auto_merge(st, &owner, &repo)?;
                     st.save()?;
+                    try_auto_merge(st, &owner, &repo);
                     Ok(Some((200, pull_json(st, &st.db.pulls[idx].clone()))))
                 }
                 ("DELETE", ["auto-merge"]) => {

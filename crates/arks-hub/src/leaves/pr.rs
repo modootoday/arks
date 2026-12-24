@@ -410,7 +410,7 @@ fn fill(base: &str, head: &str, mode: &str) -> Result<(String, String), Fail> {
             "could not find local commits between {base} and {head}"
         ));
     };
-    let commits = g.range(&b, &h);
+    let commits = g.range(&b, &h).map_err(Fail::Api)?;
     if commits.is_empty() {
         return usage(format!("no commits between {base} and {head}"));
     }
