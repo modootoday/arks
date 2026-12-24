@@ -139,6 +139,9 @@ fn headers_in_other_places_are_taken_as_by_git() {
         format!("diff --git a/f b/e\nrename from f\n+++ b/e\n{hunk}"),
         format!("diff --git a/f b/e\nrename to e\n+++ b/e\n{hunk}"),
         "diff --git a/e b/e\nnew file mode 100644\n+++ b/e\n@@ -0,0 +1 @@\n+1\n".to_owned(),
+        "diff --git a/e b/e\nnew file mode 100644\n--- /dev/null\n@@ -0,0 +1 @@\n+1\n".to_owned(),
+        "diff --git a/f b/f\ndeleted file mode 100644\n--- a/f\n@@ -1,3 +0,0 @@\n-1\n-2\n-3\n"
+            .to_owned(),
         format!("{HEAD}{hunk}text\n@@ -9 +9 @@"),
         format!("{HEAD}@@ -1,3 +1,3 @@"),
     ];
