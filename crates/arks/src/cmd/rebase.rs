@@ -26,7 +26,7 @@ mod state;
 use crate::cmd::hook_points;
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
-use crate::cmd::shared::{abbrev_hex, resolve_rev};
+use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use apply::{RESOLVE_BY_HAND, patch_failed, say_already_applied, stop_refused_patch};
@@ -162,6 +162,11 @@ pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
             "skip" => skip(&dir),
             "abort" => abort(&dir),
             "quit" => {
+                if dir.join("autostash").exists() {
+                    eprintln!(
+                        "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
+                    );
+                }
                 fs::remove_dir_all(&dir)?;
                 Ok(())
             }
@@ -817,7 +822,9 @@ fn write_opts(dir: &Path, o: &Opts) -> CliResult<()> {
     if o.reapply_cherry_picks {
         fs::write(dir.join("opt-reapply-cherry-picks"), "")?;
     }
-    if let Some(e) = &o.empty {
+    // git-rebase(1), `--empty`: with `--exec` and without `-i` such a commit is kept.
+    let kept = !o.exec.is_empty() && !o.interactive;
+    if let Some(e) = o.empty.as_deref().or(kept.then_some("keep")) {
         fs::write(dir.join("opt-empty"), e)?;
     }
     if let Some(s) = &o.strategy {
@@ -1137,6 +1144,7 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
                 };
             let repo = open_repo().map_err(refuse)?;
             let oid = resolve_rev(&repo, rev)
+                .and_then(|named| peel_tags(&repo, &named))
                 .map_err(|_| refuse(CliError::Exit(1, format!("error: invalid line: {line}"))))?;
             let git_dir = repo.git_dir().to_path_buf();
             drop(repo);
@@ -1459,20 +1467,26 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
             eprintln!("Successfully rebased and updated {what}.");
         }
     };
-    let updated = refs::move_others(&mut repo, dir).inspect_err(|_| say())?;
-    let autostash = dir.join("autostash").exists();
+    let autostash = dir.join("autostash");
     let rewritten = rewritten(dir);
-    fs::remove_dir_all(dir)?;
     crate::cmd::hooks::run_post_rewrite_best_effort(&repo, "rebase", &rewritten);
     let _ = fs::write(
         repo.git_dir().join("ORIG_HEAD"),
         format!("{}\n", orig.to_hex()),
     );
-    drop(repo);
-    if autostash {
-        crate::cmd::stash::autostash_pop()?;
+    // Before the other branches: one that has moved keeps the rebase in progress, and the
+    // edits are back all the same.
+    let mut put_back = Ok(());
+    if autostash.exists() {
+        drop(repo);
+        put_back = crate::cmd::stash::autostash_pop();
+        fs::remove_file(&autostash)?;
+        repo = open_repo()?;
     }
     say();
+    let updated = refs::move_others(&mut repo, dir)?;
+    fs::remove_dir_all(dir)?;
+    put_back?;
     if !updated.is_empty() && !o.quiet {
         eprintln!("{updated}");
     }

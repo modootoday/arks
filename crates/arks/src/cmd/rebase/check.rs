@@ -6,7 +6,7 @@
 
 use super::state::{read_lines, write_state};
 use super::{Item, Opts, Parsed};
-use crate::cmd::shared::{abbrev_hex, resolve_rev};
+use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_object::ObjectKind;
@@ -90,7 +90,8 @@ fn refuse_merge(repo: &Repository, name: &str, takes: Takes) -> Option<String> {
 /// `rev` as a commit, or what git says about it.
 fn commit(repo: &Repository, rev: &str) -> Result<Oid, String> {
     let unknown = || format!("error: could not parse '{rev}'");
-    let oid = resolve_rev(repo, rev).map_err(|_| unknown())?;
+    let named = resolve_rev(repo, rev).map_err(|_| unknown())?;
+    let oid = peel_tags(repo, &named).map_err(|_| unknown())?;
     let kind = repo.get_object(&oid).map_err(|_| unknown())?.kind;
     let kind = match kind {
         ObjectKind::Blob => "blob",
