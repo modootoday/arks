@@ -8,13 +8,18 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// `topic` has c1 to c3 and `part` is on c2; c2 conflicts with `main`.
-const SETUP: &str = "set -e; git init -q -b main .; echo 1 > a; git add a; git commit -qm base
+/// `topic` has c1 to c3 and `part` is on c2; c2 conflicts with `main`. No commit changes `k`.
+const SETUP: &str = "set -e; git init -q -b main .; echo 1 > a; echo k > k; git add a k; git commit -qm base
 git checkout -q -b topic; for n in 1 2 3; do echo $n > f$n; [ $n != 2 ] || echo 2 > a; git add .; git commit -qm c$n; done
 git branch part topic~1; git checkout -q main; echo 3 > a; git commit -qam m; git checkout -q topic";
 
 const STATE: &str = "git status --porcelain -b; git log --format=%s -4; git for-each-ref --format='%(refname) %(subject)'
-git reflog -2 topic --format=%gs; git reflog -2 part --format=%gs; ls .git | grep rebase";
+git reflog -2 topic --format=%gs; git reflog -2 part --format=%gs; ls .git | grep rebase; cat k; git stash list";
+
+/// An edit that `--autostash` sets aside, and a rebase that stops.
+const START: &str = "echo edit > k; $P rebase --autostash main";
+const START_REFS: &str = "echo edit > k; $P rebase --autostash --update-refs main";
+const MOVE_PART: &str = "git update-ref refs/heads/part main";
 
 const ON: &str = "echo r > a; git add a; $P rebase --continue";
 const MOVE: &str = "git update-ref refs/heads/topic main";
@@ -46,6 +51,17 @@ const CASES: &[&[&str]] = &[
         ON,
     ],
     &["$P rebase main", "$P rebase --abort"],
+    // The edit is back after `--abort`, and in the stash after `--quit`.
+    &[START, MOVE, ON, "$P rebase --abort"],
+    &[START, MOVE, ON, "$P rebase --quit"],
+    &[START, MOVE, "$P rebase --abort"],
+    // It is back before the branches of `--update-refs` move, and `--abort` resets it.
+    &[START_REFS, MOVE_PART, ON],
+    &[START_REFS, MOVE_PART, ON, "$P rebase --continue"],
+    &[START_REFS, MOVE_PART, ON, "$P rebase --abort"],
+    &[START_REFS, MOVE_PART, ON, "$P rebase --quit"],
+    &[START_REFS, MOVE_PART, "$P rebase --abort"],
+    &[START_REFS, ON],
 ];
 
 fn sh(dir: &Path, program: &str, script: &str) -> (Option<i32>, String) {

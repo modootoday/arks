@@ -9,16 +9,18 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// `topic` has c1, c2 and c3, a file each; `main` is one commit ahead of
-/// their base. `$CLASH` makes c2 conflict with it.
-const SETUP: &str = "set -e; git init -q -b main .; echo 1 > a; git add a; git commit -qm base
+/// their base. `$CLASH` makes c2 conflict with it. `t` is an annotated tag on c1, and `again`
+/// has the change of `main`.
+const SETUP: &str = "set -e; git init -q -b main .; echo 1 > a; echo k > k; git add a k; git commit -qm base
 git checkout -q -b topic; for n in 1 2 3; do echo $n > f$n; git add f$n
 [ $n = 2 ] && [ -n \"$CLASH\" ] && echo 2 > a; git commit -qam c$n; done
 git checkout -q main; echo m > m; echo 3 > a; git add m; git commit -qam m
-git checkout -q -b merged topic~2; git merge -q --no-ff -m merge main; git checkout -q topic";
+git checkout -q -b merged topic~2; git merge -q --no-ff -m merge main
+git checkout -q -b again topic~2; git cherry-pick main >/dev/null; git tag -a t -m t topic~2; git checkout -q topic";
 
 /// What is there after the last command.
 const STATE: &str = "ls .git | grep -E 'rebase-|(MERGE|PICK)_HEAD$'; git log --format='%s|%b' main..HEAD
-git log --format=%s -1 main; git status --porcelain; git for-each-ref --format='%(refname) %(subject)'";
+git log --format=%s -1 main; git status --porcelain; cat k; git stash list; git for-each-ref --format='%(refname) %(subject)'";
 
 fn sh(dir: &Path, program: &str, clash: &str, script: &str) -> (Option<i32>, String) {
     let out = Command::new("sh")
@@ -52,6 +54,11 @@ fn sh(dir: &Path, program: &str, clash: &str, script: &str) -> (Option<i32>, Str
 /// `rebase -i main` with the list edited by `sed`.
 fn edited(sed: &str) -> String {
     format!("GIT_SEQUENCE_EDITOR='sed -i.bak {sed}' $P rebase -i main")
+}
+
+/// The same with an edit of a tracked file, which `--autostash` sets aside.
+fn edited_beside_an_edit(sed: &str) -> String {
+    format!("echo edit > k; {} --autostash", edited(sed))
 }
 
 /// The output (with `words`) and exit status of every command, then the state.
@@ -265,6 +272,52 @@ fn cases() -> Vec<(&'static str, Vec<String>)> {
                 s("$P rebase --quit"),
             ],
         ),
+        // The edit comes back with `--abort` and at the end.
+        (
+            "",
+            vec![
+                edited_beside_an_edit("1s/pick/squash/"),
+                s("$P rebase --abort"),
+            ],
+        ),
+        (
+            "",
+            vec![
+                edited_beside_an_edit("3s/pick/pikc/"),
+                s("$P rebase --quit"),
+            ],
+        ),
+        (
+            "",
+            vec![
+                edited_beside_an_edit("1s/pick/pikc/"),
+                go(),
+                retry("1s/pikc/pick/"),
+                go(),
+            ],
+        ),
+        // An annotated tag names its commit.
+        ("", vec![edited("\"1s/pick [0-9a-f]*/pick t/\""), go()]),
+        ("", vec![edited("\"1s/pick [0-9a-f]*/edit t/\""), go()]),
+        // `--exec` keeps a commit whose change is there already, `-i` asks.
+        (
+            "",
+            vec![s(
+                "git checkout -q again; $P rebase --reapply-cherry-picks --exec true main 2>/dev/null",
+            )],
+        ),
+        (
+            "",
+            vec![s(
+                "git checkout -q again; $P rebase --reapply-cherry-picks --exec true --empty=drop main 2>/dev/null",
+            )],
+        ),
+        (
+            "",
+            vec![s(
+                "git checkout -q again; $P rebase -i --reapply-cherry-picks --exec true main >/dev/null 2>&1",
+            )],
+        ),
         ("", vec![s("$P rebase --signoff main~1")]),
         (
             "clash",
@@ -341,10 +394,19 @@ fn matches_stock_git() {
     let mut wrong = String::new();
     let words = same_words();
     // arks refuses a merge commit before the first step and signs off in `--continue`,
-    // as git 2.56.1; git 2.43 does neither.
-    let changed = |c: &String| c.contains(" merged") || c.contains("--signoff");
+    // as git 2.56.1. A git that does not is not asked about it.
+    let merged = edited("\"2s/pick [0-9a-f]*/pick merged/\"");
+    let refused = run("git", "", &[merged], true).contains("does not accept merge commits");
+    let signed = [
+        "$P rebase --signoff main",
+        "echo r > a; git add a",
+        "$P rebase --continue",
+    ];
+    let signed = run("git", "clash", &signed.map(String::from), false).contains("c2|Signed-off-by");
+    let other_rule =
+        |c: &String| !refused && c.contains(" merged") || !signed && c.contains("--signoff");
     for (clash, commands) in cases() {
-        if words && commands.iter().any(changed) {
+        if commands.iter().any(other_rule) {
             continue;
         }
         let (git, arks) = (
