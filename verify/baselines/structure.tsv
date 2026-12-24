@@ -498,7 +498,7 @@ function	crates/arks/src/cmd/update_self.rs::extract_binary_from_zip	250
 function	crates/arks/src/cmd/working_tree.rs::cmd_clean	200
 function	crates/arks/src/cmd/working_tree.rs::cmd_mv	200
 function	crates/arks/src/cmd/working_tree.rs::cmd_reset	250
-function	crates/arks/src/cmd/working_tree.rs::cmd_rm	250
+function	crates/arks/src/cmd/working_tree.rs::cmd_rm	200
 function	crates/arks/src/cmd/worktree.rs::wt_add	300
 function	crates/arks/src/factory/effects.rs::explain_argv	650
 function	crates/arks/src/factory/global_opts.rs::parse_global_options	250

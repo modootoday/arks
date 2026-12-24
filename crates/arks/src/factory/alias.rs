@@ -103,6 +103,7 @@ pub fn run_shell(command: &str, args: &[String]) -> ExitCode {
         .arg(command)
         .args(args);
     crate::util::apply_global_child_env(&mut sh);
+    crate::cmd::pathspec_args::export_options(&mut sh);
     if let Ok(cwd) = std::env::current_dir()
         && let Ok(repo) = arks_repo::Repository::discover(&cwd)
         && let Some(top) = repo.work_tree()
