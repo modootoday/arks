@@ -66,7 +66,9 @@ fn pairs(old: Files, new: Files, option: &str) -> String {
     ok(ARKS, root, &["config", "core.autocrlf", "false"]);
     commit(root, old);
     commit(root, new);
-    let args = ["diff", option, "--name-status", "HEAD~1", "HEAD"];
+    let mut args = vec!["diff"];
+    args.extend(option.split(' '));
+    args.extend(["--name-status", "HEAD~1", "HEAD"]);
     let shown = |program: &str| {
         let out = ok(program, root, &args).replace('\t', " ");
         out.trim_end().replace('\n', ", ")
@@ -192,6 +194,34 @@ fn a_new_file_has_four_sources_to_choose_from() {
         let old = [0, 1, 2, 3, 4].map(|n| source(kept[n], names[n]));
         let expected = format!("D b, D d, D e, R060 {first} n0, R060 {second} n1");
         assert_eq!(pairs(&old, &new[..2], "-M"), expected);
+    }
+}
+
+/// The last of `-M` and `-C` decides what is looked for and how alike it has to be.
+#[test]
+fn the_last_option_decides() {
+    let old = [("y", lines("a", 200))];
+    let new = [("x", like(80, "q"))];
+    let (none, renamed) = ("A x, D y", "R040 y x");
+    for (options, expected) in [
+        ("-M30%", renamed),
+        ("-C30%", renamed),
+        ("-M70% -C30%", renamed),
+        ("-M30% -M", none),
+        ("-M30% -C70%", none),
+        ("-M30% -C", none),
+    ] {
+        assert_eq!(pairs(&old, &new, options), expected, "{options}");
+    }
+    let new = [("x", like(120, "q")), ("y", like(190, "q"))];
+    let (none, copied) = ("A x, M y", "C060 y x, M y");
+    for (options, expected) in [
+        ("-C", copied),
+        ("-C -M", none),
+        ("-M -C", copied),
+        ("--find-copies-harder -M", copied),
+    ] {
+        assert_eq!(pairs(&old, &new, options), expected, "{options}");
     }
 }
 
