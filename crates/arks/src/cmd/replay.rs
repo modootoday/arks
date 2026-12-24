@@ -839,8 +839,22 @@ pub(crate) fn ensure_clean(repo: &Repository) -> CliResult<HashMap<String, Oid>>
             .collect();
         for (path, oid) in &head_map {
             let abs = work.join(path);
-            let meta = fs::symlink_metadata(&abs)
-                .map_err(|_| CliError::Msg(format!("worktree missing tracked path '{path}'")))?;
+            let meta = match fs::symlink_metadata(&abs) {
+                Ok(meta) => meta,
+                // No file by design (sparse checkout): nothing local to lose.
+                Err(_)
+                    if by_path
+                        .get(path.as_str())
+                        .is_some_and(|e| e.is_skip_worktree()) =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    return Err(CliError::Msg(format!(
+                        "worktree missing tracked path '{path}'"
+                    )));
+                }
+            };
             let is_link = meta.file_type().is_symlink();
             if let Some(entry) = by_path.get(path.as_str()) {
                 if is_link && entry.mode != 0o120000 {
