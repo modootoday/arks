@@ -47,6 +47,7 @@ use walk::{follow_select, line_log_select, sources};
 
 /// Shared driver for `log`, `whatchanged`, and `show` when it walks.
 fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str) -> CliResult<()> {
+    let _note = crate::cmd::diffcore::rename::LimitNote::start();
     if cmd == "whatchanged" && !opts.diff.any_format() {
         opts.diff.raw = true;
         opts.diff_given = true;

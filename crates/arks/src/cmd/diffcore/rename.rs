@@ -19,9 +19,56 @@ use super::options::{Detect, DiffOptions, MAX_SCORE};
 use super::similarity::{Pieces, count_changes, out_of_reach};
 use super::{Content, Pair, Side};
 use crate::error::CliResult;
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+
+/// How many files on each side are compared with all of the other one (`-l`).
+const DEFAULT_LIMIT: usize = 1000;
+
+#[derive(Clone, Copy, Default)]
+struct LeftOut {
+    /// Files that did not change were left out as sources of a copy, and nothing else.
+    unchanged_only: bool,
+    /// The smallest limit with which nothing is left out; 0 when nothing was.
+    needed: usize,
+}
+
+thread_local! {
+    static LEFT_OUT: Cell<LeftOut> = const { Cell::new(LeftOut { unchanged_only: false, needed: 0 }) };
+}
+
+/// Lives as long as a command that shows differences, and warns at its end when the limit
+/// left something out.
+pub struct LimitNote(());
+
+impl LimitNote {
+    pub fn start() -> Self {
+        LEFT_OUT.take();
+        Self(())
+    }
+}
+
+impl Drop for LimitNote {
+    fn drop(&mut self) {
+        let LeftOut {
+            unchanged_only,
+            needed,
+        } = LEFT_OUT.take();
+        if needed == 0 {
+            return;
+        }
+        let what = if unchanged_only {
+            "only found copies from modified paths"
+        } else {
+            "exhaustive rename detection was skipped"
+        };
+        eprintln!("warning: {what} due to too many files.");
+        eprintln!(
+            "warning: you may want to set your diff.renameLimit variable to at least {needed} and retry the command."
+        );
+    }
+}
 
 /// The name of a file without its directory.
 fn file_name(path: &str) -> &str {
@@ -85,6 +132,7 @@ pub fn detect(
             }
         }
     }
+    let changed = srcs.len();
     if copies && o.find_copies_harder {
         for s in unchanged {
             srcs.push(Src {
@@ -201,9 +249,25 @@ pub fn detect(
         }
     }
     // Inexact matches.
-    let limit = o.rename_limit.unwrap_or(1000);
-    let (rem, from) = left(&matched, &used);
-    if !rem.is_empty() && (limit == 0 || rem.len() * from.len() <= limit * limit) {
+    let limit = o.rename_limit.unwrap_or(DEFAULT_LIMIT);
+    let (rem, mut from) = left(&matched, &used);
+    let fits = |from: &[usize]| {
+        limit == 0 || rem.len().saturating_mul(from.len()) <= limit.saturating_mul(limit)
+    };
+    let mut compare = !rem.is_empty();
+    if compare && !fits(&from) {
+        let needed = rem.len().max(from.len());
+        from.retain(|&si| si < changed);
+        compare = copies && o.find_copies_harder && fits(&from);
+        if !o.quiet {
+            let before = LEFT_OUT.get();
+            LEFT_OUT.set(LeftOut {
+                unchanged_only: before.unchanged_only || compare,
+                needed: before.needed.max(needed),
+            });
+        }
+    }
+    if compare {
         let mut cands: Vec<(u32, usize, usize)> = Vec::new();
         for &d in &rem {
             for &si in &from {

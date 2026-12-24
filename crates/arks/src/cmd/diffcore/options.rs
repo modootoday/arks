@@ -627,7 +627,16 @@ impl DiffOptions {
             self.detect = Detect::Copies;
             self.no_renames = false;
         } else if let Some(v) = a.short_req('l')? {
-            self.rename_limit = Some(num(&v, "-l")?);
+            let limit = crate::cmd::config::parse_int(&v)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| {
+                    CliError::Exit(
+                        129,
+                        "error: switch `l' expects an integer value with an optional k/m/g suffix"
+                            .into(),
+                    )
+                })?;
+            self.rename_limit = Some(usize::try_from(limit).unwrap_or(0));
         } else if let Some(v) = a.long_req("--diff-algorithm")? {
             self.line.algo = Algo::parse(&v).ok_or_else(|| {
                 CliError::fatal(

@@ -98,6 +98,7 @@ pub(super) fn follow_select(
     let target_path = opts.rev.specs[0].clone();
     let content = Content::new(repo);
     let mut detect_opts = opts.diff.clone();
+    detect_opts.rename_limit = Some(0);
     if detect_opts.detect == diffcore::options::Detect::Off {
         detect_opts.detect = diffcore::options::Detect::Renames;
     }

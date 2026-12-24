@@ -130,3 +130,109 @@ fn a_changed_line_end_is_not_another_line() {
     let new = [("b/x", lines("a", 200).replace('\n', "\r\n"))];
     assert_eq!(pairs(&old, &new, "-M"), "R090 a/f b/x");
 }
+
+/// Two commits with renames, one with two files on each side and one with three.
+fn limited(root: &Path) {
+    let changed = |n: usize| lines(&format!("s{n}"), 60) + "one more\n";
+    ok(ARKS, root, &["init", "-q"]);
+    ok(ARKS, root, &["config", "core.autocrlf", "false"]);
+    let old: Vec<_> = (1..8)
+        .map(|n| (format!("s{n}"), lines(&format!("s{n}"), 60)))
+        .collect();
+    let write = |files: &[(String, String)]| {
+        for (name, text) in files {
+            fs::write(root.join(name), text).unwrap();
+            ok(ARKS, root, &["add", name]);
+        }
+    };
+    write(&old);
+    ok(ARKS, root, &["commit", "-q", "-m", "one"]);
+    for (message, from, to) in [("two", 1, 4), ("three", 4, 6)] {
+        for n in from..to {
+            ok(ARKS, root, &["rm", "-q", &format!("s{n}")]);
+        }
+        write(&Vec::from_iter(
+            (from..to).map(|n| (format!("t{n}"), changed(n))),
+        ));
+        ok(ARKS, root, &["commit", "-q", "-m", message]);
+    }
+}
+
+/// `-l` and `diff.renameLimit`: what is left out, and one warning at the end.
+#[test]
+fn a_limit_leaves_out_what_git_leaves_out() {
+    let tmp = TempDir::new().unwrap();
+    let root = &tmp.path().join("r");
+    fs::create_dir(root).unwrap();
+    limited(root);
+    let skipped = "warning: exhaustive rename detection was skipped due to too many files.\n";
+    let modified = "warning: only found copies from modified paths due to too many files.\n";
+    let advice = |limit: usize| {
+        format!(
+            "warning: you may want to set your diff.renameLimit variable to at least {limit} and retry the command.\n"
+        )
+    };
+    let has_git = Command::new("git").arg("--version").output().is_ok();
+    for (args, expected) in [
+        ("log --name-status -l1", skipped.to_string() + &advice(3)),
+        ("log --name-status -l2", skipped.to_string() + &advice(3)),
+        ("log --name-status -l3", String::new()),
+        (
+            "log -C -C --name-status -l2",
+            modified.to_string() + &advice(7),
+        ),
+        (
+            "log --reverse -C -C --raw -l2",
+            modified.to_string() + &advice(7),
+        ),
+        ("log --follow --name-status -l1 -- t1", String::new()),
+        ("show --stat -l1", skipped.to_string() + &advice(2)),
+        ("show -s -l1", skipped.to_string() + &advice(2)),
+        (
+            "diff --exit-code -l1 HEAD~1 HEAD",
+            skipped.to_string() + &advice(2),
+        ),
+        ("diff --quiet -l1 HEAD~1 HEAD", String::new()),
+        ("diff --name-status -l0 HEAD~1 HEAD", String::new()),
+        ("diff --name-status -l-1 HEAD~1 HEAD", String::new()),
+        (
+            "diff-tree -r -M -l1 HEAD~1 HEAD",
+            skipped.to_string() + &advice(2),
+        ),
+        (
+            "-c diff.renameLimit=1 diff-tree -r -M HEAD~1 HEAD",
+            skipped.to_string() + &advice(2),
+        ),
+        (
+            "diff-index -M -l1 --cached HEAD~1",
+            skipped.to_string() + &advice(2),
+        ),
+        (
+            "-c diff.renameLimit=1k diff --name-status HEAD~1 HEAD",
+            String::new(),
+        ),
+        (
+            "-c diff.renameLimit=-1 diff --name-status HEAD~1 HEAD",
+            String::new(),
+        ),
+        (
+            "-c diff.renameLimit=x diff HEAD~1 HEAD",
+            "fatal: bad numeric config value 'x' for 'diff.renamelimit': invalid unit\n".into(),
+        ),
+        (
+            "-c diff.renameLimit=2147483648 diff HEAD~1 HEAD",
+            "fatal: bad numeric config value '2147483648' for 'diff.renamelimit': out of range\n"
+                .into(),
+        ),
+    ] {
+        let words: Vec<&str> = args.split(' ').collect();
+        let mine = run(ARKS, root, &words);
+        assert_eq!(String::from_utf8_lossy(&mine.stderr), expected, "{args}");
+        if has_git {
+            let git = run("git", root, &words);
+            assert_eq!(mine, git, "{args}");
+        }
+    }
+    let bad = run(ARKS, root, &["diff", "-lx", "HEAD~1", "HEAD"]);
+    assert_eq!(bad.status.code(), Some(129), "{bad:?}");
+}

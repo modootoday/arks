@@ -26,16 +26,19 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Config-driven porcelain defaults (applied before explicit options win).
-pub fn porcelain_defaults(repo: Option<&Repository>, o: &mut DiffOptions) {
+pub fn porcelain_defaults(repo: Option<&Repository>, o: &mut DiffOptions) -> CliResult<()> {
     let cfg = match repo {
         Some(r) => arks_config::ConfigSet::load(Some(r.common_dir())),
         None => arks_config::ConfigSet::load(None),
     };
-    porcelain_defaults_from_config(&cfg, o);
+    porcelain_defaults_from_config(&cfg, o)
 }
 
 /// Apply diff porcelain defaults from an already-loaded [`arks_config::ConfigSet`].
-pub fn porcelain_defaults_from_config(cfg: &arks_config::ConfigSet, o: &mut DiffOptions) {
+pub fn porcelain_defaults_from_config(
+    cfg: &arks_config::ConfigSet,
+    o: &mut DiffOptions,
+) -> CliResult<()> {
     match cfg.get("diff.renames").map(|v| v.to_ascii_lowercase()) {
         Some(v) if v == "copies" || v == "copy" => o.detect = Detect::Copies,
         Some(v) if matches!(v.as_str(), "false" | "no" | "off" | "0") => o.detect = Detect::Off,
@@ -54,15 +57,29 @@ pub fn porcelain_defaults_from_config(cfg: &arks_config::ConfigSet, o: &mut Diff
         o.src_prefix.clear();
         o.dst_prefix.clear();
     }
-    if let Some(n) = cfg.get("diff.renamelimit").and_then(|v| v.parse().ok()) {
-        o.rename_limit = Some(n);
-    }
+    o.rename_limit = rename_limit(cfg, "diff.renamelimit")?;
     let color = cfg.get("color.diff").or_else(|| cfg.get("color.ui"));
     if let Some(c) = color
         && matches!(c.to_ascii_lowercase().as_str(), "always")
     {
         o.color = Some(true);
     }
+    Ok(())
+}
+
+/// The limit in the setting `key`; 0 and less is no limit.
+pub fn rename_limit(cfg: &arks_config::ConfigSet, key: &str) -> CliResult<Option<usize>> {
+    let Some(value) = cfg.get(key) else {
+        return Ok(None);
+    };
+    let bad = |why: &str| {
+        CliError::fatal(format!(
+            "bad numeric config value '{value}' for '{key}': {why}"
+        ))
+    };
+    let limit = crate::cmd::config::parse_int(&value).ok_or_else(|| bad("invalid unit"))?;
+    let limit = i32::try_from(limit).map_err(|_| bad("out of range"))?;
+    Ok(Some(usize::try_from(limit).unwrap_or(0)))
 }
 
 /// Parse diff options on top of porcelain defaults: explicit options are
@@ -72,7 +89,7 @@ pub fn parse_porcelain(
     args: &[String],
 ) -> CliResult<(DiffOptions, Vec<String>)> {
     let mut o = DiffOptions::default();
-    porcelain_defaults(repo, &mut o);
+    porcelain_defaults(repo, &mut o)?;
     let rest = o.parse_all(args)?;
     o.finish()?;
     Ok((o, rest))
@@ -195,6 +212,7 @@ pub fn finish_output(
 
 pub fn cmd_diff(args: &[String]) -> CliResult<()> {
     // Cite: https://git-scm.com/docs/git-diff
+    let _note = diffcore::rename::LimitNote::start();
     match diff_queue(args)? {
         Queue::NoIndex(files, mut o) => {
             if files.len() == 2
