@@ -6,9 +6,11 @@
 //! Primary: <https://git-scm.com/docs/git-remote>,
 //! <https://git-scm.com/docs/git-config#_configuration_file> (syntax).
 
+use crate::cmd::delete_ref::{delete_renamed_ref, delete_stale_ref};
 use crate::cmd::fetch::{configured_source, remote_names};
 use crate::cmd::opt_parse::{Mode, Takes::*, o, parse};
-use crate::cmd::remote_local::{delete_ref_any, parse_refspec};
+use crate::cmd::remote_local::parse_refspec;
+use crate::cmd::stale_refs::{dangling_after, stale_refs};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
@@ -436,7 +438,7 @@ fn remote_rename(args: &[String]) -> CliResult<()> {
         }
         let renamed = format!("{to}{}", &n[from.len()..]);
         repo.refs_mut().update(&renamed, &oid, None)?;
-        delete_ref_any(&mut repo, &n)?;
+        delete_renamed_ref(&mut repo, &n)?;
     }
     if let Some(t) = head_target {
         let _ = fs::remove_file(repo.common_dir().join(format!("{from}HEAD")));
@@ -480,12 +482,10 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
         for (n, _) in &local {
             let maps = spec.map_dst(n).is_some() || spec.dst.as_deref() == Some(n.as_str());
             if maps && n.starts_with("refs/remotes/") {
-                delete_ref_any(&mut repo, n)?;
+                delete_stale_ref(&mut repo, n)?;
             }
         }
     }
-    let head = repo.common_dir().join(format!("refs/remotes/{name}/HEAD"));
-    let _ = fs::remove_file(head);
     Ok(())
 }
 
@@ -700,32 +700,6 @@ fn replace_value(cf: &mut ConfigFile, name: &str, key: &str, old: &str, new: &st
     }
 }
 
-/// Tracking refs whose remote branch is gone (prune / show).
-fn stale_refs(
-    repo: &arks_repo::Repository,
-    specs: &[String],
-    remote_refs: &[(String, Oid)],
-) -> CliResult<Vec<String>> {
-    let local = repo.refs().list_refs("refs/")?;
-    let mut out = Vec::new();
-    for spec in specs
-        .iter()
-        .map(|s| parse_refspec(s))
-        .filter(|s| !s.negative)
-    {
-        for (n, _) in &local {
-            if let Some(src) = spec.map_dst(n)
-                && !remote_refs.iter().any(|(r, _)| *r == src)
-                && !out.contains(n)
-            {
-                out.push(n.clone());
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
 fn peer_refs(url: &str) -> CliResult<Vec<(String, Oid)>> {
     if arks_remote::is_local_remote(url) {
         let peer =
@@ -762,14 +736,18 @@ fn remote_prune(args: &[String]) -> CliResult<()> {
         }
         println!("Pruning {name}");
         println!("URL: {}", src.url);
+        let dangling = dangling_after(&repo, &stale, p.on("dry-run"))?;
         for n in &stale {
             let short = n.strip_prefix("refs/remotes/").unwrap_or(n);
             if p.on("dry-run") {
                 println!(" * [would prune] {short}");
             } else {
-                delete_ref_any(&mut repo, n)?;
+                delete_stale_ref(&mut repo, n)?;
                 println!(" * [pruned] {short}");
             }
+        }
+        for line in dangling {
+            println!(" {line}");
         }
     }
     Ok(())

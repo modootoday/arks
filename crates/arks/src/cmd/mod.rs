@@ -31,6 +31,7 @@ pub mod credential_os;
 pub mod daemon;
 pub mod date_spec;
 pub(crate) mod date_text;
+mod delete_ref;
 pub mod diff_cmd;
 pub mod diff_render;
 pub mod diffcore;
@@ -231,6 +232,7 @@ pub use plumbing::{
 pub use policy::{cmd_land, cmd_policy};
 pub mod ergonomics;
 mod onboarding;
+mod stale_refs;
 pub use ergonomics::cmd_migrate;
 pub use onboarding::{cmd_completion, cmd_doctor, cmd_shim};
 pub use pull::cmd_pull;
