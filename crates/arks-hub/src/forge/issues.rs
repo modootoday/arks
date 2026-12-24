@@ -353,13 +353,12 @@ fn develop(st: &mut HubStore, idx: usize, v: &Value) -> Result<Resp, String> {
     let mut sha = Value::Null;
     if let Some(d) = st.git_dir(&to, &tr) {
         let mut g = GitRepo::open(&d)?;
-        if g.resolve(&format!("refs/heads/{name}")).is_some() {
-            return Ok(invalid(format!("branch {name:?} already exists")));
-        }
-        let Some(tip) = g.resolve(&base) else {
+        let Some(tip) = g.find(&base)? else {
             return Ok(invalid(format!("base branch {base:?} not found")));
         };
-        g.set_branch(&name, &tip)?;
+        if !g.move_branch(&name, &tip, None)? {
+            return Ok(invalid(format!("branch {name:?} already exists")));
+        }
         sha = json!(tip.to_hex());
     }
     let link = LinkedBranch {

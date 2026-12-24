@@ -139,20 +139,25 @@ fn not_open_for(st: &HubStore, p: &Pull, method: &str) -> Option<String> {
 }
 
 /// Why the head that is there may not be merged, before its content is looked at.
-fn refusal(st: &HubStore, p: &Pull, how: &Merge<'_>, head: Option<Oid>) -> Option<String> {
+fn refusal(
+    st: &HubStore,
+    p: &Pull,
+    how: &Merge<'_>,
+    head: Option<Oid>,
+) -> Result<Option<String>, String> {
     if let (Some(want), Some(have)) = (how.expect, head.map(|o| o.to_hex()))
         && want != have
     {
-        return Some(format!(
+        return Ok(Some(format!(
             "Head branch was modified. Review and try the merge again ({have})"
-        ));
+        )));
     }
     if how.admin {
-        return None;
+        return Ok(None);
     }
     let sha = match head {
         Some(head) => head.to_hex(),
-        None => super::status::key(st, &p.owner, &p.repo, &p.head),
+        None => super::status::key(st, &p.owner, &p.repo, &p.head)?,
     };
     let latest = super::status::latest(st, &p.owner, &p.repo, &sha);
     let ok = |ctx: &str| {
@@ -161,7 +166,8 @@ fn refusal(st: &HubStore, p: &Pull, how: &Merge<'_>, head: Option<Oid>) -> Optio
     };
     let given = approvals(st, p);
     let why = super::rules::merge_blockers(st, &p.owner, &p.repo, &p.base, given, &ok, how.method);
-    (!why.is_empty()).then(|| format!("Repository rule violations found\n{}", why.join("\n")))
+    let broken = !why.is_empty();
+    Ok(broken.then(|| format!("Repository rule violations found\n{}", why.join("\n"))))
 }
 
 /// Write the objects of the merge; no ref moves. The answer is the new tip of the base.
@@ -257,7 +263,7 @@ pub(super) fn merge(
         return Ok(Err(why));
     }
     let seen = tips(st, &p)?;
-    if let Some(why) = refusal(st, &p, how, seen.as_ref().and_then(|t| t.head)) {
+    if let Some(why) = refusal(st, &p, how, seen.as_ref().and_then(|t| t.head))? {
         return Ok(Err(why));
     }
     let Some(Tips {
