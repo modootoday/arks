@@ -489,8 +489,12 @@ impl RefLock {
             f.sync_all().map_err(|e| RefsError::Io(e.to_string()))?;
         }
         drop(f);
-        rename_with_retry(&self.lock_path, &self.ref_path)
-            .map_err(|e| RefsError::Io(e.to_string()))?;
+        crate::loose::remove_empty_directories(&self.ref_path);
+        rename_with_retry(&self.lock_path, &self.ref_path).map_err(|e| {
+            // The file no longer holds the token, so `drop` would leave it.
+            let _ = remove_file_with_retry(&self.lock_path);
+            RefsError::Io(e.to_string())
+        })?;
         self.committed = true;
         Ok(())
     }

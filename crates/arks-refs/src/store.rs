@@ -879,6 +879,36 @@ mod tests {
     }
 
     #[test]
+    fn empty_directories_in_the_place_of_a_ref_make_room() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        let name = "refs/heads/topic";
+        std::fs::write(
+            tmp.path().join("packed-refs"),
+            format!("{} {name}\n", oid(1)),
+        )
+        .unwrap();
+        let place = tmp.path().join(name);
+        std::fs::create_dir_all(place.join("a/b")).unwrap();
+        assert_eq!(store.resolve(name).unwrap(), oid(1));
+        store.update(name, &oid(2), Some(&oid(1))).unwrap();
+        assert_eq!(store.resolve(name).unwrap(), oid(2));
+    }
+
+    #[test]
+    fn a_directory_with_a_file_stays_and_no_lock_is_left() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        let place = tmp.path().join("refs/heads/topic");
+        std::fs::create_dir_all(place.join("empty")).unwrap();
+        // The lock of another program: no ref, and no empty directory either.
+        std::fs::write(place.join("x.lock"), "").unwrap();
+        assert!(store.update("refs/heads/topic", &oid(2), None).is_err());
+        assert!(place.join("x.lock").exists());
+        assert!(!tmp.path().join("refs/heads/topic.lock").exists());
+    }
+
+    #[test]
     fn loose_wins_over_packed() {
         let tmp = TempDir::new().unwrap();
         let mut store = init_repo(tmp.path());
