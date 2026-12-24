@@ -50,7 +50,6 @@ impl RenameChoice {
         };
         if let Some(score) = self.find.flatten() {
             o.rename_score = score;
-            o.copy_score = score;
         }
         Ok(o)
     }

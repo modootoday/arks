@@ -262,14 +262,6 @@ pub fn detect(
     let new: Vec<OnceCell<Rc<Vec<u8>>>> = dsts.iter().map(|_| OnceCell::new()).collect();
     let old_pieces: Vec<OnceCell<Pieces<'_>>> = old.iter().map(|_| OnceCell::new()).collect();
     let new_pieces: Vec<OnceCell<Pieces<'_>>> = new.iter().map(|_| OnceCell::new()).collect();
-    // The score that a source needs.
-    let needed_by = |si: usize| {
-        if srcs[si].deleted.is_some() {
-            o.rename_score
-        } else {
-            o.copy_score
-        }
-    };
     let score_of = |si: usize, d: usize| -> CliResult<u32> {
         let (s, Some(ds)) = (&srcs[si], &pairs[d].new) else {
             return Ok(0);
@@ -287,7 +279,7 @@ pub fn detect(
         if !o.rename_empty && (sb.is_empty() || db.is_empty()) {
             return Ok(0);
         }
-        let need = needed_by(si);
+        let need = o.rename_score;
         if sb != db && out_of_reach(sb, db, need) {
             return Ok(0);
         }
@@ -359,7 +351,7 @@ pub fn detect(
                 let alike = (score_of(si, d)?, srcs[si].has_name_of(pairs[d].path()));
                 keep_best(&mut best, alike, si);
             }
-            best.retain(|&((score, _), si)| score > 0 && score >= needed_by(si));
+            best.retain(|&((score, _), _)| score > 0 && score >= o.rename_score);
             cands.extend(best.into_iter().map(|(alike, si)| (alike, d, si)));
         }
         // The most alike first, then the earlier destination; the order in `best` stays.

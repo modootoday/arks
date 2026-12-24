@@ -17,15 +17,9 @@ pub(super) fn pair_of(
     tree: &Oid,
     path: &str,
 ) -> CliResult<Option<Pair>> {
-    let score = match o.detect {
-        Detect::Copies => o.copy_score,
-        _ => o.rename_score,
-    };
     let search = DiffOptions {
         detect: Detect::Copies,
         find_copies_harder: true,
-        rename_score: score,
-        copy_score: score,
         rename_limit: Some(0),
         break_rewrites: None,
         ..o.clone()
