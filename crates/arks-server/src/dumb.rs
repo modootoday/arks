@@ -67,7 +67,8 @@ fn dumb_packs_list(git_dir: &Path) -> Result<Vec<u8>, ServerError> {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("pack-") && name.ends_with(".pack") {
+            let whole = entry.path().with_extension("idx").is_file();
+            if name.starts_with("pack-") && name.ends_with(".pack") && whole {
                 names.push(name.to_string());
             }
         }
