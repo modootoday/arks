@@ -101,13 +101,41 @@ impl TempFile {
             let file = fs::OpenOptions::new().write(true).open(&self.path)?;
             file.sync_all()?;
         }
-        if let Err(e) = fs::rename(&self.path, dest) {
+        if let Err(e) = replace(&self.path, dest) {
             let same = same_content(&self.path, dest).unwrap_or(false);
             return if same { Ok(()) } else { Err(e) };
         }
         self.armed = false;
         Ok(())
     }
+}
+
+fn replace(new: &Path, dest: &Path) -> io::Result<()> {
+    let done = fs::rename(new, dest);
+    #[cfg(windows)]
+    if done.is_err() {
+        return replace_read_only(new, dest).unwrap_or(done);
+    }
+    done
+}
+
+/// Windows refuses to replace a file that is read-only, and git makes the files of a pack so.
+/// Git replaces them. `None`: `dest` is not read-only, or cannot be changed.
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)] // Unix gives write access to all; not here.
+fn replace_read_only(new: &Path, dest: &Path) -> Option<io::Result<()>> {
+    let before = fs::metadata(dest).ok()?.permissions();
+    if !before.readonly() {
+        return None;
+    }
+    let mut writable = before.clone();
+    writable.set_readonly(false);
+    fs::set_permissions(dest, writable).ok()?;
+    let done = fs::rename(new, dest);
+    if done.is_err() {
+        let _ = fs::set_permissions(dest, before);
+    }
+    Some(done)
 }
 
 impl Drop for TempFile {
@@ -331,6 +359,28 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read(named(&base, "pack")).unwrap(), b"pack");
         assert_eq!(fs::read(named(&base, "idx")).unwrap(), b"idx");
+    }
+
+    /// Git makes the files of a pack read-only, and another program may have them open.
+    #[test]
+    fn a_read_only_file_is_replaced_also_while_it_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        for (n, open) in [false, true].into_iter().enumerate() {
+            let base = dir.path().join(format!("pack-{n}"));
+            let files = ["pack", "idx"].map(|ext| named(&base, ext));
+            for file in &files {
+                fs::write(file, b"other").unwrap();
+                let mut rights = fs::metadata(file).unwrap().permissions();
+                rights.set_readonly(true);
+                fs::set_permissions(file, rights).unwrap();
+            }
+            let held = open.then(|| files.each_ref().map(|file| File::open(file).unwrap()));
+            let pack = PackContent::Bytes(b"pack");
+            place_pack(&base, pack, &[], b"idx", Flush::NOTHING).unwrap();
+            drop(held);
+            assert_eq!(fs::read(&files[0]).unwrap(), b"pack", "open: {open}");
+            assert_eq!(fs::read(&files[1]).unwrap(), b"idx", "open: {open}");
+        }
     }
 
     #[cfg(unix)]
