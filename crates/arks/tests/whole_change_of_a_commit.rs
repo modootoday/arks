@@ -392,3 +392,27 @@ fn patch_id_counts_the_names_of_a_binary_file() {
         }
     }
 }
+
+#[test]
+fn format_patch_leaves_out_what_upstream_has() {
+    let dir = TempDir::new().unwrap();
+    for (name, upstream, topic) in pairs_of_changes() {
+        let root = history(&dir, name, &upstream, &topic);
+        let subjects = |program: &str| -> Vec<String> {
+            let args = [
+                "format-patch",
+                "--stdout",
+                "--ignore-if-in-upstream",
+                "upstream..topic",
+            ];
+            let out = run(program, &root, &args);
+            assert!(out.status.success(), "{name} {program}");
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| line.starts_with("Subject: "))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(subjects(ARKS), subjects("git"), "{name}");
+    }
+}

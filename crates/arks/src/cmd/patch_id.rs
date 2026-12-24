@@ -11,6 +11,7 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-patch-id>.
 
+use crate::cmd::diffcore::options::{Detect, DiffOptions};
 use crate::cmd::diffcore::xdiff::{self, HunkOpts, Op};
 use crate::cmd::diffcore::{self, Content, MODE_GITLINK, Pair, Side};
 use crate::error::{CliError, CliResult};
@@ -212,10 +213,27 @@ pub fn is_of_nothing(id: &str) -> bool {
 /// changed lines still has its `---` and `+++` lines, and a binary file counts by its object
 /// names, also when only its mode changes.
 pub fn of_commit(repo: &Repository, c: &Commit) -> CliResult<Option<String>> {
-    let Some(pairs) = pairs_of(repo, c)? else {
+    id_of_commit(repo, c, false)
+}
+
+/// The same with a renamed file as one change, as `format-patch --base` names the commits below.
+pub fn of_commit_with_renames(repo: &Repository, c: &Commit) -> CliResult<Option<String>> {
+    id_of_commit(repo, c, true)
+}
+
+fn id_of_commit(repo: &Repository, c: &Commit, renames: bool) -> CliResult<Option<String>> {
+    let Some(mut pairs) = pairs_of(repo, c)? else {
         return Ok(None);
     };
     let content = Content::new(repo);
+    if renames {
+        let mut o = DiffOptions {
+            detect: Detect::Renames,
+            ..Default::default()
+        };
+        o.finish()?;
+        diffcore::transform(&content, &o, &mut pairs)?;
+    }
     let mut total = [0; 20];
     for pair in &pairs {
         let mut hasher = Hasher::new(ObjectFormat::Sha1);

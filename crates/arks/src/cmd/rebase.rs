@@ -28,7 +28,7 @@ mod root;
 mod squash;
 mod start;
 mod state;
-mod upstream;
+pub(super) mod upstream;
 
 use self::changes::with_line;
 use crate::cmd::hook_points;

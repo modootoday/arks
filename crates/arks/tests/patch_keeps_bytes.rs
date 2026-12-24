@@ -60,7 +60,7 @@ fn repository(contents: &[&[u8]]) -> (TempDir, PathBuf) {
 
 /// Contents before and after: the bytes that are not UTF-8 are in a line that is added, that
 /// is removed, or that stands beside the change.
-const CASES: [(&str, &[u8], &[u8]); 7] = [
+const CASES: [(&str, &[u8], &[u8]); 8] = [
     ("added", b"1\n2\n", b"1\ncaf\xe9\n2\n"),
     ("removed", b"1\ncaf\xe9\n2\n", b"1\n2\n"),
     ("beside", b"caf\xe9\n2\n", b"caf\xe9\ntwo\n"),
@@ -76,6 +76,7 @@ const CASES: [(&str, &[u8], &[u8]); 7] = [
         b"1\n",
         b"\xef\xbf\xbd \xe9\n1\n",
     ),
+    ("NUL", b"\xe9\x00\n", b"\xe8\x00\n"),
 ];
 
 #[test]

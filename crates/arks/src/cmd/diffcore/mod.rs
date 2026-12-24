@@ -12,6 +12,7 @@ pub mod emit_rd;
 pub mod exit_status;
 mod ignored;
 pub mod options;
+mod quote;
 pub mod rename;
 mod shortest;
 pub mod similarity;

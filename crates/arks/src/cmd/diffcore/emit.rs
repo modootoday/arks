@@ -13,6 +13,7 @@
 use super::exit_status::{BAD_WHITESPACE, FOUND, note};
 use super::ignored::{hunk_options, left_over, run_ignorable, shown_counts};
 use super::options::{DiffOptions, DirstatMode, MAX_SCORE, WordDiff};
+use super::quote::ended;
 use super::xdiff::{self, Op};
 use super::{Content, MODE_GITLINK, Pair, Side};
 use crate::error::CliResult;
@@ -1098,7 +1099,7 @@ fn write_patch<W: Write>(
         out.line(
             META,
             &if p.old.is_some() {
-                format!("--- {}", q(sp, old_name))
+                format!("--- {}", ended(&q(sp, old_name)))
             } else {
                 "--- /dev/null".into()
             },
@@ -1106,7 +1107,7 @@ fn write_patch<W: Write>(
         out.line(
             META,
             &if p.new.is_some() {
-                format!("+++ {}", q(dp, new_name))
+                format!("+++ {}", ended(&q(dp, new_name)))
             } else {
                 "+++ /dev/null".into()
             },
@@ -1179,8 +1180,8 @@ fn write_patch<W: Write>(
         // Only whitespace / ignorable changes: git prints the header only.
         return Ok(());
     }
-    out.line(META, &format!("--- {a_name}"))?;
-    out.line(META, &format!("+++ {b_name}"))?;
+    out.line(META, &format!("--- {}", ended(&a_name)))?;
+    out.line(META, &format!("+++ {}", ended(&b_name)))?;
     let pos = xdiff::positions(&ops);
     for h in hunks {
         let range = |s: usize, l: usize| -> String {
