@@ -1,5 +1,6 @@
 //! Decorations, commit header formatting, and record/graph rendering for `log` and `show`.
 
+use super::follow;
 use super::options::LogOpts;
 use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::combined;
@@ -611,6 +612,20 @@ pub(super) fn diff_against(
         Some(p) => Some(crate::cmd::shared::commit_tree_fast(repo, p)?),
         None => None,
     };
+    // `--follow` found the source of this file; the two names are its pathspecs.
+    if o.follow
+        && let [_, path] = specs
+    {
+        let found = follow::pair_of(content, o, pt.as_ref(), &c.tree, path)?;
+        let mut pairs: Vec<Pair> = found.into_iter().collect();
+        let shown = DiffOptions {
+            detect: diffcore::options::Detect::Off,
+            break_rewrites: None,
+            ..o.clone()
+        };
+        diffcore::transform(content, &shown, &mut pairs)?;
+        return Ok(pairs);
+    }
     let mut pairs = diffcore::tree_pairs(repo, pt.as_ref(), Some(&c.tree), true, false, specs)?;
     let unchanged = if o.find_copies_harder {
         match &pt {

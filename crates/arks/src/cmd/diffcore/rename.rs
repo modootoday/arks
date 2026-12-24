@@ -212,12 +212,14 @@ fn give_sources(pairs: &mut Vec<Pair>, srcs: &[Src], matched: &HashMap<usize, (u
     pairs.sort_by(|a, b| a.path().cmp(b.path()));
 }
 
-/// Detect renames / copies in place (and `-B` rewrites).
+/// Detect renames / copies in place (and `-B` rewrites). With `only` a source is looked for
+/// that one created file and no other.
 pub fn detect(
     c: &Content<'_>,
     o: &DiffOptions,
     pairs: &mut Vec<Pair>,
     unchanged: &[Side],
+    only: Option<&str>,
 ) -> CliResult<()> {
     if let Some((brk, _merge)) = o.break_rewrites {
         mark_rewrites(c, pairs, brk)?;
@@ -229,6 +231,7 @@ pub fn detect(
     // Destinations: created files.
     let dsts: Vec<usize> = (0..pairs.len())
         .filter(|&i| pairs[i].old.is_none() && pairs[i].new.as_ref().is_some_and(|s| !s.is_tree()))
+        .filter(|&i| only.is_none_or(|path| pairs[i].path() == path))
         .collect();
     if dsts.is_empty() {
         return Ok(());

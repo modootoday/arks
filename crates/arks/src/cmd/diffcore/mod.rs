@@ -1014,7 +1014,7 @@ pub fn transform_with_sources(
         apply_reverse(pairs);
     }
     if o.detect != options::Detect::Off || o.break_rewrites.is_some() {
-        rename::detect(c, o, pairs, unchanged)?;
+        rename::detect(c, o, pairs, unchanged, None)?;
     }
     if o.pickaxe.is_some() || o.find_object.is_some() {
         let mut keep = Vec::with_capacity(pairs.len());
