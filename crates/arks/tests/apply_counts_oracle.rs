@@ -8,16 +8,20 @@ use std::process::Command;
 const ARKS: &str = env!("CARGO_BIN_EXE_arks");
 const HEAD: &str = "--- a/f\n+++ b/f\n";
 
-/// The exit code and what `program` writes to standard error.
-fn run(program: &str, dir: &Path, args: &[&str]) -> (Option<i32>, String) {
-    let out = Command::new(program)
-        .args(args)
+/// `program` in `dir`, without the configuration of the machine.
+fn command(program: &str, dir: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
         .current_dir(dir)
         .env("ARKS_PERSONALITY", "git")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", dir.join("no-config"))
-        .output()
-        .unwrap();
+        .env("GIT_CONFIG_GLOBAL", dir.join("no-config"));
+    command
+}
+
+/// The exit code and what `program` writes to standard error.
+fn run(program: &str, dir: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = command(program, dir).args(args).output().unwrap();
     let mut text = String::from_utf8(out.stdout).unwrap();
     text.push_str(&String::from_utf8(out.stderr).unwrap());
     (out.status.code(), text)
@@ -214,7 +218,7 @@ fn a_patch_without_a_last_line_end_is_kept_apart_from_the_next() {
         for from_input in [false, true] {
             let result = |program: &str| {
                 git(&dir, &["read-tree", "--reset", base.trim()]);
-                let mut apply = Command::new(program);
+                let mut apply = command(program, &dir);
                 apply.args([
                     "apply",
                     "--cached",
@@ -222,7 +226,7 @@ fn a_patch_without_a_last_line_end_is_kept_apart_from_the_next() {
                     "../2",
                 ]);
                 apply.stdin(fs::File::open(dir.join("../1")).unwrap());
-                let out = apply.current_dir(&dir).output().unwrap();
+                let out = apply.output().unwrap();
                 (out.status.code(), git(&dir, &["ls-files", "-s"]))
             };
             let expected = result("git");
@@ -256,8 +260,8 @@ fn patches_are_applied_in_the_order_of_the_arguments() {
     for (line, args, input) in both {
         let result = |program: &str| {
             fs::write(dir.join("f"), format!("1\n{line}\n3\n")).unwrap();
-            let mut apply = Command::new(program);
-            apply.args(args).current_dir(&dir);
+            let mut apply = command(program, &dir);
+            apply.args(args);
             apply.stdin(fs::File::open(dir.join(input)).unwrap());
             let code = apply.output().unwrap().status.code();
             (code, fs::read_to_string(dir.join("f")).unwrap())
