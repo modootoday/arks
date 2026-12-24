@@ -3,7 +3,7 @@
 
 use super::apply::stash_apply;
 use super::entry::Says;
-use super::{PushOpts, create_stash, entry, stash_drop, store};
+use super::{PushOpts, create_stash, entry, stash_drop, stash_entries, store};
 use crate::cmd::marked::Refusal;
 use crate::cmd::shared::abbrev_hex;
 use crate::error::{CliError, CliResult};
@@ -58,6 +58,12 @@ pub(crate) fn autostash_take(keep: impl FnOnce(&Oid) -> CliResult<()>) -> CliRes
 /// Make edits that were taken out the newest entry again.
 pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> CliResult<()> {
     store(repo, edits, "autostash")
+}
+
+/// Where the newest entry with the name `autostash` is in the stash.
+pub(crate) fn autostash_place(repo: &Repository) -> Option<usize> {
+    let entries = stash_entries(repo);
+    entries.iter().position(|(_, name)| name == "autostash")
 }
 
 /// Re-apply the autostash entry; when it does not apply, keep it and say so.
