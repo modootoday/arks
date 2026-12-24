@@ -19,6 +19,7 @@
 //! `log --graph` draws the lane graph over a topo-ordered walk; `show --graph`
 //! prints each commit as a lone `*`.
 
+mod follow;
 mod options;
 mod render;
 mod show;
