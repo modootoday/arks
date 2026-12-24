@@ -4,7 +4,11 @@
 //! Lease: `maint:gc` ([[sot:root/lease-concurrency-intent]]); lease ≠ skip Git locks.
 //! `gc --prune=now` prunes like stock git (argv symmetry ladder rung A2).
 
-use crate::cmd::plumbing_ext::old_packs;
+// Windows does not delete a pack that a program has open.
+#[cfg(all(test, unix))]
+mod beside_another_program;
+
+use crate::cmd::plumbing_ext::{moment, old_packs};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
 use arks_lease::{DurableLeaseStore, LeaseError, maint_scope};
@@ -114,8 +118,12 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
     })?;
     if let Some(cut) = cutoff {
         let repo = open_repo()?;
+        // First the loose objects, then what is reachable: an object that another program
+        // writes meanwhile is not in the list.
+        let loose = crate::cmd::plumbing_ext::loose_objects(&repo);
+        moment::reached("loose objects listed");
         let reachable = crate::cmd::plumbing_ext::reachable_all(&repo, &[])?;
-        for (oid, path) in crate::cmd::plumbing_ext::loose_objects(&repo) {
+        for (oid, path) in loose {
             if reachable.contains(&oid) {
                 continue;
             }
@@ -668,24 +676,13 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
     lease.save().map_err(lease_err)?;
 
     let result = (|| -> CliResult<()> {
-        let (reachable, reachable_order) =
-            crate::cmd::plumbing_ext::reachable_with_name_hashes(&repo, &[])?;
-        let need_loose_scan = !o.all || o.keep_unreachable;
-        let loose: Vec<(Oid, std::path::PathBuf)> = if need_loose_scan {
-            crate::cmd::plumbing_ext::loose_objects(&repo)
-        } else {
-            Vec::new()
-        };
-        let loose_dirs: Vec<std::path::PathBuf> = if !need_loose_scan && o.delete {
-            crate::cmd::plumbing_ext::loose_fanout_dirs(&repo)
-        } else {
-            Vec::new()
-        };
-        // Existing packs: (base path, kept?, already-parsed PackIndexView).
+        // Existing packs: (base path, kept?, already-parsed PackIndexView). Only these may be
+        // deleted, so they are listed before the refs, the index and the logs are read: what
+        // another program adds later is in none of them.
         let mut packs: Vec<(std::path::PathBuf, bool, PackIndexView)> = Vec::new();
-        let seen_packs = crate::cmd::plumbing_ext::Packs::open(&repo)?;
-        for base in &seen_packs.usable {
-            let bytes = fs::read(base.with_extension("idx"))?;
+        let mut listed = crate::cmd::plumbing_ext::Packs::open(&repo)?;
+        for pack in &mut listed.usable {
+            let (base, bytes) = (&pack.base, std::mem::take(&mut pack.idx));
             // A pack with an old `.idx` is read, and left alone.
             let Ok(view) = PackIndexView::from_bytes(bytes, repo.object_format()) else {
                 continue;
@@ -714,6 +711,20 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 packs[i].1 = true;
             }
         }
+        let (reachable, reachable_order) =
+            crate::cmd::plumbing_ext::reachable_with_name_hashes(&repo, &[], &listed)?;
+        moment::reached("objects known");
+        let need_loose_scan = !o.all || o.keep_unreachable;
+        let loose: Vec<(Oid, std::path::PathBuf)> = if need_loose_scan {
+            crate::cmd::plumbing_ext::loose_objects(&repo)
+        } else {
+            Vec::new()
+        };
+        let loose_dirs: Vec<std::path::PathBuf> = if !need_loose_scan && o.delete {
+            crate::cmd::plumbing_ext::loose_fanout_dirs(&repo)
+        } else {
+            Vec::new()
+        };
         let in_kept: HashSet<Oid> = packs
             .iter()
             .filter(|p| p.1)
@@ -761,6 +772,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             let old = packs.iter().filter(|p| !p.1).map(|p| (&p.0, &p.2));
             damaged = old_packs::damaged(&repo, old, used)?;
         }
+        moment::reached("packs checked");
         let window = o.window.unwrap_or(10);
         let depth = o.depth.unwrap_or(50).min(4095);
         let threads = crate::cmd::pack_objects::resolve_threads(o.threads);
@@ -781,7 +793,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             None,
         )?;
         let entries = written.as_ref().map_or(&[][..], |w| &w.entries[..]);
-        old_packs::refuse_unread(&repo, &want, entries, &seen_packs)?;
+        old_packs::refuse_unread(&repo, &want, entries, &listed)?;
         let Some(written) = written else {
             if !o.quiet {
                 println!("Nothing new to pack.");
@@ -814,6 +826,8 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         if !idx_path.is_file() {
             fs::write(&idx_path, &idx_bytes)?;
         }
+        old_packs::refuse_incomplete(&repo, &new_base, index.entries.len())?;
+        moment::reached("pack written");
         if o.delete {
             if o.all {
                 // Written before the packs that hold them are gone.
@@ -831,14 +845,16 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                     }
                 }
             }
+            // What the packs hold that stay. One can have gone away since it was listed; then
+            // the loose copy may be the only one.
+            let mut still_packed: HashSet<Oid> = chosen;
+            for p in packs.iter().filter(|p| p.1 || !o.all) {
+                if p.0.with_extension("pack").is_file() {
+                    still_packed.extend(p.2.iter_oids());
+                }
+            }
             // prune-packed: remove loose copies of packed objects.
             if need_loose_scan {
-                let packed_now: HashSet<Oid> = chosen.union(&in_kept).copied().collect();
-                let still_packed: HashSet<Oid> = if o.all {
-                    packed_now
-                } else {
-                    packed_now.union(&in_any_pack).copied().collect()
-                };
                 let to_remove: Vec<&std::path::Path> = loose
                     .iter()
                     .filter(|(x, _)| still_packed.contains(x))
@@ -860,7 +876,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 // Fast path for `repack -ad`: unlink loose copies of packed OIDs
                 // directly in parallel without scanning 256 directories first.
                 let objects_dir = repo.store().objects_dir();
-                let oids: Vec<Oid> = chosen.union(&in_kept).copied().collect();
+                let oids: Vec<Oid> = still_packed.into_iter().collect();
                 if oids.len() >= 256 && threads > 1 {
                     let chunk_size = oids.len().div_ceil(threads);
                     std::thread::scope(|s| {
