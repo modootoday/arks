@@ -8,6 +8,9 @@
 //! Pf4-3: collect blob write jobs then parallel get+write (Mutex store).
 //! Pf5: pack-cache `get_shared` (Arc) + cheap fresh-write stamps; 1-CPU-safe workers.
 
+mod missing;
+
+pub use self::missing::{missing_blob_oids, missing_checkout_oids};
 use crate::error::RemoteError;
 use crate::smudge_rules::{attribute_filter_name, without_smudge_command};
 use arks_index::{Index, IndexEntry, sort_entries};
@@ -37,99 +40,8 @@ pub fn checkout_commit_except(
     commit: &Oid,
     leave: &HashMap<String, IndexEntry>,
 ) -> Result<(), RemoteError> {
-    let obj = repo
-        .store()
-        .get_shared(commit)
-        .map_err(|e| RemoteError::Msg(e.to_string()))?;
-    if obj.kind != ObjectKind::Commit {
-        return Err(RemoteError::Protocol(format!(
-            "object {} is not a commit",
-            commit.to_hex()
-        )));
-    }
-    let parsed = Commit::decode(&obj.payload).map_err(|e| RemoteError::Msg(e.to_string()))?;
+    let parsed = read_commit(repo, commit)?;
     checkout_tree_except(repo, work, &parsed.tree, leave)
-}
-
-/// Collect missing object OIDs needed to materialize `commit`'s HEAD tree.
-///
-/// Historical name retained; for `tree:0` this may include nested trees.
-/// Prefer [`missing_checkout_oids`] at new call sites.
-pub fn missing_blob_oids(repo: &Repository, commit: &Oid) -> Result<Vec<Oid>, RemoteError> {
-    missing_checkout_oids(repo, commit)
-}
-
-/// Collect missing tree + blob OIDs needed to materialize `commit`'s HEAD tree.
-///
-/// Used by partial-clone checkout backfill for `blob:none` and `tree:0`.
-/// When a nested tree is absent, its OID is listed and recursion stops there
-/// until a later demand-fetch round.
-pub fn missing_checkout_oids(repo: &Repository, commit: &Oid) -> Result<Vec<Oid>, RemoteError> {
-    let obj = repo
-        .store()
-        .get_shared(commit)
-        .map_err(|e| RemoteError::Msg(e.to_string()))?;
-    if obj.kind != ObjectKind::Commit {
-        return Err(RemoteError::Protocol(format!(
-            "object {} is not a commit",
-            commit.to_hex()
-        )));
-    }
-    let parsed = Commit::decode(&obj.payload).map_err(|e| RemoteError::Msg(e.to_string()))?;
-    let mut missing = Vec::new();
-    let mut seen = HashSet::new();
-    collect_missing_checkout_oids(repo, &parsed.tree, &mut missing, &mut seen)?;
-    Ok(missing)
-}
-
-fn collect_missing_checkout_oids(
-    repo: &Repository,
-    tree_oid: &Oid,
-    missing: &mut Vec<Oid>,
-    seen: &mut HashSet<Oid>,
-) -> Result<(), RemoteError> {
-    if !seen.insert(*tree_oid) {
-        return Ok(());
-    }
-    let present = repo
-        .store()
-        .exists(tree_oid)
-        .map_err(|e| RemoteError::Msg(e.to_string()))?;
-    if !present {
-        missing.push(*tree_oid);
-        return Ok(());
-    }
-    let obj = repo
-        .store()
-        .get_shared(tree_oid)
-        .map_err(|e| RemoteError::Msg(e.to_string()))?;
-    if obj.kind != ObjectKind::Tree {
-        return Err(RemoteError::Protocol(format!(
-            "object {} is not a tree",
-            tree_oid.to_hex()
-        )));
-    }
-    let tree =
-        Tree::decode(&obj.payload, OidKind::Sha1).map_err(|e| RemoteError::Msg(e.to_string()))?;
-    for entry in tree.entries {
-        match entry.mode {
-            TreeMode::Tree => collect_missing_checkout_oids(repo, &entry.oid, missing, seen)?,
-            TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
-                if !seen.insert(entry.oid) {
-                    continue;
-                }
-                let blob_present = repo
-                    .store()
-                    .exists(&entry.oid)
-                    .map_err(|e| RemoteError::Msg(e.to_string()))?;
-                if !blob_present {
-                    missing.push(entry.oid);
-                }
-            }
-            TreeMode::Gitlink => {}
-        }
-    }
-    Ok(())
 }
 
 /// The text of `.gitattributes` at the top of `tree`, when it has one.
@@ -145,6 +57,20 @@ fn root_gitattributes(repo: &Repository, tree: &Oid) -> Option<String> {
     })?;
     let blob = repo.get_object(&entry.oid).ok()?;
     String::from_utf8(blob.payload.clone()).ok()
+}
+
+fn read_commit(repo: &Repository, commit: &Oid) -> Result<Commit, RemoteError> {
+    let obj = repo
+        .store()
+        .get_shared(commit)
+        .map_err(|e| RemoteError::Msg(e.to_string()))?;
+    if obj.kind != ObjectKind::Commit {
+        return Err(RemoteError::Protocol(format!(
+            "object {} is not a commit",
+            commit.to_hex()
+        )));
+    }
+    Commit::decode(&obj.payload).map_err(|e| RemoteError::Msg(e.to_string()))
 }
 
 /// Write a tree into `work` and replace the index to match.
