@@ -430,10 +430,7 @@ fn build_push_body(
     body.extend(encode_packet(&Packet::Flush).map_err(|e| RemoteError::Protocol(e.to_string()))?);
     if want_push_options {
         for opt in &opts.push_options {
-            body.extend(
-                encode_text_line(&format!("push-option {opt}"))
-                    .map_err(|e| RemoteError::Protocol(e.to_string()))?,
-            );
+            body.extend(encode_text_line(opt).map_err(|e| RemoteError::Protocol(e.to_string()))?);
         }
         body.extend(
             encode_packet(&Packet::Flush).map_err(|e| RemoteError::Protocol(e.to_string()))?,

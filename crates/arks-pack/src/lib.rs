@@ -35,8 +35,8 @@ pub use name_hash::{
     pack_name_hash_v2_dir_extend,
 };
 pub use pack::{
-    DecodedPack, EncodedPack, PackReader, ResolvedObject, ReusableFileEntry, ReusablePackEntry,
-    ReusableRepr, scan_reusable_entries, scan_reusable_entries_file,
+    DecodedPack, EncodedPack, PackEnd, PackReader, ResolvedObject, ReusableFileEntry,
+    ReusablePackEntry, ReusableRepr, scan_reusable_entries, scan_reusable_entries_file,
 };
 pub use writer::{
     PackCompressor, PackWriter, StreamedPack, StreamingPackWriter, WrittenPack, create_delta,
