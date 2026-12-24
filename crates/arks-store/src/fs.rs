@@ -4,6 +4,7 @@
 //! <https://git-scm.com/docs/gitformat-loose>,
 //! <https://git-scm.com/docs/gitformat-pack>
 
+use crate::pack_files::{Flush, PackContent, is_index_version_1, place_pack};
 use crate::{ObjectStore, StoreError};
 use arks_hash::ObjectFormat;
 use arks_object::{
@@ -23,15 +24,16 @@ use std::sync::{Arc, OnceLock, RwLock};
 /// with worktree checkout on the smart-HTTP hot path.
 #[derive(Debug)]
 pub struct PendingPackPersist {
-    pack_path: PathBuf,
+    /// Path of the pack without its ending.
+    base: PathBuf,
     /// HTTP body (or pack bytes); pack file starts at [`Self::pack_at`].
     pack: Vec<u8>,
     /// Byte offset of `PACK` magic inside [`Self::pack`] (0 when already sliced).
     pack_at: usize,
-    idx_path: PathBuf,
     idx: Vec<u8>,
     /// When true, also write sibling `.promisor` (partial-clone).
     promisor: bool,
+    flush: Flush,
 }
 
 impl PendingPackPersist {
@@ -43,33 +45,27 @@ impl PendingPackPersist {
 
     /// Write pack + idx to `objects/pack/` (gitrepository-layout).
     pub fn persist(self) -> Result<(), StoreError> {
-        if let Some(parent) = self.pack_path.parent() {
-            // objects/ already exists on clone; skip create_dir_all when present.
-            if !parent.is_dir() {
-                fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
-            }
-        }
-        if !self.pack_path.is_file() {
-            fs::write(&self.pack_path, &self.pack[self.pack_at..])
-                .map_err(|e| StoreError::Io(e.to_string()))?;
-        }
-        if !self.idx_path.is_file() {
-            fs::write(&self.idx_path, &self.idx).map_err(|e| StoreError::Io(e.to_string()))?;
-        }
-        if self.promisor {
-            write_promisor_marker(&self.pack_path)?;
-        }
-        Ok(())
+        write_pack(
+            &self.base,
+            &self.pack[self.pack_at..],
+            &self.idx,
+            self.promisor,
+            self.flush,
+        )
     }
 }
 
-/// Write empty `pack-<checksum>.promisor` beside a pack (partial-clone design).
-pub fn write_promisor_marker(pack_path: &Path) -> Result<(), StoreError> {
-    let marker = pack_path.with_extension("promisor");
-    if !marker.is_file() {
-        fs::write(&marker, b"").map_err(|e| StoreError::Io(e.to_string()))?;
-    }
-    Ok(())
+/// Put a received pack in place, `.promisor` before `.idx`: a pack that counts has its mark.
+fn write_pack(
+    base: &Path,
+    pack: &[u8],
+    idx: &[u8],
+    promisor: bool,
+    flush: Flush,
+) -> Result<(), StoreError> {
+    let mark: &[(&str, &[u8])] = if promisor { &[("promisor", b"")] } else { &[] };
+    place_pack(base, PackContent::Bytes(pack), mark, idx, flush)
+        .map_err(|e| StoreError::Io(e.to_string()))
 }
 
 /// Validated multi-pack-index paired with its indexed pack readers plus any
@@ -92,6 +88,7 @@ struct LoadedMidx {
 pub struct FilesystemGitStore {
     /// When true, the next non-deferred pack ingest also writes `.promisor`.
     mark_next_promisor: bool,
+    pack_flush: Flush,
     objects_dir: PathBuf,
     /// Freshly ingested in-memory pack objects (clone hot path) or orphan `.pack`
     /// fallback when no sibling `.idx` exists on disk.
@@ -201,6 +198,7 @@ impl Clone for FilesystemGitStore {
         let has_recent_writes = !recent_writes.entries.is_empty();
         Self {
             mark_next_promisor: false,
+            pack_flush: self.pack_flush,
             objects_dir: self.objects_dir.clone(),
             pack_objects: RwLock::new(pack_obj),
             has_pack_objects: AtomicBool::new(has_po),
@@ -239,6 +237,7 @@ impl FilesystemGitStore {
     pub fn open(objects_dir: impl Into<PathBuf>) -> Self {
         Self {
             mark_next_promisor: false,
+            pack_flush: Flush::default(),
             objects_dir: objects_dir.into(),
             pack_objects: RwLock::new(HashMap::new()),
             has_pack_objects: AtomicBool::new(false),
@@ -400,8 +399,7 @@ impl FilesystemGitStore {
             .map_err(|e| StoreError::Io(e.to_string()))?;
         let pack_dir = self.objects_dir.join("pack");
         let hex = checksum_hex(&decoded.checksum);
-        let pack_path = pack_dir.join(format!("pack-{hex}.pack"));
-        let idx_path = pack_dir.join(format!("pack-{hex}.idx"));
+        let base = pack_dir.join(format!("pack-{hex}"));
         let entries: Vec<PackIndexEntry> = decoded
             .objects
             .iter()
@@ -419,12 +417,12 @@ impl FilesystemGitStore {
         let promisor = self.mark_next_promisor;
         self.mark_next_promisor = false;
         self.pending_pack = Some(PendingPackPersist {
-            pack_path,
+            base,
             pack: buf,
             pack_at,
-            idx_path,
             idx,
             promisor,
+            flush: self.pack_flush,
         });
         Ok(())
     }
@@ -452,8 +450,7 @@ impl FilesystemGitStore {
             DecodedPack::decode(pack, format).map_err(|e| StoreError::Io(e.to_string()))?;
         let pack_dir = self.objects_dir.join("pack");
         let hex = checksum_hex(&decoded.checksum);
-        let pack_path = pack_dir.join(format!("pack-{hex}.pack"));
-        let idx_path = pack_dir.join(format!("pack-{hex}.idx"));
+        let base = pack_dir.join(format!("pack-{hex}"));
         let entries: Vec<PackIndexEntry> = decoded
             .objects
             .iter()
@@ -473,30 +470,24 @@ impl FilesystemGitStore {
             let promisor = self.mark_next_promisor;
             self.mark_next_promisor = false;
             self.pending_pack = Some(PendingPackPersist {
-                pack_path,
+                base,
                 pack: pack.to_vec(),
                 pack_at: 0,
-                idx_path,
                 idx,
                 promisor,
+                flush: self.pack_flush,
             });
         } else {
             // Sync hot path: write the received slice (no extra pack.to_vec).
-            if let Some(parent) = pack_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
-            }
-            if !pack_path.is_file() {
-                fs::write(&pack_path, pack).map_err(|e| StoreError::Io(e.to_string()))?;
-            }
-            if !idx_path.is_file() {
-                fs::write(&idx_path, idx).map_err(|e| StoreError::Io(e.to_string()))?;
-            }
-            if self.mark_next_promisor {
-                write_promisor_marker(&pack_path)?;
-                self.mark_next_promisor = false;
-            }
+            let promisor = std::mem::take(&mut self.mark_next_promisor);
+            write_pack(&base, pack, &idx, promisor, self.pack_flush)?;
         }
         Ok(())
+    }
+
+    /// What of a received pack is flushed to the disk (`core.fsync`).
+    pub fn set_pack_flush(&mut self, flush: Flush) {
+        self.pack_flush = flush;
     }
 
     /// Next sync ingest writes a `.promisor` sibling (partial-clone).
@@ -1412,10 +1403,11 @@ impl FilesystemGitStore {
                         continue;
                     }
                     Err(_) => {
-                        // Both files still exist (e.g. `.idx` v1 or corrupt `.idx`); record name
-                        // so `reprepare_after_change` does not thrash, and attempt orphan decode.
+                        // Both files still exist; record the name so `reprepare_after_change`
+                        // does not load the same set again. A damaged `.idx` counts as none.
                         seen_pack_names.push(name.to_string());
-                        if let Ok(bytes) = fs::read(&pack_path)
+                        if fs::read(&idx_path).is_ok_and(|idx| is_index_version_1(&idx))
+                            && let Ok(bytes) = fs::read(&pack_path)
                             && let Ok(decoded) = DecodedPack::decode(&bytes, ObjectFormat::Sha1)
                                 .or_else(|_| DecodedPack::decode(&bytes, ObjectFormat::Sha256))
                         {
@@ -1427,23 +1419,7 @@ impl FilesystemGitStore {
                     }
                 }
             }
-            // Fallback for orphan `.pack` files lacking a sibling `.idx`.
-            if idx_path.exists() {
-                continue;
-            }
-            let bytes = match fs::read(&pack_path) {
-                Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(StoreError::Io(e.to_string())),
-            };
-            let decoded = match DecodedPack::decode(&bytes, ObjectFormat::Sha1) {
-                Ok(d) => d,
-                Err(_) => DecodedPack::decode(&bytes, ObjectFormat::Sha256)
-                    .map_err(|e| StoreError::Io(e.to_string()))?,
-            };
-            for resolved in decoded.objects {
-                orphan_objects.insert(resolved.oid, Arc::new(resolved.object));
-            }
+            // Without its `.idx` a pack is not finished yet, or was never finished.
         }
         // Largest pack first so the main pack hits on iteration 0.
         readers.sort_by_key(|r| std::cmp::Reverse(r.index().len()));

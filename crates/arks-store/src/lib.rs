@@ -14,6 +14,7 @@
 pub mod compat_format;
 mod fs;
 mod memory;
+pub mod pack_files;
 
 pub use arks_hash::ObjectFormat;
 pub use arks_object::RawObject;
@@ -23,7 +24,7 @@ pub use compat_format::{
     COMPAT_OBJECT_MAP_HEADER, COMPAT_OBJECT_MAP_REL_PATH, CompatObjectMap,
     compute_blob_compat_pair, validate_compat_object_format,
 };
-pub use fs::{FilesystemGitStore, PackSession, PendingPackPersist, write_promisor_marker};
+pub use fs::{FilesystemGitStore, PackSession, PendingPackPersist};
 pub use memory::MemoryObjectStore;
 
 /// Git-first object store facade (filesystem `.git` / loose objects).

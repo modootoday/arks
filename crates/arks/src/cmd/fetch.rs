@@ -521,6 +521,7 @@ fn fetch_network(
         depth,
         filter,
         tags,
+        pack_flush: crate::cmd::plumbing_ext::flush_setting(Some(repo.common_dir())),
         ..Default::default()
     };
     let result = arks_remote::fetch_remote_with(&mut repo, &source.url, &name, &opts)?;

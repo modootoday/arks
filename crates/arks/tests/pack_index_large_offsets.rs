@@ -1,5 +1,7 @@
 //! `git index-pack --index-version=2,<limit>` puts every offset above `<limit>` into the
-//! 8-byte table of the index, however small it is. arks finds the objects there.
+//! 8-byte table of the index, however small it is. arks finds the objects there. `gc` makes
+//! the same pack again and gives it its own index, in the place of read-only files that
+//! another program may have open.
 
 use std::path::Path;
 use std::process::Command;
@@ -40,7 +42,7 @@ fn names(dir: &Path) -> Vec<String> {
 #[test]
 fn small_offsets_in_the_8_byte_table_are_read_and_gc_keeps_the_objects() {
     let arks = env!("CARGO_BIN_EXE_arks");
-    for limit in [12, 600] {
+    for (limit, open) in [(12, false), (12, true), (600, false), (600, true)] {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         run("git", dir, &["init", "-q", "-b", "main"]);
@@ -73,8 +75,15 @@ fn small_offsets_in_the_8_byte_table_are_read_and_gc_keeps_the_objects() {
                 assert_eq!(run(arks, dir, &args), run("git", dir, &args), "{limit}");
             }
         }
+        let held = open
+            .then(|| ["pack", "idx"].map(|e| std::fs::File::open(pack.with_extension(e)).unwrap()));
         run(arks, dir, &["gc", "--prune=now"]);
-        assert_eq!(names(dir), before, "{limit}");
+        drop(held);
+        assert_eq!(names(dir), before, "{limit}, open: {open}");
         run("git", dir, &["fsck", "--full", "--strict"]);
+        for name in &before {
+            let args = ["cat-file", "-p", name];
+            assert_eq!(run(arks, dir, &args), run("git", dir, &args), "{limit}");
+        }
     }
 }

@@ -582,7 +582,9 @@ pub fn cmd_index_pack(args: &[String]) -> CliResult<()> {
     } else {
         format!("{pack_path}.idx")
     };
-    fs::write(&idx_path, idx_bytes)?;
+    let common_dir = open_repo().ok().map(|repo| repo.common_dir().to_path_buf());
+    let flush = crate::cmd::plumbing_ext::flush_setting(common_dir.as_deref()).metadata;
+    arks_store::pack_files::place_whole(Path::new(&idx_path), "idx", &idx_bytes, flush)?;
     println!("{idx_path}");
     Ok(())
 }

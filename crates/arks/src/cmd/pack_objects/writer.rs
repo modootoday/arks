@@ -1,6 +1,7 @@
 //! Parallel object loading, delta search, batch deflation, and pack streaming.
 
 use super::{Opts, Want};
+use crate::cmd::plumbing_ext::flush_setting;
 use crate::error::{CliError, CliResult};
 use arks_object::{ObjectKind, RawObject};
 use arks_oid::{Oid, OidHashMap, OidPrefixBuildHasher};
@@ -9,12 +10,12 @@ use arks_pack::{
     pack_name_hash,
 };
 use arks_repo::Repository;
+use arks_store::pack_files::{PackContent, TempFile, place_pack};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum uncompressed bytes per parallel deflate batch (keeps RAM << 64 MiB).
 const DEFLATE_BATCH_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -24,66 +25,6 @@ const DEFLATE_BATCH_MAX_OBJECTS: usize = 2048;
 pub(super) const STREAM_COPY_CHUNK: usize = 64 * 1024;
 /// Cap on retained per-reader scratch buffer capacity (1 MiB).
 pub(super) const MAX_SCRATCH_CAP: usize = 1024 * 1024;
-
-static TMP_PACK_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// RAII temporary pack file (`tmp_pack_<pid>_<seq>.pack`, NOT `.lock` so
-/// `maint.rs` PACK-001 lock checks stay clean). Automatically unlinked on drop
-/// unless persisted via [`Self::persist`].
-pub(crate) struct TempPackFile {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempPackFile {
-    pub(crate) fn create(dir: &Path) -> CliResult<(Self, fs::File)> {
-        if !dir.as_os_str().is_empty() {
-            fs::create_dir_all(dir)?;
-        }
-        let pid = std::process::id();
-        loop {
-            let seq = TMP_PACK_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("tmp_pack_{pid}_{seq}.pack"));
-            match fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(file) => return Ok((Self { path, armed: true }, file)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-
-    /// Atomically move the completed pack file to `dest` and disarm drop cleanup.
-    pub(crate) fn persist(mut self, dest: &Path) -> CliResult<()> {
-        if dest.is_file() {
-            self.armed = false;
-            let _ = fs::remove_file(&self.path);
-            return Ok(());
-        }
-        if let Err(e) = fs::rename(&self.path, dest) {
-            if dest.is_file() {
-                self.armed = false;
-                let _ = fs::remove_file(&self.path);
-                return Ok(());
-            }
-            return Err(e.into());
-        }
-        self.armed = false;
-        Ok(())
-    }
-}
-
-impl Drop for TempPackFile {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
 
 fn parent_dir_for_base(base: &str) -> PathBuf {
     let p = Path::new(base);
@@ -509,40 +450,34 @@ struct DiskPackCtx<'a> {
 
 fn finalize_disk_pack(
     ctx: &DiskPackCtx<'_>,
-    tmp: TempPackFile,
+    tmp: TempFile,
     entries: Vec<PackIndexEntry>,
     checksum: Vec<u8>,
 ) -> CliResult<()> {
     let format = ctx.repo.object_format();
     let hex: String = checksum.iter().map(|b| format!("{b:02x}")).collect();
-    let stem = format!("{}-{hex}", ctx.base);
-    if let Some(parent) = Path::new(&stem).parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
     let index = PackIndex::from_entries(format, entries, checksum)?;
-    tmp.persist(&PathBuf::from(format!("{stem}.pack")))?;
     let idx = if ctx.opts.index_version == 1 {
         arks_pack::encode_idx_v1(&index)?
     } else {
         index.encode()?
     };
+    let mut others: Vec<(&str, Vec<u8>)> = Vec::new();
     if let Some(m) = ctx.mtimes {
-        fs::write(
-            format!("{stem}.mtimes"),
-            arks_pack::encode_mtimes(&index, m),
-        )?;
+        others.push(("mtimes", arks_pack::encode_mtimes(&index, m)));
     }
     if ctx.write_rev || ctx.mtimes.is_some() || ctx.opts.write_bitmap {
-        fs::write(format!("{stem}.rev"), arks_pack::encode_rev(&index))?;
+        others.push(("rev", arks_pack::encode_rev(&index)));
     }
     if ctx.opts.write_bitmap {
         let kinds = entries_kinds(ctx.repo, &index, ctx.kind_map);
         let bitmap = crate::cmd::pack_bitmap::encode(ctx.repo, &index, &kinds)?;
-        fs::write(format!("{stem}.bitmap"), bitmap)?;
+        others.push(("bitmap", bitmap));
     }
-    fs::write(format!("{stem}.idx"), idx)?;
+    let others: Vec<(&str, &[u8])> = others.iter().map(|(e, b)| (*e, &b[..])).collect();
+    let base = PathBuf::from(format!("{}-{hex}", ctx.base));
+    let flush = flush_setting(Some(ctx.repo.common_dir()));
+    place_pack(&base, PackContent::Written(tmp), &others, &idx, flush)?;
     println!("{hex}");
     Ok(())
 }
@@ -616,7 +551,7 @@ pub(super) fn write_packs(
         }
         let base = &argv[0];
         let tmp_dir = parent_dir_for_base(base);
-        let (tmp, file) = TempPackFile::create(&tmp_dir)?;
+        let (tmp, file) = TempFile::create(&tmp_dir, "pack")?;
         let (streamed, deltas) =
             assemble_single_pack(file, format, &entries, o.ofs_delta, o.level, o.threads)?;
         drop(streamed.writer);
@@ -635,7 +570,7 @@ pub(super) fn write_packs(
     }
 
     // Split-pack streaming path (`--max-pack-size`): each pack streams into a
-    // seekable `TempPackFile` and finalizes via `finish_patching_count()`.
+    // seekable `TempFile` and finalizes via `finish_patching_count()`.
     let tmp_dir = if o.stdout {
         std::env::temp_dir()
     } else {
@@ -643,7 +578,7 @@ pub(super) fn write_packs(
     };
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|i| kind_rank(entries[*i].obj.kind));
-    let (mut cur_tmp, first_file) = TempPackFile::create(&tmp_dir)?;
+    let (mut cur_tmp, first_file) = TempFile::create(&tmp_dir, "pack")?;
     let mut writer = StreamingPackWriter::new(first_file, format, 0, o.level)?;
     let mut pack_idx = 0usize;
     let mut placed: Vec<Option<usize>> = vec![None; entries.len()];
@@ -658,7 +593,7 @@ pub(super) fn write_packs(
         mtimes,
         kind_map: &kind_map,
     });
-    let finish_split = |tmp: TempPackFile, sw: StreamingPackWriter<fs::File>| -> CliResult<()> {
+    let finish_split = |tmp: TempFile, sw: StreamingPackWriter<fs::File>| -> CliResult<()> {
         let mut streamed = sw.finish_patching_count()?;
         if let Some(ref ctx) = disk_ctx {
             drop(streamed.writer);
@@ -686,7 +621,7 @@ pub(super) fn write_packs(
             }
             stack.pop();
             if writer.entry_count() > 0 && writer.bytes_written() >= o.max_pack_size {
-                let (next_tmp, next_file) = TempPackFile::create(&tmp_dir)?;
+                let (next_tmp, next_file) = TempFile::create(&tmp_dir, "pack")?;
                 let next_writer = StreamingPackWriter::new(next_file, format, 0, o.level)?;
                 let full_tmp = std::mem::replace(&mut cur_tmp, next_tmp);
                 let full_writer = std::mem::replace(&mut writer, next_writer);

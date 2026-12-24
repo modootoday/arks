@@ -7,12 +7,14 @@
 //! <https://git-scm.com/docs/gitformat-pack> (multi-pack-index files).
 
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
+use crate::cmd::plumbing_ext::flush_setting;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_hash::ObjectFormat;
 use arks_oid::Oid;
 use arks_pack::PackIndex;
 use arks_repo::Repository;
+use arks_store::pack_files::{PackContent, TempFile, place_pack, place_whole, remove_pack};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead};
@@ -390,16 +392,9 @@ pub(crate) fn write(
     arks_pack::trailer(&mut out, format);
     let checksum = out[out.len() - format.digest_len()..].to_vec();
     let pack_dir = dir.join("pack");
-    // Old bitmaps belong to the old MIDX.
-    if let Ok(rd) = fs::read_dir(&pack_dir) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with("multi-pack-index-") {
-                let _ = fs::remove_file(e.path());
-            }
-        }
-    }
-    fs::write(pack_dir.join("multi-pack-index"), &out)?;
+    let flush = flush_setting(Some(repo.common_dir())).metadata;
+    // The bitmap first: its name says to which index it belongs.
+    let mut own_bitmap = String::new();
     if bitmap {
         let mut order = Vec::with_capacity(pseudo.len());
         for &i in &pseudo {
@@ -409,10 +404,16 @@ pub(crate) fn write(
         }
         let bytes = crate::cmd::pack_bitmap::encode_ordered(repo, &order, &checksum)?;
         let hex: String = checksum.iter().map(|b| format!("{b:02x}")).collect();
-        fs::write(
-            pack_dir.join(format!("multi-pack-index-{hex}.bitmap")),
-            bytes,
-        )?;
+        own_bitmap = format!("multi-pack-index-{hex}.bitmap");
+        place_whole(&pack_dir.join(&own_bitmap), "bitmap", &bytes, flush)?;
+    }
+    place_whole(&pack_dir.join("multi-pack-index"), "midx", &out, flush)?;
+    // Old bitmaps belong to the old MIDX.
+    for e in fs::read_dir(&pack_dir)?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("multi-pack-index-") && n != own_bitmap {
+            let _ = fs::remove_file(e.path());
+        }
     }
     Ok(())
 }
@@ -495,11 +496,11 @@ fn expire(repo: &Repository, dir: &Path) -> CliResult<()> {
     }
     if !to_remove.is_empty() {
         repo.store().release_pack_readers();
+        // It names the packs: it goes before them, and a new one is written after.
+        fs::remove_file(dir.join("pack/multi-pack-index"))?;
         for name in to_remove {
             let base = dir.join("pack").join(name.trim_end_matches(".idx"));
-            for ext in ["pack", "idx", "rev", "bitmap", "mtimes", "promisor"] {
-                let _ = fs::remove_file(base.with_extension(ext));
-            }
+            remove_pack(&base);
         }
         write(repo, dir, None, None, false)?;
     }
@@ -542,7 +543,7 @@ fn repack(repo: &Repository, dir: &Path, batch: u64) -> CliResult<()> {
     let names: HashSet<&str> = chosen.iter().map(|p| p.name.as_str()).collect();
     let format = repo.object_format();
     let pack_dir = dir.join("pack");
-    let (tmp, file) = crate::cmd::pack_objects::TempPackFile::create(&pack_dir)?;
+    let (tmp, file) = TempFile::create(&pack_dir, "pack")?;
     let mut writer = arks_pack::StreamingPackWriter::new(file, format, 0, None)?;
     for (oid, pi, _) in midx.iter_objects() {
         let Some(pack_name) = pack_names.get(pi as usize) else {
@@ -564,7 +565,13 @@ fn repack(repo: &Repository, dir: &Path, batch: u64) -> CliResult<()> {
         .collect();
     let index = PackIndex::from_entries(format, streamed.entries, streamed.checksum)?;
     let stem = pack_dir.join(format!("pack-{hex}"));
-    tmp.persist(&stem.with_extension("pack"))?;
-    fs::write(stem.with_extension("idx"), index.encode()?)?;
+    let flush = flush_setting(Some(repo.common_dir()));
+    place_pack(
+        &stem,
+        PackContent::Written(tmp),
+        &[],
+        &index.encode()?,
+        flush,
+    )?;
     write(repo, dir, None, None, false)
 }

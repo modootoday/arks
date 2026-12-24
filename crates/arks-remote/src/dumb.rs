@@ -82,6 +82,7 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
     opts: &FetchOptions,
     ad: &Advertisement,
 ) -> Result<FetchOutcome, RemoteError> {
+    repo.store_mut().set_pack_flush(opts.pack_flush);
     if opts.depth.is_some() {
         return Err(RemoteError::NotImplemented(
             "clone/fetch --depth is not claimed for dumb HTTP (pack-protocol deepen only)".into(),
