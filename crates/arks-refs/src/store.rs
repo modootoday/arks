@@ -533,7 +533,11 @@ impl FilesystemRefStore {
                 }
                 let oid = match read_loose_at(&entry.path())? {
                     Some(RefTarget::Direct(oid)) => oid,
-                    Some(RefTarget::Symbolic(_)) => self.resolve(&full)?,
+                    Some(RefTarget::Symbolic(_)) => match self.resolve(&full) {
+                        // It names a ref that does not exist, so it has no value.
+                        Err(RefsError::NotFound(_)) => continue,
+                        value => value?,
+                    },
                     // `pack-refs` or a deletion was faster.
                     None => continue,
                 };
@@ -803,6 +807,30 @@ mod tests {
         assert!(store.update("refs/heads/topic", &oid(2), None).is_err());
         assert!(place.join("x.lock").exists());
         assert!(!tmp.path().join("refs/heads/topic.lock").exists());
+    }
+
+    #[test]
+    fn a_symbolic_ref_to_nothing_is_not_listed() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        store.update("refs/heads/main", &oid(1), None).unwrap();
+        for (name, target) in [("nothing", "refs/heads/gone"), ("main", "refs/heads/main")] {
+            let name = format!("refs/remotes/origin/{name}");
+            store.set_symbolic(&name, target).unwrap();
+        }
+        let refs = store.list_refs("refs/").unwrap();
+        let names: Vec<_> = refs.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["refs/heads/main", "refs/remotes/origin/main"]);
+        // Only a missing target is passed over: what cannot be read is an error.
+        for (name, text) in [("loop", "ref: refs/heads/loop"), ("broken", "nonsense")] {
+            let target = tmp.path().join("refs/heads").join(name);
+            store
+                .set_symbolic("refs/remotes/origin/nothing", &format!("refs/heads/{name}"))
+                .unwrap();
+            std::fs::write(&target, text).unwrap();
+            assert!(store.list_refs("refs/remotes/").is_err(), "{name}");
+            std::fs::remove_file(target).unwrap();
+        }
     }
 
     #[test]
