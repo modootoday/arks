@@ -1463,7 +1463,27 @@ PY
   run_mut pr-comments "$ARKS_BIN" hub pr view 1 --repo local/hubmut --comments
   run_mut pr-close "$ARKS_BIN" hub pr close 1 --repo local/hubmut
   run_mut pr-reopen "$ARKS_BIN" hub pr reopen 1 --repo local/hubmut
+  # Without its branches the pull request is not merged and stays open.
+  mut_refused() { ! "$ARKS_BIN" hub pr merge 1 --repo local/hubmut --merge; }
+  run_mut pr-merge-refused mut_refused
+  run_mut pr-view-open "$ARKS_BIN" hub pr view 1 --repo local/hubmut --json state --jq .state
+  mut_git() {
+    ARKS_PERSONALITY=git "$ARKS_BIN" --git-dir "$WORK/hub-data/git/local/hubmut.git" \
+      -c user.name=Dev -c user.email=dev@example.invalid "$@"
+  }
+  # mut_commit <branch> <file> [parent]: a commit with one file, and the branch on it.
+  mut_commit() {
+    local branch="$1" file="$2" blob tree commit
+    blob="$(printf 'text\n' | mut_git hash-object -w --stdin)" || return
+    tree="$({ [[ $# -lt 3 ]] || mut_git ls-tree "$3"; printf '100644 blob %s\t%s\n' "$blob" "$file"; } \
+      | mut_git mktree)" || return
+    commit="$(mut_git commit-tree ${3:+-p "$3"} -m "Add $file" "$tree")" || return
+    mut_git update-ref "refs/heads/$branch" "$commit"
+  }
+  run_mut branch-main mut_commit main a.txt
+  run_mut branch-f mut_commit f f.txt main
   run_mut pr-merge "$ARKS_BIN" hub pr merge 1 --repo local/hubmut --merge
+  run_mut pr-merge-files mut_git ls-tree --name-only main
   run_mut release-create "$ARKS_BIN" hub release create --repo local/hubmut --tag v0.1.0 --title "r" --notes "n"
   run_mut release-view "$ARKS_BIN" hub release view --repo local/hubmut --tag v0.1.0
   run_mut label-create "$ARKS_BIN" hub label create bug --repo local/hubmut --color ff0000 --description "b"
@@ -1476,7 +1496,10 @@ PY
     if ! grep -Fxq 'CLOSED mut-issue-ed' "$WORK/issue-view-closed.out" \
       || ! grep -Fq 'ic1' "$WORK/issue-comments.out" \
       || ! grep -Fq 'pc1' "$WORK/pr-comments.out" \
+      || ! grep -Fq 'not mergeable' "$WORK/pr-merge-refused.out" \
+      || ! grep -Fxq 'OPEN' "$WORK/pr-view-open.out" \
       || ! grep -Fq 'Merged pull request local/hubmut#1' "$WORK/pr-merge.out" \
+      || ! grep -Fxq 'f.txt' "$WORK/pr-merge-files.out" \
       || ! grep -Fq 'v0.1.0' "$WORK/release-view.out" \
       || ! grep -Fq '#00FF00' "$WORK/label-list-before-del.out" \
       || ! grep -Fq 'bug' "$WORK/label-list-before-del.out" \
