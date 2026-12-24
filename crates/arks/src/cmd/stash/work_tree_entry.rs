@@ -6,8 +6,8 @@
 use super::put;
 use crate::cmd::attr::EolConfig;
 use crate::cmd::shared::{file_mode, index_stat_matches, read_link_git_bytes};
-use crate::error::CliResult;
-use arks_index::IndexEntry;
+use crate::error::{CliError, CliResult};
+use arks_index::{CE_INTENT_TO_ADD, IndexEntry};
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
 use std::fs;
@@ -98,4 +98,21 @@ pub(super) fn new_entry(repo: &Repository, work: &Path, path: &str) -> Option<In
     e.mtime_sec = 0;
     e.size = u32::MAX;
     Some(e)
+}
+
+/// Git makes no entry while a file is there that `add -N` only announced, selected or not.
+/// Measured with git 2.43.0 and 2.56.1.
+pub(super) fn refuse_later_files(work: &Path, entries: &[IndexEntry]) -> CliResult<()> {
+    let later = |e: &&IndexEntry| e.flags_extended.unwrap_or(0) & CE_INTENT_TO_ADD != 0;
+    let there = |e: &&IndexEntry| work.join(&e.path).symlink_metadata().is_ok();
+    match entries.iter().filter(later).find(there) {
+        Some(e) => Err(CliError::Exit(
+            128,
+            format!(
+                "error: Entry '{}' not uptodate. Cannot merge.\nCannot save the current worktree state",
+                e.path
+            ),
+        )),
+        None => Ok(()),
+    }
 }

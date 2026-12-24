@@ -2,10 +2,12 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-stash> (`--include-untracked`, `--all`).
 
-use super::{PushOpts, Selected, Untracked, remove_empty_parents};
+use super::{PushOpts, Selected, Untracked, put, remove_empty_parents};
+use crate::cmd::attr::EolConfig;
 use crate::error::CliResult;
 use crate::util::read_index;
-use arks_index::IndexEntry;
+use arks_index::{IndexEntry, sort_entries};
+use arks_object::ObjectKind;
 use arks_repo::Repository;
 use std::fs;
 use std::path::Path;
@@ -70,4 +72,36 @@ pub(super) fn remove_saved(
         crate::cmd::clean::remove_empty_directories(work, &index.entries, all);
     }
     Ok(())
+}
+
+/// Their entries for the third parent, with the content written to the object store.
+pub(super) fn entries(
+    repo: &mut Repository,
+    work: &Path,
+    files: &[String],
+    eol_cfg: &EolConfig,
+) -> CliResult<Vec<IndexEntry>> {
+    let mut u_entries = Vec::with_capacity(files.len());
+    for p in files {
+        let abs = work.join(p);
+        let meta = fs::symlink_metadata(&abs)?;
+        let bytes = if meta.file_type().is_symlink() {
+            crate::cmd::shared::read_link_git_bytes(&abs)?
+        } else {
+            let raw = fs::read(&abs)?;
+            eol_cfg
+                .normalize_checkin_for_entry(repo, work, p, None, &raw)
+                .into_owned()
+        };
+        let byte_len = bytes.len();
+        let oid = put(repo, ObjectKind::Blob, bytes)?;
+        let mut ent = crate::cmd::working_tree::stat_entry(p, oid, &meta);
+        if meta.file_type().is_symlink() {
+            ent.mode = 0o120000;
+            ent.size = byte_len.min(u32::MAX as usize) as u32;
+        }
+        u_entries.push(ent);
+    }
+    sort_entries(&mut u_entries);
+    Ok(u_entries)
 }
