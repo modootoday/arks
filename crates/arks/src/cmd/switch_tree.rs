@@ -128,6 +128,45 @@ fn remove_submodules(
     }
 }
 
+/// Move the index entries of submodules, and make the directory of one that comes.
+fn move_gitlinks(
+    work: &Path,
+    gitlinks: &[(String, Option<TreeFile>)],
+    index: &mut Index,
+    inserts: &mut Vec<IndexEntry>,
+) -> CliResult<()> {
+    for (p, tv) in gitlinks {
+        let Some(f) = tv else { continue };
+        let abs = work.join(p);
+        if fs::symlink_metadata(&abs).is_err() {
+            ensure_safe_parent_dir(work, p)?;
+            fs::create_dir_all(&abs)?;
+        }
+        let entry = IndexEntry {
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            dev: 0,
+            ino: 0,
+            mode: 0o160000,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            oid: f.oid,
+            flags: (p.len().min(0x0fff)) as u16,
+            flags_extended: None,
+            path: p.clone(),
+        };
+        let at = index.entries.partition_point(|e| e.path < *p);
+        match index.entries.get_mut(at).filter(|e| e.path == *p) {
+            Some(e) => *e = entry,
+            None => inserts.push(entry),
+        }
+    }
+    Ok(())
+}
+
 /// Switch the index and working tree from `from` (HEAD, `None` = unborn) to `to`.
 /// Returns the carried local changes as `X\tpath` lines (git prints them on stdout).
 pub(crate) fn two_way_switch(
@@ -375,42 +414,7 @@ pub(crate) fn two_way_switch(
             inserts.push(new_entry);
         }
     }
-    for (p, tv) in gitlinks {
-        let abs = work.join(&p);
-        match tv {
-            None => {}
-            Some(f) => {
-                if fs::symlink_metadata(&abs).is_err() {
-                    ensure_safe_parent_dir(work, &p)?;
-                    fs::create_dir_all(&abs)?;
-                }
-                let entry = IndexEntry {
-                    ctime_sec: 0,
-                    ctime_nsec: 0,
-                    mtime_sec: 0,
-                    mtime_nsec: 0,
-                    dev: 0,
-                    ino: 0,
-                    mode: 0o160000,
-                    uid: 0,
-                    gid: 0,
-                    size: 0,
-                    oid: f.oid,
-                    flags: (p.len().min(0x0fff)) as u16,
-                    flags_extended: None,
-                    path: p.clone(),
-                };
-                if let Ok(pos) = index
-                    .entries
-                    .binary_search_by(|e| e.path.as_bytes().cmp(p.as_bytes()))
-                {
-                    index.entries[pos] = entry;
-                } else {
-                    inserts.push(entry);
-                }
-            }
-        }
-    }
+    move_gitlinks(work, &gitlinks, &mut index, &mut inserts)?;
     let _ = replaced_existing;
     if !removals.is_empty() {
         index.entries.retain(|e| !removals.contains(&e.path));
