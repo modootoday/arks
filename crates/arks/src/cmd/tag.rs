@@ -673,17 +673,27 @@ fn write_signed_tag(
 
 fn list_tags(repo: &arks_repo::Repository) -> CliResult<()> {
     use std::io::Write;
+    let out = tag_lines(repo, &mut || {})?;
+    std::io::stdout().lock().write_all(&out)?;
+    Ok(())
+}
+
+/// The names of all tags, one per line. `between` runs between the loose and the packed
+/// ones, so that a test can do the work of another program there.
+fn tag_lines(repo: &arks_repo::Repository, between: &mut dyn FnMut()) -> CliResult<Vec<u8>> {
+    let mut loose: Vec<String> = Vec::new();
+    let tags_dir = repo.git_dir().join("refs/tags");
+    if tags_dir.is_dir() {
+        collect_loose_tag_names(&tags_dir, "", &mut loose)?;
+    }
+    between();
+    // After the loose ones: a tag that is packed meanwhile is then in one of the two (#1527).
     let packed = repo.git_dir().join("packed-refs");
     let text = if packed.is_file() {
         std::fs::read_to_string(&packed)?
     } else {
         String::new()
     };
-    let mut loose: Vec<String> = Vec::new();
-    let tags_dir = repo.git_dir().join("refs/tags");
-    if tags_dir.is_dir() {
-        collect_loose_tag_names(&tags_dir, "", &mut loose)?;
-    }
     let mut out = Vec::with_capacity(text.len() / 2 + 64);
     if loose.is_empty() {
         for line in text.lines() {
@@ -722,8 +732,7 @@ fn list_tags(repo: &arks_repo::Repository) -> CliResult<()> {
             out.push(b'\n');
         }
     }
-    std::io::stdout().lock().write_all(&out)?;
-    Ok(())
+    Ok(out)
 }
 
 fn collect_loose_tag_names(
@@ -731,7 +740,13 @@ fn collect_loose_tag_names(
     prefix: &str,
     out: &mut Vec<String>,
 ) -> CliResult<()> {
-    for ent in std::fs::read_dir(dir)? {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // `pack-refs` removes a directory that has become empty.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for ent in entries {
         let ent = ent?;
         let name = ent.file_name();
         let name = name.to_string_lossy();
@@ -762,11 +777,31 @@ pub(crate) fn worktree_dirty(repo: &arks_repo::Repository) -> CliResult<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::worktree_dirty;
+    use super::{tag_lines, worktree_dirty};
     use arks_index::{Index, IndexEntry};
     use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
     use arks_repo::Repository;
     use arks_store::ObjectStore;
+
+    #[test]
+    fn a_tag_that_is_packed_meanwhile_is_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in ["objects", "refs/heads", "refs/tags"] {
+            std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        }
+        std::fs::write(tmp.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let oid = arks_oid::Oid::from_hex(&"1".repeat(40)).unwrap();
+        let mut repo = Repository::open(tmp.path()).unwrap();
+        for name in ["refs/tags/a", "refs/tags/deep/b"] {
+            repo.refs_mut().update(name, &oid, None).unwrap();
+        }
+        let mut other = Repository::open(tmp.path()).unwrap();
+        let lines = tag_lines(&repo, &mut || {
+            other.refs_mut().pack_refs_all().unwrap();
+            assert!(!tmp.path().join("refs/tags/a").exists());
+        });
+        assert_eq!(lines.unwrap(), b"a\ndeep/b\n");
+    }
 
     #[test]
     fn tag_signed_requires_message_flag() {
