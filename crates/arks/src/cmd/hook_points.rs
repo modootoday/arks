@@ -1,0 +1,135 @@
+//! The places where `checkout`, `merge`, `rebase` and `commit` run a hook of the user.
+//!
+//! Cite: <https://git-scm.com/docs/githooks>.
+
+use crate::cmd::hooks::{
+    run_post_commit_hook_best_effort, run_prepare_commit_msg_hook_with_env, run_sync_hook_with_args,
+};
+use crate::error::{CliError, CliResult};
+use crate::util::open_repo;
+use arks_oid::Oid;
+use arks_refs::RefTarget;
+use arks_repo::Repository;
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set while a `checkout` works in path mode (`checkout [<tree-ish>] -- <paths>`).
+static CHECKOUT_PATH_MODE: AtomicBool = AtomicBool::new(false);
+
+/// The `checkout` that runs takes files, not a branch.
+pub(super) fn checks_out_paths() {
+    CHECKOUT_PATH_MODE.store(true, Ordering::Relaxed);
+}
+
+/// HEAD as `post-checkout` wants it: the commit id, or all zeros when unborn.
+fn head_for_post_checkout() -> String {
+    match open_repo() {
+        Ok(repo) => match repo.head_oid() {
+            Ok(oid) => oid.to_hex(),
+            Err(_) => "0".repeat(repo.oid_kind().hex_len()),
+        },
+        Err(_) => "0".repeat(40),
+    }
+}
+
+/// Run `inner`, then `post-checkout <old-head> <new-head> <flag>` when it
+/// succeeded: flag 1 for a branch checkout, 0 for a path checkout. The hook's
+/// exit status becomes the command's (githooks(5)).
+pub(super) fn with_post_checkout(inner: impl FnOnce() -> CliResult<()>) -> CliResult<()> {
+    let old = head_for_post_checkout();
+    CHECKOUT_PATH_MODE.store(false, Ordering::Relaxed);
+    inner()?;
+    let flag = if CHECKOUT_PATH_MODE.swap(false, Ordering::Relaxed) {
+        "0"
+    } else {
+        "1"
+    };
+    let new = head_for_post_checkout();
+    let repo = open_repo()?;
+    run_sync_hook_with_args(
+        &repo,
+        false,
+        "post-checkout",
+        &[old.as_str(), new.as_str(), flag],
+        None,
+    )
+}
+
+/// `pre-merge-commit` gates the merge commit (skipped by `--no-verify`);
+/// `prepare-commit-msg` then sees the message with the source `merge`. When either
+/// refuses, the merge stays in progress, as in git.
+pub(super) fn before_merge_commit(
+    repo: &Repository,
+    no_verify: bool,
+    msg: &mut String,
+    theirs: &Oid,
+    no_ff: bool,
+) -> CliResult<()> {
+    let hooks = run_sync_hook_with_args(repo, no_verify, "pre-merge-commit", &[], None)
+        .and_then(|()| run_prepare_commit_msg_hook_with_env(repo, false, msg, "merge", None, &[]));
+    if hooks.is_err() {
+        fs::write(
+            repo.git_dir().join("MERGE_HEAD"),
+            format!("{}\n", theirs.to_hex()),
+        )?;
+        fs::write(repo.git_dir().join("MERGE_MSG"), msg.as_str())?;
+        fs::write(
+            repo.git_dir().join("MERGE_MODE"),
+            if no_ff { "no-ff" } else { "" },
+        )?;
+        return Err(CliError::Exit(
+            1,
+            "Not committing merge; use 'git commit' to complete the merge.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `post-merge <squash>`: after a merge that updated the work tree; its exit
+/// status does not affect the merge (githooks(5)).
+pub(super) fn post_merge(repo: &Repository, squash: bool) {
+    let _ = run_sync_hook_with_args(
+        repo,
+        false,
+        "post-merge",
+        &[if squash { "1" } else { "0" }],
+        None,
+    );
+}
+
+/// The branch of HEAD with its full name, or the commit when HEAD is detached.
+pub(super) fn where_head_is(repo: &Repository) -> CliResult<String> {
+    Ok(match repo.head_target()? {
+        RefTarget::Symbolic(name) => name,
+        RefTarget::Direct(_) => repo.head_oid()?.to_hex(),
+    })
+}
+
+/// `pre-rebase <upstream> [<branch>]`, before anything is touched. `false`: it refuses.
+pub(super) fn pre_rebase_agrees(
+    repo: &Repository,
+    no_verify: bool,
+    upstream: Option<&str>,
+    root: bool,
+    branch: Option<&str>,
+) -> bool {
+    let upstream = upstream.unwrap_or(if root { "--root" } else { "@{upstream}" });
+    let args: Vec<&str> = [Some(upstream), branch].into_iter().flatten().collect();
+    run_sync_hook_with_args(repo, no_verify, "pre-rebase", &args, None).is_ok()
+}
+
+/// `post-commit`, and `post-rewrite` for the commit that was amended. They cannot affect
+/// the commit and are not skipped by `--no-verify`.
+pub(super) fn after_commit(repo: &Repository, amended: Option<&Oid>, made: &Oid) {
+    run_post_commit_hook_best_effort(repo, false, &[]);
+    if let Some(old) = amended {
+        let line = format!("{} {}\n", old.to_hex(), made.to_hex());
+        let _ = run_sync_hook_with_args(
+            repo,
+            false,
+            "post-rewrite",
+            &["amend"],
+            Some(line.as_bytes()),
+        );
+    }
+}

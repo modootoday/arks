@@ -85,7 +85,17 @@ pub(crate) fn cherry_pick_oid(oid: &Oid, no_commit: bool) -> CliResult<()> {
         );
         return Ok(());
     }
-    let message = ensure_nl(commit.message.clone());
+    let mut message = ensure_nl(commit.message.clone());
+    if !no_commit {
+        crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
+            &repo,
+            false,
+            &mut message,
+            "message",
+            None,
+            &[],
+        )?;
+    }
     let author = commit.author.clone();
     let committer = committer_signature()?;
     drop(repo);
@@ -104,17 +114,24 @@ pub(crate) fn cherry_pick_oid(oid: &Oid, no_commit: bool) -> CliResult<()> {
         committer,
         Some(*oid),
         no_commit,
+        None,
     )?;
+    if !no_commit {
+        crate::cmd::hooks::run_post_commit_hook_best_effort(&open_repo()?, false, &[]);
+    }
     Ok(())
 }
 
-/// Apply deltas. When `picked` is `Some`, conflicts write sequencer + CHERRY_PICK_HEAD.
-pub(crate) fn apply_checked(
+/// Apply deltas onto `HEAD` and commit them. `before_commit` runs between
+/// updating the work tree and writing the commit (`pre-applypatch` of `am`);
+/// an error from it leaves the change applied and uncommitted.
+pub(crate) fn apply_checked_before_commit(
     head_map: &HashMap<String, Oid>,
     deltas: &[PathDelta],
     message: String,
     author: Signature,
     committer: Signature,
+    before_commit: Option<&dyn Fn() -> CliResult<()>>,
 ) -> CliResult<Oid> {
     let empty_modes = HashMap::new();
     apply_checked_opts(
@@ -127,6 +144,7 @@ pub(crate) fn apply_checked(
         committer,
         None,
         false,
+        before_commit,
     )
 }
 
@@ -141,6 +159,7 @@ fn apply_checked_opts(
     committer: Signature,
     picked: Option<Oid>,
     no_commit: bool,
+    before_commit: Option<&dyn Fn() -> CliResult<()>>,
 ) -> CliResult<Oid> {
     let mut clean: Vec<&PathDelta> = Vec::new();
     let mut conflicts: Vec<&PathDelta> = Vec::new();
@@ -190,6 +209,10 @@ fn apply_checked_opts(
                 Oid::from_hex("0000000000000000000000000000000000000000").unwrap()
             })
         }));
+    }
+    if let Some(step) = before_commit {
+        materialize_tree_only_with_modes(&result, mode_overrides)?;
+        step()?;
     }
     commit_tree_with_modes(&result, mode_overrides, message, author, committer)
 }

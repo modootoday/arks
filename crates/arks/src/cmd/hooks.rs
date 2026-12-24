@@ -295,3 +295,116 @@ pub(crate) fn run_commit_msg_hook(
     }
     Ok(())
 }
+
+/// `post-rewrite <command>` with one `<old> <new>` line per rewritten
+/// commit on stdin. Runs after the fact and cannot change the outcome
+/// (githooks(5)).
+pub(crate) fn run_post_rewrite_best_effort(
+    repo: &Repository,
+    command: &str,
+    pairs: &[(arks_oid::Oid, arks_oid::Oid)],
+) {
+    if pairs.is_empty() {
+        return;
+    }
+    let stdin: String = pairs
+        .iter()
+        .map(|(old, new)| format!("{} {}\n", old.to_hex(), new.to_hex()))
+        .collect();
+    let _ = run_sync_hook_with_args(
+        repo,
+        false,
+        "post-rewrite",
+        &[command],
+        Some(stdin.as_bytes()),
+    );
+}
+
+/// `post-checkout <old> <new> 1` after a command moved `HEAD` to another
+/// commit as a branch checkout. Cannot change the outcome.
+pub(crate) fn run_post_checkout_best_effort(
+    repo: &Repository,
+    old: &arks_oid::Oid,
+    new: &arks_oid::Oid,
+) {
+    let _ = run_sync_hook_with_args(
+        repo,
+        false,
+        "post-checkout",
+        &[old.to_hex().as_str(), new.to_hex().as_str(), "1"],
+        None,
+    );
+}
+
+pub(crate) fn format_hook_arg_path(work: Option<&Path>, msg_path: &Path) -> String {
+    let arg_path = match work {
+        Some(wt) => msg_path
+            .strip_prefix(wt)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| msg_path.to_path_buf()),
+        None => msg_path.to_path_buf(),
+    };
+    #[cfg(windows)]
+    {
+        normalize_shell_path(&arg_path)
+    }
+    #[cfg(not(windows))]
+    {
+        arg_path.to_string_lossy().into_owned()
+    }
+}
+
+/// Run `prepare-commit-msg <file> <source> [sha]` with extra env vars and read back edits on success.
+pub(crate) fn run_prepare_commit_msg_hook_with_env(
+    repo: &Repository,
+    no_verify: bool,
+    message: &mut String,
+    source: &str,
+    sha: Option<&str>,
+    extra_envs: &[(&str, &OsStr)],
+) -> CliResult<()> {
+    if no_verify {
+        return Ok(());
+    }
+    let Some(hook_path) = executable_hook_path(repo, "prepare-commit-msg")? else {
+        return Ok(());
+    };
+    let msg_path = repo.git_dir().join("COMMIT_EDITMSG");
+    fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
+    let work = work_tree(repo).ok();
+    let arg_str = format_hook_arg_path(work.as_deref(), &msg_path);
+    // Without a source (a plain `commit` that opens the editor) Git passes
+    // the message file only.
+    let mut hook_args = vec![arg_str.as_str()];
+    if !source.is_empty() {
+        hook_args.push(source);
+        if let Some(s) = sha {
+            hook_args.push(s);
+        }
+    }
+    exec_hook_file(
+        repo,
+        work.as_deref(),
+        &hook_path,
+        "prepare-commit-msg",
+        &hook_args,
+        None,
+        extra_envs,
+    )?;
+    if let Ok(updated) = fs::read_to_string(&msg_path) {
+        *message = updated;
+    }
+    Ok(())
+}
+
+/// Run `post-commit` best-effort per `githooks(5)` (exit code does not abort already-created commit).
+pub(crate) fn run_post_commit_hook_best_effort(
+    repo: &Repository,
+    no_verify: bool,
+    extra_envs: &[(&str, &OsStr)],
+) {
+    if no_verify {
+        return;
+    }
+    let _ = run_sync_hook_with_env(repo, false, "post-commit", &[], None, extra_envs);
+}

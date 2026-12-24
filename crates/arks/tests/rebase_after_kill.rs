@@ -105,13 +105,7 @@ fn a_kill_before_the_commit_as_git() {
             "$P commit -q; $P rebase --continue",
             "$P commit -qm own; $P rebase --continue",
         ] {
-            // The commit by hand has the author of the user in arks still.
-            let mut git = killed("git", step, ends);
-            if ends.contains("commit") {
-                for seen in &mut git {
-                    seen.1 = seen.1.replace("A 1600000000 ", "n now ");
-                }
-            }
+            let git = killed("git", step, ends);
             assert_eq!(git, killed(ARKS, step, ends), "{step}; {ends}");
         }
     }

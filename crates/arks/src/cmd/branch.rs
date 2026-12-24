@@ -1,5 +1,6 @@
 //! Branch / checkout / switch.
 
+use crate::cmd::hook_points;
 use crate::cmd::opt_parse::{Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::pick::{left_by_checkout, refuse_switch};
 use crate::cmd::rev_spellings::branch_or_rev;
@@ -306,6 +307,7 @@ fn checkout_paths(
     overlay: bool,
     unmerged: Unmerged,
 ) -> CliResult<()> {
+    hook_points::checks_out_paths();
     let refs: Vec<&String> = paths.iter().collect();
     restore_paths_mode(&refs, source.is_some(), true, source, overlay, unmerged)
 }
@@ -327,6 +329,10 @@ fn pathspecs_from(p: &Parsed, mut paths: Vec<String>) -> CliResult<Vec<String>> 
 }
 
 pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
+    hook_points::with_post_checkout(|| checkout_inner(args))
+}
+
+pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
     // Every option of `git checkout -h`; branch switching shares the two-way
     // switch with `switch`, path mode shares `restore`.
     // Cite: https://git-scm.com/docs/git-checkout
@@ -512,6 +518,10 @@ fn checkout_orphan(name: &str, start_point: Option<&str>) -> CliResult<()> {
 }
 
 pub fn cmd_switch(args: &[String]) -> CliResult<()> {
+    hook_points::with_post_checkout(|| switch_inner(args))
+}
+
+fn switch_inner(args: &[String]) -> CliResult<()> {
     // Every option of `git switch -h`. Cite: https://git-scm.com/docs/git-switch
     let p = parse(
         "switch",

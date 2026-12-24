@@ -49,6 +49,20 @@ pub(crate) fn rebase_onto(upstream_rev: &str) -> CliResult<()> {
     if !commits.is_empty() {
         let _ = ensure_clean(&repo)?;
         ensure_replay_applies(&repo, upstream, &commits)?;
+        if crate::cmd::hooks::run_sync_hook_with_args(
+            &repo,
+            false,
+            "pre-rebase",
+            &[upstream_rev],
+            None,
+        )
+        .is_err()
+        {
+            return Err(CliError::Exit(
+                1,
+                "error: The pre-rebase hook refused to rebase.".into(),
+            ));
+        }
     }
     let mut tips = vec![upstream];
     tips.extend(&commits);
@@ -132,8 +146,15 @@ fn replay_detached(branch: &str, head: Oid, upstream: Oid, commits: &[Oid]) -> C
         &format!("pull --rebase (start): checkout {onto}"),
     );
     drop(repo);
+    crate::cmd::hooks::run_post_checkout_best_effort(&open_repo()?, &head, &upstream);
+    let mut rewritten: Vec<(Oid, Oid)> = Vec::new();
     for oid in commits {
+        let before = open_repo()?.head_oid()?;
         cherry_pick_oid(oid, false)?;
+        let new = open_repo()?.head_oid()?;
+        if new != before {
+            rewritten.push((*oid, new));
+        }
     }
     let mut repo = open_repo()?;
     let new = repo.head_oid()?;
@@ -163,6 +184,7 @@ fn replay_detached(branch: &str, head: Oid, upstream: Oid, commits: &[Oid]) -> C
         &new,
         &format!("pull --rebase (finish): returning to {branch}"),
     );
+    crate::cmd::hooks::run_post_rewrite_best_effort(&repo, "rebase", &rewritten);
     Ok(Replayed::OnBranch)
 }
 

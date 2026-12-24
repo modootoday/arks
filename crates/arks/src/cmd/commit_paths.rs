@@ -113,3 +113,29 @@ pub(super) fn unmerged_files() -> CliError {
             .into(),
     )
 }
+
+/// Every pathspec must name something in the index or HEAD.
+pub(super) fn check_pathspecs_known(specs: &[String]) -> CliResult<()> {
+    let repo = open_repo()?;
+    let work = work_tree(&repo)?;
+    let mut known: Vec<String> = read_index(&repo)?
+        .entries
+        .iter()
+        .map(|e| e.path.clone())
+        .collect();
+    known.extend(tree_map(&repo, repo.head_oid().ok().as_ref())?.into_keys());
+    for s in specs {
+        let rel = pathspec_rel(&work, s)?;
+        let one = [rel];
+        if !known
+            .iter()
+            .any(|k| crate::cmd::log_format::path_in_specs(k, &one))
+        {
+            return Err(CliError::Exit(
+                1,
+                format!("error: pathspec '{s}' did not match any file(s) known to git"),
+            ));
+        }
+    }
+    Ok(())
+}

@@ -17,9 +17,11 @@ mod commit;
 mod conflict;
 mod root;
 mod squash;
+mod start;
 mod start_dir;
 mod state;
 
+use crate::cmd::hook_points;
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, resolve_rev};
@@ -31,8 +33,11 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use commit::{At, amend, commit_step, remove_commit_files, settle_run};
+use commit::{
+    At, amend, commit_step, follow_rewritten, remove_commit_files, rewritten, settle_run,
+};
 use squash::{Run, end_run, melds};
+use start::{go_back, tell_skipped};
 use state::{
     begin_step, forget_stop, line_commit, read_lines, read_oid, record_stopped, write_state,
     write_todo,
@@ -378,16 +383,15 @@ fn start(p: &Parsed) -> CliResult<()> {
         stashed = crate::cmd::stash::autostash_push()?;
         repo = open_repo()?;
     }
+    let mut switched_from = None;
     if let Some(b) = &branch_arg {
         drop(repo);
         let r = open_repo()?;
-        let head_name = match r.head_target()? {
-            RefTarget::Symbolic(s) => s,
-            RefTarget::Direct(_) => String::new(),
-        };
-        if head_name != format!("refs/heads/{b}") {
+        let from = hook_points::where_head_is(&r)?;
+        if from != format!("refs/heads/{b}") {
+            switched_from = Some(from);
             drop(r);
-            crate::cmd::cmd_checkout(&["-q".into(), b.clone()])?;
+            crate::cmd::branch::checkout_inner(&["-q".into(), b.clone()])?;
         }
     } else {
         drop(repo);
@@ -522,6 +526,19 @@ fn start(p: &Parsed) -> CliResult<()> {
         }
         return Ok(());
     }
+    if !hook_points::pre_rebase_agrees(
+        &repo,
+        p.on("no-verify"),
+        upstream_arg.as_deref(),
+        root,
+        branch_arg.as_deref(),
+    ) {
+        go_back(repo, switched_from, stashed)?;
+        return Err(CliError::Exit(
+            1,
+            "error: The pre-rebase hook refused to rebase.".into(),
+        ));
+    }
     if up_to_date && o.force && !o.quiet {
         println!("Current branch {branch_label} is up to date, rebase forced.");
     }
@@ -537,17 +554,7 @@ fn start(p: &Parsed) -> CliResult<()> {
             print_stat(&repo, &m, &onto, false)?;
         }
     }
-    for c in &skipped {
-        eprintln!(
-            "warning: skipped previously applied commit {}",
-            abbrev_hex(&repo, c, 7)
-        );
-    }
-    if !skipped.is_empty() {
-        eprintln!(
-            "hint: use --reapply-cherry-picks to include skipped commits\nhint: Disable this message with \"git config advice.skippedCherryPicks false\""
-        );
-    }
+    tell_skipped(&repo, &skipped);
     // Build the todo list (applying --autosquash / rebase.autoSquash when interactive).
     let mut todo = Vec::new();
     let others: Vec<(String, Oid)> = if o.update_refs {
@@ -647,6 +654,7 @@ fn start(p: &Parsed) -> CliResult<()> {
     }
     crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), &onto)?;
     repo.refs_mut().update("HEAD", &onto, None)?;
+    crate::cmd::hooks::run_post_checkout_best_effort(&repo, &head, &onto);
     let _ = crate::reflog::append_reflog(
         &repo,
         "HEAD",
@@ -1247,11 +1255,8 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         }
         return Ok(());
     }
-    if o.apply && !o.quiet {
-        println!(
-            "Applying: {}",
-            crate::cmd::log_format::subject_line(&c.message)
-        );
+    if o.apply {
+        commit::begin_patch(&repo, dir, oid, &c, o).map_err(Stop::Fail)?;
     }
     let empty_tree = put(&mut repo, ObjectKind::Tree, Vec::new()).map_err(refuse)?;
     let parent_tree = match parent {
@@ -1453,7 +1458,9 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
         }
     }
     let autostash = dir.join("autostash").exists();
+    let rewritten = rewritten(dir);
     fs::remove_dir_all(dir)?;
+    crate::cmd::hooks::run_post_rewrite_best_effort(&repo, "rebase", &rewritten);
     let _ = fs::write(
         repo.git_dir().join("ORIG_HEAD"),
         format!("{}\n", orig.to_hex()),
@@ -1494,6 +1501,9 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
     }
     let head = repo.head_oid().ok();
     let amended = read_oid(&dir.join("amend"));
+    if let (Some(from), Some(to)) = (&amended, &head) {
+        follow_rewritten(dir, from, to);
+    }
     let stopped = read_oid(&dir.join("stopped-sha"));
     if staged || (o.apply && stopped.is_some()) {
         commit_staged(&mut repo, dir, &o, head, amended, stopped, staged)?;
@@ -1530,7 +1540,7 @@ fn commit_staged(
             ));
         }
         if stopped.is_none() {
-            return amend(repo, o, at, tree, "continue").map_err(failed);
+            return amend(repo, dir, o, at, tree, "continue").map_err(failed);
         }
         // The stop of a squash: its commit takes the place of HEAD.
     }

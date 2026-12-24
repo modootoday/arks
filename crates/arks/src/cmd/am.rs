@@ -10,7 +10,8 @@
 
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::patch::{parse_rfc2822_date, three_way_tip};
-use crate::cmd::replay::{PathDelta, apply_checked, put_blob};
+use crate::cmd::patch_hooks;
+use crate::cmd::replay::{PathDelta, put_blob};
 use crate::cmd::shared::{commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -304,6 +305,7 @@ fn read_num(dir: &Path, name: &str) -> CliResult<usize> {
 }
 
 fn bump(dir: &Path) -> CliResult<()> {
+    patch_hooks::forget(dir);
     let n = read_num(dir, "next")?;
     fs::write(dir.join("next"), format!("{}\n", n + 1))?;
     Ok(())
@@ -625,6 +627,8 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             }
         }
     }
+    let message = full_message(msg, o)?;
+    patch_hooks::before_patch(&repo, &state_dir(&repo), o.no_verify, &message)?;
     let mut deltas = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
     for fp in &files {
@@ -801,15 +805,19 @@ fn commit_message(
         committer.timestamp = author.timestamp;
         committer.timezone = author.timezone.clone();
     }
-    let message = full_message(msg, o)?;
     let repo = open_repo()?;
-    crate::cmd::core::run_claimed_hooks(
-        &repo,
-        o.no_verify,
-        &["applypatch-msg"],
-        Some(message.as_bytes()),
-    )?;
+    let message = match patch_hooks::message(&state_dir(&repo)) {
+        Some(message) => message,
+        None => full_message(msg, o)?,
+    };
     drop(repo);
+    let no_verify = o.no_verify;
+    let pre_applypatch = move || patch_hooks::before_commit(&open_repo()?, no_verify);
+    let post_applypatch = || {
+        if let Ok(repo) = open_repo() {
+            patch_hooks::after_commit(&repo);
+        }
+    };
     // git am reports `Applying: <subject>` instead of a commit summary.
     crate::util::set_quiet_from(&["-q".to_string()]);
     if !o.sign_args.is_empty() {
@@ -823,10 +831,20 @@ fn commit_message(
     }
     if deltas.is_empty() {
         // Every file was filtered out (--include / --exclude): an empty commit.
+        pre_applypatch()?;
         crate::cmd::replay::commit_tree(head_map, message, author, committer)?;
+        post_applypatch();
         return Ok(());
     }
-    apply_checked(head_map, deltas, message, author, committer)?;
+    crate::cmd::replay::apply_checked_before_commit(
+        head_map,
+        deltas,
+        message,
+        author,
+        committer,
+        Some(&pre_applypatch),
+    )?;
+    post_applypatch();
     Ok(())
 }
 

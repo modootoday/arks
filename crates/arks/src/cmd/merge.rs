@@ -4,6 +4,7 @@
 //! Fs-1: FF + `--no-ff` when FF-capable.
 //! Fs-2: diverged three-way merge (clean or conflicted index).
 
+use crate::cmd::hook_points;
 use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, forget, keep_as_entry};
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -446,6 +447,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         if o.stat && !o.quiet {
             print_merge_diffstat(&repo, &head, &theirs)?;
         }
+        hook_points::post_merge(&repo, o.squash);
         return Ok(());
     }
     if o.ff == Ff::Only {
@@ -639,6 +641,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         }
         return Ok(());
     }
+    hook_points::before_merge_commit(&repo, o.no_verify, &mut msg, &theirs, o.ff == Ff::Never)?;
     if o.signoff {
         msg = crate::cmd::core::add_signoff(&msg);
     }
@@ -715,6 +718,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     if o.stat && !o.quiet {
         print_merge_diffstat(&repo, &head, &coid)?;
     }
+    hook_points::post_merge(&repo, false);
     Ok(())
 }
 
