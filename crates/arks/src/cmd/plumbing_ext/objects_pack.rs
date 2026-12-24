@@ -17,7 +17,7 @@ pub(crate) fn reachable_all(
     repo: &Repository,
     extra: &[Oid],
 ) -> CliResult<std::collections::HashSet<Oid>> {
-    let (seen, _) = reachable_with_name_hashes(repo, extra)?;
+    let (seen, _) = reachable_with_name_hashes(repo, extra, &Packs::open(repo)?)?;
     Ok(seen)
 }
 
@@ -31,11 +31,14 @@ pub(crate) type ReachableWalk = (std::collections::HashSet<Oid>, Vec<(Oid, u32)>
 /// and cannot be read is an error. A missing one is accepted where Git accepts
 /// it: named by a log only, behind a shallow boundary, or promised to a
 /// partial clone.
+///
+/// `packs` is listed before the call: an object that comes into the repository
+/// after the names are read here is then in none of these packs.
 pub(crate) fn reachable_with_name_hashes(
     repo: &Repository,
     extra: &[Oid],
+    packs: &Packs,
 ) -> CliResult<ReachableWalk> {
-    let packs = Packs::open(repo)?;
     let Roots { tips, staged } = collect(repo, extra)?;
     let (tips, sources): (Vec<Oid>, Vec<Source>) = tips.into_iter().unzip();
     let mut promised = Promised::new(repo);

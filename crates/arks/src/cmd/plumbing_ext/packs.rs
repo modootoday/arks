@@ -8,6 +8,7 @@
 
 use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
+use arks_pack::PackIndexView;
 use arks_repo::Repository;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -17,11 +18,21 @@ use std::path::{Path, PathBuf};
 const V2: [u8; 8] = [0xff, b't', b'O', b'c', 0, 0, 0, 2];
 const FANOUT_LEN: usize = 256 * 4;
 
-/// The packs of a repository as Git sees them.
+/// How often the packs are listed again because one went away meanwhile.
+const AGAIN: usize = 5;
+
+/// A pack that can be used.
+pub(crate) struct Pack {
+    /// Its path without extension.
+    pub(crate) base: PathBuf,
+    /// Its `.idx` as it was read.
+    pub(crate) idx: Vec<u8>,
+}
+
+/// The packs of a repository as Git sees them, at one moment.
 #[derive(Default)]
 pub(crate) struct Packs {
-    /// Packs that can be used, as paths without extension.
-    pub(crate) usable: Vec<PathBuf>,
+    pub(crate) usable: Vec<Pack>,
     /// Objects that are named by a pack and cannot be had from any place.
     lost: HashSet<Oid>,
     /// With an `.idx` that cannot be read, its objects are not known by name:
@@ -30,18 +41,42 @@ pub(crate) struct Packs {
 }
 
 impl Packs {
+    /// When a pack goes away while it is read, another program has put its
+    /// objects into a new one. The list is then made again from the start.
+    pub(crate) fn open(repo: &Repository) -> CliResult<Self> {
+        let mut left = AGAIN;
+        loop {
+            match Self::list(repo)? {
+                Ok(packs) => return Ok(packs),
+                Err(gone) if left == 0 => return Err(gone),
+                Err(_) => left -= 1,
+            }
+        }
+    }
+
+    /// The inner error: this pack went away meanwhile.
+    ///
     /// An `.idx` without its `.pack` names objects that are not there; it is
     /// left out.
-    pub(crate) fn open(repo: &Repository) -> CliResult<Self> {
+    fn list(repo: &Repository) -> CliResult<Result<Self, CliError>> {
         let mut packs = Self::default();
         let mut unusable = Vec::new();
         let mut unknown = false;
-        for idx in idx_files(repo)? {
+        let files = idx_files(repo)?;
+        super::moment::reached("packs listed");
+        for idx in files {
             let pack = idx.with_extension("pack");
+            let bytes = match fs::read(&idx) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Err(refusal(&idx, e))),
+                Err(e) => return Err(refusal(&idx, e)),
+            };
             if !pack.exists() {
-                continue;
+                if idx.exists() {
+                    continue;
+                }
+                return Ok(Err(refusal(&pack, io::Error::from(ErrorKind::NotFound))));
             }
-            let bytes = fs::read(&idx).map_err(|e| refusal(&idx, e))?;
             let hash_len = repo.object_format().digest_len();
             let Some(table) = Table::new(&bytes, hash_len) else {
                 eprintln!("error: index file {} is corrupt", idx.display());
@@ -50,6 +85,9 @@ impl Packs {
             };
             let names = || (0..table.count).filter_map(|n| table.name(repo, n));
             if let Err(e) = fits(&pack, &table) {
+                if e.kind() == ErrorKind::NotFound {
+                    return Ok(Err(refusal(&pack, e)));
+                }
                 eprintln!("error: packfile {}: {e}", pack.display());
                 unusable.extend(names());
                 continue;
@@ -60,10 +98,11 @@ impl Packs {
                 // wrong, so look which objects still come out.
                 packs.lost.extend(names().filter(|o| !is_sound(repo, o)));
             }
-            packs.usable.push(idx.with_extension(""));
+            let base = idx.with_extension("");
+            packs.usable.push(Pack { base, idx: bytes });
         }
         if !unusable.is_empty() {
-            let elsewhere = packs.names(repo)?;
+            let elsewhere = packs.names(repo);
             packs.lost.extend(
                 unusable
                     .into_iter()
@@ -72,9 +111,9 @@ impl Packs {
         }
         // The objects of alternates are not listed here.
         if unknown && !repo.store().objects_dir().join("info/alternates").exists() {
-            packs.only = Some(packs.names(repo)?);
+            packs.only = Some(packs.names(repo));
         }
-        Ok(packs)
+        Ok(Ok(packs))
     }
 
     /// Whether an object is missing for Git, even if the store finds it.
@@ -84,16 +123,15 @@ impl Packs {
     }
 
     /// Every object the usable packs name.
-    pub(crate) fn names(&self, repo: &Repository) -> CliResult<HashSet<Oid>> {
+    pub(crate) fn names(&self, repo: &Repository) -> HashSet<Oid> {
+        let hash_len = repo.object_format().digest_len();
         let mut out = HashSet::new();
-        for base in &self.usable {
-            let idx = base.with_extension("idx");
-            let bytes = fs::read(&idx).map_err(|e| refusal(&idx, e))?;
-            if let Some(table) = Table::new(&bytes, repo.object_format().digest_len()) {
+        for pack in &self.usable {
+            if let Some(table) = Table::new(&pack.idx, hash_len) {
                 out.extend((0..table.count).filter_map(|n| table.name(repo, n)));
             }
         }
-        Ok(out)
+        out
     }
 }
 
@@ -160,14 +198,33 @@ fn fits(pack: &Path, table: &Table<'_>) -> io::Result<()> {
 /// Whether the bytes of every object in the pack `base` have the checksum its
 /// `.idx` gives. Asked before a pack is deleted: `repack` copies objects
 /// without unpacking them, and would replace the only trace of a damaged one.
-pub(crate) fn is_intact(repo: &Repository, base: &Path) -> CliResult<bool> {
-    let idx = base.with_extension("idx");
-    let bytes = fs::read(&idx).map_err(|e| refusal(&idx, e))?;
+///
+/// `None`: the pack is no longer there.
+pub(crate) fn is_intact(
+    repo: &Repository,
+    base: &Path,
+    view: &PackIndexView,
+) -> CliResult<Option<bool>> {
+    let Some(table) = Table::new(view.as_bytes(), repo.object_format().digest_len()) else {
+        return Ok(Some(false));
+    };
     let pack = base.with_extension("pack");
-    match Table::new(&bytes, repo.object_format().digest_len()) {
-        Some(table) => contents(&pack, &table).map_err(|e| refusal(&pack, e)),
-        None => Ok(false),
+    match contents(&pack, &table) {
+        Ok(intact) => Ok(Some(intact)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(refusal(&pack, e)),
     }
+}
+
+/// Whether the files of the pack `base` are in place, belong together and hold
+/// `count` objects.
+pub(crate) fn is_complete(repo: &Repository, base: &Path, count: usize) -> io::Result<bool> {
+    let bytes = fs::read(base.with_extension("idx"))?;
+    let Some(table) = Table::new(&bytes, repo.object_format().digest_len()) else {
+        return Ok(false);
+    };
+    fits(&base.with_extension("pack"), &table)?;
+    Ok(table.count == count)
 }
 
 fn contents(pack: &Path, table: &Table<'_>) -> io::Result<bool> {

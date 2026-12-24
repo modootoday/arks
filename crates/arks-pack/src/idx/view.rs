@@ -96,6 +96,11 @@ impl PackIndexView {
         self.format
     }
 
+    /// The `.idx` file this was made from.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub fn len(&self) -> usize {
         self.count
     }

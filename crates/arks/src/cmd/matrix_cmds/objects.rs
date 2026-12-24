@@ -76,9 +76,13 @@ pub fn cmd_prune(args: &[String]) -> CliResult<()> {
                 .map_err(|_| CliError::fatal(format!("unrecognized argument: {h}")))?,
         );
     }
+    // First the loose objects, then what is reachable: an object that another program writes
+    // meanwhile is not in the list.
+    let loose = crate::cmd::plumbing_ext::loose_objects(&repo);
+    crate::cmd::plumbing_ext::moment::reached("loose objects listed");
     let reachable = crate::cmd::plumbing_ext::reachable_all(&repo, &tips)?;
     let mut out = String::new();
-    for (oid, path) in crate::cmd::plumbing_ext::loose_objects(&repo) {
+    for (oid, path) in loose {
         if reachable.contains(&oid) {
             continue;
         }
@@ -167,7 +171,7 @@ pub fn cmd_prune_packed(args: &[String]) -> CliResult<()> {
 }
 
 fn packed_oids(repo: &Repository) -> CliResult<HashSet<Oid>> {
-    crate::cmd::plumbing_ext::Packs::open(repo)?.names(repo)
+    Ok(crate::cmd::plumbing_ext::Packs::open(repo)?.names(repo))
 }
 
 /// `arks mktag [--[no-]strict]` — validate a tag object on stdin and write it.
