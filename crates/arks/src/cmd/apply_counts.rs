@@ -133,6 +133,8 @@ struct FileHeader {
     lines: usize,
     /// It says something without a hunk as well: a mode, another name, a new or a deleted file.
     is_change: bool,
+    /// It names only one side of a rename or a copy, and no line `+++` names the other.
+    lacks_name: bool,
 }
 
 impl FileHeader {
@@ -145,20 +147,32 @@ impl FileHeader {
             return Some(Self {
                 lines: 2,
                 is_change: false,
+                lacks_name: false,
             });
         }
         if !is(0, "diff --git ") {
             return None;
         }
+        // Git does not read a last line that has no line end.
+        let is_whole = |at: usize| lines.get(at).is_some_and(|line| line.ends_with(b"\n"));
         let (mut end, mut is_change) = (1, false);
-        while let Some((_, changes)) = EXTENDED.iter().find(|(start, _)| is(end, start)) {
+        let next = |end: usize| {
+            let mut known = EXTENDED.iter();
+            known.find(|(start, _)| is_whole(end) && is(end, start))
+        };
+        while let Some((_, changes)) = next(end) {
             is_change |= changes;
             end += 1;
         }
-        let is_binary = is(end, "Binary files ") || is(end, "GIT binary patch");
+        let has = |start: &str| (1..end).any(|at| is(at, start));
+        let one_of = |from: &str, to: &str| has(from) != has(to);
+        let lacks_name = !has("+++ ")
+            && (one_of("rename from ", "rename to ") || one_of("copy from ", "copy to "));
+        let is_binary = is(end, "Binary files ") || is_whole(end) && is(end, "GIT binary patch");
         (end > 1).then_some(Self {
             lines: end + usize::from(is_binary),
             is_change: is_change || is_binary,
+            lacks_name,
         })
     }
 }
@@ -212,6 +226,12 @@ pub(super) fn checked(patch: &[u8], reading: Reading<'_>) -> Result<Vec<u8>, Str
             continue;
         };
         let end = at + file.lines;
+        if file.lacks_name {
+            let place = place(end);
+            return Err(format!(
+                "error: git diff header lacks filename information at {place}"
+            ));
+        }
         let has_hunk = lines.get(end).is_some_and(|line| line.starts_with(b"@@ -"));
         if !file.is_change && !has_hunk && reading.is_applied {
             return Err(format!("error: patch with only garbage at {}", place(end)));

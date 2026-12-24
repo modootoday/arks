@@ -245,8 +245,9 @@ fn glob_match(pat: &str, s: &str) -> bool {
     rec(&p, &t)
 }
 
-/// The patches in the files and on standard input, with counts that fit their hunks.
-fn read_patches(o: &Opts) -> CliResult<Vec<u8>> {
+/// The patches in the files and on standard input, in the order of the arguments. Each is read
+/// for itself: a patch may end without a line end, or with a header that has no hunk.
+fn read_patches(o: &Opts) -> CliResult<Vec<FilePatch>> {
     let is_shown = o.stat || o.numstat || o.summary;
     let checked = |patch: &[u8], name: &str| {
         let reading = Reading {
@@ -256,39 +257,49 @@ fn read_patches(o: &Opts) -> CliResult<Vec<u8>> {
         };
         checked(patch, reading).map_err(|e| CliError::Exit(128, e))
     };
-    let mut text = Vec::new();
-    if o.files.is_empty() || o.files.iter().any(|f| f == "-") {
-        let mut patch = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin(), &mut patch)?;
-        text = checked(&patch, "<stdin>")?;
+    let input = ["-".to_owned()];
+    let files = if o.files.is_empty() {
+        &input[..]
+    } else {
+        &o.files
+    };
+    let mut patches = Vec::new();
+    for f in files {
+        let (patch, name) = if f == "-" {
+            let mut patch = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut patch)?;
+            (patch, "<stdin>")
+        } else {
+            let patch =
+                fs::read(f).map_err(|e| CliError::fatal(format!("can't open patch '{f}': {e}")))?;
+            (patch, f.as_str())
+        };
+        let text = rewrite_paths(&checked(&patch, name)?, o)?;
+        // Text without a patch is no error of its own.
+        let is_empty = text.iter().all(u8::is_ascii_whitespace);
+        let read = match parse_unified_diff(&text) {
+            _ if is_empty => Vec::new(),
+            Ok(read) => read,
+            Err(e) => return Err(CliError::fatal(e.to_string())),
+        };
+        if read.is_empty() && !o.allow_empty {
+            let error = "error: No valid patches in input (allow with \"--allow-empty\")";
+            return Err(CliError::Exit(128, error.into()));
+        }
+        if o.reverse {
+            // A file may be changed twice.
+            patches.extend(read.iter().rev().map(FilePatch::reversed));
+        } else {
+            patches.extend(read);
+        }
     }
-    for f in o.files.iter().filter(|f| *f != "-") {
-        let patch =
-            fs::read(f).map_err(|e| CliError::fatal(format!("can't open patch '{f}': {e}")))?;
-        text.extend(checked(&patch, f)?);
-    }
-    Ok(text)
+    Ok(patches)
 }
 
 pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let o = parse_opts(args)?;
-    let text = rewrite_paths(&read_patches(&o)?, &o)?;
-    // Text without a patch is no error of its own.
-    let is_empty = text.iter().all(u8::is_ascii_whitespace);
-    let mut patches = match parse_unified_diff(&text) {
-        _ if is_empty => Vec::new(),
-        Ok(patches) => patches,
-        Err(e) => return Err(CliError::fatal(e.to_string())),
-    };
-    if patches.is_empty() && !o.allow_empty {
-        let error = "error: No valid patches in input (allow with \"--allow-empty\")";
-        return Err(CliError::Exit(128, error.into()));
-    }
+    let mut patches = read_patches(&o)?;
     patches.retain(|p| path_selected(p.display_path(), &o.rules));
-    if o.reverse {
-        // A file may be changed twice.
-        patches = patches.iter().rev().map(FilePatch::reversed).collect();
-    }
     if o.no_add {
         // `--no-add`: apply only the deletions.
         for p in &mut patches {
