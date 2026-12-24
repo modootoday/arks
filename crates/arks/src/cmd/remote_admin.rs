@@ -486,8 +486,6 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
             }
         }
     }
-    let head = repo.common_dir().join(format!("refs/remotes/{name}/HEAD"));
-    let _ = fs::remove_file(head);
     Ok(())
 }
 

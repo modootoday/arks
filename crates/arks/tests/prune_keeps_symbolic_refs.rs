@@ -5,6 +5,12 @@ use std::path::Path;
 use std::process::Command;
 
 fn run(program: &str, dir: &Path, args: &[&str]) -> String {
+    let (status, text) = run_any(program, dir, args);
+    assert_eq!(status, Some(0), "{program} {args:?}: {text}");
+    text
+}
+
+fn run_any(program: &str, dir: &Path, args: &[&str]) -> (Option<i32>, String) {
     let out = Command::new(program)
         .args(args)
         .current_dir(dir)
@@ -21,8 +27,7 @@ fn run(program: &str, dir: &Path, args: &[&str]) -> String {
         .unwrap();
     let text = [out.stdout, out.stderr].concat();
     let text = String::from_utf8_lossy(&text).into_owned();
-    assert!(out.status.success(), "{program} {args:?}: {text}");
-    text
+    (out.status.code(), text)
 }
 
 /// What a command leaves and tells. `run` has seen the status 0.
@@ -146,5 +151,66 @@ fn origin_head_is_pruned_only_when_it_is_no_symbolic_ref() {
             git.told = told;
         }
         assert_eq!(ours, git, "{args:?} {head}");
+    }
+}
+
+#[test]
+fn fsck_names_each_symbolic_ref_to_nothing_and_goes_on() {
+    let arks = env!("CARGO_BIN_EXE_arks");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path();
+    run("git", dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("a"), "a\n").unwrap();
+    run("git", dir, &["add", "a"]);
+    run("git", dir, &["commit", "-q", "-m", "c"]);
+    let blob = run("git", dir, &["rev-parse", "main:a"]);
+    let to_nothing = |name: &str| {
+        let line = format!("error: {name}: invalid sha1 pointer {}\n", "0".repeat(40));
+        run("git", dir, &["symbolic-ref", name, "refs/heads/gone"]);
+        line
+    };
+    let mut told = to_nothing("refs/remotes/origin/HEAD");
+    let as_git = |args: &[&str], status: i32, told: &str| {
+        let ours = run_any(arks, dir, args);
+        assert_eq!(ours, (Some(status), told.to_owned()), "{args:?}");
+        assert_eq!(ours, run_any("git", dir, args), "{args:?}");
+    };
+    as_git(&["fsck"], 2, &told);
+    told.insert_str(0, &to_nothing("refs/heads/alias"));
+    as_git(&["fsck"], 2, &told);
+    // With an object as the start the refs are not read.
+    as_git(&["fsck", "main"], 0, "");
+    let (first, rest) = blob.trim().split_at(2);
+    std::fs::remove_file(dir.join(".git/objects").join(first).join(rest)).unwrap();
+    // The output comes before the errors here.
+    as_git(&["fsck"], 2, &format!("missing blob {blob}{told}"));
+}
+
+#[test]
+fn remote_remove_leaves_a_symbolic_ref_to_nothing() {
+    let remove = |program: &str, target: &str| {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        run("git", dir, &["init", "-q", "-b", "main"]);
+        run("git", dir, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        run("git", dir, &["config", "core.logAllRefUpdates", "always"]);
+        run("git", dir, &["remote", "add", "origin", "../up"]);
+        let (main, head) = ("refs/remotes/origin/main", "refs/remotes/origin/HEAD");
+        run("git", dir, &["update-ref", main, "main"]);
+        // The first one writes the reflog.
+        for target in [main, target] {
+            run("git", dir, &["symbolic-ref", "-m", "x", head, target]);
+        }
+        run(program, dir, &["remote", "remove", "origin"]);
+        let there = |name: &str| dir.join(".git").join(name).exists();
+        let logs = [main, head].map(|name| there(&format!("logs/{name}")));
+        ([main, head].map(there), logs)
+    };
+    let arks = env!("CARGO_BIN_EXE_arks");
+    for (target, left) in [("main", false), ("gone", true)] {
+        let target = format!("refs/remotes/origin/{target}");
+        let ours = remove(arks, &target);
+        assert_eq!(ours, ([false, left], [false, left]), "{target}");
+        assert_eq!(ours, remove("git", &target), "{target}");
     }
 }

@@ -474,6 +474,11 @@ impl RefLock {
                 self.lock_path.display()
             )));
         }
+        crate::loose::remove_empty_directories(&self.ref_path);
+        if self.ref_path.is_dir() {
+            let message = format!("{} is a directory", self.ref_path.display());
+            return Err(RefsError::Io(message));
+        }
         let mut f = OpenOptions::new()
             .read(true)
             .write(true)
@@ -489,7 +494,6 @@ impl RefLock {
             f.sync_all().map_err(|e| RefsError::Io(e.to_string()))?;
         }
         drop(f);
-        crate::loose::remove_empty_directories(&self.ref_path);
         rename_with_retry(&self.lock_path, &self.ref_path).map_err(|e| {
             // The file no longer holds the token, so `drop` would leave it.
             let _ = remove_file_with_retry(&self.lock_path);
