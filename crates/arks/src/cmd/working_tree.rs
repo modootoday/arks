@@ -85,12 +85,32 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     })
 }
 
+fn mode_of_reset(p: &crate::cmd::opt_parse::Parsed) -> &'static str {
+    use crate::cmd::opt_parse::Item;
+    let modes = p.items.iter().rev().filter_map(|item| match item {
+        Item::Opt {
+            key, neg: false, ..
+        } => Some(*key),
+        _ => None,
+    });
+    let mut modes = modes.filter(|k| matches!(*k, "soft" | "mixed" | "hard" | "merge" | "keep"));
+    modes.next().unwrap_or("mixed")
+}
+
+/// `None` when the words of the command line are no `reset`.
+pub(crate) fn reset_mode(args: &[String]) -> Option<&'static str> {
+    use crate::cmd::opt_parse::{Mode, parse};
+    let defs = crate::cmd::porcelain_opts::RESET;
+    let p = parse("reset", args, defs, Mode::default()).ok()?;
+    Some(mode_of_reset(&p))
+}
+
 pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     // git-reset: `[--soft|--mixed|--hard|--merge|--keep] [<commit>]` and
     // `[<tree-ish>] [--] <pathspec>...`; every option of `git reset -h`.
     // Cloud drop-in §O: pathspec form, detached HEAD, tree modes, git output lines.
     // Cite: https://git-scm.com/docs/git-reset
-    use crate::cmd::opt_parse::{Item, Mode, parse, read_pathspec_file};
+    use crate::cmd::opt_parse::{Mode, parse, read_pathspec_file};
     let p = parse(
         "reset",
         args,
@@ -98,16 +118,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         Mode::default(),
     )?;
     let quiet = p.on("quiet");
-    let mut mode = "mixed";
-    for it in &p.items {
-        if let Item::Opt {
-            key, neg: false, ..
-        } = it
-            && matches!(*key, "soft" | "mixed" | "hard" | "merge" | "keep")
-        {
-            mode = key;
-        }
-    }
+    let mode = mode_of_reset(&p);
     let mut repo = open_repo()?;
     let unborn = on_unborn_branch(&repo)?;
     let dashdash = args.iter().any(|a| a == "--");
@@ -161,6 +172,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         if intent {
             kept.extend(intent_entries(&repo, &dropped, &target_files)?);
         }
+        marked::keep_marks(&dropped, &mut kept);
         sort_entries(&mut kept);
         index.entries = kept;
         index.extensions.clear();
@@ -224,21 +236,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     if intent {
         entries.extend(intent_entries(&repo, &prior_index, &target_files)?);
     }
-    // An entry the reset leaves as it was keeps its skip-worktree and
-    // assume-unchanged bits, as Git (#1013).
-    let prior_bits: HashMap<&str, &IndexEntry> = prior_index
-        .iter()
-        .filter(|e| e.stage() == 0 && (e.is_skip_worktree() || e.is_assume_unchanged()))
-        .map(|e| (e.path.as_str(), e))
-        .collect();
-    for e in &mut entries {
-        if let Some(old) = prior_bits.get(e.path.as_str())
-            && old.oid == e.oid
-            && old.mode == e.mode
-        {
-            *e = (*old).clone();
-        }
-    }
+    marked::keep_marks(&prior_index, &mut entries);
     sort_entries(&mut entries);
     let version = if entries.iter().any(|e| e.flags_extended.is_some()) {
         3

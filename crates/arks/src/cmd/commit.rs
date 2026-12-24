@@ -14,7 +14,8 @@ use crate::cmd::commit_author::GivenAuthor;
 use crate::cmd::commit_cleanup;
 use crate::cmd::commit_lock::CommitLock;
 use crate::cmd::commit_paths::{
-    check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
+    check_pathspecs_known, clear_assume_unchanged, partial_commit_blocker, stage_named_paths,
+    unmerged_files,
 };
 use crate::cmd::commit_staged::{
     HookIndex, Staged, after_pre_commit, keep_tree, move_head, staged, tree_of, tree_to_commit,
@@ -490,32 +491,6 @@ pub(super) fn tree_map(
     Ok(v.into_iter().map(|e| (e.path, e.oid)).collect())
 }
 
-/// Paths named to `commit` are taken from the work tree even when marked
-/// assume-unchanged, and lose the bit, as Git (#1013).
-fn clear_assume_unchanged(pathspecs: &[String]) -> CliResult<()> {
-    let repo = open_repo()?;
-    let mut index = read_index_raw(&repo)?;
-    if !index.entries.iter().any(|e| e.is_assume_unchanged()) {
-        return Ok(());
-    }
-    let work = work_tree(&repo)?;
-    let specs = pathspecs
-        .iter()
-        .map(|p| pathspec_rel(&work, p))
-        .collect::<CliResult<Vec<_>>>()?;
-    let mut changed = false;
-    for e in &mut index.entries {
-        if e.is_assume_unchanged() && crate::cmd::log_format::path_in_specs(&e.path, &specs) {
-            e.flags &= !arks_index::CE_VALID;
-            changed = true;
-        }
-    }
-    if changed {
-        crate::util::write_index(&repo, &index)?;
-    }
-    Ok(())
-}
-
 /// Stage what the commit takes and return the index entries to commit (plus the
 /// original `Index` when committing the full stage-0 index cleanly for `TREE` stamping).
 ///
@@ -555,7 +530,9 @@ fn prepare_index(o: &Opts, lock: &mut Option<CommitLock>) -> CliResult<Staged> {
         a.extend(o.pathspecs.iter().cloned());
         cmd_add(&a)?;
     } else if !o.pathspecs.is_empty() {
-        clear_assume_unchanged(&o.pathspecs)?;
+        if !o.include {
+            clear_assume_unchanged(&o.pathspecs)?;
+        }
         stage_named_paths(&o.pathspecs, o.include)?;
     }
     let repo = open_repo()?;

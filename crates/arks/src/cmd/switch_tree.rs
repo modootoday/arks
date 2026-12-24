@@ -663,8 +663,10 @@ fn worktree_clean_at(
     } else {
         fs::symlink_metadata(work.join(p))
     };
-    let Ok(meta) = meta else {
-        return Ok(false);
+    let meta = match meta {
+        Ok(meta) => meta,
+        // Outside a sparse checkout no file is there: no local change to protect.
+        Err(err) => return Ok(e.is_skip_worktree() && crate::cmd::marked::is_absent(Err(err))),
     };
     let is_link = meta.file_type().is_symlink();
     if is_link && e.mode != 0o120000 {

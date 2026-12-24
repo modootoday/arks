@@ -49,6 +49,8 @@ pub struct DiffWorktreeCtx {
     pub(crate) records: FileRecords,
     pub sub_ignore: SubmoduleIgnoreConfig,
     pub cli_ignore_submodules: Option<IgnoreSubmodules>,
+    /// A file that is there counts although its entry has the skip-worktree bit.
+    pub present: bool,
 }
 
 impl DiffWorktreeCtx {
@@ -82,6 +84,7 @@ impl DiffWorktreeCtx {
             records,
             sub_ignore,
             cli_ignore_submodules,
+            present: crate::cmd::marked::are_present_files_looked_at(repo),
         })
     }
 }
@@ -123,8 +126,7 @@ pub fn worktree_side_if_changed_at_with_ctx(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
-    // Assume-unchanged entries are taken as clean, as Git's `ie_match_stat` (#1013).
-    if e.is_skip_worktree() || e.is_sparse_dir() || e.is_assume_unchanged() {
+    if e.is_sparse_dir() || crate::cmd::marked::is_passed_over(e, ctx.present) {
         return Ok(None);
     }
     let meta = if cwd_is_work {
@@ -133,6 +135,10 @@ pub fn worktree_side_if_changed_at_with_ctx(
         fs::symlink_metadata(work.join(&e.path))
     };
     let Ok(meta) = meta else {
+        // Outside a sparse checkout no file is there: that is no deletion.
+        if e.is_skip_worktree() {
+            return Ok(None);
+        }
         return Ok(Some(None));
     };
     if e.mode == MODE_GITLINK {
@@ -454,6 +460,7 @@ mod tests {
             records: FileRecords::load(&repo).unwrap(),
             sub_ignore: SubmoduleIgnoreConfig::default(),
             cli_ignore_submodules: None,
+            present: false,
         };
 
         let res =

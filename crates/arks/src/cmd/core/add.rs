@@ -1,5 +1,6 @@
 //! Index staging (`git add`), sparse-checkout path refusal, and pathspec helpers.
 
+use super::add_outside::{Outside, named};
 use super::apply_clean_filter;
 use crate::cmd::entry_mode::mode_before;
 use crate::cmd::shared::{TrustedModes, effective_file_mode, file_times};
@@ -139,86 +140,29 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let mut index = read_index_raw(&repo)?;
 
+    if index.has_sparse_dirs() {
+        open_sparse_dirs(&repo, &mut index, &work, &positional, sparse)?;
+    }
+
     // Globs and pathspec magic are resolved to the literal paths they select
     // (#1014, #1017); everything below works on literal paths.
     let resolved =
         super::add_pathspec::resolve(&work, &index.entries, &positional, !force, ignore_missing)?;
+    let mut specs = Vec::with_capacity(positional.len());
     let positional: Vec<&String> = match &resolved {
-        Some(paths) if paths.is_empty() => return Ok(()),
-        Some(paths) => paths.iter().collect(),
-        None => positional,
+        Some(resolved) if resolved.paths.is_empty() => return Ok(()),
+        Some(resolved) => {
+            specs.extend(resolved.named(&positional));
+            resolved.paths.iter().collect()
+        }
+        None => {
+            for spec in &positional {
+                specs.push(named(spec, pathspec_rel(&work, spec)?));
+            }
+            positional
+        }
     };
-
-    if sparse && index.has_sparse_dirs() && (all || update || positional.is_empty()) {
-        let _ = crate::util::expand_index_if_sparse(&repo, &mut index)?;
-    } else if !positional.is_empty()
-        && (index.has_sparse_dirs() || index.entries.iter().any(IndexEntry::is_skip_worktree))
-    {
-        let mut sparse_refused: Vec<String> = Vec::new();
-        let mut dirs_to_expand: HashSet<String> = HashSet::new();
-        let mut expand_all_sparse = false;
-        for p in &positional {
-            let rel = pathspec_rel(&work, p)?;
-            if rel.is_empty() {
-                if sparse && index.has_sparse_dirs() {
-                    expand_all_sparse = true;
-                }
-                continue;
-            }
-            let rel_prefix = format!("{rel}/");
-            let mut hit_sparse_dir = false;
-            for e in &index.entries {
-                if e.is_sparse_dir() {
-                    let dir_no_slash = e.path.trim_end_matches('/');
-                    if rel == dir_no_slash || rel.starts_with(e.path.as_str()) {
-                        hit_sparse_dir = true;
-                        if sparse {
-                            dirs_to_expand.insert(e.path.clone());
-                        } else {
-                            sparse_refused.push((*p).clone());
-                        }
-                        break;
-                    }
-                    if sparse && e.path.starts_with(&rel_prefix) {
-                        dirs_to_expand.insert(e.path.clone());
-                    }
-                }
-            }
-            if !hit_sparse_dir && !sparse {
-                let prefix = format!("{rel}/");
-                let start = index
-                    .entries
-                    .partition_point(|e| e.path.as_str() < rel.as_str());
-                let mut any_matching = false;
-                let mut all_skipped = true;
-                for e in index.entries.iter().skip(start) {
-                    if e.path == rel || e.path.starts_with(&prefix) {
-                        if e.stage() == 0 {
-                            any_matching = true;
-                            if !e.is_skip_worktree() {
-                                all_skipped = false;
-                                break;
-                            }
-                        }
-                    } else if e.path.as_bytes() > prefix.as_bytes() {
-                        break;
-                    }
-                }
-                if any_matching && all_skipped {
-                    sparse_refused.push((*p).clone());
-                }
-            }
-        }
-        if !sparse_refused.is_empty() {
-            return Err(sparse_path_refusal(&sparse_refused));
-        }
-        if expand_all_sparse {
-            let _ = crate::util::expand_index_if_sparse(&repo, &mut index)?;
-        } else if !dirs_to_expand.is_empty() {
-            let _ =
-                expand_sparse_entries_matching(&repo, &mut index, |d| dirs_to_expand.contains(d))?;
-        }
-    }
+    let mut outside = Outside::of(&repo, sparse);
     let mut tracked_idxs: Vec<usize> = Vec::new();
     let mut new_paths: Vec<String> = Vec::new();
     let mut select_all_tracked = false;
@@ -383,7 +327,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         } else if !has_exact_stage0 {
             if !force && ignore.is_ignored(&rel, false) {
                 ignored_named.push(rel.clone());
-            } else if !update {
+            } else if !update && fs::symlink_metadata(&abs).is_ok() {
                 new_paths.push(rel.clone());
             }
         }
@@ -391,13 +335,9 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     ignore.check()?;
     crate::cmd::other_names::refuse(&work, &new_paths)?;
     if select_all_tracked {
-        tracked_idxs.clear();
-        tracked_idxs.reserve(index.entries.len());
-        for (idx, e) in index.entries.iter().enumerate() {
-            if e.stage() == 0 && !e.is_sparse_dir() && (!e.is_skip_worktree() || sparse) {
-                tracked_idxs.push(idx);
-            }
-        }
+        let all = index.entries.iter().enumerate();
+        let stage0 = all.filter(|(_, e)| e.stage() == 0 && !e.is_sparse_dir());
+        tracked_idxs = stage0.map(|(idx, _)| idx).collect();
     } else {
         tracked_idxs.sort_unstable();
         tracked_idxs.dedup();
@@ -406,27 +346,13 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     new_paths.dedup();
     if !new_paths.is_empty() && !index.entries.is_empty() {
         new_paths.retain(|p| stage0_exact(&index.entries, p).is_none());
-        if !sparse && index.has_sparse_dirs() {
-            new_paths.retain(|p| {
-                !index
-                    .entries
-                    .iter()
-                    .any(|e| e.is_sparse_dir() && p.starts_with(e.path.as_str()))
-            });
-        }
     }
 
     if !ignored_named.is_empty() {
-        let mut msg =
-            String::from("The following paths are ignored by one of your .gitignore files:\n");
-        for r in &ignored_named {
-            msg.push_str(r);
-            msg.push('\n');
-        }
-        msg.push_str("hint: Use -f if you really want to add them.");
-        return Err(CliError::Exit(1, msg));
+        return Err(ignored(&ignored_named));
     }
 
+    outside.leave_out(&index.entries, &specs, &mut tracked_idxs, &mut new_paths);
     let mut repositories = {
         let warn = p.flag("warn-embedded-repo") != Some(false);
         super::add_repository::entries(&repo, &work, &mut new_paths, warn, intent)?
@@ -457,16 +383,14 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     if !tracked_idxs.is_empty() {
         let entries = &index.entries;
         let workers = parallel_workers(tracked_idxs.len());
+        let present = p.on("sparse") || crate::cmd::marked::are_present_files_looked_at(&repo);
         let classify_slice = |slice: &[usize]| -> (Vec<String>, Vec<String>) {
             let mut local_dirty = Vec::new();
             let mut local_removals = Vec::new();
             for &idx in slice {
                 let existing = &entries[idx];
-                // Assume-unchanged entries are taken as clean, as Git's
-                // `ie_match_stat`; neither staged nor removed (#1013).
-                if existing.is_sparse_dir()
-                    || (existing.is_skip_worktree() && !sparse)
-                    || existing.is_assume_unchanged()
+                // Neither staged nor removed.
+                if existing.is_sparse_dir() || crate::cmd::marked::is_passed_over(existing, present)
                 {
                     continue;
                 }
@@ -476,6 +400,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                     fs::symlink_metadata(work.join(&existing.path))
                 };
                 let Ok(meta) = meta_res else {
+                    // Outside a sparse checkout no file is there: that is no deletion.
                     if !no_removal && !existing.is_skip_worktree() {
                         local_removals.push(existing.path.clone());
                     }
@@ -600,7 +525,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         return super::add_repository::refuse(without_commit.as_deref(), true);
     }
     if dry_run {
-        return super::add_repository::refuse(without_commit.as_deref(), false);
+        super::add_repository::refuse(without_commit.as_deref(), false)?;
+        return outside.refuse();
     }
     if intent {
         // The content and the mode of a tracked file are not staged with `-N`.
@@ -721,12 +647,49 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
         write_index(&repo, &index)?;
     }
-    super::add_repository::refuse(without_commit.as_deref(), false)
+    super::add_repository::refuse(without_commit.as_deref(), false)?;
+    outside.refuse()
 }
 
-fn sparse_path_refusal(paths: &[String]) -> CliError {
-    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-    CliError::Exit(1, crate::cmd::pathspec_args::sparse_path_message(&paths))
+/// Open the sparse directories that a pathspec looks into, and those with files in the work tree.
+fn open_sparse_dirs(
+    repo: &arks_repo::Repository,
+    index: &mut arks_index::Index,
+    work: &Path,
+    specs: &[&String],
+    sparse: bool,
+) -> CliResult<()> {
+    let mut names = Vec::with_capacity(specs.len());
+    for spec in specs {
+        if spec.starts_with(':') || spec.contains(['*', '?', '[']) {
+            crate::util::expand_index_if_sparse(repo, index)?;
+            return Ok(());
+        }
+        names.push(pathspec_rel(work, spec)?);
+    }
+    let opens = |dir: &str| {
+        let is_named = |name: &String| {
+            name.starts_with(dir)
+                || sparse && (name.is_empty() || format!("{name}/").starts_with(dir))
+                || sparse && dir.starts_with(&format!("{name}/"))
+        };
+        sparse && names.is_empty()
+            || names.iter().any(is_named)
+            || fs::symlink_metadata(work.join(dir)).is_ok()
+    };
+    expand_sparse_entries_matching(repo, index, opens)?;
+    Ok(())
+}
+
+fn ignored(names: &[String]) -> CliError {
+    let names = names.join("\n");
+    CliError::Exit(
+        1,
+        format!(
+            "The following paths are ignored by one of your .gitignore files:\n{names}\n\
+             hint: Use -f if you really want to add them."
+        ),
+    )
 }
 
 /// On-disk extended flag of an intent-to-add entry (gitformat-index).
