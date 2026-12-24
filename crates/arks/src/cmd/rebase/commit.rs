@@ -1,7 +1,7 @@
 //! The commits a rebase makes: message, hook, editor, signature, and the list
 //! for `post-rewrite`.
 
-use super::squash::{Run, end_run, melds};
+use super::squash::{Run, end_run, melds, squashed};
 use super::state::{read_lines, record_stopped};
 use super::{
     Kind, Opts, Stop, edit_stop, is_squashing, put, read_commit, run_editor, sequence_editor_plain,
@@ -25,6 +25,20 @@ fn add_signoff_line(msg: &str) -> CliResult<String> {
         return Ok(format!("{body}\n"));
     }
     Ok(crate::cmd::core::add_signoff(msg))
+}
+
+/// The message a step brings: signed with `--signoff`, unless it is added to
+/// the message of another commit.
+pub(super) fn step_message(dir: &Path, o: &Opts, kind: Kind, c: &Commit) -> CliResult<String> {
+    let adds = match kind {
+        Kind::Squash | Kind::Fixup => true,
+        Kind::FixupUseMsg | Kind::FixupReword => squashed(dir),
+        _ => false,
+    };
+    if o.signoff && !adds {
+        return add_signoff_line(&c.message);
+    }
+    Ok(c.message.clone())
 }
 
 /// Where a commit is made.
@@ -62,17 +76,11 @@ pub(super) fn commit_step(
     };
     let originally_empty = parent_tree == Some(c.tree);
     if !squashing && Some(tree) == head_tree && !originally_empty {
-        match o.empty.as_deref() {
+        let ask = o.interactive.then_some("ask");
+        match o.empty.as_deref().or(ask) {
             Some("keep") => {}
             Some("ask" | "stop") if !o.apply => {
-                let _ = fs::write(
-                    repo.git_dir().join("REBASE_HEAD"),
-                    format!("{}\n", oid.to_hex()),
-                );
-                return Err(Stop::Fail(CliError::Exit(
-                    1,
-                    "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git rebase --skip'".into(),
-                )));
+                return Err(became_empty(repo, dir, oid, c, kind, o));
             }
             _ => {
                 if !o.apply {
@@ -86,7 +94,7 @@ pub(super) fn commit_step(
             }
         }
     }
-    let mut message = c.message.clone();
+    let mut message = step_message(dir, o, kind, c).map_err(fail)?;
     if !message.ends_with('\n') {
         message.push('\n');
     }
@@ -95,7 +103,7 @@ pub(super) fn commit_step(
         let h = head_commit
             .as_ref()
             .ok_or_else(|| fail(CliError::fatal("cannot 'squash' without a previous commit")))?;
-        let step = || Run::with_step(dir, &h.message, kind, &c.message);
+        let step = || Run::with_step(dir, &h.message, kind, &message);
         run = Some(match at {
             At::Continue => Run::stopped(dir).unwrap_or_else(step),
             At::Step { .. } => step(),
@@ -110,7 +118,7 @@ pub(super) fn commit_step(
     let edited =
         !o.apply && (resumed || (run.as_ref().is_some_and(|r| r.edit) && !more && o.interactive));
     if at != At::Continue && !o.apply {
-        for_a_commit_by_hand(repo.git_dir(), oid, c, run.as_ref(), edited).map_err(fail)?;
+        for_a_commit_by_hand(repo.git_dir(), oid, &message, run.as_ref(), edited).map_err(fail)?;
     }
     if let Some(run) = &run {
         // Before the end of a run git commits the template.
@@ -120,12 +128,12 @@ pub(super) fn commit_step(
             run.plain()
         };
     }
-    if o.signoff {
-        message = add_signoff_line(&message).map_err(fail)?;
-    }
     before_commit(repo, dir, o, &mut message, !edited).map_err(fail)?;
     if edited {
         edit_message(repo, o, &mut message).map_err(fail)?;
+    } else if o.signoff && !o.apply && (run.is_none() || !more) {
+        // As git: a signed message is cleaned, also of what the hook has added.
+        message = cleanup(&message, Cleanup::Whitespace, false);
     }
     // A squash or fixup keeps the authorship of the commit it melds into.
     let mut author = match (&head_commit, squashing) {
@@ -187,6 +195,34 @@ pub(super) fn commit_step(
     Ok(())
 }
 
+/// A step whose changes are all there already, when the user decides about it.
+fn became_empty(
+    repo: &Repository,
+    dir: &Path,
+    oid: &Oid,
+    c: &Commit,
+    kind: Kind,
+    o: &Opts,
+) -> Stop {
+    let git_dir = repo.git_dir();
+    record_stopped(git_dir, dir, oid, c, kind);
+    let message = step_message(dir, o, kind, c).unwrap_or_else(|_| c.message.clone());
+    let _ = fs::write(git_dir.join("MERGE_MSG"), message);
+    eprintln!(
+        "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git rebase --skip'"
+    );
+    if let Err(e) = crate::cmd::core::cmd_status(&[]) {
+        return Stop::Fail(e);
+    }
+    // After the report, which would call this a cherry-pick.
+    let _ = fs::write(
+        git_dir.join("CHERRY_PICK_HEAD"),
+        format!("{}\n", oid.to_hex()),
+    );
+    let at = stopped_at(repo, oid, c);
+    Stop::Fail(CliError::Exit(1, format!("Could not apply {at}")))
+}
+
 /// The apply backend begins with a commit: `applypatch-msg` may refuse it.
 pub(super) fn begin_patch(
     repo: &Repository,
@@ -195,21 +231,22 @@ pub(super) fn begin_patch(
     c: &Commit,
     o: &Opts,
 ) -> CliResult<()> {
-    if !o.quiet {
-        println!(
-            "Applying: {}",
-            crate::cmd::log_format::subject_line(&c.message)
-        );
-    }
-    let mut message = c.message.clone();
+    let mut message = step_message(dir, o, Kind::Pick, c)?;
     if !message.ends_with('\n') {
         message.push('\n');
     }
-    if o.signoff {
-        message = add_signoff_line(&message)?;
-    }
     patch_hooks::before_patch(repo, dir, false, &message)
-        .inspect_err(|_| record_stopped(repo.git_dir(), dir, oid, c, Kind::Pick))
+        .inspect_err(|_| record_stopped(repo.git_dir(), dir, oid, c, Kind::Pick))?;
+    if !o.quiet {
+        println!("Applying: {}", patch_subject(dir, c));
+    }
+    Ok(())
+}
+
+/// The subject of the patch, which `applypatch-msg` can have changed.
+pub(super) fn patch_subject(dir: &Path, c: &Commit) -> String {
+    let left = patch_hooks::message(dir);
+    crate::cmd::log_format::subject_line(left.as_ref().unwrap_or(&c.message))
 }
 
 /// The hooks before a commit; `named` says that git names the failing hook.
@@ -285,12 +322,12 @@ fn create_commit(repo: &mut Repository, draft: Draft, verb: &str, o: &Opts) -> C
 fn for_a_commit_by_hand(
     git_dir: &Path,
     oid: &Oid,
-    c: &Commit,
+    message: &str,
     run: Option<&Run>,
     edited: bool,
 ) -> CliResult<()> {
     let id = format!("{}\n", oid.to_hex());
-    fs::write(git_dir.join("MERGE_MSG"), &c.message)?;
+    fs::write(git_dir.join("MERGE_MSG"), message)?;
     match run {
         None => fs::write(git_dir.join("CHERRY_PICK_HEAD"), &id)?,
         Some(run) if edited => {

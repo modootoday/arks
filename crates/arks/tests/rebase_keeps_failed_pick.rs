@@ -344,19 +344,16 @@ fn a_line_that_cannot_run_stays_on_the_list() {
         "sed -i.bak -e 2s/^pick/pikc/ -e '3s/pick [0-9a-f]*/pick 1234567/'",
     )];
     let out = r.run_env(&["rebase", "-i", "main"], &env);
+    // Nothing runs before the whole list can.
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(r.list("git-rebase-todo").len(), 3);
-    let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e 1s/^pikc/pick/")];
+    assert_eq!(r.list("git-rebase-todo").len(), 4);
+    let env = [("GIT_SEQUENCE_EDITOR", "sed -i.bak -e 2s/^pikc/pick/")];
     let out = r.run_env(&["rebase", "--edit-todo"], &env);
-    assert_eq!(out.status.code(), Some(0));
-    // The unknown commit comes next and stays as well.
+    assert_eq!(out.status.code(), Some(1));
     assert_eq!(r.run(&["rebase", "--continue"]).0, 1);
-    assert_eq!(
-        r.list("git-rebase-todo"),
-        strings(&["pick three", "pick four"])
-    );
+    assert_eq!(r.list("git-rebase-todo").len(), 4);
     let three = r.ok(&["rev-parse", "topic~1"]);
-    let fix = format!("sed -i.bak -e 1s/1234567/{}/", three.trim());
+    let fix = format!("sed -i.bak -e 3s/1234567/{}/", three.trim());
     let env = [("GIT_SEQUENCE_EDITOR", fix.as_str())];
     r.run_env(&["rebase", "--edit-todo"], &env);
     assert_eq!(r.run(&["rebase", "--continue"]).0, 0);

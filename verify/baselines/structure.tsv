@@ -250,7 +250,7 @@ file	crates/arks/src/cmd/merge_engine.rs	1050
 file	crates/arks/src/cmd/onboarding.rs	1100
 file	crates/arks/src/cmd/pick.rs	1050
 file	crates/arks/src/cmd/plumbing.rs	1050
-file	crates/arks/src/cmd/rebase.rs	1700
+file	crates/arks/src/cmd/rebase.rs	1650
 file	crates/arks/src/cmd/remote_local.rs	1100
 file	crates/arks/src/cmd/revwalk.rs	1400
 file	crates/arks/src/cmd/server/mod.rs	1150
@@ -475,7 +475,7 @@ function	crates/arks/src/cmd/pull.rs::cmd_pull	200
 function	crates/arks/src/cmd/push.rs::cmd_push	450
 function	crates/arks/src/cmd/range_diff/assign.rs::assign	200
 function	crates/arks/src/cmd/rebase.rs::pick	200
-function	crates/arks/src/cmd/rebase.rs::start	450
+function	crates/arks/src/cmd/rebase.rs::start	400
 function	crates/arks/src/cmd/remote_local.rs::fetch_local	500
 function	crates/arks/src/cmd/rev_list.rs::cmd_rev_list	400
 function	crates/arks/src/cmd/revwalk.rs::raw_walk	200

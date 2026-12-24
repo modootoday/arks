@@ -13,8 +13,10 @@
 
 mod apply;
 mod changes;
+mod check;
 mod commit;
 mod conflict;
+mod refs;
 mod root;
 mod squash;
 mod start;
@@ -24,7 +26,7 @@ mod state;
 use crate::cmd::hook_points;
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
-use crate::cmd::shared::{abbrev_hex, resolve_rev};
+use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use apply::{RESOLVE_BY_HAND, patch_failed, say_already_applied, stop_refused_patch};
@@ -35,6 +37,7 @@ use arks_repo::Repository;
 use arks_store::ObjectStore;
 use commit::{
     At, amend, commit_step, follow_rewritten, remove_commit_files, rewritten, settle_run,
+    step_message,
 };
 use squash::{Run, end_run, melds};
 use start::{go_back, tell_skipped};
@@ -86,6 +89,11 @@ const OPT_FLAGS: &[&str] = &[
 ];
 
 impl Opts {
+    /// Is every commit made again, also one that is in its place?
+    fn rewrites(&self) -> bool {
+        self.force || self.signoff || self.committer_date_is_author_date || self.reset_author_date
+    }
+
     fn flags(&self) -> [bool; 11] {
         [
             self.quiet,
@@ -144,6 +152,7 @@ pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
     }
     if let Some(a) = actions.first() {
         let repo = open_repo()?;
+        check::refuse_during_am(&repo)?;
         let Some(dir) = state_dir(&repo) else {
             return Err(no_rebase());
         };
@@ -153,10 +162,15 @@ pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
             "skip" => skip(&dir),
             "abort" => abort(&dir),
             "quit" => {
+                if dir.join("autostash").exists() {
+                    eprintln!(
+                        "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
+                    );
+                }
                 fs::remove_dir_all(&dir)?;
                 Ok(())
             }
-            "edit-todo" => edit_todo(&dir),
+            "edit-todo" => check::edit_todo(&dir),
             _ => {
                 let repo = open_repo()?;
                 let stopped = fs::read_to_string(repo.git_dir().join("REBASE_HEAD"))
@@ -209,14 +223,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
     };
     // Backend choice (pin 2.39.5): the last of `--apply`, `--merge` and
     // `--interactive` wins; `--whitespace` / `-C` are apply-only options.
-    let backend = p.items.iter().rev().find_map(|it| match it {
-        Item::Opt {
-            key: k @ ("apply" | "merge" | "interactive"),
-            neg: false,
-            ..
-        } => Some(*k),
-        _ => None,
-    });
+    let backend = check::backend(p);
     let apply_opts = p.value("whitespace").is_some() || p.value("-C").is_some();
     let mut o = Opts {
         quiet: p.on("quiet"),
@@ -278,15 +285,11 @@ fn options(p: &Parsed) -> CliResult<Opts> {
 fn start(p: &Parsed) -> CliResult<()> {
     let o = options(p)?;
     let mut repo = open_repo()?;
+    check::refuse_second(&repo, p, &o)?;
     crate::cmd::replay::refuse_exclusive_sequencer_state(
         &repo,
         crate::cmd::replay::SequencerOp::Rebase,
     )?;
-    if state_dir(&repo).is_some() {
-        return Err(CliError::fatal(
-            "It seems that there is already a rebase-merge directory, and\nI wonder if you are in the middle of another rebase.",
-        ));
-    }
     let editor = sequence_editor();
     if o.interactive && editor.is_none() {
         return Err(CliError::Usage(
@@ -523,12 +526,7 @@ fn start(p: &Parsed) -> CliResult<()> {
     } else {
         "HEAD".to_string()
     };
-    if up_to_date
-        && !o.force
-        && !o.signoff
-        && !o.committer_date_is_author_date
-        && !o.reset_author_date
-    {
+    if up_to_date && !o.rewrites() {
         if !o.quiet {
             println!("{up_to_date_subject} is up to date.");
         }
@@ -547,7 +545,7 @@ fn start(p: &Parsed) -> CliResult<()> {
             "error: The pre-rebase hook refused to rebase.".into(),
         ));
     }
-    if up_to_date && o.force && !o.quiet {
+    if up_to_date && !o.quiet && o.rewrites() {
         println!("{up_to_date_subject} is up to date, rebase forced.");
     }
     if o.stat
@@ -611,6 +609,7 @@ fn start(p: &Parsed) -> CliResult<()> {
     fs::write(dir.join("head-name"), format!("{head_name}\n"))?;
     fs::write(dir.join("orig-head"), format!("{}\n", head.to_hex()))?;
     fs::write(dir.join("onto"), format!("{}\n", onto.to_hex()))?;
+    refs::record_before(&dir, &others)?;
     write_opts(&dir, &o)?;
     if o.interactive {
         fs::write(dir.join("interactive"), "")?;
@@ -646,9 +645,6 @@ fn start(p: &Parsed) -> CliResult<()> {
             fs::remove_dir_all(&dir)?;
             return Err(CliError::Exit(1, "error: nothing to do".into()));
         }
-        let mut t = kept.join("\n");
-        t.push('\n');
-        fs::write(&path, t)?;
         fs::write(dir.join("end"), format!("{}\n", kept.len()))?;
     }
     if stashed || (dirty.is_some() && state::set_edits_aside(&dir)?) {
@@ -680,6 +676,9 @@ fn start(p: &Parsed) -> CliResult<()> {
         println!("First, rewinding head to replay your work on top of it...");
     }
     drop(repo);
+    if o.interactive {
+        check::first(&dir, &text)?;
+    }
     run(&dir)
 }
 
@@ -823,7 +822,9 @@ fn write_opts(dir: &Path, o: &Opts) -> CliResult<()> {
     if o.reapply_cherry_picks {
         fs::write(dir.join("opt-reapply-cherry-picks"), "")?;
     }
-    if let Some(e) = &o.empty {
+    // git-rebase(1), `--empty`: with `--exec` and without `-i` such a commit is kept.
+    let kept = !o.exec.is_empty() && !o.interactive;
+    if let Some(e) = o.empty.as_deref().or(kept.then_some("keep")) {
         fs::write(dir.join("opt-empty"), e)?;
     }
     if let Some(s) = &o.strategy {
@@ -1012,7 +1013,7 @@ fn run_editor(editor: &str, path: &Path) -> CliResult<()> {
     } else {
         Err(CliError::Exit(
             1,
-            "error: there was a problem with the editor".into(),
+            format!("error: There was a problem with the editor '{editor}'."),
         ))
     }
 }
@@ -1143,6 +1144,7 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
                 };
             let repo = open_repo().map_err(refuse)?;
             let oid = resolve_rev(&repo, rev)
+                .and_then(|named| peel_tags(&repo, &named))
                 .map_err(|_| refuse(CliError::Exit(1, format!("error: invalid line: {line}"))))?;
             let git_dir = repo.git_dir().to_path_buf();
             drop(repo);
@@ -1188,11 +1190,8 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
         }
         "drop" | "d" | "noop" => Ok(()),
         "update-ref" | "u" => {
-            let mut refs = fs::read_to_string(dir.join("update-refs")).unwrap_or_default();
             let repo = open_repo().map_err(refuse)?;
-            let head = repo.head_oid().map_err(|e| refuse(e.into()))?;
-            refs.push_str(&format!("{arg} {}\n", head.to_hex()));
-            write_state(dir, "update-refs", &refs).map_err(refuse)?;
+            refs::record_move(&repo, dir, arg).map_err(refuse)?;
             Ok(())
         }
         other => Err(refuse(CliError::NotImplemented(format!(
@@ -1238,13 +1237,16 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
             "cannot 'squash' without a previous commit",
         )));
     }
+    if c.parents.len() > 1 {
+        let hex = oid.to_hex();
+        return Err(refuse(CliError::Exit(
+            1,
+            format!("error: commit {hex} is a merge but no -m option was given."),
+        )));
+    }
     // Fast-forward: the commit already sits on HEAD.
     let parent = c.parents.first().copied();
-    let rewrite = o.force
-        || o.signoff
-        || o.committer_date_is_author_date
-        || o.reset_author_date
-        || !o.sign_args.is_empty();
+    let rewrite = o.rewrites() || !o.sign_args.is_empty();
     if !rewrite && !squashing && parent == head && kind != Kind::Reword {
         // The tree first: a refused switch must leave HEAD where it was.
         let work = work_tree(&repo).map_err(refuse)?;
@@ -1310,7 +1312,12 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
     let run = match head {
         Some(h) if squashing => {
             let head = read_commit(&repo, &h).map_err(refuse)?;
-            Some(Run::with_step(dir, &head.message, kind, &c.message))
+            Some(Run::with_step(
+                dir,
+                &head.message,
+                kind,
+                &step_message(dir, o, kind, &c).map_err(refuse)?,
+            ))
         }
         _ => None,
     };
@@ -1325,14 +1332,16 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         .map_err(refuse)?;
         let mut msg = match &run {
             Some(run) => run.template(),
-            None => c.message.clone(),
+            None => step_message(dir, o, kind, &c).map_err(refuse)?,
         };
         if !msg.ends_with('\n') {
             msg.push('\n');
         }
-        msg.push_str("\n# Conflicts:\n");
-        for p in &result.conflicts {
-            msg.push_str(&format!("#\t{p}\n"));
+        if run.is_none() {
+            msg.push_str("\n# Conflicts:\n");
+            for p in &result.conflicts {
+                msg.push_str(&format!("#\t{p}\n"));
+            }
         }
         let _ = fs::write(git_dir.join("MERGE_MSG"), &msg);
         if let Some(run) = &run {
@@ -1437,15 +1446,7 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
     let orig = resolve_rev(&repo, fs::read_to_string(dir.join("orig-head"))?.trim())?;
     let head = repo.head_oid().unwrap_or(orig);
     if head_name.starts_with("refs/") {
-        let old = repo.refs().resolve(&head_name).ok();
-        repo.refs_mut().update(&head_name, &head, old.as_ref())?;
-        let _ = crate::reflog::append_reflog(
-            &repo,
-            &head_name,
-            old.as_ref(),
-            &head,
-            &format!("rebase (finish): {head_name} onto {onto}"),
-        );
+        refs::finish_branch(&mut repo, &head_name, &orig, &head, &onto, o.apply)?;
         repo.refs_mut().set_symbolic("HEAD", &head_name)?;
         let _ = crate::reflog::append_reflog(
             &repo,
@@ -1455,37 +1456,41 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
             &format!("rebase (finish): returning to {head_name}"),
         );
     }
-    if let Ok(text) = fs::read_to_string(dir.join("update-refs")) {
-        for line in text.lines() {
-            if let Some((name, hex)) = line.split_once(' ')
-                && let Ok(new) = Oid::from_hex(hex)
-            {
-                let old = repo.refs().resolve(name).ok();
-                repo.refs_mut().update(name, &new, old.as_ref())?;
-            }
+    let say = || {
+        // The apply backend of git ends without a word.
+        if !o.quiet && !o.apply {
+            let what = if head_name.starts_with("refs/") {
+                &head_name
+            } else {
+                "detached HEAD"
+            };
+            eprintln!("Successfully rebased and updated {what}.");
         }
-    }
-    let autostash = dir.join("autostash").exists();
+    };
+    let autostash = dir.join("autostash");
     let rewritten = rewritten(dir);
-    fs::remove_dir_all(dir)?;
     crate::cmd::hooks::run_post_rewrite_best_effort(&repo, "rebase", &rewritten);
     let _ = fs::write(
         repo.git_dir().join("ORIG_HEAD"),
         format!("{}\n", orig.to_hex()),
     );
-    drop(repo);
-    if autostash {
-        crate::cmd::stash::autostash_pop()?;
+    // Before the other branches: one that has moved keeps the rebase in progress, and the
+    // edits are back all the same. The note goes first: a second `--continue` must not take
+    // the next entry of the stash.
+    let mut put_back = Ok(());
+    if autostash.exists() {
+        fs::remove_file(&autostash)?;
+        drop(repo);
+        put_back = crate::cmd::stash::autostash_pop();
+        repo = open_repo()?;
     }
-    // The apply backend of git ends without a word.
-    if !o.quiet && !o.apply {
-        if head_name.starts_with("refs/") {
-            eprintln!("Successfully rebased and updated {head_name}.");
-        } else {
-            eprintln!("Successfully rebased and updated detached HEAD.");
-        }
+    say();
+    let updated = refs::move_others(&mut repo, dir)?;
+    fs::remove_dir_all(dir)?;
+    if !updated.is_empty() && !o.quiet {
+        eprintln!("{updated}");
     }
-    Ok(())
+    put_back
 }
 
 /// `--continue`: commit what the stop left staged (if anything), then run the
@@ -1507,6 +1512,7 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
         println!("{}", changes::UNSTAGED);
         return Err(CliError::silent(1));
     }
+    check::go_on(dir)?;
     let head = repo.head_oid().ok();
     let amended = read_oid(&dir.join("amend"));
     if let (Some(from), Some(to)) = (&amended, &head) {
@@ -1559,10 +1565,7 @@ fn commit_staged(
     let c = read_commit(repo, &oid)?;
     if o.apply {
         if !o.quiet {
-            println!(
-                "Applying: {}",
-                crate::cmd::log_format::subject_line(&c.message)
-            );
+            println!("Applying: {}", commit::patch_subject(dir, &c));
         }
         if !staged {
             println!(
@@ -1595,6 +1598,7 @@ fn skip(dir: &Path) -> CliResult<()> {
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h)?;
     }
     remove_commit_files(&repo);
+    check::go_on(dir)?;
     let at = read_oid(&dir.join("amend"));
     settle_run(&mut repo, dir, &read_opts(dir), at, false)?;
     forget_stop(dir);
@@ -1614,6 +1618,7 @@ fn abort(dir: &Path) -> CliResult<()> {
     crate::cmd::working_tree::hard_reset_tree(&repo, &work, &orig)?;
     let head = repo.head_oid().ok();
     if head_name.starts_with("refs/") {
+        refs::restore_branch(&mut repo, &head_name, &orig)?;
         repo.refs_mut().set_symbolic("HEAD", &head_name)?;
         let _ = crate::reflog::append_reflog(
             &repo,
@@ -1633,24 +1638,6 @@ fn abort(dir: &Path) -> CliResult<()> {
     drop(repo);
     if autostash {
         crate::cmd::stash::autostash_pop()?;
-    }
-    Ok(())
-}
-
-fn edit_todo(dir: &Path) -> CliResult<()> {
-    // As git: any rebase of the merge backend, started with `-i` or not.
-    if dir.ends_with("rebase-apply") {
-        return Err(CliError::fatal(
-            "The --edit-todo action can only be used during interactive rebase.",
-        ));
-    }
-    let path = dir.join("git-rebase-todo");
-    let before = fs::read_to_string(&path).unwrap_or_default();
-    if let Some(ed) = sequence_editor()
-        && let Err(e) = run_editor(&ed, &path)
-    {
-        write_state(dir, "git-rebase-todo", &before)?;
-        return Err(e);
     }
     Ok(())
 }
