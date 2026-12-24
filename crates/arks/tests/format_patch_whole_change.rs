@@ -70,6 +70,7 @@ fn text(lines: std::ops::Range<u32>) -> Vec<u8> {
 /// A repository in which every commit after the first makes one kind of change.
 fn repo(dir: &Path) -> Vec<String> {
     git(dir, &["init", "-q", "-b", "main"], b"");
+    git(dir, &["config", "maintenance.auto", "false"], b"");
     git(dir, &["config", "core.autocrlf", "false"], b"");
     let (one, two) = ("1".repeat(40), "2".repeat(40));
     let (long, longer) = (text(1..40), text(1..42));
@@ -161,6 +162,7 @@ fn the_message_and_cherry_know_every_kind_of_change() {
     assert!(mail("rename").contains("\n a => b | 0\n"));
     assert!(mail("space").contains("\n+++ b/a b\t\n"));
     let moves = mail("submodule moves");
+    assert!(moves.contains("\n sub | 2 +-\n"), "{moves}");
     assert!(moves.contains(&format!("\n+Subproject commit {}\n", "2".repeat(40))));
 
     let (first, last) = (&commits[0], commits.last().unwrap());

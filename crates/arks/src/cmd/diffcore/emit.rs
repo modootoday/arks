@@ -180,7 +180,8 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
     let (a, b, _) = pair_lines(c, o, p)?;
     // `-a` does not count here.
     if c.is_binary(p.path(), &[&a, &b]) {
-        return Ok(Stat::Binary(a.len(), b.len()));
+        let (a, b) = if a == b { (0, 0) } else { (a.len(), b.len()) };
+        return Ok(Stat::Binary(a, b));
     }
     if o.irreversible_delete && p.new.is_none() {
         return Ok(Stat::Lines(0, xdiff::count_lines_bytes(&a)));
@@ -689,6 +690,10 @@ fn write_stat<W: Write>(
                     }
                 }
                 out.raw(b"\n")?;
+            }
+            // Equal contents, as after a rename or a change of the mode.
+            Stat::Binary(0, 0) => {
+                out.line("", &format!("{lead} {:>number_width$}", "Bin"))?;
             }
             Stat::Binary(a, b) => {
                 let bin = format!("{:>number_width$}", "Bin");

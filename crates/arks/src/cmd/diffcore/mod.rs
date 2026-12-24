@@ -297,7 +297,7 @@ impl<'r> Content<'r> {
             (Some(p), _) => self.worktree_bytes(p, &s.path, s.mode)?,
             (None, Some(o)) => {
                 if s.mode == MODE_GITLINK {
-                    Vec::new()
+                    format!("Subproject commit {}\n", o.to_hex()).into_bytes()
                 } else {
                     self.repo.get_object(o)?.payload
                 }

@@ -52,6 +52,7 @@ fn repository() -> Option<(tempfile::TempDir, PathBuf)> {
     let dir = outer.path().join("r");
     fs::create_dir(&dir).unwrap();
     git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["config", "maintenance.auto", "false"]);
     git(&dir, &["config", "core.autocrlf", "false"]);
     for (message, line, submodules) in SERIES {
         fs::write(dir.join("f"), line).unwrap();
@@ -140,5 +141,52 @@ fn git_am_makes_the_same_trees() {
         assert_eq!(git(&copy, &["status", "--porcelain"]), "", "{options:?}");
         fs::remove_dir_all(&copy).unwrap();
         git(&dir, &["worktree", "prune"]);
+    }
+}
+
+/// The options that count the changed lines.
+const COUNTS: [&str; 4] = ["--stat", "--numstat", "--shortstat", "--stat=60"];
+
+#[test]
+fn a_changed_submodule_counts_as_in_git() {
+    let Some((_outer, dir)) = repository() else {
+        return;
+    };
+    let commands: [&[&str]; 9] = [
+        &["diff", "HEAD~6", "HEAD"],
+        &["diff", "HEAD~5", "HEAD~4"],
+        &["diff", "-M", "HEAD~3", "HEAD~2"],
+        &["diff", "--cached", "HEAD~5"],
+        &["diff-tree", "HEAD~3", "HEAD~1"],
+        &["diff-tree", "-r", "HEAD~3", "HEAD~1"],
+        &["diff-index", "--cached", "HEAD~5"],
+        &["show", "HEAD~4"],
+        &["log", "HEAD"],
+    ];
+    for command in commands {
+        for count in COUNTS {
+            let args = [&command[..1], &[count], &command[1..]].concat();
+            let expected = run("git", &dir, &args);
+            assert_eq!(expected.0, Some(0), "{args:?}");
+            assert_eq!(run(ARKS, &dir, &args), expected, "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn a_message_counts_a_submodule_as_git() {
+    let Some((_outer, dir)) = repository() else {
+        return;
+    };
+    for options in [&[][..], &["--cover-letter"], &["-M", "--binary"]] {
+        let args = [&PLAIN, options, &["--stdout", "HEAD~6"]].concat();
+        let stat = |program: &str| -> Vec<String> {
+            let (code, text) = run(program, &dir, &args);
+            assert_eq!(code, Some(0), "{program} {args:?}");
+            // The date of a cover letter is the present time.
+            let lines = text.lines().filter(|line| !line.starts_with("Date: "));
+            lines.map(str::to_owned).collect()
+        };
+        assert_eq!(stat(ARKS), stat("git"), "{args:?}");
     }
 }
