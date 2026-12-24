@@ -8,7 +8,9 @@
 #[cfg(all(test, unix))]
 mod beside_another_program;
 
-use crate::cmd::plumbing_ext::{flush_setting, moment, old_packs, refuse_damaged_index};
+use crate::cmd::plumbing_ext::{
+    flush_setting, is_to_stay, moment, old_packs, refuse_damaged_index,
+};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
 use arks_lease::{DurableLeaseStore, LeaseError, maint_scope};
@@ -104,7 +106,16 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
             ));
         }
     }
-    refuse_damaged_index(&repo, UNUSABLE_INDEX)?;
+    // With `now`, git goes on, and what nothing uses goes with the old packs.
+    let prune_now = expire.as_deref() == Some("now");
+    if !prune_now {
+        // With `--no-cruft` and an expiry, git also stops for a pack that stays.
+        let reads_all = items.flag("cruft") == Some(false) && expire.is_some();
+        let stays = |base: &std::path::Path| !reads_all && is_to_stay(base, &[]);
+        refuse_damaged_index(&repo, UNUSABLE_INDEX, &stays)?;
+    }
+    let loose_before = crate::cmd::plumbing_ext::loose_objects(&repo);
+    let loose_before: HashSet<Oid> = loose_before.into_iter().map(|(oid, _)| oid).collect();
     // `gc` starts with `reflog expire --all` (git-gc(1)).
     crate::cmd::reflog_expire::expire_for_gc(&repo)?;
     drop(repo);
@@ -116,8 +127,7 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
     }
     run_repack(&RepackOpts {
         all: true,
-        // With `now`, what nothing uses goes with the old packs.
-        loosen_unreachable: expire.as_deref() != Some("now"),
+        loosen_unreachable: !prune_now,
         delete: true,
         quiet: true,
         keep_largest: items.on("keep-largest-pack")
@@ -127,28 +137,7 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
     if let Some(cut) = cutoff {
         let repo = open_repo()?;
         clear_leftovers(repo.store().objects_dir(), unix_time(cut));
-        // First the loose objects, then what is reachable: an object that another program
-        // writes meanwhile is not in the list.
-        let loose = crate::cmd::plumbing_ext::loose_objects(&repo);
-        moment::reached("loose objects listed");
-        let reachable = crate::cmd::plumbing_ext::reachable_all(&repo, &[])?;
-        for (oid, path) in loose {
-            if reachable.contains(&oid) {
-                continue;
-            }
-            let mtime = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            if mtime <= cut {
-                let _ = fs::remove_file(&path);
-                if let Some(dir) = path.parent() {
-                    let _ = fs::remove_dir(dir);
-                }
-            }
-        }
+        old_packs::remove_unused_loose(&repo, cut, &loose_before)?;
     }
     Ok(())
 }
@@ -206,7 +195,10 @@ pub fn cmd_repack(args: &[String]) -> CliResult<()> {
         || items.value("unpack-unreachable").is_some()
         || items.value("geometric").is_some();
     if on("-d") && looks_at_all {
-        refuse_damaged_index(&open_repo()?, UNUSABLE_INDEX)?;
+        // With `--unpack-unreachable`, git also stops for a pack that stays.
+        let reads_all = items.value("unpack-unreachable").is_some();
+        let stays = |base: &std::path::Path| !reads_all && is_to_stay(base, &keep_packs);
+        refuse_damaged_index(&open_repo()?, UNUSABLE_INDEX, &stays)?;
     }
     let parse_usize = |k: &str| items.value(k).and_then(|v| v.parse::<usize>().ok());
     let name_hash_version = match items.value("name-hash-version") {
@@ -219,7 +211,7 @@ pub fn cmd_repack(args: &[String]) -> CliResult<()> {
         keep_unreachable: on("keep-unreachable"),
         delete: on("-d"),
         quiet: on("quiet"),
-        pack_kept: on("pack-kept-objects"),
+        pack_kept: items.flag("pack-kept-objects"),
         keep_packs,
         keep_largest: false,
         no_reuse_delta: on("-f"),
@@ -471,7 +463,8 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
 fn repack_for_task(task: &str) -> CliResult<()> {
     let run = || {
         if task == "gc" {
-            refuse_damaged_index(&open_repo()?, UNUSABLE_INDEX)?;
+            let stays = |base: &std::path::Path| is_to_stay(base, &[]);
+            refuse_damaged_index(&open_repo()?, UNUSABLE_INDEX, &stays)?;
         }
         run_repack(&RepackOpts {
             all: true,
@@ -663,7 +656,7 @@ struct RepackOpts {
     keep_unreachable: bool,
     delete: bool,
     quiet: bool,
-    pack_kept: bool,
+    pack_kept: Option<bool>,
     keep_packs: Vec<String>,
     keep_largest: bool,
     no_reuse_delta: bool,
@@ -676,12 +669,14 @@ struct RepackOpts {
     threads: Option<usize>,
 }
 
-/// What the packs hold that stay: all, or with `all` the kept ones. A pack can have gone away
-/// since it was listed; then the loose copy of an object may be the only one.
-fn in_staying_packs(packs: &[(std::path::PathBuf, bool, PackIndexView)], all: bool) -> OidHashSet {
+/// What the packs hold that stay. A pack can have gone away since it was listed; then the
+/// loose copy of an object may be the only one.
+fn in_staying_packs<'a>(
+    packs: impl Iterator<Item = &'a (std::path::PathBuf, bool, PackIndexView)>,
+) -> OidHashSet {
     let mut held = OidHashSet::default();
-    for (base, kept, idx) in packs {
-        if (*kept || !all) && base.with_extension("pack").is_file() {
+    for (base, _, idx) in packs {
+        if base.with_extension("pack").is_file() {
             held.extend(idx.iter_oids());
         }
     }
@@ -736,24 +731,17 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         // another program adds later is in none of them.
         let mut packs: Vec<(std::path::PathBuf, bool, PackIndexView)> = Vec::new();
         let mut listed = crate::cmd::plumbing_ext::Packs::open(&repo)?;
+        let bitmap = o.write_bitmap && !o.write_midx;
+        let copied = old_packs::copied_and_kept(&repo, &listed, o.pack_kept, bitmap, &o.keep_packs);
         for pack in &mut listed.usable {
             let (base, bytes) = (&pack.base, std::mem::take(&mut pack.idx));
             // A pack with an old `.idx` is read, and left alone.
             let Ok(view) = PackIndexView::from_bytes(bytes, repo.object_format()) else {
                 continue;
             };
-            let name = base
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
             // Only its pack tells which objects a remote promised.
             let promised = base.with_extension("promisor").is_file();
-            let kept = promised
-                || !o.pack_kept
-                    && (base.with_extension("keep").is_file()
-                        || o.keep_packs.iter().any(|k| {
-                            k.trim_end_matches(".pack") == name || k == &format!("{name}.pack")
-                        }));
+            let kept = promised || is_to_stay(base, &o.keep_packs) && !copied.contains(base);
             packs.push((base.clone(), kept, view));
         }
         if o.keep_largest {
@@ -766,6 +754,8 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 packs[i].1 = true;
             }
         }
+        let is_old =
+            |p: &&(std::path::PathBuf, bool, PackIndexView)| !p.1 && !copied.contains(&p.0);
         let (reachable, reachable_order) =
             crate::cmd::plumbing_ext::reachable_with_name_hashes(&repo, &[], &listed, hash_ver)?;
         moment::reached("objects known");
@@ -809,7 +799,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             if o.keep_unreachable {
                 for x in packs
                     .iter()
-                    .filter(|p| !p.1)
+                    .filter(is_old)
                     .flat_map(|p| p.2.iter_oids())
                     .chain(loose.iter().map(|(x, _)| *x))
                     .filter(|x| !reachable.contains(x))
@@ -856,7 +846,6 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 view: &p.2,
             })
             .collect();
-        let collect_kinds = o.write_bitmap && !o.write_midx;
         let written = crate::cmd::pack_objects::build_repack_pack(
             &repo,
             &pack_dir,
@@ -868,7 +857,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             depth,
             threads,
             None,
-            collect_kinds,
+            bitmap,
         )?;
         let entries = written.as_ref().map_or(&[][..], |w| &w.entries[..]);
         old_packs::refuse_unread(&repo, &want, entries, &listed)?;
@@ -891,7 +880,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         // Unreachable objects of packs about to be deleted, turned loose (-A).
         let mut loosen: Vec<RawObject> = Vec::new();
         if o.all && o.delete && o.loosen_unreachable {
-            for p in packs.iter().filter(|p| !p.1) {
+            for p in packs.iter().filter(is_old) {
                 let unused = p.2.iter_oids().filter(|x| !reachable.contains(x));
                 loosen.extend(old_packs::read_all(&repo, unused)?);
             }
@@ -926,14 +915,16 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 }
                 repo.store().release_pack_readers();
                 old_packs::remove_midx_files(&pack_dir)?;
-                for (base, kept, _) in &packs {
-                    if *kept || *base == new_base {
-                        continue;
+                for (base, _, _) in packs.iter().filter(is_old) {
+                    if *base != new_base {
+                        remove_pack(base);
                     }
-                    remove_pack(base);
+                }
+                if !o.loosen_unreachable && !o.keep_unreachable {
+                    old_packs::remove_unusable(&listed, &new_base, &o.keep_packs);
                 }
             }
-            let in_others = in_staying_packs(&packs, o.all);
+            let in_others = in_staying_packs(packs.iter().filter(|p| !o.all || !is_old(p)));
             // prune-packed: remove loose copies of packed objects.
             if need_loose_scan {
                 let mut still_packed = OidHashSet::with_capacity_and_hasher(

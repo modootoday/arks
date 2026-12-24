@@ -34,6 +34,8 @@ pub(crate) struct Pack {
 #[derive(Default)]
 pub(crate) struct Packs {
     pub(crate) usable: Vec<Pack>,
+    /// Packs with an `.idx` that cannot be used, by their path without extension.
+    pub(crate) without_index: Vec<PathBuf>,
     /// Objects that are named by a pack and cannot be had from any place.
     lost: HashSet<Oid>,
     /// With an `.idx` that cannot be read, its objects are not known by name:
@@ -62,7 +64,6 @@ impl Packs {
     fn list(repo: &Repository) -> CliResult<Result<Self, CliError>> {
         let mut packs = Self::default();
         let mut unusable = Vec::new();
-        let mut unknown = false;
         let files = idx_files(repo)?;
         super::moment::reached("packs listed");
         for idx in files {
@@ -81,7 +82,7 @@ impl Packs {
             let hash_len = repo.object_format().digest_len();
             let Some(table) = Table::new(&bytes, hash_len) else {
                 eprintln!("error: index file {} is corrupt", idx.display());
-                unknown = true;
+                packs.without_index.push(idx.with_extension(""));
                 continue;
             };
             let names = || (0..table.count).filter_map(|n| table.name(repo, n));
@@ -111,7 +112,9 @@ impl Packs {
             );
         }
         // The objects of alternates are not listed here.
-        if unknown && !repo.store().objects_dir().join("info/alternates").exists() {
+        if !packs.without_index.is_empty()
+            && !repo.store().objects_dir().join("info/alternates").exists()
+        {
             packs.only = Some(packs.names(repo));
         }
         Ok(Ok(packs))
@@ -399,9 +402,17 @@ impl<'a> Table<'a> {
 
 /// Stop with `why` when a pack has an `.idx` that cannot be used: what it holds is not
 /// known then, and neither is what hangs below that. Asked before anything is removed.
-pub(crate) fn refuse_damaged_index(repo: &Repository, why: &str) -> CliResult<()> {
+/// For the packs that `skip` names it goes on, as git mostly does for those that stay.
+pub(crate) fn refuse_damaged_index(
+    repo: &Repository,
+    why: &str,
+    skip: &dyn Fn(&Path) -> bool,
+) -> CliResult<()> {
     let hash_len = repo.object_format().digest_len();
     for idx in idx_files(repo)? {
+        if skip(&idx.with_extension("")) {
+            continue;
+        }
         let bytes = match fs::read(&idx) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             read => read.map_err(|e| refusal(&idx, e))?,
@@ -412,6 +423,19 @@ pub(crate) fn refuse_damaged_index(repo: &Repository, why: &str) -> CliResult<()
         }
     }
     Ok(())
+}
+
+/// Whether the pack `base` is to stay as it is: it has a `.keep`, or `--keep-pack` names it.
+pub(crate) fn is_to_stay(base: &Path, keep_packs: &[String]) -> bool {
+    base.with_extension("keep").is_file() || is_named(base, keep_packs)
+}
+
+/// Whether `--keep-pack` names the pack `base`: only its file name with `.pack` counts.
+pub(crate) fn is_named(base: &Path, keep_packs: &[String]) -> bool {
+    let name = base.file_name().unwrap_or_default().to_string_lossy();
+    keep_packs
+        .iter()
+        .any(|k| k.strip_suffix(".pack") == Some(&*name))
 }
 
 /// What of a pack is flushed to the disk before the pack gets its name: `core.fsync`.
