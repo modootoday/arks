@@ -105,6 +105,35 @@ fn a_commit_at_a_stop_as_git() {
     assert!(wrong.is_empty(), "{wrong}");
 }
 
+/// A stopped rebase and a cherry-pick in the middle of it are named as git names them.
+#[test]
+fn the_words_of_a_refused_amend_as_git() {
+    if !stock_git() {
+        return;
+    }
+    for mark in [
+        "cp .git/REBASE_HEAD .git/CHERRY_PICK_HEAD",
+        "git rev-parse side > .git/CHERRY_PICK_HEAD",
+        "cp .git/REBASE_HEAD .git/CHERRY_PICK_HEAD; rm .git/REBASE_HEAD",
+        "git rev-parse side > .git/MERGE_HEAD",
+        "true",
+    ] {
+        let [git, arks] = ["git", ARKS].map(|program| {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let script = format!(
+                "{SETUP}\nset +e; GIT_SEQUENCE_EDITOR='sed -i.bak s/^pick/edit/' git rebase -q -i main~1
+                 {mark}"
+            );
+            let (code, _, err) = sh(dir, "git", &script);
+            assert_eq!(code, Some(0), "{mark}: {err}");
+            let (code, _, err) = sh(dir, program, "$P commit -q --amend -m new");
+            (code, err, sh(dir, "git", "git log -1 --format=%s").1)
+        });
+        assert_eq!(git, arks, "{mark}: git (left) and arks (right)");
+    }
+}
+
 /// Fixed values, for a run without git.
 #[test]
 fn the_picked_commit_keeps_its_author() {
