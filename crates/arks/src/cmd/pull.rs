@@ -518,7 +518,7 @@ fn fast_forward(
     );
     println!("Fast-forward");
     if stat {
-        print_diffstat(repo, head, theirs)?;
+        crate::cmd::merge::print_merge_diffstat(repo, head, theirs)?;
     }
     Ok(())
 }
@@ -564,52 +564,7 @@ fn squash_fast_forward(
     println!("Fast-forward");
     println!("Squash commit -- not updating HEAD");
     if stat {
-        print_diffstat(repo, head, theirs)?;
-    }
-    Ok(())
-}
-
-/// `--stat` block plus `create mode` / `delete mode` / `mode change` lines.
-pub(crate) fn print_diffstat(repo: &arks_repo::Repository, from: &Oid, to: &Oid) -> CliResult<()> {
-    use crate::cmd::switch_tree::commit_files;
-    use crate::cmd::unified_diff::{StatRow, stat_change, write_stat};
-    let a = commit_files(repo, from)?;
-    let b = commit_files(repo, to)?;
-    let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
-    keys.sort();
-    keys.dedup();
-    let mut rows = Vec::new();
-    let mut modes = Vec::new();
-    for k in keys {
-        let (x, y) = (a.get(k), b.get(k));
-        if x == y {
-            continue;
-        }
-        let xp = x
-            .map(|f| repo.get_object(&f.oid))
-            .transpose()?
-            .map(|o| o.payload);
-        let yp = y
-            .map(|f| repo.get_object(&f.oid))
-            .transpose()?
-            .map(|o| o.payload);
-        rows.push(StatRow {
-            path: k.clone(),
-            change: stat_change(xp.as_deref(), yp.as_deref()),
-        });
-        match (x, y) {
-            (None, Some(f)) => modes.push(format!(" create mode {:o} {k}", f.mode)),
-            (Some(f), None) => modes.push(format!(" delete mode {:o} {k}", f.mode)),
-            (Some(p), Some(q)) if p.mode != q.mode => {
-                modes.push(format!(" mode change {:o} => {:o} {k}", p.mode, q.mode))
-            }
-            _ => {}
-        }
-    }
-    let mut out = std::io::stdout().lock();
-    write_stat(&mut out, &rows)?;
-    for m in modes {
-        std::io::Write::write_all(&mut out, format!("{m}\n").as_bytes())?;
+        crate::cmd::merge::print_merge_diffstat(repo, head, theirs)?;
     }
     Ok(())
 }
