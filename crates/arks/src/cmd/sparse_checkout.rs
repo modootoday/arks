@@ -877,7 +877,7 @@ fn path_in_cone(path: &str, dirs: &[&str]) -> bool {
     false
 }
 
-fn set_skip_worktree(entry: &mut IndexEntry, skip: bool) {
+pub(crate) fn set_skip_worktree(entry: &mut IndexEntry, skip: bool) {
     let flags = entry.flags;
     let mut ext = entry.flags_extended.unwrap_or(0);
     if skip {
@@ -1015,21 +1015,6 @@ fn remove_empty_parents(mut dir: &Path, work: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Stage-0 entries that carry the skip-worktree or assume-unchanged bit
-/// outside a sparse checkout (a sparse checkout puts its own bits back).
-pub(crate) fn protected_entries<'a>(
-    repo: &arks_repo::Repository,
-    prior: &'a [IndexEntry],
-) -> Vec<&'a IndexEntry> {
-    if is_sparse(repo) {
-        return Vec::new();
-    }
-    prior
-        .iter()
-        .filter(|e| e.stage() == 0 && (e.is_skip_worktree() || e.is_assume_unchanged()))
-        .collect()
 }
 
 #[cfg(test)]

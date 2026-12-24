@@ -1,6 +1,7 @@
 //! Working-tree / index path ops: restore, reset, diff, rm, mv, clean.
 
 use crate::cmd::branch::restore_paths_mode;
+use crate::cmd::marked;
 use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed};
 use crate::cmd::mv_target;
 use crate::cmd::shared::{head_blob_map, resolve_rev};
@@ -322,29 +323,32 @@ fn reset_tree_paths(
     prior: &[IndexEntry],
     rev: &str,
 ) -> CliResult<()> {
+    let mut prior = prior.to_vec();
+    marked::look_at_present_files(repo, work, &mut prior);
     let prior_paths: Vec<String> = prior.iter().map(|e| e.path.clone()).collect();
     let prior_paths = prior_paths.as_slice();
     let target_files = crate::cmd::switch_tree::commit_files(repo, target)?;
-    // Git leaves an entry with the skip-worktree or assume-unchanged bit to the
-    // user: a reset that would change its content refuses, otherwise the bit
-    // stays and a skip-worktree file is not touched (#1013).
-    let protected = crate::cmd::sparse_checkout::protected_entries(repo, prior);
-    for e in &protected {
-        if target_files
-            .get(&e.path)
-            .is_none_or(|f| f.oid != e.oid || f.mode != e.mode)
-        {
-            return Err(CliError::Exit(
-                128,
-                format!(
-                    "error: Entry '{}' not uptodate. Cannot merge.
+    // Git leaves the file of a marked entry to the user (#1013, #1553). When the entry stays as
+    // it is, so does its bit, and a skip-worktree file is not touched. When it changes, the
+    // reset is refused for a file that was changed too.
+    let marks = prior
+        .iter()
+        .filter(|e| e.stage() == 0 && marked::is_marked(e));
+    let (same, other): (Vec<&IndexEntry>, Vec<&IndexEntry>) = marks.partition(|e| {
+        let to = target_files.get(&e.path);
+        to.is_some_and(|f| f.oid == e.oid && f.mode == e.mode)
+    });
+    if let Some(e) = other.iter().find(|e| marked::is_touched(repo, work, e)) {
+        return Err(CliError::Exit(
+            128,
+            format!(
+                "error: Entry '{}' not uptodate. Cannot merge.
 fatal: Could not reset index file to revision '{rev}'.",
-                    e.path
-                ),
-            ));
-        }
+                e.path
+            ),
+        ));
     }
-    let kept_files: Vec<(String, Option<Vec<u8>>)> = protected
+    let kept_files: Vec<(String, Option<Vec<u8>>)> = same
         .iter()
         .filter(|e| e.is_skip_worktree())
         .map(|e| (e.path.clone(), fs::read(work.join(&e.path)).ok()))
@@ -411,36 +415,39 @@ fatal: Could not reset index file to revision '{rev}'.",
     let own = target_files.iter().filter(|(_, f)| f.mode == 0o160000);
     crate::cmd::submodule_state::make_room(work, own.map(|(path, f)| (path, &f.oid)))?;
     arks_remote::checkout_commit(repo, work, target)?;
-    if !protected.is_empty() {
-        for (path, bytes) in &kept_files {
-            let abs = work.join(path);
-            match bytes {
-                Some(b) => fs::write(&abs, b)?,
-                None => {
-                    let _ = fs::remove_file(&abs);
-                }
+    for (path, bytes) in &kept_files {
+        let abs = work.join(path);
+        match bytes {
+            Some(b) => fs::write(&abs, b)?,
+            None => {
+                let _ = fs::remove_file(&abs);
             }
         }
-        let bits: HashMap<&str, &IndexEntry> =
-            protected.iter().map(|e| (e.path.as_str(), *e)).collect();
-        let mut index = read_index(repo)?;
-        for e in &mut index.entries {
-            let Some(old) = bits.get(e.path.as_str()) else {
-                continue;
-            };
-            if old.is_assume_unchanged() {
-                e.flags |= arks_index::CE_VALID;
-            }
-            if old.is_skip_worktree() {
-                // The file is the user's: keep the old entry, bit and stat included.
-                *e = (*old).clone();
-            }
-        }
-        if index.version < 3 && index.entries.iter().any(|e| e.flags_extended.is_some()) {
-            index.version = 3;
-        }
-        write_index(repo, &index)?;
     }
+    // A sparse checkout puts the bits of the others back itself.
+    let sparse = crate::cmd::sparse_checkout::is_sparse(repo);
+    let skipped = other.iter().filter(|e| e.is_skip_worktree() && !sparse);
+    let skipped: HashSet<&str> = skipped.map(|e| e.path.as_str()).collect();
+    if same.is_empty() && skipped.is_empty() {
+        return Ok(());
+    }
+    let same: HashMap<&str, &IndexEntry> = same.iter().map(|e| (e.path.as_str(), *e)).collect();
+    let mut index = read_index(repo)?;
+    for e in &mut index.entries {
+        match same.get(e.path.as_str()) {
+            // The file is the user's: keep the old entry, bit and stat included.
+            Some(old) if old.is_skip_worktree() => *e = (*old).clone(),
+            Some(_) => e.flags |= arks_index::CE_VALID,
+            None if skipped.contains(e.path.as_str()) => {
+                crate::cmd::sparse_checkout::set_skip_worktree(e, true);
+            }
+            None => {}
+        }
+    }
+    if index.version < 3 && index.entries.iter().any(|e| e.flags_extended.is_some()) {
+        index.version = 3;
+    }
+    write_index(repo, &index)?;
     Ok(())
 }
 

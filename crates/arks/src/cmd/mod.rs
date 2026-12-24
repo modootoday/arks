@@ -70,6 +70,7 @@ pub mod ls_tree;
 pub mod mail;
 pub mod mailmap;
 pub mod maint;
+pub(crate) mod marked;
 pub mod matrix_cmds;
 pub mod matrix_rest;
 pub mod mcp;
