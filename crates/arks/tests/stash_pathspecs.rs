@@ -381,6 +381,47 @@ fn an_edit_of_a_marked_file_stays() {
     }
 }
 
+/// Git makes no entry beside a file that `add -N` announced, whether it is selected or not.
+#[test]
+fn a_file_added_with_intent_stops_the_command() {
+    let later = |root: &Path| {
+        fs::write(root.join("later"), "new\n").unwrap();
+        ok(root, &["add", "-N", "later"]);
+        fs::write(root.join("a.txt"), "edited\n").unwrap();
+    };
+    for args in [
+        &["stash"][..],
+        &["stash", "push", "-k"],
+        &["stash", "push", "-u"],
+        &["stash", "push", "--", "a.txt"],
+        &["stash", "push", "-k", "-u", "--", "later"],
+        &["stash", "create"],
+    ] {
+        for program in [ARKS, "git"] {
+            if Command::new(program).arg("--version").output().is_err() {
+                continue;
+            }
+            let tmp = TempDir::new().unwrap();
+            let root = &tmp.path().join("r");
+            repository(root);
+            later(root);
+            let before = ok(root, &["ls-files", "-s"]);
+            let out = run(program, root, args);
+            let what = format!("{program} {args:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{what}");
+            assert!(
+                err.contains("error: Entry 'later' not uptodate. Cannot merge.\nCannot save"),
+                "{what}: {err}"
+            );
+            let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+            assert_eq!((&*read("a.txt"), &*read("later")), ("edited\n", "new\n"));
+            assert_eq!(ok(root, &["ls-files", "-s"]), before, "{what}");
+            assert_eq!(ok(root, &["stash", "list"]), "", "{what}");
+        }
+    }
+}
+
 /// `n` has only files that the entry takes away, and the command was started there.
 #[test]
 fn the_start_directory_may_go_away() {

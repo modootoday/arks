@@ -308,6 +308,9 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     if tracked.len() == beside && !any_untracked {
         return Ok(None);
     }
+    if !o.staged {
+        work_tree_entry::refuse_later_files(&work, &index.entries)?;
+    }
     let w_tree = tree_of(repo, &w_entries)?;
     let h_commit = crate::cmd::log_format::read_commit(repo, &head)?;
     let branch = match repo.head_target()? {
@@ -336,28 +339,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     let i_commit = commit(repo, i_tree, vec![head], format!("index on {base}\n"))?;
     let mut parents = vec![head, i_commit];
     if any_untracked {
-        let mut u_entries = Vec::with_capacity(untracked.len());
-        for p in &untracked {
-            let abs = work.join(p);
-            let meta = fs::symlink_metadata(&abs)?;
-            let bytes = if meta.file_type().is_symlink() {
-                crate::cmd::shared::read_link_git_bytes(&abs)?
-            } else {
-                let raw = fs::read(&abs)?;
-                eol_cfg
-                    .normalize_checkin_for_entry(repo, &work, p, None, &raw)
-                    .into_owned()
-            };
-            let byte_len = bytes.len();
-            let oid = put(repo, ObjectKind::Blob, bytes)?;
-            let mut ent = crate::cmd::working_tree::stat_entry(p, oid, &meta);
-            if meta.file_type().is_symlink() {
-                ent.mode = 0o120000;
-                ent.size = byte_len.min(u32::MAX as usize) as u32;
-            }
-            u_entries.push(ent);
-        }
-        sort_entries(&mut u_entries);
+        let u_entries = untracked::entries(repo, &work, &untracked, &eol_cfg)?;
         let u_tree = tree_of(repo, &u_entries)?;
         parents.push(commit(
             repo,
