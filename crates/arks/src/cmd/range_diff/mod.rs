@@ -382,10 +382,10 @@ fn load_items(
 
 /// Number of lines in the diff (three lines of context) between two texts:
 /// the cost of pairing them.
-fn diff_size(a: &str, b: &str) -> i64 {
+fn diff_size(a: &[u8], b: &[u8]) -> i64 {
     use crate::cmd::diffcore::xdiff::{self, HunkOpts};
-    let al = xdiff::split_lines(a.as_bytes());
-    let bl = xdiff::split_lines(b.as_bytes());
+    let al = xdiff::split_lines(a);
+    let bl = xdiff::split_lines(b);
     let ops = xdiff::diff_lines(&al, &bl, &Default::default());
     let ho = HunkOpts {
         context: 3,
@@ -399,7 +399,7 @@ fn diff_size(a: &str, b: &str) -> i64 {
 /// Pair old and new commits (exact diffs first, then least cost).
 fn correspond(a: &mut [Item], b: &mut [Item], creation_factor: i64) {
     // Exact matches: equal file diffs pair in order.
-    let mut by_diff: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_diff: HashMap<&[u8], Vec<usize>> = HashMap::new();
     for (i, it) in a.iter().enumerate() {
         by_diff.entry(it.patch.diff()).or_default().push(i);
     }
@@ -561,8 +561,8 @@ pub fn render(
             let ai = b[j].matching.expect("paired");
             header(w, Some(ai), Some(j), &a, &b)?;
             if !opts.diff.no_output {
-                let pa = content.virtual_side("a", a[ai].patch.text.clone().into_bytes());
-                let pb = content.virtual_side("b", b[j].patch.text.clone().into_bytes());
+                let pa = content.virtual_side("a", a[ai].patch.text.clone());
+                let pb = content.virtual_side("b", b[j].patch.text.clone());
                 // Pickaxe, `--diff-filter` and friends apply to the pair.
                 let mut pairs = vec![Pair::new(Some(pa), Some(pb))];
                 crate::cmd::diffcore::transform(&content, &opts.diff, &mut pairs)?;
