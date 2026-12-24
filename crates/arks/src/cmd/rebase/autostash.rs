@@ -6,7 +6,7 @@
 
 use super::state::write_state;
 use crate::cmd::merge_autostash;
-use crate::cmd::stash::{autostash_place, autostash_take};
+use crate::cmd::stash::{autostash_place, autostash_pop, autostash_take};
 use crate::error::CliResult;
 use arks_repo::Repository;
 use std::fs;
@@ -22,11 +22,28 @@ pub(super) fn take_out(dir: &Path) -> CliResult<()> {
 /// Make the edits the newest entry of the stash, if there are any.
 pub(super) fn put_into_stash(repo: &Repository, dir: &Path) -> CliResult<bool> {
     let note = dir.join(NOTE);
-    if fs::read_to_string(&note).is_ok_and(|text| text.trim().is_empty()) {
+    if is_empty(&note) {
         fs::remove_file(&note)?;
         return Ok(is_newest_entry(repo));
     }
     merge_autostash::put_into_stash(repo, &note)
+}
+
+/// Bring the edits back, if there are any.
+pub(super) fn bring_back(repo: &Repository, dir: &Path) -> CliResult<()> {
+    let note = dir.join(NOTE);
+    if !is_empty(&note) {
+        return merge_autostash::bring_back_from(repo, &note);
+    }
+    fs::remove_file(&note)?;
+    if is_newest_entry(repo) {
+        autostash_pop()?;
+    }
+    Ok(())
+}
+
+fn is_empty(note: &Path) -> bool {
+    fs::read_to_string(note).is_ok_and(|text| text.trim().is_empty())
 }
 
 /// arks 1.3.16 and 2.2.5 left the edits in the stash and an empty file here. Another entry on

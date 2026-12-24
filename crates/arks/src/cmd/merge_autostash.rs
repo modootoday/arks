@@ -8,7 +8,9 @@
 
 use crate::cmd::log_format::read_commit;
 use crate::cmd::shared::resolve_rev;
-use crate::cmd::stash::{autostash_pop, autostash_push_if, autostash_put, autostash_take};
+use crate::cmd::stash::{
+    autostash_apply, autostash_pop, autostash_push_if, autostash_put, autostash_take,
+};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index};
 use arks_oid::Oid;
@@ -75,8 +77,14 @@ fn has_stopped(repo: &Repository, squash: bool, result: &CliResult<()>) -> CliRe
 
 /// The merge is over, by a commit or an abort: the edits come back.
 pub(crate) fn bring_back(repo: &Repository) -> CliResult<()> {
-    if put_into_stash(repo, &aside(repo))? {
-        autostash_pop()?;
+    bring_back_from(repo, &aside(repo))
+}
+
+/// Bring back the edits that the file `note` names. The file goes only after they are there.
+pub(crate) fn bring_back_from(repo: &Repository, note: &Path) -> CliResult<()> {
+    if let Some(edits) = read_note(repo, note)? {
+        autostash_apply(repo, edits);
+        fs::remove_file(note)?;
     }
     Ok(())
 }
@@ -102,11 +110,22 @@ pub(crate) fn say_kept() {
 }
 
 /// Make the edits that the file `note` names the newest entry of the stash. The file goes only
-/// after the entry is there. As in git, `gc` can have removed the commit meanwhile, or the file
-/// can be damaged; then there is nothing to put back, and what was stopped can still be ended.
+/// after the entry is there.
 pub(crate) fn put_into_stash(repo: &Repository, note: &Path) -> CliResult<bool> {
-    let Ok(bytes) = fs::read(note) else {
+    let Some(edits) = read_note(repo, note)? else {
         return Ok(false);
+    };
+    let stored = autostash_put(repo, edits);
+    fs::remove_file(note)?;
+    Ok(stored)
+}
+
+/// The commit that the file `note` names. As in git, `gc` can have removed it meanwhile, or
+/// the file can be damaged; then there is nothing to put back, and what was stopped can still
+/// be ended.
+fn read_note(repo: &Repository, note: &Path) -> CliResult<Option<Oid>> {
+    let Ok(bytes) = fs::read(note) else {
+        return Ok(None);
     };
     let text = String::from_utf8_lossy(&bytes);
     let name = text.trim();
@@ -116,18 +135,16 @@ pub(crate) fn put_into_stash(repo: &Repository, note: &Path) -> CliResult<bool> 
     else {
         eprintln!("error: cannot store {name}");
         fs::remove_file(note)?;
-        return Ok(false);
+        return Ok(None);
     };
     let is_stash = read_commit(repo, &edits).is_ok_and(|c| c.parents.len() > 1);
     if !is_stash {
         let hex = edits.to_hex();
         eprintln!("fatal: '{hex}' is not a stash-like commit\nerror: cannot store {hex}");
         fs::remove_file(note)?;
-        return Ok(false);
+        return Ok(None);
     }
-    autostash_put(repo, edits)?;
-    fs::remove_file(note)?;
-    Ok(true)
+    Ok(Some(edits))
 }
 
 fn aside(repo: &Repository) -> PathBuf {
