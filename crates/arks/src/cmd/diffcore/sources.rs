@@ -42,9 +42,12 @@ pub fn index_side(e: &IndexEntry) -> Side {
 
 /// git `ie_match_stat` (core.checkStat=default); ctime as `ctime` says.
 pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata, ctime: CtimeCheck) -> bool {
-    if !crate::cmd::shared::index_stat_matches(e, meta) {
-        return false;
-    }
+    crate::cmd::shared::index_stat_matches(e, meta) && is_same_file(e, meta, ctime)
+}
+
+/// Whether the file is the one that the entry was recorded from, by its change time, its number
+/// and its owner.
+fn is_same_file(e: &IndexEntry, meta: &fs::Metadata, ctime: CtimeCheck) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -58,7 +61,7 @@ pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata, ctime: CtimeCheck)
     // Not compared on Windows, where git records the creation time as ctime.
     #[cfg(not(unix))]
     {
-        let _ = ctime;
+        let _ = (e, meta, ctime);
         true
     }
 }
@@ -267,8 +270,16 @@ pub(crate) fn is_as_recorded(
     e: &IndexEntry,
     meta: &fs::Metadata,
 ) -> CliResult<bool> {
-    let ctx = DiffWorktreeCtx::load(repo)?;
-    if !stat_clean(e, meta, ctx.ctime) {
+    let mut ctx = DiffWorktreeCtx::load(repo)?;
+    // The time tells nothing about a file of the second in which the index was written.
+    ctx.index_mtime = ctx.index_mtime.map(|(sec, _)| (sec, 0));
+    let (_, _, sec, nsec) = crate::cmd::shared::file_times(meta);
+    let size = meta.len().min(u32::MAX as u64) as u32;
+    let is_same = (e.size, e.mtime_sec, e.mtime_nsec) == (size, sec, nsec);
+    // Some commands write an entry without looking at the file again (`clone`, `reset --hard`):
+    // it has no number then, and only the content can tell.
+    let is_recorded = !cfg!(unix) || (e.dev, e.ino) != (0, 0);
+    if is_recorded && (!is_same || !is_same_file(e, meta, ctx.ctime)) {
         return Ok(false);
     }
     let changed = worktree_side_if_changed_at_with_ctx(repo, work, &ctx, false, e, true)?;
