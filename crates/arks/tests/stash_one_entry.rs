@@ -188,11 +188,13 @@ fn what_is_no_entry_is_refused() {
 }
 
 /// Entries `stash@{1}` (branch `one`, tag `tag`, `plain` is a tag of an ordinary commit) and `stash@{0}`; `gone` is no longer listed.
+#[cfg(unix)]
 const NAMED: &str = "set -e; git init -q -b main .; echo 1 > f; git add f; git commit -qm base
 git branch side; for n in 2 3 4; do echo $n > f; git stash -q; done
 git branch gone stash@{0}; git stash drop -q
 git branch one stash@{1}; git tag -a -m t tag stash@{1}; git tag -a -m p plain main; echo n > n; git stash -q -u";
 
+#[cfg(unix)]
 const NAMES: &[&str] = &[
     "",
     "stash",
@@ -219,6 +221,7 @@ const NAMES: &[&str] = &[
     "0 1",
 ];
 
+#[cfg(unix)]
 const COMMANDS: &[&str] = &[
     "apply",
     "apply -q",
@@ -233,6 +236,7 @@ const COMMANDS: &[&str] = &[
     "store -m m",
 ];
 
+#[cfg(unix)]
 const LEFT: &str = "cat f; ls; git ls-files -s; git stash list; git symbolic-ref HEAD
 git rev-parse HEAD; git for-each-ref";
 
