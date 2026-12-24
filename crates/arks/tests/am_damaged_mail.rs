@@ -275,8 +275,15 @@ fn the_mails_of_format_patch_are_whole() {
     git(&dir, &["commit", "-qam", "empty file"]);
     git(&dir, &["branch", "side"]);
     git(&dir, &["reset", "-q", "--hard", "base"]);
-    for program in ["git", ARKS] {
-        let command = ["format-patch", "--stdout", "base..side"];
+    // A mail of `--always` for a commit without a change is the same as one without it.
+    let programs = [
+        ("git", "-k"),
+        ("git", "--always"),
+        (ARKS, "-k"),
+        (ARKS, "-N"),
+    ];
+    for (program, option) in programs {
+        let command = ["format-patch", "--stdout", option, "base..side"];
         let (code, mails) = run(program, &dir, &command);
         assert_eq!(code, Some(0));
         fs::write(outer.path().join("m"), &mails).unwrap();
