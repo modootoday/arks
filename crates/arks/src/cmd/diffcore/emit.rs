@@ -731,7 +731,7 @@ fn dirstat<W: Write>(
                 let damage = if p.old.is_none() || p.new.is_none() {
                     (a.len() + b.len()) as u64
                 } else {
-                    let (copied, added) = super::rename::count_changes(&a, &b);
+                    let (copied, added) = super::similarity::count_changes(&a, &b);
                     let removed = a.len() as u64 - copied.min(a.len() as u64);
                     // A pure mode change still counts as one changed byte.
                     (removed + added).max(if a.as_slice() == b.as_slice() { 0 } else { 1 })

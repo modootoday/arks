@@ -189,7 +189,7 @@ impl<'a> Engine<'a> {
                 max
             } else {
                 let src = self.repo.get_object(oid)?.payload;
-                crate::cmd::diffcore::rename::similarity(&src, &dst, min)
+                crate::cmd::diffcore::similarity::similarity(&src, &dst, min)
             };
             if score >= min && best.as_ref().is_none_or(|b| score > b.0) {
                 best = Some((score, p.clone(), *oid));
