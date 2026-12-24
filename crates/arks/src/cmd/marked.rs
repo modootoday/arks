@@ -7,8 +7,12 @@
 
 use crate::cmd::attr::EolConfig;
 use crate::cmd::shared::{file_times, index_file_mtime};
-use arks_index::IndexEntry;
+use crate::cmd::switch_tree::TreeFile;
+use crate::error::{CliError, CliResult};
+use crate::util::{read_index, write_index};
+use arks_index::{CE_VALID, IndexEntry};
 use arks_repo::Repository;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Whether the file of `e` is not looked at.
@@ -56,4 +60,72 @@ pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool
     let eol = EolConfig::load(repo.common_dir());
     let found = eol.worktree_blob_oid(repo, work, &e.path, Some(&e.oid), &bytes);
     !meta.is_symlink() && found.ok() != Some(e.oid)
+}
+
+/// The marked entries under `reset --hard`. Git leaves the file of such an entry to the user
+/// (#1013, #1553).
+pub(crate) struct Marks {
+    /// Skip-worktree entries that the target has as well: neither the entry nor the file is
+    /// touched, whatever stands in its place.
+    pub leave: HashMap<String, IndexEntry>,
+    /// Entries that get their bit back: whether that is skip-worktree or assume-unchanged.
+    bits: HashMap<String, bool>,
+}
+
+impl Marks {
+    /// Refused when an entry changes and its file was changed too.
+    pub(crate) fn before_reset(
+        repo: &Repository,
+        work: &Path,
+        prior: &[IndexEntry],
+        target: &HashMap<String, TreeFile>,
+        rev: &str,
+    ) -> CliResult<Self> {
+        let mut marks = Self {
+            leave: HashMap::new(),
+            bits: HashMap::new(),
+        };
+        // A sparse checkout puts the bits of the changed entries back itself.
+        let sparse = crate::cmd::sparse_checkout::is_sparse(repo);
+        for e in prior.iter().filter(|e| e.stage() == 0 && is_marked(e)) {
+            let to = target.get(&e.path);
+            let same = to.is_some_and(|f| f.oid == e.oid && f.mode == e.mode);
+            if !same && is_touched(repo, work, e) {
+                return Err(CliError::Exit(
+                    128,
+                    format!(
+                        "error: Entry '{}' not uptodate. Cannot merge.
+fatal: Could not reset index file to revision '{rev}'.",
+                        e.path
+                    ),
+                ));
+            }
+            match (same, e.is_skip_worktree()) {
+                (true, true) => drop(marks.leave.insert(e.path.clone(), e.clone())),
+                (true, false) => drop(marks.bits.insert(e.path.clone(), false)),
+                (false, true) if !sparse => drop(marks.bits.insert(e.path.clone(), true)),
+                _ => {}
+            }
+        }
+        Ok(marks)
+    }
+
+    /// Give the entries of the new index the bits back.
+    pub(crate) fn put_back(&self, repo: &Repository) -> CliResult<()> {
+        if self.bits.is_empty() {
+            return Ok(());
+        }
+        let mut index = read_index(repo)?;
+        for e in &mut index.entries {
+            match self.bits.get(&e.path) {
+                Some(true) => crate::cmd::sparse_checkout::set_skip_worktree(e, true),
+                Some(false) => e.flags |= CE_VALID,
+                None => {}
+            }
+        }
+        if index.entries.iter().any(|e| e.flags_extended.is_some()) {
+            index.version = index.version.max(3);
+        }
+        write_index(repo, &index)
+    }
 }

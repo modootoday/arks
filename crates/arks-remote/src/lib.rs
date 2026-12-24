@@ -61,7 +61,8 @@ pub use cache::{
     CacheStore, DEFAULT_CACHE_TIMEOUT, cache_client, default_cache_socket, run_cache_daemon,
 };
 pub use checkout::{
-    checkout_commit, checkout_tree, missing_blob_oids, missing_checkout_oids, smudge_worktree_blob,
+    checkout_commit, checkout_commit_except, checkout_tree, missing_blob_oids,
+    missing_checkout_oids, smudge_worktree_blob,
 };
 pub use clone::{
     clone_git, clone_git_with, clone_http, clone_http_with, clone_local, clone_local_with,
