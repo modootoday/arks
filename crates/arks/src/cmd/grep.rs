@@ -896,6 +896,9 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
         };
         let mut files = Vec::new();
         walk_dir(&cwd, "", &mut ignore, &base, &mut files)?;
+        if let Some(ignore) = &ignore {
+            ignore.check()?;
+        }
         files.retain(|f| {
             let in_spec = specs.is_empty()
                 || specs

@@ -134,7 +134,7 @@ pub(crate) fn remove_empty_directories(work: &Path, index: &[IndexEntry], all: b
         true => Ignore::explicit(work),
         false => Ignore::new(work),
     };
-    let entries = Selection {
+    let selected = Selection {
         work,
         rules,
         only_ignored: false,
@@ -143,6 +143,9 @@ pub(crate) fn remove_empty_directories(work: &Path, index: &[IndexEntry], all: b
         paths: None,
     }
     .entries(index);
+    let Ok(entries) = selected else {
+        return;
+    };
     let mut remover = Remover {
         dry_run: false,
         quiet: true,

@@ -8,6 +8,7 @@
 use super::{Entry, Kind, everything, holds_repository, reason};
 use crate::cmd::ignore::Ignore;
 use crate::cmd::pathspec::{AttributesOf, Kind as PathKind, OnDirectory, Pathspec};
+use crate::error::CliResult;
 use arks_index::IndexEntry;
 use std::collections::HashSet;
 use std::fs;
@@ -99,12 +100,13 @@ impl<'a> Tracked<'a> {
 
 impl Selection<'_> {
     /// The paths to delete, sorted by name.
-    pub(crate) fn entries(mut self, index: &[IndexEntry]) -> Vec<Entry> {
+    pub(crate) fn entries(mut self, index: &[IndexEntry]) -> CliResult<Vec<Entry>> {
         let tracked = Tracked::new(index);
         self.warn_about_start(&tracked);
         let mut entries = self.visit(&tracked, self.work, "", false).entries;
+        self.rules.check()?;
         entries.sort_by_cached_key(|e| e.name(self.work));
-        entries
+        Ok(entries)
     }
 
     /// Git begins in the directory that all arguments lie in, and says so when it cannot be

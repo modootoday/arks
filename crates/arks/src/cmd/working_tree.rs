@@ -1088,7 +1088,7 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
         nested_repositories: force > 1,
         paths: Some((&spec, &attributes)),
     }
-    .entries(&index.entries);
+    .entries(&index.entries)?;
     // As in Git, a path that cannot be examined ends the command before
     // anything is deleted.
     for entry in &selected {

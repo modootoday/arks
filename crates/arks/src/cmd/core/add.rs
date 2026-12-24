@@ -403,6 +403,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             }
         }
     }
+    ignore.check()?;
 
     if select_all_tracked {
         tracked_idxs.clear();

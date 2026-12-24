@@ -700,6 +700,7 @@ pub fn cmd_check_ignore(args: &[String]) -> CliResult<()> {
         } else {
             ignore.matching_with_parents(&rel, is_dir)
         };
+        ignore.check()?;
         any |= m.as_ref().is_some_and(|m| m.excluded);
         if quiet {
             continue;
