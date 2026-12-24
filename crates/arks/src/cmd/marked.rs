@@ -67,7 +67,7 @@ pub(crate) fn is_passed_over(e: &IndexEntry, present: bool) -> bool {
 
 /// Whether a file that is there counts although its entry has the skip-worktree bit.
 pub(crate) fn are_present_files_looked_at(repo: &Repository) -> bool {
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     crate::cmd::sparse_checkout::is_sparse(repo)
         && config.get_bool("sparse.expectFilesOutsideOfPatterns") != Some(true)
 }
@@ -84,6 +84,71 @@ fn own_file(work: &Path, path: &str) -> Option<OwnFile> {
     let mut above = path.match_indices('/').map(|(end, _)| &path[..end]);
     let in_place = above.all(|dir| work.join(dir).symlink_metadata().is_ok_and(|m| m.is_dir()));
     Some(OwnFile { meta, in_place })
+}
+
+/// `reset` without a work tree part: an entry of the new index keeps its skip-worktree bit, and
+/// its assume-unchanged bit when nothing else of it changes (measured, git 2.43.0 and 2.56.1).
+pub(crate) fn keep_marks(prior: &[IndexEntry], entries: &mut [IndexEntry]) {
+    let marked = prior.iter().filter(|e| e.stage() == 0 && is_marked(e));
+    let marked: HashMap<&str, &IndexEntry> = marked.map(|e| (e.path.as_str(), e)).collect();
+    for e in entries.iter_mut().filter(|e| e.stage() == 0) {
+        let Some(old) = marked.get(e.path.as_str()) else {
+            continue;
+        };
+        if (old.oid, old.mode) == (e.oid, e.mode) {
+            *e = (*old).clone();
+        } else if old.is_skip_worktree() {
+            crate::cmd::sparse_checkout::set_skip_worktree(e, true);
+        }
+    }
+}
+
+/// The entries of `HEAD` that the patterns of a sparse checkout leave out and that have no file:
+/// what an index that has to be made anew starts with.
+pub(crate) fn left_out(repo: &Repository) -> CliResult<Vec<IndexEntry>> {
+    let mut out = Vec::new();
+    let (Some(rules), Ok(head), Ok(work)) = (
+        SparseRules::of(repo),
+        repo.head_oid(),
+        crate::util::work_tree(repo),
+    ) else {
+        return Ok(out);
+    };
+    for (path, f) in crate::cmd::switch_tree::commit_files(repo, &head)? {
+        let is_missing = || work.join(&path).symlink_metadata().is_err();
+        if f.mode != 0o160000 && !rules.includes(&path) && is_missing() {
+            let mut e = crate::cmd::working_tree::index_entry_for(repo, &path, f.oid, f.mode)?;
+            crate::cmd::sparse_checkout::set_skip_worktree(&mut e, true);
+            out.push(e);
+        }
+    }
+    arks_index::sort_entries(&mut out);
+    Ok(out)
+}
+
+/// What is at the path of an entry.
+pub(crate) enum Presence {
+    Present,
+    Absent,
+    /// Not in the directories of this work tree.
+    OutOfPlace,
+    /// It cannot be looked at.
+    Unknown,
+}
+
+pub(crate) fn presence(work: &Path, path: &str) -> Presence {
+    match own_file(work, path) {
+        Some(file) if file.in_place => Presence::Present,
+        Some(_) => Presence::OutOfPlace,
+        None if is_absent(work.join(path).symlink_metadata()) => Presence::Absent,
+        None => Presence::Unknown,
+    }
+}
+
+/// Whether there is no file, and not only no answer.
+pub(crate) fn is_absent(found: std::io::Result<Metadata>) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    found.is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
 }
 
 /// No entry is made of a file that is not in the place its path names. Nothing is stored yet.

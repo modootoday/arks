@@ -2,6 +2,7 @@
 
 mod add;
 mod add_intent;
+mod add_outside;
 mod add_repository;
 mod add_shown;
 mod init_again;

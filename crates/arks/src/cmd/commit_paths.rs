@@ -20,7 +20,7 @@ pub(super) fn stage_named_paths(pathspecs: &[String], include: bool) -> CliResul
         merged.map(|e| e.path.as_str())
     };
     let literal = |p: &str| work.join(p).to_string_lossy().into_owned();
-    let mut update = vec!["-u".to_string(), "--".to_string()];
+    let mut update = vec!["-u".to_string(), "--sparse".into(), "--".into()];
     let mut specs = Vec::with_capacity(pathspecs.len());
     for spec in pathspecs {
         let rel = pathspec_rel(&work, spec)?;
@@ -67,7 +67,7 @@ pub(super) fn stage_named_paths(pathspecs: &[String], include: bool) -> CliResul
     if !include {
         other.extend(tree_map(&repo, repo.head_oid().ok().as_ref())?.into_keys());
     }
-    let mut add = vec!["-f".to_string(), "--".to_string()];
+    let mut add = vec!["-f".to_string(), "--sparse".into(), "--".into()];
     add.extend(
         other
             .iter()
@@ -76,7 +76,7 @@ pub(super) fn stage_named_paths(pathspecs: &[String], include: bool) -> CliResul
             .map(|p| literal(p)),
     );
     for args in [update, add] {
-        if args.len() > 2 {
+        if args.len() > 3 {
             cmd_add(&args)?;
         }
     }

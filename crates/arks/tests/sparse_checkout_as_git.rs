@@ -156,3 +156,22 @@ fn only_the_mark_counts() {
         assert!(after.ends_with(" D d1/f\nbase\n"), "{command}: {after}");
     }
 }
+
+/// `reset` keeps the bit for a file outside; `commit -a` deletes nothing there.
+#[test]
+fn a_reset_of_the_index_keeps_the_mark() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    for command in [
+        "$P reset -q",
+        "$P reset -q -- d3/f",
+        "$P reset -q .",
+        "$P reset -q other -- d3/f",
+        "$P reset -q; $P commit -q -a -m x; (exit $?)",
+    ] {
+        let of = |program| run(program, "echo 2 > d3/f", "echo e > d1/f", command);
+        assert_eq!(of(env!("CARGO_BIN_EXE_arks")), of("git"), "{command}");
+    }
+}

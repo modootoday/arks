@@ -85,12 +85,32 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     })
 }
 
+fn mode_of_reset(p: &crate::cmd::opt_parse::Parsed) -> &'static str {
+    use crate::cmd::opt_parse::Item;
+    let modes = p.items.iter().rev().filter_map(|item| match item {
+        Item::Opt {
+            key, neg: false, ..
+        } => Some(*key),
+        _ => None,
+    });
+    let mut modes = modes.filter(|k| matches!(*k, "soft" | "mixed" | "hard" | "merge" | "keep"));
+    modes.next().unwrap_or("mixed")
+}
+
+/// `None` when the words of the command line are no `reset`.
+pub(crate) fn reset_mode(args: &[String]) -> Option<&'static str> {
+    use crate::cmd::opt_parse::{Mode, parse};
+    let defs = crate::cmd::porcelain_opts::RESET;
+    let p = parse("reset", args, defs, Mode::default()).ok()?;
+    Some(mode_of_reset(&p))
+}
+
 pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     // git-reset: `[--soft|--mixed|--hard|--merge|--keep] [<commit>]` and
     // `[<tree-ish>] [--] <pathspec>...`; every option of `git reset -h`.
     // Cloud drop-in §O: pathspec form, detached HEAD, tree modes, git output lines.
     // Cite: https://git-scm.com/docs/git-reset
-    use crate::cmd::opt_parse::{Item, Mode, parse, read_pathspec_file};
+    use crate::cmd::opt_parse::{Mode, parse, read_pathspec_file};
     let p = parse(
         "reset",
         args,
@@ -98,16 +118,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         Mode::default(),
     )?;
     let quiet = p.on("quiet");
-    let mut mode = "mixed";
-    for it in &p.items {
-        if let Item::Opt {
-            key, neg: false, ..
-        } = it
-            && matches!(*key, "soft" | "mixed" | "hard" | "merge" | "keep")
-        {
-            mode = key;
-        }
-    }
+    let mode = mode_of_reset(&p);
     let mut repo = open_repo()?;
     let unborn = on_unborn_branch(&repo)?;
     let dashdash = args.iter().any(|a| a == "--");
@@ -161,6 +172,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         if intent {
             kept.extend(intent_entries(&repo, &dropped, &target_files)?);
         }
+        marked::keep_marks(&dropped, &mut kept);
         sort_entries(&mut kept);
         index.entries = kept;
         index.extensions.clear();
@@ -221,20 +233,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     for (path, f) in &target_files {
         entries.push(index_entry_for(&repo, path, f.oid, f.mode)?);
     }
-    // A file that a sparse checkout has left out is not a deleted one.
-    let left_out: HashSet<&str> = prior_index
-        .iter()
-        .filter(|e| e.is_skip_worktree())
-        .map(|e| e.path.as_str())
-        .collect();
-    for e in &mut entries {
-        if left_out.contains(e.path.as_str()) && fs::symlink_metadata(work.join(&e.path)).is_err() {
-            crate::cmd::sparse_checkout::set_skip_worktree(e, true);
-        }
-    }
     if intent {
         entries.extend(intent_entries(&repo, &prior_index, &target_files)?);
     }
+    marked::keep_marks(&prior_index, &mut entries);
     sort_entries(&mut entries);
     let version = if entries.iter().any(|e| e.flags_extended.is_some()) {
         3

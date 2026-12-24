@@ -177,6 +177,8 @@ pub mod shared;
 pub mod show_branch;
 pub mod sign;
 pub mod sparse_checkout;
+pub(crate) mod sparse_rules;
+pub(crate) mod sparse_settings;
 mod squash_message;
 pub(crate) mod start_directory;
 pub mod stash;
