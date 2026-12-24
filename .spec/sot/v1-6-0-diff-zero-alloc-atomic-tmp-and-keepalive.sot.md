@@ -4,7 +4,7 @@ title: "v1.6.0 Performance Round 2: Zero-Alloc xdiff, Unique Atomic Temp Writes,
 status: Verified (Docker)
 version: 1.6.0
 created: 2026-11-29
-updated: 2026-11-29
+updated: 2026-12-24
 ---
 
 # v1.6.0 Performance Round 2: Zero-Alloc `xdiff`, Unique Atomic Temp Writes, and HTTP/1.1 Keep-Alive
@@ -34,8 +34,8 @@ Following Performance Round 1 (`v1.5.0`, PRs #198-#200), all 19/19 journeys in `
 
 ### W1 — Zero-Allocation `xdiff` Fast Path & Compact Myers Trace
 - `LineOpts::key<'a>(&self, line: &'a [u8]) -> Cow<'a, [u8]>` MUST return `Cow::Borrowed(line)` with zero heap allocations when `ignore_all_space`, `ignore_space_change`, `ignore_space_at_eol`, and `ignore_cr_at_eol` are all `false`.
-- `diff_lines` MUST trim byte-identical common prefix and suffix slices prior to `HashMap` line interning (preserving identical edit scripts for `Myers`, `Minimal`, `Histogram`, and `Patience` including anchors).
-- `xdiff::myers` MUST store compact trace slices (`2*d + 1` elements per step `d`) rather than cloning the full `2*max + 3` array on every step.
+- For `Myers` and `Minimal` without an ignore option, `diff_lines` MUST leave the lines that are equal at both ends out of `HashMap` line interning. `Histogram`, `Patience`, and anchored diffs MUST intern every line: they split at lines by how often a line occurs in the whole file, so the equal lines at the ends count as well.
+- The Myers search (`crates/arks/src/cmd/diffcore/shortest.rs`) MUST run from both ends of the compared lines and keep one array of path ends per direction. It MUST NOT store a trace per step.
 - Exact Git diff output compatibility MUST be preserved across all whitespace flags and diff algorithms.
 
 ### W2 — Unique Atomic Temp Files & Multi-Agent Contention Durability
