@@ -11,9 +11,10 @@
 //! `--build-fake-ancestor` follow git-apply(1).
 //!
 //! Partial: binary patches are refused; `-C<n>`, `--ignore-space-change`,
-//! `--ignore-whitespace`, `--unidiff-zero`, `--recount`, `--inaccurate-eof`
+//! `--ignore-whitespace`, `--unidiff-zero`, `--inaccurate-eof`
 //! and `--allow-overlap` are accepted but hunks still need exact context.
 
+use super::apply_counts::{Reading, checked};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
@@ -31,6 +32,7 @@ struct Opts {
     reverse: bool,
     index: bool,
     cached: bool,
+    recount: bool,
     apply: bool,
     no_add: bool,
     intent_to_add: bool,
@@ -82,6 +84,7 @@ fn parse_opts(args: &[String]) -> CliResult<Opts> {
         reverse: p.on("reverse"),
         index: p.on("index"),
         cached: p.on("cached"),
+        recount: p.on("recount"),
         apply: p.on("apply"),
         no_add: p.on("no-add"),
         intent_to_add: p.on("intent-to-add"),
@@ -242,32 +245,61 @@ fn glob_match(pat: &str, s: &str) -> bool {
     rec(&p, &t)
 }
 
+/// The patches in the files and on standard input, in the order of the arguments. Each is read
+/// for itself: a patch may end without a line end, or with a header that has no hunk.
+fn read_patches(o: &Opts) -> CliResult<Vec<FilePatch>> {
+    let is_shown = o.stat || o.numstat || o.summary;
+    let checked = |patch: &[u8], name: &str| {
+        let reading = Reading {
+            name,
+            recount: o.recount,
+            is_applied: !is_shown || o.check || o.apply,
+        };
+        checked(patch, reading).map_err(|e| CliError::Exit(128, e))
+    };
+    let input = ["-".to_owned()];
+    let files = if o.files.is_empty() {
+        &input[..]
+    } else {
+        &o.files
+    };
+    let mut patches = Vec::new();
+    for f in files {
+        let (patch, name) = if f == "-" {
+            let mut patch = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut patch)?;
+            (patch, "<stdin>")
+        } else {
+            let patch =
+                fs::read(f).map_err(|e| CliError::fatal(format!("can't open patch '{f}': {e}")))?;
+            (patch, f.as_str())
+        };
+        let text = rewrite_paths(&checked(&patch, name)?, o)?;
+        // Text without a patch is no error of its own.
+        let is_empty = text.iter().all(u8::is_ascii_whitespace);
+        let read = match parse_unified_diff(&text) {
+            _ if is_empty => Vec::new(),
+            Ok(read) => read,
+            Err(e) => return Err(CliError::fatal(e.to_string())),
+        };
+        if read.is_empty() && !o.allow_empty {
+            let error = "error: No valid patches in input (allow with \"--allow-empty\")";
+            return Err(CliError::Exit(128, error.into()));
+        }
+        if o.reverse {
+            // A file may be changed twice.
+            patches.extend(read.iter().rev().map(FilePatch::reversed));
+        } else {
+            patches.extend(read);
+        }
+    }
+    Ok(patches)
+}
+
 pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let o = parse_opts(args)?;
-    let mut text = Vec::new();
-    if o.files.is_empty() || o.files.iter().any(|f| f == "-") {
-        std::io::Read::read_to_end(&mut std::io::stdin(), &mut text)?;
-    }
-    for f in o.files.iter().filter(|f| *f != "-") {
-        let bytes =
-            fs::read(f).map_err(|e| CliError::fatal(format!("can't open patch '{f}': {e}")))?;
-        text.extend_from_slice(&bytes);
-    }
-    let text = rewrite_paths(&text, &o)?;
-    let mut patches = match parse_unified_diff(&text) {
-        Ok(p) => p,
-        Err(_) if o.allow_empty && !text.iter().any(|b| !b.is_ascii_whitespace()) => Vec::new(),
-        Err(e) => return Err(CliError::fatal(e.to_string())),
-    };
-    if patches.is_empty() && !o.allow_empty {
-        return Err(CliError::fatal(
-            "No valid patches in input (allow with \"--allow-empty\")",
-        ));
-    }
+    let mut patches = read_patches(&o)?;
     patches.retain(|p| path_selected(p.display_path(), &o.rules));
-    if o.reverse {
-        patches = patches.iter().map(FilePatch::reversed).collect();
-    }
     if o.no_add {
         // `--no-add`: apply only the deletions.
         for p in &mut patches {
@@ -380,7 +412,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
         let path = p.display_path().to_string();
         if p.binary {
             errors.push(format!(
-                "error: cannot apply binary patch to '{path}' without full index line"
+                "error: cannot apply binary patch to '{path}' without full index line\nerror: {path}: patch does not apply"
             ));
             continue;
         }
@@ -607,7 +639,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                         mode: *mode,
                         uid: 0,
                         gid: 0,
-                        size: bytes.len().min(u32::MAX as usize) as u32,
+                        size: 0,
                         oid,
                         flags: (path.len().min(0x0fff)) as u16,
                         flags_extended: None,
