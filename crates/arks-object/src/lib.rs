@@ -14,11 +14,13 @@
 
 mod commit;
 mod patch;
+mod place;
 mod tree;
 mod unified_patch;
 
 pub use commit::{Commit, Signature};
 pub use patch::{MailMessage, ParsedFile, ParsedPatch, parse_mailbox, parse_patch};
+pub use place::place_file;
 pub use tree::{
     Tree, TreeEntry, TreeMode, cmp_tree_entries, sort_tree_entries, tree_entries_sorted,
     tree_sort_key,
@@ -230,8 +232,8 @@ pub fn loose_rel_path(oid: &Oid) -> PathBuf {
 /// Content-addressed: if `path` already exists for this OID, return `Ok(oid)`
 /// without rewriting (avoids Windows `rename` failures when the destination exists).
 ///
-/// Pf4-2: stream zlib from header+payload (no intermediate uncompressed `Vec`) and
-/// skip `create_dir_all` when the fanout directory already exists.
+/// Pf4-2: stream zlib from header+payload (no intermediate uncompressed `Vec`).
+/// [`place_file`] makes the fanout directory when it is missing.
 pub fn write_loose(
     objects_dir: &Path,
     format: ObjectFormat,
@@ -243,33 +245,8 @@ pub fn write_loose(
     if path.is_file() {
         return Ok(oid);
     }
-    if let Some(parent) = path.parent()
-        && !parent.is_dir()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| ObjectError::Io(e.to_string()))?;
-    }
     let compressed = zlib_compress_object(obj.kind, &obj.payload)?;
-    // Atomic unique temp file per writer so concurrent identical-OID writes never collide.
-    static LOOSE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = LOOSE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("obj");
-    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, &compressed) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(ObjectError::Io(e.to_string()));
-    }
-    // If a concurrent writer raced us into place, treat as success and drop tmp.
-    if path.is_file() {
-        let _ = std::fs::remove_file(&tmp);
-        return Ok(oid);
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        if path.is_file() {
-            return Ok(oid);
-        }
-        return Err(ObjectError::Io(e.to_string()));
-    }
+    place_file(&path, &compressed)?;
     Ok(oid)
 }
 
