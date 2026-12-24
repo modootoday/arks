@@ -33,8 +33,27 @@ pub fn read_loose_at(path: &Path) -> Result<Option<RefTarget>, RefsError> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(parse_ref_contents(&bytes)?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // `a/b` when `a` is a ref.
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Ok(None),
+        // `a` when there is a ref `a/b`, or when a directory stayed behind. Windows calls this
+        // "access denied", so the error does not tell.
+        Err(_) if path.is_dir() => Ok(None),
         Err(e) => Err(RefsError::Io(e.to_string())),
     }
+}
+
+/// Make room for the ref `path` where only empty directories stand. A directory that holds
+/// something stays, and so does everything in it.
+pub(crate) fn remove_empty_directories(path: &Path) {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_empty_directories(&entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(path);
 }
 
 pub fn format_direct(oid: &Oid) -> String {
@@ -49,6 +68,18 @@ pub fn format_symbolic(target: &str) -> String {
 mod loose_tests {
     use super::*;
     use arks_oid::Oid;
+
+    #[test]
+    fn a_directory_or_a_name_below_a_file_is_no_loose_ref() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (file, broken) = (dir.path().join("file"), dir.path().join("broken"));
+        std::fs::write(&file, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\n").unwrap();
+        std::fs::write(&broken, "nonsense\n").unwrap();
+        assert_eq!(read_loose_at(dir.path()).unwrap(), None);
+        assert_eq!(read_loose_at(&file.join("below")).unwrap(), None);
+        assert!(read_loose_at(&file).unwrap().is_some());
+        assert!(read_loose_at(&broken).is_err());
+    }
 
     #[test]
     fn bare_oid_vs_symref() {

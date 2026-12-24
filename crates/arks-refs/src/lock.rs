@@ -144,6 +144,7 @@ impl RefLock {
             f.sync_all().map_err(|e| RefsError::Io(e.to_string()))?;
         }
         drop(f);
+        crate::loose::remove_empty_directories(&self.ref_path);
         std::fs::rename(&self.lock_path, &self.ref_path)
             .map_err(|e| RefsError::Io(e.to_string()))?;
         self.committed = true;
