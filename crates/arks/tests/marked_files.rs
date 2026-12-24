@@ -357,3 +357,35 @@ fn an_edit_outside_the_sparse_patterns_is_in_the_entry() {
         }
     }
 }
+
+/// A file outside of a sparse checkout is not there, and `pull --rebase` goes on without it.
+#[test]
+fn a_pull_with_rebase_goes_on_in_a_sparse_checkout() {
+    let pulled = |program: &str| {
+        let tmp = TempDir::new().unwrap();
+        let root = &tmp.path().join("r");
+        repository(root);
+        ok(root, &["checkout", "-q", "-b", "other"]);
+        write(root, "new", "other");
+        ok(root, &["add", "new"]);
+        ok(root, &["commit", "-q", "-m", "other"]);
+        ok(root, &["checkout", "-q", "main"]);
+        write(root, "mine", "main");
+        ok(root, &["add", "mine"]);
+        ok(root, &["commit", "-q", "-m", "main"]);
+        ok(root, &["sparse-checkout", "set", "--no-cone", "/*", "!/d/"]);
+        write(root, "y", "edited by hand");
+        let args = ["pull", "-q", "--rebase", "--autostash", ".", "other"];
+        let status = run(program, root, &args).status.code().unwrap();
+        let there = root.join("d/x").exists();
+        let marked = ok(root, &["ls-files", "-v", "d/x"]);
+        let (y, new) = (read(root, "y"), read(root, "new"));
+        let stashes = ok(root, &["stash", "list"]);
+        format!("{status} y={y} new={new} d/x={there} {marked} [{stashes}]")
+    };
+    let expected = "0 y=edited by hand new=other d/x=false S d/x []";
+    assert_eq!(pulled(ARKS), expected);
+    if has_git() {
+        assert_eq!(pulled("git"), expected, "git");
+    }
+}
