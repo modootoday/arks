@@ -17,12 +17,16 @@ const VARIABLES: [&str; 7] = [
     "GIT_ICASE_PATHSPECS",
 ];
 
+/// `args` can begin with variables, for example `GIT_LITERAL_PATHSPECS=1`.
 fn run(program: &str, dir: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(program);
     for name in VARIABLES {
         cmd.env_remove(name);
     }
-    cmd.args(args)
+    let variables = args.iter().map_while(|arg| arg.split_once('='));
+    let count = variables.clone().count();
+    cmd.envs(variables)
+        .args(&args[count..])
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", dir.join("no-such-config"))
@@ -71,10 +75,13 @@ struct Left {
     message: String,
 }
 
-fn push_by(program: &str, dir: &str, args: &[&str]) -> Left {
+type Setup = fn(&Path);
+
+fn push_by(program: &str, setup: Setup, dir: &str, args: &[&str]) -> Left {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("r");
     repository(&root);
+    setup(&root);
     let changed = |root: &Path| -> Vec<String> {
         let text = ok(root, &["status", "--porcelain", "-uall"]);
         text.lines().map(|line| line[3..].to_string()).collect()
@@ -82,10 +89,12 @@ fn push_by(program: &str, dir: &str, args: &[&str]) -> Left {
     let before = changed(&root);
     let out = run(program, &root.join(dir), args);
     let after = changed(&root);
-    let taken_out: Vec<String> = before.into_iter().filter(|p| !after.contains(p)).collect();
+    let mut taken_out: Vec<String> = before.into_iter().filter(|p| !after.contains(p)).collect();
     let stashed = root.join(".git/refs/stash").exists();
     let mut recorded: Vec<String> = Vec::new();
+    let mut staged = String::new();
     if stashed {
+        staged = ok(&root, &["diff", "--name-only", "stash^", "stash^2"]);
         let text = ok(&root, &["diff", "--name-only", "stash^", "stash"]);
         recorded.extend(text.lines().map(str::to_string));
         let parents = ok(&root, &["rev-list", "--parents", "-n", "1", "stash"]);
@@ -94,6 +103,10 @@ fn push_by(program: &str, dir: &str, args: &[&str]) -> Left {
             recorded.extend(text.lines().map(str::to_string));
         }
     }
+    recorded.sort();
+    recorded.dedup();
+    taken_out.sort();
+    taken_out.dedup();
     let err = String::from_utf8_lossy(&out.stderr);
     let message = if out.status.success() {
         String::new()
@@ -104,8 +117,21 @@ fn push_by(program: &str, dir: &str, args: &[&str]) -> Left {
             status == Some(128) || program != ARKS,
             "{args:?}: {status:?} {err}"
         );
-        err.trim_end().replace("prefix:", "").replace(":(,", ":(")
+        let top = root.canonicalize().unwrap().display().to_string();
+        let err = err.trim_end().replace(&top, "<top>");
+        err.replace("prefix:", "").replace(":(,", ":(")
     };
+    let literal = args
+        .iter()
+        .any(|arg| arg.to_lowercase().contains("literal"));
+    if !literal || dir.is_empty() {
+        let held = |path: &&String| recorded.contains(path) || staged.lines().any(|p| p == *path);
+        let lost: Vec<_> = taken_out.iter().filter(|path| !held(path)).collect();
+        assert!(
+            lost.is_empty(),
+            "{program} {args:?}: no entry holds {lost:?}"
+        );
+    }
     Left {
         taken_out: taken_out.join(" "),
         recorded: recorded.join(" "),
@@ -114,9 +140,13 @@ fn push_by(program: &str, dir: &str, args: &[&str]) -> Left {
 }
 
 fn push_in(dir: &str, args: &[&str]) -> Left {
-    let arks = push_by(ARKS, dir, args);
+    push_after(|_| {}, dir, args)
+}
+
+fn push_after(setup: Setup, dir: &str, args: &[&str]) -> Left {
+    let arks = push_by(ARKS, setup, dir, args);
     if Command::new("git").arg("--version").output().is_ok() {
-        assert_eq!(arks, push_by("git", dir, args), "git: {args:?}");
+        assert_eq!(arks, push_by("git", setup, dir, args), "git: {args:?}");
     }
     arks
 }
@@ -199,6 +229,36 @@ fn the_global_options_hold() {
     refuses("", &literal, "*.txt");
 }
 
+/// Below the top git records `d/a.txt`, and takes the edit of `a.txt` out of the work tree.
+#[test]
+fn a_literal_argument_is_read_again_at_the_top() {
+    let push = |options: &[&str], path| {
+        let mut args = vec!["--literal-pathspecs", "stash", "push"];
+        args.extend(options);
+        args.extend(["--", path]);
+        let left = push_in("d", &args);
+        (left.taken_out, left.recorded, left.message)
+    };
+    let row = |taken_out: &str, recorded: &str, message: &str| {
+        (taken_out.into(), recorded.into(), message.into())
+    };
+    assert_eq!(push(&[], "a.txt"), row("a.txt", "d/a.txt k", ""));
+    let refused = "fatal: pathspec 'c' did not match any files";
+    assert_eq!(push(&[], "c"), row("", "d/c k", refused));
+    let all = "a.txt b.txt d/a.txt d/c k";
+    assert_eq!(push(&[], "."), row(all, "d/a.txt d/c k", ""));
+    let all = "a.txt b.txt d/a.txt d/c k n/w u.txt";
+    assert_eq!(push(&["-u"], "."), row(all, "d/a.txt d/c k", ""));
+    push(&["-k"], "a.txt");
+    let refused = push(&[], "../a.txt");
+    assert_eq!((&*refused.0, &*refused.1), ("", "a.txt k"));
+    assert!(refused.2.contains("outside repository"), "{}", refused.2);
+
+    let variable = ["GIT_LITERAL_PATHSPECS=1", "stash", "push", "--", "a.txt"];
+    let left = push_in("d", &variable);
+    assert_eq!((&*left.taken_out, &*left.recorded), ("a.txt", "d/a.txt k"));
+}
+
 /// With `-u` the entry is recorded, and the work tree stays as it is.
 #[test]
 fn an_argument_without_a_path_leaves_the_work_tree_alone() {
@@ -207,4 +267,123 @@ fn an_argument_without_a_path_leaves_the_work_tree_alone() {
     assert_eq!(left.message, message);
     assert_eq!(left.taken_out, "");
     assert_eq!(left.recorded, "k u.txt");
+}
+
+#[test]
+fn a_directory_without_a_path_is_accepted() {
+    let empty: Setup = |root| fs::create_dir_all(root.join("e/f")).unwrap();
+    for name in ["e", "e/", "e/f", ":/e"] {
+        let args = ["stash", "push", "-u", "--", name, "a.txt"];
+        let left = push_after(empty, "", &args);
+        assert_eq!((&*left.taken_out, &*left.message), ("a.txt", ""), "{name}");
+    }
+    let args = ["stash", "push", "-u", "--", "e*", "a.txt"];
+    let message = "fatal: pathspec ':(0)e*' did not match any files";
+    assert_eq!(push_after(empty, "", &args).message, message);
+}
+
+#[test]
+fn exclusions_alone_select_from_the_whole_work_tree() {
+    let left = push_in("d", &["stash", "push", "--", ":!a.txt"]);
+    assert_eq!(left.taken_out, "a.txt b.txt d/c k");
+    let left = push_in("d", &["stash", "push", "-u", "--", ":!../d"]);
+    assert_eq!(left.taken_out, "a.txt b.txt k n/w u.txt");
+}
+
+/// The entry is recorded in each case.
+#[test]
+fn a_step_that_is_refused_ends_the_command() {
+    let put_back: Setup = |root| {
+        fs::write(root.join("a.txt"), "two\n").unwrap();
+        ok(root, &["add", "a.txt"]);
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+    };
+    let nothing = "error: No valid patches in input (allow with \"--allow-empty\")";
+    for options in [&[][..], &["-u"], &["-k"]] {
+        let args = [&["stash", "push"], options, &["--", "a.txt"]].concat();
+        assert_eq!(push_after(put_back, "", &args).message, nothing);
+    }
+    let left = push_after(put_back, "", &["stash", "push", "--", "a.txt", "b.txt"]);
+    assert_eq!((&*left.taken_out, &*left.message), ("a.txt b.txt", ""));
+
+    let out_of_index: Setup = |root| {
+        ok(root, &["rm", "-q", "--cached", "d/c"]);
+    };
+    let in_the_way = "error: d/c: already exists in working directory";
+    let left = push_by(ARKS, out_of_index, "", &["stash", "push", "--", "."]);
+    assert_eq!((&*left.taken_out, &*left.message), ("", in_the_way));
+    let left = push_after(out_of_index, "", &["stash", "push", "-u", "--", "d/c"]);
+    assert_eq!((&*left.taken_out, &*left.message), ("d/c", ""));
+    assert!(left.recorded.contains("d/c"));
+
+    let known =
+        |name| format!("error: pathspec ':(0){name}' did not match any file(s) known to git");
+    let left = push_in("", &["stash", "push", "-k", "-u", "--", "u.txt", "b.txt"]);
+    assert_eq!(left.message, known("u.txt"));
+    assert_eq!(left.taken_out, "b.txt u.txt");
+    let left = push_in("", &["stash", "push", "-u", "--", "k"]);
+    assert_eq!(
+        left.message,
+        "fatal: pathspec ':(0)k' did not match any files"
+    );
+    assert_eq!(left.taken_out, "");
+}
+
+#[test]
+fn keep_index_brings_only_the_selected_files_back() {
+    let staged: Setup = |root| {
+        ok(root, &["add", "a.txt", "d/a.txt"]);
+        fs::write(root.join("a.txt"), "more\n").unwrap();
+        fs::write(root.join("d/a.txt"), "more\n").unwrap();
+    };
+    push_after(staged, "", &["stash", "push", "-k", "--", "a.txt"]);
+    push_after(staged, "d", &["stash", "push", "-k", "--", "."]);
+    push_after(staged, "", &["stash", "push", "-k"]);
+}
+
+/// Git does not look at a marked file. An edit of it is in no entry, so it has to stay.
+#[test]
+fn an_edit_of_a_marked_file_stays() {
+    let push = |program, mark, staged, args: &[&str]| {
+        let tmp = TempDir::new().unwrap();
+        let root = &tmp.path().join("r");
+        repository(root);
+        let file = root.join("a.txt");
+        fs::write(&file, if staged { "staged\n" } else { "one\n" }).unwrap();
+        ok(root, &["add", "a.txt"]);
+        ok(root, &["update-index", mark, "a.txt"]);
+        fs::write(&file, "edited\n").unwrap();
+        let status = run(program, root, args).status;
+        let left = fs::read_to_string(&file).unwrap();
+        (status.success(), left)
+    };
+    let keep = ["stash", "push", "-k", "--", "."];
+    let rows = [
+        ("--skip-worktree", true, &["stash", "push", "--", "."][..]),
+        ("--skip-worktree", true, &["stash", "push", "--", "a.txt"]),
+        ("--skip-worktree", true, &keep),
+        ("--skip-worktree", false, &keep),
+        (
+            "--assume-unchanged",
+            true,
+            &["stash", "push", "--", "a.txt"],
+        ),
+        ("--assume-unchanged", true, &keep),
+    ];
+    for (mark, staged, args) in rows {
+        let expected = (!staged, "edited\n".to_string());
+        for program in [ARKS, "git"] {
+            if Command::new(program).arg("--version").output().is_ok() {
+                let left = push(program, mark, staged, args);
+                assert_eq!(left, expected, "{program} {mark} {staged} {args:?}");
+            }
+        }
+    }
+}
+
+/// `n` has only files that the entry takes away, and the command was started there.
+#[test]
+fn the_start_directory_may_go_away() {
+    let left = push_in("n", &["stash", "push", "-u", "-k", "--", "."]);
+    assert_eq!(left.recorded, "k n/w");
 }

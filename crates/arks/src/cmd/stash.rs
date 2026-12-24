@@ -19,7 +19,9 @@ mod entry;
 mod merge;
 mod selected;
 mod staged;
+mod undo;
 mod untracked;
+mod work_tree_entry;
 
 use self::apply::{Stop, apply_and_tell};
 pub(crate) use self::autostash::{
@@ -27,8 +29,9 @@ pub(crate) use self::autostash::{
 };
 use self::entry::{Entry, Says, entry};
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
-use self::selected::Selected;
+use self::selected::{Selected, kind};
 use self::staged::ready_index;
+use self::work_tree_entry::work_tree_entry;
 use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
@@ -230,8 +233,6 @@ struct Created {
     tracked: Vec<String>,
     /// Untracked (and with `-a` ignored) files recorded in the third parent.
     untracked: Vec<String>,
-    /// An argument that names neither a tracked nor an untracked file.
-    names_nothing: Option<String>,
 }
 
 /// Build the stash commits (`I`, optional `U`, `W`) without touching refs,
@@ -246,16 +247,22 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         return Err(CliError::fatal("could not save index tree"));
     }
     let head_map = commit_entry_map(repo, &head)?;
-    let mut selected = Selected::new(repo, &work, &index, &head_map, o)?;
+    let selected = Selected::new(repo, &work, &index, o)?;
     let (untracked, any_untracked) =
-        untracked::to_save(&work, &index.entries, o.untracked, &mut selected)?;
-    let chosen = selected.done();
-    let matches = |p: &str| chosen.recorded(p);
+        untracked::to_save(&work, &index.entries, o.untracked, &selected)?;
+    let paths = index.entries.iter().map(|e| (&e.path, e.mode));
+    let paths = paths.chain(head_map.iter().map(|(path, side)| (path, side.1)));
+    let matched: std::collections::HashSet<String> = paths
+        .filter(|(path, mode)| selected.has(path, kind(*mode)))
+        .map(|(path, _)| path.clone())
+        .collect();
+    drop(selected);
+    let matches = |p: &str| matched.contains(p);
     let indexed: std::collections::HashSet<String> =
         index.entries.iter().map(|e| e.path.clone()).collect();
     let i_tree = tree_of(repo, &index.entries)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
-    let (check_filemode, check_symlinks) = stash_repo_flags(repo);
+    let flags = stash_repo_flags(repo);
     // Work-tree state of tracked files (deleted files drop out); outside the
     // pathspec, and with --staged, the index state is kept.
     let mut w_entries = Vec::with_capacity(index.entries.len());
@@ -271,67 +278,12 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             w_entries.push(e.clone());
             continue;
         }
-        let abs = work.join(&e.path);
-        let Ok(meta) = fs::symlink_metadata(&abs) else {
-            tracked.push(e.path.clone());
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            let mut ent = e.clone();
-            let bytes = crate::cmd::shared::read_link_git_bytes(&abs)?;
-            ent.size = bytes.len().min(u32::MAX as usize) as u32;
-            ent.oid = put(repo, ObjectKind::Blob, bytes)?;
-            ent.mode = 0o120000;
-            beside += usize::from(e.mode == 0o160000 && !staged_change);
-            if staged_change || ent.oid != e.oid || ent.mode != e.mode {
-                tracked.push(e.path.clone());
-            }
-            w_entries.push(ent);
-            continue;
-        }
-        let file_for_submodule = e.mode == 0o160000
-            && meta.is_file()
-            && crate::cmd::submodule_state::in_directories(&work, &e.path);
-        if e.mode == 0o160000 && !file_for_submodule {
-            if staged_change {
-                tracked.push(e.path.clone());
-            }
-            w_entries.push(e.clone());
-            continue;
-        }
-        if !meta.is_file() {
-            continue;
-        }
-        let mut ent = e.clone();
-        beside += usize::from(file_for_submodule && !staged_change);
-        let replaced_by_file = file_for_submodule || (check_symlinks && e.mode == 0o120000);
-        if replaced_by_file || !crate::cmd::shared::index_stat_matches(e, &meta) {
-            let raw = fs::read(&abs)?;
-            let bytes = if e.mode == 0o120000 && !check_symlinks {
-                raw.clone()
-            } else {
-                eol_cfg
-                    .normalize_checkin_for_entry(repo, &work, &e.path, Some(&e.oid), &raw)
-                    .into_owned()
-            };
-            ent.size = raw.len().min(u32::MAX as usize) as u32;
-            ent.oid = put(repo, ObjectKind::Blob, bytes)?;
-        }
-        if replaced_by_file {
-            ent.mode = if check_filemode {
-                crate::cmd::shared::file_mode(&meta)
-            } else {
-                0o100644
-            };
-        } else if check_filemode && e.mode != 0o120000 {
-            // chmod updates st_mode/ctime without changing mtime or size, so mode
-            // must be checked even when index_stat_matches() skips content hashing.
-            ent.mode = crate::cmd::shared::file_mode(&meta);
-        }
-        if staged_change || ent.oid != e.oid || ent.mode != e.mode {
+        let found = work_tree_entry(repo, &work, e, staged_change, &eol_cfg, flags)?;
+        if found.changed {
+            beside += usize::from(found.beside);
             tracked.push(e.path.clone());
         }
-        w_entries.push(ent);
+        w_entries.extend(found.entry);
     }
     // Paths staged for deletion inside the pathspec.
     for p in head_map.keys() {
@@ -344,7 +296,6 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     if tracked.len() == beside && !any_untracked {
         return Ok(None);
     }
-    tracked.retain(|p| chosen.taken_out(p));
     let w_tree = tree_of(repo, &w_entries)?;
     let h_commit = crate::cmd::log_format::read_commit(repo, &head)?;
     let branch = match repo.head_target()? {
@@ -415,7 +366,6 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         head,
         tracked,
         untracked,
-        names_nothing: chosen.names_nothing,
     }))
 }
 
@@ -531,19 +481,22 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
     if !o.quiet {
         println!("Saved working directory and index state {}", c.message);
     }
-    // As git: the entry is there now, and nothing is taken out of the work tree.
-    if let Some(arg) = c.names_nothing.filter(|_| !o.staged) {
-        return Err(CliError::fatal(format!(
-            "pathspec '{arg}' did not match any files"
-        )));
-    }
     let work = work_tree(&repo)?;
     let head = c.head;
-    if o.pathspecs.is_empty() && !o.staged && !o.keep_index {
+    if !o.pathspecs.is_empty() && !o.staged {
+        let head = commit_entry_map(&repo, &head)?;
+        return undo::undo(&mut repo, &work, o, &head);
+    }
+    if !o.staged {
+        // It refuses to touch an edit that the entry cannot hold (`update-index
+        // --assume-unchanged` and `--skip-worktree`).
+        let stashed = read_index(&repo)?;
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head)?;
+        if o.keep_index {
+            undo::keep_index(&repo, &work, &stashed, None)?;
+        }
     } else {
-        // Reset only the stashed paths: to HEAD, or with --keep-index the
-        // work tree to the index; with --staged only the staged changes go.
+        // Only the staged changes go.
         let head_tree = crate::cmd::log_format::read_commit(&repo, &head)?.tree;
         let head_entries = head_entry_map(&repo, &head_tree)?;
         let mut index = read_index(&repo)?;
@@ -557,50 +510,35 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         for p in &c.tracked {
             let h = head_entries.get(p).copied();
             let cur = idx.get(p);
-            if o.keep_index && !o.staged {
-                let side = cur.map(|e| (e.oid, e.mode));
-                if let Some(e) = checkout_blob(&repo, &work, p, side, &eol_cfg)? {
-                    index.entries.retain(|x| &x.path != p);
-                    index.entries.push(e);
-                }
-                continue;
-            }
-            if o.staged {
-                // Undo the staged change; the work tree follows only when it
-                // held exactly the staged content.
-                let clean = worktree_differs(
-                    &repo,
-                    &work,
-                    p,
-                    cur.map(|e| (e.oid, e.mode)),
-                    &eol_cfg,
-                    check_filemode,
-                    check_symlinks,
-                )
-                .map(|d| !d)?;
-                index.entries.retain(|x| &x.path != p);
-                if clean {
-                    if let Some(e) = checkout_blob(&repo, &work, p, h, &eol_cfg)? {
-                        index.entries.push(e);
-                    }
-                } else if let Some((oid, mode)) = h {
-                    let mut e = cur.cloned().unwrap_or_else(|| {
-                        crate::cmd::working_tree::stat_entry(
-                            p,
-                            oid,
-                            &fs::symlink_metadata(work.join(p))
-                                .unwrap_or_else(|_| fs::metadata(&work).unwrap()),
-                        )
-                    });
-                    e.oid = oid;
-                    e.mode = mode;
-                    e.mtime_sec = 0;
-                    index.entries.push(e);
-                }
-                continue;
-            }
+            // Undo the staged change; the work tree follows only when it
+            // held exactly the staged content.
+            let clean = worktree_differs(
+                &repo,
+                &work,
+                p,
+                cur.map(|e| (e.oid, e.mode)),
+                &eol_cfg,
+                check_filemode,
+                check_symlinks,
+            )
+            .map(|d| !d)?;
             index.entries.retain(|x| &x.path != p);
-            if let Some(e) = checkout_blob(&repo, &work, p, h, &eol_cfg)? {
+            if clean {
+                if let Some(e) = checkout_blob(&repo, &work, p, h, &eol_cfg)? {
+                    index.entries.push(e);
+                }
+            } else if let Some((oid, mode)) = h {
+                let mut e = cur.cloned().unwrap_or_else(|| {
+                    crate::cmd::working_tree::stat_entry(
+                        p,
+                        oid,
+                        &fs::symlink_metadata(work.join(p))
+                            .unwrap_or_else(|_| fs::metadata(&work).unwrap()),
+                    )
+                });
+                e.oid = oid;
+                e.mode = mode;
+                e.mtime_sec = 0;
                 index.entries.push(e);
             }
         }

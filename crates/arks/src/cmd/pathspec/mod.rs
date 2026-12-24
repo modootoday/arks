@@ -35,8 +35,19 @@ pub(crate) struct Settings {
     pub icase: bool,
 }
 
+/// What a command selects from when all its arguments are exclusions (measured, git 2.43.0 and
+/// 2.56.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Everything {
+    /// The current directory: `rm`, `ls-files`, `grep`, `clean`.
+    Directory,
+    /// The whole work tree: `add`, `commit`, `checkout`, `restore`, `reset`, `stash push`.
+    WorkTree,
+}
+
 /// Where the arguments are read from.
 pub(crate) struct Place<'a> {
+    pub everything: Everything,
     /// The current directory below the top of the work tree, `/` between the names;
     /// empty at the top.
     pub cwd: &'a str,
@@ -78,13 +89,13 @@ impl fmt::Display for PathspecError {
 }
 
 /// The path arguments of one command, in their order.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Pathspec {
     items: Vec<Item>,
 }
 
 /// One argument.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Item {
     /// As typed, for messages.
     typed: String,
@@ -214,13 +225,28 @@ impl Selection {
         any
     }
 
-    /// The first argument that selects and has found nothing, or `None`. It is written for a
-    /// command at the top of the work tree, `:(icase,prefix:2)d/x` for `:(icase)x` in `d`:
-    /// that is what `git stash` 2.56.1 prints.
-    pub(crate) fn first_without_a_path(&self) -> Option<&str> {
-        let mut all = self.items.iter().zip(&self.seen);
-        let missing = all.find(|(item, seen)| !item.exclude && seen.is_none());
-        missing.map(|(item, _)| item.at_top.as_str())
+    /// Count an argument that has found nothing as one that has found something when `there`
+    /// says so of its name, a path below the top of the work tree.
+    pub(crate) fn accept(&mut self, there: impl Fn(&str) -> bool) {
+        for (item, seen) in self.items.iter().zip(&mut self.seen) {
+            if seen.is_none() && !item.exclude && there(&item.name) {
+                *seen = Some(Found::Below);
+            }
+        }
+    }
+
+    /// The arguments that have found nothing, as a message of stock git lists them: an exclusion
+    /// only when no argument found anything. They are written for a command at the top of the
+    /// work tree, `:(icase,prefix:2)d/x` for `:(icase)x` in `d`: that is what `git stash`
+    /// 2.56.1 prints.
+    pub(crate) fn without_a_path(&self) -> Vec<&str> {
+        let all = self.items.iter().zip(&self.seen);
+        let nothing = all
+            .clone()
+            .all(|(item, seen)| item.exclude || seen.is_none());
+        all.filter(|(item, seen)| seen.is_none() && (nothing || !item.exclude))
+            .map(|(item, _)| item.at_top.as_str())
+            .collect()
     }
 
     /// The arguments as typed (`.` when there are only exclusions), with what each found

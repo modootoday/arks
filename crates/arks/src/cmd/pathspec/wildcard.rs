@@ -15,14 +15,14 @@
 const SPECIAL: &[u8] = b"*?[\\";
 
 /// A pattern that has to match the whole text. Bytes are compared, so `?` is one byte.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Wildcard {
     /// `None`: the pattern matches nothing.
     tokens: Option<Vec<Token>>,
     icase: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Token {
     Byte(u8),
     One {
@@ -38,14 +38,14 @@ enum Token {
     Rest,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Set {
     negated: bool,
     slash: bool,
     elements: Vec<Element>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Element {
     Byte(u8),
     Range(u8, u8),
