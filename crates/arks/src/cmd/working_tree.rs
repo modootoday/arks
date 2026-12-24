@@ -1027,7 +1027,6 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     let force = p.count("force");
     let dry_run = p.on("dry-run");
     let interactive = p.on("interactive");
-    let dirs = p.on("-d");
     let quiet = p.on("quiet");
     let excludes: Vec<String> = p
         .values("exclude")
@@ -1042,12 +1041,7 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
     }
     let mut paths = p.args();
     paths.extend(p.after_dashdash());
-    // Read as a plain name, `:!keep` would not protect `keep`.
-    if let Some(spec) = paths.iter().find(|s| s.len() > 1 && s.starts_with(':')) {
-        return Err(CliError::fatal(format!(
-            "pathspec magic in '{spec}' is not supported by clean"
-        )));
-    }
+    let directories = p.on("-d") || !paths.is_empty();
     let repo = open_repo()?;
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     let require_force = cfg
@@ -1076,36 +1070,10 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
                 .map(|r| r.to_string_lossy().replace('\\', "/"))
         })
         .unwrap_or_default();
-    let mut specs: Vec<String> = Vec::new();
-    for p in &paths {
-        // As in Git, a path that leaves the work tree on its way is outside,
-        // even when it comes back in.
-        let mut depth = cwd_rel.split('/').filter(|c| !c.is_empty()).count();
-        for part in Path::new(p).components() {
-            match part {
-                std::path::Component::Normal(_) => depth += 1,
-                std::path::Component::ParentDir if depth > 0 => depth -= 1,
-                std::path::Component::ParentDir if !Path::new(p).is_absolute() => {
-                    return Err(CliError::fatal(format!(
-                        "{p}: '{p}' is outside repository at '{}'",
-                        canon(&work).display()
-                    )));
-                }
-                _ => {}
-            }
-        }
-        let mut rel = crate::cmd::core::pathspec_rel(&work, p)?;
-        // A trailing slash selects a directory, not a link to one; `.` and
-        // `..` are read as if they had one.
-        let last = p.rsplit('/').next().unwrap_or(p);
-        if matches!(last, "" | "." | "..") && !rel.is_empty() {
-            rel.push('/');
-        }
-        specs.push(rel);
-    }
-    if paths.is_empty() {
-        specs.push(cwd_rel.clone());
-    }
+    // Without arguments that is the current directory, and no magic applies to it.
+    let everything = super::pathspec::Everything::Directory;
+    let spec = super::pathspec_args::read(&work, &paths, everything)?;
+    let attributes = super::pathspec_args::attributes(&repo, &work, &index);
     // With `-x` only the `-e` patterns still protect a file.
     let rules = if p.on("-x") {
         Ignore::explicit(&work)
@@ -1116,9 +1084,9 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
         work: &work,
         rules: rules.with_cli_patterns(&excludes),
         only_ignored,
-        directories: dirs || !paths.is_empty(),
+        directories,
         nested_repositories: force > 1,
-        specs,
+        paths: Some((&spec, &attributes)),
     }
     .entries(&index.entries);
     // As in Git, a path that cannot be examined ends the command before

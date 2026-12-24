@@ -1,45 +1,28 @@
-//! What `clean` deletes: the decision about each path, the removal, and the
-//! lines printed for both.
+//! What `clean` deletes: the removal, and the lines printed for it.
 //!
-//! [`Selection`] decides file by file and nested repository by nested
-//! repository; [`Remover`] deletes exactly those and then the directories
-//! that are empty. A directory in the list never stands for what is in it, so
-//! a path that was not decided on stays, and its directory with it. The one
-//! deletion of a whole tree is that of a nested repository, which takes `-ff`
-//! and a pathspec that covers its root.
+//! [`Selection`] decides which paths go; [`Remover`] deletes exactly those. For a directory
+//! that goes as a whole they are all that was in it when it was decided on, so a file that
+//! comes later stays, and its directory with it. The one deletion of a whole tree is that of
+//! a nested repository, which takes `-ff`.
 //! Primary: git-clean(1), <https://git-scm.com/docs/git-clean>.
+
+mod selected;
+
+pub(crate) use selected::Selection;
 
 use crate::cmd::diffcore::emit::quote_path;
 use crate::cmd::ignore::Ignore;
 use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-
-/// The options that select paths.
-pub(crate) struct Selection<'a> {
-    pub(crate) work: &'a Path,
-    /// What an ignored file is; with `-x` only the `-e` patterns.
-    pub(crate) rules: Ignore,
-    /// `-X`: delete the ignored files and nothing else. Otherwise they stay.
-    pub(crate) only_ignored: bool,
-    /// `-d`, or any pathspec: untracked directories are deleted.
-    pub(crate) directories: bool,
-    /// `-ff`: nested repositories are deleted too.
-    pub(crate) nested_repositories: bool,
-    /// Work-tree-relative paths; an empty one selects everything, and one
-    /// with a trailing `/` only a directory.
-    pub(crate) specs: Vec<String>,
-}
 
 /// A path that was decided on.
 pub(crate) struct Entry {
     path: PathBuf,
     kind: Kind,
-    /// `false` when the path goes only together with the directory it is in.
-    alone: bool,
 }
 
 enum Kind {
@@ -59,30 +42,7 @@ enum Kind {
 
 impl Entry {
     fn new(path: PathBuf, kind: Kind) -> Self {
-        Self {
-            path,
-            kind,
-            alone: true,
-        }
-    }
-
-    fn with_directory(path: PathBuf, kind: Kind) -> Self {
-        Self {
-            path,
-            kind,
-            alone: false,
-        }
-    }
-
-    /// The entries that go although the directory they are in stays.
-    fn on_their_own(entries: Vec<Self>, out: &mut Vec<Self>) {
-        for entry in entries {
-            if entry.alone {
-                out.push(entry);
-            } else if let Kind::Directory { entries, .. } = entry.kind {
-                Self::on_their_own(entries, out);
-            }
-        }
+        Self { path, kind }
     }
 
     /// Refuse an entry whose metadata cannot be read.
@@ -110,277 +70,30 @@ impl Entry {
     }
 }
 
-/// What is below a directory.
-#[derive(Default)]
-struct Found {
-    /// There are ignored paths.
-    ignored: bool,
-    /// There are untracked paths that are not ignored.
-    plain: bool,
-    entries: Vec<Entry>,
-    /// There are paths that are not among the entries.
-    undecided: bool,
-}
-
-impl Found {
-    fn kind(ignored: bool) -> Self {
-        Self {
-            ignored,
-            plain: !ignored,
-            ..Self::default()
-        }
+/// What the untracked path `path` is, with all that is in it. With `repositories` a nested
+/// repository goes too.
+fn everything(path: &Path, repositories: bool) -> Kind {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        return Kind::File;
     }
-
-    fn entry(self, entry: Entry) -> Self {
-        Self {
-            entries: vec![entry],
-            ..self
-        }
-    }
-
-    /// Take over what was found for one path of the directory.
-    fn add(&mut self, other: Self) {
-        self.ignored |= other.ignored;
-        self.plain |= other.plain;
-        self.undecided |= other.undecided || other.entries.is_empty();
-        self.entries.extend(other.entries);
-    }
-}
-
-/// The index, as `clean` asks about it.
-struct Tracked<'a> {
-    paths: HashSet<&'a str>,
-    directories: HashSet<&'a str>,
-    submodules: HashSet<&'a str>,
-}
-
-impl<'a> Tracked<'a> {
-    fn new(entries: &'a [IndexEntry]) -> Self {
-        let mut tracked = Self {
-            paths: HashSet::new(),
-            directories: HashSet::new(),
-            submodules: HashSet::new(),
+    if holds_repository(path) {
+        return match repositories {
+            true => Kind::Repository,
+            false => Kind::Skipped,
         };
-        for e in entries {
-            let path = e.path.as_str();
-            tracked.paths.insert(path);
-            if e.mode == 0o160000 {
-                tracked.submodules.insert(path);
-            }
-            let mut end = path.len();
-            while let Some(i) = path[..end].rfind('/') {
-                if !tracked.directories.insert(&path[..i]) {
-                    break;
-                }
-                end = i;
-            }
-        }
-        tracked
     }
-}
-
-impl Selection<'_> {
-    /// The paths to delete, sorted by name.
-    pub(crate) fn entries(&mut self, index: &[IndexEntry]) -> Vec<Entry> {
-        let tracked = Tracked::new(index);
-        let work = self.work;
-        let found = self.visit(&tracked, work, "", false);
-        let mut entries = Vec::new();
-        Entry::on_their_own(found.entries, &mut entries);
-        entries.sort_by_cached_key(|e| e.name(work));
-        entries
-    }
-
-    /// Whether a pathspec names `rel` or a directory above it.
-    fn selects(&self, rel: &str, is_dir: bool) -> bool {
-        self.specs.iter().any(|s| {
-            let name = s.trim_end_matches('/');
-            s.is_empty() || is_below(rel, name) || (rel == name && (is_dir || name == s))
-        })
-    }
-
-    /// Whether a pathspec points into the directory `rel`. The directory
-    /// itself then stays, even when `dir` names it too; only `dir/` counts for
-    /// more.
-    fn leads_into(&self, rel: &str) -> bool {
-        self.specs
-            .iter()
-            .any(|s| is_below(s.trim_end_matches('/'), rel))
-            && !self.specs.contains(&format!("{rel}/"))
-    }
-
-    /// Decide about the paths in the directory `rel`; `ignored` when a rule
-    /// excludes the directory.
-    fn visit(&mut self, tracked: &Tracked<'_>, path: &Path, rel: &str, ignored: bool) -> Found {
-        let mut found = Found::default();
-        let entries = match fs::read_dir(path) {
-            Ok(entries) => entries,
-            Err(e) => {
-                eprintln!("warning: could not open directory '{rel}/': {}", reason(&e));
-                return found;
-            }
-        };
-        for entry in entries {
-            let Ok((name, kind)) = entry.and_then(|e| Ok((e.file_name(), e.file_type()?))) else {
-                found.undecided = true;
-                continue;
-            };
-            if name == ".git" {
-                continue;
-            }
-            let path = path.join(&name);
-            let name = name.to_string_lossy();
-            let rel = if rel.is_empty() {
-                name.into_owned()
-            } else {
-                format!("{rel}/{name}")
-            };
-            let ignored = ignored || self.rules.is_ignored(&rel, kind.is_dir());
-            found.add(if kind.is_dir() {
-                self.visit_directory(tracked, path, &rel, ignored)
-            } else if tracked.paths.contains(rel.as_str()) || !self.selects(&rel, false) {
-                Found::default()
-            } else if !kind.is_file() && !kind.is_symlink() {
-                // Git does not list a socket or a pipe by itself.
-                Found::default().entry(Entry::with_directory(path, Kind::File))
-            } else if ignored == self.only_ignored {
-                Found::kind(ignored).entry(Entry::new(path, Kind::File))
-            } else {
-                Found::kind(ignored)
-            });
-        }
-        found
-    }
-
-    /// What goes in the directory `path`. An untracked one goes as a whole when nothing in
-    /// it stays; otherwise what goes in it is listed one by one.
-    /// Cite: <https://git-scm.com/docs/git-clean> (`-d`, `-X` and `<pathspec>`).
-    fn visit_directory(
-        &mut self,
-        tracked: &Tracked<'_>,
-        path: PathBuf,
-        rel: &str,
-        ignored: bool,
-    ) -> Found {
-        let (selected, leads) = (self.selects(rel, true), self.leads_into(rel));
-        if tracked.submodules.contains(rel) || !(selected || leads) {
-            return Found::default();
-        }
-        if tracked.directories.contains(rel) {
-            return self.visit(tracked, &path, rel, ignored);
-        }
-        // A directory in the place of a tracked file does not go as a whole.
-        let replaces = tracked.paths.contains(rel);
-        if holds_repository(&path) {
-            return match replaces {
-                true => Found::default(),
-                false => self.nested_repository(path, ignored, selected, leads),
-            };
-        }
-        if ignored && !self.only_ignored {
-            return Found::kind(true);
-        }
-        if !self.directories && !self.only_ignored {
-            return Found::default();
-        }
-        if ignored && selected && !leads {
-            if replaces {
-                return Found::default();
-            }
-            if !self.directories {
-                return Self::left_out(path);
-            }
-            let kind = self.everything(&path);
-            return Found::kind(true).entry(Entry::new(path, kind));
-        }
-        let mut found = self.visit(tracked, &path, rel, ignored);
-        if !selected || found.undecided || (self.only_ignored && !found.ignored) {
-            return found;
-        }
-        if replaces && !leads {
-            return Found::default();
-        }
-        if !self.directories {
-            return Self::left_out(path);
-        }
-        // `visit` passes over a `.git`. This one is no repository, so it goes too.
-        let dot_git = path.join(".git");
-        if fs::symlink_metadata(&dot_git).is_ok() {
-            let kind = self.everything(&dot_git);
-            found.entries.push(Entry::with_directory(dot_git, kind));
-        }
-        let kind = Kind::Directory {
-            entries: std::mem::take(&mut found.entries),
-            kept: false,
-        };
-        found.entry(match leads {
-            true => Entry::with_directory(path, kind),
-            false => Entry::new(path, kind),
-        })
-    }
-
-    /// An ignored directory without `-d`. It stays with all that is in it, and the one
-    /// above it is no less an ignored directory for that.
-    fn left_out(path: PathBuf) -> Found {
-        let kind = Kind::Directory {
-            entries: Vec::new(),
-            kept: true,
-        };
-        Found::kind(true).entry(Entry::with_directory(path, kind))
-    }
-
-    fn nested_repository(
-        &self,
-        path: PathBuf,
-        ignored: bool,
-        selected: bool,
-        leads: bool,
-    ) -> Found {
-        if !self.nested_repositories {
-            Found::default().entry(Entry::with_directory(path, Kind::Skipped))
-        } else if ignored != self.only_ignored {
-            Found::kind(ignored)
-        } else if leads && selected {
-            Found::default().entry(Entry::with_directory(path, Kind::Repository))
-        } else if leads {
-            Found::default()
-        } else if self.directories {
-            Found::kind(ignored).entry(Entry::new(path, Kind::Repository))
+    let mut entries = Vec::new();
+    let mut kept = false;
+    for entry in fs::read_dir(path).into_iter().flatten() {
+        if let Ok(entry) = entry {
+            let child = entry.path();
+            let kind = everything(&child, repositories);
+            entries.push(Entry::new(child, kind));
         } else {
-            Found::kind(ignored)
+            kept = true;
         }
     }
-
-    /// All that is in a `.git` that is no repository.
-    fn everything(&self, path: &Path) -> Kind {
-        if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
-            return Kind::File;
-        }
-        if holds_repository(path) {
-            return if self.nested_repositories {
-                Kind::Repository
-            } else {
-                Kind::Skipped
-            };
-        }
-        let mut entries = Vec::new();
-        let mut kept = false;
-        for entry in fs::read_dir(path).into_iter().flatten() {
-            if let Ok(entry) = entry {
-                let child = entry.path();
-                let kind = self.everything(&child);
-                entries.push(Entry::with_directory(child, kind));
-            } else {
-                kept = true;
-            }
-        }
-        Kind::Directory { entries, kept }
-    }
-}
-
-fn is_below(path: &str, dir: &str) -> bool {
-    path.strip_prefix(dir)
-        .is_some_and(|rest| rest.starts_with('/'))
+    Kind::Directory { entries, kept }
 }
 
 /// An I/O error as Git words it, without the `(os error N)` tail.
@@ -427,7 +140,7 @@ pub(crate) fn remove_empty_directories(work: &Path, index: &[IndexEntry], all: b
         only_ignored: false,
         directories: true,
         nested_repositories: false,
-        specs: vec![String::new()],
+        paths: None,
     }
     .entries(index);
     let mut remover = Remover {
@@ -756,7 +469,7 @@ mod tests {
             only_ignored: false,
             directories: true,
             nested_repositories: true,
-            specs: vec![String::new()],
+            paths: None,
         }
         .entries(&[])
     }
