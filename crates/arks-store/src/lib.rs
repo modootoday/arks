@@ -13,12 +13,13 @@
 
 mod fs;
 mod memory;
+pub mod pack_files;
 
 pub use arks_hash::ObjectFormat;
 pub use arks_object::RawObject;
 pub use arks_oid::Oid;
 
-pub use fs::{FilesystemGitStore, PendingPackPersist, write_promisor_marker};
+pub use fs::{FilesystemGitStore, PendingPackPersist};
 pub use memory::MemoryObjectStore;
 
 /// Git-first object store facade (filesystem `.git` / loose objects).

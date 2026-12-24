@@ -8,7 +8,7 @@
 #[cfg(all(test, unix))]
 mod beside_another_program;
 
-use crate::cmd::plumbing_ext::{moment, old_packs};
+use crate::cmd::plumbing_ext::{flush_setting, moment, old_packs, refuse_damaged_index};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
 use arks_lease::{DurableLeaseStore, LeaseError, maint_scope};
@@ -16,10 +16,12 @@ use arks_object::RawObject;
 use arks_oid::Oid;
 use arks_pack::{PackIndex, PackIndexView};
 use arks_store::ObjectStore;
+use arks_store::pack_files::{PackContent, clear_leftovers, place_pack, remove_pack};
 use std::collections::HashSet;
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+const UNUSABLE_INDEX: &str = "cannot open pack index";
 const HOLDER: &str = "arks-maint";
 const TTL_SECS: u64 = 120;
 
@@ -102,6 +104,7 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
             ));
         }
     }
+    refuse_damaged_index(&repo, UNUSABLE_INDEX)?;
     drop(repo);
     if cfg.get("gc.packrefs").as_deref() != Some("false") {
         crate::cmd::pack_refs::cmd_pack_refs(&["--all".to_string(), "--prune".to_string()])?;
@@ -118,6 +121,7 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
     })?;
     if let Some(cut) = cutoff {
         let repo = open_repo()?;
+        clear_leftovers(repo.store().objects_dir(), unix_time(cut));
         // First the loose objects, then what is reachable: an object that another program
         // writes meanwhile is not in the list.
         let loose = crate::cmd::plumbing_ext::loose_objects(&repo);
@@ -189,6 +193,15 @@ pub fn cmd_repack(args: &[String]) -> CliResult<()> {
     let on = |n: &str| items.on(n);
     let keep_packs = items.values("keep-pack");
     let cruft = on("cruft");
+    // These look at the objects that nothing uses as well.
+    let looks_at_all = on("-A")
+        || cruft
+        || on("keep-unreachable")
+        || items.value("unpack-unreachable").is_some()
+        || items.value("geometric").is_some();
+    if on("-d") && looks_at_all {
+        refuse_damaged_index(&open_repo()?, UNUSABLE_INDEX)?;
+    }
     let parse_usize = |k: &str| items.value(k).and_then(|v| v.parse::<usize>().ok());
     run_repack(&RepackOpts {
         all: on("-a") || on("-A") || cruft,
@@ -405,7 +418,7 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
                 repack_for_task(task)?;
                 let has_packs = fs::read_dir(&pack_dir).is_ok_and(|rd| {
                     rd.flatten()
-                        .any(|e| e.file_name().to_string_lossy().ends_with(".pack"))
+                        .any(|e| e.file_name().to_string_lossy().ends_with(".idx"))
                 });
                 if has_packs {
                     crate::cmd::midx::cmd_multi_pack_index(&["write".to_string()])?;
@@ -429,14 +442,19 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
 /// Pack everything in use into one pack. What nothing uses becomes loose, as
 /// with `gc`, and stays until `gc` or `prune` find it old enough.
 fn repack_for_task(task: &str) -> CliResult<()> {
-    let done = run_repack(&RepackOpts {
-        all: true,
-        loosen_unreachable: true,
-        delete: true,
-        quiet: true,
-        ..RepackOpts::default()
-    });
-    done.map_err(|e| match e {
+    let run = || {
+        if task == "gc" {
+            refuse_damaged_index(&open_repo()?, UNUSABLE_INDEX)?;
+        }
+        run_repack(&RepackOpts {
+            all: true,
+            loosen_unreachable: true,
+            delete: true,
+            quiet: true,
+            ..RepackOpts::default()
+        })
+    };
+    run().map_err(|e| match e {
         CliError::Exit(128, text) => {
             CliError::Exit(1, format!("{text}\nerror: task '{task}' failed"))
         }
@@ -628,22 +646,13 @@ struct RepackOpts {
     threads: Option<usize>,
 }
 
-/// Remove the multi-pack-index with its bitmaps and reverse indexes.
-///
-/// It names the packs it covers, so it goes before any of them does: a pack
-/// directory without it is sound, one with a stale index is not.
-fn remove_midx_files(pack_dir: &std::path::Path) -> CliResult<()> {
-    match fs::remove_file(pack_dir.join("multi-pack-index")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
-    for e in fs::read_dir(pack_dir)?.flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with("multi-pack-index-") && (n.ends_with(".bitmap") || n.ends_with(".rev")) {
-            let _ = fs::remove_file(e.path());
-        }
-    }
-    Ok(())
+/// Seconds since 1970 as a time of the file system. `now` as an expiry date is later than any
+/// time that Windows knows; there it is the end of the year 9999.
+pub(crate) fn unix_time(seconds: i64) -> SystemTime {
+    let after = |seconds: u64| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds));
+    after(seconds.max(0).unsigned_abs())
+        .or_else(|| after(253_402_300_799))
+        .unwrap_or_else(SystemTime::now)
 }
 
 fn run_repack(o: &RepackOpts) -> CliResult<()> {
@@ -815,17 +824,11 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             let _ = write!(hex, "{b:02x}");
         }
         let new_base = pack_dir.join(format!("pack-{hex}"));
-        let pack_path = new_base.with_extension("pack");
-        let idx_path = new_base.with_extension("idx");
         let index = PackIndex::from_entries(format, written.entries, written.checksum)?;
         let idx_bytes = index.encode()?;
-        fs::create_dir_all(&pack_dir)?;
-        if !pack_path.is_file() {
-            fs::write(&pack_path, &written.pack)?;
-        }
-        if !idx_path.is_file() {
-            fs::write(&idx_path, &idx_bytes)?;
-        }
+        let flush = flush_setting(Some(repo.common_dir()));
+        let pack = PackContent::Bytes(&written.pack);
+        place_pack(&new_base, pack, &[], &idx_bytes, flush)?;
         old_packs::refuse_incomplete(&repo, &new_base, index.entries.len())?;
         moment::reached("pack written");
         if o.delete {
@@ -835,14 +838,12 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                     repo.store_mut().put(format, &obj)?;
                 }
                 repo.store().release_pack_readers();
-                remove_midx_files(&pack_dir)?;
+                old_packs::remove_midx_files(&pack_dir)?;
                 for (base, kept, _) in &packs {
                     if *kept || *base == new_base {
                         continue;
                     }
-                    for ext in ["pack", "idx", "rev", "bitmap", "mtimes", "promisor"] {
-                        let _ = fs::remove_file(base.with_extension(ext));
-                    }
+                    remove_pack(base);
                 }
             }
             // What the packs hold that stay. One can have gone away since it was listed; then

@@ -1,4 +1,4 @@
-//! What `repack` asks before it deletes the packs it replaces.
+//! What `repack` asks before it deletes the packs it replaces, and what goes first.
 
 use super::packs::{Packs, is_complete, is_intact, is_sound};
 use super::promised::Promised;
@@ -9,6 +9,7 @@ use arks_pack::{PackIndexEntry, PackIndexView};
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 fn unable_to_read(oid: &Oid) -> CliError {
@@ -84,4 +85,22 @@ pub(crate) fn refuse_incomplete(repo: &Repository, base: &Path, count: usize) ->
         "the new pack '{}' cannot be used, the old ones stay: {why}",
         pack.display()
     )))
+}
+
+/// Remove the multi-pack-index with its bitmaps and reverse indexes.
+///
+/// It names the packs it covers, so it goes before any of them does: a pack
+/// directory without it is sound, one with a stale index is not.
+pub(crate) fn remove_midx_files(pack_dir: &Path) -> CliResult<()> {
+    match fs::remove_file(pack_dir.join("multi-pack-index")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    for e in fs::read_dir(pack_dir)?.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("multi-pack-index-") && (n.ends_with(".bitmap") || n.ends_with(".rev")) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    Ok(())
 }
