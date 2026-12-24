@@ -2,8 +2,8 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-am#Documentation/git-am.txt---abort>
 
+use crate::cmd::delete_ref::delete_ref_any;
 use crate::cmd::merge_reset::merge_reset_tree;
-use crate::cmd::remote_local::delete_ref_any;
 use crate::cmd::shared::{ObjKind, peel_to_kind, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::reflog::append_reflog;

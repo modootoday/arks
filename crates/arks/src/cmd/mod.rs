@@ -32,6 +32,7 @@ pub mod credential_os;
 pub mod daemon;
 pub mod date_spec;
 pub(crate) mod date_text;
+mod delete_ref;
 pub mod diff_cmd;
 pub mod diff_render;
 pub mod diffcore;
