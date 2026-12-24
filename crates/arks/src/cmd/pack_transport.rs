@@ -374,7 +374,7 @@ pub fn cmd_send_pack(args: &[String]) -> CliResult<()> {
             };
             match u.new {
                 Some(n) => repo_mut.refs_mut().update(&t, &n, None)?,
-                None => crate::cmd::remote_local::delete_ref_any(&mut repo_mut, &t)?,
+                None => crate::cmd::delete_ref::delete_followed_ref(&mut repo_mut, &t),
             }
         }
     }

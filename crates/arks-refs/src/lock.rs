@@ -134,6 +134,11 @@ impl RefLock {
     /// Write `payload` into the held lockfile, optionally `sync_all()`, and
     /// atomically rename onto the target ref path.
     pub(crate) fn commit(mut self, payload: &[u8], sync: bool) -> Result<(), RefsError> {
+        crate::loose::remove_empty_directories(&self.ref_path);
+        if self.ref_path.is_dir() {
+            let message = format!("{} is a directory", self.ref_path.display());
+            return Err(RefsError::Io(message));
+        }
         let mut f = self
             .file
             .take()

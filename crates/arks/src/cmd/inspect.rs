@@ -661,6 +661,12 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
             }
         }
         roots.extend(head);
+        // A symbolic ref whose target does not exist. The check goes on.
+        for name in repo.refs().symbolic_refs_to_nothing()? {
+            let zeros = "0".repeat(repo.oid_kind().hex_len());
+            eprintln!("error: {name}: invalid sha1 pointer {zeros}");
+            errors |= 2;
+        }
         if reflogs {
             // git-fsck walks every reflog, including logs of deleted refs.
             for name in all_reflog_names(&repo) {

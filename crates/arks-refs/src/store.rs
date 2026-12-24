@@ -504,6 +504,20 @@ impl FilesystemRefStore {
         base: &Path,
         rel: &str,
     ) -> Result<Vec<(String, Oid)>, RefsError> {
+        let refs = self.loose_under(prefix, base, rel)?;
+        Ok(refs
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect())
+    }
+
+    /// The loose refs below `base`. A symbolic ref whose target does not exist has no value.
+    fn loose_under(
+        &self,
+        prefix: &str,
+        base: &Path,
+        rel: &str,
+    ) -> Result<Vec<(String, Option<Oid>)>, RefsError> {
         let mut out = Vec::new();
         let read_dir = match std::fs::read_dir(base) {
             Ok(d) => d,
@@ -526,14 +540,17 @@ impl FilesystemRefStore {
                 format!("{rel}/{name}")
             };
             if ft.is_dir() {
-                out.extend(self.list_loose_under(prefix, &entry.path(), &full)?);
+                out.extend(self.loose_under(prefix, &entry.path(), &full)?);
             } else if ft.is_file() {
                 if !full.starts_with(prefix) {
                     continue;
                 }
                 let oid = match read_loose_at(&entry.path())? {
-                    Some(RefTarget::Direct(oid)) => oid,
-                    Some(RefTarget::Symbolic(_)) => self.resolve(&full)?,
+                    Some(RefTarget::Direct(oid)) => Some(oid),
+                    Some(RefTarget::Symbolic(_)) => match self.resolve(&full) {
+                        Err(RefsError::NotFound(_)) => None,
+                        value => Some(value?),
+                    },
                     // `pack-refs` or a deletion was faster.
                     None => continue,
                 };
@@ -590,6 +607,30 @@ impl FilesystemRefStore {
             }
         }
         Ok(out)
+    }
+
+    /// The symbolic refs below `refs/` whose target does not exist, by name. `list_refs`
+    /// leaves them out.
+    pub fn symbolic_refs_to_nothing(&self) -> Result<Vec<String>, RefsError> {
+        let mut names: Vec<String> = Vec::new();
+        if self.is_reftable() {
+            let all = self.reftable_stack().merged_refs()?;
+            for (name, value) in &all {
+                let symbolic = matches!(value, crate::reftable::RefValue::Symbolic(_));
+                if symbolic && name != "HEAD" && resolve_reftable_value(&all, value).is_none() {
+                    names.push(name.clone());
+                }
+            }
+            return Ok(names);
+        }
+        let mut refs = self.loose_under("refs/", &self.shared_root().join("refs"), "refs")?;
+        if self.common_dir.is_some() {
+            let private = self.loose_under("refs/", &self.git_dir.join("refs"), "refs")?;
+            refs.extend(private);
+        }
+        names.extend(refs.into_iter().filter(|r| r.1.is_none()).map(|r| r.0));
+        names.sort();
+        Ok(names)
     }
 
     /// List resolved direct OIDs for refs matching `prefix` (loose overrides packed).
@@ -773,6 +814,77 @@ mod tests {
             RefTarget::Symbolic(target.into())
         );
         assert_eq!(store.resolve("HEAD").unwrap(), o);
+    }
+
+    #[test]
+    fn empty_directories_in_the_place_of_a_ref_make_room() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        let name = "refs/heads/topic";
+        std::fs::write(
+            tmp.path().join("packed-refs"),
+            format!("{} {name}\n", oid(1)),
+        )
+        .unwrap();
+        let place = tmp.path().join(name);
+        std::fs::create_dir_all(place.join("a/b")).unwrap();
+        assert_eq!(store.resolve(name).unwrap(), oid(1));
+        store.update(name, &oid(2), Some(&oid(1))).unwrap();
+        assert_eq!(store.resolve(name).unwrap(), oid(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_directory_in_the_place_of_a_ref_stays() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        let folders = tmp.path().join("folders");
+        std::fs::create_dir_all(folders.join("a/b")).unwrap();
+        let place = tmp.path().join("refs/heads/topic");
+        std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&folders, &place).unwrap();
+        assert!(store.update("refs/heads/topic", &oid(2), None).is_err());
+        assert!(place.is_symlink() && folders.join("a/b").is_dir());
+        assert!(!tmp.path().join("refs/heads/topic.lock").exists());
+    }
+
+    #[test]
+    fn a_directory_with_a_file_stays_and_no_lock_is_left() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        let place = tmp.path().join("refs/heads/topic");
+        std::fs::create_dir_all(place.join("empty")).unwrap();
+        // The lock of another program: no ref, and no empty directory either.
+        std::fs::write(place.join("x.lock"), "").unwrap();
+        assert!(store.update("refs/heads/topic", &oid(2), None).is_err());
+        assert!(place.join("x.lock").exists());
+        assert!(!tmp.path().join("refs/heads/topic.lock").exists());
+    }
+
+    #[test]
+    fn a_symbolic_ref_to_nothing_is_not_listed() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = init_repo(tmp.path());
+        store.update("refs/heads/main", &oid(1), None).unwrap();
+        for (name, target) in [("nothing", "refs/heads/gone"), ("main", "refs/heads/main")] {
+            let name = format!("refs/remotes/origin/{name}");
+            store.set_symbolic(&name, target).unwrap();
+        }
+        let refs = store.list_refs("refs/").unwrap();
+        let names: Vec<_> = refs.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["refs/heads/main", "refs/remotes/origin/main"]);
+        let nothing = store.symbolic_refs_to_nothing().unwrap();
+        assert_eq!(nothing, ["refs/remotes/origin/nothing"]);
+        // Only a missing target is passed over: what cannot be read is an error.
+        for (name, text) in [("loop", "ref: refs/heads/loop"), ("broken", "nonsense")] {
+            let target = tmp.path().join("refs/heads").join(name);
+            store
+                .set_symbolic("refs/remotes/origin/nothing", &format!("refs/heads/{name}"))
+                .unwrap();
+            std::fs::write(&target, text).unwrap();
+            assert!(store.list_refs("refs/remotes/").is_err(), "{name}");
+            std::fs::remove_file(target).unwrap();
+        }
     }
 
     #[test]
