@@ -1,15 +1,16 @@
 //! Parallel object loading, delta search, deflation, and pack writing.
 
 use super::{Opts, Want};
+use crate::cmd::plumbing_ext::flush_setting;
 use crate::error::{CliError, CliResult};
 use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_pack::{DeltaIndex, PackCompressor, PackIndex, PackWriter, WrittenPack};
 use arks_repo::Repository;
+use arks_store::pack_files::{PackContent, place_pack};
 use std::collections::{HashMap, VecDeque};
-use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Incremental Git-style trailing path hash (`pack-objects.c` `pack_name_hash`).
@@ -456,36 +457,32 @@ pub(super) fn write_packs(
     let write_rev = arks_config::ConfigSet::load(Some(repo.common_dir()))
         .get("pack.writeReverseIndex")
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
+    let flush = flush_setting(Some(repo.common_dir()));
     for pk in packs {
         let hex: String = pk.checksum.iter().map(|b| format!("{b:02x}")).collect();
-        let stem = format!("{base}-{hex}");
-        if let Some(parent) = Path::new(&stem).parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let index = PackIndex::from_entries(format, pk.entries.clone(), pk.checksum.clone())?;
-        fs::write(format!("{stem}.pack"), &pk.pack)?;
         let idx = if o.index_version == 1 {
             arks_pack::encode_idx_v1(&index)?
         } else {
             index.encode()?
         };
+        let mut others: Vec<(&str, Vec<u8>)> = Vec::new();
         if let Some(m) = mtimes {
-            fs::write(
-                format!("{stem}.mtimes"),
-                arks_pack::encode_mtimes(&index, m),
-            )?;
+            others.push(("mtimes", arks_pack::encode_mtimes(&index, m)));
         }
         if write_rev || mtimes.is_some() || o.write_bitmap {
-            fs::write(format!("{stem}.rev"), arks_pack::encode_rev(&index))?;
+            others.push(("rev", arks_pack::encode_rev(&index)));
         }
         if o.write_bitmap {
-            let bitmap =
-                crate::cmd::pack_bitmap::encode(repo, &index, &entries_kinds(repo, &index))?;
-            fs::write(format!("{stem}.bitmap"), bitmap)?;
+            let kinds = entries_kinds(repo, &index);
+            others.push((
+                "bitmap",
+                crate::cmd::pack_bitmap::encode(repo, &index, &kinds)?,
+            ));
         }
-        fs::write(format!("{stem}.idx"), idx)?;
+        let others: Vec<(&str, &[u8])> = others.iter().map(|(e, b)| (*e, &b[..])).collect();
+        let base = PathBuf::from(format!("{base}-{hex}"));
+        place_pack(&base, PackContent::Bytes(&pk.pack), &others, &idx, flush)?;
         println!("{hex}");
     }
     Ok(())

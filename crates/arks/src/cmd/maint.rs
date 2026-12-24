@@ -8,7 +8,7 @@
 #[cfg(all(test, unix))]
 mod beside_another_program;
 
-use crate::cmd::plumbing_ext::{moment, old_packs};
+use crate::cmd::plumbing_ext::{flush_setting, moment, old_packs};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
 use arks_lease::{DurableLeaseStore, LeaseError, maint_scope};
@@ -16,9 +16,10 @@ use arks_object::RawObject;
 use arks_oid::Oid;
 use arks_pack::{PackIndex, PackIndexView};
 use arks_store::ObjectStore;
+use arks_store::pack_files::{PackContent, clear_leftovers, place_pack, remove_pack};
 use std::collections::HashSet;
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const HOLDER: &str = "arks-maint";
 const TTL_SECS: u64 = 120;
@@ -118,6 +119,7 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
     })?;
     if let Some(cut) = cutoff {
         let repo = open_repo()?;
+        clear_leftovers(repo.store().objects_dir(), unix_time(cut));
         // First the loose objects, then what is reachable: an object that another program
         // writes meanwhile is not in the list.
         let loose = crate::cmd::plumbing_ext::loose_objects(&repo);
@@ -405,7 +407,7 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
                 repack_for_task(task)?;
                 let has_packs = fs::read_dir(&pack_dir).is_ok_and(|rd| {
                     rd.flatten()
-                        .any(|e| e.file_name().to_string_lossy().ends_with(".pack"))
+                        .any(|e| e.file_name().to_string_lossy().ends_with(".idx"))
                 });
                 if has_packs {
                     crate::cmd::midx::cmd_multi_pack_index(&["write".to_string()])?;
@@ -646,6 +648,11 @@ fn remove_midx_files(pack_dir: &std::path::Path) -> CliResult<()> {
     Ok(())
 }
 
+/// Seconds since 1970 as a time of the file system.
+pub(crate) fn unix_time(seconds: i64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds.max(0).unsigned_abs())
+}
+
 fn run_repack(o: &RepackOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     // PACK-001 (M20 Cx-5): concurrent pack-objects / index-pack while repack.
@@ -815,17 +822,11 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             let _ = write!(hex, "{b:02x}");
         }
         let new_base = pack_dir.join(format!("pack-{hex}"));
-        let pack_path = new_base.with_extension("pack");
-        let idx_path = new_base.with_extension("idx");
         let index = PackIndex::from_entries(format, written.entries, written.checksum)?;
         let idx_bytes = index.encode()?;
-        fs::create_dir_all(&pack_dir)?;
-        if !pack_path.is_file() {
-            fs::write(&pack_path, &written.pack)?;
-        }
-        if !idx_path.is_file() {
-            fs::write(&idx_path, &idx_bytes)?;
-        }
+        let flush = flush_setting(Some(repo.common_dir()));
+        let pack = PackContent::Bytes(&written.pack);
+        place_pack(&new_base, pack, &[], &idx_bytes, flush)?;
         old_packs::refuse_incomplete(&repo, &new_base, index.entries.len())?;
         moment::reached("pack written");
         if o.delete {
@@ -840,9 +841,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                     if *kept || *base == new_base {
                         continue;
                     }
-                    for ext in ["pack", "idx", "rev", "bitmap", "mtimes", "promisor"] {
-                        let _ = fs::remove_file(base.with_extension(ext));
-                    }
+                    remove_pack(base);
                 }
             }
             // What the packs hold that stay. One can have gone away since it was listed; then

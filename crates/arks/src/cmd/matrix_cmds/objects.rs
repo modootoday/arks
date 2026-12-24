@@ -10,10 +10,12 @@ use arks_object::{ObjectKind, RawObject, Tree, TreeEntry, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
+use arks_store::pack_files::clear_leftovers;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// `arks prune [-n] [-v] [--progress] [--expire <time>] [--exclude-promisor-objects] [--] [<head>...]`
 /// — delete loose objects unreachable from refs, reflogs, the index and the
@@ -110,6 +112,10 @@ pub fn cmd_prune(args: &[String]) -> CliResult<()> {
                 let _ = fs::remove_dir(dir);
             }
         }
+    }
+    if !dry {
+        let until = expire.map_or_else(SystemTime::now, crate::cmd::maint::unix_time);
+        clear_leftovers(repo.store().objects_dir(), until);
     }
     // `prune` also runs prune-packed (dry-run lists `rm -f <path>`).
     let packed = packed_oids(&repo)?;
