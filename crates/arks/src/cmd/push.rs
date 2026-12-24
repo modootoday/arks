@@ -737,13 +737,12 @@ fn run_pre_push(
     let mut cmd = crate::cmd::hooks::hook_command(&hook);
     cmd.arg(name)
         .arg(url)
-        // Stock Git, which hooks commonly call, rejects Windows verbatim paths.
-        .env("GIT_DIR", crate::cmd::hooks::shell_path_arg(repo.git_dir()))
+        .env("GIT_DIR", crate::cmd::hooks::hook_env_path(repo.git_dir()))
         .stdin(std::process::Stdio::piped());
     match crate::util::work_tree(repo) {
         Ok(wt) => {
             cmd.current_dir(&wt)
-                .env("GIT_WORK_TREE", crate::cmd::hooks::shell_path_arg(&wt));
+                .env("GIT_WORK_TREE", crate::cmd::hooks::hook_env_path(&wt));
         }
         Err(_) => {
             cmd.current_dir(repo.git_dir());

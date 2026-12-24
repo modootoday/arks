@@ -9,7 +9,7 @@
 use super::commit_paths::unmerged_files;
 use super::core::INTENT_TO_ADD;
 use super::dry_run_index::DryRunIndex;
-use super::hooks::{executable_hook_path, run_sync_hook_with_env};
+use super::hooks::{executable_hook_path, hook_env_path, run_sync_hook_with_env};
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index_raw, write_index};
 use arks_index::{CacheTree, Index, IndexEntry};
@@ -127,8 +127,9 @@ pub(super) fn after_pre_commit(
         return Ok(None);
     }
     let own = paths.map(|entries| index_of(repo, entries)).transpose()?;
-    let own_path = own.as_ref().map(|own| own.path().as_os_str());
+    let own_path = own.as_ref().map(|own| hook_env_path(own.path()));
     let env: Vec<_> = own_path
+        .as_deref()
         .map(|p| ("GIT_INDEX_FILE", p))
         .into_iter()
         .collect();
