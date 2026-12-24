@@ -13,6 +13,7 @@ pub(crate) mod gist;
 pub(crate) mod git;
 pub(crate) mod issues;
 pub(crate) mod keys;
+mod merging;
 pub(crate) mod project;
 pub(crate) mod pulls;
 pub(crate) mod push_rules;

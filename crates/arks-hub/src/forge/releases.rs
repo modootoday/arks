@@ -129,7 +129,7 @@ fn generate_notes(
         && let Some(tip) = g.resolve(target).or_else(|| g.resolve(tag))
     {
         let commits = match prev.as_deref().and_then(|p| g.resolve(p)) {
-            Some(base) => g.range(&base, &tip),
+            Some(base) => g.range(&base, &tip).unwrap_or_default(),
             None => g.log(&[tip], 200).into_iter().rev().collect(),
         };
         for (o, c) in commits {

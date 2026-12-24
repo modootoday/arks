@@ -539,7 +539,7 @@ fn merge_upstream(st: &mut HubStore, owner: &str, name: &str, v: &Value) -> Resu
     let cur = dst.resolve(&branch);
     let kind = match cur {
         Some(c) if c == tip => "none",
-        Some(c) if dst.is_ancestor(&c, &tip) => "fast-forward",
+        Some(c) if dst.is_ancestor(&c, &tip)? => "fast-forward",
         Some(_) if !force => {
             return Ok((
                 409,
