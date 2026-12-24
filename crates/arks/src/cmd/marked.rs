@@ -24,10 +24,7 @@ pub(crate) fn is_marked(e: &IndexEntry) -> bool {
 /// a file like any other: the bit is taken away, unless `sparse.expectFilesOutsideOfPatterns`
 /// is set.
 pub(crate) fn look_at_present_files(repo: &Repository, work: &Path, entries: &mut [IndexEntry]) {
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
-    if !crate::cmd::sparse_checkout::is_sparse(repo)
-        || config.get_bool("sparse.expectFilesOutsideOfPatterns") == Some(true)
-    {
+    if !are_present_files_looked_at(repo) {
         return;
     }
     for e in entries.iter_mut().filter(|e| e.is_skip_worktree()) {
@@ -35,6 +32,12 @@ pub(crate) fn look_at_present_files(repo: &Repository, work: &Path, entries: &mu
             crate::cmd::sparse_checkout::set_skip_worktree(e, false);
         }
     }
+}
+
+fn are_present_files_looked_at(repo: &Repository) -> bool {
+    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    crate::cmd::sparse_checkout::is_sparse(repo)
+        && config.get_bool("sparse.expectFilesOutsideOfPatterns") != Some(true)
 }
 
 /// The file of an entry.
@@ -49,6 +52,38 @@ fn own_file(work: &Path, path: &str) -> Option<OwnFile> {
     let mut above = path.match_indices('/').map(|(end, _)| &path[..end]);
     let in_place = above.all(|dir| work.join(dir).symlink_metadata().is_ok_and(|m| m.is_dir()));
     Some(OwnFile { meta, in_place })
+}
+
+/// No entry is made of a file that is not in the place its path names. Nothing is stored yet.
+/// A marked entry counts when it `is_staged`.
+pub(crate) fn refuse_out_of_place<'a>(
+    repo: &Repository,
+    work: &Path,
+    entries: impl Iterator<Item = &'a IndexEntry>,
+    is_staged: impl Fn(&IndexEntry) -> bool,
+) -> CliResult<()> {
+    let mut seen: HashMap<&str, bool> = HashMap::new();
+    let present = are_present_files_looked_at(repo);
+    let counts = |e: &&IndexEntry| !is_marked(e) || is_staged(e) || e.is_skip_worktree() && present;
+    for e in entries.filter(counts) {
+        let mut above = e.path.match_indices('/').map(|(end, _)| &e.path[..end]);
+        let is_out = above.any(|dir| {
+            *seen.entry(dir).or_insert_with(|| {
+                let there = work.join(dir).symlink_metadata();
+                there.is_ok_and(|m| m.is_symlink())
+            })
+        });
+        if is_out && (!e.is_skip_worktree() || own_file(work, &e.path).is_some()) {
+            let path = &e.path;
+            return Err(CliError::Exit(
+                128,
+                format!(
+                    "error: '{path}' is beyond a symbolic link\nfatal: Unable to process path {path}"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `reset` finds the file of a marked entry changed. What the index records of the
