@@ -1,7 +1,7 @@
-//! `log --follow` looks for the file that one new file was made from (#1619).
+//! `log --follow` and `blame` look for the file that one new file was made from (#1619).
 //!
-//! Primary: <https://git-scm.com/docs/git-log> (`--follow`). The rows are measured with git
-//! 2.43.0 and 2.56.1.
+//! Primary: <https://git-scm.com/docs/git-log> (`--follow`),
+//! <https://git-scm.com/docs/git-blame>. The rows are measured with git 2.43.0 and 2.56.1.
 
 use std::fs;
 use std::path::Path;
@@ -92,6 +92,19 @@ fn followed(old: Files, new: Files, options: &str) -> String {
     Vec::from_iter(out.lines().filter(|line| !line.is_empty())).join(", ")
 }
 
+/// The old names in `blame f`, each once.
+fn blamed(old: Files, new: Files) -> Vec<String> {
+    let out = shown(old, new, "blame --porcelain HEAD -- f");
+    let mut names: Vec<String> = out
+        .lines()
+        .filter_map(|line| line.strip_prefix("filename "))
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 #[test]
 fn follow_finds_a_file_that_is_more_like_another_new_one() {
     let old = [("o", lines("a", 200))];
@@ -125,4 +138,25 @@ fn follow_goes_on_in_the_file_that_was_copied() {
             assert_eq!(followed(&old, &new, options), expected);
         }
     }
+}
+
+#[test]
+fn blame_prefers_a_file_that_kept_its_name() {
+    let old = [("d/f", like(180, "z")), ("g", lines("a", 200))];
+    let new = [("f", like(194, "q"))];
+    assert_eq!(blamed(&old, &new), ["d/f", "f"]);
+    // Another new file has the name too.
+    let new = [("e/f", like(170, "q")), ("f", like(194, "q"))];
+    assert_eq!(blamed(&old, &new), ["d/f", "f"]);
+    // Not alike enough.
+    let old = [("d/f", like(120, "z")), ("g", lines("a", 200))];
+    let new = [("f", like(194, "q"))];
+    assert_eq!(blamed(&old, &new), ["f", "g"]);
+}
+
+#[test]
+fn blame_looks_at_this_file_only() {
+    let old = [("o", lines("a", 200)), ("p", like(160, "z"))];
+    let new = [("f", like(170, "q")), ("near", like(190, "n"))];
+    assert_eq!(blamed(&old, &new), ["f", "o"]);
 }
