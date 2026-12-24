@@ -43,8 +43,11 @@ pub fn read_loose_at(path: &Path) -> Result<Option<RefTarget>, RefsError> {
 }
 
 /// Make room for the ref `path` where only empty directories stand. A directory that holds
-/// something stays, and so does everything in it.
+/// something stays, and so does everything in it. A link is not a directory.
 pub(crate) fn remove_empty_directories(path: &Path) {
+    if !std::fs::symlink_metadata(path).is_ok_and(|found| found.is_dir()) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(path) else {
         return;
     };
@@ -79,6 +82,20 @@ mod loose_tests {
         assert_eq!(read_loose_at(&file.join("below")).unwrap(), None);
         assert!(read_loose_at(&file).unwrap().is_some());
         assert!(read_loose_at(&broken).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_directories_are_removed_and_links_are_not() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (place, other) = (dir.path().join("place"), dir.path().join("other"));
+        std::fs::create_dir_all(place.join("a/b")).unwrap();
+        remove_empty_directories(&place);
+        assert!(!place.exists());
+        std::fs::create_dir_all(other.join("empty")).unwrap();
+        std::os::unix::fs::symlink(&other, &place).unwrap();
+        remove_empty_directories(&place);
+        assert!(place.is_symlink() && other.join("empty").exists());
     }
 
     #[test]
