@@ -190,7 +190,7 @@ function	crates/arks/src/cmd/bridge/filter_branch/mod.rs::<'a>Rewrite<'a>::rewri
 function	crates/arks/src/cmd/bridge/send_email/mod.rs::run	550
 function	crates/arks/src/cmd/bridge/tools.rs::builtins	350
 function	crates/arks/src/cmd/bundle.rs::bundle_create	200
-function	crates/arks/src/cmd/commit.rs::commit_with_index_snapshot	250
+function	crates/arks/src/cmd/commit.rs::commit_with_index_snapshot	200
 function	crates/arks/src/cmd/commit_graph.rs::write_cmd	250
 function	crates/arks/src/cmd/config/mod.rs::cmd_config	200
 function	crates/arks/src/cmd/core/add.rs::cmd_add	650

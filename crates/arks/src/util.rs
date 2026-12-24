@@ -99,6 +99,7 @@ pub fn open_repo() -> CliResult<Repository> {
     // CFG-004 (M20 Cx-3): format v1 + unknown extensions.* MUST NOT proceed.
     // Cite: https://git-scm.com/docs/gitrepository-layout (Version 1)
     refuse_unknown_repo_extensions(&repo)?;
+    arks_repo::index_file_for_started_in(repo.git_dir());
     Ok(repo)
 }
 

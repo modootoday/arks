@@ -1,0 +1,161 @@
+//! What a commit takes: the index as `pre-commit` leaves it.
+//!
+//! The hook may stage more, or take something away. The commit has what is staged when
+//! the hook ends. Whether there is anything to commit is settled by what was staged
+//! before the hook.
+//!
+//! Cite: <https://git-scm.com/docs/githooks#_pre_commit>.
+
+use super::commit_paths::unmerged_files;
+use super::core::INTENT_TO_ADD;
+use super::dry_run_index::DryRunIndex;
+use super::hooks::{executable_hook_path, hook_env_path, run_sync_hook_with_env};
+use crate::error::{CliError, CliResult};
+use crate::util::{read_index, write_index};
+use arks_index::{CacheTree, Index, IndexEntry};
+use arks_object::{ObjectKind, RawObject};
+use arks_oid::Oid;
+use arks_refs::{RefTarget, RefsError};
+use arks_repo::Repository;
+use arks_store::ObjectStore;
+use std::collections::BTreeMap;
+
+/// The entries of the commit, and the index when it holds these and no others.
+pub(super) type Staged = (Vec<IndexEntry>, Option<Index>);
+
+/// The entries of `index` that are committed; `whole` says that it is the index of the
+/// repository, and not one for some paths.
+pub(super) fn staged(mut index: Index, whole: bool) -> Staged {
+    let before = index.entries.len();
+    // Intent-to-add entries are not committed.
+    index.entries.retain(|e| {
+        e.flags_extended
+            .is_none_or(|flags| flags & INTENT_TO_ADD == 0)
+    });
+    let whole =
+        whole && index.entries.len() == before && index.entries.iter().all(|e| e.stage() == 0);
+    let as_it_is = whole.then(|| index.clone());
+    (index.entries, as_it_is)
+}
+
+/// Write the tree of `entries`.
+pub(super) fn tree_of(
+    repo: &mut Repository,
+    entries: &[IndexEntry],
+) -> CliResult<(Oid, CacheTree)> {
+    let format = repo.object_format();
+    if !entries.is_empty() {
+        let tree = crate::write_tree::write_tree_and_cache_tree(repo.store_mut(), entries, format)?;
+        return Ok(tree);
+    }
+    let empty = RawObject::new(ObjectKind::Tree, Vec::new());
+    let oid = repo.store_mut().put(format, &empty)?;
+    let cache_tree = CacheTree {
+        name: String::new(),
+        entry_count: 0,
+        oid: Some(oid),
+        subtrees: Vec::new(),
+    };
+    Ok((oid, cache_tree))
+}
+
+/// Does `HEAD` have `tree` already? Without a commit yet: is there no file in it?
+pub(super) fn is_at_head(repo: &Repository, tree: Oid, no_file: bool) -> CliResult<bool> {
+    let Ok(head) = repo.head_oid() else {
+        return Ok(no_file);
+    };
+    Ok(super::log_format::read_commit(repo, &head)?.tree == tree)
+}
+
+/// Let `HEAD`, or the branch that it names, go from `old` to `new`. It is refused when a
+/// hook or somebody else has moved it from `old`.
+pub(super) fn move_head(
+    repo: &mut Repository,
+    old: Option<&Oid>,
+    new: &Oid,
+    why: &str,
+) -> CliResult<()> {
+    let branch = match repo.head_target()? {
+        RefTarget::Symbolic(name) => Some(name),
+        RefTarget::Direct(_) => None,
+    };
+    let name = branch.as_deref().unwrap_or("HEAD");
+    let moved = match old {
+        Some(_) => repo.refs_mut().update(name, new, old),
+        None => repo.refs_mut().update_if_absent(name, new),
+    };
+    if let Err(RefsError::UpdateRejected { expected, actual }) = moved {
+        let is = match old {
+            None => "reference already exists".into(),
+            Some(_) if actual == "(missing)" => format!("unable to resolve reference '{name}'"),
+            Some(_) => format!("is at {actual} but expected {expected}"),
+        };
+        return Err(CliError::fatal(format!("cannot lock ref 'HEAD': {is}")));
+    }
+    moved?;
+    let _ = match &branch {
+        Some(name) => crate::reflog::append_head_and_branch(repo, name, old, new, why),
+        None => crate::reflog::append_reflog(repo, "HEAD", old, new, why),
+    };
+    Ok(())
+}
+
+/// Keep `tree` in the index that has its files, for the next command.
+pub(super) fn keep_tree(repo: &Repository, index: &Index, tree: Oid, cache_tree: &CacheTree) {
+    let known = index.cache_tree(repo.oid_kind()).is_some_and(|known| {
+        let entries = known.entry_count as usize == index.entries.len();
+        known.is_valid() && known.oid == Some(tree) && entries
+    });
+    if !known && repo.index_path().is_file() {
+        let _ = crate::util::write_index_with_cache_tree(repo, index, cache_tree);
+    }
+}
+
+/// Run `pre-commit`, and say what is staged then; `None` when there is no such hook.
+///
+/// With `paths` the commit is made of `HEAD` and the named paths, and the index keeps
+/// what else is staged. The hook then gets an index of the commit, which goes away with
+/// it: what the hook stages is in the commit, and not in the index.
+pub(super) fn after_pre_commit(
+    repo: &Repository,
+    no_verify: bool,
+    paths: Option<&[IndexEntry]>,
+    whole: bool,
+) -> CliResult<Option<Staged>> {
+    const HOOK: &str = "pre-commit";
+    if no_verify || executable_hook_path(repo, HOOK)?.is_none() {
+        return Ok(None);
+    }
+    let own = paths.map(|entries| index_of(repo, entries)).transpose()?;
+    let own_path = own.as_ref().map(|own| hook_env_path(own.path()));
+    let env: Vec<_> = own_path
+        .as_deref()
+        .map(|p| ("GIT_INDEX_FILE", p))
+        .into_iter()
+        .collect();
+    run_sync_hook_with_env(repo, false, HOOK, &[], None, &env)?;
+    let index = read_index(repo)?;
+    if index.entries.iter().any(|e| e.stage() != 0) {
+        return Err(unmerged_files());
+    }
+    Ok(Some(staged(index, whole)))
+}
+
+/// An index with `entries`; those that the real index has too keep the file times.
+fn index_of(repo: &Repository, entries: &[IndexEntry]) -> CliResult<DryRunIndex> {
+    let own = DryRunIndex::new(repo)?;
+    let mut index = read_index(repo)?;
+    let mut known: BTreeMap<String, IndexEntry> = BTreeMap::new();
+    for e in index.entries.drain(..).filter(|e| e.stage() == 0) {
+        known.insert(e.path.clone(), e);
+    }
+    index.entries = entries
+        .iter()
+        .map(|e| match known.remove(&e.path) {
+            Some(k) if (k.oid, k.mode) == (e.oid, e.mode) => k,
+            _ => e.clone(),
+        })
+        .collect();
+    write_index(repo, &index)?;
+    Ok(own)
+}

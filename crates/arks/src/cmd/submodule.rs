@@ -1242,7 +1242,7 @@ fn clone_submodule(
     args.push(format!("--separate-git-dir={}", gitdir.display()));
     args.push(url.to_string());
     args.push(abs.to_string_lossy().into_owned());
-    crate::cmd::clone::cmd_clone(&args).map_err(|e| {
+    crate::cmd::clone::clone_new(&args, true).map_err(|e| {
         let msg = e.to_string();
         if !msg.trim().is_empty() {
             eprintln!("{}", msg.trim_end());
@@ -1858,6 +1858,8 @@ fn foreach_in(
             }
             let status = c
                 .current_dir(&abs)
+                // The index of the superproject is not the one of the submodule.
+                .env_remove("GIT_INDEX_FILE")
                 .env("name", &m.name)
                 .env("sm_path", &e.path)
                 .env("path", &e.path)

@@ -9,9 +9,10 @@
 //! Primary: <https://git-scm.com/docs/git-commit>.
 
 use crate::cmd::commit_paths::{partial_commit_blocker, stage_named_paths, unmerged_files};
-use crate::cmd::core::{
-    add_signoff, cmd_add, pathspec_rel, print_commit_summary, run_claimed_hooks,
+use crate::cmd::commit_staged::{
+    after_pre_commit, is_at_head, keep_tree, move_head, staged, tree_of,
 };
+use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
@@ -471,11 +472,12 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     {
         return Err(fatal(format!("cannot do a partial commit during a {op}.")));
     }
-    if o.all {
-        cmd_add(&["-u".into()])?;
-    }
     if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
         check_pathspecs_known(&o.pathspecs)?;
+    }
+    dry_run_index::refuse_locked(&open_repo()?)?;
+    if o.all {
+        cmd_add(&["-u".into()])?;
     }
     if o.patch {
         let mut a = vec!["-p".to_string(), "--".to_string()];
@@ -535,17 +537,7 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
         sort_entries(&mut entries);
         index.entries = entries;
     }
-    // Intent-to-add entries are not committed.
-    let before_len = index.entries.len();
-    index.entries.retain(|e| {
-        e.flags_extended
-            .is_none_or(|f| f & crate::cmd::core::INTENT_TO_ADD == 0)
-    });
-    let full_real_index = o.pathspecs.is_empty()
-        && index.entries.len() == before_len
-        && index.entries.iter().all(|e| e.stage() == 0);
-    let stamp = full_real_index.then(|| index.clone());
-    Ok((index.entries, stamp))
+    Ok(staged(index, o.pathspecs.is_empty()))
 }
 
 /// `--dry-run` and the status formats: show what would be committed and exit 1
@@ -612,12 +604,6 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
     }
 }
 
-/// The index as it was before `commit -a` / `commit <paths>` staged anything.
-struct IndexBeforeStaging {
-    index: SavedIndex,
-    head: Option<Oid>,
-}
-
 pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     let mut before = None;
     let res = commit_with_index_snapshot(args, &mut before);
@@ -626,19 +612,17 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     // temporary index and discards it (#1017). Nothing is restored once a
     // commit exists, whatever failed afterwards.
     if res.is_err()
-        && let Some(b) = before
-        && open_repo().is_ok_and(|repo| repo.head_oid().ok() == b.head)
-        && let Err(e) = b.index.put_back()
+        && let Some(index) = before
+        && let Err(e) = index.put_back()
     {
         eprintln!("warning: the index was not put back: {e}");
     }
     res
 }
 
-fn commit_with_index_snapshot(
-    args: &[String],
-    before: &mut Option<IndexBeforeStaging>,
-) -> CliResult<()> {
+/// `before` gets the index as it is before `-a` or paths stage anything, until there is a
+/// commit.
+fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) -> CliResult<()> {
     let p = parse(
         "commit",
         args,
@@ -657,10 +641,16 @@ fn commit_with_index_snapshot(
     if o.dry_run {
         return dry_run(&p, &o);
     }
+    // The commit goes on top of this one, also when a hook moves `HEAD`.
+    let head = open_repo()?.head_oid().ok();
+    if o.amend && head.is_none() {
+        return Err(fatal("You have nothing to amend."));
+    }
     let reword = o.fixup.as_deref().is_some_and(|f| f.starts_with("reword:"));
-    let (entries, stamp_index) = if reword {
+    let (mut entries, mut index) = if reword {
         // `--fixup=reword:` records only a message: the tree stays HEAD's.
         let repo = open_repo()?;
+        dry_run_index::refuse_locked(&repo)?;
         let mut v = Vec::new();
         if let Ok(h) = repo.head_oid() {
             let tree = crate::cmd::log_format::read_commit(&repo, &h)?.tree;
@@ -669,24 +659,11 @@ fn commit_with_index_snapshot(
         (v, None)
     } else {
         if (o.all || !o.pathspecs.is_empty()) && !o.patch && !o.interactive {
-            let repo = open_repo()?;
-            if let Some(index) = SavedIndex::take(&repo.index_path()) {
-                *before = Some(IndexBeforeStaging {
-                    index,
-                    head: repo.head_oid().ok(),
-                });
-            }
+            *before = SavedIndex::take(&open_repo()?.index_path());
         }
         prepare_index(&o)?
     };
     let mut repo = open_repo()?;
-    run_claimed_hooks(&repo, o.no_verify, &["pre-commit"], None)?;
-    let head = repo.head_oid().ok();
-    let prev = match (o.amend, head) {
-        (true, Some(h)) => Some(crate::cmd::log_format::read_commit(&repo, &h)?),
-        (true, None) => return Err(fatal("You have nothing to amend.")),
-        _ => None,
-    };
     let merge_heads: Vec<Oid> = fs::read_to_string(repo.git_dir().join("MERGE_HEAD"))
         .map(|t| {
             t.lines()
@@ -694,6 +671,35 @@ fn commit_with_index_snapshot(
                 .collect()
         })
         .unwrap_or_default();
+    let (mut tree, mut cache_tree) = tree_of(&mut repo, &entries)?;
+    let may_be_empty = o.amend || !merge_heads.is_empty() || o.allow_empty || reword;
+    let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
+    let whole = o.pathspecs.is_empty();
+    let after = after_pre_commit(&repo, o.no_verify, paths.then_some(&entries[..]), whole)?;
+    // What was staged before the hook, against the commit that is there now.
+    if !may_be_empty && is_at_head(&repo, tree, entries.is_empty())? {
+        // git prints the status (what is not staged) and exits 1. For named paths that
+        // is the state on top of HEAD; the index comes back with the error.
+        if paths {
+            let mut index = read_index(&repo)?;
+            index.entries = entries;
+            crate::util::write_index(&repo, &index)?;
+        }
+        crate::cmd::core::cmd_status(&[])?;
+        return Err(CliError::silent(1));
+    }
+    if let (Some(after), false) = (after, reword) {
+        (entries, index) = after;
+        (tree, cache_tree) = tree_of(&mut repo, &entries)?;
+    }
+    if let Some(index) = &index {
+        // Now: while the other hooks or the editor run, somebody may stage more.
+        keep_tree(&repo, index, tree, &cache_tree);
+    }
+    let prev = match head.filter(|_| o.amend) {
+        Some(h) => Some(crate::cmd::log_format::read_commit(&repo, &h)?),
+        None => None,
+    };
     let parents: Vec<Oid> = match &prev {
         Some(c) => c.parents.clone(),
         None => head
@@ -701,45 +707,6 @@ fn commit_with_index_snapshot(
             .chain(merge_heads.iter().copied())
             .collect(),
     };
-    let (tree, cache_tree) = {
-        let format = repo.object_format();
-        if entries.is_empty() {
-            let empty_oid = repo
-                .store_mut()
-                .put(format, &RawObject::new(ObjectKind::Tree, Vec::new()))?;
-            (
-                empty_oid,
-                arks_index::CacheTree {
-                    name: String::new(),
-                    entry_count: 0,
-                    oid: Some(empty_oid),
-                    subtrees: Vec::new(),
-                },
-            )
-        } else {
-            crate::write_tree::write_tree_and_cache_tree(repo.store_mut(), &entries, format)?
-        }
-    };
-    let allow_empty = o.allow_empty || reword;
-    if prev.is_none() && merge_heads.is_empty() && !allow_empty {
-        let parent_tree_oid = match head {
-            Some(ref h) => Some(crate::cmd::log_format::read_commit(&repo, h)?.tree),
-            None => None,
-        };
-        let empty_initial = entries.is_empty() && parent_tree_oid.is_none();
-        if parent_tree_oid == Some(tree) || empty_initial {
-            // git prints the status (what is not staged) and exits 1.
-            // For named paths that is the state on top of HEAD; the index comes
-            // back with the error.
-            if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
-                let mut index = read_index(&repo)?;
-                index.entries = entries;
-                crate::util::write_index(&repo, &index)?;
-            }
-            crate::cmd::core::cmd_status(&[])?;
-            return Err(CliError::silent(1));
-        }
-    }
     // Message.
     let seed = message_seed(&repo, &o, prev.as_ref())?;
     let Some(seed) = seed else {
@@ -835,31 +802,8 @@ fn commit_with_index_snapshot(
         "commit"
     };
     let reflog_msg = format!("{what}: {subject}");
-    // M16 Sy-5: detached HEAD commit updates HEAD directly (git-commit).
-    match repo.head_target()? {
-        RefTarget::Symbolic(name) => {
-            repo.refs_mut().update(&name, &coid, head.as_ref())?;
-            let _ = crate::reflog::append_head_and_branch(
-                &repo,
-                &name,
-                head.as_ref(),
-                &coid,
-                &reflog_msg,
-            );
-        }
-        RefTarget::Direct(_) => {
-            repo.refs_mut().update("HEAD", &coid, head.as_ref())?;
-            let _ = crate::reflog::append_reflog(&repo, "HEAD", head.as_ref(), &coid, &reflog_msg);
-        }
-    }
-    if let Some(idx) = stamp_index {
-        let already_matches = idx.cache_tree(repo.oid_kind()).is_some_and(|ct| {
-            ct.is_valid() && ct.oid == Some(tree) && ct.entry_count as usize == idx.entries.len()
-        });
-        if !already_matches && repo.index_path().is_file() {
-            let _ = crate::util::write_index_with_cache_tree(&repo, &idx, &cache_tree);
-        }
-    }
+    move_head(&mut repo, head.as_ref(), &coid, &reflog_msg)?;
+    *before = None;
     crate::cmd::rerere::auto_rerere(&repo, None)?;
     crate::cmd::pick::leave(&repo, false);
     for f in ["MERGE_HEAD", "SQUASH_MSG", "MERGE_MSG", "MERGE_MODE"] {

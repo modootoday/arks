@@ -121,9 +121,13 @@ impl Repository {
         }
     }
 
-    /// Path to `$GIT_DIR/index` (callers use `arks-index`; this crate does not decode).
+    /// Path to the index file (callers use `arks-index`; this crate does not decode).
+    ///
+    /// `GIT_INDEX_FILE` names another file for the repository that a command works on, see
+    /// [`crate::index_file_for_started_in`]; else it is `$GIT_DIR/index`.
     pub fn index_path(&self) -> PathBuf {
-        let index = self.git_dir.join("index");
+        let index = crate::named_index::of(&self.git_dir, self.work_tree())
+            .unwrap_or_else(|| self.git_dir.join("index"));
         crate::index_stand_in::instead_of(&index).unwrap_or(index)
     }
 

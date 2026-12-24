@@ -27,6 +27,7 @@ mod ancestry;
 mod discover;
 mod error;
 mod index_stand_in;
+mod named_index;
 mod path_merge;
 mod repo;
 mod tree;
@@ -41,6 +42,7 @@ pub use discover::{
 };
 pub use error::RepoError;
 pub use index_stand_in::IndexStandIn;
+pub use named_index::{index_file_for_made, index_file_for_started_in};
 pub use path_merge::{PathEntries, PathMergeStop, commit_entries, merge_commit_paths, merge_paths};
 pub use repo::Repository;
 pub use tree::{commit_tree_map, flatten_tree, flatten_tree_entries, head_blob_map, tree_blob_map};

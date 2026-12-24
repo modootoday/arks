@@ -63,6 +63,45 @@ fn make_executable(path: &Path) {
     }
 }
 
+/// A hook gets `GIT_DIR`, and with paths `GIT_INDEX_FILE`, in a form that stock Git
+/// takes, on Windows too.
+#[test]
+fn stock_git_stages_in_a_pre_commit_hook() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    for form in [&["--", "f.txt"][..], &["-a"], &[]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        fs::create_dir_all(&repo).unwrap();
+        let ok = |args: &[&str]| {
+            let out = run_arks(&repo, "git", args, &[]);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{form:?}, {args:?}: {stderr}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        ok(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("f.txt"), "one\n").unwrap();
+        ok(&["add", "f.txt"]);
+        ok(&["commit", "-q", "-m", "base"]);
+
+        let hook = repo.join(".git").join("hooks").join("pre-commit");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, "#!/bin/sh\necho h > h.txt\ngit add h.txt\n").unwrap();
+        make_executable(&hook);
+
+        fs::write(repo.join("f.txt"), "two\n").unwrap();
+        if form.is_empty() {
+            ok(&["add", "f.txt"]);
+        }
+        ok(&[&["commit", "-q", "-m", "one"], form].concat());
+        let committed = ok(&["ls-tree", "--name-only", "HEAD"]);
+        assert_eq!(committed, "f.txt\nh.txt\n", "{form:?}");
+        assert_eq!(ok(&["show", "HEAD:f.txt"]).trim_end(), "two", "{form:?}");
+    }
+}
+
 #[test]
 fn pre_push_sh_hook_runs_and_enforces_exit_code() {
     let tmp = tempfile::tempdir().unwrap();
