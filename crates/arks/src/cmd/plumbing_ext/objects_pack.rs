@@ -14,7 +14,12 @@ use std::collections::HashMap;
 /// Every object reachable from the refs, logs, indexes and stopped rebases of
 /// all worktrees, and from the `extra` tips.
 pub(crate) fn reachable_all(repo: &Repository, extra: &[Oid]) -> CliResult<arks_oid::OidHashSet> {
-    let (seen, _) = reachable_with_name_hashes(repo, extra, arks_pack::NameHashVersion::V1)?;
+    let (seen, _) = reachable_with_name_hashes(
+        repo,
+        extra,
+        &Packs::open(repo)?,
+        arks_pack::NameHashVersion::V1,
+    )?;
     Ok(seen)
 }
 
@@ -28,9 +33,13 @@ pub(crate) type ReachableWalk = (arks_oid::OidHashSet, Vec<(Oid, u32)>);
 /// and cannot be read is an error. A missing one is accepted where Git accepts
 /// it: named by a log only, behind a shallow boundary, or promised to a
 /// partial clone.
+///
+/// `packs` is listed before the call: an object that comes into the repository
+/// after the names are read here is then in none of these packs.
 pub(crate) fn reachable_with_name_hashes(
     repo: &Repository,
     extra: &[Oid],
+    packs: &Packs,
     hash_ver: arks_pack::NameHashVersion,
 ) -> CliResult<ReachableWalk> {
     use arks_oid::{OidHashSet, OidPrefixBuildHasher};
@@ -39,7 +48,6 @@ pub(crate) fn reachable_with_name_hashes(
         pack_name_hash_v2_dir_extend,
     };
 
-    let packs = Packs::open(repo)?;
     let Roots { tips, staged } = collect(repo, extra)?;
     let (tips, sources): (Vec<Oid>, Vec<Source>) = tips.into_iter().unzip();
     let mut promised = Promised::new(repo);

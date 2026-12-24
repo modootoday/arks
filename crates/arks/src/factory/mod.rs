@@ -15,5 +15,7 @@ mod overlap;
 pub mod personality;
 pub mod registry;
 
+#[cfg(all(test, unix))]
+pub(crate) use git_dispatch::dispatch_git_leaf;
 pub use personality::Personality;
 pub use registry::{default_registry, dispatch_argv};
