@@ -33,12 +33,12 @@ pub struct CommitStatus {
 pub(crate) const STATES: &[&str] = &["error", "failure", "pending", "success"];
 
 /// Resolve `rf` to the status key (commit id when Git content resolves it).
-pub(crate) fn key(st: &HubStore, owner: &str, repo: &str, rf: &str) -> String {
-    st.git_dir(owner, repo)
-        .and_then(|d| GitRepo::open(&d).ok())
-        .and_then(|g| g.resolve(rf))
-        .map(|o| o.to_hex())
-        .unwrap_or_else(|| rf.to_string())
+pub(crate) fn key(st: &HubStore, owner: &str, repo: &str, rf: &str) -> Result<String, String> {
+    let found = match st.git_dir(owner, repo) {
+        Some(dir) => GitRepo::open(&dir)?.find(rf)?,
+        None => None,
+    };
+    Ok(found.map_or_else(|| rf.to_string(), |o| o.to_hex()))
 }
 
 /// Latest status per context for `sha`, newest first.
@@ -113,7 +113,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
                     "state must be one of error, failure, pending, success",
                 )));
             };
-            let sha = key(st, &owner, &repo, &rf.join("/"));
+            let sha = key(st, &owner, &repo, &rf.join("/"))?;
             let s = CommitStatus {
                 id: next_id(&mut st.db.next_status),
                 owner,
@@ -132,7 +132,7 @@ pub(crate) fn route(st: &mut HubStore, req: &Req<'_>) -> RouteResult {
             Ok(Some((201, status_json(&s, first))))
         }
         ("GET", ["commits", rf @ .., last]) if *last == "statuses" || *last == "status" => {
-            let sha = key(st, &owner, &repo, &rf.join("/"));
+            let sha = key(st, &owner, &repo, &rf.join("/"))?;
             if *last == "statuses" {
                 let items: Vec<Value> = st
                     .db
