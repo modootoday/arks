@@ -3,7 +3,7 @@
 
 use super::attr::{AttrValue, Attributes};
 use super::config::bool_value;
-use super::pathspec::{Pathspec, Place, Settings};
+use super::pathspec::{Everything, Pathspec, Place, Settings};
 use crate::error::{CliError, CliResult};
 use crate::util::cwd;
 use arks_index::Index;
@@ -68,7 +68,32 @@ fn setting(name: &'static str) -> CliResult<bool> {
 }
 
 /// Read the path arguments of a command that runs in the work tree `work`.
-pub(crate) fn read(work: &Path, args: &[String]) -> CliResult<Pathspec> {
+pub(crate) fn read(work: &Path, args: &[String], everything: Everything) -> CliResult<Pathspec> {
+    read_in(work, &cwd()?, args, everything)
+}
+
+/// [`read`] for the second time, now at the top of the work tree. `git stash push` records the
+/// entry with the arguments as read in the directory where it was started; for the removal they
+/// count from the top. Only an argument under `--literal-pathspecs` differs, since any other
+/// keeps its directory. So in `d`, `a` records `d/a` and takes the edit of `a` away, which no
+/// entry holds (measured with git 2.43.0 and 2.56.1).
+pub(crate) fn read_again_at_top(
+    work: &Path,
+    args: &[String],
+    everything: Everything,
+) -> CliResult<Pathspec> {
+    if setting(LITERAL)? {
+        return read_in(work, work, args, everything);
+    }
+    read(work, args, everything)
+}
+
+fn read_in(
+    work: &Path,
+    cwd: &Path,
+    args: &[String],
+    everything: Everything,
+) -> CliResult<Pathspec> {
     for arg in args {
         super::core::refuse_empty_pathspec(arg)?;
     }
@@ -80,11 +105,12 @@ pub(crate) fn read(work: &Path, args: &[String]) -> CliResult<Pathspec> {
     };
     let top = real(work);
     // Outside of the work tree (`--work-tree`), stock git reads the arguments at its top.
-    let cwd = real(&cwd()?);
+    let cwd = real(cwd);
     let cwd = cwd.strip_prefix(&top).map(slashed).unwrap_or_default();
     let place = Place {
+        everything,
         cwd: &cwd,
-        top: &top.display().to_string(),
+        top: &shown(&top),
         below_top: &|path| below_top(&top, path),
     };
     // On Windows a `\` in an argument separates names, as in the other commands here.
@@ -94,6 +120,16 @@ pub(crate) fn read(work: &Path, args: &[String]) -> CliResult<Pathspec> {
         .map(|a| a.replace('\\', "/"))
         .collect::<Vec<_>>()[..];
     Pathspec::parse(args, &place, &settings).map_err(|e| CliError::fatal(e.to_string()))
+}
+
+/// The directory as Git for Windows writes it in a message, `C:/r`; elsewhere as it is.
+fn shown(directory: &Path) -> String {
+    let text = directory.display().to_string();
+    if cfg!(windows) {
+        super::diffcore::strip_windows_verbatim_str(&text).replace('\\', "/")
+    } else {
+        text
+    }
 }
 
 /// The attributes of a path. gitattributes(5): "If the .gitattributes file is missing from
@@ -165,4 +201,19 @@ fn below_top(top: &Path, path: &str) -> Option<String> {
         _ => "",
     };
     Some(slashed(rest) + end)
+}
+
+/// The message for path arguments that match only files outside of the sparse checkout.
+pub(crate) fn sparse_path_message(paths: &[&str]) -> String {
+    format!(
+        "The following paths and/or pathspecs matched paths that exist\n\
+         outside of your sparse-checkout definition, so will not be\n\
+         updated in the index:\n\
+         {}\n\
+         hint: If you intend to update such entries, try one of the following:\n\
+         hint: * Use the --sparse option.\n\
+         hint: * Disable or modify the sparsity rules.\n\
+         hint: Disable this message with \"git config advice.updateSparsePath false\"",
+        paths.join("\n")
+    )
 }

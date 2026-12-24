@@ -79,3 +79,11 @@ pub(super) fn forget_stop(dir: &Path) {
         let _ = fs::remove_file(dir.join(f));
     }
 }
+
+/// Stash the local edits. When that is refused, the state in `dir` goes: no rebase is in
+/// progress then.
+pub(super) fn set_edits_aside(dir: &Path) -> CliResult<bool> {
+    crate::cmd::stash::autostash_push().inspect_err(|_| {
+        let _ = fs::remove_dir_all(dir);
+    })
+}

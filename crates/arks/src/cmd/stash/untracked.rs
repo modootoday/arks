@@ -2,23 +2,22 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-stash> (`--include-untracked`, `--all`).
 
-use super::{PushOpts, Untracked, remove_empty_parents};
+use super::{PushOpts, Selected, Untracked, put, remove_empty_parents};
+use crate::cmd::attr::EolConfig;
 use crate::error::CliResult;
 use crate::util::read_index;
-use arks_index::IndexEntry;
+use arks_index::{IndexEntry, sort_entries};
+use arks_object::ObjectKind;
 use arks_repo::Repository;
 use std::fs;
 use std::path::Path;
 
-/// The files that go into the stash. An untracked repository stays where it is, with all its
-/// files, and is named; it is still a reason to make a stash. The second value says whether
-/// there is such a reason.
-pub(super) fn to_save(
+/// The untracked files of the work tree. A repository among them ends with `/`.
+pub(super) fn list(
     work: &Path,
     entries: &[IndexEntry],
     which: Untracked,
-    selected: impl Fn(&str) -> bool,
-) -> CliResult<(Vec<String>, bool)> {
+) -> CliResult<Vec<String>> {
     let mut paths = Vec::new();
     if which != Untracked::None {
         let ignore_rules = which == Untracked::NotIgnored;
@@ -30,16 +29,32 @@ pub(super) fn to_save(
             ignore_rules,
         )?;
     }
-    paths.retain(|p| selected(p));
-    let any = !paths.is_empty();
-    let (repositories, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.ends_with('/'));
-    for path in repositories {
-        eprintln!("Ignoring path {path}");
-    }
-    Ok((files, any))
+    Ok(paths)
 }
 
-/// Remove the files that are in the stash now, and the directories that are empty then.
+/// The files to record. An untracked repository stays where it is, with all its files, and is
+/// named; it is still a reason to make a stash. The second value says whether there is such a
+/// reason.
+pub(super) fn to_save(
+    work: &Path,
+    entries: &[IndexEntry],
+    which: Untracked,
+    selected: &Selected<'_>,
+) -> CliResult<(Vec<String>, bool)> {
+    let mut paths = list(work, entries, which)?;
+    paths.retain(|path| selected.has_untracked(path));
+    let any = !paths.is_empty();
+    paths.retain(|path| {
+        let repository = path.ends_with('/');
+        if repository {
+            eprintln!("Ignoring path {path}");
+        }
+        !repository
+    });
+    Ok((paths, any))
+}
+
+/// Remove the files that git takes out when the stash is stored, and the directories that are empty then.
 pub(super) fn remove_saved(
     repo: &Repository,
     work: &Path,
@@ -51,10 +66,42 @@ pub(super) fn remove_saved(
         let _ = fs::remove_file(&abs);
         remove_empty_parents(work, &abs);
     }
-    if o.untracked != Untracked::None && o.pathspecs.is_empty() {
+    if o.untracked != Untracked::None {
         let all = o.untracked == Untracked::All;
         let index = read_index(repo)?;
         crate::cmd::clean::remove_empty_directories(work, &index.entries, all);
     }
     Ok(())
+}
+
+/// Their entries for the third parent, with the content written to the object store.
+pub(super) fn entries(
+    repo: &mut Repository,
+    work: &Path,
+    files: &[String],
+    eol_cfg: &EolConfig,
+) -> CliResult<Vec<IndexEntry>> {
+    let mut u_entries = Vec::with_capacity(files.len());
+    for p in files {
+        let abs = work.join(p);
+        let meta = fs::symlink_metadata(&abs)?;
+        let bytes = if meta.file_type().is_symlink() {
+            crate::cmd::shared::read_link_git_bytes(&abs)?
+        } else {
+            let raw = fs::read(&abs)?;
+            eol_cfg
+                .normalize_checkin_for_entry(repo, work, p, None, &raw)
+                .into_owned()
+        };
+        let byte_len = bytes.len();
+        let oid = put(repo, ObjectKind::Blob, bytes)?;
+        let mut ent = crate::cmd::working_tree::stat_entry(p, oid, &meta);
+        if meta.file_type().is_symlink() {
+            ent.mode = 0o120000;
+            ent.size = byte_len.min(u32::MAX as usize) as u32;
+        }
+        u_entries.push(ent);
+    }
+    sort_entries(&mut u_entries);
+    Ok(u_entries)
 }

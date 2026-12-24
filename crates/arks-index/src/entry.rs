@@ -10,6 +10,8 @@ pub const CE_STAGE_SHIFT: u16 = 12;
 pub const CE_NAMEMASK: u16 = 0x0fff;
 /// Extended entry flag (`flags_extended` bit 14): skip-worktree (`gitformat-index`).
 pub const CE_SKIP_WORKTREE: u16 = 0x4000;
+/// Extended entry flag (`flags_extended` bit 13): intent-to-add (`gitformat-index`).
+pub const CE_INTENT_TO_ADD: u16 = 0x2000;
 
 /// One index cache entry (`gitformat-index`).
 #[derive(Debug, Clone, PartialEq, Eq)]

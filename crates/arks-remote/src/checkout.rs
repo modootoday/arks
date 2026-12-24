@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
+mod room;
+
 /// Write `commit`'s tree into `work` and replace the index to match.
 pub fn checkout_commit(repo: &Repository, work: &Path, commit: &Oid) -> Result<(), RemoteError> {
     let obj = repo
@@ -586,9 +588,7 @@ fn write_cached_blob(
         }
         u32::try_from(blob.payload.len()).unwrap_or(u32::MAX)
     } else {
-        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-            fs::remove_file(path).map_err(|e| RemoteError::Msg(e.to_string()))?;
-        }
+        room::for_a_file(path)?;
         let payload = apply_smudge(repo, work, rel, &blob.payload)?;
         let out = policy.normalize_checkout(work, rel, &payload);
         fs::write(path, out.as_ref()).map_err(|e| RemoteError::Msg(e.to_string()))?;
