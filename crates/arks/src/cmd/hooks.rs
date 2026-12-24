@@ -7,7 +7,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::work_tree;
 use arks_config::{ConfigScope, ConfigSet};
 use arks_repo::Repository;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -153,6 +153,19 @@ pub(crate) fn hook_command(path: &Path) -> Command {
     }
 }
 
+/// `path` as a hook finds it in its environment. Stock Git, which hooks commonly
+/// call, rejects Windows verbatim (`\\?\`) paths.
+pub(crate) fn hook_env_path(path: &Path) -> OsString {
+    #[cfg(windows)]
+    {
+        normalize_shell_path(path).into()
+    }
+    #[cfg(not(windows))]
+    {
+        path.into()
+    }
+}
+
 fn exec_hook_file(
     repo: &Repository,
     work: Option<&Path>,
@@ -168,11 +181,11 @@ fn exec_hook_file(
     // running `#!/bin/sh` hooks.
     let mut cmd = hook_command(path);
     cmd.args(args);
-    cmd.env("GIT_DIR", repo.git_dir());
+    cmd.env("GIT_DIR", hook_env_path(repo.git_dir()));
     match work {
         Some(wt) => {
             cmd.current_dir(wt);
-            cmd.env("GIT_WORK_TREE", wt);
+            cmd.env("GIT_WORK_TREE", hook_env_path(wt));
         }
         None => {
             cmd.current_dir(repo.git_dir());
