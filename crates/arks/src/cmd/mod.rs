@@ -4,6 +4,7 @@
 pub mod add_patch;
 pub mod am;
 pub mod apply;
+mod apply_counts;
 pub mod archive;
 pub mod attr;
 pub mod backfill;
