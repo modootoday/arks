@@ -11,6 +11,7 @@ pub mod emit;
 pub mod emit_rd;
 pub mod options;
 pub mod rename;
+mod shortest;
 pub mod sources;
 pub mod xdiff;
 
