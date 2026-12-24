@@ -3,7 +3,8 @@
 //! A refusal ends with 128, a conflict in the files with 1. `pop` says that the entry
 //! is kept. Primary: <https://git-scm.com/docs/git-stash>.
 
-use super::{apply_tracked, checkout_blob, commit_entry_map, entry, entry_index, stash_drop};
+use super::entry::Says;
+use super::{apply_tracked, checkout_blob, commit_entry_map, entry, stash_drop};
 use crate::cmd::status_report::print_long_status;
 use crate::cmd::switch_tree::verify_no_symlink_ancestors;
 use crate::error::{CliError, CliResult};
@@ -35,12 +36,12 @@ impl<E: Into<CliError>> From<E> for Stop {
 /// `apply` or `pop`, for the user. `pop` says of an entry that stays that it is kept.
 pub(super) fn apply_and_tell(
     args: &[String],
-    quiet: bool,
+    says: Says,
     with_index: bool,
     drop_after: bool,
     pop: bool,
 ) -> CliResult<()> {
-    let status = match stash_apply(args, quiet, with_index, drop_after) {
+    let status = match stash_apply(args, says, with_index, drop_after) {
         Ok(()) => return Ok(()),
         Err(Stop::Other(e)) => return Err(e),
         Err(Stop::Conflict) => 1,
@@ -57,7 +58,7 @@ pub(super) fn apply_and_tell(
         }
         Err(Stop::Refused(why)) => {
             eprintln!("{why}");
-            if !quiet {
+            if says == Says::All {
                 print_long_status(&open_repo()?)?;
             }
             128
@@ -75,11 +76,12 @@ pub(super) fn apply_and_tell(
 /// Untracked files recorded in a third parent are written back.
 pub(super) fn stash_apply(
     args: &[String],
-    quiet: bool,
+    says: Says,
     with_index: bool,
     drop_after: bool,
 ) -> Result<(), Stop> {
     let mut repo = open_repo()?;
+    let quiet = says != Says::All;
     {
         let mut lock = repo.index_path().into_os_string();
         lock.push(".lock");
@@ -90,11 +92,14 @@ pub(super) fn stash_apply(
             ));
         }
     }
-    let sel = entry_index(&repo, args)?;
-    let w = entry(&repo, &sel)?;
+    let named = entry(&repo, args)?;
+    if drop_after {
+        named.refuse_unlisted()?;
+    }
+    let w = named.commit;
     let wc = crate::cmd::log_format::read_commit(&repo, &w)?;
     refuse_unmerged(&read_index(&repo)?)?;
-    let conflicted = apply_tracked(&mut repo, &w, &wc, quiet, with_index);
+    let conflicted = apply_tracked(&mut repo, &w, &wc, says, with_index);
     if let Err(stop @ (Stop::Before(_) | Stop::Unmerged(_) | Stop::Other(_))) = conflicted {
         return Err(stop);
     }
@@ -112,7 +117,7 @@ pub(super) fn stash_apply(
         return Err(Stop::Conflict);
     }
     if drop_after {
-        stash_drop(&repo, &sel, quiet)?;
+        stash_drop(&repo, &named, quiet)?;
     }
     Ok(())
 }
