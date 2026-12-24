@@ -567,14 +567,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     let idx_dirty = index.entries.iter().any(|e| e.stage() != 0 || staged(e))
         || head_map.len() != index.entries.iter().filter(|e| e.stage() == 0).count();
     if idx_dirty && !o.no_commit {
-        return Err(CliError::Exit(
-            128,
-            format!(
-                "error: your local changes would be overwritten by {}.\nhint: commit your changes or stash them to proceed.\nfatal: {} failed",
-                op.name(),
-                op.name()
-            ),
-        ));
+        return Err(left::changes_in_the_way(op));
     }
     // `--ff`: the commit's parent is HEAD, so HEAD simply moves to it.
     if op == Op::Pick && o.ff && parent == Some(head) {
@@ -797,12 +790,12 @@ fn commit_result(
 ) -> CliResult<()> {
     let git_dir = repo.git_dir().to_path_buf();
     // The sequencer commits with a given message: prepare-commit-msg sees
-    // the source `message`, and neither pre-commit nor commit-msg runs.
+    // the source `message`, or `merge` with an editor, and neither pre-commit nor commit-msg runs.
     crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
         repo,
         false,
         &mut msg,
-        "message",
+        if o.edit { "merge" } else { "message" },
         None,
         &[],
     )?;
@@ -848,7 +841,7 @@ fn commit_result(
             ),
         ));
     }
-    let subject = crate::cmd::log_format::subject_line(&commit.message);
+    let subject = commit.message.lines().next().unwrap_or_default().to_owned();
     let coid = put(repo, ObjectKind::Commit, commit.encode()?)?;
     update_head(repo, &head, &coid, &format!("{}: {subject}", op.name()))?;
     for f in [op.head_file(), "MERGE_MSG", "AUTO_MERGE"] {
@@ -950,9 +943,8 @@ fn abort(op: Op) -> CliResult<()> {
     let work = work_tree(&repo)?;
     merge_reset_tree(&repo, &work, &target, &reset_failed(&target.to_hex()))?;
     left::set_orig_head(&repo, &head)?;
-    if head != target {
-        update_head(&repo, &head, &target, "cherry-pick: abort")?;
-    }
+    let moved = format!("reset: moving to {}", target.to_hex());
+    update_head(&repo, &head, &target, &moved)?;
     clear_state(&repo);
     Ok(())
 }
@@ -1005,23 +997,21 @@ fn resume(op: Op) -> CliResult<()> {
                 ),
             ));
         }
-        let picked = fs::read_to_string(repo.git_dir().join(sop.head_file()))?;
-        let picked = resolve_rev(&repo, picked.trim())?;
-        let c = crate::cmd::log_format::read_commit(&repo, &picked)?;
-        let head = repo.head_oid()?;
-        let msg = fs::read_to_string(repo.git_dir().join("MERGE_MSG"))
-            .unwrap_or_else(|_| c.message.clone());
-        let msg = crate::cmd::trailers::cleanup(&msg, Cleanup::Strip, true);
         let format = repo.object_format();
         let tree =
             crate::write_tree::write_tree_from_index(repo.store_mut(), &index.entries, format)?;
+        let head = repo.head_oid()?;
         if tree == crate::cmd::log_format::read_commit(&repo, &head)?.tree {
             return Err(left::nothing_left(&repo, sop)?);
         }
-        let mut o = opts.clone();
-        o.cleanup = Some("verbatim".into());
-        o.edit = false;
-        commit_result(&mut repo, sop, &picked, &c, tree, head, msg, &o)?;
+        drop(repo);
+        crate::cmd::commit::cmd_commit(&left::commit_args(&opts))?;
+        let repo = open_repo()?;
+        let made = crate::cmd::log_format::read_commit(&repo, &repo.head_oid()?)?;
+        if made.tree != tree && !rest.is_empty() {
+            // The hook has staged more: it is in the commit, and the list waits, as in git.
+            return Err(left::changes_in_the_way(op));
+        }
     } else {
         left::refuse_staged(&repo, op)?;
     }

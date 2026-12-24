@@ -9,11 +9,15 @@
 //! Primary: <https://git-scm.com/docs/git-commit>.
 
 use crate::cmd::commit_amend::{leaves_nothing, show_nothing};
+use crate::cmd::commit_at_stop;
 use crate::cmd::commit_author::GivenAuthor;
-use crate::cmd::commit_paths::{partial_commit_blocker, stage_named_paths, unmerged_files};
+use crate::cmd::commit_paths::{
+    check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
+};
 use crate::cmd::commit_staged::{after_pre_commit, keep_tree, move_head, staged, tree_of};
 use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_dated};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
+use crate::cmd::hook_points;
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
 use crate::cmd::sign::{sign_commit, want_sign_commit};
@@ -181,7 +185,8 @@ fn opts_from(p: &Parsed) -> CliResult<Opts> {
     }
     let amend = p.on("amend");
     let reset_author = p.on("reset-author");
-    if reset_author && reuse.is_none() && !amend {
+    let picking = || open_repo().and_then(|repo| commit_at_stop::picked(&repo));
+    if reset_author && reuse.is_none() && !amend && picking()?.is_none() {
         return Err(fatal(
             "--reset-author can be used only with -C, -c or --amend.",
         ));
@@ -273,8 +278,9 @@ fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult
         let (_, c) = read_commit(repo, rev)?;
         let subject = crate::cmd::log_format::subject_line(&c.message);
         if kind == "fixup" {
-            let mut text = format!("fixup! {subject}\n\n");
+            let mut text = format!("fixup! {subject}\n");
             if let Some(m) = &joined {
+                text.push('\n');
                 text.push_str(m);
                 text.push('\n');
             }
@@ -384,6 +390,54 @@ fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult
     }))
 }
 
+/// Where the message comes from, as `prepare-commit-msg` is told (githooks(5)).
+fn message_source<'a>(
+    repo: &Repository,
+    o: &'a Opts,
+    seed: &Seed,
+) -> (&'static str, Option<&'a str>) {
+    let left = |name| repo.git_dir().join(name).is_file();
+    if !o.messages.is_empty() || o.file.is_some() || o.fixup.is_some() {
+        ("message", None)
+    } else if let Some((rev, _)) = &o.reuse {
+        ("commit", Some(rev.as_str()))
+    } else if o.amend {
+        ("commit", Some("HEAD"))
+    } else if seed.template.is_some() {
+        ("template", None)
+    } else if left("SQUASH_MSG") {
+        // Also after a conflict, which leaves `MERGE_MSG` beside it.
+        ("squash", None)
+    } else if left("MERGE_MSG") {
+        ("merge", None)
+    } else {
+        ("", None)
+    }
+}
+
+/// `prepare-commit-msg <file> [<source> [<commit>]]`: before the editor, and not skipped
+/// by `--no-verify` (githooks(5)).
+fn prepare_message(repo: &Repository, o: &Opts, seed: &Seed, text: &mut String) -> CliResult<()> {
+    let (source, sha) = message_source(repo, o, seed);
+    crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(repo, false, text, source, sha, &[])
+}
+
+fn author_before_options(
+    repo: &Repository,
+    o: &Opts,
+    picked: Option<&Commit>,
+    prev: Option<&Commit>,
+) -> CliResult<Signature> {
+    Ok(match (&o.reuse, picked, prev) {
+        _ if o.reset_author => commit_signature()?,
+        // The author of a stopped pick stays, also with `-C`.
+        (_, Some(c), _) => c.author.clone(),
+        (Some((rev, _)), None, _) => read_commit(repo, rev)?.1.author,
+        (None, None, Some(c)) => c.author.clone(),
+        _ => commit_signature()?,
+    })
+}
+
 fn index_map(entries: &[arks_index::IndexEntry]) -> std::collections::BTreeMap<String, Oid> {
     entries
         .iter()
@@ -402,32 +456,6 @@ pub(super) fn tree_map(
         crate::cmd::plumbing::flatten_tree_to_index(repo, &tree, "", &mut v)?;
     }
     Ok(v.into_iter().map(|e| (e.path, e.oid)).collect())
-}
-
-/// Every pathspec must name something in the index or HEAD.
-fn check_pathspecs_known(specs: &[String]) -> CliResult<()> {
-    let repo = open_repo()?;
-    let work = work_tree(&repo)?;
-    let mut known: Vec<String> = read_index(&repo)?
-        .entries
-        .iter()
-        .map(|e| e.path.clone())
-        .collect();
-    known.extend(tree_map(&repo, repo.head_oid().ok().as_ref())?.into_keys());
-    for s in specs {
-        let rel = pathspec_rel(&work, s)?;
-        let one = [rel];
-        if !known
-            .iter()
-            .any(|k| crate::cmd::log_format::path_in_specs(k, &one))
-        {
-            return Err(CliError::Exit(
-                1,
-                format!("error: pathspec '{s}' did not match any file(s) known to git"),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Paths named to `commit` are taken from the work tree even when marked
@@ -625,10 +653,7 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
 
 const MAX_COMMIT_SECRET_FINDINGS: usize = 64;
 
-fn should_secret_scan_commit(repo: &Repository, o: &Opts) -> bool {
-    if o.dry_run || o.allow_empty {
-        return false;
-    }
+fn should_secret_scan_commit(repo: &Repository) -> bool {
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     if let Some(explicit) = cfg.get_bool("arks.secretScan") {
         return explicit;
@@ -644,13 +669,14 @@ fn should_secret_scan_commit(repo: &Repository, o: &Opts) -> bool {
     personality == crate::factory::Personality::Arks
 }
 
-fn scan_staged_commit_secrets(
+/// A commit that the user makes, also with `--continue`, may not add a key or a
+/// password: `tree` is looked at where it differs from `head`.
+pub(super) fn scan_staged_commit_secrets(
     repo: &Repository,
-    o: &Opts,
     tree: &Oid,
     head: Option<&Oid>,
 ) -> CliResult<()> {
-    if !should_secret_scan_commit(repo, o) {
+    if !should_secret_scan_commit(repo) {
         return Ok(());
     }
     let mut new_entries = Vec::new();
@@ -738,6 +764,9 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         Mode::default(),
     )?;
     let o = opts_from(&p)?;
+    if o.amend {
+        commit_at_stop::refuse_amend(&open_repo()?)?;
+    }
     // REF-009 (M20 Cx-4): early refuse when reflog lock held (commit appends logs).
     {
         let repo = open_repo()?;
@@ -821,7 +850,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
             .chain(merge_heads.iter().copied())
             .collect(),
     };
-    scan_staged_commit_secrets(&repo, &o, &tree, head.as_ref())?;
+    scan_staged_commit_secrets(&repo, &tree, head.as_ref())?;
     // Message.
     let Some(seed) = seed else {
         return Err(CliError::Exit(
@@ -850,38 +879,15 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
             .collect::<CliResult<Vec<_>>>()?;
         text = trailers::process(&text, &new, &trailers::Opts::default());
     }
-    // prepare-commit-msg <file> [<source> [<commit>]]: runs before the editor
-    // and is not skipped by --no-verify (githooks(5)).
-    {
-        let (source, sha): (&str, Option<&str>) =
-            if !o.messages.is_empty() || o.file.is_some() || o.fixup.is_some() {
-                ("message", None)
-            } else if seed.template.is_some() {
-                ("template", None)
-            } else if !merge_heads.is_empty() {
-                ("merge", None)
-            } else if let Some((rev, _)) = &o.reuse {
-                ("commit", Some(rev.as_str()))
-            } else if prev.is_some() {
-                ("commit", Some("HEAD"))
-            } else {
-                ("", None)
-            };
-        crate::cmd::hooks::run_prepare_commit_msg_hook_with_env(
-            &repo,
-            false,
-            &mut text,
-            source,
-            sha,
-            &[],
-        )?;
-    }
+    prepare_message(&repo, &o, &seed, &mut text)?;
     let edited = seed.editor && editor_command().is_some();
     if seed.editor {
         let raw = run_editor(&repo, &text, o.cleanup)?;
         text = raw;
     }
-    let mut message = trailers::cleanup(&text, o.cleanup, edited);
+    // The hook gets the message with its comments; the clean-up comes last.
+    crate::cmd::hooks::run_commit_msg_hook(&repo, o.no_verify, &mut text)?;
+    let message = trailers::cleanup(&text, o.cleanup, edited);
     if message.trim().is_empty() && !o.allow_empty_message {
         return Err(CliError::Exit(
             1,
@@ -897,13 +903,9 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
             "Aborting commit; you did not edit the message.".into(),
         ));
     }
-    crate::cmd::hooks::run_commit_msg_hook(&repo, o.no_verify, &mut message)?;
     // Author.
-    let mut author: Signature = match (&o.reuse, &prev, o.reset_author) {
-        (Some((rev, _)), _, false) => read_commit(&repo, rev)?.1.author,
-        (None, Some(c), false) => c.author.clone(),
-        _ => commit_signature()?,
-    };
+    let picked = commit_at_stop::picked(&repo)?;
+    let mut author = author_before_options(&repo, &o, picked.as_ref(), prev.as_ref())?;
     given.apply(&mut author);
     let committer = committer_signature()?;
     let subject = message.lines().next().unwrap_or("").to_owned();
@@ -926,6 +928,8 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         "commit (amend)"
     } else if !merge_heads.is_empty() {
         "commit (merge)"
+    } else if picked.is_some() {
+        "commit (cherry-pick)"
     } else if parents.is_empty() {
         "commit (initial)"
     } else {
@@ -935,29 +939,16 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     move_head(&mut repo, head.as_ref(), &coid, &reflog_msg)?;
     *before = None;
     crate::cmd::rerere::auto_rerere(&repo, None)?;
-    let picking = repo.git_dir().join("CHERRY_PICK_HEAD").is_file();
     crate::cmd::pick::leave(&repo, false);
     for f in ["MERGE_HEAD", "SQUASH_MSG", "MERGE_MSG", "MERGE_MODE"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
     if !o.quiet {
         // Git shows the date of the author when it was given or comes from a commit.
-        let taken = o.reuse.is_some() || prev.is_some() || picking;
+        let taken = o.reuse.is_some() || prev.is_some() || picked.is_some();
         let show = o.date.is_some() || taken && !o.reset_author;
         print_commit_summary_dated(&repo, &coid, Some(show))?;
     }
-    // post-commit and post-rewrite cannot affect the commit and are not
-    // skipped by --no-verify (githooks(5)).
-    crate::cmd::hooks::run_post_commit_hook_best_effort(&repo, false, &[]);
-    if let (Some(_), Some(old)) = (&prev, &head) {
-        let rewritten = format!("{} {}\n", old.to_hex(), coid.to_hex());
-        let _ = crate::cmd::hooks::run_sync_hook_with_args(
-            &repo,
-            false,
-            "post-rewrite",
-            &["amend"],
-            Some(rewritten.as_bytes()),
-        );
-    }
+    hook_points::after_commit(&repo, head.as_ref().filter(|_| o.amend), &coid);
     crate::cmd::merge_autostash::bring_back(&repo)
 }

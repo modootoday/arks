@@ -204,7 +204,7 @@ fn rebase_runs_checkout_commit_and_rewrite_hooks() {
     write_hook(&root, "pre-rebase", "exit 1");
     fs::write(root.join("base"), "local edit\n").unwrap();
     let (code, ran) = hooks_of(&root, &["rebase", "--autostash", "main", "topic"]);
-    assert_ne!(code, Some(0));
+    assert_eq!(code, Some(1));
     assert_eq!(ran, Vec::<String>::new());
     assert_eq!(out(&root, &["branch", "--show-current"]).trim(), "main");
     assert_eq!(out(&root, &["status", "--porcelain"]), " M base\n");
@@ -213,6 +213,45 @@ fn rebase_runs_checkout_commit_and_rewrite_hooks() {
     out(&root, &["checkout", "-q", "--", "base"]);
     let o = arks(&root, &["rebase", "main~1", "topic"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// A refusing pre-rebase changes nothing: the edit is in the work tree, not in the stash.
+/// Measured with git 2.56.1; 2.43.0 ends with 128 and keeps the edit in its state directory.
+#[test]
+fn an_edit_comes_back_when_pre_rebase_refuses() {
+    for (at, args) in [
+        ("topic", &["main", "topic"][..]),
+        ("topic", &["main", "refs/heads/topic"]),
+        ("topic", &["main"]),
+        ("main", &["main", "topic"]),
+        ("topic~1", &["main", "topic"]),
+        ("topic~0", &["main"]),
+    ] {
+        for backend in ["--merge", "--apply"] {
+            let (_dir, root) = repo();
+            write_hook(&root, "pre-rebase", "exit 1");
+            let state = || {
+                let branch = out(&root, &["branch", "--show-current"]);
+                let commits = out(&root, &["rev-parse", "HEAD", "topic", "main"]);
+                format!("{branch}|{commits}")
+            };
+            out(&root, &["checkout", "-q", at]);
+            let before = state();
+            fs::write(root.join("base"), "local edit\n").unwrap();
+            let call = [&["rebase", backend, "--autostash"][..], args].concat();
+            let o = arks(&root, &call);
+            assert_eq!(o.status.code(), Some(1), "{at} {call:?}");
+            assert_eq!(state(), before, "{at} {call:?}");
+            assert_eq!(out(&root, &["status", "--porcelain"]), " M base\n");
+            assert_eq!(
+                fs::read_to_string(root.join("base")).unwrap(),
+                "local edit\n"
+            );
+            assert_eq!(out(&root, &["stash", "list"]), "", "{at} {call:?}");
+            assert!(!root.join(".git/rebase-merge").exists());
+            assert!(!root.join(".git/rebase-apply").exists());
+        }
+    }
 }
 
 #[test]
