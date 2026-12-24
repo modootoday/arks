@@ -670,9 +670,12 @@ fn sparse_disable() -> CliResult<()> {
             materialize_entry(&repo, &work, &eol_cfg, entry)?;
         }
     }
-    settings::set(&repo, "core.sparseCheckout", false)?;
-    if is_index_sparse(&repo) {
-        settings::set(&repo, "index.sparse", false)?;
+    for key in [
+        "core.sparseCheckout",
+        "core.sparseCheckoutCone",
+        "index.sparse",
+    ] {
+        settings::set(&repo, key, false)?;
     }
     if had_index_file || !index.entries.is_empty() {
         persist_index_with_optional_cache_tree(&mut repo, &index)?;
