@@ -9,17 +9,22 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// `topic` has c1 to c3 and `part` is on c2; c2 conflicts with `main`. No commit changes `k`.
+/// `post-rewrite` notes how many commits it is told and what `k` holds then.
 const SETUP: &str = "set -e; git init -q -b main .; echo 1 > a; echo k > k; git add a k; git commit -qm base
 git checkout -q -b topic; for n in 1 2 3; do echo $n > f$n; [ $n != 2 ] || echo 2 > a; git add .; git commit -qm c$n; done
-git branch part topic~1; git checkout -q main; echo 3 > a; git commit -qam m; git checkout -q topic";
+git branch part topic~1; git checkout -q main; echo 3 > a; git commit -qam m; git checkout -q topic
+printf '#!/bin/sh\\necho $1 $(wc -l) $(cat k) >> .git/told\\n' > .git/hooks/post-rewrite; chmod +x .git/hooks/post-rewrite";
 
 const STATE: &str = "git status --porcelain -b; git log --format=%s -4; git for-each-ref --format='%(refname) %(subject)'
-git reflog -2 topic --format=%gs; git reflog -2 part --format=%gs; ls .git | grep rebase; cat k; git stash list";
+git reflog -2 topic --format=%gs; git reflog -2 part --format=%gs; ls .git | grep rebase; cat k; git stash list; cat .git/told";
 
 /// An edit that `--autostash` sets aside, and a rebase that stops.
 const START: &str = "echo edit > k; $P rebase --autostash main";
 const START_REFS: &str = "echo edit > k; $P rebase --autostash --update-refs main";
 const MOVE_PART: &str = "git update-ref refs/heads/part main";
+const PART_BACK: &str = "git update-ref refs/heads/part ORIG_HEAD~1";
+const DROP_EDIT: &str = "git checkout -q k";
+const CONTINUE: &str = "$P rebase --continue";
 
 const ON: &str = "echo r > a; git add a; $P rebase --continue";
 const MOVE: &str = "git update-ref refs/heads/topic main";
@@ -62,6 +67,28 @@ const CASES: &[&[&str]] = &[
     &[START_REFS, MOVE_PART, ON, "$P rebase --quit"],
     &[START_REFS, MOVE_PART, "$P rebase --abort"],
     &[START_REFS, ON],
+    // After that stop only `--abort` and `--quit` end the rebase, and `post-rewrite` has run.
+    &[START_REFS, MOVE_PART, ON, DROP_EDIT, CONTINUE],
+    &[START_REFS, MOVE_PART, ON, PART_BACK, CONTINUE],
+    &[START_REFS, MOVE_PART, ON, PART_BACK, DROP_EDIT, CONTINUE],
+    &[START_REFS, MOVE_PART, ON, "git add k", CONTINUE],
+    &[
+        START_REFS,
+        MOVE_PART,
+        ON,
+        "git commit -qam mine",
+        PART_BACK,
+        CONTINUE,
+    ],
+    &[START_REFS, MOVE_PART, ON, "$P rebase --skip"],
+    &[START_REFS, MOVE_PART, ON, PART_BACK, "$P rebase --abort"],
+    &[
+        "$P rebase --update-refs main",
+        MOVE_PART,
+        ON,
+        PART_BACK,
+        CONTINUE,
+    ],
 ];
 
 fn sh(dir: &Path, program: &str, script: &str) -> (Option<i32>, String) {
@@ -126,6 +153,41 @@ fn a_moved_branch_is_not_overwritten() {
     let state = run(ARKS, CASES[0]);
     assert!(state.contains("=> Some(1)\n## HEAD (no branch)"), "{state}");
     assert!(state.contains("refs/heads/topic m\n"), "{state}");
+}
+
+#[test]
+fn the_edits_are_back_when_another_branch_has_moved() {
+    if !stock_git() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let own = "echo own > a; git stash push -q; git stash list";
+    let state = run(ARKS, &[own, START_REFS, MOVE_PART, ON, DROP_EDIT, CONTINUE]);
+    assert!(state.contains("=> Some(1)\n## topic\n"), "{state}");
+    assert!(
+        state.contains("\nrebase-merge\nk\nstash@{0}: WIP on topic"),
+        "{state}"
+    );
+    let state = run(ARKS, &[START_REFS, MOVE_PART, ON]);
+    assert!(state.contains("=> Some(1)\n## topic\n M k\n"), "{state}");
+    assert!(
+        state.ends_with("\nrebase-merge\nedit\nrebase 3 k\n"),
+        "{state}"
+    );
+}
+
+#[test]
+fn quit_says_where_the_edits_are() {
+    if !stock_git() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    sh(dir, "git", SETUP);
+    sh(dir, ARKS, START);
+    let words = "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time.\n";
+    assert_eq!(sh(dir, ARKS, "$P rebase --quit"), (Some(0), words.into()));
 }
 
 #[test]
