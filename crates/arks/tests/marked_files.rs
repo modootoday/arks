@@ -251,11 +251,17 @@ fn an_edit_of_the_same_second_is_an_edit_without_the_change_time() {
         let root = &tmp.path().join("r");
         repository(root);
         ok(root, &["config", "core.trustctime", "false"]);
+        // A time to come: an index that the command writes in between is not newer.
+        let time = SystemTime::now() + Duration::from_secs(3600);
+        let set_time = |name: &str| {
+            let file = File::options().write(true).open(root.join(name)).unwrap();
+            file.set_times(FileTimes::new().set_modified(time)).unwrap();
+        };
         write(root, "x", "staged");
+        set_time("x");
         ok(root, &["add", "x"]);
         ok(root, &["update-index", "--assume-unchanged", "x"]);
         // The second of the index is that of the file.
-        let time = fs::metadata(root.join("x")).unwrap().modified().unwrap();
         let since = time.duration_since(SystemTime::UNIX_EPOCH).unwrap();
         let end = Duration::new(since.as_secs(), 999_999_000);
         let index = File::options().write(true).open(root.join(".git/index"));
@@ -265,8 +271,7 @@ fn an_edit_of_the_same_second_is_an_edit_without_the_change_time() {
             .set_times(FileTimes::new().set_modified(end))
             .unwrap();
         write(root, "x", "manual");
-        let file = File::options().write(true).open(root.join("x")).unwrap();
-        file.set_times(FileTimes::new().set_modified(time)).unwrap();
+        set_time("x");
         let out = run(program, root, args);
         assert!(!out.status.success(), "{program} {args:?}: {out:?}");
         assert_eq!(read(root, "x"), "manual", "{program} {args:?}");
