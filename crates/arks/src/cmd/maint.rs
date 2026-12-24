@@ -676,24 +676,6 @@ struct RepackOpts {
     threads: Option<usize>,
 }
 
-/// Remove the multi-pack-index with its bitmaps and reverse indexes.
-///
-/// It names the packs it covers, so it goes before any of them does: a pack
-/// directory without it is sound, one with a stale index is not.
-fn remove_midx_files(pack_dir: &std::path::Path) -> CliResult<()> {
-    match fs::remove_file(pack_dir.join("multi-pack-index")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
-    for e in fs::read_dir(pack_dir)?.flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with("multi-pack-index-") && (n.ends_with(".bitmap") || n.ends_with(".rev")) {
-            let _ = fs::remove_file(e.path());
-        }
-    }
-    Ok(())
-}
-
 /// What the packs hold that stay: all, or with `all` the kept ones. A pack can have gone away
 /// since it was listed; then the loose copy of an object may be the only one.
 fn in_staying_packs(packs: &[(std::path::PathBuf, bool, PackIndexView)], all: bool) -> OidHashSet {
@@ -939,7 +921,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                     repo.store_mut().put(format, &obj)?;
                 }
                 repo.store().release_pack_readers();
-                remove_midx_files(&pack_dir)?;
+                old_packs::remove_midx_files(&pack_dir)?;
                 for (base, kept, _) in &packs {
                     if *kept || *base == new_base {
                         continue;
