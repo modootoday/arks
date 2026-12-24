@@ -14,7 +14,8 @@ use crate::cmd::commit_author::GivenAuthor;
 use crate::cmd::commit_cleanup;
 use crate::cmd::commit_lock::CommitLock;
 use crate::cmd::commit_paths::{
-    check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
+    check_pathspecs_known, clear_assume_unchanged, partial_commit_blocker, stage_named_paths,
+    unmerged_files,
 };
 use crate::cmd::commit_staged::{
     HookIndex, Staged, after_pre_commit, keep_tree, move_head, staged, tree_of, tree_to_commit,
@@ -529,6 +530,9 @@ fn prepare_index(o: &Opts, lock: &mut Option<CommitLock>) -> CliResult<Staged> {
         a.extend(o.pathspecs.iter().cloned());
         cmd_add(&a)?;
     } else if !o.pathspecs.is_empty() {
+        if !o.include {
+            clear_assume_unchanged(&o.pathspecs)?;
+        }
         stage_named_paths(&o.pathspecs, o.include)?;
     }
     let repo = open_repo()?;

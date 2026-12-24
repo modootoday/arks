@@ -59,7 +59,14 @@ pub(crate) fn look_at_present_files(repo: &Repository, work: &Path, entries: &mu
     }
 }
 
-fn are_present_files_looked_at(repo: &Repository) -> bool {
+/// Whether the commands that compare the work tree pass `e` over: the file counts as it is in the
+/// index, also when it is gone. `present` is what [`are_present_files_looked_at`] says.
+pub(crate) fn is_passed_over(e: &IndexEntry, present: bool) -> bool {
+    e.is_assume_unchanged() || e.is_skip_worktree() && !present
+}
+
+/// Whether a file that is there counts although its entry has the skip-worktree bit.
+pub(crate) fn are_present_files_looked_at(repo: &Repository) -> bool {
     let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
     crate::cmd::sparse_checkout::is_sparse(repo)
         && config.get_bool("sparse.expectFilesOutsideOfPatterns") != Some(true)

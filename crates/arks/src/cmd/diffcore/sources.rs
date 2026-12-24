@@ -27,6 +27,8 @@ pub struct WorktreeSourceCtx {
     pub check_filemode: bool,
     pub check_symlinks: bool,
     pub(crate) records: FileRecords,
+    /// A file that is there counts although its entry has the skip-worktree bit.
+    pub present: bool,
 }
 
 impl WorktreeSourceCtx {
@@ -42,6 +44,7 @@ impl WorktreeSourceCtx {
             check_filemode,
             check_symlinks,
             records: FileRecords::load(repo)?,
+            present: crate::cmd::marked::are_present_files_looked_at(repo),
         })
     }
 }
@@ -102,6 +105,9 @@ pub fn worktree_side_if_changed_at_with_ctx(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
+    if crate::cmd::marked::is_passed_over(e, ctx.present) {
+        return Ok(None);
+    }
     let meta = if cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
     } else {
@@ -355,6 +361,7 @@ mod tests {
             check_filemode: false,
             check_symlinks: true,
             records: FileRecords::load(&repo).unwrap(),
+            present: false,
         };
 
         let res = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true).unwrap();

@@ -361,11 +361,16 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     if !tracked_idxs.is_empty() {
         let entries = &index.entries;
         let workers = parallel_workers(tracked_idxs.len());
+        let present = p.on("sparse") || crate::cmd::marked::are_present_files_looked_at(&repo);
         let classify_slice = |slice: &[usize]| -> (Vec<String>, Vec<String>) {
             let mut local_dirty = Vec::new();
             let mut local_removals = Vec::new();
             for &idx in slice {
                 let existing = &entries[idx];
+                // Neither staged nor removed.
+                if crate::cmd::marked::is_passed_over(existing, present) {
+                    continue;
+                }
                 let meta_res = if cwd_is_work {
                     fs::symlink_metadata(Path::new(&existing.path))
                 } else {
