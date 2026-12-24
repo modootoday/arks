@@ -201,7 +201,8 @@ pub fn cmd_repack(args: &[String]) -> CliResult<()> {
         keep_unreachable: on("keep-unreachable"),
         delete: on("-d"),
         quiet: on("quiet"),
-        pack_kept: on("pack-kept-objects"),
+        pack_kept: items.flag("pack-kept-objects"),
+        one_pack_bitmap: on("write-bitmap-index") && !on("write-midx"),
         keep_packs,
         keep_largest: false,
         no_reuse_delta: on("-f"),
@@ -629,7 +630,9 @@ struct RepackOpts {
     keep_unreachable: bool,
     delete: bool,
     quiet: bool,
-    pack_kept: bool,
+    pack_kept: Option<bool>,
+    /// A bitmap of the new pack was asked for; none is written yet.
+    one_pack_bitmap: bool,
     keep_packs: Vec<String>,
     keep_largest: bool,
     no_reuse_delta: bool,
@@ -637,6 +640,20 @@ struct RepackOpts {
     window: Option<usize>,
     depth: Option<usize>,
     threads: Option<usize>,
+}
+
+/// What the packs hold that stay. A pack can have gone away since it was listed; then the
+/// loose copy of an object may be the only one.
+fn in_staying_packs<'a>(
+    packs: impl Iterator<Item = &'a (std::path::PathBuf, bool, PackIndexView)>,
+) -> HashSet<Oid> {
+    let mut held = HashSet::new();
+    for (base, _, idx) in packs {
+        if base.with_extension("pack").is_file() {
+            held.extend(idx.iter_oids());
+        }
+    }
+    held
 }
 
 /// Seconds since 1970 as a time of the file system. `now` as an expiry date is later than any
@@ -683,6 +700,8 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         // another program adds later is in none of them.
         let mut packs: Vec<(std::path::PathBuf, bool, PackIndexView)> = Vec::new();
         let mut listed = crate::cmd::plumbing_ext::Packs::open(&repo)?;
+        let bitmap = o.one_pack_bitmap;
+        let copied = old_packs::copied_and_kept(&repo, &listed, o.pack_kept, bitmap, &o.keep_packs);
         for pack in &mut listed.usable {
             let (base, bytes) = (&pack.base, std::mem::take(&mut pack.idx));
             // A pack with an old `.idx` is read, and left alone.
@@ -691,7 +710,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             };
             // Only its pack tells which objects a remote promised.
             let promised = base.with_extension("promisor").is_file();
-            let kept = promised || !o.pack_kept && is_to_stay(base, &o.keep_packs);
+            let kept = promised || is_to_stay(base, &o.keep_packs) && !copied.contains(base);
             packs.push((base.clone(), kept, view));
         }
         if o.keep_largest {
@@ -704,6 +723,8 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 packs[i].1 = true;
             }
         }
+        let is_old =
+            |p: &&(std::path::PathBuf, bool, PackIndexView)| !p.1 && !copied.contains(&p.0);
         let (reachable, reachable_order) =
             crate::cmd::plumbing_ext::reachable_with_name_hashes(&repo, &[], &listed)?;
         moment::reached("objects known");
@@ -740,7 +761,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
             if o.keep_unreachable {
                 for x in packs
                     .iter()
-                    .filter(|p| !p.1)
+                    .filter(is_old)
                     .flat_map(|p| p.2.iter_oids())
                     .chain(loose.iter().map(|(x, _)| *x))
                     .filter(|x| !reachable.contains(x))
@@ -796,7 +817,7 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
         // Unreachable objects of packs about to be deleted, turned loose (-A).
         let mut loosen: Vec<RawObject> = Vec::new();
         if o.all && o.delete && o.loosen_unreachable {
-            for p in packs.iter().filter(|p| !p.1) {
+            for p in packs.iter().filter(is_old) {
                 let unused = p.2.iter_oids().filter(|x| !reachable.contains(x));
                 loosen.extend(old_packs::read_all(&repo, unused)?);
             }
@@ -823,24 +844,19 @@ fn run_repack(o: &RepackOpts) -> CliResult<()> {
                 }
                 repo.store().release_pack_readers();
                 old_packs::remove_midx_files(&pack_dir)?;
-                for (base, kept, _) in &packs {
-                    if *kept || *base == new_base {
-                        continue;
+                for (base, _, _) in packs.iter().filter(is_old) {
+                    if *base != new_base {
+                        remove_pack(base);
                     }
-                    remove_pack(base);
                 }
                 if !o.loosen_unreachable && !o.keep_unreachable {
                     old_packs::remove_unusable(&listed, &new_base, &o.keep_packs);
                 }
             }
-            // What the packs hold that stay. One can have gone away since it was listed; then
-            // the loose copy may be the only one.
             let mut still_packed: HashSet<Oid> = chosen;
-            for p in packs.iter().filter(|p| p.1 || !o.all) {
-                if p.0.with_extension("pack").is_file() {
-                    still_packed.extend(p.2.iter_oids());
-                }
-            }
+            still_packed.extend(in_staying_packs(
+                packs.iter().filter(|p| !o.all || !is_old(p)),
+            ));
             // prune-packed: remove loose copies of packed objects.
             if need_loose_scan {
                 let to_remove: Vec<&std::path::Path> = loose

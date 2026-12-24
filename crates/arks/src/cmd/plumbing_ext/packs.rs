@@ -427,11 +427,15 @@ pub(crate) fn refuse_damaged_index(
 
 /// Whether the pack `base` is to stay as it is: it has a `.keep`, or `--keep-pack` names it.
 pub(crate) fn is_to_stay(base: &Path, keep_packs: &[String]) -> bool {
+    base.with_extension("keep").is_file() || is_named(base, keep_packs)
+}
+
+/// Whether `--keep-pack` names the pack `base`: only its file name with `.pack` counts.
+pub(crate) fn is_named(base: &Path, keep_packs: &[String]) -> bool {
     let name = base.file_name().unwrap_or_default().to_string_lossy();
-    base.with_extension("keep").is_file()
-        || keep_packs
-            .iter()
-            .any(|k| k.strip_suffix(".pack") == Some(&*name))
+    keep_packs
+        .iter()
+        .any(|k| k.strip_suffix(".pack") == Some(&*name))
 }
 
 /// What of a pack is flushed to the disk before the pack gets its name: `core.fsync`.
