@@ -7,6 +7,7 @@
 //!
 //! Spec: `.spec/sot/arks-cli-personality-factory.sot.md` rules 23-30.
 
+use super::config_check;
 use super::core::{
     Command, CommandContext, CommandLayer, CommandMeta, CommandTier, FlagExtension,
     FlagExtensionMeta, FlagSpec, HelpMode, LayerId, SubcommandMeta, cli_result_to_exit_with_json,
@@ -350,11 +351,20 @@ impl CommandRegistry {
                 print_version(personality, json);
                 ExitCode::SUCCESS
             }
+            GlobalParseAction::Print(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
             GlobalParseAction::Exit(code) => code,
             GlobalParseAction::Dispatch { cmd, args, opts } => {
                 self.dispatch_command(personality, &cmd, &args, &opts)
             }
         }
+    }
+
+    /// The global options, and the check of the configuration that the command needs.
+    fn parse_checked(&self, personality: Personality, raw_args: Vec<String>) -> GlobalParseAction {
+        config_check::checked(personality, parse_global_options(personality, raw_args))
     }
 
     /// Parse the global options and expand `alias.*` names until the command
@@ -368,7 +378,7 @@ impl CommandRegistry {
         // Alias names already expanded in this invocation (loop detection).
         let mut expanded: Vec<String> = Vec::new();
         loop {
-            let (cmd, args, opts) = match parse_global_options(personality, raw_args) {
+            let (cmd, args, opts) = match self.parse_checked(personality, raw_args) {
                 GlobalParseAction::Dispatch { cmd, args, opts } => (cmd, args, opts),
                 other => return other,
             };
@@ -666,6 +676,10 @@ pub fn dispatch_argv() -> ExitCode {
         }
         GlobalParseAction::PrintVersion { json } => {
             print_version(personality, json);
+            ExitCode::SUCCESS
+        }
+        GlobalParseAction::Print(line) => {
+            println!("{line}");
             ExitCode::SUCCESS
         }
         GlobalParseAction::Exit(code) => code,
