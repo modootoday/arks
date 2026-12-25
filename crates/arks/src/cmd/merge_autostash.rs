@@ -7,13 +7,16 @@
 //! Cite: <https://git-scm.com/docs/git-merge#Documentation/git-merge.txt---autostash>
 
 use crate::cmd::log_format::read_commit;
-use crate::cmd::stash::{autostash_pop, autostash_push_if, autostash_put, autostash_take};
+use crate::cmd::shared::resolve_rev;
+use crate::cmd::stash::{
+    autostash_apply, autostash_pop, autostash_push_if, autostash_put, autostash_take,
+};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Run `merge` with the edits stashed. `squash` says that it is a squash which
 /// does not fast-forward: that one stops without a `MERGE_HEAD`.
@@ -74,8 +77,14 @@ fn has_stopped(repo: &Repository, squash: bool, result: &CliResult<()>) -> CliRe
 
 /// The merge is over, by a commit or an abort: the edits come back.
 pub(crate) fn bring_back(repo: &Repository) -> CliResult<()> {
-    if put_into_stash(repo)? {
-        autostash_pop()?;
+    bring_back_from(repo, &aside(repo))
+}
+
+/// Bring back the edits that the file `note` names. The file goes only after they are there.
+pub(crate) fn bring_back_from(repo: &Repository, note: &Path) -> CliResult<()> {
+    if let Some(edits) = read_note(repo, note)? {
+        autostash_apply(repo, edits);
+        fs::remove_file(note)?;
     }
     Ok(())
 }
@@ -88,31 +97,54 @@ pub(crate) fn forget(repo: &Repository) {
 
 /// The merge was given up without its result: the edits become a stash entry.
 pub(crate) fn keep_as_entry(repo: &Repository) -> CliResult<()> {
-    if put_into_stash(repo)? {
-        eprintln!(
-            "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
-        );
+    if put_into_stash(repo, &aside(repo))? {
+        say_kept();
     }
     Ok(())
 }
 
-/// The file goes only after the entry is there. As in git, `gc` can have removed
-/// the commit meanwhile; then there is nothing to put back.
-fn put_into_stash(repo: &Repository) -> CliResult<bool> {
-    let Ok(text) = fs::read_to_string(aside(repo)) else {
+pub(crate) fn say_kept() {
+    eprintln!(
+        "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
+    );
+}
+
+/// Make the edits that the file `note` names the newest entry of the stash. The file goes only
+/// after the entry is there.
+pub(crate) fn put_into_stash(repo: &Repository, note: &Path) -> CliResult<bool> {
+    let Some(edits) = read_note(repo, note)? else {
         return Ok(false);
     };
-    let edits = Oid::from_hex(text.trim())?;
+    let stored = autostash_put(repo, edits);
+    fs::remove_file(note)?;
+    Ok(stored)
+}
+
+/// The commit that the file `note` names. As in git, `gc` can have removed it meanwhile, or
+/// the file can be damaged; then there is nothing to put back, and what was stopped can still
+/// be ended.
+fn read_note(repo: &Repository, note: &Path) -> CliResult<Option<Oid>> {
+    let Ok(bytes) = fs::read(note) else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let name = text.trim();
+    let Some(edits) = Oid::from_hex(name)
+        .or_else(|_| resolve_rev(repo, name))
+        .ok()
+    else {
+        eprintln!("error: cannot store {name}");
+        fs::remove_file(note)?;
+        return Ok(None);
+    };
     let is_stash = read_commit(repo, &edits).is_ok_and(|c| c.parents.len() > 1);
     if !is_stash {
         let hex = edits.to_hex();
         eprintln!("fatal: '{hex}' is not a stash-like commit\nerror: cannot store {hex}");
-        fs::remove_file(aside(repo))?;
-        return Ok(false);
+        fs::remove_file(note)?;
+        return Ok(None);
     }
-    autostash_put(repo, edits)?;
-    fs::remove_file(aside(repo))?;
-    Ok(true)
+    Ok(Some(edits))
 }
 
 fn aside(repo: &Repository) -> PathBuf {
