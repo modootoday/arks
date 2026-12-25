@@ -20,6 +20,8 @@ pub struct GlobalOptions {
 /// Outcome of parsing leading global options before the subcommand verb.
 pub enum GlobalParseAction {
     PrintHelp,
+    /// One line about the program itself.
+    Print(String),
     PrintVersion,
     Exit(ExitCode),
     Dispatch {
@@ -76,8 +78,7 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
                 .ok()
                 .and_then(|p| p.parent().map(|d| d.display().to_string()))
                 .unwrap_or_else(|| "/usr/local/bin".to_string());
-            println!("{dir}");
-            return GlobalParseAction::Exit(ExitCode::SUCCESS);
+            return GlobalParseAction::Print(dir);
         }
         if first.starts_with("--exec-path=") {
             args.remove(0);
@@ -85,8 +86,7 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
         }
         if matches!(first.as_str(), "--html-path" | "--man-path" | "--info-path") {
             let sub = first.trim_start_matches("--").trim_end_matches("-path");
-            println!("/usr/share/doc/arks/{sub}");
-            return GlobalParseAction::Exit(ExitCode::SUCCESS);
+            return GlobalParseAction::Print(format!("/usr/share/doc/arks/{sub}"));
         }
         if first == "-C" {
             let val = match take_opt_val(&mut args, "-C") {
