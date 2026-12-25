@@ -149,11 +149,21 @@ fn a_local_clone_that_fails_empties_the_directory() {
             assert_eq!(names(dir.join("t")), Some(vec![]), "{program} {args:?}");
             fs::remove_dir(dir.join("t")).unwrap();
         }
-        let git_dir = "--separate-git-dir=g";
-        let args = ["clone", "-q", git_dir, "--reference", "none", "source", "t"];
-        let out = run(program, dir, &args);
-        assert_eq!(out.status.code(), Some(128), "{program}: {out:?}");
-        assert_eq!((names(dir.join("t")), names(dir.join("g"))), (None, None));
+        for place in ["g", "t/g"] {
+            let git_dir = format!("--separate-git-dir={place}");
+            let args = [
+                "clone",
+                "-q",
+                &git_dir,
+                "--reference",
+                "none",
+                "source",
+                "t",
+            ];
+            let out = run(program, dir, &args);
+            assert_eq!(out.status.code(), Some(128), "{program}: {out:?}");
+            assert_eq!((names(dir.join("t")), names(dir.join("g"))), (None, None));
+        }
     });
 }
 
@@ -226,4 +236,58 @@ fn a_submodule_that_cannot_be_cloned_keeps_its_directory() {
         assert!(!out.status.success(), "{program}: {out:?}");
         assert_eq!(names(root.join("m")), Some(vec![]), "{program}");
     });
+}
+
+/// Several clones at once onto one target or one `--separate-git-dir`. With git the first one
+/// nearly always succeeds; here it always does, so git is not asked.
+#[test]
+fn one_of_several_clones_at_once_gets_the_target() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    source(dir);
+    let url = format!("file://{}/source", dir.display());
+    let from = if cfg!(windows) { "source" } else { &url };
+    for round in 0..40 {
+        let t = format!("up{round}/t");
+        let forms: [&dyn Fn(usize) -> Vec<String>; 4] = [
+            &|_| vec!["source".into(), t.clone()],
+            &|_| vec![from.into(), t.clone()],
+            &|_| vec!["--bare".into(), "source".into(), t.clone()],
+            &|n| {
+                let git_dir = format!("--separate-git-dir=g{round}");
+                vec![git_dir, "source".into(), format!("t{round}-{n}")]
+            },
+        ];
+        if round % 8 > 3 && round % 4 < 3 {
+            fs::create_dir_all(dir.join(&t)).unwrap();
+        }
+        let clones: Vec<_> = (0..4)
+            .map(|n| {
+                let args = forms[round % 4](n);
+                let mut all = vec!["clone", "-q"];
+                all.extend(args.iter().map(String::as_str));
+                let mut clone = command(ARKS, dir, &all);
+                clone.stderr(std::process::Stdio::piped());
+                (args.last().unwrap().clone(), clone.spawn().unwrap())
+            })
+            .collect();
+        let mut got = Vec::new();
+        for (target, clone) in clones {
+            let out = clone.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() {
+                got.push(target);
+            } else {
+                assert_eq!(out.status.code(), Some(128), "round {round}: {text}");
+                assert!(text.contains("already exists"), "round {round}: {text}");
+            }
+        }
+        assert_eq!(got.len(), 1, "round {round}");
+        let whole = dir.join(&got[0]);
+        ok(&whole, &["fsck"]);
+        assert_eq!(ok(&whole, &["log", "--format=%s"]), "one", "round {round}");
+        if round % 4 != 2 {
+            assert_eq!(ok(&whole, &["status", "--short"]), "", "round {round}");
+        }
+    }
 }

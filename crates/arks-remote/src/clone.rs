@@ -249,24 +249,17 @@ fn init_git_dir(git_dir: &Path) -> Result<(), RemoteError> {
 }
 
 fn prepare_dest(dest: &Path) -> Result<UnfinishedClone, RemoteError> {
-    if dest.exists() {
-        if !dest.is_dir() {
-            return Err(RemoteError::Msg(format!(
-                "destination path '{}' exists and is not a directory",
-                dest.display()
-            )));
-        }
-        let mut entries = fs::read_dir(dest).map_err(|e| RemoteError::Msg(e.to_string()))?;
-        if entries.next().is_some() {
-            // NET-009 (M20 Cx-3): concurrent clone of same URL to shared dest.
-            // Cite: https://git-scm.com/docs/git-clone
-            return Err(RemoteError::Msg(format!(
-                "destination path '{}' exists and is not an empty directory (NET-009 — concurrent clone dest collision refuse)",
-                dest.display()
-            )));
-        }
+    let full = fs::read_dir(dest).is_ok_and(|mut entries| entries.next().is_some());
+    if full || (dest.exists() && !dest.is_dir()) {
+        return Err(RemoteError::Msg(format!(
+            "fatal: destination path '{}' already exists and is not an empty directory.",
+            dest.display()
+        )));
     }
-    UnfinishedClone::start(&[dest]).map_err(|e| RemoteError::Msg(e.to_string()))
+    UnfinishedClone::start(dest, &dest.join(".git")).map_err(|e| {
+        let fatal = e.kind() == std::io::ErrorKind::AlreadyExists;
+        RemoteError::Msg(format!("{}{e}", if fatal { "fatal: " } else { "" }))
+    })
 }
 
 fn copy_dir_recursive(src: PathBuf, dst: PathBuf) -> Result<(), RemoteError> {
