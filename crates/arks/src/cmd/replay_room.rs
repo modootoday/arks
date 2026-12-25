@@ -28,12 +28,13 @@ pub(crate) fn non_directory_parent<'a>(work: &Path, rel: &'a str) -> Option<&'a 
 pub(crate) struct Room<'a, F: Fn(&str) -> bool> {
     work: &'a Path,
     tracked: F,
-    ignore: crate::cmd::ignore::Ignore,
+    /// `None`: an ignored file does not give way.
+    ignore: Option<crate::cmd::ignore::Ignore>,
 }
 
 impl<'a, F: Fn(&str) -> bool> Room<'a, F> {
     pub(crate) fn new(work: &'a Path, tracked: F) -> Self {
-        let ignore = crate::cmd::ignore::Ignore::new(work);
+        let ignore = Some(crate::cmd::ignore::Ignore::new(work));
         Self {
             work,
             tracked,
@@ -41,12 +42,22 @@ impl<'a, F: Fn(&str) -> bool> Room<'a, F> {
         }
     }
 
+    /// Only tracked files give way.
+    pub(crate) fn that_keeps_ignored(work: &'a Path, tracked: F) -> Self {
+        Self {
+            work,
+            tracked,
+            ignore: None,
+        }
+    }
+
     fn gives_way(&mut self, rel: &str) -> bool {
         (self.tracked)(rel)
-            || self
-                .ignore
-                .matching_with_parents(rel, false)
-                .is_some_and(|m| m.excluded)
+            || self.ignore.as_mut().is_some_and(|ignore| {
+                ignore
+                    .matching_with_parents(rel, false)
+                    .is_some_and(|m| m.excluded)
+            })
     }
 
     /// The untracked file that a file at `path` would write over.

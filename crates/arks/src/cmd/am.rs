@@ -21,6 +21,7 @@ use arks_repo::Repository;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod in_the_way;
 mod moved;
 mod three_way;
 
@@ -586,11 +587,12 @@ fn read_patch(msg: &MailMessage, o: &Opts) -> Result<Vec<FilePatch>, String> {
 }
 
 /// Whether every file of the patch can be changed as it is in `HEAD`, and nothing is in the place
-/// of a new one.
+/// of a new one. With `over_directories` a directory in its place does not count.
 fn applies(
     repo: &Repository,
     files: &[FilePatch],
     head_map: &std::collections::HashMap<String, arks_oid::Oid>,
+    over_directories: bool,
 ) -> CliResult<bool> {
     let frees = |path: &String| {
         let mut others = files.iter().filter(|fp| fp.old_path.as_ref() == Some(path));
@@ -602,7 +604,8 @@ fn applies(
             if head_map.contains_key(*new) {
                 return fp.old_path.as_ref() != Some(new) && !frees(new);
             }
-            work.join(new).symlink_metadata().is_ok()
+            let found = work.join(new).symlink_metadata();
+            found.is_ok_and(|m| !(over_directories && m.is_dir()))
         };
         let base = fp.old_path.as_ref().and_then(|p| head_map.get(p));
         if fp.binary
@@ -718,7 +721,14 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
         ));
     }
-    if o.three_way && (edited || !applies(&repo, &files, &head_map)?) {
+    if let Some(errors) = in_the_way::errors(&repo, &head_map, &files, o.three_way)?
+        && (!o.three_way || !edited && applies(&repo, &files, &head_map, true)?)
+    {
+        println!("{}", stop_hints(""));
+        let hint = "hint: Use 'git am --show-current-patch=diff' to see the failed patch";
+        return Err(CliError::Exit(128, format!("{errors}\n{hint}")));
+    }
+    if o.three_way && (edited || !applies(&repo, &files, &head_map, false)?) {
         let stopped = |errors: String| {
             println!("{}", stop_hints(""));
             let hint = "hint: Use 'git am --show-current-patch=diff' to see the failed patch";
