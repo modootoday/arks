@@ -259,3 +259,24 @@ fn a_directory_in_the_place_of_a_file_outside_stays() {
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
+
+/// Two paths are out of the index: outside, a directory stands in the place of one; inside, the
+/// file of the other is edited. The stash has the edit.
+#[test]
+fn a_stash_keeps_an_edit_beside_a_directory_outside() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let mine = "git rm -q --sparse --cached d3/f d1/f; echo edit > d1/f; mkdir -p d3/f; echo mine > d3/f/x";
+    for stash in ["stash -q", "stash push -q"] {
+        let command = format!(
+            "$P {stash}; s=$?; (git show stash@{{0}}:d1/f; git diff --name-status HEAD stash@{{0}}) > d1/kept; (exit $s)"
+        );
+        let of = |program| run(program, "echo 2 > d1/f", mine, &command);
+        let (git, arks) = (of("git"), of(env!("CARGO_BIN_EXE_arks")));
+        assert!(git.contains("./d1/kept: edit"), "{git}");
+        assert!(git.contains("./d3/f/x: mine"), "{git}");
+        assert_eq!(git, arks, "{stash}");
+    }
+}
