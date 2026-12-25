@@ -33,6 +33,9 @@ pub(super) fn git_dir() -> CliResult<Option<PathBuf>> {
         Ok(repo) => Ok(repo.map(|repo| repo.git_dir().to_path_buf())),
         Err(CliError::Exit(128, why)) if why.starts_with("fatal: ") => {
             let words = &why["fatal: ".len()..];
+            if words.starts_with("not a git repository") && relative_common_dir() {
+                return Ok(None);
+            }
             if !words.starts_with(arks_repo::NEWER_FORMAT_VERSION) {
                 return Err(CliError::Exit(128, why));
             }
@@ -42,6 +45,13 @@ pub(super) fn git_dir() -> CliResult<Option<PathBuf>> {
         }
         Err(_) => Ok(None),
     }
+}
+
+/// `GIT_COMMON_DIR` is relative. Where it leads to no repository, or to another one than that of
+/// a linked work tree, the files of the user can still be read and written.
+fn relative_common_dir() -> bool {
+    std::env::var_os("GIT_COMMON_DIR")
+        .is_some_and(|named| !named.is_empty() && Path::new(&named).is_relative())
 }
 
 /// Common directory for a (possibly linked-worktree) git dir.
