@@ -259,7 +259,7 @@ file	crates/arks/src/cmd/sparse_checkout.rs	1050
 file	crates/arks/src/cmd/stash.rs	1100
 file	crates/arks/src/cmd/status_report.rs	1150
 file	crates/arks/src/cmd/update_self.rs	1600
-file	crates/arks/src/cmd/working_tree.rs	1300
+file	crates/arks/src/cmd/working_tree.rs	1250
 file	crates/arks/src/cmd/worktree.rs	1200
 file	crates/arks/src/factory/effects.rs	1150
 file	crates/arks/src/factory/layers/git_porcelain.rs	1200
@@ -489,7 +489,6 @@ function	crates/arks/src/cmd/switch_tree.rs::two_way_switch	300
 function	crates/arks/src/cmd/tag.rs::cmd_describe	300
 function	crates/arks/src/cmd/tag.rs::cmd_tag	250
 function	crates/arks/src/cmd/update_self.rs::extract_binary_from_zip	250
-function	crates/arks/src/cmd/working_tree.rs::cmd_clean	200
 function	crates/arks/src/cmd/working_tree.rs::cmd_mv	200
 function	crates/arks/src/cmd/working_tree.rs::cmd_reset	250
 function	crates/arks/src/cmd/working_tree.rs::cmd_rm	200
