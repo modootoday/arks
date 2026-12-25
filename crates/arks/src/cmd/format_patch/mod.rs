@@ -98,7 +98,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
         to: p.values("to"),
         cc: p.values("cc"),
         from: None,
-        in_reply_to: p.value("in-reply-to").map(|v| message_id(&v)),
+        in_reply_to: p.value("in-reply-to").map(|v| mail_header::message_id(&v)),
         attach: None,
         inline: false,
         thread: None,
@@ -367,7 +367,7 @@ pub fn cmd_format_patch(args: &[String]) -> CliResult<()> {
             })
         })
         .collect();
-    let thread_ids = thread_headers(
+    let thread_ids = mail_header::thread_headers(
         own_ids,
         o.in_reply_to.as_deref(),
         o.thread.as_deref() == Some("deep"),
@@ -477,35 +477,6 @@ pub fn cmd_format_patch(args: &[String]) -> CliResult<()> {
 /// chain; shallow threading adds only the cover letter, or the first message
 /// when the chain is still empty, so the rest reply to it.
 type ThreadIds = (Option<String>, Option<String>, Option<String>);
-
-fn thread_headers(
-    own: Vec<Option<String>>,
-    in_reply_to: Option<&str>,
-    deep: bool,
-    cover: bool,
-) -> Vec<ThreadIds> {
-    let mut chain: Vec<String> = in_reply_to.map(str::to_string).into_iter().collect();
-    let mut out = Vec::new();
-    for (k, id) in own.into_iter().enumerate() {
-        let irt = chain.last().cloned();
-        let refs = (!chain.is_empty()).then(|| chain.join("\n\t"));
-        if let Some(id) = &id
-            && (deep || (cover && k == 0) || chain.is_empty())
-        {
-            chain.push(id.clone());
-        }
-        out.push((id, irt, refs));
-    }
-    out
-}
-
-/// An `--in-reply-to` value as a message id: trimmed and in angle brackets.
-fn message_id(v: &str) -> String {
-    let v = v.trim();
-    let open = if v.starts_with('<') { "" } else { "<" };
-    let close = if v.ends_with('>') { "" } else { ">" };
-    format!("{open}{v}{close}")
-}
 
 fn read_commit(repo: &Repository, oid: &Oid) -> CliResult<Commit> {
     crate::cmd::log_format::read_commit(repo, oid)
@@ -697,34 +668,13 @@ fn rfc2822(sig: &arks_object::Signature) -> String {
     crate::cmd::log_format::DateMode::Rfc2822.format(sig)
 }
 
-fn header_block(o: &Opts, ids: &(Option<String>, Option<String>, Option<String>)) -> String {
-    let mut s = String::new();
-    if let Some(id) = &ids.0 {
-        s.push_str(&format!("Message-Id: {id}\n"));
-    }
-    if let Some(irt) = &ids.1 {
-        s.push_str(&format!("In-Reply-To: {irt}\n"));
-    }
-    if let Some(r) = &ids.2 {
-        s.push_str(&format!("References: {r}\n"));
-    }
-    let _ = o;
-    s
-}
-
-fn extra_headers(o: &Opts) -> String {
-    let mut s = String::new();
-    for h in &o.headers {
-        s.push_str(h);
-        s.push('\n');
-    }
-    if !o.to.is_empty() {
-        s.push_str(&format!("To: {}\n", o.to.join(",\n    ")));
-    }
-    if !o.cc.is_empty() {
-        s.push_str(&format!("Cc: {}\n", o.cc.join(",\n    ")));
-    }
-    s
+/// Does the commit have the files of its parent, or none if it is the first?
+fn is_without_change(repo: &Repository, commit: &Commit) -> CliResult<bool> {
+    let Some(parent) = commit.parents.first() else {
+        return Ok(mode_map(repo, &commit.tree)?.is_empty());
+    };
+    let parent = read_commit(repo, parent)?;
+    Ok(parent.tree == commit.tree)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -771,7 +721,7 @@ fn render_patch(
         oid.to_hex()
     };
     out.push_str(&format!("From {from_oid} Mon Sep 17 00:00:00 2001\n"));
-    out.push_str(&header_block(o, ids));
+    out.push_str(&mail_header::header_block(o, ids));
     out.push_str(&mail_header::address("From", &sender, o.encode_headers));
     out.push_str(&format!("Date: {}\n", rfc2822(&commit.author)));
     out.push_str(&mail_header::subject(prefix, &subject, o.encode_headers));
@@ -785,13 +735,15 @@ fn render_patch(
     if o.attach.is_none() && !(subject.is_ascii() && text.is_ascii()) {
         out.push_str(mail_header::MIME_8BIT);
     }
-    out.push_str(&extra_headers(o));
-    if o.no_stat && reroll.is_empty() {
+    out.push_str(&mail_header::extra_headers(o));
+    // Nothing follows the message then, so that `am` can tell it from a damaged mail.
+    let is_bare = reroll.is_empty() && is_without_change(repo, commit)?;
+    if o.no_stat && reroll.is_empty() && !is_bare {
         text.push('\n');
-    } else if o.no_stat {
+    } else if o.no_stat && !is_bare {
         text.push_str("---\n");
         text.push_str(reroll);
-    } else {
+    } else if !is_bare {
         text.push_str("---\n");
         text.push_str(reroll);
         text.push_str(&diff_text(repo, oid, commit, true, false, o.no_binary)?);
@@ -825,12 +777,17 @@ fn render_patch(
             out.push_str(&format!(
                 "--{b}\nContent-Type: text/plain; charset=UTF-8; format=fixed\nContent-Transfer-Encoding: 8bit\n\n"
             ));
+            if is_bare && !text.is_empty() {
+                out.push('\n');
+            }
             out.push_str(&text);
-            out.push_str(&format!(
+            if !is_bare {
+                out.push_str(&format!(
                 "\n--{b}\nContent-Type: text/x-patch; name=\"{file_name}\"\nContent-Transfer-Encoding: 8bit\nContent-Disposition: {}; filename=\"{file_name}\"\n\n",
                 if o.inline { "inline" } else { "attachment" }
             ));
-            out.push_str(&patch);
+                out.push_str(&patch);
+            }
             // A MIME message carries no `-- ` signature.
             out.push_str(&format!("\n--{b}--\n\n\n"));
             if let Some(b) = base {
@@ -856,7 +813,7 @@ fn render_cover(
     let me = committer_signature()?;
     let total = commits.len() + o.start_number - 1;
     let mut out = format!("From {} Mon Sep 17 00:00:00 2001\n", tip.to_hex());
-    out.push_str(&header_block(o, ids));
+    out.push_str(&mail_header::header_block(o, ids));
     // The cover letter is from the committer even with `--from`; the name
     // is quoted as a phrase but never Q-encoded.
     out.push_str(&mail_header::address(
@@ -908,7 +865,7 @@ fn render_cover(
     if eight_bit {
         out.push_str(mail_header::MIME_8BIT);
     }
-    out.push_str(&extra_headers(o));
+    out.push_str(&mail_header::extra_headers(o));
     out.push('\n');
     if blurb.is_empty() {
         out.push('\n');
@@ -1009,32 +966,32 @@ mod tests {
 
     #[test]
     fn shallow_threads_reply_to_the_root() {
-        let t = thread_headers(ids(3), None, false, false);
+        let t = mail_header::thread_headers(ids(3), None, false, false);
         assert_eq!(t[0], (some("<1>"), None, None));
         assert_eq!(t[2], (some("<3>"), some("<1>"), some("<1>")));
-        let t = thread_headers(ids(3), Some("<x@y>"), false, false);
+        let t = mail_header::thread_headers(ids(3), Some("<x@y>"), false, false);
         assert_eq!(t[2], (some("<3>"), some("<x@y>"), some("<x@y>")));
-        let t = thread_headers(ids(3), Some("<x@y>"), false, true);
+        let t = mail_header::thread_headers(ids(3), Some("<x@y>"), false, true);
         assert_eq!(t[0], (some("<1>"), some("<x@y>"), some("<x@y>")));
         assert_eq!(t[2], (some("<3>"), some("<1>"), some("<x@y>\n\t<1>")));
     }
 
     #[test]
     fn deep_threads_chain_every_message() {
-        let t = thread_headers(ids(4), Some("<x@y>"), true, true);
+        let t = mail_header::thread_headers(ids(4), Some("<x@y>"), true, true);
         assert_eq!(
             t[3],
             (some("<4>"), some("<3>"), some("<x@y>\n\t<1>\n\t<2>\n\t<3>"))
         );
-        let t = thread_headers(ids(3), None, true, false);
+        let t = mail_header::thread_headers(ids(3), None, true, false);
         assert_eq!(t[2], (some("<3>"), some("<2>"), some("<1>\n\t<2>")));
     }
 
     #[test]
     fn unthreaded_messages_reply_to_in_reply_to() {
-        let t = thread_headers(vec![None, None], Some("<x@y>"), false, true);
+        let t = mail_header::thread_headers(vec![None, None], Some("<x@y>"), false, true);
         assert_eq!(t[1], (None, some("<x@y>"), some("<x@y>")));
-        assert_eq!(message_id("x@y"), "<x@y>");
-        assert_eq!(message_id("  <x@y>  "), "<x@y>");
+        assert_eq!(mail_header::message_id("x@y"), "<x@y>");
+        assert_eq!(mail_header::message_id("  <x@y>  "), "<x@y>");
     }
 }
