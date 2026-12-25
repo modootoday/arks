@@ -239,7 +239,7 @@ impl Selection<'_> {
                     && (ignored || (takes && !on.excluded));
                 let mut found = Found::kind(ignored);
                 found.unnamed_repository = !takes;
-                found.skipped_repository = !ignored && !self.nested_repositories;
+                found.skipped_repository = !self.nested_repositories;
                 // With `-X` a repository that an argument selects keeps the directory it is in,
                 // but only with `-ff`. Otherwise the directory goes and the repository is
                 // skipped there.

@@ -340,7 +340,7 @@ fn a_repository_two_levels_down_stays() {
 }
 
 /// With one `-f` a repository does not count beside a directory that a pattern names: that one
-/// stays when no argument names something in it.
+/// stays when no argument names something in it, also with `-X` and an ignored repository.
 #[test]
 fn a_repository_that_stays_does_not_take_its_neighbours() {
     let left = |program: &str, args: &[&str]| {
@@ -370,8 +370,14 @@ fn a_repository_that_stays_does_not_take_its_neighbours() {
         ),
         ("-fd", named, &["p/r/.git", "q/r/.git"]),
         ("-ffd", repository, &[]),
+        (
+            "-fdX -e r/",
+            &two[..1],
+            &["p/a/x", "p/r/.git", "q/a/c/x", "q/r/.git"],
+        ),
     ] {
-        let args = [&["clean", option, "--"][..], paths].concat();
+        let mut args = vec!["clean"];
+        args.extend(option.split(' ').chain(["--"]).chain(paths.iter().copied()));
         assert_eq!(
             left(env!("CARGO_BIN_EXE_arks"), &args),
             expected,
