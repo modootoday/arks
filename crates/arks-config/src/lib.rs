@@ -16,6 +16,7 @@ mod ident;
 mod include_if;
 mod parse;
 mod set;
+mod text;
 
 pub use ident::{Ident, IdentError, IdentRole, resolve_ident};
 pub use include_if::{include_if_condition, include_if_matches};
@@ -24,3 +25,4 @@ pub use set::{
     ConfigEntry, ConfigScope, ConfigSet, cli_overrides, common_dir_for_started_in, parse_bool,
     parse_config_parameters, push_cli_override,
 };
+pub use text::{Entries, Entry, config_bool, config_number, entries};

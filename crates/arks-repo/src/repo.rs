@@ -353,7 +353,7 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
     let mut version_seen = false;
     let mut unknown_extensions = Vec::new();
     let mut worktree_config = false;
-    let entries = crate::config_text::entries(&text).map_err(|n| {
+    let entries = arks_config::entries(&text).map_err(|n| {
         RepoError::Fatal(format!(
             "bad config line {n} in file {}",
             config_path.display()
@@ -365,7 +365,7 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
         match (e.section.as_str(), e.key.as_str()) {
             ("core", "repositoryformatversion") => {
                 // git takes a number of 32 bits here.
-                format_version = crate::config_text::config_number(val.unwrap_or_default())
+                format_version = arks_config::config_number(val.unwrap_or_default())
                     .and_then(|n| i32::try_from(n).map_err(|_| "out of range"))
                     .map_err(|why| {
                         RepoError::Fatal(format!(
@@ -384,7 +384,7 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
                 _ => {}
             },
             ("extensions", "worktreeconfig") => {
-                worktree_config = crate::config_text::config_bool(val).ok_or_else(|| {
+                worktree_config = arks_config::config_bool(val).ok_or_else(|| {
                     RepoError::Fatal(format!(
                         "bad boolean config value '{}' for 'extensions.worktreeconfig'",
                         String::from_utf8_lossy(val.unwrap_or_default())
@@ -426,7 +426,7 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
 /// `error: key does not contain a section: <key>` and goes on (measured: 2.43.0, host,
 /// advisory, once per read of the file). Reported once per file and process here, since
 /// one command may open the repository more than once.
-fn report_keys_without_section(config_path: &Path, entries: &[crate::config_text::Entry]) {
+fn report_keys_without_section(config_path: &Path, entries: &[arks_config::Entry]) {
     static REPORTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     if !entries.iter().any(|e| e.section.is_empty()) {
         return;
