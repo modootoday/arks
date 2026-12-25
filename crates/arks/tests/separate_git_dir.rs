@@ -113,11 +113,11 @@ fn an_empty_directory_is_left_alone() {
 fn no_directory_is_made_above_it() {
     both(|program, dir| {
         source(dir);
+        let text = refused(program, dir, "t/x/../g", &[]);
+        let wanted = "fatal: Invalid path '";
+        assert!(text.starts_with(wanted), "{program}: {text}");
         let text = refused(program, dir, "x/g", &[]);
-        assert!(
-            text.starts_with("fatal: Invalid path '"),
-            "{program}: {text}"
-        );
+        assert!(text.starts_with(wanted), "{program}: {text}");
         assert_eq!(names(dir.join("x")), None, "{program}");
     });
 }
@@ -177,6 +177,7 @@ fn a_directory_in_or_beside_the_target_is_used() {
             ("x/t/g", "x/t"),
             ("y/g", "y/t"),
             ("empty/g", "empty"),
+            ("z/../h", "z"),
         ] {
             let option = format!("--separate-git-dir={git_dir}");
             let out = run(program, dir, &["clone", "-q", &option, "source", target]);
