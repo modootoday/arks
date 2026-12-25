@@ -27,7 +27,7 @@ pub use delta::DeltaIndex;
 pub use error::PackError;
 pub use idx::{PackIndex, PackIndexEntry, PackIndexView};
 pub use pack::{
-    DecodedPack, EncodedPack, PackReader, ResolvedObject, ReusablePackEntry, ReusableRepr,
+    DecodedPack, EncodedPack, PackEnd, PackReader, ResolvedObject, ReusablePackEntry, ReusableRepr,
     scan_reusable_entries,
 };
 pub use writer::{
