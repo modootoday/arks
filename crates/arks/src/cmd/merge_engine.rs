@@ -7,12 +7,13 @@
 mod base_tree;
 mod check;
 mod edited;
+mod records;
 mod removed;
 mod untracked;
 
 pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
 pub(crate) use check::may_merge_in_worktree;
-pub(crate) use edited::{edited, mode_counts};
+pub(crate) use edited::{edited, mode_counts, touched};
 pub(crate) use untracked::{
     ignored_in_the_way, in_the_place_of, refused_as, untracked_in_the_way, would_be_overwritten,
 };
@@ -168,7 +169,10 @@ pub(crate) fn merge_trees_worktree(
     edited::refuse_edited(repo, work, &plan.ops, keep)?;
     untracked::refuse_untracked(repo, work, &plan.ops, keep)?;
     // Remove deleted paths before writing so replaced symlinks are unlinked first.
+    let files = crate::cmd::file_record::FileRecords::load(repo)?;
     let before = crate::util::read_index(repo)?;
+    let written = records::paths_written(&plan.ops, keep);
+    let records = records::Records::new(repo, work, &before, files, &written);
     let deferred = removed::remove(work, plan.ops, &before);
     for op in &deferred {
         match op {
@@ -221,6 +225,7 @@ pub(crate) fn merge_trees_worktree(
         }
     }
 
+    records.keep(&mut entries);
     keep_skip_worktree_marks(repo, &mut entries)?;
     sort_entries(&mut entries);
     let index = Index {

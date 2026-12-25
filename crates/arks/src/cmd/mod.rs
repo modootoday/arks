@@ -42,6 +42,7 @@ pub mod diffcore;
 mod dry_run_index;
 pub mod fast_export;
 pub mod fetch;
+mod file_record;
 pub mod for_each_ref;
 pub mod format_patch;
 pub mod git_replay;
