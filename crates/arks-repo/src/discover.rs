@@ -95,15 +95,34 @@ pub fn parse_commondir(contents: &str, git_dir: &Path) -> Result<PathBuf, RepoEr
 }
 
 /// Resolve `$GIT_COMMON_DIR` for a private `$GIT_DIR`.
-/// Order: env `$GIT_COMMON_DIR` (only for the repository that the command works on), then `commondir` file, else `git_dir` itself.
+/// Order: env `$GIT_COMMON_DIR` (only for the repository that the command works on), then
+/// `commondir` file, else `git_dir` itself.
+///
+/// A relative `$GIT_COMMON_DIR` counts from the current directory and has to lead to the
+/// repository's own common directory. With another, a missing or an empty one there is no
+/// repository (empty and missing measured: stock git 2.43.0 and 2.56.1, host, advisory).
 pub fn resolve_common_dir(git_dir: &Path) -> Result<PathBuf, RepoError> {
-    if let Ok(env_cd) = env::var("GIT_COMMON_DIR")
-        && crate::named_index::common_dir_counts_for(git_dir)
-    {
-        let p = PathBuf::from(env_cd);
-        let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
-        return Ok(fs::canonicalize(&resolved).unwrap_or(resolved));
+    let Ok(env_cd) = env::var("GIT_COMMON_DIR") else {
+        return own_common_dir(git_dir);
+    };
+    if !crate::named_index::common_dir_counts_for(git_dir) {
+        return own_common_dir(git_dir);
     }
+    let named = PathBuf::from(env_cd);
+    if named.is_absolute() {
+        return Ok(fs::canonicalize(&named).unwrap_or(named));
+    }
+    let own = own_common_dir(git_dir)
+        .ok()
+        .and_then(|own| fs::canonicalize(own).ok());
+    match (fs::canonicalize(&named), own) {
+        (Ok(named), Some(own)) if named == own => Ok(named),
+        _ => Err(RepoError::NotFound(git_dir.display().to_string())),
+    }
+}
+
+/// The common directory that the `commondir` file names, else `git_dir` itself.
+fn own_common_dir(git_dir: &Path) -> Result<PathBuf, RepoError> {
     let file = git_dir.join("commondir");
     if file.is_file() {
         let text = fs::read_to_string(&file).map_err(|e| RepoError::Io(e.to_string()))?;
