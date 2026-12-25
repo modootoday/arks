@@ -361,3 +361,78 @@ fn for_each_repo_goes_to_each_repository() {
         ("main\nnew\n".to_owned(), "main\nnew\n".to_owned())
     );
 }
+
+/// What `program` ends with and prints to standard output, line by line without its errors,
+/// after `lose` was run in the submodule `site`.
+fn without_the_repository(
+    program: &str,
+    before: &Path,
+    lose: &str,
+    args: &[&str],
+) -> (Option<i32>, Vec<String>) {
+    let root = before.with_file_name("work");
+    let _ = std::fs::remove_dir_all(&root);
+    copy(before, &root);
+    let repo = root.join("repo");
+    let site = repo.join("site");
+    let (code, text) = run("sh", &site, &["-c", lose], &[]);
+    assert_eq!(code, Some(0), "{lose}: {text}");
+    let (code, text) = run(program, &repo, args, &[]);
+    let said = |line: &&str| !line.starts_with("fatal: ") && !line.starts_with("error: ");
+    let lines = text.lines().filter(said).map(str::to_owned).collect();
+    (code, lines)
+}
+
+#[test]
+fn a_command_does_not_go_on_in_the_superproject() {
+    let temp = TempDir::new().unwrap();
+    let before = before(&temp);
+    for lose in ["rm .git", "echo 'gitdir: ../none' >.git"] {
+        let each = format!("echo $sm_path; if [ $sm_path = site ]; then {lose}; fi");
+        for args in [&["foreach", "--recursive", &each][..], &["foreach", &each]] {
+            let args = [&["submodule"], args].concat();
+            let [arks, git] = [ARKS, "git"]
+                .map(|program| without_the_repository(program, &before, "true", &args));
+            assert_eq!(arks, git, "{args:?}");
+        }
+        for args in [
+            &["status", "--recursive"][..],
+            &["sync", "--recursive"],
+            &["foreach", "--recursive", "echo $sm_path"],
+            &["update", "--recursive"],
+            &["update", "--recursive", "--force"],
+        ] {
+            let args = [&["submodule"], args].concat();
+            let [arks, git] =
+                [ARKS, "git"].map(|program| without_the_repository(program, &before, lose, &args));
+            assert_eq!(arks, git, "{lose}, {args:?}");
+        }
+    }
+}
+
+#[test]
+fn a_named_common_directory_is_not_the_one_of_the_submodule() {
+    let temp = TempDir::new().unwrap();
+    let before = before(&temp);
+    let root = before.with_file_name("work");
+    for args in [
+        &["sync", "--recursive"][..],
+        &["update", "--merge"],
+        &["status"],
+    ] {
+        let [arks, stock] = [ARKS, "git"].map(|program| {
+            let _ = std::fs::remove_dir_all(&root);
+            copy(&before, &root);
+            let repo = root.join("repo");
+            git(&repo, &["config", "remote.origin.url", "/of-the-project"]);
+            let git_dir = repo.join(".git");
+            let env = ["GIT_DIR", "GIT_COMMON_DIR"].map(|name| (name, git_dir.to_str().unwrap()));
+            let args = [&["submodule", "--quiet"], args].concat();
+            let (code, text) = run(program, &repo, &args, &env);
+            let settings = [&repo, &repo.join("site")]
+                .map(|dir| git(dir, &["config", "--local", "--get-regexp", "url$"]));
+            ((code, settings, state(&root)), text)
+        });
+        assert_eq!(arks.0, stock.0, "{args:?}: {}", arks.1);
+    }
+}
