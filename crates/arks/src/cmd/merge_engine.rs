@@ -34,7 +34,6 @@ use arks_repo::Repository;
 use arks_store::ObjectStore;
 use plan::plan_trees;
 pub(crate) use renames::Renames;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
@@ -208,6 +207,8 @@ pub(crate) fn merge_trees_worktree(
 ) -> CliResult<MergeResult> {
     let _lock = crate::index_lock::keep(repo)?;
     let keep = ours_checked_out;
+    let eol = EolConfig::load(repo.common_dir());
+    let merged_eol = (!labels.merged_as_stored).then_some(&eol);
     let plan = plan_trees(repo, base_tree, ours_tree, theirs_tree, labels)?;
     let mut entries = plan.entries;
     let conflicts = plan.conflicts;
@@ -244,7 +245,6 @@ pub(crate) fn merge_trees_worktree(
         }
     }
     let mut fresh = Vec::new();
-    let eol = labels.line_ends.then(|| EolConfig::load(repo.common_dir()));
     for op in deferred {
         match op {
             WorkOp::Merged { path, bytes, mode } => {
@@ -252,18 +252,18 @@ pub(crate) fn merge_trees_worktree(
                 let oid = repo
                     .store_mut()
                     .put(format, &RawObject::new(ObjectKind::Blob, bytes.clone()))?;
-                write_text(repo, work, &path, (mode, &bytes), eol.as_ref())?;
+                write_text(repo, work, &path, (mode, &bytes), merged_eol)?;
                 fresh.push(entry_of_written(work, &path, oid, mode)?);
             }
             WorkOp::ConflictText { path, bytes, mode } => {
-                write_text(repo, work, &path, (mode, &bytes), eol.as_ref())?;
+                write_text(repo, work, &path, (mode, &bytes), merged_eol)?;
             }
             WorkOp::Write { path, side, ours } => {
                 if !(keep && ours) {
                     if side.mode == 0o160000 {
                         crate::cmd::switch_tree::clear_moved(work, &path, &side.oid, &before)?;
                     }
-                    write_blob(repo, work, &path, &side, eol.as_ref())?;
+                    write_blob(repo, work, &eol, &path, &side)?;
                     if side.mode != 0o160000 {
                         fresh.push(entry_of_written(work, &path, side.oid, side.mode)?);
                     }
@@ -277,7 +277,7 @@ pub(crate) fn merge_trees_worktree(
                 ..
             } if keep && ours.mode != 0o160000 => {}
             WorkOp::Conflict { path, ours, theirs } => {
-                write_conflict_file(repo, work, &path, ours.as_ref(), theirs.as_ref())?;
+                write_conflict_file(repo, work, &eol, &path, ours.as_ref(), theirs.as_ref())?;
             }
         }
     }
@@ -644,15 +644,16 @@ pub(crate) fn write_version(
     path: &str,
     (mode, oid): (u32, Oid),
 ) -> CliResult<()> {
-    write_blob(repo, work, path, &Side { mode, oid }, None)
+    let eol = EolConfig::load(repo.common_dir());
+    write_blob(repo, work, &eol, path, &Side { mode, oid })
 }
 
 fn write_blob(
     repo: &Repository,
     work: &Path,
+    eol: &EolConfig,
     path: &str,
     s: &Side,
-    eol: Option<&EolConfig>,
 ) -> CliResult<()> {
     crate::cmd::switch_tree::ensure_safe_parent_dir(work, path)?;
     let abs = work.join(path);
@@ -671,12 +672,12 @@ fn write_blob(
         let _ = fs::remove_file(&abs);
         crate::cmd::entry_mode::write_link(repo, &abs, &obj.payload)?;
     } else {
-        write_text(repo, work, path, (s.mode, &obj.payload), eol)?;
+        write_text(repo, work, path, (s.mode, &obj.payload), Some(eol))?;
     }
     Ok(())
 }
 
-/// Write a file, with `eol` with the line ends of one that is checked out.
+/// Write a file, with `eol` with the line ends that a checkout writes.
 fn write_text(
     repo: &Repository,
     work: &Path,
@@ -689,16 +690,17 @@ fn write_text(
     if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
         let _ = fs::remove_file(&abs);
     }
-    let out = eol.map_or(Cow::Borrowed(bytes), |eol| {
-        eol.normalize_checkout(work, repo.common_dir(), path, bytes)
-    });
-    fs::write(&abs, out.as_ref())?;
+    match eol {
+        Some(eol) => eol.write_file(repo, work, path, bytes)?,
+        None => fs::write(&abs, bytes)?,
+    }
     set_exec(&abs, mode)
 }
 
 fn write_conflict_file(
     repo: &Repository,
     work: &Path,
+    eol: &EolConfig,
     path: &str,
     ours: Option<&Side>,
     theirs: Option<&Side>,
@@ -709,11 +711,10 @@ fn write_conflict_file(
         && kept.mode != 0o160000
     {
         if kept.mode == 0o120000 {
-            return write_blob(repo, work, path, kept, None);
+            return write_blob(repo, work, eol, path, kept);
         }
         let blob = repo.get_object(&kept.oid)?;
-        let eol = EolConfig::load(repo.common_dir());
-        return write_text(repo, work, path, (kept.mode, &blob.payload), Some(&eol));
+        return write_text(repo, work, path, (kept.mode, &blob.payload), Some(eol));
     }
     let mut body = String::new();
     body.push_str("<<<<<<< ours\n");
@@ -742,8 +743,7 @@ fn write_conflict_file(
     if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
         let _ = fs::remove_file(&abs);
     }
-    fs::write(abs, body)?;
-    Ok(())
+    Ok(eol.write_file(repo, work, path, body.as_bytes())?)
 }
 
 /// Conflict marker labels and style for content merges.
@@ -760,8 +760,8 @@ pub(crate) struct MergeLabels {
     pub renames: Renames,
     /// The number of characters in a conflict marker.
     pub marker: usize,
-    /// The files get the line ends of a checkout.
-    pub line_ends: bool,
+    /// `-s resolve`: merged contents go into the work tree with the line ends that are stored.
+    pub merged_as_stored: bool,
 }
 
 /// Side taken for conflicting hunks of a content merge.
@@ -782,9 +782,9 @@ impl Default for MergeLabels {
             theirs: "theirs".into(),
             diff3: false,
             favor: Favor::None,
-            line_ends: false,
             renames: Renames::default(),
             marker: MARKER,
+            merged_as_stored: false,
         }
     }
 }

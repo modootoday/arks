@@ -401,6 +401,18 @@ impl EolConfig {
         std::borrow::Cow::Owned(out)
     }
 
+    /// Write `content` into the file `rel` of the work tree as a checkout does.
+    pub(crate) fn write_file(
+        &self,
+        repo: &arks_repo::Repository,
+        work: &Path,
+        rel: &str,
+        content: &[u8],
+    ) -> std::io::Result<()> {
+        let content = self.normalize_checkout(work, repo.common_dir(), rel, content);
+        std::fs::write(work.join(rel), content)
+    }
+
     /// Convert canonical LF blob bytes into worktree EOL representation on checkout
     /// per gitattributes(5) (`-text`/`binary`, `eol=crlf|lf`, `text`/`text=auto`, `core.autocrlf`, `core.eol`).
     pub fn normalize_checkout<'a>(

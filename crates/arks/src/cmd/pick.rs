@@ -611,19 +611,19 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             x => drop(renames.apply(x)),
         }
     }
+    let parent_label = format!("parent of {desc}");
+    let (base, theirs) = match op {
+        Op::Pick => (parent_label, desc.clone()),
+        Op::Revert => (desc.clone(), parent_label),
+    };
     let labels = MergeLabels {
         ours: "HEAD".into(),
-        base: match op {
-            Op::Pick => format!("parent of {desc}"),
-            Op::Revert => desc.clone(),
-        },
-        theirs: match op {
-            Op::Pick => desc.clone(),
-            Op::Revert => format!("parent of {desc}"),
-        },
+        base,
+        theirs,
         diff3: matches!(style.as_str(), "diff3" | "zdiff3"),
         favor,
         renames,
+        merged_as_stored: matches!(o.strategy.as_deref(), Some("resolve" | "octopus")),
         ..Default::default()
     };
     let result = if o.strategy.as_deref() == Some("ours") {
