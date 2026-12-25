@@ -7,6 +7,7 @@
 use crate::error::ServerError;
 use crate::push_policy::Pusher;
 use crate::receive::{receive_pack, receive_pack_advertisement, receive_pack_as};
+use crate::receive_read::read_push;
 use crate::upload::{upload_pack_advertisement, upload_pack_result_with_nak};
 use arks_protocol::{Packet, decode_packet, decode_text_line, encode_text_line};
 use arks_repo::Repository;
@@ -36,8 +37,7 @@ pub fn receive_pack_session<R: Read, W: Write>(
     let ad = receive_pack_advertisement(repo)?;
     stdout.write_all(&ad)?;
     stdout.flush()?;
-    let mut body = Vec::new();
-    stdin.read_to_end(&mut body)?;
+    let body = read_push(&mut stdin, repo.object_format())?;
     let out = receive_pack(repo, &body)?;
     stdout.write_all(&out)?;
     stdout.flush()?;
@@ -169,8 +169,7 @@ pub fn receive_pack_stream_as<S: Read + Write>(
     let ad = receive_pack_advertisement(repo)?;
     stream.write_all(&ad)?;
     stream.flush()?;
-    let mut body = Vec::new();
-    stream.read_to_end(&mut body)?;
+    let body = read_push(stream, repo.object_format())?;
     let out = receive_pack_as(repo, &body, pusher)?;
     stream.write_all(&out)?;
     stream.flush()?;
