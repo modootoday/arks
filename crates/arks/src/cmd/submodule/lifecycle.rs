@@ -157,10 +157,16 @@ pub(super) fn sm_update(args: &[String]) -> CliResult<()> {
     if init {
         init_modules(&sp, &o.args, uo.quiet)?;
     }
-    update_in(&sp, &o.args, &uo, "")
+    match update_in(&sp, &o.args, &uo, "")? {
+        true => Ok(()),
+        false => Err(CliError::silent(1)),
+    }
 }
 
-fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliResult<()> {
+/// Update the submodules of `sp`. `false` when a commit could not be checked out in one of
+/// them: that one stays as it is, and the others are updated all the same.
+fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliResult<bool> {
+    let mut updated = true;
     let cfg = sp.config();
     for e in module_list(sp, specs)? {
         let display = format!("{outer}{}", sp.display(&e.path));
@@ -269,14 +275,15 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                     }
                 }
                 _ => {
-                    detach_checkout(&sub, &abs, head.as_ref(), &target, o.force || just_cloned)
-                        .map_err(|err| {
-                            eprintln!("{err}");
-                            CliError::fatal(format!(
-                                "Unable to checkout '{}' in submodule path '{display}'",
-                                target.to_hex()
-                            ))
-                        })?;
+                    let force = o.force || just_cloned;
+                    if let Err(why) = detach_checkout(&sub, &abs, head.as_ref(), &target, force) {
+                        eprintln!(
+                            "{why}\nfatal: Unable to checkout '{}' in submodule path '{display}'",
+                            target.to_hex()
+                        );
+                        updated = false;
+                        continue;
+                    }
                     if !o.quiet {
                         println!(
                             "Submodule path '{display}': checked out '{}'",
@@ -289,15 +296,19 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         if o.recursive {
             let nested_outer = format!("{display}/");
             let stopped = format!("Failed to recurse into submodule path '{display}'");
-            in_submodule(&abs, &stopped, |inner| {
+            let inside = in_submodule(&abs, &stopped, |inner| {
                 if o.init {
                     init_modules(&inner, &[], o.quiet)?;
                 }
                 update_in(&inner, &[], o, &nested_outer)
             })?;
+            if !inside {
+                eprintln!("fatal: {stopped}");
+                updated = false;
+            }
         }
     }
-    Ok(())
+    Ok(updated)
 }
 
 /// The repository of a submodule that is updated, and whether it was made just now. Files that
