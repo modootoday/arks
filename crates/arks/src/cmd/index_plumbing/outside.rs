@@ -29,8 +29,8 @@ impl Outside {
         }
     }
 
-    pub(super) fn is_outside(&self, path: &str) -> bool {
-        self.rules.as_ref().is_some_and(|r| !r.includes(path))
+    pub(super) fn is_outside(&self, work: &Path, path: &str) -> bool {
+        (self.rules.as_ref()).is_some_and(|r| !r.includes_at(work, path))
     }
 
     /// Nothing outside is written. What was not in the index stays as it is; the file of an
@@ -38,19 +38,21 @@ impl Outside {
     pub(super) fn leave_out(
         &self,
         work: &Path,
-        was_known: impl Fn(&str) -> bool,
+        old: &[IndexEntry],
         result: &mut [IndexEntry],
         writes: &mut Vec<(String, Option<Blob>)>,
     ) {
         if self.rules.is_none() {
             return;
         }
+        let known: HashSet<&str> = old.iter().map(|e| e.path.as_str()).collect();
         let changed: HashSet<String> = writes.iter().map(|(path, _)| path.clone()).collect();
         let files = result
             .iter_mut()
             .filter(|e| e.stage() == 0 && e.mode != 0o160000);
-        for e in files.filter(|e| self.is_outside(&e.path)) {
-            let leaves = was_known(&e.path) && (self.reset || changed.contains(&e.path));
+        for e in files.filter(|e| self.is_outside(work, &e.path)) {
+            let leaves =
+                known.contains(e.path.as_str()) && (self.reset || changed.contains(&e.path));
             let mark = match presence(work, &e.path) {
                 Presence::Absent => true,
                 Presence::Present if leaves => {
@@ -65,7 +67,9 @@ impl Outside {
             };
             set_skip_worktree(e, mark);
         }
-        writes.retain(|(path, to)| to.is_none_or(|b| b.mode == 0o160000) || !self.is_outside(path));
+        writes.retain(|(path, to)| {
+            to.is_none_or(|b| b.mode == 0o160000) || !self.is_outside(work, path)
+        });
     }
 }
 
