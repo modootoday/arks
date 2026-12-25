@@ -37,7 +37,9 @@ mod config;
 mod credential;
 mod dumb;
 mod error;
+mod feed;
 mod fetch;
+mod filter_required;
 mod git;
 mod http;
 pub mod lfs;
@@ -46,6 +48,7 @@ mod ls_remote;
 mod os_store;
 mod push;
 mod shallow;
+mod smudge_rules;
 mod ssh;
 pub mod ssh_config;
 mod transport;
@@ -72,10 +75,12 @@ pub use credential::{
     reject as credential_reject, run_helper as credential_run_helper,
 };
 pub use error::RemoteError;
+pub use feed::feed_and_wait;
 pub use fetch::{
     FetchOptions, FetchOutcome, fetch_git, fetch_git_with, fetch_http, fetch_http_with,
     fetch_remote, fetch_remote_with, fetch_ssh, fetch_ssh_with, validate_claimed_filter,
 };
+pub use filter_required::filter_required;
 pub use http::{UreqTransport, http_get};
 pub use local::{copy_objects, is_local_remote, local_refs, open_local_remote};
 pub use ls_remote::{RemoteRef, ls_remote, ls_remote_for_push, ls_remote_with_head};
