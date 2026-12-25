@@ -6,6 +6,7 @@
 
 mod base_tree;
 mod edited;
+mod removed;
 mod untracked;
 
 pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
@@ -165,14 +166,8 @@ pub(crate) fn merge_trees_worktree(
     edited::refuse_edited(repo, work, &plan.ops, keep)?;
     untracked::refuse_untracked(repo, work, &plan.ops, keep)?;
     // Remove deleted paths before writing so replaced symlinks are unlinked first.
-    let mut deferred = Vec::with_capacity(plan.ops.len());
-    for op in plan.ops {
-        if let WorkOp::Remove(path) = op {
-            let _ = fs::remove_file(work.join(&path));
-        } else {
-            deferred.push(op);
-        }
-    }
+    let before = crate::util::read_index(repo)?;
+    let deferred = removed::remove(work, plan.ops, &before);
     for op in &deferred {
         match op {
             WorkOp::Merged { path, .. }
@@ -211,6 +206,9 @@ pub(crate) fn merge_trees_worktree(
             }
             WorkOp::Write { path, side, ours } => {
                 if !(keep && ours) {
+                    if side.mode == 0o160000 {
+                        crate::cmd::switch_tree::clear_moved(work, &path, &side.oid, &before)?;
+                    }
                     write_blob(repo, work, &path, &side)?;
                 }
             }

@@ -147,7 +147,7 @@ pub(crate) fn remove_gitlink_dir(work: &Path, path: &str, needed: bool) -> bool 
         return false;
     }
     let why = match fs::symlink_metadata(&place) {
-        Err(_) => return false,
+        Err(e) => return e.kind() == ErrorKind::NotFound,
         Ok(meta) if !meta.is_dir() => "Not a directory".to_string(),
         Ok(_) => match fs::remove_dir(&place) {
             Ok(()) => return true,
