@@ -366,7 +366,9 @@ impl FilesystemRefStore {
                 expected: "(missing)".into(),
                 actual: Self::format_target(&current),
             }),
-            Err(RefsError::NotFound(_)) => self.check_df_conflict(name),
+            Err(RefsError::NotFound(_)) => self
+                .check_df_conflict(name)
+                .and_then(|()| self.check_df_conflict_packed(name).map(drop)),
             Err(e) => Err(e),
         };
         if let Err(e) = there {
@@ -1294,6 +1296,10 @@ mod tests {
         for name in ["refs/heads/p/sub", "refs/heads/q"] {
             assert!(matches!(
                 packed.update(name, &oid(8), None),
+                Err(RefsError::LockFailed(_))
+            ));
+            assert!(matches!(
+                packed.update_if_absent(name, &oid(8)),
                 Err(RefsError::LockFailed(_))
             ));
             assert!(matches!(
