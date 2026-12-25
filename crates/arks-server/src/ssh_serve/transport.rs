@@ -18,7 +18,7 @@ use crate::ssh_pq_crypto::{
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::Write;
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -316,6 +316,11 @@ impl<'a> SshTransport<'a> {
 
     pub(super) fn flush(&mut self) -> std::io::Result<()> {
         self.stream.flush()
+    }
+
+    /// Tells the client that nothing more comes; its messages can still be read.
+    pub(super) fn stop_sending(&mut self) -> std::io::Result<()> {
+        self.stream.shutdown(Shutdown::Write)
     }
 
     pub(super) fn set_read_timeout(&mut self, dur: Option<Duration>) -> std::io::Result<()> {
