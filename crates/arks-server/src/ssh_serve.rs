@@ -21,6 +21,8 @@
 //! fail-closed and silent degrade is forbidden. Ops SSHD + `arks upload-pack` /
 //! `receive-pack` remains valid. Cite: [[sot:root/arks-self-host-server]]
 
+mod end;
+
 use crate::error::ServerError;
 use crate::push_policy::Pusher;
 use crate::serve::ListenRebindSlot;
@@ -29,6 +31,7 @@ use crate::stdio::{receive_pack_stream_as, upload_pack_stream};
 use crate::web_ui::store::ForgeStore;
 use arks_repo::Repository;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use end::{wait_for_the_close, wait_for_the_end};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{Cursor, Read, Write};
@@ -1260,6 +1263,7 @@ fn run_session_channel_pack(
         return Err("channel_exec=missing".into());
     };
 
+    let mut client_closed = false;
     let exit_code: u32 = if parse_git_exec_service(&cmd).is_some() {
         let mut pipe = SshChannelPipe {
             stream,
@@ -1274,7 +1278,7 @@ fn run_session_channel_pack(
             eof: false,
             closed: false,
         };
-        match dispatch_git_exec_live(repo_path, &cmd, auth_id, &mut pipe) {
+        let code = match dispatch_git_exec_live(repo_path, &cmd, auth_id, &mut pipe) {
             Ok(pack_note) => {
                 notes.push(pack_note);
                 0
@@ -1283,7 +1287,9 @@ fn run_session_channel_pack(
                 notes.push(e);
                 1
             }
-        }
+        };
+        client_closed = pipe.closed;
+        code
     } else if cmd.trim() == "true" || cmd.trim().is_empty() {
         // B1 OpenSSH probe uses `ssh … true`; succeed with empty body.
         notes.push("channel_exec=true_ok".into());
@@ -1306,16 +1312,17 @@ fn run_session_channel_pack(
         .map_err(|e| format!("channel_close=write_err ({e})"))?;
     // Ensure CHANNEL_DATA / exit-status reached the peer before TCP teardown.
     let _ = stream.flush();
-    // Drain a short window for the client's CHANNEL_CLOSE so git does not
-    // report "Connection closed by remote host" after a successful pack.
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    for _ in 0..8 {
-        match read_encrypted_packet(stream, c2s, 65_536) {
-            Ok(msg) if msg.first() == Some(&97) || msg.first() == Some(&96) => break,
-            Ok(_) => continue,
-            Err(_) => break,
-        }
+    if !client_closed {
+        wait_for_the_close(|time| {
+            let _ = stream.set_read_timeout(Some(time));
+            read_encrypted_packet(stream, c2s, 65_536).ok()
+        });
     }
+    let _ = stream.shutdown(Shutdown::Write);
+    wait_for_the_end(|time| {
+        let _ = stream.set_read_timeout(Some(time));
+        read_encrypted_packet(stream, c2s, 65_536).ok()
+    });
     if exit_code == 0 {
         Ok(())
     } else {
@@ -2835,5 +2842,75 @@ mod tests {
         assert!(read_u32(&[1, 2, 3], &mut off).is_err());
         let mut max_off = usize::MAX;
         assert!(read_u32(&[1, 2, 3, 4], &mut max_off).is_err());
+    }
+
+    /// The client ends its data, and closes the channel only a while later: the server has to stay
+    /// until the client has disconnected, or ssh ends with an error after a command that succeeded.
+    #[test]
+    fn a_session_lasts_until_the_client_has_closed_it() {
+        let keys = ([0x31u8; 64], [0x32u8; 64]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let said_all = Arc::new(AtomicBool::new(false));
+        let said = Arc::clone(&said_all);
+        let client = thread::spawn(move || {
+            let mut sock = TcpStream::connect(addr).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut c2s = OpenSshChaCha::new(&keys.0, 0).unwrap();
+            let mut s2c = OpenSshChaCha::new(&keys.1, 0).unwrap();
+            let mut open = vec![90];
+            open.extend(ssh_string(b"session"));
+            for number in [7, SSH_LOCAL_INITIAL_WINDOW, SSH_LOCAL_MAX_PACKET] {
+                open.extend_from_slice(&number.to_be_bytes());
+            }
+            write_encrypted_packet(&mut sock, &mut c2s, &open).unwrap();
+            let mut exec = vec![98, 0, 0, 0, 0];
+            exec.extend(ssh_string(b"exec"));
+            exec.push(1);
+            exec.extend(ssh_string(b"true"));
+            write_encrypted_packet(&mut sock, &mut c2s, &exec).unwrap();
+            // Channel open, exec accepted, exit status, end of data, close.
+            let got: Vec<u8> = (0..5)
+                .map(|_| read_encrypted_packet(&mut sock, &mut s2c, 65_536).unwrap()[0])
+                .collect();
+            assert_eq!(got, [91, 99, 98, 96, 97]);
+            write_encrypted_packet(&mut sock, &mut c2s, &[96, 0, 0, 0, 0]).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            said.store(true, Ordering::SeqCst);
+            write_encrypted_packet(&mut sock, &mut c2s, &[97, 0, 0, 0, 0]).unwrap();
+            let mut disconnect = vec![1, 0, 0, 0, 11];
+            disconnect.extend(ssh_string(b"disconnected by user"));
+            disconnect.extend(ssh_string(b""));
+            write_encrypted_packet(&mut sock, &mut c2s, &disconnect).unwrap();
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let user = SshAuthIdentity {
+            request_user: "git".into(),
+            key_comment_user: None,
+            public_blob: Vec::new(),
+        };
+        let mut notes = Vec::new();
+        let mut c2s = OpenSshChaCha::new(&keys.0, 0).unwrap();
+        let mut s2c = OpenSshChaCha::new(&keys.1, 0).unwrap();
+        run_session_channel_pack(
+            &mut stream,
+            &mut c2s,
+            &mut s2c,
+            dir.path(),
+            &user,
+            &mut notes,
+        )
+        .unwrap();
+        let ended_in_order = said_all.load(Ordering::SeqCst);
+        drop(stream);
+        client.join().unwrap();
+        assert!(
+            ended_in_order,
+            "the server left before the client had closed"
+        );
     }
 }
