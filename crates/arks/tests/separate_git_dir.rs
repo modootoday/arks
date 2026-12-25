@@ -150,3 +150,43 @@ fn a_new_directory_is_used() {
         assert!(dir.join("t/.git").is_file(), "{program}");
     });
 }
+
+#[test]
+fn a_directory_above_the_target_is_refused() {
+    both(|program, dir| {
+        source(dir);
+        for (git_dir, target) in [("g", "g/t"), ("g", "g/x/t"), ("t", "t")] {
+            let option = format!("--separate-git-dir={git_dir}");
+            let out = run(program, dir, &["clone", "-q", &option, "source", target]);
+            assert_eq!(out.status.code(), Some(128), "{program} {target}: {out:?}");
+            let text = String::from_utf8(out.stderr).unwrap();
+            let wanted = format!("fatal: {git_dir} already exists\n");
+            assert_eq!(text, wanted, "{program} {target}");
+            assert!(!dir.join(target).exists(), "{program} {target}");
+        }
+    });
+}
+
+#[test]
+fn a_directory_in_or_beside_the_target_is_used() {
+    both(|program, dir| {
+        source(dir);
+        fs::create_dir(dir.join("empty")).unwrap();
+        for (git_dir, target) in [
+            ("t/g", "t"),
+            ("x/t/g", "x/t"),
+            ("y/g", "y/t"),
+            ("empty/g", "empty"),
+        ] {
+            let option = format!("--separate-git-dir={git_dir}");
+            let out = run(program, dir, &["clone", "-q", &option, "source", target]);
+            assert!(out.status.success(), "{program} {target}: {out:?}");
+            let target = dir.join(target);
+            assert!(
+                dir.join(git_dir).join("HEAD").is_file(),
+                "{program} {git_dir}"
+            );
+            assert!(target.join(".git").is_file() && target.join("f").is_file());
+        }
+    });
+}
