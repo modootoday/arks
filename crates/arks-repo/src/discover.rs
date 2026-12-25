@@ -18,7 +18,7 @@ pub enum GitDirKind {
 
 /// The git directory that the `.git` file `path` names: the text after `gitdir: `, relative
 /// to the directory of the file. The errors are those that git prints for such a file.
-pub fn read_git_file(path: &Path) -> Result<PathBuf, RepoError> {
+pub(crate) fn read_git_file(path: &Path) -> Result<PathBuf, RepoError> {
     let refused = |why: &str| RepoError::Fatal(format!("{why}: {}", path.display()));
     let bytes = fs::read(path).unwrap_or_default();
     let text = String::from_utf8_lossy(&bytes);
@@ -64,7 +64,7 @@ pub fn parse_gitdir_file(contents: &str, file_parent: &Path) -> Result<PathBuf, 
     Err(RepoError::InvalidGitFile("no gitdir: line".into()))
 }
 
-fn looks_like_git_dir(dir: &Path) -> bool {
+pub(crate) fn looks_like_git_dir(dir: &Path) -> bool {
     if !dir.join("HEAD").is_file() {
         return false;
     }

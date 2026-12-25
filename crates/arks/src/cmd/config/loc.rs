@@ -25,11 +25,22 @@ pub(super) struct Ent {
     pub(super) origin: String,
 }
 
-pub(super) fn git_dir() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    arks_repo::Repository::discover(&cwd)
-        .ok()
-        .map(|r| r.git_dir().to_path_buf())
+/// The git directory of the current directory. A repository with a setting that git refuses
+/// ends the command. One with a newer format is passed over.
+pub(super) fn git_dir() -> CliResult<Option<PathBuf>> {
+    let cwd = std::env::current_dir()?;
+    match arks_repo::Repository::discover(&cwd) {
+        Ok(repo) => Ok(Some(repo.git_dir().to_path_buf())),
+        Err(arks_repo::RepoError::Fatal(why)) => {
+            if !why.starts_with(arks_repo::NEWER_FORMAT_VERSION) {
+                return Err(CliError::fatal(why));
+            }
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| eprintln!("warning: {why}"));
+            Ok(None)
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 /// Common directory for a (possibly linked-worktree) git dir.
@@ -133,7 +144,7 @@ pub(super) fn resolve_loc(
             scope: "system",
         },
         Some("local") => {
-            let gd = git_dir().ok_or_else(|| {
+            let gd = git_dir()?.ok_or_else(|| {
                 CliError::fatal("--local can only be used inside a git repository")
             })?;
             Loc::File {
@@ -142,7 +153,7 @@ pub(super) fn resolve_loc(
             }
         }
         Some("worktree") => {
-            let gd = git_dir().ok_or_else(|| {
+            let gd = git_dir()?.ok_or_else(|| {
                 CliError::fatal("--worktree can only be used inside a git repository")
             })?;
             let common = common_dir(&gd);
@@ -265,7 +276,7 @@ pub(super) fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
     match loc {
         Loc::File { path, scope } => {
             let must = *scope == "command";
-            let gd = git_dir();
+            let gd = git_dir()?;
             load_file(path, scope, includes, gd.as_deref(), 0, &mut out, must)?;
         }
         Loc::Blob(spec) => {
@@ -293,7 +304,7 @@ pub(super) fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
             }
         }
         Loc::Merged => {
-            let gd = git_dir();
+            let gd = git_dir()?;
             let nosystem = std::env::var("GIT_CONFIG_NOSYSTEM")
                 .map(|v| bool_value(Some(&v)).unwrap_or(true))
                 .unwrap_or(false);

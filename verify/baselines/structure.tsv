@@ -195,7 +195,6 @@ function	crates/arks/src/cmd/commit_graph.rs::write_cmd	250
 function	crates/arks/src/cmd/config/mod.rs::cmd_config	200
 function	crates/arks/src/cmd/core/add.rs::cmd_add	650
 function	crates/arks/src/cmd/core/mod.rs::cmd_init	250
-function	crates/arks/src/cmd/core/mod.rs::cmd_rev_parse	200
 function	crates/arks/src/cmd/core/status.rs::cmd_status	300
 function	crates/arks/src/cmd/core/status.rs::write_porcelain_v2	200
 function	crates/arks/src/cmd/diff_cmd.rs::diff_queue	250

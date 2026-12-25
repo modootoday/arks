@@ -4,6 +4,7 @@ mod add;
 mod add_intent;
 mod add_repository;
 mod add_shown;
+mod place;
 mod required_filter;
 mod status;
 
@@ -24,6 +25,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+use place::{Place, canon};
 
 pub fn cmd_init(args: &[String]) -> CliResult<()> {
     // Every option of `git init -h`. Cite: https://git-scm.com/docs/git-init
@@ -552,27 +555,9 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
     let mut short: Option<usize> = None;
     let mut pending: Vec<String> = Vec::new();
     let repo = open_repo()?;
-    let cwd = crate::util::cwd()?;
-    let work = repo.work_tree().map(Path::to_path_buf).or_else(|| {
-        (repo.kind() == arks_repo::GitDirKind::DotGitDir)
-            .then(|| repo.git_dir().parent().map(Path::to_path_buf))
-            .flatten()
-    });
-    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let inside_work = work.as_ref().is_some_and(|w| {
-        canon(&cwd).starts_with(canon(w)) && !canon(&cwd).starts_with(canon(repo.git_dir()))
-    });
-    let prefix = work
-        .as_ref()
-        .and_then(|w| {
-            canon(&cwd)
-                .strip_prefix(canon(w))
-                .ok()
-                .map(Path::to_path_buf)
-        })
-        .unwrap_or_default();
+    let place = Place::of(&repo)?;
     let git_dir_display = |dir: &Path| -> String {
-        if canon(&cwd.join(".git")) == canon(dir) {
+        if canon(&place.cwd.join(".git")) == canon(dir) {
             ".git".to_string()
         } else {
             canon(dir).display().to_string()
@@ -593,32 +578,26 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
                 short = Some(crate::cmd::shared::default_abbrev_len(&repo));
                 verify = true;
             }
-            "--show-toplevel" => match &work {
-                Some(w) => println!("{}", canon(w).display()),
-                None => {
-                    return Err(CliError::fatal("this operation must be run in a work tree"));
-                }
-            },
+            "--show-toplevel" => place.show_toplevel()?,
             "--git-dir" => println!("{}", git_dir_display(repo.git_dir())),
             "--git-common-dir" => println!("{}", git_dir_display(repo.common_dir())),
             "--absolute-git-dir" => println!("{}", canon(repo.git_dir()).display()),
             "--show-prefix" => {
-                let p = prefix.to_string_lossy().replace('\\', "/");
+                let p = place.prefix.to_string_lossy().replace('\\', "/");
                 if p.is_empty() {
                     println!();
                 } else {
                     println!("{p}/");
                 }
             }
-            "--show-cdup" => {
-                println!("{}", "../".repeat(prefix.components().count()));
-            }
-            "--is-inside-work-tree" => println!("{inside_work}"),
+            "--show-cdup" => place.show_cdup(),
+            "--is-inside-work-tree" => println!("{}", place.in_work_tree),
             "--is-inside-git-dir" => {
-                println!("{}", canon(&cwd).starts_with(canon(repo.git_dir())))
+                println!("{}", place.cwd.starts_with(canon(repo.git_dir())))
             }
             "--is-bare-repository" => {
-                println!("{}", repo.kind() == arks_repo::GitDirKind::Bare)
+                let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
+                println!("{}", repo.is_bare_with(config.get_bool("core.bare")));
             }
             // Object names of every ref under refs/ (or one namespace), by name.
             "--all" | "--branches" | "--tags" | "--remotes" => {
@@ -657,7 +636,7 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
         }
         if !verify && !abbrev_ref && !symbolic_full {
             for rev in pending.drain(..) {
-                print_rev_arg(&repo, &rev, work.as_deref())?;
+                print_rev_arg(&repo, &rev, place.work.as_deref())?;
             }
         }
     }
@@ -695,7 +674,7 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
         } else if symbolic_full {
             println!("{}", symbolic_full_name(&repo, &rev)?);
         } else {
-            print_rev_arg(&repo, &rev, work.as_deref())?;
+            print_rev_arg(&repo, &rev, place.work.as_deref())?;
         }
     }
     Ok(())

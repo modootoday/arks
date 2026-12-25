@@ -210,8 +210,11 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
         break;
     }
 
-    if opts.bare && !opts.explicit_git_dir {
-        crate::util::set_cli_git_dir(env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    if opts.bare {
+        crate::util::set_cli_bare();
+        if !opts.explicit_git_dir && env::var_os("GIT_DIR").is_none_or(|v| v.is_empty()) {
+            crate::util::set_cli_git_dir(env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        }
     }
     if args.is_empty() {
         return GlobalParseAction::PrintHelp;
