@@ -113,11 +113,19 @@ fn an_empty_directory_is_left_alone() {
 fn no_directory_is_made_above_it() {
     both(|program, dir| {
         source(dir);
-        let text = refused(program, dir, "x/g", &[]);
-        assert!(
-            text.starts_with("fatal: Invalid path '"),
-            "{program}: {text}"
-        );
+        // Windows takes `x/..` out of the path; see `a_directory_in_or_beside_the_target_is_used`.
+        let places: &[&str] = if cfg!(windows) {
+            &["x/g"]
+        } else {
+            &["t/x/../g", "x/g"]
+        };
+        for git_dir in places {
+            let text = refused(program, dir, git_dir, &[]);
+            assert!(
+                text.starts_with("fatal: Invalid path '"),
+                "{program} {git_dir}: {text}"
+            );
+        }
         assert_eq!(names(dir.join("x")), None, "{program}");
     });
 }
@@ -172,12 +180,17 @@ fn a_directory_in_or_beside_the_target_is_used() {
     both(|program, dir| {
         source(dir);
         fs::create_dir(dir.join("empty")).unwrap();
-        for (git_dir, target) in [
+        let mut places = vec![
             ("t/g", "t"),
             ("x/t/g", "x/t"),
             ("y/g", "y/t"),
             ("empty/g", "empty"),
-        ] {
+            ("z/../h", "z"),
+        ];
+        if cfg!(windows) {
+            places.push(("w/x/../g", "w"));
+        }
+        for (git_dir, target) in places {
             let option = format!("--separate-git-dir={git_dir}");
             let out = run(program, dir, &["clone", "-q", &option, "source", target]);
             assert!(out.status.success(), "{program} {target}: {out:?}");

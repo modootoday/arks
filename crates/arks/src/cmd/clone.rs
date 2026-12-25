@@ -10,6 +10,7 @@
 //! <https://git-scm.com/docs/gitrepository-layout> (`objects/info/alternates`,
 //! gitfile), <https://git-scm.com/docs/git-sparse-checkout>.
 
+mod ending;
 mod git_dir;
 
 use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
@@ -17,6 +18,7 @@ use crate::cmd::remote_local::peel;
 use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
+use arks_remote::UnfinishedClone;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::fs;
@@ -194,6 +196,7 @@ pub(crate) fn clone_new(args: &[String], submodule: bool) -> CliResult<()> {
             )));
         }
     }
+    ending::clear_on_signal();
     let local = arks_remote::LocalRemoteUrl::parse(&url).ok();
     let missing = |p: &Path| !p.exists() || (p.is_dir() && Repository::discover(p).is_err());
     if local.as_ref().is_some_and(|l| missing(&l.path)) {
@@ -208,7 +211,10 @@ pub(crate) fn clone_new(args: &[String], submodule: bool) -> CliResult<()> {
     }
     match local {
         Some(l) => clone_local(&p, &url, &l.path, &dest, bare)?,
-        None => clone_network(&p, &url, &dest)?,
+        None => clone_network(&p, &url, &dest).map_err(|e| match e {
+            CliError::Msg(text) => CliError::fatal(text),
+            e => e,
+        })?,
     }
     if let Some(bundle) = p.value("bundle-uri") {
         crate::cmd::remote::seed_bundle_uri(&bundle, &dest)?;
@@ -328,15 +334,8 @@ fn clone_network_no_checkout(
         )));
     };
 
-    let dest_existed = dest.exists();
     let git_dir = dest.join(".git");
-    let cleanup = |dest_existed: bool, dest: &Path, git_dir: &Path| {
-        if !dest_existed {
-            let _ = fs::remove_dir_all(dest);
-        } else {
-            let _ = fs::remove_dir_all(git_dir);
-        }
-    };
+    let unfinished = start_unfinished(p, dest, false)?;
 
     let run = || -> CliResult<Option<String>> {
         fs::create_dir_all(git_dir.join("objects/info"))?;
@@ -400,13 +399,9 @@ fn clone_network_no_checkout(
         }
     };
 
-    match run() {
-        Ok(branch) => Ok(branch),
-        Err(err) => {
-            cleanup(dest_existed, dest, &git_dir);
-            Err(err)
-        }
-    }
+    let branch = run()?;
+    unfinished.keep();
+    Ok(branch)
 }
 
 /// Hardlink (or copy) every file under `src` into `dst`.
@@ -510,9 +505,8 @@ fn clone_local(p: &Parsed, url: &str, src_path: &Path, dest: &Path, bare: bool) 
     });
 
     humanish_progress(p, dest, bare);
-    let created = !dest.exists();
-    fs::create_dir_all(dest)?;
-    let res = clone_into(
+    let unfinished = start_unfinished(p, dest, bare)?;
+    clone_into(
         p,
         url,
         &src,
@@ -525,18 +519,25 @@ fn clone_local(p: &Parsed, url: &str, src_path: &Path, dest: &Path, bare: bool) 
         &branch,
         &head_branch,
         detach,
-    );
-    if res.is_err() {
-        if created {
-            let _ = fs::remove_dir_all(dest);
-        }
-        if let Some(sep) = p.value("separate-git-dir") {
-            let _ = fs::remove_dir_all(sep);
-        }
-    } else if !p.on("quiet") {
+        unfinished,
+    )?;
+    if !p.on("quiet") {
         eprintln!("done.");
     }
-    res
+    Ok(())
+}
+
+/// Make the directories of a clone; they go again when it fails.
+fn start_unfinished(p: &Parsed, dest: &Path, bare: bool) -> CliResult<UnfinishedClone> {
+    let git_dir = match p.value("separate-git-dir") {
+        Some(dir) => PathBuf::from(dir),
+        None if bare => dest.to_path_buf(),
+        None => dest.join(".git"),
+    };
+    UnfinishedClone::start(dest, &git_dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => CliError::fatal(e.to_string()),
+        _ => e.into(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,6 +554,7 @@ fn clone_into(
     branch: &Option<String>,
     head_branch: &Option<String>,
     detach: Option<Oid>,
+    unfinished: UnfinishedClone,
 ) -> CliResult<()> {
     let (dest_abs, git_dir, remote_url) =
         init_clone_layout_and_config(p, url, dest, bare, mirror, single, origin, branch)?;
@@ -618,6 +620,7 @@ fn clone_into(
         branch_oid,
         head_branch,
         detach,
+        unfinished,
     )
 }
 
@@ -698,60 +701,51 @@ fn clone_bundle(p: &Parsed, url: &str, src_path: &Path, dest: &Path, bare: bool)
     });
 
     humanish_progress(p, dest, bare);
-    let created = !dest.exists();
-    fs::create_dir_all(dest)?;
-    let res = (|| -> CliResult<()> {
-        let (dest_abs, git_dir, remote_url) =
-            init_clone_layout_and_config(p, url, dest, bare, mirror, single, &origin, &branch)?;
-        let mut repo = Repository::open(&git_dir).map_err(|e| CliError::Msg(e.to_string()))?;
-        let format = repo.object_format();
-        let decoded = arks_pack::DecodedPack::decode(&bundle.pack, format)?;
-        for object in &decoded.objects {
-            let stored = repo.store_mut().put(format, &object.object)?;
-            if stored != object.oid {
-                return Err(CliError::Msg(format!(
-                    "pack object id mismatch for {}",
-                    object.oid.to_hex()
-                )));
-            }
+    let unfinished = start_unfinished(p, dest, bare)?;
+    let (dest_abs, git_dir, remote_url) =
+        init_clone_layout_and_config(p, url, dest, bare, mirror, single, &origin, &branch)?;
+    let mut repo = Repository::open(&git_dir).map_err(|e| CliError::Msg(e.to_string()))?;
+    let format = repo.object_format();
+    let decoded = arks_pack::DecodedPack::decode(&bundle.pack, format)?;
+    for object in &decoded.objects {
+        let stored = repo.store_mut().put(format, &object.object)?;
+        if stored != object.oid {
+            return Err(CliError::Msg(format!(
+                "pack object id mismatch for {}",
+                object.oid.to_hex()
+            )));
         }
-        drop(repo);
+    }
+    drop(repo);
 
-        let branch_oid = branch
-            .as_deref()
-            .and_then(|b| src_refs.iter().find(|(n, _)| n == b).map(|(_, o)| *o));
-        let mut detach = detach;
-        if let (None, Some(tag_oid)) = (&branch, detach) {
-            let open_r = Repository::open(&git_dir).map_err(|e| CliError::Msg(e.to_string()))?;
-            detach = Some(peel(&open_r, &tag_oid));
-        }
-        apply_cloned_refs_and_checkout(
-            p,
-            &dest_abs,
-            &git_dir,
-            &remote_url,
-            &src_refs,
-            bare,
-            mirror,
-            single,
-            &origin,
-            &branch,
-            branch_oid,
-            &head_branch,
-            detach,
-        )
-    })();
-    if res.is_err() {
-        if created {
-            let _ = fs::remove_dir_all(dest);
-        }
-        if let Some(sep) = p.value("separate-git-dir") {
-            let _ = fs::remove_dir_all(sep);
-        }
-    } else if !p.on("quiet") {
+    let branch_oid = branch
+        .as_deref()
+        .and_then(|b| src_refs.iter().find(|(n, _)| n == b).map(|(_, o)| *o));
+    let mut detach = detach;
+    if let (None, Some(tag_oid)) = (&branch, detach) {
+        let open_r = Repository::open(&git_dir).map_err(|e| CliError::Msg(e.to_string()))?;
+        detach = Some(peel(&open_r, &tag_oid));
+    }
+    apply_cloned_refs_and_checkout(
+        p,
+        &dest_abs,
+        &git_dir,
+        &remote_url,
+        &src_refs,
+        bare,
+        mirror,
+        single,
+        &origin,
+        &branch,
+        branch_oid,
+        &head_branch,
+        detach,
+        unfinished,
+    )?;
+    if !p.on("quiet") {
         eprintln!("done.");
     }
-    res
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -892,6 +886,7 @@ fn apply_cloned_refs_and_checkout(
     branch_oid: Option<Oid>,
     head_branch: &Option<String>,
     detach: Option<Oid>,
+    unfinished: UnfinishedClone,
 ) -> CliResult<()> {
     // Refs.
     let mut repo = Repository::open(git_dir).map_err(|e| CliError::Msg(e.to_string()))?;
@@ -953,6 +948,8 @@ fn apply_cloned_refs_and_checkout(
             None
         }
     };
+    // As git: when only the checkout fails, the repository stays.
+    unfinished.keep();
     if bare || p.on("no-checkout") {
         return Ok(());
     }
