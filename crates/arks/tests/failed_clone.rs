@@ -167,6 +167,26 @@ fn a_local_clone_that_fails_empties_the_directory() {
     });
 }
 
+/// No file may get a byte, as on a full disk.
+#[cfg(unix)]
+#[test]
+fn a_repository_that_cannot_be_written_leaves_nothing() {
+    let full = "trap '' XFSZ; ulimit -f 0; exec \"$@\"";
+    both(|program, dir| {
+        source(dir);
+        fs::create_dir(dir.join("there")).unwrap();
+        for form in ["--no-checkout", "--bare", "--separate-git-dir=g"] {
+            for (target, left) in [("t", None), ("there", Some(vec![]))] {
+                let args = ["-c", full, "sh", program, "clone", form, "source", target];
+                let out = run("sh", dir, &args);
+                assert!(!out.status.success(), "{program} {form}: {out:?}");
+                assert_eq!(names(dir.join(target)), left, "{program} {form}: {out:?}");
+                assert_eq!(names(dir.join("g")), None, "{program}: {out:?}");
+            }
+        }
+    });
+}
+
 /// A file whose name is too long for the file system.
 #[cfg(unix)]
 #[test]

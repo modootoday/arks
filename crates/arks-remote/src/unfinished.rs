@@ -112,10 +112,16 @@ enum Use<'a> {
     Repository,
 }
 
-fn write_new(file: &Path, text: &str) -> io::Result<()> {
+/// Write a file that is not there yet, whole or not at all.
+fn write_new(path: &Path, text: &str) -> io::Result<()> {
     let mut new = fs::OpenOptions::new();
-    let mut file = new.write(true).create_new(true).open(file)?;
-    file.write_all(text.as_bytes())
+    let mut file = new.write(true).create_new(true).open(path)?;
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    if written.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    written
 }
 
 /// Make the directory `path` or take it when it is empty. Whoever makes `.git` in it has it, for
@@ -143,20 +149,34 @@ fn take(clone: u64, path: &Path, used: Use) -> io::Result<Dir> {
         return Err(e);
     }
     // A repository in `path` has no `.git` any more.
-    if full(".git")? {
+    let is_free = full(".git").and_then(|is_full| if is_full { Err(taken()) } else { Ok(()) });
+    let dir = is_free.and_then(|()| finish(clone, path, &mark, &used, made));
+    if dir.is_err() {
         let _ = fs::remove_dir(&mark).or_else(|_| fs::remove_file(&mark));
-        return Err(taken());
+        if made {
+            // Not when something else lies in it.
+            let _ = fs::remove_dir(path);
+        }
     }
-    if matches!(used, Use::Repository) {
-        write_new(&path.join("HEAD"), "ref: refs/heads/main\n")?;
-        fs::remove_dir(&mark)?;
-    }
-    Ok(Dir {
+    dir
+}
+
+/// The second half of [`take`]. After an error `.git` is still there and `HEAD` is not.
+fn finish(clone: u64, path: &Path, mark: &Path, used: &Use, made: bool) -> io::Result<Dir> {
+    let dir = Dir {
         clone,
         path: std::path::absolute(path)?,
         is: Identity::of(path)?,
         made,
-    })
+    };
+    if matches!(used, Use::Repository) {
+        let head = path.join("HEAD");
+        write_new(&head, "ref: refs/heads/main\n")?;
+        fs::remove_dir(mark).inspect_err(|_| {
+            let _ = fs::remove_file(&head);
+        })?;
+    }
+    Ok(dir)
 }
 
 fn taken(what: &str, path: &Path, e: io::Error) -> io::Error {
