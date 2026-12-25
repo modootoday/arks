@@ -88,11 +88,24 @@ pub fn open_repo() -> CliResult<Repository> {
 }
 
 /// The repository in the work tree `dir`, such as a submodule, whatever repository the
-/// command line and the environment name.
+/// command line and the environment name. One in a parent directory is not meant.
 pub(crate) fn open_repo_at(dir: &Path) -> CliResult<Repository> {
-    let repo = Repository::discover(dir)?;
+    let repo = find_repo_at(dir)?;
+    let repo = repo.ok_or_else(|| CliError::fatal("not a git repository: '.git'"))?;
     refuse_unknown_repo_extensions(&repo)?;
     Ok(repo)
+}
+
+/// [`open_repo_at`] where `dir` may be without a repository. A `.git` file that leads to none
+/// is an error, as in git.
+pub(crate) fn find_repo_at(dir: &Path) -> CliResult<Option<Repository>> {
+    if !dir.join(".git").exists() {
+        return Ok(None);
+    }
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let repo = Repository::discover(dir)?;
+    let in_dir = |work_tree: &Path| real(work_tree) == real(dir);
+    Ok(Some(repo).filter(|repo| repo.work_tree().is_some_and(in_dir)))
 }
 
 /// What git says where it finds no repository: it names an explicit git directory as it
@@ -135,6 +148,7 @@ fn open_repo_unchecked() -> CliResult<Option<Repository>> {
         WARNED.call_once(|| eprintln!("warning: core.bare and core.worktree do not make sense"));
     }
     arks_repo::index_file_for_started_in(repo.git_dir());
+    arks_config::common_dir_for_started_in(repo.git_dir());
     Ok(Some(repo))
 }
 

@@ -4,9 +4,9 @@ use super::context::{
     Module, Opts, Super, canonical, cfg_remove_section, cfg_set, cfg_unset, edit_file,
     in_submodule, is_active, module_list, open_populated,
 };
-use crate::cmd::other_repository::run_in;
+use crate::cmd::other_repository::run_in_submodule;
 use crate::error::{CliError, CliResult};
-use crate::util::{read_index, work_tree};
+use crate::util::{open_repo_at, read_index, work_tree};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
@@ -189,7 +189,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         let (sub, just_cloned) = open_or_clone(sp, m, &e.path, &url, o, &display)?;
         let head = sub.head_oid().ok();
         if o.remote && !o.no_fetch && !just_cloned {
-            run_in(&abs, &["fetch", "-q"]).map_err(|_| {
+            run_in_submodule(&abs, &["fetch", "-q"]).map_err(|_| {
                 CliError::fatal(format!("Unable to fetch in submodule path '{display}'"))
             })?;
         }
@@ -198,11 +198,11 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         } else {
             e.oid
         };
-        let sub = Repository::discover(&abs)?;
+        let sub = open_repo_at(&abs)?;
         if sub.get_object(&target).is_err() && !o.no_fetch {
-            run_in(&abs, &["fetch", "-q"])?;
+            run_in_submodule(&abs, &["fetch", "-q"])?;
         }
-        let sub = Repository::discover(&abs)?;
+        let sub = open_repo_at(&abs)?;
         if sub.get_object(&target).is_err() {
             return Err(CliError::fatal(format!(
                 "Fetched in submodule path '{display}', but it did not contain {}. Direct fetching of that commit failed.",
@@ -224,7 +224,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                     }
                     let onto = target.to_hex();
                     merge.push(&onto);
-                    run_in(&abs, &merge).map_err(|_| {
+                    run_in_submodule(&abs, &merge).map_err(|_| {
                         CliError::fatal(format!(
                             "Unable to merge '{}' in submodule path '{display}'",
                             target.to_hex()
@@ -252,7 +252,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                             }
                             Ok(())
                         }
-                        _ => run_in(&abs, &["rebase", &target.to_hex()]),
+                        _ => run_in_submodule(&abs, &["rebase", &target.to_hex()]),
                     }
                     .map_err(|_| {
                         CliError::fatal(format!(
@@ -287,7 +287,8 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         }
         if o.recursive {
             let nested_outer = format!("{display}/");
-            in_submodule(&abs, |inner| {
+            let stopped = format!("Failed to recurse into submodule path '{display}'");
+            in_submodule(&abs, &stopped, |inner| {
                 if o.init {
                     init_modules(&inner, &[], o.quiet)?;
                 }
@@ -313,7 +314,7 @@ fn open_or_clone(
             "Unable to find current revision in submodule path '{display}'"
         ))
     };
-    if let Some(sub) = open_populated(sp, path) {
+    if let Some(sub) = open_populated(sp, path).map_err(|_| no_revision())? {
         return match sub.head_oid() {
             Ok(_) => Ok((sub, false)),
             Err(_) => Err(no_revision()),
@@ -324,7 +325,7 @@ fn open_or_clone(
         return Err(no_revision());
     }
     clone_submodule(sp, m, path, url, None, o, display)?;
-    let sub = open_populated(sp, path)
+    let sub = open_populated(sp, path)?
         .ok_or_else(|| CliError::fatal(format!("Unable to find submodule '{display}'")))?;
     Ok((sub, true))
 }
@@ -507,7 +508,7 @@ pub(super) fn sm_deinit(args: &[String]) -> CliResult<()> {
             )));
         }
         if !force
-            && let Some(sub) = open_populated(&sp, &e.path)
+            && let Some(sub) = open_populated(&sp, &e.path)?
             && (sub.head_oid().ok() != Some(e.oid) || submodule_dirty(&sub)?)
         {
             eprintln!(

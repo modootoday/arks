@@ -558,25 +558,29 @@ pub(super) fn is_active(cfg: &arks_config::ConfigSet, name: &str) -> bool {
 }
 
 /// Opened submodule repository when `path` is a populated checkout.
-pub(super) fn open_populated(sp: &Super, path: &str) -> Option<Repository> {
-    let abs = sp.work.join(path);
-    if !abs.join(".git").exists() {
-        return None;
-    }
-    Repository::discover(&abs).ok().filter(|r| {
-        r.work_tree()
-            .map(|w| canonical(w) == canonical(&abs))
-            .unwrap_or(false)
-    })
+pub(super) fn open_populated(sp: &Super, path: &str) -> CliResult<Option<Repository>> {
+    crate::util::find_repo_at(&sp.work.join(path))
 }
 
-/// Run `f` for the submodule at `dir`, with the current directory there.
-pub(super) fn in_submodule<T>(dir: &Path, f: impl FnOnce(Super) -> CliResult<T>) -> CliResult<T> {
+/// Run `f` for the submodule at `dir`, with the current directory there. `stopped` says that
+/// it went wrong inside, after the words for what it was.
+pub(super) fn in_submodule<T>(
+    dir: &Path,
+    stopped: &str,
+    f: impl FnOnce(Super) -> CliResult<T>,
+) -> CliResult<T> {
     let prev = std::env::current_dir()?;
     std::env::set_current_dir(dir)?;
     let r = Super::at(dir).and_then(f);
     let _ = std::env::set_current_dir(prev);
-    r
+    r.map_err(|inside| {
+        let words = match &inside {
+            CliError::Msg(words) => format!("error: {words}\n"),
+            CliError::Exit(_, words) if words.is_empty() => String::new(),
+            other => format!("{other}\n"),
+        };
+        CliError::Exit(128, format!("{words}fatal: {stopped}"))
+    })
 }
 
 // ------------------------------------------------------------------ opts --

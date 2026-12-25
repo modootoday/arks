@@ -27,9 +27,12 @@ const LOCAL_TO_A_REPOSITORY: [&str; 13] = [
     "GIT_COMMON_DIR",
 ];
 
-/// Start `program` in the other repository at `dir`.
-pub(crate) fn work_in<'a>(program: &'a mut Command, dir: &Path) -> &'a mut Command {
-    without_the_named_repository(program).current_dir(dir)
+/// Start `program` in the submodule at `dir`. As in git, `GIT_DIR` keeps it there: it does not
+/// go on in the superproject when the `.git` of the submodule goes away.
+pub(crate) fn work_in_submodule<'a>(program: &'a mut Command, dir: &Path) -> &'a mut Command {
+    without_the_named_repository(program)
+        .env("GIT_DIR", ".git")
+        .current_dir(dir)
 }
 
 /// Let `program` find its repository where it works, not in the environment.
@@ -45,11 +48,39 @@ pub(crate) fn without_the_named_repository(program: &mut Command) -> &mut Comman
 
 /// Run the arks command `args` in the other repository at `dir`. It says itself what goes wrong.
 pub(crate) fn run_in(dir: &Path, args: &[&str]) -> CliResult<()> {
+    let mut arks = this_arks(args)?;
+    finish(without_the_named_repository(&mut arks).current_dir(dir))
+}
+
+/// [`run_in`] for a submodule.
+pub(crate) fn run_in_submodule(dir: &Path, args: &[&str]) -> CliResult<()> {
+    let mut arks = this_arks(args)?;
+    finish(work_in_submodule(&mut arks, dir))
+}
+
+/// This program, under the name that it was started with: `git` or `arks`.
+fn this_arks(args: &[&str]) -> CliResult<Command> {
+    let mut arks = Command::new(std::env::current_exe()?);
+    let name = std::env::args_os().next();
+    #[cfg(unix)]
+    if let Some(name) = name {
+        std::os::unix::process::CommandExt::arg0(&mut arks, name);
+    }
+    #[cfg(not(unix))]
+    if let Ok(personality) = crate::factory::personality::resolve_personality(
+        name.map(|name| name.to_string_lossy().into_owned())
+            .as_deref(),
+    ) {
+        arks.env("ARKS_PERSONALITY", personality.as_str());
+    }
+    arks.args(args);
+    Ok(arks)
+}
+
+fn finish(arks: &mut Command) -> CliResult<()> {
     use std::io::Write;
     std::io::stdout().flush()?;
-    let mut arks = Command::new(std::env::current_exe()?);
-    arks.args(args).env("ARKS_PERSONALITY", "git");
-    let status = work_in(&mut arks, dir).status()?;
+    let status = arks.status()?;
     if status.success() {
         return Ok(());
     }

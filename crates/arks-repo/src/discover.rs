@@ -95,9 +95,11 @@ pub fn parse_commondir(contents: &str, git_dir: &Path) -> Result<PathBuf, RepoEr
 }
 
 /// Resolve `$GIT_COMMON_DIR` for a private `$GIT_DIR`.
-/// Order: env `$GIT_COMMON_DIR`, then `commondir` file, else `git_dir` itself.
+/// Order: env `$GIT_COMMON_DIR` (only for the repository that the command works on), then `commondir` file, else `git_dir` itself.
 pub fn resolve_common_dir(git_dir: &Path) -> Result<PathBuf, RepoError> {
-    if let Ok(env_cd) = env::var("GIT_COMMON_DIR") {
+    if let Ok(env_cd) = env::var("GIT_COMMON_DIR")
+        && crate::named_index::common_dir_counts_for(git_dir)
+    {
         let p = PathBuf::from(env_cd);
         let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
         return Ok(fs::canonicalize(&resolved).unwrap_or(resolved));

@@ -26,6 +26,6 @@ pub use policy::{
     RefsPolicy, RepoPolicy, TrunkMode, TrunkPolicy, WorktreePolicy,
 };
 pub use set::{
-    ConfigEntry, ConfigScope, ConfigSet, cli_overrides, parse_bool, parse_config_parameters,
-    push_cli_override,
+    ConfigEntry, ConfigScope, ConfigSet, cli_overrides, common_dir_for_started_in, parse_bool,
+    parse_config_parameters, push_cli_override,
 };
