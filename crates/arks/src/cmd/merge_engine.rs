@@ -5,11 +5,13 @@
 //! conflicted paths land as index stages 1/2/3 + worktree conflict markers.
 
 mod base_tree;
+mod check;
 mod edited;
 mod removed;
 mod untracked;
 
 pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
+pub(crate) use check::may_merge_in_worktree;
 pub(crate) use edited::{edited, mode_counts};
 pub(crate) use untracked::{
     ignored_in_the_way, in_the_place_of, refused_as, untracked_in_the_way, would_be_overwritten,

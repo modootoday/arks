@@ -7,7 +7,8 @@
 //! Cite: <https://git-scm.com/docs/git-am> (`--3way`).
 
 use crate::cmd::merge_engine::{
-    Favor, MergeLabels, MergeResult, edited, merge_trees_in_memory, merge_trees_worktree,
+    Favor, MergeLabels, MergeResult, edited, may_merge_in_worktree, merge_trees_in_memory,
+    merge_trees_worktree,
 };
 use crate::cmd::merge_helpers::{Side, entry_for, tree_sides};
 use crate::cmd::merge_strategies::{empty_tree, tree_of};
@@ -67,10 +68,16 @@ fn write(
         favor: Favor::None,
     };
     let work = work_tree(repo)?;
-    if let Some(why) = make_room(repo, &work, ours, theirs)? {
+    // All that refuses the merge comes before the first directory is taken away.
+    let merged = may_merge_in_worktree(repo, &work, [base, ours, theirs], &labels);
+    if merged.is_ok()
+        && let Some(why) = make_room(repo, &work, ours, theirs)?
+    {
         return Ok(Err(format!("{why}\n{FAILED}")));
     }
-    match merge_trees_worktree(repo, &work, base, ours, theirs, true, &labels) {
+    let merged =
+        merged.and_then(|()| merge_trees_worktree(repo, &work, base, ours, theirs, true, &labels));
+    match merged {
         Ok(result) => Ok(Ok(result)),
         // Files of the user are in the way.
         Err(CliError::Exit(1, why)) => Ok(Err(format!("{why}\n{FAILED}"))),
@@ -107,6 +114,16 @@ fn make_room(
         return Ok(Some(format!(
             "error: Your local changes to the following files would be overwritten by merge:\n{changed}Please commit your changes or stash them before you merge.\nAborting"
         )));
+    }
+    // The directory that `am` was started in stays.
+    let here = std::env::current_dir().and_then(|dir| dir.canonicalize());
+    let is_here = |path: &&&String| {
+        let dir = work.join(path).canonicalize();
+        dir.is_ok_and(|dir| here.as_ref().is_ok_and(|here| dir == *here))
+    };
+    if let Some(path) = directories.iter().find(is_here) {
+        let what = "Refusing to remove the current working directory";
+        return Ok(Some(format!("error: {what}:\n\t{path}\n\nAborting")));
     }
     let mut room = Room::new(work, |path: &str| head.contains_key(path));
     let mut kept = String::new();

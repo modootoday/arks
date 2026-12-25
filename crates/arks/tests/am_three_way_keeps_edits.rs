@@ -249,6 +249,26 @@ fn started_in_the_directory_the_edit_stays() {
     assert!(got[1].contains("mine"), "{}", got[1]);
 }
 
+/// An ignored file gives way with `-3`, but not below the directory that `am` is started in: that
+/// directory stays with all that it has.
+#[test]
+fn started_in_the_directory_an_ignored_file_stays() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    let (dir, mails) = repository(outer.path(), Mail::DirectoryToFile);
+    write(&dir, ".git/info/exclude", "u\n");
+    write(&dir, "d/u", "mine\n");
+    let mail = dir.join(&mails[1]).display().to_string();
+    let before = state(&dir);
+    let args = ["am", "-q", "-3", mail.as_str()];
+    assert_eq!(run(ARKS, &dir.join("d"), &args).0, Some(128));
+    assert_eq!(state(&dir)[..5], before[..5]);
+    assert_eq!(run(ARKS, &dir.join("d"), &["am", "--abort"]).0, Some(0));
+    assert_eq!(state(&dir), before);
+}
+
 /// git stops with the tracked files deleted here; arks before it deletes anything.
 #[test]
 fn an_untracked_file_below_the_directory_stays() {
@@ -381,5 +401,43 @@ fn an_ignored_file_and_three_way() {
                 }
             }
         }
+    }
+}
+
+/// The edit is beside the directory: `am` stops, and the directory is still there.
+#[test]
+fn an_edit_beside_the_directory_keeps_the_directory() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    let dir = outer.path().join("r");
+    fs::create_dir(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["config", "core.autocrlf", "false"]);
+    for name in ["k", "d/x", "d/e/y"] {
+        write(&dir, name, "1\n");
+    }
+    commit(&dir, "base");
+    git(&dir, &["checkout", "-qb", "side"]);
+    git(&dir, &["rm", "-rq", "d"]);
+    write(&dir, "d", "new\n");
+    write(&dir, "k", "2\n");
+    commit(&dir, "side");
+    let mail = git(&dir, &["format-patch", "-1", "-o", "../mails"]);
+    for then in ["--continue", "--skip", "--abort"] {
+        let [expected, got] = ["git", ARKS].map(|program| {
+            let _ = fs::remove_dir_all(dir.join(".git/rebase-apply"));
+            git(&dir, &["checkout", "-qfB", "work", "main"]);
+            write(&dir, "k", "mine\n");
+            let before = state(&dir);
+            let code = run(program, &dir, &["am", "-q", "-3", mail.trim()]).0;
+            assert_eq!(code, Some(128), "{program}");
+            assert_eq!(state(&dir)[..5], before[..5], "{program}");
+            let mut seen = vec![format!("{:?}", run(program, &dir, &["am", then]).0)];
+            seen.extend(state(&dir));
+            seen
+        });
+        assert_eq!(expected, got, "then {then}");
     }
 }
