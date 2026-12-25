@@ -522,3 +522,46 @@ fn deinit_clears_what_status_calls_clean() {
         compare_after(&before, &lose, &["submodule", "deinit", "site"]);
     }
 }
+
+#[test]
+fn update_goes_on_after_a_submodule_that_cannot_be_checked_out() {
+    let temp = TempDir::new().unwrap();
+    let before = before(&temp);
+    // An edit in the first of the two submodules of `site` stops its checkout.
+    let lose = r#"cd ../../deep; echo more >file; git commit -qam more
+        old=$(git rev-parse HEAD~1); new=$(git rev-parse HEAD); cd ../repo/site
+        git submodule --quiet update --init
+        git submodule --quiet add ../deep zone
+        git -C deep fetch -q
+        git update-index --cacheinfo 160000,$new,deep
+        git update-index --cacheinfo 160000,$old,zone
+        git commit -qm both; git -C .. add site
+        echo mine >deep/file"#;
+    for args in [&["--recursive"][..], &["--recursive", "--force"], &[]] {
+        compare_after(&before, lose, &[&["submodule", "update"], args].concat());
+    }
+}
+
+#[test]
+fn a_missing_gitmodules_file_is_read_from_the_index_or_the_commit() {
+    let temp = TempDir::new().unwrap();
+    let before = before(&temp);
+    for lose in [
+        "rm ../.gitmodules",
+        "cd ..; git rm -q --cached .gitmodules; rm .gitmodules",
+    ] {
+        for args in [
+            &["status"][..],
+            &["foreach", "echo $sm_path $name"],
+            &["sync", "--recursive"],
+            &["update", "--recursive"],
+            &["deinit", "-f", "site"],
+        ] {
+            compare_after(&before, lose, &[&["submodule"], args].concat());
+            let args = [&["submodule"], args].concat();
+            let [arks, stock] =
+                [ARKS, "git"].map(|program| without_the_repository(program, &before, lose, &args));
+            assert_eq!(arks, stock, "{lose}, {args:?}");
+        }
+    }
+}

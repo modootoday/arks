@@ -161,8 +161,28 @@ impl Super {
         self.work.join(".gitmodules")
     }
 
+    /// The submodules that `.gitmodules` names. Where the work tree has none, the file in the
+    /// index counts, and else the one of the current commit.
     fn gitmodules(&self) -> Vec<Module> {
-        parse_gitmodules(&fs::read_to_string(self.gitmodules_path()).unwrap_or_default())
+        let text = match fs::read_to_string(self.gitmodules_path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.recorded_gitmodules(),
+            read => read.ok(),
+        };
+        parse_gitmodules(&text.unwrap_or_default())
+    }
+
+    fn recorded_gitmodules(&self) -> Option<String> {
+        let index = read_index(&self.repo).ok()?;
+        let blob = match index.entries.iter().find(|e| e.path == ".gitmodules") {
+            Some(staged) => (staged.stage() == 0).then_some(staged.oid)?,
+            None => {
+                let head = self.repo.head_oid().ok()?;
+                let files = crate::cmd::switch_tree::commit_files(&self.repo, &head).ok()?;
+                files.get(".gitmodules")?.oid
+            }
+        };
+        let blob = self.repo.get_object(&blob).ok()?;
+        Some(String::from_utf8_lossy(&blob.payload).into_owned())
     }
 
     /// Path shown to the user: relative to the current directory.
@@ -980,10 +1000,16 @@ fn sm_update(args: &[String]) -> CliResult<()> {
     if init {
         init_modules(&sp, &o.args, uo.quiet)?;
     }
-    update_in(&sp, &o.args, &uo, "")
+    match update_in(&sp, &o.args, &uo, "")? {
+        true => Ok(()),
+        false => Err(CliError::silent(1)),
+    }
 }
 
-fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliResult<()> {
+/// Update the submodules of `sp`. `false` when a commit could not be checked out in one of
+/// them: that one stays as it is, and the others are updated all the same.
+fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliResult<bool> {
+    let mut updated = true;
     let cfg = sp.config();
     for e in module_list(sp, specs)? {
         let display = format!("{outer}{}", sp.display(&e.path));
@@ -1092,14 +1118,15 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                     }
                 }
                 _ => {
-                    detach_checkout(&sub, &abs, head.as_ref(), &target, o.force || just_cloned)
-                        .map_err(|err| {
-                            eprintln!("{err}");
-                            CliError::fatal(format!(
-                                "Unable to checkout '{}' in submodule path '{display}'",
-                                target.to_hex()
-                            ))
-                        })?;
+                    let force = o.force || just_cloned;
+                    if let Err(why) = detach_checkout(&sub, &abs, head.as_ref(), &target, force) {
+                        eprintln!(
+                            "{why}\nfatal: Unable to checkout '{}' in submodule path '{display}'",
+                            target.to_hex()
+                        );
+                        updated = false;
+                        continue;
+                    }
                     if !o.quiet {
                         println!(
                             "Submodule path '{display}': checked out '{}'",
@@ -1112,15 +1139,19 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         if o.recursive {
             let nested_outer = format!("{display}/");
             let stopped = format!("Failed to recurse into submodule path '{display}'");
-            in_submodule(&abs, &stopped, |inner| {
+            let inside = in_submodule(&abs, &stopped, |inner| {
                 if o.init {
                     init_modules(&inner, &[], o.quiet)?;
                 }
                 update_in(&inner, &[], o, &nested_outer)
             })?;
+            if !inside {
+                eprintln!("fatal: {stopped}");
+                updated = false;
+            }
         }
     }
-    Ok(())
+    Ok(updated)
 }
 
 /// The repository of a submodule that is updated, and whether it was made just now. Files that
