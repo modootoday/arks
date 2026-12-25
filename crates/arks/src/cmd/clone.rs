@@ -211,7 +211,10 @@ pub(crate) fn clone_new(args: &[String], submodule: bool) -> CliResult<()> {
     }
     match local {
         Some(l) => clone_local(&p, &url, &l.path, &dest, bare)?,
-        None => clone_network(&p, &url, &dest)?,
+        None => clone_network(&p, &url, &dest).map_err(|e| match e {
+            CliError::Msg(text) => CliError::fatal(text),
+            e => e,
+        })?,
     }
     if let Some(bundle) = p.value("bundle-uri") {
         crate::cmd::remote::seed_bundle_uri(&bundle, &dest)?;

@@ -86,7 +86,7 @@ fn cut(program: &str, dir: &Path, args: &[&str]) {
     let mut all = vec!["clone", "-q"];
     all.extend(args.iter().map(|a| if *a == "URL" { &url } else { *a }));
     let out = run(program, dir, &all);
-    assert!(!out.status.success(), "{program} {args:?}: {out:?}");
+    assert_eq!(out.status.code(), Some(128), "{program} {args:?}: {out:?}");
 }
 
 fn source(dir: &Path) -> PathBuf {
