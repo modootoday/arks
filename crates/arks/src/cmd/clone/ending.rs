@@ -11,6 +11,23 @@ pub(super) fn clear_on_signal() {
     ONCE.call_once(watch);
 }
 
+#[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+use libc::__errno as errno;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))
+))]
+use libc::__errno_location as errno;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+use libc::__error as errno;
+
 #[cfg(unix)]
 fn watch() {
     use std::io::Read;
@@ -23,9 +40,13 @@ fn watch() {
     extern "C" fn on_signal(signal: libc::c_int) {
         clones_are_ending();
         let byte = signal as u8;
-        // SAFETY: `write` may be called in a signal handler; the descriptor stays open.
+        // SAFETY: `write` may be called in a signal handler; the descriptor stays open. The call
+        // that the signal has interrupted finds its own `errno` again.
         unsafe {
+            let errno = errno();
+            let before = *errno;
             libc::write(WAKE.load(Ordering::SeqCst), (&raw const byte).cast(), 1);
+            *errno = before;
         }
     }
 
