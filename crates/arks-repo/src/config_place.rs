@@ -32,7 +32,9 @@ pub fn config_place(git_dir: Option<&Path>, cwd: &Path) -> Option<ConfigPlace> {
 pub(crate) fn of_found(found: &Discovery, start: &Path) -> Option<ConfigPlace> {
     let here = env::current_dir().is_ok_and(|dir| dir == start);
     let shown = match found.kind {
-        GitDirKind::Bare if here => ".",
+        GitDirKind::Bare if here => {
+            return Some(ConfigPlace::inside(&found.git_dir, found.git_dir == start));
+        }
         GitDirKind::DotGitDir if here => ".git",
         _ => return Some(ConfigPlace::whole(&found.git_dir)),
     };

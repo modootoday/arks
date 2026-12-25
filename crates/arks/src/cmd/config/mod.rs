@@ -26,7 +26,7 @@ pub(crate) use types::{expiry_date, parse_color};
 
 use crate::cmd::opt_parse::{self, OptDef, Takes::*, o};
 use crate::error::{CliError, CliResult};
-use loc::{Loc, load, resolve_loc};
+use loc::{Loc, find, load, resolve_loc};
 use query::{colorbool, edit, get, get_urlmatch, list};
 use types::canonical_lookup;
 use writer::write_action;
@@ -229,19 +229,14 @@ pub fn cmd_config(args: &[String]) -> CliResult<()> {
     match action {
         "get" | "get-all" | "get-regexp" => {
             let inc = includes.unwrap_or(matches!(loc, Loc::Merged));
-            // A missing `--file` reads as empty for lookups (exit 1, silent).
-            let entries = match load(&loc, inc) {
-                Err(CliError::Exit(128, m)) if m.contains("unable to read config file") => {
-                    Vec::new()
-                }
-                other => other?,
-            };
+            let entries = load(&loc, inc)?;
             get(&entries, action, &pos, &ctx, &out, default.as_deref())
         }
         "list" => {
             let inc = includes.unwrap_or(matches!(loc, Loc::Merged));
-            let entries = load(&loc, inc)?;
-            list(&entries, &out)
+            let found = find(&loc, inc)?;
+            list(&found.entries, &out)?;
+            found.end
         }
         "get-urlmatch" => {
             let entries = load(&loc, includes.unwrap_or(true))?;
