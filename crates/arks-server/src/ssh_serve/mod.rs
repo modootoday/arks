@@ -23,6 +23,7 @@
 
 mod auth;
 mod channel;
+mod end;
 #[cfg(test)]
 mod tests;
 mod transport;

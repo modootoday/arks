@@ -4,7 +4,7 @@ use super::auth::{
 };
 use super::channel::{
     SshChannelPipe, dispatch_git_exec_to_pack, open_ssh_repo, parse_git_exec_service,
-    sanitize_lfs_repo_arg,
+    run_session_channel_pack, sanitize_lfs_repo_arg,
 };
 use super::transport::{
     PeerKexInit, SshTransport, encrypted_transport_selfcheck, is_wrong_kex_guess,
@@ -803,4 +803,67 @@ fn ssh_channel_pipe_caps_inbox_at_4mib_and_handles_disconnect() {
         drop(pipe);
         let _ = client.join();
     }
+}
+
+/// The client ends its data, and closes the channel only a while later: the server has to stay
+/// until the client has disconnected, or ssh ends with an error after a command that succeeded.
+#[test]
+fn a_session_lasts_until_the_client_has_closed_it() {
+    let keys = ([0x31u8; 64], [0x32u8; 64]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let said_all = Arc::new(AtomicBool::new(false));
+    let said = Arc::clone(&said_all);
+    let client = thread::spawn(move || {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut c2s = OpenSshChaCha::new(&keys.0, 0).unwrap();
+        let mut s2c = OpenSshChaCha::new(&keys.1, 0).unwrap();
+        let mut open = vec![90];
+        open.extend(ssh_string(b"session"));
+        for number in [7, SSH_LOCAL_INITIAL_WINDOW, SSH_LOCAL_MAX_PACKET] {
+            open.extend_from_slice(&number.to_be_bytes());
+        }
+        write_encrypted_packet(&mut sock, &mut c2s, &open).unwrap();
+        let mut exec = vec![98, 0, 0, 0, 0];
+        exec.extend(ssh_string(b"exec"));
+        exec.push(1);
+        exec.extend(ssh_string(b"true"));
+        write_encrypted_packet(&mut sock, &mut c2s, &exec).unwrap();
+        // Channel open, exec accepted, exit status, end of data, close.
+        let got: Vec<u8> = (0..5)
+            .map(|_| read_encrypted_packet(&mut sock, &mut s2c, 65_536).unwrap()[0])
+            .collect();
+        assert_eq!(got, [91, 99, 98, 96, 97]);
+        write_encrypted_packet(&mut sock, &mut c2s, &[96, 0, 0, 0, 0]).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        said.store(true, Ordering::SeqCst);
+        write_encrypted_packet(&mut sock, &mut c2s, &[97, 0, 0, 0, 0]).unwrap();
+        let mut disconnect = vec![1, 0, 0, 0, 11];
+        disconnect.extend(ssh_string(b"disconnected by user"));
+        disconnect.extend(ssh_string(b""));
+        write_encrypted_packet(&mut sock, &mut c2s, &disconnect).unwrap();
+    });
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let user = SshAuthIdentity {
+        request_user: "git".into(),
+        key_comment_user: None,
+        public_blob: Vec::new(),
+    };
+    let mut notes = Vec::new();
+    let c2s = OpenSshChaCha::new(&keys.0, 0).unwrap();
+    let s2c = OpenSshChaCha::new(&keys.1, 0).unwrap();
+    let mut transport = SshTransport::for_test(&mut stream, c2s, s2c);
+    run_session_channel_pack(&mut transport, dir.path(), &user, &mut notes).unwrap();
+    let ended_in_order = said_all.load(Ordering::SeqCst);
+    drop(stream);
+    client.join().unwrap();
+    assert!(
+        ended_in_order,
+        "the server left before the client had closed"
+    );
 }

@@ -2,6 +2,7 @@ use super::auth::{
     SshAuthIdentity, check_ssh_repo_rbac, is_publickey_or_cert_authorized, resolve_ssh_identity,
     verify_publickey_against_authorized, verify_userauth_publickey_or_cert,
 };
+use super::end::{wait_for_the_close, wait_for_the_end};
 use super::transport::SshTransport;
 use super::{
     HostEd25519, SSH_CHANNEL_INBOX_MAX_BYTES, SSH_LFS_TOKEN_TTL_SECS, SSH_LOCAL_INITIAL_WINDOW,
@@ -17,7 +18,6 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path};
-use std::time::Duration;
 
 /// Parse `git-upload-pack`, `git-receive-pack`, or `git-lfs-authenticate` from an SSH `exec` command.
 pub(super) fn parse_git_exec_service(cmd: &str) -> Option<&'static str> {
@@ -518,6 +518,7 @@ pub(super) fn run_session_channel_pack(
         return Err("channel_exec=missing".into());
     };
 
+    let mut client_closed = false;
     let exit_code: u32 = if parse_git_exec_service(&cmd).is_some() {
         let mut pipe = SshChannelPipe {
             transport,
@@ -530,7 +531,13 @@ pub(super) fn run_session_channel_pack(
             eof: false,
             closed: false,
         };
-        match dispatch_git_exec_live(repo_path, &cmd, git_protocol.as_deref(), auth_id, &mut pipe) {
+        let code = match dispatch_git_exec_live(
+            repo_path,
+            &cmd,
+            git_protocol.as_deref(),
+            auth_id,
+            &mut pipe,
+        ) {
             Ok(pack_note) => {
                 notes.push(pack_note);
                 0
@@ -539,7 +546,9 @@ pub(super) fn run_session_channel_pack(
                 notes.push(e);
                 1
             }
-        }
+        };
+        client_closed = pipe.closed;
+        code
     } else if cmd.trim() == "true" || cmd.trim().is_empty() {
         // B1 OpenSSH probe uses `ssh … true`; succeed with empty body.
         notes.push("channel_exec=true_ok".into());
@@ -564,16 +573,17 @@ pub(super) fn run_session_channel_pack(
         .map_err(|e| format!("channel_close=write_err ({e})"))?;
     // Ensure CHANNEL_DATA / exit-status reached the peer before TCP teardown.
     let _ = transport.flush();
-    // Drain a short window for the client's CHANNEL_CLOSE so git does not
-    // report "Connection closed by remote host" after a successful pack.
-    let _ = transport.set_read_timeout(Some(Duration::from_millis(500)));
-    for _ in 0..8 {
-        match transport.read_packet(65_536) {
-            Ok(msg) if msg.first() == Some(&97) || msg.first() == Some(&96) => break,
-            Ok(_) => continue,
-            Err(_) => break,
-        }
+    if !client_closed {
+        wait_for_the_close(|time| {
+            let _ = transport.set_read_timeout(Some(time));
+            transport.read_packet(65_536).ok()
+        });
     }
+    let _ = transport.stop_sending();
+    wait_for_the_end(|time| {
+        let _ = transport.set_read_timeout(Some(time));
+        transport.read_packet(65_536).ok()
+    });
     if exit_code == 0 {
         Ok(())
     } else {
