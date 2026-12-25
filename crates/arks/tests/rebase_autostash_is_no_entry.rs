@@ -41,6 +41,7 @@ const DAMAGE: &[&str] = &[
     "echo nonsense > .git/rebase-merge/autostash",
     "printf '\\377\\n' > .git/rebase-merge/autostash",
     "git rev-parse HEAD > .git/rebase-merge/autostash",
+    "chmod 0 .git/rebase-merge/autostash",
     "cut -c1-20 .git/rebase-merge/autostash > .git/x; mv .git/x .git/rebase-merge/autostash",
 ];
 
