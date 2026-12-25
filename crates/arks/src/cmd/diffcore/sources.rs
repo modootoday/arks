@@ -262,6 +262,18 @@ pub fn worktree_side_if_changed_at_with_ctx(
     Ok(Some(Some(side)))
 }
 
+/// Whether the entry was made from the file. Some commands write one without looking at the file
+/// again (`clone`, `reset --hard`), and then only the content can tell: such an entry has no
+/// number. Where files have none, `created` is the time of creation of the file, which an entry
+/// made from it has as its first time; the others have one reading of the clock for both times.
+fn is_from_a_file(e: &IndexEntry, created: Option<(u32, u32)>) -> bool {
+    let first = (e.ctime_sec, e.ctime_nsec);
+    match created {
+        None => (e.dev, e.ino) != (0, 0),
+        Some(created) => first != (e.mtime_sec, e.mtime_nsec) || first == created,
+    }
+}
+
 /// Whether the file with `meta` is the one that the entry describes, by what the index records
 /// of it and by its mode. The content is read only when the time cannot tell.
 pub(crate) fn is_as_recorded(
@@ -270,16 +282,26 @@ pub(crate) fn is_as_recorded(
     e: &IndexEntry,
     meta: &fs::Metadata,
 ) -> CliResult<bool> {
+    let (sec, nsec, ..) = crate::cmd::shared::file_times(meta);
+    is_as_recorded_of(repo, work, e, meta, (!cfg!(unix)).then_some((sec, nsec)))
+}
+
+fn is_as_recorded_of(
+    repo: &Repository,
+    work: &Path,
+    e: &IndexEntry,
+    meta: &fs::Metadata,
+    created: Option<(u32, u32)>,
+) -> CliResult<bool> {
     let mut ctx = DiffWorktreeCtx::load(repo)?;
     // The time tells nothing about a file of the second in which the index was written.
     ctx.index_mtime = ctx.index_mtime.map(|(sec, _)| (sec, 0));
     let (_, _, sec, nsec) = crate::cmd::shared::file_times(meta);
     let size = meta.len().min(u32::MAX as u64) as u32;
     let is_same = (e.size, e.mtime_sec, e.mtime_nsec) == (size, sec, nsec);
-    // Some commands write an entry without looking at the file again (`clone`, `reset --hard`):
-    // it has no number then, and only the content can tell.
-    let is_recorded = !cfg!(unix) || (e.dev, e.ino) != (0, 0);
-    if is_recorded && (!is_same || !is_same_file(e, meta, ctx.ctime)) {
+    let is_recorded = is_from_a_file(e, created);
+    let has_numbers = created.is_none();
+    if is_recorded && (!is_same || has_numbers && !is_same_file(e, meta, ctx.ctime)) {
         return Ok(false);
     }
     let changed = worktree_side_if_changed_at_with_ctx(repo, work, &ctx, false, e, true)?;
@@ -367,6 +389,46 @@ mod tests {
             flags_extended: None,
             path: path.to_string(),
         }
+    }
+
+    /// Without numbers for files, by the times that the entry and the file have: two times, one
+    /// time for creation and writing, and an entry with a reading of the clock.
+    #[test]
+    fn a_file_without_a_number_is_known_by_the_time_of_its_creation() {
+        let (tmp, mut repo) = init_repo("");
+        let path = tmp.path().join("x");
+        let oid = put_blob(&mut repo, b"one\n");
+        let (created, written, clock) = ((1000, 100), (1000, 700), (1000, 900));
+        for (first, mtime, on_disk, touched_is_new) in [
+            (created, written, written, true),
+            (created, created, created, true),
+            (clock, clock, written, false),
+        ] {
+            for (state, time, content, expected) in [
+                ("untouched", on_disk, "one\n", true),
+                ("touched", (2000, 0), "one\n", !touched_is_new),
+                ("edited", (2000, 0), "edited\n", false),
+            ] {
+                fs::write(&path, content).unwrap();
+                let since = std::time::Duration::new(u64::from(time.0), time.1);
+                let file = fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(std::time::UNIX_EPOCH + since).unwrap();
+                let mut e = make_entry("x", 0o100644, oid, 4);
+                (e.ctime_sec, e.ctime_nsec) = first;
+                (e.mtime_sec, e.mtime_nsec) = mtime;
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let got = is_as_recorded_of(&repo, tmp.path(), &e, &meta, Some(created));
+                assert_eq!(got.unwrap(), expected, "{first:?} {mtime:?} {state}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_entry_without_a_number_is_not_made_from_a_file() {
+        let mut e = make_entry("x", 0o100644, Oid::from_hex(&"1".repeat(40)).unwrap(), 4);
+        assert!(!is_from_a_file(&e, None));
+        e.ino = 1;
+        assert!(is_from_a_file(&e, None));
     }
 
     /// `core.trustctime` (git-config(1)): unset and `true` count a ctime-only
