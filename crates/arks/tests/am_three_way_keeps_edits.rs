@@ -267,3 +267,119 @@ fn an_untracked_file_below_the_directory_stays() {
         assert_eq!(state(&dir), before, "{mail:?}");
     }
 }
+
+/// Without `-3` git writes no file over an ignored one: exit code 128, and `am` stays open.
+/// It has changed the other files of the mail in some rows by then; arks has changed none.
+#[test]
+fn an_ignored_file_stays_without_three_way() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    // The file that the mail adds, the file of the user, whether git changes nothing either.
+    for (added, mine, same) in [
+        ("ig", "ig", true),
+        ("ig", "ig/u", false),
+        ("l/ig", "l/ig", true),
+        ("ig/n", "ig", false),
+        ("d", "d/e/u.o", false),
+        ("new", "new", true),
+        ("new", "new/u", false),
+    ] {
+        let outer = TempDir::new().unwrap();
+        let dir = outer.path().join("r");
+        fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "core.autocrlf", "false"]);
+        write(&dir, ".gitignore", "*.o\nig*\n");
+        write(&dir, "k", "k\n");
+        if added == "d" {
+            write(&dir, "d/x", "x\n");
+        }
+        commit(&dir, "base");
+        git(&dir, &["checkout", "-qb", "side"]);
+        if added == "d" {
+            git(&dir, &["rm", "-rq", "d"]);
+        }
+        write(&dir, "k", "changed\n");
+        write(&dir, added, "theirs\n");
+        git(&dir, &["add", "-f", added]);
+        commit(&dir, "side");
+        let mail = git(&dir, &["format-patch", "-1", "-o", "../mails"]);
+        let args = ["am", "-q", mail.trim()];
+        for then in ["--skip", "--abort"] {
+            let mut before = Vec::new();
+            let [expected, got] = ["git", ARKS].map(|program| {
+                let _ = fs::remove_dir_all(dir.join(".git/rebase-apply"));
+                git(&dir, &["checkout", "-qfB", "work", "main"]);
+                git(&dir, &["reset", "-q", "--hard"]);
+                git(&dir, &["clean", "-ffdqx"]);
+                write(&dir, mine, "mine\n");
+                before = state(&dir);
+                let mut seen = vec![format!("{:?}", run(program, &dir, &args).0)];
+                seen.extend(state(&dir));
+                seen.push(format!("{:?}", run(program, &dir, &["am", then]).0));
+                seen.extend(state(&dir));
+                assert_eq!(fs::read_to_string(dir.join(mine)).unwrap(), "mine\n");
+                seen
+            });
+            assert_eq!(expected[0], "Some(128)", "{added}, {mine}");
+            assert_eq!(got[0], expected[0], "{added}, {mine}");
+            assert_eq!(got[1..6], before[..5], "{added}, {mine}");
+            assert_eq!(got[6], "Some(\"1\")", "{added}, {mine}");
+            assert_eq!(got[7], "Some(0)", "{added}, {mine}, {then}");
+            assert_eq!(got[8..], before[..], "{added}, {mine}, {then}");
+            if same {
+                assert_eq!(got, expected, "{added}, {mine}, {then}");
+            }
+        }
+    }
+}
+
+/// With `-3` an ignored file gives way, unless git has written a file of the mail before it finds
+/// the ignored one.
+#[test]
+fn an_ignored_file_and_three_way() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    for (other, mine, stays) in [
+        ("a", "ig/u", true),
+        ("a", "ig", false),
+        ("z", "ig/u", false),
+    ] {
+        for added in ["ig", "ig/n"] {
+            let outer = TempDir::new().unwrap();
+            let dir = outer.path().join("r");
+            fs::create_dir(&dir).unwrap();
+            git(&dir, &["init", "-q", "-b", "main"]);
+            git(&dir, &["config", "core.autocrlf", "false"]);
+            write(&dir, ".gitignore", "ig*\n");
+            write(&dir, other, "1\n");
+            commit(&dir, "base");
+            git(&dir, &["checkout", "-qb", "side"]);
+            write(&dir, other, "2\n");
+            write(&dir, added, "theirs\n");
+            git(&dir, &["add", "-f", added]);
+            commit(&dir, "side");
+            let mail = git(&dir, &["format-patch", "-1", "-o", "../mails"]);
+            // `ig/u` is no obstacle for `ig/n`, and `ig` is one for both.
+            let mine = if added == "ig/n" { "ig" } else { mine };
+            let stays = if added == "ig/n" { other == "a" } else { stays };
+            for program in ["git", ARKS] {
+                let _ = fs::remove_dir_all(dir.join(".git/rebase-apply"));
+                git(&dir, &["checkout", "-qfB", "work", "main"]);
+                git(&dir, &["clean", "-ffdqx"]);
+                write(&dir, mine, "mine\n");
+                let before = state(&dir);
+                let (code, _) = run(program, &dir, &["am", "-q", "-3", mail.trim()]);
+                let name = format!("{program}: {other}, {added}, {mine}");
+                assert_eq!(code, Some(if stays { 128 } else { 0 }), "{name}");
+                let kept = fs::read_to_string(dir.join(mine));
+                assert_eq!(kept.is_ok_and(|text| text == "mine\n"), stays, "{name}");
+                if stays && program == ARKS {
+                    assert_eq!(state(&dir)[..5], before[..5], "{name}");
+                }
+            }
+        }
+    }
+}
