@@ -29,11 +29,9 @@ pub(super) fn refuse_taken(git_dir: Option<&Path>, cwd: &Path, dest: &Path) -> C
         let path = path.display();
         Err(CliError::fatal(format!("Invalid path '{path}': {why}")))
     };
-    match above
-        .iter()
-        .rev()
-        .find(|d| !d.is_dir() && !target.starts_with(d))
-    {
+    // Above `..` is a directory that was looked at before.
+    let there = |d: &Path| d.is_dir() || target.starts_with(d) || d.ends_with("..");
+    match above.iter().rev().find(|d| !there(d)) {
         Some(file) if file.exists() => refuse(&whole, "Not a directory"),
         Some(missing) => refuse(missing, "No such file or directory"),
         None => Ok(()),
