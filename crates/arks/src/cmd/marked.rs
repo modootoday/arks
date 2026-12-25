@@ -1,0 +1,229 @@
+//! Files that Git does not look at: entries with the skip-worktree or the assume-unchanged bit.
+//!
+//! Primary: <https://git-scm.com/docs/git-update-index> ("Using assume-unchanged bit",
+//! "Skip-worktree bit") and <https://git-scm.com/docs/git-config> (`core.sparseCheckout`,
+//! `sparse.expectFilesOutsideOfPatterns`). What `reset --hard` refuses is measured with git
+//! 2.43.0 and 2.56.1.
+
+use crate::cmd::diffcore::sources::is_as_recorded;
+use crate::cmd::switch_tree::TreeFile;
+use crate::error::{CliError, CliResult};
+use crate::util::{read_index, write_index};
+use arks_index::{CE_VALID, IndexEntry};
+use arks_repo::Repository;
+use std::collections::HashMap;
+use std::fs::Metadata;
+use std::path::Path;
+
+/// Whether the file of `e` is not looked at.
+pub(crate) fn is_marked(e: &IndexEntry) -> bool {
+    e.is_skip_worktree() || e.is_assume_unchanged()
+}
+
+/// In a sparse checkout a file that is there, although its entry has the skip-worktree bit, is
+/// a file like any other: the bit is taken away, unless `sparse.expectFilesOutsideOfPatterns`
+/// is set.
+pub(crate) fn look_at_present_files(repo: &Repository, work: &Path, entries: &mut [IndexEntry]) {
+    if !are_present_files_looked_at(repo) {
+        return;
+    }
+    for e in entries.iter_mut().filter(|e| e.is_skip_worktree()) {
+        if own_file(work, &e.path).is_some_and(|file| file.in_place && !file.meta.is_dir()) {
+            crate::cmd::sparse_checkout::set_skip_worktree(e, false);
+        }
+    }
+}
+
+fn are_present_files_looked_at(repo: &Repository) -> bool {
+    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    crate::cmd::sparse_checkout::is_sparse(repo)
+        && config.get_bool("sparse.expectFilesOutsideOfPatterns") != Some(true)
+}
+
+/// The file of an entry.
+struct OwnFile {
+    meta: Metadata,
+    /// Every directory above it is a directory of this work tree.
+    in_place: bool,
+}
+
+fn own_file(work: &Path, path: &str) -> Option<OwnFile> {
+    let meta = work.join(path).symlink_metadata().ok()?;
+    let mut above = path.match_indices('/').map(|(end, _)| &path[..end]);
+    let in_place = above.all(|dir| work.join(dir).symlink_metadata().is_ok_and(|m| m.is_dir()));
+    Some(OwnFile { meta, in_place })
+}
+
+/// No entry is made of a file that is not in the place its path names. Nothing is stored yet.
+/// A marked entry counts when it `is_staged`.
+pub(crate) fn refuse_out_of_place<'a>(
+    repo: &Repository,
+    work: &Path,
+    entries: impl Iterator<Item = &'a IndexEntry>,
+    is_staged: impl Fn(&IndexEntry) -> bool,
+) -> CliResult<()> {
+    let mut seen: HashMap<&str, bool> = HashMap::new();
+    let present = are_present_files_looked_at(repo);
+    let counts = |e: &&IndexEntry| !is_marked(e) || is_staged(e) || e.is_skip_worktree() && present;
+    for e in entries.filter(counts) {
+        let mut above = e.path.match_indices('/').map(|(end, _)| &e.path[..end]);
+        let is_out = above.any(|dir| {
+            *seen.entry(dir).or_insert_with(|| {
+                let there = work.join(dir).symlink_metadata();
+                there.is_ok_and(|m| m.is_symlink())
+            })
+        });
+        if is_out && (!e.is_skip_worktree() || own_file(work, &e.path).is_some()) {
+            let path = &e.path;
+            return Err(CliError::Exit(
+                128,
+                format!(
+                    "error: '{path}' is beyond a symbolic link\nfatal: Unable to process path {path}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `reset` and `stash push -- <path>` find the file of a marked entry changed. What the
+/// index records of the file decides, so one that was only touched counts as changed; one that is
+/// gone does not.
+/// The content is read when the time cannot tell
+/// ([racy-git](https://git-scm.com/docs/racy-git)).
+pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
+    let Some(file) = own_file(work, &e.path) else {
+        return false;
+    };
+    let mut plain = e.clone();
+    plain.flags &= !CE_VALID;
+    crate::cmd::sparse_checkout::set_skip_worktree(&mut plain, false);
+    let same = file.in_place && is_as_recorded(repo, work, &plain, &file.meta).unwrap_or(false);
+    !same
+}
+
+/// How a command words its refusal.
+#[derive(Clone, Copy)]
+pub(crate) enum Refusal<'a> {
+    /// It names the first file.
+    First,
+    /// The same, and `reset` adds the revision.
+    Reset(&'a str),
+    /// It lists the files and ends with this line.
+    All(&'a str),
+    /// The autostash of another command, which lists them too. Unlike `reset --hard` it leaves
+    /// the file of an assume-unchanged entry that stays the same (measured, git 2.43.0 and
+    /// 2.56.1).
+    Autostash,
+    /// `pull --rebase` goes to upstream, which git does with this command. It leaves what the
+    /// autostash leaves.
+    Pull(&'static str),
+}
+
+impl Refusal<'_> {
+    fn of(self, touched: &[&str]) -> CliResult<()> {
+        let Some(first) = touched.first() else {
+            return Ok(());
+        };
+        let first = format!("error: Entry '{first}' not uptodate. Cannot merge.");
+        let list = |last| {
+            format!(
+                "error: Your local changes to the following files would be overwritten by reset:\n\t{}\n\
+                 Please commit your changes or stash them before you reset.\nAborting\nfatal: {last}",
+                touched.join("\n\t")
+            )
+        };
+        let text = match self {
+            Self::Pull(command) => {
+                let before = match command {
+                    "merge" => "merge",
+                    _ => "switch branches",
+                };
+                let text = format!(
+                    "error: Your local changes to the following files would be overwritten by {command}:\n\t{}\n\
+                     Please commit your changes or stash them before you {before}.\nAborting",
+                    touched.join("\n\t")
+                );
+                return Err(CliError::Exit(1, text));
+            }
+            Self::First => first,
+            Self::Reset(rev) => {
+                format!("{first}\nfatal: Could not reset index file to revision '{rev}'.")
+            }
+            Self::All(last) => list(last),
+            Self::Autostash => list("could not reset --hard"),
+        };
+        Err(CliError::Exit(128, text))
+    }
+}
+
+/// The marked entries under `reset --hard`. Git leaves the file of such an entry to the user
+/// (#1013, #1553).
+pub(crate) struct Marks {
+    /// Entries that the target has as well, those with the skip-worktree bit, those whose file is
+    /// as recorded, and for the autostash all: neither the entry nor the file is touched, whatever
+    /// stands in its place.
+    pub leave: HashMap<String, IndexEntry>,
+    /// Entries that get their bit back: whether that is skip-worktree or assume-unchanged.
+    bits: HashMap<String, bool>,
+}
+
+impl Marks {
+    /// Refused when an entry changes and its file was changed too.
+    pub(crate) fn before_reset(
+        repo: &Repository,
+        work: &Path,
+        prior: &[IndexEntry],
+        target: &HashMap<String, TreeFile>,
+        refusal: Refusal,
+    ) -> CliResult<Self> {
+        let mut marks = Self {
+            leave: HashMap::new(),
+            bits: HashMap::new(),
+        };
+        let mut touched = Vec::new();
+        // A sparse checkout puts the bits of the changed entries back itself.
+        let sparse = crate::cmd::sparse_checkout::is_sparse(repo);
+        for e in prior.iter().filter(|e| e.stage() == 0 && is_marked(e)) {
+            let to = target.get(&e.path);
+            let same = to.is_some_and(|f| f.oid == e.oid && f.mode == e.mode);
+            let is_touched = is_touched(repo, work, e);
+            if !same && is_touched {
+                touched.push(e.path.as_str());
+            }
+            // A file that is as the index records it is not written again.
+            let is_recorded = !is_touched && own_file(work, &e.path).is_some();
+            let is_left = matches!(refusal, Refusal::Autostash | Refusal::Pull(_));
+            let stays = e.is_skip_worktree() || is_left || is_recorded;
+            match (same, stays) {
+                (true, true) => drop(marks.leave.insert(e.path.clone(), e.clone())),
+                (true, false) => drop(marks.bits.insert(e.path.clone(), false)),
+                (false, _) if e.is_skip_worktree() && !sparse => {
+                    marks.bits.insert(e.path.clone(), true);
+                }
+                _ => {}
+            }
+        }
+        refusal.of(&touched)?;
+        Ok(marks)
+    }
+
+    /// Give the entries of the new index the bits back.
+    pub(crate) fn put_back(&self, repo: &Repository) -> CliResult<()> {
+        if self.bits.is_empty() {
+            return Ok(());
+        }
+        let mut index = read_index(repo)?;
+        for e in &mut index.entries {
+            match self.bits.get(&e.path) {
+                Some(true) => crate::cmd::sparse_checkout::set_skip_worktree(e, true),
+                Some(false) => e.flags |= CE_VALID,
+                None => {}
+            }
+        }
+        if index.entries.iter().any(|e| e.flags_extended.is_some()) {
+            index.version = index.version.max(3);
+        }
+        write_index(repo, &index)
+    }
+}

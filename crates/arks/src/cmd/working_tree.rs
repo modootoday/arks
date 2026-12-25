@@ -1,6 +1,7 @@
 //! Working-tree / index path ops: restore, reset, diff, rm, mv, clean.
 
 use crate::cmd::branch::restore_paths_mode;
+use crate::cmd::marked::{self, Refusal};
 use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed};
 use crate::cmd::mv_target;
 use crate::cmd::shared::{head_blob_map, resolve_rev};
@@ -177,7 +178,6 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         keep_or_merge_check(&repo, &work, &target, true, &reset_failed(&rev))?;
     }
     let prior_index = read_index(&repo).map(|i| i.entries).unwrap_or_default();
-    let prior_paths: Vec<String> = prior_index.iter().map(|e| e.path.clone()).collect();
     let old = repo.head_oid().ok();
     // Apply worktree/index transitions BEFORE advancing HEAD so a refused checkout
     // (e.g. symlink directory escape or conflict) never leaves HEAD silently moved.
@@ -190,7 +190,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             merge_reset_tree(&repo, &work, &target, &reset_failed(&rev))?;
         }
         "hard" => {
-            reset_tree_paths(&repo, &work, &target, &prior_paths)?;
+            reset_tree_paths(&repo, &work, &target, &prior_index, Refusal::Reset(&rev))?;
         }
         _ => {}
     }
@@ -296,20 +296,42 @@ fn intent_entries(
 /// Make the index and working tree match `target` (the tree half of
 /// `reset --hard`): tracked paths absent from `target` are removed, every
 /// tracked file is rewritten, untracked files are left alone.
-pub(crate) fn hard_reset_tree(repo: &Repository, work: &Path, target: &Oid) -> CliResult<()> {
-    let prior_paths: Vec<String> = read_index(repo)
-        .map(|i| i.entries.into_iter().map(|e| e.path).collect())
-        .unwrap_or_default();
-    reset_tree_paths(repo, work, target, &prior_paths)
+pub(crate) fn hard_reset_tree(
+    repo: &Repository,
+    work: &Path,
+    target: &Oid,
+    refusal: Refusal,
+) -> CliResult<()> {
+    let prior = read_index(repo).map(|i| i.entries).unwrap_or_default();
+    reset_tree_paths(repo, work, target, &prior, refusal)
+}
+
+/// Whether [`hard_reset_tree`] is refused, before anything else is done.
+pub(crate) fn may_reset_hard(
+    repo: &Repository,
+    work: &Path,
+    target: &Oid,
+    refusal: Refusal,
+) -> CliResult<()> {
+    let mut prior = read_index(repo)?.entries;
+    marked::look_at_present_files(repo, work, &mut prior);
+    let files = crate::cmd::switch_tree::commit_files(repo, target)?;
+    marked::Marks::before_reset(repo, work, &prior, &files, refusal).map(drop)
 }
 
 fn reset_tree_paths(
     repo: &Repository,
     work: &Path,
     target: &Oid,
-    prior_paths: &[String],
+    prior: &[IndexEntry],
+    refusal: Refusal,
 ) -> CliResult<()> {
+    let mut prior = prior.to_vec();
+    marked::look_at_present_files(repo, work, &mut prior);
+    let prior_paths: Vec<String> = prior.iter().map(|e| e.path.clone()).collect();
+    let prior_paths = prior_paths.as_slice();
     let target_files = crate::cmd::switch_tree::commit_files(repo, target)?;
+    let marks = marked::Marks::before_reset(repo, work, &prior, &target_files, refusal)?;
     let prior_set: HashSet<&str> = prior_paths.iter().map(String::as_str).collect();
     // Fail closed BEFORE removing prior paths or writing index if any target path
     // would traverse an untracked symlink ancestor inside the worktree.
@@ -371,8 +393,8 @@ fn reset_tree_paths(
     )?;
     let own = target_files.iter().filter(|(_, f)| f.mode == 0o160000);
     crate::cmd::submodule_state::make_room(work, own.map(|(path, f)| (path, &f.oid)))?;
-    arks_remote::checkout_commit(repo, work, target)?;
-    Ok(())
+    arks_remote::checkout_commit_except(repo, work, target, &marks.leave)?;
+    marks.put_back(repo)
 }
 
 /// Index entry for a working-tree file whose blob is `oid`, with stat data

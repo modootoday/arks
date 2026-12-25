@@ -307,7 +307,7 @@ fn glob_path(pat: &str, s: &str) -> bool {
     rec(&p, &t)
 }
 
-fn is_sparse(repo: &arks_repo::Repository) -> bool {
+pub(crate) fn is_sparse(repo: &arks_repo::Repository) -> bool {
     arks_config::ConfigSet::load(Some(repo.common_dir()))
         .get("core.sparseCheckout")
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
@@ -525,7 +525,7 @@ fn path_in_cone(path: &str, dirs: &[&str]) -> bool {
     false
 }
 
-fn set_skip_worktree(entry: &mut IndexEntry, skip: bool) {
+pub(crate) fn set_skip_worktree(entry: &mut IndexEntry, skip: bool) {
     let mut flags = entry.flags;
     let mut ext = entry.flags_extended.unwrap_or(0);
     if skip {

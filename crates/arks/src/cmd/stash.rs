@@ -33,6 +33,7 @@ use self::selected::{Selected, kind};
 use self::staged::ready_index;
 use self::work_tree_entry::work_tree_entry;
 use crate::cmd::interactive_patch::cmd_stash_patch;
+use crate::cmd::marked::{self, Refusal};
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -242,10 +243,11 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         .head_oid()
         .map_err(|_| CliError::fatal("You do not have the initial commit yet"))?;
     let work = work_tree(repo)?;
-    let index = read_index(repo)?;
+    let mut index = read_index(repo)?;
     if index.entries.iter().any(|e| e.stage() != 0) {
         return Err(CliError::fatal("could not save index tree"));
     }
+    marked::look_at_present_files(repo, &work, &mut index.entries);
     let head_map = commit_entry_map(repo, &head)?;
     let selected = Selected::new(repo, &work, &index, o)?;
     let (untracked, any_untracked) =
@@ -278,6 +280,16 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             w_entries.push(e.clone());
             continue;
         }
+        // A skip-worktree entry has no file by design (sparse checkout):
+        // its work tree state is the index state, not a deletion. An
+        // assume-unchanged entry is taken as clean in the same way (#1013).
+        if marked::is_marked(e) {
+            if staged_change {
+                tracked.push(e.path.clone());
+            }
+            w_entries.push(e.clone());
+            continue;
+        }
         let found = work_tree_entry(repo, &work, e, staged_change, &eol_cfg, flags)?;
         if found.changed {
             beside += usize::from(found.beside);
@@ -298,6 +310,9 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     }
     if !o.staged {
         work_tree_entry::refuse_later_files(&work, &index.entries)?;
+        let chosen = index.entries.iter().filter(|e| matches(&e.path));
+        let is_staged = |e: &IndexEntry| head_map.get(&e.path) != Some(&(e.oid, e.mode));
+        marked::refuse_out_of_place(repo, &work, chosen, is_staged)?;
     }
     let w_tree = tree_of(repo, &w_entries)?;
     let h_commit = crate::cmd::log_format::read_commit(repo, &head)?;
@@ -473,7 +488,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         // It refuses to touch an edit that the entry cannot hold (`update-index
         // --assume-unchanged` and `--skip-worktree`).
         let stashed = read_index(&repo)?;
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head)?;
+        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head, Refusal::Reset("HEAD"))?;
         if o.keep_index {
             undo::keep_index(&repo, &work, &stashed, None)?;
         }

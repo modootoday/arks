@@ -12,6 +12,7 @@ use super::untracked;
 use super::work_tree_entry::{new_entry, work_tree_entry};
 use super::{PushOpts, checkout_blob, stash_repo_flags};
 use crate::cmd::attr::EolConfig;
+use crate::cmd::marked::{is_marked, is_touched, look_at_present_files};
 use crate::cmd::pathspec::{Everything, Kind, Pathspec, Selection};
 use crate::cmd::pathspec_args;
 use crate::error::{CliError, CliResult};
@@ -45,7 +46,7 @@ pub(super) fn undo(
     let differs = |path: &&String| side(now.get(*path)) != head.get(*path).copied();
     let undone: Vec<&String> = matched.iter().filter(differs).collect();
     let eol_cfg = EolConfig::load(repo.common_dir());
-    let refusal = refusal(repo, work, &now, &undone, &eol_cfg)?;
+    let refusal = refusal(repo, work, &now, &undone)?;
     if refusal.is_none() {
         // What is not in `HEAD` goes first, and makes room.
         let known = |path: &&String| head.contains_key(*path);
@@ -133,7 +134,7 @@ fn add(
     let mut changed = false;
     for path in added {
         let known = now.get(path).cloned();
-        if known.as_ref().is_some_and(marked) {
+        if known.as_ref().is_some_and(is_marked) {
             continue;
         }
         let Some(e) = known.clone().or_else(|| new_entry(repo, work, path)) else {
@@ -147,19 +148,18 @@ fn add(
 }
 
 /// Why the changes cannot be undone. A file that is marked with `--assume-unchanged` or
-/// `--skip-worktree` was not looked at so far: an edit of it is in no entry, and stays.
+/// `--skip-worktree` was not looked at so far: an edit of it is in no entry, and stays. One that
+/// was only touched is refused too, as in git.
 fn refusal(
-    repo: &mut Repository,
+    repo: &Repository,
     work: &Path,
     now: &Entries,
     undone: &[&String],
-    eol_cfg: &EolConfig,
 ) -> CliResult<Option<String>> {
     if undone.is_empty() {
         let text = "error: No valid patches in input (allow with \"--allow-empty\")";
         return Ok(Some(text.to_string()));
     }
-    let flags = stash_repo_flags(repo);
     let mut lines = Vec::new();
     // Git writes these lines from the last path to the first.
     for path in undone.iter().rev() {
@@ -172,23 +172,13 @@ fn refusal(
                     "error: {path}: already exists in working directory"
                 ));
             }
-            Some(e) if marked(e) => {
-                let mut unmarked = e.clone();
-                (unmarked.mtime_sec, unmarked.mtime_nsec) = (0, 0);
-                let found = work_tree_entry(repo, work, &unmarked, false, eol_cfg, flags)?;
-                if side(found.entry.as_ref()) != side(Some(e)) {
-                    lines.push(format!("error: {path}: does not match index"));
-                }
+            Some(e) if is_marked(e) && is_touched(repo, work, e) => {
+                lines.push(format!("error: {path}: does not match index"));
             }
             _ => {}
         }
     }
     Ok((!lines.is_empty()).then(|| lines.join("\n")))
-}
-
-/// Git does not look at the file of such an entry.
-fn marked(e: &IndexEntry) -> bool {
-    e.is_skip_worktree() || e.is_assume_unchanged()
 }
 
 /// Bring the index back that was stashed, and the selected files (all without `spec`) as they
@@ -202,7 +192,9 @@ pub(super) fn keep_index(
     let eol_cfg = EolConfig::load(repo.common_dir());
     let attributes = pathspec_args::attributes(repo, work, stashed);
     let mut entries = by_path(stashed);
-    let now = by_path(&read_index(repo)?);
+    let mut now = read_index(repo)?;
+    look_at_present_files(repo, work, &mut now.entries);
+    let now = by_path(&now);
     let mut paths = now.clone();
     paths.extend(entries.clone());
     let mut selection = spec.map(|spec| spec.clone().selection());
@@ -219,7 +211,7 @@ pub(super) fn keep_index(
     // What goes away makes room first: a file can stand where a directory was.
     back.sort_by_key(|path| entries.contains_key(path));
     for path in back {
-        let mark = now.get(&path).filter(|e| marked(e));
+        let mark = now.get(&path).filter(|e| is_marked(e));
         let mark = mark.filter(|e| side(Some(e)) == side(entries.get(&path)));
         let entry = match mark {
             Some(e) if e.is_skip_worktree() => Some(e.clone()),
