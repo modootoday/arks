@@ -1,9 +1,10 @@
 //! Submodule lifecycle subcommands (`init`, `update`, `deinit`) and clone/worktree linking.
 
 use super::context::{
-    Module, Opts, Super, canonical, cfg_remove_section, cfg_set, cfg_unset, edit_file, in_dir,
-    is_active, module_list, open_populated,
+    Module, Opts, Super, canonical, cfg_remove_section, cfg_set, cfg_unset, edit_file,
+    in_submodule, is_active, module_list, open_populated,
 };
+use crate::cmd::other_repository::run_in;
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, work_tree};
 use arks_oid::Oid;
@@ -188,7 +189,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         let (sub, just_cloned) = open_or_clone(sp, m, &e.path, &url, o, &display)?;
         let head = sub.head_oid().ok();
         if o.remote && !o.no_fetch && !just_cloned {
-            in_dir(&abs, || crate::cmd::fetch::cmd_fetch(&["-q".to_string()])).map_err(|_| {
+            run_in(&abs, &["fetch", "-q"]).map_err(|_| {
                 CliError::fatal(format!("Unable to fetch in submodule path '{display}'"))
             })?;
         }
@@ -199,7 +200,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         };
         let sub = Repository::discover(&abs)?;
         if sub.get_object(&target).is_err() && !o.no_fetch {
-            in_dir(&abs, || crate::cmd::fetch::cmd_fetch(&["-q".to_string()]))?;
+            run_in(&abs, &["fetch", "-q"])?;
         }
         let sub = Repository::discover(&abs)?;
         if sub.get_object(&target).is_err() {
@@ -217,14 +218,13 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         if head != Some(target) || o.force || just_cloned {
             match mode.as_str() {
                 "merge" => {
-                    in_dir(&abs, || {
-                        let mut a = vec![target.to_hex()];
-                        if o.quiet {
-                            a.insert(0, "-q".into());
-                        }
-                        crate::cmd::merge::cmd_merge(&a)
-                    })
-                    .map_err(|_| {
+                    let mut merge = vec!["merge"];
+                    if o.quiet {
+                        merge.push("-q");
+                    }
+                    let onto = target.to_hex();
+                    merge.push(&onto);
+                    run_in(&abs, &merge).map_err(|_| {
                         CliError::fatal(format!(
                             "Unable to merge '{}' in submodule path '{display}'",
                             target.to_hex()
@@ -238,7 +238,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                     }
                 }
                 "rebase" => {
-                    in_dir(&abs, || match (head, sub.head_target()) {
+                    match (head, sub.head_target()) {
                         // Upstream already in history: git-rebase reports
                         // the branch up to date and changes nothing.
                         (Some(h), Ok(RefTarget::Symbolic(r)))
@@ -252,8 +252,8 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                             }
                             Ok(())
                         }
-                        _ => crate::cmd::rebase::cmd_rebase(&[target.to_hex()]),
-                    })
+                        _ => run_in(&abs, &["rebase", &target.to_hex()]),
+                    }
                     .map_err(|_| {
                         CliError::fatal(format!(
                             "Unable to rebase '{}' in submodule path '{display}'",
@@ -287,8 +287,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         }
         if o.recursive {
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            in_submodule(&abs, |inner| {
                 if o.init {
                     init_modules(&inner, &[], o.quiet)?;
                 }

@@ -35,6 +35,14 @@ impl Super {
         Ok(Self { repo, work, prefix })
     }
 
+    /// The submodule at `dir`, which has submodules itself.
+    fn at(dir: &Path) -> CliResult<Self> {
+        let repo = crate::util::open_repo_at(dir)?;
+        let work = canonical(&work_tree(&repo)?);
+        let prefix = String::new();
+        Ok(Self { repo, work, prefix })
+    }
+
     pub(super) fn config_path(&self) -> PathBuf {
         self.repo.common_dir().join("config")
     }
@@ -562,11 +570,11 @@ pub(super) fn open_populated(sp: &Super, path: &str) -> Option<Repository> {
     })
 }
 
-/// Run `f` with the current directory switched to `dir`.
-pub(super) fn in_dir<T>(dir: &Path, f: impl FnOnce() -> CliResult<T>) -> CliResult<T> {
+/// Run `f` for the submodule at `dir`, with the current directory there.
+pub(super) fn in_submodule<T>(dir: &Path, f: impl FnOnce(Super) -> CliResult<T>) -> CliResult<T> {
     let prev = std::env::current_dir()?;
     std::env::set_current_dir(dir)?;
-    let r = f();
+    let r = Super::at(dir).and_then(f);
     let _ = std::env::set_current_dir(prev);
     r
 }

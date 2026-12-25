@@ -1,7 +1,7 @@
 //! Submodule administration and creation subcommands (`sync`, `set-branch`, `set-url`, `absorbgitdirs`, `add`).
 
 use super::context::{
-    Module, Opts, Super, canonical, cfg_set, cfg_unset, edit_file, in_dir, is_relative_url,
+    Module, Opts, Super, canonical, cfg_set, cfg_unset, edit_file, in_submodule, is_relative_url,
     module_list, normalize, open_populated,
 };
 use super::lifecycle::{UpdateOpts, clone_submodule, link_worktree};
@@ -72,8 +72,7 @@ fn sync_in(
             if recursive {
                 let abs = sp.work.join(&e.path);
                 let nested_outer = format!("{display}/");
-                in_dir(&abs, || {
-                    let inner = Super::open()?;
+                in_submodule(&abs, |inner| {
                     sync_in(&inner, &[], quiet, true, &nested_outer)
                 })?;
             }

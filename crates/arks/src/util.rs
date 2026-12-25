@@ -87,6 +87,14 @@ pub fn open_repo() -> CliResult<Repository> {
     Ok(repo)
 }
 
+/// The repository in the work tree `dir`, such as a submodule, whatever repository the
+/// command line and the environment name.
+pub(crate) fn open_repo_at(dir: &Path) -> CliResult<Repository> {
+    let repo = Repository::discover(dir)?;
+    refuse_unknown_repo_extensions(&repo)?;
+    Ok(repo)
+}
+
 /// What git says where it finds no repository: it names an explicit git directory as it
 /// was given, and else says that it looked in the parent directories too.
 fn no_repository() -> CliError {

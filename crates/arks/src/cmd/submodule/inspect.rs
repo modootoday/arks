@@ -1,7 +1,10 @@
 //! Read-only inspection and traversal subcommands (`status`, `summary`, `foreach`).
 
-use super::context::{Opts, Super, in_dir, is_active, module_list, normalize, open_populated};
+use super::context::{
+    Opts, Super, in_submodule, is_active, module_list, normalize, open_populated,
+};
 use super::usage;
+use crate::cmd::other_repository::work_in;
 use crate::error::{CliError, CliResult};
 use crate::util::read_index;
 use arks_object::{Commit, ObjectKind};
@@ -61,8 +64,7 @@ fn status_in(
         if recursive {
             let abs = sp.work.join(&e.path);
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            in_submodule(&abs, |inner| {
                 status_in(&inner, &[], cached, true, quiet, &nested_outer)
             })?;
         }
@@ -455,10 +457,7 @@ fn foreach_in(
             } else {
                 c.arg("-c").arg("\"$@\"").arg("sh").args(cmd);
             }
-            let status = c
-                .current_dir(&abs)
-                // The index of the superproject is not the one of the submodule.
-                .env_remove("GIT_INDEX_FILE")
+            let status = work_in(&mut c, &abs)
                 .env("name", &m.name)
                 .env("sm_path", &e.path)
                 .env("path", &e.path)
@@ -474,8 +473,7 @@ fn foreach_in(
         }
         if recursive {
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            in_submodule(&abs, |inner| {
                 foreach_in(&inner, cmd, quiet, true, &nested_outer)
             })?;
         }
