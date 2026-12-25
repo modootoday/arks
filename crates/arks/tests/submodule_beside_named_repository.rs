@@ -436,3 +436,89 @@ fn a_named_common_directory_is_not_the_one_of_the_submodule() {
         assert_eq!(arks.0, stock.0, "{args:?}: {}", arks.1);
     }
 }
+
+/// Lose the repository of the submodule `site` with `lose`, or change something in it, run
+/// `args` with both programs, and compare the result, the settings and all files.
+fn compare_after(before: &Path, lose: &str, args: &[&str]) {
+    let root = before.with_file_name("work");
+    let [arks, stock] = [ARKS, "git"].map(|program| {
+        let (code, _) = without_the_repository(program, before, lose, args);
+        let mut found = Vec::new();
+        files(&root.join("repo"), "", &mut found);
+        let settings = ["config", "--local", "--get-regexp", "^submodule"];
+        (code, run("git", &root.join("repo"), &settings, &[]), found)
+    });
+    assert_eq!(arks, stock, "{lose}, {args:?}");
+}
+
+#[test]
+fn deinit_keeps_files_that_are_in_no_repository() {
+    let temp = TempDir::new().unwrap();
+    let before = before(&temp);
+    let update = r#"cd ..; git submodule --quiet update; cd site"#;
+    for lose in [
+        "rm .git",
+        "rm .git; echo mine >new",
+        "echo 'gitdir: ../none' >.git",
+        "echo 'gitdir: ../none' >.git; echo mine >new",
+        "rm -r .git a b deep page .gitmodules; echo mine >new",
+        "cd ..; git submodule --quiet deinit -f site; echo mine >site/new",
+        "git submodule --quiet deinit -f --all; echo mine >a; git add a",
+    ] {
+        let lose = format!("{update}; {lose}");
+        for args in [&["site"][..], &["--all"], &["-f", "site"]] {
+            compare_after(&before, &lose, &[&["submodule", "deinit"], args].concat());
+        }
+    }
+}
+
+/// `deinit` clears a submodule for which `status` has nothing to say, and no other one.
+#[test]
+fn deinit_clears_what_status_calls_clean() {
+    let temp = TempDir::new().unwrap();
+    let before = before(&temp);
+    // The commit that is checked out holds what is not compared byte by byte.
+    let prepare = r#"cd ..; git submodule --quiet update --init --recursive; cd site
+        echo '*.o' >.gitignore; echo 'lines text eol=crlf' >.gitattributes
+        printf 'one\r\ntwo\r\n' >lines; git add .; git commit -qm lines
+        git add -f .; git -C .. add site; git -C .. commit -qm site"#;
+    for lose in [
+        ":",
+        "echo built >new.o",
+        "mkdir -p empty/directory",
+        "echo built >deep/new; echo new >>$(git -C deep rev-parse --git-path info/exclude)",
+        "echo 'gitdir: ../none' >deep/.git",
+        "printf 'one\r\n2\r\n' >lines",
+        "echo mine >new",
+        "echo mine >new; git config status.showUntrackedFiles no",
+        "echo mine >new; git -C .. config submodule.site.ignore all",
+        "echo mine >deep/new",
+        "echo mine >deep/new; git config submodule.deep.ignore all",
+        "git -C deep commit -q --allow-empty -m more",
+        "git commit -q --allow-empty -m more",
+        "git commit -q --allow-empty -m more; git -C .. add site",
+        "git commit -q --allow-empty -m more; git -C .. add site; echo mine >new",
+    ] {
+        let lose = format!("{prepare}; {lose}");
+        compare_after(&before, &lose, &["submodule", "deinit", "site"]);
+    }
+    // git moves such a directory to the others first, arks refuses.
+    let lose = "rm deep/.git; git init -q deep; git -C deep add .; git -C deep commit -qm mine
+        git add deep; git commit -qm mine; git -C .. commit -qam mine";
+    let lose = format!("{prepare}; {lose}");
+    let (code, _) = without_the_repository(ARKS, &before, &lose, &["submodule", "deinit", "site"]);
+    assert_ne!(code, Some(0));
+    let kept = before
+        .with_file_name("work")
+        .join("repo/site/deep/.git/HEAD");
+    assert!(kept.is_file(), "{kept:?}");
+    #[cfg(unix)]
+    for lose in [
+        "ln -s lines link; git add .; git commit -qm link; git -C .. commit -qam link",
+        "chmod +x lines",
+        "chmod +x lines; git config core.fileMode false",
+    ] {
+        let lose = format!("{prepare}; {lose}");
+        compare_after(&before, &lose, &["submodule", "deinit", "site"]);
+    }
+}
