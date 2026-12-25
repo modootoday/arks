@@ -175,3 +175,46 @@ fn a_reset_of_the_index_keeps_the_mark() {
         assert_eq!(of(env!("CARGO_BIN_EXE_arks")), of("git"), "{command}");
     }
 }
+
+/// What lies outside where the index has no entry is not tracked: the entry comes, the file or
+/// directory stays.
+#[test]
+fn what_is_not_tracked_outside_stays() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let mut wrong = String::new();
+    for there in [
+        "mkdir d3; echo mine > d3/f",
+        "mkdir d3; echo 1 > d3/f",
+        "mkdir d3; echo mine > d3/f; echo d3 >> .git/info/exclude",
+        "mkdir -p d3/f; echo mine > d3/f/x",
+        "true",
+    ] {
+        let mine = format!("git rm -q --sparse --cached d3/f; {there}");
+        for command in [
+            "reset -q --hard",
+            "reset -q --hard other",
+            "reset -q --merge",
+            "reset -q --merge other",
+            "checkout -q -f",
+            "checkout -q -f other",
+            "switch -q --discard-changes other",
+            "stash -q",
+            "read-tree --reset -u HEAD",
+            "read-tree --reset -u other",
+            "read-tree -m -u HEAD",
+            "read-tree -m -u other",
+        ] {
+            let command = format!("$P {command}");
+            let of = |program| run(program, "echo 2 > d3/f; echo 3 > d3/new", &mine, &command);
+            let (git, arks) = (of("git"), of(env!("CARGO_BIN_EXE_arks")));
+            assert!(git.starts_with("= 0\n"), "{mine} | {command}: {git}");
+            if git != arks {
+                wrong += &format!("== {mine} | {command}\n-- git\n{git}-- arks\n{arks}\n");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}

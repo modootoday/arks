@@ -2,6 +2,7 @@
 //! with them.
 
 use crate::cmd::file_record::FileRecords;
+use crate::cmd::marked::new_outside;
 use crate::cmd::merge_engine::{
     edited, ignored_in_the_way, in_the_place_of, mode_counts, untracked_in_the_way,
 };
@@ -50,6 +51,10 @@ pub(crate) fn keep_or_merge_check(
         .map(|e| (e.path.as_str(), e))
         .collect();
     let known: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
+    let outside = match keep {
+        true => HashMap::new(),
+        false => new_outside(repo, known.iter().copied(), &tgt)?,
+    };
     let mut paths: Vec<&str> = head.keys().chain(tgt.keys()).map(String::as_str).collect();
     if !keep {
         paths.extend(&known);
@@ -69,7 +74,7 @@ pub(crate) fn keep_or_merge_check(
         let (h, t) = (head.get(p).map(side), tgt.get(p).map(side));
         let i = idx.get(p).map(|e| (e.oid, e.mode));
         let rewrites = if keep { h != t } else { i != t };
-        if !rewrites {
+        if !rewrites || outside.contains_key(p) {
             continue;
         }
         let meta = fs::symlink_metadata(work.join(p));
@@ -326,6 +331,8 @@ pub(crate) fn merge_reset_tree(
             }
         }
     }
+    let known = idx.keys().chain(&unmerged).map(String::as_str);
+    let outside = new_outside(repo, known, &tgt)?;
     // The check has found nothing of the user in a directory where a file goes.
     let mut room = Room::new(work, |path| {
         idx.contains_key(path) || unmerged.iter().any(|p| p == path)
@@ -349,6 +356,7 @@ pub(crate) fn merge_reset_tree(
     for (p, f) in targets {
         match idx.get(p) {
             Some(e) if e.oid == f.oid && e.mode == f.mode => entries.push(e.clone()),
+            None if outside.contains_key(p) => entries.push(outside[p].clone()),
             // A submodule: only its index entry goes back, as in a checkout.
             prior if f.mode == 0o160000 => {
                 make_room(work, p)?;
