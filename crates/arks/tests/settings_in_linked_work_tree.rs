@@ -1,0 +1,177 @@
+//! In a linked work tree the settings of the repository are in the shared `config`, and not in
+//! the directory of the work tree. Every row runs with stock Git too, on a copy of its own.
+//! Cite: <https://git-scm.com/docs/git-worktree#_configuration_file>,
+//! <https://git-scm.com/docs/git-remote>.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+
+const ARKS: &str = env!("CARGO_BIN_EXE_arks");
+/// The directory of the linked work tree `l`.
+const OWN: &str = "r/.git/worktrees/l";
+
+/// Exit code and standard output, with `root` written as `ROOT`.
+fn run(
+    program: &str,
+    root: &Path,
+    dir: &str,
+    git_dir: Option<&str>,
+    args: &[&str],
+) -> (i32, String) {
+    let mut command = Command::new(program);
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+        command.env_remove(name);
+    }
+    if let Some(git_dir) = git_dir {
+        command.env("GIT_DIR", root.join(git_dir));
+    }
+    let out = command
+        .args(args)
+        .current_dir(root.join(dir))
+        .env("ARKS_PERSONALITY", "git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", root.join("global"))
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).replace(&*root.to_string_lossy(), "ROOT");
+    (out.status.code().unwrap_or(-1), text)
+}
+
+fn git(root: &Path, dir: &str, args: &[&str]) -> String {
+    let (code, text) = run("git", root, dir, None, args);
+    assert_eq!(code, 0, "git {args:?}");
+    text
+}
+
+/// The repository `r` with the remote `origin` and the linked work tree `l`, and `new.git`,
+/// which has a branch more than `origin`.
+fn setup() -> TempDir {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    fs::write(root.join("global"), "").unwrap();
+    git(root, ".", &["init", "-q", "-b", "main", "src"]);
+    fs::write(root.join("src/a"), "a\n").unwrap();
+    git(root, "src", &["add", "."]);
+    git(root, "src", &["commit", "-q", "-m", "one"]);
+    git(root, ".", &["clone", "-q", "--bare", "src", "o.git"]);
+    git(root, ".", &["clone", "-q", "--bare", "src", "new.git"]);
+    git(root, "new.git", &["branch", "more"]);
+    git(root, ".", &["clone", "-q", "o.git", "r"]);
+    git(root, "r", &["worktree", "add", "-q", "-b", "l", "../l"]);
+    temp
+}
+
+/// The files that hold settings, with their lines in order, and the refs of the repositories.
+/// `HEAD` of a remote is left out: git 2.56.1 makes it with the first fetch, 2.43.0 does not.
+fn state(root: &Path) -> Vec<(PathBuf, Vec<String>)> {
+    let mut all = Vec::new();
+    for name in ["r/.git/config", "r/.git/config.worktree"] {
+        all.push(PathBuf::from(name));
+    }
+    for name in ["config", "config.worktree"] {
+        all.push(Path::new(OWN).join(name));
+    }
+    let mut state: Vec<(PathBuf, Vec<String>)> = all
+        .into_iter()
+        .map(|name| {
+            let text = fs::read_to_string(root.join(&name)).unwrap_or_else(|_| "none".into());
+            let text = text.replace(&*root.to_string_lossy(), "ROOT");
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            lines.sort();
+            (name, lines)
+        })
+        .collect();
+    for name in ["r", "o.git", "new.git"] {
+        let refs = git(root, name, &["for-each-ref"]);
+        state.push((
+            name.into(),
+            refs.lines()
+                .filter(|line| !(line.contains("\trefs/remotes/") && line.ends_with("/HEAD")))
+                .map(str::to_string)
+                .collect(),
+        ));
+    }
+    state
+}
+
+/// `rows` in `l`, by hand and with `GIT_DIR`, after `before`.
+fn as_git(before: impl Fn(&Path), rows: &[&[&[&str]]]) {
+    for row in rows {
+        for git_dir in [None, Some(OWN)] {
+            let (temp, stock) = (setup(), setup());
+            let [ours, theirs] =
+                [(ARKS, temp.path()), ("git", stock.path())].map(|(program, root)| {
+                    before(root);
+                    let answers: Vec<_> = row
+                        .iter()
+                        .map(|args| run(program, root, "l", git_dir, args))
+                        .collect();
+                    (answers, state(root))
+                });
+            assert_eq!(ours, theirs, "{row:?}, GIT_DIR {git_dir:?}");
+        }
+    }
+}
+
+const NEW: &str = "../new.git";
+
+/// Each with a command that shows whether the setting counts.
+const REMOTES: &[&[&[&str]]] = &[
+    &[
+        &["remote", "add", "up", NEW],
+        &["remote", "-v"],
+        &["fetch", "-q", "up"],
+    ],
+    &[&["remote", "add", "-f", "-t", "more", "up", NEW]],
+    &[&["remote", "add", "--mirror=push", "up", NEW]],
+    &[
+        &["remote", "set-url", "origin", NEW],
+        &["remote", "get-url", "origin"],
+        &["fetch", "-q", "origin"],
+    ],
+    &[
+        &["remote", "set-url", "--push", "origin", NEW],
+        &["push", "-q", "origin", "HEAD:refs/heads/pushed"],
+    ],
+    &[
+        &["remote", "set-url", "--add", "origin", NEW],
+        &["remote", "get-url", "--all", "origin"],
+    ],
+    &[
+        &["remote", "rename", "origin", "old"],
+        &["remote"],
+        &["fetch", "-q", "old"],
+    ],
+    &[&["remote", "remove", "origin"], &["remote"]],
+    &[&["remote", "set-branches", "origin", "more"]],
+    &[&["remote", "set-branches", "--add", "origin", "more"]],
+];
+
+#[test]
+fn remotes_are_written_to_the_shared_file() {
+    as_git(|_| {}, REMOTES);
+}
+
+#[test]
+fn a_file_that_an_earlier_version_left_does_not_count() {
+    let left = "[remote \"up\"]\n\turl = ../none\n[remote \"origin\"]\n\turl = ../none\n";
+    as_git(
+        |root| fs::write(root.join(OWN).join("config"), left).unwrap(),
+        REMOTES,
+    );
+    let temp = setup();
+    let file = temp.path().join(OWN).join("config");
+    fs::write(&file, left).unwrap();
+    for args in REMOTES.iter().flat_map(|row| row.iter()) {
+        run(ARKS, temp.path(), "l", None, args);
+    }
+    assert_eq!(fs::read_to_string(file).unwrap(), left);
+}
