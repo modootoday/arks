@@ -14,6 +14,51 @@ fn open_readonly_creates_zero_directories_or_files() {
     assert!(!kinetic_root(dir.path()).exists());
 }
 
+/// The names of `ops`, given as name, time and parents, in the order of the log.
+fn log_order(ops: &[(&str, u64, &[&str])]) -> String {
+    let op = |&(id, timestamp_ms, parents): &(&str, u64, &[&str])| Operation {
+        op_id: id.into(),
+        parent_ops: parents.iter().map(|p| p.to_string()).collect(),
+        view_id: String::new(),
+        timestamp_ms,
+        actor: String::new(),
+        workspace_id: String::new(),
+        command: Vec::new(),
+        description: String::new(),
+        is_checkpoint: false,
+    };
+    let sorted = children_first(ops.iter().map(op).collect());
+    sorted.iter().map(|op| op.op_id.as_str()).collect()
+}
+
+#[test]
+fn the_log_names_an_operation_before_its_parents() {
+    // The same millisecond, with names in either order.
+    assert_eq!(log_order(&[("a", 5, &[]), ("b", 5, &["a"])]), "ba");
+    assert_eq!(log_order(&[("b", 5, &[]), ("a", 5, &["b"])]), "ab");
+    // A clock that was set back.
+    assert_eq!(
+        log_order(&[("a", 9, &[]), ("b", 3, &["a"]), ("c", 4, &["b"])]),
+        "cba"
+    );
+    // Two heads: by time, as long as no parent comes first.
+    let fork: &[(&str, u64, &[&str])] = &[
+        ("a", 1, &[]),
+        ("b", 2, &["a"]),
+        ("c", 4, &["a"]),
+        ("d", 3, &["b"]),
+    ];
+    assert_eq!(log_order(fork), "cdba");
+    // A merge, a parent named twice, and one that is no longer stored.
+    let merge: &[(&str, u64, &[&str])] = &[
+        ("a", 7, &["gone"]),
+        ("b", 7, &["a", "a"]),
+        ("c", 7, &["a"]),
+        ("d", 7, &["b", "c"]),
+    ];
+    assert_eq!(log_order(merge), "dcba");
+}
+
 #[test]
 fn gc_journal_preserves_immutable_op_json_and_retains_skewed_heads() {
     let dir = TempDir::new().unwrap();
