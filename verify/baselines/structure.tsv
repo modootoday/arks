@@ -369,7 +369,7 @@ function	crates/arks-vfs/src/fuse_proto/mod.rs::dispatch_fuse_frame	400
 function	crates/arks-vfs/src/nfs_v3/mod.rs::dispatch_nfs_v3_inner	500
 function	crates/arks-vfs/src/watcher.rs::collect_dir_states_inner	200
 function	crates/arks/src/cmd/add_patch.rs::ask_file	250
-function	crates/arks/src/cmd/am.rs::am_one	250
+function	crates/arks/src/cmd/am.rs::am_one	200
 function	crates/arks/src/cmd/am.rs::cmd_am	200
 function	crates/arks/src/cmd/apply.rs::cmd_apply	500
 function	crates/arks/src/cmd/blame/engine.rs::<'a>Engine<'a>::pass_blame	300
