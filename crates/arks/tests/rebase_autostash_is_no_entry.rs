@@ -207,8 +207,9 @@ fn a_locked_stash_does_not_keep_the_rebase_open() {
     assert!(state.ends_with("base\nedit\nz\n"), "{state}");
 
     let start = format!("{NOT_APPLYING} > .git/said 2>&1");
+    // The full name: a short one of digits only is `stash@{<number>}` for `stash apply`.
     let back = "$P reset -q --hard; $P checkout -q main~1
-$P stash apply -q $(sed -n 's/^Created autostash: //p' .git/said)";
+$P stash apply -q $(git rev-parse $(sed -n 's/^Created autostash: //p' .git/said))";
     for end in [ENDS[0], ENDS[3]] {
         let state = run(ARKS, &[&start, LOCK, end, UNLOCK]);
         assert!(
