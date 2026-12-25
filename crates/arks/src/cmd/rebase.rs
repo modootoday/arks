@@ -12,6 +12,7 @@
 //! Cite: <https://git-scm.com/docs/git-rebase> (behaviour, not code).
 
 mod apply;
+mod autostash;
 mod changes;
 mod check;
 mod commit;
@@ -163,10 +164,8 @@ pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
             "skip" => skip(&dir),
             "abort" => abort(&dir),
             "quit" => {
-                if dir.join("autostash").exists() {
-                    eprintln!(
-                        "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
-                    );
+                if autostash::put_into_stash(&open_repo()?, &dir)? {
+                    crate::cmd::merge_autostash::say_kept();
                 }
                 fs::remove_dir_all(&dir)?;
                 Ok(())
@@ -641,7 +640,7 @@ fn start(p: &Parsed) -> CliResult<()> {
         fs::write(dir.join("end"), format!("{}\n", kept.len()))?;
     }
     if stashed || (dirty.is_some() && state::set_edits_aside(&dir)?) {
-        fs::write(dir.join("autostash"), "")?;
+        autostash::take_out(&dir)?;
     }
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
     // Detach HEAD at the new base.
@@ -1460,7 +1459,6 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
             eprintln!("Successfully rebased and updated {what}.");
         }
     };
-    let autostash = dir.join("autostash");
     let rewritten = rewritten(dir);
     crate::cmd::hooks::run_post_rewrite_best_effort(&repo, "rebase", &rewritten);
     let _ = fs::write(
@@ -1468,22 +1466,16 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
         format!("{}\n", orig.to_hex()),
     );
     // Before the other branches: one that has moved keeps the rebase in progress, and the
-    // edits are back all the same. The note goes first: a second `--continue` must not take
-    // the next entry of the stash.
-    let mut put_back = Ok(());
-    if autostash.exists() {
-        fs::remove_file(&autostash)?;
-        drop(repo);
-        put_back = crate::cmd::stash::autostash_pop();
-        repo = open_repo()?;
-    }
+    // edits are back all the same.
+    autostash::bring_back(&repo, dir)?;
+    let mut repo = open_repo()?;
     say();
     let updated = refs::move_others(&mut repo, dir)?;
     fs::remove_dir_all(dir)?;
     if !updated.is_empty() && !o.quiet {
         eprintln!("{updated}");
     }
-    put_back
+    Ok(())
 }
 
 /// `--continue`: commit what the stop left staged (if anything), then run the
@@ -1622,14 +1614,10 @@ fn abort(dir: &Path) -> CliResult<()> {
     } else {
         repo.refs_mut().update("HEAD", &orig, None)?;
     }
-    let autostash = dir.join("autostash").exists();
+    autostash::bring_back(&repo, dir)?;
     fs::remove_dir_all(dir)?;
     for f in ["MERGE_MSG", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REBASE_HEAD"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
-    }
-    drop(repo);
-    if autostash {
-        crate::cmd::stash::autostash_pop()?;
     }
     Ok(())
 }
