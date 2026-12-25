@@ -286,35 +286,32 @@ impl Attributes {
     }
 }
 
-/// `ident` on check-in: `$Id: <object name> $` is stored as `$Id$`
-/// (gitattributes(5)).
+/// `ident` on check-in: `$Id: <any text> $` is stored as `$Id$`
+/// (gitattributes(5)). The text ends at the first `$` and stays on one line; without that `$` it
+/// is no keyword. A binary file is no exception.
 pub(crate) fn collapse_ident_keywords(data: &[u8]) -> Vec<u8> {
-    if is_binary_bytes(data) || !data.windows(4).any(|w| w == b"$Id:") {
-        return data.to_vec();
-    }
     let mut out = Vec::with_capacity(data.len());
-    let mut i = 0usize;
-    while i < data.len() {
-        if data[i..].starts_with(b"$Id:")
-            && let Some(rel_end) = data[i + 4..].iter().position(|&b| b == b'$' || b == b'\n')
-        {
-            let inner = &data[i + 4..i + 4 + rel_end];
-            if data[i + 4 + rel_end] == b'$'
-                && let Ok(s) = std::str::from_utf8(inner)
-            {
-                let trimmed = s.trim();
-                if (trimmed.len() == 40 || trimmed.len() == 64)
-                    && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    out.extend_from_slice(b"$Id$");
-                    i += 4 + rel_end + 1;
-                    continue;
-                }
+    let mut rest = data;
+    while let Some(start) = rest.windows(4).position(|w| w == b"$Id:") {
+        let (before, keyword) = rest.split_at(start);
+        out.extend_from_slice(before);
+        let end = keyword[4..].iter().position(|b| matches!(b, b'$' | b'\n'));
+        rest = match end.map(|at| at + 4) {
+            Some(end) if keyword[end] == b'$' => {
+                out.extend_from_slice(b"$Id$");
+                &keyword[end + 1..]
             }
-        }
-        out.push(data[i]);
-        i += 1;
+            Some(end) => {
+                out.extend_from_slice(&keyword[..end]);
+                &keyword[end..]
+            }
+            None => {
+                out.extend_from_slice(keyword);
+                &[]
+            }
+        };
     }
+    out.extend_from_slice(rest);
     out
 }
 
