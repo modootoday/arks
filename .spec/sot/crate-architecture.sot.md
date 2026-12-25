@@ -3,7 +3,7 @@ id: sot:root/crate-architecture
 title: Crate architecture
 status: active
 created: 2026-11-08T08:21:10Z
-updated: 2026-12-22T05:19:38Z
+updated: 2026-12-25T12:00:00Z
 tags: [crates, architecture, rust, bottom-up, engine]
 verify: manual
 rel:
@@ -14,7 +14,7 @@ rel:
 
 # Crate architecture
 
-Version 0.2.13. Normative **workspace crate graph** and **inner → outer dependency rule** for arks. Product name / primary crate / bin: [[sot:root/product-naming]]. Build principle: [[sot:root/product-intent]]. Compatibility envelope: [[sot:root/git-compat-surface]]. Native engine + zero-`gix` end state: [[adr:root/20261108083507]]. CELIR dual-path (index-only opt-in): [[sot:root/storage-celir-boundary]], [[adr:root/20261110052030]].
+Version 0.2.14. Normative **workspace crate graph** and **inner → outer dependency rule** for arks. Product name / primary crate / bin: [[sot:root/product-naming]]. Build principle: [[sot:root/product-intent]]. Compatibility envelope: [[sot:root/git-compat-surface]]. Native engine + zero-`gix` end state: [[adr:root/20261108083507]]. CELIR dual-path (index-only opt-in): [[sot:root/storage-celir-boundary]], [[adr:root/20261110052030]].
 
 Convention affinity (cite, do not fork): humanymous crate-architecture patterns at `C:\workspaces\humanymous\.spec\sot\crate-architecture.sot.md` — kebab-case packages, acyclic responsibility graph, no artificial fragmentation. Cross-cutting SRP / flat-list / context-dir / language-standard layout rules: [[sot:root/structural-conventions]].
 
@@ -89,7 +89,7 @@ arks-daemon (internal lib) → git-daemon symmetry; used by `arks daemon`; MUST 
 arks-remote → arks-protocol, arks-repo (or store+refs)
 arks-server → arks-protocol, arks-repo (or store+refs); MUST NOT depend on arks-remote
 arks-lease → arks-repo / arks-refs (coordination); NEVER invents object IDs
-arks-repo → arks-store, arks-refs, arks-object, arks-oid
+arks-repo → arks-store, arks-refs, arks-config, arks-object, arks-oid
 arks-store → arks-object, arks-pack?, arks-oid, arks-hash
 arks-store (feature celir-index) → celir-index, celir-index-runtime  # index-only; not ObjectStore
 arks-refs → arks-oid (+ object existence checks via store traits as needed)
