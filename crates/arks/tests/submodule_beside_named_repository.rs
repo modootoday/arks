@@ -437,6 +437,16 @@ fn a_named_common_directory_is_not_the_one_of_the_submodule() {
     }
 }
 
+#[test]
+fn foreach_names_the_repository_of_the_submodule() {
+    let temp = TempDir::new().unwrap();
+    let before = before(&temp);
+    let args = ["submodule", "foreach", "--recursive", "echo $GIT_DIR"];
+    let [arks, git] =
+        [ARKS, "git"].map(|program| without_the_repository(program, &before, "true", &args));
+    assert_eq!(arks, git);
+}
+
 /// Lose the repository of the submodule `site` with `lose`, or change something in it, run
 /// `args` with both programs, and compare the result, the settings and all files.
 fn compare_after(before: &Path, lose: &str, args: &[&str]) {
