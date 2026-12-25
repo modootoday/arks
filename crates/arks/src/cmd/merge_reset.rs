@@ -78,6 +78,9 @@ pub(crate) fn keep_or_merge_check(
                 _ if above.is_some() => false,
                 // The directory of a submodule stays as it is.
                 Ok(m) if !keep && e.mode == 0o160000 => m.is_dir(),
+                Ok(m) if e.mode == 0o160000 && t.is_none_or(|t| t.1 == 0o160000) => {
+                    m.is_dir() || m.is_file()
+                }
                 Ok(_) if !keep && never_statted(e) => !edited(repo, work, e)?,
                 Ok(m) => {
                     strict_stat_matches(e, &m, mode_counts)

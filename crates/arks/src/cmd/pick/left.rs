@@ -43,6 +43,19 @@ pub(crate) fn left_by_checkout(repo: &Repository) -> CliResult<()> {
     Ok(())
 }
 
+/// Files with edits of the user that the pick would write over.
+pub(super) fn edits_in_the_way(op: Op, mut dirty: Vec<String>) -> CliError {
+    dirty.sort();
+    let list: String = dirty.iter().map(|p| format!("\t{p}\n")).collect();
+    CliError::Exit(
+        128,
+        format!(
+            "error: Your local changes to the following files would be overwritten by merge:\n{list}Please commit your changes or stash them before you merge.\nAborting\nfatal: {} failed",
+            op.name()
+        ),
+    )
+}
+
 /// `switch` does not leave a pick that waits, not even with `--discard-changes`.
 pub(crate) fn refuse_switch(repo: &Repository) -> CliResult<()> {
     let git = repo.git_dir();
