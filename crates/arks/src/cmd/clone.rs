@@ -332,7 +332,7 @@ fn clone_network_no_checkout(
     };
 
     let git_dir = dest.join(".git");
-    let unfinished = UnfinishedClone::start(&[dest])?;
+    let unfinished = start_unfinished(p, dest, false)?;
 
     let run = || -> CliResult<Option<String>> {
         fs::create_dir_all(git_dir.join("objects/info"))?;
@@ -502,7 +502,7 @@ fn clone_local(p: &Parsed, url: &str, src_path: &Path, dest: &Path, bare: bool) 
     });
 
     humanish_progress(p, dest, bare);
-    let unfinished = start_unfinished(p, dest)?;
+    let unfinished = start_unfinished(p, dest, bare)?;
     clone_into(
         p,
         url,
@@ -525,11 +525,16 @@ fn clone_local(p: &Parsed, url: &str, src_path: &Path, dest: &Path, bare: bool) 
 }
 
 /// Make the directories of a clone; they go again when it fails.
-fn start_unfinished(p: &Parsed, dest: &Path) -> CliResult<UnfinishedClone> {
-    let git_dir = p.value("separate-git-dir").map(PathBuf::from);
-    let mut dirs = vec![dest];
-    dirs.extend(git_dir.as_deref());
-    Ok(UnfinishedClone::start(&dirs)?)
+fn start_unfinished(p: &Parsed, dest: &Path, bare: bool) -> CliResult<UnfinishedClone> {
+    let git_dir = match p.value("separate-git-dir") {
+        Some(dir) => PathBuf::from(dir),
+        None if bare => dest.to_path_buf(),
+        None => dest.join(".git"),
+    };
+    UnfinishedClone::start(dest, &git_dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => CliError::fatal(e.to_string()),
+        _ => e.into(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -693,7 +698,7 @@ fn clone_bundle(p: &Parsed, url: &str, src_path: &Path, dest: &Path, bare: bool)
     });
 
     humanish_progress(p, dest, bare);
-    let unfinished = start_unfinished(p, dest)?;
+    let unfinished = start_unfinished(p, dest, bare)?;
     let (dest_abs, git_dir, remote_url) =
         init_clone_layout_and_config(p, url, dest, bare, mirror, single, &origin, &branch)?;
     let mut repo = Repository::open(&git_dir).map_err(|e| CliError::Msg(e.to_string()))?;

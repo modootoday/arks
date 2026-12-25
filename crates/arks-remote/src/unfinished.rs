@@ -6,7 +6,7 @@
 //! a clone whose checkout fails keeps the repository.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -93,28 +93,90 @@ fn dirs() -> MutexGuard<'static, Vec<Dir>> {
     DIRS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Make a directory; `false` when it is there already.
+fn make(path: &Path) -> io::Result<bool> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write a file that must not be there: who makes it has its directory.
+fn claim(file: &Path, text: &str) -> io::Result<()> {
+    let mut new = fs::OpenOptions::new();
+    new.write(true)
+        .create_new(true)
+        .open(file)?
+        .write_all(text.as_bytes())
+}
+
+/// Make the directory or take it as it is. `None`: it has something in it, and stays.
+fn take(
+    clone: u64,
+    path: &Path,
+    claim: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<Dir>> {
+    let made = make(path)?;
+    let empty = made || fs::read_dir(path)?.next().is_none();
+    if let Err(e) = claim() {
+        // Another clone may have taken the directory that this one made.
+        if made && e.kind() != io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_dir(path);
+        }
+        return Err(e);
+    }
+    if !empty {
+        return Ok(None);
+    }
+    Ok(Some(Dir {
+        clone,
+        path: std::path::absolute(path)?,
+        is: Identity::of(path)?,
+        made,
+    }))
+}
+
+fn taken(what: &str, path: &Path, e: io::Error) -> io::Error {
+    if e.kind() != io::ErrorKind::AlreadyExists {
+        return e;
+    }
+    let path = path.display();
+    let text = format!("{what} path '{path}' already exists and is not an empty directory.");
+    io::Error::new(e.kind(), text)
+}
+
 /// A clone that is not finished. Dropped without [`UnfinishedClone::keep`], it takes
 /// its directories back.
 #[derive(Debug)]
 pub struct UnfinishedClone(u64);
 
 impl UnfinishedClone {
-    /// Make each of `paths`, or take it as it is when it is there and empty. A
-    /// directory with something in it is left alone, also when the clone fails.
-    pub fn start(paths: &[&Path]) -> io::Result<Self> {
+    /// Make the target `dest` and the directory `git_dir` of its repository, or take one that is
+    /// there. The directories above the target are made as well. Of several clones at once one
+    /// gets the target; the others end with [`io::ErrorKind::AlreadyExists`] and leave it alone.
+    /// A directory with something in it is left alone, also when the clone fails.
+    pub fn start(dest: &Path, git_dir: &Path) -> io::Result<Self> {
         let this = Self(NEXT.fetch_add(1, Ordering::Relaxed));
-        for path in paths {
-            let mut dirs = dirs();
-            let made = !path.exists();
-            fs::create_dir_all(path)?;
-            if made || fs::read_dir(path)?.next().is_none() {
-                dirs.push(Dir {
-                    clone: this.0,
-                    path: std::path::absolute(path)?,
-                    is: Identity::of(path)?,
-                    made,
-                });
+        let mut dirs = dirs();
+        if let Some(above) = dest.parent() {
+            fs::create_dir_all(above)?;
+        }
+        let head = || claim(&git_dir.join("HEAD"), "ref: refs/heads/main\n");
+        let inside = git_dir == dest || git_dir == dest.join(".git");
+        let target = take(this.0, dest, || {
+            if inside {
+                make(git_dir)?;
+                head()
+            } else {
+                let link = format!("gitdir: {}\n", git_dir.display());
+                claim(&dest.join(".git"), &link)
             }
+        });
+        dirs.extend(target.map_err(|e| taken("destination", dest, e))?);
+        if !inside {
+            let place = take(this.0, git_dir, head);
+            dirs.extend(place.map_err(|e| taken("repository", git_dir, e))?);
         }
         Ok(this)
     }
@@ -163,6 +225,10 @@ pub fn clear_unfinished_clones() {
 mod tests {
     use super::*;
 
+    fn start(dest: &Path) -> io::Result<UnfinishedClone> {
+        UnfinishedClone::start(dest, &dest.join(".git"))
+    }
+
     #[test]
     fn takes_back_what_it_made_and_empties_what_was_empty() {
         let tmp = tempfile::tempdir().unwrap();
@@ -174,22 +240,52 @@ mod tests {
         fs::create_dir(&there).unwrap();
         fs::create_dir(&full).unwrap();
         fs::write(full.join("mine"), "1").unwrap();
-        let clone = UnfinishedClone::start(&[&made, &there, &full]).unwrap();
         for dir in [&made, &there, &full] {
+            let clone = start(dir).unwrap();
             fs::create_dir(dir.join("d")).unwrap();
             fs::write(dir.join("d/f"), "1").unwrap();
+            drop(clone);
         }
-        drop(clone);
         assert!(!made.exists() && tmp.path().join("up").is_dir());
         assert_eq!(fs::read_dir(&there).unwrap().count(), 0);
         assert!(full.join("mine").is_file());
     }
 
     #[test]
+    fn takes_back_a_repository_in_or_beside_the_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("t");
+        for git_dir in [dest.join("g"), tmp.path().join("g"), dest.clone()] {
+            drop(UnfinishedClone::start(&dest, &git_dir).unwrap());
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0, "{git_dir:?}");
+        }
+    }
+
+    #[test]
+    fn a_taken_place_is_left_to_its_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, other) = (tmp.path().join("t"), tmp.path().join("u"));
+        let git_dir = tmp.path().join("g");
+        let owner = UnfinishedClone::start(&dest, &git_dir).unwrap();
+        for (dest, git_dir) in [
+            (&dest, &dest.join(".git")),
+            (&dest, &other),
+            (&other, &git_dir),
+            (&git_dir, &git_dir),
+        ] {
+            let e = UnfinishedClone::start(dest, git_dir).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+            assert!(!other.exists());
+        }
+        owner.keep();
+        assert!(dest.join(".git").is_file() && git_dir.join("HEAD").is_file());
+    }
+
+    #[test]
     fn keeps_a_finished_clone() {
         let tmp = tempfile::tempdir().unwrap();
         let made = tmp.path().join("made");
-        let clone = UnfinishedClone::start(&[&made]).unwrap();
+        let clone = start(&made).unwrap();
         fs::write(made.join("f"), "1").unwrap();
         clone.keep();
         assert!(made.join("f").is_file());
@@ -199,7 +295,7 @@ mod tests {
     fn leaves_another_directory_under_the_name() {
         let tmp = tempfile::tempdir().unwrap();
         let made = tmp.path().join("made");
-        let clone = UnfinishedClone::start(&[&made]).unwrap();
+        let clone = start(&made).unwrap();
         fs::rename(&made, tmp.path().join("moved")).unwrap();
         fs::create_dir(&made).unwrap();
         fs::write(made.join("other"), "1").unwrap();
