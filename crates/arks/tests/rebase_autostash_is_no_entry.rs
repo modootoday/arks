@@ -36,9 +36,9 @@ const UNREADABLE: &[&str] = &[
     "rm .git/MERGE_AUTOSTASH; mkdir .git/MERGE_AUTOSTASH",
 ];
 const MERGE_ENDS: &[&str] = &[
-    "$P merge --continue; echo autostash $?; ls .git | grep AUTO",
-    "$P merge --abort; echo autostash $?; ls .git | grep AUTO",
-    "$P merge --quit; echo autostash $?; ls .git | grep AUTO",
+    "$P merge --continue; echo autostash $? file $(ls .git | grep -c AUTO)",
+    "$P merge --abort; echo autostash $? file $(ls .git | grep -c AUTO)",
+    "$P merge --quit; echo autostash $? file $(ls .git | grep -c AUTO)",
 ];
 
 /// What the user does while the rebase is stopped.
