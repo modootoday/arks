@@ -15,7 +15,9 @@ git commit -qm base; git checkout -q -b topic
 for n in 1 2 3; do echo $n > f$n; [ $n != 2 ] || echo 2 > a; git add a f$n; git commit -qm c$n; done
 git checkout -q main; echo 3 > a; git commit -qam m; git checkout -q topic";
 
-const STATE: &str = "git status --porcelain -b; git log --format=%s; cat k z; ls .git | grep rebase
+/// After a merge the order of `git log` depends on the second in which each commit was made.
+const STATE: &str = "git status --porcelain -b; git log --format=%s | sort
+git log --first-parent --format=%s; cat k z; ls .git | grep rebase
 git stash list | sed 's/On [^:]*: //'; git stash list --format=%H | while read c; do git diff --name-only $c^ $c; done";
 
 /// A rebase that stops at `edit`, and one that stops at a conflict.
