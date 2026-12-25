@@ -67,6 +67,18 @@ fn effective_work_tree() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The repository that the command works on, the first one that [`open_repo`] opens.
+static STARTED_IN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Whether `repo` is another one, such as a submodule. The work tree that the command line or
+/// the environment names is not the one of that.
+fn is_another_repository(repo: &Repository) -> bool {
+    let real = |dir: &Path| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    STARTED_IN
+        .get()
+        .is_some_and(|dir| dir != repo.git_dir() && real(dir) != real(repo.git_dir()))
+}
+
 /// What git says where it finds no repository: it names an explicit git directory as it
 /// was given, and else says that it looked in the parent directories too.
 fn no_repository() -> CliError {
@@ -100,6 +112,15 @@ pub fn open_repo() -> CliResult<Repository> {
     // Cite: https://git-scm.com/docs/gitrepository-layout (Version 1)
     refuse_unknown_repo_extensions(&repo)?;
     arks_repo::index_file_for_started_in(repo.git_dir());
+    let _ = STARTED_IN.set(repo.git_dir().to_path_buf());
+    Ok(repo)
+}
+
+/// The repository in the work tree `dir`, such as a submodule, whatever repository the
+/// command line and the environment name.
+pub(crate) fn open_repo_at(dir: &Path) -> CliResult<Repository> {
+    let repo = Repository::discover(dir)?;
+    refuse_unknown_repo_extensions(&repo)?;
     Ok(repo)
 }
 
@@ -161,7 +182,7 @@ fn refuse_unknown_repo_extensions(repo: &Repository) -> CliResult<()> {
 }
 
 pub fn work_tree(repo: &Repository) -> CliResult<PathBuf> {
-    if let Some(wt) = effective_work_tree() {
+    if let Some(wt) = effective_work_tree().filter(|_| !is_another_repository(repo)) {
         let abs = if wt.is_absolute() {
             wt
         } else {

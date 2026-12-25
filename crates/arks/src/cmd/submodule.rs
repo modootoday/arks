@@ -12,6 +12,7 @@
 //! refs (nearest by breadth-first distance); clones of non-local URLs keep the
 //! arks-remote transports; `update --remote` and fetches use local transports.
 
+use crate::cmd::other_repository::{run_in, work_in};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::{IndexEntry, sort_entries};
@@ -133,6 +134,14 @@ impl Super {
             .filter(|p| !p.is_empty())
             .map(|p| format!("{p}/"))
             .unwrap_or_default();
+        Ok(Self { repo, work, prefix })
+    }
+
+    /// The submodule at `dir`, which has submodules itself.
+    fn at(dir: &Path) -> CliResult<Self> {
+        let repo = crate::util::open_repo_at(dir)?;
+        let work = canonical(&work_tree(&repo)?);
+        let prefix = String::new();
         Ok(Self { repo, work, prefix })
     }
 
@@ -605,11 +614,11 @@ fn open_populated(sp: &Super, path: &str) -> Option<Repository> {
     })
 }
 
-/// Run `f` with the current directory switched to `dir`.
-fn in_dir<T>(dir: &Path, f: impl FnOnce() -> CliResult<T>) -> CliResult<T> {
+/// Run `f` for the submodule at `dir`, with the current directory there.
+fn in_submodule<T>(dir: &Path, f: impl FnOnce(Super) -> CliResult<T>) -> CliResult<T> {
     let prev = std::env::current_dir()?;
     std::env::set_current_dir(dir)?;
-    let r = f();
+    let r = Super::at(dir).and_then(f);
     let _ = std::env::set_current_dir(prev);
     r
 }
@@ -722,8 +731,7 @@ fn status_in(
         if recursive {
             let abs = sp.work.join(&e.path);
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            in_submodule(&abs, |inner| {
                 status_in(&inner, &[], cached, true, quiet, &nested_outer)
             })?;
         }
@@ -993,7 +1001,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         let (sub, just_cloned) = open_or_clone(sp, m, &e.path, &url, o, &display)?;
         let head = sub.head_oid().ok();
         if o.remote && !o.no_fetch && !just_cloned {
-            in_dir(&abs, || crate::cmd::fetch::cmd_fetch(&["-q".to_string()])).map_err(|_| {
+            run_in(&abs, &["fetch", "-q"]).map_err(|_| {
                 CliError::fatal(format!("Unable to fetch in submodule path '{display}'"))
             })?;
         }
@@ -1004,7 +1012,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         };
         let sub = Repository::discover(&abs)?;
         if sub.get_object(&target).is_err() && !o.no_fetch {
-            in_dir(&abs, || crate::cmd::fetch::cmd_fetch(&["-q".to_string()]))?;
+            run_in(&abs, &["fetch", "-q"])?;
         }
         let sub = Repository::discover(&abs)?;
         if sub.get_object(&target).is_err() {
@@ -1022,14 +1030,13 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         if head != Some(target) || o.force || just_cloned {
             match mode.as_str() {
                 "merge" => {
-                    in_dir(&abs, || {
-                        let mut a = vec![target.to_hex()];
-                        if o.quiet {
-                            a.insert(0, "-q".into());
-                        }
-                        crate::cmd::merge::cmd_merge(&a)
-                    })
-                    .map_err(|_| {
+                    let mut merge = vec!["merge"];
+                    if o.quiet {
+                        merge.push("-q");
+                    }
+                    let onto = target.to_hex();
+                    merge.push(&onto);
+                    run_in(&abs, &merge).map_err(|_| {
                         CliError::fatal(format!(
                             "Unable to merge '{}' in submodule path '{display}'",
                             target.to_hex()
@@ -1043,7 +1050,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                     }
                 }
                 "rebase" => {
-                    in_dir(&abs, || match (head, sub.head_target()) {
+                    match (head, sub.head_target()) {
                         // Upstream already in history: git-rebase reports
                         // the branch up to date and changes nothing.
                         (Some(h), Ok(RefTarget::Symbolic(r)))
@@ -1057,8 +1064,8 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                             }
                             Ok(())
                         }
-                        _ => crate::cmd::rebase::cmd_rebase(&[target.to_hex()]),
-                    })
+                        _ => run_in(&abs, &["rebase", &target.to_hex()]),
+                    }
                     .map_err(|_| {
                         CliError::fatal(format!(
                             "Unable to rebase '{}' in submodule path '{display}'",
@@ -1092,8 +1099,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         }
         if o.recursive {
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            in_submodule(&abs, |inner| {
                 if o.init {
                     init_modules(&inner, &[], o.quiet)?;
                 }
@@ -1472,8 +1478,7 @@ fn sync_in(
             if recursive {
                 let abs = sp.work.join(&e.path);
                 let nested_outer = format!("{display}/");
-                in_dir(&abs, || {
-                    let inner = Super::open()?;
+                in_submodule(&abs, |inner| {
                     sync_in(&inner, &[], quiet, true, &nested_outer)
                 })?;
             }
@@ -1856,10 +1861,7 @@ fn foreach_in(
             } else {
                 c.arg("-c").arg("\"$@\"").arg("sh").args(cmd);
             }
-            let status = c
-                .current_dir(&abs)
-                // The index of the superproject is not the one of the submodule.
-                .env_remove("GIT_INDEX_FILE")
+            let status = work_in(&mut c, &abs)
                 .env("name", &m.name)
                 .env("sm_path", &e.path)
                 .env("path", &e.path)
@@ -1875,8 +1877,7 @@ fn foreach_in(
         }
         if recursive {
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            in_submodule(&abs, |inner| {
                 foreach_in(&inner, cmd, quiet, true, &nested_outer)
             })?;
         }
