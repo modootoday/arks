@@ -18,6 +18,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_object::{FilePatch, MailMessage, apply_hunks, parse_mailbox, parse_unified_diff};
 use arks_repo::Repository;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -626,6 +627,23 @@ fn applies(
     Ok(true)
 }
 
+/// The files of the patch that are not as the index records them, also when size and time are.
+fn edited_files(repo: &Repository, work: &Path, patch: &[FilePatch]) -> CliResult<HashSet<String>> {
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
+    let names: HashSet<&String> = patch.iter().filter_map(|fp| fp.old_path.as_ref()).collect();
+    let entries = read_index(repo)?.entries;
+    let files = entries
+        .into_iter()
+        .filter(|e| e.stage() == 0 && names.contains(&e.path));
+    let mut edited = HashSet::new();
+    for entry in files {
+        if crate::cmd::merge_engine::touched(repo, work, &entry, records)? {
+            edited.insert(entry.path);
+        }
+    }
+    Ok(edited)
+}
+
 /// Apply and commit one mailbox message on top of HEAD.
 fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
     let mut repo = open_repo()?;
@@ -701,11 +719,13 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
         crate::cmd::status_report::collect(&repo, crate::cmd::status_report::Untracked::No)?
             .unstaged;
     let work = work_tree(&repo)?;
+    let edited_by_record = edited_files(&repo, &work, &files)?;
     let mut mismatched: Vec<&String> = files
         .iter()
         .flat_map(|fp| [fp.old_path.as_ref(), fp.new_path.as_ref()])
         .flatten()
-        .filter(|p| unstaged.contains_key(*p) && !deleted(&work, p))
+        .filter(|p| unstaged.contains_key(*p) || edited_by_record.contains(*p))
+        .filter(|p| !deleted(&work, p))
         .collect();
     mismatched.sort();
     mismatched.dedup();
