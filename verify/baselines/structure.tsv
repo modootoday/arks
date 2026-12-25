@@ -177,7 +177,7 @@ function	crates/arks-server/src/web_ui/mod.rs::dispatch_repo_route	350
 function	crates/arks-server/src/web_ui/mod.rs::repo_router	500
 function	crates/arks-server/src/web_ui/multi_repo.rs::handle_multi_repo_full	500
 function	crates/arks/src/cmd/add_patch.rs::ask_file	250
-function	crates/arks/src/cmd/am.rs::am_one	250
+function	crates/arks/src/cmd/am.rs::am_one	200
 function	crates/arks/src/cmd/am.rs::cmd_am	200
 function	crates/arks/src/cmd/apply.rs::cmd_apply	500
 function	crates/arks/src/cmd/blame/engine.rs::<'a>Engine<'a>::pass_blame	200
