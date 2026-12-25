@@ -162,6 +162,20 @@ fn disable_keeps_edits() {
     compare(&rows.collect::<Vec<_>>());
 }
 
+/// What cannot be read, has another mode, or has a file in the place of its directory stays.
+#[test]
+fn what_is_not_known_to_be_the_same_stays() {
+    let rows = [
+        "echo mine >out/f; chmod 000 out/f; $P sparse-checkout set in 2>&-; s=$?; chmod 644 out/f; (exit $s)",
+        "chmod 000 out/f; $P sparse-checkout set in 2>&-; s=$?; chmod 644 out/f; (exit $s)",
+        "chmod +x out/f; $P sparse-checkout set in 2>&-",
+        "git sparse-checkout set in; echo mine >out; $P sparse-checkout set in out 2>&-",
+        "git sparse-checkout set in; echo mine >out; $P sparse-checkout disable 2>&-",
+        "git sparse-checkout set in; mkdir -p out/f; echo mine >out/f/n; $P sparse-checkout disable 2>&-",
+    ];
+    compare(&rows.map(|command| (String::new(), command)));
+}
+
 /// The settings of the only work tree go to `config.worktree` too, and what belongs to the main
 /// work tree alone goes with them.
 #[test]
@@ -172,7 +186,7 @@ fn a_single_work_tree() {
         format!("$P sparse-checkout set --no-cone /in/; {show}"),
         format!("$P sparse-checkout init; $P sparse-checkout disable; {show}"),
         format!("git config core.sparseCheckout false; $P sparse-checkout set in; {show}"),
-        "git config core.worktree ../../r; $P sparse-checkout set in; git config -f .git/config core.worktree; git config -f .git/config.worktree core.worktree; $P -C .git status --short 2>&1".to_string(),
+        "git config core.worktree ../../r; $P sparse-checkout set in; git config -f .git/config core.worktree; git config -f .git/config.worktree core.worktree; git status --short 2>&1".to_string(),
         "git clone -q --bare . ../b; git -C ../b worktree add -q ../w; cd ../w; $P sparse-checkout set in; git -C ../b rev-parse --is-bare-repository; git config -f ../b/config core.bare; git config -f ../b/config.worktree core.bare; $P status --short".to_string(),
     ];
     let rows = rows.iter().map(|c| (String::new(), c.as_str()));

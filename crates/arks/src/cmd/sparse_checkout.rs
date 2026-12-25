@@ -545,6 +545,15 @@ fn build_tree_object(
         .map_err(|e| arks_index::IndexError::Io(e.to_string()))
 }
 
+/// Whether everything above `path` in the work tree is a directory or not there.
+fn is_way_free(work: &Path, path: &str) -> bool {
+    path.match_indices('/').all(|(end, _)| {
+        fs::symlink_metadata(work.join(&path[..end])).map_or(true, |above| above.is_dir())
+    })
+}
+
+/// Whether the file of an entry has to stay: it is not what the entry records, or that cannot
+/// be found out.
 fn is_worktree_entry_dirty(
     repo: &arks_repo::Repository,
     work: &Path,
@@ -556,8 +565,12 @@ fn is_worktree_entry_dirty(
     let Ok(meta) = fs::symlink_metadata(abs) else {
         return false;
     };
-    (meta.is_file() || meta.file_type().is_symlink())
-        && !worktree_clean(repo, work, eol_cfg, records, &entry.path, Some(entry)).unwrap_or(false)
+    if !meta.is_file() && !meta.is_symlink() {
+        return false;
+    }
+    !is_way_free(work, &entry.path)
+        || meta.is_file() && fs::File::open(abs).is_err()
+        || !worktree_clean(repo, work, eol_cfg, records, &entry.path, Some(entry)).unwrap_or(false)
 }
 
 fn materialize_entry(
@@ -570,7 +583,7 @@ fn materialize_entry(
         return Ok(());
     }
     let abs = work.join(&entry.path);
-    if fs::symlink_metadata(&abs).is_ok() {
+    if fs::symlink_metadata(&abs).is_ok() || !is_way_free(work, &entry.path) {
         return Ok(());
     }
     if let Some(parent) = abs.parent() {
