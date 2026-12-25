@@ -696,8 +696,8 @@ fn matrix(l: &Layout) -> Vec<(Case, [Option<String>; 6])> {
         [None, None, None, None, None, None],
     ));
 
-    // Integer spellings of core.bare and GIT_IMPLICIT_WORK_TREE, read as git_parse_int
-    // reads them: base 0 (hex, leading-0 octal), a unit, within -INT_MAX..=INT_MAX.
+    // Integer spellings of core.bare and GIT_IMPLICIT_WORK_TREE. Measured: hexadecimal,
+    // octal with a leading 0, a unit, and no more than 32 bits.
     for (name, value, bare) in [
         ("core.bare = 0x10", "0x10", Some(true)),
         ("core.bare = 0X0", "0X0", Some(false)),
@@ -771,7 +771,7 @@ fn matrix(l: &Layout) -> Vec<(Case, [Option<String>; 6])> {
     }
 
     // GIT_DIR naming a `.git` file that is not in git's format: `gitdir: ` exactly, then
-    // a path (read_gitfile_gently).
+    // a path.
     for (name, body) in [
         (".git file `gitdir:` with no space", "gitdir:f.git\n"),
         (".git file `gitdir: ` with no path", "gitdir: \n"),
@@ -933,7 +933,7 @@ fn matrix(l: &Layout) -> Vec<(Case, [Option<String>; 6])> {
     ));
 
     // A git directory reached through a symlink, with a relative core.worktree: `..` is
-    // taken from the symlink's target, as git's chdir and getcwd take it.
+    // taken from the symlink's target, as git prints it.
     #[cfg(unix)]
     {
         let y = l.git_dir("y", Some(false));
@@ -1097,8 +1097,8 @@ fn pre_commit_hook_under_stock_git() {
 }
 
 /// Stock git exports `GIT_IMPLICIT_WORK_TREE=0` to the programs it starts under `--bare`
-/// (git.c `handle_options`) and when it found the repository as a git directory by
-/// discovery (setup.c `setup_bare_git_dir`): in a bare repository and inside a `.git`
+/// and when it found the repository as a git directory by
+/// discovery: in a bare repository and inside a `.git`
 /// directory, not in a work tree. A `!` alias sees it.
 #[cfg(unix)]
 #[test]
@@ -1109,8 +1109,7 @@ fn implicit_work_tree_exported_to_children_as_git_does() {
     let alias = "alias.e=!echo IMPLICIT=${GIT_IMPLICIT_WORK_TREE-unset}";
     let w = l.p("ew").display().to_string();
     let work_tree_opt = format!("--work-tree={w}");
-    // A work tree given as well does not change it: setup_bare_git_dir exports the
-    // variable before it takes the work tree.
+    // Measured: a work tree given as well does not change it.
     let cases: [(&Path, &[&str], Option<&str>, &str); 7] = [
         (&b, &["--bare"], None, "IMPLICIT=0\n"),
         (&b, &[], None, "IMPLICIT=0\n"),
@@ -1153,7 +1152,7 @@ fn implicit_work_tree_exported_to_children_as_git_does() {
 /// does not fall back to `--no-index` (stock git dies with status 128), and
 /// `init --kinetic <dir>` does not retry the directory as a git directory.
 #[test]
-fn fatal_setup_error_is_not_swallowed_by_a_fallback() {
+fn fatal_error_is_not_swallowed_by_a_fallback() {
     let l = Layout::new();
     arks(&l.root, &["clone", "-q", "src", "dm"]);
     let cfg = l.p("dm/.git/config");
@@ -1341,7 +1340,7 @@ fn core_worktree_config_syntax_and_physical_paths() {
 /// a UTF-8 BOM is skipped and a partial one is a bad line 1; a form feed is not white
 /// space; a key before any section is reported and skipped; a value that is not UTF-8
 /// hides neither `core.bare` nor an unknown extension; `core.repositoryformatversion` is
-/// git's integer, above 1 is refused, and without it (or with `-1`) setup ignores
+/// git's integer, above 1 is refused, and without it (or with `-1`) git ignores
 /// `core.bare`.
 #[test]
 fn repository_config_bytes_as_git_reads_them() {
@@ -1364,7 +1363,7 @@ fn repository_config_bytes_as_git_reads_them() {
             Some(line(1)),
         ),
         (b"[core]\n\x0c\tbare = true\n".to_vec(), None, Some(line(2))),
-        // No repository format version: setup ignores core.bare (and core.worktree),
+        // No repository format version: git ignores core.bare (and core.worktree),
         // so GIT_DIR takes the current directory as the work tree.
         (
             b"[core]\n\tbare = true\n".to_vec(),

@@ -643,7 +643,10 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
             "--is-inside-git-dir" => {
                 println!("{}", canon(&cwd).starts_with(canon(repo.git_dir())))
             }
-            "--is-bare-repository" => println!("{}", repo.is_bare()),
+            "--is-bare-repository" => {
+                let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
+                println!("{}", repo.is_bare_with(config.get_bool("core.bare")));
+            }
             // Object names of every ref under refs/ (or one namespace), by name.
             "--all" | "--branches" | "--tags" | "--remotes" => {
                 let prefix = match a.as_str() {
