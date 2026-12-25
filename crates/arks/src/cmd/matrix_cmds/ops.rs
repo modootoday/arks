@@ -323,10 +323,9 @@ pub fn cmd_for_each_repo(args: &[String]) -> CliResult<()> {
     let exe = std::env::current_exe().map_err(|e| CliError::Msg(e.to_string()))?;
     for p in paths {
         let dir = crate::cmd::plumbing_ext::expand_home(&p);
-        let status = std::process::Command::new(&exe)
-            .arg("-C")
-            .arg(&dir)
-            .args(cmd_args)
+        let mut arks = std::process::Command::new(&exe);
+        arks.arg("-C").arg(&dir).args(cmd_args);
+        let status = crate::cmd::other_repository::without_the_named_repository(&mut arks)
             .status()
             .map_err(|e| CliError::Msg(e.to_string()))?;
         if !status.success() {

@@ -12,8 +12,9 @@
 //! refs (nearest by breadth-first distance); clones of non-local URLs keep the
 //! arks-remote transports; `update --remote` and fetches use local transports.
 
+use crate::cmd::other_repository::{run_in_submodule, work_in_submodule};
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, work_tree, write_index};
+use crate::util::{open_repo, open_repo_at, read_index, work_tree, write_index};
 use arks_index::{IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject};
 use arks_oid::Oid;
@@ -23,6 +24,10 @@ use arks_store::ObjectStore;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+mod deinit;
+mod why_kept;
+use deinit::sm_deinit;
 
 const USAGE: &str = "usage: git submodule [--quiet] [--cached]
    or: git submodule [--quiet] add [-b <branch>] [-f|--force] [--name <name>] [--reference <repository>] [--] <repository> [<path>]
@@ -136,6 +141,14 @@ impl Super {
         Ok(Self { repo, work, prefix })
     }
 
+    /// The submodule at `dir`, which has submodules itself.
+    fn at(dir: &Path) -> CliResult<Self> {
+        let repo = open_repo_at(dir)?;
+        let work = canonical(&work_tree(&repo)?);
+        let prefix = String::new();
+        Ok(Self { repo, work, prefix })
+    }
+
     fn config_path(&self) -> PathBuf {
         self.repo.common_dir().join("config")
     }
@@ -148,8 +161,28 @@ impl Super {
         self.work.join(".gitmodules")
     }
 
+    /// The submodules that `.gitmodules` names. Where the work tree has none, the file in the
+    /// index counts, and else the one of the current commit.
     fn gitmodules(&self) -> Vec<Module> {
-        parse_gitmodules(&fs::read_to_string(self.gitmodules_path()).unwrap_or_default())
+        let text = match fs::read_to_string(self.gitmodules_path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.recorded_gitmodules(),
+            read => read.ok(),
+        };
+        parse_gitmodules(&text.unwrap_or_default())
+    }
+
+    fn recorded_gitmodules(&self) -> Option<String> {
+        let index = read_index(&self.repo).ok()?;
+        let blob = match index.entries.iter().find(|e| e.path == ".gitmodules") {
+            Some(staged) => (staged.stage() == 0).then_some(staged.oid)?,
+            None => {
+                let head = self.repo.head_oid().ok()?;
+                let files = crate::cmd::switch_tree::commit_files(&self.repo, &head).ok()?;
+                files.get(".gitmodules")?.oid
+            }
+        };
+        let blob = self.repo.get_object(&blob).ok()?;
+        Some(String::from_utf8_lossy(&blob.payload).into_owned())
     }
 
     /// Path shown to the user: relative to the current directory.
@@ -593,25 +626,29 @@ fn is_active(cfg: &arks_config::ConfigSet, name: &str) -> bool {
 }
 
 /// Opened submodule repository when `path` is a populated checkout.
-fn open_populated(sp: &Super, path: &str) -> Option<Repository> {
-    let abs = sp.work.join(path);
-    if !abs.join(".git").exists() {
-        return None;
-    }
-    Repository::discover(&abs).ok().filter(|r| {
-        r.work_tree()
-            .map(|w| canonical(w) == canonical(&abs))
-            .unwrap_or(false)
-    })
+fn open_populated(sp: &Super, path: &str) -> CliResult<Option<Repository>> {
+    crate::util::find_repo_at(&sp.work.join(path))
 }
 
-/// Run `f` with the current directory switched to `dir`.
-fn in_dir<T>(dir: &Path, f: impl FnOnce() -> CliResult<T>) -> CliResult<T> {
+/// Run `f` for the submodule at `dir`, with the current directory there. `stopped` says that
+/// it went wrong inside, after the words for what it was.
+fn in_submodule<T>(
+    dir: &Path,
+    stopped: &str,
+    f: impl FnOnce(Super) -> CliResult<T>,
+) -> CliResult<T> {
     let prev = std::env::current_dir()?;
     std::env::set_current_dir(dir)?;
-    let r = f();
+    let r = Super::at(dir).and_then(f);
     let _ = std::env::set_current_dir(prev);
-    r
+    r.map_err(|inside| {
+        let words = match &inside {
+            CliError::Msg(words) => format!("error: {words}\n"),
+            CliError::Exit(_, words) if words.is_empty() => String::new(),
+            other => format!("{other}\n"),
+        };
+        CliError::Exit(128, format!("{words}fatal: {stopped}"))
+    })
 }
 
 // ------------------------------------------------------------------ opts --
@@ -703,7 +740,10 @@ fn status_in(
             continue;
         }
         let Some(m) = &e.module else { continue };
-        let sub = open_populated(sp, &e.path).filter(|_| is_active(&cfg, &m.name));
+        let sub = match is_active(&cfg, &m.name) {
+            true => open_populated(sp, &e.path)?,
+            false => None,
+        };
         let Some(sub) = sub else {
             if !quiet {
                 println!("-{} {display}", e.oid.to_hex());
@@ -722,8 +762,8 @@ fn status_in(
         if recursive {
             let abs = sp.work.join(&e.path);
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            let stopped = format!("failed to recurse into submodule '{display}'");
+            in_submodule(&abs, &stopped, |inner| {
                 status_in(&inner, &[], cached, true, quiet, &nested_outer)
             })?;
         }
@@ -960,10 +1000,16 @@ fn sm_update(args: &[String]) -> CliResult<()> {
     if init {
         init_modules(&sp, &o.args, uo.quiet)?;
     }
-    update_in(&sp, &o.args, &uo, "")
+    match update_in(&sp, &o.args, &uo, "")? {
+        true => Ok(()),
+        false => Err(CliError::silent(1)),
+    }
 }
 
-fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliResult<()> {
+/// Update the submodules of `sp`. `false` when a commit could not be checked out in one of
+/// them: that one stays as it is, and the others are updated all the same.
+fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliResult<bool> {
+    let mut updated = true;
     let cfg = sp.config();
     for e in module_list(sp, specs)? {
         let display = format!("{outer}{}", sp.display(&e.path));
@@ -993,7 +1039,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         let (sub, just_cloned) = open_or_clone(sp, m, &e.path, &url, o, &display)?;
         let head = sub.head_oid().ok();
         if o.remote && !o.no_fetch && !just_cloned {
-            in_dir(&abs, || crate::cmd::fetch::cmd_fetch(&["-q".to_string()])).map_err(|_| {
+            run_in_submodule(&abs, &["fetch", "-q"]).map_err(|_| {
                 CliError::fatal(format!("Unable to fetch in submodule path '{display}'"))
             })?;
         }
@@ -1002,11 +1048,11 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         } else {
             e.oid
         };
-        let sub = Repository::discover(&abs)?;
+        let sub = open_repo_at(&abs)?;
         if sub.get_object(&target).is_err() && !o.no_fetch {
-            in_dir(&abs, || crate::cmd::fetch::cmd_fetch(&["-q".to_string()]))?;
+            run_in_submodule(&abs, &["fetch", "-q"])?;
         }
-        let sub = Repository::discover(&abs)?;
+        let sub = open_repo_at(&abs)?;
         if sub.get_object(&target).is_err() {
             return Err(CliError::fatal(format!(
                 "Fetched in submodule path '{display}', but it did not contain {}. Direct fetching of that commit failed.",
@@ -1022,14 +1068,13 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         if head != Some(target) || o.force || just_cloned {
             match mode.as_str() {
                 "merge" => {
-                    in_dir(&abs, || {
-                        let mut a = vec![target.to_hex()];
-                        if o.quiet {
-                            a.insert(0, "-q".into());
-                        }
-                        crate::cmd::merge::cmd_merge(&a)
-                    })
-                    .map_err(|_| {
+                    let mut merge = vec!["merge"];
+                    if o.quiet {
+                        merge.push("-q");
+                    }
+                    let onto = target.to_hex();
+                    merge.push(&onto);
+                    run_in_submodule(&abs, &merge).map_err(|_| {
                         CliError::fatal(format!(
                             "Unable to merge '{}' in submodule path '{display}'",
                             target.to_hex()
@@ -1043,7 +1088,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                     }
                 }
                 "rebase" => {
-                    in_dir(&abs, || match (head, sub.head_target()) {
+                    match (head, sub.head_target()) {
                         // Upstream already in history: git-rebase reports
                         // the branch up to date and changes nothing.
                         (Some(h), Ok(RefTarget::Symbolic(r)))
@@ -1057,8 +1102,8 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                             }
                             Ok(())
                         }
-                        _ => crate::cmd::rebase::cmd_rebase(&[target.to_hex()]),
-                    })
+                        _ => run_in_submodule(&abs, &["rebase", &target.to_hex()]),
+                    }
                     .map_err(|_| {
                         CliError::fatal(format!(
                             "Unable to rebase '{}' in submodule path '{display}'",
@@ -1073,14 +1118,15 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                     }
                 }
                 _ => {
-                    detach_checkout(&sub, &abs, head.as_ref(), &target, o.force || just_cloned)
-                        .map_err(|err| {
-                            eprintln!("{err}");
-                            CliError::fatal(format!(
-                                "Unable to checkout '{}' in submodule path '{display}'",
-                                target.to_hex()
-                            ))
-                        })?;
+                    let force = o.force || just_cloned;
+                    if let Err(why) = detach_checkout(&sub, &abs, head.as_ref(), &target, force) {
+                        eprintln!(
+                            "{why}\nfatal: Unable to checkout '{}' in submodule path '{display}'",
+                            target.to_hex()
+                        );
+                        updated = false;
+                        continue;
+                    }
                     if !o.quiet {
                         println!(
                             "Submodule path '{display}': checked out '{}'",
@@ -1092,16 +1138,20 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         }
         if o.recursive {
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            let stopped = format!("Failed to recurse into submodule path '{display}'");
+            let inside = in_submodule(&abs, &stopped, |inner| {
                 if o.init {
                     init_modules(&inner, &[], o.quiet)?;
                 }
                 update_in(&inner, &[], o, &nested_outer)
             })?;
+            if !inside {
+                eprintln!("fatal: {stopped}");
+                updated = false;
+            }
         }
     }
-    Ok(())
+    Ok(updated)
 }
 
 /// The repository of a submodule that is updated, and whether it was made just now. Files that
@@ -1119,7 +1169,7 @@ fn open_or_clone(
             "Unable to find current revision in submodule path '{display}'"
         ))
     };
-    if let Some(sub) = open_populated(sp, path) {
+    if let Some(sub) = open_populated(sp, path).map_err(|_| no_revision())? {
         return match sub.head_oid() {
             Ok(_) => Ok((sub, false)),
             Err(_) => Err(no_revision()),
@@ -1130,7 +1180,7 @@ fn open_or_clone(
         return Err(no_revision());
     }
     clone_submodule(sp, m, path, url, None, o, display)?;
-    let sub = open_populated(sp, path)
+    let sub = open_populated(sp, path)?
         .ok_or_else(|| CliError::fatal(format!("Unable to find submodule '{display}'")))?;
     Ok((sub, true))
 }
@@ -1284,138 +1334,6 @@ fn relative_path(from: &Path, to: &Path) -> String {
     }
 }
 
-// ----------------------------------------------------------------- deinit --
-
-fn sm_deinit(args: &[String]) -> CliResult<()> {
-    let o = Opts::parse(args, &["-q", "--quiet", "-f", "--force", "--all"], &[])?;
-    let all = o.on(&["--all"]);
-    if all && !o.args.is_empty() {
-        return Err(CliError::fatal("paths are ignored with --all"));
-    }
-    if !all && o.args.is_empty() {
-        return Err(CliError::fatal(
-            "Use '--all' if you really want to deinitialize all submodules",
-        ));
-    }
-    let quiet = o.on(&["-q", "--quiet"]);
-    let force = o.on(&["-f", "--force"]);
-    let sp = Super::open()?;
-    let list = module_list(&sp, &o.args)?;
-    crate::cmd::config::read_to_edit(&sp.config_path())?;
-    for e in &list {
-        let Some(m) = &e.module else { continue };
-        let display = sp.display(&e.path);
-        let abs = sp.work.join(&e.path);
-        if abs.join(".git").is_dir() {
-            return Err(CliError::fatal(format!(
-                "Submodule work tree '{display}' contains a .git directory. This will be replaced with a .git file by using absorbgitdirs."
-            )));
-        }
-        if !force
-            && let Some(sub) = open_populated(&sp, &e.path)
-            && (sub.head_oid().ok() != Some(e.oid) || submodule_dirty(&sub)?)
-        {
-            eprintln!(
-                "error: the following file has local modifications:\n    {display}\n(use --cached to keep the file, or -f to force removal)"
-            );
-            return Err(CliError::fatal(format!(
-                "Submodule work tree '{display}' contains local modifications; use '-f' to discard them"
-            )));
-        }
-        if abs.is_dir() {
-            for entry in fs::read_dir(&abs)? {
-                let p = entry?.path();
-                if p.is_dir() && !p.is_symlink() {
-                    fs::remove_dir_all(&p)?;
-                } else {
-                    fs::remove_file(&p)?;
-                }
-            }
-            if !quiet {
-                println!("Cleared directory '{display}'");
-            }
-            let mcfg = sp.module_dir(&m.name).join("config");
-            match fs::read_to_string(&mcfg) {
-                Ok(t) => {
-                    if let Some(n) = cfg_unset(&t, "core", "worktree") {
-                        fs::write(&mcfg, n)?;
-                    }
-                }
-                Err(_) => {
-                    eprintln!(
-                        "error: could not lock config file .git/modules/{}/config: No such file or directory",
-                        m.name
-                    );
-                    eprintln!(
-                        "warning: Could not unset core.worktree setting in submodule '{display}'"
-                    );
-                }
-            }
-        }
-        let cfg = sp.config();
-        if let Some(url) = cfg.get(&format!("submodule.{}.url", m.name)) {
-            let _ = url;
-            edit_file(&sp.config_path(), |t| {
-                cfg_remove_section(t, &format!("submodule.{}", m.name))
-            })?;
-            if !quiet {
-                println!(
-                    "Submodule '{}' ({}) unregistered for path '{display}'",
-                    m.name, m.url
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Tracked or untracked changes in a submodule work tree.
-fn submodule_dirty(sub: &Repository) -> CliResult<bool> {
-    let Ok(work) = work_tree(sub) else {
-        return Ok(false);
-    };
-    let index = read_index(sub)?;
-    let tracked: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
-    for e in index.entries.iter().filter(|e| e.stage() == 0) {
-        let p = work.join(&e.path);
-        if e.mode == 0o160000 {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&p) else {
-            return Ok(true);
-        };
-        let digest = arks_hash::hash_object(arks_hash::ObjectFormat::Sha1, "blob", &bytes)
-            .map_err(|err| CliError::Msg(err.to_string()))?;
-        let oid = Oid::from_bytes(sub.oid_kind(), digest.as_bytes())
-            .map_err(|err| CliError::Msg(err.to_string()))?;
-        if oid != e.oid {
-            return Ok(true);
-        }
-    }
-    let mut stack = vec![work.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir)? {
-            let p = entry?.path();
-            if p.file_name().is_some_and(|n| n == ".git") {
-                continue;
-            }
-            let rel = p
-                .strip_prefix(&work)
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            if p.is_dir() {
-                if !tracked.iter().any(|t| t.starts_with(&format!("{rel}/"))) {
-                    return Ok(true);
-                }
-                stack.push(p);
-            } else if !tracked.contains(rel.as_str()) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 // ------------------------------------------------------------------- sync --
 
 fn sm_sync(args: &[String]) -> CliResult<()> {
@@ -1456,7 +1374,7 @@ fn sync_in(
         edit_file(&sp.config_path(), |t| {
             cfg_set(t, &format!("submodule.{}", m.name), "url", &url)
         })?;
-        if let Some(sub) = open_populated(sp, &e.path) {
+        if let Some(sub) = open_populated(sp, &e.path)? {
             let scfg = arks_config::ConfigSet::load(Some(sub.common_dir()));
             let remote = match sub.head_target() {
                 Ok(RefTarget::Symbolic(r)) => r
@@ -1471,8 +1389,8 @@ fn sync_in(
             if recursive {
                 let abs = sp.work.join(&e.path);
                 let nested_outer = format!("{display}/");
-                in_dir(&abs, || {
-                    let inner = Super::open()?;
+                let stopped = format!("failed to recurse into submodule '{display}'");
+                in_submodule(&abs, &stopped, |inner| {
                     sync_in(&inner, &[], quiet, true, &nested_outer)
                 })?;
             }
@@ -1623,7 +1541,7 @@ fn sm_summary(args: &[String]) -> CliResult<()> {
             .iter()
             .find(|e| e.path == path && e.stage() == 0 && e.mode == 0o160000)
             .map(|e| e.oid);
-        let sub = open_populated(&sp, &path);
+        let sub = open_populated(&sp, &path).ok().flatten();
         let head = sub.as_ref().and_then(|s| s.head_oid().ok());
         let (src, dst) = if files {
             (idx, head.or(idx))
@@ -1829,7 +1747,7 @@ fn foreach_in(
     let toplevel = sp.work.to_string_lossy().into_owned();
     for e in module_list(sp, &[])? {
         let Some(m) = &e.module else { continue };
-        if !is_active(&cfg, &m.name) || open_populated(sp, &e.path).is_none() {
+        if !is_active(&cfg, &m.name) || open_populated(sp, &e.path)?.is_none() {
             continue;
         }
         let display = format!("{outer}{}", sp.display(&e.path));
@@ -1855,10 +1773,7 @@ fn foreach_in(
             } else {
                 c.arg("-c").arg("\"$@\"").arg("sh").args(cmd);
             }
-            let status = c
-                .current_dir(&abs)
-                // The index of the superproject is not the one of the submodule.
-                .env_remove("GIT_INDEX_FILE")
+            let status = work_in_submodule(&mut c, &abs)
                 .env("name", &m.name)
                 .env("sm_path", &e.path)
                 .env("path", &e.path)
@@ -1874,8 +1789,10 @@ fn foreach_in(
         }
         if recursive {
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            let stopped = format!(
+                "run_command returned non-zero status while recursing in the nested submodules of {display}\n."
+            );
+            in_submodule(&abs, &stopped, |inner| {
                 foreach_in(&inner, cmd, quiet, true, &nested_outer)
             })?;
         }
@@ -2063,7 +1980,7 @@ fn sm_add(args: &[String]) -> CliResult<()> {
         clone_submodule(&sp, &module, &path, &real, None, &uo, &path)?;
         // `add` leaves the submodule on a branch with the work tree checked
         // out; `-b <branch>` makes a local branch tracking origin/<branch>.
-        let mut sub = Repository::discover(&abs)?;
+        let mut sub = open_repo_at(&abs)?;
         if let Some(b) = &module.branch {
             let tip = crate::cmd::shared::resolve_rev(&sub, &format!("refs/remotes/origin/{b}"))
                 .map_err(|_| {
@@ -2080,12 +1997,12 @@ fn sm_add(args: &[String]) -> CliResult<()> {
                 cfg_set(&t, &sec, "merge", &format!("refs/heads/{b}"))
             })?;
         }
-        let sub = Repository::discover(&abs)?;
+        let sub = open_repo_at(&abs)?;
         let head = sub.head_oid()?;
         arks_remote::checkout_commit(&sub, &abs, &head)
             .map_err(|e| CliError::Msg(e.to_string()))?;
     }
-    let sub = Repository::discover(&abs)?;
+    let sub = open_repo_at(&abs)?;
     let head = sub.head_oid()?;
     let sec = format!("submodule.{name}");
     if sub.oid_kind() != sp.repo.oid_kind() && !existing {
