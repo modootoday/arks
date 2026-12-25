@@ -13,6 +13,11 @@ use arks_index::{IndexEntry, sort_entries};
 use arks_refs::RefTarget;
 use std::collections::HashMap;
 use std::fs;
+
+mod first_checkout;
+
+use first_checkout::{first_checkout, move_files};
+
 /// Options shared by `checkout` and `switch` once parsed.
 struct SwitchOpts {
     quiet: bool,
@@ -58,9 +63,13 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
         force: p.on(force_key) || p.on("force"),
         detach: p.on("detach"),
         // `checkout -b <new>` leaves the fast path for an explicit tracking
-        // choice, `-l`, `-m` or `--conflict`; `switch -c` keeps it.
+        // choice, `-l`, `-m`, `--conflict` or `-B`; `switch -c` keeps it.
         no_fast_path: force_key == "force"
-            && (track.is_some() || p.on("-l") || p.on("merge") || p.value("conflict").is_some()),
+            && (track.is_some()
+                || p.on("-l")
+                || p.on("merge")
+                || p.value("conflict").is_some()
+                || p.value("-B").is_some()),
         track,
         guess: p.flag("guess") != Some(false),
         ignore_other_worktrees: p.on("ignore-other-worktrees"),
@@ -238,7 +247,7 @@ fn create_and_switch(
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
         Vec::new()
     } else if head != Some(oid) || start.is_some() || o.no_fast_path {
-        crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)?
+        move_files(&repo, &work, head.as_ref(), &oid)?
     } else {
         Vec::new()
     };
@@ -411,7 +420,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         if o.force {
             return detach_or_force_head();
         }
-        return Ok(());
+        return stay_on_head();
     }
     if positional[0] == "-" || positional[0].starts_with("@{-") {
         match expand_previous(&positional[0]) {
@@ -432,7 +441,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         return if o.force {
             detach_or_force_head()
         } else {
-            Ok(())
+            stay_on_head()
         };
     }
     // git-checkout: an argument that names no branch or commit but a path is a
@@ -478,6 +487,15 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
     switch_branch(&first, &o)
 }
 
+/// `checkout` with no branch: the files stay, unless there is no index yet.
+fn stay_on_head() -> CliResult<()> {
+    let repo = open_repo()?;
+    if let Ok(head) = repo.head_oid() {
+        first_checkout(&repo, &work_tree(&repo)?, Some(&head), &head)?;
+    }
+    Ok(())
+}
+
 /// `checkout -f` with no branch: throw away local changes to tracked files.
 fn detach_or_force_head() -> CliResult<()> {
     let repo = open_repo()?;
@@ -506,7 +524,7 @@ fn checkout_orphan(name: &str, start_point: Option<&str>) -> CliResult<()> {
     // The index and work tree move to <start-point> like a branch switch.
     let work = work_tree(&repo)?;
     let head = repo.head_oid().ok();
-    let carried = crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)?;
+    let carried = move_files(&repo, &work, head.as_ref(), &oid)?;
     // Unborn branch: symbolic HEAD only — do not create refs/heads/<name> yet.
     repo.refs_mut().set_symbolic("HEAD", &full)?;
     if !crate::util::quiet() {
@@ -710,9 +728,8 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     }
     // Same-commit switch (e.g. `branch topic` then `checkout topic`): update
     // HEAD only — skip worktree/index rewrite (git short-circuit class; M17).
-    // Do **not** short-circuit when the index is empty: unbundle/fetch can advance
-    // `refs/heads/<name>` while HEAD already points there, leaving an empty worktree
-    // that still needs materialization (G13 bundle→checkout).
+    // Without an index the files still have to be written: unbundle/fetch can advance
+    // `refs/heads/<name>` while HEAD already points there (G13 bundle→checkout).
     let same_oid = repo.head_oid().ok() == Some(oid);
     let index_populated = arks_index::Index::entry_count_path(&repo.index_path())
         .map(|n| n > 0)
@@ -726,11 +743,9 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     } else if !(same_oid && index_populated) {
         let work = work_tree(&repo)?;
         let head = repo.head_oid().ok();
-        if index_populated {
+        if !first_checkout(&repo, &work, head.as_ref(), &oid)? {
             carried = crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)
                 .map_err(|e| CliError::Msg(format!("{e} (TOCTOU-003)")))?;
-        } else {
-            arks_remote::checkout_commit(&repo, &work, &oid)?;
         }
     }
     let was_current = matches!(repo.head_target(), Ok(RefTarget::Symbolic(ref s)) if *s == full);
@@ -775,7 +790,7 @@ fn detach_to(rev: &str, force: bool) -> CliResult<()> {
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
         Vec::new()
     } else {
-        crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)?
+        move_files(&repo, &work, head.as_ref(), &oid)?
     };
     let from = crate::reflog::head_label(&repo);
     repo.refs_mut().update("HEAD", &oid, None)?;
