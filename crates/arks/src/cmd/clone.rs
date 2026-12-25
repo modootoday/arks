@@ -10,6 +10,8 @@
 //! <https://git-scm.com/docs/gitrepository-layout> (`objects/info/alternates`,
 //! gitfile), <https://git-scm.com/docs/git-sparse-checkout>.
 
+mod git_dir;
+
 use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
 use crate::cmd::remote_local::peel;
 use crate::error::{CliError, CliResult};
@@ -192,20 +194,20 @@ pub(crate) fn clone_new(args: &[String], submodule: bool) -> CliResult<()> {
             )));
         }
     }
+    let local = arks_remote::LocalRemoteUrl::parse(&url).ok();
+    let missing = |p: &Path| !p.exists() || (p.is_dir() && Repository::discover(p).is_err());
+    if local.as_ref().is_some_and(|l| missing(&l.path)) {
+        return Err(CliError::fatal(format!(
+            "repository '{url}' does not exist"
+        )));
+    }
     if !submodule {
         let git_dir = p.value("separate-git-dir").map(PathBuf::from);
+        git_dir::refuse_taken(git_dir.as_deref(), &cwd, &dest)?;
         arks_repo::index_file_for_made(&cwd.join(git_dir.unwrap_or_else(|| dest.join(".git"))));
     }
-    let local = arks_remote::LocalRemoteUrl::parse(&url).ok();
     match local {
-        Some(l) => {
-            if !l.path.exists() {
-                return Err(CliError::fatal(format!(
-                    "repository '{url}' does not exist"
-                )));
-            }
-            clone_local(&p, &url, &l.path, &dest, bare)?;
-        }
+        Some(l) => clone_local(&p, &url, &l.path, &dest, bare)?,
         None => clone_network(&p, &url, &dest)?,
     }
     if let Some(bundle) = p.value("bundle-uri") {
@@ -218,11 +220,8 @@ fn humanish_progress(p: &Parsed, dest: &Path, bare: bool) {
     if p.on("quiet") {
         return;
     }
-    if bare {
-        eprintln!("Cloning into bare repository '{}'...", dest.display());
-    } else {
-        eprintln!("Cloning into '{}'...", dest.display());
-    }
+    let kind = if bare { "bare repository " } else { "" };
+    eprintln!("Cloning into {kind}'{}'...", dest.display());
 }
 
 /// Network clone through the claimed `arks_remote` clients; options that
