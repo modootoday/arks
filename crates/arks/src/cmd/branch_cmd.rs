@@ -652,10 +652,6 @@ fn delete_branches(names: &[String], force: bool, remotes: bool, quiet: bool) ->
         return Err(CliError::fatal("branch name required"));
     }
     let mut repo = open_repo()?;
-    let cur = match repo.head_target()? {
-        RefTarget::Symbolic(s) => Some(s),
-        RefTarget::Direct(_) => None,
-    };
     let head = repo.head_oid().ok();
     let mut errors = Vec::new();
     for name in names {
@@ -672,20 +668,7 @@ fn delete_branches(names: &[String], force: bool, remotes: bool, quiet: bool) ->
             });
             continue;
         };
-        let in_use =
-            cur.as_deref() == Some(full.as_str()) || crate::cmd::bisect::goes_back_to(&repo, &full);
-        if !remotes && in_use {
-            let work = crate::util::work_tree(&repo)
-                .map(|w| w.display().to_string())
-                .unwrap_or_default();
-            errors.push(format!(
-                "error: cannot delete branch '{name}' used by worktree at '{work}'"
-            ));
-            continue;
-        }
-        if !remotes
-            && let Some(at) = crate::cmd::worktree::branch_held_by_other_worktree(&repo, &full)?
-        {
+        if !remotes && let Some(at) = worktree_with(&repo, &full)? {
             errors.push(format!(
                 "error: cannot delete branch '{name}' used by worktree at '{}'",
                 at.display()
@@ -788,19 +771,16 @@ fn rename_branch(pos: &[String], force: bool, copy: bool) -> CliResult<()> {
             "a branch named '{new_short}' already exists"
         )));
     }
-    if old != new && cur.as_deref() == Some(new.as_str()) {
-        let work = crate::util::work_tree(&repo)
-            .map(|w| w.display().to_string())
-            .unwrap_or_default();
-        return Err(CliError::fatal(format!(
-            "cannot force update the branch '{new_short}' used by worktree at '{work}'"
-        )));
+    if old != new && repo.refs().resolve(&new).is_ok() {
+        refuse_update_of_a_checked_out_branch(&repo, &new)?;
     }
-    if old != new && !copy && crate::cmd::bisect::goes_back_to(&repo, &old) {
-        let work = crate::util::work_tree(&repo)?;
+    if old != new
+        && !copy
+        && let Some((at, what)) = crate::cmd::worktree::branch_in_progress_at(&repo, &old)?
+    {
         return Err(CliError::fatal(format!(
-            "branch {old} is being bisected at {}",
-            work.display()
+            "branch {old} is being {what} at {}",
+            at.display()
         )));
     }
     repo.refs_mut().update(&new, &oid, None)?;
@@ -830,6 +810,33 @@ fn rename_branch(pos: &[String], force: bool, copy: bool) -> CliResult<()> {
     Ok(())
 }
 
+/// Refuse to replace a branch that this or another worktree has checked out: its files and
+/// its index would stay those of the old commit (git-branch(1), `-f` and `-M`).
+fn refuse_update_of_a_checked_out_branch(repo: &Repository, full: &str) -> CliResult<()> {
+    match worktree_with(repo, full)? {
+        Some(at) => Err(CliError::fatal(format!(
+            "cannot force update the branch '{}' used by worktree at '{}'",
+            full.trim_start_matches("refs/heads/"),
+            at.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The path of the worktree, this one included, that has `full` checked out, or rebases or
+/// bisects it. A repository without a work tree has none.
+fn worktree_with(repo: &Repository, full: &str) -> CliResult<Option<std::path::PathBuf>> {
+    if matches!(repo.head_target(), Ok(RefTarget::Symbolic(s)) if s == full)
+        && let Ok(work) = crate::util::work_tree(repo)
+    {
+        return Ok(Some(work));
+    }
+    match crate::cmd::worktree::branch_in_progress_at(repo, full)? {
+        Some((at, _)) => Ok(Some(at)),
+        None => crate::cmd::worktree::branch_held_by_other_worktree(repo, full),
+    }
+}
+
 fn create_branch(pos: &[String], force: bool) -> CliResult<()> {
     if pos.len() > 2 {
         return Err(CliError::fatal("too many arguments"));
@@ -848,13 +855,7 @@ fn create_branch(pos: &[String], force: bool) -> CliResult<()> {
                 "a branch named '{name}' already exists"
             )));
         }
-        if let Ok(RefTarget::Symbolic(s)) = repo.head_target()
-            && s == full
-        {
-            return Err(CliError::fatal(
-                "cannot force update the current branch.".to_string(),
-            ));
-        }
+        refuse_update_of_a_checked_out_branch(&repo, &full)?;
     }
     let start = pos.get(1).map(String::as_str).unwrap_or("HEAD");
     let oid = resolve_rev(&repo, start)
