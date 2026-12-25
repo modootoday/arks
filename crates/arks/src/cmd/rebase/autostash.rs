@@ -5,11 +5,13 @@
 //! Cite: git-rebase(1), `--autostash` and `--quit`, <https://git-scm.com/docs/git-rebase>.
 
 use super::state::write_state;
+use crate::cmd::mail::plain_io;
 use crate::cmd::merge_autostash;
 use crate::cmd::stash::{autostash_place, autostash_pop, autostash_take};
 use crate::error::CliResult;
 use arks_repo::Repository;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 const NOTE: &str = "autostash";
@@ -26,6 +28,7 @@ pub(super) fn put_into_stash(repo: &Repository, dir: &Path) -> CliResult<bool> {
         fs::remove_file(&note)?;
         return Ok(is_newest_entry(repo));
     }
+    warn_if_unreadable(repo, &note);
     merge_autostash::put_into_stash(repo, &note)
 }
 
@@ -33,6 +36,7 @@ pub(super) fn put_into_stash(repo: &Repository, dir: &Path) -> CliResult<bool> {
 pub(super) fn bring_back(repo: &Repository, dir: &Path) -> CliResult<()> {
     let note = dir.join(NOTE);
     if !is_empty(&note) {
+        warn_if_unreadable(repo, &note);
         return merge_autostash::bring_back_from(repo, &note);
     }
     fs::remove_file(&note)?;
@@ -40,6 +44,19 @@ pub(super) fn bring_back(repo: &Repository, dir: &Path) -> CliResult<()> {
         autostash_pop()?;
     }
     Ok(())
+}
+
+/// As in git, the rebase ends all the same. A merge that stopped says nothing then.
+fn warn_if_unreadable(repo: &Repository, note: &Path) {
+    if let Err(e) = fs::read(note)
+        && e.kind() != ErrorKind::NotFound
+    {
+        let dir = Some(repo.git_dir()).filter(|dir| dir.ends_with(".git"));
+        let top = dir.and_then(Path::parent);
+        let short = top.and_then(|top| note.strip_prefix(top).ok());
+        let place = short.unwrap_or(note).display();
+        eprintln!("warning: could not read '{place}': {}", plain_io(&e));
+    }
 }
 
 fn is_empty(note: &Path) -> bool {
