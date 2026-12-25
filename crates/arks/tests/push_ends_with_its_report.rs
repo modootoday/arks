@@ -97,7 +97,18 @@ fn answer(dir: &Path, input: &[u8]) -> String {
     assert!(running.0.wait().unwrap().success());
     drop(stdin);
     let all = String::from_utf8(all).unwrap();
-    all[all.find("0000").unwrap() + 4..].to_owned()
+    after_the_refs(&all).to_owned()
+}
+
+/// What follows the list of refs. Its packets are counted, since an id can have "0000" in it.
+fn after_the_refs(mut all: &str) -> &str {
+    loop {
+        let length = usize::from_str_radix(&all[..4], 16).unwrap();
+        all = &all[length.max(4)..];
+        if length == 0 {
+            return all;
+        }
+    }
 }
 
 fn branch(dir: &Path, name: &str) -> Option<String> {
