@@ -65,6 +65,11 @@ impl Wildcard {
         text.bytes().any(|b| SPECIAL.contains(&b))
     }
 
+    /// How many bytes stand before the first wildcard.
+    pub(super) fn plain_bytes(text: &str) -> usize {
+        text.bytes().take_while(|b| !SPECIAL.contains(b)).count()
+    }
+
     pub(super) fn matches(&self, text: &[u8]) -> bool {
         let Some(tokens) = &self.tokens else {
             return false;
