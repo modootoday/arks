@@ -25,6 +25,22 @@ const CONFLICT: &str = "echo edit > k; $P rebase --autostash main; echo r > a; g
 const APPLY: &str = "echo edit > k; $P rebase --autostash --apply main; echo r > a; git add a";
 const PUSH: &str = "echo own > z; $P stash push -q -m own";
 
+/// The same in a linked work tree.
+const LINKED: &str = "git worktree add -q -b other linked topic; cd linked; echo edit > k
+GIT_SEQUENCE_EDITOR='sed -i.bak 1s/pick/edit/' $P rebase -i --autostash main~1";
+
+/// A merge that stops, and what makes the file that names its edits unreadable.
+const MERGE: &str = "echo edit > k; $P merge -q --autostash main; echo r > a; git add a";
+const UNREADABLE: &[&str] = &[
+    "chmod 0 .git/MERGE_AUTOSTASH",
+    "rm .git/MERGE_AUTOSTASH; mkdir .git/MERGE_AUTOSTASH",
+];
+const MERGE_ENDS: &[&str] = &[
+    "$P merge --continue; echo autostash $?; ls .git | grep AUTO",
+    "$P merge --abort; echo autostash $?; ls .git | grep AUTO",
+    "$P merge --quit; echo autostash $?; ls .git | grep AUTO",
+];
+
 /// What the user does while the rebase is stopped.
 const MEANWHILE: &[&str] = &[
     "$P stash list",
@@ -42,6 +58,7 @@ const DAMAGE: &[&str] = &[
     "printf '\\377\\n' > .git/rebase-merge/autostash",
     "git rev-parse HEAD > .git/rebase-merge/autostash",
     "chmod 0 .git/rebase-merge/autostash",
+    "rm .git/rebase-merge/autostash; mkdir .git/rebase-merge/autostash",
     "cut -c1-20 .git/rebase-merge/autostash > .git/x; mv .git/x .git/rebase-merge/autostash",
 ];
 
@@ -221,15 +238,29 @@ fn matches_stock_git() {
         cases.push(vec![NOT_APPLYING, end]);
         cases.push(vec![NOT_APPLYING, LOCK, end, UNLOCK]);
     }
+    for damage in UNREADABLE {
+        cases.extend(MERGE_ENDS.iter().map(|end| vec![MERGE, damage, end]));
+    }
     cases.push(vec![
         "echo edit > k; $P rebase --autostash --exec '$P stash list' main~1",
     ]);
     let own = "echo edit > k; $P rebase --autostash --exec 'echo own > z; $P stash push -q -m own' main~1 main";
     cases.push(vec![own]);
     // Stock git 2.43 lets `gc` remove the edits.
-    let gc = [EDIT, "$P gc -q --prune=now", ENDS[0]];
-    if run("git", &gc).contains("Applied") {
-        cases.push(gc.to_vec());
+    let gc = "$P gc -q --prune=now";
+    if run("git", &[EDIT, gc, ENDS[0]]).contains("Applied") {
+        for end in ENDS {
+            cases.push(vec![EDIT, gc, end]);
+            cases.push(vec![APPLY, gc, end]);
+        }
+        for end in [
+            "$P rebase --continue",
+            "$P rebase --abort",
+            "$P rebase --quit",
+        ] {
+            let end = &*format!("cd linked; {end}").leak();
+            cases.push(vec![LINKED, gc, end, "cd linked; echo autostash $(cat k)"]);
+        }
     }
     let mut wrong = String::new();
     for commands in &cases {

@@ -7,7 +7,6 @@
 //! Cite: <https://git-scm.com/docs/git-merge#Documentation/git-merge.txt---autostash>
 
 use crate::cmd::log_format::read_commit;
-use crate::cmd::mail::plain_io;
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::stash::{
     autostash_apply, autostash_pop, autostash_push_if, autostash_put, autostash_take,
@@ -17,7 +16,6 @@ use crate::util::{open_repo, read_index};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Run `merge` with the edits stashed. `squash` says that it is a squash which
@@ -126,15 +124,8 @@ pub(crate) fn put_into_stash(repo: &Repository, note: &Path) -> CliResult<bool> 
 /// the file can be damaged; then there is nothing to put back, and what was stopped can still
 /// be ended.
 fn read_note(repo: &Repository, note: &Path) -> CliResult<Option<Oid>> {
-    let bytes = match fs::read(note) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            if e.kind() != ErrorKind::NotFound {
-                let place = shown(repo, note);
-                eprintln!("warning: could not read '{place}': {}", plain_io(&e));
-            }
-            return Ok(None);
-        }
+    let Ok(bytes) = fs::read(note) else {
+        return Ok(None);
     };
     let text = String::from_utf8_lossy(&bytes);
     let name = text.trim();
@@ -154,14 +145,6 @@ fn read_note(repo: &Repository, note: &Path) -> CliResult<Option<Oid>> {
         return Ok(None);
     }
     Ok(Some(edits))
-}
-
-/// As git names it: from the top of the work tree, `.git/…`.
-fn shown(repo: &Repository, note: &Path) -> String {
-    let dir = Some(repo.git_dir()).filter(|dir| dir.ends_with(".git"));
-    let top = dir.and_then(Path::parent);
-    let short = top.and_then(|top| note.strip_prefix(top).ok());
-    short.unwrap_or(note).display().to_string()
 }
 
 fn aside(repo: &Repository) -> PathBuf {
