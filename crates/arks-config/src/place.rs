@@ -116,6 +116,7 @@ pub struct ConfigPlace {
     git_dir: PathBuf,
     config: ConfigFile,
     worktree: ConfigFile,
+    inside: bool,
 }
 
 impl ConfigPlace {
@@ -126,6 +127,40 @@ impl ConfigPlace {
             git_dir: git_dir.to_path_buf(),
             config: ConfigFile::in_dir(common_dir, common_shown, "config"),
             worktree: ConfigFile::in_dir(git_dir, shown, "config.worktree"),
+            inside: false,
+        }
+    }
+
+    /// For a command that runs in the git directory (`at_top`) or below it. Measured: git
+    /// names the files `config` or by their whole path then, and `./config` in the errors
+    /// of [`Self::first`].
+    pub fn inside(git_dir: &Path, at_top: bool) -> Self {
+        let mut place = Self::whole(git_dir);
+        for file in [&mut place.config, &mut place.worktree] {
+            if at_top && file.path.parent() == Some(git_dir) {
+                file.shown = file
+                    .path
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            }
+        }
+        place.inside = true;
+        place
+    }
+
+    /// `file` of this place with the name that git gives to it when it looks at the
+    /// repository first.
+    pub fn first(&self, file: &ConfigFile) -> ConfigFile {
+        let name = file
+            .path
+            .file_name()
+            .filter(|_| self.inside && file.path.parent() == Some(&self.git_dir));
+        ConfigFile {
+            path: file.path.clone(),
+            shown: name.map_or_else(
+                || file.shown.clone(),
+                |name| format!("./{}", name.to_string_lossy()),
+            ),
         }
     }
 

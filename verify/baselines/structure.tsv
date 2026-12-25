@@ -1,7 +1,6 @@
 # Structure baseline: kind, item, number. Complete tool output; rows may only shrink.
 # Written by: python3 -I verify/scripts/structure-check.py --update
 duplicate	crates/arks-agent/src/lib.rs	80
-duplicate	crates/arks-config/src/set.rs	40
 duplicate	crates/arks-hub/src/forge/actions.rs	20
 duplicate	crates/arks-hub/src/forge/keys.rs	30
 duplicate	crates/arks-hub/src/forge/mod.rs	10
@@ -26,7 +25,7 @@ duplicate	crates/arks-lease/src/durable.rs	20
 duplicate	crates/arks-object/src/tree.rs	30
 duplicate	crates/arks-pack/src/pack/decode.rs	40
 duplicate	crates/arks-refs/src/reftable/stack.rs	30
-duplicate	crates/arks-remote/src/checkout.rs	300
+duplicate	crates/arks-remote/src/checkout.rs	260
 duplicate	crates/arks-remote/src/checkout/missing.rs	20
 duplicate	crates/arks-remote/src/config.rs	50
 duplicate	crates/arks-remote/src/credential.rs	10

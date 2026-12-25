@@ -25,6 +25,7 @@ impl From<Entry> for RawEntry {
         } = entry;
         Self {
             key: match subsection {
+                _ if section.is_empty() => key,
                 Some(subsection) => format!("{section}.{subsection}.{key}"),
                 None => format!("{section}.{key}"),
             },

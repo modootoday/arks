@@ -146,7 +146,7 @@ impl Repository {
             FilesystemRefStore::open_with_common(&git_dir, Some(&common_dir))?
         };
         let place = place.unwrap_or_else(|| ConfigPlace::whole(&git_dir));
-        let meta = read_repo_config_meta(place.config())?;
+        let meta = read_repo_config_meta(&place.first(place.config()))?;
         let core = core_layout(&place, &git_dir, &common_dir, &meta, resolve.is_some())?;
         let (work_tree, own_core_bare, bare_and_worktree_conflict) = match resolve {
             // Without a repository format version neither `core.bare` nor `core.worktree`
@@ -474,8 +474,12 @@ fn core_layout(
         && meta.worktree_config
         && let Ok(text) = fs::read(&place.worktree().path)
     {
-        read_core_layout(&text, Path::new(&place.worktree().shown), &mut core)
-            .map_err(RepoError::Fatal)?;
+        read_core_layout(
+            &text,
+            Path::new(&place.first(place.worktree()).shown),
+            &mut core,
+        )
+        .map_err(RepoError::Fatal)?;
     }
     Ok(core)
 }
@@ -486,7 +490,7 @@ fn core_layout(
 pub fn check_own_config(place: &ConfigPlace) -> Result<(), ConfigError> {
     let read = || {
         let common_dir = resolve_common_dir(place.git_dir())?;
-        let meta = read_repo_config_meta(place.config())?;
+        let meta = read_repo_config_meta(&place.first(place.config()))?;
         core_layout(place, place.git_dir(), &common_dir, &meta, true)
     };
     match read() {

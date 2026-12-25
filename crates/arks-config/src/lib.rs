@@ -23,7 +23,7 @@ mod text;
 pub use command_line::parse_config_parameters;
 pub use ident::{Ident, IdentError, IdentRole, resolve_ident};
 pub use include_if::{include_if_condition, include_if_matches};
-pub use parse::{ParseError, parse_config_text};
+pub use parse::{ParseError, RawEntry, parse_config_text};
 pub use place::{ConfigError, ConfigFile, ConfigPlace};
 pub use set::{
     ConfigEntry, ConfigScope, ConfigSet, cli_overrides, common_dir_for_started_in, parse_bool,

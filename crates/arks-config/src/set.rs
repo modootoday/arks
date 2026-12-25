@@ -16,6 +16,8 @@ pub enum ConfigScope {
     System,
     Global,
     Local,
+    /// `config.worktree`.
+    Worktree,
     Env,
     Command,
 }
@@ -27,12 +29,16 @@ pub struct ConfigEntry {
     pub scope: ConfigScope,
     /// File the entry was read from (`None` for environment / command line).
     pub origin: Option<PathBuf>,
+    /// How messages name that file.
+    pub shown: Option<String>,
 }
 
 /// Ordered entries; later entries override earlier ones for single-valued reads.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigSet {
     entries: Vec<ConfigEntry>,
+    /// `include.path` is a setting as any other.
+    no_includes: bool,
 }
 
 const MAX_INCLUDE_DEPTH: usize = 10;
@@ -129,6 +135,33 @@ impl ConfigSet {
         Ok(set)
     }
 
+    /// [`Self::read`] as `git config --list` shows it. Without `includes` no file counts
+    /// that another one names.
+    pub fn read_listed(at: Option<&ConfigPlace>, includes: bool) -> Result<Self, ConfigError> {
+        let mut set = Self::with_includes(includes);
+        strictly(|on_error| set.fill(at, false, on_error))?;
+        Ok(set)
+    }
+
+    /// One file, and why the reading ended early.
+    pub fn read_file(
+        file: &ConfigFile,
+        scope: ConfigScope,
+        git_dir: Option<&Path>,
+        includes: bool,
+    ) -> (Self, Result<(), ConfigError>) {
+        let mut set = Self::with_includes(includes);
+        let read = strictly(|on_error| set.add_top(file, scope, git_dir, on_error));
+        (set, read)
+    }
+
+    fn with_includes(includes: bool) -> Self {
+        Self {
+            no_includes: !includes,
+            ..Self::default()
+        }
+    }
+
     /// The settings of the system file and the global files only.
     pub fn read_outside(git_dir: Option<&Path>) -> Result<Self, ConfigError> {
         let mut set = Self::new();
@@ -165,7 +198,7 @@ impl ConfigSet {
                 _ => false,
             };
             if enabled || loose && linked() {
-                self.add_top(at.worktree(), ConfigScope::Local, git_dir, on_error)?;
+                self.add_top(at.worktree(), ConfigScope::Worktree, git_dir, on_error)?;
             }
         }
         let git_dir = at.map(ConfigPlace::git_dir);
@@ -242,7 +275,7 @@ impl ConfigSet {
             Err(Unread::Denied(why)) => ConfigError::Refused {
                 // Measured: a warning first for a file of the repository.
                 before: match scope {
-                    ConfigScope::Local => vec![warning(&why)],
+                    ConfigScope::Local | ConfigScope::Worktree => vec![warning(&why)],
                     _ => Vec::new(),
                 },
                 why: format!("unable to access '{}': {why}", file.shown),
@@ -264,7 +297,7 @@ impl ConfigSet {
         let Some(entry) = self.entries.last() else {
             return Ok(());
         };
-        if !includes(&entry.key, Path::new(""), git_dir) {
+        if self.no_includes || !includes(&entry.key, Path::new(""), git_dir) {
             return Ok(());
         }
         let Some(path) = entry.value.as_deref().map(expand_path) else {
@@ -293,6 +326,7 @@ impl ConfigSet {
             value,
             scope,
             origin: None,
+            shown: None,
         });
     }
 
@@ -332,23 +366,28 @@ impl ConfigSet {
         };
         for entry in Entries::new(text) {
             let entry = match entry {
-                Ok(entry) if entry.section.is_empty() => continue,
                 Ok(entry) => RawEntry::from(entry),
                 Err(line) => {
+                    on_error(bad_line(line, Vec::new()))?;
                     self.entries.truncate(before);
-                    return on_error(bad_line(line, Vec::new()));
+                    return Ok(());
                 }
             };
-            if !includes(&entry.key, &file.path, git_dir) {
-                self.entries.push(ConfigEntry {
-                    key: entry.key,
-                    value: entry.value,
-                    scope,
-                    origin: Some(file.path.clone()),
-                });
+            let path = match !self.no_includes && includes(&entry.key, &file.path, git_dir) {
+                true => Some(entry.value.as_deref().map(expand_path)),
+                false => None,
+            };
+            self.entries.push(ConfigEntry {
+                key: entry.key,
+                value: entry.value,
+                scope,
+                origin: Some(file.path.clone()),
+                shown: Some(file.shown.clone()),
+            });
+            let Some(path) = path else {
                 continue;
-            }
-            let Some(path) = entry.value.as_deref().map(expand_path) else {
+            };
+            let Some(path) = path else {
                 on_error(bad_line(entry.line, vec![NO_INCLUDE_PATH.into()]))?;
                 continue;
             };
