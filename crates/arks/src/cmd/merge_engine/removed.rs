@@ -4,6 +4,7 @@ use super::WorkOp;
 use crate::cmd::merge_helpers::remove_empty_parents;
 use crate::cmd::submodule_state::{any_below, remove_gitlink_dir};
 use arks_index::Index;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -14,10 +15,15 @@ pub(super) fn remove(work: &Path, ops: Vec<WorkOp>, before: &Index) -> Vec<WorkO
         .into_iter()
         .partition(|op| matches!(op, WorkOp::Remove(_)));
     let written: Vec<&String> = rest.iter().filter_map(path_written).collect();
+    let submodules: HashSet<&str> = before
+        .entries
+        .iter()
+        .filter(|e| e.mode == 0o160000)
+        .map(|e| e.path.as_str())
+        .collect();
     for op in &leaving {
         let WorkOp::Remove(path) = op else { continue };
-        let mut entries = before.entries.iter();
-        if !entries.any(|e| e.path == *path && e.mode == 0o160000) {
+        if !submodules.contains(path.as_str()) {
             let _ = fs::remove_file(work.join(path));
         } else if remove_gitlink_dir(work, path, any_below(path, written.iter().copied())) {
             remove_empty_parents(work, &work.join(path));
