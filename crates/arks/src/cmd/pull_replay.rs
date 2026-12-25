@@ -3,6 +3,7 @@
 //! Cite: <https://git-scm.com/docs/git-pull> (`--rebase`),
 //! <https://git-scm.com/docs/git-rebase>.
 
+use crate::cmd::marked::{Marks, Refusal, look_at_present_files};
 use crate::cmd::replay::{
     SequencerOp, apply_deltas, cherry_pick_oid, deltas_for_commit, ensure_applicable, ensure_clean,
     first_parent_set, read_commit, refuse_exclusive_sequencer_state, require_branch, tree_map,
@@ -11,7 +12,7 @@ use crate::cmd::replay_room::{Room, would_be_overwritten};
 use crate::cmd::replay_undo::Before;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, work_tree};
+use crate::util::{open_repo, read_index, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
 
@@ -35,7 +36,16 @@ pub(crate) fn rebase_onto(upstream_rev: &str) -> CliResult<()> {
     let head_map = tree_map(&repo, &head)?;
     let work = work_tree(&repo)?;
     let mut room = Room::new(&work, |p: &str| head_map.contains_key(p));
-    let mut added: Vec<(String, bool)> = crate::cmd::switch_tree::commit_files(&repo, &upstream)?
+    let files = crate::cmd::switch_tree::commit_files(&repo, &upstream)?;
+    let mut prior = read_index(&repo)?.entries;
+    look_at_present_files(&repo, &work, &mut prior);
+    let command = if commits.is_empty() {
+        "merge"
+    } else {
+        "checkout"
+    };
+    let marks = Marks::before_reset(&repo, &work, &prior, &files, Refusal::Pull(command))?;
+    let mut added: Vec<(String, bool)> = files
         .into_iter()
         .filter(|(path, _)| !head_map.contains_key(path))
         .map(|(path, f)| (path, f.mode == 0o160000))
@@ -72,9 +82,9 @@ pub(crate) fn rebase_onto(upstream_rev: &str) -> CliResult<()> {
     }
     drop(repo);
     let done = if commits.is_empty() {
-        fast_forward(&branch, head, upstream).map(|()| Replayed::OnBranch)
+        fast_forward(&branch, head, upstream, &marks).map(|()| Replayed::OnBranch)
     } else {
-        replay_detached(&branch, head, upstream, &commits)
+        replay_detached(&branch, head, upstream, &commits, &marks)
     };
     match done {
         Ok(Replayed::OnBranch) => {}
@@ -105,14 +115,15 @@ pub(crate) fn rebase_onto(upstream_rev: &str) -> CliResult<()> {
     Ok(())
 }
 
-fn checkout_files_of(commit: &Oid) -> CliResult<()> {
+fn checkout_files_of(commit: &Oid, marks: &Marks) -> CliResult<()> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
-    Ok(arks_remote::checkout_commit(&repo, &work, commit)?)
+    arks_remote::checkout_commit_except(&repo, &work, commit, &marks.leave)?;
+    marks.put_back(&repo)
 }
 
-fn fast_forward(branch: &str, head: Oid, upstream: Oid) -> CliResult<()> {
-    checkout_files_of(&upstream)?;
+fn fast_forward(branch: &str, head: Oid, upstream: Oid, marks: &Marks) -> CliResult<()> {
+    checkout_files_of(&upstream, marks)?;
     let mut repo = open_repo()?;
     repo.refs_mut().update(branch, &upstream, Some(&head))?;
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
@@ -133,8 +144,14 @@ enum Replayed {
     BranchMoved(arks_refs::RefsError),
 }
 
-fn replay_detached(branch: &str, head: Oid, upstream: Oid, commits: &[Oid]) -> CliResult<Replayed> {
-    checkout_files_of(&upstream)?;
+fn replay_detached(
+    branch: &str,
+    head: Oid,
+    upstream: Oid,
+    commits: &[Oid],
+    marks: &Marks,
+) -> CliResult<Replayed> {
+    checkout_files_of(&upstream, marks)?;
     let mut repo = open_repo()?;
     repo.refs_mut().update("HEAD", &upstream, None)?;
     let onto = upstream.to_hex();

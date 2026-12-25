@@ -1,6 +1,7 @@
 //! Branch / checkout / switch.
 
 use crate::cmd::hook_points;
+use crate::cmd::marked::Refusal;
 use crate::cmd::opt_parse::{Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::pick::{left_by_checkout, refuse_switch};
 use crate::cmd::rev_spellings::branch_or_rev;
@@ -234,7 +235,7 @@ fn create_and_switch(
     // git skips the tree switch only for `-b <new>` without a start point.
     let work = work_tree(&repo)?;
     let carried = if o.force {
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid)?;
+        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
         Vec::new()
     } else if head != Some(oid) || start.is_some() || o.no_fast_path {
         crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)?
@@ -482,7 +483,7 @@ fn detach_or_force_head() -> CliResult<()> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     if let Ok(h) = repo.head_oid() {
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h)?;
+        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h, Refusal::First)?;
     }
     left_by_checkout(&repo)
 }
@@ -730,7 +731,7 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     let mut carried = Vec::new();
     if force {
         let work = work_tree(&repo)?;
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid)?;
+        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
     } else if !(same_oid && index_populated) {
         let work = work_tree(&repo)?;
         let head = repo.head_oid().ok();
@@ -780,7 +781,7 @@ fn detach_to(rev: &str, force: bool) -> CliResult<()> {
     // The two-way switch also reports carried local changes for a same-commit detach.
     let work = work_tree(&repo)?;
     let carried = if force {
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid)?;
+        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
         Vec::new()
     } else {
         crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)?

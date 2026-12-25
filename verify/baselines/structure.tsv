@@ -59,7 +59,8 @@ duplicate	crates/arks-pack/src/pack/reuse.rs	60
 duplicate	crates/arks-protocol/src/v2.rs	30
 duplicate	crates/arks-refs/src/reftable/stack.rs	110
 duplicate	crates/arks-refs/src/store.rs	80
-duplicate	crates/arks-remote/src/checkout.rs	290
+duplicate	crates/arks-remote/src/checkout.rs	260
+duplicate	crates/arks-remote/src/checkout/missing.rs	20
 duplicate	crates/arks-remote/src/config.rs	50
 duplicate	crates/arks-remote/src/credential.rs	10
 duplicate	crates/arks-remote/src/fetch.rs	130
@@ -188,7 +189,7 @@ file	crates/arks-kinetic/src/notes_history/mod.rs	1150
 file	crates/arks-kinetic/src/snapshot/mod.rs	1300
 file	crates/arks-kinetic/src/store/mod.rs	1850
 file	crates/arks-pack/src/bitmap.rs	1400
-file	crates/arks-remote/src/checkout.rs	1600
+file	crates/arks-remote/src/checkout.rs	1550
 file	crates/arks-remote/src/credential.rs	1450
 file	crates/arks-remote/src/fetch.rs	1500
 file	crates/arks-revset/src/eval.rs	1100
