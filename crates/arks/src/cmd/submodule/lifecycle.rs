@@ -4,13 +4,14 @@ use super::context::{
     Module, Opts, Super, canonical, cfg_remove_section, cfg_set, cfg_unset, edit_file,
     in_submodule, is_active, module_list, open_populated,
 };
+use super::why_kept::why_kept;
 use crate::cmd::other_repository::run_in_submodule;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo_at, read_index, work_tree};
+use crate::util::open_repo_at;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -498,6 +499,10 @@ pub(super) fn sm_deinit(args: &[String]) -> CliResult<()> {
     let sp = Super::open()?;
     let list = module_list(&sp, &o.args)?;
     crate::cmd::config::read_to_edit(&sp.config_path())?;
+    let head = match force {
+        true => HashMap::new(),
+        false => crate::cmd::shared::head_blob_map(&sp.repo)?,
+    };
     for e in &list {
         let Some(m) = &e.module else { continue };
         let display = sp.display(&e.path);
@@ -507,13 +512,22 @@ pub(super) fn sm_deinit(args: &[String]) -> CliResult<()> {
                 "Submodule work tree '{display}' contains a .git directory. This will be replaced with a .git file by using absorbgitdirs."
             )));
         }
-        if !force
-            && let Some(sub) = open_populated(&sp, &e.path)?
-            && (sub.head_oid().ok() != Some(e.oid) || submodule_dirty(&sub)?)
-        {
-            eprintln!(
-                "error: the following file has local modifications:\n    {display}\n(use --cached to keep the file, or -f to force removal)"
-            );
+        let why = match force {
+            true => Ok(None),
+            false => why_kept(&sp, e, &head),
+        };
+        if !matches!(why, Ok(None)) {
+            match why {
+                Err(why) => eprintln!("{why}"),
+                Ok(why) => eprintln!(
+                    "error: the following file has {}:\n    {display}\n({} to force removal)",
+                    why.unwrap_or_default(),
+                    match why {
+                        Some(why) if why.contains('\n') => "use -f",
+                        _ => "use --cached to keep the file, or -f",
+                    }
+                ),
+            }
             return Err(CliError::fatal(format!(
                 "Submodule work tree '{display}' contains local modifications; use '-f' to discard them"
             )));
@@ -563,51 +577,4 @@ pub(super) fn sm_deinit(args: &[String]) -> CliResult<()> {
         }
     }
     Ok(())
-}
-
-/// Tracked or untracked changes in a submodule work tree.
-fn submodule_dirty(sub: &Repository) -> CliResult<bool> {
-    let Ok(work) = work_tree(sub) else {
-        return Ok(false);
-    };
-    let index = read_index(sub)?;
-    let tracked: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
-    for e in index.entries.iter().filter(|e| e.stage() == 0) {
-        let p = work.join(&e.path);
-        if e.mode == 0o160000 {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&p) else {
-            return Ok(true);
-        };
-        let digest = arks_hash::hash_object(arks_hash::ObjectFormat::Sha1, "blob", &bytes)
-            .map_err(|err| CliError::Msg(err.to_string()))?;
-        let oid = Oid::from_bytes(sub.oid_kind(), digest.as_bytes())
-            .map_err(|err| CliError::Msg(err.to_string()))?;
-        if oid != e.oid {
-            return Ok(true);
-        }
-    }
-    let mut stack = vec![work.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir)? {
-            let p = entry?.path();
-            if p.file_name().is_some_and(|n| n == ".git") {
-                continue;
-            }
-            let rel = p
-                .strip_prefix(&work)
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            if p.is_dir() {
-                if !tracked.iter().any(|t| t.starts_with(&format!("{rel}/"))) {
-                    return Ok(true);
-                }
-                stack.push(p);
-            } else if !tracked.contains(rel.as_str()) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
