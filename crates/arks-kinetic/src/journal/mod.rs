@@ -532,6 +532,42 @@ pub struct OperationJournal {
     layout_verified: Arc<AtomicBool>,
 }
 
+/// Sorts `ops` by time, the newest first, but keeps every operation before its parents.
+/// Two operations can carry the same millisecond, and a clock can be set back.
+fn children_first(ops: Vec<Operation>) -> Vec<Operation> {
+    let mut children: BTreeMap<String, usize> = BTreeMap::new();
+    for op in &ops {
+        for parent in op.parent_ops.iter().collect::<BTreeSet<_>>() {
+            *children.entry(parent.clone()).or_default() += 1;
+        }
+    }
+    let mut waiting: BTreeMap<String, Operation> = BTreeMap::new();
+    let mut ready = BTreeMap::new();
+    for op in ops {
+        if children.contains_key(&op.op_id) {
+            waiting.insert(op.op_id.clone(), op);
+        } else {
+            ready.insert((op.timestamp_ms, op.op_id.clone()), op);
+        }
+    }
+    let mut sorted = Vec::with_capacity(ready.len() + waiting.len());
+    while let Some((_, op)) = ready.pop_last() {
+        for parent in op.parent_ops.iter().collect::<BTreeSet<_>>() {
+            let Some(left) = children.get_mut(parent) else {
+                continue;
+            };
+            *left -= 1;
+            if *left == 0
+                && let Some(parent) = waiting.remove(parent)
+            {
+                ready.insert((parent.timestamp_ms, parent.op_id.clone()), parent);
+            }
+        }
+        sorted.push(op);
+    }
+    sorted
+}
+
 impl OperationJournal {
     pub fn open(common_dir: impl AsRef<Path>) -> Result<Self, KineticError> {
         let common_dir = common_dir.as_ref().to_path_buf();
@@ -1036,7 +1072,8 @@ impl OperationJournal {
         Ok(existing)
     }
 
-    /// Walk the Operation DAG in reverse-chronological order (up to `limit`).
+    /// The operations from the heads down, the newest first (up to `limit`).
+    /// An operation never comes after one of its parents, whatever the clock said.
     pub fn op_log(&self, limit: usize) -> Result<Vec<Operation>, KineticError> {
         let heads = self.head_op_ids()?;
         let mut seen = BTreeSet::new();
@@ -1057,11 +1094,7 @@ impl OperationJournal {
                 Err(err) => return Err(err),
             }
         }
-        ops.sort_by(|a, b| {
-            b.timestamp_ms
-                .cmp(&a.timestamp_ms)
-                .then_with(|| b.op_id.cmp(&a.op_id))
-        });
+        let mut ops = children_first(ops);
         if limit > 0 && ops.len() > limit {
             ops.truncate(limit);
         }
