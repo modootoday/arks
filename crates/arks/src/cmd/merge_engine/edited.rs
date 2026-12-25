@@ -31,9 +31,28 @@ pub(super) fn refuse_edited(
             | WorkOp::Write { path, .. } => Some(path.as_str()),
         })
         .collect();
+    // A submodule that moves or goes: a directory or a file in its place is no edit of it.
+    let moved: BTreeSet<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            WorkOp::Remove(path) => Some(path.as_str()),
+            WorkOp::Write { path, side, .. } if side.mode == 0o160000 => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    let stays = |e: &IndexEntry| {
+        let place = fs::symlink_metadata(work.join(&e.path));
+        e.mode == 0o160000
+            && moved.contains(e.path.as_str())
+            && place.is_ok_and(|m| m.is_dir() || m.is_file())
+    };
     let mut list = String::new();
     for e in &crate::util::read_index(repo)?.entries {
-        if e.stage() == 0 && changed.contains(e.path.as_str()) && touched(repo, work, e)? {
+        if e.stage() == 0
+            && changed.contains(e.path.as_str())
+            && !stays(e)
+            && touched(repo, work, e)?
+        {
             list.push_str(&format!("\t{}\n", e.path));
         }
     }

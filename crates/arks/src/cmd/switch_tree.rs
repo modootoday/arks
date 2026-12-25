@@ -128,9 +128,20 @@ fn remove_submodules(
     }
 }
 
+/// Whether a merge only moves or removes a submodule that our side did not change. What is in
+/// its place is then no local change that could be written over.
+pub(crate) fn moves_submodule(
+    base: Option<&TreeFile>,
+    ours: Option<&TreeFile>,
+    theirs: Option<&TreeFile>,
+) -> bool {
+    let submodule = |f: &TreeFile| f.mode == 0o160000;
+    ours.is_some_and(submodule) && base == ours && theirs.is_none_or(submodule)
+}
+
 /// A submodule that moves gets its directory back: a file in its place goes, as in git, which
 /// keeps it when the index has the submodule of the target already or the target has none.
-fn clear_moved(work: &Path, path: &str, to: &Oid, index: &Index) -> std::io::Result<()> {
+pub(crate) fn clear_moved(work: &Path, path: &str, to: &Oid, index: &Index) -> std::io::Result<()> {
     let place = work.join(path);
     let at = index.entries.partition_point(|e| *e.path < *path);
     let entry = index.entries.get(at).filter(|e| e.path == path);
