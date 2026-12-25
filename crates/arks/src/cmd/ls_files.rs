@@ -750,6 +750,9 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
                 }
             }
         }
+        if let Some(ignore) = &ignore {
+            ignore.check()?;
+        }
         if o.killed {
             // Untracked paths in the way of an index entry (a file where a
             // tracked directory goes, or a directory for a tracked file).

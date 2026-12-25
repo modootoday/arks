@@ -1011,7 +1011,9 @@ fn has_untracked(work: &Path, index: &arks_index::Index) -> CliResult<bool> {
         }
         Ok(false)
     }
-    walk(work, "", &tracked, &gitlinks, &mut ig)
+    let found = walk(work, "", &tracked, &gitlinks, &mut ig)?;
+    ig.check()?;
+    Ok(found)
 }
 
 fn branch_ref(name: &str) -> String {

@@ -34,6 +34,7 @@ pub(super) fn pathspec(
     if items.iter().all(|item| item.exclude) {
         let magic = Magic {
             top: place.everything == Everything::WorkTree,
+            icase: settings.icase && !args.is_empty(),
             ..Magic::default()
         };
         let name = if magic.top { "" } else { "." };
@@ -233,6 +234,10 @@ fn item(arg: &str, magic: Magic, place: &Place<'_>) -> Result<Item, PathspecErro
     let pattern = &name[fixed..];
     let wildcard = (!magic.literal && Wildcard::is_in(pattern))
         .then(|| Wildcard::new(pattern, magic.glob, magic.icase));
+    let plain = match &wildcard {
+        Some(_) => fixed + Wildcard::plain_bytes(pattern),
+        None => name.len(),
+    };
     let at_top = match &magic.name {
         Some(_) => {
             let comma = if magic.words.is_empty() { "" } else { "," };
@@ -247,6 +252,7 @@ fn item(arg: &str, magic: Magic, place: &Place<'_>) -> Result<Item, PathspecErro
         wildcard,
         name,
         fixed,
+        plain,
         icase: magic.icase,
         attributes: magic.attributes.unwrap_or_default(),
     })

@@ -7,11 +7,17 @@
 //! decides; `!` re-includes. A pattern with a non-trailing `/` is anchored to
 //! its `.gitignore` directory, otherwise it matches the basename at any
 //! depth; a trailing `/` matches directories only. Globs follow wildmatch
-//! with `WM_PATHNAME` (`*`, `?`, `[...]`, `**`).
+//! with `WM_PATHNAME` (`*`, `?`, `[...]`, `**`). A `.gitignore` that is not in the
+//! work tree and has the skip-worktree mark counts as it is in the index.
 //! Primary: <https://git-scm.com/docs/gitignore>.
 
+use crate::error::{CliError, CliResult};
+use arks_oid::Oid;
+use arks_repo::Repository;
+use arks_store::{ObjectStore, StoreError};
 use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -187,10 +193,58 @@ pub(crate) fn wildmatch(p: &[u8], t: &[u8]) -> bool {
     ti == t.len()
 }
 
+/// The exclude files that the index marks with skip-worktree, by path.
+struct InIndex {
+    repo: Option<Repository>,
+    files: HashMap<String, Oid>,
+}
+
+impl InIndex {
+    fn read(work: &Path, name: &str) -> Self {
+        let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        // The repository that the command works on, or the one of a submodule.
+        let repo = crate::util::open_repo()
+            .ok()
+            .filter(|repo| repo.work_tree().is_some_and(|w| real(w) == real(work)))
+            .or_else(|| Repository::discover(work).ok());
+        let index = repo
+            .as_ref()
+            .and_then(|repo| crate::util::read_index(repo).ok());
+        let named = |path: &str| {
+            path.strip_suffix(name)
+                .is_some_and(|dir| dir.is_empty() || dir.ends_with('/'))
+        };
+        let files = index
+            .into_iter()
+            .flat_map(|index| index.entries)
+            .filter(|e| e.is_skip_worktree() && named(&e.path))
+            .map(|e| (e.path, e.oid))
+            .collect();
+        Self { repo, files }
+    }
+
+    /// The text of `path`; none when the object is not there. An object that is there and
+    /// cannot be read is an error, as in git: its rules may protect files.
+    fn text(&self, path: &str) -> Result<Option<String>, String> {
+        let Some((repo, oid)) = self.repo.as_ref().zip(self.files.get(path)) else {
+            return Ok(None);
+        };
+        match repo.store().get(oid) {
+            Ok(object) => Ok(String::from_utf8(object.payload.to_vec()).ok()),
+            Err(StoreError::NotFound(_)) => Ok(None),
+            Err(why) => Err(format!("cannot read object {oid} of '{path}': {why}")),
+        }
+    }
+}
+
 /// Lazily loaded exclude rules for one work tree.
 pub struct Ignore {
     work: PathBuf,
     per_dir: HashMap<String, Vec<Pat>>,
+    /// The exclude files that only the index has; read when the first one is missing.
+    in_index: Option<InIndex>,
+    /// Why rules are missing that the index has.
+    damage: Option<String>,
     info: Vec<Pat>,
     global: Vec<Pat>,
     global_name: String,
@@ -267,6 +321,8 @@ impl Ignore {
         Self {
             work: work.to_path_buf(),
             per_dir: HashMap::new(),
+            in_index: None,
+            damage: None,
             info,
             global,
             global_name,
@@ -301,6 +357,7 @@ impl Ignore {
     pub fn per_directory(&mut self, name: &str) {
         self.per_dir_name = name.to_string();
         self.per_dir.clear();
+        self.in_index = None;
         self.standard = true;
     }
 
@@ -311,13 +368,22 @@ impl Ignore {
                 return;
             }
             let path = if dir.is_empty() {
-                self.work.join(&self.per_dir_name)
+                self.per_dir_name.clone()
             } else {
-                self.work.join(dir).join(&self.per_dir_name)
+                format!("{dir}/{}", self.per_dir_name)
             };
-            let pats = fs::read_to_string(path)
-                .map(|t| parse(&t))
-                .unwrap_or_default();
+            let text = match fs::read_to_string(self.work.join(&path)) {
+                Err(e) if e.kind() == ErrorKind::NotFound => self
+                    .in_index
+                    .get_or_insert_with(|| InIndex::read(&self.work, &self.per_dir_name))
+                    .text(&path)
+                    .unwrap_or_else(|why| {
+                        self.damage.get_or_insert(why);
+                        None
+                    }),
+                text => text.ok(),
+            };
+            let pats = text.map(|t| parse(&t)).unwrap_or_default();
             self.per_dir.insert(dir.to_string(), pats);
         }
     }
@@ -336,6 +402,15 @@ impl Ignore {
             let subject = if p.anchored { rel_to_base } else { basename };
             wildmatch(&p.glob, subject.as_bytes())
         })
+    }
+
+    /// Ends the command when rules were asked for that cannot be read. To be called after the
+    /// paths have been looked at, and before anything is done with them.
+    pub fn check(&self) -> CliResult<()> {
+        match &self.damage {
+            Some(why) => Err(CliError::fatal(why.clone())),
+            None => Ok(()),
+        }
     }
 
     /// Is the work-tree-relative `rel` excluded? Callers must not ask about
