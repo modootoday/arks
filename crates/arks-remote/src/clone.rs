@@ -12,6 +12,7 @@
 use crate::config::add_remote;
 use crate::error::RemoteError;
 use crate::fetch::{FetchOptions, fetch_git_with, fetch_http_with, fetch_ssh_with};
+use crate::unfinished::UnfinishedClone;
 use crate::url::{GitDaemonUrl, HttpRemoteUrl, LocalRemoteUrl, SshRemoteUrl};
 use arks_refs::RefTarget;
 use arks_repo::Repository;
@@ -80,7 +81,7 @@ fn clone_via_fetch<F>(url: &str, dest: &Path, mut do_fetch: F) -> Result<(), Rem
 where
     F: FnMut(&mut Repository, &str) -> Result<crate::fetch::FetchOutcome, RemoteError>,
 {
-    prepare_dest(dest)?;
+    let unfinished = prepare_dest(dest)?;
     let git_dir = dest.join(".git");
     init_git_dir(&git_dir)?;
     let config = git_dir.join("config");
@@ -90,6 +91,7 @@ where
     let outcome = do_fetch(&mut repo, url)?;
     // Checkout from RAM pack-cache first; persist pack+idx after (no overlap thread).
     let pending = repo.store_mut().take_pending_pack();
+    let mut checked_out = Ok(());
     if let (Some(branch), Some(oid)) = (outcome.head_branch.clone(), outcome.head_oid) {
         repo.refs_mut()
             .update(&branch, &oid, None)
@@ -98,15 +100,17 @@ where
             .set_symbolic("HEAD", &branch)
             .map_err(|e| RemoteError::Msg(e.to_string()))?;
         // Partial-clone: demand-fetch missing HEAD trees/blobs before materializing.
-        backfill_head_objects_if_needed(&mut repo, url, &oid)?;
-        crate::checkout::checkout_commit(&repo, dest, &oid)?;
+        checked_out = backfill_head_objects_if_needed(&mut repo, url, &oid)
+            .and_then(|()| crate::checkout::checkout_commit(&repo, dest, &oid));
     }
     if let Some(pending) = pending {
         pending
             .persist()
             .map_err(|e| RemoteError::Msg(format!("pack persist: {e}")))?;
     }
-    Ok(())
+    // As git: when only the checkout has failed, the repository stays.
+    unfinished.keep();
+    checked_out
 }
 
 /// When `extensions.partialClone` is set, fetch missing trees/blobs for `commit`.
@@ -167,7 +171,7 @@ pub fn clone_local_with(url: &str, dest: &Path, opts: &FetchOptions) -> Result<(
     let local = LocalRemoteUrl::parse(url)?;
     let source = Repository::discover(&local.path)
         .map_err(|e| RemoteError::Msg(format!("local clone source: {e}")))?;
-    prepare_dest(dest)?;
+    let unfinished = prepare_dest(dest)?;
     let git_dir = dest.join(".git");
     init_git_dir(&git_dir)?;
     let config = git_dir.join("config");
@@ -229,6 +233,7 @@ pub fn clone_local_with(url: &str, dest: &Path, opts: &FetchOptions) -> Result<(
         fallback
     };
     let _ = branch;
+    unfinished.keep();
     crate::checkout::checkout_commit(&repo, dest, &head_oid)?;
     Ok(())
 }
@@ -243,27 +248,18 @@ fn init_git_dir(git_dir: &Path) -> Result<(), RemoteError> {
     Ok(())
 }
 
-fn prepare_dest(dest: &Path) -> Result<(), RemoteError> {
-    if dest.exists() {
-        if !dest.is_dir() {
-            return Err(RemoteError::Msg(format!(
-                "destination path '{}' exists and is not a directory",
-                dest.display()
-            )));
-        }
-        let mut entries = fs::read_dir(dest).map_err(|e| RemoteError::Msg(e.to_string()))?;
-        if entries.next().is_some() {
-            // NET-009 (M20 Cx-3): concurrent clone of same URL to shared dest.
-            // Cite: https://git-scm.com/docs/git-clone
-            return Err(RemoteError::Msg(format!(
-                "destination path '{}' exists and is not an empty directory (NET-009 — concurrent clone dest collision refuse)",
-                dest.display()
-            )));
-        }
-    } else {
-        fs::create_dir_all(dest).map_err(|e| RemoteError::Msg(e.to_string()))?;
+fn prepare_dest(dest: &Path) -> Result<UnfinishedClone, RemoteError> {
+    let full = fs::read_dir(dest).is_ok_and(|mut entries| entries.next().is_some());
+    if full || (dest.exists() && !dest.is_dir()) {
+        return Err(RemoteError::Msg(format!(
+            "fatal: destination path '{}' already exists and is not an empty directory.",
+            dest.display()
+        )));
     }
-    Ok(())
+    UnfinishedClone::start(dest, &dest.join(".git")).map_err(|e| {
+        let fatal = e.kind() == std::io::ErrorKind::AlreadyExists;
+        RemoteError::Msg(format!("{}{e}", if fatal { "fatal: " } else { "" }))
+    })
 }
 
 fn copy_dir_recursive(src: PathBuf, dst: PathBuf) -> Result<(), RemoteError> {
