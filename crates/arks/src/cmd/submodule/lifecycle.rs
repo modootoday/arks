@@ -411,7 +411,6 @@ pub(super) fn clone_submodule(
             abs.display()
         )));
     }
-    let _ = fs::remove_dir(&abs);
     if let Some(parent) = gitdir.parent() {
         fs::create_dir_all(parent)?;
     }

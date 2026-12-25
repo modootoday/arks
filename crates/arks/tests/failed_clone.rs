@@ -210,3 +210,20 @@ fn a_signal_leaves_no_directory() {
         }
     });
 }
+
+#[test]
+fn a_submodule_that_cannot_be_cloned_keeps_its_directory() {
+    both(|program, dir| {
+        let head = ok(&source(dir), &["rev-parse", "HEAD"]);
+        let root = dir.join("r");
+        fs::create_dir_all(root.join("m")).unwrap();
+        ok(&root, &["init", "-q"]);
+        let modules = "[submodule \"m\"]\n\tpath = m\n\turl = ../none\n";
+        fs::write(root.join(".gitmodules"), modules).unwrap();
+        let entry = format!("160000,{head},m");
+        ok(&root, &["update-index", "--add", "--cacheinfo", &entry]);
+        let out = run(program, &root, &["submodule", "update", "--init", "m"]);
+        assert!(!out.status.success(), "{program}: {out:?}");
+        assert_eq!(names(root.join("m")), Some(vec![]), "{program}");
+    });
+}
