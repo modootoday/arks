@@ -12,7 +12,13 @@ const ARKS: &str = env!("CARGO_BIN_EXE_arks");
 /// The directory of the linked work tree `l`.
 const OWN: &str = "r/.git/worktrees/l";
 
-/// Exit code and standard output, with `root` written as `ROOT`.
+/// `text` with the name of the directory `root` written as `ROOT`. Only the name: programs can
+/// write the path before it in another form, and it is the same for every copy.
+fn in_root(text: &str, root: &Path) -> String {
+    text.replace(&*root.file_name().unwrap().to_string_lossy(), "ROOT")
+}
+
+/// Exit code and standard output, with the name of `root` written as `ROOT`.
 fn run(
     program: &str,
     root: &Path,
@@ -41,7 +47,7 @@ fn run(
         .env("GIT_COMMITTER_DATE", "1700000000 +0000")
         .output()
         .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout).replace(&*root.to_string_lossy(), "ROOT");
+    let text = in_root(&String::from_utf8_lossy(&out.stdout), root);
     (out.status.code().unwrap_or(-1), text)
 }
 
@@ -83,8 +89,7 @@ fn state(root: &Path) -> Vec<(PathBuf, Vec<String>)> {
         .into_iter()
         .map(|name| {
             let text = fs::read_to_string(root.join(&name)).unwrap_or_else(|_| "none".into());
-            let text = text.replace(&*root.to_string_lossy(), "ROOT");
-            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            let mut lines: Vec<String> = in_root(&text, root).lines().map(str::to_string).collect();
             lines.sort();
             (name, lines)
         })
@@ -174,4 +179,27 @@ fn a_file_that_an_earlier_version_left_does_not_count() {
         run(ARKS, temp.path(), "l", None, args);
     }
     assert_eq!(fs::read_to_string(file).unwrap(), left);
+}
+
+fn set(root: &Path, settings: &[(&str, &str)]) {
+    for (key, value) in settings {
+        git(root, "r", &["config", key, value]);
+    }
+}
+
+#[test]
+fn cherry_finds_the_upstream() {
+    as_git(
+        |root| {
+            set(
+                root,
+                &[
+                    ("branch.l.remote", "origin"),
+                    ("branch.l.merge", "refs/heads/main"),
+                ],
+            );
+            git(root, "l", &["commit", "-q", "--allow-empty", "-m", "two"]);
+        },
+        &[&[&["cherry"]]],
+    );
 }

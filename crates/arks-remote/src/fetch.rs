@@ -285,7 +285,7 @@ where
     ensure_remote_object_format(repo, ad)?;
 
     let (head_branch, head_oid) = head_from_ad(ad);
-    let specs = fetch_specs_for(&repo.git_dir().join("config"), remote_name);
+    let specs = fetch_specs_for(&repo.common_dir().join("config"), remote_name);
     let wants: Vec<Oid> = if let Some(extra) = &opts.want_oids {
         extra.clone()
     } else {
