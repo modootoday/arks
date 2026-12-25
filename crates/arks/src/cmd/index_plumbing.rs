@@ -1030,7 +1030,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                     format!("error: Entry '{p}' not uptodate. Cannot merge."),
                 ));
             }
-        } else if update && !sparse.is_outside(p) && w.join(p).is_file() {
+        } else if update && !sparse.is_outside(w, p) && w.join(p).is_file() {
             return Err(CliError::Exit(
                 128,
                 format!("error: Untracked working tree file '{p}' would be overwritten by merge."),
@@ -1232,8 +1232,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     if update && let Some(w) = work.as_ref() {
-        let known: BTreeSet<&str> = old.entries.iter().map(|e| e.path.as_str()).collect();
-        sparse.leave_out(w, |path| known.contains(path), &mut result, &mut writes);
+        sparse.leave_out(w, &old.entries, &mut result, &mut writes);
         let links = crate::cmd::submodule_state::gitlink_paths(&old.entries);
         crate::cmd::submodule_state::remove_gitlink_dirs(w, &links, &writes);
         for (p, v) in &writes {

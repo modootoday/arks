@@ -103,7 +103,8 @@ impl InTheWay {
 
 /// `switch --discard-changes` gives up edits, not a file that git does not know: refuse to go to
 /// `to` where one is in the way. An ignored file counts only with `keeps_ignored`. As with git,
-/// the first path is named, and equal content does not help.
+/// the first path is named, and equal content does not help. Nothing is written outside of the
+/// sparse patterns, so a new file there has nothing in its way.
 /// Cite: <https://git-scm.com/docs/git-switch> (`--discard-changes`).
 pub(crate) fn refuse_untracked(
     repo: &Repository,
@@ -119,11 +120,14 @@ pub(crate) fn refuse_untracked(
         .map(|e| (e.path.as_str(), e.mode))
         .collect();
     let files = crate::cmd::switch_tree::commit_files(repo, to)?;
+    let outside = crate::cmd::marked::new_outside(repo, work, known.keys().copied(), &files)?;
     let is_dir = |path: &str| fs::symlink_metadata(work.join(path)).is_ok_and(|m| m.is_dir());
     let new = files
         .iter()
         .filter(|(path, file)| {
-            !known.contains_key(path.as_str()) && !(file.mode == SUBMODULE && is_dir(path))
+            !known.contains_key(path.as_str())
+                && !outside.contains_key(*path)
+                && !(file.mode == SUBMODULE && is_dir(path))
         })
         .map(|(path, _)| path.as_str());
     // A tracked file that goes, when a directory is in its place.

@@ -86,12 +86,30 @@ impl SparseRules {
         }
     }
 
+    /// Whether the entry `path` is inside, with what is at its place below `work`: a pattern that
+    /// ends with `/` matches it when a directory is there (measured, git 2.43.0 and 2.56.1).
+    pub(crate) fn includes_at(&self, work: &Path, path: &str) -> bool {
+        match &self.form {
+            Form::Patterns(patterns) if is_directory(work, path) => {
+                let small = self.ignore_case.then(|| path.to_lowercase());
+                patterns
+                    .borrow_mut()
+                    .includes(small.as_deref().unwrap_or(path), true)
+            }
+            _ => self.includes(path),
+        }
+    }
+
     pub(crate) fn cone(&self) -> Option<&Cone> {
         match &self.form {
             Form::Cone(cone) => Some(cone),
             Form::Patterns(_) => None,
         }
     }
+}
+
+pub(crate) fn is_directory(work: &Path, path: &str) -> bool {
+    (work.join(path).symlink_metadata()).is_ok_and(|meta| meta.is_dir())
 }
 
 impl Patterns {

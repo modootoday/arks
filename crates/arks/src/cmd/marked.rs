@@ -6,7 +6,7 @@
 //! 2.43.0 and 2.56.1.
 
 use crate::cmd::diffcore::sources::is_as_recorded;
-use crate::cmd::sparse_rules::SparseRules;
+use crate::cmd::sparse_rules::{SparseRules, is_directory};
 use crate::cmd::switch_tree::TreeFile;
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
@@ -205,26 +205,51 @@ pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool
 /// (measured, git 2.43.0 and 2.56.1).
 pub(crate) fn new_outside<'a>(
     repo: &Repository,
+    work: &Path,
     prior: impl Iterator<Item = &'a str>,
     target: &HashMap<String, TreeFile>,
 ) -> CliResult<HashMap<String, IndexEntry>> {
-    let mut new = HashMap::new();
-    if !crate::cmd::sparse_checkout::is_sparse(repo) {
-        return Ok(new);
-    }
-    let Some(rules) = SparseRules::of(repo) else {
-        return Ok(new);
-    };
     let known: HashSet<&str> = prior.collect();
+    outside(repo, work, target, |path| !known.contains(path))
+}
+
+/// The same for a hard reset, which also leaves a directory in the place of a file that the
+/// index has.
+fn left_outside(
+    repo: &Repository,
+    work: &Path,
+    prior: &[IndexEntry],
+    target: &HashMap<String, TreeFile>,
+) -> CliResult<HashMap<String, IndexEntry>> {
+    let known = prior
+        .iter()
+        .map(|e| (e.path.as_str(), e.is_assume_unchanged()));
+    let known: HashMap<&str, bool> = known.collect();
+    outside(repo, work, target, |path| match known.get(path) {
+        None => true,
+        Some(is_assumed) => !is_assumed && is_directory(work, path),
+    })
+}
+
+fn outside(
+    repo: &Repository,
+    work: &Path,
+    target: &HashMap<String, TreeFile>,
+    is_left: impl Fn(&str) -> bool,
+) -> CliResult<HashMap<String, IndexEntry>> {
+    let mut found = HashMap::new();
+    let Some(rules) = SparseRules::of(repo) else {
+        return Ok(found);
+    };
     let files = target.iter().filter(|(_, f)| f.mode != 0o160000);
-    for (path, f) in files.filter(|(path, _)| !known.contains(path.as_str())) {
-        if !rules.includes(path) {
+    for (path, f) in files.filter(|(path, _)| is_left(path)) {
+        if !rules.includes_at(work, path) {
             let mut e = crate::cmd::working_tree::index_entry_for(repo, path, f.oid, f.mode)?;
             crate::cmd::sparse_checkout::set_skip_worktree(&mut e, true);
-            new.insert(path.clone(), e);
+            found.insert(path.clone(), e);
         }
     }
-    Ok(new)
+    Ok(found)
 }
 
 /// How a command words its refusal.
@@ -285,7 +310,7 @@ impl Refusal<'_> {
 /// The marked entries under `reset --hard`. Git leaves the file of such an entry to the user
 /// (#1013, #1553).
 pub(crate) struct Marks {
-    /// The new entries outside a sparse checkout ([`new_outside`]), and of the marked entries
+    /// The new entries outside a sparse checkout ([`left_outside`]), and of the marked entries
     /// that the target has as well those with the skip-worktree bit, those whose file is
     /// as recorded, and for the autostash all: neither the entry nor the file is touched, whatever
     /// stands in its place.
@@ -304,7 +329,7 @@ impl Marks {
         refusal: Refusal,
     ) -> CliResult<Self> {
         let mut marks = Self {
-            leave: new_outside(repo, prior.iter().map(|e| e.path.as_str()), target)?,
+            leave: left_outside(repo, work, prior, target)?,
             bits: HashMap::new(),
         };
         let mut touched = Vec::new();
@@ -314,7 +339,7 @@ impl Marks {
             let to = target.get(&e.path);
             let same = to.is_some_and(|f| f.oid == e.oid && f.mode == e.mode);
             let is_touched = is_touched(repo, work, e);
-            if !same && is_touched {
+            if !same && is_touched && !marks.leave.contains_key(&e.path) {
                 touched.push(e.path.as_str());
             }
             // A file that is as the index records it is not written again.

@@ -201,6 +201,7 @@ fn what_is_not_tracked_outside_stays() {
             "checkout -q -f",
             "checkout -q -f other",
             "switch -q --discard-changes other",
+            "switch -q --discard-changes --no-overwrite-ignore other",
             "stash -q",
             "read-tree --reset -u HEAD",
             "read-tree --reset -u other",
@@ -211,6 +212,46 @@ fn what_is_not_tracked_outside_stays() {
             let of = |program| run(program, "echo 2 > d3/f; echo 3 > d3/new", &mine, &command);
             let (git, arks) = (of("git"), of(env!("CARGO_BIN_EXE_arks")));
             assert!(git.starts_with("= 0\n"), "{mine} | {command}: {git}");
+            if git != arks {
+                wrong += &format!("== {mine} | {command}\n-- git\n{git}-- arks\n{arks}\n");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A directory in the place of a file of the index. It stays when the file is outside, and it is
+/// outside with `!/*/` too: with a directory there, the pattern counts.
+#[test]
+fn a_directory_in_the_place_of_a_file_outside_stays() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let mut wrong = String::new();
+    let patterns = "echo 1 > top; git add top; git commit -qm top; git sparse-checkout set --no-cone '/*' '!/*/' '/d1/'";
+    for mine in [
+        "mkdir -p d3/f; echo mine > d3/f/x",
+        "mkdir -p d3/f; echo mine > d3/f/x; git sparse-checkout reapply 2> /dev/null",
+        &format!("{patterns}; rm top; mkdir top; echo mine > top/x"),
+        &format!("{patterns}; git rm -q --cached top; rm -f top; mkdir top; echo mine > top/x"),
+    ] {
+        for command in [
+            "reset -q --hard",
+            "reset -q --hard other",
+            "checkout -q -f",
+            "checkout -q -f other",
+            "switch -q -f other",
+            "switch -q --discard-changes other",
+            "stash -q",
+            "read-tree --reset -u HEAD",
+            "read-tree --reset -u other",
+        ] {
+            let mine = format!("{mine}; echo edit > d1/f");
+            let command = format!("$P {command}");
+            let of = |program| run(program, "echo 2 > d3/f; echo 2 > top", &mine, &command);
+            let (git, arks) = (of("git"), of(env!("CARGO_BIN_EXE_arks")));
+            assert!(git.contains("/x: mine"), "{mine} | {command}: {git}");
             if git != arks {
                 wrong += &format!("== {mine} | {command}\n-- git\n{git}-- arks\n{arks}\n");
             }

@@ -53,7 +53,7 @@ pub(crate) fn keep_or_merge_check(
     let known: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
     let outside = match keep {
         true => HashMap::new(),
-        false => new_outside(repo, known.iter().copied(), &tgt)?,
+        false => new_outside(repo, work, known.iter().copied(), &tgt)?,
     };
     let mut paths: Vec<&str> = head.keys().chain(tgt.keys()).map(String::as_str).collect();
     if !keep {
@@ -332,7 +332,7 @@ pub(crate) fn merge_reset_tree(
         }
     }
     let known = idx.keys().chain(&unmerged).map(String::as_str);
-    let outside = new_outside(repo, known, &tgt)?;
+    let outside = new_outside(repo, work, known, &tgt)?;
     // The check has found nothing of the user in a directory where a file goes.
     let mut room = Room::new(work, |path| {
         idx.contains_key(path) || unmerged.iter().any(|p| p == path)
