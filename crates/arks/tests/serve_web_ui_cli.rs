@@ -2993,8 +2993,11 @@ fn serve_v130_multi_repo_csrf_admin_delete_and_registration_controls() {
             root_disabled.path().to_str().unwrap(),
             "--listen",
             &addr_dis.to_string(),
+            "--no-ssh",
+            "--no-forge",
         ])
         .env("ARKS_DISABLE_REGISTRATION", "1")
+        .env("ARKS_SERVE_CONFIG", root_disabled.path().join("serve.conf"))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -3019,8 +3022,11 @@ fn serve_v130_multi_repo_csrf_admin_delete_and_registration_controls() {
             root_reader.path().to_str().unwrap(),
             "--listen",
             &addr_rdr.to_string(),
+            "--no-ssh",
+            "--no-forge",
         ])
         .env("ARKS_DEFAULT_REGISTER_ROLE", "reader")
+        .env("ARKS_SERVE_CONFIG", root_reader.path().join("serve.conf"))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
