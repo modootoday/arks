@@ -35,6 +35,14 @@ impl Super {
         Ok(Self { repo, work, prefix })
     }
 
+    /// The submodule at `dir`, which has submodules itself.
+    fn at(dir: &Path) -> CliResult<Self> {
+        let repo = crate::util::open_repo_at(dir)?;
+        let work = canonical(&work_tree(&repo)?);
+        let prefix = String::new();
+        Ok(Self { repo, work, prefix })
+    }
+
     pub(super) fn config_path(&self) -> PathBuf {
         self.repo.common_dir().join("config")
     }
@@ -47,8 +55,28 @@ impl Super {
         self.work.join(".gitmodules")
     }
 
+    /// The submodules that `.gitmodules` names. Where the work tree has none, the file in the
+    /// index counts, and else the one of the current commit.
     pub(super) fn gitmodules(&self) -> Vec<Module> {
-        parse_gitmodules(&fs::read_to_string(self.gitmodules_path()).unwrap_or_default())
+        let text = match fs::read_to_string(self.gitmodules_path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.recorded_gitmodules(),
+            read => read.ok(),
+        };
+        parse_gitmodules(&text.unwrap_or_default())
+    }
+
+    fn recorded_gitmodules(&self) -> Option<String> {
+        let index = read_index(&self.repo).ok()?;
+        let blob = match index.entries.iter().find(|e| e.path == ".gitmodules") {
+            Some(staged) => (staged.stage() == 0).then_some(staged.oid)?,
+            None => {
+                let head = self.repo.head_oid().ok()?;
+                let files = crate::cmd::switch_tree::commit_files(&self.repo, &head).ok()?;
+                files.get(".gitmodules")?.oid
+            }
+        };
+        let blob = self.repo.get_object(&blob).ok()?;
+        Some(String::from_utf8_lossy(&blob.payload).into_owned())
     }
 
     /// Path shown to the user: relative to the current directory.
@@ -550,25 +578,29 @@ pub(super) fn is_active(cfg: &arks_config::ConfigSet, name: &str) -> bool {
 }
 
 /// Opened submodule repository when `path` is a populated checkout.
-pub(super) fn open_populated(sp: &Super, path: &str) -> Option<Repository> {
-    let abs = sp.work.join(path);
-    if !abs.join(".git").exists() {
-        return None;
-    }
-    Repository::discover(&abs).ok().filter(|r| {
-        r.work_tree()
-            .map(|w| canonical(w) == canonical(&abs))
-            .unwrap_or(false)
-    })
+pub(super) fn open_populated(sp: &Super, path: &str) -> CliResult<Option<Repository>> {
+    crate::util::find_repo_at(&sp.work.join(path))
 }
 
-/// Run `f` with the current directory switched to `dir`.
-pub(super) fn in_dir<T>(dir: &Path, f: impl FnOnce() -> CliResult<T>) -> CliResult<T> {
+/// Run `f` for the submodule at `dir`, with the current directory there. `stopped` says that
+/// it went wrong inside, after the words for what it was.
+pub(super) fn in_submodule<T>(
+    dir: &Path,
+    stopped: &str,
+    f: impl FnOnce(Super) -> CliResult<T>,
+) -> CliResult<T> {
     let prev = std::env::current_dir()?;
     std::env::set_current_dir(dir)?;
-    let r = f();
+    let r = Super::at(dir).and_then(f);
     let _ = std::env::set_current_dir(prev);
-    r
+    r.map_err(|inside| {
+        let words = match &inside {
+            CliError::Msg(words) => format!("error: {words}\n"),
+            CliError::Exit(_, words) if words.is_empty() => String::new(),
+            other => format!("{other}\n"),
+        };
+        CliError::Exit(128, format!("{words}fatal: {stopped}"))
+    })
 }
 
 // ------------------------------------------------------------------ opts --

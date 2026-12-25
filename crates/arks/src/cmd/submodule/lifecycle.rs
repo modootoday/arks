@@ -1,15 +1,17 @@
 //! Submodule lifecycle subcommands (`init`, `update`, `deinit`) and clone/worktree linking.
 
 use super::context::{
-    Module, Opts, Super, canonical, cfg_remove_section, cfg_set, cfg_unset, edit_file, in_dir,
-    is_active, module_list, open_populated,
+    Module, Opts, Super, canonical, cfg_remove_section, cfg_set, cfg_unset, edit_file,
+    in_submodule, is_active, module_list, open_populated,
 };
+use super::why_kept::why_kept;
+use crate::cmd::other_repository::run_in_submodule;
 use crate::error::{CliError, CliResult};
-use crate::util::{read_index, work_tree};
+use crate::util::open_repo_at;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -155,10 +157,16 @@ pub(super) fn sm_update(args: &[String]) -> CliResult<()> {
     if init {
         init_modules(&sp, &o.args, uo.quiet)?;
     }
-    update_in(&sp, &o.args, &uo, "")
+    match update_in(&sp, &o.args, &uo, "")? {
+        true => Ok(()),
+        false => Err(CliError::silent(1)),
+    }
 }
 
-fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliResult<()> {
+/// Update the submodules of `sp`. `false` when a commit could not be checked out in one of
+/// them: that one stays as it is, and the others are updated all the same.
+fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliResult<bool> {
+    let mut updated = true;
     let cfg = sp.config();
     for e in module_list(sp, specs)? {
         let display = format!("{outer}{}", sp.display(&e.path));
@@ -188,7 +196,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         let (sub, just_cloned) = open_or_clone(sp, m, &e.path, &url, o, &display)?;
         let head = sub.head_oid().ok();
         if o.remote && !o.no_fetch && !just_cloned {
-            in_dir(&abs, || crate::cmd::fetch::cmd_fetch(&["-q".to_string()])).map_err(|_| {
+            run_in_submodule(&abs, &["fetch", "-q"]).map_err(|_| {
                 CliError::fatal(format!("Unable to fetch in submodule path '{display}'"))
             })?;
         }
@@ -197,11 +205,11 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         } else {
             e.oid
         };
-        let sub = Repository::discover(&abs)?;
+        let sub = open_repo_at(&abs)?;
         if sub.get_object(&target).is_err() && !o.no_fetch {
-            in_dir(&abs, || crate::cmd::fetch::cmd_fetch(&["-q".to_string()]))?;
+            run_in_submodule(&abs, &["fetch", "-q"])?;
         }
-        let sub = Repository::discover(&abs)?;
+        let sub = open_repo_at(&abs)?;
         if sub.get_object(&target).is_err() {
             return Err(CliError::fatal(format!(
                 "Fetched in submodule path '{display}', but it did not contain {}. Direct fetching of that commit failed.",
@@ -217,14 +225,13 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         if head != Some(target) || o.force || just_cloned {
             match mode.as_str() {
                 "merge" => {
-                    in_dir(&abs, || {
-                        let mut a = vec![target.to_hex()];
-                        if o.quiet {
-                            a.insert(0, "-q".into());
-                        }
-                        crate::cmd::merge::cmd_merge(&a)
-                    })
-                    .map_err(|_| {
+                    let mut merge = vec!["merge"];
+                    if o.quiet {
+                        merge.push("-q");
+                    }
+                    let onto = target.to_hex();
+                    merge.push(&onto);
+                    run_in_submodule(&abs, &merge).map_err(|_| {
                         CliError::fatal(format!(
                             "Unable to merge '{}' in submodule path '{display}'",
                             target.to_hex()
@@ -238,7 +245,7 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                     }
                 }
                 "rebase" => {
-                    in_dir(&abs, || match (head, sub.head_target()) {
+                    match (head, sub.head_target()) {
                         // Upstream already in history: git-rebase reports
                         // the branch up to date and changes nothing.
                         (Some(h), Ok(RefTarget::Symbolic(r)))
@@ -252,8 +259,8 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                             }
                             Ok(())
                         }
-                        _ => crate::cmd::rebase::cmd_rebase(&[target.to_hex()]),
-                    })
+                        _ => run_in_submodule(&abs, &["rebase", &target.to_hex()]),
+                    }
                     .map_err(|_| {
                         CliError::fatal(format!(
                             "Unable to rebase '{}' in submodule path '{display}'",
@@ -268,14 +275,15 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
                     }
                 }
                 _ => {
-                    detach_checkout(&sub, &abs, head.as_ref(), &target, o.force || just_cloned)
-                        .map_err(|err| {
-                            eprintln!("{err}");
-                            CliError::fatal(format!(
-                                "Unable to checkout '{}' in submodule path '{display}'",
-                                target.to_hex()
-                            ))
-                        })?;
+                    let force = o.force || just_cloned;
+                    if let Err(why) = detach_checkout(&sub, &abs, head.as_ref(), &target, force) {
+                        eprintln!(
+                            "{why}\nfatal: Unable to checkout '{}' in submodule path '{display}'",
+                            target.to_hex()
+                        );
+                        updated = false;
+                        continue;
+                    }
                     if !o.quiet {
                         println!(
                             "Submodule path '{display}': checked out '{}'",
@@ -287,16 +295,20 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
         }
         if o.recursive {
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            let stopped = format!("Failed to recurse into submodule path '{display}'");
+            let inside = in_submodule(&abs, &stopped, |inner| {
                 if o.init {
                     init_modules(&inner, &[], o.quiet)?;
                 }
                 update_in(&inner, &[], o, &nested_outer)
             })?;
+            if !inside {
+                eprintln!("fatal: {stopped}");
+                updated = false;
+            }
         }
     }
-    Ok(())
+    Ok(updated)
 }
 
 /// The repository of a submodule that is updated, and whether it was made just now. Files that
@@ -314,7 +326,7 @@ fn open_or_clone(
             "Unable to find current revision in submodule path '{display}'"
         ))
     };
-    if let Some(sub) = open_populated(sp, path) {
+    if let Some(sub) = open_populated(sp, path).map_err(|_| no_revision())? {
         return match sub.head_oid() {
             Ok(_) => Ok((sub, false)),
             Err(_) => Err(no_revision()),
@@ -325,7 +337,7 @@ fn open_or_clone(
         return Err(no_revision());
     }
     clone_submodule(sp, m, path, url, None, o, display)?;
-    let sub = open_populated(sp, path)
+    let sub = open_populated(sp, path)?
         .ok_or_else(|| CliError::fatal(format!("Unable to find submodule '{display}'")))?;
     Ok((sub, true))
 }
@@ -497,6 +509,10 @@ pub(super) fn sm_deinit(args: &[String]) -> CliResult<()> {
     let sp = Super::open()?;
     let list = module_list(&sp, &o.args)?;
     crate::cmd::config::read_to_edit(&sp.config_path())?;
+    let head = match force {
+        true => HashMap::new(),
+        false => crate::cmd::shared::head_blob_map(&sp.repo)?,
+    };
     for e in &list {
         let Some(m) = &e.module else { continue };
         let display = sp.display(&e.path);
@@ -506,13 +522,22 @@ pub(super) fn sm_deinit(args: &[String]) -> CliResult<()> {
                 "Submodule work tree '{display}' contains a .git directory. This will be replaced with a .git file by using absorbgitdirs."
             )));
         }
-        if !force
-            && let Some(sub) = open_populated(&sp, &e.path)
-            && (sub.head_oid().ok() != Some(e.oid) || submodule_dirty(&sub)?)
-        {
-            eprintln!(
-                "error: the following file has local modifications:\n    {display}\n(use --cached to keep the file, or -f to force removal)"
-            );
+        let why = match force {
+            true => Ok(None),
+            false => why_kept(&sp, e, &head),
+        };
+        if !matches!(why, Ok(None)) {
+            match why {
+                Err(why) => eprintln!("{why}"),
+                Ok(why) => eprintln!(
+                    "error: the following file has {}:\n    {display}\n({} to force removal)",
+                    why.unwrap_or_default(),
+                    match why {
+                        Some(why) if why.contains('\n') => "use -f",
+                        _ => "use --cached to keep the file, or -f",
+                    }
+                ),
+            }
             return Err(CliError::fatal(format!(
                 "Submodule work tree '{display}' contains local modifications; use '-f' to discard them"
             )));
@@ -562,51 +587,4 @@ pub(super) fn sm_deinit(args: &[String]) -> CliResult<()> {
         }
     }
     Ok(())
-}
-
-/// Tracked or untracked changes in a submodule work tree.
-fn submodule_dirty(sub: &Repository) -> CliResult<bool> {
-    let Ok(work) = work_tree(sub) else {
-        return Ok(false);
-    };
-    let index = read_index(sub)?;
-    let tracked: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
-    for e in index.entries.iter().filter(|e| e.stage() == 0) {
-        let p = work.join(&e.path);
-        if e.mode == 0o160000 {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&p) else {
-            return Ok(true);
-        };
-        let digest = arks_hash::hash_object(arks_hash::ObjectFormat::Sha1, "blob", &bytes)
-            .map_err(|err| CliError::Msg(err.to_string()))?;
-        let oid = Oid::from_bytes(sub.oid_kind(), digest.as_bytes())
-            .map_err(|err| CliError::Msg(err.to_string()))?;
-        if oid != e.oid {
-            return Ok(true);
-        }
-    }
-    let mut stack = vec![work.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir)? {
-            let p = entry?.path();
-            if p.file_name().is_some_and(|n| n == ".git") {
-                continue;
-            }
-            let rel = p
-                .strip_prefix(&work)
-                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            if p.is_dir() {
-                if !tracked.iter().any(|t| t.starts_with(&format!("{rel}/"))) {
-                    return Ok(true);
-                }
-                stack.push(p);
-            } else if !tracked.contains(rel.as_str()) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }

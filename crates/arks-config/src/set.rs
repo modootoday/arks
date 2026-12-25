@@ -418,12 +418,24 @@ pub fn discover_git_dir(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The git directory of the repository that the command works on.
+static STARTED_IN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Let `GIT_COMMON_DIR` count for the repository `git_dir` only, the first one that this
+/// process opens for a command. Another one, such as a submodule, has its own settings.
+pub fn common_dir_for_started_in(git_dir: &Path) {
+    let _ = STARTED_IN.set(git_dir.to_path_buf());
+}
+
 /// Resolve the common Git directory for `git_dir` (`$GIT_COMMON_DIR`, then
 /// `<git_dir>/commondir`, else `git_dir` itself).
 ///
 /// Cite: <https://git-scm.com/docs/gitrepository-layout> (`commondir`).
 pub fn resolve_common_dir(git_dir: &Path) -> PathBuf {
-    if let Some(env_cd) = env::var_os("GIT_COMMON_DIR").filter(|v| !v.is_empty()) {
+    let counts = STARTED_IN
+        .get()
+        .is_none_or(|started_in| !paths_differ(started_in, git_dir));
+    if counts && let Some(env_cd) = env::var_os("GIT_COMMON_DIR").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(env_cd);
         let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
         return fs::canonicalize(&resolved).unwrap_or(resolved);

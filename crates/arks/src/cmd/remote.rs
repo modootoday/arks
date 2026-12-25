@@ -103,12 +103,8 @@ pub(crate) fn refuse_busy_reference(ref_path: &std::path::Path) -> CliResult<()>
 /// or http(s) download with race/truncation honesty).
 pub(crate) fn seed_bundle_uri(uri: &str, dest: &std::path::Path) -> CliResult<()> {
     let local_bundle = resolve_bundle_uri(uri)?;
-    let cwd = std::env::current_dir().map_err(|e| CliError::Msg(e.to_string()))?;
-    std::env::set_current_dir(dest).map_err(|e| CliError::Msg(e.to_string()))?;
-    let unbundle_args = vec!["unbundle".into(), local_bundle.display().to_string()];
-    let res = crate::cmd::bundle::cmd_bundle(&unbundle_args);
-    let _ = std::env::set_current_dir(&cwd);
-    res?;
+    let bundle = local_bundle.display().to_string();
+    crate::cmd::other_repository::run_in(dest, &["bundle", "unbundle", &bundle])?;
     eprintln!("note: FS5/NET-006 — seeded objects from --bundle-uri {uri}");
     Ok(())
 }

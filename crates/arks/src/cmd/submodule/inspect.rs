@@ -1,7 +1,10 @@
 //! Read-only inspection and traversal subcommands (`status`, `summary`, `foreach`).
 
-use super::context::{Opts, Super, in_dir, is_active, module_list, normalize, open_populated};
+use super::context::{
+    Opts, Super, in_submodule, is_active, module_list, normalize, open_populated,
+};
 use super::usage;
+use crate::cmd::other_repository::work_in_submodule;
 use crate::error::{CliError, CliResult};
 use crate::util::read_index;
 use arks_object::{Commit, ObjectKind};
@@ -42,7 +45,10 @@ fn status_in(
             continue;
         }
         let Some(m) = &e.module else { continue };
-        let sub = open_populated(sp, &e.path).filter(|_| is_active(&cfg, &m.name));
+        let sub = match is_active(&cfg, &m.name) {
+            true => open_populated(sp, &e.path)?,
+            false => None,
+        };
         let Some(sub) = sub else {
             if !quiet {
                 println!("-{} {display}", e.oid.to_hex());
@@ -61,8 +67,8 @@ fn status_in(
         if recursive {
             let abs = sp.work.join(&e.path);
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            let stopped = format!("failed to recurse into submodule '{display}'");
+            in_submodule(&abs, &stopped, |inner| {
                 status_in(&inner, &[], cached, true, quiet, &nested_outer)
             })?;
         }
@@ -223,7 +229,7 @@ pub(super) fn sm_summary(args: &[String]) -> CliResult<()> {
             .iter()
             .find(|e| e.path == path && e.stage() == 0 && e.mode == 0o160000)
             .map(|e| e.oid);
-        let sub = open_populated(&sp, &path);
+        let sub = open_populated(&sp, &path).ok().flatten();
         let head = sub.as_ref().and_then(|s| s.head_oid().ok());
         let (src, dst) = if files {
             (idx, head.or(idx))
@@ -429,7 +435,7 @@ fn foreach_in(
     let toplevel = sp.work.to_string_lossy().into_owned();
     for e in module_list(sp, &[])? {
         let Some(m) = &e.module else { continue };
-        if !is_active(&cfg, &m.name) || open_populated(sp, &e.path).is_none() {
+        if !is_active(&cfg, &m.name) || open_populated(sp, &e.path)?.is_none() {
             continue;
         }
         let display = format!("{outer}{}", sp.display(&e.path));
@@ -455,10 +461,7 @@ fn foreach_in(
             } else {
                 c.arg("-c").arg("\"$@\"").arg("sh").args(cmd);
             }
-            let status = c
-                .current_dir(&abs)
-                // The index of the superproject is not the one of the submodule.
-                .env_remove("GIT_INDEX_FILE")
+            let status = work_in_submodule(&mut c, &abs)
                 .env("name", &m.name)
                 .env("sm_path", &e.path)
                 .env("path", &e.path)
@@ -474,8 +477,10 @@ fn foreach_in(
         }
         if recursive {
             let nested_outer = format!("{display}/");
-            in_dir(&abs, || {
-                let inner = Super::open()?;
+            let stopped = format!(
+                "run_command returned non-zero status while recursing in the nested submodules of {display}\n."
+            );
+            in_submodule(&abs, &stopped, |inner| {
                 foreach_in(&inner, cmd, quiet, true, &nested_outer)
             })?;
         }

@@ -1,18 +1,17 @@
 //! Submodule administration and creation subcommands (`sync`, `set-branch`, `set-url`, `absorbgitdirs`, `add`).
 
 use super::context::{
-    Module, Opts, Super, canonical, cfg_set, cfg_unset, edit_file, in_dir, is_relative_url,
+    Module, Opts, Super, canonical, cfg_set, cfg_unset, edit_file, in_submodule, is_relative_url,
     module_list, normalize, open_populated,
 };
 use super::lifecycle::{UpdateOpts, clone_submodule, link_worktree};
 use super::usage;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, write_index};
+use crate::util::{open_repo, open_repo_at, read_index, write_index};
 use arks_index::{IndexEntry, sort_entries};
 use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
-use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::fs;
 use std::path::Path;
@@ -57,7 +56,7 @@ fn sync_in(
         edit_file(&sp.config_path(), |t| {
             cfg_set(t, &format!("submodule.{}", m.name), "url", &url)
         })?;
-        if let Some(sub) = open_populated(sp, &e.path) {
+        if let Some(sub) = open_populated(sp, &e.path)? {
             let scfg = arks_config::ConfigSet::load(Some(sub.common_dir()));
             let remote = match sub.head_target() {
                 Ok(RefTarget::Symbolic(r)) => r
@@ -72,8 +71,8 @@ fn sync_in(
             if recursive {
                 let abs = sp.work.join(&e.path);
                 let nested_outer = format!("{display}/");
-                in_dir(&abs, || {
-                    let inner = Super::open()?;
+                let stopped = format!("failed to recurse into submodule '{display}'");
+                in_submodule(&abs, &stopped, |inner| {
                     sync_in(&inner, &[], quiet, true, &nested_outer)
                 })?;
             }
@@ -339,7 +338,7 @@ pub(super) fn sm_add(args: &[String]) -> CliResult<()> {
         clone_submodule(&sp, &module, &path, &real, None, &uo, &path)?;
         // `add` leaves the submodule on a branch with the work tree checked
         // out; `-b <branch>` makes a local branch tracking origin/<branch>.
-        let mut sub = Repository::discover(&abs)?;
+        let mut sub = open_repo_at(&abs)?;
         if let Some(b) = &module.branch {
             let tip = crate::cmd::shared::resolve_rev(&sub, &format!("refs/remotes/origin/{b}"))
                 .map_err(|_| {
@@ -356,12 +355,12 @@ pub(super) fn sm_add(args: &[String]) -> CliResult<()> {
                 cfg_set(&t, &sec, "merge", &format!("refs/heads/{b}"))
             })?;
         }
-        let sub = Repository::discover(&abs)?;
+        let sub = open_repo_at(&abs)?;
         let head = sub.head_oid()?;
         arks_remote::checkout_commit(&sub, &abs, &head)
             .map_err(|e| CliError::Msg(e.to_string()))?;
     }
-    let sub = Repository::discover(&abs)?;
+    let sub = open_repo_at(&abs)?;
     let head = sub.head_oid()?;
     let sec = format!("submodule.{name}");
     if sub.oid_kind() != sp.repo.oid_kind() && !existing {

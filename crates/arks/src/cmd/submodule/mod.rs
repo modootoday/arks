@@ -16,6 +16,7 @@ mod add_admin;
 pub(crate) mod context;
 mod inspect;
 pub(crate) mod lifecycle;
+mod why_kept;
 
 #[cfg(test)]
 mod tests;
