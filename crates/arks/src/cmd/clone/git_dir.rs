@@ -13,7 +13,9 @@ pub(super) fn refuse_taken(git_dir: Option<&Path>, cwd: &Path, dest: &Path) -> C
     if dir.as_os_str().is_empty() {
         return Err(CliError::fatal("The empty string is not a valid path"));
     }
-    let (whole, target) = (cwd.join(dir), cwd.join(dest));
+    // Windows takes `x/..` out of a path without a look at `x`; elsewhere `..` stays.
+    let whole = std::path::absolute(cwd.join(dir))?;
+    let target = std::path::absolute(cwd.join(dest))?;
     let empty = fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none());
     if empty || (target.starts_with(&whole) && !dir.exists()) {
         return Err(CliError::fatal(format!("{} already exists", dir.display())));
