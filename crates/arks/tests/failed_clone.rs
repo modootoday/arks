@@ -247,9 +247,12 @@ fn one_of_several_clones_at_once_gets_the_target() {
     source(dir);
     let url = format!("file://{}/source", dir.display());
     let from = if cfg!(windows) { "source" } else { &url };
-    for round in 0..40 {
+    for round in 0..60 {
+        let form = round % 6;
+        // A place that `--separate-git-dir` names must be new, but not the directories above it.
+        fs::create_dir(dir.join(format!("up{round}"))).unwrap();
         let t = format!("up{round}/t");
-        let forms: [&dyn Fn(usize) -> Vec<String>; 4] = [
+        let forms: [&dyn Fn(usize) -> Vec<String>; 6] = [
             &|_| vec!["source".into(), t.clone()],
             &|_| vec![from.into(), t.clone()],
             &|_| vec!["--bare".into(), "source".into(), t.clone()],
@@ -257,13 +260,28 @@ fn one_of_several_clones_at_once_gets_the_target() {
                 let git_dir = format!("--separate-git-dir=g{round}");
                 vec![git_dir, "source".into(), format!("t{round}-{n}")]
             },
+            // Clones of different kinds.
+            &|n| {
+                let bare = (n % 2 == 1).then(|| "--bare".to_string());
+                bare.into_iter()
+                    .chain(["source".into(), t.clone()])
+                    .collect()
+            },
+            &|n| match n {
+                0 => vec!["source".into(), t.clone()],
+                1 => vec!["--bare".into(), "source".into(), t.clone()],
+                _ => {
+                    let git_dir = format!("--separate-git-dir={t}");
+                    vec![git_dir, "source".into(), format!("t{round}-{n}")]
+                }
+            },
         ];
-        if round % 8 > 3 && round % 4 < 3 {
-            fs::create_dir_all(dir.join(&t)).unwrap();
+        if round % 12 > 5 && ![3, 5].contains(&form) {
+            fs::create_dir(dir.join(&t)).unwrap();
         }
         let clones: Vec<_> = (0..4)
             .map(|n| {
-                let args = forms[round % 4](n);
+                let args = forms[form](n);
                 let mut all = vec!["clone", "-q"];
                 all.extend(args.iter().map(String::as_str));
                 let mut clone = command(ARKS, dir, &all);
@@ -286,7 +304,8 @@ fn one_of_several_clones_at_once_gets_the_target() {
         let whole = dir.join(&got[0]);
         ok(&whole, &["fsck"]);
         assert_eq!(ok(&whole, &["log", "--format=%s"]), "one", "round {round}");
-        if round % 4 != 2 {
+        assert!(!(dir.join(&t).join("HEAD").exists() && dir.join(&t).join(".git").exists()));
+        if whole.join(".git").exists() {
             assert_eq!(ok(&whole, &["status", "--short"]), "", "round {round}");
         }
     }
