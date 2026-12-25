@@ -3,7 +3,6 @@
 duplicate	crates/arks-agent/src/client.rs	40
 duplicate	crates/arks-agent/src/provider.rs	20
 duplicate	crates/arks-agent/src/proxy.rs	10
-duplicate	crates/arks-config/src/parse.rs	30
 duplicate	crates/arks-config/src/policy.rs	50
 duplicate	crates/arks-config/src/set.rs	40
 duplicate	crates/arks-hub/src/forge/actions.rs	20
@@ -260,7 +259,7 @@ file	crates/arks/src/cmd/sparse_checkout.rs	1050
 file	crates/arks/src/cmd/stash.rs	1100
 file	crates/arks/src/cmd/status_report.rs	1150
 file	crates/arks/src/cmd/update_self.rs	1600
-file	crates/arks/src/cmd/working_tree.rs	1250
+file	crates/arks/src/cmd/working_tree.rs	1200
 file	crates/arks/src/cmd/worktree.rs	1200
 file	crates/arks/src/factory/effects.rs	1150
 file	crates/arks/src/factory/layers/git_porcelain.rs	1200

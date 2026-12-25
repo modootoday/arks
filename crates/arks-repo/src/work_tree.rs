@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::{fs, io};
 
-use crate::config_text::{Entries, Entry, config_bool};
+use arks_config::{Entries, Entry, config_bool};
 
 /// The number in git's message. Measured: 33 links in one path are still
 /// followed, the next one is refused.

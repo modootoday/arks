@@ -262,6 +262,7 @@ dependencies = [
 name = "arks-repo"
 version = "2.2.5"
 dependencies = [
+ "arks-config",
  "arks-object",
  "arks-oid",
  "arks-refs",

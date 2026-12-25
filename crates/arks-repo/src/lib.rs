@@ -24,7 +24,6 @@
 #![forbid(unsafe_code)]
 
 mod ancestry;
-mod config_text;
 mod discover;
 mod error;
 mod index_stand_in;
@@ -38,7 +37,7 @@ pub use ancestry::{
     CommitGraph, ancestor_set, first_parent_set, is_ancestor_first_parent, merge_base_oid,
     merge_bases, merge_bases_of_many,
 };
-pub use config_text::{config_bool, config_number};
+pub use arks_config::{config_bool, config_number};
 pub use discover::{
     Discovery, GitDirKind, discover, discover_git_dir, parse_commondir, parse_gitdir_file,
     resolve_common_dir,

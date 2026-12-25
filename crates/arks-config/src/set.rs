@@ -1,6 +1,7 @@
 //! Merged config view in stock precedence order (§FILES, §ENVIRONMENT).
 
 use crate::parse::parse_config_text;
+use crate::text::config_bool;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -250,11 +251,7 @@ impl ConfigSet {
 
 /// git-config boolean (§Values: boolean).
 pub fn parse_bool(v: &str) -> Option<bool> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" | "" => Some(false),
-        _ => None,
-    }
+    config_bool(Some(v.as_bytes()))
 }
 
 fn is_truthy(v: &str) -> bool {
