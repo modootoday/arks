@@ -7,7 +7,7 @@
 //! Cite: <https://git-scm.com/docs/git-am> (`--3way`).
 
 use crate::cmd::merge_engine::{
-    Favor, MergeLabels, MergeResult, merge_trees_in_memory, merge_trees_worktree,
+    Favor, MergeLabels, MergeResult, edited, merge_trees_in_memory, merge_trees_worktree,
 };
 use crate::cmd::merge_helpers::{Side, entry_for, tree_sides};
 use crate::cmd::merge_strategies::{empty_tree, tree_of};
@@ -78,8 +78,8 @@ fn write(
     }
 }
 
-/// Take away the directories in the place of the new files of `theirs`. The text says which ones
-/// have files that git keeps: nothing is taken away then.
+/// Take away the directories in the place of the new files of `theirs`. The text names the edited
+/// files in them, or the directories with files that git keeps: nothing is taken away then.
 fn make_room(
     repo: &Repository,
     work: &Path,
@@ -93,6 +93,21 @@ fn make_room(
     };
     let new = theirs.keys().filter(|path| !head.contains_key(*path));
     let directories: Vec<&String> = new.filter(is_dir).collect();
+    let mut changed = String::new();
+    for entry in &read_index(repo)?.entries {
+        let below = |dir: &&String| {
+            let rest = entry.path.strip_prefix(dir.as_str());
+            rest.is_some_and(|rest| rest.starts_with('/'))
+        };
+        if directories.iter().any(below) && edited(repo, work, entry)? {
+            changed.push_str(&format!("\t{}\n", entry.path));
+        }
+    }
+    if !changed.is_empty() {
+        return Ok(Some(format!(
+            "error: Your local changes to the following files would be overwritten by merge:\n{changed}Please commit your changes or stash them before you merge.\nAborting"
+        )));
+    }
     let mut room = Room::new(work, |path: &str| head.contains_key(path));
     let mut kept = String::new();
     for path in &directories {
