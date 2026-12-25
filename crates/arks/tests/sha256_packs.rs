@@ -68,6 +68,9 @@ fn repo(root: &Path, commits: usize, tag: bool) -> PathBuf {
         &dir,
         &["init", "-q", "-b", "main", "--object-format=sha256"],
     );
+    // The maintenance that git starts after a commit works in the background and can hold
+    // `multi-pack-index.lock` when the test has git write that file.
+    git(&dir, &["config", "maintenance.auto", "false"]);
     for n in 0..commits {
         commit(&dir, n);
     }
