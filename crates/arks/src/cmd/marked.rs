@@ -6,12 +6,13 @@
 //! 2.43.0 and 2.56.1.
 
 use crate::cmd::diffcore::sources::is_as_recorded;
+use crate::cmd::sparse_rules::SparseRules;
 use crate::cmd::switch_tree::TreeFile;
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
 use arks_index::{CE_VALID, IndexEntry};
 use arks_repo::Repository;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::Path;
 
@@ -199,6 +200,33 @@ pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool
     !same
 }
 
+/// The files of `target` outside the sparse patterns that the index does not have. Git enters
+/// them with the skip-worktree bit and leaves alone what stands there, which is not tracked
+/// (measured, git 2.43.0 and 2.56.1).
+pub(crate) fn new_outside<'a>(
+    repo: &Repository,
+    prior: impl Iterator<Item = &'a str>,
+    target: &HashMap<String, TreeFile>,
+) -> CliResult<HashMap<String, IndexEntry>> {
+    let mut new = HashMap::new();
+    if !crate::cmd::sparse_checkout::is_sparse(repo) {
+        return Ok(new);
+    }
+    let Some(rules) = SparseRules::of(repo) else {
+        return Ok(new);
+    };
+    let known: HashSet<&str> = prior.collect();
+    let files = target.iter().filter(|(_, f)| f.mode != 0o160000);
+    for (path, f) in files.filter(|(path, _)| !known.contains(path.as_str())) {
+        if !rules.includes(path) {
+            let mut e = crate::cmd::working_tree::index_entry_for(repo, path, f.oid, f.mode)?;
+            crate::cmd::sparse_checkout::set_skip_worktree(&mut e, true);
+            new.insert(path.clone(), e);
+        }
+    }
+    Ok(new)
+}
+
 /// How a command words its refusal.
 #[derive(Clone, Copy)]
 pub(crate) enum Refusal<'a> {
@@ -257,7 +285,8 @@ impl Refusal<'_> {
 /// The marked entries under `reset --hard`. Git leaves the file of such an entry to the user
 /// (#1013, #1553).
 pub(crate) struct Marks {
-    /// Entries that the target has as well, those with the skip-worktree bit, those whose file is
+    /// The new entries outside a sparse checkout ([`new_outside`]), and of the marked entries
+    /// that the target has as well those with the skip-worktree bit, those whose file is
     /// as recorded, and for the autostash all: neither the entry nor the file is touched, whatever
     /// stands in its place.
     pub leave: HashMap<String, IndexEntry>,
@@ -275,7 +304,7 @@ impl Marks {
         refusal: Refusal,
     ) -> CliResult<Self> {
         let mut marks = Self {
-            leave: HashMap::new(),
+            leave: new_outside(repo, prior.iter().map(|e| e.path.as_str()), target)?,
             bits: HashMap::new(),
         };
         let mut touched = Vec::new();

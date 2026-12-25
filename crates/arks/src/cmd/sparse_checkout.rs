@@ -329,7 +329,10 @@ fn restore_sparsity(files: bool, before: &Before) -> CliResult<()> {
             Presence::Unknown => was_marked,
             Presence::OutOfPlace => continue,
             Presence::Present => {
+                // Marked by the command itself: what is there was not tracked.
+                let is_new = entry.is_skip_worktree() && !was_marked;
                 let goes = files
+                    && !is_new
                     && rules.is_some()
                     && !before.unmerged.contains(&entry.path)
                     && worktree_clean(&repo, &work, &eol_cfg, records, &entry.path, Some(entry))

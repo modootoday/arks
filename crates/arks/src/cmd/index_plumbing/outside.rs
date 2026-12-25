@@ -1,0 +1,75 @@
+//! `read-tree -u` in a sparse checkout: which files are written and which leave.
+//!
+//! Primary: <https://git-scm.com/docs/git-read-tree> ("SPARSE CHECKOUT"). What happens to a
+//! file that is there although it is outside is measured with git 2.43.0 and 2.56.1.
+
+use super::Blob;
+use crate::cmd::marked::{Presence, presence};
+use crate::cmd::sparse_checkout::{is_sparse, set_skip_worktree};
+use crate::cmd::sparse_rules::SparseRules;
+use crate::cmd::start_directory::remove_empty_parents;
+use arks_index::IndexEntry;
+use arks_repo::Repository;
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+pub(super) struct Outside {
+    rules: Option<SparseRules>,
+    reset: bool,
+}
+
+impl Outside {
+    /// `applies`: the command changes the work tree.
+    pub(super) fn of(repo: &Repository, applies: bool, reset: bool) -> Self {
+        let rules = (applies && is_sparse(repo)).then(|| SparseRules::of(repo));
+        Self {
+            rules: rules.flatten(),
+            reset,
+        }
+    }
+
+    pub(super) fn is_outside(&self, path: &str) -> bool {
+        self.rules.as_ref().is_some_and(|r| !r.includes(path))
+    }
+
+    /// Nothing outside is written. What was not in the index stays as it is; the file of an
+    /// entry leaves when the entry changes, and with `--reset` always.
+    pub(super) fn leave_out(
+        &self,
+        work: &Path,
+        was_known: impl Fn(&str) -> bool,
+        result: &mut [IndexEntry],
+        writes: &mut Vec<(String, Option<Blob>)>,
+    ) {
+        if self.rules.is_none() {
+            return;
+        }
+        let changed: HashSet<String> = writes.iter().map(|(path, _)| path.clone()).collect();
+        let files = result
+            .iter_mut()
+            .filter(|e| e.stage() == 0 && e.mode != 0o160000);
+        for e in files.filter(|e| self.is_outside(&e.path)) {
+            let leaves = was_known(&e.path) && (self.reset || changed.contains(&e.path));
+            let mark = match presence(work, &e.path) {
+                Presence::Absent => true,
+                Presence::Present if leaves => {
+                    let file = work.join(&e.path);
+                    let is_gone = fs::remove_file(&file).is_ok();
+                    if is_gone {
+                        remove_empty_parents(work, &file);
+                    }
+                    is_gone
+                }
+                _ => false,
+            };
+            set_skip_worktree(e, mark);
+        }
+        writes.retain(|(path, to)| to.is_none_or(|b| b.mode == 0o160000) || !self.is_outside(path));
+    }
+}
+
+/// An entry with the skip-worktree bit has no file by design.
+pub(super) fn is_without_file(work: &Path, e: &IndexEntry) -> bool {
+    e.is_skip_worktree() && matches!(presence(work, &e.path), Presence::Absent)
+}

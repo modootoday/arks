@@ -8,6 +8,7 @@
 //! <https://git-scm.com/docs/git-read-tree>,
 //! <https://git-scm.com/docs/git-checkout-index>.
 
+mod outside;
 mod refresh;
 mod unread;
 mod written;
@@ -1013,6 +1014,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     let mut result: Vec<IndexEntry> = Vec::new();
     // Paths whose work-tree file must be (re)written or removed with -u.
     let mut writes: Vec<(String, Option<Blob>)> = Vec::new();
+    let sparse = outside::Outside::of(&repo, update && merging, reset);
     // unpack-trees `verify_uptodate` / `verify_absent` for a changed path.
     let check_clean = |p: &str, repo: &Repository| -> CliResult<()> {
         if index_only {
@@ -1028,7 +1030,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                     format!("error: Entry '{p}' not uptodate. Cannot merge."),
                 ));
             }
-        } else if update && w.join(p).is_file() {
+        } else if update && !sparse.is_outside(p) && w.join(p).is_file() {
             return Err(CliError::Exit(
                 128,
                 format!("error: Untracked working tree file '{p}' would be overwritten by merge."),
@@ -1086,6 +1088,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                     if reset
                         && update
                         && let Some(w) = work.as_ref()
+                        && !outside::is_without_file(w, e)
                         && (fs::symlink_metadata(w.join(p)).is_err()
                             || !stat_uptodate(&repo, w, &eol_cfg, records, e))
                     {
@@ -1229,6 +1232,8 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     if update && let Some(w) = work.as_ref() {
+        let known: BTreeSet<&str> = old.entries.iter().map(|e| e.path.as_str()).collect();
+        sparse.leave_out(w, |path| known.contains(path), &mut result, &mut writes);
         let links = crate::cmd::submodule_state::gitlink_paths(&old.entries);
         crate::cmd::submodule_state::remove_gitlink_dirs(w, &links, &writes);
         for (p, v) in &writes {
