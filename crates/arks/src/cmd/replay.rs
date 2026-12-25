@@ -702,7 +702,11 @@ fn commit_tree_with_modes(
     let entries = index_entries_with_modes(&repo, files, mode_overrides)?;
     let format = repo.object_format();
     let tree = write_tree_from_index(repo.store_mut(), &entries, format)?;
-    let message = ensure_nl(message);
+    let message = if message.is_empty() {
+        message
+    } else {
+        ensure_nl(message)
+    };
     let subject = message.lines().next().unwrap_or("").to_owned();
     let commit = Commit {
         tree,
