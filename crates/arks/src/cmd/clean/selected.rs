@@ -5,8 +5,9 @@
 //! by one. Primary: git-clean(1), <https://git-scm.com/docs/git-clean>. The manual says
 //! little about patterns and exclusions; those rules come from runs of git 2.43.0 and 2.56.1.
 
-use super::{Entry, Kind, everything, holds_repository, reason};
+use super::{Entry, Kind, everything, holds_repository};
 use crate::cmd::ignore::Ignore;
+use crate::cmd::mail::plain_io;
 use crate::cmd::pathspec::{AttributesOf, Kind as PathKind, OnDirectory, Pathspec};
 use crate::error::CliResult;
 use arks_index::IndexEntry;
@@ -133,7 +134,7 @@ impl Selection<'_> {
         if let Err(e) = fs::read_dir(self.work.join(start)) {
             eprintln!(
                 "warning: could not open directory '{start}/': {}",
-                reason(&e)
+                plain_io(&e)
             );
         }
     }
@@ -157,7 +158,10 @@ impl Selection<'_> {
         let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
             Err(e) => {
-                eprintln!("warning: could not open directory '{rel}/': {}", reason(&e));
+                eprintln!(
+                    "warning: could not open directory '{rel}/': {}",
+                    plain_io(&e)
+                );
                 return found;
             }
         };

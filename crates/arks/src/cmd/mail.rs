@@ -301,11 +301,48 @@ pub fn cmd_mailsplit(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-/// An io error as strerror text (without Rust's `(os error N)` tail).
+/// An I/O error in the words of git: those of the C library, also on Windows, and without the
+/// `(os error N)` tail.
 pub(crate) fn plain_io(e: &std::io::Error) -> String {
+    let code = e.raw_os_error().filter(|_| cfg!(windows));
+    if let Some(words) = code.and_then(words_for_windows) {
+        return words.to_string();
+    }
     let s = e.to_string();
     match s.find(" (os error") {
         Some(i) => s[..i].to_string(),
         None => s,
+    }
+}
+
+/// Primary: <https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499->.
+fn words_for_windows(code: i32) -> Option<&'static str> {
+    Some(match code {
+        2 | 3 => "No such file or directory",
+        5 => "Permission denied",
+        80 | 183 => "File exists",
+        123 => "Invalid argument",
+        145 => "Directory not empty",
+        267 => "Not a directory",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_of_windows_has_the_words_of_the_c_library() {
+        for (code, words) in [
+            (3, Some("No such file or directory")),
+            (267, Some("Not a directory")),
+            (123, Some("Invalid argument")),
+            (1314, None),
+        ] {
+            assert_eq!(words_for_windows(code), words, "{code}");
+        }
+        let missing = std::fs::read_dir("no/such/directory").unwrap_err();
+        assert_eq!(plain_io(&missing), "No such file or directory");
     }
 }

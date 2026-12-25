@@ -12,6 +12,7 @@ pub(crate) use selected::Selection;
 
 use crate::cmd::diffcore::emit::quote_path;
 use crate::cmd::ignore::Ignore;
+use crate::cmd::mail::plain_io;
 use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
 use std::collections::HashMap;
@@ -51,7 +52,7 @@ impl Entry {
             CliError::fatal(format!(
                 "Cannot lstat '{}': {}",
                 self.name(work),
-                reason(&e)
+                plain_io(&e)
             ))
         })
     }
@@ -94,12 +95,6 @@ fn everything(path: &Path, repositories: bool) -> Kind {
         }
     }
     Kind::Directory { entries, kept }
-}
-
-/// An I/O error as Git words it, without the `(os error N)` tail.
-fn reason(e: &io::Error) -> String {
-    let text = e.to_string();
-    text.split(" (os error").next().unwrap_or(&text).to_string()
 }
 
 /// An `-e` pattern as a line of an ignore file: there a leading `#` and
@@ -422,7 +417,7 @@ impl Remover {
             eprintln!(
                 "warning: failed to remove {}: {}",
                 quote_path(shown),
-                reason(e)
+                plain_io(e)
             );
         }
         result.is_ok()
