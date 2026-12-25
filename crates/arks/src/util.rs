@@ -126,7 +126,7 @@ pub fn open_repo_or(none: CliError) -> CliResult<Repository> {
 }
 
 /// [`open_repo`] without the refusal of unknown `extensions.*`. `None` is no repository.
-fn open_repo_unchecked() -> CliResult<Option<Repository>> {
+pub(crate) fn open_repo_unchecked() -> CliResult<Option<Repository>> {
     let cwd = cwd()?;
     let bare_option = CLI_BARE.load(std::sync::atomic::Ordering::Relaxed);
     let request = arks_repo::WorkTreeRequest {

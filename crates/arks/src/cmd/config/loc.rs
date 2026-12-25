@@ -25,18 +25,19 @@ pub(super) struct Ent {
     pub(super) origin: String,
 }
 
-/// The git directory of the current directory. A repository with a setting that git refuses
-/// ends the command. One with a newer format is passed over.
+/// The git directory that `GIT_DIR` or `--git-dir` names, or that of the current directory. A
+/// repository with a setting that git refuses ends the command. One with a newer format is
+/// passed over.
 pub(super) fn git_dir() -> CliResult<Option<PathBuf>> {
-    let cwd = std::env::current_dir()?;
-    match arks_repo::Repository::discover(&cwd) {
-        Ok(repo) => Ok(Some(repo.git_dir().to_path_buf())),
-        Err(arks_repo::RepoError::Fatal(why)) => {
-            if !why.starts_with(arks_repo::NEWER_FORMAT_VERSION) {
-                return Err(CliError::fatal(why));
+    match crate::util::open_repo_unchecked() {
+        Ok(repo) => Ok(repo.map(|repo| repo.git_dir().to_path_buf())),
+        Err(CliError::Exit(128, why)) if why.starts_with("fatal: ") => {
+            let words = &why["fatal: ".len()..];
+            if !words.starts_with(arks_repo::NEWER_FORMAT_VERSION) {
+                return Err(CliError::Exit(128, why));
             }
             static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| eprintln!("warning: {why}"));
+            WARNED.call_once(|| eprintln!("warning: {words}"));
             Ok(None)
         }
         Err(_) => Ok(None),
@@ -45,6 +46,9 @@ pub(super) fn git_dir() -> CliResult<Option<PathBuf>> {
 
 /// Common directory for a (possibly linked-worktree) git dir.
 pub(super) fn common_dir(gd: &Path) -> PathBuf {
+    if let Some(named) = std::env::var_os("GIT_COMMON_DIR").filter(|named| !named.is_empty()) {
+        return PathBuf::from(named);
+    }
     match fs::read_to_string(gd.join("commondir")) {
         Ok(s) => {
             let p = PathBuf::from(s.trim());
