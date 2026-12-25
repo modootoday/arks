@@ -108,3 +108,90 @@ fn the_entry_moves_and_the_files_stay() {
     }
     assert!(wrong.is_empty(), "{wrong}");
 }
+
+const FILE: &str = "rm -rf d/p; echo mine > d/p";
+const DIR: &str = "rm -rf d/p; mkdir d/p; echo mine > d/p/f";
+
+/// What the user has in the place of a submodule or in it, when the target moves the submodule,
+/// has the same one, or has none. A file that is not staged goes when the submodule moves, as in
+/// git, and stays with the two other targets. All the rest is kept or refused.
+#[test]
+fn a_file_in_the_place_goes_only_when_the_submodule_moves() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let two = ONE.replace("echo s", "echo two");
+    let staged_file = format!("{FILE}; git add d/p");
+    let staged_dir = format!("{DIR}; git rm -q --cached d/p; git add d/p/f");
+    let mine = [
+        FILE,
+        DIR,
+        "echo mine >> d/p/s",
+        "echo mine > d/p/n",
+        staged_file.as_str(),
+        staged_dir.as_str(),
+    ];
+    let mut wrong = String::new();
+    for (target, to) in [("moves", two.as_str()), ("same", ONE), ("none", NONE)] {
+        for mine in mine {
+            for command in [
+                "$P switch other",
+                "$P checkout other",
+                "$P merge -q other",
+                "$P merge -q --autostash other",
+                "$P rebase -q --autostash other",
+            ] {
+                // Not yet as git: an autostash of a staged change of a submodule.
+                if mine.contains("git add") && command.contains("autostash") {
+                    continue;
+                }
+                let git = run("git", [ONE, to, mine], command);
+                let arks = run(env!("CARGO_BIN_EXE_arks"), [ONE, to, mine], command);
+                assert!(git.contains("= "), "{target} {mine}: {git}");
+                let gone = !git.contains("mine\n");
+                assert_eq!(
+                    gone,
+                    (target, mine) == ("moves", FILE),
+                    "{target} | {mine} | {command}: {git}"
+                );
+                if git != arks {
+                    wrong += &format!(
+                        "== {target} | {mine} | {command}\n-- git\n{git}-- arks\n{arks}\n"
+                    );
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// The user has staged the commit of the target already: nothing moves, and the file stays.
+#[test]
+fn a_file_in_the_place_stays_when_the_index_has_the_target() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let two = ONE.replace("echo s", "echo two");
+    let mine = format!("rm -rf d/p; {two}; git add d/p; {FILE}");
+    for command in ["$P switch other", "$P checkout other", "$P merge -q other"] {
+        let git = run("git", [ONE, &two, &mine], command);
+        let arks = run(env!("CARGO_BIN_EXE_arks"), [ONE, &two, &mine], command);
+        assert!(git.contains("d/p: mine\n"), "{command}: {git}");
+        assert_eq!(git, arks, "{command}");
+    }
+}
+
+/// Not yet as git: without an autostash `rebase` and `pull --rebase` are refused before they
+/// start, and the file stays.
+#[test]
+fn a_refused_rebase_keeps_the_file_in_the_place() {
+    let two = ONE.replace("echo s", "echo two");
+    for command in ["$P rebase -q other", "$P pull -q --rebase . other"] {
+        let arks = run(env!("CARGO_BIN_EXE_arks"), [ONE, &two, FILE], command);
+        assert!(!arks.contains("= 0"), "{command}: {arks}");
+        assert!(arks.contains("d/p: mine\n"), "{command}: {arks}");
+        assert!(arks.contains("\nbase\n"), "{command}: {arks}");
+    }
+}
