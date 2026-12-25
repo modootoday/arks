@@ -63,7 +63,6 @@ pub(super) fn apply_tracked(
     let labels = MergeLabels {
         ours: OURS_LABEL.into(),
         theirs: THEIRS_LABEL.into(),
-        line_ends: true,
         ..Default::default()
     };
     let result = merge_trees_worktree(repo, &work, &base_tree, &ours, &wc.tree, true, &labels)

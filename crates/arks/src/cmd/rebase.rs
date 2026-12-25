@@ -1230,9 +1230,9 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         ours: "HEAD".into(),
         base: format!("parent of {desc}"),
         theirs: desc.clone(),
-        diff3: false,
         favor: o.favor,
         renames: o.renames,
+        merged_as_stored: matches!(o.strategy.as_deref(), Some("resolve" | "octopus")),
         ..Default::default()
     };
     let result = if o.strategy.as_deref() == Some("ours") {

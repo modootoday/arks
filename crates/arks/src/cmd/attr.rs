@@ -622,6 +622,18 @@ impl EolConfig {
         )
     }
 
+    /// Write `content` into the file `rel` of the work tree as a checkout does.
+    pub(crate) fn write_file(
+        &self,
+        repo: &arks_repo::Repository,
+        work: &Path,
+        rel: &str,
+        content: &[u8],
+    ) -> std::io::Result<()> {
+        let content = self.normalize_checkout(work, repo.common_dir(), rel, content);
+        std::fs::write(work.join(rel), content)
+    }
+
     /// The line-ending part of [`Self::normalize_checkout`].
     fn normalize_checkout_eol<'a>(
         &self,

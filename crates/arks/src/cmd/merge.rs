@@ -563,9 +563,8 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         })?;
         crate::cmd::log_format::read_commit(&repo, &theirs)?.tree
     } else {
-        let style = arks_config::ConfigSet::load(Some(repo.common_dir()))
-            .get("merge.conflictStyle")
-            .unwrap_or_default();
+        let settings = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let style = settings.get("merge.conflictStyle").unwrap_or_default();
         let labels = crate::cmd::merge_engine::MergeLabels {
             ours: "HEAD".into(),
             base: "merged common ancestors".into(),
@@ -573,6 +572,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             diff3: matches!(style.as_str(), "diff3" | "zdiff3"),
             favor: o.favor,
             renames: o.renames,
+            merged_as_stored: strategy == "resolve",
             ..Default::default()
         };
         if strategy == "octopus" {
