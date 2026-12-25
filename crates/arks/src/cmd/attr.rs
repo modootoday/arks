@@ -286,6 +286,35 @@ impl Attributes {
     }
 }
 
+/// `ident` on check-in: `$Id: <any text> $` is stored as `$Id$`
+/// (gitattributes(5)). The text ends at the first `$` and stays on one line; without that `$` it
+/// is no keyword. A binary file is no exception.
+pub(crate) fn collapse_ident_keywords(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut rest = data;
+    while let Some(start) = rest.windows(4).position(|w| w == b"$Id:") {
+        let (before, keyword) = rest.split_at(start);
+        out.extend_from_slice(before);
+        let end = keyword[4..].iter().position(|b| matches!(b, b'$' | b'\n'));
+        rest = match end.map(|at| at + 4) {
+            Some(end) if keyword[end] == b'$' => {
+                out.extend_from_slice(b"$Id$");
+                &keyword[end + 1..]
+            }
+            Some(end) => {
+                out.extend_from_slice(&keyword[..end]);
+                &keyword[end..]
+            }
+            None => {
+                out.extend_from_slice(keyword);
+                &[]
+            }
+        };
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
 /// Git's `buffer_is_binary` heuristic: NUL byte in the first 8000 bytes.
 pub fn is_binary_bytes(data: &[u8]) -> bool {
     data[..data.len().min(8000)].contains(&0)
@@ -468,6 +497,35 @@ impl EolConfig {
     }
 
     pub fn normalize_checkin_with<'a, F>(
+        &self,
+        work: &Path,
+        git_dir: &Path,
+        rel: &str,
+        payload: &'a [u8],
+        has_cr_in_index: F,
+    ) -> std::borrow::Cow<'a, [u8]>
+    where
+        F: FnOnce() -> bool,
+    {
+        let eol = self.normalize_checkin_eol_with(work, git_dir, rel, payload, has_cr_in_index);
+        // `ident`: the expanded keyword is not part of the stored content.
+        if eol.windows(4).any(|w| w == b"$Id:")
+            && matches!(
+                Attributes::load(work, git_dir, rel)
+                    .for_path(rel)
+                    .get("ident"),
+                Some(AttrValue::Set)
+            )
+        {
+            let collapsed = collapse_ident_keywords(&eol);
+            if collapsed.as_slice() != eol.as_ref() {
+                return std::borrow::Cow::Owned(collapsed);
+            }
+        }
+        eol
+    }
+
+    fn normalize_checkin_eol_with<'a, F>(
         &self,
         work: &Path,
         git_dir: &Path,
