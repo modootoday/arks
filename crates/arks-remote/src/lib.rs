@@ -54,6 +54,7 @@ mod ssh;
 pub mod ssh_agent;
 pub mod ssh_config;
 mod transport;
+mod unfinished;
 mod url;
 mod walk;
 #[allow(unsafe_code)] // Windows Cred* FFI for first-party wincred helper only.
@@ -103,6 +104,7 @@ pub use push::{
     push_remote_with, push_ssh, push_ssh_report, push_ssh_with,
 };
 pub use transport::{HttpRequest, HttpResponse, RecordedExchange, RecordedTransport, Transport};
+pub use unfinished::{UnfinishedClone, clear_unfinished_clones, clones_are_ending};
 pub use url::{GitDaemonUrl, HttpRemoteUrl, LocalRemoteUrl, SshRemoteUrl};
 pub use wallet::{WalletKind, cmd_wallet_helper, is_os_wallet_helper, wallet_helper_kind};
 
