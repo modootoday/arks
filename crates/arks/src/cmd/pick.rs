@@ -605,22 +605,17 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             .iter()
             .find(|e| &e.path == *p && e.stage() == 0);
         // The merge itself refuses to write over a file without an entry.
-        let worktree_dirty = entry.is_some() && !worktree_clean(&repo, &work, &eol_cfg, p, entry)?;
+        let sides = (base_map.get(*p), head_map.get(*p), theirs_map.get(*p));
+        let moves = crate::cmd::switch_tree::moves_submodule(sides.0, sides.1, sides.2);
+        let worktree_dirty =
+            entry.is_some() && !moves && !worktree_clean(&repo, &work, &eol_cfg, p, entry)?;
         let index_dirty = o.no_commit && entry.map_or_else(|| head_map.contains_key(*p), staged);
         if worktree_dirty || index_dirty {
             dirty.push((*p).clone());
         }
     }
     if !dirty.is_empty() {
-        dirty.sort();
-        let list: String = dirty.iter().map(|p| format!("\t{p}\n")).collect();
-        return Err(CliError::Exit(
-            128,
-            format!(
-                "error: Your local changes to the following files would be overwritten by merge:\n{list}Please commit your changes or stash them before you merge.\nAborting\nfatal: {} failed",
-                op.name()
-            ),
-        ));
+        return Err(left::edits_in_the_way(op, dirty));
     }
     let desc = describe(&repo, oid, &c);
     let style = arks_config::ConfigSet::load(Some(repo.common_dir()))
