@@ -9,6 +9,7 @@
 //! Pf5: pack-cache `get_shared` (Arc) + cheap fresh-write stamps; 1-CPU-safe workers.
 
 use crate::error::RemoteError;
+use crate::smudge_rules::{attribute_filter_name, without_smudge_command};
 use arks_index::{Index, IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::{Oid, OidKind};
@@ -684,40 +685,28 @@ fn apply_smudge(
     };
     let cfg = fs::read_to_string(repo.git_dir().join("config")).unwrap_or_default();
     let key = format!("filter.{name}.smudge");
-    let Some(cmd) = config_value(&cfg, &key) else {
-        return Ok(payload.to_vec());
+    let required = load_checkout_config(repo)
+        .get(&format!("filter.{name}.required"))
+        .cloned();
+    let required = crate::filter_required(&name, required.as_deref())?;
+    let Some(cmd) = config_value(&cfg, &key).filter(|cmd| !cmd.trim().is_empty()) else {
+        let mut own = HashMap::new();
+        read_config_file_into(&repo.git_dir().join("config"), &mut own, 0);
+        return without_smudge_command(&own, rel, &name, payload);
     };
-    run_filter_command(&cmd, work, rel, payload, &key)
-}
-
-fn attribute_filter_name(work: &Path, rel: &str) -> Option<String> {
-    let attr = work.join(".gitattributes");
-    let text = fs::read_to_string(attr).ok()?;
-    let file = Path::new(rel)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let pattern = parts.next().unwrap_or("");
-        let matches = pattern == "*"
-            || pattern == rel
-            || pattern == file
-            || (pattern.starts_with("*.") && file.ends_with(&pattern[1..]));
-        if !matches {
-            continue;
-        }
-        for a in parts {
-            if let Some(name) = a.strip_prefix("filter=") {
-                return Some(name.to_string());
-            }
-        }
+    let failure = match run_filter_command(&cmd, work, rel, payload, &key) {
+        Ok(content) => return Ok(content),
+        Err(e) => e,
+    };
+    // As in Git: the filter is reported, and its input stays as it is.
+    eprintln!("error: {failure}");
+    eprintln!("error: external filter '{cmd}' failed");
+    if required {
+        return Err(RemoteError::Msg(format!(
+            "fatal: {rel}: smudge filter {name} failed"
+        )));
     }
-    None
+    Ok(payload.to_vec())
 }
 
 fn config_value(text: &str, key: &str) -> Option<String> {
@@ -775,14 +764,7 @@ fn run_filter_command(
         .stderr(std::process::Stdio::inherit())
         .spawn()
         .map_err(|e| RemoteError::Msg(format!("{key}: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin
-            .write_all(payload)
-            .map_err(|e| RemoteError::Msg(format!("{key} stdin: {e}")))?;
-    }
-    let out = child
-        .wait_with_output()
+    let out = crate::feed::feed_and_wait(&mut child, payload)
         .map_err(|e| RemoteError::Msg(format!("{key}: {e}")))?;
     if !out.status.success() {
         return Err(RemoteError::Msg(format!(
