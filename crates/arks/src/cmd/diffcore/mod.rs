@@ -134,7 +134,8 @@ type BlobKey = (Option<Oid>, Option<PathBuf>);
 /// casing in a string representation so prefix comparisons remain deterministic.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn strip_windows_verbatim_str(s: &str) -> String {
-    let mut stripped = if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    let unc = |prefix: &str| prefix.eq_ignore_ascii_case(r"\\?\UNC\");
+    let mut stripped = if s.get(..8).is_some_and(unc) {
         format!(r"\\{}", &s[8..])
     } else if let Some(rest) = s.strip_prefix(r"\\?\") {
         rest.to_string()
@@ -810,6 +811,19 @@ pub fn transform_with_sources(
 #[cfg(test)]
 mod tests {
     use super::strip_windows_verbatim_str;
+
+    /// The eighth byte of each path is inside a letter.
+    #[test]
+    fn a_letter_of_several_bytes_at_the_eighth_byte() {
+        for (path, expected) in [
+            ("\\\\?\\C:\\\u{e9}", "C:\\\u{e9}"),
+            ("\\\\?\\C:\\\u{d55c}\u{ae00}\\r", "C:\\\u{d55c}\u{ae00}\\r"),
+            ("C:\\\u{d55c}\u{ae00}\\r", "C:\\\u{d55c}\u{ae00}\\r"),
+            ("\\\\?\\UNC\\\u{e9}\\r", "\\\\\u{e9}\\r"),
+        ] {
+            assert_eq!(strip_windows_verbatim_str(path), expected);
+        }
+    }
 
     #[test]
     fn strip_windows_verbatim_normalizes_prefixes_and_drive_case() {
