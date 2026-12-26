@@ -33,6 +33,7 @@ const ROWS: &[(&str, &str, &[i32])] = &[
     (STOPPED_REBASE, "rebase --skip", &[128]),
     (STOPPED_REBASE, "rebase --abort", &[128]),
     (STOPPED_EDIT, "rebase --continue", &[1]),
+    (STOPPED_BEFORE_PICK, "rebase --continue", &[1]),
     (STAGED_EDIT, "rebase --continue", &[1]),
     (STOPPED_SQUASH, "rebase --continue", &[1]),
 ];
@@ -42,6 +43,8 @@ const STOPPED_REBASE: &str = "$P checkout -q topic; $P rebase main; echo r > a; 
 const STOPPED_APPLY: &str = "$P checkout -q topic; $P rebase --apply main; echo r > a; $P add a";
 const STOPPED_EDIT: &str =
     "$P checkout -q topic; GIT_SEQUENCE_EDITOR='sed -i.x 1s/pick/edit/' $P rebase -i HEAD~2";
+const STOPPED_BEFORE_PICK: &str = "$P checkout -q topic; echo m > m; $P add m; $P commit -qm m
+GIT_SEQUENCE_EDITOR='sed -i.x -e 1d -e 2s/pick/edit/' $P rebase -i main";
 const STAGED_EDIT: &str = "$P checkout -q topic
 GIT_SEQUENCE_EDITOR='sed -i.x 1s/pick/edit/' $P rebase -i HEAD~2; echo r > a; $P add a";
 const STOPPED_SQUASH: &str = "$P checkout -q topic; echo 5 > a; $P commit -qam five

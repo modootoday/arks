@@ -126,7 +126,7 @@ pub(super) fn rescheduled(e: CliError, line: &str) -> CliError {
         .map(|(rev, oid)| line.replacen(rev, &oid.to_hex(), 1));
     let line = full.as_deref().unwrap_or(line);
     with_line(
-        e,
+        super::lock::refused_step(e),
         &format!(
             "hint: Could not execute the todo command\nhint: \nhint:     {line}\nhint: \nhint: It has been rescheduled; To edit the command before continuing, please\nhint: edit the todo list first:\nhint: \nhint:     git rebase --edit-todo\nhint:     git rebase --continue"
         ),
