@@ -329,9 +329,9 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let quote_high = quote_high.unwrap_or(true);
     let quoted = |name: &str| quote_as_set(name, quote_high);
     patches.retain(|p| path_selected(p.display_path(), &o.rules));
-    let rules = whitespace_rules(&patches, core_rules)?;
+    let mut rules = whitespace_rules(&patches, core_rules)?;
     let mut whitespace = Whitespace::new(o.whitespace);
-    for (p, rules) in patches.iter_mut().zip(&rules) {
+    for (p, rules) in patches.iter_mut().zip(&mut rules) {
         whitespace.check_lines(p, rules);
     }
     if o.no_add {

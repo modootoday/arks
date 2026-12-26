@@ -16,7 +16,7 @@ pub(crate) struct WhitespaceRules {
     indent_with_non_tab: bool,
     tab_in_indent: bool,
     pub(crate) blank_at_eof: bool,
-    cr_at_eol: bool,
+    pub(crate) cr_at_eol: bool,
     tab_width: usize,
 }
 

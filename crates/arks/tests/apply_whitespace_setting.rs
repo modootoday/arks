@@ -181,3 +181,103 @@ fn a_form_feed_is_no_blank() {
         assert_eq!(said.is_empty(), text.is_empty(), "{added:?}: {said}");
     }
 }
+
+/// `apply` with `options` of a patch with `hunks` on the file `a`: the code and the file.
+fn patched(options: &str, attribute: &str, old: &str, hunks: &str) -> (Option<i32>, String) {
+    let dir = repository("");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+    write(".gitattributes", attribute);
+    write("a", old);
+    write("p", &format!("--- a/a\n+++ b/a\n{hunks}"));
+    let options: Vec<&str> = options.split(' ').chain(["p"]).collect();
+    let code = arks(dir.path(), &options).0;
+    (code, fs::read_to_string(dir.path().join("a")).unwrap())
+}
+
+/// The old lines of the patch say whether a carriage return at the end is an error.
+#[test]
+fn a_file_with_carriage_returns_keeps_them() {
+    let crlf = "a\r\nb\r\n";
+    for (old, hunks, fixed, refusal) in [
+        (
+            crlf,
+            "@@ -1,2 +1,3 @@\n a\r\n+x\r\n b\r\n",
+            "a\r\nx\r\nb\r\n",
+            0,
+        ),
+        (
+            crlf,
+            "@@ -1,2 +1,3 @@\n a\r\n+x \t\r\n b\r\n",
+            "a\r\nx\r\nb\r\n",
+            128,
+        ),
+        (crlf, "@@ -1,2 +1,2 @@\n-a\r\n+x\r\n b\r\n", "x\r\nb\r\n", 0),
+        // A line before the first old one is an error, and keeps the carriage return.
+        (
+            crlf,
+            "@@ -1,2 +1,3 @@\n+x\r\n a\r\n b\r\n",
+            "x\r\na\r\nb\r\n",
+            128,
+        ),
+        (
+            crlf,
+            "@@ -1,2 +1,3 @@\n a\r\n+x \n b\r\n",
+            "a\r\nx\nb\r\n",
+            128,
+        ),
+        (crlf, "@@ -1,2 +1,3 @@\n a\r\n b\r\n+\r\n", crlf, 128),
+        (
+            "a\nb\r\n",
+            "@@ -1,2 +1,3 @@\n a\n+x\r\n b\r\n",
+            "a\nx\r\nb\r\n",
+            128,
+        ),
+        (
+            "a\nb\n",
+            "@@ -1,2 +1,3 @@\n a\n+x\r\n b\n",
+            "a\nx\nb\n",
+            128,
+        ),
+        (
+            "a\nb\n",
+            "@@ -1,2 +1,2 @@\n-a\n-b\n+a\r\n+b\r\n",
+            "a\nb\n",
+            128,
+        ),
+    ] {
+        let run = |options: &str| patched(options, "", old, hunks);
+        for options in ["apply --whitespace=fix", "-c apply.whitespace=fix apply"] {
+            assert_eq!(
+                run(options),
+                (Some(0), fixed.into()),
+                "{options}: {hunks:?}"
+            );
+        }
+        let as_it_is = run("apply --whitespace=nowarn");
+        assert_eq!(run("apply --whitespace=warn"), as_it_is, "{hunks:?}");
+        let (code, file) = run("apply --whitespace=error");
+        assert_eq!(code, Some(refusal), "{hunks:?}");
+        assert_eq!(file, if refusal == 0 { &as_it_is.1 } else { old });
+    }
+}
+
+/// No setting makes it an error there. Each file of a patch is judged for itself.
+#[test]
+fn the_carriage_return_does_not_depend_on_the_settings() {
+    let (old, new) = ("a\r\nb\r\n", "a\r\nx\r\nb\r\n");
+    let hunk = "@@ -1,2 +1,3 @@\n a\r\n+x\r\n b\r\n";
+    let off = "-c core.whitespace=-cr-at-eol apply --whitespace=fix";
+    for (options, attribute) in [(off, ""), ("apply --whitespace=fix", "a whitespace\n")] {
+        let result = patched(options, attribute, old, hunk);
+        assert_eq!(result, (Some(0), new.into()), "{options} {attribute}");
+    }
+    let dir = repository("");
+    let write = |name: &str, text: &str| fs::write(dir.path().join(name), text).unwrap();
+    write("a", old);
+    let others = "--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+n\r\n";
+    write("p", &format!("--- a/a\n+++ b/a\n{hunk}{others}"));
+    let args = ["apply", "--whitespace=fix", "p"];
+    assert_eq!(arks(dir.path(), &args).0, Some(0));
+    let read = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+    assert_eq!((read("a"), read("n")), (new.into(), "n\n".into()));
+}
