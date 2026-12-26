@@ -15,6 +15,7 @@ mod error;
 mod factory;
 mod gap_log;
 mod reflog;
+mod repository_in_use;
 mod util;
 mod write_tree;
 
