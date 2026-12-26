@@ -51,6 +51,8 @@ fn repo(outer: &Path) -> PathBuf {
     put("d/k", "one\n");
     put("same", "same\n");
     put("mode", "mode\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("same", dir.join("link")).unwrap();
     commit();
     git(&dir, &["checkout", "-q", "-b", "side"]);
     put("c", &text("1", "side"));
@@ -74,13 +76,18 @@ fn stock_git_takes_a_written_file_as_unchanged() {
     }
     let outer = TempDir::new().unwrap();
     // What comes before, and the command.
-    let rows: [(&str, &[&str]); 6] = [
+    let rows: [(&str, &[&str]); 8] = [
         ("", &["reset", "-q", "--hard", "HEAD"]),
         ("edit", &["stash", "-q"]),
         ("", &["am", "-q", "../mail"]),
         ("", &["am", "-q", "-3", "../mail"]),
         ("rebase", &["rebase", "--abort"]),
-        ("clone", &["clone", "-q", ".", "../copy"]),
+        ("", &["checkout", "-q", "-f", "side"]),
+        ("copy", &["clone", "-q", ".", "../copy"]),
+        (
+            "copy",
+            &["worktree", "add", "-q", "--detach", "../copy", "side"],
+        ),
     ];
     for (i, (before, args)) in rows.iter().enumerate() {
         let [expected, got] = [("git", "g"), (ARKS, "a")].map(|(program, name)| {
@@ -94,7 +101,7 @@ fn stock_git_takes_a_written_file_as_unchanged() {
             }
             let out = output(program, &dir, args);
             assert!(out.status.success(), "{program} {args:?}: {out:?}");
-            if *before == "clone" {
+            if *before == "copy" {
                 dir = outer.join("copy");
             }
             let named = git(&dir, &["diff-files", "--name-only"]);
@@ -104,6 +111,40 @@ fn stock_git_takes_a_written_file_as_unchanged() {
         });
         assert_eq!(got, expected, "{args:?}");
         assert_eq!(got, (String::new(), Some(0), String::new()), "{args:?}");
+    }
+}
+
+/// `checkout` and `restore` with a path write the file, or the link, and its record.
+#[test]
+fn a_restored_file_has_its_record() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    let rows: [&[&str]; 6] = [
+        &["checkout", "-q", "side", "--", "c"],
+        &["checkout", "-q", "--", "c"],
+        &["restore", "c"],
+        &["restore", "-s", "side", "--staged", "--worktree", "c"],
+        &["checkout", "-q", "side", "--", "."],
+        &["restore", "."],
+    ];
+    for (i, args) in rows.iter().enumerate() {
+        let [expected, got] = [("git", "g"), (ARKS, "a")].map(|(program, name)| {
+            let dir = repo(&outer.path().join(format!("{name}{i}")));
+            fs::write(dir.join("c"), "edit\n").unwrap();
+            #[cfg(unix)]
+            if args.contains(&".") {
+                fs::remove_file(dir.join("link")).unwrap();
+                std::os::unix::fs::symlink("mode", dir.join("link")).unwrap();
+            }
+            let out = output(program, &dir, args);
+            assert!(out.status.success(), "{program} {args:?}: {out:?}");
+            let named = git(&dir, &["diff-files", "--name-only"]);
+            (named, git(&dir, &["status", "--porcelain"]))
+        });
+        assert_eq!(got, expected, "{args:?}");
+        assert_eq!(got.0, "", "{args:?}");
     }
 }
 

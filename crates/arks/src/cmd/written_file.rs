@@ -86,7 +86,7 @@ pub(crate) fn record_written(entries: &mut [IndexEntry], written: Vec<IndexEntry
         };
         let fresh = if (file.oid, file.mode) != (e.oid, e.mode) {
             entry_without_times(&e.path, e.oid, e.mode, 0)
-        } else if e.mode & 0o170000 == 0o100000 {
+        } else if e.mode != 0o160000 {
             file
         } else {
             continue;

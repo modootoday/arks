@@ -821,9 +821,7 @@ pub(crate) fn restore_paths_mode(
                             fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
                         }
                     }
-                    if !staged && idx_map.get(&rel) != Some(&(*oid, *mode)) {
-                        written.push(entry_of_written(&work, &rel, *oid, *mode)?);
-                    }
+                    written.push(entry_of_written(&work, &rel, *oid, *mode)?);
                 }
                 if staged && !super::restore_paths::has_entry(&index, &rel, oid, *mode) {
                     // The size is a hint; a submodule has no object here.
