@@ -767,7 +767,7 @@ fn init_clone_layout_and_config(
         let sep_abs = Path::new(&sep).canonicalize()?;
         fs::write(
             dest_abs.join(".git"),
-            format!("gitdir: {}\n", sep_abs.display()),
+            format!("gitdir: {}\n", super::pathspec_args::shown(&sep_abs)),
         )?;
         sep_abs
     } else {
