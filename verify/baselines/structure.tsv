@@ -229,7 +229,7 @@ file	crates/arks/src/cmd/fast_export.rs	1150
 file	crates/arks/src/cmd/for_each_ref.rs	1700
 file	crates/arks/src/cmd/gitk/tui.rs	1200
 file	crates/arks/src/cmd/gitk/web.rs	1350
-file	crates/arks/src/cmd/grep.rs	1850
+file	crates/arks/src/cmd/grep.rs	1750
 file	crates/arks/src/cmd/index_plumbing.rs	1700
 file	crates/arks/src/cmd/kinetic/colocated.rs	2000
 file	crates/arks/src/cmd/kinetic/lane.rs	2650

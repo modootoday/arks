@@ -263,7 +263,9 @@ fn patch(
         ids.join(","),
         hex(c, o, &e.result, false)
     )?;
-    if pbs.iter().any(|b| xdiff::is_binary(b)) || xdiff::is_binary(&rb) {
+    let mut contents: Vec<&[u8]> = pbs.iter().map(Vec::as_slice).collect();
+    contents.push(&rb);
+    if c.is_binary(&e.path, &contents) {
         writeln!(w, "{lp}Binary files differ")?;
         return Ok(true);
     }

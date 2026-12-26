@@ -44,6 +44,7 @@ mod dry_run_index;
 pub mod fast_export;
 mod fast_import_refs;
 pub mod fetch;
+pub(crate) mod file_kind;
 mod file_record;
 pub mod for_each_ref;
 pub mod format_patch;

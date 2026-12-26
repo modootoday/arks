@@ -283,6 +283,15 @@ impl<'r> Content<'r> {
         driver
     }
 
+    /// Whether `path` is shown as binary: its attributes decide, else the content.
+    pub(crate) fn is_binary(&self, path: &str, contents: &[&[u8]]) -> bool {
+        match self.diff_driver(path) {
+            DiffDriver::Binary => true,
+            DiffDriver::Text => false,
+            _ => contents.iter().any(|content| xdiff::is_binary(content)),
+        }
+    }
+
     /// `bytes` run through a textconv command: the content is written to a
     /// temporary file whose name is appended to the command line, and the
     /// command's standard output is the text to diff.
@@ -918,7 +927,7 @@ pub fn pickaxe_hit(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<bool
         })
     };
     let (a, b) = (blob(&p.old)?, blob(&p.new)?);
-    if !o.text && (xdiff::is_binary(&a) || xdiff::is_binary(&b)) && matches!(px, Pickaxe::Grep(_)) {
+    if !o.text && matches!(px, Pickaxe::Grep(_)) && c.is_binary(p.path(), &[&a, &b]) {
         return Ok(false);
     }
     match px {

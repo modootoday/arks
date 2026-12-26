@@ -1,8 +1,9 @@
 //! A file whose changes are all ignored has nothing to show, and the exit status of `--exit-code`
-//! and `--check` in `diff`, `diff-tree`, `show` and `log`.
+//! and `--check` in `diff`, `diff-tree`, `show` and `log`. The attribute `-diff` counts for the
+//! patch and for `grep`.
 //!
 //! Cite: <https://git-scm.com/docs/diff-options> (`-w`, `--ignore-blank-lines`, `-I`,
-//! `--exit-code`, `--check`, `--quiet`).
+//! `--exit-code`, `--check`, `--quiet`) and <https://git-scm.com/docs/gitattributes> (`diff`).
 //! Every row was measured with git 2.43.0 and 2.56.1; the names (`--raw`, `--name-only`) are left
 //! out as 2.56.1 does it.
 
@@ -159,6 +160,23 @@ fn check_finds_a_new_blank_line_at_the_end() {
     // `show` and `log` have one number for both.
     let both = "show --check --exit-code";
     assert_eq!(arks(dir.path(), both).0, Some(2));
+}
+
+#[test]
+fn the_attribute_makes_a_file_binary() {
+    let dir = repository();
+    let at = dir.path();
+    commit(at, &[(".gitattributes", "t -diff\n"), ("t", "text\n")], "1");
+    commit(at, &[("t", "text r\n")], "2");
+    assert_eq!(ok(at, "grep text"), "Binary file t matches\n");
+    assert_eq!(arks(at, "grep -I text"), (Some(1), String::new()));
+    assert_eq!(ok(at, "grep -a text"), "t:text r\n");
+    let patch = ok(at, "diff HEAD~1 HEAD");
+    assert!(
+        patch.ends_with("\nBinary files a/t and b/t differ\n"),
+        "{patch}"
+    );
+    assert_eq!(ok(at, "diff --numstat HEAD~1 HEAD"), "-\t-\tt\n");
 }
 
 /// `-s` takes back the formats before it and is lifted by one after it. `-q` of `show` and `log`
