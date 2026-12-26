@@ -38,7 +38,7 @@ use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::marked::{self, Refusal};
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, work_tree, write_index};
+use crate::util::{open_repo, read_index, require_work_tree, work_tree, write_index};
 use crate::write_tree::write_tree_from_index;
 use arks_index::{IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject};
@@ -53,6 +53,7 @@ use std::path::Path;
 pub fn cmd_stash(args: &[String]) -> CliResult<()> {
     use crate::cmd::opt_parse::{Mode, parse};
     use crate::cmd::porcelain_opts as t;
+    require_work_tree(&open_repo()?)?;
     let (sub, rest) = match args.first().map(String::as_str) {
         None => ("push", &args[..0]),
         Some(s) if s.starts_with('-') => ("push", args),
