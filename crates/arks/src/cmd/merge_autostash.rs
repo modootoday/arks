@@ -7,7 +7,7 @@
 //! Cite: <https://git-scm.com/docs/git-merge#Documentation/git-merge.txt---autostash>
 
 use crate::cmd::log_format::read_commit;
-use crate::cmd::shared::resolve_rev;
+use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
 use crate::cmd::stash::{autostash_apply, autostash_put, autostash_set_aside};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index};
@@ -15,6 +15,11 @@ use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Whether edits can be set aside: the commit with them needs an author and a committer.
+pub(crate) fn has_person() -> bool {
+    commit_signature().is_ok() && committer_signature().is_ok()
+}
 
 /// Run `merge` with the edits set aside. `squash` says that it is a squash which
 /// does not fast-forward: that one stops without a `MERGE_HEAD`.
