@@ -11,7 +11,7 @@
 //! `--build-fake-ancestor` follow git-apply(1).
 //!
 //! Partial: binary patches are refused; `-C<n>`, `--ignore-space-change`,
-//! `--ignore-whitespace`, `--unidiff-zero`, `--inaccurate-eof`
+//! `--ignore-whitespace`, `--inaccurate-eof`
 //! and `--allow-overlap` are accepted but hunks still need exact context.
 
 use super::apply_counts::{Reading, checked};
@@ -24,7 +24,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
 use arks_object::{FilePatch, HunkLine, NameRules, ObjectKind, RawObject};
-use arks_object::{apply_hunks, parse_unified_diff_as};
+use arks_object::{apply_fitting_hunks, apply_hunks, parse_unified_diff_as};
 use arks_store::ObjectStore;
 use std::fs;
 use std::path::Path;
@@ -42,6 +42,7 @@ struct Opts {
     index: bool,
     cached: bool,
     recount: bool,
+    unidiff_zero: bool,
     apply: bool,
     no_add: bool,
     intent_to_add: bool,
@@ -84,6 +85,7 @@ fn parse_opts(args: &[String], whitespace: Action) -> CliResult<Opts> {
         index: p.on("index"),
         cached: p.on("cached"),
         recount: p.on("recount"),
+        unidiff_zero: p.on("unidiff-zero"),
         apply: p.on("apply"),
         no_add: p.on("no-add"),
         intent_to_add: p.on("intent-to-add"),
@@ -223,16 +225,18 @@ fn read_patches(o: &Opts) -> CliResult<(Vec<FilePatch>, Vec<usize>)> {
         let text = checked(&patch, name)?;
         // Text without a patch is no error of its own.
         let is_empty = text.iter().all(u8::is_ascii_whitespace);
-        let read = match parse_unified_diff_as(&text, &names) {
+        let mut read = match parse_unified_diff_as(&text, &names) {
             _ if is_empty => Vec::new(),
             Ok(read) => read,
             Err(e) => return Err(CliError::fatal(e.to_string())),
         };
+        for patch in &mut read {
+            patch.unidiff_zero = o.unidiff_zero;
+        }
         if read.is_empty() && !o.allow_empty {
             let error = "error: No valid patches in input (allow with \"--allow-empty\")";
             return Err(CliError::Exit(128, error.into()));
         }
-        let mut read = read;
         if o.reverse {
             // A file may be changed twice.
             read = read.iter().rev().map(FilePatch::reversed).collect();
@@ -598,24 +602,17 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
             }
             Err(line) => {
                 let op = p.old_path.as_deref().unwrap_or(&path).to_string();
+                if o.reject && p.new_path.is_none() {
+                    errors.push(format!(
+                        "error: patch failed: {op}:{line}\nerror: removal patch leaves file contents\nerror: {op}: patch does not apply"
+                    ));
+                    continue;
+                }
                 if o.reject {
                     // Apply what applies; keep the rest for `<path>.rej`.
-                    let mut content = current.clone();
-                    let mut bad = Vec::new();
-                    let mut bad_hunks = Vec::new();
-                    for (k, h) in p.hunks.iter().enumerate() {
-                        let single = FilePatch {
-                            hunks: vec![h.clone()],
-                            ..p.clone()
-                        };
-                        match apply_hunks(&content, &single) {
-                            Ok(n) => content = n,
-                            Err(_) => {
-                                bad.push(k + 1);
-                                bad_hunks.push(h.clone());
-                            }
-                        }
-                    }
+                    let (content, bad) = apply_fitting_hunks(&current, p);
+                    let bad_hunks = bad.iter().map(|k| p.hunks[*k].clone()).collect();
+                    let bad = bad.iter().map(|k| k + 1).collect();
                     eprintln!("error: patch failed: {op}:{line}");
                     let np = p.new_path.clone().unwrap_or(op.clone());
                     let mode = idx_blob(&index, &op).map(|(_, m)| m).unwrap_or(0o100644);

@@ -267,6 +267,7 @@ fn patch(path: &str, old: &[u8], new: &[u8]) -> FilePatch {
         })
         .collect();
     FilePatch {
+        unidiff_zero: false,
         old_path: Some(path.to_string()),
         new_path: Some(path.to_string()),
         new_mode: None,
