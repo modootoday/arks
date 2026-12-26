@@ -339,6 +339,7 @@ pub(crate) fn resolve_classic_index_conflict(
     content: &str,
 ) -> Result<Option<Value>, ToolError> {
     use arks_store::ObjectStore as _;
+    let _lock = crate::index_lock::hold(repo).map_err(exec_err)?;
     let mut idx = crate::util::read_index_raw(repo).map_err(exec_err)?;
     if !idx
         .entries

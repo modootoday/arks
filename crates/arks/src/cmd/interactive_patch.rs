@@ -477,6 +477,7 @@ fn run_editor_on_text(initial: &str) -> CliResult<String> {
 }
 
 fn stage_bytes(repo: &Repository, work: &Path, path: &str, bytes: &[u8]) -> CliResult<()> {
+    let _lock = crate::index_lock::hold(repo)?;
     let mut index = read_index(repo)?;
     let existing_mode = index
         .entries

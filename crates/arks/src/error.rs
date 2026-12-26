@@ -265,9 +265,11 @@ impl From<arks_index::IndexError> for CliError {
             arks_index::IndexError::LockFailed(lock) => {
                 Self::fatal(crate::index_lock::is_there(lock))
             }
-            e @ (arks_index::IndexError::LockNotMade { .. } | arks_index::IndexError::Changed) => {
-                Self::fatal(e.to_string())
+            arks_index::IndexError::LockNotMade { lock, why } => {
+                let lock = crate::cmd::pathspec_args::shown(std::path::Path::new(&lock));
+                Self::fatal(format!("Unable to create '{lock}': {why}"))
             }
+            e @ arks_index::IndexError::Changed => Self::fatal(e.to_string()),
             other => Self::Msg(other.to_string()),
         }
     }

@@ -8,11 +8,14 @@
 //! <https://git-scm.com/docs/git-read-tree>,
 //! <https://git-scm.com/docs/git-checkout-index>.
 
+mod refresh;
+mod unread;
+
 use crate::cmd::opt_parse::{self, Item, OptDef, Takes::*, o};
 use crate::cmd::shared::{CtimeCheck, index_stat_matches, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
-use arks_index::{CE_EXTENDED, CE_VALID, Index, IndexEntry, sort_entries};
+use arks_index::{CE_EXTENDED, CE_VALID, Index, IndexEntry, IndexLockGuard, sort_entries};
 use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_repo::Repository;
@@ -21,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use unread::{Known, has_extension, index_file_mtime, is_marked, same_stat};
 
 const CE_SKIP_WORKTREE: u16 = 0x4000;
 const CE_INTENT_TO_ADD: u16 = 0x2000;
@@ -161,6 +165,8 @@ const UPDATE_INDEX_SPEC: &[OptDef] = &[
 struct UiState {
     add: bool,
     remove: bool,
+    /// `--ignore-skip-worktree-entries`: `--remove` leaves these alone.
+    keep_skipped: bool,
     replace: bool,
     force_remove: bool,
     info_only: bool,
@@ -182,6 +188,7 @@ struct Ui<'a> {
     repo: &'a mut Repository,
     work: PathBuf,
     index: Index,
+    known: Known,
     st: UiState,
     out: String,
 }
@@ -267,6 +274,13 @@ impl Ui<'_> {
             return Ok(());
         }
         let abs = self.work.join(path);
+        let entry = self.pos_of(path, 0).map(|i| &self.index.entries[i]);
+        if let Some(e) = entry.filter(|e| is_marked(e, &abs)) {
+            if e.is_skip_worktree() && self.st.remove && !self.st.keep_skipped {
+                self.remove_path(path);
+            }
+            return self.updated(path);
+        }
         match fs::symlink_metadata(&abs) {
             Err(_) => {
                 if !self.st.remove {
@@ -324,6 +338,15 @@ impl Ui<'_> {
                         path,
                     ));
                 }
+                let known = self.known;
+                let old = self.pos_of(path, 0).map(|i| &self.index.entries[i]);
+                let old = old.filter(|e| !has_ext(e, CE_INTENT_TO_ADD)).cloned();
+                let same = old
+                    .as_ref()
+                    .is_some_and(|e| known.is_unchanged(self.repo, e, &meta));
+                if same {
+                    return self.updated(path);
+                }
                 let oid = hash_file(self.repo, &abs, &meta, !self.st.info_only)?;
                 let mut e = entry_from_stat(path, oid, &meta);
                 if let Some(old) = self
@@ -336,9 +359,20 @@ impl Ui<'_> {
                 {
                     e.mode = old.mode;
                 }
-                self.put(e);
+                // A file as young as the index has been read. It can be the one that is known.
+                let is_known = old.is_some_and(|old| {
+                    (old.oid, old.mode) == (e.oid, e.mode)
+                        && known.has_stat_of(self.repo, &old, &meta)
+                });
+                if !is_known {
+                    self.put(e);
+                }
             }
         }
+        self.updated(path)
+    }
+
+    fn updated(&mut self, path: &str) -> CliResult<()> {
         self.report(format!("add '{path}'"));
         if let Some(x) = self.st.chmod {
             self.chmod(path, x)?;
@@ -420,82 +454,6 @@ impl Ui<'_> {
         }
         self.put(zero_entry(path, oid, mode_u, 0));
         self.report(format!("add '{path}'"));
-        Ok(())
-    }
-
-    fn refresh(&mut self, really: bool) -> CliResult<()> {
-        let format = self.repo.object_format();
-        let mut msgs = Vec::new();
-        let mut seen_unmerged: BTreeSet<String> = BTreeSet::new();
-        for e in self.index.entries.iter_mut() {
-            if e.stage() != 0 {
-                if !self.st.unmerged && seen_unmerged.insert(e.path.clone()) {
-                    msgs.push(format!("{}: needs merge", e.path));
-                }
-                continue;
-            }
-            if has_ext(e, CE_SKIP_WORKTREE) || has_ext(e, CE_INTENT_TO_ADD) {
-                continue;
-            }
-            if !really && e.flags & CE_VALID != 0 {
-                continue;
-            }
-            if e.mode == 0o160000 {
-                continue;
-            }
-            let abs = self.work.join(&e.path);
-            let Ok(meta) = fs::symlink_metadata(&abs) else {
-                if !self.st.ignore_missing {
-                    msgs.push(format!("{}: needs update", e.path));
-                }
-                continue;
-            };
-            if meta.is_dir() {
-                msgs.push(format!("{}: needs update", e.path));
-                continue;
-            }
-            let trusted = filemode_trusted(self.repo);
-            let mode = if meta.file_type().is_symlink() {
-                0o120000
-            } else {
-                crate::cmd::shared::effective_file_mode(&meta, Some(e.mode), trusted, None)
-            };
-            if index_stat_matches(e, &meta) && mode == e.mode {
-                continue;
-            }
-            let bytes = if meta.file_type().is_symlink() {
-                crate::cmd::shared::read_link_git_bytes(&abs)?
-            } else {
-                fs::read(&abs)?
-            };
-            let oid = RawObject::new(ObjectKind::Blob, bytes).oid(format)?;
-            if oid != e.oid || mode != e.mode {
-                msgs.push(format!("{}: needs update", e.path));
-                continue;
-            }
-            let mut fresh = entry_from_stat(&e.path, oid, &meta);
-            fresh.mode = mode;
-            let keep_flags = e.flags;
-            let keep_ext = e.flags_extended;
-            *e = IndexEntry {
-                flags: keep_flags,
-                flags_extended: keep_ext,
-                ..fresh
-            };
-            if really {
-                e.flags &= !CE_VALID;
-            }
-            self.st.changed = true;
-        }
-        if !msgs.is_empty() {
-            self.st.needs_update = true;
-            if !self.st.quiet {
-                for m in msgs {
-                    self.out.push_str(&m);
-                    self.out.push('\n');
-                }
-            }
-        }
         Ok(())
     }
 
@@ -582,29 +540,10 @@ fn filemode_trusted(repo: &Repository) -> bool {
     crate::cmd::shared::trust_filemode(repo)
 }
 
-/// Concurrency refusals kept from the M19/M20 issue catalog (lease ≠ skip).
-fn refuse_locked(repo: &Repository, items: &[Item]) -> CliResult<()> {
-    let lock = arks_index::index_lock_path(&repo.index_path());
-    let has = |n: &str| {
-        items
-            .iter()
-            .any(|i| matches!(i, Item::Opt { key, .. } if *key == n))
-    };
-    if lock.is_file() {
-        let why = if has("refresh") || has("really-refresh") {
-            "MISC-012 — update-index --refresh honors exclusive lock; no poll-skip"
-        } else if has("chmod") {
-            "IDX-013 — update-index --chmod under exclusive index.lock refuse; lease ≠ skip"
-        } else if has("skip-worktree") {
-            "IDX-010 — skip-worktree bit flip under exclusive index.lock refuse; lease ≠ skip"
-        } else {
-            "IDX-011 — index extension/version rewrite under exclusive index.lock refuse; lease ≠ skip"
-        };
-        return Err(CliError::Msg(format!(
-            "{} (index locked; {why})",
-            lock.display()
-        )));
-    }
+/// Take the lock. Beside a lock of another command `update-index` goes on, and ends with the
+/// error in here when it would have to write. The other refusals are kept from the M19/M20 issue
+/// catalog (lease ≠ skip).
+fn lock_for(repo: &Repository) -> CliResult<CliResult<IndexLockGuard>> {
     let shared = repo.git_dir().join("sharedindex.lock");
     if shared.is_file() {
         return Err(CliError::Msg(format!(
@@ -619,7 +558,7 @@ fn refuse_locked(repo: &Repository, items: &[Item]) -> CliResult<()> {
             uc_lock.display()
         )));
     }
-    Ok(())
+    Ok(crate::index_lock::hold(repo))
 }
 
 pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
@@ -637,17 +576,21 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
         opt_parse::Mode::default(),
     )?;
     let mut repo = open_repo()?;
-    refuse_locked(&repo, &items.items)?;
+    let lock = lock_for(&repo)?;
     let work = work_tree(&repo)?;
     let index = read_index(&repo)?;
     let disk_version = index.version;
+    let known = Known::load(&repo)?;
     let mut ui = Ui {
         repo: &mut repo,
         work: work.clone(),
         index,
+        known,
         st: UiState::default(),
         out: String::new(),
     };
+    let config = arks_config::ConfigSet::load(Some(ui.repo.git_dir()));
+    let fsmonitor_is_set = config.get("core.fsmonitor").is_some();
     let mut nul = false;
     let mut read_stdin = false;
     let mut index_info = false;
@@ -725,7 +668,7 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
             }
             "assume-unchanged" => ui.st.mark_valid = Some(on),
             "skip-worktree" => ui.st.mark_skip = Some(on),
-            "ignore-skip-worktree-entries" => {}
+            "ignore-skip-worktree-entries" => ui.st.keep_skipped = on,
             "info-only" => ui.st.info_only = on,
             "force-remove" => ui.st.force_remove = on,
             "-z" => nul = true,
@@ -743,7 +686,9 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
             "again" => ui.again(&again_specs)?,
             "ignore-missing" => ui.st.ignore_missing = on,
             "verbose" => ui.st.verbose = on,
-            "clear-resolve-undo" => ui.st.changed = true,
+            "clear-resolve-undo" => {
+                ui.st.changed |= has_extension(&ui.index, b"REUC");
+            }
             "index-version" => {
                 if neg {
                     new_version = None;
@@ -767,7 +712,9 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
             // The fsmonitor-valid bit lives in the FSMN cache extension, which
             // arks does not keep; marking only validates the path.
             "fsmonitor-valid" => ui.st.mark_fsmonitor = Some(on),
-            "split-index" | "untracked-cache" | "force-untracked-cache" => force_write = true,
+            // arks keeps none of these. To turn one off means a write when git has left it.
+            "split-index" | "force-untracked-cache" => force_write |= on,
+            "untracked-cache" => force_write |= on || has_extension(&ui.index, b"UNTR"),
             "test-untracked-cache" => {
                 if on {
                     eprintln!("Testing mtime in '{}' ...... OK", work.display());
@@ -775,19 +722,22 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
             }
             "force-write-index" => force_write = on,
             "fsmonitor" => {
-                if on {
-                    let cfg = arks_config::ConfigSet::load(Some(ui.repo.git_dir()));
-                    if cfg.get("core.fsmonitor").is_none() {
-                        eprintln!(
-                            "warning: core.fsmonitor is unset; set it if you really want to enable fsmonitor"
-                        );
-                    }
+                match (on, fsmonitor_is_set) {
+                    (true, false) => eprintln!(
+                        "warning: core.fsmonitor is unset; set it if you really want to enable fsmonitor"
+                    ),
+                    (false, true) => eprintln!(
+                        "warning: core.fsmonitor is set; remove it if you really want to disable fsmonitor"
+                    ),
+                    _ => {}
                 }
-                force_write = true;
+                force_write |= on || has_extension(&ui.index, b"FSMN");
             }
             _ => {}
         }
     }
+    // git drops this one as soon as it is not wanted.
+    force_write |= !fsmonitor_is_set && has_extension(&ui.index, b"FSMN");
     if index_info {
         ui.index_info(nul)?;
     }
@@ -821,13 +771,17 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
         out,
         ..
     } = ui;
+    print!("{out}");
     if st.changed || force_write {
+        let _lock = lock.map_err(|why| match st.quiet {
+            true => CliError::silent(128),
+            false => why,
+        })?;
         sort_entries(&mut index.entries);
         index.extensions.clear();
         crate::util::write_index(repo, &index)?;
     }
-    print!("{out}");
-    if st.needs_update && !st.quiet {
+    if st.needs_update {
         return Err(CliError::silent(1));
     }
     Ok(())
@@ -1006,35 +960,12 @@ fn stat_uptodate(
     let Ok(meta) = fs::symlink_metadata(&abs) else {
         return true;
     };
-    let (cs, cn, ms, mn) = crate::cmd::shared::file_times(&meta);
-    #[cfg(unix)]
-    let (ino, uid, gid) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.ino() as u32, meta.uid(), meta.gid())
-    };
-    #[cfg(not(unix))]
-    let (ino, uid, gid) = (e.ino, e.uid, e.gid);
-    let mode = if meta.file_type().is_symlink() {
-        0o120000
-    } else if meta.is_dir() {
-        0o040000
-    } else {
-        crate::cmd::shared::file_mode(&meta)
-    };
     // Entries written without inode/owner data (arks tree switches) cannot be
     // stat-compared strictly; confirm them by content instead.
     if e.ino == 0 && e.uid == 0 && e.gid == 0 && e.dev == 0 {
         return worktree_matches(repo, work, e);
     }
-    let same = e.mtime_sec == ms
-        && e.mtime_nsec == mn
-        && ctime.matches((e.ctime_sec, e.ctime_nsec), (cs, cn))
-        && e.ino == ino
-        && e.uid == uid
-        && e.gid == gid
-        && e.size == meta.len().min(u32::MAX as u64) as u32
-        && (e.mode == mode || !filemode_trusted(repo) && e.mode & 0o170000 == mode & 0o170000);
-    if !same {
+    if !same_stat(repo, e, &meta, ctime) {
         return false;
     }
     let racy = index_mtime.is_none_or(|(s, n)| (e.mtime_sec, e.mtime_nsec) >= (s, n));
@@ -1042,12 +973,6 @@ fn stat_uptodate(
         return worktree_matches(repo, work, e);
     }
     true
-}
-
-fn index_file_mtime(repo: &Repository) -> Option<(u32, u32)> {
-    let meta = fs::metadata(repo.index_path()).ok()?;
-    let (_, _, s, n) = crate::cmd::shared::file_times(&meta);
-    Some((s, n))
 }
 
 fn remove_empty_parents(work: &Path, file: &Path) {
@@ -1506,6 +1431,10 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
             )));
         }
     }
+    let _lock = match update_stat {
+        true => Some(crate::index_lock::hold(&repo)?),
+        false => None,
+    };
     let mut index = read_index(&repo)?;
     let mut names = paths
         .iter()

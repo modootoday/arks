@@ -15,6 +15,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
+use arks_repo::Repository;
 
 /// Every option `git pull -h` lists (pin 2.39.5 plus host 2.43 additions).
 const PULL_OPTS: &[OptDef] = &[
@@ -157,6 +158,22 @@ fn read_merge_heads(repo: &arks_repo::Repository) -> Vec<MergeHead> {
             flag.is_empty().then_some(MergeHead { oid, desc })
         })
         .collect()
+}
+
+/// Another process has the index: a rebase stops before the stash, and before an ignored file
+/// gives way.
+fn refuse_beside_a_lock(repo: &Repository, edited: bool) -> CliResult<()> {
+    let index = repo.index_path();
+    if !arks_index::index_locked_by_another(&index) {
+        return Ok(());
+    }
+    if edited {
+        return Err(CliError::fatal("Cannot autostash"));
+    }
+    let lock = arks_index::index_lock_path(&index);
+    let is_there = crate::index_lock::is_there(lock.display());
+    let text = format!("error: {is_there}\nerror: could not detach HEAD");
+    Err(CliError::Exit(1, text))
 }
 
 pub fn cmd_pull(args: &[String]) -> CliResult<()> {
@@ -505,17 +522,7 @@ fn rebase_branch(
     }
     // Another process has the index: stop before the stash, and before an
     // ignored file gives way.
-    let lock = arks_index::index_lock_path(&repo.index_path());
-    if lock.exists() {
-        return Err(if edited {
-            CliError::fatal("Cannot autostash")
-        } else {
-            CliError::Exit(
-                1,
-                format!("error: Unable to create '{}': File exists.", lock.display()),
-            )
-        });
-    }
+    refuse_beside_a_lock(&repo, edited)?;
     // Local changes are set aside for the rebase and restored afterwards
     // (#1001), also when it was refused and nothing has moved. When it
     // stopped later, they become an entry of the stash.
@@ -576,7 +583,9 @@ fn fast_forward(
 ) -> CliResult<()> {
     let mut repo_mut = open_repo()?;
     let work = crate::util::work_tree(repo)?;
+    let lock = crate::cmd::merge::hold_to_move(repo, head, theirs, quiet)?;
     crate::cmd::switch_tree::two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
+    drop(lock);
     match repo.head_target()? {
         RefTarget::Symbolic(branch) => {
             repo_mut.refs_mut().update(&branch, theirs, Some(head))?;
@@ -615,7 +624,9 @@ fn squash_fast_forward(
     stat: bool,
 ) -> CliResult<()> {
     let work = crate::util::work_tree(repo)?;
+    let lock = crate::cmd::merge::hold_to_move(repo, head, theirs, quiet)?;
     crate::cmd::switch_tree::two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
+    drop(lock);
     let mut msg = String::from("Squashed commit of the following:\n");
     let mut cur = Some(*theirs);
     while let Some(c) = cur.filter(|c| c != head) {

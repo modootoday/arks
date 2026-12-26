@@ -34,6 +34,7 @@ pub(super) fn undo(
     o: &PushOpts,
     head: &Sides,
 ) -> CliResult<()> {
+    let _lock = crate::index_lock::hold(repo)?;
     let mut index = read_index(repo)?;
     let stashed = index.clone();
     // Read before anything is removed: that can take the start directory away.

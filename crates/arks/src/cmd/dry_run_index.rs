@@ -30,10 +30,7 @@ pub(super) fn refuse_locked(repo: &Repository) -> CliResult<()> {
 
 pub(super) fn index_is_locked(repo: &Repository) -> CliError {
     let lock = arks_index::index_lock_path(&repo.index_path());
-    CliError::fatal(format!(
-        "Unable to create '{}': File exists.",
-        lock.display()
-    ))
+    CliError::fatal(crate::index_lock::is_there(lock.display()))
 }
 
 impl DryRunIndex {

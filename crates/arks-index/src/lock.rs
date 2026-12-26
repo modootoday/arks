@@ -40,16 +40,6 @@ pub fn index_lock_creations() -> u64 {
     INDEX_LOCK_CREATIONS.load(Ordering::Relaxed)
 }
 
-/// Refuse while another command writes the index, so that no file of the work tree is touched
-/// for an index that cannot be written afterwards.
-pub fn refuse_locked(index_path: &Path) -> Result<(), IndexError> {
-    if index_locked_by_another(index_path) {
-        let lock = index_lock_path(index_path);
-        return Err(IndexError::LockFailed(lock.display().to_string()));
-    }
-    Ok(())
-}
-
 /// Path of the exclusive lock sibling for `index_path` (`index` → `index.lock`).
 pub fn index_lock_path(index_path: &Path) -> PathBuf {
     let mut s = index_path.as_os_str().to_os_string();

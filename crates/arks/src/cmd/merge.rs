@@ -13,7 +13,9 @@ use crate::cmd::switch_tree::{of_a_merge, two_way_switch};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_object::{Commit, ObjectKind, RawObject};
+use arks_oid::Oid;
 use arks_refs::RefTarget;
+use arks_repo::Repository;
 use arks_store::ObjectStore;
 
 /// Parsed `git merge` options.
@@ -378,6 +380,29 @@ fn move_to(
     Ok(())
 }
 
+/// The lock for a merge, with the words that git ends with beside another lock.
+pub(crate) fn hold_to_merge(repo: &Repository) -> CliResult<arks_index::IndexLockGuard> {
+    crate::index_lock::keep(repo)
+        .map_err(|e| crate::index_lock::as_error(&e, 128, "fatal: Unable to write index."))
+}
+
+/// The lock for a fast-forward, which git announces first.
+pub(crate) fn hold_to_move(
+    repo: &Repository,
+    head: &Oid,
+    theirs: &Oid,
+    quiet: bool,
+) -> CliResult<arks_index::IndexLockGuard> {
+    crate::index_lock::hold(repo).map_err(|e| {
+        let hex = |oid| crate::cmd::shared::abbrev_hex(repo, oid, 7);
+        if !quiet {
+            println!("Updating {}..{}", hex(head), hex(theirs));
+        }
+        let text = e.to_string();
+        CliError::Exit(1, text.replacen("fatal: ", "error: ", 1))
+    })
+}
+
 fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let say = |s: String| {
@@ -406,10 +431,9 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     if o.verify_signatures && !up_to_date {
         let c = crate::cmd::log_format::read_commit(&repo, &theirs)?;
         if c.gpgsig.is_none() {
-            return Err(CliError::fatal(format!(
-                "Commit {} does not have a GPG signature.",
-                crate::cmd::shared::abbrev_hex(&repo, &theirs, 7)
-            )));
+            let id = crate::cmd::shared::abbrev_hex(&repo, &theirs, 7);
+            let text = format!("Commit {id} does not have a GPG signature.");
+            return Err(CliError::fatal(text));
         }
     }
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
@@ -431,13 +455,12 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     if fast_forward && o.strategy.as_deref() != Some("ours") {
         // Fast-forward keeps non-conflicting local changes (two-way switch).
         let work = work_tree(&repo)?;
+        let lock = hold_to_move(&repo, &head, &theirs, o.quiet)?;
         move_to(&repo, &work, (&head, &theirs), o.keeps_ignored)?;
-        say(format!(
-            "Updating {}..{}",
-            crate::cmd::shared::abbrev_hex(&repo, &head, 7),
-            crate::cmd::shared::abbrev_hex(&repo, &theirs, 7)
-        ));
-        say("Fast-forward".to_string());
+        drop(lock);
+        let hex = |oid| crate::cmd::shared::abbrev_hex(&repo, oid, 7);
+        let (from, to) = (hex(&head), hex(&theirs));
+        say(format!("Updating {from}..{to}\nFast-forward"));
         if o.squash {
             say("Squash commit -- not updating HEAD".to_string());
             write_squash_msg(&repo, &head, &theirs)?;
@@ -471,6 +494,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     if o.commit && !o.squash {
         crate::cmd::merge_options::needs_a_committer()?;
     }
+    let lock = hold_to_merge(&repo)?;
     let touched = touched_paths(&mut repo, o, &head, &theirs)?;
     refuse_dirty_tracked(&repo, &touched)?;
     let strategy = o.strategy.clone().unwrap_or_else(|| "ort".to_string());
@@ -619,6 +643,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             .tree
             .ok_or_else(|| CliError::Msg("merge: missing result tree".into()))?
     };
+    drop(lock);
     if o.squash {
         write_squash_msg(&repo, &head, &theirs)?;
         say("Squash commit -- not updating HEAD".to_string());

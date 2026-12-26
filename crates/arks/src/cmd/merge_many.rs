@@ -140,6 +140,7 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
     if o.commit && !o.squash {
         crate::cmd::merge_options::needs_a_committer()?;
     }
+    let lock = crate::cmd::merge::hold_to_merge(&repo)?;
     let (tree, head_ff) = match strategy.as_str() {
         "octopus" => {
             // git merge hands the strategy full object names.
@@ -160,10 +161,8 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
                     return Err(CliError::silent(1));
                 }
                 _ => {
-                    return Err(CliError::Exit(
-                        2,
-                        "Merge with strategy octopus failed.".into(),
-                    ));
+                    let text = "Merge with strategy octopus failed.";
+                    return Err(CliError::Exit(2, text.into()));
                 }
             }
             let tree = index_tree(&mut repo)?
@@ -172,10 +171,8 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
         }
         "ours" => (tree_of(&repo, &head)?, false),
         "resolve" => {
-            return Err(CliError::Exit(
-                2,
-                "Merge with strategy resolve failed.".into(),
-            ));
+            let text = "Merge with strategy resolve failed.";
+            return Err(CliError::Exit(2, text.into()));
         }
         other => {
             return Err(CliError::Exit(
@@ -186,6 +183,7 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
             ));
         }
     };
+    drop(lock);
     let msg = message_for(&repo, &kept, o)?;
     if o.squash {
         write_squash(&repo, &head, &kept)?;
