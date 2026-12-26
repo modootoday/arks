@@ -16,6 +16,7 @@ git checkout -q main; echo 3 > a; git commit -qam three; echo 4 > a; git commit 
 
 const STARTS: &[&str] = &[
     "git merge side",
+    "git merge side; echo 5 > a; git add a",
     "git merge --no-commit clean",
     "echo mine >> e; $P merge --autostash side",
     "echo mine >> e; $P merge --autostash --no-commit clean",
@@ -27,7 +28,9 @@ const STARTS: &[&str] = &[
     "git revert --no-edit HEAD~1; echo 5 > a; git add a",
     "git revert --no-commit HEAD",
     "git rebase side",
+    "git rebase --apply side",
     "git format-patch -q -1 side --stdout > .git/p; git am -q .git/p",
+    "git format-patch -q -1 side --stdout > .git/p; git am -q -3 .git/p",
     "git bisect start",
     "git cherry-pick side; git cherry-pick --quit",
     "git cherry-pick side clean; echo 5 > a; git add a; git commit -qm five",
@@ -62,6 +65,8 @@ const LEAVES: &[&str] = &[
     "$P switch old",
     "$P switch -q --discard-changes old",
     "$P switch --discard-changes main",
+    "$P switch main",
+    "$P switch -q main",
     "$P switch -c new",
     "$P switch -C old",
     "$P switch -f -C new",
