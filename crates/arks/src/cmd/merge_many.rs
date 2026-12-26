@@ -137,6 +137,9 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
         return Ok(ManyOutcome::Done);
     }
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
+    if o.commit && !o.squash {
+        crate::cmd::merge_options::needs_a_committer()?;
+    }
     let (tree, head_ff) = match strategy.as_str() {
         "octopus" => {
             // git merge hands the strategy full object names.
@@ -195,6 +198,13 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
         eprintln!("Automatic merge went well; stopped before committing as requested");
         return Ok(ManyOutcome::Done);
     }
+    let author = match crate::cmd::shared::commit_signature() {
+        Ok(author) => author,
+        Err(e) => {
+            write_merge_state(&repo, &kept, &msg, false, o.ff)?;
+            return Err(crate::cmd::merge_options::unknown(e));
+        }
+    };
     let mut parents = Vec::new();
     if !head_ff || o.ff == Ff::Never {
         parents.push(head);
@@ -203,7 +213,7 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
     let commit = Commit {
         tree,
         parents,
-        author: crate::cmd::shared::commit_signature()?,
+        author,
         committer: crate::cmd::shared::committer_signature()?,
         gpgsig: None,
         message: msg,
