@@ -1062,6 +1062,7 @@ fn put_blob(repo: &mut Repository, bytes: &[u8]) -> CliResult<Oid> {
 
 /// Set (or remove) `path` in the index.
 fn set_index(repo: &mut Repository, work: &Path, path: &str, side: &Side) -> CliResult<()> {
+    let _lock = crate::index_lock::hold(repo)?;
     let mut index = read_index(repo)?;
     let old = index
         .entries

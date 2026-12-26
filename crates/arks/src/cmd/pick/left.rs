@@ -227,3 +227,10 @@ pub(super) fn changes_in_the_way(op: Op) -> CliError {
         ),
     )
 }
+
+pub(super) fn clear_state(repo: &Repository) {
+    let _ = fs::remove_dir_all(sequencer_dir(repo));
+    for f in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG", "AUTO_MERGE"] {
+        let _ = fs::remove_file(repo.git_dir().join(f));
+    }
+}

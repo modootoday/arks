@@ -30,6 +30,7 @@ pub fn cmd_write_tree(args: &[String]) -> CliResult<()> {
     let items = opt_parse::parse("write-tree", args, SPEC, opt_parse::Mode::default())?;
     let prefix = items.value("prefix");
     let mut repo = open_repo()?;
+    let _lock = crate::index_lock::hold(&repo)?;
     let index = read_index(&repo)?;
     let unmerged: Vec<&IndexEntry> = index.entries.iter().filter(|e| e.stage() != 0).collect();
     if !unmerged.is_empty() {

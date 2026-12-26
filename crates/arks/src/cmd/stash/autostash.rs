@@ -8,6 +8,7 @@ use super::{PushOpts, create_stash, entry, list, stash_drop};
 use crate::cmd::marked::Refusal;
 use crate::cmd::shared::{abbrev_hex, committer_signature, ident_date};
 use crate::error::{CliError, CliResult};
+use crate::index_lock::{as_error, keep};
 use crate::util::{open_repo, work_tree};
 use arks_config::{ConfigSet, IdentRole};
 use arks_object::Signature;
@@ -29,13 +30,12 @@ pub(crate) fn autostash_set_aside(
         message: Some("autostash".into()),
         ..PushOpts::default()
     };
+    let last = "error: could not write index\nfatal: Cannot autostash";
+    let _lock = keep(&repo).map_err(|e| as_error(&e, 128, last))?;
     let Some(c) = create_stash(&mut repo, &o).map_err(refused)? else {
         return Ok(false);
     };
     may()?;
-    if arks_index::refuse_locked(&repo.index_path()).is_err() {
-        return Err(CliError::fatal("Cannot autostash"));
-    }
     let work = work_tree(&repo)?;
     crate::cmd::working_tree::may_reset_hard(&repo, &work, &c.head, Refusal::Autostash)?;
     // From here on the file names the edits, also when this process is killed.

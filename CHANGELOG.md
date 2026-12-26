@@ -8,6 +8,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Two commands that change the index at the same time no longer drop each other's change while both end with status 0: `add`, `rm`, `mv`, `reset`, `restore`, `checkout`, `switch`, `apply`, `stash`, `merge`, `rebase`, `cherry-pick` and the others take `index.lock` before they read the index. Beside a lock of another command they end with git's words and status, before a file, a ref or the index has changed (`#1737`).
+- `arks status` beside a `commit` in the same repository no longer fails because of the `index.lock` of that commit (`#800`).
 - `arks repack -ad` removes a multi-pack-index that names deleted packs, before it removes them (`#1220`).
 
 ## [1.3.16] - 2026-12-09

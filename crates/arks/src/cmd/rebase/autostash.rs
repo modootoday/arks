@@ -7,7 +7,7 @@
 use crate::cmd::mail::plain_io;
 use crate::cmd::merge_autostash;
 use crate::cmd::stash::{autostash_place, autostash_pop, autostash_set_aside};
-use crate::error::{CliError, CliResult};
+use crate::error::CliResult;
 use arks_repo::Repository;
 use std::fs;
 use std::io::ErrorKind;
@@ -17,11 +17,7 @@ const NOTE: &str = "autostash";
 
 /// Set the edits aside, if there are any. Returns the state directory then, with nothing else
 /// in it. Otherwise there is none.
-pub(super) fn set_aside(repo: &Repository, dir: &Path) -> CliResult<Option<PathBuf>> {
-    // Another process has the index: stop before there is a commit with the edits.
-    if arks_index::index_lock_path(&repo.index_path()).exists() {
-        return Err(CliError::fatal("Cannot autostash"));
-    }
+pub(super) fn set_aside(dir: &Path) -> CliResult<Option<PathBuf>> {
     fs::create_dir_all(dir)?;
     let edited = autostash_set_aside(&dir.join(NOTE), || Ok(()));
     if !matches!(edited, Ok(true)) {

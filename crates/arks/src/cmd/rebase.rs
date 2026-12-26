@@ -393,7 +393,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     // Before anything else, as git does: also where the branch turns out to be up to date. The
     // commit with the edits needs a person here, and an up-to-date branch does without one.
     if dirty.is_some() && (branch_arg.is_some() || crate::cmd::merge_autostash::has_person()) {
-        *early = autostash::set_aside(&repo, &dir)?;
+        *early = autostash::set_aside(&dir)?;
     }
     // HEAD goes to the new base at once, not to <branch> first.
     let at = repo.head_oid().ok();
@@ -583,7 +583,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     }
     // Before there is a rebase that `--abort` could end: that resets the work tree.
     if early.is_none() && dirty.is_some() {
-        *early = autostash::set_aside(&repo, &dir)?;
+        *early = autostash::set_aside(&dir)?;
     }
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("head-name"), format!("{head_name}\n"))?;

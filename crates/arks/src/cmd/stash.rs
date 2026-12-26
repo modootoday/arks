@@ -19,6 +19,7 @@ mod cannot_save;
 mod entry;
 mod in_tables;
 mod list;
+mod lock;
 mod merge;
 mod selected;
 mod staged;
@@ -169,7 +170,9 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                 message: (!rest.is_empty()).then(|| rest.join(" ")),
                 ..PushOpts::default()
             };
-            if let Some(w) = create_stash(&mut open_repo()?, &o)? {
+            let mut repo = open_repo()?;
+            let _lock = lock::hold(&repo, 128)?;
+            if let Some(w) = create_stash(&mut repo, &o)? {
                 println!("{}", w.commit.to_hex());
             }
             Ok(())
@@ -446,24 +449,15 @@ fn checkout_blob(
         }
         None => {
             let _ = fs::remove_file(&abs);
-            remove_empty_parents(work, &abs);
+            untracked::remove_empty_parents(work, &abs);
             Ok(None)
         }
     }
 }
 
-fn remove_empty_parents(work: &Path, abs: &Path) {
-    let mut dir = abs.parent();
-    while let Some(d) = dir {
-        if d == work || fs::remove_dir(d).is_err() {
-            break;
-        }
-        dir = d.parent();
-    }
-}
-
 fn stash_push(o: &PushOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
+    let lock = lock::hold(&repo, if o.pathspecs.is_empty() { 1 } else { 128 })?;
     let Some(c) = create_stash(&mut repo, o)? else {
         if !o.quiet {
             println!("No local changes to save");
@@ -539,6 +533,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         sort_entries(&mut index.entries);
         write_index(&repo, &index)?;
     }
+    drop(lock);
     untracked::remove_saved(&repo, &work, o, &c.untracked)?;
     if o.pathspecs.is_empty() {
         crate::cmd::operation::end(&repo, false)?;

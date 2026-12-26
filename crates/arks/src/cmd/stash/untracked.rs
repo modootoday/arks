@@ -2,7 +2,7 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-stash> (`--include-untracked`, `--all`).
 
-use super::{PushOpts, Selected, Untracked, put, remove_empty_parents};
+use super::{PushOpts, Selected, Untracked, put};
 use crate::cmd::attr::EolConfig;
 use crate::error::CliResult;
 use crate::util::read_index;
@@ -119,4 +119,14 @@ pub(super) fn entries(
     }
     sort_entries(&mut u_entries);
     Ok(u_entries)
+}
+
+pub(super) fn remove_empty_parents(work: &Path, abs: &Path) {
+    let mut dir = abs.parent();
+    while let Some(d) = dir {
+        if d == work || fs::remove_dir(d).is_err() {
+            break;
+        }
+        dir = d.parent();
+    }
 }

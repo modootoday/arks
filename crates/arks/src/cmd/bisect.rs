@@ -933,6 +933,8 @@ fn switch_tree_keeping_local_edits(repo: &Repository, oid: &Oid) -> CliResult<()
     let work = work_tree(repo)?;
     match repo.head_oid().ok() {
         Some(head) => {
+            let _lock =
+                crate::index_lock::hold(repo).map_err(|e| CliError::Exit(1, e.to_string()))?;
             crate::cmd::switch_tree::two_way_switch(repo, &work, Some(&head), oid)?;
         }
         None => arks_remote::checkout_commit(repo, &work, oid)?,
@@ -941,6 +943,7 @@ fn switch_tree_keeping_local_edits(repo: &Repository, oid: &Oid) -> CliResult<()
 }
 
 fn run_bisect_command(args: &[String]) -> std::io::Result<std::process::ExitStatus> {
+    arks_index::forget_seen_indexes();
     let prog = &args[0];
     if cfg!(windows) && matches!(prog.as_str(), "sh" | "sh.exe" | "/bin/sh") {
         return crate::cmd::hooks::shell_command().args(&args[1..]).status();

@@ -6,6 +6,7 @@
 use crate::error::{CliError, CliResult};
 use arks_index::IndexLockGuard;
 use arks_repo::Repository;
+use std::path::Path;
 use std::sync::Once;
 
 /// Take the lock before the index is read. The next write of the index ends it. When another
@@ -46,6 +47,7 @@ pub(crate) fn end_with_the_process() {
 
 /// What git says about a lock file that is there.
 pub(crate) fn is_there(lock: impl std::fmt::Display) -> String {
+    let lock = crate::cmd::pathspec_args::shown(Path::new(&lock.to_string()));
     format!(
         "Unable to create '{lock}': File exists.\n\nAnother git process seems to be running in \
          this repository, or the lock file may be stale"

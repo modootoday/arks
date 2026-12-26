@@ -432,6 +432,7 @@ fn resolve_sides(ctx: &mut Ctx<'_>, path: &str, st: &Stages) -> CliResult<bool> 
             let abs = ctx.top.join(path);
             crate::cmd::index_plumbing::write_worktree_file(ctx.repo, &abs, &e.oid, e.mode)?;
         }
+        let _lock = crate::index_lock::hold(ctx.repo)?;
         let mut idx = read_index(ctx.repo)?;
         idx.entries.retain(|x| x.path != path);
         let mut ne = e.clone();
@@ -460,6 +461,7 @@ fn stage_worktree(repo: &mut Repository, top: &Path, path: &str) -> CliResult<()
     if meta.file_type().is_symlink() {
         e.mode = 0o120000;
     }
+    let _lock = crate::index_lock::hold(repo)?;
     let mut idx = read_index(repo)?;
     idx.entries.retain(|x| x.path != path);
     idx.entries.push(e);
@@ -469,6 +471,7 @@ fn stage_worktree(repo: &mut Repository, top: &Path, path: &str) -> CliResult<()
 
 /// `git rm --cached <path>` for every stage of the path.
 fn unstage(repo: &Repository, path: &str) -> CliResult<()> {
+    let _lock = crate::index_lock::hold(repo)?;
     let mut idx = read_index(repo)?;
     idx.entries.retain(|x| x.path != path);
     write_index(repo, &idx)

@@ -96,8 +96,6 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         refuse_empty_pathspec(p)?;
     }
     let positional: Vec<&String> = pathspecs.iter().collect();
-    // HOOK-005 (M20 Cx-4): nested index write under held lock (hook/agent) refuse-closed.
-    // Keep LOCK-001/LOCK-004 + retry guidance so Cm-2/Cx-2 regressions stay honest.
     {
         let repo = open_repo()?;
         // FS-007 opt-in refuse when .git under sync root (ARKS_HOST_ENV_REFUSE_SYNC=1).
@@ -127,18 +125,12 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 )));
             }
         }
-        let lock = arks_index::index_lock_path(&repo.index_path());
-        if lock.is_file() {
-            return Err(CliError::Msg(format!(
-                "{} (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; HOOK-005 nested index write refuse; retry after the holder finishes — no skip)",
-                lock.display()
-            )));
-        }
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     let trust_fm = trust_filemode(&repo);
     let cwd_is_work = cwd().ok().as_deref() == Some(work.as_path());
+    let _lock = crate::index_lock::hold(&repo)?;
     let mut index = read_index(&repo)?;
     let mut tracked_idxs: Vec<usize> = Vec::new();
     let mut new_paths: Vec<String> = Vec::new();

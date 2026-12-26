@@ -10,6 +10,8 @@
 //! <https://git-scm.com/docs/git-revert>, <https://git-scm.com/docs/git-sequencer>
 //! (behaviour, not code).
 
+use self::left::clear_state;
+use self::lock::hold_to_pick;
 use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree, refused_as};
 use crate::cmd::merge_reset::{merge_reset_tree, reset_failed};
 use crate::cmd::opt_parse::{Mode, Parsed, parse};
@@ -28,6 +30,7 @@ use std::fs;
 use std::path::PathBuf;
 
 mod left;
+mod lock;
 
 pub(crate) use left::{leave, waiting};
 
@@ -400,13 +403,6 @@ fn read_todo(repo: &Repository) -> CliResult<Vec<(Op, Oid)>> {
     Ok(out)
 }
 
-fn clear_state(repo: &Repository) {
-    let _ = fs::remove_dir_all(sequencer_dir(repo));
-    for f in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG", "AUTO_MERGE"] {
-        let _ = fs::remove_file(repo.git_dir().join(f));
-    }
-}
-
 /// Apply `todo` front to back; stop (keeping the rest in the sequencer) at
 /// the first commit that needs the user.
 fn run_todo(todo: &[(Op, Oid)], opts: &Opts) -> CliResult<()> {
@@ -533,6 +529,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         }
         c.parents.first().copied()
     };
+    let lock = hold_to_pick(&repo, op, o)?;
     // The index must match HEAD unless the result is not committed.
     let index = read_index(&repo)?;
     let head_map = commit_files(&repo, &head)?;
@@ -550,6 +547,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     if op == Op::Pick && o.ff && parent == Some(head) {
         let work = work_tree(&repo)?;
         two_way_switch(&repo, &work, Some(&head), oid)?;
+        drop(lock);
         update_head(&repo, &head, oid, "cherry-pick: fast-forward")?;
         return Ok(());
     }
@@ -659,6 +657,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         arks_index::sort_entries(&mut now.entries);
         crate::util::write_index(&repo, &now)?;
     }
+    drop(lock);
     let mut msg = message_for(&repo, op, oid, &c, o)?;
     let git_dir = repo.git_dir().to_path_buf();
     let write_head_file = |with: bool| -> CliResult<()> {

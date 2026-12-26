@@ -370,6 +370,10 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
             "apply without --cached requires a work tree",
         ));
     }
+    let _lock = match !inspect_only && (use_index || o.three_way || o.intent_to_add) {
+        true => Some(crate::index_lock::hold(&repo)?),
+        false => None,
+    };
     let mut index = read_index(&repo)?;
     let idx_blob = |index: &arks_index::Index, path: &str| {
         index

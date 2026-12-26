@@ -377,6 +377,7 @@ pub(crate) fn temp_merge_label() -> String {
 
 /// Replace every index entry of `path` with one stage-0 entry (or none).
 pub(crate) fn set_index_path(repo: &Repository, path: &str, side: Option<Side>) -> CliResult<()> {
+    let _lock = crate::index_lock::hold(repo)?;
     let mut index = read_index(repo)?;
     index.entries.retain(|e| e.path != path);
     if let Some(s) = side {
@@ -510,6 +511,7 @@ pub(crate) fn trivial_merge(
     let o = tree_sides(repo, ours)?;
     let t = tree_sides(repo, theirs)?;
     let work = work_tree(repo)?;
+    let _lock = crate::index_lock::hold(repo)?;
     let index = read_index(repo)?;
     let mut keys: Vec<&String> = b.keys().chain(o.keys()).chain(t.keys()).collect();
     keys.sort();

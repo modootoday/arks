@@ -138,13 +138,8 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
             sparse_lock.display()
         )));
     }
-    let index_lock = arks_index::index_lock_path(&repo.index_path());
-    if index_lock.is_file() {
-        return Err(CliError::Msg(format!(
-            "{} (MISC-018 / MISC-008 — sparse-checkout set/reapply under index.lock refuse; parallel cone vs materialize)",
-            index_lock.display()
-        )));
-    }
+    // Before the first setting changes, as in git.
+    let _lock = crate::index_lock::keep(&repo)?;
     set_config_bool(repo.git_dir(), "core.sparseCheckout", true)?;
     set_config_bool(repo.git_dir(), "core.sparseCheckoutCone", cone)?;
     if let Some(si) = sparse_index {
@@ -338,6 +333,7 @@ fn sparse_list() -> CliResult<()> {
 
 fn sparse_disable() -> CliResult<()> {
     let mut repo = open_repo()?;
+    let _lock = crate::index_lock::keep(&repo)?;
     set_config_bool(repo.git_dir(), "core.sparseCheckout", false)?;
     let work = work_tree(&repo)?;
     let mut index = read_index(&repo)?;
