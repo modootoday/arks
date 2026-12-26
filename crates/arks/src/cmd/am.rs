@@ -18,7 +18,7 @@ use crate::cmd::shared::{commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_object::{FilePatch, MailMessage, NameRules};
-use arks_object::{apply_hunks, parse_mailbox, parse_unified_diff_as};
+use arks_object::{apply_fitting_hunks, apply_hunks, parse_mailbox, parse_unified_diff_as};
 use arks_repo::Repository;
 use std::collections::HashSet;
 use std::fs;
@@ -959,32 +959,23 @@ fn reject_file(
     path: &str,
 ) -> CliResult<()> {
     let work = work_tree(repo)?;
-    let mut content = current.to_vec();
+    let (content, rejected) = apply_fitting_hunks(current, fp);
     let mut rej = format!("diff a/{path} b/{path}\t(rejected hunks)\n");
-    for h in &fp.hunks {
-        let single = arks_object::FilePatch {
-            hunks: vec![h.clone()],
-            ..fp.clone()
-        };
-        match apply_hunks(&content, &single) {
-            Ok(n) => content = n,
-            Err(_) => {
-                rej.push_str(&format!(
-                    "@@ -{},{} +{},{} @@\n",
-                    h.old_start, h.old_count, h.new_start, h.new_count
-                ));
-                for l in &h.lines {
-                    let (c, b) = match l {
-                        arks_object::HunkLine::Context(b) => (' ', b),
-                        arks_object::HunkLine::Del(b) => ('-', b),
-                        arks_object::HunkLine::Add(b) => ('+', b),
-                    };
-                    rej.push(c);
-                    rej.push_str(&String::from_utf8_lossy(b));
-                    if !b.ends_with(b"\n") {
-                        rej.push('\n');
-                    }
-                }
+    for h in rejected.iter().map(|at| &fp.hunks[*at]) {
+        rej.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            h.old_start, h.old_count, h.new_start, h.new_count
+        ));
+        for l in &h.lines {
+            let (c, b) = match l {
+                arks_object::HunkLine::Context(b) => (' ', b),
+                arks_object::HunkLine::Del(b) => ('-', b),
+                arks_object::HunkLine::Add(b) => ('+', b),
+            };
+            rej.push(c);
+            rej.push_str(&String::from_utf8_lossy(b));
+            if !b.ends_with(b"\n") {
+                rej.push('\n');
             }
         }
     }
