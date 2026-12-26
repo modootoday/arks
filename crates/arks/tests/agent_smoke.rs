@@ -3,7 +3,9 @@
 //! twin of the Docker receipt, using the in-process `--mock` provider and a closed
 //! loopback port for the failure exits.
 
-use std::net::TcpListener;
+mod own_server;
+
+use own_server::ClosedPort;
 use std::process::{Command, Output};
 
 fn agent(args: &[&str]) -> Output {
@@ -23,13 +25,8 @@ fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
-fn closed_url() -> String {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    format!("http://127.0.0.1:{port}/v1")
+fn url_of(closed: &ClosedPort) -> String {
+    format!("http://{}/v1", closed.address())
 }
 
 #[test]
@@ -44,7 +41,8 @@ fn provider_smoke_mock_answers() {
 
 #[test]
 fn provider_smoke_unreachable_exits_1() {
-    let url = closed_url();
+    let closed = ClosedPort::new();
+    let url = url_of(&closed);
     let out = agent(&["provider", "smoke", "openai-compat", "--base-url", &url]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(stdout(&out).contains("smoke_result=fail"), "{out:?}");
@@ -60,7 +58,8 @@ fn review_smoke_mock_answers() {
 
 #[test]
 fn review_smoke_unreachable_exits_1() {
-    let url = closed_url();
+    let closed = ClosedPort::new();
+    let url = url_of(&closed);
     let out = agent(&["review", "--smoke", "--base-url", &url]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(stdout(&out).contains("review_smoke=fail"), "{out:?}");
@@ -70,7 +69,8 @@ fn review_smoke_unreachable_exits_1() {
 fn review_smoke_honours_the_provider_flag() {
     // Real (non-mock) path against a closed port: the smoke fails, but the
     // provider it reports must be the one the flag named.
-    let url = closed_url();
+    let closed = ClosedPort::new();
+    let url = url_of(&closed);
     let out = agent(&[
         "review",
         "--smoke",

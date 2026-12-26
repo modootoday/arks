@@ -575,18 +575,11 @@ mod tests {
         }
     }
 
-    fn free_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .unwrap()
-    }
-
     fn data_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "arks-hub-serve-{tag}-{}-{}",
             std::process::id(),
-            free_port()
+            crate::own_forge::free_port()
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -595,14 +588,17 @@ mod tests {
     /// An explicit all-interfaces bind is honoured and reachable over loopback.
     #[test]
     fn lan_bind_serves_over_loopback() {
-        let port = free_port();
         let dir = data_dir("lan");
-        let opts = ForgeServeOptions {
-            listen: format!("0.0.0.0:{port}").parse().unwrap(),
-            data_dir: dir.clone(),
-            ..ForgeServeOptions::default()
-        };
-        let (stop, handle) = spawn_forge_api(opts).unwrap();
+        let (port, (stop, handle)) =
+            crate::own_forge::start([0, 0, 0, 0].into(), |listen, slot| {
+                spawn_forge_api(ForgeServeOptions {
+                    listen,
+                    data_dir: dir.clone(),
+                    rebind_desired: Some(slot),
+                    ..ForgeServeOptions::default()
+                })
+                .unwrap()
+            });
         let mut ok = false;
         for _ in 0..200 {
             if let Ok((code, body)) = crate::http_min::http_exchange(

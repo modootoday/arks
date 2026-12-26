@@ -8,6 +8,9 @@
 //! <https://git-scm.com/docs/git-filter-branch>, <https://git-scm.com/docs/git-quiltimport>,
 //! <https://git-scm.com/docs/git-instaweb>, <https://git-scm.com/docs/git-web--browse>.
 
+#[cfg(unix)]
+mod own_server;
+
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -518,12 +521,10 @@ fn askpass_helpers_and_browser_commands() {
 fn instaweb_starts_and_stops_the_server() {
     let t = tempfile::tempdir().unwrap();
     let d = repo(t.path());
-    let port = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let p = port.to_string();
-    ok(&d, &["instaweb", "--local", "--port", &p, "--start"]);
+    let port = own_server::instaweb(&d.join(".git"), |port| {
+        let p = port.to_string();
+        ok(&d, &["instaweb", "--local", "--port", &p, "--start"]);
+    });
     let pid = std::fs::read_to_string(d.join(".git/pid")).unwrap();
     assert!(pid.trim().parse::<u32>().is_ok());
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());

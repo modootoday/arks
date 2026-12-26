@@ -20,6 +20,8 @@ mod key_formats;
 mod leaves;
 mod line_ext;
 mod local_tls_smoke;
+#[cfg(test)]
+mod own_forge;
 pub mod sealed_box;
 pub mod serve;
 mod store;

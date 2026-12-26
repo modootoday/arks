@@ -1,6 +1,9 @@
 //! Integration tests for `arks serve` embedded GitHub/GitLab SSR + HTMX v2 Web UI (E8).
 
+mod own_server;
+
 use arks_server::{ServeHttpOptions, WEB_UI_CSP, spawn_loopback_with_opts, web_ui_page_handler};
+use own_server::Server;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -2959,45 +2962,25 @@ fn serve_v130_multi_repo_csrf_admin_delete_and_registration_controls() {
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();
 
-    // Helper to pick an available loopback port for isolated subprocess tests
-    let pick_addr = || -> SocketAddr {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
-    let wait_ready = |addr: SocketAddr| {
-        for _ in 0..50 {
-            if TcpStream::connect(addr).is_ok() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        panic!("arks serve did not become ready on {addr}");
+    let serve = |root: &Path, name: &str, value: &str| {
+        let (server, port) = Server::on_free_port(|port| {
+            let mut command = Command::new(arks_bin());
+            command
+                .args(["serve", "--http", "--no-ssh", "--no-forge", "--root"])
+                .arg(root)
+                .args(["--listen", &format!("127.0.0.1:{port}")])
+                .env(name, value)
+                .env("ARKS_SERVE_CONFIG", root.join("serve.conf"));
+            command
+        });
+        (server, SocketAddr::from(([127, 0, 0, 1], port)))
     };
 
     // 2. Isolated subprocess with ARKS_DISABLE_REGISTRATION=1 -> POST /register returns 403
     let root_disabled = tempfile::tempdir().unwrap();
-    let addr_dis = pick_addr();
-    let mut child_dis = Command::new(arks_bin())
-        .args([
-            "serve",
-            "--http",
-            "--root",
-            root_disabled.path().to_str().unwrap(),
-            "--listen",
-            &addr_dis.to_string(),
-            "--no-ssh",
-            "--no-forge",
-        ])
-        .env("ARKS_DISABLE_REGISTRATION", "1")
-        .env("ARKS_SERVE_CONFIG", root_disabled.path().join("serve.conf"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn arks serve with ARKS_DISABLE_REGISTRATION=1");
-    wait_ready(addr_dis);
+    let (server, addr_dis) = serve(root_disabled.path(), "ARKS_DISABLE_REGISTRATION", "1");
     let (st_dis, _, _) = http_post(addr_dis, "/register", "username=eve&password=password123");
-    let _ = child_dis.kill();
-    let _ = child_dis.wait();
+    server.stop();
     assert_eq!(
         st_dis, 403,
         "ARKS_DISABLE_REGISTRATION=1 must block POST /register with 403"
@@ -3005,25 +2988,7 @@ fn serve_v130_multi_repo_csrf_admin_delete_and_registration_controls() {
 
     // 3. Isolated subprocess with ARKS_DEFAULT_REGISTER_ROLE=reader -> 2nd user is reader (403 on write)
     let root_reader = tempfile::tempdir().unwrap();
-    let addr_rdr = pick_addr();
-    let mut child_rdr = Command::new(arks_bin())
-        .args([
-            "serve",
-            "--http",
-            "--root",
-            root_reader.path().to_str().unwrap(),
-            "--listen",
-            &addr_rdr.to_string(),
-            "--no-ssh",
-            "--no-forge",
-        ])
-        .env("ARKS_DEFAULT_REGISTER_ROLE", "reader")
-        .env("ARKS_SERVE_CONFIG", root_reader.path().join("serve.conf"))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn arks serve with ARKS_DEFAULT_REGISTER_ROLE=reader");
-    wait_ready(addr_rdr);
+    let (server, addr_rdr) = serve(root_reader.path(), "ARKS_DEFAULT_REGISTER_ROLE", "reader");
     let (st_u1, _, _) = http_post(
         addr_rdr,
         "/register",
@@ -3044,8 +3009,7 @@ fn serve_v130_multi_repo_csrf_admin_delete_and_registration_controls() {
         &format!("name=forbidden&description=no&_csrf={rdr_csrf}"),
         &[("Cookie", &rdr_cookie)],
     );
-    let _ = child_rdr.kill();
-    let _ = child_rdr.wait();
+    server.stop();
     assert_eq!(
         st_rdr_create, 403,
         "ARKS_DEFAULT_REGISTER_ROLE=reader must assign reader role blocking POST /new-repo"
