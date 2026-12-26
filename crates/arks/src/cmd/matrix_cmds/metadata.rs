@@ -67,10 +67,9 @@ pub fn cmd_cherry(args: &[String]) -> CliResult<()> {
     };
     let mut listed = walk(head, upstream)?;
     listed.reverse();
-    let mut upstream_ids = HashSet::new();
-    for o in walk(upstream, head)? {
-        upstream_ids.insert(patch_identity(&repo, &o)?);
-    }
+    let theirs = walk(upstream, head)?;
+    let ids = crate::cmd::patch_id::of_both_sides(&repo, &theirs, &listed)?;
+    let upstream_has: HashSet<&String> = theirs.iter().filter_map(|o| ids.get(o)).collect();
     let limit = positional
         .get(2)
         .map(|l| resolve_rev(&repo, l))
@@ -81,7 +80,7 @@ pub fn cmd_cherry(args: &[String]) -> CliResult<()> {
         if limit.as_ref().is_some_and(|set| set.contains(&oid)) {
             continue;
         }
-        let mark = if upstream_ids.contains(&patch_identity(&repo, &oid)?) {
+        let mark = if ids.get(&oid).is_some_and(|id| upstream_has.contains(id)) {
             '-'
         } else {
             '+'
@@ -94,31 +93,6 @@ pub fn cmd_cherry(args: &[String]) -> CliResult<()> {
         }
     }
     Ok(())
-}
-
-/// Change identity of a non-merge commit for `cherry`: its patch text with
-/// `index` lines and hunk positions dropped (the `git patch-id --stable`
-/// idea: equal changes on different bases compare equal).
-fn patch_identity(repo: &Repository, oid: &Oid) -> CliResult<String> {
-    let c = crate::cmd::log_format::read_commit(repo, oid)?;
-    let old = match c.parents.first() {
-        Some(p) => crate::cmd::shared::tree_blob_map(repo, p)?,
-        None => Default::default(),
-    };
-    let new = crate::cmd::shared::tree_blob_map(repo, oid)?;
-    let changes = crate::cmd::diff_render::changes_between(&old, &new, None);
-    let fmt = crate::cmd::diff_render::DiffFormat {
-        patch: true,
-        ..Default::default()
-    };
-    let mut buf = Vec::new();
-    crate::cmd::diff_render::render(&mut buf, repo, &fmt, &changes)?;
-    Ok(String::from_utf8_lossy(&buf)
-        .lines()
-        .filter(|l| !l.starts_with("index "))
-        .map(|l| if l.starts_with("@@") { "@@" } else { l })
-        .collect::<Vec<_>>()
-        .join("\n"))
 }
 
 fn default_upstream(repo: &Repository) -> CliResult<Oid> {
