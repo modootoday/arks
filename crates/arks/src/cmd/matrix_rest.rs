@@ -2,6 +2,7 @@
 //!
 //! Cite: [[sot:root/cli-git-help-matrix]]; never spawn `git`/`gh`.
 
+use crate::cmd::fast_import_ident::{DateFormat, person};
 use crate::cmd::fast_import_refs::{StreamRefs, is_null};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -52,6 +53,7 @@ fn import_stream(args: &[String]) -> CliResult<()> {
     let mut refs = StreamRefs::default();
     // `--done` or `feature done`: the stream has to end with `done`.
     let mut must_be_done = false;
+    let mut dates = DateFormat::default();
     for a in args {
         refs.force |= a == "--force";
         must_be_done |= a == "--done";
@@ -63,10 +65,11 @@ fn import_stream(args: &[String]) -> CliResult<()> {
             quiet = true;
             continue;
         }
-        if a.starts_with('-')
-            && !matches!(a.as_str(), "--done" | "--force" | "--date-format")
-            && !a.starts_with("--date-format=")
-        {
+        if let Some(name) = a.strip_prefix("--date-format=") {
+            dates = DateFormat::named(name)?;
+            continue;
+        }
+        if a.starts_with('-') && !matches!(a.as_str(), "--done" | "--force") {
             return Err(CliError::fatal(format!("unknown option `{a}`")));
         }
     }
@@ -94,6 +97,10 @@ fn import_stream(args: &[String]) -> CliResult<()> {
         }
         refs.force |= line == "feature force";
         must_be_done |= line == "feature done";
+        if let Some(name) = line.strip_prefix("feature date-format=") {
+            dates = DateFormat::named(name)?;
+            continue;
+        }
         if line.starts_with("feature ")
             || line.starts_with("option ")
             || line.starts_with("progress ")
@@ -106,7 +113,14 @@ fn import_stream(args: &[String]) -> CliResult<()> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("commit ") {
-            import_commit(&mut repo, &mut reader, rest.trim(), &mut marks, &mut refs)?;
+            import_commit(
+                &mut repo,
+                &mut reader,
+                rest.trim(),
+                &mut marks,
+                &mut refs,
+                dates,
+            )?;
             counts.commits += 1;
             continue;
         }
@@ -116,7 +130,14 @@ fn import_stream(args: &[String]) -> CliResult<()> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("tag ") {
-            import_tag(&mut repo, &mut reader, rest.trim(), &mut marks, &mut refs)?;
+            import_tag(
+                &mut repo,
+                &mut reader,
+                rest.trim(),
+                &mut marks,
+                &mut refs,
+                dates,
+            )?;
             counts.tags += 1;
             continue;
         }
@@ -263,19 +284,6 @@ fn skip_optional_original_oid(reader: &mut FastImportReader<'_>) {
     }
 }
 
-fn default_signature() -> Signature {
-    Signature {
-        name: "fast-import".into(),
-        email: "arks@local".into(),
-        timestamp: 0,
-        timezone: "+0000".into(),
-    }
-}
-
-fn parse_signature_or_default(raw: &str) -> Signature {
-    Signature::parse_line(raw.trim()).unwrap_or_else(|_| default_signature())
-}
-
 fn import_blob(
     repo: &mut arks_repo::Repository,
     reader: &mut FastImportReader<'_>,
@@ -323,6 +331,7 @@ fn import_tag(
     name: &str,
     marks: &mut BTreeMap<u32, Oid>,
     refs: &mut StreamRefs,
+    dates: DateFormat,
 ) -> CliResult<()> {
     let mark = parse_optional_mark(reader)?;
     skip_optional_original_oid(reader);
@@ -337,7 +346,7 @@ fn import_tag(
             reader.next_line();
         } else if let Some(rest) = p.strip_prefix("tagger ") {
             reader.next_line();
-            tagger = Some(parse_signature_or_default(rest));
+            tagger = Some(person(rest, dates)?);
         } else {
             break;
         }
@@ -378,6 +387,7 @@ fn import_commit(
     refname: &str,
     marks: &mut BTreeMap<u32, Oid>,
     refs: &mut StreamRefs,
+    dates: DateFormat,
 ) -> CliResult<()> {
     let mut base = refs.open(refname)?;
     let mark = parse_optional_mark(reader)?;
@@ -387,10 +397,10 @@ fn import_commit(
     while let Some(peek) = reader.peek_line() {
         let p = peek.trim();
         if let Some(rest) = p.strip_prefix("author ") {
-            author = Some(parse_signature_or_default(rest));
+            author = Some(person(rest, dates)?);
             reader.next_line();
         } else if let Some(rest) = p.strip_prefix("committer ") {
-            committer = Some(parse_signature_or_default(rest));
+            committer = Some(person(rest, dates)?);
             reader.next_line();
         } else if p.starts_with("encoding ") || p.starts_with("original-oid ") {
             reader.next_line();
@@ -452,7 +462,8 @@ fn import_commit(
     }
 
     let tree_oid = write_nested_tree(repo, tree_map)?;
-    let committer_sig = committer.unwrap_or_else(default_signature);
+    let committer_sig =
+        committer.ok_or_else(|| CliError::fatal("expected committer but didn't get one"))?;
     let author_sig = author.unwrap_or_else(|| committer_sig.clone());
     let commit = Commit {
         tree: tree_oid,
