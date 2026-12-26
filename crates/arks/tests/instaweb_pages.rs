@@ -6,10 +6,13 @@
 //! Primary: <https://git-scm.com/docs/gitweb> (ACTIONS, AND URLS),
 //! <https://git-scm.com/docs/git-instaweb>.
 
+mod own_server;
+
+use own_server::Server;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 fn arks(dir: &Path) -> Command {
@@ -97,41 +100,16 @@ fn fixture(root: &Path) -> PathBuf {
     d
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-struct Server(Child, u16);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn serve(d: &Path) -> Server {
-    let port = free_port();
-    let child = arks(d)
-        .env("ARKS_PERSONALITY", "arks")
-        .args(["serve-http", "--gitweb", "--listen"])
-        .arg(format!("127.0.0.1:{port}"))
-        .arg(d.join(".git"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    for _ in 0..200 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Server(child, port)
+fn serve(d: &Path) -> (Server, u16) {
+    Server::on_free_port(|port| {
+        let mut command = arks(d);
+        command
+            .env("ARKS_PERSONALITY", "arks")
+            .args(["serve-http", "--gitweb", "--listen"])
+            .arg(format!("127.0.0.1:{port}"))
+            .arg(d.join(".git"));
+        command
+    })
 }
 
 struct Resp {
@@ -395,9 +373,10 @@ fn errors_and_git_http_keep_their_answers() {
 fn instaweb_start_serves_the_pages() {
     let t = tempfile::tempdir().unwrap();
     let d = fixture(t.path());
-    let port = free_port();
-    let p = port.to_string();
-    ok_at(&d, &["instaweb", "--local", "--port", &p, "--start"], 0);
+    let port = own_server::instaweb(&d.join(".git"), |port| {
+        let p = port.to_string();
+        ok_at(&d, &["instaweb", "--local", "--port", &p, "--start"], 0);
+    });
     let summary = get(port, "/?p=.git;a=summary");
     ok_at(&d, &["instaweb", "--stop"], 0);
     assert_eq!(summary.status, 200);

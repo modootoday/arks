@@ -10,10 +10,12 @@
 //! Expected strings follow the git-scm documentation of each command and
 //! observed stock git behaviour; stock git is not needed to run these.
 
+mod own_server;
+
+use own_server::Server;
 use std::io::Write;
-use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 fn arks() -> Command {
@@ -390,14 +392,6 @@ fn remote_ext_and_fd_sessions() {
     assert_eq!(o.status.code(), Some(128));
 }
 
-struct Running(Child);
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 #[test]
 fn remote_http_lists_and_fetches_from_a_local_server() {
     let t = tempfile::tempdir().unwrap();
@@ -413,27 +407,14 @@ fn remote_http_lists_and_fetches_from_a_local_server() {
             bare.to_str().unwrap(),
         ],
     );
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let listen = format!("127.0.0.1:{port}");
-    let _server = Running(
-        arks()
-            .args(["serve-http", "--listen", &listen, bare.to_str().unwrap()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while TcpStream::connect(&listen).is_err() {
-        assert!(Instant::now() < deadline, "serve-http did not start");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let url = format!("http://{listen}/");
+    let (_server, port) = Server::on_free_port(|port| {
+        let mut command = arks();
+        command
+            .args(["serve-http", "--listen", &format!("127.0.0.1:{port}")])
+            .arg(&bare);
+        command
+    });
+    let url = format!("http://127.0.0.1:{port}/");
     let o = run_in(
         t.path(),
         &["remote-http", "origin", &url],

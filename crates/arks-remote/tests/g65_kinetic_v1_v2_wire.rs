@@ -26,12 +26,12 @@ use arks_remote::{
 };
 use arks_repo::Repository;
 use arks_server::{
-    ServeHttpOptions, ServerError, serve_http, spawn_loopback, spawn_loopback_with_opts,
+    ServeHttpOptions, ServerError, serve_http_with_opts, spawn_loopback, spawn_loopback_with_opts,
     update_server_info,
 };
 use arks_store::{ObjectFormat, ObjectStore};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -438,34 +438,59 @@ fn kinetic_v1_commands_over_http2_h2c_direct_and_ureq_env() {
     );
 }
 
+/// Serves `dir` on a port of `::1` that is its own: the address, the flag that stops it and its
+/// thread.
+///
+/// Another program can take a free port before the server binds it. Then, and only then, the
+/// server is started again. Only a server that has its port empties `rebind_desired`, and the
+/// address there is the one it has.
+fn serve_on_ipv6(
+    dir: &std::path::Path,
+) -> (
+    SocketAddr,
+    Arc<AtomicBool>,
+    thread::JoinHandle<Result<(), ServerError>>,
+) {
+    for _ in 0..5 {
+        let probe = TcpListener::bind("[::1]:0").unwrap();
+        let address = probe.local_addr().unwrap();
+        drop(probe);
+        let slot = Arc::new(std::sync::Mutex::new(Some(address)));
+        let opts = ServeHttpOptions {
+            rebind_desired: Some(slot.clone()),
+            ..ServeHttpOptions::default()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (dir, stop2) = (dir.to_path_buf(), stop.clone());
+        let handle = thread::spawn(move || serve_http_with_opts(dir, address, stop2, opts));
+        let end = Instant::now() + Duration::from_secs(5);
+        while slot.lock().unwrap().is_some() && !handle.is_finished() {
+            assert!(
+                Instant::now() < end,
+                "the server on {address} does not listen"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        if slot.lock().unwrap().is_none() {
+            return (address, stop, handle);
+        }
+        let why = handle.join().unwrap().unwrap_err().to_string();
+        // Windows words the reason in the language of the system.
+        let is_lost = why.contains("Address already in use") || why.contains("(os error 10048)");
+        assert!(is_lost, "{why}");
+    }
+    panic!("the server lost its port 5 times");
+}
+
 #[test]
 fn kinetic_v1_commands_over_ipv6_loopback_http1_and_h2c() {
-    let probe_listener = match TcpListener::bind("[::1]:0") {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("skipping IPv6 [::1] Kinetic v2 wire test (host lacks IPv6 loopback: {e})");
-            return;
-        }
-    };
-    let bound = probe_listener.local_addr().expect("ipv6 local_addr");
-    drop(probe_listener);
+    if let Err(e) = TcpListener::bind("[::1]:0") {
+        eprintln!("skipping IPv6 [::1] Kinetic v2 wire test (host lacks IPv6 loopback: {e})");
+        return;
+    }
 
     let seeded = seed_bare_repo(true);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop2 = stop.clone();
-    let dir_path = seeded.dir.path().to_path_buf();
-    let handle = thread::spawn(move || serve_http(dir_path, bound, stop2));
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut ready = false;
-    while Instant::now() < deadline {
-        if TcpStream::connect(bound).is_ok() {
-            ready = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(ready, "IPv6 server on {bound} did not become ready");
+    let (bound, stop, handle) = serve_on_ipv6(seeded.dir.path());
 
     let ipv6_url = format!("http://[::1]:{}", bound.port());
     let commit_hex = seeded.c2.to_hex();
