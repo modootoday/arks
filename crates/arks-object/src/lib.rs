@@ -14,18 +14,22 @@
 
 mod commit;
 mod patch;
+mod patch_names;
 mod place;
 mod tree;
 mod unified_patch;
 
 pub use commit::{Commit, Signature};
 pub use patch::{MailMessage, ParsedFile, ParsedPatch, parse_mailbox, parse_patch};
+pub use patch_names::NameRules;
 pub use place::place_file;
 pub use tree::{
     Tree, TreeEntry, TreeMode, cmp_tree_entries, sort_tree_entries, tree_entries_sorted,
     tree_sort_key,
 };
-pub use unified_patch::{FilePatch, Hunk, HunkLine, apply_hunks, parse_unified_diff};
+pub use unified_patch::{
+    FilePatch, Hunk, HunkLine, apply_hunks, parse_unified_diff, parse_unified_diff_as,
+};
 
 use arks_hash::{Digest, HashError, ObjectFormat, hash_object};
 use arks_oid::{Oid, OidError, OidKind};

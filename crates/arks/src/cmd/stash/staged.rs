@@ -249,6 +249,7 @@ fn patch(path: &str, old: &[u8], new: &[u8]) -> FilePatch {
         hunks,
         binary: false,
         index_oids: None,
+        quoted_copy: false,
         old_mode: None,
     }
 }
