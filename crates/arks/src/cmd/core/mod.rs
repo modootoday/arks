@@ -805,22 +805,7 @@ pub(crate) fn add_signoff(message: &str) -> String {
         return message.to_string();
     };
     let line = format!("Signed-off-by: {} <{}>", c.name, c.email);
-    let body = message.trim_end_matches('\n');
-    if body.lines().last() == Some(line.as_str()) {
-        return format!("{body}\n");
-    }
-    let last_para = body.rsplit("\n\n").next().unwrap_or("");
-    let is_trailer = |l: &str| {
-        l.split_once(": ").is_some_and(|(k, _)| {
-            !k.is_empty() && k.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
-        })
-    };
-    let has_paragraphs = body.contains("\n\n");
-    if has_paragraphs && !last_para.is_empty() && last_para.lines().all(is_trailer) {
-        format!("{body}\n{line}\n")
-    } else {
-        format!("{body}\n\n{line}\n")
-    }
+    crate::cmd::trailers::append_line(message, &line, false)
 }
 
 pub fn cmd_status(args: &[String]) -> CliResult<()> {

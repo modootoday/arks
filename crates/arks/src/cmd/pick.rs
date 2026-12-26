@@ -431,31 +431,6 @@ fn describe(repo: &Repository, oid: &Oid, c: &Commit) -> String {
     )
 }
 
-fn is_trailer_para(para: &str) -> bool {
-    !para.is_empty()
-        && para.lines().all(|l| {
-            l.starts_with("(cherry picked from commit ")
-                || l.split_once(": ").is_some_and(|(k, _)| {
-                    !k.is_empty() && k.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
-                })
-        })
-}
-
-/// Append a trailer-like line: directly after an existing trailer block,
-/// otherwise after a blank line.
-fn append_trailer(msg: &str, line: &str) -> String {
-    let body = msg.trim_end_matches('\n');
-    if body.lines().last() == Some(line) {
-        return format!("{body}\n");
-    }
-    let last = body.rsplit("\n\n").next().unwrap_or("");
-    if body.contains("\n\n") && is_trailer_para(last) {
-        format!("{body}\n{line}\n")
-    } else {
-        format!("{body}\n\n{line}\n")
-    }
-}
-
 fn message_for(repo: &Repository, op: Op, oid: &Oid, c: &Commit, o: &Opts) -> CliResult<String> {
     let mut msg = match op {
         Op::Pick => {
@@ -464,7 +439,8 @@ fn message_for(repo: &Repository, op: Op, oid: &Oid, c: &Commit, o: &Opts) -> Cl
                 m.push('\n');
             }
             if o.record_origin {
-                m = append_trailer(&m, &format!("(cherry picked from commit {})", oid.to_hex()));
+                let line = format!("(cherry picked from commit {})", oid.to_hex());
+                m = crate::cmd::trailers::append_line(&m, &line, true);
             }
             m
         }
@@ -503,7 +479,8 @@ fn message_for(repo: &Repository, op: Op, oid: &Oid, c: &Commit, o: &Opts) -> Cl
     };
     if o.signoff {
         let me = committer_signature()?;
-        msg = append_trailer(&msg, &format!("Signed-off-by: {} <{}>", me.name, me.email));
+        let line = format!("Signed-off-by: {} <{}>", me.name, me.email);
+        msg = crate::cmd::trailers::append_line(&msg, &line, true);
     }
     Ok(msg)
 }
