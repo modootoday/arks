@@ -2,6 +2,7 @@
 //!
 //! Cite: [[sot:root/cli-git-help-matrix]]; never spawn `git`/`gh`.
 
+use crate::cmd::fast_import_refs::{StreamRefs, is_null};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
@@ -38,9 +39,22 @@ pub fn cmd_fast_export(args: &[String]) -> CliResult<()> {
 
 /// `arks fast-import` — consume a simplified fast-import stream (subset).
 pub fn cmd_fast_import(args: &[String]) -> CliResult<()> {
+    // Whatever is wrong in the stream ends with 128, as the errors of git do.
+    import_stream(args).map_err(|e| match e {
+        CliError::Msg(m) | CliError::NotImplemented(m) => CliError::fatal(m),
+        other => other,
+    })
+}
+
+fn import_stream(args: &[String]) -> CliResult<()> {
     let mut stats = false;
     let mut quiet = false;
+    let mut refs = StreamRefs::default();
+    // `--done` or `feature done`: the stream has to end with `done`.
+    let mut must_be_done = false;
     for a in args {
+        refs.force |= a == "--force";
+        must_be_done |= a == "--done";
         if a == "--stats" {
             stats = true;
             continue;
@@ -61,7 +75,8 @@ pub fn cmd_fast_import(args: &[String]) -> CliResult<()> {
     io::stdin().read_to_end(&mut raw)?;
     let mut reader = FastImportReader::new(&raw);
     let mut marks: BTreeMap<u32, Oid> = BTreeMap::new();
-    let mut branch_tips: BTreeMap<String, Oid> = BTreeMap::new();
+    let mut all_written = true;
+    let mut done = false;
     let mut counts = FastImportCounts::default();
 
     while let Some(raw_line) = reader.next_line() {
@@ -70,10 +85,16 @@ pub fn cmd_fast_import(args: &[String]) -> CliResult<()> {
             continue;
         }
         if line == "done" {
+            done = true;
             break;
         }
-        if line == "checkpoint"
-            || line.starts_with("feature ")
+        if line == "checkpoint" {
+            all_written &= refs.write(&mut repo)?;
+            continue;
+        }
+        refs.force |= line == "feature force";
+        must_be_done |= line == "feature done";
+        if line.starts_with("feature ")
             || line.starts_with("option ")
             || line.starts_with("progress ")
         {
@@ -85,41 +106,35 @@ pub fn cmd_fast_import(args: &[String]) -> CliResult<()> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("commit ") {
-            import_commit(
-                &mut repo,
-                &mut reader,
-                rest.trim(),
-                &mut marks,
-                &mut branch_tips,
-            )?;
+            import_commit(&mut repo, &mut reader, rest.trim(), &mut marks, &mut refs)?;
             counts.commits += 1;
             continue;
         }
         if let Some(rest) = line.strip_prefix("reset ") {
-            import_reset(
-                &mut repo,
-                &mut reader,
-                rest.trim(),
-                &marks,
-                &mut branch_tips,
-            )?;
+            import_reset(&repo, &mut reader, rest.trim(), &marks, &mut refs)?;
             counts.refs += 1;
             continue;
         }
         if let Some(rest) = line.strip_prefix("tag ") {
-            import_tag(&mut repo, &mut reader, rest.trim(), &mut marks)?;
+            import_tag(&mut repo, &mut reader, rest.trim(), &mut marks, &mut refs)?;
             counts.tags += 1;
             continue;
         }
-        return Err(CliError::NotImplemented(format!(
-            "fast-import: command not claimed in subset: {line}"
-        )));
+        return Err(CliError::fatal(format!("Unsupported command: {line}")));
     }
+    if must_be_done && !done {
+        return Err(CliError::fatal("stream ends early"));
+    }
+    all_written &= refs.write(&mut repo)?;
     if stats && !quiet {
         eprintln!(
             "fast-import: {} blobs, {} commits, {} tags, {} resets",
             counts.blobs, counts.commits, counts.tags, counts.refs
         );
+    }
+    if !all_written {
+        // Which ref, and why, is on stderr by now.
+        return Err(CliError::silent(1));
     }
     Ok(())
 }
@@ -248,32 +263,6 @@ fn skip_optional_original_oid(reader: &mut FastImportReader<'_>) {
     }
 }
 
-fn resolve_committish(
-    tok: &str,
-    marks: &BTreeMap<u32, Oid>,
-    branch_tips: &BTreeMap<String, Oid>,
-) -> CliResult<Option<Oid>> {
-    let t = tok.trim();
-    if let Some(m) = t.strip_prefix(':') {
-        let num: u32 = m
-            .parse()
-            .map_err(|_| CliError::Msg("fast-import: bad mark".into()))?;
-        let oid = *marks
-            .get(&num)
-            .ok_or_else(|| CliError::Msg(format!("fast-import: unknown mark :{num}")))?;
-        return Ok(Some(oid));
-    }
-    if t.chars().all(|c| c == '0') && t.len() >= 40 {
-        return Ok(None);
-    }
-    if let Some(oid) = branch_tips.get(t) {
-        return Ok(Some(*oid));
-    }
-    let oid =
-        Oid::from_hex(t).map_err(|e| CliError::Msg(format!("fast-import: bad oid {t}: {e}")))?;
-    Ok(Some(oid))
-}
-
 fn default_signature() -> Signature {
     Signature {
         name: "fast-import".into(),
@@ -308,29 +297,23 @@ fn import_blob(
 }
 
 fn import_reset(
-    repo: &mut arks_repo::Repository,
+    repo: &arks_repo::Repository,
     reader: &mut FastImportReader<'_>,
     refname: &str,
     marks: &BTreeMap<u32, Oid>,
-    branch_tips: &mut BTreeMap<String, Oid>,
+    refs: &mut StreamRefs,
 ) -> CliResult<()> {
+    refs.open(refname)?;
+    let mut tip = None;
+    let mut delete = false;
     if let Some(peek) = reader.peek_line()
         && let Some(rest) = peek.trim().strip_prefix("from ")
     {
         reader.next_line();
-        match resolve_committish(rest, marks, branch_tips)? {
-            Some(oid) => {
-                repo.refs_mut().update(refname, &oid, None)?;
-                branch_tips.insert(refname.to_string(), oid);
-            }
-            None => {
-                let _ = repo.refs_mut().delete(refname, None);
-                branch_tips.remove(refname);
-            }
-        }
-    } else {
-        branch_tips.remove(refname);
+        tip = refs.from(repo, marks, refname, rest.trim())?;
+        delete = is_null(rest.trim());
     }
+    refs.set(refname, tip, delete);
     Ok(())
 }
 
@@ -339,6 +322,7 @@ fn import_tag(
     reader: &mut FastImportReader<'_>,
     name: &str,
     marks: &mut BTreeMap<u32, Oid>,
+    refs: &mut StreamRefs,
 ) -> CliResult<()> {
     let mark = parse_optional_mark(reader)?;
     skip_optional_original_oid(reader);
@@ -348,7 +332,7 @@ fn import_tag(
         let p = peek.trim();
         if let Some(rest) = p.strip_prefix("from ") {
             reader.next_line();
-            from = resolve_committish(rest, marks, &BTreeMap::new())?;
+            from = Some(refs.tagged(repo, marks, rest.trim())?);
         } else if p.starts_with("original-oid ") {
             reader.next_line();
         } else if let Some(rest) = p.strip_prefix("tagger ") {
@@ -366,9 +350,8 @@ fn import_tag(
         ObjectKind::Blob => "blob",
         ObjectKind::Tag => "tag",
     };
-    let short = name.strip_prefix("refs/tags/").unwrap_or(name);
     let mut payload = format!(
-        "object {}\ntype {target_type}\ntag {short}\n",
+        "object {}\ntype {target_type}\ntag {name}\n",
         target.to_hex()
     );
     if let Some(t) = tagger {
@@ -385,12 +368,7 @@ fn import_tag(
     if let Some(m) = mark {
         marks.insert(m, oid);
     }
-    let full_ref = if name.starts_with("refs/tags/") {
-        name.to_string()
-    } else {
-        format!("refs/tags/{short}")
-    };
-    repo.refs_mut().update(&full_ref, &oid, None)?;
+    refs.add_tag(format!("refs/tags/{name}"), oid);
     Ok(())
 }
 
@@ -399,8 +377,9 @@ fn import_commit(
     reader: &mut FastImportReader<'_>,
     refname: &str,
     marks: &mut BTreeMap<u32, Oid>,
-    branch_tips: &mut BTreeMap<String, Oid>,
+    refs: &mut StreamRefs,
 ) -> CliResult<()> {
+    let mut base = refs.open(refname)?;
     let mark = parse_optional_mark(reader)?;
     skip_optional_original_oid(reader);
     let mut author: Option<Signature> = None;
@@ -421,38 +400,29 @@ fn import_commit(
     }
     let msg = reader.read_data()?;
 
-    let mut parents: Vec<Oid> = Vec::new();
-    let mut has_explicit_from = false;
+    // The commit starts from `from`, or from what the stream gave the branch before. Commits of
+    // `merge` are further parents and add no files.
+    let mut merged: Vec<Oid> = Vec::new();
     while let Some(peek) = reader.peek_line() {
         let p = peek.trim();
         if let Some(rest) = p.strip_prefix("from ") {
             reader.next_line();
-            has_explicit_from = true;
-            if let Some(oid) = resolve_committish(rest, marks, branch_tips)? {
-                parents.push(oid);
-            }
+            base = refs.from(repo, marks, refname, rest.trim())?;
+            refs.set(refname, base, false);
         } else if let Some(rest) = p.strip_prefix("merge ") {
             reader.next_line();
-            if let Some(oid) = resolve_committish(rest, marks, branch_tips)? {
-                parents.push(oid);
-            }
+            merged.push(refs.merge(repo, marks, rest.trim())?);
         } else {
             break;
         }
     }
-    if !has_explicit_from {
-        if let Some(prev) = branch_tips.get(refname) {
-            parents.push(*prev);
-        } else if let Ok(prev) = repo.refs().resolve(refname) {
-            parents.push(prev);
-        }
-    }
 
     let mut tree_map: BTreeMap<String, (TreeMode, Oid)> = BTreeMap::new();
-    if let Some(first_parent) = parents.first() {
-        let pc = crate::cmd::log_format::read_commit(repo, first_parent)?;
+    if let Some(base) = &base {
+        let pc = crate::cmd::log_format::read_commit(repo, base)?;
         load_tree_map(repo, &pc.tree, "", &mut tree_map)?;
     }
+    let parents: Vec<Oid> = base.into_iter().chain(merged).collect();
 
     while let Some(peek) = reader.peek_line() {
         let p = peek.trim_end();
@@ -501,8 +471,7 @@ fn import_commit(
     if let Some(m) = mark {
         marks.insert(m, oid);
     }
-    branch_tips.insert(refname.to_string(), oid);
-    repo.refs_mut().update(refname, &oid, None)?;
+    refs.set(refname, Some(oid), false);
     Ok(())
 }
 
