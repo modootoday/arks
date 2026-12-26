@@ -1,5 +1,6 @@
 //! Tags and describe.
 
+use crate::cmd::opt_parse::{Item, Mode, Parsed, parse, wrong_together};
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::sign::sign_bytes;
 use crate::error::{CliError, CliResult};
@@ -7,12 +8,58 @@ use crate::util::open_repo;
 use arks_object::{Commit, ObjectKind, RawObject};
 use arks_store::ObjectStore;
 
+/// Git deletes, verifies, lists or makes tags, and refuses the options of one for another.
+fn refuse_mixed_modes(p: &Parsed, has_no_name: bool) -> CliResult<()> {
+    let mut mode = None;
+    for item in &p.items {
+        let Item::Opt { key, .. } = item else {
+            continue;
+        };
+        if !matches!(*key, "delete" | "verify" | "list") {
+            continue;
+        }
+        if let Some(first) = mode.filter(|first| first != key) {
+            let error = format!("error: options '--{key}' and '--{first}' cannot be used together");
+            return Err(CliError::Exit(129, error));
+        }
+        mode = Some(*key);
+    }
+    let is_filter = |key: &&str| p.last(key).is_some();
+    let filters = [
+        "-n",
+        "contains",
+        "no-contains",
+        "points-at",
+        "merged",
+        "no-merged",
+    ];
+    let filter = filters.iter().copied().find(is_filter);
+    let is_making = ["annotate", "sign", "force", "edit"]
+        .iter()
+        .any(|key| p.on(key))
+        || ["message", "file", "local-user"]
+            .iter()
+            .any(|key| p.value(key).is_some());
+    if is_making && (mode.is_some() || filter.is_some() || has_no_name) {
+        return Err(wrong_together("tag"));
+    }
+    match (mode, filter) {
+        (Some("delete" | "verify"), Some(filter)) => {
+            let filter = filter.trim_start_matches('-');
+            let dashes = if filter == "n" { "-" } else { "--" };
+            Err(CliError::fatal(format!(
+                "the '{dashes}{filter}' option is only allowed in list mode"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn cmd_tag(args: &[String]) -> CliResult<()> {
     // git-tag: every option of `git tag -h`: create (`-a`/`-s`/`-u`/`-m`/`-F`/
     // `-e`/`--cleanup`/`-f`), delete (`-d`), verify (`-v`), list (`-l`,
     // `-n[<num>]`, filters, `--sort`, `--format`, `--column`, `-i`).
     // Cite: https://git-scm.com/docs/git-tag
-    use crate::cmd::opt_parse::{Item, Mode, parse};
     use crate::cmd::trailers::{self, Cleanup};
     let args = crate::cmd::branch_cmd::lastarg_default(
         args,
@@ -64,6 +111,7 @@ pub fn cmd_tag(args: &[String]) -> CliResult<()> {
     }
     let mut positional = p.args();
     positional.extend(p.after_dashdash());
+    refuse_mixed_modes(&p, positional.is_empty())?;
     let mut repo = open_repo()?;
     if verify {
         // `tag -v` shows each tag object (without its signature) and verifies it.

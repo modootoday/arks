@@ -82,10 +82,16 @@ pub struct Parsed {
 }
 
 fn usage_err(cmd: &str, msg: String) -> CliError {
-    CliError::Exit(
-        129,
-        format!("{msg}\nusage: git {cmd} [<options>]\n(see `git {cmd} -h`)"),
-    )
+    CliError::Exit(129, format!("{msg}\n{}", usage_text(cmd)))
+}
+
+fn usage_text(cmd: &str) -> String {
+    format!("usage: git {cmd} [<options>]\n(see `git {cmd} -h`)")
+}
+
+/// For options that are right one by one, but not together.
+pub(crate) fn wrong_together(cmd: &str) -> CliError {
+    CliError::Exit(129, usage_text(cmd))
 }
 
 fn shown(def: &OptDef) -> String {
