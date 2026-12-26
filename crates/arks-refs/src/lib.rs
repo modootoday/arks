@@ -17,6 +17,7 @@ mod target;
 
 pub use error::RefsError;
 pub use lock::{delete_ref_locked, ref_lock_path, write_ref_locked};
+pub use loose::remove_empty_directories;
 pub use refname::{is_valid_refname, is_valid_refname_allow_onelevel};
 pub use store::FilesystemRefStore;
 pub use target::RefTarget;

@@ -65,10 +65,14 @@ pub fn append_reflog(
     new: &Oid,
     message: &str,
 ) -> CliResult<()> {
+    let sig = committer_signature()?;
+    append_line(repo, refname, &log_line(old, new, &sig, message))
+}
+
+/// Append `line` to the log of `refname`.
+pub(crate) fn append_line(repo: &Repository, refname: &str, line: &str) -> CliResult<()> {
     // REF-009: honor exclusive logs/*.lock (api-lockfile / update-ref LOGGING).
     refuse_if_reflog_locked(repo, refname)?;
-    let sig = committer_signature()?;
-    let line = log_line(old, new, &sig, message);
     let path = log_path_for_ref(repo, refname);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

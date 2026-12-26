@@ -70,6 +70,8 @@ pub struct FetchOptions {
     pub force: bool,
     /// What of a received pack is flushed to the disk (`core.fsync`).
     pub pack_flush: Flush,
+    /// How a ref is moved, for a log with an entry about it. `None` only moves it.
+    pub move_ref: Option<crate::move_ref::MoveRef>,
 }
 
 /// Refs updated by one fetch, plus the peer HEAD branch when advertised.

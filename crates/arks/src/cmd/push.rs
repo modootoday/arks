@@ -5,6 +5,7 @@
 //! Primary: <https://git-scm.com/docs/git-push>, <https://git-scm.com/docs/githooks#_pre_push>.
 
 use crate::cmd::fetch::{configured_source, default_remote};
+use crate::cmd::fetched_ref::Mover;
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::cmd::push_by_path::push_local;
 use crate::cmd::push_peer::PeerRefs;
@@ -396,6 +397,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     if !opts.dry_run {
         // git-push: update refs/remotes/<remote>/<branch> after a successful push.
         if let Some(src) = &configured {
+            let mover = Mover::new(&repo_mut)?;
             for (u, _) in updates.iter().zip(&statuses).filter(|(_, s)| ok(s)) {
                 let Some(t) = src
                     .config_specs
@@ -405,7 +407,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
                     continue;
                 };
                 match u.new {
-                    Some(n) => repo_mut.refs_mut().update(&t, &n, None)?,
+                    Some(n) => mover.move_ref(&mut repo_mut, &t, &n, "update by push")?,
                     None => crate::cmd::delete_ref::delete_followed_ref(&mut repo_mut, &t),
                 }
             }
