@@ -728,6 +728,12 @@ fn delete_branches(names: &[String], force: bool, remotes: bool, quiet: bool) ->
         }
         repo.refs_mut().delete(&full, Some(&oid))?;
         let _ = std::fs::remove_file(repo.common_dir().join("logs").join(&full));
+        if !remotes {
+            crate::cmd::config::remove_branch_settings(
+                &repo,
+                full.trim_start_matches("refs/heads/"),
+            );
+        }
         if !quiet {
             if remotes {
                 println!(
@@ -828,6 +834,9 @@ fn rename_branch(pos: &[String], force: bool, copy: bool) -> CliResult<()> {
             }
             let _ = std::fs::copy(logs.join(&old), logs.join(&new));
         }
+        if old != new {
+            crate::cmd::config::move_branch_settings(&repo, &old_short, new_short, true)?;
+        }
         return Ok(());
     }
     if old != new {
@@ -843,7 +852,7 @@ fn rename_branch(pos: &[String], force: bool, copy: bool) -> CliResult<()> {
     if cur.as_deref() == Some(old.as_str()) {
         repo.refs_mut().set_symbolic("HEAD", &new)?;
     }
-    Ok(())
+    crate::cmd::config::move_branch_settings(&repo, &old_short, new_short, false)
 }
 
 /// Refuse to replace a branch that this or another worktree has checked out: its files and
