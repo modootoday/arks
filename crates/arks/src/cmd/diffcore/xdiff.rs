@@ -97,6 +97,22 @@ impl LineOpts {
         !self.is_raw_identity() || !self.ignore_regex.is_empty()
     }
 
+    /// A line for `--ignore-blank-lines`: spaces are blank only where another option ignores them.
+    pub(crate) fn is_blank(&self, line: &[u8]) -> bool {
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
+        body.is_empty() || !self.is_raw_identity() && body.iter().all(u8::is_ascii_whitespace)
+    }
+
+    /// A line for `-I`. git looks behind the end of the line too, so that `^$` is in each.
+    pub(crate) fn is_ignored_text(&self, line: &[u8]) -> bool {
+        let (body, ended) = match line.strip_suffix(b"\n") {
+            Some(body) => (body, true),
+            None => (line, false),
+        };
+        let found = |r: &Bre| r.is_match(body) || ended && r.is_match(b"");
+        self.ignore_regex.iter().any(found)
+    }
+
     /// After how many changes a search is cut: never with `--minimal`.
     fn cut(&self) -> usize {
         match self.algo {
@@ -105,30 +121,26 @@ impl LineOpts {
         }
     }
 
-    /// Comparison key of one line (newline presence is kept).
+    /// Comparison key of one line. Where space at the end is ignored, so is a missing newline.
     /// Zero-allocation fast path when no whitespace/CR normalization flags are active.
     fn key<'a>(&self, line: &'a [u8]) -> Cow<'a, [u8]> {
         if self.is_raw_identity() {
             return Cow::Borrowed(line);
         }
-        let (body, nl) = match line.strip_suffix(b"\n") {
-            Some(b) => (b, true),
-            None => (line, false),
-        };
-        let mut body = body;
-        if (self.ignore_cr_at_eol || self.ignore_all_space || self.ignore_space_change)
-            && let Some(b) = body.strip_suffix(b"\r")
-        {
-            body = b;
+        let mut body = line.strip_suffix(b"\n").unwrap_or(line);
+        // A carriage return is at the end of a line only where the line has an end.
+        let ended = body.len() < line.len();
+        if self.ignore_cr_at_eol && ended {
+            body = body.strip_suffix(b"\r").unwrap_or(body);
         }
-        let mut k: Vec<u8> = if self.ignore_all_space {
+        let k: Vec<u8> = if self.ignore_all_space {
             body.iter()
                 .copied()
                 .filter(|c| !c.is_ascii_whitespace())
                 .collect()
         } else if self.ignore_space_change {
             let trimmed = trim_end_ws(body);
-            let mut v = Vec::with_capacity(trimmed.len() + usize::from(nl));
+            let mut v = Vec::with_capacity(trimmed.len());
             let mut in_ws = false;
             for &c in trimmed {
                 if c.is_ascii_whitespace() {
@@ -144,17 +156,14 @@ impl LineOpts {
             v
         } else if self.ignore_space_at_eol {
             let trimmed = trim_end_ws(body);
-            let mut v = Vec::with_capacity(trimmed.len() + usize::from(nl));
+            let mut v = Vec::with_capacity(trimmed.len());
             v.extend_from_slice(trimmed);
             v
         } else {
-            let mut v = Vec::with_capacity(body.len() + usize::from(nl));
+            let mut v = Vec::with_capacity(body.len());
             v.extend_from_slice(body);
             v
         };
-        if nl {
-            k.push(b'\n');
-        }
         Cow::Owned(k)
     }
 }
