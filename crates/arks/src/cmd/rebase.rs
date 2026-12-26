@@ -35,6 +35,7 @@ use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use apply::{RESOLVE_BY_HAND, patch_failed, say_already_applied, stop_refused_patch};
+use apply::{fast_forwarded, stop_at_empty};
 use arks_object::{Commit, ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -338,7 +339,8 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     {
         return Err(CliError::fatal(format!("no such branch/commit '{b}'")));
     }
-    // The upstream: argument, else the branch's configured upstream.
+    // The upstream: argument, else the branch's configured upstream, which git names in full.
+    let mut configured = None;
     let upstream: Option<Oid> = match &upstream_arg {
         Some(u) => Some(
             resolve_commit(&repo, u)
@@ -358,6 +360,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
                     format!("refs/remotes/{remote}/{short}")
                 })
             });
+            configured.clone_from(&up);
             match up.and_then(|u| repo.refs().resolve(&u).ok()) {
                 Some(o) => Some(o),
                 None => {
@@ -652,6 +655,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             onto_arg
                 .clone()
                 .or(upstream_arg.clone())
+                .or(configured.clone())
                 .unwrap_or_else(|| onto.to_hex())
         ),
     );
@@ -659,6 +663,10 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         println!("First, rewinding head to replay your work on top of it...");
     }
     drop(repo);
+    if o.apply && mb == Some(head) {
+        fast_forwarded(&head_name, onto_arg.or(upstream_arg).or(configured), &onto);
+        return finish(&dir, &o);
+    }
     if o.interactive {
         check::first(&dir, &text)?;
     }
@@ -1198,8 +1206,11 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
             format!("error: commit {hex} is a merge but no -m option was given."),
         )));
     }
-    // Fast-forward: the commit already sits on HEAD.
     let parent = c.parents.first().copied();
+    if o.apply {
+        stop_at_empty(&mut repo, dir, oid, &c).map_err(Stop::Fail)?;
+    }
+    // Fast-forward: the commit already sits on HEAD.
     let rewrite = o.rewrites() || !o.sign_args.is_empty();
     if !rewrite && !squashing && parent == head && kind != Kind::Reword {
         // The tree first: a refused switch must leave HEAD where it was.
