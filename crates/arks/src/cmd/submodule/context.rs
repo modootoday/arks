@@ -499,9 +499,7 @@ pub(crate) fn restage_gitmodules(
         format,
         &arks_object::RawObject::new(arks_object::ObjectKind::Blob, bytes),
     )?;
-    let meta = fs::metadata(&gm)?;
-    let mut entry = crate::cmd::working_tree::stat_entry(".gitmodules", oid, &meta);
-    entry.mode = 0o100644;
+    let entry = crate::cmd::written_file::entry_of_gitmodules(repo, work, oid)?;
     index.entries.retain(|e| e.path != ".gitmodules");
     index.entries.push(entry);
     arks_index::sort_entries(&mut index.entries);

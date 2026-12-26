@@ -152,6 +152,7 @@ pub mod update_check;
 pub mod update_self;
 pub mod working_tree;
 pub mod worktree;
+pub(crate) mod written_file;
 
 pub use am::cmd_am;
 pub use apply::cmd_apply;

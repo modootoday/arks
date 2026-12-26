@@ -7,9 +7,10 @@ use crate::cmd::pick::{left_by_checkout, refuse_switch};
 use crate::cmd::rev_spellings::branch_or_rev;
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::unmerged_paths::{Unmerged, UnmergedPaths, check_options};
+use crate::cmd::written_file::{entry_of_written, entry_without_times, record_written};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
-use arks_index::{IndexEntry, sort_entries};
+use arks_index::sort_entries;
 use arks_refs::RefTarget;
 use std::collections::HashMap;
 use std::fs;
@@ -901,9 +902,7 @@ pub(crate) fn restore_paths_mode(
     let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.common_dir()))
         .get_bool("core.symlinks")
         .unwrap_or(true);
-    // Regular files written to the work tree; their index entries get the
-    // stat data of the new file below.
-    let mut written: Vec<String> = Vec::new();
+    let mut written = Vec::new();
     for rel in matched {
         let abs = work.join(&rel);
         match src_map.get(&rel) {
@@ -956,7 +955,6 @@ pub(crate) fn restore_paths_mode(
                         let payload =
                             eol_cfg.normalize_checkout(&work, repo.common_dir(), &rel, &payload);
                         fs::write(&abs, payload.as_ref())?;
-                        written.push(rel.clone());
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
@@ -964,27 +962,16 @@ pub(crate) fn restore_paths_mode(
                             fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
                         }
                     }
+                    written.push(entry_of_written(&work, &rel, *oid, *mode)?);
                 }
                 if staged {
                     // The size is a hint; a submodule has no object here.
                     let size = repo.get_object(oid).map_or(0, |o| o.payload.len());
                     index.entries.retain(|e| e.path != rel);
-                    index.entries.push(IndexEntry {
-                        ctime_sec: 0,
-                        ctime_nsec: 0,
-                        mtime_sec: 0,
-                        mtime_nsec: 0,
-                        dev: 0,
-                        ino: 0,
-                        mode: *mode,
-                        uid: 0,
-                        gid: 0,
-                        size: size.min(u32::MAX as usize) as u32,
-                        oid: *oid,
-                        flags: (rel.len().min(0x0fff)) as u16,
-                        flags_extended: None,
-                        path: rel,
-                    });
+                    let size = size.min(u32::MAX as usize) as u32;
+                    index
+                        .entries
+                        .push(entry_without_times(&rel, *oid, *mode, size));
                 }
             }
             None => {
@@ -999,32 +986,7 @@ pub(crate) fn restore_paths_mode(
             }
         }
     }
-    // Git refreshes the entry of every file it checks out. Without that the
-    // recorded size is the one of the previous work tree file (or of the
-    // blob), and a file written with other line endings counts as modified.
-    let mut refreshed = false;
-    for rel in &written {
-        let Ok(meta) = fs::symlink_metadata(work.join(rel)) else {
-            continue;
-        };
-        if let Some(e) = index
-            .entries
-            .iter_mut()
-            .find(|e| e.path == *rel && e.stage() == 0 && e.mode & 0o170000 == 0o100000)
-        {
-            let fresh = crate::cmd::working_tree::stat_entry(rel, e.oid, &meta);
-            e.ctime_sec = fresh.ctime_sec;
-            e.ctime_nsec = fresh.ctime_nsec;
-            e.mtime_sec = fresh.mtime_sec;
-            e.mtime_nsec = fresh.mtime_nsec;
-            e.dev = fresh.dev;
-            e.ino = fresh.ino;
-            e.uid = fresh.uid;
-            e.gid = fresh.gid;
-            e.size = fresh.size;
-            refreshed = true;
-        }
-    }
+    let refreshed = record_written(&mut index.entries, written);
     if staged || refreshed {
         sort_entries(&mut index.entries);
         write_index(&repo, &index)?;

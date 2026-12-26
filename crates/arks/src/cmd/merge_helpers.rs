@@ -15,6 +15,8 @@
 //! Conflict markers are labelled `.merge_file_XXXXXX`, the temporary-file names
 //! stock git shows there.
 
+use crate::cmd::stash::holds_another_blob;
+use crate::cmd::written_file::{entry_of_file, entry_of_written, record_written};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::{IndexEntry, sort_entries};
@@ -377,14 +379,10 @@ pub(crate) fn set_index_path(repo: &Repository, path: &str, side: Option<Side>) 
     index.entries.retain(|e| e.path != path);
     if let Some(s) = side {
         let work = work_tree(repo)?;
-        let entry = match fs::symlink_metadata(work.join(path)) {
-            Ok(meta) => {
-                let mut e = crate::cmd::working_tree::stat_entry(path, s.oid, &meta);
-                e.mode = s.mode;
-                e
-            }
-            Err(_) => entry_for(path, &s, 0),
-        };
+        let blob = (s.oid, s.mode);
+        let entry = entry_of_file(&work, path, blob, || {
+            holds_another_blob(repo, &work, path, blob)
+        })?;
         index.entries.push(entry);
     }
     sort_entries(&mut index.entries);
@@ -562,9 +560,13 @@ pub(crate) fn trivial_merge(
             ));
         }
     }
+    let mut written = Vec::new();
     for (path, side) in &writes {
         match side {
-            Some(s) => checkout_side(repo, &work, path, s)?,
+            Some(s) => {
+                checkout_side(repo, &work, path, s)?;
+                written.push(entry_of_written(&work, path, s.oid, s.mode)?);
+            }
             None => {
                 let abs = work.join(path);
                 if abs.symlink_metadata().is_ok() {
@@ -574,16 +576,7 @@ pub(crate) fn trivial_merge(
             }
         }
     }
-    // Fresh stat data for rewritten paths keeps later status reads cheap.
-    for e in entries.iter_mut().filter(|e| e.stage() == 0) {
-        if writes.iter().any(|(p, _)| *p == e.path)
-            && let Ok(meta) = fs::symlink_metadata(work.join(&e.path))
-        {
-            let mode = e.mode;
-            *e = crate::cmd::working_tree::stat_entry(&e.path, e.oid, &meta);
-            e.mode = mode;
-        }
-    }
+    record_written(&mut entries, written);
     sort_entries(&mut entries);
     let mut out = index;
     out.entries = entries;
