@@ -489,7 +489,7 @@ fn wants_protocol_v2(opts: &FetchOptions, repo: &Repository) -> bool {
             return true;
         }
     }
-    if let Some(val) = read_protocol_version_config(&repo.git_dir().join("config")) {
+    if let Some(val) = read_protocol_version_config(&repo.common_dir().join("config")) {
         let v = val.trim();
         if v == "0" || v == "1" {
             return false;
@@ -658,7 +658,7 @@ fn apply_fetch_v2<P: V2Peer>(
     }
 
     let (mut head_branch, mut head_oid) = head_from_ad(&ad);
-    let specs = fetch_specs_for(&repo.git_dir().join("config"), remote_name);
+    let specs = fetch_specs_for(&repo.common_dir().join("config"), remote_name);
 
     let (wants, want_refs): (Vec<Oid>, Vec<String>) = if use_ref_in_want {
         (Vec::new(), opts.want_refs.clone())
@@ -920,7 +920,7 @@ where
     ensure_remote_object_format(repo, ad)?;
 
     let (head_branch, head_oid) = head_from_ad(ad);
-    let specs = fetch_specs_for(&repo.git_dir().join("config"), remote_name);
+    let specs = fetch_specs_for(&repo.common_dir().join("config"), remote_name);
     let wants: Vec<Oid> = if let Some(extra) = &opts.want_oids {
         extra.clone()
     } else {
