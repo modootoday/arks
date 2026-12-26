@@ -91,9 +91,9 @@ mod tests {
 
     #[test]
     fn table_v1_multi_block_index_and_restart_binary_search() {
-        // Write 150 refs (>64 per block -> triggers multi-block + 'i' index block + restart tables).
+        // More refs than fit into one block: several blocks, an index block and restart tables.
         let mut refs = Vec::new();
-        for i in 0..150u32 {
+        for i in 0..300u32 {
             refs.push(RefRecord {
                 refname: format!("refs/heads/branch-{i:04}"),
                 update_index: 1,

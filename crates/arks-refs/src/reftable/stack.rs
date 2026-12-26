@@ -479,12 +479,16 @@ impl ReftableStack {
             self.oid_kind,
             DEFAULT_BLOCK_SIZE,
         )?;
+        // git refuses a ref that does not fit into a block of its own, before any change.
+        let new_reader = TableReader::from_bytes(table_bytes.clone())?;
+        if new_reader.header().block_size > DEFAULT_BLOCK_SIZE {
+            return Err(RefsError::TooLarge);
+        }
         let hash_suffix = crc32fast::hash(&table_bytes);
         let new_name = format!("0x{next_idx:012x}-0x{next_idx:012x}-{hash_suffix:08x}.ref");
         let new_path = self.dir.join(&new_name);
         write_atomic(&new_path, &table_bytes)?;
 
-        let new_reader = TableReader::from_bytes(table_bytes)?;
         tables.push((new_name, new_reader));
 
         // Update tables.list atomically.
@@ -496,24 +500,29 @@ impl ReftableStack {
     }
 
     /// Compact the tail of the stack whenever `size[i-1] < 2 * size[i]` (geometric factor 2).
+    /// A table that git cannot read, because a block is longer than its header says, is
+    /// always due.
     fn auto_compact_locked(
         &self,
         tables: &mut Vec<(String, TableReader)>,
     ) -> Result<(), RefsError> {
-        let Some(first) = suggest_compaction_start(tables) else {
-            return Ok(());
-        };
-        self.compact_range_locked(tables, first)
+        let damaged = tables.iter().position(|(_, t)| t.has_oversized_block());
+        let due = suggest_compaction_start(tables);
+        match damaged.into_iter().chain(due).min() {
+            Some(first) => self.compact_range_locked(tables, first),
+            None => Ok(()),
+        }
     }
 
     /// Force full compaction of all tables into one single immutable table.
     pub fn compact_all(&self) -> Result<(), RefsError> {
         let _lock = self.acquire_lock()?;
         let mut tables = self.load_tables()?;
-        if tables.len() <= 1 {
-            return Ok(());
+        let damaged = || tables.iter().any(|(_, table)| table.has_oversized_block());
+        if tables.len() > 1 || damaged() {
+            self.compact_range_locked(&mut tables, 0)?;
         }
-        self.compact_range_locked(&mut tables, 0)
+        Ok(())
     }
 
     fn compact_range_locked(
@@ -521,9 +530,6 @@ impl ReftableStack {
         tables: &mut Vec<(String, TableReader)>,
         first: usize,
     ) -> Result<(), RefsError> {
-        if first + 1 >= tables.len() {
-            return Ok(());
-        }
         let slice = &tables[first..];
         let min_idx = slice
             .iter()
@@ -536,6 +542,9 @@ impl ReftableStack {
             .max()
             .unwrap_or(min_idx);
         let keep_deletions = first > 0;
+        // A table made with a larger `reftable.blockSize` can hold a ref that needs it.
+        let block_size = slice.iter().map(|(_, t)| t.header().block_size).max();
+        let block_size = block_size.unwrap_or(0).max(DEFAULT_BLOCK_SIZE);
 
         let mut merged: BTreeMap<String, RefRecord> = BTreeMap::new();
         let mut logs: Vec<LogRecord> = Vec::new();
@@ -556,7 +565,7 @@ impl ReftableStack {
             min_idx,
             max_idx,
             self.oid_kind,
-            DEFAULT_BLOCK_SIZE,
+            block_size,
         )?;
         let suffix = crc32fast::hash(&bytes);
         let compacted_name = format!("0x{min_idx:012x}-0x{max_idx:012x}-{suffix:08x}.ref");

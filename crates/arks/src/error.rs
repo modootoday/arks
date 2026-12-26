@@ -238,6 +238,7 @@ impl From<arks_refs::RefsError> for CliError {
             arks_refs::RefsError::LockFailed(m) => Self::Msg(format!(
                 "{m}; wait and retry with jitter (consider coordinating writers with `arks lease`)"
             )),
+            arks_refs::RefsError::TooLarge => Self::fatal(e.to_string()),
             other => Self::Msg(other.to_string()),
         }
     }
