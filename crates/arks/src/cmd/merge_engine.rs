@@ -293,6 +293,8 @@ struct MergePlan {
     conflicts: Vec<String>,
     ops: Vec<WorkOp>,
     auto_merged: Vec<String>,
+    /// Files that both sides renamed: the name in the base, ours and theirs.
+    renamed_twice: Vec<[String; 3]>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -432,6 +434,7 @@ fn plan_trees(
         conflicts: Vec::new(),
         ops: Vec::new(),
         auto_merged: Vec::new(),
+        renamed_twice: Vec::new(),
     };
     let mut handled: BTreeSet<String> = BTreeSet::new();
 
@@ -447,6 +450,8 @@ fn plan_trees(
                     handled.insert(old_p.clone());
                     plan.ops.push(WorkOp::Remove(old_p.clone()));
                     plan.conflicts.push(old_p.clone());
+                    plan.renamed_twice
+                        .push([old_p.clone(), b_p.clone(), c_p.clone()]);
                     if let Some(x) = base_side.get(old_p) {
                         plan.entries.push(stage_n(old_p, x, 1));
                     }

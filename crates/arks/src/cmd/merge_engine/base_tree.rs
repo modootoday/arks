@@ -6,6 +6,7 @@
 //! (<https://git-scm.com/docs/git-merge>, `recursive`).
 
 use super::{MergeLabels, Side, WorkOp, load_commit, plan_trees, stage0};
+use crate::cmd::merge_driver::{merge_content, merge_mode};
 use crate::cmd::merge_strategies::empty_tree;
 use crate::error::CliResult;
 use crate::write_tree::write_tree_from_index;
@@ -14,7 +15,7 @@ use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_repo::{CommitGraph, Repository};
 use arks_store::ObjectStore;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The tree from which `ours` and `theirs` are merged, or `None` without a common ancestor.
 /// Several merge bases are merged in memory first, which writes objects and nothing else.
@@ -78,6 +79,7 @@ impl Known {
 /// The merge of two merge bases. A conflict does not stop it: text keeps the markers, so
 /// that it is like neither side, and for any other conflict the version of `base` stays. A
 /// binary file that `base` does not have is empty, and a file in the place of a directory goes.
+/// A file with a new name on each side is there under both, with the changes of both.
 fn merged_base(repo: &mut Repository, base: &Oid, ours: &Oid, theirs: &Oid) -> CliResult<Oid> {
     let labels = MergeLabels {
         ours: "Temporary merge branch 1".into(),
@@ -86,11 +88,6 @@ fn merged_base(repo: &mut Repository, base: &Oid, ours: &Oid, theirs: &Oid) -> C
         ..MergeLabels::default()
     };
     let plan = plan_trees(repo, base, ours, theirs, &labels)?;
-    let format = repo.object_format();
-    let mut store = |bytes| {
-        repo.store_mut()
-            .put(format, &RawObject::new(ObjectKind::Blob, bytes))
-    };
     // The entries of each path by stage. The version of `base` is used last.
     let mut files: BTreeMap<String, Side> = BTreeMap::new();
     let mut versions: BTreeMap<String, [Option<Side>; 4]> = BTreeMap::new();
@@ -99,6 +96,17 @@ fn merged_base(repo: &mut Repository, base: &Oid, ours: &Oid, theirs: &Oid) -> C
         versions.entry(entry.path.clone()).or_default()[usize::from(entry.stage())] =
             Some(Side { mode, oid });
     }
+    let renamed = files_renamed_twice(repo, &plan.renamed_twice, &versions, &labels)?;
+    let format = repo.object_format();
+    let mut store = |bytes| {
+        repo.store_mut()
+            .put(format, &RawObject::new(ObjectKind::Blob, bytes))
+    };
+    for (path, bytes, mode) in renamed {
+        let oid = store(bytes)?;
+        files.insert(path, Side { mode, oid });
+    }
+    let old_names: BTreeSet<_> = plan.renamed_twice.iter().map(|names| &names[0]).collect();
     for op in plan.ops {
         match op {
             WorkOp::Merged { bytes, .. } => drop(store(bytes)?),
@@ -112,13 +120,18 @@ fn merged_base(repo: &mut Repository, base: &Oid, ours: &Oid, theirs: &Oid) -> C
                     Some(original) => original.oid,
                     None => store(Vec::new())?,
                 };
-                files.insert(path, Side { mode, oid });
+                files.entry(path).or_insert(Side { mode, oid });
             }
             WorkOp::Write { .. } | WorkOp::Remove(_) | WorkOp::Conflict { .. } => {}
         }
     }
-    for (path, [merged, original, ..]) in versions {
-        if let Some(side) = merged.or(original) {
+    for (path, [merged, original, ours, theirs]) in versions {
+        if original.is_some() && old_names.contains(&path) {
+            continue;
+        }
+        let side = merged.or(original);
+        // Without a version of `base`, one side alone is the new name of a renamed file.
+        if let Some(side) = side.or(ours.xor(theirs)) {
             files.entry(path).or_insert(side);
         }
     }
@@ -137,4 +150,54 @@ fn merged_base(repo: &mut Repository, base: &Oid, ours: &Oid, theirs: &Oid) -> C
         return empty_tree(repo);
     }
     write_tree_from_index(repo.store_mut(), &entries, format)
+}
+
+/// The files that got a new name on each side: name, content and mode for both names. A file
+/// that the other side has at such a name is merged with it, as a file that both added.
+fn files_renamed_twice(
+    repo: &Repository,
+    renamed: &[[String; 3]],
+    versions: &BTreeMap<String, [Option<Side>; 4]>,
+    labels: &MergeLabels,
+) -> CliResult<Vec<(String, Vec<u8>, u32)>> {
+    // Stage 0 is a version that both sides have.
+    let version = |path: &str, stage: usize| {
+        let sides = versions.get(path)?;
+        sides[stage].as_ref().or(sides[0].as_ref())
+    };
+    let is_text = |side: &&Side| side.mode & 0o170000 == 0o100000;
+    let read = |side: &Side| -> CliResult<Vec<u8>> { Ok(repo.get_object(&side.oid)?.payload) };
+    let merge = |path: &str, base: Option<&[u8]>, ours: &[u8], theirs: &[u8]| {
+        let merged = merge_content(repo, path, base, ours, theirs, labels)?;
+        CliResult::Ok(match merged.binary && merged.conflict {
+            true => base.unwrap_or_default().to_vec(),
+            false => merged.bytes,
+        })
+    };
+    let mut files = Vec::new();
+    for [old, our_name, their_name] in renamed {
+        let (Some(base), Some(ours), Some(theirs)) = (
+            version(old, 1).filter(is_text),
+            version(our_name, 2).filter(is_text),
+            version(their_name, 3).filter(is_text),
+        ) else {
+            continue;
+        };
+        let (before, x, y) = (read(base)?, read(ours)?, read(theirs)?);
+        let bytes = merge(our_name, Some(&before), &x, &y)?;
+        let mode = merge_mode(Some(base.mode), ours.mode, theirs.mode);
+        for (name, other) in [
+            (our_name, version(our_name, 3)),
+            (their_name, version(their_name, 2)),
+        ] {
+            let bytes = match other {
+                None => bytes.clone(),
+                Some(file) if !is_text(&file) => continue,
+                Some(file) if name == our_name => merge(name, None, &bytes, &read(file)?)?,
+                Some(file) => merge(name, None, &read(file)?, &bytes)?,
+            };
+            files.push((name.clone(), bytes, mode));
+        }
+    }
+    Ok(files)
 }
