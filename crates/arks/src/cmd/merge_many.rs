@@ -274,11 +274,7 @@ fn merged_tree(
 
 fn message_for(repo: &Repository, kept: &[(String, Oid)], o: &ManyOpts) -> CliResult<String> {
     if let Some(m) = &o.message {
-        let mut m = m.clone();
-        if !m.ends_with('\n') {
-            m.push('\n');
-        }
-        return Ok(m);
+        return Ok(format!("{m}\n"));
     }
     let input: String = kept
         .iter()

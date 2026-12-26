@@ -667,13 +667,8 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         return Ok(());
     }
     let msg = match &o.message {
-        Some(m) => {
-            let mut m = m.clone();
-            if !m.ends_with('\n') && o.cleanup != crate::cmd::trailers::Cleanup::Verbatim {
-                m.push('\n');
-            }
-            m
-        }
+        // git ends it with one more line, whatever its end is.
+        Some(m) => format!("{m}\n"),
         None => default_merge_message(&repo, name, &head, &theirs, o)?,
     };
     if !o.commit {
