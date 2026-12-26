@@ -15,6 +15,7 @@ mod header;
 mod index;
 mod lock;
 mod marks;
+mod record;
 mod saved;
 mod seen;
 mod young;
@@ -35,6 +36,7 @@ pub use lock::{
     update_index_locked, write_index_locked,
 };
 pub use marks::has_cut_entries;
+pub use record::{RecordFields, file_times};
 pub use saved::SavedIndex;
 pub use seen::{forget_seen_indexes, index_metadata};
 
