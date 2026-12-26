@@ -492,6 +492,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     // that is merely an ancestor of HEAD is not enough, because
     // `--onto <newbase> <upstream>` with <newbase> behind <upstream> must still
     // move the branch (git-rebase(1): `git rebase --onto topicA~5 topicA~3 topicA`).
+    // Commits that upstream has as well do not count: here <newbase> does not have them.
     let mb = if root_onto {
         None
     } else {
@@ -511,8 +512,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         })
         && !has_merges
         && o.exec.is_empty()
-        && !o.interactive
-        && skipped.is_empty();
+        && !o.interactive;
     // git names a detached HEAD plainly: "HEAD is up to date."
     let up_to_date_subject = if head_name.starts_with("refs/") {
         format!("Current branch {branch_label}")
