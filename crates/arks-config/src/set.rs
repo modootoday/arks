@@ -9,8 +9,8 @@ use std::env;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Where an entry came from (low → high precedence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -682,6 +682,18 @@ pub fn common_dir_for_started_in(git_dir: &Path) {
     let _ = STARTED_IN.set(git_dir.to_path_buf());
 }
 
+/// The directory that `GIT_COMMON_DIR` names, seen from where the command was when it first
+/// asked: the start directory may be gone later.
+fn named_common_dir() -> Option<PathBuf> {
+    static NAMED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    NAMED
+        .get_or_init(|| {
+            let named = PathBuf::from(env::var_os("GIT_COMMON_DIR").filter(|v| !v.is_empty())?);
+            Some(fs::canonicalize(&named).unwrap_or(named))
+        })
+        .clone()
+}
+
 /// Resolve the common Git directory for `git_dir` (`$GIT_COMMON_DIR`, then
 /// `<git_dir>/commondir`, else `git_dir` itself).
 ///
@@ -690,9 +702,8 @@ pub fn resolve_common_dir(git_dir: &Path) -> PathBuf {
     let counts = STARTED_IN
         .get()
         .is_none_or(|started_in| !paths_differ(started_in, git_dir));
-    if counts && let Some(env_cd) = env::var_os("GIT_COMMON_DIR").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(env_cd);
-        return fs::canonicalize(&p).unwrap_or(p);
+    if counts && let Some(named) = named_common_dir() {
+        return named;
     }
     let commondir_file = git_dir.join("commondir");
     if let Ok(text) = fs::read_to_string(&commondir_file)

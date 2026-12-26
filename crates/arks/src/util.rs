@@ -76,9 +76,72 @@ fn effective_work_tree() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The directories that the command line and the environment name, and the one the command
+/// was started in, as they are when it first opens a repository. A command can take away its
+/// start directory later (`reset --hard` puts the file back that a directory has replaced);
+/// a relative name leads nowhere then, or to another place.
+struct Named {
+    cwd: PathBuf,
+    /// As it is written, and what it leads to.
+    git_dir: Option<(PathBuf, PathBuf)>,
+    work_tree: Option<PathBuf>,
+}
+
+static NAMED: OnceLock<Named> = OnceLock::new();
+
+impl Named {
+    fn from(cwd: &Path) -> Self {
+        let resolved = |dir: &Path| arks_repo::resolved_path(&cwd.join(dir));
+        Self {
+            cwd: cwd.to_path_buf(),
+            git_dir: effective_git_dir().map(|typed| {
+                let real = resolved(&typed);
+                (typed, real)
+            }),
+            work_tree: effective_work_tree().map(|dir| resolved(&dir)),
+        }
+    }
+
+    fn git_dir(&self) -> Option<(&Path, &Path)> {
+        let (typed, real) = self.git_dir.as_ref()?;
+        Some((typed, real))
+    }
+
+    /// Where a repository is looked for when none is named. The start directory may be gone, as
+    /// after `checkout` of a branch without it: then the nearest directory above it that is left,
+    /// when that is in the same repository. The one around a nested repository is another.
+    fn search_from(&self) -> CliResult<PathBuf> {
+        cwd().or_else(|_| {
+            let left = self.cwd.ancestors().find(|dir| dir.is_dir());
+            left.filter(|dir| {
+                arks_repo::discover(dir)
+                    .is_ok_and(|found| crate::repository_in_use::is_git_dir(&found.git_dir))
+            })
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                CliError::fatal(
+                    "unable to get current working directory: No such file or directory",
+                )
+            })
+        })
+    }
+}
+
 /// The configuration files of the repository the command runs in, `None` without one.
 pub(crate) fn config_place() -> Option<arks_config::ConfigPlace> {
-    arks_repo::config_place(effective_git_dir().as_deref(), &cwd().ok()?)
+    let here;
+    let named = match NAMED.get() {
+        Some(named) => named,
+        None => {
+            here = Named::from(&cwd().ok()?);
+            &here
+        }
+    };
+    let cwd = match named.git_dir {
+        Some(_) => named.cwd.clone(),
+        None => named.search_from().ok()?,
+    };
+    arks_repo::config_place(named.git_dir(), &cwd)
 }
 
 /// Open the repository the command runs in. The work tree is resolved once, here, as
@@ -133,10 +196,26 @@ pub fn open_repo_or(none: CliError) -> CliResult<Repository> {
 
 /// [`open_repo`] without the refusal of unknown `extensions.*`. `None` is no repository.
 pub(crate) fn open_repo_unchecked() -> CliResult<Option<Repository>> {
-    let cwd = cwd()?;
+    let named = match NAMED.get() {
+        Some(named) => named,
+        None => {
+            let here = cwd()?;
+            let named = NAMED.get_or_init(|| Named::from(&here));
+            // The settings are read again later, as for the name in the reflog.
+            if let Some((typed, real)) = named.git_dir() {
+                arks_config::name_git_dir(if typed.is_absolute() { typed } else { real });
+            }
+            named
+        }
+    };
+    let git_dir = named.git_dir();
+    let cwd = match git_dir {
+        Some(_) => named.cwd.clone(),
+        None => named.search_from()?,
+    };
     let bare_option = CLI_BARE.load(std::sync::atomic::Ordering::Relaxed);
     let request = arks_repo::WorkTreeRequest {
-        work_tree: effective_work_tree().map(|wt| if wt.is_absolute() { wt } else { cwd.join(wt) }),
+        work_tree: named.work_tree.clone(),
         implicit_work_tree: if bare_option {
             Ok(false)
         } else {
@@ -145,7 +224,11 @@ pub(crate) fn open_repo_unchecked() -> CliResult<Option<Repository>> {
         bare_option,
         cwd,
     };
-    let repo = match Repository::open_for_command(effective_git_dir().as_deref(), &request) {
+    let opened = match git_dir {
+        Some((typed, git_dir)) => Repository::open_named(typed, git_dir, &request),
+        None => Repository::open_for_command(None, &request),
+    };
+    let repo = match opened {
         Err(arks_repo::RepoError::NotFound(_)) => return Ok(None),
         opened => opened?,
     };
@@ -272,15 +355,31 @@ pub fn apply_global_child_env(cmd: &mut std::process::Command) {
 }
 
 /// Name the repository of `--git-dir` and `--work-tree` to a program that arks starts, as git
-/// does: `GIT_DIR` and `GIT_WORK_TREE`. What the environment names already goes there by itself.
+/// does: `GIT_DIR` and `GIT_WORK_TREE`. What the environment names already goes there by itself,
+/// but a relative name leads elsewhere once the command works from another directory.
 pub(crate) fn export_named_repository(cmd: &mut std::process::Command) {
-    for (name, given) in [("GIT_DIR", &CLI_GIT_DIR), ("GIT_WORK_TREE", &CLI_WORK_TREE)] {
-        if let Ok(given) = given.lock()
-            && let Some(dir) = given.as_ref()
-            && let Ok(here) = env::current_dir()
-        {
-            cmd.env(name, crate::cmd::hooks::hook_env_path(&here.join(dir)));
-        }
+    let named = NAMED.get();
+    let moved = named.is_some_and(|named| cwd().ok().as_ref() != Some(&named.cwd));
+    let git_dir = named.and_then(|named| Some(named.git_dir()?.1));
+    let work_tree = named.and_then(|named| named.work_tree.as_deref());
+    for (name, option, typed, from_the_start) in [
+        ("GIT_DIR", &CLI_GIT_DIR, effective_git_dir(), git_dir),
+        (
+            "GIT_WORK_TREE",
+            &CLI_WORK_TREE,
+            effective_work_tree(),
+            work_tree,
+        ),
+    ] {
+        let by_option = option.lock().is_ok_and(|option| option.is_some());
+        let Some(typed) = typed.filter(|typed| by_option || (moved && typed.is_relative())) else {
+            continue;
+        };
+        let dir = match from_the_start {
+            Some(from_the_start) if typed.is_relative() => from_the_start.to_path_buf(),
+            _ => env::current_dir().unwrap_or_default().join(typed),
+        };
+        cmd.env(name, crate::cmd::hooks::hook_env_path(&dir));
     }
 }
 
