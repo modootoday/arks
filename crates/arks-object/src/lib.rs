@@ -29,7 +29,7 @@ pub use tree::{
 };
 pub use unified_patch::{
     FilePatch, Hunk, HunkLine, apply_fitting_hunks, apply_hunks, parse_unified_diff,
-    parse_unified_diff_as,
+    parse_unified_diff_as, rejected_text,
 };
 
 use arks_hash::{Digest, HashError, ObjectFormat, hash_object};

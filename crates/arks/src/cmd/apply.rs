@@ -14,7 +14,7 @@
 //! `--ignore-whitespace`, `--inaccurate-eof`
 //! and `--allow-overlap` are accepted but hunks still need exact context.
 
-use super::apply_counts::{Reading, checked};
+use super::apply_counts::{Checked, Reading, checked};
 use super::apply_whitespace::{Action, Whitespace};
 use super::attr::Attributes;
 use super::plumbing::quote_as_set;
@@ -24,7 +24,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
 use arks_object::{FilePatch, HunkLine, NameRules, ObjectKind, RawObject};
-use arks_object::{apply_fitting_hunks, apply_hunks, parse_unified_diff_as};
+use arks_object::{apply_fitting_hunks, apply_hunks, parse_unified_diff_as, rejected_text};
 use arks_store::ObjectStore;
 use std::fs;
 use std::path::Path;
@@ -222,7 +222,7 @@ fn read_patches(o: &Opts) -> CliResult<(Vec<FilePatch>, Vec<usize>)> {
                 fs::read(f).map_err(|e| CliError::fatal(format!("can't open patch '{f}': {e}")))?;
             (patch, f.as_str())
         };
-        let text = checked(&patch, name)?;
+        let Checked { text, headers } = checked(&patch, name)?;
         // Text without a patch is no error of its own.
         let is_empty = text.iter().all(u8::is_ascii_whitespace);
         let mut read = match parse_unified_diff_as(&text, &names) {
@@ -232,6 +232,14 @@ fn read_patches(o: &Opts) -> CliResult<(Vec<FilePatch>, Vec<usize>)> {
         };
         for patch in &mut read {
             patch.unidiff_zero = o.unidiff_zero;
+        }
+        if o.recount {
+            // The headers as they stood there, for a `.rej` file.
+            let hunks = read.iter_mut().flat_map(|patch| &mut patch.hunks);
+            for (hunk, header) in hunks.zip(headers) {
+                let end = hunk.text.iter().position(|b| *b == b'\n');
+                hunk.text.splice(..end.map_or(0, |end| end + 1), header);
+            }
         }
         if read.is_empty() && !o.allow_empty {
             let error = "error: No valid patches in input (allow with \"--allow-empty\")";
@@ -404,6 +412,34 @@ fn refuse_start_directory<'a>(
         if is_directory && crate::cmd::start_directory::is_in(&place) {
             let what = format!("error: unable to write file '{path}' mode {mode:o}");
             return Err(CliError::Exit(128, format!("{what}: Is a directory")));
+        }
+    }
+    Ok(())
+}
+
+/// `--reject`: say which hunks applied, and write the others to `<path>.rej`.
+fn write_rejects(
+    rejects: &[Reject],
+    work: Option<&Path>,
+    quoted: impl Fn(&str) -> String,
+) -> CliResult<()> {
+    for (path, bad, total, hunks) in rejects {
+        eprintln!(
+            "Applying patch {} with {} reject{}...",
+            quoted(path),
+            bad.len(),
+            if bad.len() == 1 { "" } else { "s" }
+        );
+        for k in 1..=*total {
+            if bad.contains(&k) {
+                eprintln!("Rejected hunk #{k}.");
+            } else {
+                eprintln!("Hunk #{k} applied cleanly.");
+            }
+        }
+        if let Some(w) = work {
+            let rej = rejected_text(path, hunks);
+            fs::write(w.join(format!("{path}.rej")), rej)?;
         }
     }
     Ok(())
@@ -615,7 +651,8 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                     let bad = bad.iter().map(|k| k + 1).collect();
                     eprintln!("error: patch failed: {op}:{line}");
                     let np = p.new_path.clone().unwrap_or(op.clone());
-                    let mode = idx_blob(&index, &op).map(|(_, m)| m).unwrap_or(0o100644);
+                    let old_mode = idx_blob(&index, &op).map(|(_, m)| m);
+                    let mode = p.new_mode.or(old_mode).unwrap_or(0o100644);
                     patched.make(&np, content, mode);
                     rejects.push((np, bad, p.hunks.len(), bad_hunks));
                     continue;
@@ -780,7 +817,9 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     if o.intent_to_add && !use_index && use_work {
         add_intents(&patches, &mut index, &repo, work.as_deref())?;
     }
-    if use_index || !conflicts.is_empty() || o.intent_to_add {
+    // With a rejected hunk git leaves the index as it was.
+    let writes_index = use_index || !conflicts.is_empty() || o.intent_to_add;
+    if writes_index && rejects.is_empty() {
         sort_entries(&mut index.entries);
         write_index(&repo, &index)?;
     }
@@ -790,43 +829,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
         }
     }
     if !rejects.is_empty() {
-        for (path, bad, total, hunks) in &rejects {
-            eprintln!(
-                "Applying patch {} with {} reject{}...",
-                quoted(path),
-                bad.len(),
-                if bad.len() == 1 { "" } else { "s" }
-            );
-            for k in 1..=*total {
-                if bad.contains(&k) {
-                    eprintln!("Rejected hunk #{k}.");
-                } else {
-                    eprintln!("Hunk #{k} applied cleanly.");
-                }
-            }
-            if let Some(w) = &work {
-                let mut rej = format!("diff a/{path} b/{path}\t(rejected hunks)\n");
-                for h in hunks {
-                    rej.push_str(&format!(
-                        "@@ -{},{} +{},{} @@\n",
-                        h.old_start, h.old_count, h.new_start, h.new_count
-                    ));
-                    for l in &h.lines {
-                        let (c, b) = match l {
-                            HunkLine::Context(b) => (' ', b),
-                            HunkLine::Del(b) => ('-', b),
-                            HunkLine::Add(b) => ('+', b),
-                        };
-                        rej.push(c);
-                        rej.push_str(&String::from_utf8_lossy(b));
-                        if !b.ends_with(b"\n") {
-                            rej.push('\n');
-                        }
-                    }
-                }
-                fs::write(w.join(format!("{path}.rej")), rej)?;
-            }
-        }
+        write_rejects(&rejects, work.as_deref(), quoted)?;
         return Err(CliError::silent(1));
     }
     if !conflicts.is_empty() {

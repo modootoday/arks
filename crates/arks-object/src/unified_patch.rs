@@ -34,6 +34,23 @@ pub struct Hunk {
     pub new_start: usize,
     pub new_count: usize,
     pub lines: Vec<HunkLine>,
+    /// The hunk as it stands in the patch, from its header on; [`rejected_text`] shows it.
+    /// Empty for a hunk that was not read from a patch.
+    pub text: Vec<u8>,
+}
+
+/// The text of `<path>.rej` (`git apply --reject`) for the hunks that did not fit. Git repeats
+/// them unchanged, also with `-R`, `--recount` and `--whitespace=fix` (measured with git 2.43.0
+/// and 2.56.1).
+pub fn rejected_text<'a>(path: &str, hunks: impl IntoIterator<Item = &'a Hunk>) -> Vec<u8> {
+    let mut out = format!("diff a/{path} b/{path}\t(rejected hunks)\n").into_bytes();
+    for hunk in hunks {
+        out.extend_from_slice(&hunk.text);
+        if !hunk.text.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+    out
 }
 
 /// Changes to one file. `old_path` is `None` for a creation, `new_path`
@@ -103,6 +120,7 @@ impl FilePatch {
                     old_count: h.new_count,
                     new_start: h.old_start,
                     new_count: h.old_count,
+                    text: h.text.clone(),
                     lines: h
                         .lines
                         .iter()
@@ -131,9 +149,10 @@ fn parse_range(s: &str) -> Option<(usize, usize)> {
 
 /// `@@ -a[,b] +c[,d] @@ ...`
 fn parse_hunk_header(line: &[u8]) -> Option<(usize, usize, usize, usize)> {
-    let s = std::str::from_utf8(line).ok()?;
-    let rest = s.strip_prefix("@@ -")?;
-    let (ranges, _) = rest.split_once(" @@")?;
+    // What stands behind the ranges need not be UTF-8.
+    let rest = line.strip_prefix(b"@@ -")?;
+    let end = rest.windows(3).position(|part| part == b" @@")?;
+    let ranges = std::str::from_utf8(&rest[..end]).ok()?;
     let (old, new) = ranges.split_once(" +")?;
     let (a, b) = parse_range(old)?;
     let (c, d) = parse_range(new)?;
@@ -286,6 +305,7 @@ pub fn parse_unified_diff_as(
         while i < lines.len() && lines[i].starts_with(b"@@ ") {
             let (a, b, c, d) = parse_hunk_header(&strip(lines[i]))
                 .ok_or_else(|| bad(format!("corrupt hunk header at line {}", i + 1)))?;
+            let first = i;
             i += 1;
             let mut h = Hunk {
                 old_start: a,
@@ -293,6 +313,7 @@ pub fn parse_unified_diff_as(
                 new_start: c,
                 new_count: d,
                 lines: Vec::new(),
+                text: Vec::new(),
             };
             let (mut old_left, mut new_left) = (b, d);
             while i < lines.len() && (old_left > 0 || new_left > 0) {
@@ -333,6 +354,7 @@ pub fn parse_unified_diff_as(
                     i += 1;
                 }
             }
+            h.text = lines[first..i].concat();
             fp.hunks.push(h);
         }
         if creating && deleting
