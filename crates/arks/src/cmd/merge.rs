@@ -373,6 +373,11 @@ fn nothing_to_merge(repo: &arks_repo::Repository, o: &MergeOpts) -> CliResult<()
     Ok(())
 }
 
+/// A line that `-q` does not leave out: what became of a file that both sides changed.
+fn tell(line: String) {
+    println!("{line}");
+}
+
 fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let say = |s: String| {
@@ -523,7 +528,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             .iter()
             .filter(|p| !result.conflicts.contains(p))
         {
-            say(format!("Auto-merging {p}"));
+            tell(format!("Auto-merging {p}"));
         }
         if !result.conflicts.is_empty() {
             let mut msg = default_merge_message(&repo, name, &head, &theirs, o)?;
@@ -565,22 +570,22 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                 if result.auto_merged.contains(c) && !resolve && added_both(c) {
                     let conflict = format!("CONFLICT (add/add): Merge conflict in {c}");
                     if recursive_backend {
-                        say(conflict);
-                        say(format!("Auto-merging {c}"));
+                        tell(conflict);
+                        tell(format!("Auto-merging {c}"));
                     } else {
-                        say(format!("Auto-merging {c}"));
-                        say(conflict);
+                        tell(format!("Auto-merging {c}"));
+                        tell(conflict);
                     }
                 } else if result.auto_merged.contains(c) {
-                    say(format!("Auto-merging {c}"));
+                    tell(format!("Auto-merging {c}"));
                     if resolve {
                         eprintln!("ERROR: content conflict in {c}");
                     } else {
-                        say(format!("CONFLICT (content): Merge conflict in {c}"));
+                        tell(format!("CONFLICT (content): Merge conflict in {c}"));
                     }
                 } else if added_both(c) {
                     // The same content on both sides, with different modes.
-                    say(format!("CONFLICT (add/add): Merge conflict in {c}"));
+                    tell(format!("CONFLICT (add/add): Merge conflict in {c}"));
                 } else {
                     // The side that still has the path (stage 2: ours).
                     let ours_kept = index.entries.iter().any(|e| e.path == *c && e.stage() == 2);
@@ -589,7 +594,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                     } else {
                         ("HEAD", name)
                     };
-                    say(format!(
+                    tell(format!(
                         "CONFLICT (modify/delete): {c} deleted in {gone} and modified in {kept}.  Version {kept} of {c} left in tree."
                     ));
                 }
@@ -601,7 +606,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             if o.squash {
                 say("Squash commit -- not updating HEAD".to_string());
             }
-            say("Automatic merge failed; fix conflicts and then commit the result.".to_string());
+            tell("Automatic merge failed; fix conflicts and then commit the result.".to_string());
             return Err(CliError::silent(1));
         }
         result
