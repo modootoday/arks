@@ -32,7 +32,6 @@ pub(super) mod upstream;
 
 use self::changes::with_line;
 use crate::cmd::hook_points;
-use crate::cmd::log_format::{ChildFirst, child_first_order};
 use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
@@ -458,13 +457,13 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             }
         }
     }
-    let order = topo_oldest_first(&repo, &commits)?;
+    let order = upstream::oldest_first(&repo, &commits)?;
     // With `--keep-base` upstream is not below the result, so nothing is there already.
     // `--root --onto` compares with the new base.
     let compared = upstream
         .or_else(|| (root && !root_onto).then_some(onto))
         .filter(|_| !o.reapply_cherry_picks && !p.on("keep-base"));
-    let (skipped, todo_commits) = match compared {
+    let (skipped, mut todo_commits) = match compared {
         Some(u) => upstream::part(&repo, order, u, head, o.apply)?,
         None => (Vec::new(), order),
     };
@@ -537,7 +536,13 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             print_stat(&repo, &m, &onto, false)?;
         }
     }
-    tell_skipped(&repo, &skipped);
+    if !o.apply {
+        tell_skipped(&repo, &skipped);
+    }
+    let empty = upstream::empty_among(&repo, &todo_commits)?;
+    if p.flag("keep-empty") == Some(false) {
+        todo_commits.retain(|c| !empty.contains(c));
+    }
     // Build the todo list (applying --autosquash / rebase.autoSquash when interactive).
     let mut todo = Vec::new();
     let others: Vec<(String, Oid)> = if o.update_refs {
@@ -564,7 +569,8 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         items = rearrange_autosquash(items);
     }
     for (idx, (verb, c, short, subj)) in items.iter().enumerate() {
-        todo.push(format!("{verb} {short} {subj}"));
+        let note = if empty.contains(c) { " # empty" } else { "" };
+        todo.push(format!("{verb} {short} {subj}{note}"));
         let next_is_fold = items.get(idx + 1).is_some_and(|(v, _, _, _)| *v != "pick");
         if !next_is_fold {
             for x in &o.exec {
@@ -696,20 +702,6 @@ fn staged_leftovers(o: &Opts) -> CliError {
             "error: you have staged changes in your working tree\nIf these changes are meant to be squashed into the previous commit, run:\n\n  git commit --amend {sign}\n\nIf they are meant to go into a new commit, run:\n\n  git commit {sign}\n\nIn both cases, once you're done, continue with:\n\n  git rebase --continue\n"
         ),
     )
-}
-
-/// The commits of `range` that a rebase replays: no merges, parents first, and
-/// each line of history in one piece. This is the reverse of
-/// `git rev-list --topo-order`, which counts the merges too.
-fn topo_oldest_first(repo: &Repository, range: &[Oid]) -> CliResult<Vec<Oid>> {
-    let mut parents = HashMap::new();
-    for c in range {
-        parents.insert(*c, read_commit(repo, c)?.parents);
-    }
-    let mut order = child_first_order(range, |c| parents[c].clone(), |_| 0, ChildFirst::Topo);
-    order.retain(|c| parents[c].len() < 2);
-    order.reverse();
-    Ok(order)
 }
 
 fn print_stat(repo: &Repository, from: &Oid, to: &Oid, summary: bool) -> CliResult<()> {
