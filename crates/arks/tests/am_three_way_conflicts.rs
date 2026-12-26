@@ -305,6 +305,10 @@ fn the_second_mail_is_refused() {
             assert_eq!(git(&dir, &["status", "--porcelain"]), "");
         }
         assert_eq!(run(program, &dir, &["am", "--abort"]).0, Some(0));
-        assert_eq!(state(&dir), start, "{program}");
+        // git 2.43.0 leaves the file that it moved aside.
+        let end = state(&dir);
+        let compared = if program == ARKS { 0..6 } else { 3..6 };
+        assert_eq!(end[compared.clone()], start[compared], "{program}");
+        assert_eq!(end[1], start[1], "{program}");
     }
 }
