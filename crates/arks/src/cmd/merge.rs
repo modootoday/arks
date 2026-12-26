@@ -449,6 +449,9 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
         return Err(crate::cmd::merge_options::cannot_fast_forward(&config));
     }
+    if o.commit && !o.squash {
+        crate::cmd::merge_options::needs_a_committer()?;
+    }
     let touched = touched_paths(&mut repo, o, &head, &theirs)?;
     refuse_dirty_tracked(&repo, &touched)?;
     let strategy = o.strategy.clone().unwrap_or_else(|| "ort".to_string());
@@ -650,7 +653,13 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     }
     let mut msg = crate::cmd::trailers::cleanup(&msg, o.cleanup, o.edit);
     hook_points::message_of_merge(&repo, o.no_verify, &mut msg, &theirs, o.ff == Ff::Never)?;
-    let author = commit_signature()?;
+    let author = match commit_signature() {
+        Ok(author) => author,
+        Err(e) => {
+            leave_open(&repo, &theirs, &msg, o)?;
+            return Err(crate::cmd::merge_options::unknown(e));
+        }
+    };
     let committer = crate::cmd::shared::committer_signature()?;
     let mut commit = Commit {
         tree,

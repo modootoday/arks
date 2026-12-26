@@ -10,6 +10,20 @@ use arks_config::ConfigSet;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 
+/// Ends a merge that makes a commit before it changes a file, where the committer has no name.
+pub(crate) fn needs_a_committer() -> CliResult<()> {
+    let known = crate::cmd::shared::committer_signature();
+    known.map(|_| ()).map_err(unknown)
+}
+
+/// The exit status 128 for a person without a name.
+pub(crate) fn unknown(e: CliError) -> CliError {
+    match e {
+        CliError::Msg(text) => CliError::Exit(128, text),
+        other => other,
+    }
+}
+
 /// Whether a merge may, must or must not be a fast-forward.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ff {

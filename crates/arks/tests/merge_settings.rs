@@ -11,12 +11,17 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 fn arks(cwd: &Path, args: &[&str]) -> Output {
+    let name = "Merge Tester";
+    arks_as(name, name, cwd, args)
+}
+
+fn arks_as(author: &str, committer: &str, cwd: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_arks"))
         .args(args)
         .current_dir(cwd)
-        .env("GIT_AUTHOR_NAME", "Merge Tester")
+        .env("GIT_AUTHOR_NAME", author)
         .env("GIT_AUTHOR_EMAIL", "merge@example.com")
-        .env("GIT_COMMITTER_NAME", "Merge Tester")
+        .env("GIT_COMMITTER_NAME", committer)
         .env("GIT_COMMITTER_EMAIL", "merge@example.com")
         .env("GIT_AUTHOR_DATE", "1700000000 +0000")
         .env("GIT_COMMITTER_DATE", "1700000000 +0000")
@@ -295,4 +300,60 @@ fn an_operation_takes_no_other_word() {
     assert!(err(&o).starts_with(hint) && err(&o).ends_with(last));
     let quiet = ["-c", "advice.diverging=false", "merge", "--ff-only", "s"];
     assert_eq!(err(&arks(&root, &quiet)), last);
+}
+
+/// `main` with the file `v`, beside `s` and `x`.
+fn three_branches() -> (TempDir, PathBuf) {
+    let (dir, root) = repo();
+    out(&root, &["checkout", "-q", "-b", "x", "start"]);
+    commit(&root, "x");
+    out(&root, &["checkout", "-q", "main"]);
+    commit(&root, "v");
+    (dir, root)
+}
+
+fn state(root: &Path) -> (String, String) {
+    let head = out(root, &["rev-parse", "HEAD"]);
+    (head, out(root, &["status", "--porcelain"]))
+}
+
+#[test]
+fn a_merge_without_a_committer_changes_nothing() {
+    let (_dir, root) = three_branches();
+    let before = state(&root);
+    for args in [
+        &["merge", "s"][..],
+        &["merge", "s", "x"],
+        &["merge", "-s", "ours", "s"],
+        &["pull", "--no-rebase", ".", "s"],
+    ] {
+        let o = arks_as("a", "", &root, args);
+        assert_eq!(o.status.code(), Some(128), "{args:?}: {}", err(&o));
+        assert!(err(&o).contains("ident"), "{args:?}: {}", err(&o));
+        assert_eq!(state(&root), before, "{args:?}");
+        assert!(!root.join(".git/MERGE_HEAD").exists(), "{args:?}");
+    }
+    // Nothing to commit, or a fast-forward.
+    let nobody = |args: &[&str]| arks_as("", "", &root, args);
+    assert!(nobody(&["merge", "--no-ff", "start"]).status.success());
+    out(&root, &["checkout", "-q", "start"]);
+    assert!(nobody(&["merge", "-q", "s"]).status.success());
+}
+
+#[test]
+fn a_merge_without_an_author_stays_open() {
+    for heads in [&["s"][..], &["s", "x"]] {
+        let (_dir, root) = three_branches();
+        let head = out(&root, &["rev-parse", "HEAD"]);
+        let args = [&["merge", "--no-edit"], heads].concat();
+        let o = arks_as("", "c", &root, &args);
+        assert_eq!(o.status.code(), Some(128), "{args:?}: {}", err(&o));
+        let (now, files) = state(&root);
+        assert_eq!(now, head);
+        assert!(files.contains("A  s"), "{files}");
+        assert!(root.join(".git/MERGE_HEAD").exists(), "{args:?}");
+        out(&root, &["commit", "-q", "--no-edit"]);
+        let parents = out(&root, &["log", "-1", "--format=%P"]);
+        assert_eq!(parents.split(' ').count(), heads.len() + 1);
+    }
 }
