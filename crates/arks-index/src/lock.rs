@@ -4,6 +4,7 @@
 //! Cite: <https://git-scm.com/docs/gitformat-index>
 
 use crate::error::IndexError;
+use crate::seen::{forget, refuse_changed};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -160,7 +161,8 @@ impl Drop for IndexLockGuard {
 }
 
 /// Take `index.lock` before the index is read. Two writers can then not start from the same index
-/// and drop each other's changes. A lock of another process is an error at once.
+/// and drop each other's changes. A lock of another process is an error at once. What this thread
+/// has read of the index before does not count any more: read it again.
 /// Cite: <https://git-scm.com/docs/api-lockfile>
 pub fn hold_index_lock(index_path: &Path) -> Result<IndexLockGuard, IndexError> {
     guard(index_path, false)
@@ -175,9 +177,32 @@ pub fn keep_index_lock(index_path: &Path) -> Result<IndexLockGuard, IndexError> 
 fn guard(index_path: &Path, stays: bool) -> Result<IndexLockGuard, IndexError> {
     let lock = index_lock_path(index_path);
     let made = take(lock.clone(), stays)?;
+    if made {
+        forget(index_path);
+    }
     Ok(IndexLockGuard {
         lock: made.then_some(lock),
     })
+}
+
+/// [`hold_index_lock`] for a command that goes on with what it has read before: an error when
+/// another process has changed the index since.
+pub fn hold_index_lock_as_read(index_path: &Path) -> Result<IndexLockGuard, IndexError> {
+    let lock = index_lock_path(index_path);
+    let made = take(lock.clone(), false)?;
+    let guard = IndexLockGuard {
+        lock: made.then_some(lock),
+    };
+    if made {
+        refuse_changed(index_path)?;
+    }
+    Ok(guard)
+}
+
+/// Whether this thread has the lock of this index: then nobody else has changed it.
+pub(crate) fn is_ours(index_path: &Path) -> bool {
+    let lock = index_lock_path(index_path);
+    held().iter().any(|h| h.is(&lock))
 }
 
 /// Whether another process, or another thread, has the lock of this index.

@@ -101,8 +101,20 @@ impl Index {
     }
 
     pub fn read_path(path: &Path, hash_kind: OidKind) -> Result<Self, IndexError> {
-        let bytes = fs::read(path).map_err(|e| IndexError::Io(e.to_string()))?;
-        Self::read(&bytes, hash_kind).map_err(|e| match e {
+        Self::read_at(path, &Self::bytes_at(path)?, hash_kind)
+    }
+
+    pub(crate) fn bytes_at(path: &Path) -> Result<Vec<u8>, IndexError> {
+        fs::read(path).map_err(|e| IndexError::Io(e.to_string()))
+    }
+
+    /// The index in `bytes`, which are those of the file at `path`.
+    pub(crate) fn read_at(
+        path: &Path,
+        bytes: &[u8],
+        hash_kind: OidKind,
+    ) -> Result<Self, IndexError> {
+        Self::read(bytes, hash_kind).map_err(|e| match e {
             IndexError::Io(_) => e,
             other => IndexError::ReadPath {
                 path: path.to_path_buf(),

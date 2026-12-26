@@ -265,7 +265,9 @@ impl From<arks_index::IndexError> for CliError {
             arks_index::IndexError::LockFailed(lock) => {
                 Self::fatal(crate::index_lock::is_there(lock))
             }
-            e @ arks_index::IndexError::LockNotMade { .. } => Self::fatal(e.to_string()),
+            e @ (arks_index::IndexError::LockNotMade { .. } | arks_index::IndexError::Changed) => {
+                Self::fatal(e.to_string())
+            }
             other => Self::Msg(other.to_string()),
         }
     }

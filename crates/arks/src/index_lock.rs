@@ -3,7 +3,7 @@
 //! Two commands can then not start from the same index, and drop each other's changes.
 //! Cite: <https://git-scm.com/docs/api-lockfile>.
 
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use arks_index::IndexLockGuard;
 use arks_repo::Repository;
 use std::sync::Once;
@@ -20,6 +20,13 @@ pub(crate) fn hold(repo: &Repository) -> CliResult<IndexLockGuard> {
 pub(crate) fn keep(repo: &Repository) -> CliResult<IndexLockGuard> {
     end_with_the_process();
     Ok(arks_index::keep_index_lock(&repo.index_path())?)
+}
+
+/// [`hold`] for a command that goes on with what it has read before: 128 when another process has
+/// changed the index since.
+pub(crate) fn hold_as_read(repo: &Repository) -> CliResult<IndexLockGuard> {
+    end_with_the_process();
+    Ok(arks_index::hold_index_lock_as_read(&repo.index_path())?)
 }
 
 /// A process that is ended by a signal, or by a panic that aborts it, leaves no lock.
@@ -43,4 +50,12 @@ pub(crate) fn is_there(lock: impl std::fmt::Display) -> String {
         "Unable to create '{lock}': File exists.\n\nAnother git process seems to be running in \
          this repository, or the lock file may be stale"
     )
+}
+
+/// `why` as the commands say it that end with a status of their own: `error:` for `fatal:`, and
+/// what they say after it.
+pub(crate) fn as_error(why: &CliError, status: u8, then: &str) -> CliError {
+    let text = why.to_string();
+    let text = text.strip_prefix("fatal: ").unwrap_or(&text);
+    CliError::Exit(status, format!("error: {text}\n{then}"))
 }

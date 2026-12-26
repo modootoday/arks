@@ -17,6 +17,8 @@ pub enum IndexError {
     LockFailed(String),
     #[error("Unable to create '{lock}': {why}")]
     LockNotMade { lock: String, why: String },
+    #[error("another process has changed the index in the meantime; nothing was written")]
+    Changed,
     #[error("entries are not sorted by path then stage")]
     UnsortedEntries,
     #[error("refused index extension: {0}")]

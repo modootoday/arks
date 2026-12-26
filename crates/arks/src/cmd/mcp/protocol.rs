@@ -95,6 +95,7 @@ impl JsonRpcResponse {
 
 /// Dispatch one raw JSON-RPC 2.0 message string; returns `None` for notifications.
 pub fn handle_raw_message(raw: &str, ctx: &McpContext) -> Option<JsonRpcResponse> {
+    arks_index::forget_seen_indexes();
     let parsed: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => {

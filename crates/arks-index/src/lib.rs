@@ -16,6 +16,7 @@ mod index;
 mod lock;
 mod marks;
 mod saved;
+mod seen;
 mod sparse;
 mod young;
 
@@ -28,11 +29,12 @@ pub use error::IndexError;
 pub use extension::{IndexExtension, SDIR_SIGNATURE};
 pub use index::{Index, sort_entries};
 pub use lock::{
-    IndexLockGuard, hold_index_lock, index_lock_creations, index_lock_path,
-    index_locked_by_another, keep_index_lock, refuse_locked, remove_index_locks,
+    IndexLockGuard, hold_index_lock, hold_index_lock_as_read, index_lock_creations,
+    index_lock_path, index_locked_by_another, keep_index_lock, refuse_locked, remove_index_locks,
     remove_with_index_locks, update_index_locked, write_index_locked,
 };
 pub use saved::SavedIndex;
+pub use seen::forget_seen_indexes;
 
 #[cfg(test)]
 mod tests;

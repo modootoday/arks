@@ -478,6 +478,7 @@ pub fn work_tree_or_here(repo: &Repository, needs_one: bool) -> CliResult<PathBu
 pub fn read_index_raw(repo: &Repository) -> CliResult<Index> {
     let path = repo.index_path();
     if !path.is_file() {
+        Index::seen_none(&path);
         return Ok(Index {
             version: 2,
             entries: Vec::new(),
@@ -487,7 +488,7 @@ pub fn read_index_raw(repo: &Repository) -> CliResult<Index> {
     let kind = repo.oid_kind();
     let mut attempt = 0u8;
     loop {
-        match Index::read_path(&path, kind) {
+        match Index::read_path_seen(&path, kind) {
             Ok(idx) => return Ok(idx),
             Err(arks_index::IndexError::Io(_)) if attempt < 5 => {
                 attempt += 1;
