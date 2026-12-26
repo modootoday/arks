@@ -67,10 +67,9 @@ pub fn cmd_cherry(args: &[String]) -> CliResult<()> {
     };
     let mut listed = walk(head, upstream)?;
     listed.reverse();
-    let mut upstream_ids = HashSet::new();
-    for o in walk(upstream, head)? {
-        upstream_ids.insert(patch_identity(&repo, &o)?);
-    }
+    let theirs = walk(upstream, head)?;
+    let ids = crate::cmd::patch_id::of_both_sides(&repo, &theirs, &listed)?;
+    let upstream_has: HashSet<&String> = theirs.iter().filter_map(|o| ids.get(o)).collect();
     let limit = positional
         .get(2)
         .map(|l| resolve_rev(&repo, l))
@@ -81,7 +80,7 @@ pub fn cmd_cherry(args: &[String]) -> CliResult<()> {
         if limit.as_ref().is_some_and(|set| set.contains(&oid)) {
             continue;
         }
-        let mark = if upstream_ids.contains(&patch_identity(&repo, &oid)?) {
+        let mark = if ids.get(&oid).is_some_and(|id| upstream_has.contains(id)) {
             '-'
         } else {
             '+'
@@ -94,12 +93,6 @@ pub fn cmd_cherry(args: &[String]) -> CliResult<()> {
         }
     }
     Ok(())
-}
-
-/// The patch id of a commit for `cherry`; `None` when it changes nothing.
-fn patch_identity(repo: &Repository, oid: &Oid) -> CliResult<Option<String>> {
-    let c = crate::cmd::log_format::read_commit(repo, oid)?;
-    crate::cmd::revwalk::patch_id(repo, oid, &c)
 }
 
 fn default_upstream(repo: &Repository) -> CliResult<Oid> {
