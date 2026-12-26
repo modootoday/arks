@@ -70,13 +70,13 @@ fn write(
     let work = work_tree(repo)?;
     // All that refuses the merge comes before the first directory is taken away.
     let merged = may_merge_in_worktree(repo, &work, [base, ours, theirs], &labels);
-    if merged.is_ok()
-        && let Some(why) = make_room(repo, &work, ours, theirs)?
+    if let Ok(files) = &merged
+        && let Some(why) = make_room(repo, &work, ours, files)?
     {
         return Ok(Err(format!("{why}\n{FAILED}")));
     }
     let merged =
-        merged.and_then(|()| merge_trees_worktree(repo, &work, base, ours, theirs, true, &labels));
+        merged.and_then(|_| merge_trees_worktree(repo, &work, base, ours, theirs, true, &labels));
     match merged {
         Ok(result) => Ok(Ok(result)),
         // Files of the user are in the way.
@@ -85,20 +85,22 @@ fn write(
     }
 }
 
-/// Take away the directories in the place of the new files of `theirs`. The text names the edited
+/// Take away the directories in the place of the new ones of the files that the merge writes. A
+/// name that only the mail has does not count: its change can belong to a file that we have
+/// renamed, and what lies there stays. The text names the edited
 /// files in them, or the directories with files that git keeps: nothing is taken away then.
 fn make_room(
     repo: &Repository,
     work: &Path,
     ours: &Oid,
-    theirs: &Oid,
+    files: &BTreeSet<String>,
 ) -> CliResult<Option<String>> {
-    let (head, theirs) = (tree_sides(repo, ours)?, tree_sides(repo, theirs)?);
+    let head = tree_sides(repo, ours)?;
     let is_dir = |path: &&String| {
         non_directory_parent(work, path).is_none()
             && work.join(path).symlink_metadata().is_ok_and(|m| m.is_dir())
     };
-    let new = theirs.keys().filter(|path| !head.contains_key(*path));
+    let new = files.iter().filter(|path| !head.contains_key(*path));
     let directories: Vec<&String> = new.filter(is_dir).collect();
     let mut changed = String::new();
     for entry in &read_index(repo)?.entries {
