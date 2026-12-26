@@ -507,6 +507,15 @@ fn started_from(repo: &Repository) -> Option<String> {
     Some(if is_commit { name } else { branch })
 }
 
+/// What `branch` names as the start of the bisect that runs here.
+pub(crate) fn shown_start(repo: &Repository) -> Option<String> {
+    let start = started_from(repo)?;
+    Some(match Oid::from_hex(&start) {
+        Ok(oid) => crate::cmd::shared::abbrev_hex(repo, &oid, 7),
+        Err(_) => short(&start).to_string(),
+    })
+}
+
 /// Switch to `start`, a branch ref or a commit, with local changes carried
 /// over, and report it as Git does; `asked` is its name in the reflog. A refused switch changes nothing.
 fn go_back(repo: &mut Repository, start: &str, asked: &str) -> CliResult<()> {

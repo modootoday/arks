@@ -272,6 +272,22 @@ fn next_needs_only_a_bad_commit() {
 }
 
 #[test]
+fn branch_names_the_bisect() {
+    let (_dir, root) = line();
+    out(&root, &["bisect", "start"]);
+    assert_eq!(out(&root, &["branch"]), "* main\n");
+    out(&root, &["bisect", "bad"]);
+    out(&root, &["bisect", "good", "main~7"]);
+    let at = id(&root, "HEAD")[..7].to_string();
+    let branches = "* (no branch, bisect started on main)\n  main\n";
+    assert_eq!(out(&root, &["branch"]), branches);
+    out(&root, &["bisect", "reset", "HEAD"]);
+    out(&root, &["bisect", "start"]);
+    let branches = format!("* (no branch, bisect started on {at})\n  main\n");
+    assert_eq!(out(&root, &["branch"]), branches);
+}
+
+#[test]
 fn a_bare_repository_is_bisected_without_a_checkout() {
     let (dir, root) = line();
     out(&root, &["clone", "-q", "--bare", ".", "../b.git"]);
