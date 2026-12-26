@@ -46,6 +46,7 @@ pub mod kinetic;
 pub mod lfs;
 mod local;
 mod ls_remote;
+mod move_ref;
 mod os_store;
 mod push;
 mod shallow;
@@ -101,6 +102,7 @@ pub use local::{
     copy_objects, is_local_remote, local_refs, open_local_remote, start_relative_paths_at,
 };
 pub use ls_remote::{RemoteRef, ls_remote, ls_remote_for_push, ls_remote_with_head};
+pub use move_ref::MoveRef;
 pub use os_store::{OsStore, run_os_store_helper, select_os_store};
 pub use push::{
     PushOptions, PushRefResult, PushRefStatus, PushUpdate, push_git, push_git_report,

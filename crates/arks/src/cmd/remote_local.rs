@@ -10,10 +10,10 @@
 
 use crate::cmd::configured_upstreams::configured_upstreams;
 use crate::cmd::delete_ref::delete_stale_ref;
+use crate::cmd::fetched_ref::mover;
 use crate::cmd::shared::{abbrev_hex, is_ancestor};
 use crate::cmd::stale_refs::{dangling_after, is_symbolic};
 use crate::error::{CliError, CliResult};
-use crate::reflog::kept::KeptLogs;
 use crate::util::open_repo;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -237,6 +237,8 @@ pub(crate) struct LocalFetchOpts {
     pub refmap: Option<Vec<String>>,
     pub prefetch: bool,
     pub set_upstream: bool,
+    /// What an entry in a reflog begins with.
+    pub action: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -563,31 +565,17 @@ pub(crate) fn fetch_local(
 
     if apply {
         super::unreadable_refs::refuse_fetch(&repo)?;
-        let logs = KeptLogs::of(&repo)?;
+        let moved = mover(&repo, o.action.clone())?;
         for (n, _) in &pruned {
             delete_stale_ref(&mut repo, n)?;
         }
         for (e, out) in plan.iter().zip(&outcomes) {
             let Some(dst) = &e.dst else { continue };
-            let (old, msg) = match out {
-                Outcome::New => (None, "storing head"),
-                Outcome::FastForward(old) => (Some(*old), "fast-forward"),
-                Outcome::Forced(old) | Outcome::TagUpdate(old) => (Some(*old), "forced-update"),
-                _ => continue,
-            };
-            if repo.refs().resolve(dst).ok() == Some(e.oid) {
-                continue;
-            }
-            repo.refs_mut().update(dst, &e.oid, None)?;
-            if logs.takes(&repo, dst) {
-                let name = source.name.as_deref().unwrap_or(url);
-                let _ = crate::reflog::append_reflog(
-                    &repo,
-                    dst,
-                    old.as_ref(),
-                    &e.oid,
-                    &format!("fetch {name}: {msg}"),
-                );
+            if matches!(
+                out,
+                Outcome::New | Outcome::FastForward(_) | Outcome::Forced(_) | Outcome::TagUpdate(_)
+            ) {
+                moved.store(&mut repo, &e.src, dst, &e.oid)?;
             }
         }
     }

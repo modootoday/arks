@@ -73,7 +73,7 @@ pub(crate) fn store_refs(
                 stored.asked_tags.push((r.name.clone(), r.oid));
             }
             let is_forced = opts.force || specs[at].starts_with('+');
-            store_one(repo, &r.name, dest, r.oid, is_forced, &mut stored)?;
+            store_one(repo, &r.name, dest, r.oid, is_forced, opts, &mut stored)?;
         } else if r.name.starts_with("refs/tags/") && opts.tags != Some(false) {
             let is_here = repo.refs().resolve(&r.name).is_ok();
             let is_wanted = !is_here || opts.tags == Some(true);
@@ -85,6 +85,7 @@ pub(crate) fn store_refs(
                     r.name.clone(),
                     r.oid,
                     opts.force,
+                    opts,
                     &mut stored,
                 )?;
             }
@@ -99,6 +100,7 @@ fn store_one(
     name: String,
     new: Oid,
     is_forced: bool,
+    opts: &FetchOptions,
     stored: &mut Stored,
 ) -> Result<(), RemoteError> {
     if name.starts_with("refs/tags/")
@@ -114,9 +116,7 @@ fn store_one(
         });
         return Ok(());
     }
-    repo.refs_mut()
-        .update(&name, &new, None)
-        .map_err(|e| RemoteError::Msg(e.to_string()))?;
+    opts.store(repo, source, &name, &new)?;
     stored.updated.push((name, new));
     Ok(())
 }

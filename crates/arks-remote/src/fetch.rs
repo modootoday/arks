@@ -83,6 +83,8 @@ pub struct FetchOptions {
     /// Explicit Protocol v2 override (`Some(true)` prefer v2, `Some(false)` force v1,
     /// `None` follow env/config with default v2 and automatic v1 fallback).
     pub protocol_v2: Option<bool>,
+    /// How a ref is moved, for a log with an entry about it. `None` only moves it.
+    pub move_ref: Option<crate::move_ref::MoveRef>,
 }
 
 /// Refs updated by one fetch, plus the peer HEAD branch when advertised.

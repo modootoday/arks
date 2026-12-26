@@ -5,6 +5,7 @@
 //! Primary: <https://git-scm.com/docs/git-pull>,
 //! <https://git-scm.com/docs/git-fmt-merge-msg> (merge message shape).
 
+use crate::cmd::fetched_ref::Action;
 use crate::cmd::merge_autostash::has_person;
 use crate::cmd::merge_options::{Ff, cannot_fast_forward};
 use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
@@ -221,7 +222,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         .collect();
     fetch_args.push("--update-head-ok".into());
     fetch_args.extend(operands.iter().cloned());
-    crate::cmd::fetch::fetch_within(&fetch_args)?;
+    crate::cmd::fetch::fetch_within(&fetch_args, &Action::pull(args))?;
     if p.on("dry-run") {
         return Ok(());
     }

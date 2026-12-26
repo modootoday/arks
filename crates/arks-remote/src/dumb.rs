@@ -139,9 +139,7 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
         let tracking = format!("refs/remotes/{remote_name}/{rest}");
         let sym = format!("refs/remotes/{remote_name}/HEAD");
         if let Some(oid) = head_oid {
-            repo.refs_mut()
-                .update(&tracking, &oid, None)
-                .map_err(|e| RemoteError::Msg(e.to_string()))?;
+            opts.store(repo, branch, &tracking, &oid)?;
         }
         repo.refs_mut()
             .set_symbolic(&sym, &tracking)

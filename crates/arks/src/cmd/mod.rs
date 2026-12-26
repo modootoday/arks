@@ -49,6 +49,7 @@ mod fast_import_options;
 mod fast_import_reader;
 mod fast_import_refs;
 pub mod fetch;
+mod fetched_ref;
 pub(crate) mod file_kind;
 mod file_record;
 pub mod for_each_ref;

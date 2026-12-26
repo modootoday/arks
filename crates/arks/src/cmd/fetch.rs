@@ -4,6 +4,7 @@
 //! Primary: <https://git-scm.com/docs/git-fetch>,
 //! <https://git-scm.com/docs/fetch-options>.
 
+use crate::cmd::fetched_ref::{Action, mover};
 use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
 use crate::cmd::remote_local::{FetchSource, LocalFetchOpts, display_url, fetch_local, short_ref};
 use crate::error::{CliError, CliResult};
@@ -104,10 +105,10 @@ fn expand_group(cfg: &arks_config::ConfigSet, name: &str) -> Vec<String> {
 
 pub fn cmd_fetch(args: &[String]) -> CliResult<()> {
     let p = parse("fetch", args, FETCH_OPTS, Mode::default())?;
-    fetch_parsed(&p)
+    fetch_parsed(&p, &Action::fetch(args))
 }
 
-pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
+fn fetch_parsed(p: &Parsed, action: &Action) -> CliResult<()> {
     let operands = p.operands();
     let repo = open_repo()?;
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
@@ -223,7 +224,6 @@ pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
     let mut first = true;
     let mut failed = false;
     for target in &targets {
-        let multi = p.on("multiple") || p.on("all") || targets.len() > 1;
         let source = match configured_source(&cfg, target) {
             Some(s) => s,
             None if multi => {
@@ -262,6 +262,9 @@ pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
                 .or_else(|| cfg.get_bool("fetch.prunetags"))
                 .unwrap_or(false)
         }) && (prune || p.on("prune-tags"));
+        // `fetch --multiple`, groups and `--all` over several remotes announce
+        // each remote on stdout.
+        let announced = p.on("multiple") || targets.len() > 1;
         let opts = LocalFetchOpts {
             verbose: p.count("verbose") > 0,
             quiet: p.on("quiet"),
@@ -281,10 +284,8 @@ pub(crate) fn fetch_parsed(p: &Parsed) -> CliResult<()> {
             refmap: p.flag("refmap").is_some().then(|| p.values("refmap")),
             prefetch: p.on("prefetch"),
             set_upstream: p.on("set-upstream"),
+            action: action.words(target, announced.then_some(p)),
         };
-        // `fetch --multiple`, groups and `--all` over several remotes announce
-        // each remote on stdout.
-        let announced = p.on("multiple") || targets.len() > 1;
         if announced && !opts.quiet && !opts.porcelain {
             println!("Fetching {target}");
         }
@@ -371,12 +372,14 @@ pub(crate) fn fetch_added(name: &String) -> CliResult<()> {
 }
 
 /// `fetch` inside `pull` and `remote update`, which end with 1 also where `fetch` alone ends
-/// with 128.
-pub(crate) fn fetch_within(args: &[String]) -> CliResult<()> {
-    cmd_fetch(args).map_err(|e| match e {
-        CliError::Exit(128, text) => CliError::Exit(1, text),
-        other => other,
-    })
+/// with 128. The reflogs say `action`.
+pub(crate) fn fetch_within(args: &[String], action: &Action) -> CliResult<()> {
+    let p = parse("fetch", args, FETCH_OPTS, Mode::default());
+    p.and_then(|p| fetch_parsed(&p, action))
+        .map_err(|e| match e {
+            CliError::Exit(128, text) => CliError::Exit(1, text),
+            other => other,
+        })
 }
 
 /// Remote of the current branch (`branch.<b>.remote`), else `origin`.
@@ -542,6 +545,7 @@ fn fetch_network(
         tag_specs,
         force: o.force,
         pack_flush: crate::cmd::plumbing_ext::flush_setting(Some(repo.common_dir())),
+        move_ref: Some(mover(&repo, o.action.clone())?),
         ..Default::default()
     };
     let result = arks_remote::fetch_remote_with(&mut repo, &source.url, &name, &opts)?;
@@ -563,15 +567,18 @@ fn fetch_network(
             if src.is_empty() || dst.is_empty() || src.contains('*') || dst.contains('*') {
                 continue;
             }
-            let src_oid = if let Some(t) = src.strip_prefix("refs/tags/") {
-                repo.refs().resolve(&format!("refs/tags/{t}")).ok()
+            let find =
+                |own: String, theirs: String| Some((repo.refs().resolve(&own).ok()?, theirs));
+            let (src_oid, theirs) = if src.starts_with("refs/tags/") {
+                find(src.into(), src.into())
             } else {
                 let short = src.strip_prefix("refs/heads/").unwrap_or(src);
-                repo.refs()
-                    .resolve(&format!("refs/remotes/{name}/{short}"))
-                    .ok()
-                    .or_else(|| repo.refs().resolve(&format!("refs/tags/{short}")).ok())
-                    .or_else(|| repo.refs().resolve(src).ok())
+                find(
+                    format!("refs/remotes/{name}/{short}"),
+                    format!("refs/heads/{short}"),
+                )
+                .or_else(|| find(format!("refs/tags/{short}"), format!("refs/tags/{short}")))
+                .or_else(|| find(src.into(), src.into()))
             }
             .ok_or_else(|| CliError::fatal(format!("couldn't find remote ref {src}")))?;
 
@@ -608,7 +615,7 @@ fn fetch_network(
                     )));
                 }
             }
-            repo.refs_mut().update(&dst_ref, &src_oid, None)?;
+            opts.store(&mut repo, &theirs, &dst_ref, &src_oid)?;
             if !updated.iter().any(|(n, _)| n == &dst_ref) {
                 updated.push((dst_ref, src_oid));
             }

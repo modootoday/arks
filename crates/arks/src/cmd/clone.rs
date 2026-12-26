@@ -15,6 +15,7 @@ mod git_dir;
 
 mod from_bundle;
 
+use crate::cmd::fetched_ref::log_clone;
 use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
 use crate::cmd::remote_local::peel;
 use crate::error::{CliError, CliResult};
@@ -281,16 +282,23 @@ fn clone_network(p: &Parsed, url: &str, dest: &Path) -> CliResult<()> {
             extra.push(format!("branch.{short}.remote=origin"));
             extra.push(format!("branch.{short}.merge=refs/heads/{short}"));
         }
-    } else if arks_remote::HttpRemoteUrl::parse(url).is_ok() {
-        arks_remote::clone_http_with(url, dest, &opts)?;
-    } else if arks_remote::SshRemoteUrl::parse(url).is_ok() {
-        arks_remote::clone_ssh_with(url, dest, &opts)?;
-    } else if arks_remote::GitDaemonUrl::parse(url).is_ok() {
-        arks_remote::clone_git_with(url, dest, &opts)?;
     } else {
-        return Err(CliError::fatal(format!(
-            "repository '{url}' does not exist"
-        )));
+        let cloned = if arks_remote::HttpRemoteUrl::parse(url).is_ok() {
+            arks_remote::clone_http_with(url, dest, &opts)
+        } else if arks_remote::SshRemoteUrl::parse(url).is_ok() {
+            arks_remote::clone_ssh_with(url, dest, &opts)
+        } else if arks_remote::GitDaemonUrl::parse(url).is_ok() {
+            arks_remote::clone_git_with(url, dest, &opts)
+        } else {
+            return Err(CliError::fatal(format!(
+                "repository '{url}' does not exist"
+            )));
+        };
+        // Also when only the checkout has failed: then the repository stays.
+        if let Ok(repo) = Repository::open(dest.join(".git")) {
+            log_clone(&repo, "origin", url.trim());
+        }
+        cloned?;
     }
     if no_tags {
         // git clone --no-tags also records remote.origin.tagOpt for later fetches.
@@ -378,27 +386,25 @@ fn clone_network_no_checkout(
             }
         };
 
-        let message = format!("clone: from {}", url.trim());
-        match (outcome.head_branch.clone(), outcome.head_oid) {
+        let branch = match (outcome.head_branch.clone(), outcome.head_oid) {
             (Some(branch), Some(oid)) => {
                 repo.refs_mut().update(&branch, &oid, None)?;
                 repo.refs_mut().set_symbolic("HEAD", &branch)?;
-                let _ = crate::reflog::append_reflog(&repo, &branch, None, &oid, &message);
-                let _ = crate::reflog::append_reflog(&repo, "HEAD", None, &oid, &message);
-                Ok(Some(branch))
+                Some(branch)
             }
             (None, Some(oid)) => {
                 repo.refs_mut().update("HEAD", &oid, None)?;
-                let _ = crate::reflog::append_reflog(&repo, "HEAD", None, &oid, &message);
-                Ok(None)
+                None
             }
             (_, None) => {
                 if !p.on("quiet") {
                     eprintln!("warning: You appear to have cloned an empty repository.");
                 }
-                Ok(outcome.head_branch)
+                outcome.head_branch
             }
-        }
+        };
+        log_clone(&repo, "origin", url.trim());
+        Ok(branch)
     };
 
     let branch = run()?;
@@ -814,22 +820,14 @@ fn apply_cloned_refs_and_checkout(
                 .set_symbolic(&format!("refs/remotes/{origin}/HEAD"), &tracking)?;
         }
     }
-    let message = format!("clone: from {remote_url}");
     let checkout_oid = match (branch, branch_oid, detach) {
         (Some(b), Some(oid), _) => {
             repo.refs_mut().update(b, &oid, None)?;
             repo.refs_mut().set_symbolic("HEAD", b)?;
-            if !bare {
-                let _ = crate::reflog::append_reflog(&repo, b, None, &oid, &message);
-                let _ = crate::reflog::append_reflog(&repo, "HEAD", None, &oid, &message);
-            }
             Some(oid)
         }
         (None, _, Some(oid)) => {
             fs::write(git_dir.join("HEAD"), format!("{}\n", oid.to_hex()))?;
-            if !bare {
-                let _ = crate::reflog::append_reflog(&repo, "HEAD", None, &oid, &message);
-            }
             Some(oid)
         }
         _ => {
@@ -837,6 +835,9 @@ fn apply_cloned_refs_and_checkout(
             None
         }
     };
+    if !bare {
+        log_clone(&repo, origin, remote_url);
+    }
     // As git: when only the checkout fails, the repository stays.
     unfinished.keep();
     if bare || p.on("no-checkout") {
