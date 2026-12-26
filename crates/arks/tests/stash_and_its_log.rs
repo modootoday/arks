@@ -371,3 +371,34 @@ fn a_ref_that_cannot_change() {
         assert_eq!(content(r), "edit");
     }
 }
+
+#[test]
+fn no_stash_without_a_work_tree() {
+    let dir = repository(&["old"]);
+    let r = dir.path();
+    let commit = git(r, &["rev-parse", "HEAD"]);
+    let log = fs::read(r.join(LOG)).unwrap();
+    git(r, &["worktree", "add", "-q", "linked"]);
+    // Inside the git directory of a repository that has a work tree, and in a bare repository.
+    for (bare, place) in [
+        ("false", ".git"),
+        ("false", ".git/refs"),
+        ("false", ".git/worktrees/linked"),
+        ("true", ".git"),
+    ] {
+        git(r, &["config", "core.bare", bare]);
+        for args in [
+            &["stash"][..],
+            &["stash", "list"],
+            &["stash", "store", commit.trim()],
+            &["stash", "drop"],
+            &["stash", "clear"],
+        ] {
+            let (code, out, said) = run(ARKS, &r.join(place), args);
+            let want = "fatal: this operation must be run in a work tree\n";
+            assert_eq!((code, out.as_str(), said.as_str()), (128, "", want));
+            assert_eq!(fs::read(r.join(LOG)).unwrap(), log);
+        }
+        assert_eq!(run(ARKS, &r.join(place), &["stash", "-h"]).0, 0);
+    }
+}
