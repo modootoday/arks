@@ -438,9 +438,9 @@ fn refuse_unknown_repo_extensions(repo: &Repository) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))
 }
 
-/// The work tree [`open_repo`] resolved, or an error for a repository without one. A
-/// work tree whose directory is missing (a `core.worktree` naming one) is stock git's
-/// failure: `fatal: this operation must be run in a work tree`.
+/// The work tree [`open_repo`] resolved, or stock git's failure for a repository without one,
+/// for the inside of a git directory, and for a work tree whose directory is missing (a
+/// `core.worktree` naming one): `fatal: this operation must be run in a work tree`.
 pub fn work_tree(repo: &Repository) -> CliResult<PathBuf> {
     if let Some(wt) = repo.work_tree() {
         if !wt.is_dir() {
@@ -458,9 +458,7 @@ pub fn work_tree(repo: &Repository) -> CliResult<PathBuf> {
             "worktree path could not be resolved for .git file checkout (linked worktree or submodule)"
                 .into(),
         )),
-        _ => Err(CliError::Msg(
-            "work tree commands require a non-bare repository".into(),
-        )),
+        _ => Err(CliError::fatal("this operation must be run in a work tree")),
     }
 }
 
@@ -580,15 +578,6 @@ where
 
 /// Read `$GIT_DIR/index`, automatically expanding `SDIR` sparse-directory entries into a
 /// full in-memory index so non-sparse-aware commands never corrupt sparse indices.
-/// [`work_tree`] with git's refusal where there is none: a bare repository, and the inside of
-/// a git directory. `core.bare` beside `core.worktree` has git's own words in [`work_tree`].
-pub fn require_work_tree(repo: &Repository) -> CliResult<PathBuf> {
-    if repo.work_tree().is_none() && !repo.bare_and_worktree_conflict() {
-        return Err(CliError::fatal("this operation must be run in a work tree"));
-    }
-    work_tree(repo)
-}
-
 pub fn read_index(repo: &Repository) -> CliResult<Index> {
     let mut idx = read_index_raw(repo)?;
     let _ = expand_index_if_sparse(repo, &mut idx)?;
