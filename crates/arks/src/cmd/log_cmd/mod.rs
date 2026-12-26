@@ -301,6 +301,7 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
                 abbrev: Some(opts.abbrev),
                 repo: Some(&repo),
                 reflog: None,
+                mark: None,
             },
         },
         shown_one: false,
@@ -324,9 +325,11 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
         };
         let mark = mark_of(w, &opts);
         if let Some(g) = printer.graph.as_mut() {
+            g.mark = w.graph_mark(&opts.rev);
             g.next_commit(w.oid, graph_parents.remove(&w.oid).unwrap_or_default());
         }
         printer.fmt.ctx.reflog = w.reflog.clone();
+        printer.fmt.ctx.mark = Some(w.mark());
         let is_merge = w.commit.parents.len() > 1;
         if let Some(patches) = &line_log {
             let diff = match patches.get(&w.oid) {

@@ -26,6 +26,7 @@ mod commit_amend;
 mod commit_at_stop;
 mod commit_author;
 pub mod commit_graph;
+mod commit_mark;
 mod commit_paths;
 mod commit_staged;
 pub mod config;

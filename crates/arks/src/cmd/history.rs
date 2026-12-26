@@ -138,10 +138,13 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     let mailmap =
         crate::cmd::mailmap::Mailmap::load(crate::util::work_tree(&repo).ok().as_deref(), &cfg);
-    let ctx = crate::cmd::log_format::FmtCtx::default();
     let mut table: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for w in &list {
         let c = &w.commit;
+        let ctx = crate::cmd::log_format::FmtCtx {
+            mark: Some(w.mark()),
+            ..Default::default()
+        };
         let ident = |sig: &arks_object::Signature| {
             let (n, e) = mailmap.map(&sig.name, &sig.email);
             if email { format!("{n} <{e}>") } else { n }

@@ -171,6 +171,7 @@ fn show_each((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts) -> CliRe
                 abbrev: Some(opts.abbrev),
                 repo: Some(&repo),
                 reflog: None,
+                mark: None,
             },
         },
         shown_one: false,
@@ -188,6 +189,8 @@ fn show_each((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts) -> CliRe
                 ObjectKind::Commit => {
                     if let Some((walked, excluded)) = choice.take(oid)? {
                         let mark = if excluded { mark } else { "" };
+                        let own = if excluded { '^' } else { walked.mark() };
+                        printer.fmt.ctx.mark = Some(own);
                         show_commit(&mut printer, &mut out, &opts, merges, &walked, mark)?;
                         // The first commit that sets the exit status is the last one shown.
                         let status = walk_status(&opts.diff);

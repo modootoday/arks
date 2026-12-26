@@ -69,6 +69,8 @@ pub(crate) struct Graph<T> {
     prev_row: Row,
     /// Pre-commit rows already emitted for an octopus merge.
     expansion: usize,
+    /// Stands for the commit.
+    pub(crate) mark: char,
 }
 
 impl<T: Copy + Eq> Default for Graph<T> {
@@ -96,6 +98,7 @@ impl<T: Copy + Eq> Graph<T> {
             row: Row::Padding,
             prev_row: Row::Padding,
             expansion: 0,
+            mark: '*',
         }
     }
 
@@ -315,7 +318,7 @@ impl<T: Copy + Eq> Graph<T> {
         for (i, lane) in self.shown_lanes().into_iter().enumerate() {
             if Some(lane) == self.commit {
                 past = true;
-                s.push('*');
+                s.push(self.mark);
                 s.push_str(&self.octopus_dashes());
             } else if past && self.added > 1 {
                 s.push('\\');
