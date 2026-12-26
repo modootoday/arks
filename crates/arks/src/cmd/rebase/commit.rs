@@ -17,16 +17,6 @@ use arks_repo::Repository;
 use std::fs;
 use std::path::Path;
 
-fn add_signoff_line(msg: &str) -> CliResult<String> {
-    let me = committer_signature()?;
-    let line = format!("Signed-off-by: {} <{}>", me.name, me.email);
-    let body = msg.trim_end_matches('\n');
-    if body.lines().last() == Some(line.as_str()) {
-        return Ok(format!("{body}\n"));
-    }
-    Ok(crate::cmd::core::add_signoff(msg))
-}
-
 /// The message a step brings: signed with `--signoff`, unless it is added to
 /// the message of another commit.
 pub(super) fn step_message(dir: &Path, o: &Opts, kind: Kind, c: &Commit) -> CliResult<String> {
@@ -36,7 +26,8 @@ pub(super) fn step_message(dir: &Path, o: &Opts, kind: Kind, c: &Commit) -> CliR
         _ => false,
     };
     if o.signoff && !adds {
-        return add_signoff_line(&c.message);
+        committer_signature()?;
+        return Ok(crate::cmd::core::add_signoff(&c.message));
     }
     Ok(c.message.clone())
 }
