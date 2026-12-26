@@ -3,7 +3,7 @@ id: sot:root/multi-agent-git-concurrency-scenarios
 title: Multi-agent Git concurrency scenario catalog
 status: active
 created: 2026-11-09T02:31:18Z
-updated: 2026-12-22T08:00:00Z
+updated: 2026-12-27T00:00:00Z
 tags: [concurrency, multi-agent, lease, git-compat, performance, scenarios, g017-concurrency-issue-compare, g018-concurrency-issue-compare, m19, m20, m21, cx, cd, dz, deferred-zero]
 verify: manual
 rel:
@@ -35,7 +35,7 @@ rel:
 
 # Multi-agent Git concurrency scenario catalog
 
-Version **0.1.2**. Authoritative **scenario ID catalog** for multi-agent / high-N Git concurrency failure modes, stock-Git behavior, and arks opportunity classification. Evidence and citations: [[research:root/20261109023117]]. Product coordination intent: [[sot:root/lease-concurrency-intent]]. Unit runtime: [[sot:root/arks-lease]].
+Version **0.1.3**. Authoritative **scenario ID catalog** for multi-agent / high-N Git concurrency failure modes, stock-Git behavior, and arks opportunity classification. Evidence and citations: [[research:root/20261109023117]]. Product coordination intent: [[sot:root/lease-concurrency-intent]]. Unit runtime: [[sot:root/arks-lease]].
 
 ## Rule
 
@@ -98,7 +98,7 @@ Every catalog ID has exactly one disposition. **Dispose ≠ “all Git races fix
 
 Honesty: `Deferred=0 Claimed=212 Refuse=0 N/A=9` (catalog rows; L3 product valve remains refuse-closed separately).
 
-Of the claimed IDs, these are as Git, their earlier refusal is withdrawn (owner decision in each row): `CORR-001`, `CORR-002`, `BISECT-001`, `BISECT-002`. The counts above do not change. The G17 evidence of the two `BISECT` rows up to 2026-12-22 shows the withdrawn refusals; a clean-room run of the changed tests is outstanding.
+Of the claimed IDs, these are as Git, their earlier refusal is withdrawn (owner decision in each row): `CORR-001`, `CORR-002`, `BISECT-001`, `BISECT-002`, `PACK-008`. The counts above do not change. The G17 evidence of the two `BISECT` rows up to 2026-12-22 shows the withdrawn refusals, and so does that of `PACK-008` up to 2026-12-27; a clean-room run of the changed tests is outstanding.
 
 #### N/A-out-of-scope (9) — historical M21 exit list
 
@@ -507,7 +507,7 @@ Of the claimed IDs, these are as Git, their earlier refusal is withdrawn (owner 
 |----|-------|----------|--------------|---------------------|--------------------|----------|--------|--------------|------------------|
 | OBJ-008 | object | Concurrent hash-object --stdin-paths | Many agents hash huge inputs | CPU saturation; temp file pressure | hash-object | S4 | common | N hash-object large files | mitigate-with-compat |
 | OBJ-009 | object | Cat-file --batch-check stampede | Parallel cat-file batches | FD/CPU contention | cat-file --batch | S4 | common | N agents batch-check OIDs | differentiate-beyond-git |
-| PACK-008 | pack | Concurrent index-pack --fix | Same pack filename race | Failed index-pack; leftover .tmp | index-pack | S2 | occasional | Parallel fetch same pack name | mitigate-with-compat |
+| PACK-008 | pack | Concurrent index-pack --fix | Two runs write the same pack name | None: both runs end with 0 and leave one whole pack, `.idx` and `.rev` | index-pack takes no lock file and does not look at one; each run writes a temporary file and gives it its name | S2 | occasional | Parallel fetch same pack name | **compat — git-symmetric** (owner, 2026-12-23; measured 2026-12-27 with git 2.43.0 and 2.56.1): `index-pack` goes on beside a lock or temporary file and leaves it as it is |
 | PACK-009 | pack | Keep-file forgotten after crash | .keep left forever | Pack never GC'd; disk growth | pack .keep protocol | S4 | occasional | Kill during fetch; .keep remains | mitigate-with-compat |
 | REF-021 | ref | Concurrent symbolic-ref retarget | HEAD/other symref rewrite race | Unexpected branch; lock fail | git-symbolic-ref | S1 | occasional | Parallel symbolic-ref HEAD | mitigate-with-compat |
 | REF-022 | ref | For-each-ref during pack-refs rewrite | Reader iteration mid-rewrite | Rare inconsistent listing | for-each-ref + packed-refs | S3 | common | N for-each-ref during pack-refs | mitigate-with-compat |
