@@ -242,6 +242,23 @@ fn eolattr(attrs: &std::collections::BTreeMap<String, AttrValue>) -> String {
     }
 }
 
+/// A path from the top of the work tree as seen from the directory `start`.
+pub(crate) fn from_start(start: &str, path: &str) -> String {
+    if start.is_empty() {
+        return path.to_string();
+    }
+    let start: Vec<&str> = start.split('/').collect();
+    let parts: Vec<&str> = path.split('/').collect();
+    let mut common = 0;
+    while common < start.len() && common + 1 < parts.len() && start[common] == parts[common] {
+        common += 1;
+    }
+    match "../".repeat(start.len() - common) + &parts[common..].join("/") {
+        here if here.is_empty() => "./".to_string(),
+        shown => shown,
+    }
+}
+
 struct Ctx<'a> {
     o: &'a Opts,
     repo: &'a Repository,
@@ -252,20 +269,10 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn show(&self, p: &str) -> String {
-        let shown = if self.o.full_name || self.prefix.is_empty() {
+        let shown = if self.o.full_name {
             p.to_string()
         } else {
-            let pre: Vec<&str> = self.prefix.split('/').collect();
-            let comps: Vec<&str> = p.split('/').collect();
-            let mut common = 0;
-            while common < pre.len() && common + 1 < comps.len() && pre[common] == comps[common] {
-                common += 1;
-            }
-            let up = "../".repeat(pre.len() - common);
-            match up + &comps[common..].join("/") {
-                here if here.is_empty() => "./".to_string(),
-                shown => shown,
-            }
+            from_start(&self.prefix, p)
         };
         if self.o.nul {
             shown
