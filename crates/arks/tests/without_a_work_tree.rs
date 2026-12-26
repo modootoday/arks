@@ -118,6 +118,43 @@ fn commit_records_nothing() {
     }
 }
 
+/// Before they look at their arguments, and where there is nothing to do.
+#[test]
+fn other_commands_change_nothing() {
+    for args in [
+        &["add", "f"][..],
+        &["am"],
+        &["checkout", "main"],
+        &["checkout", "-b", "n"],
+        &["cherry-pick", "old"],
+        &["clean", "-fdx"],
+        &["merge", "old"],
+        &["mv", "f", "h"],
+        &["pull"],
+        &["rebase", "old"],
+        &["restore", "f"],
+        &["revert", "--no-edit", "HEAD"],
+        &["sparse-checkout", "init"],
+        &["stash", "list"],
+        &["status"],
+        &["switch", "-c", "n"],
+        &["switch", "--no-such-option"],
+        // With some of their options only.
+        &["diff"],
+        &["grep", "one"],
+        &["ls-files", "-o"],
+        &["read-tree", "-m", "-u", "HEAD"],
+        &["reset", "--hard"],
+        &["update-index", "--refresh"],
+    ] {
+        refused(args, (128, REFUSED));
+    }
+    for name in ["submodule", "mergetool"] {
+        let text = format!("fatal: git-{name} cannot be used without a working tree.\n");
+        refused(&[name], (1, &text));
+    }
+}
+
 #[test]
 fn the_usage_needs_no_work_tree() {
     let dir = repositories();
