@@ -36,13 +36,7 @@ impl<'a> Pieces<'a> {
         let mut bytes = Vec::new();
         let mut rest = content;
         while !rest.is_empty() {
-            let ((data, line), used) = first_piece(rest, text);
-            let nuls = data.iter().take_while(|b| **b == 0).count();
-            bytes.push((
-                (&data[nuls..], line),
-                (data.len() + usize::from(line)) as u64,
-            ));
-            rest = &rest[used..];
+            bytes.push(next_piece(&mut rest, text));
         }
         bytes.sort_unstable();
         bytes.dedup_by(|next, kept| {
@@ -82,6 +76,30 @@ impl<'a> Pieces<'a> {
             score(self.changes_to(dst).0, src, new)
         }
     }
+
+    /// The same score for a content that is compared with this one and few others: its pieces
+    /// are looked up and not sorted. When it is less than `min`, the result is too, but it can
+    /// be another number.
+    pub fn similarity_to_content(&self, dst: &[u8], min: u32) -> u32 {
+        if self.content == dst {
+            return MAX_SCORE;
+        }
+        let text = !is_binary(dst);
+        let mut left: Vec<u64> = self.bytes.iter().map(|(_, bytes)| *bytes).collect();
+        let (mut copied, mut rest) = (0, dst);
+        while !rest.is_empty() {
+            if score(copied + rest.len() as u64, self.content, dst) < min {
+                return 0;
+            }
+            let (piece, bytes) = next_piece(&mut rest, text);
+            if let Ok(at) = self.bytes.binary_search_by(|(old, _)| old.cmp(&piece)) {
+                let taken = left[at].min(bytes);
+                left[at] -= taken;
+                copied += taken;
+            }
+        }
+        score(copied, self.content, dst)
+    }
 }
 
 /// How many bytes of `src` are found in `dst`, and how many bytes of `dst` are
@@ -98,6 +116,15 @@ pub fn out_of_reach(src: &[u8], dst: &[u8], min: u32) -> bool {
 /// The score of two different contents that have `common` bytes in common.
 fn score(common: u64, src: &[u8], dst: &[u8]) -> u32 {
     (common * u64::from(MAX_SCORE) / src.len().max(dst.len()) as u64) as u32
+}
+
+/// Takes the piece at the start of `rest`: what is compared, and how many bytes it counts.
+fn next_piece<'a>(rest: &mut &'a [u8], text: bool) -> (Piece<'a>, u64) {
+    let ((data, line), used) = first_piece(rest, text);
+    let nuls = data.iter().take_while(|b| **b == 0).count();
+    *rest = &rest[used..];
+    let bytes = (data.len() + usize::from(line)) as u64;
+    ((&data[nuls..], line), bytes)
 }
 
 /// The piece at the start of `rest`, and how many bytes of `rest` it takes.
@@ -129,7 +156,12 @@ mod tests {
         if src != dst && out_of_reach(src, dst, min) {
             return 0;
         }
-        Pieces::of(src).similarity_to(&Pieces::of(dst), min)
+        let score = Pieces::of(src).similarity_to(&Pieces::of(dst), min);
+        for (src, dst) in [(src, dst), (dst, src)] {
+            let looked_up = Pieces::of(src).similarity_to_content(dst, min);
+            assert_eq!(looked_up.max(min), score.max(min));
+        }
+        score
     }
 
     /// The similarity index in percent, as `diff -M` prints it.

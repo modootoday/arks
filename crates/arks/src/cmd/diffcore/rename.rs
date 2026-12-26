@@ -268,6 +268,9 @@ pub fn detect(
     let new: Vec<OnceCell<Rc<Vec<u8>>>> = dsts.iter().map(|_| OnceCell::new()).collect();
     let old_pieces: Vec<OnceCell<Pieces<'_>>> = old.iter().map(|_| OnceCell::new()).collect();
     let new_pieces: Vec<OnceCell<Pieces<'_>>> = new.iter().map(|_| OnceCell::new()).collect();
+    // Each of so few sources has a place in `keep_best`, and a score that is too low does not
+    // matter there.
+    let is_few = srcs.len() <= BEST_SOURCES;
     let score_of = |si: usize, d: usize| -> CliResult<u32> {
         let (s, Some(ds)) = (&srcs[si], &pairs[d].new) else {
             return Ok(0);
@@ -289,9 +292,11 @@ pub fn detect(
         if sb != db && out_of_reach(sb, db, need) {
             return Ok(0);
         }
-        Ok(old_pieces[si]
-            .get_or_init(|| Pieces::of(sb))
-            .similarity_to(new_pieces[at].get_or_init(|| Pieces::of(db)), need))
+        let old = old_pieces[si].get_or_init(|| Pieces::of(sb));
+        if is_few {
+            return Ok(old.similarity_to_content(db, need));
+        }
+        Ok(old.similarity_to(new_pieces[at].get_or_init(|| Pieces::of(db)), need))
     };
     let left = |matched: &HashMap<usize, (usize, u32)>, used: &HashSet<usize>| {
         let dsts: Vec<usize> = dsts
