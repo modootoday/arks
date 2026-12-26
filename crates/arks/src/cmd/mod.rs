@@ -113,6 +113,7 @@ mod merge_reset;
 pub mod merge_strategies;
 pub mod merge_subtree;
 pub mod merge_tree;
+mod merge_unborn;
 mod merge_unfinished;
 pub mod midx;
 pub(crate) mod mv_target;

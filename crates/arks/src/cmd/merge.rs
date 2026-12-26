@@ -10,7 +10,7 @@ use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, forget, ke
 use crate::cmd::merge_message::{MessageRules, leave_open, message_of_merge};
 use crate::cmd::merge_options::Ff;
 use crate::cmd::merge_options::makes_a_commit;
-use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
+use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor};
 use crate::cmd::switch_tree::{of_a_merge, two_way_switch};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -24,8 +24,6 @@ use arks_store::ObjectStore;
 #[derive(Clone)]
 struct MergeOpts {
     ff: Ff,
-    /// The strategy does not count for this one. It matters where there is no commit yet.
-    no_ff_given: bool,
     commit: bool,
     squash: bool,
     stat: bool,
@@ -94,19 +92,7 @@ pub(crate) fn merge_after(
             }
         }
     }
-    let messages = p.values("message");
-    let mut message = (!messages.is_empty()).then(|| messages.join("\n\n"));
-    if let Some(f) = p.value("file") {
-        let text = if f == "-" {
-            let mut s = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
-            s
-        } else {
-            std::fs::read_to_string(&f)
-                .map_err(|e| CliError::fatal(format!("could not read file '{f}': {e}")))?
-        };
-        message = Some(text);
-    }
+    let message = message_of(&p)?;
     let strategies = p.values("strategy");
     for s in &strategies {
         if !STRATEGIES.contains(&s.as_str()) {
@@ -159,7 +145,6 @@ pub(crate) fn merge_after(
         ),
     };
     let o = MergeOpts {
-        no_ff_given: ff == Ff::Never,
         ff: if makes_a_commit(&strategies) {
             Ff::Never
         } else {
@@ -197,11 +182,39 @@ pub(crate) fn merge_after(
     }
     crate::cmd::merge_unfinished::refuse_merge(&repo)?;
     let mut positional = p.args();
+    positional.extend(p.after_dashdash());
     if positional.is_empty() {
         positional = crate::cmd::merge_options::upstreams(&repo, config)?;
     }
+    if crate::cmd::pull::head_if_born(&repo)?.is_none() {
+        return crate::cmd::merge_unborn::start_at(
+            &repo,
+            &positional,
+            o.squash,
+            ff == Ff::Never,
+            o.verify_signatures,
+        );
+    }
     drop(repo);
     after_a_squash(o.squash, || merge_named(&positional, &o))
+}
+
+/// The text of `-F`, else that of all `-m`.
+fn message_of(p: &crate::cmd::opt_parse::Parsed) -> CliResult<Option<String>> {
+    let messages = p.values("message");
+    let mut message = (!messages.is_empty()).then(|| messages.join("\n\n"));
+    if let Some(f) = p.value("file") {
+        let text = if f == "-" {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+            s
+        } else {
+            std::fs::read_to_string(&f)
+                .map_err(|e| CliError::fatal(format!("could not read file '{f}': {e}")))?
+        };
+        message = Some(text);
+    }
+    Ok(message)
 }
 
 /// `--autostash`, else `merge.autostash`.
@@ -423,6 +436,21 @@ pub(crate) fn hold_to_move(
     })
 }
 
+/// `--verify-signatures`.
+pub(super) fn refuse_unsigned(
+    repo: &arks_repo::Repository,
+    theirs: &arks_oid::Oid,
+) -> CliResult<()> {
+    let c = crate::cmd::log_format::read_commit(repo, theirs)?;
+    if c.gpgsig.is_none() {
+        return Err(CliError::fatal(format!(
+            "Commit {} does not have a GPG signature.",
+            crate::cmd::shared::abbrev_hex(repo, theirs, 7)
+        )));
+    }
+    Ok(())
+}
+
 fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let say = |s: String| {
@@ -430,31 +458,11 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             println!("{s}");
         }
     };
-    let theirs = crate::cmd::shared::peel_to_kind(
-        &repo,
-        &resolve_rev(&repo, name).map_err(|_| crate::cmd::merge_options::not_mergeable(name))?,
-        crate::cmd::shared::ObjKind::Commit,
-        name,
-    )?;
-    let Some(head) = crate::cmd::pull::head_if_born(&repo)? else {
-        return match (o.squash, o.no_ff_given) {
-            (true, _) => Err(CliError::fatal(
-                "Squash commit into empty head not supported yet",
-            )),
-            (_, true) => Err(CliError::fatal(
-                "Non-fast-forward commit does not make sense into an empty head",
-            )),
-            _ => crate::cmd::pull::start_branch(&repo, &theirs),
-        };
-    };
+    let theirs = crate::cmd::merge_tree::commit_to_merge(&repo, name, "merge")?;
+    let head = repo.head_oid()?;
     let up_to_date = head == theirs || is_ancestor(&repo, &theirs, &head)?;
     if o.verify_signatures && !up_to_date {
-        let c = crate::cmd::log_format::read_commit(&repo, &theirs)?;
-        if c.gpgsig.is_none() {
-            let id = crate::cmd::shared::abbrev_hex(&repo, &theirs, 7);
-            let text = format!("Commit {id} does not have a GPG signature.");
-            return Err(CliError::fatal(text));
-        }
+        refuse_unsigned(&repo, &theirs)?;
     }
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
     if up_to_date {
