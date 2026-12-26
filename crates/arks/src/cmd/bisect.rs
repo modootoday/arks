@@ -254,7 +254,9 @@ pub(crate) fn show_terms(state: &State, which: Option<&str>) -> CliResult<()> {
     };
     match which {
         None => {
-            println!("Your current terms are {old} for the old state\nand {new} for the new state.")
+            println!(
+                "Your current terms are '{old}' for the old state\nand '{new}' for the new state."
+            )
         }
         Some("--term-good" | "--term-old") => println!("{old}"),
         Some("--term-bad" | "--term-new") => println!("{new}"),
@@ -574,12 +576,13 @@ pub(crate) enum Step {
 /// Look at the marks: print what is missing, the next commit or the result.
 pub(crate) fn bisect_step(repo: &mut Repository) -> CliResult<Step> {
     let marks = Marks::read(repo)?;
+    let (bad, good) = State::of(repo).terms();
     let status = match (marks.bad.is_some(), marks.goods.len()) {
         (true, 1..) => return test_middle(repo, &marks),
-        (true, 0) => "waiting for good commit(s), bad commit known".to_string(),
-        (false, 0) => "waiting for both good and bad commits".to_string(),
-        (false, 1) => "waiting for bad commit, 1 good commit known".to_string(),
-        (false, n) => format!("waiting for bad commit, {n} good commits known"),
+        (true, 0) => format!("waiting for '{good}' commit(s), '{bad}' commit known"),
+        (false, 0) => format!("waiting for both '{good}' and '{bad}' commits"),
+        (false, 1) => format!("waiting for '{bad}' commit, 1 '{good}' commit known"),
+        (false, n) => format!("waiting for '{bad}' commit, {n} '{good}' commits known"),
     };
     println!("status: {status}");
     State::of(repo).log(&format!("# status: {status}"))?;
@@ -626,7 +629,7 @@ fn test_middle(repo: &mut Repository, marks: &Marks) -> CliResult<Step> {
             .collect();
         if !left.is_empty() {
             println!("There are only 'skip'ped commits left to test.");
-            println!("The first {term_bad} commit could be any of:");
+            println!("The first '{term_bad}' commit could be any of:");
             for c in left.iter().filter(|c| c.oid != bad) {
                 println!("{}", c.oid.to_hex());
             }
@@ -634,21 +637,16 @@ fn test_middle(repo: &mut Repository, marks: &Marks) -> CliResult<Step> {
             state.log("# only skipped commits left to test")?;
             for c in range.iter().filter(|c| c.counts) {
                 let commit = described(repo, &c.oid);
-                state.log(&format!("# possible first {term_bad} commit: {commit}"))?;
+                state.log(&format!("# possible first '{term_bad}' commit: {commit}"))?;
             }
             return Ok(Step::OnlySkipped);
         }
-        println!("{} is the first {term_bad} commit", bad.to_hex());
+        println!("{} is the first '{term_bad}' commit", bad.to_hex());
         let commit = described(repo, &bad);
-        state.log(&format!("# first {term_bad} commit: {commit}"))?;
+        state.log(&format!("# first '{term_bad}' commit: {commit}"))?;
         use std::io::Write;
         std::io::stdout().flush()?;
-        // A first commit, and one that changes nothing, are not shown.
-        let commit = read_commit(repo, &bad)?;
-        let before = commit.parents.first().map(|p| read_commit(repo, p));
-        if commit.parents.len() > 1 || before.transpose()?.is_some_and(|p| p.tree != commit.tree) {
-            crate::cmd::cmd_show(&["--stat".to_string(), "--summary".to_string(), bad.to_hex()])?;
-        }
+        crate::cmd::cmd_show(&["--stat".to_string(), "--summary".to_string(), bad.to_hex()])?;
         return Ok(Step::Found);
     }
     // As in Git, the count is that of the middle, also when it is skipped.
@@ -800,7 +798,7 @@ fn merge_base_to_test(
                 return Err(CliError::Exit(
                     1,
                     format!(
-                        "Some {term_good} revs are not ancestors of the {term_bad} rev.\ngit bisect cannot work properly in this case.\nMaybe you mistook {term_good} and {term_bad} revs?"
+                        "Some '{term_good}' revs are not ancestors of the '{term_bad}' rev.\ngit bisect cannot work properly in this case.\nMaybe you mistook '{term_good}' and '{term_bad}' revs?"
                     ),
                 ));
             }
@@ -810,17 +808,21 @@ fn merge_base_to_test(
                 ("new", "old") => "The property has changed".to_string(),
                 _ => format!("This means the first '{term_good}' commit is"),
             };
+            let found = match term_bad.as_str() {
+                "bad" | "new" => term_bad.clone(),
+                _ => format!("'{term_bad}'"),
+            };
             return Err(CliError::Exit(
                 3,
                 format!(
-                    "The merge base {base} is {term_bad}.\n{what} between {base} and [{all_goods}]."
+                    "The merge base {base} is {found}.\n{what} between {base} and [{all_goods}]."
                 ),
             ));
         }
         if skipped.contains(&base) {
             let (bad, base) = (bad.to_hex(), base.to_hex());
             eprintln!(
-                "warning: the merge base between {bad} and [{all_goods}] must be skipped.\nSo we cannot be sure the first {term_bad} commit is between {base} and {bad}.\nWe continue anyway."
+                "warning: the merge base between {bad} and [{all_goods}] must be skipped.\nSo we cannot be sure the first '{term_bad}' commit is between {base} and {bad}.\nWe continue anyway."
             );
         } else if !goods.contains(&base) {
             return Ok(Some(base));

@@ -58,7 +58,7 @@ pub(crate) fn bisect_run(args: &[String]) -> CliResult<()> {
         match step {
             Step::Test => {}
             Step::Found => {
-                println!("bisect found first bad commit");
+                println!("bisect found first '{}' commit", state.terms().0);
                 return Ok(());
             }
             Step::OnlySkipped => {

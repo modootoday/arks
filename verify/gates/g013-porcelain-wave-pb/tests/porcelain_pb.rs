@@ -302,7 +302,7 @@ fn bisect_start_bad_good_reset() {
     let found = arks(repo, &["bisect", "good"]);
     assert_ok(&found, "good mid");
     assert!(
-        String::from_utf8_lossy(&found.stdout).contains("first bad commit"),
+        String::from_utf8_lossy(&found.stdout).contains("first 'bad' commit"),
         "{}",
         String::from_utf8_lossy(&found.stdout)
     );
