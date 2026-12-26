@@ -79,6 +79,7 @@ pub mod host_skew;
 mod http_push;
 pub mod ignore;
 mod in_the_way;
+pub mod index_pack;
 pub mod index_plumbing;
 pub mod inspect;
 pub mod interactive_patch;
@@ -243,6 +244,7 @@ pub use host_skew::{
     cmd_url_parse,
 };
 pub use http_push::cmd_http_push;
+pub use index_pack::cmd_index_pack;
 pub use inspect::{cmd_count_objects, cmd_fsck};
 pub use internal_helpers::{
     cmd_add_interactive_helper, cmd_bisect_helper, cmd_checkout_worker, cmd_env_helper,
@@ -283,9 +285,8 @@ pub use pack_transport::{cmd_fetch_pack, cmd_send_pack};
 pub use patch_id::cmd_patch_id;
 pub use pick::{cmd_cherry_pick, cmd_revert};
 pub use plumbing::{
-    cmd_check_ignore, cmd_checkout_index, cmd_commit_tree, cmd_index_pack, cmd_name_rev,
-    cmd_pack_objects, cmd_read_tree, cmd_show_ref, cmd_symbolic_ref, cmd_update_index,
-    cmd_write_tree,
+    cmd_check_ignore, cmd_checkout_index, cmd_commit_tree, cmd_name_rev, cmd_pack_objects,
+    cmd_read_tree, cmd_show_ref, cmd_symbolic_ref, cmd_update_index, cmd_write_tree,
 };
 pub mod ergonomics;
 mod extended_pattern;
