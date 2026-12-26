@@ -12,19 +12,20 @@ use crate::discover::{
     Discovery, GitDirKind, discover, looks_like_git_dir, read_git_file, resolve_common_dir,
 };
 
-/// The configuration of the repository that `git_dir` names (`--git-dir` or `GIT_DIR`), or
-/// that is found from `cwd`. `None` when there is none, or when it cannot be opened.
-pub fn config_place(git_dir: Option<&Path>, cwd: &Path) -> Option<ConfigPlace> {
-    let Some(typed) = git_dir else {
+/// The configuration of the repository that `git_dir` names (`--git-dir` or `GIT_DIR`, as given
+/// and as [`resolved_path`](crate::resolved_path)), or that is found from `cwd`. `None` when
+/// there is none, or when it cannot be opened.
+pub fn config_place(git_dir: Option<(&Path, &Path)>, cwd: &Path) -> Option<ConfigPlace> {
+    let Some((typed, git_dir)) = git_dir else {
         return of_found(&discover(cwd).ok()?, cwd);
     };
-    let git_dir = cwd.join(typed);
-    let git_dir = match git_dir.is_file() {
-        true => read_git_file(&git_dir).ok()?,
-        false => git_dir,
+    let followed = git_dir.is_file();
+    let git_dir = match followed {
+        true => read_git_file(git_dir).ok()?,
+        false => git_dir.to_path_buf(),
     };
     looks_like_git_dir(&git_dir)
-        .then(|| of_named(typed, &git_dir, cwd))
+        .then(|| of_named(typed, &git_dir, followed))
         .flatten()
 }
 
@@ -41,11 +42,11 @@ pub(crate) fn of_found(found: &Discovery, start: &Path) -> Option<ConfigPlace> {
     named(&found.git_dir, shown)
 }
 
-/// For the directory `git_dir` that was given as `typed`.
-pub(crate) fn of_named(typed: &Path, git_dir: &Path, cwd: &Path) -> Option<ConfigPlace> {
-    match cwd.join(typed) == git_dir {
-        true => named(git_dir, &typed.to_string_lossy()),
-        false => Some(ConfigPlace::whole(git_dir)),
+/// For the directory `git_dir` that was given as `typed`, or that the file `typed` leads to.
+pub(crate) fn of_named(typed: &Path, git_dir: &Path, followed: bool) -> Option<ConfigPlace> {
+    match followed {
+        false => named(git_dir, &typed.to_string_lossy()),
+        true => Some(ConfigPlace::whole(git_dir)),
     }
 }
 

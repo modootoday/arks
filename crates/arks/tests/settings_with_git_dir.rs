@@ -193,3 +193,33 @@ fn a_command_that_is_started_finds_the_named_repository() {
         assert_eq!(seen, "Named\n".repeat(4), "{program}");
     }
 }
+
+/// `rebase` works from the top of the work tree. A relative path still counts from the directory
+/// in which it was started, for the settings and for the command of `--exec`.
+#[test]
+fn a_relative_path_counts_from_the_start_when_rebase_goes_to_the_top() {
+    for program in programs() {
+        let root = TempDir::new().unwrap();
+        two_repositories(root.path(), true);
+        let dir = root.path().join("work/d");
+        fs::create_dir(&dir).unwrap();
+        let named = |args: &[&str]| {
+            let at = ["--git-dir=../../named", "--work-tree=.."];
+            ok(program, &dir, &[&at[..], args].concat())
+        };
+        for text in ["1", "2", "3"] {
+            fs::write(dir.join(text), text).unwrap();
+            named(&["add", text]);
+            named(&["commit", "-qm", text]);
+        }
+        let ask = format!(
+            "'{}' config user.name >>../seen",
+            program.replace('\\', "/")
+        );
+        named(&["rebase", "-q", "--force-rebase", "--exec", &ask, "HEAD~2"]);
+        let seen = fs::read_to_string(root.path().join("seen")).unwrap();
+        assert_eq!(seen, "Named\n".repeat(2), "{program}");
+        let names = named(&["log", "-g", "--format=%cn %gn", "HEAD"]);
+        assert!(!names.contains("Other"), "{program}: {names}");
+    }
+}
