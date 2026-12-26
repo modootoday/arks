@@ -19,7 +19,7 @@
 //!
 //! The work tree and index change; nothing is committed (`git merge` does).
 
-use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
+use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree};
 use crate::cmd::merge_helpers::{
     Side, merge_all_one_file, tree_sides, trivial_merge, worktree_matches_index,
 };
@@ -369,6 +369,7 @@ pub fn cmd_merge_subtree(args: &[String]) -> CliResult<()> {
 #[derive(Default)]
 pub(crate) struct RecursiveOpts {
     pub favor: Favor,
+    pub renames: Renames,
     /// `Some(None)`: shift automatically; `Some(Some(p))`: shift to `p`.
     pub subtree: Option<Option<String>>,
 }
@@ -393,13 +394,11 @@ impl RecursiveOpts {
                 | "ignore-space-change"
                 | "ignore-all-space"
                 | "ignore-space-at-eol"
-                | "ignore-cr-at-eol"
-                | "no-renames"
-                | "find-renames",
+                | "ignore-cr-at-eol",
                 _,
             ) => {}
-            ("diff-algorithm" | "rename-threshold" | "renames", Some(_)) => {}
-            _ => return false,
+            ("diff-algorithm" | "renames", Some(_)) => {}
+            _ => return self.renames.apply(opt),
         }
         true
     }
@@ -532,6 +531,8 @@ pub(crate) fn recursive(
         theirs: names.1.clone(),
         diff3: matches!(style.as_str(), "diff3" | "zdiff3"),
         favor: opts.favor,
+        renames: opts.renames,
+        ..Default::default()
     };
     let result = merge_trees_worktree(
         repo,
@@ -551,6 +552,10 @@ pub(crate) fn recursive(
     paths.dedup();
     for p in paths {
         let conflict = result.conflicts.contains(p);
+        if let Some(words) = result.words.get(p).filter(|_| conflict) {
+            words.iter().for_each(|line| println!("{line}"));
+            continue;
+        }
         match (b.get(p), o.get(p), t.get(p)) {
             (_, Some(_), None) | (_, None, Some(_)) if conflict => {
                 let (gone, kept) = if o.contains_key(p) {

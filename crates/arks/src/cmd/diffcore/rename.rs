@@ -43,14 +43,19 @@ thread_local! {
     static LEFT_OUT: Cell<LeftOut> = const { Cell::new(LeftOut { unchanged_only: false, needed: 0 }) };
 }
 
-/// Lives as long as a command that shows differences, and warns at its end when the limit
-/// left something out.
-pub struct LimitNote(());
+/// Lives as long as a command that shows differences, or as the search of a merge, and warns
+/// at its end when the limit left something out. It has the name of the setting.
+pub struct LimitNote(&'static str);
 
 impl LimitNote {
     pub fn start() -> Self {
         LEFT_OUT.take();
-        Self(())
+        Self("diff.renameLimit")
+    }
+
+    pub fn for_merge() -> Self {
+        LEFT_OUT.take();
+        Self("merge.renamelimit")
     }
 }
 
@@ -70,7 +75,8 @@ impl Drop for LimitNote {
         };
         eprintln!("warning: {what} due to too many files.");
         eprintln!(
-            "warning: you may want to set your diff.renameLimit variable to at least {needed} and retry the command."
+            "warning: you may want to set your {} variable to at least {needed} and retry the command.",
+            self.0
         );
     }
 }

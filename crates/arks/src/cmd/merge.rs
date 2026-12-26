@@ -42,6 +42,7 @@ struct MergeOpts {
     no_verify: bool,
     verify_signatures: bool,
     favor: crate::cmd::merge_engine::Favor,
+    renames: crate::cmd::merge_engine::Renames,
     /// `-s subtree` (`Some(None)`) or `-X subtree=<path>` (`Some(Some(path))`).
     subtree_shift: Option<Option<String>>,
 }
@@ -107,10 +108,11 @@ pub fn cmd_merge(args: &[String]) -> CliResult<()> {
             ));
         }
     }
-    // `-X ours|theirs` resolve conflicting hunks; the other ort options
-    // (diff algorithms, whitespace, renames) give the same result for the
-    // line merges this engine performs.
+    // `-X ours|theirs` resolve conflicting hunks, `find-renames` and `no-renames` say which
+    // files belong together; the other ort options (diff algorithms, whitespace) give the
+    // same result for the line merges this engine performs.
     let mut favor = crate::cmd::merge_engine::Favor::None;
+    let mut renames = crate::cmd::merge_engine::Renames::default();
     let mut subtree_shift =
         (strategies.last().map(String::as_str) == Some("subtree")).then_some(None);
     for x in p.values("strategy-option") {
@@ -119,7 +121,7 @@ pub fn cmd_merge(args: &[String]) -> CliResult<()> {
             "theirs" => favor = crate::cmd::merge_engine::Favor::Theirs,
             "subtree" => subtree_shift = Some(None),
             s if s.starts_with("subtree=") => subtree_shift = Some(Some(s[8..].to_string())),
-            _ => {}
+            s => drop(renames.apply(s)),
         }
     }
     let squash = p.on("squash");
@@ -165,6 +167,7 @@ pub fn cmd_merge(args: &[String]) -> CliResult<()> {
         no_verify: p.on("no-verify"),
         verify_signatures: p.on("verify-signatures"),
         favor,
+        renames,
         subtree_shift,
     };
     let repo = open_repo()?;
@@ -479,6 +482,8 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             theirs: name.to_string(),
             diff3: matches!(style.as_str(), "diff3" | "zdiff3"),
             favor: o.favor,
+            renames: o.renames,
+            ..Default::default()
         };
         if strategy == "octopus" {
             // One head under octopus: only a really trivial merge succeeds.
@@ -523,14 +528,11 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                 eprintln!("error: Merge requires file-level merging");
             }
         }
-        for p in result
-            .auto_merged
-            .iter()
-            .filter(|p| !result.conflicts.contains(p))
-        {
-            tell(format!("Auto-merging {p}"));
-        }
-        if !result.conflicts.is_empty() {
+        if result.conflicts.is_empty() {
+            for p in &result.auto_merged {
+                result.merged_lines(p).into_iter().for_each(tell);
+            }
+        } else {
             let mut msg = default_merge_message(&repo, name, &head, &theirs, o)?;
             msg.push_str("\n# Conflicts:\n");
             for c in &result.conflicts {
@@ -552,9 +554,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                 )?;
             }
             // A conflicted path with no common-ancestor stage was added on
-            // both sides: `CONFLICT (add/add)`. The recursive backend (`-s
-            // recursive` / `-s subtree`) reports it before `Auto-merging`,
-            // ort after it (observed pin 2.39.5 output).
+            // both sides: `CONFLICT (add/add)`.
             let index = crate::util::read_index(&repo)?;
             let added_both = |c: &str| {
                 let stages: Vec<u16> = index
@@ -565,17 +565,14 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                     .collect();
                 stages.contains(&2) && stages.contains(&3) && !stages.contains(&1)
             };
-            let recursive_backend = matches!(strategy.as_str(), "recursive" | "subtree");
-            for c in &result.conflicts {
-                if result.auto_merged.contains(c) && !resolve && added_both(c) {
-                    let conflict = format!("CONFLICT (add/add): Merge conflict in {c}");
-                    if recursive_backend {
-                        tell(conflict);
-                        tell(format!("Auto-merging {c}"));
-                    } else {
-                        tell(format!("Auto-merging {c}"));
-                        tell(conflict);
-                    }
+            for c in result.spoken_of() {
+                if !result.conflicts.contains(c) {
+                    result.merged_lines(c).into_iter().for_each(tell);
+                } else if let Some(words) = result.words.get(c) {
+                    words.iter().for_each(|line| tell(line.clone()));
+                } else if result.auto_merged.contains(c) && !resolve && added_both(c) {
+                    tell(format!("Auto-merging {c}"));
+                    tell(format!("CONFLICT (add/add): Merge conflict in {c}"));
                 } else if result.auto_merged.contains(c) {
                     tell(format!("Auto-merging {c}"));
                     if resolve {
@@ -834,10 +831,14 @@ fn touched_paths(
     };
     let x = crate::cmd::switch_tree::commit_files(repo, a)?;
     let y = crate::cmd::switch_tree::commit_files(repo, b)?;
+    let work = work_tree(repo)?;
+    let stays = |k: &String| match o.subtree_shift {
+        Some(_) => false,
+        None => crate::cmd::merge_engine::stays(&work, k, [&base, &x, &y]),
+    };
     Ok(x.keys()
         .chain(y.keys())
-        .filter(|k| x.get(*k) != y.get(*k))
-        .filter(|k| !(x.contains_key(*k) && y.contains_key(*k) && base.get(*k) == y.get(*k)))
+        .filter(|k| x.get(*k) != y.get(*k) && !stays(k))
         .filter(|k| !moves_submodule(base.get(*k), x.get(*k), y.get(*k)))
         .cloned()
         .collect())

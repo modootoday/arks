@@ -6,16 +6,15 @@ use crate::error::CliResult;
 use arks_oid::Oid;
 use arks_repo::Repository;
 
-/// `trees` are the parent of the picked commit, the commit, and HEAD; `desc`
-/// names the commit.
+/// `trees` are the parent of the picked commit and the commit; `desc` names the commit.
 pub(super) fn tell(
     repo: &Repository,
     result: &MergeResult,
-    trees: [&Oid; 3],
+    trees: [&Oid; 2],
     desc: &str,
     apply: bool,
 ) -> CliResult<()> {
-    let [base, theirs, head] = trees;
+    let [base, theirs] = trees;
     if apply {
         println!("Using index info to reconstruct a base tree...");
         let base_map = tree_map(repo, base)?;
@@ -34,29 +33,36 @@ pub(super) fn tell(
         }
         println!("Falling back to patching base and 3-way merge...");
     }
-    for p in result
-        .auto_merged
-        .iter()
-        .filter(|p| !result.conflicts.contains(p))
-    {
-        println!("Auto-merging {p}");
-    }
-    let base_map = tree_map(repo, base)?;
-    let head_map = tree_map(repo, head)?;
-    for p in &result.conflicts {
-        let kind = match (base_map.contains_key(p), head_map.contains_key(p)) {
-            (true, true) => "content",
-            (false, true) => "add/add",
-            _ => "modify/delete",
-        };
-        if kind == "modify/delete" {
-            println!(
-                "CONFLICT (modify/delete): {p} deleted in HEAD and modified in {desc}.  Version {desc} of {p} left in tree."
-            );
-        } else {
-            println!("Auto-merging {p}");
-            println!("CONFLICT ({kind}): Merge conflict in {p}");
+    for p in result.spoken_of() {
+        if !result.conflicts.contains(p) {
+            let lines = result.merged_lines(p);
+            lines.iter().for_each(|line| println!("{line}"));
+            continue;
         }
+        if let Some(words) = result.words.get(p) {
+            words.iter().for_each(|line| println!("{line}"));
+            continue;
+        }
+        let kind = match result.has(p) {
+            [_, true, false] => {
+                println!(
+                    "CONFLICT (modify/delete): {p} deleted in {desc} and modified in HEAD.  Version HEAD of {p} left in tree."
+                );
+                continue;
+            }
+            [_, false, _] => {
+                println!(
+                    "CONFLICT (modify/delete): {p} deleted in HEAD and modified in {desc}.  Version {desc} of {p} left in tree."
+                );
+                continue;
+            }
+            [true, ..] => "content",
+            [false, ..] => "add/add",
+        };
+        if result.auto_merged.contains(p) {
+            println!("Auto-merging {p}");
+        }
+        println!("CONFLICT ({kind}): Merge conflict in {p}");
     }
     Ok(())
 }
