@@ -1760,77 +1760,111 @@ fn cx2_seq006_interactive_todo() {
     );
 }
 
-/// SEQ-007 — parallel am --3way / shared apply state.
+/// Names and contents of the work tree and of `rebase-apply`, the index, `HEAD` and its commit.
+fn state_beside_rebase_apply(peer: &str, repo: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let git_dir = repo.join(".git");
+    let mut found: Vec<_> = ["index", "HEAD"]
+        .iter()
+        .map(|name| (git_dir.join(name), fs::read(git_dir.join(name)).unwrap()))
+        .collect();
+    let head = run_in(peer, repo, &["rev-parse", "HEAD"]);
+    assert!(ok(&head), "{}", stderr_str(&head));
+    found.push((PathBuf::from("commit"), head.stdout));
+    let mut dirs = vec![repo.to_path_buf(), git_dir.join("rebase-apply")];
+    while let Some(dir) = dirs.pop() {
+        found.push((dir.clone(), Vec::new()));
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path == git_dir {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let content = fs::read(&path).unwrap();
+                found.push((path, content));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// `am` ends with 128 and `words`, and changes nothing. Asked of git and of arks.
+fn am_refuses(peer: &str, repo: &Path, scenario: &str, words: &str) {
+    let before = state_beside_rebase_apply(peer, repo);
+    let am = run_in(peer, repo, &["am", "p.patch"]);
+    let err = stderr_str(&am);
+    assert_eq!(am.status.code(), Some(128), "{scenario}, {peer}; stderr={err}");
+    assert_eq!(stdout_str(&am), "", "{scenario}, {peer}");
+    assert_eq!(err.trim_end(), words, "{scenario}, {peer}");
+    let after = state_beside_rebase_apply(peer, repo);
+    assert!(before == after, "{scenario}, {peer}: am has changed something");
+}
+
+const STRAY_REBASE_APPLY: &str =
+    "fatal: Stray .git/rebase-apply directory found.\nUse \"git am --abort\" to remove it.";
+
+/// A mail that adds a line to README, whose only line is `seed`.
+const MAIL: &[u8] = b"From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\nFrom: a <a@a>\nDate: 1 Jan 1970 00:00:00 +0000\nSubject: [PATCH] x\n\n---\n README | 1 +\n 1 file changed\n\ndiff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1,2 @@\n seed\n+x\n";
+
+/// SEQ-007 — `am` beside a `rebase-apply` that is no session of `am`. The mail itself is good: it
+/// is applied when `am --abort` has taken the directory away.
 #[test]
 fn cx2_seq007_am_under_apply_state() {
     require_git();
     let tmp = TempDir::new().unwrap();
-    let root = tmp.path();
 
-    let git_repo = init_repo("git", root, "git-seq007");
-    fs::create_dir_all(git_repo.join(".git/rebase-apply")).unwrap();
-    fs::write(git_repo.join(".git/rebase-apply/applying"), b"1\n").unwrap();
-    fs::write(git_repo.join("p.patch"), b"From: a <a@a>\nSubject: x\n\n---\n").unwrap();
-    let am = run_in("git", &git_repo, &["am", "p.patch"]);
-    let git_pathology = !ok(&am);
-    assert!(
-        git_pathology,
-        "git am under rebase-apply must fail; stderr={}",
-        stderr_str(&am)
-    );
+    for peer in ["git", "arks"] {
+        let repo = init_repo(peer, tmp.path(), &format!("{peer}-seq007"));
+        fs::create_dir_all(repo.join(".git/rebase-apply")).unwrap();
+        fs::write(repo.join(".git/rebase-apply/applying"), b"1\n").unwrap();
+        fs::write(repo.join("p.patch"), MAIL).unwrap();
+        am_refuses(peer, &repo, "SEQ-007", STRAY_REBASE_APPLY);
 
-    let arks_repo = init_repo("arks", root, "arks-seq007");
-    fs::create_dir_all(arks_repo.join(".git/rebase-apply")).unwrap();
-    fs::write(arks_repo.join(".git/rebase-apply/applying"), b"1\n").unwrap();
-    // Minimal mbox-ish patch file (arks may still refuse before parse on state).
-    fs::write(
-        arks_repo.join("p.patch"),
-        b"From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\nFrom: a <a@a>\nDate: 1 Jan 1970 00:00:00 +0000\nSubject: [PATCH] x\n\n---\n README | 1 +\n 1 file changed\n\ndiff --git a/README b/README\n--- a/README\n+++ b/README\n@@ -1 +1,2 @@\n seed\n+x\n",
-    )
-    .unwrap();
-    let am = run_in("arks", &arks_repo, &["am", "p.patch"]);
-    let err = stderr_str(&am);
-    assert!(
-        !ok(&am) && (err.contains("SEQ-007") || err.contains("MISC-007")),
-        "arks am must refuse under apply state (SEQ-007); stderr={err}"
-    );
+        let abort = run_in(peer, &repo, &["am", "--abort"]);
+        assert!(ok(&abort), "{peer}: {}", stderr_str(&abort));
+        assert!(!repo.join(".git/rebase-apply").exists(), "{peer}: the leftover goes");
+        let am = run_in(peer, &repo, &["am", "p.patch"]);
+        assert!(ok(&am), "{peer}: {}", stderr_str(&am));
+        assert_eq!(fs::read(repo.join("README")).unwrap(), b"seed\nx\n", "{peer}");
+    }
 
     record(
         "SEQ-007",
         "pathology_pass",
         "resolved_pass",
-        "rebase-apply present → refuse concurrent am (SEQ-007)",
+        "leftover rebase-apply: am ends with 128 as git, nothing changed (SEQ-007)",
     );
 }
 
-/// MISC-007 — parallel apply/am mailbox (same apply-state class as SEQ-007).
+/// MISC-007 — `am` beside an empty `rebase-apply`, and beside an `am` that has stopped.
 #[test]
 fn cx2_misc007_parallel_am() {
     require_git();
     let tmp = TempDir::new().unwrap();
-    let root = tmp.path();
 
-    let git_repo = init_repo("git", root, "git-misc007");
-    fs::create_dir_all(git_repo.join(".git/rebase-apply")).unwrap();
-    let am = run_in("git", &git_repo, &["am", "missing.patch"]);
-    let git_pathology = !ok(&am);
-    assert!(git_pathology, "git am under rebase-apply / missing must fail");
+    for peer in ["git", "arks"] {
+        let repo = init_repo(peer, tmp.path(), &format!("{peer}-misc007"));
+        let state = repo.join(".git/rebase-apply");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(repo.join("p.patch"), MAIL).unwrap();
+        am_refuses(peer, &repo, "MISC-007", STRAY_REBASE_APPLY);
+        fs::remove_dir(&state).unwrap();
 
-    let arks_repo = init_repo("arks", root, "arks-misc007");
-    fs::create_dir_all(arks_repo.join(".git/rebase-apply")).unwrap();
-    fs::write(arks_repo.join("p.patch"), b"not-a-patch\n").unwrap();
-    let am = run_in("arks", &arks_repo, &["am", "p.patch"]);
-    let err = stderr_str(&am);
-    assert!(
-        !ok(&am) && err.contains("MISC-007"),
-        "arks must cite MISC-007; stderr={err}"
-    );
+        fs::write(repo.join("README"), b"other\n").unwrap();
+        assert!(ok(&run_in(peer, &repo, &["commit", "-qam", "other"])), "{peer} commit");
+        let first = run_in(peer, &repo, &["am", "p.patch"]);
+        assert!(!ok(&first) && state.is_dir(), "{peer}: the first am stops");
+        let words = "fatal: previous rebase directory .git/rebase-apply still exists but mbox given.";
+        am_refuses(peer, &repo, "MISC-007", words);
+    }
 
     record(
         "MISC-007",
         "pathology_pass",
         "resolved_pass",
-        "parallel am / shared apply state refuse (MISC-007)",
+        "am beside an empty rebase-apply or a stopped am: 128 as git, nothing changed (MISC-007)",
     );
 }
 
