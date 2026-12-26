@@ -288,7 +288,7 @@ fn resolve_cwd_context(repo: &Repository, o: &mut Opts) -> CliResult<()> {
             *r = crate::cmd::diff_cmd::cwd_prefix(&work);
         }
         for s in &mut o.specs {
-            *s = crate::cmd::diff_cmd::pathspec(&work, s)?;
+            *s = crate::cmd::core::pathspec_rel(&work, s)?;
         }
     }
     Ok(())

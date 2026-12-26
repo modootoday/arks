@@ -700,7 +700,8 @@ pub fn cmd_check_ignore(args: &[String]) -> CliResult<()> {
     let mut out = io::stdout().lock();
     let (fs_, eol) = if nul { ("\0", "\0") } else { ("\t", "\n") };
     for p in &paths {
-        let rel = rel_path_from_worktree(&work, Path::new(p)).unwrap_or_else(|_| p.clone());
+        let named = crate::cmd::core::pathspec_rel(&work, p)?;
+        let rel = rel_path_from_worktree(&work, Path::new(p)).unwrap_or(named);
         let is_dir = work.join(&rel).is_dir();
         let m = if tracked.contains(&rel) {
             None

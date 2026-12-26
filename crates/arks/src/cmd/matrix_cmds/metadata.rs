@@ -579,8 +579,15 @@ pub fn cmd_check_attr(args: &[String]) -> CliResult<()> {
         .unwrap_or_else(|| work.clone());
     let mut out = Vec::new();
     for path in &paths {
-        let rel = crate::util::rel_path_from_worktree(&work, Path::new(path))
-            .unwrap_or_else(|_| path.to_string());
+        let named = match crate::cmd::core::path_rel(&work, path) {
+            Ok(named) => named,
+            Err(refused) => {
+                // The answers for the paths before it are given.
+                io::Write::write_all(&mut io::stdout(), &out)?;
+                return Err(refused);
+            }
+        };
+        let rel = crate::util::rel_path_from_worktree(&work, Path::new(path)).unwrap_or(named);
         let rules = crate::cmd::attr::Attributes::load(&base, repo.git_dir(), &rel);
         let found = rules.for_path(&rel);
         let mut emit = |k: &str, v: &str| {
