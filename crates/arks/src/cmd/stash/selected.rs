@@ -75,6 +75,17 @@ pub(super) fn unknown_to_git(known: &Selection) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// The exit status with that message. Without the word `push` git 2.56.1 ends with 1, else with 128.
+pub(super) fn status(args: &[String], why: CliError) -> CliError {
+    let is_named = args.first().is_some_and(|word| word == "push");
+    match why {
+        CliError::Exit(_, text) if !is_named && text.starts_with("error: pathspec") => {
+            CliError::Exit(1, text)
+        }
+        why => why,
+    }
+}
+
 pub(super) fn kind(mode: u32) -> Kind {
     if mode == 0o160000 {
         Kind::Submodule

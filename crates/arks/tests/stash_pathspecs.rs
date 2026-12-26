@@ -529,3 +529,23 @@ fn the_start_directory_may_go_away() {
     let left = push_in("n", &["stash", "push", "-u", "-k", "--", "."]);
     assert_eq!(left.recorded, "k n/w");
 }
+
+/// Measured with git 2.43.0 and 2.56.1; with the word `push`, 2.56.1 ends with 128.
+#[test]
+fn without_the_word_push_an_unknown_path_ends_with_1() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("r");
+    repository(&root);
+    for args in ["stash -- z", "stash -k -- z"] {
+        let args: Vec<&str> = args.split(' ').collect();
+        for program in ["git", ARKS] {
+            assert_eq!(
+                run(program, &root, &args).status.code(),
+                Some(1),
+                "{args:?}"
+            );
+        }
+    }
+    let out = run(ARKS, &root, &["stash", "push", "--", "z"]);
+    assert_eq!(out.status.code(), Some(128));
+}
