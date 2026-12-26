@@ -331,6 +331,11 @@ pub(super) fn merge(
     if let Some(fp) = other.first() {
         return only_files(fp);
     }
+    if let Some((file, below)) = stays_in_the_way(&result.conflicts, &sides.theirs, &head) {
+        return Ok(Merged::Stopped(format!(
+            "error: {file}: a file is where {below} needs a directory\n{FAILED}"
+        )));
+    }
     // A new file that the merge does not name would be left out: nothing is written then.
     let is_left_out = |path: &&String| {
         let (ours, theirs) = (head.get(*path), sides.theirs.get(*path));
@@ -377,6 +382,26 @@ fn in_the_way<'a>(sides: &'a Sides, head: &'a Files) -> Option<(&'a str, &'a str
                 let file = dirs.find(|dir| sides.theirs.contains_key(*dir))?;
                 Some((file, path.as_str()))
             })
+    })
+}
+
+/// The same for a file that the mail deletes and `HEAD` has changed: it stays, as a conflict.
+fn stays_in_the_way<'a>(
+    conflicts: &'a [String],
+    theirs: &'a Files,
+    head: &Files,
+) -> Option<(&'a str, &'a str)> {
+    let mut ours = conflicts.iter().filter(|path| head.contains_key(*path));
+    ours.find_map(|path| {
+        let mut dirs = path.match_indices('/').map(|(end, _)| &path[..end]);
+        if let Some(file) = dirs.find(|dir| theirs.contains_key(*dir)) {
+            return Some((file, path.as_str()));
+        }
+        let dir = format!("{path}/");
+        let (below, _) = theirs.range(dir.clone()..).next()?;
+        below
+            .starts_with(&dir)
+            .then_some((path.as_str(), below.as_str()))
     })
 }
 
