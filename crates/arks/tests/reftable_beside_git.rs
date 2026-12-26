@@ -53,6 +53,8 @@ fn stack(dir: &Path) -> ReftableStack {
 }
 
 /// Every file of the repository with its content, but objects and what a fetch or a merge notes.
+/// `.git/arks` has the records of arks itself, which git does not read: a `repack` that ends with
+/// an error may leave an empty list of leases there.
 fn state(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut all = Vec::new();
     let mut dirs = vec![dir.to_path_buf()];
@@ -60,7 +62,7 @@ fn state(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                if !path.ends_with(".git/objects") {
+                if !path.ends_with(".git/objects") && !path.ends_with(".git/arks") {
                     dirs.push(path);
                 }
             } else if !path.ends_with(".git/FETCH_HEAD") && !path.ends_with(".git/ORIG_HEAD") {
