@@ -701,8 +701,16 @@ fn update_all_tracked() -> CliResult<()> {
     if paths.is_empty() {
         println!("No tracked changes to update.");
     } else {
-        cmd_add(&paths)?;
-        println!("updated {} path(s)", paths.len());
+        match cmd_add(&paths) {
+            // Beside a lock git says so and shows the menu again.
+            Err(why) if crate::index_lock::is_refusal(&why) => {
+                eprintln!("{}", why.to_string().replacen("fatal", "error", 1));
+            }
+            done => {
+                done?;
+                println!("updated {} path(s)", paths.len());
+            }
+        }
     }
     Ok(())
 }

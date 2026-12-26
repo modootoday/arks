@@ -501,6 +501,10 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     if o.all {
         cmd_add(&["-u".into()])?;
     }
+    // git holds the lock while it asks, so that what others add does not come into the commit.
+    let asks = o.patch || o.interactive;
+    let lock = asks.then(|| crate::index_lock::keep(&open_repo()?));
+    let lock = lock.transpose()?;
     if o.patch {
         let mut a = vec!["-p".to_string(), "--".to_string()];
         a.extend(o.pathspecs.iter().cloned());
@@ -516,6 +520,8 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     }
     let repo = open_repo()?;
     let mut index = read_index(&repo)?;
+    // What others stage from here on is not in the commit.
+    drop(lock);
     // An unmerged path has no stage-0 entry, so committing now would record
     // it as deleted (#1003). Git refuses the same way (git-commit(1)), except
     // for `--dry-run`, which shows the status, and for named paths, which are

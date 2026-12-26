@@ -2,7 +2,7 @@
 
 use crate::cmd::dry_run_index::refuse_locked;
 use crate::error::{CliError, CliResult};
-use crate::index_lock::{as_error, keep};
+use crate::index_lock::{as_error, is_refusal, keep};
 use arks_index::IndexLockGuard;
 use arks_repo::Repository;
 
@@ -26,10 +26,8 @@ pub(super) fn refuse_to_commit(repo: &Repository) -> CliResult<()> {
 /// A step that found the lock of another command: git ends with 1, as for every step that goes
 /// back on the todo list.
 pub(super) fn refused_step(e: CliError) -> CliError {
-    match &e {
-        CliError::Exit(128, why) if why.starts_with("fatal: Unable to create '") => {
-            CliError::Exit(1, why.replacen("fatal:", "error:", 1))
-        }
-        _ => e,
+    if is_refusal(&e) {
+        return CliError::Exit(1, e.to_string().replacen("fatal:", "error:", 1));
     }
+    e
 }
