@@ -134,6 +134,12 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             paths.push((*p).clone());
         }
     }
+    // On a branch without a commit, `HEAD` stands for no files.
+    let unborn = unborn && rev == "HEAD";
+    let target = match unborn {
+        true => crate::cmd::switch_tree::empty_tree(&repo)?,
+        false => reset_head::target(&repo, &rev, !paths.is_empty())?,
+    };
     // MISC-005 (M19 Cx-2): parallel reset --hard contends on index.lock.
     crate::cmd::merge_unfinished::refuse_reset(&repo, mode)?;
     if mode != "soft" {
@@ -146,12 +152,6 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             ));
         }
     }
-    // On a branch without a commit, `HEAD` stands for no files.
-    let unborn = unborn && rev == "HEAD";
-    let target = match unborn {
-        true => crate::cmd::switch_tree::empty_tree(&repo)?,
-        false => resolve_rev(&repo, &rev)?,
-    };
     let target_files = crate::cmd::switch_tree::commit_files(&repo, &target)?;
     let work = work_tree(&repo)?;
     if !paths.is_empty() {
