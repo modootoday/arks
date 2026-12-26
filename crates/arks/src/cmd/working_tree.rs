@@ -208,15 +208,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     if !unborn {
         move_head(&mut repo, &rev, &target, old.as_ref())?;
     }
-    // A reset that rewrites the index ends a merge, cherry-pick or revert in
+    // Every reset that goes through ends a merge, cherry-pick or revert in
     // progress; a `MERGE_HEAD` left behind would turn the next ordinary commit
     // into a merge commit (#1003; git-reset(1), git-merge(1) `--abort`).
-    if mode == "soft" {
-        reset_head::forget_squash(&repo);
-        crate::cmd::merge_autostash::keep_as_entry(&repo)?;
-    } else {
-        crate::cmd::operation::end(&repo, false)?;
-    }
+    crate::cmd::operation::end(&repo, false)?;
     if mode == "soft" || mode == "keep" || mode == "merge" {
         return Ok(());
     }
