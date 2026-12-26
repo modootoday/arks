@@ -186,7 +186,7 @@ impl ConfigPlace {
     }
 }
 
-/// git writes `/` on Windows too.
+/// arks writes `/` everywhere on Windows; git keeps a path as it was given.
 fn slashes(path: &str) -> String {
     if cfg!(windows) {
         path.strip_prefix(r"\\?\")

@@ -10,8 +10,10 @@ use tempfile::TempDir;
 const ARKS: &str = env!("CARGO_BIN_EXE_arks");
 
 /// Runs the commands one after the other in `root/dir`: exit codes, standard output and
-/// standard error, with `root` written as `ROOT`, and the files after them.
+/// standard error, with `root` written as `ROOT`, and the files after them. The directory for
+/// temporary files can be reached through a link, and git names some files by the resolved path.
 fn run(program: &str, root: &Path, dir: &str, commands: &[&[&str]]) -> String {
+    let root = &root.canonicalize().unwrap();
     let mut all = String::new();
     for args in commands {
         let mut command = Command::new(program);
