@@ -203,3 +203,33 @@ fn a_given_work_tree_counts() {
     assert_eq!(git(&bare, &["show", "old:f"]), "three\n");
     assert_eq!(git(&usual, &["show", "main:f"]), "three\n");
 }
+
+/// `grep` and `ls-files` read the index, and `grep` a commit, where there is no work tree.
+#[test]
+fn the_index_and_a_commit_are_read() {
+    let dir = repositories();
+    let (bare, usual) = (dir.path().join("b.git"), dir.path().join("r/.git"));
+    for (at, args) in [
+        (&bare, &["grep", "two", "HEAD"][..]),
+        (&bare, &["grep", "-n", "one", "old", "--", "f"]),
+        (&bare, &["grep", "new", "HEAD", "--", "f"]),
+        (&bare, &["grep", "--cached", "two"]),
+        (&usual, &["grep", "--cached", "two"]),
+        (&usual.join("refs"), &["grep", "new", "HEAD", "--", "g"]),
+        (&usual, &["grep", "two"]),
+        (&bare, &["ls-files"]),
+        (&bare, &["ls-files", "--error-unmatch", "f"]),
+        (&usual, &["ls-files"]),
+        (&usual, &["ls-files", "-s"]),
+        (&usual.join("refs"), &["ls-files", "--error-unmatch", "f"]),
+        (&usual, &["ls-files", "-o"]),
+        (&usual, &["ls-files", "-m"]),
+    ] {
+        let (ours, theirs) = (run(ARKS, at, &[], args), run("git", at, &[], args));
+        let shown = |out: &Output| {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            (out.status.code(), text)
+        };
+        assert_eq!(shown(&ours), shown(&theirs), "{args:?} in {at:?}");
+    }
+}

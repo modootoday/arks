@@ -15,7 +15,7 @@ mod selected;
 use crate::cmd::attr::{AttrValue, Attributes};
 use crate::cmd::ignore::Ignore;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, read_index_raw, work_tree};
+use crate::util::{open_repo, read_index, read_index_raw, work_tree_or_here};
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
@@ -463,7 +463,8 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
         ));
     }
     let repo = open_repo()?;
-    let work = work_tree(&repo)?;
+    let reads_files = o.others || o.deleted || o.modified || o.killed || o.eol || has_excludes;
+    let work = work_tree_or_here(&repo, reads_files)?;
     let cwd_is_work = crate::util::cwd().ok().as_deref() == Some(work.as_path());
     if o.cached
         && !o.stage

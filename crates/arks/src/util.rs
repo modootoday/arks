@@ -578,6 +578,15 @@ where
 
 /// Read `$GIT_DIR/index`, automatically expanding `SDIR` sparse-directory entries into a
 /// full in-memory index so non-sparse-aware commands never corrupt sparse indices.
+/// [`work_tree`], or the current directory where there is none and the command reads only
+/// objects and the index: git counts their paths from the top then.
+pub fn work_tree_or_here(repo: &Repository, reads_files: bool) -> CliResult<PathBuf> {
+    match repo.work_tree() {
+        None if !reads_files => cwd(),
+        _ => work_tree(repo),
+    }
+}
+
 pub fn read_index(repo: &Repository) -> CliResult<Index> {
     let mut idx = read_index_raw(repo)?;
     let _ = expand_index_if_sparse(repo, &mut idx)?;
