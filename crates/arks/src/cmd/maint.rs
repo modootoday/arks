@@ -123,7 +123,13 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
         let _ = crate::cmd::kinetic::mode::compact_kinetic_if_enabled(&mut repo_k);
     }
     if cfg.get("gc.packrefs").as_deref() != Some("false") {
-        crate::cmd::pack_refs::cmd_pack_refs(&["--all".to_string(), "--prune".to_string()])?;
+        let packed =
+            crate::cmd::pack_refs::cmd_pack_refs(&["--all".to_string(), "--prune".to_string()]);
+        match packed {
+            // Another process is joining the tables of the refs. As git: told, and no error.
+            Err(CliError::Exit(255, why)) => eprintln!("{why}\nerror: failed to run pack-refs"),
+            other => other?,
+        }
     }
     run_repack(&RepackOpts {
         all: true,

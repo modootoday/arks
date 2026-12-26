@@ -5,9 +5,9 @@
 
 use crate::RefsError;
 use crate::reftable::block::{
-    BLOCK_TYPE_INDEX, BLOCK_TYPE_LOG, BLOCK_TYPE_REF, BlockWriter, DEFAULT_RESTART_INTERVAL,
-    Encoded, LogRecord, RefRecord, decode_index_block, decode_log_block, decode_ref_block,
-    encode_log_block, encode_ref, read_block_header, seek_ref_in_block,
+    BLOCK_TYPE_INDEX, BLOCK_TYPE_LOG, BLOCK_TYPE_REF, BlockWriter, Encoded, LogRecord, RefRecord,
+    decode_index_block, decode_log_block, decode_ref_block, encode_log, encode_ref,
+    read_block_header, seek_ref_in_block,
 };
 use crate::reftable::varint::put_var_int;
 use arks_oid::OidKind;
@@ -134,6 +134,7 @@ fn add_index(
     out: &mut Vec<u8>,
     mut places: Vec<(Vec<u8>, u64)>,
     limit: usize,
+    aligned: bool,
 ) -> Result<Option<u64>, RefsError> {
     loop {
         let records = places.iter().map(|(key, place)| {
@@ -147,7 +148,9 @@ fn add_index(
         }
         let mut level = Vec::with_capacity(blocks.len());
         for block in blocks {
-            align(out, limit);
+            if aligned {
+                align(out, limit);
+            }
             level.push((block.last_key().to_vec(), out.len() as u64));
             out.extend_from_slice(&block.finish()?);
         }
@@ -221,22 +224,31 @@ pub fn write_table(
             out.extend_from_slice(&block.finish()?);
         }
         if places.len() > 1 {
-            ref_index_position = add_index(&mut out, places, bs)?.unwrap_or(0);
+            ref_index_position = add_index(&mut out, places, bs, true)?.unwrap_or(0);
         }
     }
 
+    // Log blocks follow at the next byte. A file that starts with them has the position 0.
     let mut log_position: u64 = 0;
+    let mut log_index_position: u64 = 0;
     if !logs.is_empty() {
-        let bs = header.block_size as usize;
-        if bs > 0 && !refs.is_empty() {
-            let rem = out.len() % bs;
-            if rem != 0 {
-                out.resize(out.len() + (bs - rem), 0);
-            }
+        let file_header = if refs.is_empty() { header_len } else { 0 };
+        let records = logs.iter().map(|log| Ok(encode_log(log)));
+        let blocks = fill(BLOCK_TYPE_LOG, file_header, bs, records)?;
+        let mut places = Vec::with_capacity(blocks.len());
+        for (idx, block) in blocks.into_iter().enumerate() {
+            let place = if idx == 0 && refs.is_empty() {
+                0
+            } else {
+                out.len() as u64
+            };
+            places.push((block.last_key().to_vec(), place));
+            out.extend_from_slice(&block.finish_deflated()?);
         }
-        log_position = out.len() as u64;
-        let gblock = encode_log_block(logs, DEFAULT_RESTART_INTERVAL)?;
-        out.extend_from_slice(&gblock);
+        log_position = places[0].1;
+        if places.len() > 1 {
+            log_index_position = add_index(&mut out, places, bs, false)?.unwrap_or(0);
+        }
     }
 
     // Build footer (header copy + 5x u64 offsets + CRC32).
@@ -245,7 +257,7 @@ pub fn write_table(
     footer.extend_from_slice(&0u64.to_be_bytes()); // obj_position (59b) | obj_id_len (5b)
     footer.extend_from_slice(&0u64.to_be_bytes()); // obj_index_position
     footer.extend_from_slice(&log_position.to_be_bytes());
-    footer.extend_from_slice(&0u64.to_be_bytes()); // log_index_position
+    footer.extend_from_slice(&log_index_position.to_be_bytes());
     let crc = crc32fast::hash(&footer);
     footer.extend_from_slice(&crc.to_be_bytes());
     out.extend_from_slice(&footer);
@@ -474,26 +486,42 @@ impl TableReader {
         Ok(out)
     }
 
-    /// Read all log records from this table.
+    /// Read all log records from this table, in the order of their keys.
+    ///
+    /// There can be several log blocks without an index: measured, git 2.56.1 writes none for
+    /// two or three.
     pub fn all_logs(&self) -> Result<Vec<LogRecord>, RefsError> {
-        if self.footer.log_position == 0 {
-            return Ok(Vec::new());
-        }
-        let log_end = if self.footer.log_index_position > 0 {
-            self.footer.log_index_position as usize
-        } else {
-            self.footer_start()
+        let header = self.footer.header;
+        let mut off = match self.footer.log_position as usize {
+            0 if self.first_block_type() == Some(BLOCK_TYPE_LOG) => header.header_size(),
+            0 => return Ok(Vec::new()),
+            position => position,
         };
+        let end = self.footer_start();
         let mut out = Vec::new();
-        let mut off = self.footer.log_position as usize;
-        let bs = self.footer.header.block_size as usize;
-        while off < log_end {
-            let (gblock, _, end) = self.slice_block_at(off)?;
-            if gblock[0] != BLOCK_TYPE_LOG {
-                break;
-            }
-            out.extend(decode_log_block(gblock, self.footer.header.oid_kind)?);
-            off = advance_block_offset(end, bs, log_end);
+        while off < end && self.data[off] != BLOCK_TYPE_INDEX {
+            let file_header = if off == header.header_size() { off } else { 0 };
+            let block = &self.data[off..end];
+            let (logs, len) = decode_log_block(block, file_header, header.oid_kind)?;
+            out.extend(logs);
+            off += len;
+        }
+        // The index can have several levels; the footer names the last block.
+        let logs_end = off;
+        let mut last = 0;
+        while off < end && self.data[off] == BLOCK_TYPE_INDEX {
+            last = off;
+            off += read_block_header(&self.data[off..])?.1;
+            off += self.data[off.min(end)..end]
+                .iter()
+                .take_while(|b| **b == 0)
+                .count();
+        }
+        // Who asks may delete what no log names, so a part that is not read is an error.
+        if logs_end != end && (off != end || last != self.footer.log_index_position as usize) {
+            return Err(RefsError::Corrupt(
+                "reftable: the log blocks do not end where the footer says".into(),
+            ));
         }
         Ok(out)
     }

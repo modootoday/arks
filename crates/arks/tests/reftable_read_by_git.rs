@@ -229,3 +229,104 @@ fn an_index_of_several_levels() {
     }
     assert!((0..=3).all(|levels| seen.contains(&levels)), "{seen:?}");
 }
+
+/// The tables of git and of arks are joined by either.
+#[test]
+#[ignore = "needs git 2.45 or later"]
+fn refs_that_arks_adds_and_joins() {
+    for kind in kinds("reftable") {
+        let dir = made_by_git(kind, &names("refs/heads", 200, 50));
+        let r = dir.path();
+        for n in 0..5 {
+            run(ARKS, r, &["branch", &format!("new{n}"), "main"]);
+        }
+        both_list(r, 206);
+        run(ARKS, r, &["pack-refs", "--all"]);
+        both_list(r, 206);
+        run("git", r, &["branch", "by-git", "main"]);
+        run("git", r, &["pack-refs"]);
+        both_list(r, 207);
+        run("git", r, &["gc", "-q", "--prune=now"]);
+        both_list(r, 207);
+
+        let dir = made_by_git(kind, &[]);
+        for name in names("rel", 80, 50) {
+            run(ARKS, dir.path(), &["tag", &name, "main"]);
+        }
+        both_list(dir.path(), 81);
+    }
+}
+
+/// The first command in a new repository is a fetch of refs with long names.
+#[test]
+#[ignore = "needs git 2.45 or later"]
+fn refs_that_arks_fetches() {
+    for kind in kinds("reftable") {
+        for count in [51, 53, 64, 65, 200] {
+            let up = made_by_git(kind, &names("refs/heads", count, 50));
+            let from = up.path().to_str().unwrap();
+            for new in [true, false] {
+                let dir = made_by_git(kind, &[]);
+                let r = dir.path();
+                let empty = TempDir::new().unwrap();
+                let r = if new {
+                    let object_format = format!("--object-format={}", kind.object_format);
+                    let mut args = vec!["init", "-q", "--ref-format=reftable", &object_format];
+                    if kind.bare {
+                        args.push("--bare");
+                    }
+                    run("git", empty.path(), &args);
+                    empty.path()
+                } else {
+                    r
+                };
+                let all = "+refs/heads/*:refs/remotes/o/*";
+                run(ARKS, r, &["fetch", "-q", "--no-tags", from, all]);
+                both_list(r, count + 1 + usize::from(!new));
+                run("git", r, &["gc", "-q", "--prune=now"]);
+                both_list(r, count + 1 + usize::from(!new));
+            }
+        }
+    }
+}
+
+/// The reflogs that git has written stay, whoever joins the tables.
+#[test]
+#[ignore = "needs git 2.45 or later"]
+fn reflogs_of_git_stay() {
+    for format in ["sha1", "sha256"] {
+        let dir = TempDir::new().unwrap();
+        let r = dir.path();
+        let object_format = format!("--object-format={format}");
+        let args = [
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--ref-format=reftable",
+            &object_format,
+        ];
+        run("git", r, &args);
+        run("git", r, &["config", "maintenance.auto", "false"]);
+        let commit = ["commit", "-q", "--allow-empty", "-m"];
+        for n in 0..60 {
+            let message = format!("commit number {n} {}", "with a long subject ".repeat(n % 7));
+            run("git", r, &[&commit[..], &[&message]].concat());
+            run("git", r, &["reset", "-q"]);
+        }
+        let logs = || run("git", r, &["reflog", "--all"]);
+        let before = logs();
+        assert!(before.lines().count() >= 180, "{before}");
+        for n in 0..12 {
+            run(ARKS, r, &["branch", &format!("b{n}")]);
+            assert_eq!(logs(), before);
+        }
+        run(ARKS, r, &["pack-refs", "--all"]);
+        assert_eq!(logs(), before);
+        run(ARKS, r, &["refs", "verify", "--strict"]);
+        run("git", r, &[&commit[..], &["after"]].concat());
+        run("git", r, &["pack-refs"]);
+        assert_eq!(logs().lines().count(), before.lines().count() + 2);
+        both_list(r, 13);
+    }
+}

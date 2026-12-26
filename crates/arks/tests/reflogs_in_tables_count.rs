@@ -1,0 +1,168 @@
+//! What only a reflog in the tables of the reftable format names stays: `gc`, `prune`, `repack`
+//! and `maintenance run` count it as git does, and stop when a table cannot be read.
+//! Cite: <https://git-scm.com/docs/reftable>, <https://git-scm.com/docs/git-prune>,
+//! <https://git-scm.com/docs/git-gc>.
+#![cfg(unix)]
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+const ARKS: &str = env!("CARGO_BIN_EXE_arks");
+
+const DELETE: &[&str] = &[
+    "gc -q",
+    "gc -q --prune=now",
+    "prune --expire=now",
+    "repack -q -a -d",
+    "maintenance run --quiet",
+];
+
+/// `at <days>` sets the time of the commits, `objects_old` that of all object files.
+const HELPERS: &str = r#"at() { GIT_AUTHOR_DATE="$((now - $1 * 86400)) +0000"; GIT_COMMITTER_DATE=$GIT_AUTHOR_DATE; }
+objects_old() { find .git/objects -type f -exec touch -d "@$((now - 20 * 86400))" {} +; }
+now=$(date +%s); export GIT_AUTHOR_DATE GIT_COMMITTER_DATE; at 20
+"#;
+
+/// Made by git: three stashes, a lost commit of 20 days ago and one of today.
+const LOST: &str = "set -e; git init -q -b main --ref-format=reftable .
+git config gc.auto 0; git config maintenance.auto false
+echo 1 > f; git add f; git commit -qm base
+echo old > f; git commit -qam old; git reset -q --hard HEAD~1
+for i in 1 2 3; do echo $i > f; git stash push -q -m s$i; done
+at 0; echo new > f; git commit -qam new; git reset -q --hard HEAD~1; git branch other";
+
+fn sh(dir: &Path, script: &str) -> (Option<i32>, String) {
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", &format!("exec 2>&1\n{HELPERS}{script}")])
+        .current_dir(dir)
+        .env("P", ARKS)
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("LC_ALL", "C")
+        .env("ARKS_PERSONALITY", "git");
+    for who in ["AUTHOR", "COMMITTER"] {
+        command.env(format!("GIT_{who}_NAME"), "n");
+        command.env(format!("GIT_{who}_EMAIL"), "n@example.invalid");
+    }
+    let out = command.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (out.status.code(), text)
+}
+
+fn ok(dir: &Path, script: &str) -> String {
+    let (code, text) = sh(dir, script);
+    assert_eq!(code, Some(0), "{script}: {text}");
+    text
+}
+
+/// The commits that are there, and the entries of the stash that git can show.
+fn state(dir: &Path) -> String {
+    ok(
+        dir,
+        "git cat-file --batch-all-objects --batch-check='%(objectname) %(objecttype)' | grep commit
+for i in 0 1 2; do git show stash@{$i}:f; done; git reflog show --all --format='%gd %H %gs'",
+    )
+}
+
+#[test]
+#[ignore = "needs git 2.45 or later"]
+fn what_git_logged_stays() {
+    for joined in ["", "git pack-refs --all"] {
+        for packed in ["", "git repack -q -a -d"] {
+            for command in DELETE {
+                let dir = TempDir::new().unwrap();
+                let r = dir.path();
+                ok(r, &format!("{LOST}\n{joined}\n{packed}\nobjects_old"));
+                let before = state(r);
+                ok(r, &format!("$P {command}"));
+                let row = format!("{command}, {joined}, {packed}");
+                assert_eq!(state(r), before, "{row}");
+                assert_eq!(ok(r, "git fsck --no-dangling"), "", "{row}");
+                ok(r, "$P fsck");
+            }
+        }
+    }
+}
+
+/// A linked work tree has tables of its own, with the log of its `HEAD`.
+#[test]
+#[ignore = "needs git 2.45 or later"]
+fn the_log_of_another_work_tree_counts() {
+    for (from, other) in [(".", "w"), ("w", ".")] {
+        for command in DELETE {
+            let dir = TempDir::new().unwrap();
+            let r = dir.path();
+            let lose = format!(
+                "git init -q -b main --ref-format=reftable .
+git commit -q --allow-empty -m base; git worktree add -q --detach w
+git -C {other} checkout -q --detach; git -C {other} commit -q --allow-empty -m lost
+git -C {other} rev-parse HEAD > lost; git -C {other} checkout -q --detach HEAD~1; objects_old"
+            );
+            ok(r, &lose);
+            ok(r, &format!("cd {from}; $P {command}"));
+            let kind = ok(r, "git cat-file -t $(cat lost)");
+            assert_eq!(kind, "commit\n", "{command} in {from}");
+        }
+    }
+}
+
+/// `damage` runs in the directory with the tables; `$t` is the newest one.
+fn damaged_tables_stop(setup: &str, damage: &str) {
+    for command in DELETE {
+        let dir = TempDir::new().unwrap();
+        let r = dir.path();
+        ok(r, setup);
+        let list = "find .git/objects -type f | sort";
+        ok(
+            r,
+            &format!("objects_old; cd .git/reftable; t=$(tail -n 1 tables.list); {damage}"),
+        );
+        let before = ok(r, list);
+        let (code, said) = sh(r, &format!("$P {command}"));
+        assert_ne!(code, Some(0), "{command}, {damage}: {said}");
+        assert_eq!(ok(r, list), before, "{command}, {damage}: {said}");
+    }
+}
+
+/// The first byte of the log blocks says what they are; its place is in the footer.
+const UNKNOWN_BLOCK: &str = r#"chmod u+w "$t"; end=$(wc -c < "$t")
+at=$(od -An -tu1 -j $((end - 20)) -N 8 "$t" | awk '{ for (i = 1; i <= 8; i++) n = n * 256 + $i; print n }')
+[ "$(dd if="$t" bs=1 skip="$at" count=1 2>/dev/null)" = g ]
+printf z | dd of="$t" bs=1 seek="$at" conv=notrunc 2>/dev/null"#;
+const CUT: &str = r#"head -c -30 "$t" > cut; mv -f cut "$t""#;
+const GONE: &str = r#"rm -f "$t""#;
+
+#[test]
+#[ignore = "needs git 2.45 or later"]
+fn a_damaged_table_of_git_stops_before_the_first_deletion() {
+    let setup = format!("{LOST}\ngit pack-refs --all");
+    for damage in [UNKNOWN_BLOCK, CUT, GONE] {
+        damaged_tables_stop(&setup, damage);
+    }
+}
+
+/// The same without a git that knows the format: a table with logs of git beside those of arks.
+#[test]
+fn a_damaged_table_stops_before_the_first_deletion() {
+    let table = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../arks-refs/tests/reftable/only-logs-sha1.ref"
+    );
+    assert!(fs::metadata(table).is_ok());
+    let setup = format!(
+        "set -e; git init -q -b main .; git config gc.auto 0; echo 1 > f; git add f
+git commit -qm 1; echo lost | git hash-object -w --stdin
+$P refs migrate --ref-format=reftable --no-reflog
+cp '{table}' .git/reftable/logs.ref; echo logs.ref >> .git/reftable/tables.list"
+    );
+    let dir = TempDir::new().unwrap();
+    ok(dir.path(), &setup);
+    ok(dir.path(), "$P gc -q");
+    for damage in [UNKNOWN_BLOCK, CUT, GONE] {
+        damaged_tables_stop(&setup, damage);
+    }
+}
