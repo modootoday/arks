@@ -3,7 +3,7 @@
 
 use super::apply::stash_apply;
 use super::entry::Says;
-use super::{PushOpts, create_stash, entry, stash_drop, stash_entries, store};
+use super::{PushOpts, create_stash, entry, list, stash_drop};
 use crate::cmd::marked::Refusal;
 use crate::cmd::shared::abbrev_hex;
 use crate::error::{CliError, CliResult};
@@ -30,7 +30,7 @@ pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResul
     may()?;
     let work = work_tree(&repo)?;
     crate::cmd::working_tree::may_reset_hard(&repo, &work, &c.head, Refusal::Autostash)?;
-    store(&repo, c.commit, "autostash")?;
+    list::add(&repo, &c.commit, "autostash").map_err(CliError::Msg)?;
     crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head, Refusal::Autostash)?;
     println!("Created autostash: {}", abbrev_hex(&repo, &c.commit, 7));
     Ok(true)
@@ -58,7 +58,7 @@ pub(crate) fn autostash_take(keep: impl FnOnce(&Oid) -> CliResult<()>) -> CliRes
 /// Make edits that were taken out the newest entry again. As in git, what was stopped ends
 /// also when `refs/stash` is locked; then only the commit has the edits, and its name is told.
 pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> bool {
-    let stored = store(repo, edits, "autostash").is_ok();
+    let stored = list::add(repo, &edits, "autostash").is_ok();
     if !stored {
         eprintln!("error: cannot store {}", edits.to_hex());
     }
@@ -82,7 +82,7 @@ You can run \"git stash pop\" or \"git stash drop\" at any time.";
 
 /// Where the newest entry with the name `autostash` is in the stash.
 pub(crate) fn autostash_place(repo: &Repository) -> Option<usize> {
-    let entries = stash_entries(repo);
+    let entries = list::entries(repo);
     entries.iter().position(|(_, name)| name == "autostash")
 }
 

@@ -2,6 +2,7 @@
 
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
+use crate::reflog::append_reflog;
 use arks_object::ObjectKind;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -132,14 +133,14 @@ impl RefOp {
                     repo.git_dir().join("logs").join(target)
                 };
                 if logged(target) || o.create_reflog || log_path.is_file() {
-                    reflog_line(repo, target, current.as_ref(), &new, msg)?;
+                    append_reflog(repo, target, current.as_ref(), &new, msg)?;
                 }
                 // Updating the branch HEAD points at also logs HEAD (git
                 // splits the HEAD update out of the transaction).
                 let head_follows = target != "HEAD"
                     && matches!(repo.refs().read("HEAD"), Ok(RefTarget::Symbolic(ref t)) if t == target);
                 if head_follows {
-                    reflog_line(repo, "HEAD", current.as_ref(), &new, msg)?;
+                    append_reflog(repo, "HEAD", current.as_ref(), &new, msg)?;
                 }
             }
         }
@@ -399,45 +400,5 @@ fn apply_all(repo: &mut Repository, ops: &[RefOp], o: &RefUpdateOpts) -> CliResu
             op.apply(repo, &target, o)?;
         }
     }
-    Ok(())
-}
-
-/// Append a reflog line; an empty message leaves out the tab (git format).
-fn reflog_line(
-    repo: &Repository,
-    refname: &str,
-    old: Option<&Oid>,
-    new: &Oid,
-    msg: &str,
-) -> CliResult<()> {
-    if !msg.is_empty() {
-        return crate::reflog::append_reflog(repo, refname, old, new, msg);
-    }
-    crate::reflog::refuse_if_reflog_locked(repo, refname)?;
-    let sig = crate::cmd::shared::committer_signature()?;
-    let zero = "0".repeat(new.to_hex().len());
-    let line = format!(
-        "{} {} {} <{}> {} {}\n",
-        old.map(Oid::to_hex).unwrap_or(zero),
-        new.to_hex(),
-        sig.name,
-        sig.email,
-        sig.timestamp,
-        sig.timezone
-    );
-    let path = if refname.starts_with("refs/") {
-        repo.common_dir().join("logs").join(refname)
-    } else {
-        repo.git_dir().join("logs").join(refname)
-    };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    use std::io::Write;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?
-        .write_all(line.as_bytes())?;
     Ok(())
 }
