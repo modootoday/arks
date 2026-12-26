@@ -1,7 +1,7 @@
 //! Whether the file of an index entry was changed, by what the index knows of it.
 
 use super::config::bool_value;
-use super::shared::{index_file_mtime};
+use super::shared::index_file_mtime;
 use crate::error::{CliError, CliResult};
 use arks_config::ConfigSet;
 use arks_index::{IndexEntry, RecordFields};

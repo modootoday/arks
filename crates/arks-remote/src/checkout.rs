@@ -6,14 +6,14 @@
 //! M17 Pf3-2: skip rewriting worktree blobs whose index OID already matches (same
 //! class of up-to-date short-circuit stock Git uses on switch/checkout).
 //! Pf4-3: collect blob write jobs then parallel get+write (Mutex store).
-//! Pf5: pack-cache `get_shared` (Arc) + cheap fresh-write stamps; 1-CPU-safe workers.
+//! Pf5: pack-cache `get_shared` (Arc); 1-CPU-safe workers.
 
 mod missing;
 
 pub use self::missing::{missing_blob_oids, missing_checkout_oids};
 use crate::error::RemoteError;
 use crate::smudge_rules::{attribute_filter_name, without_smudge_command};
-use arks_index::{Index, IndexEntry, sort_entries};
+use arks_index::{Index, IndexEntry, RecordFields, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
@@ -69,6 +69,8 @@ fn checkout_tree_except(
     leave: &HashMap<String, IndexEntry>,
 ) -> Result<(), RemoteError> {
     let policy = CheckoutPolicy::load(repo, work);
+    let index_seconds =
+        fs::metadata(repo.index_path()).map_or(0, |file| arks_index::file_times(&file).2);
     let prior = load_stage0_index(repo)?;
     let mut jobs = Vec::new();
     let mut kept = HashSet::new();
@@ -81,7 +83,8 @@ fn checkout_tree_except(
         tree,
         "",
         &prior,
-        policy.symlinks,
+        &policy,
+        index_seconds,
         &mut jobs,
         &mut kept,
         &mut symlink_paths_ci,
@@ -185,7 +188,8 @@ fn collect_jobs(
     tree_oid: &Oid,
     prefix: &str,
     prior: &HashMap<String, IndexEntry>,
-    symlinks_enabled: bool,
+    policy: &CheckoutPolicy,
+    index_seconds: u32,
     jobs: &mut Vec<CheckoutJob>,
     kept: &mut HashSet<String>,
     symlink_paths_ci: &mut HashSet<String>,
@@ -236,7 +240,8 @@ fn collect_jobs(
                     &entry.oid,
                     &rel,
                     prior,
-                    symlinks_enabled,
+                    policy,
+                    index_seconds,
                     jobs,
                     kept,
                     symlink_paths_ci,
@@ -283,7 +288,7 @@ fn collect_jobs(
                 let up_to_date = prior_e.is_some_and(|e| {
                     e.oid == entry.oid
                         && e.mode == mode
-                        && index_stat_matches_worktree(e, &path, symlinks_enabled)
+                        && holds_entry(e, &path, policy, index_seconds)
                 });
                 kept.insert(rel.clone());
                 if up_to_date {
@@ -329,8 +334,6 @@ fn materialize_jobs(
             }
         }
     }
-    // One stamp for the whole batch (clone hot path); avoids SystemTime::now per blob.
-    let stamp = stamp_now();
     // Smart-HTTP clone: resolve every blob Arc under one pack-cache read lock,
     // then fs::write without per-blob RwLock (J-CLONE-LOCAL 220× lock tax).
     let oids: Vec<Oid> = writes.iter().map(|(_, _, _, oid, _)| *oid).collect();
@@ -344,9 +347,9 @@ fn materialize_jobs(
             .zip(blobs)
             .map(|((i, rel, path, oid, mode), blob)| (i, rel, path, oid, mode, blob))
             .collect();
-        materialize_cached(repo, work, policy, prepared, stamp, cpus)?
+        materialize_cached(repo, work, policy, prepared, cpus)?
     } else {
-        materialize_uncached(repo, work, policy, writes, stamp, cpus)?
+        materialize_uncached(repo, work, policy, writes, cpus)?
     };
     entries.extend(written);
     entries.sort_by_key(|(i, _)| *i);
@@ -373,7 +376,6 @@ fn materialize_cached(
     work: &Path,
     policy: &CheckoutPolicy,
     prepared: Vec<(usize, String, PathBuf, Oid, u32, Arc<RawObject>)>,
-    stamp: (u32, u32),
     cpus: usize,
 ) -> Result<Vec<(usize, IndexEntry)>, RemoteError> {
     let workers = checkout_workers(cpus, prepared.len());
@@ -382,7 +384,7 @@ fn materialize_cached(
         for (i, rel, path, oid, mode, blob) in prepared {
             out.push((
                 i,
-                write_cached_blob(repo, work, policy, &rel, &path, &oid, mode, &blob, stamp)?,
+                write_cached_blob(repo, work, policy, &rel, &path, &oid, mode, &blob)?,
             ));
         }
         return Ok(out);
@@ -399,9 +401,7 @@ fn materialize_cached(
                     for (i, rel, path, oid, mode, blob) in piece {
                         local.push((
                             *i,
-                            write_cached_blob(
-                                repo, work, policy, rel, path, oid, *mode, blob, stamp,
-                            )?,
+                            write_cached_blob(repo, work, policy, rel, path, oid, *mode, blob)?,
                         ));
                     }
                     Ok(local)
@@ -433,7 +433,6 @@ fn materialize_uncached(
     work: &Path,
     policy: &CheckoutPolicy,
     writes: Vec<(usize, String, PathBuf, Oid, u32)>,
-    stamp: (u32, u32),
     cpus: usize,
 ) -> Result<Vec<(usize, IndexEntry)>, RemoteError> {
     let workers = checkout_workers(cpus, writes.len());
@@ -442,7 +441,7 @@ fn materialize_uncached(
         for (i, rel, path, oid, mode) in writes {
             out.push((
                 i,
-                write_one_blob(repo, work, policy, &rel, &path, &oid, mode, stamp)?,
+                write_one_blob(repo, work, policy, &rel, &path, &oid, mode)?,
             ));
         }
         return Ok(out);
@@ -459,7 +458,7 @@ fn materialize_uncached(
                     for (i, rel, path, oid, mode) in piece {
                         local.push((
                             *i,
-                            write_one_blob(repo, work, policy, rel, path, oid, *mode, stamp)?,
+                            write_one_blob(repo, work, policy, rel, path, oid, *mode)?,
                         ));
                     }
                     Ok(local)
@@ -496,13 +495,12 @@ fn write_cached_blob(
     oid: &Oid,
     mode: u32,
     blob: &RawObject,
-    stamp: (u32, u32),
 ) -> Result<IndexEntry, RemoteError> {
     if blob.kind != ObjectKind::Blob {
         return Err(RemoteError::Protocol(format!("path {rel} is not a blob")));
     }
     verify_no_symlink_ancestors(work, rel)?;
-    let size = if mode == 0o120000 {
+    if mode == 0o120000 {
         if let Ok(meta) = fs::symlink_metadata(path) {
             let res = if meta.file_type().is_dir() {
                 fs::remove_dir_all(path)
@@ -539,7 +537,6 @@ fn write_cached_blob(
         } else {
             fs::write(path, &blob.payload).map_err(|e| RemoteError::Msg(e.to_string()))?;
         }
-        u32::try_from(blob.payload.len()).unwrap_or(u32::MAX)
     } else {
         room::for_a_file(path)?;
         let payload = apply_smudge(repo, work, rel, &blob.payload)?;
@@ -552,25 +549,26 @@ fn write_cached_blob(
             fs::set_permissions(path, fs::Permissions::from_mode(perm))
                 .map_err(|e| RemoteError::Msg(e.to_string()))?;
         }
-        u32::try_from(out.len()).unwrap_or(u32::MAX)
-    };
-    let (sec, nsec) = stamp;
-    Ok(IndexEntry {
-        ctime_sec: sec,
-        ctime_nsec: nsec,
-        mtime_sec: sec,
-        mtime_nsec: nsec,
+    }
+    // Before the next file is written: a later edit has another record.
+    let file = fs::symlink_metadata(path).map_err(|e| RemoteError::Msg(e.to_string()))?;
+    let entry = IndexEntry {
+        ctime_sec: 0,
+        ctime_nsec: 0,
+        mtime_sec: 0,
+        mtime_nsec: 0,
         dev: 0,
         ino: 0,
         mode,
         uid: 0,
         gid: 0,
-        size,
+        size: 0,
         oid: *oid,
         flags: (rel.len().min(0x0fff)) as u16,
         flags_extended: None,
         path: rel.to_owned(),
-    })
+    };
+    Ok(entry.recorded(&file))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -582,14 +580,13 @@ fn write_one_blob(
     path: &Path,
     oid: &Oid,
     mode: u32,
-    stamp: (u32, u32),
 ) -> Result<IndexEntry, RemoteError> {
     // Arc share from pack cache — avoid deep-copying every blob on parallel clone.
     let blob = repo
         .store()
         .get_shared(oid)
         .map_err(|e| RemoteError::Msg(e.to_string()))?;
-    write_cached_blob(repo, work, policy, rel, path, oid, mode, &blob, stamp)
+    write_cached_blob(repo, work, policy, rel, path, oid, mode, &blob)
 }
 
 /// Apply smudge to blob bytes for worktree materialize via stock `filter.*.smudge` only.
@@ -781,45 +778,23 @@ fn join_rel(work: &Path, rel: &str) -> Result<PathBuf, RemoteError> {
     Ok(path)
 }
 
-/// Return true when cached index stat still matches the worktree file (git
-/// `ce_match_stat` lite). Zeroed mtime means "untrusted / force rewrite".
-fn index_stat_matches_worktree(e: &IndexEntry, path: &Path, symlinks_enabled: bool) -> bool {
-    if e.mtime_sec == 0 && e.mtime_nsec == 0 {
-        return false;
-    }
-    let Ok(meta) = fs::symlink_metadata(path) else {
+/// Whether the file at `path` is the unchanged one of `e`. One from the second in which the index
+/// was written can have an edit that does not show: it is written again.
+/// Cite: <https://git-scm.com/docs/racy-git>
+fn holds_entry(e: &IndexEntry, path: &Path, policy: &CheckoutPolicy, index_seconds: u32) -> bool {
+    let Ok(file) = fs::symlink_metadata(path) else {
         return false;
     };
-    let is_link = meta.file_type().is_symlink();
-    if e.mode == 0o120000 {
-        if symlinks_enabled && !is_link {
-            return false;
-        }
-        if !symlinks_enabled && is_link {
-            return false;
-        }
-    } else if is_link || !meta.file_type().is_file() {
-        return false;
-    }
-    if !(is_link && e.mode == 0o120000) && meta.len() != u64::from(e.size) {
-        return false;
-    }
-    let Ok(modified) = meta.modified() else {
-        return false;
+    let kind = file.file_type();
+    let is_kind = if e.mode == 0o120000 && policy.symlinks {
+        kind.is_symlink()
+    } else {
+        kind.is_file()
     };
-    let dur = modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    dur.as_secs() as u32 == e.mtime_sec && dur.subsec_nanos() == e.mtime_nsec
-}
-
-/// Fresh-write clock sample without a post-write `stat` (clone hot path).
-fn stamp_now() -> (u32, u32) {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    (dur.as_secs() as u32, dur.subsec_nanos())
+    is_kind
+        && policy.has_mode_of(e, &file)
+        && e.mtime_sec < index_seconds
+        && policy.records.fit(e, &file)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -838,6 +813,9 @@ struct AttrLine {
 
 struct CheckoutPolicy {
     symlinks: bool,
+    records: RecordFields,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    file_mode: bool,
     autocrlf: Option<String>,
     core_eol: Option<String>,
     base_lines: Vec<AttrLine>,
@@ -852,6 +830,16 @@ impl CheckoutPolicy {
             .get("core.symlinks")
             .and_then(|v| parse_bool_str(v))
             .unwrap_or(true);
+        let file_mode = cfg
+            .get("core.filemode")
+            .and_then(|v| parse_bool_str(v))
+            .unwrap_or(true);
+        let trust_ctime = cfg
+            .get("core.trustctime")
+            .and_then(|v| parse_bool_str(v))
+            .unwrap_or(true);
+        let check_stat = cfg.get("core.checkstat").map(String::as_str);
+        let records = RecordFields::new(trust_ctime, check_stat);
         let autocrlf = cfg.get("core.autocrlf").map(|s| s.to_ascii_lowercase());
         let core_eol = cfg.get("core.eol").map(|s| s.to_ascii_lowercase());
         let global_attr = cfg
@@ -897,12 +885,27 @@ impl CheckoutPolicy {
 
         Self {
             symlinks,
+            records,
+            file_mode,
             autocrlf,
             core_eol,
             base_lines,
             info_lines,
             macros,
         }
+    }
+
+    /// Whether `file` can be executed as `e` says, where the modes of files count.
+    #[cfg(unix)]
+    fn has_mode_of(&self, e: &IndexEntry, file: &fs::Metadata) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let is_executable = file.permissions().mode() & 0o100 != 0;
+        !self.file_mode || !file.is_file() || is_executable == (e.mode == 0o100755)
+    }
+
+    #[cfg(not(unix))]
+    fn has_mode_of(&self, _: &IndexEntry, _: &fs::Metadata) -> bool {
+        true
     }
 
     fn normalize_checkout<'a>(&self, work: &Path, rel: &str, payload: &'a [u8]) -> Cow<'a, [u8]> {
