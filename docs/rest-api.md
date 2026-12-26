@@ -84,7 +84,7 @@ These routes work in both single-repo mode (`/api/v1/kinetic/<subpath>`) and mul
 | `blob` | `GET` | Headless read of blob content at `?rev=...&path=...` |
 | `patch` | `POST` | Stage a headless file-edit overlay against a base revision and compute resulting tree OID |
 | `merge-check` | `POST` | Run server-side algebraic `K-Merge` conflict check across `base_rev`, `ours_rev`, `theirs_rev` |
-| `commit` | `POST` | Create a headless attested commit with `intent`/`task_ref` provenance and optional `auto_rebase: true` |
+| `commit` | `POST` | Create a headless attested commit with `intent`/`task_ref` provenance and optional `auto_rebase: true`; without `base_rev` it stands on the target branch |
 | `attest` | `GET`, `POST` | List or append SHA-256-chained verification attestations (`prev_attest_oid`) |
 | `stack` | `POST` | Submit a Stacked PR directly from headless cloud agent commits |
 
@@ -96,6 +96,7 @@ Examples and workflows: [Stacks, `push --onto` & Kinetic UI](../kinetic-forge-ui
 |------|---------|
 | `401 Unauthorized` | Missing/invalid credentials, revoked global session, or unauthenticated access to a `private` repository |
 | `403 Forbidden` | Insufficient RBAC role, CSRF failure, or write attempt against an **archived** repository |
+| `404 Not Found` | Headless `commit` with a `base_rev` that does not exist; one that is not a commit is `400` (nothing moves) |
 | `409 Conflict` | Genuine overlapping edit on atomic `push-onto` or headless `commit` with `auto_rebase` (fails closed) |
 | `413 Payload Too Large` | Request body exceeded configured server limit |
 | `429 Too Many Requests` | Rate limit triggered (for example repeated login attempts) |
