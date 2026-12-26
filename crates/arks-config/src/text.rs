@@ -10,7 +10,7 @@ const BYTE_ORDER_MARK: &[u8] = b"\xef\xbb\xbf";
 /// Not for keys whose subsection names something (`remote`, `url`, `branch`,
 /// `submodule`): bytes that are not UTF-8 are replaced, two names may become one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Entry {
+pub struct Entry {
     /// Lower case; empty for a key before the first section.
     pub section: String,
     /// As written; lower case in the old form `[section.subsection]`.
@@ -24,13 +24,13 @@ pub(crate) struct Entry {
 }
 
 /// All keys of `text`, or the number of the line that git calls bad.
-pub(crate) fn entries(text: &[u8]) -> Result<Vec<Entry>, usize> {
+pub fn entries(text: &[u8]) -> Result<Vec<Entry>, usize> {
     Entries::new(text).collect()
 }
 
 /// The keys of a text one by one, so that a caller can refuse a key before a
 /// bad line further down is found, as git does.
-pub(crate) struct Entries<'a> {
+pub struct Entries<'a> {
     rest: &'a [u8],
     line: usize,
     /// What stands before the key in its full name, with the last dot.
@@ -52,7 +52,7 @@ impl Iterator for Entries<'_> {
 }
 
 impl<'a> Entries<'a> {
-    pub(crate) fn new(text: &'a [u8]) -> Self {
+    pub fn new(text: &'a [u8]) -> Self {
         let mut list = Self {
             rest: text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text),
             line: 1,

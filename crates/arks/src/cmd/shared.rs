@@ -1374,13 +1374,14 @@ impl CtimeCheck {
             Some(repo.git_dir()),
         );
         let local = arks_config::ConfigScope::Local;
+        let worktree = arks_config::ConfigScope::Worktree;
         let mut without = arks_config::ConfigSet::new();
         let entries = cfg
             .entries()
             .iter()
             .filter(|e| e.scope < local)
             .chain(repo_scope.entries())
-            .chain(cfg.entries().iter().filter(|e| e.scope > local));
+            .chain(cfg.entries().iter().filter(|e| e.scope > worktree));
         for e in entries {
             without.push(e.key.clone(), e.value.clone(), e.scope);
         }

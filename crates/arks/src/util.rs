@@ -75,6 +75,11 @@ fn effective_work_tree() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The configuration files of the repository the command runs in, `None` without one.
+pub(crate) fn config_place() -> Option<arks_config::ConfigPlace> {
+    arks_repo::config_place(effective_git_dir().as_deref(), &cwd().ok()?)
+}
+
 /// Open the repository the command runs in. The work tree is resolved once, here, as
 /// git(1) and git-config(1) describe it (`--work-tree` / `GIT_WORK_TREE`, else
 /// `core.worktree`, else the current directory for an explicit `--git-dir` / `GIT_DIR`,

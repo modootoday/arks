@@ -1,8 +1,13 @@
 //! Merged config view in stock precedence order (§FILES, §ENVIRONMENT).
 
-use crate::parse::parse_config_text;
+use crate::command_line;
+use crate::include_if::{include_if_condition, include_if_matches};
+use crate::parse::RawEntry;
+use crate::place::{ConfigError, ConfigFile, ConfigPlace};
+use crate::text::{Entries, config_bool};
 use std::env;
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 /// Where an entry came from (low → high precedence).
@@ -11,6 +16,8 @@ pub enum ConfigScope {
     System,
     Global,
     Local,
+    /// `config.worktree`.
+    Worktree,
     Env,
     Command,
 }
@@ -22,15 +29,77 @@ pub struct ConfigEntry {
     pub scope: ConfigScope,
     /// File the entry was read from (`None` for environment / command line).
     pub origin: Option<PathBuf>,
+    /// How messages name that file.
+    pub shown: Option<String>,
 }
 
 /// Ordered entries; later entries override earlier ones for single-valued reads.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigSet {
     entries: Vec<ConfigEntry>,
+    /// `include.path` is a setting as any other.
+    no_includes: bool,
 }
 
 const MAX_INCLUDE_DEPTH: usize = 10;
+
+const DIRECTORY: &str = "Is a directory";
+
+const NO_INCLUDE_PATH: &str = "error: missing value for 'include.path'";
+
+/// Called with every error; `Err` ends the reading.
+type OnError<'a> = dyn FnMut(ConfigError) -> Result<(), ConfigError> + 'a;
+
+/// Runs `read` up to the first error. A file that is a directory ends it only after the
+/// other files.
+fn strictly(
+    read: impl FnOnce(&mut OnError<'_>) -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
+    let mut warnings = Vec::new();
+    let done = read(&mut |why| match why {
+        ConfigError::Directory { mut before } => {
+            warnings.append(&mut before);
+            Ok(())
+        }
+        why => Err(why),
+    });
+    match done {
+        Err(why) => Err(why.after(warnings)),
+        Ok(()) if warnings.is_empty() => Ok(()),
+        Ok(()) => Err(ConfigError::Directory { before: warnings }),
+    }
+}
+
+/// Why a file that is there has no text.
+enum Unread {
+    Directory,
+    Denied(String),
+}
+
+/// The bytes of a file, `None` when there is none.
+fn text_of(path: &Path) -> Result<Option<Vec<u8>>, Unread> {
+    match fs::read(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(_) if path.is_dir() => Err(Unread::Directory),
+        Err(e) => Err(Unread::Denied(plain(&e))),
+    }
+}
+
+/// The text of the system's error, without its number.
+fn plain(e: &io::Error) -> String {
+    let text = e.to_string();
+    match text.rsplit_once(" (os error ") {
+        Some((words, _)) => words.to_string(),
+        None => text,
+    }
+}
+
+/// Whether `key` names a file to include here.
+fn includes(key: &str, config_file: &Path, git_dir: Option<&Path>) -> bool {
+    key == "include.path"
+        || include_if_condition(key).is_some_and(|c| include_if_matches(c, config_file, git_dir))
+}
 
 /// Process-wide `git -c <k>=<v>` overrides (highest precedence).
 static CLI_OVERRIDES: std::sync::Mutex<Vec<(String, Option<String>)>> =
@@ -58,41 +127,192 @@ impl ConfigSet {
         Self::default()
     }
 
-    /// Load system, global, optional repository `config`, then env and
-    /// `GIT_CONFIG_PARAMETERS`. Unreadable or malformed files are skipped
-    /// (callers that must surface parse errors use [`ConfigSet::add_file`]).
-    pub fn load(git_dir: Option<&Path>) -> Self {
+    /// Every setting that counts for the repository `at`, or without one: the files, then the
+    /// environment and `-c`. What git cannot read is an error here, as there.
+    pub fn read(at: Option<&ConfigPlace>) -> Result<Self, ConfigError> {
         let mut set = Self::new();
-        if env::var_os("GIT_CONFIG_NOSYSTEM").is_none_or(|v| !is_truthy(&v.to_string_lossy())) {
-            for p in system_config_paths() {
-                let _ = set.add_file_with_git_dir(&p, ConfigScope::System, git_dir);
-            }
+        strictly(|on_error| set.fill(at, false, on_error))?;
+        Ok(set)
+    }
+
+    /// [`Self::read`] as `git config --list` shows it. Without `includes` no file counts
+    /// that another one names.
+    pub fn read_listed(at: Option<&ConfigPlace>, includes: bool) -> Result<Self, ConfigError> {
+        let mut set = Self::with_includes(includes);
+        strictly(|on_error| set.fill(at, false, on_error))?;
+        Ok(set)
+    }
+
+    /// One file, and why the reading ended early.
+    pub fn read_file(
+        file: &ConfigFile,
+        scope: ConfigScope,
+        git_dir: Option<&Path>,
+        includes: bool,
+    ) -> (Self, Result<(), ConfigError>) {
+        let mut set = Self::with_includes(includes);
+        let read = strictly(|on_error| set.add_top(file, scope, git_dir, on_error));
+        (set, read)
+    }
+
+    fn with_includes(includes: bool) -> Self {
+        Self {
+            no_includes: !includes,
+            ..Self::default()
         }
-        for p in global_config_paths() {
-            let _ = set.add_file_with_git_dir(&p, ConfigScope::Global, git_dir);
-        }
-        if let Some(dir) = git_dir {
-            let common = resolve_common_dir(dir);
-            let is_linked = paths_differ(dir, &common);
-            let _ = set.add_file_with_git_dir(&common.join("config"), ConfigScope::Local, git_dir);
-            let wt_cfg_enabled = set.get_bool("extensions.worktreeconfig").unwrap_or(false);
-            let wt_cfg_path = dir.join("config.worktree");
-            if wt_cfg_path.is_file() && (is_linked || wt_cfg_enabled) {
-                let _ = set.add_file_with_git_dir(&wt_cfg_path, ConfigScope::Local, git_dir);
-            }
-        }
-        set.add_env_count();
-        if let Ok(params) = env::var("GIT_CONFIG_PARAMETERS") {
-            for (k, v) in parse_config_parameters(&params) {
-                set.push(k, v, ConfigScope::Command);
-            }
-        }
-        if let Ok(g) = CLI_OVERRIDES.lock() {
-            for (k, v) in g.iter() {
-                set.push(k.clone(), v.clone(), ConfigScope::Command);
-            }
-        }
+    }
+
+    /// The settings of the system file and the global files only.
+    pub fn read_outside(git_dir: Option<&Path>) -> Result<Self, ConfigError> {
+        let mut set = Self::new();
+        strictly(|on_error| set.fill_outside(git_dir, on_error))?;
+        Ok(set)
+    }
+
+    /// [`Self::read`] that passes over what it cannot read.
+    pub fn load(git_dir: Option<&Path>) -> Self {
+        let at = git_dir.map(ConfigPlace::whole);
+        let mut set = Self::new();
+        let _ = set.fill(at.as_ref(), true, &mut |_| Ok(()));
         set
+    }
+
+    /// `loose`: `config.worktree` counts for every linked work tree. git reads it only when
+    /// the repository's own `config` sets `extensions.worktreeConfig`.
+    fn fill(
+        &mut self,
+        at: Option<&ConfigPlace>,
+        loose: bool,
+        on_error: &mut OnError<'_>,
+    ) -> Result<(), ConfigError> {
+        self.fill_outside(at.map(ConfigPlace::git_dir), on_error)?;
+        if let Some(at) = at {
+            let (config, git_dir) = (at.config(), Some(at.git_dir()));
+            self.add_top(config, ConfigScope::Local, git_dir, on_error)?;
+            let enabled = match loose {
+                true => self.get_bool("extensions.worktreeconfig") == Some(true),
+                false => self.worktree_config_in(&config.path),
+            };
+            let linked = || match (config.path.parent(), at.worktree().path.parent()) {
+                (Some(common), Some(own)) => paths_differ(own, common),
+                _ => false,
+            };
+            if enabled || loose && linked() {
+                self.add_top(at.worktree(), ConfigScope::Worktree, git_dir, on_error)?;
+            }
+        }
+        let git_dir = at.map(ConfigPlace::git_dir);
+        for (scope, found) in [
+            (ConfigScope::Env, command_line::counted()),
+            (ConfigScope::Command, command_line::parameters()),
+            (ConfigScope::Command, command_line::options(cli_overrides())),
+        ] {
+            for setting in found {
+                match setting {
+                    Ok((key, value)) => self.add_setting(key, value, scope, git_dir, on_error)?,
+                    Err(why) => on_error(ConfigError::command_line(why))?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fill_outside(
+        &mut self,
+        git_dir: Option<&Path>,
+        on_error: &mut OnError<'_>,
+    ) -> Result<(), ConfigError> {
+        let system = match env::var_os("GIT_CONFIG_NOSYSTEM") {
+            None => true,
+            Some(word) => match config_bool(Some(word.as_encoded_bytes())) {
+                Some(left_out) => !left_out,
+                None => {
+                    let word = word.to_string_lossy();
+                    on_error(ConfigError::refused(format!(
+                        "bad boolean environment value '{word}' for 'GIT_CONFIG_NOSYSTEM'"
+                    )))?;
+                    false
+                }
+            },
+        };
+        for path in system_config_paths().into_iter().filter(|_| system) {
+            let file = ConfigFile::at(path);
+            self.add_top(&file, ConfigScope::System, git_dir, on_error)?;
+        }
+        for path in global_config_paths() {
+            let file = ConfigFile::at(path);
+            self.add_top(&file, ConfigScope::Global, git_dir, on_error)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the file `config` itself, not one that it includes, turns on
+    /// `config.worktree`.
+    fn worktree_config_in(&self, config: &Path) -> bool {
+        self.entries
+            .iter()
+            .rfind(|e| e.key == "extensions.worktreeconfig" && e.origin.as_deref() == Some(config))
+            .is_some_and(|e| parse_bool(e.value.as_deref().unwrap_or("true")) == Some(true))
+    }
+
+    /// A file that nothing includes.
+    fn add_top(
+        &mut self,
+        file: &ConfigFile,
+        scope: ConfigScope,
+        git_dir: Option<&Path>,
+        on_error: &mut OnError<'_>,
+    ) -> Result<(), ConfigError> {
+        let warning = |why: &str| format!("warning: unable to access '{}': {why}", file.shown);
+        let refused = match text_of(&file.path) {
+            Ok(Some(text)) => return self.add_text(&text, file, scope, git_dir, 0, on_error),
+            Ok(None) => return Ok(()),
+            // Measured: git goes on without a global file that it may not read.
+            Err(Unread::Denied(_)) if scope == ConfigScope::Global => return Ok(()),
+            Err(Unread::Directory) => ConfigError::Directory {
+                before: vec![warning(DIRECTORY)],
+            },
+            Err(Unread::Denied(why)) => ConfigError::Refused {
+                // Measured: a warning first for a file of the repository.
+                before: match scope {
+                    ConfigScope::Local | ConfigScope::Worktree => vec![warning(&why)],
+                    _ => Vec::new(),
+                },
+                why: format!("unable to access '{}': {why}", file.shown),
+            },
+        };
+        on_error(refused)
+    }
+
+    /// A setting of the environment or of `-c`. An `include.path` there counts too.
+    fn add_setting(
+        &mut self,
+        key: String,
+        value: Option<String>,
+        scope: ConfigScope,
+        git_dir: Option<&Path>,
+        on_error: &mut OnError<'_>,
+    ) -> Result<(), ConfigError> {
+        self.push(key, value, scope);
+        let Some(entry) = self.entries.last() else {
+            return Ok(());
+        };
+        if self.no_includes || !includes(&entry.key, Path::new(""), git_dir) {
+            return Ok(());
+        }
+        let Some(path) = entry.value.as_deref().map(expand_path) else {
+            return on_error(ConfigError::command_line(NO_INCLUDE_PATH.into()));
+        };
+        if path.is_relative() {
+            let why = "error: relative config includes must come from files";
+            return on_error(ConfigError::command_line(why.into()));
+        }
+        let file = ConfigFile::at(path);
+        match self.add_included(&file, None, scope, git_dir, 0, on_error) {
+            Ok(Some(warning)) => on_error(ConfigError::command_line(warning)),
+            Ok(None) => Ok(()),
+            Err(refused) => Err(refused),
+        }
     }
 
     /// Load with the repository found by walking up from `start` (or `GIT_DIR`).
@@ -106,11 +326,12 @@ impl ConfigSet {
             value,
             scope,
             origin: None,
+            shown: None,
         });
     }
 
     /// Parse `path` and append its entries (following `include.path`).
-    pub fn add_file(&mut self, path: &Path, scope: ConfigScope) -> Result<(), String> {
+    pub fn add_file(&mut self, path: &Path, scope: ConfigScope) -> Result<(), ConfigError> {
         self.add_file_with_git_dir(path, scope, None)
     }
 
@@ -121,63 +342,101 @@ impl ConfigSet {
         path: &Path,
         scope: ConfigScope,
         git_dir: Option<&Path>,
-    ) -> Result<(), String> {
-        self.add_file_depth(path, scope, git_dir, 0)
+    ) -> Result<(), ConfigError> {
+        let file = ConfigFile::at(path.to_path_buf());
+        self.add_top(&file, scope, git_dir, &mut Err)
     }
 
-    fn add_file_depth(
+    /// The keys of `text` up to the first error. When the caller goes on after a bad line,
+    /// none of them counts.
+    fn add_text(
         &mut self,
-        path: &Path,
+        text: &[u8],
+        file: &ConfigFile,
         scope: ConfigScope,
         git_dir: Option<&Path>,
         depth: usize,
-    ) -> Result<(), String> {
-        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let entries = parse_config_text(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        for e in entries {
-            let should_include = if e.key == "include.path" {
-                true
-            } else if let Some(cond) = crate::include_if::include_if_condition(&e.key) {
-                crate::include_if::include_if_matches(cond, path, git_dir)
-            } else {
-                false
-            };
-            if should_include && depth < MAX_INCLUDE_DEPTH {
-                if let Some(v) = e.value.as_deref() {
-                    let inc = expand_path(v);
-                    let inc = if inc.is_relative() {
-                        path.parent().unwrap_or(Path::new(".")).join(inc)
-                    } else {
-                        inc
-                    };
-                    let _ = self.add_file_depth(&inc, scope, git_dir, depth + 1);
+        on_error: &mut OnError<'_>,
+    ) -> Result<(), ConfigError> {
+        let before = self.entries.len();
+        let bad_line = |line, before| ConfigError::Line {
+            before,
+            file: file.shown.clone(),
+            line,
+        };
+        for entry in Entries::new(text) {
+            let entry = match entry {
+                Ok(entry) => RawEntry::from(entry),
+                Err(line) => {
+                    on_error(bad_line(line, Vec::new()))?;
+                    self.entries.truncate(before);
+                    return Ok(());
                 }
-                continue;
-            }
+            };
+            let path = match !self.no_includes && includes(&entry.key, &file.path, git_dir) {
+                true => Some(entry.value.as_deref().map(expand_path)),
+                false => None,
+            };
             self.entries.push(ConfigEntry {
-                key: e.key,
-                value: e.value,
+                key: entry.key,
+                value: entry.value,
                 scope,
-                origin: Some(path.to_path_buf()),
+                origin: Some(file.path.clone()),
+                shown: Some(file.shown.clone()),
             });
+            let Some(path) = path else {
+                continue;
+            };
+            let Some(path) = path else {
+                on_error(bad_line(entry.line, vec![NO_INCLUDE_PATH.into()]))?;
+                continue;
+            };
+            let included = file.included(&path);
+            let found =
+                self.add_included(&included, Some(file), scope, git_dir, depth, on_error)?;
+            if let Some(warning) = found {
+                on_error(bad_line(entry.line, vec![warning]))?;
+            }
         }
         Ok(())
     }
 
-    fn add_env_count(&mut self) {
-        let Some(count) = env::var("GIT_CONFIG_COUNT")
-            .ok()
-            .and_then(|c| c.trim().parse::<usize>().ok())
-        else {
-            return;
+    /// The file that `from` includes, or the command line. `Some` is the warning of a file
+    /// that is a directory; the line that includes it is bad then.
+    fn add_included(
+        &mut self,
+        file: &ConfigFile,
+        from: Option<&ConfigFile>,
+        scope: ConfigScope,
+        git_dir: Option<&Path>,
+        depth: usize,
+        on_error: &mut OnError<'_>,
+    ) -> Result<Option<String>, ConfigError> {
+        let text = match text_of(&file.path) {
+            Ok(None) => return Ok(None),
+            Ok(Some(text)) => Ok(text),
+            Err(unread) => Err(unread),
         };
-        for i in 0..count {
-            let Ok(k) = env::var(format!("GIT_CONFIG_KEY_{i}")) else {
-                continue;
-            };
-            let v = env::var(format!("GIT_CONFIG_VALUE_{i}")).ok();
-            self.push(k, v, ConfigScope::Env);
+        if depth >= MAX_INCLUDE_DEPTH {
+            on_error(ConfigError::refused(format!(
+                "exceeded maximum include depth ({MAX_INCLUDE_DEPTH}) while including\n\t{}\nfrom\n\t{}\nThis might be due to circular includes.",
+                file.shown,
+                from.map_or("command line", |from| &from.shown),
+            )))?;
+            return Ok(None);
         }
+        match text {
+            Ok(text) => self.add_text(&text, file, scope, git_dir, depth + 1, on_error)?,
+            Err(Unread::Directory) => {
+                let warning = format!("warning: unable to access '{}': {DIRECTORY}", file.shown);
+                return Ok(Some(warning));
+            }
+            Err(Unread::Denied(why)) => on_error(ConfigError::refused(format!(
+                "unable to access '{}': {why}",
+                file.shown
+            )))?,
+        }
+        Ok(None)
     }
 
     pub fn entries(&self) -> &[ConfigEntry] {
@@ -250,15 +509,7 @@ impl ConfigSet {
 
 /// git-config boolean (§Values: boolean).
 pub fn parse_bool(v: &str) -> Option<bool> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" | "" => Some(false),
-        _ => None,
-    }
-}
-
-fn is_truthy(v: &str) -> bool {
-    parse_bool(v).unwrap_or(true)
+    config_bool(Some(v.as_bytes()))
 }
 
 /// Normalize `Section.Sub.Name` → `section.Sub.name` (subsection case kept).
@@ -276,51 +527,6 @@ fn normalize_key(key: &str) -> String {
         &key[first + 1..last],
         key[last + 1..].to_ascii_lowercase()
     )
-}
-
-/// Parse `GIT_CONFIG_PARAMETERS` (`'k'='v'` or `'k=v'` items, shell single-quoted).
-pub fn parse_config_parameters(s: &str) -> Vec<(String, Option<String>)> {
-    let mut out = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut in_q = false;
-    let mut have = false;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                in_q = !in_q;
-                have = true;
-            }
-            '\\' if !in_q => {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                    have = true;
-                }
-            }
-            c if c.is_whitespace() && !in_q => {
-                if have {
-                    words.push(std::mem::take(&mut cur));
-                    have = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                have = true;
-            }
-        }
-    }
-    if have {
-        words.push(cur);
-    }
-    // Stock git emits `'key'='value'`; unquoting above joins those into `key=value`.
-    for w in words {
-        match w.split_once('=') {
-            Some((k, v)) => out.push((k.to_string(), Some(v.to_string()))),
-            None => out.push((w, None)),
-        }
-    }
-    out
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -497,17 +703,119 @@ mod tests {
         assert_eq!(s.get("user.name").as_deref(), Some("N"));
     }
 
+    /// The configuration of a repository whose directory messages call `.git`, or its error.
+    fn own(files: &[(&str, &str)]) -> Result<ConfigSet, String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for (name, text) in files {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            match *text {
+                "<directory>" => fs::create_dir(&path).unwrap(),
+                text => fs::write(&path, text).unwrap(),
+            }
+        }
+        let place = ConfigPlace::named(dir, ".git", dir, ".git");
+        let mut set = ConfigSet::new();
+        set.add_top(place.config(), ConfigScope::Local, Some(dir), &mut Err)
+            .map_err(|e| e.to_string())?;
+        Ok(set)
+    }
+
     #[test]
-    fn config_parameters_forms() {
-        let got = parse_config_parameters("'user.name'='A B' 'core.x=1' 'flag'");
+    fn what_git_refuses_is_an_error_with_its_words() {
+        let include = |path: &str| format!("[include]\n\tpath = {path}\n");
+        let deep: Vec<(String, String)> = (1..=11)
+            .map(|n| (format!("i{n}"), include(&format!("i{}", n + 1))))
+            .collect();
+        let chain = |last: &str| {
+            let mut files = vec![("config".to_string(), include("i1"))];
+            files.extend(deep.iter().take_while(|(name, _)| name != last).cloned());
+            files.push((last.to_string(), "[a]\n\tb = 1\n".into()));
+            files
+        };
+        let read = |files: &[(String, String)]| {
+            let files: Vec<_> = files
+                .iter()
+                .map(|(n, t)| (n.as_str(), t.as_str()))
+                .collect();
+            own(&files)
+        };
         assert_eq!(
-            got,
-            vec![
-                ("user.name".into(), Some("A B".into())),
-                ("core.x".into(), Some("1".into())),
-                ("flag".into(), None),
-            ]
+            read(&chain("i10")).unwrap().get("a.b").as_deref(),
+            Some("1")
         );
+        assert_eq!(
+            read(&chain("i11")).unwrap_err(),
+            "fatal: exceeded maximum include depth (10) while including\n\t.git/i11\nfrom\n\t.git/i10\nThis might be due to circular includes."
+        );
+        let inc = include("d/inc");
+        for (files, want) in [
+            (
+                vec![("config", "[a]\n%\n")],
+                "fatal: bad config line 2 in file .git/config",
+            ),
+            (
+                vec![("config", inc.as_str()), ("d/inc", "%\n")],
+                "fatal: bad config line 1 in file .git/d/inc",
+            ),
+            (
+                vec![("config", inc.as_str()), ("d/inc", "<directory>")],
+                "warning: unable to access '.git/d/inc': Is a directory\nfatal: bad config line 2 in file .git/config",
+            ),
+            (
+                vec![("config", "[a]\n\tb = 1\n[include]\n\tpath\n")],
+                "error: missing value for 'include.path'\nfatal: bad config line 4 in file .git/config",
+            ),
+            (
+                vec![("config", "<directory>")],
+                "warning: unable to access '.git/config': Is a directory\nfatal: unknown error occurred while reading the configuration files",
+            ),
+        ] {
+            assert_eq!(own(&files).unwrap_err(), want);
+        }
+        for files in [
+            vec![],
+            vec![("config", inc.as_str())],
+            vec![("config", "[includeIf \"gitdir:/none/\"]\n\tpath\n")],
+        ] {
+            assert!(own(&files).is_ok(), "{files:?}");
+        }
+    }
+
+    #[test]
+    fn a_reader_that_goes_on_takes_nothing_from_a_bad_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config");
+        fs::write(&path, "[a]\n\tb = 1\n%\n").unwrap();
+        let mut set = ConfigSet::new();
+        let mut errors = 0;
+        let mut go_on = |_| {
+            errors += 1;
+            Ok(())
+        };
+        let file = ConfigFile::at(path);
+        set.add_top(&file, ConfigScope::Local, None, &mut go_on)
+            .unwrap();
+        assert!(set.entries().is_empty());
+        assert_eq!(errors, 1);
+    }
+
+    #[test]
+    fn only_the_own_file_turns_on_the_worktree_file() {
+        let on = "[extensions]\n\tworktreeConfig = true\n";
+        for (files, want) in [
+            (vec![("config", on)], true),
+            (
+                vec![("config", "[include]\n\tpath = inc\n"), ("inc", on)],
+                false,
+            ),
+        ] {
+            let set = own(&files).unwrap();
+            let config = set.entries()[0].origin.clone().unwrap();
+            let config = config.with_file_name("config");
+            assert_eq!(set.worktree_config_in(&config), want, "{files:?}");
+        }
     }
 
     #[test]

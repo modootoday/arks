@@ -1,8 +1,9 @@
 //! Span-preserving config file parsing, locking, and write/section mutations.
 
-use super::loc::{Loc, common_dir, git_dir, io_reason, shown};
+use super::loc::{Loc, common_dir, from_the_top, git_dir, io_reason, shown};
 use super::types::{Key, parse_key, typed_in, value_matcher};
 use super::{Ctx, usage};
+use crate::cmd::mail::plain_io;
 use crate::error::{CliError, CliResult};
 use std::fs;
 use std::io::Write;
@@ -288,10 +289,7 @@ fn write_target(loc: &Loc) -> CliResult<Target> {
     l.push(".lock");
     let lock = PathBuf::from(l);
     // WT-006 (M20 Cx-4): a held config.worktree.lock refuses worktree config writes.
-    if let Loc::File {
-        scope: "worktree" | "local",
-        ..
-    } = loc
+    if let Loc::File { scope: "local", .. } = loc
         && let Some(gd) = git_dir()?
     {
         let wt_lock = gd.join("config.worktree.lock");
@@ -383,17 +381,37 @@ fn commit_text(t: &Target, text: &str) -> CliResult<()> {
     Ok(())
 }
 
-fn read_target(t: &Target) -> CliResult<String> {
+/// `--rename-section` and `--remove-section`, which git handles in a way of its own.
+fn is_for_a_section(action: &str) -> bool {
+    matches!(action, "rename-section" | "remove-section")
+}
+
+/// Refuses a file that is there and cannot be read, before the lock is taken.
+fn refuse_unreadable(t: &Target, action: &str) -> CliResult<()> {
+    let why = match fs::read(&t.path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => plain_io(&e),
+        _ => return Ok(()),
+    };
+    let name = from_the_top(&t.path);
+    let warning = format!("warning: unable to access '{name}': {why}");
+    Err(match (is_for_a_section(action), t.path.is_dir()) {
+        (true, _) => CliError::Exit(255, warning),
+        (_, true) => CliError::Exit(3, format!("{warning}\nerror: invalid config file {name}")),
+        _ => CliError::Exit(3, format!("error: opening {name}: {why}")),
+    })
+}
+
+fn read_target(t: &Target, action: &str) -> CliResult<String> {
     let text = super::read_to_edit(&t.path)?;
-    if let Err(e) = arks_config::parse_config_text(&text) {
-        return Err(CliError::Exit(
-            3,
-            format!(
-                "error: bad config line {} in file {}",
-                e.line,
-                shown(&t.path)
-            ),
-        ));
+    // Measured: git changes a section header also beside a line that it cannot read.
+    if !is_for_a_section(action)
+        && let Err(e) = arks_config::parse_config_text(&text)
+    {
+        return Err(CliError::fatal(format!(
+            "bad config line {} in file {}",
+            e.line,
+            from_the_top(&t.path)
+        )));
     }
     Ok(text)
 }
@@ -524,8 +542,9 @@ fn insert_entry(text: &str, sp: &[Span], k: &Key, value: &str) -> String {
 
 pub(super) fn write_action(loc: &Loc, action: &str, pos: &[String], ctx: &Ctx) -> CliResult<()> {
     let t = write_target(loc)?;
+    refuse_unreadable(&t, action)?;
     lock_target(&t)?;
-    let text = read_target(&t)?;
+    let text = read_target(&t, action)?;
     let sp = spans(&text);
     match action {
         "rename-section" | "remove-section" => {

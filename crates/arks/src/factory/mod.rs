@@ -4,6 +4,7 @@
 //! `.spec/sot/arks-cli-output-exit-contract.sot.md`.
 
 mod alias;
+mod config_check;
 pub mod core;
 pub mod effects;
 mod exit_code;
