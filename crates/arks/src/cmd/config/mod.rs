@@ -212,6 +212,8 @@ pub fn cmd_config(args: &[String]) -> CliResult<()> {
         return Err(usage("--fixed-value only applies with 'value-pattern'"));
     }
 
+    // Measured: git looks at the repository first, whichever file the command is for.
+    loc::git_dir()?;
     let loc = resolve_loc(locs.first().copied(), file, blob)?;
     let out = Out {
         null,

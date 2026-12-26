@@ -278,7 +278,7 @@ fn write_target(loc: &Loc) -> CliResult<Target> {
         Loc::File { path, .. } => path.clone(),
         Loc::Blob(_) => return Err(CliError::fatal("writing config blobs is not supported")),
         Loc::Merged => {
-            let gd = git_dir().ok_or_else(|| CliError::fatal("not in a git directory"))?;
+            let gd = git_dir()?.ok_or_else(|| CliError::fatal("not in a git directory"))?;
             common_dir(&gd).join("config")
         }
     };
@@ -290,7 +290,7 @@ fn write_target(loc: &Loc) -> CliResult<Target> {
         scope: "worktree" | "local",
         ..
     } = loc
-        && let Some(gd) = git_dir()
+        && let Some(gd) = git_dir()?
     {
         let wt_lock = gd.join("config.worktree.lock");
         if wt_lock.is_file() {

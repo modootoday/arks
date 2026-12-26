@@ -140,9 +140,12 @@ pub(crate) fn qualify_dst(dst: &str, src_full: &str) -> String {
     }
 }
 
-/// Branch `HEAD` of a non-bare repository points at, if any.
+/// Branch `HEAD` of a non-bare repository points at, if any. Bareness is `core.bare`
+/// and the work tree ([`Repository::is_bare`]), not the git directory's name: a
+/// non-bare git directory not named `.git` (an absorbed module's, one reached through
+/// `GIT_DIR`) has a checked-out branch too, and stock git refuses a push or a fetch into it.
 pub(crate) fn checked_out_branch(repo: &Repository) -> Option<String> {
-    if repo.kind() == arks_repo::GitDirKind::Bare {
+    if repo.is_bare() {
         return None;
     }
     match repo.head_target() {
@@ -381,10 +384,9 @@ pub(crate) fn fetch_local(
         && !o.update_head_ok
         && plan.iter().any(|p| p.dst.as_deref() == Some(cur.as_str()))
     {
-        let work = crate::util::work_tree(&repo)?;
         return Err(CliError::fatal(format!(
             "refusing to fetch into branch '{cur}' checked out at '{}'",
-            work.display()
+            crate::cmd::checkout_path::checkout_path(&repo)?
         )));
     }
 

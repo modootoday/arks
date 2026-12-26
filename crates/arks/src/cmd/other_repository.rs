@@ -27,9 +27,12 @@ const LOCAL_TO_A_REPOSITORY: [&str; 13] = [
     "GIT_COMMON_DIR",
 ];
 
-/// Start `program` in the submodule at `dir`.
+/// Start `program` in the submodule at `dir`. As in git, `GIT_DIR` keeps it there: it does not
+/// go on in the superproject when the `.git` of the submodule goes away.
 pub(crate) fn work_in_submodule<'a>(program: &'a mut Command, dir: &Path) -> &'a mut Command {
-    without_the_named_repository(program).current_dir(dir)
+    without_the_named_repository(program)
+        .env("GIT_DIR", ".git")
+        .current_dir(dir)
 }
 
 /// Let `program` find its repository where it works, not in the environment.
@@ -49,12 +52,10 @@ pub(crate) fn run_in(dir: &Path, args: &[&str]) -> CliResult<()> {
     finish(without_the_named_repository(&mut arks).current_dir(dir))
 }
 
-/// [`run_in`] for a submodule. The two variables keep it there: it does not go on in the
-/// superproject when the `.git` of the submodule goes away.
+/// [`run_in`] for a submodule.
 pub(crate) fn run_in_submodule(dir: &Path, args: &[&str]) -> CliResult<()> {
     let mut arks = this_arks(args)?;
-    let arks = work_in_submodule(&mut arks, dir);
-    finish(arks.env("GIT_DIR", ".git").env("GIT_WORK_TREE", dir))
+    finish(work_in_submodule(&mut arks, dir))
 }
 
 /// This program, under the name that it was started with: `git` or `arks`.

@@ -18,7 +18,7 @@ use crate::cmd::diffcore::sources::{
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, work_tree};
+use crate::util::{open_repo_optional, read_index, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
@@ -197,6 +197,11 @@ pub fn cmd_diff(args: &[String]) -> CliResult<()> {
     // Cite: https://git-scm.com/docs/git-diff
     match diff_queue(args)? {
         Queue::NoIndex(files, mut o) => {
+            if files.len() == 2
+                && let Some(w) = crate::util::ignored_git_dir_warning()
+            {
+                eprintln!("{w}");
+            }
             if o.color.is_none() {
                 o.color = Some(crate::cmd::ergonomics::should_use_color(None));
             }
@@ -233,7 +238,7 @@ fn warn_outside(two_paths: bool) {
 /// Parse `git diff` arguments and build the pair queue without emitting it
 /// (shared with `difftool`, which launches a tool per pair instead).
 pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
-    let repo = open_repo().ok();
+    let repo = open_repo_optional()?;
     let (mut o, rest) = parse_porcelain(repo.as_ref(), args)?;
     let mut cached = false;
     let mut no_index = false;
