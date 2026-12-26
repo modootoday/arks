@@ -41,6 +41,8 @@ pub fn cmd_pack_refs(args: &[String]) -> CliResult<()> {
         // As git: 255 when another process is joining one of the tables.
         return match repo.refs_mut().pack_refs_all() {
             Err(why @ RefsError::NotJoined(_)) => Err(CliError::Exit(255, format!("error: {why}"))),
+            // git says nothing here.
+            Err(RefsError::Unreadable { code, .. }) => Err(CliError::silent(code)),
             other => Ok(other.map(|_| ())?),
         };
     }

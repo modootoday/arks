@@ -538,6 +538,7 @@ pub fn cmd_update_ref(args: &[String]) -> CliResult<()> {
             }
         });
     }
+    crate::cmd::unreadable_refs::refuse_update(&repo, &op.name, delete)?;
     op.apply(&mut repo, &target, &opts)
 }
 

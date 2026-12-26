@@ -160,6 +160,13 @@ impl FilesystemRefStore {
         }
     }
 
+    /// An error when `name` is kept in tables and these cannot be read. Without it, such a
+    /// ref looks as if it did not exist.
+    pub fn check_tables(&self, name: &str) -> Result<(), RefsError> {
+        let stack = self.reftable_stack_for(name);
+        stack.map_or(Ok(()), |stack| stack.check_readable())
+    }
+
     fn read_loose_or_packed(&self, name: &str, path: &Path) -> Result<RefTarget, RefsError> {
         self.read_files(name, path, &mut || {})
     }

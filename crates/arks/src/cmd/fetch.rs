@@ -573,6 +573,7 @@ fn fetch_network(
             println!("{n}: {}", oid.to_hex());
         }
     }
+    super::unreadable_refs::refuse_fetch(&repo)?;
     if o.write_fetch_head {
         crate::cmd::remote::write_fetch_head(&repo, &name, &source.url, refspecs)?;
     }

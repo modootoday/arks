@@ -321,6 +321,13 @@ impl TableReader {
         let obj_index_position = read_footer_u64(off + 16)?;
         let log_position = read_footer_u64(off + 24)?;
         let log_index_position = read_footer_u64(off + 32)?;
+        // As git, which finds the damage before it shows a ref.
+        let log = usize::try_from(log_position).unwrap_or(usize::MAX);
+        if log != 0 && data.get(log) != Some(&b'g') {
+            return Err(RefsError::Corrupt(
+                "reftable: the log section does not begin with a log block".into(),
+            ));
+        }
 
         Ok(Self {
             data,

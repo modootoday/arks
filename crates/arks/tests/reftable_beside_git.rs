@@ -4,8 +4,10 @@
 //! <https://git-scm.com/docs/git-refs>.
 
 use arks_oid::{Oid, OidKind};
+use arks_refs::RefTarget;
 use arks_refs::reftable::{LogRecord, LogUpdate, RefValue, ReftableStack};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -66,7 +68,11 @@ fn state(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
                     dirs.push(path);
                 }
             } else if !path.ends_with(".git/FETCH_HEAD") && !path.ends_with(".git/ORIG_HEAD") {
-                all.push((path.clone(), fs::read(&path).unwrap()));
+                let what = match fs::read(&path) {
+                    Err(e) if e.kind() == ErrorKind::PermissionDenied => b"closed".to_vec(),
+                    read => read.unwrap(),
+                };
+                all.push((path, what));
             }
         }
     }
@@ -318,53 +324,116 @@ fn a_locked_table_stops_no_write() {
     assert_eq!(stack.table_names().unwrap().len(), 1);
 }
 
-/// git shows no refs then, and its `gc` and `prune` delete the commits of all of them.
-#[test]
-fn a_list_that_cannot_be_read_is_not_an_empty_one() {
-    let dir = repository();
-    let r = dir.path();
-    to_reftable(r);
-    let list = r.join(".git/reftable/tables.list");
-    let kept = list.with_file_name("kept");
-    let refuse = |what: &str| {
-        for args in [
-            &["for-each-ref"][..],
-            &["fsck"],
-            &["branch", "new"],
-            &["pack-refs", "--all"],
-            &["repack", "-q", "-a", "-d"],
-            &["prune", "--expire=now"],
-            &["gc", "-q", "--prune=now"],
-        ] {
-            let (code, said) = run(r, args);
-            assert!(code != 0 && !said.is_empty(), "{what}, {args:?}: {said}");
-        }
-    };
-    let as_before = |before: &[(PathBuf, Vec<u8>)]| {
-        assert_eq!(state(r), before);
-        ok(r, &["cat-file", "-e", "side^{tree}"]);
-        ok(r, &["fsck"]);
-    };
+/// What git 2.56.1 does then: a command that reads sees no refs, one that writes fails before any
+/// change, and `prune` and `gc` delete what only the refs name.
+fn as_git_when_unreadable(r: &Path, code: i32, what: &str) {
+    let other = repository();
     let before = state(r);
+    let unborn = "fatal: failed to resolve HEAD as a valid ref\n";
+    let broken = "fatal: your current branch appears to be broken\n";
+    for (args, code, said) in [
+        (&["for-each-ref"][..], 0, Some("")),
+        (&["status"], 0, Some("")),
+        (&["log"], 128, Some(broken)),
+        (&["branch"], 128, Some(unborn)),
+        (&["branch", "new", &tip(r)], 128, Some(unborn)),
+        (&["pack-refs", "--all"], code, Some("")),
+        (&["update-ref", "refs/heads/new", &tip(r)], 128, None),
+        (&["update-ref", "-d", "refs/heads/side"], 1, None),
+        (&["symbolic-ref", "HEAD", "refs/heads/side"], 1, None),
+        (&["tag", "new", &tip(r)], 128, None),
+        (&["commit", "-q", "--allow-empty", "-m", "new"], 128, None),
+        (&["reset", "-q", "--hard", &tip(r)], 1, None),
+        (
+            &["push", "-q", ".", &format!("{}:refs/heads/new", tip(r))],
+            1,
+            None,
+        ),
+        (
+            &["fetch", "-q", other.path().to_str().unwrap(), "main"],
+            code,
+            None,
+        ),
+        (&["refs", "migrate", "--ref-format=files"], 255, None),
+        (&["fsck"], 128, None),
+    ] {
+        let (got, text) = run(r, args);
+        assert_eq!(got, code, "{what}, {args:?}: {text}");
+        match said {
+            Some(said) => assert_eq!(text, said, "{what}, {args:?}"),
+            None => assert!(!text.is_empty(), "{what}, {args:?}"),
+        }
+        assert_eq!(state(r), before, "{what}, {args:?}");
+    }
+}
 
-    fs::rename(&list, &kept).unwrap();
-    fs::create_dir(&list).unwrap();
-    refuse("a directory");
-    fs::remove_dir(&list).unwrap();
-    fs::rename(&kept, &list).unwrap();
-    as_before(&before);
+/// The commit of the branches, from a file beside the repository's own data.
+fn tip(dir: &Path) -> String {
+    fs::read_to_string(dir.join(".git/arks/tip")).unwrap()
+}
 
+#[test]
+fn a_list_or_table_that_cannot_be_read_is_as_in_git() {
+    let made = || {
+        let dir = repository();
+        let r = dir.path();
+        to_reftable(r);
+        let RefTarget::Direct(tip) = stack(r).read_ref("refs/heads/side").unwrap() else {
+            panic!("a symbolic ref");
+        };
+        // What arks logged in files stays, also when the tables cannot be read.
+        fs::remove_dir_all(r.join(".git/logs")).unwrap();
+        fs::create_dir_all(r.join(".git/arks")).unwrap();
+        fs::write(r.join(".git/arks/tip"), tip.to_hex()).unwrap();
+        dir
+    };
+    let tables = |r: &Path| r.join(".git/reftable");
+    let list = |r: &Path| tables(r).join("tables.list");
+    let table = |r: &Path| tables(r).join(stack(r).table_names().unwrap().pop().unwrap());
+    let kept = |r: &Path| r.join(".git/arks/kept");
+    type Place<'a> = &'a dyn Fn(&Path) -> PathBuf;
+    type Damage = fn(&Path);
+    let directory: Damage = |path| fs::create_dir(path).unwrap();
+    let missing: Damage = |_| {};
+    let cut: Damage = |path| fs::write(path, "REFT").unwrap();
+    #[allow(unused_mut)]
+    let mut cases: Vec<(&str, Place, Damage, i32)> = vec![
+        ("a directory for the list", &list, directory, 254),
+        ("no table", &table, missing, 252),
+        ("a table that is cut off", &table, cut, 253),
+    ];
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = |mode| fs::set_permissions(&list, fs::Permissions::from_mode(mode)).unwrap();
-        mode(0);
-        // Root reads it all the same.
-        if fs::read(&list).is_err() {
-            refuse("no permission");
+        let closed: Damage = |path| {
+            fs::write(path, "").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        };
+        // Root reads them all the same.
+        let probe = TempDir::new().unwrap();
+        closed(&probe.path().join("f"));
+        if fs::read(probe.path().join("f")).is_err() {
+            cases.push(("a closed list", &list, closed, 254));
+            cases.push(("a closed table", &table, closed, 255));
         }
-        mode(0o644);
-        as_before(&before);
+    }
+    for (what, place, damage, code) in cases {
+        for delete in [&["prune", "--expire=now"][..], &["gc", "-q", "--prune=now"]] {
+            let dir = made();
+            let r = dir.path();
+            let place = place(r);
+            fs::rename(&place, kept(r)).unwrap();
+            damage(&place);
+            if delete[0] == "prune" {
+                as_git_when_unreadable(r, code, what);
+            }
+            let (got, said) = run(r, delete);
+            assert_eq!(got, 0, "{what}, {delete:?}: {said}");
+            let failed = "error: failed to run pack-refs\n";
+            assert_eq!(said, if delete[0] == "gc" { failed } else { "" }, "{what}");
+            let (got, _) = run(r, &["cat-file", "-e", &tip(r)]);
+            assert_ne!(got, 0, "{what}, {delete:?}");
+        }
     }
 }
 

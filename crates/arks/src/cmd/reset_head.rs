@@ -73,6 +73,7 @@ pub(super) fn move_head(
     target: &Oid,
     old: Option<&Oid>,
 ) -> CliResult<()> {
+    crate::cmd::unreadable_refs::refuse_new_head(repo)?;
     let branch = match repo.head_target()? {
         RefTarget::Symbolic(name) => Some(name),
         RefTarget::Direct(_) => None,

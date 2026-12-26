@@ -179,12 +179,13 @@ pub fn collect_for(repo: &Repository, mode: Untracked, amend: bool) -> CliResult
     let repo_cfg = arks_config::ConfigSet::load(Some(&common_dir));
     let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
     let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
-    let (branch, head_abbrev) = match repo.head_target()? {
-        RefTarget::Symbolic(s) => (
+    let (branch, head_abbrev) = match crate::cmd::unreadable_refs::head(repo)? {
+        None => (None, None),
+        Some(RefTarget::Symbolic(s)) => (
             Some(s.strip_prefix("refs/heads/").unwrap_or(&s).to_string()),
             None,
         ),
-        RefTarget::Direct(o) => (None, Some(crate::cmd::shared::abbrev_hex(repo, &o, 7))),
+        Some(RefTarget::Direct(o)) => (None, Some(crate::cmd::shared::abbrev_hex(repo, &o, 7))),
     };
     let head_oid = crate::cmd::commit_amend::status_base(repo, amend)?;
     let initial = head_oid.is_none();
