@@ -22,3 +22,14 @@ pub(super) fn refuse_to_commit(repo: &Repository) -> CliResult<()> {
         e => e,
     })
 }
+
+/// A step that found the lock of another command: git ends with 1, as for every step that goes
+/// back on the todo list.
+pub(super) fn refused_step(e: CliError) -> CliError {
+    match &e {
+        CliError::Exit(128, why) if why.starts_with("fatal: Unable to create '") => {
+            CliError::Exit(1, why.replacen("fatal:", "error:", 1))
+        }
+        _ => e,
+    }
+}
