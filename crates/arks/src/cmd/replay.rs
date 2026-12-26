@@ -120,23 +120,23 @@ pub(crate) fn cherry_pick_oid(oid: &Oid, no_commit: bool) -> CliResult<()> {
     Ok(())
 }
 
-/// Apply deltas onto `HEAD` and commit them. `before_commit` runs between
-/// updating the work tree and writing the commit (`pre-applypatch` of `am`);
-/// an error from it leaves the change applied and uncommitted.
+/// Apply deltas onto `HEAD` and commit them. `modes` has the modes that are not the ones of the
+/// index. `before_commit` runs between updating the work tree and writing the commit
+/// (`pre-applypatch` of `am`); an error from it leaves the change applied and uncommitted.
 pub(crate) fn apply_checked_before_commit(
     head_map: &HashMap<String, Oid>,
     deltas: &[PathDelta],
+    modes: &HashMap<String, u32>,
     message: String,
     author: Signature,
     committer: Signature,
     before_commit: Option<&dyn Fn() -> CliResult<()>>,
 ) -> CliResult<Oid> {
-    let empty_modes = HashMap::new();
     apply_checked_opts(
         head_map,
         deltas,
-        &empty_modes,
-        false,
+        modes,
+        !modes.is_empty(),
         message,
         author,
         committer,
