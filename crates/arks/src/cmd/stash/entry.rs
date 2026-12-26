@@ -3,7 +3,7 @@
 //! Primary: <https://git-scm.com/docs/git-stash> (`<stash>`): `stash@{<n>}`, `<n>`, or for
 //! `apply`, `show` and `branch` any commit that looks like an entry.
 
-use super::stash_entries;
+use super::list::entries;
 use crate::cmd::log_format::read_commit;
 use crate::cmd::shared::{peel_tags, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -50,8 +50,13 @@ pub(super) fn entry(repo: &Repository, names: &[String]) -> CliResult<Entry> {
             return Err(CliError::Exit(128, text));
         }
     };
-    let entries = stash_entries(repo);
+    let entries = entries(repo);
     let commit = match position(&shown) {
+        // A reflog without its ref names nothing.
+        Some(_) if repo.refs().resolve("refs/stash").is_err() => {
+            let text = format!("error: {shown} is not a valid reference");
+            return Err(CliError::Exit(128, text));
+        }
         Some((n, exact)) if n < entries.len() && exact => entries[n].0,
         Some((n, _)) if n >= entries.len() && !entries.is_empty() => {
             let log = shown.split('@').next().unwrap_or_default();
@@ -95,7 +100,7 @@ impl Entry {
 
     /// The place in the list that goes. `stash` alone names the latest entry, but no place.
     pub fn place(&self, repo: &Repository) -> CliResult<usize> {
-        let entries = stash_entries(repo);
+        let entries = entries(repo);
         let by_date = || entries.iter().position(|(o, _)| *o == self.commit);
         let place = position(&self.shown).map(|(n, _)| n).or_else(by_date);
         place.filter(|_| self.shown.contains('@')).ok_or_else(|| {
@@ -110,7 +115,7 @@ impl Entry {
 /// The commit that `store` records. No name counts from the top of the list here.
 pub(super) fn to_store(repo: &Repository, name: &str) -> CliResult<Oid> {
     let exact = position(name).is_some_and(|(_, exact)| exact);
-    if exact && !stash_entries(repo).is_empty() {
+    if exact && !entries(repo).is_empty() {
         return Ok(entry(repo, &[name.to_string()])?.commit);
     }
     let found = resolve_rev(repo, name)

@@ -351,8 +351,22 @@ impl FilesystemRefStore {
     }
 
     pub fn update(&mut self, name: &str, new: &Oid, old: Option<&Oid>) -> Result<(), RefsError> {
+        self.update_with(name, new, old, |_| Ok(()))
+    }
+
+    /// The same. `first` gets the value that the ref has, with the lock of the ref held and after
+    /// all checks, before the ref moves; when it fails, the ref stays. In a reftable repository
+    /// it runs before the lock is taken and `old` is compared.
+    pub fn update_with(
+        &mut self,
+        name: &str,
+        new: &Oid,
+        old: Option<&Oid>,
+        first: impl FnOnce(Option<&RefTarget>) -> Result<(), RefsError>,
+    ) -> Result<(), RefsError> {
         Self::require_valid(name)?;
         if let Some(stack) = self.reftable_stack_for(name) {
+            first(self.read(name).ok().as_ref())?;
             stack.update_checked(name, *new, old)?;
             return Ok(());
         }
@@ -363,18 +377,22 @@ impl FilesystemRefStore {
         let path = self.ref_path(name);
         let lock = RefLock::acquire(&path)?;
         self.check_df_conflict(name)?;
-        match self.read_loose_or_packed(name, &path) {
-            Ok(current) => Self::check_old(&current, old)?,
-            Err(RefsError::NotFound(_)) => {
-                if let Some(expected) = old {
-                    return Err(RefsError::UpdateRejected {
-                        expected: expected.to_hex(),
-                        actual: "(missing)".into(),
-                    });
-                }
-            }
+        let current = match self.read_loose_or_packed(name, &path) {
+            Ok(current) => Some(current),
+            Err(RefsError::NotFound(_)) => None,
             Err(e) => return Err(e),
+        };
+        match (&current, old) {
+            (Some(current), _) => Self::check_old(current, old)?,
+            (None, Some(expected)) => {
+                return Err(RefsError::UpdateRejected {
+                    expected: expected.to_hex(),
+                    actual: "(missing)".into(),
+                });
+            }
+            (None, None) => {}
         }
+        first(current.as_ref())?;
         let payload = format_direct(new);
         lock.commit(payload.as_bytes(), false)
     }
@@ -441,14 +459,37 @@ impl FilesystemRefStore {
         self.delete_cas(name, old_target.as_ref())
     }
 
+    /// The same. `first` runs with the lock of the ref held and after all checks, before the ref
+    /// goes; when it fails, the ref stays. It does not run when there is no such ref. In a
+    /// reftable repository it always runs, before the lock is taken and `old` is compared.
+    pub fn delete_with(
+        &mut self,
+        name: &str,
+        old: Option<&Oid>,
+        first: impl FnOnce() -> Result<(), RefsError>,
+    ) -> Result<(), RefsError> {
+        let old_target = old.copied().map(RefTarget::Direct);
+        self.delete_cas_with(name, old_target.as_ref(), first)
+    }
+
     /// Delete `name` verifying optional `old_target` (`Direct` or `Symbolic`).
     pub fn delete_cas(
         &mut self,
         name: &str,
         old_target: Option<&RefTarget>,
     ) -> Result<(), RefsError> {
+        self.delete_cas_with(name, old_target, || Ok(()))
+    }
+
+    fn delete_cas_with(
+        &mut self,
+        name: &str,
+        old_target: Option<&RefTarget>,
+        first: impl FnOnce() -> Result<(), RefsError>,
+    ) -> Result<(), RefsError> {
         Self::require_valid(name)?;
         if let Some(stack) = self.reftable_stack_for(name) {
+            first()?;
             stack.delete_cas(name, old_target)?;
             return Ok(());
         }
@@ -502,6 +543,7 @@ impl FilesystemRefStore {
         };
 
         Self::check_old_target(&current_target, old_target)?;
+        first()?;
 
         // Rewrite `packed-refs` atomically FIRST so removing the loose file can
         // never resurrect the older packed OID for concurrent readers.
