@@ -264,7 +264,7 @@ pub(crate) fn fetch_specs_for(config_file: &Path, remote_name: &str) -> Vec<Stri
 /// `<refspec>`): a glob such as `+refs/heads/*:refs/remotes/origin/*`, or an
 /// exact pair such as `+refs/heads/main:refs/remotes/origin/main`. Negative
 /// (`^…`) and destination-less refspecs map nothing.
-pub(crate) fn map_refspec(spec: &str, src: &str) -> Option<String> {
+pub fn map_refspec(spec: &str, src: &str) -> Option<String> {
     let spec = spec.strip_prefix('+').unwrap_or(spec);
     if spec.starts_with('^') {
         return None;

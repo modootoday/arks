@@ -72,7 +72,7 @@ pub use clone::{
     clone_ssh, clone_ssh_with,
 };
 pub use config::{
-    RemoteConfig, add_remote, get_remote, list_remotes, remove_remote, set_remote_url,
+    RemoteConfig, add_remote, get_remote, list_remotes, map_refspec, remove_remote, set_remote_url,
 };
 pub use credential::{
     Credential, CredentialSource, approve as credential_approve, fill as credential_fill,
