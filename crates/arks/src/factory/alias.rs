@@ -16,23 +16,49 @@ pub enum Alias {
     Shell(String),
 }
 
-/// The alias configured for `name`, if any (`-c alias.x=...` included).
-pub fn lookup(name: &str) -> Option<Result<Alias, String>> {
+/// The value configured for the alias `name`, if any (`-c alias.x=...` included).
+pub fn value_of(name: &str) -> Option<String> {
     // Section and variable names cannot hold these; not a config lookup.
     if name.is_empty() || name.starts_with('-') || name.contains(['=', '\n']) {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    let value = arks_config::ConfigSet::load_discovered(&cwd).get(&format!("alias.{name}"))?;
+    arks_config::ConfigSet::load_discovered(&cwd).get(&format!("alias.{name}"))
+}
+
+/// What `help <alias>` says, and `<alias> --help` and `<alias> -h` before their help.
+/// Cite: <https://git-scm.com/docs/git-help>
+pub fn described(name: &str, value: &str) -> String {
+    format!("'{name}' is aliased to '{value}'")
+}
+
+/// `<alias> --help`: the words of the help to show, or how it ended.
+pub fn help_words(name: &str, value: &str) -> Result<Vec<String>, ExitCode> {
+    if value.trim_start().starts_with('!') {
+        println!("{}", described(name, value));
+        return Err(ExitCode::SUCCESS);
+    }
+    eprintln!("{}", described(name, value));
+    match split_command_line(value) {
+        Ok(words) => Ok(words),
+        Err(e) => {
+            eprintln!("fatal: bad alias.{name} string: {e}");
+            Err(ExitCode::from(128))
+        }
+    }
+}
+
+/// What the alias `name` with this value stands for.
+pub fn parse(name: &str, value: &str) -> Result<Alias, String> {
     let value = value.trim_start();
     if let Some(shell) = value.strip_prefix('!') {
-        return Some(Ok(Alias::Shell(shell.to_string())));
+        return Ok(Alias::Shell(shell.to_string()));
     }
-    Some(match split_command_line(value) {
+    match split_command_line(value) {
         Ok(words) if words.is_empty() => Err(format!("empty alias for {name}")),
         Ok(words) => Ok(Alias::Words(words)),
         Err(e) => Err(format!("bad alias.{name} string: {e}")),
-    })
+    }
 }
 
 /// Split like Git's `split_cmdline`: blanks separate words, single quotes are

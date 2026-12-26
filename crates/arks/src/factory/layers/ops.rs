@@ -2,6 +2,7 @@
 //! `shim`, `doctor`, `migrate`).
 
 use crate::cmd;
+use crate::factory::alias;
 use crate::factory::core::{
     ALL_PERSONALITIES, ARKS_ONLY, CommandDomain, CommandLayer, CommandMeta, CommandTier, FnCommand,
     HelpMode, LayerId, cli_result_to_exit, print_version,
@@ -122,6 +123,10 @@ impl CommandLayer for OpsLayer {
                             return cmd.execute(&child, &["--help".to_string()]);
                         }
                         help_render::print_subcommand_help(ctx.personality, cmd.meta());
+                        return ExitCode::SUCCESS;
+                    }
+                    if let Some(value) = ctx.registry.alias_value(ctx.personality, target) {
+                        println!("{}", alias::described(target, &value));
                         return ExitCode::SUCCESS;
                     }
                     help_render::print_generic_git_subcommand_help(ctx.personality, target);

@@ -172,3 +172,39 @@ fn merge_ff_config_sets_the_default_fast_forward_mode() {
     out(&root, &["merge", "-q", "--no-ff", "side", "-m", "mm"]);
     assert_eq!(parents(&root), 2);
 }
+
+#[test]
+fn help_names_what_an_alias_stands_for() {
+    let (_dir, root) = repo();
+    out(&root, &["config", "alias.l", "log -1 --format=%s"]);
+    out(&root, &["config", "alias.l2", "l"]);
+    out(&root, &["config", "alias.h", "!echo hi"]);
+    out(&root, &["config", "alias.log", "status"]);
+    let said = |value: &str| format!("'l' is aliased to '{value}'\n");
+
+    // `help <alias>` says so on the standard output, and that is all.
+    assert_eq!(out(&root, &["help", "l"]), said("log -1 --format=%s"));
+    assert_eq!(out(&root, &["help", "h"]), "'h' is aliased to '!echo hi'\n");
+    // A command wins over an alias of the same name.
+    assert!(!out(&root, &["help", "log"]).contains("aliased"));
+
+    // `--help` right after the alias: the same on the standard error, then the help.
+    let shown = arks(&root, &["l", "--help"]);
+    assert!(shown.status.success(), "{}", err(&shown));
+    assert!(err(&shown).starts_with(&said("log -1 --format=%s")));
+    assert!(String::from_utf8_lossy(&shown.stdout).contains("log"));
+    // Only one step is taken, and there is no page on an alias.
+    let second = arks(&root, &["l2", "--help"]);
+    assert_eq!(second.status.code(), Some(16), "{}", err(&second));
+    assert!(err(&second).contains("'l2' is aliased to 'l'\n"));
+
+    // A shell alias does not run for `--help`, and runs for `-h`.
+    let shell = arks(&root, &["h", "--help"]);
+    assert_eq!(
+        String::from_utf8_lossy(&shell.stdout),
+        "'h' is aliased to '!echo hi'\n"
+    );
+    let shell = arks(&root, &["h", "-h"]);
+    assert_eq!(String::from_utf8_lossy(&shell.stdout), "hi -h\n");
+    assert!(err(&shell).contains("'h' is aliased to '!echo hi'\n"));
+}

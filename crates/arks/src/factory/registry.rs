@@ -253,22 +253,30 @@ impl CommandRegistry {
                 GlobalParseAction::Dispatch { cmd, args, opts } => (cmd, args, opts),
                 other => return other,
             };
-            // A command always wins over an alias of the same name.
-            let alias = if self.is_command_name(personality, &cmd) {
-                None
-            } else {
-                super::alias::lookup(&cmd)
+            let Some(value) = self.alias_value(personality, &cmd) else {
+                return GlobalParseAction::Dispatch { cmd, args, opts };
             };
-            match alias {
-                None => return GlobalParseAction::Dispatch { cmd, args, opts },
-                Some(Err(msg)) => {
+            if args.first().is_some_and(|a| a == "--help") {
+                match self.help_of_alias(personality, &cmd, &value) {
+                    Ok(words) => {
+                        raw_args = words;
+                        continue;
+                    }
+                    Err(code) => return GlobalParseAction::Exit(code),
+                }
+            }
+            if matches!(args.as_slice(), [only] if only == "-h") {
+                eprintln!("{}", super::alias::described(&cmd, &value));
+            }
+            match super::alias::parse(&cmd, &value) {
+                Err(msg) => {
                     eprintln!("fatal: {msg}");
                     return GlobalParseAction::Exit(ExitCode::from(128));
                 }
-                Some(Ok(super::alias::Alias::Shell(command))) => {
+                Ok(super::alias::Alias::Shell(command)) => {
                     return GlobalParseAction::Exit(super::alias::run_shell(&command, &args));
                 }
-                Some(Ok(super::alias::Alias::Words(mut words))) => {
+                Ok(super::alias::Alias::Words(mut words)) => {
                     if expanded.contains(&cmd) {
                         // Git marks where the loop is entered and where it closes.
                         let last = expanded.len() - 1;
@@ -294,6 +302,33 @@ impl CommandRegistry {
                 }
             }
         }
+    }
+
+    /// The value of the alias `name`; a command always wins over an alias of the same name.
+    pub fn alias_value(&self, personality: Personality, name: &str) -> Option<String> {
+        if self.is_command_name(personality, name) {
+            return None;
+        }
+        super::alias::value_of(name)
+    }
+
+    /// `<alias> --help`: the help of the command that the alias begins with.
+    fn help_of_alias(
+        &self,
+        personality: Personality,
+        name: &str,
+        value: &str,
+    ) -> Result<Vec<String>, ExitCode> {
+        let words = super::alias::help_words(name, value)?;
+        let Some(first) = words.into_iter().next() else {
+            return Ok(vec!["help".into()]);
+        };
+        if self.is_command_name(personality, &first) {
+            return Ok(vec!["help".into(), first]);
+        }
+        // git leaves this to `man`, which ends with 16.
+        eprintln!("No manual entry for git{first}");
+        Err(ExitCode::from(16))
     }
 
     /// Whether `name` is a command of this personality or of the Git matrix.
