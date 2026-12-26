@@ -232,6 +232,8 @@ fn commands_for_another_repository_go_on() {
         (OWN, "r", &[], &["check-ref-format", "a/b"]),
         (OWN, "r", &[], &["stripspace"]),
         (OWN, "r", &[], &["init", "-q", "../n"]),
+        (OWN, "r", &[], &["init", "-q", "-b", "x", "../n"]),
+        (OWN, "r", &[], &["init", "-q", "../l/again"]),
         (OWN, "r", &[], &["clone", "-q", "../b.git", "../n"]),
         (OWN, "none", &[], &["config", "--list"]),
         (
