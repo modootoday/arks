@@ -79,7 +79,7 @@ pub(in crate::cmd) fn keep_unedited(
 }
 
 /// Whether the work-tree file has the content of `entry`, compared as it would be stored.
-fn has_content(
+pub(in crate::cmd) fn has_content(
     repo: &Repository,
     work: &Path,
     entry: &IndexEntry,

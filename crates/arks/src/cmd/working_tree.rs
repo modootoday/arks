@@ -384,7 +384,8 @@ fn reset_tree_paths(
             }
         }
     }
-    // An entry without a record forces a rewrite of its file below.
+    // An entry without times makes the checkout below write its file. As in git, a file that
+    // `target` has too and whose record fits is not written.
     let mut entries = Vec::new();
     for (path, f) in &target_files {
         if let Some(e) = unchanged.with(path, f.oid, f.mode) {
