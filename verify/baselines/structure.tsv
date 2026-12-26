@@ -383,7 +383,7 @@ function	crates/arks/src/cmd/config/mod.rs::cmd_config	200
 function	crates/arks/src/cmd/core/add.rs::cmd_add	750
 function	crates/arks/src/cmd/core/mod.rs::cmd_init	200
 function	crates/arks/src/cmd/core/mod.rs::cmd_rev_parse	200
-function	crates/arks/src/cmd/core/status.rs::cmd_status	450
+function	crates/arks/src/cmd/core/status.rs::cmd_status	400
 function	crates/arks/src/cmd/core/status.rs::write_porcelain_v2	200
 function	crates/arks/src/cmd/diff_cmd.rs::diff_queue	250
 function	crates/arks/src/cmd/diffcore/combined.rs::patch	250
