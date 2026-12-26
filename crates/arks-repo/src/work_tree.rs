@@ -1,70 +1,51 @@
-//! Work-tree resolution for a git directory, as git(1) and git-config(1) describe it.
-//!
-//! - git(1) `--git-dir`: specifying the git directory "turns off the repository discovery
-//!   ... and tells Git that you are at the top level of the working tree".
-//!   <https://git-scm.com/docs/git#Documentation/git.txt---git-dirltpathgt>
-//! - git-config(1) `core.worktree`: "can be overridden by the GIT_WORK_TREE environment
-//!   variable and the --work-tree command-line option. The value can be an absolute path or
-//!   relative to the path to the .git directory ... If --git-dir or GIT_DIR is specified but
-//!   none of --work-tree, GIT_WORK_TREE and core.worktree is specified, the current working
-//!   directory is regarded as the top level of your working tree." "If GIT_COMMON_DIR
-//!   environment variable is set, core.worktree is ignored".
-//!   <https://git-scm.com/docs/git-config#Documentation/git-config.txt-coreworktree>
-//! - git-config(1) `core.bare`: "If true this repository is assumed to be bare and has no
-//!   working directory associated with it."
-//!   <https://git-scm.com/docs/git-config#Documentation/git-config.txt-corebare>
-//!
-//! Details the documents leave open follow stock git 2.43.0 as measured on the host
-//! (advisory): `core.bare = true` with `core.worktree` warns and stays bare;
-//! `GIT_WORK_TREE` wins over `core.bare = true`; without `extensions.worktreeConfig` the
-//! repository config's `core.bare` and `core.worktree` are ignored for a git directory
-//! with a `commondir` file (a linked worktree), and with it they apply to every git
-//! directory and `config.worktree` overrides them; a repository is bare when `core.bare`
-//! is not `false` and no work tree was found. A relative `core.worktree` is resolved as
-//! git does it, by changing to the git directory and then to the value and reading the
-//! current directory, so `..` is taken physically and a missing directory is fatal; any
-//! other work tree may lack its last component only ("Invalid path" otherwise). An
-//! invalid boolean in `core.bare` or `GIT_IMPLICIT_WORK_TREE` is fatal.
+//! Which directory is the work tree, after git(1), OPTIONS, and git-config(1),
+//! core.bare and core.worktree. "Measured" marks what runs of git 2.43.0 and
+//! 2.56.1 add; where the two differ, 2.56.1 counts.
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::{fs, io};
+
+use crate::config_text::{Entries, Entry, config_bool};
+
+/// The number in git's message. Measured: 33 links in one path are still
+/// followed, the next one is refused.
+const LINKS_NAMED: usize = 32;
 
 /// How the git directory was reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitDirReached {
     /// Named by `GIT_DIR` or `--git-dir`.
     Explicit,
-    /// Found by discovery as `<dir>/.git` (a directory or a `gitdir:` file).
+    /// Found as `<dir>/.git`, a directory or a file.
     DiscoveredIn(PathBuf),
-    /// Found by discovery as a directory that is itself a git directory.
+    /// The search found a directory that is itself a git directory.
     DiscoveredGitDir,
 }
 
-/// `core.bare` and `core.worktree` as they apply to one git directory.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// `core.bare` and `core.worktree`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CoreLayout {
     pub bare: Option<bool>,
-    /// The value's bytes as a path: unchanged on Unix, as stock git uses them.
+    /// On Unix the bytes of the value, unchanged.
     pub worktree: Option<PathBuf>,
 }
 
-/// What the command line and the environment say about the work tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the command line and the environment say.
+#[derive(Debug, Clone)]
 pub struct WorkTreeRequest {
-    /// `--work-tree` or `GIT_WORK_TREE`, already made absolute against `cwd`.
+    /// `--work-tree` or `GIT_WORK_TREE`, absolute.
     pub work_tree: Option<PathBuf>,
-    /// False under `--bare` (or `GIT_IMPLICIT_WORK_TREE=0`): an explicit git directory
-    /// without a configured work tree then has none, instead of the current directory.
-    /// An error is the fatal message for an invalid `GIT_IMPLICIT_WORK_TREE`, reported
-    /// only when the value is needed, as stock git reads it.
+    /// `GIT_IMPLICIT_WORK_TREE`, or the text of its error.
     pub implicit_work_tree: Result<bool, String>,
-    /// `--bare`: `core.bare` defaults to true when the configuration does not set it.
+    /// `--bare`.
     pub bare_option: bool,
-    /// The current directory, the work tree of last resort for an explicit git directory.
+    /// Where the command was started.
     pub cwd: PathBuf,
 }
 
 impl WorkTreeRequest {
-    /// No command-line or environment input; for opening a repository found by discovery.
+    /// Nothing from the command line or the environment.
     pub fn discovery_only(cwd: PathBuf) -> Self {
         Self {
             work_tree: None,
@@ -75,353 +56,43 @@ impl WorkTreeRequest {
     }
 }
 
-/// The resolved work tree, and whether the configuration combined `core.bare = true`
-/// with `core.worktree` (stock git warns "core.bare and core.worktree do not make sense").
-/// `work_tree` is lexical here; [`realize_work_tree`] gives the path stock git uses.
+/// The answer of [`resolve_work_tree`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedWorkTree {
     pub work_tree: Option<PathBuf>,
-    /// The `core.worktree` value when the work tree came from it.
-    pub from_core_worktree: Option<PathBuf>,
-    pub core: CoreLayout,
+    /// `core.bare` after `--bare` has had its say.
+    pub core_bare: Option<bool>,
+    /// git warns: core.bare and core.worktree do not make sense.
     pub bare_and_worktree_conflict: bool,
 }
 
-/// Resolve the work tree of `git_dir` (absolute) reached as `reached`, without touching
-/// the filesystem. An error is the fatal message for an invalid `GIT_IMPLICIT_WORK_TREE`.
-pub fn resolve_work_tree(
-    git_dir: &Path,
-    reached: &GitDirReached,
-    core: &CoreLayout,
-    request: &WorkTreeRequest,
-) -> Result<ResolvedWorkTree, String> {
-    let mut core = core.clone();
-    if core.bare.is_none() && request.bare_option {
-        core.bare = Some(true);
-    }
-    let bare_cfg = core.bare == Some(true);
-    let mut conflict = false;
-    let mut from_core_worktree = None;
-    let explicit = matches!(reached, GitDirReached::Explicit)
-        || request.work_tree.is_some()
-        || core.worktree.is_some();
-    let work_tree = if explicit {
-        if let Some(wt) = &request.work_tree {
-            Some(wt.clone())
-        } else if bare_cfg {
-            conflict = core.worktree.is_some();
-            None
-        } else if let Some(cfg) = &core.worktree {
-            from_core_worktree = Some(cfg.clone());
-            Some(join_config_path(git_dir, cfg))
-        } else if request.implicit_work_tree.clone()? {
-            Some(request.cwd.clone())
-        } else {
-            None
-        }
-    } else {
-        match reached {
-            GitDirReached::DiscoveredIn(dir) if !bare_cfg => Some(dir.clone()),
-            _ => None,
-        }
-    };
-    Ok(ResolvedWorkTree {
-        work_tree,
-        from_core_worktree,
-        core,
-        bare_and_worktree_conflict: conflict,
-    })
-}
-
-/// The work tree stock git uses for `resolved`, or its fatal message.
-///
-/// A relative `core.worktree` is resolved as git's `setup_explicit_git_dir` does: change
-/// to the git directory, then to the value, and read the current directory, so `..` is
-/// physical (a git directory reached through a symlink resolves against its target) and
-/// a missing directory fails with "cannot chdir to '<value>'". Any other work tree is
-/// taken through git's `real_pathdup`, which accepts a missing last component only and
-/// otherwise fails with "Invalid path '<prefix>'".
-pub fn realize_work_tree(
-    git_dir: &Path,
-    resolved: &ResolvedWorkTree,
-) -> Result<Option<PathBuf>, String> {
-    let Some(work_tree) = &resolved.work_tree else {
-        return Ok(None);
-    };
-    if let Some(value) = &resolved.from_core_worktree
-        && !value.is_absolute()
-    {
-        let chdir = |shown: &Path, target: &Path| -> Result<PathBuf, String> {
-            let shown = shown.display();
-            match std::fs::canonicalize(target) {
-                Ok(p) if p.is_dir() => Ok(p),
-                Ok(_) => Err(format!("cannot chdir to '{shown}': Not a directory")),
-                Err(e) => Err(format!("cannot chdir to '{shown}': {}", os_message(&e))),
-            }
-        };
-        let git_dir_real = chdir(git_dir, git_dir)?;
-        return Ok(Some(without_verbatim_prefix(chdir(
-            value,
-            &git_dir_real.join(value),
-        )?)));
-    }
-    #[cfg(unix)]
-    {
-        physical_path(work_tree).map(Some)
-    }
-    #[cfg(not(unix))]
-    {
-        // Windows keeps the path as given: a `subst` or mapped drive letter stays.
-        check_real_path(work_tree)?;
-        Ok(Some(work_tree.clone()))
-    }
-}
-
-/// git's `strbuf_realpath` with the last component allowed to be missing, as stock git
-/// resolves an absolute `core.worktree`, `GIT_WORK_TREE` or `--work-tree` (it changes
-/// into the directory and reads it back): symlinks and `..` are resolved; a missing last
-/// component is kept after its resolved parent; a missing earlier component is
-/// `Invalid path '<resolved prefix>/<component>'` (measured: stock git 2.43.0, host,
-/// advisory).
-#[cfg(unix)]
-fn physical_path(path: &Path) -> Result<PathBuf, String> {
-    let invalid = |shown: &Path, e: &std::io::Error| {
-        format!("Invalid path '{}': {}", shown.display(), os_message(e))
-    };
-    match std::fs::canonicalize(path) {
-        Ok(p) => return Ok(p),
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(invalid(path, &e)),
-        Err(_) => {}
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(p) = std::fs::canonicalize(parent)
-    {
-        return Ok(p.join(name));
-    }
-    // The deepest existing ancestor, resolved, and the component below it that is missing.
-    let mut missing = path;
-    for a in path.ancestors().skip(1) {
-        if let Ok(real) = std::fs::canonicalize(a) {
-            let next = missing.file_name().map(Path::new).unwrap_or(Path::new(""));
-            let e = std::io::Error::from(std::io::ErrorKind::NotFound);
-            return Err(invalid(&real.join(next), &e));
-        }
-        missing = a;
-    }
-    check_real_path(path).map(|()| path.to_path_buf())
-}
-
-/// git's `strbuf_realpath`: every component but the last must exist.
-fn check_real_path(path: &Path) -> Result<(), String> {
-    match std::fs::metadata(path) {
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(format!(
-                "Invalid path '{}': {}",
-                path.display(),
-                os_message(&e)
-            ));
-        }
-        Err(_) => {}
-    }
-    let mut ancestors: Vec<&Path> = path.ancestors().skip(1).collect();
-    ancestors.reverse();
-    for prefix in ancestors {
-        if prefix.as_os_str().is_empty() {
-            continue;
-        }
-        if let Err(e) = std::fs::metadata(prefix) {
-            return Err(format!(
-                "Invalid path '{}': {}",
-                prefix.display(),
-                os_message(&e)
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// An OS error as git's `strerror` prints it: the C library's English text for the
-/// errors a path lookup gives (Git for Windows prints the same, where the system message
-/// would be localized), else the system message without Rust's " (os error N)" suffix.
-fn os_message(e: &std::io::Error) -> String {
-    use std::io::ErrorKind;
-    match e.kind() {
-        ErrorKind::NotFound => return "No such file or directory".into(),
-        ErrorKind::NotADirectory => return "Not a directory".into(),
-        ErrorKind::PermissionDenied => return "Permission denied".into(),
-        _ => {}
-    }
-    let s = e.to_string();
-    match s.rfind(" (os error ") {
-        Some(at) => s[..at].to_string(),
-        None => s,
-    }
-}
-
-/// A canonical path without the Windows verbatim prefix: `\\?\C:\x` is `C:\x` and
-/// `\\?\UNC\server\share\x` is `\\server\share\x`. Other paths are unchanged.
-pub fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
-    }
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
-    }
-    path
-}
-
-/// git(1) `is_bare_repository`: bare unless `core.bare` is `false` or a work tree exists.
-pub fn is_bare(core_bare: Option<bool>, work_tree: Option<&Path>) -> bool {
-    core_bare != Some(false) && work_tree.is_none()
-}
-
-/// `core.worktree` is absolute or relative to the git directory.
-fn join_config_path(git_dir: &Path, p: &Path) -> PathBuf {
-    if p.is_absolute() {
-        return p.to_path_buf();
-    }
-    normalize_lexically(&git_dir.join(p))
-}
-
-/// A config value's bytes as a path. On Unix the bytes are the path, as stock git uses
-/// them (`\xff` stays one byte). On Windows a path is UTF-16 and git for Windows reads
-/// config values as UTF-8, so bytes that are not UTF-8 are replaced (U+FFFD).
-pub(crate) fn path_from_config_bytes(bytes: &[u8]) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
-    }
-    #[cfg(not(unix))]
-    {
-        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
-    }
-}
-
-/// Remove `.` and resolve `..` without touching the filesystem, so a relative
-/// `core.worktree` such as `../view` names the directory beside the git directory even
-/// when it does not exist.
-fn normalize_lexically(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Parse a git-config boolean as stock git does (`git_parse_maybe_bool`): `true`/`yes`/`on`
-/// and `false`/`no`/`off`/empty, case-insensitive, or an integer (true when not zero) as
-/// [`parse_config_int`] reads it. A key with no `=` is true.
-pub fn parse_config_bool(value: Option<&str>) -> Option<bool> {
-    let Some(v) = value else {
-        return Some(true);
-    };
-    match v.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" => Some(true),
-        "false" | "no" | "off" | "" => Some(false),
-        _ => parse_config_int(v).map(|n| n != 0),
-    }
-}
-
-/// Parse a git-config `int` as stock git does (`git_parse_int`): `strtoimax` with base 0
-/// (leading white space and a sign allowed; `0x` hex, a leading `0` octal), then an
-/// optional unit `k`, `m` or `g` (case-insensitive) and nothing after it; the scaled value
-/// must lie within `-INT_MAX..=INT_MAX`.
-pub fn parse_config_int(value: &str) -> Option<i64> {
-    config_int(value).ok()
-}
-
-/// [`parse_config_int`] with git's reason for a value it rejects, as `die_bad_number`
-/// words it: `invalid unit` (`EINVAL`: no digits, or a unit other than `k`, `m`, `g`) or
-/// `out of range` (`ERANGE`: past `strtoimax`, checked before the unit, or past `INT_MAX`
-/// once scaled).
-pub fn config_int(value: &str) -> Result<i64, &'static str> {
-    const INT_MAX: i128 = i32::MAX as i128;
-    const INVALID: &str = "invalid unit";
-    const RANGE: &str = "out of range";
-    let s = value.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
-    let (negative, s) = match s.as_bytes().first() {
-        Some(b'-') => (true, &s[1..]),
-        Some(b'+') => (false, &s[1..]),
-        _ => (false, s),
-    };
-    let hex_digits = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .filter(|h| h.starts_with(|c: char| c.is_ascii_hexdigit()));
-    let (radix, body) = match hex_digits {
-        Some(h) => (16, h),
-        None if s.starts_with('0') => (8, s),
-        None => (10, s),
-    };
-    let len = body
-        .find(|c: char| !c.is_digit(radix))
-        .unwrap_or(body.len());
-    if len == 0 {
-        return Err(INVALID);
-    }
-    // Past `strtoimax`'s range is ERANGE in git; longer digit strings overflow here too.
-    let magnitude = i128::from_str_radix(&body[..len], radix).map_err(|_| RANGE)?;
-    if magnitude > i128::from(i64::MAX) + i128::from(negative) {
-        return Err(RANGE);
-    }
-    let factor: i128 = match body[len..].to_ascii_lowercase().as_str() {
-        "" => 1,
-        "k" => 1 << 10,
-        "m" => 1 << 20,
-        "g" => 1 << 30,
-        _ => return Err(INVALID),
-    };
-    let scaled = magnitude.checked_mul(factor).ok_or(RANGE)?;
-    if scaled > INT_MAX {
-        return Err(RANGE);
-    }
-    Ok(if negative { -scaled } else { scaled } as i64)
-}
-
-/// Apply the `[core]` `bare` and `worktree` keys of a config file's text to `core`
-/// (later values win, as for any single-valued key), with git's config syntax
-/// ([`crate::config_text`]). An error is stock git's fatal message: a line git cannot
-/// parse, a `core.worktree` with no value, or a `core.bare` that is not a boolean.
+/// Puts the two keys of `file`, whose bytes are `text`, over those in `core`.
+/// Measured: the first bad key or bad line in the order of the file is
+/// reported. Prints the `error:` line that git has before its last message.
 pub(crate) fn read_core_layout(
     text: &[u8],
     file: &Path,
     core: &mut CoreLayout,
 ) -> Result<(), String> {
-    let bad_line = |n: usize| format!("bad config line {n} in file {}", file.display());
-    let entries = crate::config_text::parse(text).map_err(bad_line)?;
-    for e in entries {
-        if e.section != "core" || e.subsection.is_some() {
+    let bad_line = |line| {
+        message(&format!(
+            "bad config line {line} in file {}",
+            file.display()
+        ))
+    };
+    for entry in Entries::new(text) {
+        let entry = entry.map_err(bad_line)?;
+        if entry.section != "core" || entry.subsection.is_some() {
             continue;
         }
-        match (e.key.as_str(), e.value) {
-            ("bare", value) => match parse_config_bool(value.as_deref()) {
-                Some(b) => core.bare = Some(b),
-                None => {
-                    return Err(format!(
-                        "bad boolean config value '{}' for 'core.bare'",
-                        value.unwrap_or_default()
-                    ));
-                }
-            },
-            ("worktree", Some(_)) => {
-                core.worktree = Some(path_from_config_bytes(e.raw.as_deref().unwrap_or_default()));
-            }
-            ("worktree", None) => {
-                // git reports the key with error() and then dies on the line.
-                eprintln!("error: missing value for 'core.worktree'");
-                return Err(bad_line(e.line));
+        match entry.key.as_str() {
+            "bare" => core.bare = Some(bare_value(&entry)?),
+            "worktree" => {
+                let Some(value) = &entry.value else {
+                    eprintln!("error: missing value for 'core.worktree'");
+                    return Err(bad_line(entry.line));
+                };
+                core.worktree = Some(path_from_bytes(value));
             }
             _ => {}
         }
@@ -429,311 +100,433 @@ pub(crate) fn read_core_layout(
     Ok(())
 }
 
+fn bare_value(entry: &Entry) -> Result<bool, String> {
+    let value = entry.value.as_deref();
+    config_bool(value).ok_or_else(|| {
+        let value = String::from_utf8_lossy(value.unwrap_or_default());
+        message(&format!(
+            "bad boolean config value '{value}' for 'core.bare'"
+        ))
+    })
+}
+
+/// The work tree that git uses, or git's message.
+/// Measured order: the request, `--bare`, `core.worktree` (unless `core.bare`
+/// is true), `core.bare`, and then how the git directory was reached.
+pub fn resolve_work_tree(
+    git_dir: &Path,
+    reached: &GitDirReached,
+    core: &CoreLayout,
+    request: &WorkTreeRequest,
+) -> Result<ResolvedWorkTree, String> {
+    let is_core_bare = core.bare == Some(true);
+    let mut conflict = false;
+    let work_tree = if let Some(path) = &request.work_tree {
+        Some(real_path(path)?)
+    } else if request.bare_option {
+        // 2.43.0 still looks at core.worktree here.
+        None
+    } else if let Some(path) = &core.worktree {
+        conflict = is_core_bare;
+        if conflict {
+            None
+        } else {
+            Some(configured_work_tree(&request.cwd.join(git_dir), path)?)
+        }
+    } else if is_core_bare {
+        None
+    } else {
+        match reached {
+            GitDirReached::DiscoveredGitDir => None,
+            GitDirReached::DiscoveredIn(dir) => Some(physical(dir)),
+            // git-config(1), core.worktree: the current directory. Measured:
+            // GIT_IMPLICIT_WORK_TREE is read here and nowhere else.
+            GitDirReached::Explicit => request
+                .implicit_work_tree
+                .clone()?
+                .then(|| physical(&request.cwd)),
+        }
+    };
+    Ok(ResolvedWorkTree {
+        work_tree,
+        // Measured: --bare does not override `core.bare = false`.
+        core_bare: core.bare.or(request.bare_option.then_some(true)),
+        bare_and_worktree_conflict: conflict,
+    })
+}
+
+/// The answer of `rev-parse --is-bare-repository`.
+///
+/// Measured: true without a work tree, unless `core.bare` is false.
+pub fn is_bare(core_bare: Option<bool>, work_tree: Option<&Path>) -> bool {
+    work_tree.is_none() && core_bare != Some(false)
+}
+
+/// A path without the Windows `\\?\` form, any other path unchanged.
+pub fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return path;
+    };
+    let mut short = OsString::new();
+    match prefix.kind() {
+        Prefix::VerbatimDisk(letter) => short.push(format!("{}:", char::from(letter))),
+        Prefix::VerbatimUNC(server, share) => {
+            short.push(r"\\");
+            short.push(server);
+            short.push(r"\");
+            short.push(share);
+        }
+        _ => return path,
+    }
+    short.push(parts.as_path());
+    PathBuf::from(short)
+}
+
+/// The directory that `core.worktree` names.
+/// git-config(1), core.worktree: absolute, or relative to the git directory.
+/// Measured: an absolute one may lack its last part, a relative one is entered.
+fn configured_work_tree(git_dir: &Path, value: &Path) -> Result<PathBuf, String> {
+    if value.has_root() {
+        return real_path(&git_dir.join(value));
+    }
+    enter(git_dir, value).map_err(|error| {
+        let (value, reason) = (value.display(), reason(&error));
+        message(&format!("cannot chdir to '{value}': {reason}"))
+    })
+}
+
+/// The directory where a change to `value` from `base` ends.
+fn enter(base: &Path, value: &Path) -> io::Result<PathBuf> {
+    if value.as_os_str().is_empty() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let target = without_verbatim_prefix(base.to_path_buf()).join(value);
+    // With `.` at the end the system also asks for the right to enter.
+    if !fs::metadata(target.join("."))?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    fs::canonicalize(target).map(without_verbatim_prefix)
+}
+
+/// A directory without links; as it is if the system cannot tell.
+fn physical(dir: &Path) -> PathBuf {
+    without_verbatim_prefix(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+}
+
+/// Follows all links of an absolute path. Only the last part may be missing,
+/// and only if nothing comes after it, not even a separator (measured).
+fn real_path(path: &Path) -> Result<PathBuf, String> {
+    let mut found = PathBuf::new();
+    let mut waiting = steps(path);
+    let mut goes_on = has_open_end(path);
+    let mut links = 0;
+    while let Some(step) = waiting.pop() {
+        match Path::new(&step).components().next() {
+            Some(Component::Prefix(_) | Component::RootDir) => found.push(&step),
+            Some(Component::ParentDir) => {
+                found.pop();
+            }
+            Some(Component::Normal(name)) => {
+                found.push(name);
+                let may_lack = waiting.is_empty() && !goes_on;
+                let Some(target) = link_target(&found, may_lack)? else {
+                    continue;
+                };
+                links += 1;
+                if links > LINKS_NAMED + 1 {
+                    let path = path.display();
+                    let text = format!("More than {LINKS_NAMED} nested symlinks on path '{path}'");
+                    return Err(message(&text));
+                }
+                goes_on |= waiting.is_empty() && has_open_end(&target);
+                found.pop();
+                waiting.extend(steps(&target));
+            }
+            Some(Component::CurDir) | None => {}
+        }
+    }
+    // Windows: the names as the disk has them, long and in their own case.
+    Ok(if cfg!(windows) {
+        physical(&found)
+    } else {
+        found
+    })
+}
+
+/// Where the link `path` leads, `None` for anything else.
+fn link_target(path: &Path, may_lack: bool) -> Result<Option<PathBuf>, String> {
+    let target = match fs::symlink_metadata(path) {
+        Ok(data) if data.file_type().is_symlink() => fs::read_link(path).map(Some),
+        Ok(_) => Ok(None),
+        Err(error) if may_lack && error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    target.map_err(|error| {
+        let (path, reason) = (path.display(), reason(&error));
+        message(&format!("Invalid path '{path}': {reason}"))
+    })
+}
+
+/// The parts of a path, the first one last.
+fn steps(path: &Path) -> Vec<OsString> {
+    let parts = path.components().rev();
+    parts.map(|part| part.as_os_str().to_os_string()).collect()
+}
+
+/// Tells whether a path ends in a separator or in `.` after one.
+/// [`Path::components`] leaves both out.
+fn has_open_end(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let bytes = bytes.strip_suffix(b".").unwrap_or(bytes);
+    let last = bytes.last().map(|&b| char::from(b));
+    last.is_some_and(std::path::is_separator)
+}
+
+/// The words git has for an error, the same on every system.
+fn reason(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::NotFound => "No such file or directory".into(),
+        io::ErrorKind::NotADirectory => "Not a directory".into(),
+        io::ErrorKind::PermissionDenied => "Permission denied".into(),
+        _ => {
+            // Unix: the words of the system are the ones git prints.
+            let text = error.to_string();
+            let end = text.rfind(" (os error").unwrap_or(text.len());
+            text[..end].to_string()
+        }
+    }
+}
+
+/// Measured: git prints `?` for control bytes other than tab and line end.
+fn message(text: &str) -> String {
+    let shown = |c: char| {
+        if c.is_ascii_control() && !matches!(c, '\t' | '\n') {
+            '?'
+        } else {
+            c
+        }
+    };
+    text.chars().map(shown).collect()
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes).into()
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    String::from_utf8_lossy(bytes).into_owned().into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
-    fn abs(p: &str) -> PathBuf {
+    /// A new directory that holds `repo.git`, `wt` and `cwd`.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static COUNT: AtomicU32 = AtomicU32::new(0);
+            let count = COUNT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("arks-work-tree-{}-{count}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            for name in ["repo.git", "wt", "cwd"] {
+                fs::create_dir_all(dir.join(name)).unwrap();
+            }
+            fs::write(dir.join("repo.git").join("HEAD"), "x").unwrap();
+            Self(physical(&dir))
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+
+        fn request(&self) -> WorkTreeRequest {
+            WorkTreeRequest::discovery_only(self.path("cwd"))
+        }
+
+        fn resolve(
+            &self,
+            reached: &GitDirReached,
+            core: &CoreLayout,
+            request: &WorkTreeRequest,
+        ) -> Result<ResolvedWorkTree, String> {
+            resolve_work_tree(&self.path("repo.git"), reached, core, request)
+        }
+
+        /// The answer for a named git directory with this `core.worktree`.
+        fn configured(&self, value: impl Into<PathBuf>) -> Result<Option<PathBuf>, String> {
+            let core = layout(None, Some(value.into()));
+            let answer = self.resolve(&GitDirReached::Explicit, &core, &self.request())?;
+            Ok(answer.work_tree)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn layout(bare: Option<bool>, worktree: Option<PathBuf>) -> CoreLayout {
+        CoreLayout { bare, worktree }
+    }
+
+    #[test]
+    fn keys_of_the_layout() {
+        let file = Path::new("config");
+        let mut core = CoreLayout::default();
+        let text = b"[core]\nbare\nworktree = a\n[core \"x\"]\nbare = 0\n";
+        read_core_layout(text, file, &mut core).unwrap();
+        assert_eq!(core, layout(Some(true), Some("a".into())));
+        read_core_layout(b"[core]\nbare = no\n", file, &mut core).unwrap();
+        assert_eq!(core, layout(Some(false), Some("a".into())));
+    }
+
+    #[test]
+    fn first_error_of_the_layout() {
+        let bad = "bad boolean config value 'a?b' for 'core.bare'";
+        for (text, want) in [
+            ("[core]\nbare = a\rb\n%\n", bad),
+            ("[core]\n%\nbare = x\n", "bad config line 2 in file config"),
+            ("[core]\nworktree\n", "bad config line 2 in file config"),
+        ] {
+            let mut core = CoreLayout::default();
+            let answer = read_core_layout(text.as_bytes(), Path::new("config"), &mut core);
+            assert_eq!(answer, Err(want.to_string()), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn work_tree_without_configuration() {
+        let dir = Scratch::new();
+        let core = CoreLayout::default();
+        let tree = |reached: GitDirReached, request: &WorkTreeRequest| {
+            dir.resolve(&reached, &core, request).unwrap().work_tree
+        };
+        let mut request = dir.request();
+        let found = GitDirReached::DiscoveredIn(dir.path("wt"));
+        assert_eq!(
+            tree(GitDirReached::Explicit, &request),
+            Some(dir.path("cwd"))
+        );
+        assert_eq!(tree(GitDirReached::DiscoveredGitDir, &request), None);
+        request.implicit_work_tree = Err("bad".into());
+        assert_eq!(tree(found.clone(), &request), Some(dir.path("wt")));
+        let answer = dir.resolve(&GitDirReached::Explicit, &core, &request);
+        assert_eq!(answer, Err("bad".into()));
+        request.implicit_work_tree = Ok(false);
+        assert_eq!(tree(GitDirReached::Explicit, &request), None);
+        request.work_tree = Some(dir.path("new"));
+        assert_eq!(tree(found, &request), Some(dir.path("new")));
+    }
+
+    #[test]
+    fn bare_and_configured_work_tree() {
+        let dir = Scratch::new();
+        let mut request = dir.request();
+        let named = GitDirReached::Explicit;
+        let both = layout(Some(true), Some(dir.path("wt")));
+        let answer = dir.resolve(&named, &both, &request).unwrap();
+        assert!(answer.bare_and_worktree_conflict && answer.work_tree.is_none());
+
+        request.bare_option = true;
+        let answer = dir.resolve(&named, &both, &request).unwrap();
+        assert!(!answer.bare_and_worktree_conflict && answer.work_tree.is_none());
+        for (bare, want) in [(None, true), (Some(false), false)] {
+            let answer = dir.resolve(&named, &layout(bare, None), &request).unwrap();
+            assert_eq!((answer.core_bare, answer.work_tree), (Some(want), None));
+        }
+
+        request.work_tree = Some(dir.path("cwd"));
+        let answer = dir.resolve(&named, &both, &request).unwrap();
+        assert_eq!(answer.work_tree, Some(dir.path("cwd")));
+        assert!(!answer.bare_and_worktree_conflict);
+    }
+
+    #[test]
+    fn answers_for_bare() {
+        let tree = Some(Path::new("x"));
+        assert!(is_bare(None, None) && is_bare(Some(true), None));
+        assert!(!is_bare(Some(false), None) && !is_bare(Some(true), tree));
+    }
+
+    #[test]
+    fn relative_core_worktree() {
+        let dir = Scratch::new();
+        let up = Path::new("..");
+        assert_eq!(dir.configured(up.join("wt")), Ok(Some(dir.path("wt"))));
+        assert_eq!(dir.configured("."), Ok(Some(dir.path("repo.git"))));
+        for (value, reason) in [
+            ("", "No such file or directory"),
+            ("none", "No such file or directory"),
+            ("HEAD", "Not a directory"),
+        ] {
+            let want = format!("cannot chdir to '{value}': {reason}");
+            assert_eq!(dir.configured(value), Err(want));
+        }
+    }
+
+    #[test]
+    fn absolute_core_worktree() {
+        let dir = Scratch::new();
+        let up = dir.path("wt").join("..").join("new");
+        assert_eq!(dir.configured(up), Ok(Some(dir.path("new"))));
+        let lacks = dir.path("no");
+        let want = format!(
+            "Invalid path '{}': No such file or directory",
+            lacks.display()
+        );
+        for value in [
+            lacks.join("x"),
+            lacks.join(""),
+            lacks.join(".."),
+            lacks.join("."),
+        ] {
+            assert_eq!(dir.configured(value), Err(want.clone()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_core_worktree() {
+        use std::os::unix::fs::symlink;
+        let dir = Scratch::new();
+        symlink("wt", dir.path("link")).unwrap();
+        symlink("new", dir.path("near")).unwrap();
+        symlink("loop", dir.path("loop")).unwrap();
+        symlink("wt", dir.path("0")).unwrap();
+        for i in 1..=33 {
+            symlink((i - 1).to_string(), dir.path(&i.to_string())).unwrap();
+        }
+        assert_eq!(dir.configured(dir.path("32")), Ok(Some(dir.path("wt"))));
+        assert!(dir.configured(dir.path("33")).is_err());
+        assert_eq!(dir.configured("../link"), Ok(Some(dir.path("wt"))));
+        assert_eq!(
+            dir.configured(dir.path("link/x")),
+            Ok(Some(dir.path("wt/x")))
+        );
+        assert_eq!(dir.configured(dir.path("near")), Ok(Some(dir.path("new"))));
+        assert!(dir.configured(dir.path("near/")).is_err());
+        let answer = dir.configured(dir.path("loop"));
+        assert!(answer.is_err_and(|text| text.starts_with("More than 32 nested symlinks")));
+    }
+
+    #[test]
+    fn verbatim_prefix() {
+        let short = |text: &str| without_verbatim_prefix(text.into());
+        assert_eq!(short("x"), Path::new("x"));
         if cfg!(windows) {
-            PathBuf::from(format!("C:{}", p.replace('/', "\\")))
+            assert_eq!(short(r"\\?\C:\x"), Path::new(r"C:\x"));
+            assert_eq!(short(r"\\?\UNC\s\x"), Path::new(r"\\s\x"));
+            assert_eq!(short(r"\\?\UNC\s\x\y"), Path::new(r"\\s\x\y"));
         } else {
-            PathBuf::from(p)
+            assert_eq!(short(r"\\?\C:\x"), Path::new(r"\\?\C:\x"));
         }
-    }
-
-    fn req(work_tree: Option<&str>) -> WorkTreeRequest {
-        WorkTreeRequest {
-            work_tree: work_tree.map(abs),
-            implicit_work_tree: Ok(true),
-            bare_option: false,
-            cwd: abs("/cwd"),
-        }
-    }
-
-    fn core(bare: Option<bool>, worktree: Option<&str>) -> CoreLayout {
-        CoreLayout {
-            bare,
-            worktree: worktree.map(PathBuf::from),
-        }
-    }
-
-    fn wt(reached: &GitDirReached, c: &CoreLayout, r: &WorkTreeRequest) -> Option<PathBuf> {
-        resolve_work_tree(&abs("/r/v.git"), reached, c, r)
-            .unwrap()
-            .work_tree
-    }
-
-    #[test]
-    fn explicit_git_dir_order_is_env_then_config_then_cwd() {
-        let e = GitDirReached::Explicit;
-        assert_eq!(
-            wt(&e, &core(Some(false), None), &req(None)),
-            Some(abs("/cwd"))
-        );
-        assert_eq!(wt(&e, &core(None, None), &req(None)), Some(abs("/cwd")));
-        assert_eq!(
-            wt(&e, &core(Some(false), Some("/r/v")), &req(None)),
-            Some(abs("/r/v"))
-        );
-        assert_eq!(
-            wt(&e, &core(Some(false), Some("../v")), &req(None)),
-            Some(abs("/r/v"))
-        );
-        assert_eq!(
-            wt(&e, &core(Some(false), Some("/r/other")), &req(Some("/r/v"))),
-            Some(abs("/r/v"))
-        );
-    }
-
-    #[test]
-    fn core_bare_true_stays_bare_unless_the_work_tree_is_given() {
-        let e = GitDirReached::Explicit;
-        let r =
-            resolve_work_tree(&abs("/r/b.git"), &e, &core(Some(true), None), &req(None)).unwrap();
-        assert_eq!(r.work_tree, None);
-        assert!(!r.bare_and_worktree_conflict);
-        let r = resolve_work_tree(
-            &abs("/r/b.git"),
-            &e,
-            &core(Some(true), Some("/r/b")),
-            &req(None),
-        )
-        .unwrap();
-        assert_eq!(r.work_tree, None);
-        assert!(r.bare_and_worktree_conflict);
-        assert_eq!(
-            wt(&e, &core(Some(true), None), &req(Some("/r/b"))),
-            Some(abs("/r/b"))
-        );
-    }
-
-    #[test]
-    fn bare_option_turns_off_the_implicit_work_tree() {
-        let e = GitDirReached::Explicit;
-        let mut r = req(None);
-        r.bare_option = true;
-        r.implicit_work_tree = Ok(false);
-        let out = resolve_work_tree(&abs("/r/v.git"), &e, &core(None, None), &r).unwrap();
-        assert_eq!(out.work_tree, None);
-        assert!(is_bare(out.core.bare, out.work_tree.as_deref()));
-        // `core.bare = false` in the configuration wins over `--bare`.
-        let out = resolve_work_tree(&abs("/r/v.git"), &e, &core(Some(false), None), &r).unwrap();
-        assert_eq!(out.work_tree, None);
-        assert!(!is_bare(out.core.bare, out.work_tree.as_deref()));
-        // `--work-tree` still applies.
-        r.work_tree = Some(abs("/r/v"));
-        assert_eq!(wt(&e, &core(None, None), &r), Some(abs("/r/v")));
-    }
-
-    #[test]
-    fn discovered_dot_git_uses_its_parent_unless_configured_otherwise() {
-        let d = GitDirReached::DiscoveredIn(abs("/r/c"));
-        assert_eq!(wt(&d, &core(None, None), &req(None)), Some(abs("/r/c")));
-        assert_eq!(wt(&d, &core(Some(true), None), &req(None)), None);
-        assert_eq!(
-            wt(&d, &core(Some(false), Some("/r/out")), &req(None)),
-            Some(abs("/r/out"))
-        );
-        assert_eq!(
-            wt(&d, &core(None, None), &req(Some("/r/out"))),
-            Some(abs("/r/out"))
-        );
-    }
-
-    #[test]
-    fn discovered_git_dir_has_no_work_tree_unless_configured() {
-        let d = GitDirReached::DiscoveredGitDir;
-        assert_eq!(wt(&d, &core(None, None), &req(None)), None);
-        assert_eq!(wt(&d, &core(Some(false), None), &req(None)), None);
-        assert_eq!(
-            wt(&d, &core(Some(false), Some("/r/v")), &req(None)),
-            Some(abs("/r/v"))
-        );
-    }
-
-    /// Stock git 2.43.0 (measured, host, advisory) on `core.repositoryformatversion`:
-    /// `0x1` and `010` are read, `1k` is 1024, junk and an empty value are
-    /// `invalid unit`, past `INT_MAX` is `out of range`.
-    #[test]
-    fn config_int_gives_git_s_reasons() {
-        assert_eq!(config_int("0x1"), Ok(1));
-        assert_eq!(config_int("010"), Ok(8));
-        assert_eq!(config_int("1k"), Ok(1024));
-        assert_eq!(config_int(" 1"), Ok(1));
-        assert_eq!(config_int("-1"), Ok(-1));
-        assert_eq!(config_int("one"), Err("invalid unit"));
-        assert_eq!(config_int("1x"), Err("invalid unit"));
-        assert_eq!(config_int("1 "), Err("invalid unit"));
-        assert_eq!(config_int(""), Err("invalid unit"));
-        assert_eq!(config_int("2147483648"), Err("out of range"));
-        assert_eq!(config_int("99999999999"), Err("out of range"));
-        assert_eq!(config_int("99999999999999999999x"), Err("out of range"));
-        assert_eq!(config_int("3g"), Err("out of range"));
-        assert_eq!(parse_config_int("1x"), None);
-    }
-
-    #[test]
-    fn bareness_follows_core_bare_and_the_work_tree() {
-        assert!(is_bare(None, None));
-        assert!(is_bare(Some(true), None));
-        assert!(!is_bare(Some(false), None));
-        assert!(!is_bare(None, Some(Path::new("/w"))));
-        assert!(!is_bare(Some(true), Some(Path::new("/w"))));
-    }
-
-    #[test]
-    fn core_layout_reads_bare_and_worktree() {
-        let mut c = CoreLayout::default();
-        read_core_layout(
-            b"[core]\n\tbare = false\n\tworktree = \"/v\" ; note\n[other]\n\tbare = true\n",
-            Path::new("config"),
-            &mut c,
-        )
-        .unwrap();
-        assert_eq!(c, core(Some(false), Some("/v")));
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            read_core_layout(
-                b"[core]\n\tworktree = /w\xff\n",
-                Path::new("config"),
-                &mut c,
-            )
-            .unwrap();
-            assert_eq!(
-                c.worktree.as_deref().map(|p| p.as_os_str().as_bytes()),
-                Some(&b"/w\xff"[..])
-            );
-        }
-        read_core_layout(b"[Core]\n\tBare\n", Path::new("config"), &mut c).unwrap();
-        assert_eq!(c.bare, Some(true));
-        read_core_layout(b"[core]\nbare = off\n", Path::new("config"), &mut c).unwrap();
-        assert_eq!(c.bare, Some(false));
-        assert_eq!(
-            read_core_layout(b"[core]\n\tbare = maybe\n", Path::new("config"), &mut c),
-            Err("bad boolean config value 'maybe' for 'core.bare'".into())
-        );
-        // Spellings stock git 2.43.0 accepts (measured, host, advisory).
-        for (v, want) in [
-            ("YES", true),
-            ("on", true),
-            ("1", true),
-            ("2", true),
-            ("-1", true),
-            ("1k", true),
-            ("TRUE", true),
-            ("no", false),
-            ("off", false),
-            ("0", false),
-            ("", false),
-            ("0x10", true),
-            ("0X0", false),
-            ("0x1K", true),
-            ("010", true),
-            ("00", false),
-            ("+2", true),
-            (" 3", true),
-            ("2147483647", true),
-            ("2097151k", true),
-        ] {
-            assert_eq!(parse_config_bool(Some(v)), Some(want), "{v:?}");
-        }
-        assert_eq!(parse_config_bool(None), Some(true));
-        // Values stock git 2.43.0 refuses (measured, host, advisory): no digits after the
-        // hex prefix, a digit outside octal, outside -INT_MAX..=INT_MAX after the unit, an
-        // unknown unit, trailing text.
-        for v in [
-            "maybe",
-            "0x",
-            "08",
-            "2147483648",
-            "3000000000",
-            "2097152k",
-            "-2147483648",
-            "-2147483649",
-            "99999999999999999999",
-            "1kb",
-            "k",
-            "1.0",
-            "1 ",
-        ] {
-            assert_eq!(parse_config_bool(Some(v)), None, "{v:?}");
-        }
-    }
-
-    #[test]
-    fn implicit_work_tree_error_is_reported_only_when_needed() {
-        let e = GitDirReached::Explicit;
-        let mut r = req(None);
-        r.implicit_work_tree = Err("bad".into());
-        let gd = abs("/r/v.git");
-        assert_eq!(
-            resolve_work_tree(&gd, &e, &core(None, None), &r),
-            Err("bad".into())
-        );
-        // core.worktree, GIT_WORK_TREE or discovery do not read it.
-        assert!(resolve_work_tree(&gd, &e, &core(None, Some("/w")), &r).is_ok());
-        let d = GitDirReached::DiscoveredIn(abs("/r"));
-        assert!(resolve_work_tree(&gd, &d, &core(None, None), &r).is_ok());
-    }
-
-    #[test]
-    fn relative_core_worktree_is_resolved_physically() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap();
-        let root = without_verbatim_prefix(root);
-        std::fs::create_dir_all(root.join("real/x/g.git")).unwrap();
-        std::fs::create_dir_all(root.join("real/x/wt")).unwrap();
-        let gd = root.join("real/x/g.git");
-        let e = GitDirReached::Explicit;
-        let r = resolve_work_tree(&gd, &e, &core(Some(false), Some("../wt")), &req(None)).unwrap();
-        assert_eq!(realize_work_tree(&gd, &r), Ok(Some(root.join("real/x/wt"))));
-        let r =
-            resolve_work_tree(&gd, &e, &core(Some(false), Some("../missing")), &req(None)).unwrap();
-        let err = realize_work_tree(&gd, &r).unwrap_err();
-        assert_eq!(
-            err,
-            "cannot chdir to '../missing': No such file or directory"
-        );
-        // Absolute: the last component may be missing, an earlier one may not.
-        let last = root.join("nowhere");
-        let r = resolve_work_tree(&gd, &e, &core(Some(false), None), &req(None)).unwrap();
-        assert!(realize_work_tree(&gd, &r).is_ok());
-        let mut rq = req(None);
-        rq.work_tree = Some(last.clone());
-        let r = resolve_work_tree(&gd, &e, &core(Some(false), None), &rq).unwrap();
-        assert_eq!(realize_work_tree(&gd, &r), Ok(Some(last)));
-        rq.work_tree = Some(root.join("no/where"));
-        let r = resolve_work_tree(&gd, &e, &core(Some(false), None), &rq).unwrap();
-        let err = realize_work_tree(&gd, &r).unwrap_err();
-        assert_eq!(
-            err,
-            format!(
-                "Invalid path '{}': No such file or directory",
-                root.join("no").display()
-            )
-        );
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(root.join("real/x/g.git"), root.join("lnk.git")).unwrap();
-            let lnk = root.join("lnk.git");
-            let r =
-                resolve_work_tree(&lnk, &e, &core(Some(false), Some("../wt")), &req(None)).unwrap();
-            assert_eq!(
-                realize_work_tree(&lnk, &r),
-                Ok(Some(root.join("real/x/wt")))
-            );
-        }
-    }
-
-    #[test]
-    fn verbatim_prefix_is_removed() {
-        let p = |s: &str| without_verbatim_prefix(PathBuf::from(s));
-        assert_eq!(p(r"\\?\C:\a\b"), PathBuf::from(r"C:\a\b"));
-        assert_eq!(
-            p(r"\\?\UNC\server\share\a"),
-            PathBuf::from(r"\\server\share\a")
-        );
-        assert_eq!(p("/a/b"), PathBuf::from("/a/b"));
     }
 }

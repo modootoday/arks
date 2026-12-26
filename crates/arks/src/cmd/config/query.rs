@@ -297,7 +297,7 @@ pub(super) fn edit(loc: &Loc) -> CliResult<()> {
         Loc::File { path, .. } => path.clone(),
         Loc::Blob(_) => return Err(CliError::fatal("editing blobs is not supported")),
         Loc::Merged => {
-            let gd = git_dir().ok_or_else(|| CliError::fatal("not in a git directory"))?;
+            let gd = git_dir()?.ok_or_else(|| CliError::fatal("not in a git directory"))?;
             common_dir(&gd).join("config")
         }
     };

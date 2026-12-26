@@ -437,8 +437,7 @@ pub fn resolve_common_dir(git_dir: &Path) -> PathBuf {
         .is_none_or(|started_in| !paths_differ(started_in, git_dir));
     if counts && let Some(env_cd) = env::var_os("GIT_COMMON_DIR").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(env_cd);
-        let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
-        return fs::canonicalize(&resolved).unwrap_or(resolved);
+        return fs::canonicalize(&p).unwrap_or(p);
     }
     let commondir_file = git_dir.join("commondir");
     if let Ok(text) = fs::read_to_string(&commondir_file)

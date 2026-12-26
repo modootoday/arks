@@ -126,7 +126,7 @@ pub fn open_repo_or(none: CliError) -> CliResult<Repository> {
 }
 
 /// [`open_repo`] without the refusal of unknown `extensions.*`. `None` is no repository.
-fn open_repo_unchecked() -> CliResult<Option<Repository>> {
+pub(crate) fn open_repo_unchecked() -> CliResult<Option<Repository>> {
     let cwd = cwd()?;
     let bare_option = CLI_BARE.load(std::sync::atomic::Ordering::Relaxed);
     let request = arks_repo::WorkTreeRequest {
@@ -160,8 +160,7 @@ fn open_repo_unchecked() -> CliResult<Option<Repository>> {
 /// A repository with unknown `extensions.*` is not one here: stock git warns
 /// (`warning: unknown repository extension found:`, plural for more than one, and one
 /// tab-indented line per key)
-/// and goes on as outside a repository (setup.c `check_repository_format_gently` with
-/// `nongit_ok`; measured: 2.43.0, host, advisory, for `diff`). So is one whose
+/// and goes on as outside a repository (measured: 2.43.0, host, advisory, for `diff`). So is one whose
 /// `core.repositoryformatversion` is above 1 (`warning: Expected git repo version <= 1,
 /// found <n>`); a version git cannot parse as a number stays fatal.
 ///
@@ -236,7 +235,7 @@ fn remember_ignored_git_dir(report: &str) {
 
 /// The second warning stock git prints for a repository [`open_repo_optional`] set
 /// aside, when the command goes on (`diff` comparing two paths; git prints it while it
-/// reads the early configuration for the pager, setup.c `discover_git_directory`).
+/// reads the early configuration for the pager).
 pub fn ignored_git_dir_warning() -> Option<&'static str> {
     IGNORED_GIT_DIR.get().map(String::as_str)
 }
@@ -246,7 +245,7 @@ pub fn ignored_git_dir_warning() -> Option<&'static str> {
 /// reported only when the work tree would be the current directory.
 fn implicit_work_tree_env() -> Result<bool, String> {
     match env::var("GIT_IMPLICIT_WORK_TREE") {
-        Ok(v) => arks_repo::parse_config_bool(Some(&v)).ok_or_else(|| {
+        Ok(v) => arks_repo::config_bool(Some(v.as_bytes())).ok_or_else(|| {
             format!("bad boolean environment value '{v}' for 'GIT_IMPLICIT_WORK_TREE'")
         }),
         Err(_) => Ok(true),
@@ -254,9 +253,9 @@ fn implicit_work_tree_env() -> Result<bool, String> {
 }
 
 /// Environment stock git exports to every program it starts: `GIT_IMPLICIT_WORK_TREE=0`
-/// under `--bare` (git.c `handle_options`), and when the repository was found as a git
+/// under `--bare`, and when the repository was found as a git
 /// directory by discovery, a bare repository or the inside of a `.git` directory
-/// (setup.c `setup_bare_git_dir`; measured with stock git 2.43.0, host, advisory, for a
+/// (measured with stock git 2.43.0, host, advisory, for a
 /// `!` alias and a hook). A hook or a `!` alias that runs git or arks with `GIT_DIR` then
 /// does not take its current directory as the work tree.
 pub fn apply_global_child_env(cmd: &mut std::process::Command) {
@@ -267,8 +266,7 @@ pub fn apply_global_child_env(cmd: &mut std::process::Command) {
 
 /// No `--git-dir`/`GIT_DIR`, and discovery from the current directory found a git
 /// directory as itself. A work tree given as well (`--work-tree`, `GIT_WORK_TREE`) does
-/// not change that: `setup_bare_git_dir` exports the variable before it takes the work
-/// tree (measured: stock git 2.43.0, host, advisory).
+/// not change that (measured: stock git 2.43.0, host, advisory).
 fn discovered_as_git_dir() -> bool {
     effective_git_dir().is_none()
         && cwd()
@@ -284,7 +282,7 @@ fn refuse_unknown_repo_extensions(repo: &Repository) -> CliResult<()> {
 
 /// The work tree [`open_repo`] resolved, or an error for a repository without one. A
 /// work tree whose directory is missing (a `core.worktree` naming one) is stock git's
-/// `setup_work_tree` failure: `fatal: this operation must be run in a work tree`.
+/// failure: `fatal: this operation must be run in a work tree`.
 pub fn work_tree(repo: &Repository) -> CliResult<PathBuf> {
     if let Some(wt) = repo.work_tree() {
         if !wt.is_dir() {

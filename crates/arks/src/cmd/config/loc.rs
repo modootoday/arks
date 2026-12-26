@@ -25,15 +25,40 @@ pub(super) struct Ent {
     pub(super) origin: String,
 }
 
-pub(super) fn git_dir() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok()?;
-    arks_repo::Repository::discover(&cwd)
-        .ok()
-        .map(|r| r.git_dir().to_path_buf())
+/// The git directory that `GIT_DIR` or `--git-dir` names, or that of the current directory. A
+/// repository with a setting that git refuses ends the command. One with a newer format is
+/// passed over.
+pub(super) fn git_dir() -> CliResult<Option<PathBuf>> {
+    match crate::util::open_repo_unchecked() {
+        Ok(repo) => Ok(repo.map(|repo| repo.git_dir().to_path_buf())),
+        Err(CliError::Exit(128, why)) if why.starts_with("fatal: ") => {
+            let words = &why["fatal: ".len()..];
+            if words.starts_with("not a git repository") && relative_common_dir() {
+                return Ok(None);
+            }
+            if !words.starts_with(arks_repo::NEWER_FORMAT_VERSION) {
+                return Err(CliError::Exit(128, why));
+            }
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| eprintln!("warning: {words}"));
+            Ok(None)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// `GIT_COMMON_DIR` is relative. Where it leads to no repository, or to another one than that of
+/// a linked work tree, the files of the user can still be read and written.
+fn relative_common_dir() -> bool {
+    std::env::var_os("GIT_COMMON_DIR")
+        .is_some_and(|named| !named.is_empty() && Path::new(&named).is_relative())
 }
 
 /// Common directory for a (possibly linked-worktree) git dir.
 pub(super) fn common_dir(gd: &Path) -> PathBuf {
+    if let Some(named) = std::env::var_os("GIT_COMMON_DIR").filter(|named| !named.is_empty()) {
+        return PathBuf::from(named);
+    }
     match fs::read_to_string(gd.join("commondir")) {
         Ok(s) => {
             let p = PathBuf::from(s.trim());
@@ -133,7 +158,7 @@ pub(super) fn resolve_loc(
             scope: "system",
         },
         Some("local") => {
-            let gd = git_dir().ok_or_else(|| {
+            let gd = git_dir()?.ok_or_else(|| {
                 CliError::fatal("--local can only be used inside a git repository")
             })?;
             Loc::File {
@@ -142,7 +167,7 @@ pub(super) fn resolve_loc(
             }
         }
         Some("worktree") => {
-            let gd = git_dir().ok_or_else(|| {
+            let gd = git_dir()?.ok_or_else(|| {
                 CliError::fatal("--worktree can only be used inside a git repository")
             })?;
             let common = common_dir(&gd);
@@ -265,7 +290,7 @@ pub(super) fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
     match loc {
         Loc::File { path, scope } => {
             let must = *scope == "command";
-            let gd = git_dir();
+            let gd = git_dir()?;
             load_file(path, scope, includes, gd.as_deref(), 0, &mut out, must)?;
         }
         Loc::Blob(spec) => {
@@ -293,7 +318,7 @@ pub(super) fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
             }
         }
         Loc::Merged => {
-            let gd = git_dir();
+            let gd = git_dir()?;
             let nosystem = std::env::var("GIT_CONFIG_NOSYSTEM")
                 .map(|v| bool_value(Some(&v)).unwrap_or(true))
                 .unwrap_or(false);

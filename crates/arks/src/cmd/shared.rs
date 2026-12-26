@@ -1357,7 +1357,7 @@ impl CtimeCheck {
     /// `config.worktree` counts only under `extensions.worktreeConfig`, as git-config(1)
     /// says ("only searched when extensions.worktreeConfig is present"), and the
     /// extension counts only from the repository's own `config` file, as git reads
-    /// extensions (`read_repository_format`): not from the global file, `-c`,
+    /// extensions: not from the global file, `-c`,
     /// `GIT_CONFIG_*` or an included file. `ConfigSet::load` reads `config.worktree` on
     /// looser terms, so without the extension the repository scope is rebuilt from the
     /// repository `config` alone; that also leaves out whatever `config.worktree`

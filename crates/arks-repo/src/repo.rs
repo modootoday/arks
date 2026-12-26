@@ -3,8 +3,7 @@
 use crate::RepoError;
 use crate::discover::{GitDirKind, discover, resolve_common_dir};
 use crate::work_tree::{
-    CoreLayout, GitDirReached, WorkTreeRequest, is_bare, read_core_layout, realize_work_tree,
-    resolve_work_tree,
+    CoreLayout, GitDirReached, WorkTreeRequest, is_bare, read_core_layout, resolve_work_tree,
 };
 use arks_object::RawObject;
 use arks_oid::{Oid, OidKind};
@@ -38,9 +37,8 @@ struct RepoConfigMeta {
     core: CoreLayout,
     /// `extensions.worktreeConfig` is set: `$GIT_DIR/config.worktree` is read too.
     worktree_config: bool,
-    /// `core.repositoryformatversion` is set and not `-1`. Otherwise git's
-    /// `read_repository_format` clears the format, and setup ignores `core.bare` and
-    /// `core.worktree` (measured: stock git 2.43.0, host, advisory).
+    /// `core.repositoryformatversion` is set and not `-1`. Otherwise git decides the work
+    /// tree without `core.bare` and `core.worktree` (measured: stock git 2.43.0, host, advisory).
     layout_in_format: bool,
 }
 
@@ -52,7 +50,9 @@ pub struct Repository {
     common_dir: PathBuf,
     work_tree: Option<PathBuf>,
     kind: GitDirKind,
-    core_bare: Option<bool>,
+    /// `core.bare` of the repository's own files. The work tree follows from it, while
+    /// `--is-bare-repository` takes the last value of the whole configuration.
+    own_core_bare: Option<bool>,
     bare_and_worktree_conflict: bool,
     object_format: ObjectFormat,
     compat_object_format: Option<ObjectFormat>,
@@ -109,8 +109,7 @@ impl Repository {
         } else {
             request.cwd.join(git_dir)
         };
-        // A `GIT_DIR` that names a `.git` file is followed, as git(1)'s
-        // `setup_explicit_git_dir` does with `read_gitfile`.
+        // A `GIT_DIR` that names a `.git` file is followed, as in git(1).
         let git_dir = if git_dir.is_file() {
             crate::discover::read_git_file(&git_dir)?
         } else {
@@ -149,21 +148,19 @@ impl Repository {
         };
         let meta = read_repo_config_meta(&common_dir.join("config"))?;
         let core = core_layout(&git_dir, &common_dir, &meta, resolve.is_some())?;
-        let (work_tree, core_bare, bare_and_worktree_conflict) = match resolve {
-            // Without a repository format version setup takes neither `core.bare` nor
-            // `core.worktree`; `core.bare` still counts once the configuration is read
-            // (git_default_config), so a work tree it found makes the repository not bare.
+        let (work_tree, own_core_bare, bare_and_worktree_conflict) = match resolve {
+            // Without a repository format version neither `core.bare` nor `core.worktree`
+            // decides the work tree. Measured: `rev-parse --is-bare-repository` still answers
+            // the value of `core.bare`, but false where there is a work tree.
             Some((reached, request)) if !meta.layout_in_format => {
                 let r = resolve_work_tree(&git_dir, &reached, &CoreLayout::default(), request)
                     .map_err(RepoError::Fatal)?;
-                let work_tree = realize_work_tree(&git_dir, &r).map_err(RepoError::Fatal)?;
-                (work_tree, core.bare.or(r.core.bare), false)
+                (r.work_tree, core.bare.or(r.core_bare), false)
             }
             Some((reached, request)) => {
                 let r = resolve_work_tree(&git_dir, &reached, &core, request)
                     .map_err(RepoError::Fatal)?;
-                let work_tree = realize_work_tree(&git_dir, &r).map_err(RepoError::Fatal)?;
-                (work_tree, r.core.bare, r.bare_and_worktree_conflict)
+                (r.work_tree, r.core_bare, r.bare_and_worktree_conflict)
             }
             None => (infer_work_tree(&git_dir, kind)?, core.bare, false),
         };
@@ -172,7 +169,7 @@ impl Repository {
             common_dir,
             work_tree,
             kind,
-            core_bare,
+            own_core_bare,
             bare_and_worktree_conflict,
             object_format: meta.object_format,
             compat_object_format: meta.compat_object_format,
@@ -201,7 +198,16 @@ impl Repository {
 
     /// git(1) bareness: `core.bare` is not `false` and there is no work tree.
     pub fn is_bare(&self) -> bool {
-        is_bare(self.core_bare, self.work_tree.as_deref())
+        self.is_bare_with(None)
+    }
+
+    /// [`Self::is_bare`] where `last_core_bare` is the last `core.bare` of the whole
+    /// configuration, if any (the command line, included and global files count too).
+    pub fn is_bare_with(&self, last_core_bare: Option<bool>) -> bool {
+        is_bare(
+            last_core_bare.or(self.own_core_bare),
+            self.work_tree.as_deref(),
+        )
     }
 
     /// The configuration sets both `core.bare = true` and `core.worktree`; stock git
@@ -345,9 +351,8 @@ fn read_shallow_commits(path: &Path) -> HashSet<Oid> {
     set
 }
 
-/// Start of stock git's message for a `core.repositoryformatversion` above 1
-/// (`verify_repository_format`): fatal for a command that needs a repository, a warning
-/// for one that also runs outside it.
+/// Start of stock git's message for a `core.repositoryformatversion` above 1:
+/// fatal for a command that needs a repository, a warning for one that also runs outside it.
 pub const NEWER_FORMAT_VERSION: &str = "Expected git repo version <= 1, found ";
 
 fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError> {
@@ -367,11 +372,11 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
     };
     let mut object_format = ObjectFormat::Sha1;
     let mut raw_compat_object_format: Option<String> = None;
-    let mut format_version: i64 = 0;
+    let mut format_version = 0;
     let mut version_seen = false;
     let mut unknown_extensions = Vec::new();
     let mut worktree_config = false;
-    let entries = crate::config_text::parse(&text).map_err(|n| {
+    let entries = crate::config_text::entries(&text).map_err(|n| {
         RepoError::Fatal(format!(
             "bad config line {n} in file {}",
             config_path.display()
@@ -382,27 +387,37 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
         let val = e.value.as_deref();
         match (e.section.as_str(), e.key.as_str()) {
             ("core", "repositoryformatversion") => {
-                format_version = crate::work_tree::config_int(val.unwrap_or_default())
+                // git takes a number of 32 bits here.
+                format_version = crate::config_text::config_number(val.unwrap_or_default())
+                    .and_then(|n| i32::try_from(n).map_err(|_| "out of range"))
                     .map_err(|why| {
                         RepoError::Fatal(format!(
                             "bad numeric config value '{}' for 'core.repositoryformatversion' in file {}: {why}",
-                            val.unwrap_or_default(),
+                            String::from_utf8_lossy(val.unwrap_or_default()),
                             config_path.display()
                         ))
                     })?;
                 version_seen = true;
             }
             ("extensions", "objectformat") => match val {
-                Some(v) if v.eq_ignore_ascii_case("sha256") => object_format = ObjectFormat::Sha256,
-                Some(v) if v.eq_ignore_ascii_case("sha1") => object_format = ObjectFormat::Sha1,
+                Some(v) if v.eq_ignore_ascii_case(b"sha256") => {
+                    object_format = ObjectFormat::Sha256
+                }
+                Some(v) if v.eq_ignore_ascii_case(b"sha1") => object_format = ObjectFormat::Sha1,
                 _ => {}
             },
             // A bare key without a hash-algorithm value is invalid under v1+.
             ("extensions", "compatobjectformat") => {
-                raw_compat_object_format = Some(val.unwrap_or_default().to_string());
+                let value = String::from_utf8_lossy(val.unwrap_or_default());
+                raw_compat_object_format = Some(value.into_owned());
             }
             ("extensions", "worktreeconfig") => {
-                worktree_config = crate::work_tree::parse_config_bool(val).unwrap_or(false);
+                worktree_config = crate::config_text::config_bool(val).ok_or_else(|| {
+                    RepoError::Fatal(format!(
+                        "bad boolean config value '{}' for 'extensions.worktreeconfig'",
+                        String::from_utf8_lossy(val.unwrap_or_default())
+                    ))
+                })?;
             }
             ("extensions", key)
                 if !KNOWN_EXTENSIONS
@@ -414,7 +429,7 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
             _ => {}
         }
     }
-    // setup.c `verify_repository_format`; a negative version reads as version 0.
+    // A negative version reads as version 0.
     if format_version > 1 {
         return Err(RepoError::Fatal(format!(
             "{NEWER_FORMAT_VERSION}{format_version}"
@@ -465,8 +480,7 @@ fn report_keys_without_section(config_path: &Path, entries: &[crate::config_text
     }
 }
 
-/// `core.bare` and `core.worktree` for `git_dir`, as git's
-/// `check_repository_format_gently` takes them. Without `extensions.worktreeConfig` the
+/// `core.bare` and `core.worktree` for `git_dir`, as git takes them. Without `extensions.worktreeConfig` the
 /// repository config's values are ignored when the git directory shares a common
 /// directory (a `commondir` file, or `GIT_COMMON_DIR`; git-config(1) `core.worktree`).
 /// With it they apply to every git directory and `$GIT_DIR/config.worktree` overrides
@@ -553,6 +567,11 @@ mod tests {
 
     fn oid(n: u8) -> Oid {
         Oid::from_hex(&format!("{n:040x}")).unwrap()
+    }
+
+    /// The path without links, in the form that a repository gives its work tree.
+    fn resolved(path: &Path) -> PathBuf {
+        crate::without_verbatim_prefix(fs::canonicalize(path).unwrap())
     }
 
     fn seed_worktree(root: &Path) -> PathBuf {
@@ -910,7 +929,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         // Canonical: an absolute work tree is resolved physically on Unix, and a macOS
         // temporary directory under `/var` resolves to `/private/var`.
-        let root = &fs::canonicalize(tmp.path()).unwrap();
+        let root = &resolved(tmp.path());
         let cwd = root.join("cwd");
         fs::create_dir_all(&cwd).unwrap();
         let gd = seed_standalone(root, "\tbare = false\n");
@@ -937,7 +956,7 @@ mod tests {
         );
         fs::create_dir_all(root.join("w/tree")).unwrap();
         let r = Repository::open_for_command(Some(&gd), &request(&cwd, None)).unwrap();
-        let tree = crate::without_verbatim_prefix(fs::canonicalize(root.join("w/tree")).unwrap());
+        let tree = resolved(&root.join("w/tree"));
         assert_eq!(r.work_tree(), Some(tree.as_path()));
         let env_wt = root.join("env");
         let r = Repository::open_for_command(Some(&gd), &request(&cwd, Some(&env_wt))).unwrap();
@@ -972,14 +991,13 @@ mod tests {
         assert!(r.is_bare());
     }
 
-    /// Without `core.repositoryformatversion`, or with `-1`, stock git's setup ignores
-    /// `core.bare` and `core.worktree` (`read_repository_format` clears the format);
-    /// `core.bare` is read afterwards, so a repository without a work tree still answers
-    /// its value (measured: 2.43.0, host, advisory).
+    /// Without `core.repositoryformatversion`, or with `-1`, stock git decides the work tree
+    /// without `core.bare` and `core.worktree`; a repository without a work tree still answers
+    /// the value of `core.bare` (measured: 2.43.0, host, advisory).
     #[test]
     fn layout_keys_need_a_repository_format_version() {
         let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = resolved(tmp.path());
         let elsewhere = root.join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
         for version in ["", "\trepositoryformatversion = -1\n"] {
@@ -1022,7 +1040,7 @@ mod tests {
             .unwrap();
             let r = Repository::discover(&gd).unwrap();
             assert_eq!(r.work_tree(), None, "{version:?}");
-            assert!(!r.is_bare(), "core.bare = false is read after setup");
+            assert!(!r.is_bare(), "core.bare = false is the answer");
             fs::remove_dir_all(&checkout).unwrap();
         }
     }
@@ -1030,7 +1048,7 @@ mod tests {
     #[test]
     fn discovery_honours_core_worktree() {
         let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = resolved(tmp.path());
         let checkout = root.join("checkout");
         let dot_git = seed_worktree(&checkout);
         let elsewhere = root.join("elsewhere");
@@ -1077,7 +1095,7 @@ mod tests {
     #[test]
     fn linked_worktree_ignores_common_core_worktree_but_reads_config_worktree() {
         let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = resolved(tmp.path());
         let main = root.join("main");
         let common = seed_worktree(&main);
         let admin = common.join("worktrees/lw");
@@ -1110,7 +1128,7 @@ mod tests {
 
         // Under extensions.worktreeConfig the shared core.bare and core.worktree apply to
         // the linked worktree too, and its own config.worktree overrides them
-        // (git's check_repository_format_gently; measured: stock git 2.43.0).
+        // (measured: stock git 2.43.0).
         let shared_wt = root.join("shared-wt");
         let own_wt = root.join("own-wt");
         fs::write(
@@ -1184,7 +1202,7 @@ mod tests {
     #[test]
     fn config_bytes_open_as_git_reads_them() {
         let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = resolved(tmp.path());
         let gd = seed_standalone(&root, "\tbare = false\n");
         let cfg = gd.join("config");
         fs::write(
@@ -1255,7 +1273,7 @@ mod tests {
     #[test]
     fn invalid_core_bare_and_git_dir_naming_a_git_file() {
         let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = resolved(tmp.path());
         let gd = seed_standalone(&root, "\tbare = maybe\n");
         let err = Repository::open_for_command(Some(&gd), &request(&root, None)).unwrap_err();
         assert_eq!(
