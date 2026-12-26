@@ -4,21 +4,26 @@
 //!
 //! Cite: git-rebase(1), `--autostash` and `--quit`, <https://git-scm.com/docs/git-rebase>.
 
-use super::state::write_state;
 use crate::cmd::mail::plain_io;
 use crate::cmd::merge_autostash;
-use crate::cmd::stash::{autostash_place, autostash_pop, autostash_take};
+use crate::cmd::stash::{autostash_place, autostash_pop, autostash_set_aside};
 use crate::error::CliResult;
 use arks_repo::Repository;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const NOTE: &str = "autostash";
 
-/// Take the entry that was just made out of the stash and note its commit.
-pub(super) fn take_out(dir: &Path) -> CliResult<()> {
-    autostash_take(|edits| write_state(dir, NOTE, &format!("{}\n", edits.to_hex())))
+/// Set the edits aside, if there are any. Returns the state directory then, with nothing else
+/// in it. Otherwise there is none.
+pub(super) fn set_aside(dir: &Path) -> CliResult<Option<PathBuf>> {
+    fs::create_dir_all(dir)?;
+    let edited = autostash_set_aside(&dir.join(NOTE), || Ok(()));
+    if !matches!(edited, Ok(true)) {
+        let _ = fs::remove_dir_all(dir);
+    }
+    Ok(edited?.then(|| dir.to_path_buf()))
 }
 
 /// Make the edits the newest entry of the stash, if there are any.
@@ -32,18 +37,25 @@ pub(super) fn put_into_stash(repo: &Repository, dir: &Path) -> CliResult<bool> {
     merge_autostash::put_into_stash(repo, &note)
 }
 
-/// Bring the edits back, if there are any.
+/// Bring the edits back, if there are any. The file stays until the rebase is over for
+/// `--abort`: that one resets the work tree and brings back what the file names.
 pub(super) fn bring_back(repo: &Repository, dir: &Path) -> CliResult<()> {
     let note = dir.join(NOTE);
     if !is_empty(&note) {
         warn_if_unreadable(repo, &note);
-        return merge_autostash::bring_back_from(repo, &note);
+        merge_autostash::apply_from(repo, &note)?;
+        return Ok(());
     }
     fs::remove_file(&note)?;
     if is_newest_entry(repo) {
         autostash_pop()?;
     }
     Ok(())
+}
+
+/// The edits are back and the rebase goes on.
+pub(super) fn forget(dir: &Path) {
+    let _ = fs::remove_file(dir.join(NOTE));
 }
 
 /// As in git, the rebase ends all the same. A merge that stopped says nothing then.

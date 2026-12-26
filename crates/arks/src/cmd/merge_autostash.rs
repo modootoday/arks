@@ -1,16 +1,14 @@
 //! `merge --autostash`: where the user's edits are while a merge is stopped.
 //!
-//! A merge that ends puts them back. One that stops, for a conflict,
-//! `--no-commit` or `--squash`, sets them aside in `MERGE_AUTOSTASH`: they stay
+//! `MERGE_AUTOSTASH` names the commit that has them, from before the merge begins. A merge that
+//! ends puts them back. When it stops, for a conflict, `--no-commit` or `--squash`, they stay
 //! out of the merge commit, and whatever ends the merge brings them back.
 //!
 //! Cite: <https://git-scm.com/docs/git-merge#Documentation/git-merge.txt---autostash>
 
 use crate::cmd::log_format::read_commit;
 use crate::cmd::shared::resolve_rev;
-use crate::cmd::stash::{
-    autostash_apply, autostash_pop, autostash_push_if, autostash_put, autostash_take,
-};
+use crate::cmd::stash::{autostash_apply, autostash_put, autostash_set_aside};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index};
 use arks_oid::Oid;
@@ -18,15 +16,16 @@ use arks_repo::Repository;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Run `merge` with the edits stashed. `squash` says that it is a squash which
+/// Run `merge` with the edits set aside. `squash` says that it is a squash which
 /// does not fast-forward: that one stops without a `MERGE_HEAD`.
 ///
 /// There is one place for edits that wait. When those of a `--squash` are in it and
 /// there are new ones, git 2.56 refuses; 2.43 drops the first.
 pub(crate) fn around(squash: bool, merge: impl FnOnce() -> CliResult<()>) -> CliResult<()> {
     let repo = open_repo()?;
-    let pushed = autostash_push_if(|| {
-        if aside(&repo).is_file() {
+    let note = aside(&repo);
+    let edited = autostash_set_aside(&note, || {
+        if note.is_file() {
             return Err(CliError::fatal(
                 "update_ref failed for ref 'MERGE_AUTOSTASH': cannot lock ref 'MERGE_AUTOSTASH': reference already exists",
             ));
@@ -35,14 +34,10 @@ pub(crate) fn around(squash: bool, merge: impl FnOnce() -> CliResult<()>) -> Cli
     })?;
     let result = merge();
     let stopped = has_stopped(&repo, squash, &result)?;
-    if stopped && pushed {
-        autostash_take(|edits| Ok(fs::write(aside(&repo), format!("{}\n", edits.to_hex()))?))?;
-    }
-    if stopped && aside(&repo).is_file() {
+    if stopped && note.is_file() {
         println!("When finished, apply stashed changes with `git stash pop`");
-    } else if pushed {
-        drop(repo);
-        autostash_pop()?;
+    } else if edited {
+        bring_back(&open_repo()?)?;
     }
     result
 }
@@ -82,11 +77,27 @@ pub(crate) fn bring_back(repo: &Repository) -> CliResult<()> {
 
 /// Bring back the edits that the file `note` names. The file goes only after they are there.
 pub(crate) fn bring_back_from(repo: &Repository, note: &Path) -> CliResult<()> {
-    if let Some(edits) = read_note(repo, note)? {
-        autostash_apply(repo, edits);
+    if apply_from(repo, note)? {
         fs::remove_file(note)?;
     }
     Ok(())
+}
+
+/// Bring back the edits that the file `note` names, and leave the file. Says whether there
+/// were any.
+pub(crate) fn apply_from(repo: &Repository, note: &Path) -> CliResult<bool> {
+    let edits = read_note(repo, note)?;
+    if let Some(edits) = edits {
+        autostash_apply(repo, edits);
+    }
+    Ok(edits.is_some())
+}
+
+/// Remove the state directory of a rebase whose edits are back. Without `head-name` no `--abort`
+/// takes the state for a rebase and resets the work tree, so that file goes first.
+pub(crate) fn remove_state(dir: &Path) -> CliResult<()> {
+    let _ = fs::remove_file(dir.join("head-name"));
+    Ok(fs::remove_dir_all(dir)?)
 }
 
 /// `merge --abort` was refused. git has taken the edits out by then and does not put

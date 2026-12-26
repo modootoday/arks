@@ -34,8 +34,7 @@ use self::staged::ready_index;
 use self::work_tree_entry::work_tree_entry;
 
 pub(crate) use autostash::{
-    autostash_apply, autostash_place, autostash_pop, autostash_push, autostash_push_if,
-    autostash_put, autostash_take,
+    autostash_apply, autostash_place, autostash_pop, autostash_put, autostash_set_aside,
 };
 
 use crate::cmd::interactive_patch::cmd_stash_patch;

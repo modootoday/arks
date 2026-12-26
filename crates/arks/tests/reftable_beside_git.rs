@@ -171,26 +171,23 @@ fn before_autostash() -> TempDir {
     dir
 }
 
-/// `--autostash` makes an entry and takes it away again.
+/// The edits of `--autostash` are no entry, so nothing is taken from the stash.
 #[test]
-fn autostash_refuses_before_any_change() {
+fn autostash_keeps_the_entries_of_git() {
     for args in WITH_AUTOSTASH {
         let dir = before_autostash();
         let r = dir.path();
         stash_in_the_tables(r);
         fs::write(r.join("h"), "edit\n").unwrap();
-        // `merge` notes ORIG_HEAD before, as git does; here that is one more table.
-        let seen = || {
-            let mut files = state(r);
-            files.retain(|(path, _)| !path.starts_with(r.join(".git/reftable")));
-            let entries = stack(r).log_of("refs/stash").unwrap().len();
-            (files, ok(r, &["for-each-ref"]), entries)
+        let entries = || {
+            let log = stack(r).log_of("refs/stash").unwrap();
+            (log.len(), stack(r).list_refs("refs/stash").unwrap())
         };
-        let before = seen();
+        let before = entries();
         let (code, said) = run(r, args);
-        assert_eq!(code, 128, "{args:?}: {said}");
-        assert!(said.contains("1 more in the reftable tables"), "{said}");
-        assert_eq!(seen(), before, "{args:?}");
+        assert_eq!(code, 0, "{args:?}: {said}");
+        assert_eq!(fs::read_to_string(r.join("h")).unwrap(), "edit\n");
+        assert_eq!(entries(), before, "{args:?}");
     }
 }
 
