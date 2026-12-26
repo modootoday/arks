@@ -2,6 +2,7 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-rebase#Documentation/git-rebase.txt---abort>.
 
+use super::commit::remove_commit_files;
 use super::{autostash, changes, refs};
 use crate::cmd::shared::resolve_rev;
 use crate::error::CliResult;
@@ -35,9 +36,8 @@ pub(super) fn abort(dir: &Path) -> CliResult<()> {
     }
     autostash::bring_back(&repo, dir)?;
     crate::cmd::merge_autostash::remove_state(dir)?;
-    for f in ["MERGE_MSG", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REBASE_HEAD"] {
-        let _ = fs::remove_file(repo.git_dir().join(f));
-    }
+    remove_commit_files(&repo);
+    let _ = fs::remove_file(repo.git_dir().join("REBASE_HEAD"));
     Ok(())
 }
 

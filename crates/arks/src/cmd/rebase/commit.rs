@@ -7,6 +7,7 @@ use super::{
     Kind, Opts, Stop, edit_stop, is_squashing, put, read_commit, run_editor, sequence_editor_plain,
     set_head, stopped_at, with_line,
 };
+use crate::cmd::merge_heads;
 use crate::cmd::patch_hooks;
 use crate::cmd::shared::committer_signature;
 use crate::cmd::trailers::{Cleanup, cleanup};
@@ -101,7 +102,12 @@ pub(super) fn commit_step(
         });
         h.parents.clone()
     } else {
-        head.into_iter().collect()
+        let sides = if resumed {
+            waiting_sides(repo).map_err(fail)?
+        } else {
+            Vec::new()
+        };
+        head.into_iter().chain(sides).collect()
     };
     let more = at == At::Step { more: true };
     // `git commit` makes these: the message goes through the editor, and what
@@ -187,6 +193,12 @@ pub(super) fn commit_step(
         return Err(edit_stop(repo, dir, oid, c));
     }
     Ok(())
+}
+
+/// The other sides of the merge in which git has stopped.
+fn waiting_sides(repo: &Repository) -> CliResult<Vec<Oid>> {
+    let sides = merge_heads::read(repo).map_err(|why| CliError::Exit(1, format!("fatal: {why}")));
+    Ok(sides?.unwrap_or_default())
 }
 
 /// A step whose changes are all there already, when the user decides about it.
@@ -338,9 +350,16 @@ fn for_a_commit_by_hand(
     Ok(())
 }
 
-/// What a stop leaves for a commit by hand.
+/// What a stop leaves for a commit by hand. A `MERGE_HEAD` that stays would make a merge of the
+/// next commit.
 pub(super) fn remove_commit_files(repo: &Repository) {
-    for f in ["MERGE_MSG", "SQUASH_MSG", "CHERRY_PICK_HEAD"] {
+    for f in [
+        "MERGE_MSG",
+        "SQUASH_MSG",
+        "CHERRY_PICK_HEAD",
+        "MERGE_HEAD",
+        "MERGE_MODE",
+    ] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
 }
