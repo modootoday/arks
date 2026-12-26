@@ -106,6 +106,7 @@ mod merge_autostash;
 pub mod merge_base;
 pub mod merge_driver;
 pub mod merge_engine;
+mod merge_heads;
 pub mod merge_helpers;
 pub mod merge_many;
 mod merge_message;
