@@ -1220,22 +1220,16 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
     }
     // Symmetric-difference sides.
     if tips.symmetric && (o.cherry_pick || o.cherry_mark) {
-        let mut ids: HashMap<Oid, String> = HashMap::new();
-        for w in &list {
-            if let Some(id) = patch_id(repo, &w.oid, &w.commit)? {
-                ids.insert(w.oid, id);
-            }
-        }
-        let left: HashSet<&String> = list
-            .iter()
-            .filter(|w| w.side == Some('<'))
-            .filter_map(|w| ids.get(&w.oid))
-            .collect();
-        let right: HashSet<&String> = list
-            .iter()
-            .filter(|w| w.side == Some('>'))
-            .filter_map(|w| ids.get(&w.oid))
-            .collect();
+        let side = |mark: char| -> Vec<Oid> {
+            let on_it = list.iter().filter(|w| w.side == Some(mark));
+            on_it.map(|w| w.oid).collect()
+        };
+        let (left, right) = (side('<'), side('>'));
+        let ids = crate::cmd::patch_id::of_both_sides(repo, &left, &right)?;
+        let of = |side: &[Oid]| -> HashSet<&String> {
+            side.iter().filter_map(|oid| ids.get(oid)).collect()
+        };
+        let (left, right) = (of(&left), of(&right));
         let equiv: HashSet<Oid> = list
             .iter()
             .filter(|w| {

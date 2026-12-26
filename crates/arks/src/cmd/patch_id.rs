@@ -17,7 +17,9 @@ use crate::cmd::diffcore::{self, Content, MODE_GITLINK, Pair, Side};
 use crate::error::{CliError, CliResult};
 use arks_hash::{Hasher, ObjectFormat};
 use arks_object::Commit;
+use arks_oid::Oid;
 use arks_repo::Repository;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,15 +213,10 @@ pub fn is_of_nothing(id: &str) -> bool {
 /// changed lines still has its `---` and `+++` lines, and a binary file counts by its object
 /// names, also when only its mode changes.
 pub fn of_commit(repo: &Repository, c: &Commit) -> CliResult<Option<String>> {
-    if c.parents.len() > 1 {
+    let Some(pairs) = pairs_of(repo, c)? else {
         return Ok(None);
-    }
-    let parent = match c.parents.first() {
-        Some(p) => Some(crate::cmd::log_format::read_commit(repo, p)?.tree),
-        None => None,
     };
     let content = Content::new(repo);
-    let pairs = diffcore::tree_pairs(repo, parent.as_ref(), Some(&c.tree), true, false, &[])?;
     let mut total = [0; 20];
     for pair in &pairs {
         let mut hasher = Hasher::new(ObjectFormat::Sha1);
@@ -233,6 +230,62 @@ pub fn of_commit(repo: &Repository, c: &Commit) -> CliResult<Option<String>> {
         add_digest(&mut total, digest.as_bytes());
     }
     Ok(Some(total.iter().map(|b| format!("{b:02x}")).collect()))
+}
+
+/// The patch ids of the commits on two sides, as far as a commit of the other side can have the
+/// same one: equal ids need the same changed paths, and those are known without the content.
+pub fn of_both_sides(
+    repo: &Repository,
+    one: &[Oid],
+    other: &[Oid],
+) -> CliResult<HashMap<Oid, String>> {
+    let mut ids = HashMap::new();
+    if one.is_empty() || other.is_empty() {
+        return Ok(ids);
+    }
+    let read = |oid: &Oid| crate::cmd::log_format::read_commit(repo, oid);
+    let paths = |side: &[Oid]| -> CliResult<Vec<(Oid, Vec<Vec<u8>>)>> {
+        let mut all = Vec::new();
+        for oid in side {
+            if let Some(changed) = changed_paths(repo, &read(oid)?)? {
+                all.push((*oid, changed));
+            }
+        }
+        Ok(all)
+    };
+    let (one, other) = (paths(one)?, paths(other)?);
+    for (side, against) in [(&one, &other), (&other, &one)] {
+        let there: HashSet<_> = against.iter().map(|(_, changed)| changed).collect();
+        for (oid, _) in side.iter().filter(|(_, changed)| there.contains(changed)) {
+            if let Some(id) = of_commit(repo, &read(oid)?)? {
+                ids.insert(*oid, id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// The paths that `c` changes, as they count for its patch id: in no order, and without spaces.
+fn changed_paths(repo: &Repository, c: &Commit) -> CliResult<Option<Vec<Vec<u8>>>> {
+    let Some(pairs) = pairs_of(repo, c)? else {
+        return Ok(None);
+    };
+    let name = |pair: &Pair| pair.path().bytes().filter(|b| !is_space(*b)).collect();
+    let mut all: Vec<Vec<u8>> = pairs.iter().map(name).collect();
+    all.sort_unstable();
+    Ok(Some(all))
+}
+
+/// What `c` changes against its first parent, a rename as two files. `None` for a merge.
+fn pairs_of(repo: &Repository, c: &Commit) -> CliResult<Option<Vec<Pair>>> {
+    if c.parents.len() > 1 {
+        return Ok(None);
+    }
+    let parent = match c.parents.first() {
+        Some(p) => Some(crate::cmd::log_format::read_commit(repo, p)?.tree),
+        None => None,
+    };
+    diffcore::tree_pairs(repo, parent.as_ref(), Some(&c.tree), true, false, &[]).map(Some)
 }
 
 fn is_space(b: u8) -> bool {
@@ -336,3 +389,6 @@ pub fn cmd_patch_id(args: &[String]) -> CliResult<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
