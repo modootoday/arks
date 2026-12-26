@@ -164,10 +164,29 @@ fn checkout_tree_except(
     let form = arks_index::IndexForm::at(&path, checksum, || settings.new_version());
     index
         .write_path_checked(&path, form, repo.oid_kind(), None, &|e| {
-            policy.has_filter(work, &e.path)
+            policy.has_filter(work, &e.path) || is_as_written(repo, work, &policy, e)
         })
         .map_err(|e| RemoteError::Msg(e.to_string()))?;
     Ok(())
+}
+
+/// Whether the file of a kept entry is what a checkout would write for it. One as young as the
+/// index file can have an edit that does not show in its size and times.
+/// Cite: <https://git-scm.com/docs/racy-git>
+fn is_as_written(repo: &Repository, work: &Path, policy: &CheckoutPolicy, e: &IndexEntry) -> bool {
+    let (Ok(path), Ok(blob)) = (join_rel(work, &e.path), repo.store().get_shared(&e.oid)) else {
+        return false;
+    };
+    let is_link = fs::symlink_metadata(&path).is_ok_and(|file| file.file_type().is_symlink());
+    if is_link {
+        let target = String::from_utf8_lossy(&blob.payload);
+        return fs::read_link(&path).is_ok_and(|link| link == Path::new(target.as_ref()));
+    }
+    let content = match e.mode {
+        0o120_000 => Cow::Borrowed(&blob.payload[..]),
+        _ => policy.normalize_checkout(work, &e.path, &blob.payload),
+    };
+    fs::read(&path).is_ok_and(|file| file == *content)
 }
 
 fn load_stage0_index(repo: &Repository) -> Result<HashMap<String, IndexEntry>, RemoteError> {

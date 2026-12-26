@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 const ARKS: &str = env!("CARGO_BIN_EXE_arks");
@@ -49,6 +50,7 @@ fn repo(outer: &Path) -> PathBuf {
     put("c", &text("1", "9"));
     put("d/k", "one\n");
     put("same", "same\n");
+    put("mode", "mode\n");
     commit();
     git(&dir, &["checkout", "-q", "-b", "side"]);
     put("c", &text("1", "side"));
@@ -120,4 +122,51 @@ fn a_mixed_reset_keeps_the_records() {
     });
     assert_eq!(got, expected);
     assert_eq!(got, "c\nd/k\n");
+}
+
+/// `reset --hard` and what goes back to a commit like it write no file that has the content
+/// already: a build would start from the beginning. An edit and another executable bit are taken
+/// back.
+#[test]
+fn an_unedited_file_is_not_written_again() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let rows: [&[&str]; 4] = [
+        &["reset", "-q", "--hard"],
+        &["reset", "-q", "--hard", "HEAD^"],
+        &["stash", "-q"],
+        &["rebase", "--abort"],
+    ];
+    for (i, args) in rows.iter().enumerate() {
+        let [expected, got] = [("git", "g"), (ARKS, "a")].map(|(program, name)| {
+            let dir = repo(&outer.path().join(format!("{name}{i}")));
+            if args[0] == "rebase" {
+                let stopped = output("git", &dir, &["rebase", "clash"]);
+                assert_eq!(stopped.status.code(), Some(1));
+            }
+            let same = dir.join("same");
+            let file = fs::File::options().append(true).open(&same).unwrap();
+            file.set_modified(old).unwrap();
+            drop(file);
+            git(&dir, &["update-index", "-q", "--unmerged", "--refresh"]);
+            if args[0] != "rebase" {
+                fs::write(dir.join("c"), "edit\n").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(dir.join("mode"), fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
+            let out = output(program, &dir, args);
+            assert!(out.status.success(), "{program} {args:?}: {out:?}");
+            let time = fs::metadata(&same).unwrap().modified().unwrap();
+            (time == old, git(&dir, &["status", "--porcelain"]))
+        });
+        assert_eq!(got, expected, "{args:?}");
+        assert_eq!(got, (true, String::new()), "{args:?}");
+    }
 }
