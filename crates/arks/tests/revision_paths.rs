@@ -1,4 +1,5 @@
-//! `<rev>:<path>` and `:<path>` from a directory of the work tree, and dots that are no range.
+//! `<rev>:<path>` and `:<path>` from a directory of the work tree, dots that are no range, and
+//! what is read from standard input one line at a time.
 //!
 //! Cite: <https://git-scm.com/docs/gitrevisions> ("A path starting with ./ or ../ is relative to
 //! the current working directory"), <https://git-scm.com/docs/git-cat-file> (`--batch`,
@@ -6,8 +7,9 @@
 //! was measured with git 2.43.0 and 2.56.1.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn arks(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_arks"));
@@ -153,4 +155,31 @@ fn a_detached_head_is_its_own_full_name() {
     assert_eq!(stdout(dir.path(), &full), "refs/heads/main\n");
     stdout(dir.path(), &["checkout", "-q", "--detach"]);
     assert_eq!(stdout(dir.path(), &full), "HEAD\n");
+}
+
+/// Every line is asked only after the answer to the one before has been read.
+#[test]
+fn a_batch_answers_before_it_reads_on() {
+    let dir = repository();
+    for (option, asked) in [
+        ("--batch-check", ["HEAD:a", "HEAD:top"]),
+        ("--batch-command", ["info HEAD:a", "info HEAD:top"]),
+    ] {
+        let mut child = arks(dir.path(), &["cat-file", option])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        for (line, size) in asked.iter().zip([2, 4]) {
+            writeln!(input, "{line}").unwrap();
+            input.flush().unwrap();
+            let mut answer = String::new();
+            output.read_line(&mut answer).unwrap();
+            assert!(answer.ends_with(&format!(" blob {size}\n")), "{answer}");
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    }
 }

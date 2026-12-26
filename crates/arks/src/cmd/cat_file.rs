@@ -17,7 +17,7 @@ use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::BTreeSet;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Write};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Batch {
@@ -403,19 +403,24 @@ fn run_batch(o: &Opts, kind: Batch, fmt: Option<String>) -> CliResult<()> {
         w.flush()?;
         return Ok(());
     }
-    let mut input = Vec::new();
-    io::stdin().read_to_end(&mut input)?;
+    let mut input = io::stdin().lock();
+    let mut raw = Vec::new();
     let delim = if o.nul_in { b'\0' } else { b'\n' };
     let mut queued: Vec<(String, bool)> = Vec::new();
-    for raw in input.split(|b| *b == delim) {
-        let line = String::from_utf8_lossy(raw).into_owned();
+    // Every line is answered before the next one is read: a program may wait for the answer.
+    while input.read_until(delim, &mut raw)? > 0 {
+        let line = String::from_utf8_lossy(raw.strip_suffix(&[delim]).unwrap_or(&raw)).into_owned();
+        raw.clear();
         let line = line.strip_suffix('\r').map(str::to_string).unwrap_or(line);
-        if raw.is_empty() {
+        if line.is_empty() {
             continue;
         }
         match kind {
             Batch::Contents | Batch::Check => {
                 ctx.one(&mut w, &line, kind == Batch::Contents)?;
+                if !o.buffer {
+                    w.flush()?;
+                }
             }
             Batch::Command => {
                 let (cmd, arg) = line.split_once(' ').unwrap_or((line.as_str(), ""));
