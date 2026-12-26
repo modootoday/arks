@@ -8,6 +8,7 @@
 //! Output shapes (`From`, `To`, summary column, porcelain flags) follow the
 //! OUTPUT sections of those pages and observed stock git output.
 
+use crate::cmd::configured_upstreams::configured_upstreams;
 use crate::cmd::delete_ref::{delete_ref_and_log, delete_stale_ref};
 use crate::cmd::shared::{abbrev_hex, is_ancestor};
 use crate::cmd::stale_refs::{dangling_after, is_symbolic};
@@ -272,14 +273,24 @@ pub(crate) fn fetch_local(
     let mut repo = open_repo()?;
     let remote_refs = advertised_refs(&src)?;
     let explicit = !cmdline.is_empty();
+    // For-merge: explicit refs, else the current branch's configured upstream.
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let current = checked_out_branch(&repo);
+    let upstreams = configured_upstreams(&cfg, current.as_deref(), source);
+    let has_config_specs = source.name.is_some() && !source.config_specs.is_empty();
     let mut specs: Vec<Refspec> = if explicit {
         cmdline.iter().map(|s| parse_refspec(s)).collect()
-    } else if source.name.is_some() && !source.config_specs.is_empty() {
+    } else if has_config_specs {
         source
             .config_specs
             .iter()
             .map(|s| parse_refspec(s))
             .collect()
+    } else if !upstreams.is_empty() {
+        // One that is gone is no error here: `pull` finds nothing to merge then.
+        let is_there = |spec: &Refspec| remote_refs.iter().any(|(n, _)| *n == spec.src);
+        let specs = upstreams.iter().map(|name| parse_refspec(name));
+        specs.filter(is_there).collect()
     } else {
         vec![parse_refspec("HEAD")]
     };
@@ -311,17 +322,6 @@ pub(crate) fn fetch_local(
     let negatives: Vec<Refspec> = specs.iter().filter(|s| s.negative).cloned().collect();
     let excluded = |n: &str| negatives.iter().any(|s| s.excludes(n));
 
-    // For-merge: explicit refs, else the current branch's configured upstream.
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-    let current = checked_out_branch(&repo);
-    let upstream_merge: Option<String> = current.as_deref().and_then(|b| {
-        let b = b.strip_prefix("refs/heads/")?;
-        let r = cfg.get(&format!("branch.{b}.remote"))?;
-        (Some(r.as_str()) == source.name.as_deref() || r == url)
-            .then(|| cfg.get(&format!("branch.{b}.merge")))
-            .flatten()
-    });
-
     let mut plan: Vec<Entry> = Vec::new();
     for (si, spec) in specs.iter().enumerate().filter(|(_, s)| !s.negative) {
         let tags_spec =
@@ -342,7 +342,7 @@ pub(crate) fn fetch_local(
                 } else if tags_spec {
                     false
                 } else {
-                    upstream_merge.as_deref() == Some(n.as_str())
+                    upstreams.contains(n)
                 };
                 plan.push(Entry {
                     src: n.clone(),
@@ -363,7 +363,7 @@ pub(crate) fn fetch_local(
             .as_deref()
             .filter(|d| !d.is_empty())
             .map(|d| qualify_dst(d, &full));
-        let merge = explicit || source.name.is_none() || upstream_merge.as_deref() == Some(&full);
+        let merge = explicit || source.name.is_none() || upstreams.contains(&full);
         plan.push(Entry {
             src: full,
             oid,

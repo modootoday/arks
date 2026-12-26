@@ -629,6 +629,20 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
 fn no_merge_candidates(args: &[String], repo: &arks_repo::Repository) -> CliError {
     let current = crate::cmd::shared::current_branch_name(repo).ok();
     let b = current.as_deref().unwrap_or("<branch>");
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let remote = cfg.get(&format!("branch.{b}.remote"));
+    if let (Some(remote), Some(merge)) = (remote, cfg.get(&format!("branch.{b}.merge")))
+        && current.is_some()
+        && args.first().is_none_or(|named| *named == remote)
+        && args.len() < 2
+    {
+        return CliError::Exit(
+            1,
+            format!(
+                "Your configuration specifies to merge with the ref '{merge}'\nfrom the remote, but no such ref was fetched."
+            ),
+        );
+    }
     match args.first() {
         Some(remote) if args.len() == 1 => CliError::Exit(
             1,
