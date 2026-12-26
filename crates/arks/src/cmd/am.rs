@@ -16,7 +16,8 @@ use crate::cmd::replay::{PathDelta, put_blob};
 use crate::cmd::shared::{commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
-use arks_object::{FilePatch, MailMessage, apply_hunks, parse_mailbox, parse_unified_diff};
+use arks_object::{FilePatch, MailMessage, NameRules};
+use arks_object::{apply_hunks, parse_mailbox, parse_unified_diff_as};
 use arks_repo::Repository;
 use std::collections::HashSet;
 use std::fs;
@@ -582,9 +583,15 @@ fn read_patch(msg: &MailMessage, o: &Opts) -> Result<Vec<FilePatch>, String> {
         let error = "error: No valid patches in input (allow with \"--allow-empty\")";
         return Err(error.into());
     }
-    let text = crate::cmd::apply::rewrite_patch_paths(&text, o.strip, o.directory.as_deref());
-    let text = text.map_err(|e| e.to_string())?;
-    parse_unified_diff(&text).map_err(|e| format!("error: {e}"))
+    let names = NameRules {
+        strip: o.strip,
+        directory: o.directory.as_deref(),
+    };
+    let files = parse_unified_diff_as(&text, &names).map_err(|e| format!("error: {e}"));
+    let mut files = files?;
+    files.retain(|fp| crate::cmd::apply::path_selected(fp.display_path(), &o.rules));
+    crate::cmd::apply::refuse_quoted_copy(&files).map_err(|e| format!("error: {e}"))?;
+    Ok(files)
 }
 
 /// Whether every file of the patch can be changed as it is in `HEAD`, and nothing is in the place
@@ -704,7 +711,7 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
     }
     let message = full_message(msg, o)?;
     patch_hooks::before_patch(&repo, &state_dir(&repo), o.no_verify, &message)?;
-    let mut files = if msg.patch.is_empty() {
+    let files = if msg.patch.is_empty() {
         Vec::new()
     } else {
         read_patch(msg, o).map_err(|e| {
@@ -716,7 +723,6 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             )
         })?
     };
-    files.retain(|fp| crate::cmd::apply::path_selected(fp.display_path(), &o.rules));
     // A file the patch touches must match the index: the patched result is
     // written over the working-tree file, so a local edit there would be lost
     // (#1000). Git stops the same way (git-am(1), git-apply(1) `--index`).

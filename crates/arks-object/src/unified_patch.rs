@@ -15,6 +15,7 @@
 //! Ownership: Ring 1 presentation format — not CLI I/O.
 
 use crate::ObjectError;
+use crate::patch_names::{NameRules, Side};
 
 /// One line of a hunk; content keeps its `\n` unless the patch marks
 /// `\ No newline at end of file`.
@@ -47,6 +48,8 @@ pub struct FilePatch {
     pub binary: bool,
     /// Abbreviated pre-/post-image blob ids from the `index <a>..<b>` line.
     pub index_oids: Option<(String, String)>,
+    /// The patch copies a file, and one of the two names stands in quotes.
+    pub quoted_copy: bool,
 }
 
 impl FilePatch {
@@ -82,6 +85,7 @@ impl FilePatch {
             new_mode: self.new_mode,
             old_mode: self.new_mode,
             binary: self.binary,
+            quoted_copy: self.quoted_copy,
             index_oids: self
                 .index_oids
                 .as_ref()
@@ -113,24 +117,6 @@ fn bad(msg: impl Into<String>) -> ObjectError {
     ObjectError::BadPatch(msg.into())
 }
 
-/// Strip the `a/` / `b/` prefix (`-p1`) and any tab-separated timestamp.
-fn header_path(raw: &[u8]) -> Option<String> {
-    let s = String::from_utf8_lossy(raw);
-    let s = s.split('\t').next().unwrap_or("").trim_end();
-    if s == "/dev/null" {
-        return None;
-    }
-    let s = s
-        .strip_prefix('"')
-        .and_then(|x| x.strip_suffix('"'))
-        .unwrap_or(s);
-    Some(
-        s.split_once('/')
-            .map(|(_, rest)| rest.to_string())
-            .unwrap_or_else(|| s.to_string()),
-    )
-}
-
 fn parse_range(s: &str) -> Option<(usize, usize)> {
     match s.split_once(',') {
         Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
@@ -149,9 +135,107 @@ fn parse_hunk_header(line: &[u8]) -> Option<(usize, usize, usize, usize)> {
     Some((a, b, c, d))
 }
 
+/// The lines of a file from `diff --git` in line `i` to its first hunk: where they end, and whether
+/// the file is new or deleted.
+fn read_git_header(
+    lines: &[&[u8]],
+    mut i: usize,
+    names: &NameRules<'_>,
+    fp: &mut FilePatch,
+) -> Result<(usize, bool, bool), ObjectError> {
+    let strip = |l: &[u8]| -> Vec<u8> { l.strip_suffix(b"\n").unwrap_or(l).to_vec() };
+    fp.old_path = names.header(&strip(lines[i])["diff --git ".len()..]);
+    fp.new_path = fp.old_path.clone();
+    // A name that `---` and `+++` have to repeat.
+    let (mut old_is_set, mut new_is_set) = (false, false);
+    let (mut creating, mut deleting) = (false, false);
+    i += 1;
+    // Extended header lines up to the first hunk / next file.
+    while i < lines.len() {
+        let l = strip(lines[i]);
+        let ls = String::from_utf8_lossy(&l).to_string();
+        if l.starts_with(b"diff --git ") || l.starts_with(b"@@ ") {
+            break;
+        }
+        fp.quoted_copy |= ls.starts_with("copy from \"") || ls.starts_with("copy to \"");
+        if let Some(m) = ls.strip_prefix("new file mode ") {
+            creating = true;
+            new_is_set = fp.new_path.is_some();
+            fp.new_mode = u32::from_str_radix(m.trim(), 8).ok();
+        } else if let Some(m) = ls.strip_prefix("deleted file mode ") {
+            deleting = true;
+            old_is_set = fp.old_path.is_some();
+            fp.old_mode = u32::from_str_radix(m.trim(), 8).ok();
+        } else if let Some(m) = ls.strip_prefix("old mode ") {
+            fp.old_mode = u32::from_str_radix(m.trim(), 8).ok();
+        } else if let Some(m) = ls.strip_prefix("new mode ") {
+            fp.new_mode = u32::from_str_radix(m.trim(), 8).ok();
+        } else if let Some(p) = ls
+            .strip_prefix("rename from ")
+            .or_else(|| ls.strip_prefix("copy from "))
+        {
+            fp.old_path = names.moved(p.as_bytes());
+            old_is_set = fp.old_path.is_some();
+        } else if let Some(p) = ls
+            .strip_prefix("rename to ")
+            .or_else(|| ls.strip_prefix("copy to "))
+        {
+            fp.new_path = names.moved(p.as_bytes());
+            new_is_set = fp.new_path.is_some();
+        } else if ls.starts_with("Binary files ") || ls == "GIT binary patch" {
+            fp.binary = true;
+        } else if let Some(p) = ls.strip_prefix("--- ") {
+            match names.side(p.as_bytes()) {
+                Side::Null => creating = true,
+                Side::Name(_) if creating => {
+                    return Err(bad(format!("expected /dev/null at line {}", i + 1)));
+                }
+                Side::Name(x) if old_is_set && fp.old_path.as_ref() != Some(&x) => {
+                    return Err(bad(format!("inconsistent old filename at line {}", i + 1)));
+                }
+                Side::Name(x) => fp.old_path = Some(x),
+                Side::TooShort => {}
+            }
+        } else if let Some(p) = ls.strip_prefix("+++ ") {
+            match names.side(p.as_bytes()) {
+                Side::Null => deleting = true,
+                Side::Name(_) if deleting => {
+                    return Err(bad(format!("expected /dev/null at line {}", i + 1)));
+                }
+                Side::Name(x) if new_is_set && fp.new_path.as_ref() != Some(&x) => {
+                    return Err(bad(format!("inconsistent new filename at line {}", i + 1)));
+                }
+                Side::Name(x) => fp.new_path = Some(x),
+                Side::TooShort => {}
+            }
+        } else if let Some(rest) = ls.strip_prefix("index ") {
+            let mut words = rest.split_whitespace();
+            let ids = words.next().unwrap_or("");
+            if let Some(m) = words.next() {
+                fp.old_mode = u32::from_str_radix(m, 8).ok();
+            }
+            if let Some((a, b)) = ids.split_once("..") {
+                fp.index_oids = Some((a.to_string(), b.to_string()));
+            }
+        } else if !ls.starts_with("similarity index ") && !ls.starts_with("dissimilarity index ") {
+            break;
+        }
+        i += 1;
+    }
+    Ok((i, creating, deleting))
+}
+
 /// Parse every file patch in `text` (mail headers and commit messages
 /// around the diff are skipped).
 pub fn parse_unified_diff(text: &[u8]) -> Result<Vec<FilePatch>, ObjectError> {
+    parse_unified_diff_as(text, &NameRules::default())
+}
+
+/// The same with `-p<n>` and `--directory`: the names in the result are those of the files.
+pub fn parse_unified_diff_as(
+    text: &[u8],
+    names: &NameRules<'_>,
+) -> Result<Vec<FilePatch>, ObjectError> {
     let lines: Vec<&[u8]> = text.split_inclusive(|b| *b == b'\n').collect();
     let strip = |l: &[u8]| -> Vec<u8> { l.strip_suffix(b"\n").unwrap_or(l).to_vec() };
     let mut files = Vec::new();
@@ -173,77 +257,23 @@ pub fn parse_unified_diff(text: &[u8]) -> Result<Vec<FilePatch>, ObjectError> {
             hunks: Vec::new(),
             binary: false,
             index_oids: None,
+            quoted_copy: false,
         };
-        let (mut creating, mut deleting) = (false, false);
+        let (creating, deleting);
         if git_header {
-            let rest = String::from_utf8_lossy(&line["diff --git ".len()..]).to_string();
-            if let Some((a, b)) = rest.split_once(" b/") {
-                let a = a.strip_prefix("a/").unwrap_or(a);
-                fp.old_path = Some(a.to_string());
-                fp.new_path = Some(b.to_string());
-            }
-            i += 1;
-            // Extended header lines up to the first hunk / next file.
-            while i < lines.len() {
-                let l = strip(lines[i]);
-                let ls = String::from_utf8_lossy(&l).to_string();
-                if l.starts_with(b"diff --git ") || l.starts_with(b"@@ ") {
-                    break;
-                }
-                if let Some(m) = ls.strip_prefix("new file mode ") {
-                    creating = true;
-                    fp.new_mode = u32::from_str_radix(m.trim(), 8).ok();
-                } else if let Some(m) = ls.strip_prefix("deleted file mode ") {
-                    deleting = true;
-                    fp.old_mode = u32::from_str_radix(m.trim(), 8).ok();
-                } else if let Some(m) = ls.strip_prefix("old mode ") {
-                    fp.old_mode = u32::from_str_radix(m.trim(), 8).ok();
-                } else if let Some(m) = ls.strip_prefix("new mode ") {
-                    fp.new_mode = u32::from_str_radix(m.trim(), 8).ok();
-                } else if let Some(p) = ls
-                    .strip_prefix("rename from ")
-                    .or_else(|| ls.strip_prefix("copy from "))
-                {
-                    fp.old_path = Some(p.to_string());
-                } else if let Some(p) = ls
-                    .strip_prefix("rename to ")
-                    .or_else(|| ls.strip_prefix("copy to "))
-                {
-                    fp.new_path = Some(p.to_string());
-                } else if ls.starts_with("Binary files ") || ls == "GIT binary patch" {
-                    fp.binary = true;
-                } else if let Some(p) = ls.strip_prefix("--- ") {
-                    match header_path(p.as_bytes()) {
-                        None => creating = true,
-                        Some(x) => fp.old_path = Some(x),
-                    }
-                } else if let Some(p) = ls.strip_prefix("+++ ") {
-                    match header_path(p.as_bytes()) {
-                        None => deleting = true,
-                        Some(x) => fp.new_path = Some(x),
-                    }
-                } else if let Some(rest) = ls.strip_prefix("index ") {
-                    let mut words = rest.split_whitespace();
-                    let ids = words.next().unwrap_or("");
-                    if let Some(m) = words.next() {
-                        fp.old_mode = u32::from_str_radix(m, 8).ok();
-                    }
-                    if let Some((a, b)) = ids.split_once("..") {
-                        fp.index_oids = Some((a.to_string(), b.to_string()));
-                    }
-                } else if !ls.starts_with("similarity index ")
-                    && !ls.starts_with("dissimilarity index ")
-                {
-                    break;
-                }
-                i += 1;
-            }
+            (i, creating, deleting) = read_git_header(&lines, i, names, &mut fp)?;
         } else {
-            fp.old_path = header_path(&line[4..]);
-            creating = fp.old_path.is_none();
-            let next = strip(lines[i + 1]);
-            fp.new_path = header_path(&next[4..]);
-            deleting = fp.new_path.is_none();
+            let (old, new) = (
+                names.side(&line[4..]),
+                names.side(&strip(lines[i + 1])[4..]),
+            );
+            creating = matches!(old, Side::Null);
+            deleting = matches!(new, Side::Null);
+            let name = |side| match side {
+                Side::Name(name) => Some(name),
+                _ => None,
+            };
+            (fp.old_path, fp.new_path) = (name(old), name(new));
             i += 2;
         }
         // Hunks.
@@ -299,14 +329,21 @@ pub fn parse_unified_diff(text: &[u8]) -> Result<Vec<FilePatch>, ObjectError> {
             }
             fp.hunks.push(h);
         }
+        if creating && deleting
+            || !creating && fp.old_path.is_none()
+            || !deleting && fp.new_path.is_none()
+        {
+            let n = names.strip;
+            let s = if n == 1 { "" } else { "s" };
+            return Err(bad(format!(
+                "git diff header lacks filename information when removing {n} leading pathname component{s}"
+            )));
+        }
         if creating {
             fp.old_path = None;
         }
         if deleting {
             fp.new_path = None;
-        }
-        if fp.old_path.is_none() && fp.new_path.is_none() {
-            return Err(bad("patch with no file name"));
         }
         files.push(fp);
     }
