@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 mod half_way;
 mod in_the_way;
 mod leftover;
+mod lock;
 mod modes;
 mod moved;
 mod three_way;
@@ -127,10 +128,6 @@ fn state_dir(repo: &Repository) -> PathBuf {
 /// What is staged then is not the mail, so `--continue` must not commit it.
 const NOT_BEGUN: &str = "not-begun";
 
-fn not_resuming() -> CliError {
-    CliError::fatal("Resolve operation not in progress, we are not resuming.")
-}
-
 pub fn cmd_am(args: &[String]) -> CliResult<()> {
     let p = parse("am", args, crate::cmd::porcelain_opts::AM, Mode::default())?;
     let repo = open_repo()?;
@@ -193,7 +190,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
                 drop(repo);
                 resume(&dir, false)
             }
-            "abort" if !dir.join(NOT_BEGUN).exists() => moved::abort(&dir),
+            "abort" if lock::goes_back(&dir) => moved::abort(&dir),
             // Before a mail was read there is nothing to go back from: what is staged stays.
             "abort" | "quit" => {
                 fs::remove_dir_all(&dir)?;
@@ -307,6 +304,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
             bump(&dir)?;
         }
     }
+    lock::refuse_to_begin(&open_repo()?, &dir)?;
     resume(&dir, false)
 }
 
@@ -822,6 +820,7 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
                     return Err(leaves_contents(&shown, &stop_hints("")));
                 }
                 if o.reject {
+                    let _lock = crate::index_lock::hold(&repo)?;
                     reject_file(&repo, fp, &base_bytes, &shown)?;
                 }
                 eprintln!(

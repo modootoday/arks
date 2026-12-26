@@ -30,7 +30,6 @@ mod upstream;
 
 use crate::cmd::hook_points;
 use crate::cmd::log_format::{ChildFirst, child_first_order};
-use crate::cmd::marked::Refusal;
 use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
@@ -1484,6 +1483,9 @@ fn commit_staged(
     let format = repo.object_format();
     let tree = crate::write_tree::write_tree_from_index(repo.store_mut(), &index.entries, format)?;
     let failed = |e| with_line(e, "error: could not commit staged changes.");
+    if !o.apply {
+        lock::refuse_to_commit(repo)?;
+    }
     if let Some(at) = amended {
         if head != Some(at) {
             return Err(CliError::Exit(
@@ -1533,8 +1535,7 @@ fn skip(dir: &Path) -> CliResult<()> {
     let work = work_tree(&repo)?;
     if let Ok(h) = repo.head_oid() {
         let last = "could not discard worktree changes";
-        changes::refuse_or_make_room(&repo, &work, &h, last)?;
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h, Refusal::All(last))?;
+        changes::go_back(&repo, &work, &h, last)?;
     }
     remove_commit_files(&repo);
     from_git::read(dir, true)?;
@@ -1555,8 +1556,7 @@ fn abort(dir: &Path) -> CliResult<()> {
     let orig = resolve_rev(&repo, fs::read_to_string(dir.join("orig-head"))?.trim())?;
     let work = work_tree(&repo)?;
     let back = format!("could not move back to {}", orig.to_hex());
-    changes::refuse_or_make_room(&repo, &work, &orig, &back)?;
-    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &orig, Refusal::All(&back))?;
+    changes::go_back(&repo, &work, &orig, &back)?;
     let head = repo.head_oid().ok();
     if head_name.starts_with("refs/") {
         refs::restore_branch(&mut repo, &head_name, &orig)?;

@@ -9,7 +9,7 @@ use crate::cmd::merge_reset::make_room;
 use crate::cmd::replay_room::Room;
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::status_report::{Untracked, collect};
-use crate::cmd::working_tree::may_reset_hard;
+use crate::cmd::working_tree::{hard_reset_tree, may_reset_hard};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_oid::Oid;
@@ -18,24 +18,19 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
+/// The way back of `--abort` and `--skip` to the files of `target`, all of it under the lock of
+/// the index. `fatal` is the last line that git says when it does not go through.
+pub(super) fn go_back(repo: &Repository, work: &Path, target: &Oid, fatal: &str) -> CliResult<()> {
+    let _lock = super::lock::hold_to_go_back(repo, fatal)?;
+    refuse_or_make_room(repo, work, target, fatal)?;
+    hard_reset_tree(repo, work, target, Refusal::All(fatal))
+}
+
 /// `--abort` and `--skip` give up edits to tracked files, but no untracked file
 /// at a path that `target` has, or in a directory in the place of one. All that the reset is
-/// refused for is looked at before the first file is removed. A file that stands for a tracked directory is such an edit; it
-/// is removed, as is what is ignored.
-pub(super) fn refuse_or_make_room(
-    repo: &Repository,
-    work: &Path,
-    target: &Oid,
-    fatal: &str,
-) -> CliResult<()> {
-    let lock = arks_index::index_lock_path(&repo.index_path());
-    if lock.exists() {
-        let text = format!("Unable to create '{}': File exists.", lock.display());
-        return Err(CliError::Exit(
-            128,
-            format!("error: {text}\nfatal: {fatal}"),
-        ));
-    }
+/// refused for is looked at before the first file is removed. A file that stands for a tracked
+/// directory is such an edit; it is removed, as is what is ignored.
+fn refuse_or_make_room(repo: &Repository, work: &Path, target: &Oid, fatal: &str) -> CliResult<()> {
     let files = crate::cmd::switch_tree::commit_files(repo, target)?;
     let index = read_index(repo)?;
     let tracked: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
