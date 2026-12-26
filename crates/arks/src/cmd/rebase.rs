@@ -55,8 +55,8 @@ use onto::named_onto;
 use squash::{Run, end_run, melds};
 use start::tell_skipped;
 use state::{
-    begin_step, forget_stop, read_lines, read_oid, record_stopped, stopped_name, write_state,
-    write_todo,
+    begin_step, forget_stop, read_lines, read_oid, record_stopped, stopped_kind, stopped_step,
+    write_state, write_todo,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -1471,7 +1471,7 @@ fn commit_and_go_on(
     if let (Some(from), Some(to)) = (&amended, &head) {
         follow_rewritten(dir, from, to);
     }
-    let stopped = read_oid(&dir.join(stopped_name(dir)));
+    let stopped = stopped_step(dir);
     if staged || (o.apply && stopped.is_some()) {
         let is_allowed = staged || allow_empty && by_am::is_empty_commit(&repo, stopped.as_ref())?;
         commit_staged(&mut repo, dir, o, head, amended, stopped, is_allowed)?;
@@ -1532,13 +1532,7 @@ fn commit_staged(
             return Err(by_am::stop(o));
         }
     }
-    let kind = match fs::read_to_string(dir.join("kind")).ok().as_deref() {
-        Some("squash") => Kind::Squash,
-        Some("fixup") => Kind::Fixup,
-        Some("fixup-C") => Kind::FixupUseMsg,
-        Some("fixup-c") => Kind::FixupReword,
-        _ => Kind::Pick,
-    };
+    let kind = stopped_kind(dir);
     crate::cmd::commit::scan_staged_commit_secrets(repo, &tree, head.as_ref())?;
     match commit_step(repo, dir, &oid, &c, tree, head, kind, o, At::Continue) {
         Ok(()) | Err(Stop::Pause) => Ok(()),

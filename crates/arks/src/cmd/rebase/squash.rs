@@ -16,6 +16,9 @@ const RUN: &str = "squash-run";
 /// The same with the step that stopped.
 const STOPPED: &str = "squash-stopped";
 
+/// Where Git keeps a run.
+const OF_GIT: [&str; 3] = ["current-fixups", "message-fixup", "message-squash"];
+
 /// The messages of a run, first the one of the commit they meld into.
 #[derive(Default)]
 pub(super) struct Run {
@@ -213,7 +216,7 @@ pub(super) fn squashed(dir: &Path) -> bool {
 
 /// The run is over.
 pub(super) fn end_run(dir: &Path) {
-    for f in [RUN, STOPPED] {
+    for f in [RUN, STOPPED].into_iter().chain(OF_GIT) {
         let _ = fs::remove_file(dir.join(f));
     }
 }
