@@ -50,7 +50,6 @@ use commit::{
     settle_run, step_message,
 };
 use fork_point::Upstream;
-use onto::named_onto;
 use squash::{Run, end_run, melds};
 use start::tell_skipped;
 use state::{
@@ -255,7 +254,9 @@ fn options(p: &Parsed) -> CliResult<Opts> {
         update_refs: p
             .flag("update-refs")
             .unwrap_or_else(|| truthy("rebase.updateRefs")),
-        reapply_cherry_picks: p.on("reapply-cherry-picks"),
+        reapply_cherry_picks: p
+            .flag("reapply-cherry-picks")
+            .unwrap_or_else(|| p.on("keep-base")),
         autostash: p
             .flag("autostash")
             .unwrap_or_else(|| truthy("rebase.autoStash")),
@@ -373,10 +374,16 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             "--root without --onto requires the merge backend",
         ));
     }
-    // Before anything moves: also for <branch>, a `HEAD` in it is the one from before.
-    let given_onto = match &onto_arg {
-        Some(x) => Some(named_onto(&repo, x)?),
-        None => None,
+    // Whatever is wrong with it is said before anything changes.
+    let named_onto = match onto_arg.as_deref() {
+        Some(name) => Some(onto::named(&repo, name)?),
+        None if p.on("keep-base") => {
+            let branch = branch_arg.as_deref().unwrap_or("HEAD");
+            let name = upstream_arg.clone().or(configured.clone());
+            let name = name.unwrap_or_default();
+            Some(onto::kept(&repo, upstream, &name, branch)?)
+        }
+        None => upstream,
     };
     // Local changes block a rebase unless --autostash.
     let dirty = worktree_state(&repo)?;
@@ -403,19 +410,10 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             RefTarget::Direct(oid) => (oid, start::DETACHED.into()),
         },
     };
-    let branch_label = head_name
-        .strip_prefix("refs/heads/")
-        .unwrap_or(&head_name)
-        .to_string();
-    let mut onto: Oid = match (given_onto, p.on("keep-base"), upstream) {
-        (Some(onto), _, _) => onto,
-        (None, true, Some(u)) => arks_repo::merge_base_oid(&repo, &u, &head)?
-            .ok_or_else(|| CliError::fatal("no merge base for --keep-base"))?,
-        (None, _, Some(u)) => u,
-        (None, _, None) => {
-            // --root without --onto.
-            root::empty_commit(&mut repo)?
-        }
+    let mut onto: Oid = match named_onto {
+        Some(onto) => onto,
+        // --root without --onto.
+        None => root::empty_commit(&mut repo)?,
     };
     let root_onto = root && onto_arg.is_none();
     // Commits to replay, oldest first.
@@ -486,20 +484,13 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         && mb == Some(onto)
         && upstream_base == Some(onto)
         && fork.is_none_or(|fork| fork == onto)
-        && todo_commits.iter().all(|c| {
-            read_commit(&repo, c)
-                .map(|cc| cc.parents.len() == 1)
-                .unwrap_or(false)
-        })
+        && todo_commits
+            .iter()
+            .all(|c| read_commit(&repo, c).is_ok_and(|c| c.parents.len() == 1))
         && !has_merges
         && o.exec.is_empty()
         && !o.interactive;
-    // git names a detached HEAD plainly: "HEAD is up to date."
-    let up_to_date_subject = if head_name.starts_with("refs/") {
-        format!("Current branch {branch_label}")
-    } else {
-        "HEAD".to_string()
-    };
+    let up_to_date_subject = start::what_is_current(&head_name);
     if up_to_date && !o.rewrites() {
         if let Some(name) = &branch_arg {
             start::go_to(&mut repo, at, (&head, &head_name), name)?;
