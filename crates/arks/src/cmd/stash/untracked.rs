@@ -61,13 +61,28 @@ pub(super) fn remove_saved(
     o: &PushOpts,
     files: &[String],
 ) -> CliResult<()> {
+    let all = o.untracked == Untracked::All;
+    // Without a path argument git takes them out as `clean -d` does, which skips a directory
+    // with the git directory in use: its files are in the stash and stay as well.
+    let skipped = match files.is_empty() || !o.pathspecs.is_empty() {
+        true => None,
+        false => crate::repository_in_use::directory_below(work),
+    };
+    let skipped = match skipped {
+        Some(dir) => {
+            crate::cmd::clean::skips(work, &dir, &read_index(repo)?.entries, all).then_some(dir)
+        }
+        None => None,
+    };
     for path in files {
         let abs = work.join(path);
+        if skipped.as_deref().is_some_and(|dir| abs.starts_with(dir)) {
+            continue;
+        }
         let _ = fs::remove_file(&abs);
         remove_empty_parents(work, &abs);
     }
     if o.untracked != Untracked::None {
-        let all = o.untracked == Untracked::All;
         let index = read_index(repo)?;
         crate::cmd::clean::remove_empty_directories(work, &index.entries, all);
     }

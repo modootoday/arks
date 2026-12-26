@@ -61,3 +61,18 @@ fn same(a: &Path, b: &Path) -> bool {
     let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     a == b || real(a) == real(b)
 }
+
+/// Whether the directory `dot_git` is the git directory in use. A file that names it is not.
+pub(crate) fn is_git_dir(dot_git: &Path) -> bool {
+    IN_USE
+        .get()
+        .is_some_and(|used| dot_git.is_dir() && same(dot_git, &used.git_dir))
+}
+
+/// The directory below the top of `work` in which `.git` is the git directory in use.
+pub(crate) fn directory_below(work: &Path) -> Option<PathBuf> {
+    let git_dir = fs::canonicalize(git_dir_of(work)?).ok()?;
+    let below = git_dir.strip_prefix(fs::canonicalize(work).ok()?).ok()?;
+    let dir = below.parent().filter(|dir| *dir != Path::new(""))?;
+    below.ends_with(".git").then(|| work.join(dir))
+}
