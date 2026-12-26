@@ -258,7 +258,15 @@ pub(crate) fn run_sync_hook_with_env(
     exec_hook_file(repo, work.as_deref(), &path, name, args, stdin, extra_envs)
 }
 
-pub(crate) use arks_remote::win_shell::{apply_windows_shell_path, shell_command, shell_path_arg};
+pub(crate) use arks_remote::win_shell::{apply_windows_shell_path, shell_path_arg};
+
+/// The shell for a command line that a setting, an option or a file names: an editor, a merge
+/// driver, `rebase --exec`. It works in the repository that the options name.
+pub(crate) fn shell_command() -> Command {
+    let mut shell = arks_remote::win_shell::shell_command();
+    crate::util::export_named_repository(&mut shell);
+    shell
+}
 
 #[cfg(windows)]
 pub(crate) use arks_remote::win_shell::{normalize_shell_path, resolve_windows_program};
