@@ -27,8 +27,7 @@ mod work_tree_entry;
 
 use self::apply::{Stop, apply_and_tell};
 pub(crate) use self::autostash::{
-    autostash_apply, autostash_place, autostash_pop, autostash_push, autostash_push_if,
-    autostash_put, autostash_take,
+    autostash_apply, autostash_place, autostash_pop, autostash_put, autostash_set_aside,
 };
 use self::entry::{Entry, Says, entry};
 use self::in_tables::refuse_to_lose_entries;
