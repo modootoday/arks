@@ -13,7 +13,8 @@ use tempfile::TempDir;
 const ARKS: &str = env!("CARGO_BIN_EXE_arks");
 
 /// Runs `program` in `root/dir`: exit code, standard output and standard error, with `root`
-/// written as `ROOT`.
+/// written as `ROOT`. The directory for temporary files can be reached through a link, and
+/// git names some files by the resolved path.
 fn run(
     program: &str,
     root: &Path,
@@ -21,6 +22,7 @@ fn run(
     env: &[&str],
     args: &[&str],
 ) -> (i32, String, String) {
+    let root = &root.canonicalize().unwrap();
     let mut command = Command::new(program);
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
         command.env_remove(name);
@@ -34,6 +36,8 @@ fn run(
     for who in ["AUTHOR", "COMMITTER"] {
         command.env(format!("GIT_{who}_NAME"), "t");
         command.env(format!("GIT_{who}_EMAIL"), "t@example.com");
+        // Both copies get the same commit, whatever the second in which they are made.
+        command.env(format!("GIT_{who}_DATE"), "1700000000 +0000");
     }
     let place = |text: &str| text.replace("ROOT", &root.to_string_lossy());
     for pair in env {
@@ -51,9 +55,21 @@ fn run(
     (code, text(&out.stdout), text(&out.stderr))
 }
 
+/// Takes the lines out that git writes on some systems only, so that the rows can name the
+/// line after the `count` others.
+fn without_lines_of_the_system(config: &Path, count: usize) {
+    let text = std::fs::read_to_string(config).unwrap();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.contains("ignorecase") && !line.contains("precomposeunicode"))
+        .collect();
+    assert_eq!(lines.len(), count, "{}: {text}", config.display());
+    std::fs::write(config, lines.join("\n") + "\n").unwrap();
+}
+
 /// A repository `r` with one commit and a changed file, a linked work tree `l`, a bare one
-/// `b.git`, and `none`, which is in no repository. Then `files` are appended to; a text of
-/// `<directory>` makes a directory instead.
+/// `b.git`, and `none`, which is in no repository; `to-r` and `to-l` are links. Then `files`
+/// are appended to; a text of `<directory>` makes a directory instead.
 fn setup(files: &[(&str, &str)]) -> TempDir {
     let temp = TempDir::new().unwrap();
     let root = temp.path();
@@ -70,6 +86,11 @@ fn setup(files: &[(&str, &str)]) -> TempDir {
         &["clone", "-q", "--bare", ".", "../b.git"],
     ] {
         assert_eq!(run("git", root, "r", &[], args).0, 0, "git {args:?}");
+    }
+    without_lines_of_the_system(&root.join("r/.git/config"), 5);
+    without_lines_of_the_system(&root.join("b.git/config"), 6);
+    for name in ["r", "l"] {
+        std::os::unix::fs::symlink(name, root.join(format!("to-{name}"))).unwrap();
     }
     std::fs::write(root.join("r/a"), "two\n").unwrap();
     for (name, text) in files {
@@ -281,6 +302,27 @@ fn files_are_named_as_git_names_them() {
             &[],
             &["--git-dir=ROOT/r/.git", "log"],
             "fatal: bad config line 6 in file ROOT/r/.git/config",
+        ),
+        row(
+            OWN,
+            "none",
+            &[],
+            &["-C", "../to-r/sub", "status"],
+            "fatal: bad config line 6 in file .git/config",
+        ),
+        row(
+            OWN,
+            "none",
+            &[],
+            &["-C", "ROOT/to-l", "status"],
+            "fatal: bad config line 6 in file ROOT/r/.git/config",
+        ),
+        row(
+            OWN,
+            "none",
+            &[],
+            &["--git-dir=ROOT/to-r/.git", "log"],
+            "fatal: bad config line 6 in file ROOT/to-r/.git/config",
         ),
         row(
             bare,

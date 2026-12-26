@@ -1019,6 +1019,13 @@ mod tests {
         assert_eq!(r.work_tree(), Some(lw.as_path()));
     }
 
+    /// The name of `file` in a message about a configuration: with `/` on Windows too.
+    fn shown(file: &Path) -> String {
+        file.display()
+            .to_string()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    }
+
     /// Stock git 2.43.0 (measured, host, advisory): a UTF-8 BOM is skipped; a value that
     /// is not UTF-8 hides neither `core.bare` nor the unknown-extension refusal.
     #[test]
@@ -1037,7 +1044,7 @@ mod tests {
         fs::write(&cfg, b"\xef\xbb[core]\n\tbare = false\n").unwrap();
         assert_eq!(
             Repository::open(&gd).unwrap_err(),
-            RepoError::Fatal(format!("bad config line 1 in file {}", cfg.display()))
+            RepoError::Fatal(format!("bad config line 1 in file {}", shown(&cfg)))
         );
         fs::write(
             &cfg,
@@ -1074,7 +1081,7 @@ mod tests {
         let bad = |v: &str, why: &str| {
             RepoError::Fatal(format!(
                 "bad numeric config value '{v}' for 'core.repositoryformatversion' in file {}: {why}",
-                cfg.display()
+                shown(&cfg)
             ))
         };
         let newer = |n: u32| RepoError::Fatal(format!("Expected git repo version <= 1, found {n}"));
