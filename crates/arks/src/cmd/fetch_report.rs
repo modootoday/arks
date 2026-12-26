@@ -2,6 +2,7 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-fetch> (OUTPUT).
 
+use crate::cmd::fetch_refs::Failed;
 use crate::cmd::remote_local::{LocalFetchOpts, display_url, short_ref};
 use crate::cmd::shared::abbrev_hex;
 use crate::error::CliResult;
@@ -59,6 +60,7 @@ pub(crate) struct Report<'a> {
     pub url: &'a str,
     pub plan: &'a [Entry],
     pub outcomes: &'a [Outcome],
+    pub failed: &'a Failed,
     pub pruned: &'a [(String, Oid)],
     pub dangling: &'a [String],
 }
@@ -70,6 +72,7 @@ impl Report<'_> {
             url,
             plan,
             outcomes,
+            failed,
             pruned,
             dangling,
         } = *self;
@@ -98,78 +101,90 @@ impl Report<'_> {
             let s = short_ref(&e.src);
             let d = e.dst.as_deref().map(short_ref).unwrap_or("FETCH_HEAD");
             let hex = |x: &Oid| abbrev_hex(repo, x, 7);
-            let (flag, summary, suffix, pflag, old): (char, String, &str, char, Option<Oid>) =
-                match out {
-                    Outcome::FetchHeadOnly => {
-                        let k = match kind_of(&e.src) {
-                            "ref" => "",
-                            k => k,
-                        };
-                        lines.push(format!(
-                            " * {k:<words$} {:<width$} -> FETCH_HEAD",
-                            if e.src == "HEAD" { "HEAD" } else { s }
-                        ));
-                        continue;
+            let (mut flag, summary, mut suffix, mut pflag, old): (
+                char,
+                String,
+                &str,
+                char,
+                Option<Oid>,
+            ) = match out {
+                Outcome::FetchHeadOnly => {
+                    let k = match kind_of(&e.src) {
+                        "ref" => "",
+                        k => k,
+                    };
+                    lines.push(format!(
+                        " * {k:<words$} {:<width$} -> FETCH_HEAD",
+                        if e.src == "HEAD" { "HEAD" } else { s }
+                    ));
+                    continue;
+                }
+                Outcome::UpToDate => {
+                    if o.verbose {
+                        lines.push(format!(" = {:<words$} {s:<width$} -> {d}", "[up to date]"));
                     }
-                    Outcome::UpToDate => {
-                        if o.verbose {
-                            lines.push(format!(" = {:<words$} {s:<width$} -> {d}", "[up to date]"));
+                    continue;
+                }
+                Outcome::New => {
+                    let what = match e.dst.as_deref() {
+                        Some(x) if x.starts_with("refs/tags/") => "[new tag]",
+                        Some(x)
+                            if x.starts_with("refs/heads/") && e.src.starts_with("refs/heads/") =>
+                        {
+                            "[new branch]"
                         }
-                        continue;
-                    }
-                    Outcome::New => {
-                        let what = match e.dst.as_deref() {
-                            Some(x) if x.starts_with("refs/tags/") => "[new tag]",
-                            Some(x)
-                                if x.starts_with("refs/heads/")
-                                    && e.src.starts_with("refs/heads/") =>
-                            {
+                        Some(x)
+                            if x.starts_with("refs/remotes/")
+                                || x.starts_with("refs/prefetch/") =>
+                        {
+                            if e.src.starts_with("refs/heads/") {
                                 "[new branch]"
+                            } else {
+                                "[new ref]"
                             }
-                            Some(x)
-                                if x.starts_with("refs/remotes/")
-                                    || x.starts_with("refs/prefetch/") =>
-                            {
-                                if e.src.starts_with("refs/heads/") {
-                                    "[new branch]"
-                                } else {
-                                    "[new ref]"
-                                }
-                            }
-                            Some(_) if e.src.starts_with("refs/heads/") => "[new branch]",
-                            _ => "[new ref]",
-                        };
-                        ('*', what.to_string(), "", '*', None)
-                    }
-                    Outcome::FastForward(old) => (
-                        ' ',
-                        format!("{}..{}", hex(old), hex(&e.oid)),
-                        "",
-                        ' ',
-                        Some(*old),
-                    ),
-                    Outcome::Forced(old) => (
-                        '+',
-                        format!("{}...{}", hex(old), hex(&e.oid)),
-                        "  (forced update)",
-                        '+',
-                        Some(*old),
-                    ),
-                    Outcome::TagUpdate(old) => ('t', "[tag update]".into(), "", 't', Some(*old)),
-                    Outcome::Rejected(old, why) => {
-                        lines.push(format!(
-                            " ! {:<words$} {s:<width$} -> {d}  ({why})",
-                            "[rejected]"
-                        ));
-                        porcelain.push(format!(
-                            "! {} {} {}",
-                            old.map(|x| x.to_hex()).unwrap_or_else(|| zero.clone()),
-                            e.oid.to_hex(),
-                            e.dst.as_deref().unwrap_or("")
-                        ));
-                        continue;
-                    }
-                };
+                        }
+                        Some(_) if e.src.starts_with("refs/heads/") => "[new branch]",
+                        _ => "[new ref]",
+                    };
+                    ('*', what.to_string(), "", '*', None)
+                }
+                Outcome::FastForward(old) => (
+                    ' ',
+                    format!("{}..{}", hex(old), hex(&e.oid)),
+                    "",
+                    ' ',
+                    Some(*old),
+                ),
+                Outcome::Forced(old) => (
+                    '+',
+                    format!("{}...{}", hex(old), hex(&e.oid)),
+                    "  (forced update)",
+                    '+',
+                    Some(*old),
+                ),
+                Outcome::TagUpdate(old) => ('t', "[tag update]".into(), "", 't', Some(*old)),
+                Outcome::Rejected(old, why) => {
+                    lines.push(format!(
+                        " ! {:<words$} {s:<width$} -> {d}  ({why})",
+                        "[rejected]"
+                    ));
+                    porcelain.push(format!(
+                        "! {} {} {}",
+                        old.map(|x| x.to_hex()).unwrap_or_else(|| zero.clone()),
+                        e.oid.to_hex(),
+                        e.dst.as_deref().unwrap_or("")
+                    ));
+                    continue;
+                }
+            };
+            if let Some(why) = e.dst.as_ref().and_then(|name| failed.get(name)) {
+                (flag, suffix, pflag) = ('!', "  (unable to update local ref)", '!');
+                if o.porcelain || o.quiet {
+                    eprintln!("error: {why}");
+                } else {
+                    lines.push(format!("error: {why}"));
+                }
+            }
             lines.push(format!(
                 " {flag} {summary:<words$} {s:<width$} -> {d}{suffix}"
             ));

@@ -9,7 +9,7 @@
 //! OUTPUT sections of those pages and observed stock git output.
 
 use crate::cmd::configured_upstreams::configured_upstreams;
-use crate::cmd::delete_ref::delete_stale_ref;
+use crate::cmd::fetch_refs::{Failed, Updates};
 use crate::cmd::fetch_report::{Entry, Origin, Outcome, Report};
 use crate::cmd::fetched_ref::mover;
 use crate::cmd::shared::{abbrev_hex, is_ancestor};
@@ -521,20 +521,20 @@ pub(crate) fn fetch_local(
     let rejected = outcomes.iter().any(|x| matches!(x, Outcome::Rejected(..)));
     let apply = !o.dry_run && !(o.atomic && rejected);
 
+    let mut failed = Failed::new();
+    let mut refused = None;
     if apply {
         super::unreadable_refs::refuse_fetch(&repo)?;
         let moved = mover(&repo, o.action.clone())?;
-        for (n, _) in &pruned {
-            delete_stale_ref(&mut repo, n)?;
-        }
-        for (e, out) in plan.iter().zip(&outcomes) {
-            let Some(dst) = &e.dst else { continue };
-            if matches!(
-                out,
-                Outcome::New | Outcome::FastForward(_) | Outcome::Forced(_) | Outcome::TagUpdate(_)
-            ) {
-                moved.store(&mut repo, &e.src, dst, &e.oid)?;
-            }
+        let updates = Updates {
+            plan: &plan,
+            outcomes: &outcomes,
+            pruned: &pruned,
+        };
+        if o.atomic {
+            refused = updates.apply_all(&mut repo, &moved)?.err();
+        } else {
+            failed = updates.apply(&mut repo, &moved)?;
         }
     }
 
@@ -543,10 +543,21 @@ pub(crate) fn fetch_local(
         url,
         plan: &plan,
         outcomes: &outcomes,
+        failed: &failed,
         pruned: &pruned,
         dangling: &dangling,
     };
     report.print(o)?;
+    if let Some(e) = refused {
+        return Err(e);
+    }
+    if failed.values().any(|why| why.contains("; cannot create '")) {
+        let remote = source.name.as_deref().unwrap_or(url);
+        eprintln!(
+            "error: some local refs could not be updated; try running\n 'git remote prune \
+             {remote}' to remove any old, conflicting branches"
+        );
+    }
     if o.write_fetch_head && apply {
         report.write_fetch_head(o.append)?;
     }
@@ -577,7 +588,7 @@ pub(crate) fn fetch_local(
         }
     }
 
-    if rejected {
+    if rejected || !failed.is_empty() {
         return Err(CliError::silent(1));
     }
     Ok(())
