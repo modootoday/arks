@@ -320,6 +320,51 @@ fn branch_already_on_new_base_is_up_to_date() {
     assert_eq!(rev(&repo, "HEAD"), tip);
 }
 
+/// On `topic` with `f1` and `f2`; `main` has the change `f1` as a commit of its own, and its
+/// commit `three`, where `topic` begins, does not.
+fn picked(dir: &Path) {
+    ok(dir, &["checkout", "-q", "-b", "topic"]);
+    add_files(dir);
+    ok(dir, &["checkout", "-q", "main"]);
+    commit_file(dir, "m", "m\n", "m");
+    ok(dir, &["cherry-pick", "topic~1"]);
+    ok(dir, &["checkout", "-q", "topic"]);
+}
+
+#[test]
+fn a_branch_on_the_new_base_keeps_what_upstream_has_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    base_repo(&repo);
+    picked(&repo);
+    let tip = rev(&repo, "topic");
+
+    for option in ["--merge", "--apply"] {
+        let out = arks(&repo, &["rebase", option, "--onto", "main~2", "main"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_eq!(
+            text(&out.stdout),
+            "Current branch topic is up to date.\n",
+            "{option}"
+        );
+        assert_eq!(rev(&repo, "topic"), tip, "{option}");
+        assert!(repo.join("f1").exists(), "{option}");
+    }
+    // Edits that are not committed stay too.
+    fs::write(repo.join("a"), "a\nb\nc\nx\n").unwrap();
+    let onto = ["--onto", "main~2", "main"];
+    ok(&repo, &[&["rebase", "--autostash"], &onto[..]].concat());
+    assert_eq!(rev(&repo, "topic"), tip);
+    assert_eq!(status(&repo), " M a\n");
+    ok(&repo, &["checkout", "--", "a"]);
+    // Forced, the commit goes, and also on another base.
+    ok(&repo, &[&["rebase", "-q", "-f"], &onto[..]].concat());
+    assert_eq!(subjects(&repo, "topic"), "f2 three two one");
+    ok(&repo, &["reset", "-q", "--hard", &tip]);
+    ok(&repo, &["rebase", "-q", "--onto", "main~3", "main"]);
+    assert_eq!(subjects(&repo, "topic"), "f2 two one");
+}
+
 #[test]
 fn detached_head_with_empty_range_moves_head_only() {
     let tmp = tempfile::tempdir().unwrap();
@@ -472,6 +517,16 @@ fn matches_stock_git_oracle() {
         ok(d, &["checkout", "-q", "main"]);
     };
 
+    let taken: Setup = picked;
+    let taken_dirty: Setup = |d| {
+        picked(d);
+        fs::write(d.join("a"), "a\nb\nc\nx\n").unwrap();
+    };
+    let taken_detached: Setup = |d| {
+        picked(d);
+        ok(d, &["checkout", "-q", "--detach"]);
+    };
+
     let cases: &[(&str, Setup, &[&str])] = &[
         ("repro", none, &["--onto", "main~1", "main"]),
         ("repro-quiet", none, &["-q", "--onto", "main~1", "main"]),
@@ -547,6 +602,19 @@ fn matches_stock_git_oracle() {
         ("nothing-dirty", dirty, &["--onto", "main", "main"]),
         ("nothing-staged", staged, &["--onto", "main", "main"]),
         ("nothing-dirty-fork", forked_dirty, &["--keep-base", "main"]),
+        ("taken", taken, &["--onto", "main~2", "main"]),
+        ("taken-quiet", taken, &["-q", "--onto", "main~2", "main"]),
+        (
+            "taken-detached",
+            taken_detached,
+            &["--onto", "main~2", "main"],
+        ),
+        ("taken-dirty", taken_dirty, &["--onto", "main~2", "main"]),
+        (
+            "taken-autostash",
+            taken_dirty,
+            &["--autostash", "--onto", "main~2", "main"],
+        ),
     ];
 
     let tmp = tempfile::tempdir().unwrap();
