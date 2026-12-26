@@ -15,6 +15,7 @@ pub(crate) use add::{
 };
 
 use crate::cmd::pathspec_args::shown;
+use crate::cmd::rev_path;
 use crate::cmd::shared::{committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{FORMAT, cwd, open_repo};
@@ -685,16 +686,10 @@ pub fn cmd_rev_parse(mut args: &[String]) -> CliResult<()> {
 /// One non-`--verify` rev-parse argument: `<rev>`, `^<rev>`, `A..B`, `A...B`;
 /// an unresolvable argument is echoed and must name a working-tree path.
 fn print_rev_arg(repo: &Repository, rev: &str, work: Option<&Path>) -> CliResult<()> {
-    let res = |r: &str| resolve_rev(repo, if r.is_empty() { "HEAD" } else { r });
-    let range = match rev.split_once("...") {
-        Some((l, r)) => Some((l, r, true)),
-        None => rev.split_once("..").map(|(l, r)| (l, r, false)),
-    };
-    if let Some((l, r, symmetric)) = range
-        && let (Ok(a), Ok(b)) = (res(l), res(r))
-    {
+    if let Some(range) = rev_path::range(repo, rev) {
+        let (a, b) = range.oids;
         println!("{}", b.to_hex());
-        if !symmetric {
+        if !range.symmetric {
             println!("^{}", a.to_hex());
         } else {
             println!("{}", a.to_hex());
@@ -706,28 +701,29 @@ fn print_rev_arg(repo: &Repository, rev: &str, work: Option<&Path>) -> CliResult
     }
     // A range that does not resolve is still tried whole: the dots may sit
     // inside a `:/<text>` or `^{/<text>}` search text (gitrevisions).
-    if let Some(x) = rev.strip_prefix('^') {
-        if let Ok(o) = resolve_rev(repo, x) {
-            println!("^{}", o.to_hex());
+    let (mark, name) = match rev.strip_prefix('^') {
+        Some(name) => ("^", name),
+        None => ("", rev),
+    };
+    let error = match resolve_rev(repo, name) {
+        Ok(oid) => {
+            println!("{mark}{}", oid.to_hex());
             return Ok(());
         }
-    } else if let Ok(o) = resolve_rev(repo, rev) {
-        println!("{}", o.to_hex());
-        return Ok(());
+        Err(error) => rev_path::unresolved(rev, error),
+    };
+    // A path that leads out ends the command before the word is printed.
+    let outside =
+        |text: &str| text.contains("outside repository") || text.contains("relative path");
+    if matches!(&error, CliError::Exit(_, text) if outside(text)) {
+        return Err(error);
     }
     println!("{rev}");
     let exists = work.is_some_and(|w| {
         let cwd = crate::util::cwd().unwrap_or_else(|_| w.to_path_buf());
         cwd.join(rev).exists()
     });
-    if !exists {
-        return Err(CliError::fatal(format!(
-            "ambiguous argument '{rev}': unknown revision or path not in the working tree.\n\
-             Use '--' to separate paths from revisions, like this:\n\
-             'git <command> [<revision>...] -- [<file>...]'"
-        )));
-    }
-    Ok(())
+    if exists { Ok(()) } else { Err(error) }
 }
 
 /// Short unambiguous ref name (`git rev-parse --abbrev-ref`).
@@ -817,11 +813,9 @@ pub(crate) fn amend_status(args: &[String]) -> CliResult<()> {
     status::cmd_status(args, true)
 }
 
-/// git `print_commit_summary`; the author date shows when it differs from the committer date (amend,
-/// sequencer commits).
-/// git-commit summary (builtin/commit.c `print_summary`): `[<branch> <abbrev>] <subject>`,
-/// ` Author:` when it differs from the committer, ` Date:` for amend, then the
-/// shortstat line and `create mode` / `delete mode` lines.
+/// The lines after a commit: `[<branch> <abbrev>] <subject>`, ` Author:` when it differs from the
+/// committer, ` Date:` when the two dates differ (amend, sequencer commits), then the shortstat
+/// line and the `create mode` / `delete mode` lines.
 pub(crate) fn print_commit_summary(repo: &Repository, coid: &Oid) -> CliResult<()> {
     print_commit_summary_dated(repo, coid, None)
 }

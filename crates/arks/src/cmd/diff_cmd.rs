@@ -17,6 +17,7 @@ use crate::cmd::diffcore::sources::{
 };
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
 use crate::cmd::shared::resolve_rev;
+use crate::cmd::{diff_blobs, rev_path};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo_optional, read_index, work_tree};
 use arks_oid::Oid;
@@ -253,6 +254,18 @@ fn warn_outside(two_paths: bool) {
     }
 }
 
+/// `--merge-base`: the first side is the merge base of the two commits, or of the one and `HEAD`.
+fn start_at_merge_base(repo: &Repository, revs: &mut [Oid]) -> CliResult<()> {
+    let other = match revs {
+        [_] => resolve_rev(repo, "HEAD")?,
+        [_, other] => *other,
+        _ => return Err(CliError::fatal("--merge-base requires a commit")),
+    };
+    revs[0] = arks_repo::merge_base_oid(repo, &revs[0], &other)?
+        .ok_or_else(|| CliError::fatal("no merge base found"))?;
+    Ok(())
+}
+
 /// Parse `git diff` arguments and build the pair queue without emitting it
 /// (shared with `difftool`, which launches a tool per pair instead).
 pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
@@ -291,50 +304,44 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
     }
     let repo = repo.unwrap_or_else(|| unreachable!());
     let work = work_tree(&repo)?;
-    let mut revs: Vec<Oid> = Vec::new();
+    let mut named: Vec<(&str, Oid)> = Vec::new();
     let mut specs: Vec<String> = paths_raw
         .iter()
         .map(|p| pathspec(&work, p))
         .collect::<CliResult<_>>()?;
-    let mut symmetric = false;
     for p in &positional {
-        if let Some((l, r)) = p.split_once("...") {
-            let lo = resolve_rev(&repo, if l.is_empty() { "HEAD" } else { l })?;
-            let ro = resolve_rev(&repo, if r.is_empty() { "HEAD" } else { r })?;
-            let base = arks_repo::merge_base_oid(&repo, &lo, &ro)?
-                .ok_or_else(|| CliError::Msg(format!("{p}: no merge base")))?;
-            revs.push(base);
-            revs.push(ro);
-            symmetric = true;
-        } else if let Some((l, r)) = p.split_once("..") {
-            revs.push(resolve_rev(&repo, if l.is_empty() { "HEAD" } else { l })?);
-            revs.push(resolve_rev(&repo, if r.is_empty() { "HEAD" } else { r })?);
-        } else if let Ok(o) = resolve_rev(&repo, p) {
-            revs.push(o);
-        } else if !p.is_empty() && (work.join(p).exists() || Path::new(p).exists()) {
-            specs.push(pathspec(&work, p)?);
-        } else {
-            return Err(CliError::fatal(format!(
-                "ambiguous argument '{p}': unknown revision or path not in the working tree.\n\
-                 Use '--' to separate paths from revisions, like this:\n\
-                 'git <command> [<revision>...] -- [<file>...]'"
-            )));
+        if let Some(range) = rev_path::range(&repo, p) {
+            let (mut a, b) = range.oids;
+            if range.symmetric {
+                let commit = |oid| {
+                    crate::cmd::shared::peel_to_kind(
+                        &repo,
+                        oid,
+                        crate::cmd::shared::ObjKind::Commit,
+                        p,
+                    )
+                };
+                let (Ok(left), Ok(right)) = (commit(&a), commit(&b)) else {
+                    return Err(diff_blobs::no_commits(&repo, p, [&a, &b]));
+                };
+                a = arks_repo::merge_base_oid(&repo, &left, &right)?
+                    .ok_or_else(|| CliError::Msg(format!("{p}: no merge base")))?;
+            }
+            named.extend([(range.names.0, a), (range.names.1, b)]);
+            continue;
+        }
+        match resolve_rev(&repo, p) {
+            Ok(oid) => named.push((p, oid)),
+            Err(_) if !p.is_empty() && (work.join(p).exists() || Path::new(p).exists()) => {
+                specs.push(pathspec(&work, p)?);
+            }
+            Err(error) => return Err(rev_path::unresolved(p, error)),
         }
     }
-    let _ = symmetric;
-    if merge_base {
-        match revs.len() {
-            1 => {
-                let head = resolve_rev(&repo, "HEAD")?;
-                revs[0] = arks_repo::merge_base_oid(&repo, &revs[0], &head)?
-                    .ok_or_else(|| CliError::fatal("no merge base found"))?;
-            }
-            2 => {
-                revs[0] = arks_repo::merge_base_oid(&repo, &revs[0], &revs[1])?
-                    .ok_or_else(|| CliError::fatal("no merge base found"))?;
-            }
-            _ => return Err(CliError::fatal("--merge-base requires a commit")),
-        }
+    let blobs = diff_blobs::pairs(&repo, &work, &named, &specs, cached)?;
+    let mut revs: Vec<Oid> = named.iter().map(|(_, oid)| *oid).collect();
+    if merge_base && blobs.is_none() {
+        start_at_merge_base(&repo, &mut revs)?;
     }
     if let Some(r) = o.relative.as_mut() {
         if r.is_empty() {
@@ -346,7 +353,9 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
     let tree_of = |oid: &Oid, name: &str| -> CliResult<Oid> {
         crate::cmd::shared::peel_to_kind(&repo, oid, crate::cmd::shared::ObjKind::Tree, name)
     };
-    let (mut pairs, unchanged, unmerged) = if revs.len() == 2 && !o.find_copies_harder {
+    let (mut pairs, unchanged, unmerged) = if let Some(pairs) = blobs {
+        (pairs, Vec::new(), BTreeSet::new())
+    } else if revs.len() == 2 && !o.find_copies_harder {
         let ta = tree_of(&revs[0], "rev")?;
         let tb = tree_of(&revs[1], "rev")?;
         let pairs = diffcore::tree_pairs(&repo, Some(&ta), Some(&tb), true, false, &specs)?;
