@@ -21,6 +21,7 @@ mod in_tables;
 mod list;
 mod lock;
 mod merge;
+mod patch;
 mod selected;
 mod staged;
 mod undo;
@@ -40,7 +41,6 @@ pub(crate) use autostash::{
     autostash_apply, autostash_place, autostash_pop, autostash_put, autostash_set_aside,
 };
 
-use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::marked::{self, Refusal};
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
@@ -72,19 +72,6 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                 t::STASH__SAVE
             };
             let p = parse(&format!("stash {sub}"), rest, table, Mode::default())?;
-            if p.on("patch") {
-                let mut a = vec!["-p".to_string()];
-                if let Some(m) = p.value("message") {
-                    a.extend(["-m".to_string(), m]);
-                }
-                if p.on("quiet") {
-                    a.push("-q".to_string());
-                }
-                a.push("--".to_string());
-                a.extend(p.args());
-                a.extend(p.after_dashdash());
-                return cmd_stash_patch(&a);
-            }
             let mut o = PushOpts {
                 message: p.value("message"),
                 unnamed: args.first().is_none_or(|arg| arg.starts_with('-')),
@@ -99,7 +86,11 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                     Untracked::None
                 },
                 pathspecs: Vec::new(),
+                named: args.first().is_some_and(|word| word == sub),
             };
+            if p.on("patch") {
+                return patch::stash_patch(&o, &p);
+            }
             let mut words = p.args();
             words.extend(p.after_dashdash());
             if sub == "save" {
@@ -128,7 +119,7 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                     "options '--staged' and '--include-untracked' cannot be used together",
                 ));
             }
-            stash_push(&o).map_err(|why| selected::status(args, why))
+            stash_push(&o)
         }
         "list" => stash_list(rest),
         "pop" | "apply" => {
@@ -226,6 +217,15 @@ struct PushOpts {
     staged: bool,
     untracked: Untracked,
     pathspecs: Vec<String>,
+    /// The word `push` or `save` is there.
+    named: bool,
+}
+
+impl PushOpts {
+    /// The status beside a lock and with a path that matches nothing, as git 2.56.1 ends.
+    fn refused(&self) -> u8 {
+        if self.named { 128 } else { 1 }
+    }
 }
 
 /// Public for FS3 `stash -p`.
@@ -459,7 +459,7 @@ fn checkout_blob(
 
 fn stash_push(o: &PushOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
-    let lock = lock::hold(&repo, if o.pathspecs.is_empty() { 1 } else { 128 })?;
+    let lock = lock::hold(&repo, o.refused())?;
     let Some(c) = create_stash(&mut repo, o)? else {
         if !o.quiet {
             println!("No local changes to save");
@@ -482,7 +482,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         let stashed = read_index(&repo)?;
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head, Refusal::Reset("HEAD"))?;
         if o.keep_index {
-            undo::keep_index(&repo, &work, &stashed, None)?;
+            undo::keep_index(&repo, &work, &stashed, o, None)?;
         }
     } else {
         // Only the staged changes go.

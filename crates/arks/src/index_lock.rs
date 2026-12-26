@@ -7,7 +7,7 @@ use crate::error::{CliError, CliResult};
 use arks_index::IndexLockGuard;
 use arks_repo::Repository;
 use std::path::Path;
-use std::sync::Once;
+use std::sync::{Mutex, Once, PoisonError};
 
 /// Take the lock before the index is read. The next write of the index ends it. When another
 /// process has it, the command ends with 128 and has changed nothing.
@@ -43,6 +43,22 @@ pub(crate) fn end_with_the_process() {
             }));
         }
     });
+}
+
+/// What the last command that got no lock says.
+static REFUSAL: Mutex<Option<String>> = Mutex::new(None);
+
+/// The error of a command that gets no lock.
+pub(crate) fn refusal(why: String) -> CliError {
+    let why = format!("fatal: {why}");
+    *REFUSAL.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.clone());
+    CliError::Exit(128, why)
+}
+
+/// Whether `why` is a [`refusal`]. The words alone do not tell: a name can stand in any error.
+pub(crate) fn is_refusal(why: &CliError) -> bool {
+    let last = REFUSAL.lock().unwrap_or_else(PoisonError::into_inner);
+    matches!(why, CliError::Exit(128, why) if last.as_ref() == Some(why))
 }
 
 /// What git says about a lock file that is there.
