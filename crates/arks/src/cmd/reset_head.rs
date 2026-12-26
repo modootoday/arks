@@ -2,7 +2,9 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-reset>.
 
+use crate::cmd::shared::{peel_tags, resolve_rev};
 use crate::error::{CliError, CliResult};
+use arks_object::ObjectKind;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
@@ -30,6 +32,31 @@ pub(super) fn neither(arg: &str) -> CliError {
          Use '--' to separate paths from revisions, like this:\n\
          'git <command> [<revision>...] -- [<file>...]'"
     ))
+}
+
+/// The commit that `rev` names, and with paths also a tree. What is neither is refused before
+/// anything is written: the branch would name it.
+pub(super) fn target(repo: &Repository, rev: &str, with_paths: bool) -> CliResult<Oid> {
+    let named = resolve_rev(repo, rev)?;
+    let (found, kind) = if named == super::switch_tree::empty_tree(repo)? {
+        // git knows this tree also where the repository does not have it.
+        (named, Some(ObjectKind::Tree))
+    } else {
+        let found = peel_tags(repo, &named).unwrap_or(named);
+        let object = repo.store().get_shared(&found);
+        (found, object.ok().map(|object| object.kind))
+    };
+    let why = match kind {
+        Some(ObjectKind::Commit) => return Ok(found),
+        Some(ObjectKind::Tree) if with_paths => return Ok(found),
+        Some(kind) if !with_paths => {
+            let (id, kind) = (named.to_hex(), kind.as_str());
+            format!("error: object {id} is a {kind}, not a commit\n")
+        }
+        _ => String::new(),
+    };
+    let text = format!("{why}fatal: Could not parse object '{rev}'.");
+    Err(CliError::Exit(128, text))
 }
 
 /// The error of `--keep` without a commit: there is nothing to compare the files with.
