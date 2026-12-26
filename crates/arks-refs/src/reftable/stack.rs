@@ -66,6 +66,13 @@ impl ReftableStack {
     fn acquire_lock(&self) -> Result<RefLock, RefsError> {
         fs::create_dir_all(&self.dir)
             .map_err(|e| RefsError::Io(format!("create {}: {e}", self.dir.display())))?;
+        // In a directory that is closed there is neither the list nor a place for its lock.
+        let list = self.tables_list_path();
+        if let Err(e) = read_list(&list)
+            && e.kind() == ErrorKind::PermissionDenied
+        {
+            return Err(RefsError::unreadable_list(&list, &e));
+        }
         RefLock::acquire_packed(&self.tables_list_path())
     }
 
@@ -74,10 +81,7 @@ impl ReftableStack {
         let text = match read_list(&list_path) {
             Ok(text) => text,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => {
-                let path = list_path.display();
-                return Err(RefsError::Io(format!("read {path}: {e}")));
-            }
+            Err(e) => return Err(RefsError::unreadable_list(&list_path, &e)),
         };
         Ok(text
             .lines()
@@ -103,19 +107,32 @@ impl ReftableStack {
                             names = now;
                             continue 'again;
                         }
-                        let path = path.display();
-                        return Err(RefsError::Io(format!("read reftable {path}: {e}")));
+                        return Err(RefsError::unreadable_table(&path, &e));
                     }
                 };
-                out.push((name.clone(), TableReader::from_bytes(bytes)?));
+                let table = TableReader::from_bytes(bytes)
+                    .map_err(|why| RefsError::damaged_table(&path, &why))?;
+                out.push((name.clone(), table));
             }
             return Ok(out);
         }
     }
 
+    /// The tables for a command that only reads. As in git 2.56.1, a list or a table that cannot
+    /// be read in the end gives no refs and no log entries; what writes uses `load_tables`, which
+    /// is an error then.
+    fn tables_to_read(&self) -> Vec<(String, TableReader)> {
+        self.load_tables().unwrap_or_default()
+    }
+
+    /// An error when the list, or a table of it, cannot be read.
+    pub fn check_readable(&self) -> Result<(), RefsError> {
+        self.load_tables().map(|_| ())
+    }
+
     /// Read a single ref by exact name (newest table wins; deletion tombstones return `NotFound`).
     pub fn read_ref(&self, name: &str) -> Result<RefTarget, RefsError> {
-        let tables = self.load_tables()?;
+        let tables = self.tables_to_read();
         for (_tname, reader) in tables.iter().rev() {
             if let Some(rec) = reader.seek_ref(name)? {
                 return match rec.value {
@@ -132,7 +149,7 @@ impl ReftableStack {
 
     /// Merged live ref map across the entire stack (tombstones removed).
     pub fn merged_refs(&self) -> Result<BTreeMap<String, RefValue>, RefsError> {
-        let tables = self.load_tables()?;
+        let tables = self.tables_to_read();
         let mut map: BTreeMap<String, RefValue> = BTreeMap::new();
         for (_tname, reader) in &tables {
             for rec in reader.all_refs()? {
@@ -560,9 +577,9 @@ impl ReftableStack {
         Ok(logs.filter(|log| log.refname == name).collect())
     }
 
-    /// The entries of all reflogs in the tables. A table that cannot be read wholly is an error.
+    /// The entries of all reflogs in the tables; an error when a block after the first is damaged.
     pub fn logs(&self) -> Result<Vec<LogRecord>, RefsError> {
-        let logs = join::merged_logs(&self.load_tables()?)?.into_values();
+        let logs = join::merged_logs(&self.tables_to_read())?.into_values();
         Ok(logs.filter(|log| log.update.is_some()).collect())
     }
 

@@ -241,6 +241,7 @@ fn wt_add(args: &[String]) -> CliResult<()> {
             _ => {}
         }
     }
+    crate::cmd::unreadable_refs::refuse_new_head(&repo)?;
     if let (Some((name, true)), Some(o)) = (&branch, oid) {
         let full = branch_ref(name);
         let old = repo.refs().resolve(&full).ok();

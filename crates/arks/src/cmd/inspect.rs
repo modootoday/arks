@@ -651,6 +651,13 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
     // Phase 2: connectivity from the head nodes.
     let mut roots: Vec<Oid> = Vec::new();
     if heads.is_empty() {
+        if let Err(why) = repo.refs().check_tables("refs/heads") {
+            let why = match why {
+                arks_refs::RefsError::Unreadable { detail, .. } => detail,
+                other => other.to_string(),
+            };
+            return Err(CliError::fatal(format!("the refs cannot be read: {why}")));
+        }
         // Refs in name order, HEAD after them.
         let mut head = None;
         for (name, oid) in repo.refs().list_refs("")? {

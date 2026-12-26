@@ -1,5 +1,5 @@
 //! What only a reflog in the tables of the reftable format names stays: `gc`, `prune`, `repack`
-//! and `maintenance run` count it as git does, and stop when a table cannot be read.
+//! and `maintenance run` count it as git does, also when a table is damaged or missing.
 //! Cite: <https://git-scm.com/docs/reftable>, <https://git-scm.com/docs/git-prune>,
 //! <https://git-scm.com/docs/git-gc>.
 #![cfg(unix)]
@@ -110,21 +110,21 @@ git -C {other} rev-parse HEAD > lost; git -C {other} checkout -q --detach HEAD~1
     }
 }
 
-/// `damage` runs in the directory with the tables; `$t` is the newest one.
-fn damaged_tables_stop(setup: &str, damage: &str) {
+/// `damage` runs in the directory with the tables; `$t` is the newest one. As in git 2.56.1, the
+/// refs and reflogs count for nothing then: `gc` and `prune` delete the commit in `.git/named`.
+fn damaged_tables_name_nothing(setup: &str, damage: &str) {
     for command in DELETE {
         let dir = TempDir::new().unwrap();
         let r = dir.path();
         ok(r, setup);
-        let list = "find .git/objects -type f | sort";
         ok(
             r,
             &format!("objects_old; cd .git/reftable; t=$(tail -n 1 tables.list); {damage}"),
         );
-        let before = ok(r, list);
-        let (code, said) = sh(r, &format!("$P {command}"));
-        assert_ne!(code, Some(0), "{command}, {damage}: {said}");
-        assert_eq!(ok(r, list), before, "{command}, {damage}: {said}");
+        ok(r, &format!("$P {command}"));
+        let there = sh(r, "$P cat-file -e $(cat .git/named)").0 == Some(0);
+        let deletes = command.starts_with("gc") || command.starts_with("prune");
+        assert_eq!(there, !deletes, "{command}, {damage}");
     }
 }
 
@@ -138,16 +138,16 @@ const GONE: &str = r#"rm -f "$t""#;
 
 #[test]
 #[ignore = "needs git 2.45 or later"]
-fn a_damaged_table_of_git_stops_before_the_first_deletion() {
-    let setup = format!("{LOST}\ngit pack-refs --all");
+fn a_damaged_table_of_git_names_nothing() {
+    let setup = format!("{LOST}\ngit pack-refs --all; git rev-parse stash@{{1}} > .git/named");
     for damage in [UNKNOWN_BLOCK, CUT, GONE] {
-        damaged_tables_stop(&setup, damage);
+        damaged_tables_name_nothing(&setup, damage);
     }
 }
 
 /// The same without a git that knows the format: a table with logs of git beside those of arks.
 #[test]
-fn a_damaged_table_stops_before_the_first_deletion() {
+fn a_damaged_table_names_nothing() {
     let table = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../arks-refs/tests/reftable/only-logs-sha1.ref"
@@ -155,7 +155,7 @@ fn a_damaged_table_stops_before_the_first_deletion() {
     assert!(fs::metadata(table).is_ok());
     let setup = format!(
         "set -e; git init -q -b main .; git config gc.auto 0; echo 1 > f; git add f
-git commit -qm 1; echo lost | git hash-object -w --stdin
+git commit -qm 1; git rev-parse HEAD > .git/named; rm -rf .git/logs
 $P refs migrate --ref-format=reftable --no-reflog
 cp '{table}' .git/reftable/logs.ref; echo logs.ref >> .git/reftable/tables.list"
     );
@@ -163,6 +163,6 @@ cp '{table}' .git/reftable/logs.ref; echo logs.ref >> .git/reftable/tables.list"
     ok(dir.path(), &setup);
     ok(dir.path(), "$P gc -q");
     for damage in [UNKNOWN_BLOCK, CUT, GONE] {
-        damaged_tables_stop(&setup, damage);
+        damaged_tables_name_nothing(&setup, damage);
     }
 }

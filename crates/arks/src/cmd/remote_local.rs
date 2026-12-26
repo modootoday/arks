@@ -565,6 +565,7 @@ pub(crate) fn fetch_local(
     let apply = !o.dry_run && !(o.atomic && rejected);
 
     if apply {
+        super::unreadable_refs::refuse_fetch(&repo)?;
         for (n, _) in &pruned {
             delete_stale_ref(&mut repo, n)?;
         }
@@ -880,13 +881,12 @@ pub(crate) fn push_local(
         for (u, s) in updates.iter().zip(&mut statuses) {
             match (&*s, u.new) {
                 (PushStatus::New | PushStatus::FastForward(_) | PushStatus::Forced(_), Some(n)) => {
-                    dst_repo.refs_mut().update(&u.dst, &n, None)?;
+                    let moved = dst_repo.refs_mut().update(&u.dst, &n, None);
+                    super::unreadable_refs::reject_push(moved, s)?;
                 }
                 (PushStatus::Deleted, _) => {
-                    if let Err(e) = delete_ref_and_log(&mut dst_repo, &u.dst) {
-                        eprintln!("error: {e}");
-                        *s = PushStatus::RemoteRejected("failed to update refs".into());
-                    }
+                    let gone = delete_ref_and_log(&mut dst_repo, &u.dst);
+                    super::unreadable_refs::reject_deletion(gone, s);
                 }
                 _ => {}
             }

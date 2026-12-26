@@ -167,11 +167,12 @@ fn read(path: &Path) -> CliResult<Option<Vec<u8>>> {
 }
 
 /// With refs in tables, the file `HEAD` only says so. Without the list of the
-/// tables, nothing would tell what the worktree stands on.
+/// tables, nothing would tell what the worktree stands on. A list that is there and cannot be
+/// read gives no refs, as in git.
 fn check_tables(dir: &Path) -> CliResult<()> {
     let list = dir.join("reftable/tables.list");
     let stub = read(&dir.join("HEAD"))?.is_some_and(|t| t == REFTABLE_HEAD_STUB.as_bytes());
-    if (stub || dir.join("reftable").is_dir()) && !list.is_file() {
+    if (stub || dir.join("reftable").is_dir()) && fs::metadata(&list).is_err_and(|e| absent(&e)) {
         return Err(unreadable(&list, "it does not exist"));
     }
     Ok(())

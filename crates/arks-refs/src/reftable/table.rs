@@ -304,6 +304,13 @@ impl TableReader {
         let obj_index_position = u64::from_be_bytes(fbytes[off + 16..off + 24].try_into().unwrap());
         let log_position = u64::from_be_bytes(fbytes[off + 24..off + 32].try_into().unwrap());
         let log_index_position = u64::from_be_bytes(fbytes[off + 32..off + 40].try_into().unwrap());
+        // As git, which finds the damage before it shows a ref.
+        let log = usize::try_from(log_position).unwrap_or(usize::MAX);
+        if log != 0 && data.get(log) != Some(&b'g') {
+            return Err(RefsError::Corrupt(
+                "reftable: the log section does not begin with a log block".into(),
+            ));
+        }
 
         Ok(Self {
             data,

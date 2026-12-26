@@ -75,6 +75,7 @@ pub(super) fn move_head(
     new: &Oid,
     why: &str,
 ) -> CliResult<()> {
+    repo.refs().check_tables("HEAD")?;
     let branch = match repo.head_target()? {
         RefTarget::Symbolic(name) => Some(name),
         RefTarget::Direct(_) => None,

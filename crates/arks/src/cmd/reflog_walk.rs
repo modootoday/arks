@@ -105,6 +105,7 @@ pub fn walk(
     }
     if o.revs.is_empty() {
         if repo.head_oid().is_err() {
+            crate::cmd::unreadable_refs::refuse_history(repo)?;
             return Err(CliError::fatal(format!(
                 "your current branch '{}' does not have any commits yet",
                 crate::reflog::head_label(repo)

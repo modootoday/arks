@@ -234,6 +234,9 @@ fn migrate_to_files(dry_run: bool, no_reflog: bool) -> CliResult<()> {
     }
 
     let stack = repo.refs().reftable_stack();
+    if let Err(why) = stack.check_readable() {
+        return Err(CliError::Exit(255, format!("error: {why}")));
+    }
     if !no_reflog {
         let stashes = stack.log_of("refs/stash")?.len();
         refuse_to_lose_reflogs(stack.names_with_logs()?.len(), stashes)?;
