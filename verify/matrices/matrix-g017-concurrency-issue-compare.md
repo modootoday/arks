@@ -122,7 +122,7 @@ Research: `.spec/research/20261110021546-git-concurrency-contention-resolution.r
 | SHAL-001 | Plant `shallow.lock` | deepen/fetch class fails | Refuse SHAL-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | WT-006 | Plant `config.worktree.lock` | config --worktree fails | Refuse WT-006 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | SUB-006 | Gitlink ≠ nested HEAD | `+` status class | Status honesty SUB-006 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| PACK-008 | Plant pack `.lock` / tmp | index-pack collision class | Refuse PACK-008 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| PACK-008 | Plant pack `.lock` / tmp files; `index-pack`; two runs of the same pack at once | Goes on with 0 and leaves them; one whole pack, `.idx` and `.rev` | the same as git; checked with `git verify-pack` | yes | `verify/gates/g017-concurrency-issue-compare` |
 
 Wave Cx-4 **Done** = Docker G17 PASS for **all twelve** + prior regression (**59**/59).
 
