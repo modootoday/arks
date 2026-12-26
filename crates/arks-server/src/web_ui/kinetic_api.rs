@@ -15,7 +15,7 @@ use super::auth_api::{
 use super::stacks::StackSubmitRequest;
 use super::store::ForgeStore;
 use crate::http::{HttpRequest, HttpResponse};
-use crate::push_onto::{PushOntoRequest, execute_push_onto_as};
+use crate::push_onto::{PushOntoRequest, execute_push_onto_as, normalize_target_ref};
 use crate::ref_gate::{GatedRefUpdate, apply_gated_ref_update};
 use arks_kinetic::{
     ActorKind, AttestationSpec, ChangeUid, ConflictExpr, InMemoryWorkspace, KineticCommitSpec,
@@ -551,6 +551,45 @@ pub fn api_headless_merge_check(repo: &Repository, req: &HttpRequest) -> HttpRes
     )
 }
 
+/// The commit that a headless commit stands on: `base_rev`, without one the tip of the target
+/// branch, and `HEAD` when that branch is new. `None` is for the first commit of a repository.
+/// In any other one a base that is not there is an error: without its files, the new commit
+/// would remove them.
+fn base_of_commit(
+    repo: &Repository,
+    parsed: &HeadlessCommitRequest,
+) -> Result<Option<Oid>, (u16, &'static str)> {
+    let given = |text: &Option<String>| {
+        let text = text.as_deref().map(str::trim);
+        text.filter(|text| !text.is_empty()).map(str::to_string)
+    };
+    let named = given(&parsed.base_rev);
+    let tip = || {
+        let target = normalize_target_ref(&given(&parsed.target_ref)?).ok()?;
+        repo.refs().resolve(&target).ok()
+    };
+    let base = match &named {
+        Some(rev) => resolve_commit_oid(repo, Some(rev)),
+        None => tip().or_else(|| resolve_commit_oid(repo, None)),
+    };
+    if let Some(oid) = base {
+        let found = repo.get_object(&oid);
+        return match found.is_ok_and(|object| object.kind == ObjectKind::Commit) {
+            true => Ok(Some(oid)),
+            false => Err((400, "invalid base commit")),
+        };
+    }
+    let an_id = named.is_some_and(|rev| Oid::from_hex(&rev).is_ok());
+    let new = repo
+        .refs()
+        .list_refs("refs/")
+        .is_ok_and(|refs| refs.iter().all(|(name, _)| name.starts_with("refs/arks/")));
+    if new && !an_id {
+        return Ok(None);
+    }
+    Err((404, "base_rev not found"))
+}
+
 /// Handle `POST .../kinetic/commit` — zero-checkout Headless Agent Commit API.
 pub fn api_headless_commit(repo: &Repository, req: &HttpRequest) -> HttpResponse {
     let fstore = ForgeStore::load_shared(repo.common_dir());
@@ -593,8 +632,12 @@ pub fn api_headless_commit(repo: &Repository, req: &HttpRequest) -> HttpResponse
         }
     };
 
-    let base_ref_hint = parsed.base_rev.as_deref().or(parsed.target_ref.as_deref());
-    let base_oid = resolve_commit_oid(&mut_repo, base_ref_hint);
+    let base_oid = match base_of_commit(&mut_repo, &parsed) {
+        Ok(base) => base,
+        Err((status, error)) => {
+            return json_response(status, &serde_json::json!({"ok": false, "error": error}));
+        }
+    };
     let base_tree = base_oid.and_then(|o| {
         mut_repo
             .get_object(&o)
@@ -1367,6 +1410,95 @@ mod tests {
         let resp = api_headless_commit(&repo, &req);
         assert_eq!(resp.status, 403);
         assert!(repo.refs().resolve("refs/arks/keep/pwned").is_err());
+    }
+
+    /// The status of a headless commit of `x.txt`, and the parents and names of the new tip.
+    fn headless(
+        repo: &Repository,
+        base: serde_json::Value,
+        target: &str,
+        rebase: bool,
+    ) -> (u16, Option<(Vec<Oid>, Vec<String>)>) {
+        let refname = format!("refs/heads/{target}");
+        let before = repo.refs().resolve(&refname).ok();
+        let mut body = serde_json::json!({
+            "target_ref": target,
+            "message": "m",
+            "files": [{"path": "x.txt", "content": "x"}],
+            "auto_rebase": rebase
+        });
+        if base != "missing" {
+            body["base_rev"] = base;
+        }
+        let body = serde_json::to_vec(&body).unwrap();
+        let req = HttpRequest::new("POST", "/api/v1/kinetic/commit", "", body);
+        let status = api_headless_commit(repo, &req).status;
+        let repo = Repository::open(repo.common_dir()).unwrap();
+        let after = repo.refs().resolve(&refname).ok();
+        let tip = after.filter(|_| after != before).map(|tip| {
+            let commit = repo.get_object(&tip).unwrap();
+            let commit = Commit::decode(&commit.payload).unwrap();
+            let tree = repo.get_object(&commit.tree).unwrap();
+            let tree = Tree::decode(&tree.payload, repo.oid_kind()).unwrap();
+            let names = tree.entries.into_iter().map(|e| e.name).collect();
+            (commit.parents, names)
+        });
+        (status, tip)
+    }
+
+    #[test]
+    fn a_headless_commit_keeps_the_files_of_its_base() {
+        let names = ["hello.txt", "x.txt"].map(String::from).to_vec();
+        let null = serde_json::Value::Null;
+        for rebase in [false, true] {
+            for target in ["main", "new"] {
+                for base in [
+                    "main".into(),
+                    "".into(),
+                    " ".into(),
+                    null.clone(),
+                    "missing".into(),
+                ] {
+                    let (_dir, repo, main, _) = init_repo_with_commit();
+                    let made = headless(&repo, base.clone(), target, rebase);
+                    let expected = (201, Some((vec![main], names.clone())));
+                    assert_eq!(made, expected, "{base} {target} {rebase}");
+                }
+                for base in ["nosuch".to_string(), "1".repeat(40)] {
+                    let (_dir, repo, _, _) = init_repo_with_commit();
+                    let made = headless(&repo, base.as_str().into(), target, rebase);
+                    assert_eq!(made, (404, None), "{base} {target} {rebase}");
+                }
+                // A base that is not a commit.
+                let (_dir, repo, _, tree) = init_repo_with_commit();
+                let made = headless(&repo, tree.to_hex().into(), target, rebase);
+                assert_eq!(made, (400, None), "{target} {rebase}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_headless_commit_needs_a_base_unless_the_repository_is_new() {
+        let first = Some((Vec::new(), vec!["x.txt".to_string()]));
+        for rebase in [false, true] {
+            for base in ["main", "HEAD", "", "missing"] {
+                let dir = tempfile::tempdir().unwrap();
+                let bare = super::super::init_bare_repo(dir.path(), "demo", "Demo").unwrap();
+                let repo = Repository::open(&bare).unwrap();
+                let made = headless(&repo, base.into(), "main", rebase);
+                assert_eq!(made, (201, first.clone()), "{base} {rebase}");
+
+                // `HEAD` names a branch that is not there, beside one that is.
+                let (_dir, repo, main, _) = init_repo_with_commit();
+                std::fs::write(repo.common_dir().join("HEAD"), "ref: refs/heads/none\n").unwrap();
+                let (status, tip) = headless(&repo, base.into(), "new", rebase);
+                if base == "main" {
+                    assert_eq!((status, tip.unwrap().0), (201, vec![main]), "{rebase}");
+                } else {
+                    assert_eq!((status, tip), (404, None), "{base} {rebase}");
+                }
+            }
+        }
     }
 
     #[test]
