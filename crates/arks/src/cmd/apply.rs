@@ -417,6 +417,27 @@ fn refuse_start_directory<'a>(
     Ok(())
 }
 
+/// A file that `--index` finds in the index and not in the work tree is checked out before the
+/// patch is looked at. It stays there with `--check` and after a refusal too (measured with git
+/// 2.43.0 and 2.56.1).
+fn restore_missing(
+    repo: &arks_repo::Repository,
+    work: Option<&Path>,
+    path: &str,
+    entry: Option<(arks_oid::Oid, u32)>,
+) -> CliResult<()> {
+    let (Some(work), Some((oid, mode))) = (work, entry) else {
+        return Ok(());
+    };
+    let is_missing = fs::symlink_metadata(work.join(path))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if mode == 0o160000 || !is_missing {
+        return Ok(());
+    }
+    let file = crate::cmd::switch_tree::TreeFile { oid, mode };
+    crate::cmd::replay_undo::write_file(repo, work, path, &file)
+}
+
 /// `--reject`: say which hunks applied, and write the others to `<path>.rej`.
 fn write_rejects(
     rejects: &[Reject],
@@ -547,6 +568,9 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
         };
         let current = match &p.old_path {
             Some(op) => {
+                if o.index && use_work && patched.start(op, renames) == Start::Untouched {
+                    restore_missing(&repo, work.as_deref(), op, idx_blob(&index, op))?;
+                }
                 let cur = read_current(op)?;
                 if cur.is_none() {
                     let what = if use_work {

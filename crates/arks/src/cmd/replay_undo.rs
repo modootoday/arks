@@ -257,7 +257,13 @@ fn checked_out(repo: &Repository, work: &Path, path: &str, blob: &[u8]) -> CliRe
         .into_owned())
 }
 
-fn write_file(repo: &Repository, work: &Path, path: &str, file: &TreeFile) -> CliResult<()> {
+/// Write `file` as a checkout does, in the place of whatever stands there.
+pub(crate) fn write_file(
+    repo: &Repository,
+    work: &Path,
+    path: &str,
+    file: &TreeFile,
+) -> CliResult<()> {
     let abs = work.join(path);
     if is_submodule(file) {
         ensure_safe_parent_dir(work, path)?;
