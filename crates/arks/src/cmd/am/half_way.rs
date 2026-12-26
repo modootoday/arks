@@ -6,10 +6,11 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-am>, <https://git-scm.com/docs/git-apply> (`--index`).
 
-use super::in_the_way;
+use super::{MailMessage, Opts, in_the_way};
 use crate::cmd::merge_engine::write_version;
 use crate::cmd::merge_helpers::remove_empty_parents;
 use crate::cmd::replay::put_blob;
+use crate::cmd::replay_room::would_be_overwritten;
 use crate::cmd::switch_tree::verify_no_symlink_ancestors;
 use crate::error::CliResult;
 use crate::util::{read_index, work_tree};
@@ -19,6 +20,37 @@ use arks_repo::Repository;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path};
+
+/// The errors when there is no room for a file of a mail, after what git writes by then.
+/// `applies` tells whether the mail applies to `head`.
+///
+/// A submodule that would replace files that are not tracked is refused before that, with 1. With
+/// `-3` the merge refuses it.
+pub(super) fn stop(
+    repo: &mut Repository,
+    head: &HashMap<String, Oid>,
+    files: &[FilePatch],
+    msg: &MailMessage,
+    applies: &dyn Fn(&Repository) -> CliResult<bool>,
+    o: &Opts,
+) -> CliResult<Option<String>> {
+    if !o.three_way
+        && let Some(way) = in_the_way::below_a_submodule(repo, head, files)?
+        && (o.reject || applies(repo)?)
+    {
+        return Err(would_be_overwritten(&way));
+    }
+    let Some(errors) = in_the_way::errors(repo, head, files, o.three_way)? else {
+        return Ok(None);
+    };
+    let is_stopped =
+        applies(repo)? || !o.three_way && in_the_way::stops_at(repo, head, files, true)?.is_none();
+    if !is_stopped {
+        return Ok(None);
+    }
+    write(repo, head, files, msg.patch.as_bytes())?;
+    Ok(Some(errors))
+}
 
 /// Write the files `files` of the mail `patch`, which applies to `head`, up to the first one
 /// without room. Nothing happens when all have room, or when a file exists already.

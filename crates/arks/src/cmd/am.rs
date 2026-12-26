@@ -753,13 +753,8 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
         ));
     }
-    let stops = |repo: &Repository| in_the_way::stops_at(repo, &head_map, &files, true);
-    let applies_with_room =
-        |repo: &Repository| Ok(!edited && applies(repo, &files, &head_map, true)?);
-    if let Some(errors) = in_the_way::errors(&repo, &head_map, &files, o.three_way)?
-        && (applies_with_room(&repo)? || !o.three_way && stops(&repo)?.is_none())
-    {
-        half_way::write(&mut repo, &head_map, &files, msg.patch.as_bytes())?;
+    let fits = |repo: &Repository| Ok(!edited && applies(repo, &files, &head_map, true)?);
+    if let Some(errors) = half_way::stop(&mut repo, &head_map, &files, msg, &fits, o)? {
         println!("{}", stop_hints(""));
         let hint = "hint: Use 'git am --show-current-patch=diff' to see the failed patch";
         return Err(CliError::Exit(128, format!("{errors}\n{hint}")));
@@ -781,7 +776,7 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
                     };
                     let mut repo = open_repo()?;
                     if in_the_way::stops_at(&repo, &head_map, &files, false)?.is_some()
-                        && applies_with_room(&repo)?
+                        && fits(&repo)?
                     {
                         half_way::write(&mut repo, &head_map, &files, msg.patch.as_bytes())?;
                     }

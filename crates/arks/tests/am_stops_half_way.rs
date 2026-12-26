@@ -288,3 +288,59 @@ fn what_is_ours_stays_in_the_way() {
         }
     }
 }
+
+/// A mail that adds a submodule, where a directory of ours holds files that are not tracked. git
+/// records the submodule and keeps the files. arks changes nothing, so the files stay too. An
+/// ignored file with the name of the submodule is refused by both; only with `-3` git replaces it.
+#[test]
+fn a_submodule_does_not_replace_files() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let link = format!("160000,{},c", "1".repeat(40));
+    for other in [false, true] {
+        for (name, rule) in [
+            ("c/u.o", "*.o\n"),
+            ("c/u", "*.o\n"),
+            ("c/d/u", "c/\n"),
+            ("c", "c\n"),
+        ] {
+            for options in [&["am"][..], &["am", "--reject"], &["am", "-3"]] {
+                let outer = TempDir::new().unwrap();
+                let dir = outer.path().join("w");
+                fs::create_dir(&dir).unwrap();
+                git(&dir, &["init", "-qb", "main"]);
+                write(&dir, "k", "k\n");
+                write(&dir, ".gitignore", rule);
+                commit(&dir, "one");
+                git(&dir, &["checkout", "-qb", "side"]);
+                git(&dir, &["update-index", "--add", "--cacheinfo", &link]);
+                if other {
+                    write(&dir, "a", "a\n");
+                    write(&dir, "k", "theirs\n");
+                    git(&dir, &["add", "a", "k"]);
+                }
+                git(&dir, &["commit", "-qm", "side"]);
+                let mail = git(&dir, &["format-patch", "-1", "-o", "../m"]);
+                git(&dir, &["checkout", "-qf", "main"]);
+                write(&dir, name, "mine\n");
+                let before = state(&dir);
+                let mut args = options.to_vec();
+                args.push(mail.trim());
+                let row = format!("{name}, {options:?}, other files: {other}");
+                let (code, _) = run(ARKS, &dir, &args);
+                let three_way = options.contains(&"-3");
+                let expected = if three_way || name == "c" { 128 } else { 1 };
+                assert_eq!(code, Some(expected), "{row}");
+                assert_eq!(state(&dir)[..4], before[..4], "{row}");
+                run(ARKS, &dir, &["am", "--abort"]);
+                assert_eq!(state(&dir), before, "{row}");
+                let (code, _) = run("git", &dir, &args);
+                let refused = name == "c" && !three_way;
+                assert_eq!(code, Some(if refused { 128 } else { 0 }), "git, {row}");
+                let kept = state(&dir)[0].contains("mine");
+                assert_eq!(kept, name != "c" || refused, "git, {row}");
+            }
+        }
+    }
+}
