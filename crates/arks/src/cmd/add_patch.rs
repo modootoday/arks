@@ -774,7 +774,7 @@ fn edit_hunk(repo: &Repository, h: &Hunk, mode: PatchMode) -> CliResult<Option<H
         .as_bytes(),
     );
     fs::write(&path, &text)?;
-    let cfg = arks_config::ConfigSet::load_discovered(repo.git_dir());
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     let res = crate::cmd::bridge::proc::edit(&crate::cmd::bridge::proc::editor(&cfg), &path);
     let edited = fs::read(&path).unwrap_or_default();
     let _ = fs::remove_file(&path);

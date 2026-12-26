@@ -36,6 +36,7 @@ static CLI_WORK_TREE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(
 static CLI_BARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_cli_git_dir(path: PathBuf) {
+    arks_config::name_git_dir(&path);
     if let Ok(mut g) = CLI_GIT_DIR.lock() {
         *g = Some(path);
     }
