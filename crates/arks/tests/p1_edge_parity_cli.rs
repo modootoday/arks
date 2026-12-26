@@ -59,7 +59,7 @@ fn p1_bisect_skip_reset_commit_multi_good_and_pathspec() {
     // Multi-good start + pathspec filtering
     let start_out = ok_stdout(dir, &["bisect", "start", &c5, &c1, &c2, "--", "a.txt"]);
     assert!(
-        start_out.contains("Bisecting:") || start_out.contains("is the first bad commit"),
+        start_out.contains("Bisecting:") || start_out.contains("is the first 'bad' commit"),
         "unexpected bisect start output: {start_out}"
     );
 

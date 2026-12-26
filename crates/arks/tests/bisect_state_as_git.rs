@@ -105,10 +105,10 @@ fn a_bisect_is_kept_in_the_files_of_git() {
     assert_eq!(read("BISECT_ANCESTORS_OK"), "");
     let log = format!(
         "git bisect start
-# status: waiting for both good and bad commits
+# status: waiting for both 'good' and 'bad' commits
 # bad: [{bad}] c8
 git bisect bad {bad}
-# status: waiting for good commit(s), bad commit known
+# status: waiting for 'good' commit(s), 'bad' commit known
 # good: [{good}] c1
 git bisect good {good}
 "
@@ -119,6 +119,24 @@ git bisect good {good}
     assert!(file(&root, "logs/HEAD").unwrap().ends_with(&moved));
     out(&root, &["bisect", "reset"]);
     assert!(files(&root).is_empty());
+}
+
+/// The words of git 2.56; git 2.43 says good and bad whatever the terms are.
+#[test]
+fn the_status_names_the_terms() {
+    let (_dir, root) = line();
+    let start = ["bisect", "start", "--term-new=x", "--term-old=y"];
+    let status = |args: &[&str]| out(&root, args);
+    assert_eq!(
+        status(&start),
+        "status: waiting for both 'y' and 'x' commits\n"
+    );
+    for (rev, known) in [("main~7", "1 'y' commit"), ("main~6", "2 'y' commits")] {
+        let text = format!("status: waiting for 'x' commit, {known} known\n");
+        assert_eq!(status(&["bisect", "y", rev]), text);
+    }
+    let terms = "Your current terms are 'y' for the old state\nand 'x' for the new state.\n";
+    assert_eq!(status(&["bisect", "terms"]), terms);
 }
 
 #[test]

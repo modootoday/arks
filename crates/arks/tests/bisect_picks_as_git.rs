@@ -124,7 +124,10 @@ fn paths_limit_what_is_tested() {
     out(&root, &["bisect", "good"]);
     assert_eq!(subject(&root, "HEAD"), "c6");
     let last = out(&root, &["bisect", "bad"]);
-    assert!(last.contains("is the first bad commit"), "{last}");
+    assert!(
+        last.replace('\'', "").contains("is the first bad commit"),
+        "{last}"
+    );
     assert_eq!(subject(&root, "refs/bisect/bad"), "c6");
 }
 
@@ -150,11 +153,14 @@ fn a_bad_commit_on_a_merged_branch_is_found() {
             "good"
         };
         last = out(&root, &["bisect", mark]);
-        if last.contains("is the first bad commit") {
+        if last.replace('\'', "").contains("is the first bad commit") {
             break;
         }
     }
-    assert!(last.contains("is the first bad commit"), "{last}");
+    assert!(
+        last.replace('\'', "").contains("is the first bad commit"),
+        "{last}"
+    );
     assert_eq!(subject(&root, "refs/bisect/bad"), "s1");
 }
 
@@ -170,7 +176,10 @@ fn first_parent_stays_on_the_main_line() {
     out(&root, &["bisect", "good"]);
     assert_eq!(subject(&root, "HEAD"), "M");
     let last = out(&root, &["bisect", "bad"]);
-    assert!(last.contains("is the first bad commit"), "{last}");
+    assert!(
+        last.replace('\'', "").contains("is the first bad commit"),
+        "{last}"
+    );
     assert_eq!(subject(&root, "refs/bisect/bad"), "M");
 }
 
@@ -230,7 +239,8 @@ fn good_and_bad_the_wrong_way_round() {
     assert_eq!(start.status.code(), Some(1));
     let text = String::from_utf8_lossy(&start.stderr).into_owned();
     assert!(
-        text.contains("Maybe you mistook good and bad revs?"),
+        text.replace('\'', "")
+            .contains("Maybe you mistook good and bad revs?"),
         "{text}"
     );
 }
@@ -291,7 +301,11 @@ mod run {
             &["bisect", "start", "HEAD", "HEAD~7", "--", "c3", "c6", "c7"],
         );
         let text = out(&root, &["bisect", "run", "sh", "-c", "! test -f c6"]);
-        assert!(text.ends_with("bisect found first bad commit\n"), "{text}");
+        assert!(
+            text.replace('\'', "")
+                .ends_with("bisect found first bad commit\n"),
+            "{text}"
+        );
         assert_eq!(subject(&root, "refs/bisect/bad"), "c6");
         out(&root, &["bisect", "reset"]);
 
