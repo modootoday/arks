@@ -50,7 +50,8 @@ Following `gitrepository-layout(5)`, `arks` isolates all internal state under a 
 | Shared (`$GIT_COMMON_DIR`) | `arks/leases/` | `durable.json` (`v1.x` resource leases), `intent.json` (Kinetic path/change leases), `server/` | Reads `v1.x` `leases.json` & `arks-leases/` |
 | Shared (`$GIT_COMMON_DIR`) | `arks/forge/` | `arks serve` `store.json`, `audit.jsonl`, `authorized_keys`, `dav-locks/`, `artifacts/`, `backups/` | Reads `v1.x` `arks-forge/` & `arks-dav-locks/` |
 | Shared (`$GIT_COMMON_DIR`) | `arks/locks/`, `arks/sync/`, `arks/state/` | `ref-gate.lock`, portable `refs/notes/arks/*` sync state, `bundle-uris`, `hooks-swap` | Reads `v1.x` `arks-bundle-uris` & `hooks/.arks-hooks-swap` |
-| Worktree (`$GIT_DIR`) | `arks/state/` | Per-worktree `bisect/` and `fsm-transition` markers (isolated across linked worktrees) | Reads `v1.x` `arks-bisect/` & `.arks-fsm-transition` |
+| Worktree (`$GIT_DIR`) | `arks/state/` | Per-worktree `fsm-transition` marker (isolated across linked worktrees) | Reads `v1.x` `.arks-fsm-transition` |
+| Worktree (`$GIT_DIR`) | `BISECT_*`, `refs/bisect/*` | Bisect state, in the files Git keeps: `git` and `arks` go on with the same bisect | `bisect reset` ends a bisect an earlier `arks` left in `arks-bisect/` or `arks/state/bisect/` |
 
 - **Single-root security & off-ramp boundary:** `arks-hub` forks exclude `.git/arks/` (plus legacy `v1.x` paths) in one boundary so credentials, sessions, locks, and Kinetic state never leak across forks. `arks kinetic disable --purge` removes `.git/arks/kinetic/` and local `refs/arks/keep/*` while leaving `.git/objects/` and `.git/refs/heads/` untouched. See [Arks Kinetic](../kinetic/) and [Workspaces & monorepo scale](../kinetic-workspaces/).
 
