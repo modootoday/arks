@@ -76,15 +76,13 @@ pub(super) fn run_ignorable(
         return false;
     }
     let pos = xdiff::positions(&ops[..e]);
-    (s..e).all(|i| {
-        let (ai, bi) = pos[i];
-        let line = match ops[i] {
-            Op::Del => al[ai],
-            Op::Ins => bl[bi],
-            Op::Eq => return true,
-        };
-        let body = line.strip_suffix(b"\n").unwrap_or(line);
-        (o.line.ignore_blank_lines && body.iter().all(|c| c.is_ascii_whitespace()))
-            || o.line.ignore_regex.iter().any(|r| r.is_match(body))
-    })
+    let changed = |i: usize| match (ops[i], pos[i]) {
+        (Op::Del, (ai, _)) => Some(al[ai]),
+        (Op::Ins, (_, bi)) => Some(bl[bi]),
+        (Op::Eq, _) => None,
+    };
+    let lines = || (s..e).filter_map(changed);
+    // One of the two has to cover the whole change.
+    (o.line.ignore_blank_lines && lines().all(|line| o.line.is_blank(line)))
+        || (!o.line.ignore_regex.is_empty() && lines().all(|line| o.line.is_ignored_text(line)))
 }

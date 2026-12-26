@@ -208,3 +208,46 @@ fn a_format_after_s_is_shown() {
     }
     assert_eq!(arks(at, "log --oneline --exit-code").0, Some(1));
 }
+
+/// What counts as the same line, as blank and as ignored text.
+#[test]
+fn the_end_of_a_line_and_blanks_follow_git() {
+    let numstat = |old: &str, new: &str, options: &str| {
+        let dir = repository();
+        let at = dir.path();
+        commit(at, &[("f", old)], "1");
+        commit(at, &[("f", new)], "2");
+        ok(at, &format!("diff --numstat {options} HEAD~1 HEAD"))
+    };
+    let rows = [
+        // A missing newline is space at the end of the line.
+        ("a", "a\n", "-w", ""),
+        ("a", "a\n", "-b", ""),
+        ("a", "a\n", "--ignore-space-at-eol", ""),
+        ("a", "a\n", "--ignore-cr-at-eol", ""),
+        ("a\r", "a\n", "--ignore-cr-at-eol", "1\t1\tf\n"),
+        ("a", "a\n", "--ignore-blank-lines", "1\t1\tf\n"),
+        // Spaces are blank only where another option ignores them.
+        ("a\n", "a\n  \n", "--ignore-blank-lines", "1\t0\tf\n"),
+        ("a\n", "a\n\r\n", "--ignore-blank-lines", "1\t0\tf\n"),
+        ("a\n", "a\n  \n", "-b --ignore-blank-lines", ""),
+        // One of the two has to cover the whole change.
+        (
+            "a\nb\n",
+            "a\n\nx\nb\n",
+            "-I^x --ignore-blank-lines",
+            "2\t0\tf\n",
+        ),
+        ("a\nb\n", "a\n\nx\nb\n", "-I^x -I^$", ""),
+        // git finds `^$` behind the end of each line.
+        ("x\n", "y\n", "-I^$", ""),
+        ("x", "y", "-I^$", "1\t1\tf\n"),
+    ];
+    for (old, new, options, shown) in rows {
+        assert_eq!(
+            numstat(old, new, options),
+            shown,
+            "{old:?} {new:?} {options}"
+        );
+    }
+}
