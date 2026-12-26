@@ -78,9 +78,7 @@ pub(crate) fn effective_git_dir() -> Option<PathBuf> {
     {
         return Some(p);
     }
-    env::var_os("GIT_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    env::var_os("GIT_DIR").map(PathBuf::from)
 }
 
 pub(crate) fn effective_work_tree() -> Option<PathBuf> {
@@ -89,9 +87,7 @@ pub(crate) fn effective_work_tree() -> Option<PathBuf> {
     {
         return Some(p);
     }
-    env::var_os("GIT_WORK_TREE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    env::var_os("GIT_WORK_TREE").map(PathBuf::from)
 }
 
 /// The directories that the command line and the environment name, and the one the command
@@ -261,6 +257,9 @@ pub(crate) fn open_repo_unchecked() -> CliResult<Option<Repository>> {
         Err(arks_repo::RepoError::NotFound(_)) => return Ok(None),
         opened => opened?,
     };
+    if effective_work_tree().is_some_and(|dir| dir.as_os_str().is_empty()) {
+        return Err(CliError::fatal("The empty string is not a valid path"));
+    }
     if repo.bare_and_worktree_conflict() {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| eprintln!("warning: core.bare and core.worktree do not make sense"));
