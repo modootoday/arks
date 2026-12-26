@@ -155,6 +155,7 @@ impl RevOpts {
             "--cherry" => {
                 self.right_only = true;
                 self.cherry_mark = true;
+                self.max_parents = Some(1);
                 self.no_walk = None;
             }
             "--boundary" => self.boundary = true,
@@ -406,8 +407,8 @@ pub struct Walked {
     pub side: Option<char>,
     /// `--boundary` commit.
     pub boundary: bool,
-    /// `--cherry-mark`: `=` equivalent on the other side, `+` not.
-    pub cherry: Option<char>,
+    /// `--cherry-mark`: a commit of the other side makes the same change.
+    pub same: bool,
     /// Parents as rewritten for display (`--parents`, graphs).
     pub parents: Vec<Oid>,
     /// `-g`: the reflog entry.
@@ -1078,7 +1079,7 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
                 commit: c,
                 side: None,
                 boundary: false,
-                cherry: None,
+                same: false,
                 reflog: None,
             });
         }
@@ -1214,7 +1215,7 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
             commit: c,
             side,
             boundary: false,
-            cherry: None,
+            same: false,
             parents,
             reflog: None,
         });
@@ -1246,14 +1247,14 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
             .collect();
         if o.cherry_mark {
             for w in &mut list {
-                w.cherry = Some(if equiv.contains(&w.oid) { '=' } else { '+' });
+                w.same = equiv.contains(&w.oid);
             }
         } else {
             list.retain(|w| !equiv.contains(&w.oid));
         }
     }
     if o.left_only {
-        list.retain(|w| w.side != Some('>'));
+        list.retain(|w| w.side == Some('<'));
     }
     if o.right_only {
         list.retain(|w| w.side != Some('<'));
@@ -1310,9 +1311,10 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
                 oid: b,
                 parents: c.parents.clone(),
                 commit: c,
-                side: None,
+                // `rev-list --count` counts it on the left.
+                side: tips.left.is_some().then_some('<'),
                 boundary: true,
-                cherry: None,
+                same: false,
                 reflog: None,
             });
         }

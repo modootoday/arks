@@ -338,8 +338,8 @@ impl HeaderFmt<'_> {
                 s
             }
             Pretty::TFormat(f) if f.is_empty() => String::new(),
-            Pretty::TFormat(f) => format!("{}{}\n", mark_for_format(mark), self.expand(f, oid, c)),
-            Pretty::Format(f) => format!("{}{}", mark_for_format(mark), self.expand(f, oid, c)),
+            Pretty::TFormat(f) => self.expand(f, oid, c) + "\n",
+            Pretty::Format(f) => self.expand(f, oid, c),
         }
     }
 
@@ -365,11 +365,6 @@ impl HeaderFmt<'_> {
             _ => expand_ctx(f, oid, c, &self.ctx),
         }
     }
-}
-
-/// User formats show `--left-right` / `--boundary` marks before the text.
-fn mark_for_format(mark: &str) -> &str {
-    mark
 }
 
 /// One commit header as `diff-tree --pretty=<spec>` prints it.
@@ -649,16 +644,10 @@ pub(super) fn pretty_uses_decoration(p: &Pretty) -> bool {
 }
 
 pub(super) fn mark_of(w: &Walked, o: &LogOpts) -> String {
-    if w.boundary {
-        return "- ".into();
+    // The graph has its own.
+    if o.graph {
+        return String::new();
     }
-    if let Some(c) = w.cherry {
-        return format!("{c} ");
-    }
-    if o.rev.left_right
-        && let Some(s) = w.side
-    {
-        return format!("{s} ");
-    }
-    String::new()
+    let mark = w.shown_mark(&o.rev);
+    mark.map(|m| format!("{m} ")).unwrap_or_default()
 }

@@ -572,24 +572,19 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     }
     if out.count {
         if rev.left_right {
-            let l = list.iter().filter(|x| x.side == Some('<')).count();
-            let r = list.iter().filter(|x| x.side == Some('>')).count();
+            let of = |mark: char| {
+                list.iter()
+                    .filter(|x| !x.same && (x.side == Some('<')) == (mark == '<'))
+                    .count()
+            };
+            let (l, r) = (of('<'), of('>'));
             if rev.cherry_mark {
-                let e = list.iter().filter(|x| x.cherry == Some('=')).count();
-                let l = list
-                    .iter()
-                    .filter(|x| x.side == Some('<') && x.cherry != Some('='))
-                    .count();
-                let r = list
-                    .iter()
-                    .filter(|x| x.side == Some('>') && x.cherry != Some('='))
-                    .count();
-                writeln!(w, "{l}\t{r}\t{e}")?;
+                writeln!(w, "{l}\t{r}\t{}", list.len() - l - r)?;
             } else {
                 writeln!(w, "{l}\t{r}")?;
             }
         } else if rev.cherry_mark {
-            let e = list.iter().filter(|x| x.cherry == Some('=')).count();
+            let e = list.iter().filter(|x| x.same).count();
             writeln!(w, "{}\t{e}", list.len() - e)?;
         } else if out.objects {
             let ex: Vec<Oid> = tips
@@ -627,12 +622,13 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         }
         _ => None,
     };
-    let ctx = FmtCtx {
+    let mut ctx = FmtCtx {
         date: date.clone(),
         decorations: decos.as_ref(),
         abbrev: Some(out.abbrev),
         repo: Some(&repo),
         reflog: None,
+        mark: None,
     };
     let mut ex: Vec<Oid> = Vec::new();
     if out.objects {
@@ -651,15 +647,7 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         if out.timestamp {
             line.push_str(&format!("{} ", x.commit.committer.timestamp));
         }
-        if x.boundary {
-            line.push('-');
-        } else if let Some(c) = x.cherry {
-            line.push(c);
-        } else if rev.left_right
-            && let Some(s) = x.side
-        {
-            line.push(s);
-        }
+        line.extend(x.shown_mark(&rev));
         line.push_str(&hex(&repo, &out, &x.oid));
         // Parent and child ids stay unabbreviated in rev-list.
         if out.parents {
@@ -698,6 +686,7 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
                 if out.commit_header {
                     writeln!(w, "commit {line}")?;
                 }
+                ctx.mark = Some(x.mark());
                 let text = expand_ctx(f, &x.oid, &x.commit, &ctx);
                 // A format that gives nothing leaves no blank line.
                 if !text.is_empty() {
