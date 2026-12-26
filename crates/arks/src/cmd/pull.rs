@@ -254,20 +254,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     }
 
     let told = ff;
-    // Divergent history needs an explicit choice (git >= 2.33 default).
-    if let (Some(h), [one]) = (head, heads.as_slice()) {
-        let ff = is_ancestor(&repo, &h, &one.oid)?;
-        let up_to_date = is_ancestor(&repo, &one.oid, &h)?;
-        if !ff && !up_to_date && !reconcile_chosen {
-            return Err(CliError::Exit(
-                128,
-                "hint: You have divergent branches and need to specify how to reconcile them.\nhint: You can do so by running one of the following commands sometime before\nhint: your next pull:\nhint: \nhint:   git config pull.rebase false  # merge\nhint:   git config pull.rebase true   # rebase\nhint:   git config pull.ff only       # fast-forward only\nhint: \nhint: You can replace \"git config\" with \"git config --global\" to set a default\nhint: preference for all repositories. You can also pass --rebase, --no-rebase,\nhint: or --ff-only on the command line to override the configured default per\nhint: invocation.\nfatal: Need to specify how to reconcile divergent branches.".into(),
-            ));
-        }
-        if !ff && !up_to_date && told == Some(Ff::Only) {
-            return Err(cannot_fast_forward(&cfg));
-        }
-    }
+    refuse_divergent(&repo, &cfg, head, &heads, told, reconcile_chosen)?;
 
     let of_branch = crate::cmd::merge_options::of_branch(&repo, &cfg)?;
     let p = Parsed {
@@ -303,6 +290,44 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         }
         crate::cmd::merge_autostash::around(squash && !fast_forward, merge)
     })
+}
+
+const HOW_TO_RECONCILE: &str = "hint: You have divergent branches and need to specify how to reconcile them.\nhint: You can do so by running one of the following commands sometime before\nhint: your next pull:\nhint: \nhint:   git config pull.rebase false  # merge\nhint:   git config pull.rebase true   # rebase\nhint:   git config pull.ff only       # fast-forward only\nhint: \nhint: You can replace \"git config\" with \"git config --global\" to set a default\nhint: preference for all repositories. You can also pass --rebase, --no-rebase,\nhint: or --ff-only on the command line to override the configured default per\nhint: invocation.\nfatal: Need to specify how to reconcile divergent branches.";
+
+/// Divergent history needs an explicit choice. Several branches count as divergent as soon as
+/// one of them has a commit that HEAD lacks, and are never a fast-forward.
+/// Cite: <https://git-scm.com/docs/git-pull>; the rule for several was measured with git 2.43.0
+/// and 2.56.1.
+fn refuse_divergent(
+    repo: &arks_repo::Repository,
+    cfg: &arks_config::ConfigSet,
+    head: Option<Oid>,
+    heads: &[MergeHead],
+    told: Option<Ff>,
+    is_chosen: bool,
+) -> CliResult<()> {
+    let Some(head) = head else {
+        return Ok(());
+    };
+    let several = heads.len() > 1;
+    let ff_only = told == Some(Ff::Only);
+    if several && ff_only {
+        return Err(CliError::fatal("Cannot fast-forward to multiple branches."));
+    }
+    let mut up_to_date = true;
+    for h in heads {
+        up_to_date = up_to_date && is_ancestor(repo, &h.oid, &head)?;
+    }
+    if up_to_date || (!several && is_ancestor(repo, &head, &heads[0].oid)?) {
+        return Ok(());
+    }
+    if !is_chosen {
+        return Err(CliError::Exit(128, HOW_TO_RECONCILE.into()));
+    }
+    if ff_only {
+        return Err(cannot_fast_forward(cfg));
+    }
+    Ok(())
 }
 
 /// The message of the merge: the title, the shortlog and the sign-off that were asked for.
