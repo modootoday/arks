@@ -38,15 +38,19 @@ pub(super) fn staged(mut index: Index, whole: bool) -> Staged {
     (index.entries, as_it_is)
 }
 
-/// Write the tree of `entries`.
+/// Write the tree of `entries`. git says it at once when the content of a file is missing, and
+/// refuses the commit after `pre-commit`: without the last `true` nothing may be committed.
 pub(super) fn tree_of(
     repo: &mut Repository,
     entries: &[IndexEntry],
-) -> CliResult<(Oid, CacheTree)> {
+) -> CliResult<(Oid, CacheTree, bool)> {
     let format = repo.object_format();
     if !entries.is_empty() {
-        let tree = crate::write_tree::write_tree_and_cache_tree(repo.store_mut(), entries, format)?;
-        return Ok(tree);
+        let (oid, cache, missing) = crate::write_tree::write_tree_of_known_files(repo, entries)?;
+        if let Some(what) = &missing {
+            eprintln!("error: {what}");
+        }
+        return Ok((oid, cache, missing.is_none()));
     }
     let empty = RawObject::new(ObjectKind::Tree, Vec::new());
     let oid = repo.store_mut().put(format, &empty)?;
@@ -56,7 +60,7 @@ pub(super) fn tree_of(
         oid: Some(oid),
         subtrees: Vec::new(),
     };
-    Ok((oid, cache_tree))
+    Ok((oid, cache_tree, true))
 }
 
 /// Does `HEAD` have `tree` already? Without a commit yet: is there no file in it?
@@ -101,8 +105,32 @@ pub(super) fn move_head(
     Ok(())
 }
 
+/// The tree of the commit: `first`, or the one of what is staged `after` the hook.
+pub(super) fn tree_to_commit(
+    repo: &mut Repository,
+    first: (Oid, CacheTree, bool),
+    after: Option<Staged>,
+    before: Staged,
+) -> CliResult<Oid> {
+    let again = after.is_some() || !first.2;
+    let (entries, index) = after.unwrap_or(before);
+    let (tree, cache_tree, complete) = if again {
+        tree_of(repo, &entries)?
+    } else {
+        first
+    };
+    if !complete {
+        return Err(CliError::Msg("Error building trees".into()));
+    }
+    if let Some(index) = &index {
+        // Now: while the other hooks or the editor run, somebody may stage more.
+        keep_tree(repo, index, tree, &cache_tree);
+    }
+    Ok(tree)
+}
+
 /// Keep `tree` in the index that has its files, for the next command.
-pub(super) fn keep_tree(repo: &Repository, index: &Index, tree: Oid, cache_tree: &CacheTree) {
+fn keep_tree(repo: &Repository, index: &Index, tree: Oid, cache_tree: &CacheTree) {
     let known = index.cache_tree(repo.oid_kind()).is_some_and(|known| {
         let entries = known.entry_count as usize == index.entries.len();
         known.is_valid() && known.oid == Some(tree) && entries
