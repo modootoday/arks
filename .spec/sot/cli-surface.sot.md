@@ -3,7 +3,7 @@ id: sot:root/cli-surface
 title: CLI surface
 status: active
 created: 2026-11-08T08:21:48Z
-updated: 2026-12-26T00:00:00Z
+updated: 2026-12-27T00:00:00Z
 tags: [cli, porcelain, ux, arks, parity, git-cli, alias, drop-in, server, worktree, submodule, m15, m16, full-symmetric, complete-symmetry, credential, personality]
 verify: manual
 rel:
@@ -102,6 +102,20 @@ These remain **out of the default parity inventory** unless a future SoT amendme
 | Byte-identical stderr / advice text | Unless a gate asserts it | this SoT §Identity |
 
 **Hooks:** When a claimed porcelain command would run hooks under stock Git, arks MUST honor the documented hook points for that command by running **sync** hook scripts from `$GIT_DIR/hooks` (hook *scripts* are user content). Inventing a parallel hook API or async/out-of-band hook scheduler is forbidden (no L3). Skipping hooks by default on claimed commands is forbidden unless the pin’s option (e.g. documented `--no-verify`) is used. “Refuse whenever any hook file exists” is **not** hook honor.
+
+### What a hook finds in its environment
+
+Primary: [githooks(5)](https://git-scm.com/docs/githooks) and [git(1)](https://git-scm.com/docs/git). The first page says where a hook starts and that `GIT_DIR`, `GIT_WORK_TREE` "etc." are exported, but not when. Where the pages are silent, the rule is what Git 2.43.0 and 2.56.1 do, which agree in all of them (#1166, #1187, #1188):
+
+| Variable | Normative meaning |
+|----------|-------------------|
+| `GIT_DIR` | Set when the repository does not follow from the directory of the hook: it was named (`--git-dir`, `GIT_DIR`), `.git` is a file (a linked work tree, a submodule), the work tree was named or configured, or there is none. Otherwise it is not set, so that a hook can go into another repository and work there. A name given at the top of the work tree is handed on as it was given; below the top it becomes the whole path. |
+| `GIT_WORK_TREE` | `.` when `--work-tree` or `GIT_WORK_TREE` names one, else not set. |
+| `GIT_PREFIX` | From the top of the work tree to the directory of the caller, with `/` at the end; empty at the top. |
+| `GIT_INDEX_FILE` | For `pre-commit`, `pre-merge-commit`, `prepare-commit-msg`, `commit-msg` and `post-commit`: the index of the commit. With `-a` or paths it is a whole path until the commit is made; with paths alone it is an index of its own that goes away afterwards. |
+| `rev-parse --local-env-vars` | Lists the variables that a hook unsets before it works in another repository; needs no repository itself ([git-rev-parse(1)](https://git-scm.com/docs/git-rev-parse)). |
+| Refusal of a hook | The command adds no message: the hook has said why. A signal is reported, and a hook that cannot be started. |
+| `GIT_DIR` or `GIT_WORK_TREE` is empty for the command itself | An empty name is no repository, and no path of a work tree: 128. |
 
 ### Layers (CLI vs format)
 
