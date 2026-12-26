@@ -2,6 +2,7 @@
 
 use crate::error::IndexError;
 use crate::lock::replace_index;
+use crate::seen::{refuse_changed, wrote};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -43,10 +44,12 @@ impl SavedIndex {
             return Ok(());
         }
         replace_index(&self.path, |file| {
+            refuse_changed(&self.path)?;
             self.fill(file).map_err(|e| IndexError::Io(e.to_string()))?;
             Ok(true)
-        })
-        .map(|_| ())
+        })?;
+        wrote(&self.path, &self.bytes);
+        Ok(())
     }
 
     fn fill(&self, file: &Path) -> std::io::Result<()> {

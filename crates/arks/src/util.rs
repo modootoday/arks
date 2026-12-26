@@ -475,13 +475,14 @@ pub fn work_tree_or_here(repo: &Repository, needs_one: bool) -> CliResult<PathBu
 pub fn read_index(repo: &Repository) -> CliResult<Index> {
     let path = repo.index_path();
     if !path.is_file() {
+        Index::seen_none(&path);
         return Ok(Index {
             version: 2,
             entries: Vec::new(),
             extensions: Vec::new(),
         });
     }
-    Ok(Index::read_path(&path, repo.oid_kind())?)
+    Ok(Index::read_path_seen(&path, repo.oid_kind())?)
 }
 
 pub fn write_index(repo: &Repository, index: &Index) -> CliResult<()> {

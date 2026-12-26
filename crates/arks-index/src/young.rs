@@ -14,7 +14,8 @@
 use crate::entry::IndexEntry;
 use crate::error::IndexError;
 use crate::index::Index;
-use crate::lock::update_index_locked;
+use crate::lock::{is_ours, update_index_locked};
+use crate::seen::{refuse_changed, wrote};
 use crate::{CacheTree, cmp_entries};
 use arks_oid::OidKind;
 use std::borrow::Cow;
@@ -38,10 +39,16 @@ impl Index {
         cache_tree: Option<&CacheTree>,
         unchanged: &dyn Fn(&IndexEntry) -> bool,
     ) -> Result<(), IndexError> {
+        let locked_before = is_ours(path);
         update_index_locked(path, || {
-            self.without_hidden_edits(path, hash_kind, unchanged)
-                .write_with_cache_tree(hash_kind, cache_tree)
-                .map(Some)
+            if !locked_before {
+                refuse_changed(path)?;
+            }
+            let bytes = self
+                .without_hidden_edits(path, hash_kind, unchanged)
+                .write_with_cache_tree(hash_kind, cache_tree)?;
+            wrote(path, &bytes);
+            Ok(Some(bytes))
         })
         .map(|_| ())
     }
