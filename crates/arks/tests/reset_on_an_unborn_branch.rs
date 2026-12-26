@@ -72,7 +72,12 @@ fn reset(branch: Branch, start: &str, args: &[&str]) -> (Option<i32>, String) {
         let mut all = vec!["reset"];
         all.extend(args);
         let out = run(program, &top.join(start), &all);
+        // On Windows a message names the place as `C:/...`.
         let place = top.canonicalize().unwrap().display().to_string();
+        let place = match place.strip_prefix(r"\\?\") {
+            Some(path) => path.replace('\\', "/"),
+            None => place,
+        };
         let error = String::from_utf8(out.stderr).unwrap();
         let files: Vec<_> = ["a", "b", "d/f", "left"]
             .iter()
