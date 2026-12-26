@@ -12,8 +12,11 @@ pub enum IndexError {
     Checksum,
     #[error("I/O error: {0}")]
     Io(String),
-    #[error("failed to acquire index lock: {0}")]
+    /// The lock file, which is there already.
+    #[error("Unable to create '{0}': File exists.")]
     LockFailed(String),
+    #[error("Unable to create '{lock}': {why}")]
+    LockNotMade { lock: String, why: String },
     #[error("entries are not sorted by path then stage")]
     UnsortedEntries,
     #[error("refused index extension: {0}")]

@@ -11,8 +11,10 @@
 //! Git porcelain remains Claimed-path via factory::git_dispatch.
 
 mod cmd;
+mod ending;
 mod error;
 mod factory;
+mod index_lock;
 mod reflog;
 mod repository_in_use;
 mod start_of_paths;

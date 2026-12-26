@@ -10,7 +10,6 @@
 //! <https://git-scm.com/docs/gitrepository-layout> (`objects/info/alternates`,
 //! gitfile), <https://git-scm.com/docs/git-sparse-checkout>.
 
-mod ending;
 mod git_dir;
 mod network;
 
@@ -200,7 +199,7 @@ pub(crate) fn clone_new(args: &[String], submodule: bool) -> CliResult<()> {
             )));
         }
     }
-    ending::clear_on_signal();
+    crate::ending::clear_on_signal();
     let local = arks_remote::LocalRemoteUrl::parse(&url).ok();
     let missing = |p: &Path| !p.exists() || (p.is_dir() && Repository::discover(p).is_err());
     if local.as_ref().is_some_and(|l| missing(&l.path)) {
