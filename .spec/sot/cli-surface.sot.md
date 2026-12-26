@@ -206,7 +206,7 @@ Primary: [git-fast-import(1)](https://git-scm.com/docs/git-fast-import). Where t
 | First `commit` for a name, without `from` | The commit has no ancestor, also when a ref of that name exists. `merge` gives it parents and no files. |
 | `from`, `merge` and the `from` of a tag | A name that the stream has used stands for its commit in the stream. Everything else is a revision as in [gitrevisions(7)](https://git-scm.com/docs/gitrevisions), so `refs/heads/x^0` is the value of the ref. A branch that starts from itself, an unknown name and an object that is no commit are refused with 128. |
 | New value does not contain the old one | The ref stays, a warning names it, the other refs are written, and the exit status is 1. `--force` and `feature force` write it. This holds for every ref that `commit` and `reset` name; a tag of the `tag` command replaces the one before. |
-| Reflog | The message is `fast-import`. |
+| Reflog | The message is `fast-import`. `core.logAllRefUpdates` says which refs are noted; unset, a bare repository notes none. Without a name or an address for the committer the refs are written and the exit status is 0; the entry is left out, where Git makes up a name. An invalid `GIT_COMMITTER_DATE` ends with 128 before a ref that would be noted is written. |
 
 ### UX principles (arks-specific, non-semantic)
 
