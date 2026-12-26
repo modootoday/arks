@@ -3,6 +3,7 @@
 
 use super::apply::stash_apply;
 use super::entry::Says;
+use super::in_tables::refuse_to_lose_entries;
 use super::{PushOpts, create_stash, entry, list, stash_drop};
 use crate::cmd::marked::Refusal;
 use crate::cmd::shared::abbrev_hex;
@@ -28,6 +29,7 @@ pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResul
         return Ok(false);
     };
     may()?;
+    refuse_to_lose_entries(&repo)?;
     let work = work_tree(&repo)?;
     crate::cmd::working_tree::may_reset_hard(&repo, &work, &c.head, Refusal::Autostash)?;
     list::add(&repo, &c.commit, "autostash").map_err(CliError::Msg)?;
