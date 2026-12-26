@@ -88,11 +88,14 @@ impl LineOpts {
 
     /// A line for `--ignore-blank-lines`: spaces are blank only where another option ignores them.
     pub(crate) fn is_blank(&self, line: &[u8]) -> bool {
-        let body = line.strip_suffix(b"\n").unwrap_or(line);
-        body.is_empty() || !self.is_raw_identity() && body.iter().all(u8::is_ascii_whitespace)
+        if self.is_raw_identity() {
+            // A last line of one character without an end is blank too, as measured with git.
+            return line.len() <= 1;
+        }
+        line.iter().all(is_space)
     }
 
-    /// A line for `-I`. git looks behind the end of the line too, so that `^$` is in each.
+    /// A line for `-I`. As measured with git, `^$` is found in every line that has an end.
     pub(crate) fn is_ignored_text(&self, line: &[u8]) -> bool {
         let (body, ended) = match line.strip_suffix(b"\n") {
             Some(body) => (body, true),
@@ -123,16 +126,13 @@ impl LineOpts {
             body = body.strip_suffix(b"\r").unwrap_or(body);
         }
         let k: Vec<u8> = if self.ignore_all_space {
-            body.iter()
-                .copied()
-                .filter(|c| !c.is_ascii_whitespace())
-                .collect()
+            body.iter().copied().filter(|c| !is_space(c)).collect()
         } else if self.ignore_space_change {
             let trimmed = trim_end_ws(body);
             let mut v = Vec::with_capacity(trimmed.len());
             let mut in_ws = false;
             for &c in trimmed {
-                if c.is_ascii_whitespace() {
+                if is_space(&c) {
                     if !in_ws {
                         v.push(b' ');
                     }
@@ -157,9 +157,15 @@ impl LineOpts {
     }
 }
 
+/// What `-w` and the like, `--ignore-blank-lines` and `--word-diff` take as space. A form feed
+/// and a vertical tab are text there.
+pub(crate) fn is_space(c: &u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\r' | b'\n')
+}
+
 fn trim_end_ws(b: &[u8]) -> &[u8] {
     let mut e = b.len();
-    while e > 0 && b[e - 1].is_ascii_whitespace() {
+    while e > 0 && is_space(&b[e - 1]) {
         e -= 1;
     }
     &b[..e]
