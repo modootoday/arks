@@ -214,6 +214,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     for (path, f) in &target_files {
         entries.push(index_entry_for(&repo, path, f.oid, f.mode)?);
     }
+    crate::cmd::merge_engine::records::keep_unedited(&repo, &work, &mut entries)?;
     if intent {
         entries.extend(intent_entries(&repo, &prior_index, &target_files)?);
     }

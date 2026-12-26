@@ -104,3 +104,20 @@ fn stock_git_takes_a_written_file_as_unchanged() {
         assert_eq!(got, (String::new(), Some(0), String::new()), "{args:?}");
     }
 }
+
+/// `reset` without a path writes no file. An unedited file stays known as such.
+#[test]
+fn a_mixed_reset_keeps_the_records() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let outer = TempDir::new().unwrap();
+    let [expected, got] = [("git", "g"), (ARKS, "a")].map(|(program, name)| {
+        let dir = repo(&outer.path().join(name));
+        let out = output(program, &dir, &["reset", "-q", "HEAD^"]);
+        assert!(out.status.success(), "{program}: {out:?}");
+        git(&dir, &["diff-files", "--name-only"])
+    });
+    assert_eq!(got, expected);
+    assert_eq!(got, "c\nd/k\n");
+}

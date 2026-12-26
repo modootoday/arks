@@ -8,7 +8,7 @@ mod base_tree;
 mod check;
 mod edited;
 mod plan;
-mod records;
+pub(super) mod records;
 mod removed;
 mod renames;
 mod untracked;

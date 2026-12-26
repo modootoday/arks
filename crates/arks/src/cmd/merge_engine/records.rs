@@ -4,6 +4,7 @@ use super::WorkOp;
 use crate::cmd::attr::EolConfig;
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::shared::read_link_git_bytes;
+use crate::error::CliResult;
 use arks_index::{Index, IndexEntry};
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
@@ -62,6 +63,19 @@ impl Records {
             };
         }
     }
+}
+
+/// Give the new `entries` the records of the files that the index file knows as unedited, for a
+/// command that writes no file.
+pub(in crate::cmd) fn keep_unedited(
+    repo: &Repository,
+    work: &Path,
+    entries: &mut [IndexEntry],
+) -> CliResult<()> {
+    let files = FileRecords::load(repo)?;
+    let index = crate::util::read_index(repo)?;
+    Records::new(repo, work, &index, files, &HashSet::new()).keep(entries);
+    Ok(())
 }
 
 /// Whether the work-tree file has the content of `entry`, compared as it would be stored.
