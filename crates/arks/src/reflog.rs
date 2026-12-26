@@ -13,6 +13,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 
+pub(crate) mod kept;
+
 fn zero_oid_hex() -> String {
     "0".repeat(40)
 }
