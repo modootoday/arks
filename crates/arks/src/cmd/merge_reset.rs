@@ -5,6 +5,7 @@ use crate::cmd::file_record::FileRecords;
 use crate::cmd::merge_engine::{
     edited, ignored_in_the_way, in_the_place_of, mode_counts, untracked_in_the_way,
 };
+use crate::cmd::replay_room::Room;
 use crate::cmd::working_tree::stat_entry;
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
@@ -62,6 +63,7 @@ pub(crate) fn keep_or_merge_check(
         )
     };
     let untracked = untracked_in_the_way(repo, work, tgt.keys().map(String::as_str))?;
+    let mut room = Room::new(work, |path| known.contains(path));
     for p in paths {
         let side = |f: &crate::cmd::switch_tree::TreeFile| (f.oid, f.mode);
         let (h, t) = (head.get(p).map(side), tgt.get(p).map(side));
@@ -99,7 +101,8 @@ pub(crate) fn keep_or_merge_check(
                 }
                 None => meta.is_ok_and(|m| {
                     if m.is_dir() {
-                        !keep && !holds_only(work, p, &known)
+                        // Only what is tracked or ignored gives way to the file.
+                        !keep && room.untracked_below(p).is_some()
                     } else {
                         untracked.contains(p)
                     }
@@ -187,23 +190,6 @@ pub(crate) fn prepare_keep(repo: &Repository, work: &Path, target: &Oid) -> CliR
         }
     }
     Ok(())
-}
-
-/// Is every file below the directory `dir` one of `known`? Then nothing in it
-/// is the user's alone.
-fn holds_only(work: &Path, dir: &str, known: &HashSet<&str>) -> bool {
-    fs::read_dir(work.join(dir)).is_ok_and(|mut entries| {
-        entries.all(|entry| {
-            entry.is_ok_and(|entry| {
-                let rel = format!("{dir}/{}", entry.file_name().to_string_lossy());
-                if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    holds_only(work, &rel, known)
-                } else {
-                    known.contains(rel.as_str())
-                }
-            })
-        })
-    })
 }
 
 /// Whether the file looks like the one of `e`, by what the index says of it and by its mode.
@@ -340,6 +326,10 @@ pub(crate) fn merge_reset_tree(
             }
         }
     }
+    // The check has found nothing of the user in a directory where a file goes.
+    let mut room = Room::new(work, |path| {
+        idx.contains_key(path) || unmerged.iter().any(|p| p == path)
+    });
     let mut entries = Vec::new();
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     for p in idx.keys().chain(unmerged.iter()) {
@@ -373,6 +363,7 @@ pub(crate) fn merge_reset_tree(
                 entries.push(gitlink_entry(p, f.oid));
             }
             _ => {
+                room.make(p, false);
                 entries.push(write_file(repo, work, &eol_cfg, p, f)?);
             }
         }
