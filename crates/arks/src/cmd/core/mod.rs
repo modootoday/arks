@@ -13,6 +13,7 @@ pub(crate) use add::{
     INTENT_TO_ADD, is_forbidden_dotgit_path, path_rel, pathspec_rel, refuse_empty_pathspec,
 };
 
+use crate::cmd::pathspec_args::shown;
 use crate::cmd::shared::{committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{FORMAT, cwd, open_repo};
@@ -116,10 +117,7 @@ pub fn cmd_init(args: &[String]) -> CliResult<()> {
             };
             fs::create_dir_all(&abs)?;
             let abs = abs.canonicalize().unwrap_or(abs);
-            fs::write(
-                dir.join(".git"),
-                format!("gitdir: {}\n", crate::cmd::pathspec_args::shown(&abs)),
-            )?;
+            crate::cmd::git_file::write(&dir, &abs)?;
             abs
         }
         None if bare => dir.clone(),
@@ -127,7 +125,7 @@ pub fn cmd_init(args: &[String]) -> CliResult<()> {
     };
     let display_dir = |p: &Path| {
         let real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        format!("{}/", crate::cmd::pathspec_args::shown(&real))
+        format!("{}/", shown(&real))
     };
     if git_dir.join("HEAD").exists() {
         // Re-init keeps HEAD, refs and objects (git-init "Running git init in an

@@ -45,6 +45,7 @@ pub mod fetch;
 mod file_record;
 pub mod for_each_ref;
 pub mod format_patch;
+mod git_file;
 pub mod git_replay;
 pub mod grep;
 pub mod gui;
