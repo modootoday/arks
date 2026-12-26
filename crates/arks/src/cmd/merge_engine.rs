@@ -9,6 +9,7 @@ mod check;
 mod edited;
 mod records;
 mod removed;
+mod renames;
 mod untracked;
 
 pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
@@ -28,7 +29,7 @@ use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -295,124 +296,6 @@ struct MergePlan {
     auto_merged: Vec<String>,
 }
 
-fn detect_renames(
-    repo: &Repository,
-    base_side: &BTreeMap<String, Side>,
-    side: &BTreeMap<String, Side>,
-) -> CliResult<BTreeMap<String, String>> {
-    let deleted: Vec<&String> = base_side
-        .iter()
-        .filter(|(p, s)| s.mode != 0o160000 && !side.contains_key(*p))
-        .map(|(p, _)| p)
-        .collect();
-    let added: Vec<&String> = side
-        .iter()
-        .filter(|(p, s)| s.mode != 0o160000 && !base_side.contains_key(*p))
-        .map(|(p, _)| p)
-        .collect();
-    if deleted.is_empty() || added.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-
-    let mut renames = BTreeMap::new();
-    let mut used_del: HashSet<&str> = HashSet::new();
-    let mut used_add: HashSet<&str> = HashSet::new();
-
-    // Phase 1: exact OID match in deterministic sorted order.
-    for d in &deleted {
-        let bs = &base_side[*d];
-        for a in &added {
-            if used_add.contains(a.as_str()) {
-                continue;
-            }
-            let ts = &side[*a];
-            if bs.oid == ts.oid && (bs.mode == 0o120000) == (ts.mode == 0o120000) {
-                renames.insert((*d).clone(), (*a).clone());
-                used_del.insert(d.as_str());
-                used_add.insert(a.as_str());
-                break;
-            }
-        }
-    }
-
-    // Phase 2: line-multiset similarity (>= 50%) for remaining non-binary regular blobs.
-    let load_text = |s: &Side| -> CliResult<Option<Vec<u8>>> {
-        if s.mode == 0o120000 || s.mode == 0o160000 {
-            return Ok(None);
-        }
-        let bytes = repo.get_object(&s.oid)?.payload;
-        if bytes.is_empty() || bytes[..bytes.len().min(8000)].contains(&0) {
-            return Ok(None);
-        }
-        Ok(Some(bytes))
-    };
-
-    let mut del_blobs: Vec<(&str, Vec<u8>)> = Vec::new();
-    for d in &deleted {
-        if !used_del.contains(d.as_str())
-            && let Some(bytes) = load_text(&base_side[*d])?
-        {
-            del_blobs.push((d.as_str(), bytes));
-        }
-    }
-    let mut add_blobs: Vec<(&str, Vec<u8>)> = Vec::new();
-    for a in &added {
-        if !used_add.contains(a.as_str())
-            && let Some(bytes) = load_text(&side[*a])?
-        {
-            add_blobs.push((a.as_str(), bytes));
-        }
-    }
-
-    if del_blobs.is_empty() || add_blobs.is_empty() {
-        return Ok(renames);
-    }
-
-    let mut candidates: Vec<(u64, &str, &str)> = Vec::new();
-    for (d, old_bytes) in &del_blobs {
-        let mut counts: HashMap<&[u8], usize> = HashMap::new();
-        for line in old_bytes.split_inclusive(|&b| b == b'\n') {
-            *counts.entry(line).or_insert(0) += 1;
-        }
-        for (a, new_bytes) in &add_blobs {
-            let max_len = old_bytes.len().max(new_bytes.len());
-            if max_len == 0 {
-                continue;
-            }
-            let mut rem = counts.clone();
-            let mut shared: usize = 0;
-            for line in new_bytes.split_inclusive(|&b| b == b'\n') {
-                if let Some(c) = rem.get_mut(line)
-                    && *c > 0
-                {
-                    *c -= 1;
-                    shared += line.len();
-                }
-            }
-            let score = (shared as u64 * 100) / (max_len as u64);
-            if score >= 50 {
-                candidates.push((score, d, a));
-            }
-        }
-    }
-    candidates.sort_by(|x, y| {
-        y.0.cmp(&x.0)
-            .then_with(|| x.1.cmp(y.1))
-            .then_with(|| x.2.cmp(y.2))
-    });
-    for (_, d, a) in candidates {
-        if used_del.insert(d) && used_add.insert(a) {
-            renames.insert(d.to_string(), a.to_string());
-        } else {
-            // Ensure partial insert doesn't lock one side if the other was already used.
-            if !renames.contains_key(d) {
-                used_del.remove(d);
-            }
-        }
-    }
-    Ok(renames)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn merge_path_sides(
     repo: &Repository,
@@ -542,8 +425,8 @@ fn plan_trees(
     let ours_side = blob_sides(repo, ours)?;
     let theirs_side = blob_sides(repo, theirs)?;
 
-    let ours_renames = detect_renames(repo, &base_side, &ours_side)?;
-    let theirs_renames = detect_renames(repo, &base_side, &theirs_side)?;
+    let ours_renames = renames::renamed(repo, &base_side, &ours_side)?;
+    let theirs_renames = renames::renamed(repo, &base_side, &theirs_side)?;
 
     let mut plan = MergePlan {
         entries: Vec::new(),
