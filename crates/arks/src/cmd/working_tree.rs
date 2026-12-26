@@ -145,20 +145,18 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     let target_files = crate::cmd::switch_tree::commit_files(&repo, &target)?;
     let work = work_tree(&repo)?;
     if !paths.is_empty() {
-        if mode != "mixed" {
-            return Err(CliError::Msg(format!("Cannot do {mode} reset with paths.")));
-        }
-        let specs: Vec<String> = paths
-            .iter()
-            .map(|p| pathspec(&work, p))
-            .collect::<CliResult<_>>()?;
         let mut index = read_index(&repo)?;
+        let chosen = chosen_paths(&repo, &work, &index, &target_files, &paths)?;
+        if mode != "mixed" {
+            let why = format!("Cannot do {mode} reset with paths.");
+            return Err(CliError::fatal(why));
+        }
         let (mut kept, dropped): (Vec<IndexEntry>, Vec<IndexEntry>) = index
             .entries
             .drain(..)
-            .partition(|e| !path_matches(&e.path, &specs));
+            .partition(|e| !chosen.contains(&e.path));
         for (path, f) in &target_files {
-            if path_matches(path, &specs) {
+            if chosen.contains(path) {
                 kept.push(index_entry_for(&repo, path, f.oid, f.mode)?);
             }
         }
@@ -283,6 +281,30 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         print_unstaged(&repo, &work)?;
     }
     Ok(())
+}
+
+/// The paths of the index and of the target that the arguments of `reset` select, read from
+/// the current directory. One that selects nothing is no error (git-reset(1) names none).
+fn chosen_paths(
+    repo: &Repository,
+    work: &Path,
+    index: &Index,
+    target: &HashMap<String, crate::cmd::switch_tree::TreeFile>,
+    args: &[String],
+) -> CliResult<HashSet<String>> {
+    use crate::cmd::pathspec::{Everything, Kind};
+    let spec = crate::cmd::pathspec_args::read(work, args, Everything::WorkTree)?;
+    let attributes = crate::cmd::pathspec_args::attributes(repo, work, index);
+    let known = index.entries.iter().map(|e| (&e.path, e.mode));
+    let known = known.chain(target.iter().map(|(path, file)| (path, file.mode)));
+    let selected = known.filter(|(path, mode)| {
+        let kind = match mode {
+            0o160000 => Kind::Submodule,
+            _ => Kind::File,
+        };
+        spec.matches(path, kind, &attributes)
+    });
+    Ok(selected.map(|(path, _)| path.clone()).collect())
 }
 
 /// `reset -N`: paths dropped from the index by the reset stay as
@@ -1126,28 +1148,6 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
         return Err(CliError::silent(1));
     }
     Ok(())
-}
-
-/// Worktree-relative pathspec (cwd-relative input), `/`-separated, no trailing slash.
-fn pathspec(work: &Path, p: &str) -> CliResult<String> {
-    crate::cmd::core::refuse_empty_pathspec(p)?;
-    let abs = std::env::current_dir()
-        .map(|c| c.join(p))
-        .unwrap_or_else(|_| std::path::PathBuf::from(p));
-    let rel = abs
-        .strip_prefix(work)
-        .map(|r| r.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| p.replace('\\', "/"));
-    let rel = rel
-        .trim_start_matches("./")
-        .trim_end_matches('/')
-        .to_string();
-    Ok(if rel == "." { String::new() } else { rel })
-}
-
-/// Same pathspec rules as `log` (prefix match or whole-path glob).
-fn path_matches(path: &str, specs: &[String]) -> bool {
-    crate::cmd::log_format::path_in_specs(path, specs)
 }
 
 /// Tracked paths as they are in the working tree (missing files omitted).
