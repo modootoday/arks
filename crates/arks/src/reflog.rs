@@ -6,6 +6,7 @@
 
 use crate::cmd::shared::committer_signature;
 use crate::error::{CliError, CliResult};
+use arks_object::Signature;
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs::{self, OpenOptions};
@@ -45,6 +46,15 @@ pub fn refuse_if_reflog_locked(repo: &Repository, refname: &str) -> CliResult<()
     Ok(())
 }
 
+/// One line of a reflog. Without `old` the ref is new; without a message there is no tab.
+pub(crate) fn log_line(old: Option<&Oid>, new: &Oid, sig: &Signature, message: &str) -> String {
+    let new = new.to_hex();
+    let old = old.map_or_else(|| "0".repeat(new.len()), Oid::to_hex);
+    let (name, email, time, zone) = (&sig.name, &sig.email, &sig.timestamp, &sig.timezone);
+    let tab = if message.is_empty() { "" } else { "\t" };
+    format!("{old} {new} {name} <{email}> {time} {zone}{tab}{message}\n")
+}
+
 /// Append one reflog line for `refname` (e.g. `HEAD` or `refs/heads/main`).
 pub fn append_reflog(
     repo: &Repository,
@@ -56,17 +66,7 @@ pub fn append_reflog(
     // REF-009: honor exclusive logs/*.lock (api-lockfile / update-ref LOGGING).
     refuse_if_reflog_locked(repo, refname)?;
     let sig = committer_signature()?;
-    let old_hex = old.map(Oid::to_hex).unwrap_or_else(zero_oid_hex);
-    let line = format!(
-        "{} {} {} <{}> {} {}\t{}\n",
-        old_hex,
-        new.to_hex(),
-        sig.name,
-        sig.email,
-        sig.timestamp,
-        sig.timezone,
-        message
-    );
+    let line = log_line(old, new, &sig, message);
     let path = log_path_for_ref(repo, refname);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

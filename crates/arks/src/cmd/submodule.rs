@@ -13,9 +13,10 @@
 //! arks-remote transports; `update --remote` and fetches use local transports.
 
 use crate::cmd::other_repository::{run_in_submodule, work_in_submodule};
+use crate::cmd::written_file::{entry_of_gitmodules, entry_without_times};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, open_repo_at, read_index, work_tree, write_index};
-use arks_index::{IndexEntry, sort_entries};
+use arks_index::sort_entries;
 use arks_object::{Commit, ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -2038,70 +2039,16 @@ fn sm_add(args: &[String]) -> CliResult<()> {
     let format = repo.object_format();
     let gm_oid = repo
         .store_mut()
-        .put(format, &RawObject::new(ObjectKind::Blob, gm_bytes.clone()))?;
-    let gm_meta = fs::metadata(sp.gitmodules_path())?;
+        .put(format, &RawObject::new(ObjectKind::Blob, gm_bytes))?;
     index
         .entries
-        .push(index_entry(&path, 0o160000, head, 0, None));
-    index.entries.push(index_entry(
-        ".gitmodules",
-        0o100644,
-        gm_oid,
-        gm_bytes.len(),
-        Some(&gm_meta),
-    ));
+        .push(entry_without_times(&path, head, 0o160000, 0));
+    index
+        .entries
+        .push(entry_of_gitmodules(&repo, &sp.work, gm_oid)?);
     sort_entries(&mut index.entries);
     write_index(&repo, &index)?;
     Ok(())
-}
-
-fn index_entry(
-    path: &str,
-    mode: u32,
-    oid: Oid,
-    size: usize,
-    meta: Option<&fs::Metadata>,
-) -> IndexEntry {
-    let (mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, dev, ino, uid, gid) = stat_fields(meta);
-    IndexEntry {
-        ctime_sec,
-        ctime_nsec,
-        mtime_sec,
-        mtime_nsec,
-        dev,
-        ino,
-        mode,
-        uid,
-        gid,
-        size: size.min(u32::MAX as usize) as u32,
-        oid,
-        flags: path.len().min(0x0fff) as u16,
-        flags_extended: None,
-        path: path.to_string(),
-    }
-}
-
-#[cfg(unix)]
-fn stat_fields(meta: Option<&fs::Metadata>) -> (u32, u32, u32, u32, u32, u32, u32, u32) {
-    use std::os::unix::fs::MetadataExt;
-    match meta {
-        Some(m) => (
-            m.mtime() as u32,
-            m.mtime_nsec() as u32,
-            m.ctime() as u32,
-            m.ctime_nsec() as u32,
-            m.dev() as u32,
-            m.ino() as u32,
-            m.uid(),
-            m.gid(),
-        ),
-        None => (0, 0, 0, 0, 0, 0, 0, 0),
-    }
-}
-
-#[cfg(not(unix))]
-fn stat_fields(_meta: Option<&fs::Metadata>) -> (u32, u32, u32, u32, u32, u32, u32, u32) {
-    (0, 0, 0, 0, 0, 0, 0, 0)
 }
 
 #[cfg(test)]

@@ -6,8 +6,10 @@
 use crate::cmd::add_patch::{self, PatchMode};
 use crate::cmd::core::cmd_add;
 use crate::cmd::shared::{
-    collect_untracked, effective_file_mode, file_times, index_stat_matches, trust_filemode,
+    collect_untracked, effective_file_mode, index_stat_matches, trust_filemode,
 };
+use crate::cmd::stash::holds_another_blob;
+use crate::cmd::written_file::entry_of_file;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, refuse_unknown_flags, work_tree, write_index};
 use arks_index::{IndexEntry, sort_entries};
@@ -484,38 +486,14 @@ fn stage_bytes(repo: &Repository, work: &Path, path: &str, bytes: &[u8]) -> CliR
     // Write temp content? For staging we hash `bytes` directly, not WT.
     let obj = RawObject::new(ObjectKind::Blob, bytes.to_vec());
     let oid = write_loose(&objects_dir, repo.object_format(), &obj)?;
-    let abs = work.join(path);
-    // Prefer WT meta if file exists; else synthetic.
-    let (meta_mode, times, size) = if abs.is_file() {
-        let meta = fs::metadata(&abs)?;
-        (
-            effective_file_mode(&meta, existing_mode, trust_fm, None),
-            file_times(&meta),
-            meta.len().min(u32::MAX as u64) as u32,
-        )
-    } else {
-        (
-            0o100644,
-            (0, 0, 0, 0),
-            bytes.len().min(u32::MAX as usize) as u32,
-        )
+    let mode = match fs::metadata(work.join(path)) {
+        Ok(meta) if meta.is_file() => effective_file_mode(&meta, existing_mode, trust_fm, None),
+        _ => 0o100644,
     };
-    let entry = IndexEntry {
-        ctime_sec: times.0,
-        ctime_nsec: times.1,
-        mtime_sec: times.2,
-        mtime_nsec: times.3,
-        dev: 0,
-        ino: 0,
-        mode: meta_mode,
-        uid: 0,
-        gid: 0,
-        size,
-        oid,
-        flags: (path.len().min(0x0fff)) as u16,
-        flags_extended: None,
-        path: path.to_owned(),
-    };
+    // The editor may have taken a part out: the file holds more than the entry then.
+    let entry = entry_of_file(work, path, (oid, mode), || {
+        holds_another_blob(repo, work, path, (oid, mode))
+    })?;
     index
         .entries
         .retain(|e| !(e.path == path && e.stage() == 0));

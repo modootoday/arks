@@ -18,9 +18,11 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_object::{FilePatch, MailMessage, apply_hunks, parse_mailbox, parse_unified_diff};
 use arks_repo::Repository;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod in_the_way;
 mod moved;
 mod three_way;
 
@@ -581,23 +583,30 @@ fn read_patch(msg: &MailMessage, o: &Opts) -> Result<Vec<FilePatch>, String> {
 }
 
 /// Whether every file of the patch can be changed as it is in `HEAD`, and nothing is in the place
-/// of a new one.
+/// of a new one but a directory that the patch empties. With `over_directories` no directory in
+/// its place counts.
 fn applies(
     repo: &Repository,
     files: &[FilePatch],
     head_map: &std::collections::HashMap<String, arks_oid::Oid>,
+    over_directories: bool,
 ) -> CliResult<bool> {
     let frees = |path: &String| {
         let mut others = files.iter().filter(|fp| fp.old_path.as_ref() == Some(path));
         others.any(|fp| fp.new_path.as_ref() != Some(path))
     };
+    let gone = files.iter().filter(|fp| fp.new_path.is_none());
+    let gone: HashSet<&str> = gone.filter_map(|fp| fp.old_path.as_deref()).collect();
+    let is_deleted = |path: &str| head_map.contains_key(path) && gone.contains(path);
     let work = work_tree(repo)?;
     for fp in files {
         let is_taken = |new: &&String| {
             if head_map.contains_key(*new) {
                 return fp.old_path.as_ref() != Some(new) && !frees(new);
             }
-            work.join(new).symlink_metadata().is_ok()
+            let found = work.join(new).symlink_metadata();
+            let goes = || over_directories || in_the_way::is_emptied(&work, new, &is_deleted);
+            found.is_ok_and(|m| !(m.is_dir() && goes()))
         };
         let base = fp.old_path.as_ref().and_then(|p| head_map.get(p));
         if fp.binary
@@ -616,6 +625,23 @@ fn applies(
         }
     }
     Ok(true)
+}
+
+/// The files of the patch that are not as the index records them, also when size and time are.
+fn edited_files(repo: &Repository, work: &Path, patch: &[FilePatch]) -> CliResult<HashSet<String>> {
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
+    let names: HashSet<&String> = patch.iter().filter_map(|fp| fp.old_path.as_ref()).collect();
+    let entries = read_index(repo)?.entries;
+    let files = entries
+        .into_iter()
+        .filter(|e| e.stage() == 0 && names.contains(&e.path));
+    let mut edited = HashSet::new();
+    for entry in files {
+        if crate::cmd::merge_engine::touched(repo, work, &entry, records)? {
+            edited.insert(entry.path);
+        }
+    }
+    Ok(edited)
 }
 
 /// Apply and commit one mailbox message on top of HEAD.
@@ -693,11 +719,13 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
         crate::cmd::status_report::collect(&repo, crate::cmd::status_report::Untracked::No)?
             .unstaged;
     let work = work_tree(&repo)?;
+    let edited_by_record = edited_files(&repo, &work, &files)?;
     let mut mismatched: Vec<&String> = files
         .iter()
         .flat_map(|fp| [fp.old_path.as_ref(), fp.new_path.as_ref()])
         .flatten()
-        .filter(|p| unstaged.contains_key(*p) && !deleted(&work, p))
+        .filter(|p| unstaged.contains_key(*p) || edited_by_record.contains(*p))
+        .filter(|p| !deleted(&work, p))
         .collect();
     mismatched.sort();
     mismatched.dedup();
@@ -713,7 +741,14 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
         ));
     }
-    if o.three_way && (edited || !applies(&repo, &files, &head_map)?) {
+    if let Some(errors) = in_the_way::errors(&repo, &head_map, &files, o.three_way)?
+        && (!o.three_way || !edited && applies(&repo, &files, &head_map, true)?)
+    {
+        println!("{}", stop_hints(""));
+        let hint = "hint: Use 'git am --show-current-patch=diff' to see the failed patch";
+        return Err(CliError::Exit(128, format!("{errors}\n{hint}")));
+    }
+    if o.three_way && (edited || !applies(&repo, &files, &head_map, false)?) {
         let stopped = |errors: String| {
             println!("{}", stop_hints(""));
             let hint = "hint: Use 'git am --show-current-patch=diff' to see the failed patch";
