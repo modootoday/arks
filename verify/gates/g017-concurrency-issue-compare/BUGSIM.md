@@ -12,7 +12,7 @@ Induce → stock `git` pathology → `arks` resolved → compare.
 | HOOK-001 / HOOK-006 | Sync hooks installed | hook in critical section class | refuse inventing async; `--no-verify` escape |
 | PACK-004 / MAINT-003 | `gc` / maintenance under writers | stock path available | refuse-closed gc/repack/maintenance |
 | AGENT-003 | Contended lock + blind retry | retries keep failing | backoff/retry guidance + lock note |
-| IDX-002 | Background/optional status lock vs writer | held lock blocks `git add` | default status takes no optional locks; writer OK |
+| IDX-002 | Background/optional status lock vs writer | held lock blocks `git add` | as Git: `status` renews the index, is silent under a held lock and leaves no lock; writer OK afterwards |
 | AGENT-005 | Dead/evicted PID lock on volume | next `git add` fails | inspect + `clear --stale` with AGENT-005 note |
 | AGENT-007 | Worktree + submodule multi-domain locks | writers fail across domains | fail-closed + AGENT-007 multi-domain honesty |
 | CORR-001 | `gc --prune=now` under writers | stock prune=now available | refuse-closed citing CORR-001 |

@@ -10,6 +10,7 @@
 
 use super::{MODE_GITLINK, MODE_LINK, Side};
 use crate::cmd::file_record::FileRecords;
+use crate::cmd::index_refresh::IndexRefresh;
 use crate::error::{CliError, CliResult};
 use crate::util::read_index;
 use arks_index::IndexEntry;
@@ -18,6 +19,7 @@ use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Cached repository work-tree configuration shared across diff source checks.
 #[derive(Clone, Debug)]
@@ -29,9 +31,23 @@ pub struct WorktreeSourceCtx {
     pub(crate) records: FileRecords,
     /// A file that is there counts although its entry has the skip-worktree bit.
     pub present: bool,
+    /// Where files go that are read and found unchanged.
+    pub(crate) refresh: Option<Arc<IndexRefresh>>,
 }
 
 impl WorktreeSourceCtx {
+    /// The context of `diff`, which writes newer stat data back.
+    pub(crate) fn for_diff(
+        repo: &Repository,
+        work: &Path,
+        refresh: &Arc<IndexRefresh>,
+    ) -> CliResult<Self> {
+        Ok(Self {
+            refresh: Some(refresh.clone()),
+            ..Self::load(repo, work)?
+        })
+    }
+
     /// To be asked for before the index is read.
     pub fn load(repo: &Repository, work: &Path) -> CliResult<Self> {
         let eol_cfg = crate::cmd::attr::EolConfig::load(repo.git_dir());
@@ -44,6 +60,7 @@ impl WorktreeSourceCtx {
             check_symlinks,
             records: FileRecords::load(repo)?,
             present: crate::cmd::marked::are_present_files_looked_at(repo),
+            refresh: None,
         })
     }
 }
@@ -175,6 +192,9 @@ pub fn worktree_side_if_changed_at_with_ctx(
         // Keep `side.oid = None` (unstaged zero OID in `--raw`) for mode/type changes
         // (including `120000 -> 100644` with identical bytes).
         if oid == e.oid && mode == e.mode {
+            if let Some(refresh) = &ctx.refresh {
+                refresh.note(e, &meta);
+            }
             return Ok(None);
         }
     }
@@ -384,6 +404,7 @@ mod tests {
             check_symlinks: true,
             records: FileRecords::load(&repo).unwrap(),
             present: false,
+            refresh: None,
         };
 
         let res = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true).unwrap();

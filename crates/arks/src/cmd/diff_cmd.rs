@@ -18,6 +18,7 @@ use crate::cmd::diffcore::sources::{
     worktree_side_with_ctx,
 };
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
+use crate::cmd::index_refresh::IndexRefresh;
 use crate::cmd::merge_base::{merge_base_of_range, only_merge_base};
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::{diff_blobs, rev_path};
@@ -272,6 +273,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
     let tree_of = |oid: &Oid, name: &str| -> CliResult<Oid> {
         crate::cmd::shared::peel_to_kind(&repo, oid, crate::cmd::shared::ObjKind::Tree, name)
     };
+    let refresh = IndexRefresh::for_diff(&repo);
     let (mut pairs, unchanged, unmerged) = if let Some(pairs) = blobs {
         (pairs, Vec::new(), BTreeSet::new())
     } else if revs.len() == 2 && !o.find_copies_harder {
@@ -283,7 +285,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         let cwd_is_work = crate::util::cwd().ok().is_some_and(|c| {
             diffcore::normalize_for_prefix(&c) == diffcore::normalize_for_prefix(&work)
         });
-        let wt_ctx = WorktreeSourceCtx::load(&repo, &work)?;
+        let wt_ctx = WorktreeSourceCtx::for_diff(&repo, &work, &refresh)?;
         let entries = read_index(&repo)?.entries;
         let mut unmerged = BTreeSet::new();
         let mut stage0 = Vec::with_capacity(entries.len());
@@ -346,7 +348,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         };
         (pairs, Vec::new(), unmerged)
     } else {
-        let wt_ctx = WorktreeSourceCtx::load(&repo, &work)?;
+        let wt_ctx = WorktreeSourceCtx::for_diff(&repo, &work, &refresh)?;
         let (index, unmerged) = index_entries(&repo)?;
         let index_map = || -> BTreeMap<String, Side> {
             index
@@ -399,6 +401,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         let (a, b) = (keep_specs(a, &specs), keep_specs(b, &specs));
         (flat_pairs(&a, &b), unchanged, unmerged)
     };
+    refresh.write(&repo);
     if revs.is_empty() && !cached {
         for p in &unmerged {
             if diffcore::spec_match(p, &specs) {

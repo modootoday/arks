@@ -394,6 +394,13 @@ pub(crate) fn tell_programs(name: &'static str, value: &'static str) {
     }
 }
 
+/// Whether [`tell_programs`] has `name`: the option counts for this program too.
+pub(crate) fn is_told(name: &str) -> bool {
+    TOLD_TO_PROGRAMS
+        .lock()
+        .is_ok_and(|told| told.iter().any(|(told, _)| *told == name))
+}
+
 /// Whether the work tree does not follow from the place of the repository alone: an option, the
 /// environment or the configuration of `repo` says something about it.
 pub(crate) fn work_tree_is_configured(repo: &Repository) -> bool {
@@ -587,16 +594,36 @@ fn write_index_checked(
         arks_index::sort_entries(&mut index.entries);
         return write_index_checked(repo, &index, form, None);
     }
-    let work = work_tree(repo).ok();
-    let eol_cfg = std::cell::OnceCell::new();
-    let unchanged = |e: &arks_index::IndexEntry| {
-        let eol_cfg = eol_cfg.get_or_init(|| crate::cmd::attr::EolConfig::load(repo.git_dir()));
-        work.as_deref()
-            .is_some_and(|work| no_hidden_edit(repo, work, eol_cfg, e))
-    };
+    let unchanged = shows_its_edits(repo);
     let path = repo.index_path();
     index.write_path_checked(&path, form, repo.oid_kind(), cache_tree, &unchanged)?;
     Ok(())
+}
+
+/// Offer `index`, with newer stat data and otherwise as it was read from the file `read_from`.
+/// The lock is tried once; it is no error when the index cannot be written.
+pub(crate) fn write_index_back(
+    repo: &Repository,
+    index: &Index,
+    read_from: &arks_index::IndexStamp,
+) {
+    let Ok(form) = index_form(repo) else {
+        return;
+    };
+    let unchanged = shows_its_edits(repo);
+    let path = repo.index_path();
+    let _ = index.write_back(&path, form, repo.oid_kind(), read_from, &unchanged);
+}
+
+/// [`no_hidden_edit`] in the work tree of `repo`.
+fn shows_its_edits(repo: &Repository) -> impl Fn(&arks_index::IndexEntry) -> bool + '_ {
+    let work = work_tree(repo).ok();
+    let eol_cfg = std::cell::OnceCell::new();
+    move |e| {
+        let eol_cfg = eol_cfg.get_or_init(|| crate::cmd::attr::EolConfig::load(repo.git_dir()));
+        work.as_deref()
+            .is_some_and(|work| no_hidden_edit(repo, work, eol_cfg, e))
+    }
 }
 
 /// Whether the stat data of `e` hides no edit of its file: the file has the

@@ -877,62 +877,60 @@ fn cm2_agent003_backoff_guidance() {
     );
 }
 
-/// IDX-002 — background/optional status lock must not be taken by arks status.
+/// IDX-002 — `status` renews the index as git does: silent under a held lock, and no lock is left for a writer.
 #[test]
 fn cm3_idx002_background_status_no_optional_lock() {
     require_git();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 
-    // --- git pathology: optional-lock class held by "background status" ---
-    let git_repo = init_repo("git", root, "git-idx002");
-    fs::write(git_repo.join("b.txt"), b"b\n").unwrap();
-    let lock = git_repo.join(".git/index.lock");
-    fs::write(&lock, b"1\n").unwrap();
-    let add = run_in("git", &git_repo, &["add", "b.txt"]);
-    let git_pathology = !ok(&add);
-    assert!(
-        git_pathology,
-        "git add under background-status lock class must fail; stderr={}",
-        stderr_str(&add)
-    );
-    fs::remove_file(&lock).ok();
+    let mut results = Vec::new();
+    for bin in ["git", "arks"] {
+        let repo = init_repo(bin, root, &format!("{bin}-idx002"));
+        let run = |args: &[&str]| run_in(bin, &repo, args);
+        fs::write(repo.join("a.txt"), b"a\n").unwrap();
+        assert!(ok(&run(&["add", "a.txt"])));
+        let index = repo.join(".git/index");
+        let lock = repo.join(".git/index.lock");
+        // The same content under another time: `status` has to read the file.
+        let touch = |sec: u64| {
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(sec);
+            let file = fs::File::options().write(true).open(repo.join("a.txt"));
+            file.unwrap().set_modified(time).unwrap();
+        };
+        touch(1_600_000_000);
+        let before = fs::read(&index).unwrap();
 
-    // --- arks resolved: default status takes no optional locks; writer proceeds ---
-    let arks_repo = init_repo("arks", root, "arks-idx002");
-    fs::write(arks_repo.join("b.txt"), b"b\n").unwrap();
-    let index_lock = arks_repo.join(".git/index.lock");
-    assert!(!index_lock.exists());
-    // No explicit --no-optional-locks: product default must still avoid optional locks (IDX-002).
-    let st = run_in("arks", &arks_repo, &["status"]);
-    assert!(ok(&st), "arks status default: {}", stderr_str(&st));
-    assert!(
-        !index_lock.exists(),
-        "arks default status must not create index.lock (IDX-002)"
-    );
-    let add = run_in("arks", &arks_repo, &["add", "b.txt"]);
-    let arks_resolved = ok(&add);
-    assert!(
-        arks_resolved,
-        "arks add after default status: {}",
-        stderr_str(&add)
-    );
+        // A writer holds the lock: `status` works, says nothing, writes nothing.
+        fs::write(&lock, b"1\n").unwrap();
+        let blocked = run(&["status", "--porcelain"]);
+        assert!(ok(&blocked), "{bin}: {}", stderr_str(&blocked));
+        assert_eq!(stderr_str(&blocked), "", "{bin}");
+        assert_eq!(fs::read(&index).unwrap(), before, "{bin}");
+        let add = run(&["add", "a.txt"]);
+        assert!(!ok(&add), "{bin} add must fail under a held index.lock");
+        fs::remove_file(&lock).unwrap();
 
+        // Switched off, it writes nothing.
+        assert!(ok(&run(&["--no-optional-locks", "status"])));
+        assert_eq!(fs::read(&index).unwrap(), before, "{bin}");
+
+        // Otherwise it writes the new stat data and leaves no lock.
+        assert!(ok(&run(&["status"])));
+        let renewed = fs::read(&index).unwrap() != before;
+        assert!(!lock.exists(), "{bin} status left index.lock");
+        fs::write(repo.join("b.txt"), b"b\n").unwrap();
+        let add = run(&["add", "b.txt"]);
+        assert!(ok(&add), "{bin} add after status: {}", stderr_str(&add));
+        results.push(renewed);
+    }
+    assert_eq!(results, [true, true]);
     record(
         "IDX-002",
-        if git_pathology {
-            "pathology_pass"
-        } else {
-            "fail"
-        },
-        if arks_resolved {
-            "resolved_pass"
-        } else {
-            "fail"
-        },
-        "background/optional status lock class; default arks status takes no optional locks",
+        "pathology_pass",
+        "resolved_pass",
+        "status renews the index as git does; silent under a held lock, no lock left",
     );
-    assert!(git_pathology && arks_resolved);
 }
 
 /// AGENT-005 — ephemeral container eviction leaves stale locks.

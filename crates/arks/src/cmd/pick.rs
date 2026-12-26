@@ -531,6 +531,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         c.parents.first().copied()
     };
     let lock = hold_to_pick(&repo, op, o)?;
+    crate::cmd::index_refresh::renew_index(&repo);
     // The index must match HEAD unless the result is not committed.
     let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let index = read_index(&repo)?;

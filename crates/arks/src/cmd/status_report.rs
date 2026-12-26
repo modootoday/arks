@@ -13,6 +13,7 @@
 mod closing;
 mod picks;
 
+use crate::cmd::index_refresh::IndexRefresh;
 use crate::cmd::shared::{
     collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, file_mode,
     index_contains_path,
@@ -97,6 +98,7 @@ pub enum Untracked {
 
 #[derive(Clone, Copy)]
 struct WorktreeCheckCtx<'a> {
+    refresh: Option<&'a IndexRefresh>,
     repo: &'a arks_repo::Repository,
     work: &'a Path,
     eol_cfg: &'a crate::cmd::attr::EolConfig,
@@ -172,15 +174,32 @@ fn check_worktree_entry(
     if oid != e.oid {
         return Ok(Some((e.path.clone(), 'M')));
     }
+    if let Some(refresh) = ctx.refresh {
+        refresh.note(e, &meta);
+    }
     Ok(None)
 }
 
+/// [`collect`], and newer stat data of unchanged files go into the index.
+pub(crate) fn collect_and_refresh(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
+    let refresh = IndexRefresh::new(repo, true);
+    let data = collect_for(repo, mode, false, Some(&refresh))?;
+    refresh.write(repo);
+    Ok(data)
+}
+
 pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
-    collect_for(repo, mode, false)
+    collect_for(repo, mode, false, None)
 }
 
 /// [`collect`]; with `amend`, for what `commit --amend` would record.
-pub fn collect_for(repo: &Repository, mode: Untracked, amend: bool) -> CliResult<StatusData> {
+/// Files that are read and found unchanged go into `refresh`.
+pub(crate) fn collect_for(
+    repo: &Repository,
+    mode: Untracked,
+    amend: bool,
+    refresh: Option<&IndexRefresh>,
+) -> CliResult<StatusData> {
     let work = work_tree(repo)?;
     let cwd_opt = crate::util::cwd().ok();
     let cwd_is_work = cwd_opt.as_deref() == Some(work.as_path());
@@ -296,6 +315,7 @@ pub fn collect_for(repo: &Repository, mode: Untracked, amend: bool) -> CliResult
 
     let format = repo.object_format();
     let check_ctx = WorktreeCheckCtx {
+        refresh,
         repo,
         work: &work,
         eol_cfg: &eol_cfg,
