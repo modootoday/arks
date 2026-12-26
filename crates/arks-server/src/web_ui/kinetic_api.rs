@@ -1410,13 +1410,11 @@ mod tests {
         assert!(repo.refs().resolve("refs/arks/keep/pwned").is_err());
     }
 
-    /// The status of a headless commit of `x.txt`, and the parents and names of the new tip.
-    fn headless(
-        repo: &Repository,
-        base: serde_json::Value,
-        target: &str,
-        rebase: bool,
-    ) -> (u16, Option<(Vec<Oid>, Vec<String>)>) {
+    /// A status, and the parents and names of a new tip.
+    type Made = (u16, Option<(Vec<Oid>, Vec<String>)>);
+
+    /// Ask for a headless commit of `x.txt`.
+    fn headless(repo: &Repository, base: serde_json::Value, target: &str, rebase: bool) -> Made {
         let refname = format!("refs/heads/{target}");
         let before = repo.refs().resolve(&refname).ok();
         let mut body = serde_json::json!({
