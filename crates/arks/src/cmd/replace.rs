@@ -262,7 +262,7 @@ fn replaced_object(repo: &Repository, oid: &Oid) -> CliResult<RawObject> {
 }
 
 fn launch_editor(repo: &Repository, path: &std::path::Path) -> CliResult<()> {
-    let cfg = arks_config::ConfigSet::load_discovered(repo.git_dir());
+    let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
     crate::cmd::bridge::proc::edit(&crate::cmd::bridge::proc::editor(&cfg), path)
 }
 
