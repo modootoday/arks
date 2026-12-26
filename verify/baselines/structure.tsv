@@ -206,7 +206,7 @@ function	crates/arks/src/cmd/for_each_ref.rs::cmd_for_each_ref	250
 function	crates/arks/src/cmd/for_each_ref.rs::compile	250
 function	crates/arks/src/cmd/format_patch/mod.rs::cmd_format_patch	300
 function	crates/arks/src/cmd/git_replay.rs::run_replay	200
-function	crates/arks/src/cmd/grep.rs::cmd_grep	300
+function	crates/arks/src/cmd/grep.rs::cmd_grep	250
 function	crates/arks/src/cmd/grep.rs::parse	250
 function	crates/arks/src/cmd/grep.rs::process_file	300
 function	crates/arks/src/cmd/grep.rs::search_worktree_streaming	250

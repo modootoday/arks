@@ -462,6 +462,15 @@ pub fn work_tree(repo: &Repository) -> CliResult<PathBuf> {
     }
 }
 
+/// [`work_tree`], or the current directory where there is none and the command reads only
+/// objects and the index: git counts their paths from the top then.
+pub fn work_tree_or_here(repo: &Repository, reads_files: bool) -> CliResult<PathBuf> {
+    match repo.work_tree() {
+        None if !reads_files => cwd(),
+        _ => work_tree(repo),
+    }
+}
+
 pub fn read_index(repo: &Repository) -> CliResult<Index> {
     let path = repo.index_path();
     if !path.is_file() {

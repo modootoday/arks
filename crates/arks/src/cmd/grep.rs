@@ -21,7 +21,7 @@ mod literal;
 use crate::cmd::bre::Bre;
 use crate::cmd::file_kind::FileKinds;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, work_tree};
+use crate::util::{open_repo, read_index, work_tree, work_tree_or_here};
 use literal::{BmhSearcher, LiteralPrefilter};
 use std::fs;
 use std::io::Write;
@@ -671,6 +671,15 @@ fn format_display_path(path: &str, prefix: &str, full_name: bool) -> String {
     )
 }
 
+/// Where `cwd` is below `work`, with slashes; empty at the top and outside.
+fn path_below(work: &std::path::Path, cwd: &std::path::Path) -> String {
+    let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    match canon(cwd).strip_prefix(canon(work)) {
+        Ok(below) => below.to_string_lossy().replace('\\', "/"),
+        Err(_) => String::new(),
+    }
+}
+
 pub fn cmd_grep(args: &[String]) -> CliResult<()> {
     let Parsed {
         o,
@@ -724,12 +733,7 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
         let (mut ignore, base) = match (o.exclude_standard, open_repo().ok()) {
             (Some(true), Some(repo)) => {
                 let work = work_tree(&repo)?;
-                let canon =
-                    |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-                let base = canon(&cwd)
-                    .strip_prefix(canon(&work))
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
+                let base = path_below(&work, &cwd);
                 (Some(crate::cmd::ignore::Ignore::new(&work)), base)
             }
             _ => (None, String::new()),
@@ -761,7 +765,6 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
     }
 
     let repo = open_repo()?;
-    let work = work_tree(&repo)?;
     let mut revs: Vec<(String, arks_oid::Oid)> = Vec::new();
     // Arguments before `--` are revisions while they resolve.
     let mut in_paths = false;
@@ -785,16 +788,9 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
             "--cached or --untracked cannot be used with revisions",
         ));
     }
+    let work = work_tree_or_here(&repo, !o.cached && revs.is_empty())?;
     let cwd_is_work = cwd.as_path() == work.as_path();
-    let prefix = if cwd_is_work {
-        String::new()
-    } else {
-        let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        canon(&cwd)
-            .strip_prefix(canon(&work))
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default()
-    };
+    let prefix = path_below(&work, &cwd);
     let mut specs: Vec<String> = Vec::new();
     for p in &extra_paths {
         specs.push(crate::cmd::core::pathspec_rel(&work, p)?);
