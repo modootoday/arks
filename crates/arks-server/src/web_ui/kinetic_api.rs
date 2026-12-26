@@ -551,14 +551,19 @@ pub fn api_headless_merge_check(repo: &Repository, req: &HttpRequest) -> HttpRes
     )
 }
 
-/// The commit that a headless commit stands on: `base_rev`, without one the tip of the target
+/// The commit that a headless commit stands on, and its tree: `base_rev`, without one the tip of the target
 /// branch, and `HEAD` when that branch is new. `None` is for the first commit of a repository.
 /// In any other one a base that is not there is an error: without its files, the new commit
 /// would remove them.
 fn base_of_commit(
     repo: &Repository,
     parsed: &HeadlessCommitRequest,
-) -> Result<Option<Oid>, (u16, &'static str)> {
+) -> Result<Option<(Oid, Oid)>, (u16, &'static str)> {
+    // Before the base is looked up: another first commit can land in between.
+    let is_new = repo
+        .refs()
+        .list_refs("refs/")
+        .is_ok_and(|refs| refs.iter().all(|(name, _)| name.starts_with("refs/arks/")));
     let given = |text: &Option<String>| {
         let text = text.as_deref().map(str::trim);
         text.filter(|text| !text.is_empty()).map(str::to_string)
@@ -573,18 +578,17 @@ fn base_of_commit(
         None => tip().or_else(|| resolve_commit_oid(repo, None)),
     };
     if let Some(oid) = base {
-        let found = repo.get_object(&oid);
-        return match found.is_ok_and(|object| object.kind == ObjectKind::Commit) {
-            true => Ok(Some(oid)),
-            false => Err((400, "invalid base commit")),
+        let object = |oid: &Oid, kind| repo.get_object(oid).ok().filter(|o| o.kind == kind);
+        let commit = object(&oid, ObjectKind::Commit);
+        let tree = commit.and_then(|commit| Some(Commit::decode(&commit.payload).ok()?.tree));
+        let tree = tree.filter(|tree| object(tree, ObjectKind::Tree).is_some());
+        return match tree {
+            Some(tree) => Ok(Some((oid, tree))),
+            None => Err((400, "invalid base commit")),
         };
     }
     let an_id = named.is_some_and(|rev| Oid::from_hex(&rev).is_ok());
-    let new = repo
-        .refs()
-        .list_refs("refs/")
-        .is_ok_and(|refs| refs.iter().all(|(name, _)| name.starts_with("refs/arks/")));
-    if new && !an_id {
+    if is_new && !an_id {
         return Ok(None);
     }
     Err((404, "base_rev not found"))
@@ -632,24 +636,18 @@ pub fn api_headless_commit(repo: &Repository, req: &HttpRequest) -> HttpResponse
         }
     };
 
-    let base_oid = match base_of_commit(&mut_repo, &parsed) {
+    let base = match base_of_commit(&mut_repo, &parsed) {
         Ok(base) => base,
         Err((status, error)) => {
             return json_response(status, &serde_json::json!({"ok": false, "error": error}));
         }
     };
-    let base_tree = base_oid.and_then(|o| {
-        mut_repo
-            .get_object(&o)
-            .ok()
-            .and_then(|r| Commit::decode(&r.payload).ok())
-            .map(|c| c.tree)
-    });
+    let base_oid = base.map(|(commit, _)| commit);
 
     let format = mut_repo.object_format();
     let oid_kind = mut_repo.oid_kind();
-    let effective_base_tree = match base_tree {
-        Some(oid) => oid,
+    let effective_base_tree = match base {
+        Some((_, tree)) => tree,
         None => match mut_repo
             .store_mut()
             .put(format, &RawObject::new(ObjectKind::Tree, Vec::new()))
@@ -1473,6 +1471,70 @@ mod tests {
                 let (_dir, repo, _, tree) = init_repo_with_commit();
                 let made = headless(&repo, tree.to_hex().into(), target, rebase);
                 assert_eq!(made, (400, None), "{target} {rebase}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_base_that_cannot_be_read_is_refused() {
+        let (_dir, mut repo, main, tree) = init_repo_with_commit();
+        let format = repo.object_format();
+        let blob = RawObject::new(ObjectKind::Blob, b"b".to_vec());
+        let blob = repo.store_mut().put(format, &blob).unwrap();
+        let text = String::from_utf8(repo.get_object(&main).unwrap().payload).unwrap();
+        // No commit at all, one whose tree is not there, and one whose tree is a file.
+        let texts = [
+            "tree\n".to_string(),
+            text.replace(&tree.to_hex(), &"1".repeat(40)),
+            text.replace(&tree.to_hex(), &blob.to_hex()),
+        ];
+        for text in texts {
+            let object = RawObject::new(ObjectKind::Commit, text.clone().into_bytes());
+            let base = repo.store_mut().put(format, &object).unwrap();
+            for rebase in [false, true] {
+                for target in ["main", "new"] {
+                    let made = headless(&repo, base.to_hex().into(), target, rebase);
+                    assert_eq!(made, (400, None), "{text} {target} {rebase}");
+                }
+            }
+        }
+        assert_eq!(repo.refs().resolve("refs/heads/main").unwrap(), main);
+    }
+
+    #[test]
+    fn two_first_commits_at_the_same_moment_keep_their_files() {
+        for base in ["main", "missing"] {
+            for _ in 0..8 {
+                let dir = tempfile::tempdir().unwrap();
+                let bare = super::super::init_bare_repo(dir.path(), "demo", "Demo").unwrap();
+                let start = std::sync::Barrier::new(2);
+                let make = |name: &str| {
+                    let mut body = serde_json::json!({
+                        "target_ref": "main",
+                        "message": name,
+                        "files": [{"path": name, "content": "x"}]
+                    });
+                    if base != "missing" {
+                        body["base_rev"] = base.into();
+                    }
+                    let body = serde_json::to_vec(&body).unwrap();
+                    let req = HttpRequest::new("POST", "/api/v1/kinetic/commit", "", body);
+                    let repo = Repository::open(&bare).unwrap();
+                    start.wait();
+                    api_headless_commit(&repo, &req).status
+                };
+                let made = std::thread::scope(|scope| {
+                    let other = scope.spawn(|| make("a"));
+                    [make("b"), other.join().unwrap()]
+                });
+                assert_eq!(made, [201, 201], "{base}");
+                let repo = Repository::open(&bare).unwrap();
+                let tip = repo.refs().resolve("refs/heads/main").unwrap();
+                let tip = Commit::decode(&repo.get_object(&tip).unwrap().payload).unwrap();
+                let tree = repo.get_object(&tip.tree).unwrap();
+                let tree = Tree::decode(&tree.payload, repo.oid_kind()).unwrap();
+                let names: Vec<_> = tree.entries.iter().map(|e| e.name.as_str()).collect();
+                assert_eq!(names, ["a", "b"], "{base}");
             }
         }
     }
