@@ -1,6 +1,6 @@
 //! `git patch-id`: ids of patches read from stdin, and the same of commits.
 //!
-//! A patch id is the SHA-1 of the patch text with `index` lines, hunk
+//! A patch id is the hash (that of the repository's objects) of the patch text with `index` lines, hunk
 //! headers (line numbers) and, unless `--verbatim`, `\ No newline` markers
 //! and all whitespace removed. `--unstable` (the default) hashes the whole
 //! patch; `--stable` hashes each file separately and adds the digests, so
@@ -35,20 +35,22 @@ struct Acc {
     whole: Hasher,
     file: Hasher,
     file_has: bool,
-    total: [u8; 20],
+    format: ObjectFormat,
+    total: Vec<u8>,
     any: bool,
     /// The last file was binary, and no other has begun.
     after_binary: bool,
 }
 
 impl Acc {
-    fn new(mode: Mode) -> Self {
+    fn new(mode: Mode, format: ObjectFormat) -> Self {
         Self {
             mode,
-            whole: Hasher::new(ObjectFormat::Sha1),
-            file: Hasher::new(ObjectFormat::Sha1),
+            whole: Hasher::new(format),
+            file: Hasher::new(format),
             file_has: false,
-            total: [0; 20],
+            format,
+            total: Vec::new(),
             any: false,
             after_binary: false,
         }
@@ -61,7 +63,7 @@ impl Acc {
     }
 
     fn add_file(&mut self) {
-        let d = std::mem::replace(&mut self.file, Hasher::new(ObjectFormat::Sha1))
+        let d = std::mem::replace(&mut self.file, Hasher::new(self.format))
             .finalize()
             .map(|d| d.as_bytes().to_vec())
             .unwrap_or_default();
@@ -106,14 +108,22 @@ impl Acc {
                 .finalize()
                 .map(|d| d.as_bytes().to_vec())
                 .unwrap_or_default(),
-            _ => self.total.to_vec(),
+            _ => self.total,
         };
         Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
     }
 }
 
+fn digest_len(format: ObjectFormat) -> usize {
+    match format {
+        ObjectFormat::Sha1 => 20,
+        ObjectFormat::Sha256 => 32,
+    }
+}
+
 /// Add `digest` to `total`, both numbers with the lowest byte first.
-fn add_digest(total: &mut [u8; 20], digest: &[u8]) {
+fn add_digest(total: &mut Vec<u8>, digest: &[u8]) {
+    total.resize(digest.len(), 0);
     let mut carry: u32 = 0;
     for (t, b) in total.iter_mut().zip(digest) {
         carry += u32::from(*t) + u32::from(*b);
@@ -123,8 +133,8 @@ fn add_digest(total: &mut [u8; 20], digest: &[u8]) {
 }
 
 /// Patch ids of every patch in `text` as `(patch id, commit id)`.
-pub fn patch_ids(text: &[u8], mode: Mode) -> Vec<(String, String)> {
-    let zero = "0".repeat(40);
+pub fn patch_ids(text: &[u8], mode: Mode, format: ObjectFormat) -> Vec<(String, String)> {
+    let zero = "00".repeat(digest_len(format));
     let mut out = Vec::new();
     let mut commit = zero.clone();
     let mut acc: Option<Acc> = None;
@@ -137,8 +147,10 @@ pub fn patch_ids(text: &[u8], mode: Mode) -> Vec<(String, String)> {
         let new_commit = s
             .strip_prefix("commit ")
             .or_else(|| s.strip_prefix("From "))
-            .map(|r| r.split_whitespace().next().unwrap_or("").to_string())
-            .filter(|h| h.len() >= 40 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+            // git reads as many digits as the hash has, and does not look at the rest.
+            .and_then(|r| r.get(..zero.len()))
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase);
         if let Some(h) = new_commit {
             if let Some(a) = acc.take()
                 && let Some(id) = a.finish()
@@ -150,7 +162,7 @@ pub fn patch_ids(text: &[u8], mode: Mode) -> Vec<(String, String)> {
             continue;
         }
         if s.starts_with("diff ") {
-            let a = acc.get_or_insert_with(|| Acc::new(mode));
+            let a = acc.get_or_insert_with(|| Acc::new(mode, format));
             // Header-only files (pure renames, mode changes) share the
             // hash of the next file that has content.
             if file_has_hunk || !pending_header {
@@ -235,9 +247,9 @@ fn id_of_commit(repo: &Repository, c: &Commit, renames: bool) -> CliResult<Optio
         o.finish()?;
         diffcore::transform(&content, &o, &mut pairs)?;
     }
-    let mut total = [0; 20];
+    let mut total = vec![0; digest_len(repo.object_format())];
     for pair in &pairs {
-        let mut hasher = Hasher::new(ObjectFormat::Sha1);
+        let mut hasher = Hasher::new(repo.object_format());
         hash_pair(&content, pair, &mut |bytes| {
             let kept: Vec<u8> = bytes.iter().copied().filter(|b| !is_space(*b)).collect();
             hasher.update(&kept);
@@ -399,10 +411,14 @@ pub fn cmd_patch_id(args: &[String]) -> CliResult<()> {
             }
         }
     }
+    // Outside of a repository SHA-1, as git.
+    let format = repo
+        .as_ref()
+        .map_or(ObjectFormat::Sha1, Repository::object_format);
     let mut buf = Vec::new();
     io::stdin().read_to_end(&mut buf)?;
     let mut out = io::stdout().lock();
-    for (id, commit) in patch_ids(&buf, mode) {
+    for (id, commit) in patch_ids(&buf, mode, format) {
         writeln!(out, "{id} {commit}")?;
     }
     Ok(())
