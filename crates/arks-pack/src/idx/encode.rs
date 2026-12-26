@@ -8,6 +8,13 @@ use crate::error::PackError;
 
 impl PackIndex {
     pub fn encode(&self) -> Result<Vec<u8>, PackError> {
+        self.encode_with_large_above(LARGE_OFFSET_MIN - 1)
+    }
+
+    /// [`Self::encode`], with each offset above `limit` in the table for large ones, where the
+    /// ones that need it always are.
+    pub fn encode_with_large_above(&self, limit: u64) -> Result<Vec<u8>, PackError> {
+        let limit = limit.min(LARGE_OFFSET_MIN - 1);
         checksum::require_digest_len(&self.pack_checksum, self.format)?;
         for entry in &self.entries {
             if entry.oid.kind() != checksum::oid_kind(self.format) {
@@ -44,7 +51,7 @@ impl PackIndex {
 
         let mut large = Vec::new();
         for entry in &self.entries {
-            if entry.offset >= LARGE_OFFSET_MIN {
+            if entry.offset > limit {
                 let index = u32::try_from(large.len()).map_err(|_| PackError::OffsetOverflow)?;
                 if index > 0x7fff_ffff {
                     return Err(PackError::OffsetOverflow);
