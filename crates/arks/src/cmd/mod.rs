@@ -160,7 +160,7 @@ pub(crate) mod unmerged_paths;
 mod unreadable_refs;
 pub mod update_check;
 pub mod update_self;
-mod whitespace;
+pub(crate) mod whitespace;
 pub mod working_tree;
 pub mod worktree;
 pub(crate) mod written_file;

@@ -484,7 +484,7 @@ impl CommandLayer for OpsLayer {
                         help_render::print_subcommand_help(ctx.personality, cmd.meta());
                         return ExitCode::SUCCESS;
                     }
-                    if let Some(value) = ctx.registry.alias_value(ctx.personality, target) {
+                    if let Ok(Some(value)) = ctx.registry.alias_value(ctx.personality, target) {
                         println!("{}", alias::described(target, &value));
                         return ExitCode::SUCCESS;
                     }

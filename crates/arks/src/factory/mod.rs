@@ -3,7 +3,7 @@
 //! Spec: `.spec/sot/arks-cli-personality-factory.sot.md`,
 //! `.spec/sot/arks-cli-output-exit-contract.sot.md`.
 
-mod alias;
+pub(crate) mod alias;
 mod config_check;
 pub mod core;
 pub mod effects;

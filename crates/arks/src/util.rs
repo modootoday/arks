@@ -7,6 +7,7 @@ use arks_repo::Repository;
 use arks_store::ObjectFormat;
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::OnceLock;
 
 /// Default object format for non-repo contexts (e.g. standalone index-pack).
@@ -369,6 +370,27 @@ pub fn apply_global_child_env(cmd: &mut std::process::Command) {
     if CLI_BARE.load(std::sync::atomic::Ordering::Relaxed) || discovered_as_git_dir() {
         cmd.env("GIT_IMPLICIT_WORK_TREE", "0");
     }
+    if let Ok(told) = TOLD_TO_PROGRAMS.lock() {
+        cmd.envs(told.iter().copied());
+    }
+}
+
+static TOLD_TO_PROGRAMS: Mutex<Vec<(&str, &str)>> = Mutex::new(Vec::new());
+
+/// A global option that git hands on as a variable to every program it starts.
+pub(crate) fn tell_programs(name: &'static str, value: &'static str) {
+    if let Ok(mut told) = TOLD_TO_PROGRAMS.lock() {
+        told.push((name, value));
+    }
+}
+
+/// Whether the work tree does not follow from the place of the repository alone: an option, the
+/// environment or the configuration of `repo` says something about it.
+pub(crate) fn work_tree_is_configured(repo: &Repository) -> bool {
+    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    effective_work_tree().is_some()
+        || config.get("core.worktree").is_some()
+        || config.get_bool("core.bare") == Some(true)
 }
 
 /// Name the repository of `--git-dir` and `--work-tree` to a program that arks starts, as git
