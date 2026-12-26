@@ -15,7 +15,10 @@
 //! and `--allow-overlap` are accepted but hunks still need exact context.
 
 use super::apply_counts::{Reading, checked};
+use super::apply_whitespace::{Action, Whitespace};
+use super::attr::Attributes;
 use super::plumbing::quote_as_set;
+use super::whitespace::WhitespaceRules;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
@@ -24,6 +27,7 @@ use arks_object::{apply_hunks, parse_unified_diff_as};
 use arks_store::ObjectStore;
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
 
 #[derive(Default)]
 struct Opts {
@@ -48,7 +52,7 @@ struct Opts {
     directory: Option<String>,
     /// `--include` / `--exclude` rules in order: (glob, include).
     rules: Vec<(String, bool)>,
-    whitespace: Whitespace,
+    whitespace: Action,
     fake_ancestor: Option<String>,
     files: Vec<String>,
 }
@@ -58,18 +62,8 @@ type Reject = (String, Vec<usize>, usize, Vec<arks_object::Hunk>);
 /// A `--3way` conflict: path, base, ours, theirs.
 type ThreeWay = (String, Option<Vec<u8>>, Vec<u8>, Vec<u8>);
 
-/// `--whitespace=<action>` for added lines with whitespace errors.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Whitespace {
-    #[default]
-    Warn,
-    NoWarn,
-    Fix,
-    Error,
-    ErrorAll,
-}
-
-fn parse_opts(args: &[String]) -> CliResult<Opts> {
+/// `whitespace` is the action that the configuration asks for.
+fn parse_opts(args: &[String], whitespace: Action) -> CliResult<Opts> {
     // Every option of `git apply -h`. Cite: https://git-scm.com/docs/git-apply
     use crate::cmd::opt_parse::{Item, Mode, parse};
     let p = parse(
@@ -99,7 +93,7 @@ fn parse_opts(args: &[String]) -> CliResult<Opts> {
         strip: 1,
         directory: p.value("directory"),
         rules: Vec::new(),
-        whitespace: Whitespace::Warn,
+        whitespace,
         fake_ancestor: p.value("build-fake-ancestor"),
         files: p.args(),
     };
@@ -125,19 +119,7 @@ fn parse_opts(args: &[String]) -> CliResult<Opts> {
         }
     }
     if let Some(w) = p.value("whitespace") {
-        o.whitespace = match w.as_str() {
-            "warn" => Whitespace::Warn,
-            "nowarn" => Whitespace::NoWarn,
-            "fix" | "strip" => Whitespace::Fix,
-            "error" => Whitespace::Error,
-            "error-all" => Whitespace::ErrorAll,
-            other => {
-                return Err(CliError::Exit(
-                    129,
-                    format!("error: unrecognized whitespace option '{other}'"),
-                ));
-            }
-        };
+        o.whitespace = Action::from_word(&w).map_err(|e| CliError::Exit(129, e))?;
     }
     if o.three_way {
         if o.reject {
@@ -256,59 +238,29 @@ fn read_patches(o: &Opts) -> CliResult<Vec<FilePatch>> {
     Ok(patches)
 }
 
-pub fn cmd_apply(args: &[String]) -> CliResult<()> {
-    let o = parse_opts(args)?;
-    let mut patches = read_patches(&o)?;
-    let common = open_repo().ok().map(|repo| repo.common_dir().to_owned());
-    let quote_high = arks_config::ConfigSet::load(common.as_deref()).get_bool("core.quotePath");
-    let quote_high = quote_high.unwrap_or(true);
-    let quoted = |name: &str| quote_as_set(name, quote_high);
-    patches.retain(|p| path_selected(p.display_path(), &o.rules));
-    if o.no_add {
-        // `--no-add`: apply only the deletions.
-        for p in &mut patches {
-            for h in &mut p.hunks {
-                h.lines.retain(|l| !matches!(l, HunkLine::Add(_)));
-            }
-        }
-    }
-    // Whitespace errors in added lines (trailing whitespace).
-    let mut ws_errors = 0usize;
-    for p in &mut patches {
-        for h in &mut p.hunks {
-            for l in &mut h.lines {
-                if let HunkLine::Add(b) = l {
-                    let body = b.strip_suffix(b"\n").unwrap_or(b);
-                    if body.ends_with(b" ") || body.ends_with(b"\t") {
-                        ws_errors += 1;
-                        if o.whitespace == Whitespace::Fix {
-                            let keep = body.iter().rposition(|c| *c != b' ' && *c != b'\t');
-                            let mut fixed = keep.map(|k| body[..=k].to_vec()).unwrap_or_default();
-                            if b.ends_with(b"\n") {
-                                fixed.push(b'\n');
-                            }
-                            *b = fixed;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if ws_errors > 0 && matches!(o.whitespace, Whitespace::Error | Whitespace::ErrorAll) {
-        return Err(CliError::fatal(format!(
-            "{ws_errors} line{} adds whitespace errors.",
-            if ws_errors == 1 { "" } else { "s" }
-        )));
-    }
-    if ws_errors > 0 && o.whitespace == Whitespace::Warn && !o.quiet {
-        eprintln!(
-            "warning: {ws_errors} line{} adds whitespace errors.",
-            if ws_errors == 1 { "" } else { "s" }
-        );
-    }
+/// The rules for the file of each patch. Attributes count only in a repository.
+fn whitespace_rules(
+    patches: &[FilePatch],
+    core_rules: WhitespaceRules,
+) -> CliResult<Vec<WhitespaceRules>> {
+    let repo = open_repo().ok();
+    let work = repo.as_ref().and_then(|repo| work_tree(repo).ok());
+    let rules_of = |p: &FilePatch| {
+        let (Some(repo), Some(work)) = (&repo, &work) else {
+            return Ok(core_rules);
+        };
+        let path = p.display_path();
+        let attributes = Attributes::load(work, repo.common_dir(), path).for_path(path);
+        core_rules.with_attribute(attributes.get("whitespace"))
+    };
+    patches.iter().map(rules_of).collect()
+}
+
+/// The answers of `--numstat`, `--stat` and `--summary`.
+fn describe(o: &Opts, patches: &[FilePatch], quoted: impl Fn(&str) -> String) {
     let eol = if o.nul { '\0' } else { '\n' };
     if o.numstat {
-        for p in &patches {
+        for p in patches {
             let (i, d) = p.line_counts();
             let name = if o.nul {
                 p.display_path().to_string()
@@ -323,10 +275,10 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
         }
     }
     if o.stat {
-        print_stat(&patches, quoted);
+        print_stat(patches, quoted);
     }
     if o.summary {
-        for p in &patches {
+        for p in patches {
             match (&p.old_path, &p.new_path) {
                 (None, Some(n)) => {
                     println!(" create mode {:o} {n}", p.new_mode.unwrap_or(0o100644))
@@ -339,11 +291,72 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
             }
         }
     }
+}
+
+/// `-N` without `--index`: new files become intent-to-add entries.
+fn add_intents(
+    patches: &[FilePatch],
+    index: &mut arks_index::Index,
+    repo: &arks_repo::Repository,
+    work: Option<&Path>,
+) -> CliResult<()> {
+    for p in patches.iter().filter(|p| p.old_path.is_none()) {
+        let Some(np) = &p.new_path else { continue };
+        if index.entries.iter().any(|e| &e.path == np) {
+            continue;
+        }
+        let meta = fs::metadata(work.as_ref().expect("work tree").join(np))?;
+        let mut e = crate::cmd::working_tree::stat_entry(
+            np,
+            RawObject::new(ObjectKind::Blob, Vec::new()).oid(repo.object_format())?,
+            &meta,
+        );
+        e.size = 0;
+        e.flags |= arks_index::CE_EXTENDED;
+        e.flags_extended = Some(crate::cmd::core::INTENT_TO_ADD);
+        index.entries.push(e);
+    }
+    Ok(())
+}
+
+pub fn cmd_apply(args: &[String]) -> CliResult<()> {
+    let config = arks_config::ConfigSet::load_discovered(&std::env::current_dir()?);
+    let core_rules = WhitespaceRules::from_config(&config)?;
+    let o = parse_opts(args, Action::from_config(&config)?)?;
+    let mut patches = read_patches(&o)?;
+    let common = open_repo().ok().map(|repo| repo.common_dir().to_owned());
+    let quote_high = arks_config::ConfigSet::load(common.as_deref()).get_bool("core.quotePath");
+    let quote_high = quote_high.unwrap_or(true);
+    let quoted = |name: &str| quote_as_set(name, quote_high);
+    patches.retain(|p| path_selected(p.display_path(), &o.rules));
+    let rules = whitespace_rules(&patches, core_rules)?;
+    let mut whitespace = Whitespace::new(o.whitespace);
+    for (p, rules) in patches.iter_mut().zip(&rules) {
+        whitespace.check_lines(p, rules);
+    }
+    if o.no_add {
+        // `--no-add`: apply only the deletions.
+        for p in &mut patches {
+            for h in &mut p.hunks {
+                h.lines.retain(|l| !matches!(l, HunkLine::Add(_)));
+            }
+        }
+    }
+    describe(&o, &patches, quoted);
     if let Some(path) = &o.fake_ancestor {
         return build_fake_ancestor(&patches, path);
     }
+    // With `--check` git looks at the files first.
+    if !o.check
+        && let Some(refusal) = whitespace.refusal(o.quiet)
+    {
+        return Err(refusal);
+    }
     // `--stat`/`--numstat`/`--summary` alone only describe the patch.
     if (o.stat || o.numstat || o.summary) && !o.check && !o.apply {
+        if !o.quiet {
+            whitespace.warn(false);
+        }
         return Ok(());
     }
     refuse_quoted_copy(&patches).map_err(CliError::Msg)?;
@@ -375,7 +388,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     // `--3way` conflicts: (path, base, ours, theirs) blobs for stages 1/2/3.
     let mut conflicts: Vec<ThreeWay> = Vec::new();
     let mut three_way_msgs: Vec<String> = Vec::new();
-    for p in &patches {
+    for (p, rules) in patches.iter().zip(&rules) {
         if o.verbose && !o.quiet {
             eprintln!("Checking patch {}...", quoted(p.display_path()));
         }
@@ -441,6 +454,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
         };
         match apply_hunks(&current, p) {
             Ok(new) => {
+                let new = whitespace.check_end(&current, p, new, rules);
                 let mode = p
                     .new_mode
                     .or_else(|| {
@@ -561,8 +575,14 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     if !errors.is_empty() {
         return Err(CliError::Exit(1, errors.join("\n")));
     }
+    if let Some(refusal) = whitespace.refusal(o.quiet) {
+        return Err(refusal);
+    }
     for m in &three_way_msgs {
         eprintln!("{m}");
+    }
+    if !o.quiet {
+        whitespace.warn(!inspect_only && !o.no_add);
     }
     if inspect_only {
         return Ok(());
@@ -652,24 +672,8 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
         }
         eprintln!("U {path}");
     }
-    // `-N` without `--index`: new files become intent-to-add entries.
     if o.intent_to_add && !use_index && use_work {
-        for p in patches.iter().filter(|p| p.old_path.is_none()) {
-            let Some(np) = &p.new_path else { continue };
-            if index.entries.iter().any(|e| &e.path == np) {
-                continue;
-            }
-            let meta = fs::metadata(work.as_ref().expect("work tree").join(np))?;
-            let mut e = crate::cmd::working_tree::stat_entry(
-                np,
-                RawObject::new(ObjectKind::Blob, Vec::new()).oid(repo.object_format())?,
-                &meta,
-            );
-            e.size = 0;
-            e.flags |= arks_index::CE_EXTENDED;
-            e.flags_extended = Some(crate::cmd::core::INTENT_TO_ADD);
-            index.entries.push(e);
-        }
+        add_intents(&patches, &mut index, &repo, work.as_deref())?;
     }
     if use_index || !conflicts.is_empty() || o.intent_to_add {
         sort_entries(&mut index.entries);
