@@ -1,0 +1,180 @@
+//! `am -3` of a mail that conflicts with what our side has committed: nothing is written over an
+//! edit, and a file against a directory stops `am` before anything is changed.
+//! Cite: <https://git-scm.com/docs/git-am> (`--3way`, `--continue`, `--skip`, `--abort`).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use tempfile::TempDir;
+
+const ARKS: &str = env!("CARGO_BIN_EXE_arks");
+
+/// The exit code and what `program` writes.
+fn run(program: &str, dir: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let mut command = Command::new(program);
+    for role in ["AUTHOR", "COMMITTER"] {
+        command.env(format!("GIT_{role}_NAME"), "A");
+        command.env(format!("GIT_{role}_EMAIL"), "a@example.com");
+        command.env(format!("GIT_{role}_DATE"), "1700000000 +0000");
+    }
+    let out = command
+        .args(args)
+        .current_dir(dir)
+        .env("ARKS_PERSONALITY", "git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", dir.join("no-config"))
+        .env("GIT_EDITOR", "true")
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let (code, text) = run("git", dir, args);
+    assert_eq!(code, Some(0), "git {args:?}: {text}");
+    text
+}
+
+fn write(dir: &Path, name: &str, text: &str) {
+    let path = dir.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn commit(dir: &Path, message: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", message]);
+}
+
+const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n";
+
+/// `main` has `from`, and `ours` with a change of its own; the mail changes `a` and has `to` in
+/// the place of `from`.
+fn repository(dir: &Path, from: &str, to: &str, ours: &str) -> String {
+    fs::create_dir(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "core.autocrlf", "false"]);
+    write(dir, "a", "a\n");
+    write(dir, from, &format!("base\n{LINES}"));
+    commit(dir, "base");
+    git(dir, &["checkout", "-qb", "side"]);
+    write(dir, "a", "theirs\n");
+    if from == to {
+        write(dir, to, &format!("theirs\n{LINES}"));
+    } else {
+        git(dir, &["rm", "-q", from]);
+        write(dir, to, "theirs\n");
+    }
+    commit(dir, "side");
+    let mail = git(dir, &["format-patch", "-1", "-o", "../mails"]);
+    git(dir, &["checkout", "-q", "main"]);
+    write(dir, ours, &format!("ours\n{LINES}"));
+    commit(dir, "ours");
+    mail.trim().to_owned()
+}
+
+fn files(dir: &Path, below: &Path, found: &mut BTreeMap<String, String>) {
+    for entry in fs::read_dir(below).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.strip_prefix(dir).unwrap().display().to_string();
+        if name == ".git" {
+        } else if path.is_dir() {
+            files(dir, &path, found);
+            found.insert(name, "directory".into());
+        } else {
+            found.insert(name, fs::read_to_string(&path).unwrap());
+        }
+    }
+}
+
+fn state(dir: &Path) -> Vec<String> {
+    let mut found = BTreeMap::new();
+    files(dir, dir, &mut found);
+    let next = fs::read_to_string(dir.join(".git/rebase-apply/next"));
+    vec![
+        format!("{found:?}"),
+        git(dir, &["ls-files", "-s"]),
+        git(dir, &["status", "--porcelain"]),
+        git(dir, &["log", "--format=%s %T"]),
+        git(dir, &["symbolic-ref", "HEAD"]),
+        format!("{:?}", next.ok().map(|n| n.trim().to_owned())),
+    ]
+}
+
+/// Our side has changed the file that the mail replaces, or has one of its own there. git stops
+/// with a conflict and gives one of the two another name; the exit codes are the same.
+#[test]
+fn a_file_against_a_directory_changes_nothing() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    for (from, to, ours) in [
+        ("f/t", "f", "f/t"),
+        ("f/t", "f", "f/new"),
+        ("f", "f/t", "f"),
+    ] {
+        for edit in [false, true] {
+            for (then, ends) in [("--continue", 128), ("--skip", 0), ("--abort", 0)] {
+                for program in ["git", ARKS] {
+                    let outer = TempDir::new().unwrap();
+                    let dir = outer.path().join("r");
+                    let mail = repository(&dir, from, to, ours);
+                    if edit {
+                        write(&dir, ours, "an edit\n");
+                    }
+                    let before = state(&dir);
+                    let name = format!("{program}: {ours}, {to}, {edit}, {then}");
+                    let code = run(program, &dir, &["am", "-q", "-3", &mail]).0;
+                    assert_eq!(code, Some(128), "{name}");
+                    if program == ARKS {
+                        assert_eq!(state(&dir)[..5], before[..5], "{name}");
+                    }
+                    let code = run(program, &dir, &["am", then]).0;
+                    assert_eq!(code, Some(ends), "{name}");
+                    if program == ARKS {
+                        assert_eq!(state(&dir)[..5], before[..5], "{name}");
+                        let open = dir.join(".git/rebase-apply").exists();
+                        assert_eq!(open, ends != 0, "{name}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Both sides change the same line of `f`, and `f` has an edit.
+#[test]
+fn an_edit_in_a_file_with_a_conflict_stays() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    for staged in [false, true] {
+        for then in ["--continue", "--abort"] {
+            let [expected, got] = ["git", ARKS].map(|program| {
+                let outer = TempDir::new().unwrap();
+                let dir = outer.path().join("r");
+                let mail = repository(&dir, "f", "f", "f");
+                write(&dir, "f", "an edit\n");
+                if staged {
+                    git(&dir, &["add", "f"]);
+                }
+                let mut seen = vec![format!(
+                    "{:?}",
+                    run(program, &dir, &["am", "-q", "-3", &mail]).0
+                )];
+                seen.extend(state(&dir));
+                seen.push(format!("{:?}", run(program, &dir, &["am", then]).0));
+                seen.extend(state(&dir));
+                let text = fs::read_to_string(dir.join("f")).unwrap();
+                assert_eq!(text, "an edit\n", "{program}: {staged}, {then}");
+                seen
+            });
+            assert_eq!(got, expected, "{staged}, {then}");
+            assert_eq!(got[0], "Some(128)", "{staged}, {then}");
+        }
+    }
+}
