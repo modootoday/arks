@@ -15,17 +15,39 @@ use arks_oid::Oid;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// Gives the directory at which a relative path starts, `None` for the current one.
+type StartOfPaths = fn() -> Option<PathBuf>;
+
+static START_OF_PATHS: OnceLock<StartOfPaths> = OnceLock::new();
+
+/// Ask `start` for the directory at which the relative path of a remote starts. Without a call
+/// it is the current directory. The first call counts.
+pub fn start_relative_paths_at(start: StartOfPaths) {
+    let _ = START_OF_PATHS.set(start);
+}
+
+/// The path that `url` names on this device.
+fn local_path(url: &str) -> Result<PathBuf, RemoteError> {
+    let path = LocalRemoteUrl::parse(url)?.path;
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    let start = START_OF_PATHS.get().and_then(|start| start());
+    Ok(start.map_or_else(|| path.clone(), |start| start.join(&path)))
+}
 
 /// True when `url` names a local repository (plain path / same-host `file://`)
 /// that exists on disk.
 pub fn is_local_remote(url: &str) -> bool {
-    LocalRemoteUrl::parse(url).is_ok_and(|l| l.path.exists())
+    local_path(url).is_ok_and(|path| path.exists())
 }
 
 /// Open the repository a local remote URL points at (bare or work tree).
 pub fn open_local_remote(url: &str) -> Result<Repository, RemoteError> {
-    let local = LocalRemoteUrl::parse(url)?;
-    Repository::discover(&local.path)
+    Repository::discover(&local_path(url)?)
         .map_err(|_| RemoteError::Msg(format!("'{url}' does not appear to be a git repository")))
 }
 
