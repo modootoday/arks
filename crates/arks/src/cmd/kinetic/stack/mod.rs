@@ -422,9 +422,11 @@ fn build_commit_track_info(
         .unwrap_or_else(|| ChangeUid::synthetic_for_commit(&oid).to_base32());
 
     let stack_id = extract_stack_trailer(&commit.message);
+    // All commits that change nothing have one id: it does not tell them apart.
     let patch_id = crate::cmd::revwalk::patch_id(repo, &oid, commit)
         .ok()
-        .flatten();
+        .flatten()
+        .filter(|id| !crate::cmd::patch_id::is_of_nothing(id));
     let tree_fingerprint = commit_patch_fingerprint(repo, commit);
 
     CommitTrackInfo {

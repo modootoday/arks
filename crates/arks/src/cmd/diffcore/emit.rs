@@ -165,7 +165,7 @@ pub(super) fn pair_lines(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResul
 
 /// Whether a pair is shown as binary: the `diff` attribute decides, else
 /// the content (a NUL byte near the start).
-fn pair_is_binary(c: &Content<'_>, p: &Pair, a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn pair_is_binary(c: &Content<'_>, p: &Pair, a: &[u8], b: &[u8]) -> bool {
     match c.diff_driver(p.path()) {
         super::DiffDriver::Binary => true,
         super::DiffDriver::Text => false,

@@ -96,29 +96,10 @@ pub fn cmd_cherry(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-/// Change identity of a non-merge commit for `cherry`: its patch text with
-/// `index` lines and hunk positions dropped (the `git patch-id --stable`
-/// idea: equal changes on different bases compare equal).
-fn patch_identity(repo: &Repository, oid: &Oid) -> CliResult<String> {
+/// The patch id of a commit for `cherry`; `None` when it changes nothing.
+fn patch_identity(repo: &Repository, oid: &Oid) -> CliResult<Option<String>> {
     let c = crate::cmd::log_format::read_commit(repo, oid)?;
-    let old = match c.parents.first() {
-        Some(p) => crate::cmd::shared::tree_blob_map(repo, p)?,
-        None => Default::default(),
-    };
-    let new = crate::cmd::shared::tree_blob_map(repo, oid)?;
-    let changes = crate::cmd::diff_render::changes_between(&old, &new, None);
-    let fmt = crate::cmd::diff_render::DiffFormat {
-        patch: true,
-        ..Default::default()
-    };
-    let mut buf = Vec::new();
-    crate::cmd::diff_render::render(&mut buf, repo, &fmt, &changes)?;
-    Ok(String::from_utf8_lossy(&buf)
-        .lines()
-        .filter(|l| !l.starts_with("index "))
-        .map(|l| if l.starts_with("@@") { "@@" } else { l })
-        .collect::<Vec<_>>()
-        .join("\n"))
+    crate::cmd::revwalk::patch_id(repo, oid, &c)
 }
 
 fn default_upstream(repo: &Repository) -> CliResult<Oid> {

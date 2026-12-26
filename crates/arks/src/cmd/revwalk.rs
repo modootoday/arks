@@ -1037,36 +1037,8 @@ fn simplify_merges(
 
 /// Patch id of a commit's first-parent diff (for `--cherry-*`).
 pub fn patch_id(repo: &Repository, oid: &Oid, c: &Commit) -> CliResult<Option<String>> {
-    if c.parents.len() > 1 {
-        return Ok(None);
-    }
-    let parent_tree = match c.parents.first() {
-        Some(p) => Some(read_commit(repo, p)?.tree),
-        None => None,
-    };
     let _ = oid;
-    let content = crate::cmd::diffcore::Content::new(repo);
-    let pairs = crate::cmd::diffcore::tree_pairs(
-        repo,
-        parent_tree.as_ref(),
-        Some(&c.tree),
-        true,
-        false,
-        &[],
-    )?;
-    let mut o = crate::cmd::diffcore::options::DiffOptions {
-        patch: true,
-        ..Default::default()
-    };
-    o.finish()?;
-    let mut buf = Vec::new();
-    crate::cmd::diffcore::emit::emit(&mut buf, &content, &o, Default::default(), &pairs)?;
-    Ok(
-        crate::cmd::patch_id::patch_ids(&buf, crate::cmd::patch_id::Mode::Stable)
-            .into_iter()
-            .next()
-            .map(|(id, _)| id),
-    )
+    crate::cmd::patch_id::of_commit(repo, c)
 }
 
 /// Run the walk: tips, limiting, simplification, ordering and `--boundary`.
