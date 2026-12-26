@@ -128,9 +128,15 @@ Executable ladder: [[plan:root/20261128092500]].
   names it.
 - A ref update is done when `tables.list` is renamed. When the tables cannot be joined after it,
   the command says so and goes on; its exit code does not change. `pack-refs` ends with 255.
-- Only a `tables.list` that does not exist means that there are no tables. One that cannot be read is
-  an error, and so is a table of the list; when the list has changed meanwhile, it is read again.
-  git 2.56.1 shows no refs then, and its `gc` and `prune` delete what only those refs name.
+- A `tables.list` that cannot be read, or a table of the list that is missing, damaged or cannot be read,
+  gives what git 2.56.1 gives (git before 2.45 does not know the format). When the list has changed
+  meanwhile, it is read again first, so a list that is only being replaced never counts as empty.
+  - A command that reads sees no refs and no reflogs in the tables. `prune` and `gc` therefore delete what
+    only those refs name, as in git.
+  - A command that changes a ref fails before the change. `pack-refs` and `fetch` end with 254 for the
+    list, 252 for a missing table, 253 for a damaged one and 255 for one that cannot be read; `gc` goes
+    on after `pack-refs` has failed. `refs migrate` ends with 255.
+  - `fsck` and `refs verify` end with 128 and a message; the part of git that checks refs crashes there.
 - Until `arks` reads and writes reflogs in the tables, it MUST NOT lose what is there:
   `stash pop`, `drop`, `clear` and `branch` refuse before any change when the tables have an entry
   of `refs/stash` that `.git/logs` has not (`--autostash` takes no entry away), and `refs migrate` refuses before any
