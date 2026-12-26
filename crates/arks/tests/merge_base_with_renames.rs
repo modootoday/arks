@@ -142,6 +142,9 @@ const STATES: [State; 8] = [
 
 fn repository(root: &Path, state: &State) {
     ok(root, &["init", "-q", "-b", "main"]);
+    // git 2.56.1 goes on with it after `commit` has ended, and its lock file comes and goes
+    // while the repository is copied.
+    ok(root, &["config", "maintenance.auto", "false"]);
     commit(root, "base", (&[("a", "")], &[]));
     ok(root, &["branch", "side"]);
     ok(root, &["branch", "third"]);
@@ -179,7 +182,8 @@ fn copy(from: &Path, to: &Path) {
         if entry.file_type().unwrap().is_dir() {
             copy(&entry.path(), &target);
         } else {
-            fs::copy(entry.path(), target).unwrap();
+            let from = entry.path();
+            fs::copy(&from, target).unwrap_or_else(|error| panic!("{}: {error}", from.display()));
         }
     }
 }
