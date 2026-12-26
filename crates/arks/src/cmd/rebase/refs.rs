@@ -50,6 +50,9 @@ pub(super) fn finish_branch(
     } else {
         Some(*orig)
     };
+    if apply && old.as_ref() == Some(head) {
+        return Ok(());
+    }
     move_ref(repo, name, old.as_ref(), head)
         .map_err(|e| CliError::Exit(1, format!("{e}\nerror: could not update {name}")))?;
     let _ = crate::reflog::append_reflog(

@@ -302,6 +302,66 @@ fn the_setting_names_the_backend() {
     }
 }
 
+/// `rebase --apply` makes a patch of each commit, and an empty commit has none.
+#[test]
+fn an_empty_commit_stops_the_apply_backend() {
+    let empty = "git commit -q --allow-empty -m empty";
+    let setup = format!("{PLAIN}{empty}; {empty}2; echo 4 > f4; git add f4; git commit -qm c4\n");
+    let skip = "$P rebase --skip";
+    let own = "git commit -q --allow-empty -m own";
+    let ways: &[&[&str]] = &[
+        &[CONTINUE],
+        &["echo new > new; git add new", CONTINUE, skip],
+        &[skip],
+        &[skip, skip],
+        &[own, skip, skip],
+        &["$P rebase --abort"],
+        &["$P rebase --quit"],
+    ];
+    same(&setup, "$P rebase --apply main", ways);
+    same(
+        &setup,
+        "$P -c rebase.backend=apply rebase main",
+        &[&[skip, skip]],
+    );
+    same(&setup, "$P rebase --merge main", &[&[]]);
+    // The hooks of a patch do not run for a commit without one.
+    let hooks = "hook applypatch-msg 'echo message >&2'; hook post-rewrite 'cat > .git/pairs'\n";
+    let hooks = format!("{setup}{hooks}");
+    let staged = "echo new > new; git add new";
+    let ways: &[&[&str]] = &[&[skip, skip], &[own, skip, skip], &[staged, CONTINUE, skip]];
+    same(&hooks, "$P rebase --apply main", ways);
+    // The first commit on the new base, and one that has HEAD as its parent.
+    let first = format!("{PLAIN}git checkout -q -b first main~1; {empty}\n");
+    same(&first, "$P rebase --apply main", &[&[], &[skip]]);
+    let quiet = "$P rebase --apply --quiet --onto topic~1 main";
+    same(&format!("{PLAIN}{empty}\n"), quiet, &[&[skip]]);
+}
+
+/// A new base that holds the whole branch: `rebase --apply` replays nothing, and an empty
+/// commit does not come twice.
+#[test]
+fn a_new_base_that_holds_the_branch_replays_nothing() {
+    let more = "git commit -q --allow-empty -m empty; git checkout -q -b ahead
+echo h > h; git add h; git commit -qm h; git checkout -q topic\n";
+    let setup = format!("{PLAIN}{more}");
+    let detached = format!("{setup}git checkout -q --detach\n");
+    for rest in ["--onto ahead main", "--quiet --onto ahead main", "ahead"] {
+        let start =
+            format!("$P rebase --apply {rest}; git log --format=%s ahead..; git status -sb");
+        same(&setup, &start, &[&[]]);
+        same(&detached, &start, &[&[]]);
+    }
+    let edits = format!("{setup}echo edit >> a\n");
+    same(
+        &edits,
+        "$P rebase --apply --autostash --onto ahead main >/dev/null; cat a",
+        &[&[]],
+    );
+    let configured = format!("{setup}git branch -q -u ahead\n");
+    same(&configured, "$P rebase --apply", &[&[]]);
+}
+
 #[test]
 fn a_file_in_the_way_puts_the_step_back() {
     let ways: &[&[&str]] = &[
