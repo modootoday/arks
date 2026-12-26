@@ -178,3 +178,133 @@ fn an_edit_in_a_file_with_a_conflict_stays() {
         }
     }
 }
+
+/// The mail has the file `f` in the place of `f/t`. With `rename` it is the same file and we have
+/// changed a line, with `mode` we have changed the mode only, else nothing.
+fn mail_that_empties(dir: &Path, kind: &str) -> String {
+    fs::create_dir(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["config", "core.autocrlf", "false"]);
+    write(dir, "a", "a\n");
+    write(dir, "f/t", LINES);
+    commit(dir, "base");
+    git(dir, &["checkout", "-qb", "side"]);
+    git(dir, &["rm", "-q", "f/t"]);
+    let text = if kind == "rename" { LINES } else { "theirs\n" };
+    write(dir, "f", text);
+    write(dir, "a", "theirs\n");
+    commit(dir, "side");
+    let mail = git(dir, &["format-patch", "-1", "-o", "../mails"]);
+    git(dir, &["checkout", "-q", "main"]);
+    if kind == "rename" {
+        write(dir, "f/t", &format!("{LINES}ours\n"));
+        git(dir, &["commit", "-qam", "ours"]);
+    } else if kind == "mode" {
+        git(dir, &["update-index", "--chmod=+x", "f/t"]);
+        git(dir, &["checkout-index", "-f", "f/t"]);
+        git(dir, &["commit", "-qam", "ours"]);
+    }
+    mail.trim().to_owned()
+}
+
+/// What git brings in without a conflict: a rename of a file that we have changed, and a file in
+/// the place of one of which we have changed the mode only.
+#[test]
+fn a_directory_that_the_mail_empties() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let kinds: &[&str] = if cfg!(unix) {
+        &["rename", "mode", "nothing"]
+    } else {
+        &["rename", "nothing"]
+    };
+    for kind in kinds {
+        for options in [&["am", "-q"][..], &["am", "-q", "-3"]] {
+            let [expected, got] = ["git", ARKS].map(|program| {
+                let outer = TempDir::new().unwrap();
+                let dir = outer.path().join("r");
+                let mail = mail_that_empties(&dir, kind);
+                let mut args = options.to_vec();
+                args.push(&mail);
+                (run(program, &dir, &args).0, state(&dir))
+            });
+            assert_eq!(expected.0, Some(0), "{kind}, {options:?}");
+            assert_eq!(got, expected, "{kind}, {options:?}");
+        }
+    }
+}
+
+/// The same with an edit in `f/t`: not staged, staged, and of the same size with the old time.
+#[cfg(unix)]
+#[test]
+fn an_edit_in_a_directory_that_the_mail_empties() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let same_size = LINES.replace('8', "9");
+    for kind in ["mode", "nothing"] {
+        for edit in ["not staged", "staged", "old time"] {
+            for options in [&["am", "-q"][..], &["am", "-q", "-3"]] {
+                for program in ["git", ARKS] {
+                    let outer = TempDir::new().unwrap();
+                    let dir = outer.path().join("r");
+                    let mail = mail_that_empties(&dir, kind);
+                    let file = dir.join("f/t");
+                    let time = fs::metadata(&file).unwrap().modified().unwrap();
+                    let mine = if edit == "old time" {
+                        same_size.as_str()
+                    } else {
+                        "an edit\n"
+                    };
+                    write(&dir, "f/t", mine);
+                    if edit == "old time" {
+                        let open = fs::File::options().write(true).open(&file).unwrap();
+                        open.set_modified(time).unwrap();
+                    } else if edit == "staged" {
+                        git(&dir, &["add", "f/t"]);
+                    }
+                    let mut args = options.to_vec();
+                    args.push(&mail);
+                    let name = format!("{program}: {kind}, {edit}, {options:?}");
+                    assert_eq!(run(program, &dir, &args).0, Some(128), "{name}");
+                    assert_eq!(fs::read_to_string(&file).unwrap(), mine, "{name}");
+                    if program == ARKS {
+                        assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), "a\n", "{name}");
+                        assert_eq!(run(program, &dir, &["am", "--abort"]).0, Some(0), "{name}");
+                        assert_eq!(fs::read_to_string(&file).unwrap(), mine, "{name}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The second of two mails conflicts: the first commit stays until `--abort`.
+#[test]
+fn the_second_mail_is_refused() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    for program in ["git", ARKS] {
+        let outer = TempDir::new().unwrap();
+        let dir = outer.path().join("r");
+        let second = repository(&dir, "f/t", "f", "f/t");
+        let start = state(&dir);
+        git(&dir, &["checkout", "-qb", "other", "main~1"]);
+        write(&dir, "new", "new\n");
+        commit(&dir, "first");
+        let first = git(&dir, &["format-patch", "-1", "-o", "../first"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        let args = ["am", "-q", "-3", first.trim(), &second];
+        assert_eq!(run(program, &dir, &args).0, Some(128), "{program}");
+        let subjects = git(&dir, &["log", "--format=%s"]);
+        assert_eq!(subjects, "first\nours\nbase\n", "{program}");
+        assert_eq!(state(&dir)[5], "Some(\"2\")", "{program}");
+        if program == ARKS {
+            assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+        }
+        assert_eq!(run(program, &dir, &["am", "--abort"]).0, Some(0));
+        assert_eq!(state(&dir), start, "{program}");
+    }
+}

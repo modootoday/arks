@@ -9,6 +9,8 @@ use arks_object::FilePatch;
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
 
 /// The errors for the new files of a mail that cannot be written, `None` when all can. An ignored
 /// file is kept like any other untracked one. Nothing is changed here.
@@ -60,4 +62,38 @@ pub(super) fn errors(
         return Ok(not_written.map(|(error, _)| error));
     }
     Ok((!three_way).then(|| exists.join("\n")))
+}
+
+/// Is there nothing in the directory `dir` but files that go, and `am` was not started in it?
+pub(super) fn is_emptied(work: &Path, dir: &str, goes: &dyn Fn(&str) -> bool) -> bool {
+    let place = work.join(dir);
+    let here = std::env::current_dir().and_then(fs::canonicalize);
+    let is_here =
+        here.is_ok_and(|here| fs::canonicalize(&place).is_ok_and(|place| here.starts_with(place)));
+    !is_here && has_only(&place, dir, goes)
+}
+
+fn has_only(place: &Path, dir: &str, goes: &dyn Fn(&str) -> bool) -> bool {
+    let Ok(entries) = fs::read_dir(place) else {
+        return false;
+    };
+    let mut is_empty = true;
+    for entry in entries {
+        is_empty = false;
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let path = format!("{dir}/{name}");
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !(if is_dir {
+            has_only(&entry.path(), &path, goes)
+        } else {
+            goes(&path)
+        }) {
+            return false;
+        }
+    }
+    !is_empty
 }
