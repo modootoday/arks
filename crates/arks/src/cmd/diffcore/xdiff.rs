@@ -92,6 +92,11 @@ impl LineOpts {
             && matches!(self.algo, Algo::Myers | Algo::Minimal)
     }
 
+    /// Whether lines that differ may count as the same (`-w` and the like, `-I`).
+    pub(crate) fn compares_lines_loosely(&self) -> bool {
+        !self.is_raw_identity() || !self.ignore_regex.is_empty()
+    }
+
     /// After how many changes a search is cut: never with `--minimal`.
     fn cut(&self) -> usize {
         match self.algo {

@@ -1,0 +1,192 @@
+//! A file whose changes are all ignored has nothing to show, and the exit status of `--exit-code`
+//! and `--check` in `diff`, `diff-tree`, `show` and `log`.
+//!
+//! Cite: <https://git-scm.com/docs/diff-options> (`-w`, `--ignore-blank-lines`, `-I`,
+//! `--exit-code`, `--check`, `--quiet`).
+//! Every row was measured with git 2.43.0 and 2.56.1; the names (`--raw`, `--name-only`) are left
+//! out as 2.56.1 does it.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+fn arks(dir: &Path, args: &str) -> (Option<i32>, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_arks"));
+    command
+        .current_dir(dir)
+        .args(args.split(' '))
+        .env("ARKS_PERSONALITY", "git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", dir.join("no-config"));
+    for who in ["AUTHOR", "COMMITTER"] {
+        command
+            .env(format!("GIT_{who}_NAME"), "A")
+            .env(format!("GIT_{who}_EMAIL"), "a@example.com")
+            .env(format!("GIT_{who}_DATE"), "1000000000 +0000");
+    }
+    let out = command.output().unwrap();
+    (out.status.code(), String::from_utf8(out.stdout).unwrap())
+}
+
+fn ok(dir: &Path, args: &str) -> String {
+    let (code, out) = arks(dir, args);
+    assert_eq!(code, Some(0), "{args}");
+    out
+}
+
+fn commit(dir: &Path, files: &[(&str, &str)], subject: &str) {
+    for (name, content) in files {
+        fs::write(dir.join(name), content).unwrap();
+    }
+    ok(dir, "add .");
+    ok(dir, &format!("commit -qm {subject}"));
+}
+
+fn repository() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    ok(dir.path(), "init -q -b main");
+    ok(dir.path(), "config core.autocrlf false");
+    dir
+}
+
+/// `1` with the files, `2` with spaces, a blank line and a word changed.
+fn changed() -> tempfile::TempDir {
+    let dir = repository();
+    let old = [("blank", "a\nb\n"), ("space", "a b\n"), ("word", "x\n")];
+    commit(dir.path(), &old, "1");
+    let new = [("blank", "a\n\nb\n"), ("space", "a  b\n"), ("word", "y\n")];
+    commit(dir.path(), &new, "2");
+    dir
+}
+
+#[test]
+fn a_file_with_ignored_changes_only_is_left_out() {
+    let dir = changed();
+    let at = dir.path();
+    let of = |options: &str| ok(at, &format!("diff {options} HEAD~1 HEAD"));
+    assert_eq!(of("-w --numstat"), "1\t0\tblank\n1\t1\tword\n");
+    // As git 2.56.1; 2.43.0 lists `space` here.
+    assert_eq!(of("-w --name-only"), "blank\nword\n");
+    assert!(!of("-w").contains("space"));
+    let blank = of("--ignore-blank-lines --numstat");
+    assert_eq!(blank, "1\t1\tspace\n1\t1\tword\n");
+    assert_eq!(
+        of("--ignore-blank-lines --name-only"),
+        "blank\nspace\nword\n"
+    );
+    assert_eq!(of("-I^[ax] -Iy --numstat"), "1\t0\tblank\n");
+    assert_eq!(ok(at, "diff -I. --shortstat HEAD~1 HEAD -- space"), "");
+    // The patch has nothing to show, only the line that sets it off.
+    assert_eq!(ok(at, "diff -I. --stat -p HEAD~1 HEAD -- space"), "\n");
+    let log = "log -1 --format=%s -w --stat";
+    assert!(!ok(at, log).contains("space"));
+    let tree = "diff-tree -r -w --numstat HEAD~1 HEAD";
+    assert_eq!(ok(at, tree), "1\t0\tblank\n1\t1\tword\n");
+}
+
+#[test]
+fn an_ignored_line_counts_where_the_patch_shows_it() {
+    let dir = repository();
+    commit(
+        dir.path(),
+        &[("f", "x\nc\nd\n"), ("g", "x\n1\n2\n3\n4\n5\n6\n7\n8\nd\n")],
+        "1",
+    );
+    commit(
+        dir.path(),
+        &[
+            ("f", "x1\nc\ne\n"),
+            ("g", "x1\n1\n2\n3\n4\n5\n6\n7\n8\ne\n"),
+        ],
+        "2",
+    );
+    let numbers = ok(dir.path(), "diff -I^x --numstat HEAD~1 HEAD");
+    assert_eq!(numbers, "2\t2\tf\n1\t1\tg\n");
+}
+
+#[test]
+fn the_exit_status_tells_what_was_found() {
+    let dir = changed();
+    let at = dir.path();
+    for (args, code) in [
+        ("diff --exit-code HEAD~1 HEAD", 1),
+        ("diff -w --exit-code HEAD~1 HEAD -- space", 0),
+        ("diff -w --quiet HEAD~1 HEAD -- space", 0),
+        ("diff --quiet HEAD~1 HEAD -- space", 1),
+        ("diff-tree -w --exit-code -p HEAD~1 HEAD -- space", 0),
+        ("diff-tree --quiet HEAD~1 HEAD", 1),
+        ("show --exit-code", 1),
+        ("show -s --exit-code", 1),
+        ("show -w --exit-code HEAD -- space", 0),
+        ("log --exit-code", 1),
+        ("log -p --exit-code -1", 1),
+        ("log -p -1", 0),
+    ] {
+        assert_eq!(arks(at, args).0, Some(code), "{args}");
+    }
+    assert_eq!(arks(at, "diff-tree --quiet HEAD~1 HEAD").1, "");
+    // `--quiet` of `show` and `log` leaves the diff out and says nothing about it.
+    assert_eq!(ok(at, "show --quiet --format=%s"), "2\n");
+    // The first commit with a difference is the last one shown.
+    let shown = arks(at, "show --exit-code -s --format=%s HEAD HEAD~1");
+    assert_eq!(shown, (Some(1), "2\n".to_string()));
+}
+
+#[test]
+fn check_finds_a_new_blank_line_at_the_end() {
+    let dir = repository();
+    commit(
+        dir.path(),
+        &[("a", "a\n"), ("b", "b\n\n"), ("s", "s\n")],
+        "1",
+    );
+    let new = [
+        ("a", "a\n\n"),
+        ("b", "b\n\n\n"),
+        ("n", "\n\n"),
+        ("s", "s \n"),
+    ];
+    commit(dir.path(), &new, "2");
+    let found = "a:2: new blank line at EOF.\nb:2: new blank line at EOF.\n\
+                 s:1: trailing whitespace.\n+s \n";
+    let checked = (Some(2), found.to_string());
+    assert_eq!(arks(dir.path(), "diff --check HEAD~1 HEAD"), checked);
+    assert_eq!(arks(dir.path(), "show --check --format="), checked);
+    assert_eq!(arks(dir.path(), "diff-tree --check HEAD~1 HEAD"), checked);
+    assert_eq!(arks(dir.path(), "diff --check HEAD HEAD~1").0, Some(0));
+    let both = "diff --check --exit-code HEAD~1 HEAD";
+    assert_eq!(arks(dir.path(), both).0, Some(3));
+    // `show` and `log` have one number for both.
+    let both = "show --check --exit-code";
+    assert_eq!(arks(dir.path(), both).0, Some(2));
+}
+
+/// `-s` takes back the formats before it and is lifted by one after it. `-q` of `show` and `log`
+/// takes back only the patch that nobody asked for.
+#[test]
+fn a_format_after_s_is_shown() {
+    let dir = repository();
+    let at = dir.path();
+    commit(at, &[("f", "1\n")], "1");
+    commit(at, &[("f", "1\n2\n")], "2");
+    let range = "HEAD~1 HEAD";
+    for diff in ["diff", "diff-tree"] {
+        assert_eq!(ok(at, &format!("{diff} -s --numstat {range}")), "1\t0\tf\n");
+        assert_eq!(ok(at, &format!("{diff} --numstat -s {range}")), "");
+        assert_eq!(ok(at, &format!("{diff} --name-only -s {range}")), "");
+        let patch = ok(at, &format!("{diff} --numstat -s -p {range}"));
+        assert!(patch.starts_with("diff --git a/f b/f\n"), "{patch}");
+        let both = format!("{diff} -s --name-only {range}");
+        assert_eq!(arks(at, &both).0, Some(128));
+    }
+    for shown in ["show --format=", "log -1 --format="] {
+        for quiet in ["-q", "--quiet"] {
+            assert_eq!(ok(at, &format!("{shown} {quiet}")), "");
+            for formats in [format!("{quiet} --numstat"), format!("--numstat {quiet}")] {
+                assert_eq!(ok(at, &format!("{shown} {formats}")), "1\t0\tf\n");
+            }
+            assert_eq!(ok(at, &format!("{shown} --numstat {quiet} -s")), "");
+        }
+    }
+    assert_eq!(arks(at, "log --oneline --exit-code").0, Some(1));
+}

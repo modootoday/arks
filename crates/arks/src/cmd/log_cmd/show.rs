@@ -7,6 +7,7 @@ use super::render::{
     HeaderFmt, Printer, RecordDiff, decorations_filtered, diff_against, pretty_uses_decoration,
 };
 use crate::cmd::date_spec::DateStyle;
+use crate::cmd::diffcore::exit_status::walk_status;
 use crate::cmd::diffcore::{Content, combined};
 use crate::cmd::log_format::{FmtCtx, Pretty};
 use crate::cmd::mailmap::Mailmap;
@@ -27,9 +28,6 @@ pub fn cmd_show(args: &[String]) -> CliResult<()> {
     let opts = &mut parsed.0;
     if !opts.diff.any_format() && !opts.diff.no_output {
         opts.diff.patch = true;
-    }
-    if opts.quiet {
-        opts.diff.no_output = true;
     }
     if opts.rev.no_walk.is_none() {
         return super::run_log(parsed, "show");
@@ -191,6 +189,12 @@ fn show_each((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts) -> CliRe
                     if let Some((walked, excluded)) = choice.take(oid)? {
                         let mark = if excluded { mark } else { "" };
                         show_commit(&mut printer, &mut out, &opts, merges, &walked, mark)?;
+                        // The first commit that sets the exit status is the last one shown.
+                        let status = walk_status(&opts.diff);
+                        if status.is_err() {
+                            out.flush()?;
+                            return status;
+                        }
                     }
                     break;
                 }

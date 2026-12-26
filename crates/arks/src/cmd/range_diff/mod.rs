@@ -152,8 +152,7 @@ pub fn cmd_range_diff(args: &[String]) -> CliResult<()> {
             || diff.dirstat.is_some()
             || diff.summary
             || diff.check;
-        // Pin 2.39.5: `-s` / `--no-patch` silences every output format, a
-        // `--stat` (or `--raw`, ...) beside it included (Git 2.42 changed that).
+        // `-s` / `--no-patch` takes back the formats before it, and one after it lifts it.
         if diff.no_output {
             diff.patch = false;
         } else if !others {

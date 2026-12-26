@@ -9,6 +9,8 @@
 pub mod combined;
 pub mod emit;
 pub mod emit_rd;
+pub mod exit_status;
+mod ignored;
 pub mod options;
 pub mod rename;
 mod shortest;

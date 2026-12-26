@@ -111,7 +111,7 @@ pub fn emit(
     first_parent: &[Pair],
     entries: &[Entry],
 ) -> CliResult<()> {
-    if o.no_output {
+    if o.no_output || o.quiet {
         return Ok(());
     }
     let lp = &o.line_prefix;
@@ -121,6 +121,7 @@ pub fn emit(
         let mut so = o.clone();
         so.patch = false;
         so.raw = false;
+        so.exit_code = false;
         super::emit::emit(w, c, &so, ctx, first_parent)?;
         separator = !first_parent.is_empty();
     }
