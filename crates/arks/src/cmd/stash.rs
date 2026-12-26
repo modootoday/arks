@@ -888,6 +888,26 @@ fn apply_tracked(
     Ok(conflicted)
 }
 
+/// Whether the work tree has something else than the blob and mode `expected` at `path`.
+pub(crate) fn holds_another_blob(
+    repo: &Repository,
+    work: &Path,
+    path: &str,
+    expected: (Oid, u32),
+) -> CliResult<bool> {
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let (filemode, symlinks) = stash_repo_flags(repo);
+    worktree_differs(
+        repo,
+        work,
+        path,
+        Some(expected),
+        &eol_cfg,
+        filemode,
+        symlinks,
+    )
+}
+
 fn worktree_differs(
     repo: &Repository,
     work: &Path,

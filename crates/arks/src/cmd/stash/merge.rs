@@ -7,6 +7,7 @@ use super::{checkout_blob, stash_repo_flags, worktree_differs};
 use crate::cmd::attr::EolConfig;
 use crate::cmd::merge_driver::{MergedContent, merge_content, merge_mode};
 use crate::cmd::merge_helpers::set_exec;
+use crate::cmd::written_file::entry_of_file;
 use crate::error::CliResult;
 use arks_index::{Index, IndexEntry};
 use arks_oid::Oid;
@@ -198,22 +199,17 @@ pub(super) fn restore_staged(
         let Some((o, mode)) = *side else {
             continue;
         };
-        let abs = work.join(p);
-        let meta = fs::symlink_metadata(&abs).or_else(|_| fs::metadata(work))?;
-        let mut e = crate::cmd::working_tree::stat_entry(p, o, &meta);
-        e.mode = mode;
-        if worktree_differs(
-            repo,
-            work,
-            p,
-            Some((o, mode)),
-            eol_cfg,
-            check_filemode,
-            check_symlinks,
-        )? {
-            e.mtime_sec = 0;
-            e.size = 0;
-        }
+        let e = entry_of_file(work, p, (o, mode), || {
+            worktree_differs(
+                repo,
+                work,
+                p,
+                Some((o, mode)),
+                eol_cfg,
+                check_filemode,
+                check_symlinks,
+            )
+        })?;
         index.entries.push(e);
     }
     Ok(())

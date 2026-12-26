@@ -7,9 +7,10 @@ use crate::cmd::pick::{left_by_checkout, refuse_switch};
 use crate::cmd::rev_spellings::branch_or_rev;
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::unmerged_paths::{Unmerged, UnmergedPaths, check_options};
+use crate::cmd::written_file::{entry_of_written, entry_without_times, record_written};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
-use arks_index::{IndexEntry, sort_entries};
+use arks_index::sort_entries;
 use arks_refs::RefTarget;
 use std::collections::HashMap;
 use std::fs;
@@ -892,6 +893,7 @@ pub(crate) fn restore_paths_mode(
     let symlinks_enabled = arks_config::ConfigSet::load(Some(repo.common_dir()))
         .get_bool("core.symlinks")
         .unwrap_or(true);
+    let mut written = Vec::new();
     for rel in matched {
         let abs = work.join(&rel);
         match src_map.get(&rel) {
@@ -951,27 +953,18 @@ pub(crate) fn restore_paths_mode(
                             fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
                         }
                     }
+                    if !staged && idx_map.get(&rel) != Some(&(*oid, *mode)) {
+                        written.push(entry_of_written(&work, &rel, *oid, *mode)?);
+                    }
                 }
                 if staged {
                     // The size is a hint; a submodule has no object here.
                     let size = repo.get_object(oid).map_or(0, |o| o.payload.len());
                     index.entries.retain(|e| e.path != rel);
-                    index.entries.push(IndexEntry {
-                        ctime_sec: 0,
-                        ctime_nsec: 0,
-                        mtime_sec: 0,
-                        mtime_nsec: 0,
-                        dev: 0,
-                        ino: 0,
-                        mode: *mode,
-                        uid: 0,
-                        gid: 0,
-                        size: size.min(u32::MAX as usize) as u32,
-                        oid: *oid,
-                        flags: (rel.len().min(0x0fff)) as u16,
-                        flags_extended: None,
-                        path: rel,
-                    });
+                    let size = size.min(u32::MAX as usize) as u32;
+                    index
+                        .entries
+                        .push(entry_without_times(&rel, *oid, *mode, size));
                 }
             }
             None => {
@@ -986,7 +979,8 @@ pub(crate) fn restore_paths_mode(
             }
         }
     }
-    if staged {
+    let refreshed = record_written(&mut index.entries, written);
+    if staged || refreshed {
         sort_entries(&mut index.entries);
         write_index(&repo, &index)?;
     }

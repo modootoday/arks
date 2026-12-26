@@ -131,7 +131,7 @@ file	crates/arks/src/cmd/revwalk.rs	1400
 file	crates/arks/src/cmd/server/mod.rs	1150
 file	crates/arks/src/cmd/shared.rs	1300
 file	crates/arks/src/cmd/stash.rs	1050
-file	crates/arks/src/cmd/submodule.rs	2150
+file	crates/arks/src/cmd/submodule.rs	2100
 file	crates/arks/src/cmd/working_tree.rs	1100
 file	crates/arks/src/cmd/worktree.rs	1100
 function	crates/arks-agent/src/skills.rs::cmd_install_or_doctor	200
