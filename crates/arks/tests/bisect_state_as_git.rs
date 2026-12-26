@@ -287,6 +287,22 @@ fn branch_names_the_bisect() {
     assert_eq!(out(&root, &["branch"]), branches);
 }
 
+/// The next commit after a skip depends on the marks only.
+#[test]
+fn a_skip_leads_to_the_same_commit_again() {
+    let (_dir, root) = line();
+    let skip = || {
+        out(&root, &["bisect", "start", "main", "main~7"]);
+        out(&root, &["bisect", "skip"]);
+        subject(&root, "HEAD")
+    };
+    let next = skip();
+    assert!(!["c1", "c4", "c8"].contains(&next.as_str()), "{next}");
+    assert_eq!(skip(), next);
+    out(&root, &["bisect", "next"]);
+    assert_eq!(subject(&root, "HEAD"), next);
+}
+
 #[test]
 fn a_bare_repository_is_bisected_without_a_checkout() {
     let (dir, root) = line();
