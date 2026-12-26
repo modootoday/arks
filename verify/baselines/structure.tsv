@@ -244,7 +244,6 @@ file	crates/arks/src/cmd/lease.rs	2100
 file	crates/arks/src/cmd/maint.rs	1050
 file	crates/arks/src/cmd/mcp/tools.rs	1200
 file	crates/arks/src/cmd/mcp/transport.rs	1300
-file	crates/arks/src/cmd/merge_engine.rs	1050
 file	crates/arks/src/cmd/onboarding.rs	1100
 file	crates/arks/src/cmd/pick.rs	1050
 file	crates/arks/src/cmd/plumbing.rs	1050
