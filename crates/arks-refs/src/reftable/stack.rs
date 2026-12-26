@@ -3,12 +3,14 @@
 //! Primary reference: Git `Documentation/technical/reftable.txt`
 //! (§Update transactions, §Compaction) and `reftable/stack.c`.
 
+mod join;
+
 use crate::RefsError;
 use crate::reftable::block::{LogRecord, RefRecord, RefValue};
 use crate::reftable::table::{DEFAULT_BLOCK_SIZE, TableReader, write_table};
 use crate::target::RefTarget;
 use arks_oid::{Oid, OidKind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -94,17 +96,29 @@ impl ReftableStack {
             .collect())
     }
 
+    /// The tables of the list. When one has gone, somebody has joined it, and the list is another.
     fn load_tables(&self) -> Result<Vec<(String, TableReader)>, RefsError> {
-        let names = self.table_names()?;
-        let mut out = Vec::with_capacity(names.len());
-        for name in names {
-            let path = self.dir.join(&name);
-            let bytes = fs::read(&path)
-                .map_err(|e| RefsError::Io(format!("read reftable {}: {e}", path.display())))?;
-            let reader = TableReader::from_bytes(bytes)?;
-            out.push((name, reader));
+        let mut names = self.table_names()?;
+        'again: loop {
+            let mut out = Vec::with_capacity(names.len());
+            for name in &names {
+                let path = self.dir.join(name);
+                let bytes = match fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        let now = self.table_names()?;
+                        if e.kind() == std::io::ErrorKind::NotFound && now != names {
+                            names = now;
+                            continue 'again;
+                        }
+                        let path = path.display();
+                        return Err(RefsError::Io(format!("read reftable {path}: {e}")));
+                    }
+                };
+                out.push((name.clone(), TableReader::from_bytes(bytes)?));
+            }
+            return Ok(out);
         }
-        Ok(out)
     }
 
     /// Read a single ref by exact name (newest table wins; deletion tombstones return `NotFound`).
@@ -243,8 +257,8 @@ impl ReftableStack {
         new: Oid,
         old: Option<&Oid>,
     ) -> Result<u64, RefsError> {
-        let _lock = self.acquire_lock()?;
-        let mut tables = self.load_tables()?;
+        let lock = self.acquire_lock()?;
+        let tables = self.load_tables()?;
         match Self::read_ref_from_tables(&tables, name) {
             Ok(current) => Self::check_expected_old(&current, old)?,
             Err(RefsError::NotFound(_)) => {
@@ -259,7 +273,8 @@ impl ReftableStack {
             Err(e) => return Err(e),
         }
         self.append_transaction_locked(
-            &mut tables,
+            lock,
+            tables,
             vec![(name.to_string(), RefValue::Direct(new))],
             vec![],
         )
@@ -267,8 +282,8 @@ impl ReftableStack {
 
     /// Atomically create direct ref `name` only if absent under `tables.list.lock`.
     pub fn update_if_absent(&self, name: &str, new: Oid) -> Result<u64, RefsError> {
-        let _lock = self.acquire_lock()?;
-        let mut tables = self.load_tables()?;
+        let lock = self.acquire_lock()?;
+        let tables = self.load_tables()?;
         match Self::read_ref_from_tables(&tables, name) {
             Ok(current) => {
                 return Err(RefsError::UpdateRejected {
@@ -281,7 +296,8 @@ impl ReftableStack {
         }
         Self::check_df_conflict_tables(&tables, name)?;
         self.append_transaction_locked(
-            &mut tables,
+            lock,
+            tables,
             vec![(name.to_string(), RefValue::Direct(new))],
             vec![],
         )
@@ -289,15 +305,16 @@ impl ReftableStack {
 
     /// Append a symbolic ref update under `tables.list.lock`.
     pub(crate) fn set_symbolic(&self, name: &str, target: &str) -> Result<u64, RefsError> {
-        let _lock = self.acquire_lock()?;
-        let mut tables = self.load_tables()?;
+        let lock = self.acquire_lock()?;
+        let tables = self.load_tables()?;
         match Self::read_ref_from_tables(&tables, name) {
             Ok(_) => {}
             Err(RefsError::NotFound(_)) => Self::check_df_conflict_tables(&tables, name)?,
             Err(e) => return Err(e),
         }
         self.append_transaction_locked(
-            &mut tables,
+            lock,
+            tables,
             vec![(name.to_string(), RefValue::Symbolic(target.to_string()))],
             vec![],
         )
@@ -306,13 +323,14 @@ impl ReftableStack {
     /// Atomically verify optional `old` CAS expectation under `tables.list.lock`
     /// and append a ref deletion tombstone.
     pub fn delete_checked(&self, name: &str, old: Option<&Oid>) -> Result<u64, RefsError> {
-        let _lock = self.acquire_lock()?;
-        let mut tables = self.load_tables()?;
+        let lock = self.acquire_lock()?;
+        let tables = self.load_tables()?;
         match Self::read_ref_from_tables(&tables, name) {
             Ok(current) => {
                 Self::check_expected_old(&current, old)?;
                 self.append_transaction_locked(
-                    &mut tables,
+                    lock,
+                    tables,
                     vec![(name.to_string(), RefValue::Deletion)],
                     vec![],
                 )
@@ -338,14 +356,17 @@ impl ReftableStack {
         if updates.is_empty() && logs.is_empty() {
             return Ok(0);
         }
-        let _lock = self.acquire_lock()?;
-        let mut tables = self.load_tables()?;
-        self.append_transaction_locked(&mut tables, updates, logs)
+        let lock = self.acquire_lock()?;
+        let tables = self.load_tables()?;
+        self.append_transaction_locked(lock, tables, updates, logs)
     }
 
+    /// The write is done when `tables.list` is renamed. That the tables cannot be joined after
+    /// it is told and is no error: with a lock on one table git ends with 0, too (measured).
     fn append_transaction_locked(
         &self,
-        tables: &mut Vec<(String, TableReader)>,
+        list_lock: impl Sized,
+        mut tables: Vec<(String, TableReader)>,
         mut updates: Vec<(String, RefValue)>,
         logs: Vec<LogRecord>,
     ) -> Result<u64, RefsError> {
@@ -388,111 +409,55 @@ impl ReftableStack {
         tables.push((new_name, new_reader));
 
         // Update tables.list atomically.
-        self.write_tables_list(tables)?;
+        let names: Vec<String> = tables.iter().map(|(name, _)| name.clone()).collect();
+        self.write_tables_list(&names)?;
 
-        // Geometric factor-2 auto-compaction (matching git/reftable/stack.c).
-        self.auto_compact_locked(tables)?;
-        Ok(next_idx)
-    }
-
-    /// Compact the tail of the stack whenever `size[i-1] < 2 * size[i]` (geometric factor 2).
-    /// A table that git cannot read, because a block is longer than its header says, is
-    /// always due.
-    fn auto_compact_locked(
-        &self,
-        tables: &mut Vec<(String, TableReader)>,
-    ) -> Result<(), RefsError> {
-        let damaged = tables.iter().position(|(_, t)| t.has_oversized_block());
-        let due = suggest_compaction_start(tables);
-        match damaged.into_iter().chain(due).min() {
-            Some(first) => self.compact_range_locked(tables, first),
-            None => Ok(()),
+        if let Err(why) = self.join_if_due(list_lock, &tables) {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            let why = match why {
+                RefsError::NotJoined(_) => why,
+                other => RefsError::NotJoined(other.to_string()),
+            };
+            TOLD.call_once(|| eprintln!("error: {why}"));
         }
+        Ok(next_idx)
     }
 
     /// Force full compaction of all tables into one single immutable table.
     pub fn compact_all(&self) -> Result<(), RefsError> {
-        let _lock = self.acquire_lock()?;
-        let mut tables = self.load_tables()?;
+        let lock = self.acquire_lock()?;
+        let tables = self.load_tables()?;
         let damaged = || tables.iter().any(|(_, table)| table.has_oversized_block());
         if tables.len() > 1 || damaged() {
-            self.compact_range_locked(&mut tables, 0)?;
+            self.join_from(lock, &tables, 0)?;
         }
         Ok(())
     }
 
-    fn compact_range_locked(
-        &self,
-        tables: &mut Vec<(String, TableReader)>,
-        first: usize,
-    ) -> Result<(), RefsError> {
-        let slice = &tables[first..];
-        let min_idx = slice
-            .iter()
-            .map(|(_, t)| t.header().min_update_index)
-            .min()
-            .unwrap_or(1);
-        let max_idx = slice
-            .iter()
-            .map(|(_, t)| t.header().max_update_index)
-            .max()
-            .unwrap_or(min_idx);
-        let keep_deletions = first > 0;
-        // A table made with a larger `reftable.blockSize` can hold a ref that needs it.
-        let block_size = slice.iter().map(|(_, t)| t.header().block_size).max();
-        let block_size = block_size.unwrap_or(0).max(DEFAULT_BLOCK_SIZE);
-
-        let mut merged: BTreeMap<String, RefRecord> = BTreeMap::new();
-        let mut logs: Vec<LogRecord> = Vec::new();
-        for (_name, reader) in slice {
-            for rec in reader.all_refs()? {
-                merged.insert(rec.refname.clone(), rec);
-            }
-            logs.extend(reader.all_logs()?);
-        }
-        let compacted_refs: Vec<RefRecord> = merged
-            .into_values()
-            .filter(|r| keep_deletions || r.value != RefValue::Deletion)
-            .collect();
-
-        let bytes = write_table(
-            &compacted_refs,
-            &logs,
-            min_idx,
-            max_idx,
-            self.oid_kind,
-            block_size,
-        )?;
-        let suffix = crc32fast::hash(&bytes);
-        let compacted_name = format!("0x{min_idx:012x}-0x{max_idx:012x}-{suffix:08x}.ref");
-        let compacted_path = self.dir.join(&compacted_name);
-        write_atomic(&compacted_path, &bytes)?;
-        let reader = TableReader::from_bytes(bytes)?;
-
-        let old_names: Vec<String> = tables[first..].iter().map(|(n, _)| n.clone()).collect();
-        tables.truncate(first);
-        tables.push((compacted_name.clone(), reader));
-        self.write_tables_list(tables)?;
-
-        for old in old_names {
-            if old != compacted_name {
-                let _ = fs::remove_file(self.dir.join(&old));
-            }
-        }
-        Ok(())
-    }
-
-    fn write_tables_list(&self, tables: &[(String, TableReader)]) -> Result<(), RefsError> {
-        let mut body = String::new();
-        for (name, _) in tables {
-            body.push_str(name);
-            body.push('\n');
-        }
+    fn write_tables_list(&self, names: &[String]) -> Result<(), RefsError> {
+        let body = names.join("\n") + "\n";
         let tmp = self.dir.join("tables.list.tmp");
         write_atomic(&tmp, body.as_bytes())?;
         fs::rename(&tmp, self.tables_list_path())
             .map_err(|e| RefsError::Io(format!("rename tables.list: {e}")))?;
         Ok(())
+    }
+
+    /// The reflog of `name` in the tables, newest first.
+    pub fn log_of(&self, name: &str) -> Result<Vec<LogRecord>, RefsError> {
+        let logs = self.logs()?.into_iter();
+        Ok(logs.filter(|log| log.refname == name).collect())
+    }
+
+    /// The entries of all reflogs in the tables. A table that cannot be read wholly is an error.
+    pub fn logs(&self) -> Result<Vec<LogRecord>, RefsError> {
+        let logs = join::merged_logs(&self.load_tables()?)?.into_values();
+        Ok(logs.filter(|log| log.update.is_some()).collect())
+    }
+
+    /// The names whose reflog has an entry in the tables.
+    pub fn names_with_logs(&self) -> Result<BTreeSet<String>, RefsError> {
+        Ok(self.logs()?.into_iter().map(|log| log.refname).collect())
     }
 
     /// Strictly verify every table in the stack: CRC-32, ordering, and non-overlapping update indices.

@@ -230,7 +230,7 @@ function	crates/arks/src/cmd/onboarding.rs::cmd_doctor	200
 function	crates/arks/src/cmd/onboarding.rs::cmd_shim	200
 function	crates/arks/src/cmd/opt_parse.rs::parse	200
 function	crates/arks/src/cmd/pack_objects/mod.rs::cmd_pack_objects	200
-function	crates/arks/src/cmd/pack_objects/mod.rs::rev_objects	250
+function	crates/arks/src/cmd/pack_objects/mod.rs::rev_objects	200
 function	crates/arks/src/cmd/pack_objects/repack.rs::build_repack_pack	200
 function	crates/arks/src/cmd/pack_transport.rs::cmd_send_pack	250
 function	crates/arks/src/cmd/pick.rs::pick_one	300

@@ -11,7 +11,7 @@
 use crate::error::{CliError, CliResult};
 use arks_index::{CacheTree, Index, TREE_SIGNATURE};
 use arks_oid::Oid;
-use arks_refs::reftable::REFTABLE_HEAD_STUB;
+use arks_refs::reftable::{REFTABLE_HEAD_STUB, ReftableStack};
 use arks_repo::Repository;
 use std::fs;
 use std::io::ErrorKind;
@@ -81,12 +81,9 @@ pub(super) fn collect(repo: &Repository, extra: &[Oid]) -> CliResult<Roots> {
         roots.named(h, "HEAD");
     }
     roots.add_refs(repo)?;
-    // Every log counts, including logs of deleted refs (as git prune does).
     let dirs = git_dirs(repo)?;
-    add_logs(&repo.common_dir().join("logs/refs"), &mut roots)?;
-    for dir in &dirs {
-        add_log(&dir.join("logs/HEAD"), &mut roots)?;
-    }
+    let logged = logged_in(repo, &dirs)?.into_iter();
+    roots.tips.extend(logged.map(|oid| (oid, Source::Log)));
     for dir in &dirs {
         check_tables(dir)?;
         add_file(&dir.join("HEAD"), true, &mut roots)?;
@@ -96,11 +93,8 @@ pub(super) fn collect(repo: &Repository, extra: &[Oid]) -> CliResult<Roots> {
         for refs in WORKTREE_REFS {
             add_loose_refs(&dir.join(refs), &mut roots)?;
         }
-        if dir != repo.common_dir() {
-            add_logs(&dir.join("logs/refs"), &mut roots)?;
-            if repo.refs().is_reftable() {
-                roots.add_refs(&Repository::open(dir)?)?;
-            }
+        if dir != repo.common_dir() && repo.refs().is_reftable() {
+            roots.add_refs(&Repository::open(dir)?)?;
         }
     }
     // The index named by `GIT_INDEX_FILE` counts beside those in the worktrees.
@@ -185,7 +179,11 @@ fn check_tables(dir: &Path) -> CliResult<()> {
 
 fn parse_oid(hex: &[u8]) -> Option<Oid> {
     let oid = Oid::from_hex(std::str::from_utf8(hex).ok()?).ok()?;
-    (!oid.as_bytes().iter().all(|b| *b == 0)).then_some(oid)
+    (!is_zero(&oid)).then_some(oid)
+}
+
+fn is_zero(oid: &Oid) -> bool {
+    oid.as_bytes().iter().all(|b| *b == 0)
 }
 
 /// The object a file such as a detached `HEAD` names. A symbolic one names a
@@ -217,12 +215,44 @@ fn add_loose_refs(dir: &Path, roots: &mut Roots) -> CliResult<()> {
     Ok(())
 }
 
-fn add_logs(dir: &Path, roots: &mut Roots) -> CliResult<()> {
+/// Every object that a reflog names, in files and in tables, of all worktrees. Every log counts,
+/// including logs of deleted refs (as git prune does). One that cannot be read is an error and
+/// never an empty one: the callers delete, or report, what nothing names.
+pub(crate) fn logged(repo: &Repository) -> CliResult<Vec<Oid>> {
+    logged_in(repo, &git_dirs(repo)?)
+}
+
+fn logged_in(repo: &Repository, dirs: &[PathBuf]) -> CliResult<Vec<Oid>> {
+    let mut named = Vec::new();
+    for dir in dirs {
+        add_log(&dir.join("logs/HEAD"), &mut named)?;
+        add_logs(&dir.join("logs/refs"), &mut named)?;
+        check_tables(dir)?;
+        if dir.join("reftable").is_dir() {
+            add_logs_in_tables(repo, dir, &mut named)?;
+        }
+    }
+    Ok(named)
+}
+
+/// The entries that git keeps in its tables.
+/// Cite: <https://git-scm.com/docs/reftable>, "Log record".
+fn add_logs_in_tables(repo: &Repository, dir: &Path, named: &mut Vec<Oid>) -> CliResult<()> {
+    let tables = dir.join("reftable");
+    let logs = ReftableStack::open(&tables, repo.oid_kind()).logs();
+    for log in logs.map_err(|why| unreadable(&tables, why))? {
+        let sides = log.update.map(|update| [update.new_oid, update.old_oid]);
+        named.extend(sides.into_iter().flatten().filter(|oid| !is_zero(oid)));
+    }
+    Ok(())
+}
+
+fn add_logs(dir: &Path, named: &mut Vec<Oid>) -> CliResult<()> {
     for path in entries(dir)? {
         if path.is_dir() {
-            add_logs(&path, roots)?;
+            add_logs(&path, named)?;
         } else {
-            add_log(&path, roots)?;
+            add_log(&path, named)?;
         }
     }
     Ok(())
@@ -230,15 +260,13 @@ fn add_logs(dir: &Path, roots: &mut Roots) -> CliResult<()> {
 
 /// Both sides of every line. A line is read as bytes: a message in another
 /// encoding must not hide the objects of the whole log.
-fn add_log(path: &Path, roots: &mut Roots) -> CliResult<()> {
+fn add_log(path: &Path, named: &mut Vec<Oid>) -> CliResult<()> {
     let text = read(path)?.unwrap_or_default();
     for line in text.split(|b| *b == b'\n') {
         let mut names = line.splitn(3, |b| *b == b' ');
         let old = names.next().and_then(parse_oid);
         let new = names.next().and_then(parse_oid);
-        for oid in new.into_iter().chain(old) {
-            roots.tips.push((oid, Source::Log));
-        }
+        named.extend(new.into_iter().chain(old));
     }
     Ok(())
 }

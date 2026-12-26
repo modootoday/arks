@@ -18,6 +18,9 @@ pub enum RefsError {
     Io(String),
     #[error("reftable: transaction failure: entry too large")]
     TooLarge,
+    /// The refs are as they should be; only the tables of a reftable stack stay apart.
+    #[error("unable to compact stack: {0}")]
+    NotJoined(String),
 }
 
 impl From<std::io::Error> for RefsError {

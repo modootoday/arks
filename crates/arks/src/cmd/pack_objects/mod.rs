@@ -594,12 +594,7 @@ fn rev_objects(
     }
     let mut extra_tips: Vec<Oid> = Vec::new();
     if p.on("reflog") {
-        for name in crate::cmd::inspect::all_reflog_names(repo) {
-            for (old, new, _) in crate::reflog::read_entries(repo, &name) {
-                extra_tips.push(new);
-                extra_tips.extend(old);
-            }
-        }
+        extra_tips.extend(crate::cmd::plumbing_ext::logged(repo)?);
     }
     let mut index_objects: Vec<Want> = Vec::new();
     if p.on("indexed-objects")
