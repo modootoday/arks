@@ -3,7 +3,7 @@ id: sot:root/cli-surface
 title: CLI surface
 status: active
 created: 2026-11-08T08:21:48Z
-updated: 2026-11-19T23:00:00Z
+updated: 2026-12-26T00:00:00Z
 tags: [cli, porcelain, ux, arks, parity, git-cli, alias, drop-in, server, worktree, submodule, m15, m16, full-symmetric, complete-symmetry, credential, personality]
 verify: manual
 rel:
@@ -194,6 +194,19 @@ Server plumbing is an **in-scope product goal** under [[sot:root/remote-host-com
 | `arks daemon` | `git://` TCP daemon | [git-daemon](https://git-scm.com/docs/git-daemon); internal crate `arks-daemon` ([[sot:root/arks-daemon-product-intent]]); Claimed on G32; **not** a separate release bin |
 
 Refuse unimplemented server transports/options; never advertise unimplemented capabilities on the wire.
+
+### Names and refs of a `fast-import` stream (git-fast-import)
+
+Primary: [git-fast-import(1)](https://git-scm.com/docs/git-fast-import). Where the page is silent, the rule is what Git 2.43.0 and 2.56.1 do, which agree in all of them but for capital letters in the messages (#1818):
+
+| Case | Normative meaning |
+|------|-------------------|
+| When refs are written | At `checkpoint` and at the end of the stream, all branches first and then the tags. The tags are written together: when one of them cannot be, because of its name or of a tag above or below it, none is. An error in the stream ends with 128 and writes no ref but those of an earlier `checkpoint`. With `--done` or `feature done`, a stream without `done` is such an error. |
+| `commit HEAD`, `reset HEAD` | Written through `HEAD`: the branch it is on gets the commit, also when that branch does not exist yet, and `HEAD` stays on it. Only a detached `HEAD` is moved itself. |
+| First `commit` for a name, without `from` | The commit has no ancestor, also when a ref of that name exists. `merge` gives it parents and no files. |
+| `from`, `merge` and the `from` of a tag | A name that the stream has used stands for its commit in the stream. Everything else is a revision as in [gitrevisions(7)](https://git-scm.com/docs/gitrevisions), so `refs/heads/x^0` is the value of the ref. A branch that starts from itself, an unknown name and an object that is no commit are refused with 128. |
+| New value does not contain the old one | The ref stays, a warning names it, the other refs are written, and the exit status is 1. `--force` and `feature force` write it. This holds for every ref that `commit` and `reset` name; a tag of the `tag` command replaces the one before. |
+| Reflog | The message is `fast-import`. |
 
 ### UX principles (arks-specific, non-semantic)
 
