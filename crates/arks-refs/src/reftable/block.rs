@@ -82,100 +82,102 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
-/// Encode a single `'r'` block from sorted `RefRecord`s.
-///
-/// `header_off` is `24` (v1) or `28` (v2) when this is the first block in the
-/// table (offset 0), and `0` for subsequent blocks.
-pub fn encode_ref_block(
-    records: &[RefRecord],
-    min_update_index: u64,
-    header_off: usize,
-    restart_interval: usize,
-) -> Result<Vec<u8>, RefsError> {
-    let interval = restart_interval.max(1);
-    let mut body = Vec::new();
-    // Reserve 4-byte block header (block_type + uint24 block_len).
-    body.extend_from_slice(&[BLOCK_TYPE_REF, 0, 0, 0]);
-
-    let mut restarts: Vec<u32> = Vec::new();
-    let mut prev_key: &[u8] = &[];
-
-    for (idx, rec) in records.iter().enumerate() {
-        let key = rec.refname.as_bytes();
-        let is_restart = idx % interval == 0;
-        let prefix_len = if is_restart {
-            let off = (header_off + body.len()) as u32;
-            restarts.push(off);
-            0
-        } else {
-            common_prefix_len(prev_key, key)
-        };
-        let suffix = &key[prefix_len..];
-        let vtype = u64::from(rec.value.value_type());
-        put_var_int(&mut body, prefix_len as u64);
-        put_var_int(&mut body, ((suffix.len() as u64) << 3) | vtype);
-        body.extend_from_slice(suffix);
-
-        let delta = rec
-            .update_index
-            .checked_sub(min_update_index)
-            .ok_or_else(|| {
-                RefsError::Corrupt("reftable: ref update_index < min_update_index".into())
-            })?;
-        put_var_int(&mut body, delta);
-
-        match &rec.value {
-            RefValue::Deletion => {}
-            RefValue::Direct(oid) => body.extend_from_slice(oid.as_bytes()),
-            RefValue::Peeled { value, target } => {
-                body.extend_from_slice(value.as_bytes());
-                body.extend_from_slice(target.as_bytes());
-            }
-            RefValue::Symbolic(target) => {
-                let tb = target.as_bytes();
-                put_var_int(&mut body, tb.len() as u64);
-                body.extend_from_slice(tb);
-            }
-        }
-        prev_key = key;
-    }
-
-    append_restart_table(&mut body, &restarts)?;
-    patch_block_len(&mut body, header_off)?;
-    Ok(body)
+/// One block in the making. Records go in, in the order of their keys, until one does not fit.
+pub struct BlockWriter {
+    /// The block with its 4-byte header.
+    body: Vec<u8>,
+    restarts: Vec<u32>,
+    last_key: Vec<u8>,
+    count: usize,
+    file_header: usize,
+    limit: usize,
 }
 
-/// Encode an `'i'` index block from sorted `IndexRecord`s.
-pub fn encode_index_block(
-    records: &[IndexRecord],
-    restart_interval: usize,
-) -> Result<Vec<u8>, RefsError> {
-    let interval = restart_interval.max(1);
-    let mut body = Vec::new();
-    body.extend_from_slice(&[BLOCK_TYPE_INDEX, 0, 0, 0]);
-
-    let mut restarts: Vec<u32> = Vec::new();
-    let mut prev_key: &[u8] = &[];
-
-    for (idx, rec) in records.iter().enumerate() {
-        let key = rec.last_key.as_slice();
-        let prefix_len = if idx % interval == 0 {
-            restarts.push(body.len() as u32);
-            0
-        } else {
-            common_prefix_len(prev_key, key)
-        };
-        let suffix = &key[prefix_len..];
-        put_var_int(&mut body, prefix_len as u64);
-        put_var_int(&mut body, (suffix.len() as u64) << 3);
-        body.extend_from_slice(suffix);
-        put_var_int(&mut body, rec.offset);
-        prev_key = key;
+impl BlockWriter {
+    /// `file_header` is the length of the header of the file for the first block in it, and 0
+    /// for every other. That one counts the file header in its length and in its offsets.
+    /// `limit` is the length that the block may have.
+    pub fn new(block_type: u8, file_header: usize, limit: usize) -> Self {
+        Self {
+            body: vec![block_type, 0, 0, 0],
+            restarts: Vec::new(),
+            last_key: Vec::new(),
+            count: 0,
+            file_header,
+            limit,
+        }
     }
 
-    append_restart_table(&mut body, &restarts)?;
-    patch_block_len(&mut body, 0)?;
-    Ok(body)
+    /// `false` when the record belongs into the next block. The first record always goes in.
+    pub fn add(&mut self, key: &[u8], value_type: u8, value: &[u8]) -> bool {
+        let restart = self.count.is_multiple_of(DEFAULT_RESTART_INTERVAL);
+        let prefix = if restart {
+            0
+        } else {
+            common_prefix_len(&self.last_key, key)
+        };
+        let suffix = &key[prefix..];
+        let mut record = Vec::with_capacity(suffix.len() + value.len() + 8);
+        put_var_int(&mut record, prefix as u64);
+        put_var_int(
+            &mut record,
+            ((suffix.len() as u64) << 3) | u64::from(value_type),
+        );
+        record.extend_from_slice(suffix);
+        record.extend_from_slice(value);
+
+        let restarts = self.restarts.len() + usize::from(restart);
+        let len = self.file_header + self.body.len() + record.len() + 3 * restarts + 2;
+        if self.count > 0 && (len > self.limit || restarts > usize::from(u16::MAX)) {
+            return false;
+        }
+        if restart {
+            let offset = self.file_header + self.body.len();
+            self.restarts.push(offset as u32);
+        }
+        self.body.extend_from_slice(&record);
+        self.last_key = key.to_vec();
+        self.count += 1;
+        true
+    }
+
+    /// The length that the header of the block will name.
+    pub fn block_len(&self) -> usize {
+        self.file_header + self.body.len() + 3 * self.restarts.len() + 2
+    }
+
+    pub fn last_key(&self) -> &[u8] {
+        &self.last_key
+    }
+
+    pub fn finish(mut self) -> Result<Vec<u8>, RefsError> {
+        append_restart_table(&mut self.body, &self.restarts)?;
+        patch_block_len(&mut self.body, self.file_header)?;
+        Ok(self.body)
+    }
+}
+
+/// Key, value type and value of a record.
+pub type Encoded = (Vec<u8>, u8, Vec<u8>);
+
+pub fn encode_ref(rec: &RefRecord, min_update_index: u64) -> Result<Encoded, RefsError> {
+    let delta = rec.update_index.checked_sub(min_update_index);
+    let delta = delta.ok_or_else(|| {
+        RefsError::Corrupt("reftable: ref update_index < min_update_index".into())
+    })?;
+    let mut value = Vec::new();
+    put_var_int(&mut value, delta);
+    match &rec.value {
+        RefValue::Deletion => {}
+        RefValue::Direct(oid) => value.extend_from_slice(oid.as_bytes()),
+        RefValue::Peeled { value: oid, target } => {
+            value.extend_from_slice(oid.as_bytes());
+            value.extend_from_slice(target.as_bytes());
+        }
+        RefValue::Symbolic(target) => put_bytes(&mut value, target.as_bytes()),
+    }
+    let key = rec.refname.as_bytes().to_vec();
+    Ok((key, rec.value.value_type(), value))
 }
 
 /// Encode a `'g'` (log) block (uncompressed header + zlib-compressed body+restarts).
@@ -236,9 +238,12 @@ pub fn encode_log_block(
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    put_var_int(out, b.len() as u64);
-    out.extend_from_slice(b);
+    put_bytes(out, s.as_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_var_int(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
 }
 
 fn get_str(buf: &[u8], pos: &mut usize) -> Result<String, RefsError> {

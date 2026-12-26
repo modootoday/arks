@@ -5,10 +5,11 @@
 
 use crate::RefsError;
 use crate::reftable::block::{
-    BLOCK_TYPE_INDEX, BLOCK_TYPE_LOG, BLOCK_TYPE_REF, DEFAULT_RESTART_INTERVAL, IndexRecord,
-    LogRecord, RefRecord, decode_index_block, decode_log_block, decode_ref_block,
-    encode_index_block, encode_log_block, encode_ref_block, read_block_header, seek_ref_in_block,
+    BLOCK_TYPE_INDEX, BLOCK_TYPE_LOG, BLOCK_TYPE_REF, BlockWriter, DEFAULT_RESTART_INTERVAL,
+    Encoded, LogRecord, RefRecord, decode_index_block, decode_log_block, decode_ref_block,
+    encode_log_block, encode_ref, read_block_header, seek_ref_in_block,
 };
+use crate::reftable::varint::put_var_int;
 use arks_oid::OidKind;
 
 pub const MAGIC: &[u8; 4] = b"REFT";
@@ -111,7 +112,66 @@ pub struct TableFooter {
     pub crc32: u32,
 }
 
+/// Records in blocks that are not longer than `limit`, but for one record that is.
+fn fill(
+    block_type: u8,
+    file_header: usize,
+    limit: usize,
+    records: impl Iterator<Item = Result<Encoded, RefsError>>,
+) -> Result<Vec<BlockWriter>, RefsError> {
+    let mut full = Vec::new();
+    let mut block = BlockWriter::new(block_type, file_header, limit);
+    for record in records {
+        let (key, value_type, value) = record?;
+        if !block.add(&key, value_type, &value) {
+            full.push(block);
+            block = BlockWriter::new(block_type, 0, limit);
+            block.add(&key, value_type, &value);
+        }
+    }
+    full.push(block);
+    Ok(full)
+}
+
+/// Add the index of the blocks with these last keys and places: its position. Where one block is
+/// not enough, the next level names the blocks of this one. The format permits one long block
+/// instead, but git 2.56.1 lists no ref at all then. Nothing when two keys fit no block.
+fn add_index(
+    out: &mut Vec<u8>,
+    mut places: Vec<(Vec<u8>, u64)>,
+    limit: usize,
+) -> Result<Option<u64>, RefsError> {
+    loop {
+        let records = places.iter().map(|(key, place)| {
+            let mut value = Vec::new();
+            put_var_int(&mut value, *place);
+            Ok((key.clone(), 0, value))
+        });
+        let blocks = fill(BLOCK_TYPE_INDEX, 0, limit, records)?;
+        if blocks.len() == places.len() {
+            return Ok(None);
+        }
+        let mut level = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            align(out, limit);
+            level.push((block.last_key().to_vec(), out.len() as u64));
+            out.extend_from_slice(&block.finish()?);
+        }
+        if let [(_, root)] = level[..] {
+            return Ok(Some(root));
+        }
+        places = level;
+    }
+}
+
+fn align(out: &mut Vec<u8>, block_size: usize) {
+    out.resize(out.len().next_multiple_of(block_size), 0);
+}
+
 /// Write a complete immutable `.ref` table from sorted `RefRecord`s and optional `LogRecord`s.
+///
+/// The header names the block size, and no ref block is longer: a reader takes one that is for
+/// corrupt. A single ref that needs more makes the block size of its table larger.
 pub fn write_table(
     refs: &[RefRecord],
     logs: &[LogRecord],
@@ -121,7 +181,7 @@ pub fn write_table(
     block_size: u32,
 ) -> Result<Vec<u8>, RefsError> {
     let version = if oid_kind == OidKind::Sha256 { 2 } else { 1 };
-    let header = TableHeader {
+    let mut header = TableHeader {
         version,
         block_size: if block_size == 0 {
             DEFAULT_BLOCK_SIZE
@@ -132,47 +192,42 @@ pub fn write_table(
         max_update_index,
         oid_kind,
     };
+    let header_len = header.header_size();
+    let ref_blocks = loop {
+        let limit = header.block_size as usize;
+        let records = refs.iter().map(|r| encode_ref(r, min_update_index));
+        let blocks = fill(BLOCK_TYPE_REF, header_len, limit, records)?;
+        let longest = blocks.iter().map(BlockWriter::block_len).max().unwrap_or(0);
+        // A block of the index names two blocks at least.
+        let key = blocks.iter().map(|b| b.last_key().len()).max().unwrap_or(0);
+        let longest = longest.max(if blocks.len() > 1 { 2 * key + 64 } else { 0 });
+        if longest <= limit {
+            break blocks;
+        }
+        if longest > 0x00ff_ffff {
+            return Err(RefsError::TooLarge);
+        }
+        header.block_size = longest.next_power_of_two().min(0x00ff_ffff) as u32;
+    };
+    let bs = header.block_size as usize;
 
     let mut out = header.encode();
-    let header_len = header.header_size();
-    let mut ref_index_entries: Vec<IndexRecord> = Vec::new();
     let mut ref_index_position: u64 = 0;
-
     if !refs.is_empty() {
-        // Chunk refs into blocks of up to ~64 records (keeping each block well within block_size).
-        let chunk_size = 64usize;
-        let chunks: Vec<&[RefRecord]> = refs.chunks(chunk_size).collect();
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let block_start = if idx == 0 { 0u64 } else { out.len() as u64 };
-            let h_off = if idx == 0 { header_len } else { 0 };
-            let block = encode_ref_block(chunk, min_update_index, h_off, DEFAULT_RESTART_INTERVAL)?;
-            out.extend_from_slice(&block);
-            if let Some(last) = chunk.last() {
-                ref_index_entries.push(IndexRecord {
-                    last_key: last.refname.as_bytes().to_vec(),
-                    offset: block_start,
-                });
-            }
-            // Pad to block_size boundary if another block follows and block_size > 0.
-            let bs = header.block_size as usize;
-            if idx + 1 < chunks.len() && bs > 0 {
-                let rem = out.len() % bs;
-                if rem != 0 {
-                    out.resize(out.len() + (bs - rem), 0);
-                }
-            }
+        let mut places = Vec::with_capacity(ref_blocks.len());
+        for (idx, block) in ref_blocks.into_iter().enumerate() {
+            // The first block starts with the header of the file.
+            let place = if idx == 0 {
+                0
+            } else {
+                align(&mut out, bs);
+                out.len() as u64
+            };
+            places.push((block.last_key().to_vec(), place));
+            out.extend_from_slice(&block.finish()?);
         }
-        if ref_index_entries.len() > 1 {
-            let bs = header.block_size as usize;
-            if bs > 0 {
-                let rem = out.len() % bs;
-                if rem != 0 {
-                    out.resize(out.len() + (bs - rem), 0);
-                }
-            }
-            ref_index_position = out.len() as u64;
-            let iblock = encode_index_block(&ref_index_entries, DEFAULT_RESTART_INTERVAL)?;
-            out.extend_from_slice(&iblock);
+        if places.len() > 1 {
+            ref_index_position = add_index(&mut out, places, bs)?.unwrap_or(0);
         }
     }
 
@@ -304,6 +359,33 @@ impl TableReader {
         end
     }
 
+    /// The type of the first block, which follows the header of the file.
+    fn first_block_type(&self) -> Option<u8> {
+        let start = self.footer.header.header_size();
+        let blocks = self.data.get(start..self.footer_start());
+        blocks.and_then(|blocks| blocks.first().copied())
+    }
+
+    /// Whether a ref block is longer than the header says. git takes the table for corrupt from
+    /// there on; releases of arks wrote such blocks for refs with long names.
+    pub fn has_oversized_block(&self) -> bool {
+        let bs = self.footer.header.block_size as usize;
+        let ref_end = self.ref_section_end();
+        let mut off = 0usize;
+        while bs > 0 && off < ref_end && self.first_block_type() == Some(BLOCK_TYPE_REF) {
+            match self.slice_block_at(off) {
+                Ok((block, _, end)) if block[0] == BLOCK_TYPE_REF => {
+                    if end - off > bs {
+                        return true;
+                    }
+                    off = advance_block_offset(end, bs, ref_end);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn slice_block_at(&self, offset: usize) -> Result<(&[u8], usize, usize), RefsError> {
         let h_off = if offset == 0 {
             self.footer.header.header_size()
@@ -328,21 +410,29 @@ impl TableReader {
     pub fn seek_ref(&self, name: &str) -> Result<Option<RefRecord>, RefsError> {
         let ref_end = self.ref_section_end();
         let hlen = self.footer.header.header_size();
-        if ref_end <= hlen {
+        if ref_end <= hlen || self.first_block_type() != Some(BLOCK_TYPE_REF) {
             return Ok(None);
         }
 
         // If a ref index block exists, binary search it to find the exact `'r'` block offset.
         if self.footer.ref_index_position > 0 {
-            let (iblock, _, _) = self.slice_block_at(self.footer.ref_index_position as usize)?;
-            let idx_recs = decode_index_block(iblock)?;
-            let target_bytes = name.as_bytes();
-            let pos = idx_recs.partition_point(|r| r.last_key.as_slice() < target_bytes);
-            if pos >= idx_recs.len() {
-                return Ok(None);
-            }
-            let block_off = idx_recs[pos].offset as usize;
-            let (rblock, h_off, _) = self.slice_block_at(block_off)?;
+            // Each level leads to an earlier place in the file, the last one to a ref block.
+            let mut off = self.footer.ref_index_position as usize;
+            let (rblock, h_off) = loop {
+                let (block, h_off, _) = self.slice_block_at(off)?;
+                if block[0] == BLOCK_TYPE_REF {
+                    break (block, h_off);
+                }
+                let records = decode_index_block(block)?;
+                let at = records.partition_point(|r| r.last_key.as_slice() < name.as_bytes());
+                let Some(next) = records.get(at).map(|r| r.offset as usize) else {
+                    return Ok(None);
+                };
+                if next >= off {
+                    return Err(RefsError::Corrupt("reftable: an index leads back".into()));
+                }
+                off = next;
+            };
             return seek_ref_in_block(
                 rblock,
                 h_off,
@@ -378,7 +468,7 @@ impl TableReader {
     pub fn all_refs(&self) -> Result<Vec<RefRecord>, RefsError> {
         let ref_end = self.ref_section_end();
         let hlen = self.footer.header.header_size();
-        if ref_end <= hlen {
+        if ref_end <= hlen || self.first_block_type() != Some(BLOCK_TYPE_REF) {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
@@ -428,6 +518,13 @@ impl TableReader {
     /// Strictly verify every block (refs, index, logs) and ordering invariants.
     pub fn verify(&self) -> Result<(), RefsError> {
         let refs = self.all_refs()?;
+        if self.has_oversized_block() {
+            return Err(RefsError::Corrupt(
+                "reftable: a ref block is longer than the block size, so git cannot read it; \
+                 `arks pack-refs` writes the table anew"
+                    .into(),
+            ));
+        }
         for w in refs.windows(2) {
             if w[0].refname >= w[1].refname {
                 return Err(RefsError::Corrupt(format!(

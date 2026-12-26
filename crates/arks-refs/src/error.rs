@@ -16,6 +16,8 @@ pub enum RefsError {
     Corrupt(String),
     #[error("I/O error: {0}")]
     Io(String),
+    #[error("reftable: transaction failure: entry too large")]
+    TooLarge,
 }
 
 impl From<std::io::Error> for RefsError {
