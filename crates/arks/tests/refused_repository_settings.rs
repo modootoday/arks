@@ -53,7 +53,16 @@ fn nothing_is_done_with_a_value_that_git_refuses() {
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["init", "-q", "--bare", "../to.git"],
-        &["commit", "-q", "--allow-empty", "-m", "one"],
+        // Without the upkeep that git 2.56 does behind a commit that has ended.
+        &[
+            "-c",
+            "maintenance.auto=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "one",
+        ],
     ] {
         assert_eq!(run("git", &repo, args).0, Some(0), "git {args:?}");
     }
@@ -93,7 +102,10 @@ fn nothing_is_done_with_a_value_that_git_refuses() {
             assert_eq!(arks.0, Some(128), "{key} = {value}, {args:?}");
             let mut after = Vec::new();
             files(root, &mut after);
-            assert!(before == after, "{key} = {value}, {args:?} wrote something");
+            let gone = before.iter().filter(|file| !after.contains(file));
+            let new = after.iter().filter(|file| !before.contains(file));
+            let names: Vec<_> = gone.chain(new).map(|(name, _)| name).collect();
+            assert!(names.is_empty(), "{key} = {value}, {args:?}: {names:?}");
         }
     }
 }

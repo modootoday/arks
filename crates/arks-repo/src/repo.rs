@@ -569,6 +569,11 @@ mod tests {
         Oid::from_hex(&format!("{n:040x}")).unwrap()
     }
 
+    /// The path without links, in the form that a repository gives its work tree.
+    fn resolved(path: &Path) -> PathBuf {
+        crate::without_verbatim_prefix(fs::canonicalize(path).unwrap())
+    }
+
     fn seed_worktree(root: &Path) -> PathBuf {
         let git_dir = root.join(".git");
         std::fs::create_dir_all(git_dir.join("objects")).unwrap();
@@ -924,7 +929,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         // Canonical: an absolute work tree is resolved physically on Unix, and a macOS
         // temporary directory under `/var` resolves to `/private/var`.
-        let root = &fs::canonicalize(tmp.path()).unwrap();
+        let root = &resolved(tmp.path());
         let cwd = root.join("cwd");
         fs::create_dir_all(&cwd).unwrap();
         let gd = seed_standalone(root, "\tbare = false\n");
@@ -951,7 +956,7 @@ mod tests {
         );
         fs::create_dir_all(root.join("w/tree")).unwrap();
         let r = Repository::open_for_command(Some(&gd), &request(&cwd, None)).unwrap();
-        let tree = crate::without_verbatim_prefix(fs::canonicalize(root.join("w/tree")).unwrap());
+        let tree = resolved(&root.join("w/tree"));
         assert_eq!(r.work_tree(), Some(tree.as_path()));
         let env_wt = root.join("env");
         let r = Repository::open_for_command(Some(&gd), &request(&cwd, Some(&env_wt))).unwrap();
@@ -992,7 +997,7 @@ mod tests {
     #[test]
     fn layout_keys_need_a_repository_format_version() {
         let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = resolved(tmp.path());
         let elsewhere = root.join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
         for version in ["", "\trepositoryformatversion = -1\n"] {
@@ -1043,7 +1048,7 @@ mod tests {
     #[test]
     fn discovery_honours_core_worktree() {
         let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = resolved(tmp.path());
         let checkout = root.join("checkout");
         let dot_git = seed_worktree(&checkout);
         let elsewhere = root.join("elsewhere");
@@ -1090,7 +1095,7 @@ mod tests {
     #[test]
     fn linked_worktree_ignores_common_core_worktree_but_reads_config_worktree() {
         let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = resolved(tmp.path());
         let main = root.join("main");
         let common = seed_worktree(&main);
         let admin = common.join("worktrees/lw");
@@ -1197,7 +1202,7 @@ mod tests {
     #[test]
     fn config_bytes_open_as_git_reads_them() {
         let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = resolved(tmp.path());
         let gd = seed_standalone(&root, "\tbare = false\n");
         let cfg = gd.join("config");
         fs::write(
@@ -1268,7 +1273,7 @@ mod tests {
     #[test]
     fn invalid_core_bare_and_git_dir_naming_a_git_file() {
         let tmp = TempDir::new().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = resolved(tmp.path());
         let gd = seed_standalone(&root, "\tbare = maybe\n");
         let err = Repository::open_for_command(Some(&gd), &request(&root, None)).unwrap_err();
         assert_eq!(
