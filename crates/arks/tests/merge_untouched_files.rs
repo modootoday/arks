@@ -78,6 +78,9 @@ impl Repo {
         let dir = outer.path().join("r");
         fs::create_dir(&dir).unwrap();
         git(&dir, &["init", "-q", "-b", "main"]);
+        // git 2.56.1 goes on with it after `commit` has ended, and its lock file comes and goes
+        // while the repository is copied.
+        git(&dir, &["config", "maintenance.auto", "false"]);
         git(&dir, &["config", "core.autocrlf", "false"]);
         git(&dir, &["config", "core.safecrlf", "false"]);
         git(&dir, &["config", "core.trustctime", "false"]);
@@ -143,7 +146,10 @@ fn copy_all(from: &Path, to: &Path) {
                 fs::create_dir(&to).unwrap();
                 copy_all(&entry.path(), &to);
             }
-            false => drop(fs::copy(entry.path(), &to).unwrap()),
+            false => {
+                let from = entry.path();
+                fs::copy(&from, &to).unwrap_or_else(|error| panic!("{}: {error}", from.display()));
+            }
         }
     }
 }
