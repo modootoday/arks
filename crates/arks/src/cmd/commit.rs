@@ -14,7 +14,9 @@ use crate::cmd::commit_author::GivenAuthor;
 use crate::cmd::commit_paths::{
     check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
 };
-use crate::cmd::commit_staged::{after_pre_commit, move_head, staged, tree_of, tree_to_commit};
+use crate::cmd::commit_staged::{
+    HookIndex, after_pre_commit, move_head, staged, tree_of, tree_to_commit,
+};
 use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_dated};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
 use crate::cmd::hook_points;
@@ -792,7 +794,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     // A bad `--author` or `--date` counts before the hook.
     let given = GivenAuthor::read(o.author.as_deref(), o.date.as_deref())?;
     let reword = o.fixup.as_deref().is_some_and(|f| f.starts_with("reword:"));
-    let (mut entries, mut index) = if reword {
+    let (entries, index) = if reword {
         // `--fixup=reword:` records only a message: the tree stays HEAD's.
         let repo = open_repo()?;
         dry_run_index::refuse_locked(&repo)?;
@@ -820,7 +822,10 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     let may_be_empty = !merge_heads.is_empty() || o.allow_empty || reword;
     let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
     let whole = o.pathspecs.is_empty();
-    let after = after_pre_commit(&repo, o.no_verify, paths.then_some(&entries[..]), whole)?;
+    let staged_now = !reword && (o.all || !whole || o.patch || o.interactive);
+    let only = paths.then_some(&entries[..]);
+    let mut for_hooks = HookIndex::new(&repo, o.no_verify, only, staged_now)?;
+    let after = after_pre_commit(&repo, o.no_verify, &mut for_hooks, whole)?;
     let prev = match head.filter(|_| o.amend) {
         Some(h) => Some(crate::cmd::log_format::read_commit(&repo, &h)?),
         None => None,
@@ -949,6 +954,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         let show = o.date.is_some() || taken && !o.reset_author;
         print_commit_summary_dated(&repo, &coid, Some(show))?;
     }
+    drop(for_hooks);
     hook_points::after_commit(&repo, head.as_ref().filter(|_| o.amend), &coid);
     crate::cmd::merge_autostash::bring_back(&repo)
 }

@@ -813,6 +813,7 @@ pub fn run_kinetic_hook(
         }
     }
     crate::cmd::hooks::run_sync_hook_with_args(repo, false, hook_name, args, stdin_data)
+        .map_err(|_| CliError::Msg(format!("hook {hook_name} failed")))
 }
 
 /// Run the `commit-msg` hook (if configured and executable) on a proposed commit message,
@@ -847,7 +848,7 @@ pub fn run_commit_msg_hook(repo: &Repository, message: &str) -> CliResult<String
         message.to_string()
     };
     let _ = fs::remove_file(&msg_path);
-    res?;
+    res.map_err(|_| CliError::Msg("hook commit-msg failed".into()))?;
     Ok(updated)
 }
 

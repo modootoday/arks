@@ -1479,22 +1479,22 @@ fn install_recording_hooks(hooks_dir: &Path) {
     write_hook_script(
         hooks_dir,
         "pre-commit",
-        "#!/bin/sh\nset -e\ntest -n \"$GIT_INDEX_FILE\"\ntest -f \"$GIT_INDEX_FILE\"\nprintf 'pre-commit|%s|%s|%s\\n' \"$ARKS_LANE\" \"$ARKS_LANE_PATHS\" \"$ARKS_SWARM_ONTO\" >> \"$GIT_DIR/hook-log.txt\"\n",
+        "#!/bin/sh\nset -e\ntest -n \"$GIT_INDEX_FILE\"\ntest -f \"$GIT_INDEX_FILE\"\nprintf 'pre-commit|%s|%s|%s\\n' \"$ARKS_LANE\" \"$ARKS_LANE_PATHS\" \"$ARKS_SWARM_ONTO\" >> \"${GIT_DIR:-.git}/hook-log.txt\"\n",
     );
     write_hook_script(
         hooks_dir,
         "prepare-commit-msg",
-        "#!/bin/sh\nset -e\nprintf 'prepare-commit-msg|%s|%s|%s|%s\\n' \"$2\" \"$3\" \"$ARKS_LANE\" \"$ARKS_SWARM_ONTO\" >> \"$GIT_DIR/hook-log.txt\"\norig=$(cat \"$1\")\nprintf '[prep] %s\\n' \"$orig\" > \"$1\"\n",
+        "#!/bin/sh\nset -e\nprintf 'prepare-commit-msg|%s|%s|%s|%s\\n' \"$2\" \"$3\" \"$ARKS_LANE\" \"$ARKS_SWARM_ONTO\" >> \"${GIT_DIR:-.git}/hook-log.txt\"\norig=$(cat \"$1\")\nprintf '[prep] %s\\n' \"$orig\" > \"$1\"\n",
     );
     write_hook_script(
         hooks_dir,
         "commit-msg",
-        "#!/bin/sh\nset -e\nprintf 'commit-msg|%s|%s\\n' \"$ARKS_LANE\" \"$ARKS_SWARM_ONTO\" >> \"$GIT_DIR/hook-log.txt\"\nprintf '\\nReviewed-by: hook\\n' >> \"$1\"\n",
+        "#!/bin/sh\nset -e\nprintf 'commit-msg|%s|%s\\n' \"$ARKS_LANE\" \"$ARKS_SWARM_ONTO\" >> \"${GIT_DIR:-.git}/hook-log.txt\"\nprintf '\\nReviewed-by: hook\\n' >> \"$1\"\n",
     );
     write_hook_script(
         hooks_dir,
         "post-commit",
-        "#!/bin/sh\nset -e\nprintf 'post-commit|%s|%s|%s\\n' \"$ARKS_LANE\" \"$ARKS_LANE_PATHS\" \"$ARKS_SWARM_ONTO\" >> \"$GIT_DIR/hook-log.txt\"\n",
+        "#!/bin/sh\nset -e\nprintf 'post-commit|%s|%s|%s\\n' \"$ARKS_LANE\" \"$ARKS_LANE_PATHS\" \"$ARKS_SWARM_ONTO\" >> \"${GIT_DIR:-.git}/hook-log.txt\"\n",
     );
 }
 
@@ -4684,7 +4684,7 @@ fn issue_851_long_pre_commit_hook_does_not_block_disjoint_lane_or_status() {
     write_hook_script(
         &root.join(".git/hooks"),
         "pre-commit",
-        "#!/bin/sh\nif [ \"$ARKS_LANE\" = \"la\" ]; then\n  printf 'started\\n' > \"$GIT_DIR/la-hook-started.txt\"\n  sleep 4\nfi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$ARKS_LANE\" = \"la\" ]; then\n  printf 'started\\n' > \"${GIT_DIR:-.git}/la-hook-started.txt\"\n  sleep 4\nfi\nexit 0\n",
     );
 
     let la_child = Command::new(arks_bin())

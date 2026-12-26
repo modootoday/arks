@@ -795,7 +795,9 @@ fn commit_result(
         if o.edit { "merge" } else { "message" },
         None,
         &[],
-    )?;
+    )
+    .map_err(|_| CliError::Exit(1, "error: 'prepare-commit-msg' hook failed".into()))?;
+
     if o.edit {
         msg = edit_message(&git_dir, &msg)?;
     }

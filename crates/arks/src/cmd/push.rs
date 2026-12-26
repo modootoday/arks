@@ -712,9 +712,10 @@ fn run_pre_push(
     updates: &[LocalPush],
     remote_refs: &[(String, Oid)],
 ) -> CliResult<()> {
-    let Some(hook) = crate::cmd::hooks::executable_hook_path(repo, "pre-push")? else {
+    const HOOK: &str = "pre-push";
+    if crate::cmd::hooks::executable_hook_path(repo, HOOK)?.is_none() {
         return Ok(());
-    };
+    }
     let hex_len = updates
         .iter()
         .find_map(|u| u.new.as_ref().map(|o| o.to_hex().len()))
@@ -734,28 +735,14 @@ fn run_pre_push(
         };
         stdin.push_str(&format!("{lref} {loid} {} {remote}\n", u.dst));
     }
-    let mut cmd = crate::cmd::hooks::hook_command(&hook);
-    cmd.arg(name)
-        .arg(url)
-        .env("GIT_DIR", crate::cmd::hooks::hook_env_path(repo.git_dir()))
-        .stdin(std::process::Stdio::piped());
-    match crate::util::work_tree(repo) {
-        Ok(wt) => {
-            cmd.current_dir(&wt)
-                .env("GIT_WORK_TREE", crate::cmd::hooks::hook_env_path(&wt));
-        }
-        Err(_) => {
-            cmd.current_dir(repo.git_dir());
-        }
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| CliError::Msg(format!("pre-push: {e}")))?;
-    if let Some(mut s) = child.stdin.take() {
-        let _ = s.write_all(stdin.as_bytes());
-    }
-    let st = child.wait()?;
-    if !st.success() {
+    let ran = crate::cmd::hooks::run_sync_hook_with_args(
+        repo,
+        false,
+        HOOK,
+        &[name, url],
+        Some(stdin.as_bytes()),
+    );
+    if ran.is_err() {
         return Err(CliError::Exit(
             1,
             format!("error: failed to push some refs to '{url}'"),

@@ -52,6 +52,7 @@ pub mod gitk;
 pub mod grep;
 pub mod gui;
 pub mod history;
+mod hook_env;
 mod hook_points;
 pub mod hooks;
 pub mod host_skew;

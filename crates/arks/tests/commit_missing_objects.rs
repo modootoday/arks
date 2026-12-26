@@ -101,3 +101,30 @@ fn a_submodule_and_a_directory_without_a_change_need_no_object() {
     ok(&r, &["commit", "-qm", "three"]);
     assert_eq!(ok(&r, &["log", "--format=%s"]), "three\ntwo\none\n");
 }
+
+/// The hook leaves `GIT_INDEX_FILE` set, which names the index of the repository it runs for.
+#[test]
+#[cfg(unix)]
+fn a_hook_makes_no_broken_commit_in_another_repository() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let r = repository(dir.path(), "r");
+    let other = repository(dir.path(), "other");
+    fs::write(other.join("new"), "new\n").unwrap();
+    let hook = r.join(".git/hooks/pre-commit");
+    fs::create_dir_all(r.join(".git/hooks")).unwrap();
+    let text =
+        "#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE\ncd ../other && \"$ARKS\" commit -qm inner\n";
+    fs::write(&hook, text).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(r.join("d/b"), "changed\n").unwrap();
+    let out = arks(&r, &["commit", "-qam", "two"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("for 'd/b'\nerror: Error building trees\n"),
+        "{err}"
+    );
+    assert_eq!(ok(&other, &["log", "--format=%s"]), "one\n");
+    assert_eq!(ok(&r, &["log", "--format=%s"]), "one\n");
+}
