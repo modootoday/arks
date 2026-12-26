@@ -1,7 +1,9 @@
 //! Config file discovery, scope resolution, and recursive include loading.
 
 use super::types::bool_value;
+use crate::cmd::mail::plain_io;
 use crate::error::{CliError, CliResult};
+use arks_config::{ConfigEntry, ConfigFile, ConfigScope, ConfigSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -174,7 +176,7 @@ pub(super) fn resolve_loc(
             if worktree_config_enabled(&common) {
                 Loc::File {
                     path: gd.join("config.worktree"),
-                    scope: "worktree",
+                    scope: "local",
                 }
             } else if common
                 .join("worktrees")
@@ -210,71 +212,149 @@ pub(super) fn shown(p: &Path) -> String {
     }
 }
 
-fn load_file(
-    path: &Path,
-    scope: &'static str,
-    includes: bool,
-    git_dir: Option<&Path>,
-    depth: usize,
-    out: &mut Vec<Ent>,
-    must_exist: bool,
-) -> CliResult<()> {
-    let text = match fs::read(path) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(e) => {
-            if must_exist {
-                return Err(CliError::fatal(format!(
-                    "unable to read config file '{}': {}",
-                    path.display(),
-                    io_reason(&e)
-                )));
-            }
-            return Ok(());
+/// The entries of a source, and why its reading ended early.
+pub(super) struct Found {
+    pub(super) entries: Vec<Ent>,
+    pub(super) end: CliResult<()>,
+}
+
+/// The entries of `loc` for a lookup.
+pub(super) fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
+    let found = find(loc, includes)?;
+    match found.end {
+        // Measured: a file that cannot be opened is as an empty one here, after the warning.
+        Err(CliError::Exit(128, why)) if why.starts_with(UNREAD) => Ok(found.entries),
+        // Measured: a lookup in a blob says so and answers from the lines before.
+        Err(CliError::Exit(128, why)) if matches!(loc, Loc::Blob(_)) => {
+            eprintln!("{}", why.lines().next().unwrap_or_default());
+            Ok(found.entries)
         }
-    };
-    let entries = arks_config::parse_config_text(&text).map_err(|e| {
-        CliError::fatal(format!(
-            "bad config line {} in file {}",
-            e.line,
-            shown(path)
-        ))
-    })?;
-    for e in entries {
-        let should_include = if includes && depth < 10 {
-            if e.key == "include.path" {
-                true
-            } else if let Some(cond) = arks_config::include_if_condition(&e.key) {
-                arks_config::include_if_matches(cond, path, git_dir)
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if should_include && let Some(v) = e.value.as_deref() {
-            let inc = expand_tilde(v);
-            let inc = if inc.is_relative() {
-                path.parent().unwrap_or(Path::new(".")).join(inc)
-            } else {
-                inc
-            };
-            out.push(Ent {
-                key: e.key.clone(),
-                value: e.value.clone(),
-                scope,
-                origin: format!("file:{}", shown(path)),
-            });
-            load_file(&inc, scope, includes, git_dir, depth + 1, out, false)?;
-            continue;
-        }
-        out.push(Ent {
-            key: e.key,
-            value: e.value,
-            scope,
-            origin: format!("file:{}", shown(path)),
-        });
+        end => end.map(|()| found.entries),
     }
-    Ok(())
+}
+
+const UNREAD: &str = "fatal: unable to read config file";
+
+/// The entries of `loc` for `--list`, which shows those before the error too.
+pub(super) fn find(loc: &Loc, includes: bool) -> CliResult<Found> {
+    match loc {
+        Loc::File { path, scope } => {
+            let git_dir = git_dir()?;
+            let file = named(path, scope);
+            if let Err(why) = fs::read(path) {
+                let (missing, why) = (why.kind() == std::io::ErrorKind::NotFound, plain_io(&why));
+                if !missing {
+                    eprintln!("warning: unable to access '{}': {why}", file.shown);
+                }
+                let end = Err(CliError::Exit(
+                    128,
+                    format!("{UNREAD} '{}': {why}", file.shown),
+                ));
+                return Ok(Found {
+                    entries: Vec::new(),
+                    end,
+                });
+            }
+            let (set, read) =
+                ConfigSet::read_file(&file, ConfigScope::Command, git_dir.as_deref(), includes);
+            let entries = set.entries().iter().map(|e| ent(e, Some(scope))).collect();
+            Ok(Found {
+                entries,
+                end: read.map_err(refused),
+            })
+        }
+        Loc::Blob(spec) => blob(spec),
+        Loc::Merged => {
+            let place = git_dir()?.and_then(|_| crate::util::config_place());
+            let set = ConfigSet::read_listed(place.as_ref(), includes).map_err(refused)?;
+            Ok(Found {
+                entries: set.entries().iter().map(|e| ent(e, None)).collect(),
+                end: Ok(()),
+            })
+        }
+    }
+}
+
+fn refused(why: arks_config::ConfigError) -> CliError {
+    CliError::Exit(128, why.to_string())
+}
+
+fn ent(entry: &ConfigEntry, scope: Option<&'static str>) -> Ent {
+    Ent {
+        key: entry.key.clone(),
+        value: entry.value.clone(),
+        scope: scope.unwrap_or(match entry.scope {
+            ConfigScope::System => "system",
+            ConfigScope::Global => "global",
+            ConfigScope::Local => "local",
+            ConfigScope::Worktree => "worktree",
+            ConfigScope::Env | ConfigScope::Command => "command",
+        }),
+        origin: match &entry.shown {
+            Some(file) => format!("file:{file}"),
+            None => "command line:".into(),
+        },
+    }
+}
+
+/// A file as git names it, which works from the top of the work tree: below it, the path of
+/// the directory comes first.
+pub(super) fn from_the_top(path: &Path) -> String {
+    let below = || {
+        let repo = crate::util::open_repo_unchecked().ok()??;
+        let cwd = std::env::current_dir().ok()?;
+        let below = cwd.strip_prefix(repo.work_tree()?).ok()?;
+        Some(below.join(path).display().to_string())
+    };
+    match path.is_relative() {
+        true => below().unwrap_or_else(|| path.display().to_string()),
+        false => path.display().to_string(),
+    }
+}
+
+fn named(path: &Path, scope: &str) -> ConfigFile {
+    let place = crate::util::config_place().filter(|_| scope == "local");
+    let own = place.map(|place| match path.ends_with("config.worktree") {
+        true => place.worktree().clone(),
+        false => place.config().clone(),
+    });
+    ConfigFile {
+        path: path.to_path_buf(),
+        shown: own.map_or_else(|| from_the_top(path), |file| file.shown),
+    }
+}
+
+fn blob(spec: &str) -> CliResult<Found> {
+    let failed = |why: String| {
+        CliError::Exit(
+            128,
+            format!("error: {why}\nfatal: error processing config file(s)"),
+        )
+    };
+    let repo = crate::util::open_repo()?;
+    let Ok(oid) = crate::cmd::shared::resolve_rev(&repo, spec) else {
+        return Ok(Found {
+            entries: Vec::new(),
+            end: Err(failed(format!("unable to resolve config blob '{spec}'"))),
+        });
+    };
+    let object = repo.get_object(&oid)?;
+    let (mut entries, mut end) = (Vec::new(), Ok(()));
+    for entry in arks_config::Entries::new(&object.payload) {
+        match entry {
+            Ok(entry) => {
+                let entry = arks_config::RawEntry::from(entry);
+                entries.push(Ent {
+                    key: entry.key,
+                    value: entry.value,
+                    scope: "command",
+                    origin: format!("blob:{spec}"),
+                });
+            }
+            Err(line) => end = Err(failed(format!("bad config line {line} in blob {spec}"))),
+        }
+    }
+    Ok(Found { entries, end })
 }
 
 pub(super) fn io_reason(e: &std::io::Error) -> &'static str {
@@ -283,100 +363,6 @@ pub(super) fn io_reason(e: &std::io::Error) -> &'static str {
         std::io::ErrorKind::PermissionDenied => "Permission denied",
         _ => "Input/output error",
     }
-}
-
-pub(super) fn load(loc: &Loc, includes: bool) -> CliResult<Vec<Ent>> {
-    let mut out = Vec::new();
-    match loc {
-        Loc::File { path, scope } => {
-            let must = *scope == "command";
-            let gd = git_dir()?;
-            load_file(path, scope, includes, gd.as_deref(), 0, &mut out, must)?;
-        }
-        Loc::Blob(spec) => {
-            let repo = crate::util::open_repo()?;
-            let oid = crate::cmd::shared::resolve_rev(&repo, spec)
-                .map_err(|_| CliError::fatal(format!("unable to resolve config blob '{spec}'")))?;
-            let obj = repo.get_object(&oid)?;
-            let text = String::from_utf8_lossy(&obj.payload).into_owned();
-            let entries = arks_config::parse_config_text(&text).map_err(|e| {
-                CliError::Exit(
-                    128,
-                    format!(
-                        "error: bad config line {} in blob {spec}\nfatal: error processing config file(s)",
-                        e.line
-                    ),
-                )
-            })?;
-            for e in entries {
-                out.push(Ent {
-                    key: e.key,
-                    value: e.value,
-                    scope: "command",
-                    origin: format!("blob:{spec}"),
-                });
-            }
-        }
-        Loc::Merged => {
-            let gd = git_dir()?;
-            let nosystem = std::env::var("GIT_CONFIG_NOSYSTEM")
-                .map(|v| bool_value(Some(&v)).unwrap_or(true))
-                .unwrap_or(false);
-            if !nosystem {
-                load_file(
-                    &system_path(),
-                    "system",
-                    includes,
-                    gd.as_deref(),
-                    0,
-                    &mut out,
-                    false,
-                )?;
-            }
-            for p in global_paths() {
-                load_file(&p, "global", includes, gd.as_deref(), 0, &mut out, false)?;
-            }
-            if let Some(ref gd) = gd {
-                let common = common_dir(gd);
-                load_file(
-                    &common.join("config"),
-                    "local",
-                    includes,
-                    Some(gd.as_path()),
-                    0,
-                    &mut out,
-                    false,
-                )?;
-                if worktree_config_enabled(&common) {
-                    load_file(
-                        &gd.join("config.worktree"),
-                        "worktree",
-                        includes,
-                        Some(gd.as_path()),
-                        0,
-                        &mut out,
-                        false,
-                    )?;
-                }
-            }
-            // Environment (`GIT_CONFIG_COUNT`) and `-c` / `GIT_CONFIG_PARAMETERS`.
-            let set = arks_config::ConfigSet::load(None);
-            for e in set.entries() {
-                if matches!(
-                    e.scope,
-                    arks_config::ConfigScope::Env | arks_config::ConfigScope::Command
-                ) {
-                    out.push(Ent {
-                        key: e.key.clone(),
-                        value: e.value.clone(),
-                        scope: "command",
-                        origin: "command line:".into(),
-                    });
-                }
-            }
-        }
-    }
-    Ok(out)
 }
 
 pub(super) fn expand_tilde(v: &str) -> PathBuf {

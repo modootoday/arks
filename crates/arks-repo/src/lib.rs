@@ -24,7 +24,7 @@
 #![forbid(unsafe_code)]
 
 mod ancestry;
-mod config_text;
+mod config_place;
 mod discover;
 mod error;
 mod index_stand_in;
@@ -38,7 +38,8 @@ pub use ancestry::{
     CommitGraph, ancestor_set, first_parent_set, is_ancestor_first_parent, merge_base_oid,
     merge_bases, merge_bases_of_many,
 };
-pub use config_text::{config_bool, config_number};
+pub use arks_config::{config_bool, config_number};
+pub use config_place::config_place;
 pub use discover::{
     Discovery, GitDirKind, discover, discover_git_dir, parse_commondir, parse_gitdir_file,
     resolve_common_dir,
@@ -47,7 +48,7 @@ pub use error::RepoError;
 pub use index_stand_in::IndexStandIn;
 pub use named_index::{index_file_for_made, index_file_for_started_in};
 pub use path_merge::{PathEntries, PathMergeStop, commit_entries, merge_commit_paths, merge_paths};
-pub use repo::{NEWER_FORMAT_VERSION, Repository};
+pub use repo::{NEWER_FORMAT_VERSION, Repository, check_own_config};
 pub use tree::{commit_tree_map, flatten_tree, flatten_tree_entries, head_blob_map, tree_blob_map};
 pub use work_tree::{
     CoreLayout, GitDirReached, ResolvedWorkTree, WorkTreeRequest, is_bare, resolve_work_tree,

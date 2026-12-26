@@ -1,10 +1,12 @@
 //! Composed repository handle (store + refs).
 
 use crate::RepoError;
+use crate::config_place;
 use crate::discover::{GitDirKind, discover, resolve_common_dir};
 use crate::work_tree::{
     CoreLayout, GitDirReached, WorkTreeRequest, is_bare, read_core_layout, resolve_work_tree,
 };
+use arks_config::{ConfigError, ConfigFile, ConfigPlace};
 use arks_object::RawObject;
 use arks_oid::{Oid, OidKind};
 use arks_refs::{FilesystemRefStore, RefTarget};
@@ -72,11 +74,12 @@ impl Repository {
 
     fn discover_with(start: &Path, request: &WorkTreeRequest) -> Result<Self, RepoError> {
         let d = discover(start)?;
+        let place = config_place::of_found(&d, start);
         let reached = match (d.kind, d.work_tree) {
             (GitDirKind::Bare, _) | (_, None) => GitDirReached::DiscoveredGitDir,
             (_, Some(dir)) => GitDirReached::DiscoveredIn(dir),
         };
-        Self::open_git_dir(d.git_dir, d.kind, true, Some((reached, request)))
+        Self::open_git_dir(d.git_dir, d.kind, true, place, Some((reached, request)))
     }
 
     /// Open a known `$GIT_DIR` by path (must look like a Git directory), for callers
@@ -87,7 +90,7 @@ impl Repository {
     pub fn open(git_dir: impl AsRef<Path>) -> Result<Self, RepoError> {
         let git_dir = git_dir.as_ref().to_path_buf();
         let kind = kind_of_named_git_dir(&git_dir);
-        Self::open_git_dir(git_dir, kind, false, None)
+        Self::open_git_dir(git_dir, kind, false, None, None)
     }
 
     /// Open the repository a command runs in, resolving the work tree as git(1) does.
@@ -98,14 +101,10 @@ impl Repository {
         git_dir: Option<&Path>,
         request: &WorkTreeRequest,
     ) -> Result<Self, RepoError> {
-        let Some(git_dir) = git_dir else {
+        let Some(typed) = git_dir else {
             return Self::discover_with(&request.cwd, request);
         };
-        let git_dir = if git_dir.is_absolute() {
-            git_dir.to_path_buf()
-        } else {
-            request.cwd.join(git_dir)
-        };
+        let git_dir = request.cwd.join(typed);
         // A `GIT_DIR` that names a `.git` file is followed, as in git(1).
         let git_dir = if git_dir.is_file() {
             crate::discover::read_git_file(&git_dir)?
@@ -113,10 +112,12 @@ impl Repository {
             git_dir
         };
         let kind = kind_of_named_git_dir(&git_dir);
+        let place = config_place::of_named(typed, &git_dir, &request.cwd);
         Self::open_git_dir(
             git_dir,
             kind,
             false,
+            place,
             Some((GitDirReached::Explicit, request)),
         )
     }
@@ -125,6 +126,7 @@ impl Repository {
         git_dir: PathBuf,
         kind: GitDirKind,
         already_discovered: bool,
+        place: Option<ConfigPlace>,
         resolve: Option<(GitDirReached, &WorkTreeRequest)>,
     ) -> Result<Self, RepoError> {
         if !already_discovered && !git_dir.join("HEAD").is_file() {
@@ -143,8 +145,9 @@ impl Repository {
         } else {
             FilesystemRefStore::open_with_common(&git_dir, Some(&common_dir))?
         };
-        let meta = read_repo_config_meta(&common_dir.join("config"))?;
-        let core = core_layout(&git_dir, &common_dir, &meta, resolve.is_some())?;
+        let place = place.unwrap_or_else(|| ConfigPlace::whole(&git_dir));
+        let meta = read_repo_config_meta(&place.first(place.config()))?;
+        let core = core_layout(&place, &git_dir, &common_dir, &meta, resolve.is_some())?;
         let (work_tree, own_core_bare, bare_and_worktree_conflict) = match resolve {
             // Without a repository format version neither `core.bare` nor `core.worktree`
             // decides the work tree. Measured: `rev-parse --is-bare-repository` still answers
@@ -334,10 +337,10 @@ fn read_shallow_commits(path: &Path) -> HashSet<Oid> {
 /// fatal for a command that needs a repository, a warning for one that also runs outside it.
 pub const NEWER_FORMAT_VERSION: &str = "Expected git repo version <= 1, found ";
 
-fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError> {
+fn read_repo_config_meta(config: &ConfigFile) -> Result<RepoConfigMeta, RepoError> {
     // Bytes, as git reads them: a value that is not UTF-8 must not hide `core.bare` or
     // the `extensions.*` refusal.
-    let Ok(text) = fs::read(config_path) else {
+    let Ok(text) = fs::read(&config.path) else {
         return Ok(RepoConfigMeta {
             object_format: ObjectFormat::Sha1,
             format_version: 0,
@@ -353,25 +356,25 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
     let mut version_seen = false;
     let mut unknown_extensions = Vec::new();
     let mut worktree_config = false;
-    let entries = crate::config_text::entries(&text).map_err(|n| {
-        RepoError::Fatal(format!(
-            "bad config line {n} in file {}",
-            config_path.display()
-        ))
+    let entries = arks_config::entries(&text).map_err(|n| {
+        // A value that is refused counts first when it stands before the line.
+        let line = format!("bad config line {n} in file {}", config.shown);
+        let first = read_core_layout(&text, Path::new(&config.shown), &mut CoreLayout::default());
+        RepoError::Fatal(first.err().unwrap_or(line))
     })?;
-    report_keys_without_section(config_path, &entries);
+    report_keys_without_section(&config.path, &entries);
     for e in entries.iter().filter(|e| e.subsection.is_none()) {
         let val = e.value.as_deref();
         match (e.section.as_str(), e.key.as_str()) {
             ("core", "repositoryformatversion") => {
                 // git takes a number of 32 bits here.
-                format_version = crate::config_text::config_number(val.unwrap_or_default())
+                format_version = arks_config::config_number(val.unwrap_or_default())
                     .and_then(|n| i32::try_from(n).map_err(|_| "out of range"))
                     .map_err(|why| {
                         RepoError::Fatal(format!(
                             "bad numeric config value '{}' for 'core.repositoryformatversion' in file {}: {why}",
                             String::from_utf8_lossy(val.unwrap_or_default()),
-                            config_path.display()
+                            config.shown
                         ))
                     })?;
                 version_seen = true;
@@ -384,7 +387,7 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
                 _ => {}
             },
             ("extensions", "worktreeconfig") => {
-                worktree_config = crate::config_text::config_bool(val).ok_or_else(|| {
+                worktree_config = arks_config::config_bool(val).ok_or_else(|| {
                     RepoError::Fatal(format!(
                         "bad boolean config value '{}' for 'extensions.worktreeconfig'",
                         String::from_utf8_lossy(val.unwrap_or_default())
@@ -410,7 +413,7 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
     let layout_in_format = version_seen && format_version != -1;
     let format_version = u32::try_from(format_version).unwrap_or(0);
     let mut core = CoreLayout::default();
-    read_core_layout(&text, config_path, &mut core).map_err(RepoError::Fatal)?;
+    read_core_layout(&text, Path::new(&config.shown), &mut core).map_err(RepoError::Fatal)?;
     Ok(RepoConfigMeta {
         object_format,
         format_version,
@@ -426,7 +429,7 @@ fn read_repo_config_meta(config_path: &Path) -> Result<RepoConfigMeta, RepoError
 /// `error: key does not contain a section: <key>` and goes on (measured: 2.43.0, host,
 /// advisory, once per read of the file). Reported once per file and process here, since
 /// one command may open the repository more than once.
-fn report_keys_without_section(config_path: &Path, entries: &[crate::config_text::Entry]) {
+fn report_keys_without_section(config_path: &Path, entries: &[arks_config::Entry]) {
     static REPORTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     if !entries.iter().any(|e| e.section.is_empty()) {
         return;
@@ -454,6 +457,7 @@ fn report_keys_without_section(config_path: &Path, entries: &[crate::config_text
 /// the repository config: neither the `GIT_COMMON_DIR` variable nor `config.worktree`
 /// changes its `core.bare` there.
 fn core_layout(
+    place: &ConfigPlace,
     git_dir: &Path,
     common_dir: &Path,
     meta: &RepoConfigMeta,
@@ -468,12 +472,34 @@ fn core_layout(
     };
     if for_command
         && meta.worktree_config
-        && let Ok(text) = fs::read(git_dir.join("config.worktree"))
+        && let Ok(text) = fs::read(&place.worktree().path)
     {
-        read_core_layout(&text, &git_dir.join("config.worktree"), &mut core)
-            .map_err(RepoError::Fatal)?;
+        read_core_layout(
+            &text,
+            Path::new(&place.first(place.worktree()).shown),
+            &mut core,
+        )
+        .map_err(RepoError::Fatal)?;
     }
     Ok(core)
+}
+
+/// The repository's own files alone, without those that they include. git reads them first,
+/// and refuses here a line that it cannot read, `core.bare` that is no boolean and
+/// `core.worktree` without a value.
+pub fn check_own_config(place: &ConfigPlace) -> Result<(), ConfigError> {
+    let read = || {
+        let common_dir = resolve_common_dir(place.git_dir())?;
+        let meta = read_repo_config_meta(&place.first(place.config()))?;
+        core_layout(place, place.git_dir(), &common_dir, &meta, true)
+    };
+    match read() {
+        Err(RepoError::Fatal(why)) if !why.starts_with(NEWER_FORMAT_VERSION) => {
+            Err(ConfigError::refused(why))
+        }
+        // Every other error is the command's own.
+        _ => Ok(()),
+    }
 }
 
 /// Kind of a git directory named by path: `.git` (a work tree's), one with a
@@ -993,6 +1019,13 @@ mod tests {
         assert_eq!(r.work_tree(), Some(lw.as_path()));
     }
 
+    /// The name of `file` in a message about a configuration: with `/` on Windows too.
+    fn shown(file: &Path) -> String {
+        file.display()
+            .to_string()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    }
+
     /// Stock git 2.43.0 (measured, host, advisory): a UTF-8 BOM is skipped; a value that
     /// is not UTF-8 hides neither `core.bare` nor the unknown-extension refusal.
     #[test]
@@ -1011,7 +1044,7 @@ mod tests {
         fs::write(&cfg, b"\xef\xbb[core]\n\tbare = false\n").unwrap();
         assert_eq!(
             Repository::open(&gd).unwrap_err(),
-            RepoError::Fatal(format!("bad config line 1 in file {}", cfg.display()))
+            RepoError::Fatal(format!("bad config line 1 in file {}", shown(&cfg)))
         );
         fs::write(
             &cfg,
@@ -1048,7 +1081,7 @@ mod tests {
         let bad = |v: &str, why: &str| {
             RepoError::Fatal(format!(
                 "bad numeric config value '{v}' for 'core.repositoryformatversion' in file {}: {why}",
-                cfg.display()
+                shown(&cfg)
             ))
         };
         let newer = |n: u32| RepoError::Fatal(format!("Expected git repo version <= 1, found {n}"));

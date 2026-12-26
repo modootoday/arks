@@ -399,7 +399,7 @@ fn smart_http_fetch_refspec_insteadof_extra_header_and_scoped_credential() {
     fs::write(
         &gh_cred_cfg,
         format!(
-            "[credential \"http://{listen}\"]\n\thelper = !'C:\\Program Files\\GitHub CLI\\gh.exe' auth git-credential\n"
+            "[credential \"http://{listen}\"]\n\thelper = !'C:\\\\Program Files\\\\GitHub CLI\\\\gh.exe' auth git-credential\n"
         ),
     )
     .unwrap();

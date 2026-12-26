@@ -7,6 +7,7 @@
 //!
 //! Spec: `.spec/sot/arks-cli-personality-factory.sot.md` rules 23-29.
 
+use super::config_check;
 use super::core::{
     Command, CommandContext, CommandLayer, CommandMeta, FlagExtension, FlagExtensionMeta, HelpMode,
     LayerId, print_version, wants_help_flag,
@@ -209,15 +210,24 @@ impl CommandRegistry {
         scored.into_iter().map(|(_, name)| name).collect()
     }
 
+    /// The global options, and the check of the configuration that the command needs.
+    fn parse_checked(&self, personality: Personality, raw_args: Vec<String>) -> GlobalParseAction {
+        config_check::checked(personality, parse_global_options(personality, raw_args))
+    }
+
     /// Dispatch a parsed command invocation through the registry.
     pub fn dispatch(&self, personality: Personality, raw_args: Vec<String>) -> ExitCode {
-        match parse_global_options(personality, raw_args) {
+        match self.parse_checked(personality, raw_args) {
             GlobalParseAction::PrintHelp => {
                 help_render::print_top_help(self, personality);
                 ExitCode::SUCCESS
             }
             GlobalParseAction::PrintVersion => {
                 print_version(personality);
+                ExitCode::SUCCESS
+            }
+            GlobalParseAction::Print(line) => {
+                println!("{line}");
                 ExitCode::SUCCESS
             }
             GlobalParseAction::Exit(code) => code,

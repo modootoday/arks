@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+arks-config = { workspace = true }
 arks-oid = { workspace = true }
 arks-object = { workspace = true }
 arks-store = { workspace = true }
