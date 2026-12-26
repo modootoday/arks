@@ -151,6 +151,13 @@ impl Change {
         edited.map(|text| self.text = text).is_some()
     }
 
+    /// A copy with the name `new` behind the section `old`. Says whether that is there.
+    pub(crate) fn copy_section(&mut self, old: &str, new: &str) -> bool {
+        let [old, new] = [old, new].map(|name| to_text(name.as_bytes()));
+        let edited = text::copy_section(&self.text, &old, &new);
+        edited.map(|text| self.text = text).is_some()
+    }
+
     /// Writes what the changes made of the text into the file and gives the lock back.
     pub(crate) fn save_changes(self) -> CliResult<()> {
         Ok(self.lock.write(&to_bytes(&self.text))?)

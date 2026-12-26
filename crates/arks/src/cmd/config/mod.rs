@@ -10,6 +10,7 @@
 //! (1 invalid key / missing, 2 no section, 5 unset missing / multiple values).
 //! Cite: <https://git-scm.com/docs/git-config>.
 
+mod branch;
 mod bytes;
 mod edit;
 mod loc;
@@ -18,6 +19,7 @@ mod text;
 mod types;
 mod writer;
 
+pub(crate) use branch::{move_branch_settings, remove_branch_settings};
 pub(crate) use edit::{
     Change, read_as_text, read_to_edit, shared_config, then, then_for_a_section,
 };

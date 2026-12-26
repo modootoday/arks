@@ -1,5 +1,5 @@
 use super::parse_color;
-use super::text::{edit_section, encode_value, replace_all, unset};
+use super::text::{copy_section, edit_section, encode_value, replace_all, unset};
 use super::types::parse_key;
 
 #[test]
@@ -108,4 +108,22 @@ fn a_section_is_renamed_by_its_name_as_it_is_written() {
         let text = format!("[n \"m\"]\n\t{line}\n\ty = 1\n");
         assert_eq!(renamed(header, "remote.o"), Some(text), "{header}");
     }
+}
+
+/// Measured with git 2.43.0 and 2.56.1.
+#[test]
+fn a_copy_of_a_section_stands_behind_it() {
+    let x = "[branch \"x\"]\n\tremote = o\n\t# in x\n\n";
+    let y = x.replace("\"x\"", "\"n.New/A.b\"");
+    let text = format!("# top\n{x}[a]\n\tb = c\n{x}");
+    assert_eq!(
+        copy_section(&text, "branch.x", "branch.n.New/A.b"),
+        Some(format!("# top\n{x}{y}[a]\n\tb = c\n{x}{y}"))
+    );
+    assert_eq!(copy_section(&text, "branch.X", "branch.y"), None);
+    let beside = "[branch \"x\"] remote = o\n\tmerge = m\n";
+    assert_eq!(
+        copy_section(beside, "branch.x", "branch.y"),
+        Some(format!("{beside}[branch \"y\"]\n\tmerge = m\n"))
+    );
 }
