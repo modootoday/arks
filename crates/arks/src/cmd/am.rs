@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 
 mod half_way;
 mod in_the_way;
+mod leftover;
 mod moved;
 mod three_way;
 
@@ -133,7 +134,6 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
     let p = parse("am", args, crate::cmd::porcelain_opts::AM, Mode::default())?;
     let repo = open_repo()?;
     let dir = state_dir(&repo);
-    let in_progress = dir.join("applying").exists() || dir.join("last").exists();
     let action = [
         "continue",
         "resolved",
@@ -146,8 +146,8 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
     .into_iter()
     .find(|a| p.flag(a).is_some() || p.last(a).is_some());
     if let Some(a) = action {
-        if !in_progress {
-            return Err(not_resuming());
+        if !leftover::check_action(&dir, a)? {
+            return Ok(());
         }
         drop(repo);
         let missing = match a {
@@ -237,11 +237,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
         f.extend(p.after_dashdash());
         f
     };
-    if in_progress {
-        return Err(CliError::fatal(
-            "previous rebase directory .git/rebase-apply still exists but mbox given.",
-        ));
-    }
+    leftover::check_mails(&dir)?;
     {
         let git = repo.git_dir();
         if git.join("rebase-merge").is_dir() {
