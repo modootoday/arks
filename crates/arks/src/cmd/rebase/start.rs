@@ -1,19 +1,92 @@
-//! What the start of a rebase tells, and the way back when it is refused.
+//! What `rebase` starts from, what the start tells, and the ends without an open rebase.
 
-use crate::cmd::shared::abbrev_hex;
-use crate::error::CliResult;
+use super::{Opts, autostash};
+use crate::cmd::shared::{ObjKind, abbrev_hex, peel_to_kind, resolve_rev};
+use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
+use arks_refs::RefTarget;
 use arks_repo::Repository;
+use std::fs;
+use std::path::Path;
 
-/// Nothing may have changed when a hook refuses the start: back to the branch or commit
-/// where `rebase <upstream> <branch>` was called, if that was not `<branch>`.
-pub(super) fn go_back(repo: Repository, from: Option<String>) -> CliResult<()> {
-    drop(repo);
-    if let Some(from) = from {
-        let from = from.strip_prefix("refs/heads/").unwrap_or(&from).to_owned();
-        crate::cmd::branch::checkout_inner(&["-q".into(), from])?;
+/// The name in `head-name` when no branch is rebased.
+pub(super) const DETACHED: &str = "detached HEAD";
+
+/// The commit and the full name of `<branch>` in `rebase <upstream> <branch>`: only the short
+/// name of a branch means the branch, everything else a commit.
+pub(super) fn named(repo: &Repository, name: &str) -> CliResult<(Oid, String)> {
+    let full = format!("refs/heads/{name}");
+    if let Ok(tip) = repo.refs().resolve(&full) {
+        crate::cmd::branch::refuse_branch_held_elsewhere(repo, name, &full)?;
+        return Ok((tip, full));
     }
+    resolve_rev(repo, name)
+        .and_then(|oid| peel_to_kind(repo, &oid, ObjKind::Commit, name))
+        .map(|oid| (oid, DETACHED.into()))
+        .map_err(|_| CliError::fatal(format!("no such branch/commit '{name}'")))
+}
+
+/// Give the work tree and the index the files of `to`. The commit that they had is returned.
+pub(super) fn switch_files(
+    repo: &Repository,
+    work: &Path,
+    at: Option<Oid>,
+    to: &Oid,
+) -> CliResult<Oid> {
+    let at = at.ok_or_else(|| CliError::Msg("could not determine HEAD revision".into()))?;
+    crate::cmd::switch_tree::two_way_switch(repo, work, Some(&at), to)?;
+    Ok(at)
+}
+
+/// There is nothing to rebase in `<branch>`: only switch to it.
+pub(super) fn go_to(
+    repo: &mut Repository,
+    at: Option<Oid>,
+    (to, full): (&Oid, &str),
+    name: &str,
+) -> CliResult<()> {
+    let work = crate::util::work_tree(repo)?;
+    let at = match switch_files(repo, &work, at, to) {
+        Ok(at) => at,
+        Err(why) => {
+            print_error(&why);
+            eprintln!("error: could not switch to {name}");
+            return Err(CliError::silent(1));
+        }
+    };
+    // As in git, the log of HEAD has a second line when HEAD is on that branch already.
+    let is_on_it = matches!(repo.head_target()?, RefTarget::Symbolic(name) if name == full);
+    if full == DETACHED {
+        repo.refs_mut().update("HEAD", to, None)?;
+    } else {
+        repo.refs_mut().set_symbolic("HEAD", full)?;
+    }
+    let what = format!("rebase: checkout {name}");
+    for _ in 0..=usize::from(is_on_it) {
+        let _ = crate::reflog::append_reflog(repo, "HEAD", Some(&at), to, &what);
+    }
+    crate::cmd::hooks::run_post_checkout_best_effort(repo, &at, to);
     Ok(())
+}
+
+/// The files of the new base could not be checked out: no rebase is left open, and the edits
+/// that were set aside come back.
+pub(super) fn not_detached(
+    repo: &Repository,
+    dir: &Path,
+    o: &Opts,
+    why: &CliError,
+) -> CliResult<CliError> {
+    print_error(why);
+    autostash::bring_back(repo, dir)?;
+    fs::remove_dir_all(dir)?;
+    let could = if o.apply { "Could" } else { "could" };
+    Ok(CliError::Exit(1, format!("error: {could} not detach HEAD")))
+}
+
+fn print_error(why: &CliError) {
+    let text = why.to_string();
+    eprintln!("error: {}", text.strip_prefix("error: ").unwrap_or(&text));
 }
 
 pub(super) fn tell_skipped(repo: &Repository, skipped: &[Oid]) {

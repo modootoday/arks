@@ -562,7 +562,7 @@ pub(crate) fn branch_ref(name: &str) -> String {
 /// Refuse to attach `HEAD` to a branch another worktree has checked out: two
 /// checkouts of one branch leave the other one stale after a commit
 /// (git-checkout: "fatal: '<name>' is already used by worktree at '<path>'").
-fn refuse_branch_held_elsewhere(
+pub(super) fn refuse_branch_held_elsewhere(
     repo: &arks_repo::Repository,
     name: &str,
     full: &str,
