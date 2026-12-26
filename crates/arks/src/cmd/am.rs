@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 mod half_way;
 mod in_the_way;
 mod leftover;
+mod modes;
 mod moved;
 mod three_way;
 
@@ -174,7 +175,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
                 let head_map = crate::cmd::shared::head_blob_map(&repo)?;
                 drop(repo);
                 if let Some(m) = msgs.first() {
-                    commit_message(m, &o, &head_map, &[], None)?;
+                    commit_message(m, &o, &head_map, (&[], &modes::Modes::new()), None)?;
                 }
                 bump(&dir)?;
                 resume(&dir, false)
@@ -461,7 +462,7 @@ fn resume(dir: &Path, commit_stopped: bool) -> CliResult<()> {
         if !o.quiet {
             println!("Applying: {}", message_subject(msg, &o));
         }
-        commit_message(msg, &o, &head_map, &deltas, None)?;
+        commit_message(msg, &o, &head_map, (&deltas, &modes::Modes::new()), None)?;
         bump(dir)?;
     }
     let last = read_num(dir, "last")?;
@@ -787,10 +788,17 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
                     }
                     Err(stopped(errors))
                 };
-                commit_message(msg, o, &head_map, &change.deltas, Some(&write))
+                commit_message(
+                    msg,
+                    o,
+                    &head_map,
+                    (&change.deltas, &modes::Modes::new()),
+                    Some(&write),
+                )
             }
         };
     }
+    let modes = modes::after(&files, &index);
     let mut deltas = Vec::new();
     for fp in &files {
         let shown = fp.display_path().to_string();
@@ -844,7 +852,7 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
                 });
             }
             _ => {
-                if base != tip {
+                if base != tip || modes::is_changed(&shown, &modes, &index) {
                     deltas.push(PathDelta {
                         path: shown.clone(),
                         base,
@@ -855,14 +863,14 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
         }
     }
     drop(repo);
-    commit_message(msg, o, &head_map, &deltas, None)
+    commit_message(msg, o, &head_map, (&deltas, &modes), None)
 }
 
 fn commit_message(
     msg: &MailMessage,
     o: &Opts,
     head_map: &std::collections::HashMap<String, arks_oid::Oid>,
-    deltas: &[PathDelta],
+    (deltas, modes): (&[PathDelta], &modes::Modes),
     write: Option<&dyn Fn() -> CliResult<()>>,
 ) -> CliResult<()> {
     let mut author = commit_signature()?;
@@ -917,7 +925,7 @@ fn commit_message(
         write()?;
     }
     if deltas.is_empty() {
-        // Only modes change, or every file was filtered out (--include / --exclude).
+        // `write` changed modes only, or every file was filtered out (--include / --exclude).
         pre_applypatch()?;
         crate::cmd::replay::commit_tree(head_map, message, author, committer)?;
         post_applypatch();
@@ -926,6 +934,7 @@ fn commit_message(
     crate::cmd::replay::apply_checked_before_commit(
         head_map,
         deltas,
+        modes,
         message,
         author,
         committer,
