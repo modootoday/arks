@@ -10,6 +10,8 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-ls-files>.
 
+mod selected;
+
 use crate::cmd::attr::{AttrValue, Attributes};
 use crate::cmd::ignore::Ignore;
 use crate::error::{CliError, CliResult};
@@ -17,6 +19,7 @@ use crate::util::{open_repo, read_index, read_index_raw, work_tree};
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
+use selected::Selected;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
@@ -258,11 +261,11 @@ impl Ctx<'_> {
             while common < pre.len() && common + 1 < comps.len() && pre[common] == comps[common] {
                 common += 1;
             }
-            format!(
-                "{}{}",
-                "../".repeat(pre.len() - common),
-                comps[common..].join("/")
-            )
+            let up = "../".repeat(pre.len() - common);
+            match up + &comps[common..].join("/") {
+                here if here.is_empty() => "./".to_string(),
+                shown => shown,
+            }
         };
         if self.o.nul {
             shown
@@ -426,86 +429,6 @@ impl Ctx<'_> {
     }
 }
 
-/// `--directory` listing: wholly untracked directories as `dir/`.
-#[allow(clippy::too_many_arguments)]
-fn others_dirs(
-    work: &Path,
-    rel: &str,
-    tracked_dirs: &HashSet<String>,
-    indexed: &HashSet<String>,
-    ig: &mut Option<Ignore>,
-    want_ignored: bool,
-    no_empty: bool,
-    out: &mut Vec<String>,
-) -> CliResult<()> {
-    let dir = if rel.is_empty() {
-        work.to_path_buf()
-    } else {
-        work.join(rel)
-    };
-    let mut ents: Vec<_> = fs::read_dir(&dir)?.flatten().collect();
-    ents.sort_by_key(|e| e.file_name());
-    for e in ents {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
-            continue;
-        }
-        let r = if rel.is_empty() {
-            name
-        } else {
-            format!("{rel}/{name}")
-        };
-        let is_dir = e.path().is_dir() && !e.path().is_symlink();
-        let excluded = ig.as_mut().is_some_and(|i| i.is_ignored(&r, is_dir));
-        if is_dir {
-            if tracked_dirs.contains(&r) {
-                others_dirs(
-                    work,
-                    &r,
-                    tracked_dirs,
-                    indexed,
-                    ig,
-                    want_ignored,
-                    no_empty,
-                    out,
-                )?;
-                continue;
-            }
-            if excluded != want_ignored && !(want_ignored && !excluded) {
-                continue;
-            }
-            if want_ignored && !excluded {
-                others_dirs(
-                    work,
-                    &r,
-                    tracked_dirs,
-                    indexed,
-                    ig,
-                    want_ignored,
-                    no_empty,
-                    out,
-                )?;
-                continue;
-            }
-            let has_file = has_any_file(&e.path());
-            if !has_file && no_empty {
-                continue;
-            }
-            out.push(format!("{r}/"));
-        } else if !indexed.contains(&r) && excluded == want_ignored {
-            out.push(r);
-        }
-    }
-    Ok(())
-}
-
-fn has_any_file(dir: &Path) -> bool {
-    fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-        let p = e.path();
-        if p.is_dir() { has_any_file(&p) } else { true }
-    })
-}
-
 pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
     // Cite: https://git-scm.com/docs/git-ls-files
     let mut o = parse(args)?;
@@ -541,7 +464,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
-    let cwd_is_work = o.full_name || crate::util::cwd().ok().as_deref() == Some(work.as_path());
+    let cwd_is_work = crate::util::cwd().ok().as_deref() == Some(work.as_path());
     if o.cached
         && !o.stage
         && !o.deleted
@@ -630,28 +553,8 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
         .strip_prefix(canon(&work))
         .map(|r| r.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
-    let mut specs: Vec<String> = Vec::new();
-    for sp in &o.specs {
-        specs.push(crate::cmd::core::pathspec_rel(&work, sp)?);
-    }
-    if specs.is_empty() && !prefix.is_empty() {
-        specs.push(prefix.clone());
-    }
-    let mut matched = vec![false; specs.len()];
-    let mut in_spec = |p: &str| -> bool {
-        if specs.is_empty() {
-            return true;
-        }
-        let p = p.trim_end_matches('/');
-        let mut any = false;
-        for (i, s) in specs.iter().enumerate() {
-            if s.is_empty() || p == s || p.starts_with(&format!("{s}/")) {
-                matched[i] = true;
-                any = true;
-            }
-        }
-        any
-    };
+    let attributes = crate::cmd::pathspec_args::attributes(&repo, &work, &index);
+    let mut selected = Selected::new(&work, &prefix, &o.specs, o.error_unmatch, &attributes)?;
     let mut ignore: Option<Ignore> = if has_excludes {
         let mut ig = if o.exclude_standard {
             Ignore::new(&work)
@@ -725,16 +628,18 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
         }
         let mut list = Vec::new();
         if o.others && o.directory {
-            others_dirs(
-                &work,
-                "",
-                &tracked_dirs,
-                &indexed,
-                &mut ignore,
-                o.ignored,
-                o.no_empty_directory,
-                &mut list,
-            )?;
+            let mut walk = selected::Directories {
+                work: &work,
+                tracked: &tracked_dirs,
+                indexed: &indexed,
+                rules: ignore.as_mut(),
+                only_ignored: o.ignored,
+                skip_empty: o.no_empty_directory,
+                selected: &selected,
+                found: Vec::new(),
+            };
+            walk.visit("")?;
+            list = walk.found;
         } else {
             let mut all = Vec::new();
             crate::cmd::shared::collect_untracked_with(
@@ -786,14 +691,14 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
             killed.sort();
             killed.dedup();
             for k in killed {
-                if in_spec(&k) {
+                if selected.untracked(&k) {
                     ctx.path_line(&mut out, "K", &k)?;
                 }
             }
         }
         if o.others {
             for p in list {
-                if in_spec(&p) {
+                if selected.untracked(&p) {
                     ctx.path_line(&mut out, "?", &p)?;
                 }
             }
@@ -812,7 +717,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
     };
     if o.cached || o.stage || o.deleted || o.modified {
         for e in &index.entries {
-            if !in_spec(&e.path) {
+            if !selected.may_have(e) {
                 continue;
             }
             if o.ignored
@@ -835,7 +740,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
                     (false, false, true) => "h",
                     (false, false, false) => "H",
                 };
-                if show_name(&e.path, &mut last_shown) {
+                if selected.entry(e) && show_name(&e.path, &mut last_shown) {
                     ctx.entry_line(&mut out, tag, e)?;
                 }
             }
@@ -847,7 +752,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
             let gone = meta
                 .as_ref()
                 .is_none_or(|m| m.is_dir() && e.mode != 0o160000);
-            if o.deleted && gone && show_name(&e.path, &mut last_shown) {
+            if o.deleted && gone && selected.entry(e) && show_name(&e.path, &mut last_shown) {
                 ctx.entry_line(&mut out, "R", e)?;
             }
             if o.modified {
@@ -862,25 +767,14 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
                         }
                         _ => false,
                     };
-                if changed && show_name(&e.path, &mut last_shown) {
+                if changed && selected.entry(e) && show_name(&e.path, &mut last_shown) {
                     ctx.entry_line(&mut out, "C", e)?;
                 }
             }
         }
     }
     out.flush()?;
-    if o.error_unmatch
-        && let Some(i) = matched.iter().position(|m| !m)
-    {
-        return Err(CliError::Exit(
-            1,
-            format!(
-                "error: pathspec '{}' did not match any file(s) known to git\n\
-                     Did you forget to 'git add'?",
-                o.specs.get(i).cloned().unwrap_or_default()
-            ),
-        ));
-    }
+    selected.check()?;
     Ok(())
 }
 
