@@ -4,10 +4,11 @@
 //! Cite: <https://git-scm.com/docs/git-fast-import>, sections "from", "reset", "checkpoint" and
 //! "Parallel Operation". What the page leaves open is in [[sot:root/cli-surface]].
 
-use crate::cmd::plumbing_ext::{RefOp, RefUpdateOpts};
-use crate::cmd::shared::{ObjKind, is_ancestor, peel_to_kind, resolve_rev};
+use crate::cmd::plumbing_ext::RefOp;
+use crate::cmd::shared::{ObjKind, is_ancestor, parse_git_date, peel_to_kind, resolve_rev};
 use crate::error::{CliError, CliResult};
-use crate::reflog::append_reflog;
+use crate::reflog::{append_reflog, log_path_for_ref};
+use arks_config::{ConfigSet, IdentRole};
 use arks_object::ObjectKind;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -140,13 +141,14 @@ impl StreamRefs {
     /// Write every branch and then the tags. `false`: at least one was not written, which has
     /// been said on stderr; the others are written all the same.
     pub(super) fn write(&self, repo: &mut Repository) -> CliResult<bool> {
+        let cfg = ConfigSet::load(Some(repo.git_dir()));
         let mut all = true;
         // HEAD first, as in git: a branch that HEAD is on is then compared with what HEAD wrote.
         let mut branches: Vec<&Branch> = self.branches.iter().collect();
         branches.sort_by_key(|b| b.name != "HEAD");
         for b in branches {
             if b.tip.is_some() || b.delete {
-                all &= self.write_branch(repo, b)?;
+                all &= self.write_branch(repo, &cfg, b)?;
             }
         }
         let mut names: Vec<&str> = self.tags.iter().map(|(name, _)| name.as_str()).collect();
@@ -161,12 +163,12 @@ impl StreamRefs {
             return Ok(false);
         }
         for (name, oid) in &self.tags {
-            all &= said(move_ref(repo, name, Some(*oid)));
+            all &= move_ref(repo, &cfg, name, Some(*oid))?;
         }
         Ok(all)
     }
 
-    fn write_branch(&self, repo: &mut Repository, b: &Branch) -> CliResult<bool> {
+    fn write_branch(&self, repo: &mut Repository, cfg: &ConfigSet, b: &Branch) -> CliResult<bool> {
         let old = repo.refs().resolve(&b.name).ok();
         if let (Some(old), Some(new), false) = (old, b.tip, self.force)
             && old != new
@@ -185,7 +187,7 @@ impl StreamRefs {
                 return Ok(false);
             }
         }
-        Ok(said(move_ref(repo, &b.name, b.tip)))
+        move_ref(repo, cfg, &b.name, b.tip)
     }
 }
 
@@ -221,7 +223,13 @@ fn blocked(repo: &Repository, names: &[&str]) -> CliResult<Option<String>> {
 }
 
 /// Move the ref `name` stands for, through a symbolic ref such as `HEAD`, or delete it.
-fn move_ref(repo: &mut Repository, name: &str, new: Option<Oid>) -> CliResult<()> {
+/// `false`: it was not written, which has been said on stderr.
+fn move_ref(
+    repo: &mut Repository,
+    cfg: &ConfigSet,
+    name: &str,
+    new: Option<Oid>,
+) -> CliResult<bool> {
     let op = RefOp {
         name: name.to_string(),
         new: Some(new),
@@ -230,21 +238,59 @@ fn move_ref(repo: &mut Repository, name: &str, new: Option<Oid>) -> CliResult<()
         verify: false,
     };
     let target = op.target(repo);
+    let on_head = target != "HEAD"
+        && matches!(repo.refs().read("HEAD"), Ok(RefTarget::Symbolic(t)) if t == target);
     let old = repo.refs().resolve(&target).ok();
-    if new.is_some() && new == old {
-        // Nothing moves. git notes it for the HEAD on that branch, and only there.
-        let on_it = matches!(repo.refs().read("HEAD"), Ok(RefTarget::Symbolic(t)) if t == target);
-        return match (on_it, new) {
-            (true, Some(new)) => append_reflog(repo, "HEAD", Some(&new), &new, "fast-import"),
-            _ => Ok(()),
-        };
+    let moves = new.is_none() || new != old;
+    let mut logs = Vec::new();
+    if new.is_some() {
+        // When nothing moves, git notes it for the HEAD on that branch, and only there.
+        logs.extend(moves.then_some(target.as_str()));
+        logs.extend(on_head.then_some("HEAD"));
+        logs.retain(|name| is_logged(repo, cfg, name));
+        if !logs.is_empty() && !has_committer(cfg)? {
+            logs.clear();
+        }
     }
-    let opts = RefUpdateOpts {
-        no_deref: false,
-        create_reflog: false,
-        message: Some("fast-import".to_string()),
-    };
-    op.apply(repo, &target, &opts)
+    Ok(said((|| {
+        if moves {
+            op.write(repo, &target)?;
+        }
+        let Some(new) = new else { return Ok(()) };
+        for log in logs {
+            append_reflog(repo, log, old.as_ref(), &new, "fast-import")?;
+        }
+        Ok(())
+    })()))
+}
+
+/// Whether a move of the ref `name` is noted: `core.logAllRefUpdates` of git-config(1).
+fn is_logged(repo: &Repository, cfg: &ConfigSet, name: &str) -> bool {
+    let set = cfg.get("core.logallrefupdates");
+    if set
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("always"))
+    {
+        return true;
+    }
+    let kinds = ["refs/heads/", "refs/remotes/", "refs/notes/"];
+    let set_or_not_bare = cfg
+        .get_bool("core.logallrefupdates")
+        .unwrap_or_else(|| !repo.is_bare_with(cfg.get_bool("core.bare")));
+    let ordinary = name == "HEAD" || kinds.iter().any(|kind| name.starts_with(kind));
+    ordinary && set_or_not_bare || log_path_for_ref(repo, name).is_file()
+}
+
+/// Whether there is a name and an address for a reflog entry; without them the refs are written
+/// and the entry is not. An invalid date ends the command before the ref moves, as in git.
+fn has_committer(cfg: &ConfigSet) -> CliResult<bool> {
+    if let Ok(date) = std::env::var("GIT_COMMITTER_DATE")
+        && !date.trim().is_empty()
+        && parse_git_date(&date).is_none()
+    {
+        return Err(CliError::fatal(format!("invalid date format: {date}")));
+    }
+    Ok(arks_config::resolve_ident(cfg, IdentRole::Committer).is_ok())
 }
 
 /// Print what went wrong with one ref, and whether it was written.

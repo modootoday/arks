@@ -65,12 +65,8 @@ impl RefOp {
         }
     }
 
-    pub(crate) fn apply(
-        &self,
-        repo: &mut Repository,
-        target: &str,
-        o: &RefUpdateOpts,
-    ) -> CliResult<()> {
+    /// Move or delete the ref without a reflog entry. The value it had before.
+    pub(crate) fn write(&self, repo: &mut Repository, target: &str) -> CliResult<Option<Oid>> {
         // Updating through a symbolic ref (e.g. HEAD) also locks the symref
         // itself, so an existing `<symref>.lock` fails like git-update-ref.
         if self.name != target {
@@ -119,29 +115,41 @@ impl RefOp {
                 } else {
                     repo.refs_mut().update(target, &new, expect)?;
                 }
-                // core.logAllRefUpdates default (non-bare): heads, remotes, notes, HEAD.
-                let logged = |r: &str| {
-                    r == "HEAD"
-                        || ["refs/heads/", "refs/remotes/", "refs/notes/"]
-                            .iter()
-                            .any(|p| r.starts_with(p))
-                };
-                let msg = o.message.as_deref().unwrap_or("");
-                let log_path = if target.starts_with("refs/") {
-                    repo.common_dir().join("logs").join(target)
-                } else {
-                    repo.git_dir().join("logs").join(target)
-                };
-                if logged(target) || o.create_reflog || log_path.is_file() {
-                    append_reflog(repo, target, current.as_ref(), &new, msg)?;
-                }
-                // Updating the branch HEAD points at also logs HEAD (git
-                // splits the HEAD update out of the transaction).
-                let head_follows = target != "HEAD"
-                    && matches!(repo.refs().read("HEAD"), Ok(RefTarget::Symbolic(ref t)) if t == target);
-                if head_follows {
-                    append_reflog(repo, "HEAD", current.as_ref(), &new, msg)?;
-                }
+            }
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn apply(
+        &self,
+        repo: &mut Repository,
+        target: &str,
+        o: &RefUpdateOpts,
+    ) -> CliResult<()> {
+        let current = self.write(repo, target)?;
+        if let Some(Some(new)) = self.new {
+            // core.logAllRefUpdates default (non-bare): heads, remotes, notes, HEAD.
+            let logged = |r: &str| {
+                r == "HEAD"
+                    || ["refs/heads/", "refs/remotes/", "refs/notes/"]
+                        .iter()
+                        .any(|p| r.starts_with(p))
+            };
+            let msg = o.message.as_deref().unwrap_or("");
+            let log_path = if target.starts_with("refs/") {
+                repo.common_dir().join("logs").join(target)
+            } else {
+                repo.git_dir().join("logs").join(target)
+            };
+            if logged(target) || o.create_reflog || log_path.is_file() {
+                append_reflog(repo, target, current.as_ref(), &new, msg)?;
+            }
+            // Updating the branch HEAD points at also logs HEAD (git
+            // splits the HEAD update out of the transaction).
+            let head_follows = target != "HEAD"
+                && matches!(repo.refs().read("HEAD"), Ok(RefTarget::Symbolic(ref t)) if t == target);
+            if head_follows {
+                append_reflog(repo, "HEAD", current.as_ref(), &new, msg)?;
             }
         }
         Ok(())
