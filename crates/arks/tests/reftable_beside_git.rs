@@ -316,6 +316,56 @@ fn a_locked_table_stops_no_write() {
     assert_eq!(stack.table_names().unwrap().len(), 1);
 }
 
+/// git shows no refs then, and its `gc` and `prune` delete the commits of all of them.
+#[test]
+fn a_list_that_cannot_be_read_is_not_an_empty_one() {
+    let dir = repository();
+    let r = dir.path();
+    to_reftable(r);
+    let list = r.join(".git/reftable/tables.list");
+    let kept = list.with_file_name("kept");
+    let refuse = |what: &str| {
+        for args in [
+            &["for-each-ref"][..],
+            &["fsck"],
+            &["branch", "new"],
+            &["pack-refs", "--all"],
+            &["repack", "-q", "-a", "-d"],
+            &["prune", "--expire=now"],
+            &["gc", "-q", "--prune=now"],
+        ] {
+            let (code, said) = run(r, args);
+            assert!(code != 0 && !said.is_empty(), "{what}, {args:?}: {said}");
+        }
+    };
+    let as_before = |before: &[(PathBuf, Vec<u8>)]| {
+        assert_eq!(state(r), before);
+        ok(r, &["cat-file", "-e", "side^{tree}"]);
+        ok(r, &["fsck"]);
+    };
+    let before = state(r);
+
+    fs::rename(&list, &kept).unwrap();
+    fs::create_dir(&list).unwrap();
+    refuse("a directory");
+    fs::remove_dir(&list).unwrap();
+    fs::rename(&kept, &list).unwrap();
+    as_before(&before);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| fs::set_permissions(&list, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        // Root reads it all the same.
+        if fs::read(&list).is_err() {
+            refuse("no permission");
+        }
+        mode(0o644);
+        as_before(&before);
+    }
+}
+
 #[test]
 fn a_name_that_fits_into_no_block_is_refused_as_in_git() {
     let dir = repository();
