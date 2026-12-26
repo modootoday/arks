@@ -1,5 +1,6 @@
 //! Files that need not be read, because the index knows their size and times.
 
+use crate::cmd::file_record::FileRecords;
 use crate::cmd::shared::CtimeCheck;
 use crate::error::CliResult;
 use arks_index::{Index, IndexEntry};
@@ -22,13 +23,6 @@ pub(super) fn same_stat(
     };
     #[cfg(not(unix))]
     let (ino, uid, gid) = (e.ino, e.uid, e.gid);
-    let mode = if meta.file_type().is_symlink() {
-        0o120000
-    } else if meta.is_dir() {
-        0o040000
-    } else {
-        crate::cmd::shared::file_mode(meta)
-    };
     e.mtime_sec == ms
         && e.mtime_nsec == mn
         && ctime.matches((e.ctime_sec, e.ctime_nsec), (cs, cn))
@@ -36,29 +30,36 @@ pub(super) fn same_stat(
         && e.uid == uid
         && e.gid == gid
         && e.size == meta.len().min(u32::MAX as u64) as u32
-        && (e.mode == mode
-            || !super::filemode_trusted(repo) && e.mode & 0o170000 == mode & 0o170000)
+        && same_mode(repo, e, meta)
 }
 
-/// What `update-index` looks at to leave a file unread.
+fn same_mode(repo: &Repository, e: &IndexEntry, meta: &fs::Metadata) -> bool {
+    let mode = if meta.file_type().is_symlink() {
+        0o120000
+    } else if meta.is_dir() {
+        0o040000
+    } else {
+        crate::cmd::shared::file_mode(meta)
+    };
+    e.mode == mode || !super::filemode_trusted(repo) && e.mode & 0o170000 == mode & 0o170000
+}
+
+/// What `update-index` looks at to leave a file unread: whole seconds, as git.
 #[derive(Clone, Copy)]
 pub(super) struct Known {
-    index_time: Option<(u32, u32)>,
-    ctime: CtimeCheck,
+    records: FileRecords,
 }
 
 impl Known {
     pub(super) fn load(repo: &Repository) -> CliResult<Self> {
-        Ok(Self {
-            index_time: index_file_mtime(repo),
-            ctime: CtimeCheck::load(repo)?,
-        })
+        let records = FileRecords::load(repo)?;
+        Ok(Self { records })
     }
 
-    /// An entry as young as the index, in whole seconds, proves nothing: it has to be written
-    /// again. Cite: <https://git-scm.com/docs/racy-git>.
+    /// An entry as young as the index proves nothing: it has to be written again.
+    /// Cite: <https://git-scm.com/docs/racy-git>.
     pub(super) fn is_young(&self, e: &IndexEntry) -> bool {
-        self.index_time.is_none_or(|(sec, _)| e.mtime_sec >= sec)
+        !self.records.is_older(e)
     }
 
     /// Whether the file need not be read.
@@ -78,7 +79,7 @@ impl Known {
         e: &IndexEntry,
         meta: &fs::Metadata,
     ) -> bool {
-        same_stat(repo, e, meta, self.ctime)
+        self.records.fit(e, meta) && same_mode(repo, e, meta)
     }
 }
 
