@@ -124,6 +124,7 @@ mod replay_room;
 mod replay_undo;
 pub mod request_pull;
 pub mod rerere;
+mod reset_head;
 pub mod rev_list;
 pub(crate) mod rev_spellings;
 pub mod revwalk;

@@ -24,11 +24,19 @@ pub(crate) struct TreeFile {
     pub mode: u32,
 }
 
+/// The name of the tree without entries. Its object need not be in the repository.
+pub(crate) fn empty_tree(repo: &Repository) -> CliResult<Oid> {
+    Ok(RawObject::new(ObjectKind::Tree, Vec::new()).oid(repo.object_format())?)
+}
+
 /// Flatten a commit's tree into `path → (oid, mode)` (gitlinks included as mode 160000).
 pub(crate) fn commit_files(
     repo: &Repository,
     commit: &Oid,
 ) -> CliResult<HashMap<String, TreeFile>> {
+    if *commit == empty_tree(repo)? {
+        return Ok(HashMap::new());
+    }
     let obj = repo.get_object(commit)?;
     let tree = match obj.kind {
         ObjectKind::Commit => Commit::decode(&obj.payload)?.tree,
