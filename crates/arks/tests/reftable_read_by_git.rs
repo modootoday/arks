@@ -290,6 +290,52 @@ fn refs_that_arks_fetches() {
     }
 }
 
+/// Migrated by arks, git works on, and back: with and without a commit of git in between.
+#[test]
+#[ignore = "needs git 2.45 or later"]
+fn the_way_back_to_files() {
+    for kind in kinds("files") {
+        for commit in [false, true] {
+            let dir = made_by_git(kind, &names("refs/heads", 200, 50));
+            let r = dir.path();
+            run(ARKS, r, &TO_REFTABLE);
+            let back = ["refs", "migrate", "--ref-format=files"];
+            let mut count = 201;
+            if commit {
+                let object = run("git", r, &["rev-parse", "main"]);
+                let tree = run("git", r, &["rev-parse", "main^{tree}"]);
+                let args = [
+                    "commit-tree",
+                    "-p",
+                    object.trim(),
+                    "-m",
+                    "by git",
+                    tree.trim(),
+                ];
+                let new = run("git", r, &args);
+                run("git", r, &["update-ref", "refs/heads/by-git", new.trim()]);
+                count += 1;
+            }
+            if commit && kind.reflogs {
+                // git has written a reflog into the tables.
+                let out = Command::new(ARKS)
+                    .args(back)
+                    .current_dir(r)
+                    .env("ARKS_PERSONALITY", "git")
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(128), "{said}");
+                assert!(said.contains("would lose 1 reflog, "), "{said}");
+                run(ARKS, r, &[&back[..], &["--no-reflog"]].concat());
+            } else {
+                run(ARKS, r, &back);
+            }
+            all_stays_after_gc(r, count);
+        }
+    }
+}
+
 /// The reflogs that git has written stay, whoever joins the tables.
 #[test]
 #[ignore = "needs git 2.45 or later"]

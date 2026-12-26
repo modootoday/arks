@@ -427,7 +427,10 @@ fn reftables_that_cannot_be_read_stop_them() {
         ("no list of tables", false, "list"),
     ] {
         stops(what, |r| {
-            ok(&r.root, &["refs", "migrate", "--ref-format=reftable"]);
+            ok(
+                &r.root,
+                &["refs", "migrate", "--ref-format=reftable", "--no-reflog"],
+            );
             let linked = r.root.parent().unwrap().join("linked");
             let mut git_dir = r.git("");
             if linked_too {

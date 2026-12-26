@@ -147,11 +147,15 @@ fn sparse_checkout_keeps_the_file() {
 
 #[test]
 fn refs_migrate_keeps_the_file_and_the_refs() {
-    refuses(LOCAL, &[], &["refs", "migrate", "--ref-format=reftable"]);
+    refuses(
+        LOCAL,
+        &[],
+        &["refs", "migrate", "--ref-format=reftable", "--no-reflog"],
+    );
     let f = Fixture::new();
     f.add_name(LOCAL, NAMES[0]);
     assert!(
-        !f.run(&["refs", "migrate", "--ref-format=reftable"])
+        !f.run(&["refs", "migrate", "--ref-format=reftable", "--no-reflog"])
             .status
             .success()
     );

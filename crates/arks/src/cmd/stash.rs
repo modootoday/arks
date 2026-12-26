@@ -16,6 +16,7 @@
 mod apply;
 mod autostash;
 mod entry;
+mod in_tables;
 mod list;
 mod merge;
 mod selected;
@@ -30,6 +31,7 @@ pub(crate) use self::autostash::{
     autostash_put, autostash_take,
 };
 use self::entry::{Entry, Says, entry};
+use self::in_tables::refuse_to_lose_entries;
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
 use self::selected::{Selected, kind};
 use self::staged::ready_index;
@@ -149,6 +151,7 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
         "drop" => {
             let p = parse("stash drop", rest, t::STASH__DROP, Mode::default())?;
             let repo = open_repo()?;
+            refuse_to_lose_entries(&repo)?;
             let named = entry(&repo, &p.operands())?;
             named.refuse_unlisted()?;
             stash_drop(&repo, &named, p.on("quiet"))
@@ -649,6 +652,9 @@ fn stash_branch(args: &[String]) -> CliResult<()> {
             .parents
             .first()
             .ok_or_else(|| CliError::Msg("stash commit has no parent".into()))?;
+        if named.listed() {
+            refuse_to_lose_entries(&repo)?;
+        }
         (named.listed(), base)
     };
     crate::cmd::cmd_switch(&["-c".to_string(), name.clone(), base.to_hex()])?;
@@ -955,6 +961,7 @@ fn worktree_differs(
 
 /// Take the entry out of the list and say so.
 fn stash_drop(repo: &Repository, named: &Entry, quiet: bool) -> CliResult<()> {
+    refuse_to_lose_entries(repo)?;
     let place = named.place(repo)?;
     list::take_out(repo, named, place).map_err(|why| {
         let text = format!(
@@ -970,7 +977,9 @@ fn stash_drop(repo: &Repository, named: &Entry, quiet: bool) -> CliResult<()> {
 }
 
 fn stash_clear() -> CliResult<()> {
-    list::clear(&open_repo()?).map_err(CliError::Msg)
+    let repo = open_repo()?;
+    refuse_to_lose_entries(&repo)?;
+    list::clear(&repo).map_err(CliError::Msg)
 }
 
 /// `stash push -p`: record a stash whose index is the current index and

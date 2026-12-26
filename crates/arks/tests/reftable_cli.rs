@@ -54,13 +54,22 @@ fn refs_migrate_files_to_reftable_live_ops_and_roundtrip_back() {
     // Dry-run must not mutate on-disk layout.
     let dry = ok(
         dir,
-        &["refs", "migrate", "--ref-format=reftable", "--dry-run"],
+        &[
+            "refs",
+            "migrate",
+            "--ref-format=reftable",
+            "--no-reflog",
+            "--dry-run",
+        ],
     );
     assert!(dry.contains("dry-run"), "dry={dry}");
     assert!(!dir.join(".git/reftable/tables.list").exists());
 
     // Migrate files -> reftable.
-    let mig = ok(dir, &["refs", "migrate", "--ref-format=reftable"]);
+    let mig = ok(
+        dir,
+        &["refs", "migrate", "--ref-format=reftable", "--no-reflog"],
+    );
     assert!(mig.contains("migrated"), "mig={mig}");
     assert!(dir.join(".git/reftable/tables.list").is_file());
     assert_eq!(

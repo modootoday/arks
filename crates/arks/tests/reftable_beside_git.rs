@@ -3,8 +3,8 @@
 //! Cite: <https://git-scm.com/docs/reftable>, <https://git-scm.com/docs/git-stash>,
 //! <https://git-scm.com/docs/git-refs>.
 
-use arks_oid::OidKind;
-use arks_refs::reftable::ReftableStack;
+use arks_oid::{Oid, OidKind};
+use arks_refs::reftable::{LogRecord, LogUpdate, RefValue, ReftableStack};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -70,6 +70,205 @@ fn state(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     }
     all.sort();
     all
+}
+
+fn edit(dir: &Path, text: &str) {
+    fs::write(dir.join("f"), text).unwrap();
+}
+
+fn log_entry(name: &str, index: u64, new_oid: Oid) -> LogRecord {
+    LogRecord {
+        refname: name.into(),
+        update_index: index,
+        update: Some(LogUpdate {
+            old_oid: Oid::from_hex(&"0".repeat(40)).unwrap(),
+            new_oid,
+            name: b"t".to_vec(),
+            email: b"t@example.com".to_vec(),
+            time: 1_700_000_000,
+            tz_offset: 0,
+            message: b"WIP on main: by git\n".to_vec(),
+        }),
+    }
+}
+
+/// An entry of the stash as git writes it: only in the tables. It is the commit of `HEAD` here;
+/// nobody gets so far as to look at it.
+fn stash_in_the_tables(dir: &Path) {
+    let stack = stack(dir);
+    let head = stack.list_refs("refs/heads/main").unwrap()[0].1;
+    let index = 1 + stack.verify().unwrap().max_update_index;
+    let entry = log_entry("refs/stash", index, head);
+    let stash = ("refs/stash".to_string(), RefValue::Direct(head));
+    stack.append_transaction(vec![stash], vec![entry]).unwrap();
+}
+
+#[test]
+fn no_stash_entry_goes_while_the_tables_have_others() {
+    let git_only = |dir: &Path| stash_in_the_tables(dir);
+    let git_first = |dir: &Path| {
+        stash_in_the_tables(dir);
+        edit(dir, "by arks\n");
+        ok(dir, &["stash"]);
+    };
+    let arks_first = |dir: &Path| {
+        edit(dir, "by arks\n");
+        ok(dir, &["stash"]);
+        stash_in_the_tables(dir);
+    };
+    let states: [&dyn Fn(&Path); 3] = [&git_only, &git_first, &arks_first];
+    for make in states {
+        let dir = repository();
+        to_reftable(dir.path());
+        make(dir.path());
+        let before = state(dir.path());
+        for args in [
+            &["stash", "pop"][..],
+            &["stash", "drop"],
+            &["stash", "drop", "stash@{0}"],
+            &["stash", "clear"],
+        ] {
+            let (code, said) = run(dir.path(), args);
+            assert_eq!(code, 128, "{args:?}: {said}");
+            assert!(said.contains("1 more in the reftable tables"), "{said}");
+            assert_eq!(state(dir.path()), before, "{args:?}");
+        }
+    }
+}
+
+/// An entry that both know is no reason to refuse.
+#[test]
+fn the_stash_of_arks_alone_goes_as_before() {
+    let dir = repository();
+    let r = dir.path();
+    to_reftable(r);
+    edit(r, "edit\n");
+    ok(r, &["stash"]);
+    ok(r, &["stash", "pop"]);
+    assert_eq!(fs::read_to_string(r.join("f")).unwrap(), "edit\n");
+    ok(r, &["stash"]);
+    ok(r, &["stash", "clear"]);
+}
+
+const WITH_AUTOSTASH: [&[&str]; 4] = [
+    &["rebase", "--autostash", "main"],
+    &["merge", "--autostash", "main"],
+    &["pull", "--autostash", "--rebase", ".", "main"],
+    &["pull", "--autostash", "--no-rebase", ".", "main"],
+];
+
+/// On `side`, whose commit is not in `main`, nor the one of `main` in `side`; `h` has an edit.
+fn before_autostash() -> TempDir {
+    let dir = repository();
+    let r = dir.path();
+    edit(r, "two\n");
+    ok(r, &["commit", "-q", "-a", "-m", "two"]);
+    ok(r, &["checkout", "-q", "side"]);
+    fs::write(r.join("h"), "one\n").unwrap();
+    ok(r, &["add", "h"]);
+    ok(r, &["commit", "-q", "-m", "three"]);
+    to_reftable(r);
+    dir
+}
+
+/// `--autostash` makes an entry and takes it away again.
+#[test]
+fn autostash_refuses_before_any_change() {
+    for args in WITH_AUTOSTASH {
+        let dir = before_autostash();
+        let r = dir.path();
+        stash_in_the_tables(r);
+        fs::write(r.join("h"), "edit\n").unwrap();
+        // `merge` notes ORIG_HEAD before, as git does; here that is one more table.
+        let seen = || {
+            let mut files = state(r);
+            files.retain(|(path, _)| !path.starts_with(r.join(".git/reftable")));
+            let entries = stack(r).log_of("refs/stash").unwrap().len();
+            (files, ok(r, &["for-each-ref"]), entries)
+        };
+        let before = seen();
+        let (code, said) = run(r, args);
+        assert_eq!(code, 128, "{args:?}: {said}");
+        assert!(said.contains("1 more in the reftable tables"), "{said}");
+        assert_eq!(seen(), before, "{args:?}");
+    }
+}
+
+#[test]
+fn autostash_brings_the_edit_back() {
+    for args in WITH_AUTOSTASH {
+        let dir = before_autostash();
+        let r = dir.path();
+        fs::write(r.join("h"), "edit\n").unwrap();
+        // Reflogs of git in the tables, as in a repository that git has made.
+        let stack = stack(r);
+        let head = stack.list_refs("refs/heads/side").unwrap()[0].1;
+        for n in 0..3 {
+            let entry = log_entry("HEAD", 100 + n, head);
+            stack.append_transaction(vec![], vec![entry]).unwrap();
+        }
+        let (code, said) = run(r, args);
+        assert_eq!(code, 0, "{args:?}: {said}");
+        assert_eq!(fs::read_to_string(r.join("h")).unwrap(), "edit\n");
+        assert_eq!(fs::read_to_string(r.join("f")).unwrap(), "two\n");
+        assert!(stack.list_refs("refs/stash").unwrap().is_empty());
+        assert_eq!(stack.log_of("HEAD").unwrap().len(), 3);
+        for left in ["rebase-merge", "rebase-apply", "MERGE_AUTOSTASH"] {
+            assert!(!r.join(".git").join(left).exists(), "{args:?}: {left}");
+        }
+    }
+}
+
+fn refused(dir: &Path, format: &str, lost: &str) {
+    let before = state(dir);
+    for more in [&[][..], &["--dry-run"]] {
+        let args = [&["refs", "migrate", format], more].concat();
+        let (code, said) = run(dir, &args);
+        let want = format!(
+            "fatal: refs migrate would lose {lost}; nothing was changed\n\
+             hint: '--no-reflog' drops them and migrates\n"
+        );
+        assert_eq!((code, said), (128, want), "{args:?}");
+        assert_eq!(state(dir), before, "{args:?}");
+    }
+}
+
+#[test]
+fn migrate_loses_no_reflog_without_a_word() {
+    let dir = repository();
+    let r = dir.path();
+    let lost = "3 reflogs, with 0 stash entries";
+    refused(r, "--ref-format=reftable", lost);
+    edit(r, "edit\n");
+    ok(r, &["stash"]);
+    let lost = "4 reflogs, with 1 stash entry";
+    refused(r, "--ref-format=reftable", lost);
+    to_reftable(r);
+    stash_in_the_tables(r);
+    let lost = "1 reflog, with 1 stash entry";
+    refused(r, "--ref-format=files", lost);
+    ok(r, &["refs", "migrate", "--ref-format=files", "--no-reflog"]);
+    ok(r, &["rev-parse", "--verify", "refs/heads/side"]);
+}
+
+/// What arks migrates has no reflog in the tables, so the way back needs no option; the files
+/// of the reflogs that are still there do not count.
+#[test]
+fn the_way_back_needs_no_option() {
+    let dir = repository();
+    let r = dir.path();
+    to_reftable(r);
+    assert!(r.join(".git/logs/HEAD").exists());
+    ok(r, &["refs", "migrate", "--ref-format=files", "--dry-run"]);
+    ok(r, &["refs", "migrate", "--ref-format=files"]);
+    ok(r, &["rev-parse", "--verify", "refs/heads/side"]);
+
+    // Nor does the way there, without a reflog.
+    let dir = repository();
+    let r = dir.path();
+    fs::remove_dir_all(r.join(".git/logs")).unwrap();
+    ok(r, &["refs", "migrate", "--ref-format=reftable"]);
+    ok(r, &["refs", "migrate", "--ref-format=files"]);
 }
 
 /// A table of arks 1.3.16 with a block that is longer than its header says, with 72 refs.

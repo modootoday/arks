@@ -106,8 +106,8 @@ echo "$CGI_OUT" | grep -q "service=git-upload-pack"
 # Post-2.39.5 commands: backfill, diff-pairs, format-rev, history, last-modified, refs, replay, repo, survey, url-parse
 "$ARKS_BIN" -C "$REPO" refs list | grep -q "refs/heads/main"
 "$ARKS_BIN" -C "$REPO" refs verify >/dev/null
-"$ARKS_BIN" -C "$REPO" refs migrate --ref-format=reftable >/dev/null
-"$ARKS_BIN" -C "$REPO" refs migrate --ref-format=files >/dev/null
+"$ARKS_BIN" -C "$REPO" refs migrate --ref-format=reftable --no-reflog >/dev/null
+"$ARKS_BIN" -C "$REPO" refs migrate --ref-format=files --no-reflog >/dev/null
 git -C "$REPO" fsck --full --strict >/dev/null
 "$ARKS_BIN" -C "$REPO" replay --onto main main..feat | git -C "$REPO" update-ref --stdin
 git -C "$REPO" fsck --full --strict >/dev/null
