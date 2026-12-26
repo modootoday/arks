@@ -25,6 +25,7 @@ mod start_dir;
 mod state;
 
 use crate::cmd::hook_points;
+use crate::cmd::log_format::{ChildFirst, child_first_order};
 use crate::cmd::marked::Refusal;
 use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
@@ -451,6 +452,7 @@ fn start(p: &Parsed) -> CliResult<()> {
         }
         let commit = read_commit(&repo, &c)?;
         queue.extend(commit.parents.iter().copied());
+        commits.push(c);
         if commit.parents.len() > 1 {
             has_merges = true;
             if p.on("rebase-merges") {
@@ -459,12 +461,9 @@ fn start(p: &Parsed) -> CliResult<()> {
                         .into(),
                 ));
             }
-            continue;
         }
-        commits.push((commit.committer.timestamp, c));
     }
-    // Topological, oldest first: parents before children.
-    let order = topo_oldest_first(&repo, commits.iter().map(|(_, c)| *c).collect())?;
+    let order = topo_oldest_first(&repo, &commits)?;
     // Drop commits whose change is already upstream (patch-equivalent).
     let mut skipped = Vec::new();
     let mut todo_commits = Vec::new();
@@ -716,36 +715,18 @@ fn staged_leftovers(o: &Opts) -> CliError {
     )
 }
 
-fn topo_oldest_first(repo: &Repository, set: Vec<Oid>) -> CliResult<Vec<Oid>> {
-    let members: HashSet<Oid> = set.iter().copied().collect();
-    let mut out = Vec::new();
-    let mut done = HashSet::new();
-    // Order by committer date first so independent commits stay stable.
-    let mut sorted = Vec::new();
-    for c in &set {
-        sorted.push((read_commit(repo, c)?.committer.timestamp, *c));
+/// The commits of `range` that a rebase replays: no merges, parents first, and
+/// each line of history in one piece. This is the reverse of
+/// `git rev-list --topo-order`, which counts the merges too.
+fn topo_oldest_first(repo: &Repository, range: &[Oid]) -> CliResult<Vec<Oid>> {
+    let mut parents = HashMap::new();
+    for c in range {
+        parents.insert(*c, read_commit(repo, c)?.parents);
     }
-    sorted.sort_by_key(|x| x.0);
-    fn visit(
-        repo: &Repository,
-        c: Oid,
-        members: &HashSet<Oid>,
-        done: &mut HashSet<Oid>,
-        out: &mut Vec<Oid>,
-    ) -> CliResult<()> {
-        if !members.contains(&c) || !done.insert(c) {
-            return Ok(());
-        }
-        for p in read_commit(repo, &c)?.parents {
-            visit(repo, p, members, done, out)?;
-        }
-        out.push(c);
-        Ok(())
-    }
-    for (_, c) in sorted {
-        visit(repo, c, &members, &mut done, &mut out)?;
-    }
-    Ok(out)
+    let mut order = child_first_order(range, |c| parents[c].clone(), |_| 0, ChildFirst::Topo);
+    order.retain(|c| parents[c].len() < 2);
+    order.reverse();
+    Ok(order)
 }
 
 /// What a commit changes (path, before, after), to spot patch-equivalent picks.
