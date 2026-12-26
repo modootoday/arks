@@ -14,6 +14,7 @@
 use crate::cmd::entry_mode::{stands_for_a_link, write_link};
 use crate::cmd::replay_room::{Room, non_directory_parent, would_be_overwritten};
 use crate::cmd::shared::{committer_signature, flatten_tree, head_blob_map, resolve_rev};
+use crate::cmd::written_file::entry_of_written;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use crate::write_tree::write_tree_from_index;
@@ -473,27 +474,7 @@ fn materialize_tree_only_with_modes(
                 fs::set_permissions(&abs, fs::Permissions::from_mode(perm))?;
             }
         }
-        let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, mut size) =
-            stamp_path(&abs, blob.payload.len());
-        if mode == 0o120000 {
-            size = u32::try_from(blob.payload.len()).unwrap_or(u32::MAX);
-        }
-        entries.push(IndexEntry {
-            ctime_sec,
-            ctime_nsec,
-            mtime_sec,
-            mtime_nsec,
-            dev: 0,
-            ino: 0,
-            mode,
-            uid: 0,
-            gid: 0,
-            size,
-            oid,
-            flags: (path.len().min(0x0fff)) as u16,
-            flags_extended: None,
-            path: path.clone(),
-        });
+        entries.push(entry_of_written(&work, path, oid, mode)?);
     }
     write_index(
         &repo,
@@ -504,19 +485,6 @@ fn materialize_tree_only_with_modes(
         },
     )?;
     Ok(())
-}
-
-fn stamp_path(path: &Path, len: usize) -> (u32, u32, u32, u32, u32) {
-    let size = u32::try_from(len).unwrap_or(u32::MAX);
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            let (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec) =
-                crate::cmd::shared::file_times(&meta);
-            let size = meta.len().min(u32::MAX as u64) as u32;
-            (ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, size)
-        }
-        Err(_) => (0, 0, 0, 0, size),
-    }
 }
 
 fn sequencer_dir(repo: &Repository) -> PathBuf {
