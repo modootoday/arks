@@ -197,6 +197,11 @@ pub fn patch_ids(text: &[u8], mode: Mode) -> Vec<(String, String)> {
     out
 }
 
+/// Whether `id` is the one of every commit that changes nothing.
+pub fn is_of_nothing(id: &str) -> bool {
+    id.bytes().all(|digit| digit == b'0')
+}
+
 /// The patch id of what `c` changes against its first parent: what `cherry`, `--cherry-pick` and
 /// `rebase` compare. `None` for a merge. As in git, two commits
 /// that change nothing have the same id, which is all zeros.
