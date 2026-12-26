@@ -5,6 +5,7 @@ mod add_intent;
 mod add_pathspec;
 mod add_repository;
 mod add_shown;
+mod init_place;
 mod required_filter;
 mod status;
 
@@ -22,6 +23,7 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
+use init_place::{Asked, InitPlace, set_kind};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
@@ -82,7 +84,7 @@ pub fn cmd_init(args: &[String]) -> CliResult<()> {
             }),
     };
     let separate = p.value("separate-git-dir");
-    if separate.is_some() && bare {
+    if separate.is_some() && (bare || crate::util::is_bare_asked()) {
         return Err(CliError::fatal(
             "options '--separate-git-dir' and '--bare' cannot be used together",
         ));
@@ -105,22 +107,14 @@ pub fn cmd_init(args: &[String]) -> CliResult<()> {
         cwd()?
     };
     fs::create_dir_all(&dir)?;
-    let git_dir = match &separate {
-        Some(sep) => {
-            let sep = PathBuf::from(sep);
-            let abs = if sep.is_absolute() {
-                sep
-            } else {
-                cwd()?.join(sep)
-            };
-            fs::create_dir_all(&abs)?;
-            let abs = abs.canonicalize().unwrap_or(abs);
-            crate::cmd::git_file::write(&dir, &abs)?;
-            abs
-        }
-        None if bare => dir.clone(),
-        None => dir.join(".git"),
-    };
+    let place = InitPlace::find(&Asked {
+        dir: &dir,
+        is_dir_named: !positional.is_empty(),
+        is_bare: bare,
+        is_separate: separate.is_some(),
+    })?;
+    let bare = place.is_bare;
+    let git_dir = place.make_git_dir(separate.as_deref())?;
     let display_dir = |p: &Path| {
         let real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         format!("{}/", shown(&real))
@@ -131,6 +125,7 @@ pub fn cmd_init(args: &[String]) -> CliResult<()> {
         if let Some(b) = &initial_branch {
             eprintln!("warning: re-init: ignored --initial-branch={b}");
         }
+        set_kind(&git_dir, bare, place.work_tree.as_deref())?;
         if !quiet {
             println!(
                 "Reinitialized existing Git repository in {}",
@@ -223,6 +218,7 @@ pub fn cmd_init(args: &[String]) -> CliResult<()> {
         cfg.push_str("[receive]\n\tdenyNonFastforwards = true\n");
     }
     fs::write(git_dir.join("config"), cfg)?;
+    set_kind(&git_dir, bare, place.work_tree.as_deref())?;
     if !quiet {
         println!(
             "Initialized empty {}Git repository in {}",
