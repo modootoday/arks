@@ -215,6 +215,23 @@ impl Printer<'_> {
     }
 }
 
+/// A path that counts from the top of the tree.
+fn from_top(spec: &str) -> CliResult<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in spec.split('/') {
+        match name {
+            "" | "." => {}
+            ".." if names.pop().is_none() => {
+                let outside = format!("{spec}: '{spec}' is outside repository");
+                return Err(CliError::fatal(outside));
+            }
+            ".." => {}
+            name => names.push(name),
+        }
+    }
+    Ok(names.join("/"))
+}
+
 pub fn cmd_ls_tree(args: &[String]) -> CliResult<()> {
     // Cite: https://git-scm.com/docs/git-ls-tree
     let mut args = crate::util::split_short_bundles(args, "rtdlz", "");
@@ -285,44 +302,28 @@ pub fn cmd_ls_tree(args: &[String]) -> CliResult<()> {
         ));
     };
     let repo = open_repo()?;
-    if !o.full_tree
-        && let Ok(work) = work_tree(&repo)
-    {
+    let work = work_tree(&repo).ok().filter(|_| !o.full_tree);
+    if let Some(work) = &work {
         let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         o.prefix = canon(&crate::util::cwd()?)
-            .strip_prefix(canon(&work))
+            .strip_prefix(canon(work))
             .map(|r| r.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
     }
     // Patterns are relative to the current directory unless --full-tree.
-    let normalize = |p: String| -> String {
-        let trailing = p.ends_with('/');
-        let mut parts: Vec<&str> = Vec::new();
-        for seg in p.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                s => parts.push(s),
-            }
-        }
-        let mut out = parts.join("/");
-        if trailing && !out.is_empty() {
-            out.push('/');
-        }
-        out
-    };
     o.specs = specs
         .iter()
-        .map(|s| {
-            normalize(if o.prefix.is_empty() {
-                s.clone()
-            } else {
-                format!("{}/{s}", o.prefix)
-            })
+        .map(|spec| {
+            let mut path = match &work {
+                Some(work) => crate::cmd::core::pathspec_rel(work, spec)?,
+                None => from_top(spec)?,
+            };
+            if spec.ends_with('/') && !path.is_empty() {
+                path.push('/');
+            }
+            Ok(path)
         })
-        .collect();
+        .collect::<CliResult<_>>()?;
     if o.specs.is_empty() && !o.prefix.is_empty() {
         o.specs.push(format!("{}/", o.prefix));
     }

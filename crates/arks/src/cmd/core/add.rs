@@ -13,7 +13,7 @@ use arks_index::{IndexEntry, sort_entries};
 use arks_object::{ObjectKind, RawObject, write_loose};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread;
 
 pub fn cmd_add(args: &[String]) -> CliResult<()> {
@@ -764,73 +764,25 @@ pub(crate) fn refuse_empty_pathspec(p: &str) -> CliResult<()> {
     Ok(())
 }
 
-/// Worktree-relative form of a cwd-relative pathspec (`.` at the top gives
-/// `""`, the whole tree). An empty pathspec is refused.
+/// The path below the top of the work tree that a pathspec names (`.` at the top gives
+/// `""`, the whole tree). An empty one is refused, and one that leaves the work tree.
 pub(crate) fn pathspec_rel(work: &Path, p: &str) -> CliResult<String> {
     refuse_empty_pathspec(p)?;
-    path_rel(work, p)
+    path_rel(work, p).map_err(|refused| match refused {
+        CliError::Exit(code, text) => {
+            CliError::Exit(code, text.replacen("fatal: ", &format!("fatal: {p}: "), 1))
+        }
+        other => other,
+    })
 }
 
-/// Worktree-relative form of a cwd-relative path that is not a pathspec.
-/// Never dereferences a symlink leaf inside the worktree so `add`/`restore`/`status`
-/// address the symlink entry (`120000`) rather than its target.
+/// The same for a path that is not a pathspec. A link in the work tree is a path of its own.
 pub(crate) fn path_rel(work: &Path, p: &str) -> CliResult<String> {
-    let cwd = cwd()?;
-    let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
-    let work_c = canon(work);
-    let p_path = Path::new(p);
-    let abs_c = if p_path.is_absolute() {
-        let mut lex = PathBuf::new();
-        for comp in p_path.components() {
-            match comp {
-                std::path::Component::ParentDir => {
-                    lex.pop();
-                }
-                std::path::Component::CurDir => {}
-                other => lex.push(other),
-            }
-        }
-        if lex.strip_prefix(&work_c).is_ok() {
-            lex
-        } else {
-            let mut tail: Vec<std::ffi::OsString> = Vec::new();
-            let mut cur = lex.as_path();
-            while let Some(name) = cur.file_name() {
-                if fs::symlink_metadata(cur).is_ok_and(|m| !m.file_type().is_symlink()) {
-                    break;
-                }
-                tail.push(name.to_os_string());
-                match cur.parent() {
-                    Some(parent) => cur = parent,
-                    None => break,
-                }
-            }
-            let mut out = canon(cur);
-            for comp in tail.into_iter().rev() {
-                out.push(comp);
-            }
-            out
-        }
-    } else {
-        let mut out = canon(&cwd);
-        for comp in p_path.components() {
-            match comp {
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                std::path::Component::CurDir => {}
-                other => out.push(other),
-            }
-        }
-        out
-    };
-    let rel = abs_c.strip_prefix(&work_c).map_err(|_| {
-        CliError::fatal(format!(
-            "{p}: '{p}' is outside repository at '{}'",
-            work_c.display()
-        ))
-    })?;
-    Ok(rel.to_string_lossy().replace('\\', "/"))
+    let (mut paths, refused) = crate::cmd::pathspec_args::plain_paths(work, &[p.to_string()])?;
+    match refused {
+        Some(refused) => Err(refused),
+        None => Ok(paths.remove(0).trim_end_matches('/').to_string()),
+    }
 }
 
 fn parallel_workers(n: usize) -> usize {

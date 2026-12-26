@@ -49,32 +49,22 @@ fn zero_entry(path: &str, oid: Oid, mode: u32, stage: u16) -> IndexEntry {
 }
 
 /// Path given on the command line → index path (relative to the work tree).
-fn index_path(work: &Path, arg: &str) -> String {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| work.to_path_buf());
-    let abs = if Path::new(arg).is_absolute() {
-        PathBuf::from(arg)
-    } else {
-        cwd.join(arg)
+/// A link in front of the last name is followed.
+fn index_path(work: &Path, arg: &str) -> CliResult<String> {
+    let top = work.canonicalize().unwrap_or_else(|_| work.to_path_buf());
+    let named = top.join(crate::cmd::core::path_rel(work, arg)?);
+    // The path may not exist.
+    let parent = named.parent().and_then(|p| p.canonicalize().ok());
+    let place = match (parent, named.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => named,
     };
-    let work_c = work.canonicalize().unwrap_or_else(|_| work.to_path_buf());
-    let mut parts: Vec<String> = Vec::new();
-    // Normalize lexically (the path may not exist).
-    let base = abs
-        .parent()
-        .and_then(|p| p.canonicalize().ok())
-        .map(|p| p.join(abs.file_name().unwrap_or_default()))
-        .unwrap_or(abs);
-    let rel = base.strip_prefix(&work_c).unwrap_or(&base);
-    for c in rel.components() {
-        match c {
-            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
-            std::path::Component::ParentDir => {
-                parts.pop();
-            }
-            _ => {}
-        }
-    }
-    parts.join("/")
+    let below = place.strip_prefix(&top).unwrap_or(&place).components();
+    let names = below.filter_map(|part| match part {
+        std::path::Component::Normal(name) => Some(name.to_string_lossy()),
+        _ => None,
+    });
+    Ok(names.collect::<Vec<_>>().join("/"))
 }
 
 fn hash_file(
@@ -257,7 +247,12 @@ impl Ui<'_> {
     }
 
     fn update_one(&mut self, path: &str) -> CliResult<()> {
-        if path.is_empty() || crate::cmd::core::is_forbidden_dotgit_path(path) {
+        if path.is_empty() {
+            // The top of the work tree is no entry.
+            eprintln!("Ignoring path ");
+            return Ok(());
+        }
+        if crate::cmd::core::is_forbidden_dotgit_path(path) {
             return Err(CliError::fatal(format!("Ignoring path {path}")));
         }
         if self.mark(path)? {
@@ -674,7 +669,7 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
                         "error: option 'stdin' must be the last argument".into(),
                     ));
                 }
-                let path = index_path(&work, &p);
+                let path = index_path(&work, &p)?;
                 ui.update_one(&path)?;
                 continue;
             }
@@ -806,7 +801,7 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
             if p.is_empty() {
                 continue;
             }
-            let path = index_path(&work, p);
+            let path = index_path(&work, p)?;
             ui.update_one(&path)?;
         }
     }
@@ -1519,7 +1514,10 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         }
     }
     let mut index = read_index(&repo)?;
-    let mut names: Vec<String> = paths.iter().map(|p| index_path(&work, p)).collect();
+    let mut names = paths
+        .iter()
+        .map(|p| index_path(&work, p))
+        .collect::<CliResult<Vec<String>>>()?;
     if stdin {
         let mut input = Vec::new();
         io::stdin().read_to_end(&mut input)?;
@@ -1528,7 +1526,7 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
             let p = String::from_utf8_lossy(rec);
             let p = p.trim_end_matches('\r');
             if !p.is_empty() {
-                names.push(index_path(&work, p));
+                names.push(index_path(&work, p)?);
             }
         }
     }
