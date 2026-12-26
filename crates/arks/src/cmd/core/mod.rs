@@ -741,7 +741,7 @@ fn print_rev_arg(repo: &Repository, rev: &str, work: Option<&Path>) -> CliResult
             println!("^{}", a.to_hex());
         } else {
             println!("{}", a.to_hex());
-            if let Some(base) = arks_repo::merge_base_oid(repo, &a, &b)? {
+            for base in arks_repo::merge_bases(repo, &a, &b)? {
                 println!("^{}", base.to_hex());
             }
         }

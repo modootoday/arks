@@ -17,6 +17,7 @@ use crate::cmd::diffcore::sources::{
     worktree_side_with_ctx,
 };
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
+use crate::cmd::merge_base::{merge_base_of_range, only_merge_base};
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::{diff_blobs, rev_path};
 use crate::error::{CliError, CliResult};
@@ -258,8 +259,7 @@ fn start_at_merge_base(repo: &Repository, revs: &mut [Oid]) -> CliResult<()> {
         [_, other] => *other,
         _ => return Err(CliError::fatal("--merge-base requires a commit")),
     };
-    revs[0] = arks_repo::merge_base_oid(repo, &revs[0], &other)?
-        .ok_or_else(|| CliError::fatal("no merge base found"))?;
+    revs[0] = only_merge_base(repo, &revs[0], &other)?;
     Ok(())
 }
 
@@ -321,8 +321,7 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
                 let (Ok(left), Ok(right)) = (commit(&a), commit(&b)) else {
                     return Err(diff_blobs::no_commits(&repo, p, [&a, &b]));
                 };
-                a = arks_repo::merge_base_oid(&repo, &left, &right)?
-                    .ok_or_else(|| CliError::Msg(format!("{p}: no merge base")))?;
+                a = merge_base_of_range(&repo, p, [&left, &right])?;
             }
             named.extend([(range.names.0, a), (range.names.1, b)]);
             continue;
