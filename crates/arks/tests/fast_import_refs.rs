@@ -14,8 +14,13 @@ struct Out {
 }
 
 fn arks(dir: &Path, args: &[&str], stdin: &str) -> Out {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_arks"))
-        .args(args)
+    run(dir, args, stdin, &[])
+}
+
+/// The same with other values in the environment; `None` takes one away.
+fn run(dir: &Path, args: &[&str], stdin: &str, env: &[(&str, Option<&str>)]) -> Out {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_arks"));
+    cmd.args(args)
         .current_dir(dir)
         .env("ARKS_PERSONALITY", "git")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -28,9 +33,14 @@ fn arks(dir: &Path, args: &[&str], stdin: &str) -> Out {
         .env("GIT_COMMITTER_DATE", "1700000000 +0000")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    for (name, value) in env {
+        match value {
+            Some(value) => cmd.env(name, value),
+            None => cmd.env_remove(name),
+        };
+    }
+    let mut child = cmd.spawn().unwrap();
     // A refused command may end before it has read everything.
     let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
     let o = child.wait_with_output().unwrap();
@@ -268,4 +278,79 @@ fn tags_are_written_together_or_not_at_all() {
     }
     let o = import(d, &tag("ok"));
     assert_eq!((o.code, ok(d, &["tag"]).as_str()), (0, "ok\nv1"));
+}
+
+const NOBODY: [(&str, Option<&str>); 3] = [
+    ("GIT_COMMITTER_NAME", None),
+    ("GIT_COMMITTER_EMAIL", None),
+    ("EMAIL", None),
+];
+
+/// git makes up a name for the reflog entry; here the entry is left out.
+#[test]
+fn an_import_needs_no_committer() {
+    for bare in [&[][..], &["--bare"][..]] {
+        for force in [&[][..], &["--force"][..]] {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path();
+            ok(d, &[&["init", "-q", "-b", "main"], bare].concat());
+            let stream = commit("refs/heads/a", "one", "")
+                + &commit("refs/heads/b", "two", "refs/heads/a")
+                + &commit("HEAD", "three", "refs/heads/b")
+                + "tag v1\nfrom refs/heads/a\ntagger A <a@example.com> 1700000001 +0000\n\
+                   data 2\nt\n";
+            let args = [&["fast-import", "--quiet"], force].concat();
+            for _ in 0..2 {
+                let o = run(d, &args, &stream, &NOBODY);
+                assert_eq!((o.code, o.err.as_str()), (0, ""), "{args:?} {bare:?}");
+            }
+            let refs = ok(d, &["for-each-ref", "--format=%(refname)"]);
+            assert_eq!(
+                refs, "refs/heads/a\nrefs/heads/b\nrefs/heads/main\nrefs/tags/v1",
+                "{args:?} {bare:?}"
+            );
+            assert_eq!(subjects(d, "main"), "three two one");
+        }
+    }
+}
+
+/// Which refs have a reflog is what `core.logAllRefUpdates` says, and a date is only looked at
+/// for an entry.
+#[test]
+fn refs_are_noted_where_the_configuration_says_so() {
+    let bad_date = [("GIT_COMMITTER_DATE", Some("nonsense"))];
+    let stream = commit("refs/heads/a", "one", "") + "\nreset refs/tags/t\nfrom refs/heads/a\n";
+    for (bare, set, branch, tag) in [
+        (false, None, true, false),
+        (false, Some("false"), false, false),
+        (false, Some("always"), true, true),
+        (true, None, false, false),
+        (true, Some("true"), true, false),
+    ] {
+        for date in [&[][..], &bad_date[..]] {
+            let t = tempfile::tempdir().unwrap();
+            let d = t.path();
+            ok(d, &["init", "-q", "-b", "main"]);
+            let git_dir = d.join(".git");
+            let config = std::fs::read_to_string(git_dir.join("config")).unwrap();
+            let mut config = config.replace("\tlogallrefupdates = true\n", "");
+            if bare {
+                config = config.replace("bare = false", "bare = true");
+            }
+            if let Some(set) = set {
+                config += &format!("[core]\n\tlogAllRefUpdates = {set}\n");
+            }
+            std::fs::write(git_dir.join("config"), config).unwrap();
+            let o = run(&git_dir, &["fast-import", "--quiet"], &stream, date);
+            let row = format!("bare {bare}, {set:?}, {date:?}: {}", o.err);
+            let refused = !date.is_empty() && branch;
+            assert_eq!(o.code, if refused { 128 } else { 0 }, "{row}");
+            assert_eq!(at(d, "refs/heads/a").is_empty(), refused, "{row}");
+            for (name, noted) in [("refs/heads/a", branch), ("refs/tags/t", tag)] {
+                let log = std::fs::read_to_string(git_dir.join("logs").join(name));
+                let lines = log.map_or(0, |log| log.lines().count());
+                assert_eq!(lines, usize::from(noted && !refused), "{name}, {row}");
+            }
+        }
+    }
 }
