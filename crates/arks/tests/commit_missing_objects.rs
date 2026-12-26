@@ -1,0 +1,103 @@
+//! A commit, and `write-tree` without `--missing-ok`, never name a file whose content the repository does not have.
+//!
+//! Primary: <https://git-scm.com/docs/git-write-tree> (`--missing-ok`),
+//! <https://git-scm.com/docs/git-commit>.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+const NONE: &str = "1111111111111111111111111111111111111111";
+
+fn arks(cwd: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_arks"));
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        command.env_remove(name);
+    }
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", cwd)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "A Tester")
+        .env("GIT_AUTHOR_EMAIL", "a@example.com")
+        .env("GIT_COMMITTER_NAME", "A Tester")
+        .env("GIT_COMMITTER_EMAIL", "a@example.com")
+        .env("ARKS_PERSONALITY", "git")
+        .env("ARKS", env!("CARGO_BIN_EXE_arks"))
+        .output()
+        .expect("spawn arks")
+}
+
+fn ok(cwd: &Path, args: &[&str]) -> String {
+    let out = arks(cwd, args);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{args:?}: {err}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A repository `name` with the files `a` and `d/b`.
+fn repository(top: &Path, name: &str) -> std::path::PathBuf {
+    let r = top.join(name);
+    fs::create_dir_all(r.join("d")).unwrap();
+    ok(&r, &["init", "-q", "-b", "main"]);
+    fs::write(r.join("a"), "a\n").unwrap();
+    fs::write(r.join("d/b"), format!("b of {name}\n")).unwrap();
+    ok(&r, &["add", "a", "d"]);
+    ok(&r, &["commit", "-qm", "one"]);
+    r
+}
+
+fn stage(r: &Path, mode: &str, path: &str) {
+    let entry = format!("{mode},{NONE},{path}");
+    ok(r, &["update-index", "--add", "--cacheinfo", &entry]);
+}
+
+#[test]
+fn a_tree_with_a_missing_object_is_refused() {
+    let dir = TempDir::new().unwrap();
+    // What is staged, and the file that is named.
+    let rows: [(&[&str], &str); 4] = [
+        (&["x"], "x"),
+        (&["a0", "z0"], "a0"),
+        (&["a0", "d/x"], "d/x"),
+        (&["d/x", "d/y/z"], "d/y/z"),
+    ];
+    for (i, (staged, named)) in rows.into_iter().enumerate() {
+        let r = repository(dir.path(), &format!("r{i}"));
+        for path in staged {
+            stage(&r, "100644", path);
+        }
+        let out = arks(&r, &["commit", "-qm", "two"]);
+        let line = format!("error: invalid object 100644 {NONE} for '{named}'\n");
+        let tree = arks(&r, &["write-tree"]);
+        let words = format!("{line}fatal: git-write-tree: error building trees\n");
+        assert_eq!(String::from_utf8_lossy(&tree.stderr), words);
+        assert_eq!(tree.status.code(), Some(128), "{staged:?}");
+        ok(&r, &["write-tree", "--missing-ok"]);
+        let words = format!("{line}{line}error: Error building trees\n");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), words);
+        assert_eq!(out.status.code(), Some(1), "{staged:?}");
+        assert_eq!(ok(&r, &["log", "--format=%s"]), "one\n");
+        // A commit of another file goes on.
+        fs::write(r.join("a"), "more\n").unwrap();
+        ok(&r, &["commit", "-qm", "two", "a"]);
+        assert_eq!(ok(&r, &["ls-files", staged[0]]).trim(), staged[0]);
+    }
+}
+
+#[test]
+fn a_submodule_and_a_directory_without_a_change_need_no_object() {
+    let dir = TempDir::new().unwrap();
+    let r = repository(dir.path(), "r");
+    stage(&r, "160000", "sub");
+    ok(&r, &["commit", "-qm", "two"]);
+    let blob = ok(&r, &["rev-parse", "HEAD:d/b"]);
+    let (front, back) = blob.trim().split_at(2);
+    fs::remove_file(r.join(".git/objects").join(front).join(back)).unwrap();
+    fs::write(r.join("n"), "n\n").unwrap();
+    ok(&r, &["add", "n"]);
+    ok(&r, &["commit", "-qm", "three"]);
+    assert_eq!(ok(&r, &["log", "--format=%s"]), "three\ntwo\none\n");
+}

@@ -14,7 +14,7 @@ use crate::cmd::commit_author::GivenAuthor;
 use crate::cmd::commit_paths::{
     check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
 };
-use crate::cmd::commit_staged::{after_pre_commit, keep_tree, move_head, staged, tree_of};
+use crate::cmd::commit_staged::{after_pre_commit, move_head, staged, tree_of, tree_to_commit};
 use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_dated};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
 use crate::cmd::hook_points;
@@ -816,7 +816,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
                 .collect()
         })
         .unwrap_or_default();
-    let (mut tree, mut cache_tree) = tree_of(&mut repo, &entries)?;
+    let first = tree_of(&mut repo, &entries)?;
     let may_be_empty = !merge_heads.is_empty() || o.allow_empty || reword;
     let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
     let whole = o.pathspecs.is_empty();
@@ -828,8 +828,8 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     // A file or a commit that cannot be read counts before "nothing to commit".
     let seed = message_seed(&repo, &o, prev.as_ref())?;
     // What was staged before the hook, against the commit that is there now.
-    let nothing =
-        !may_be_empty && leaves_nothing(&repo, head.filter(|_| o.amend), tree, entries.is_empty())?;
+    let nothing = !may_be_empty
+        && leaves_nothing(&repo, head.filter(|_| o.amend), first.0, entries.is_empty())?;
     if nothing {
         // git prints the status (what is not staged) and exits 1. For named paths that
         // is the state on top of HEAD; the index comes back with the error.
@@ -841,14 +841,8 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         show_nothing(o.amend)?;
         return Err(CliError::silent(1));
     }
-    if let (Some(after), false) = (after, reword) {
-        (entries, index) = after;
-        (tree, cache_tree) = tree_of(&mut repo, &entries)?;
-    }
-    if let Some(index) = &index {
-        // Now: while the other hooks or the editor run, somebody may stage more.
-        keep_tree(&repo, index, tree, &cache_tree);
-    }
+    let after = after.filter(|_| !reword);
+    let tree = tree_to_commit(&mut repo, first, after, (entries, index))?;
     let parents: Vec<Oid> = match &prev {
         Some(c) => c.parents.clone(),
         None => head
