@@ -217,6 +217,8 @@ fn the_two_terms_must_differ() {
             &[&["bisect", "start"][..], terms, &["HEAD", "HEAD~7"]].concat(),
         );
         assert_eq!(start.status.code(), Some(1), "{terms:?}");
+        // As in git, what was recorded until then stays for `reset`.
+        out(&root, &["bisect", "reset"]);
         assert_eq!(bisect_refs(&root), Vec::<String>::new());
     }
 }
