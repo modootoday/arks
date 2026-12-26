@@ -206,3 +206,30 @@ pub fn cmd_merge_base(args: &[String]) -> CliResult<()> {
         }
     }
 }
+
+/// `--merge-base` of the `diff` commands: the one merge base of two commits.
+/// Cite: <https://git-scm.com/docs/git-diff> (`--merge-base`)
+pub(crate) fn only_merge_base(repo: &Repository, a: &Oid, b: &Oid) -> CliResult<Oid> {
+    match arks_repo::merge_bases(repo, a, b)?[..] {
+        [base] => Ok(base),
+        [] => Err(CliError::fatal("no merge base found")),
+        _ => Err(CliError::fatal("multiple merge bases found")),
+    }
+}
+
+/// The first side of `diff A...B`; `range` is the text of the user.
+pub(crate) fn merge_base_of_range(
+    repo: &Repository,
+    range: &str,
+    [a, b]: [&Oid; 2],
+) -> CliResult<Oid> {
+    let bases = arks_repo::merge_bases(repo, a, b)?;
+    let Some(first) = bases.first() else {
+        return Err(CliError::fatal(format!("{range}: no merge base")));
+    };
+    if bases.len() > 1 {
+        let id = first.to_hex();
+        eprintln!("warning: {range}: multiple merge bases, using {id}");
+    }
+    Ok(*first)
+}

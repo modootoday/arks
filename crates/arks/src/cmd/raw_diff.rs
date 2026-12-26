@@ -380,8 +380,7 @@ pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
             let (mut ta, tb) = (tree_of(&repo, a)?, tree_of(&repo, b)?);
             if o.merge_base {
                 let (ca, cb) = (resolve_rev(&repo, a)?, resolve_rev(&repo, b)?);
-                let base = arks_repo::merge_base_oid(&repo, &ca, &cb)?
-                    .ok_or_else(|| CliError::fatal("no merge base found"))?;
+                let base = crate::cmd::merge_base::only_merge_base(&repo, &ca, &cb)?;
                 ta = read_commit(&repo, &base)?.tree;
             }
             let pairs = tree_queue(&c, &o, Some(&ta), Some(&tb))?;
@@ -417,8 +416,7 @@ pub fn cmd_diff_index(args: &[String]) -> CliResult<()> {
     if o.merge_base {
         let a = resolve_rev(&repo, &rev)?;
         let head = resolve_rev(&repo, "HEAD")?;
-        let base = arks_repo::merge_base_oid(&repo, &a, &head)?
-            .ok_or_else(|| CliError::fatal("no merge base found"))?;
+        let base = crate::cmd::merge_base::only_merge_base(&repo, &a, &head)?;
         tree = read_commit(&repo, &base)?.tree;
     }
     let old = tree_sides(&repo, &tree)?;
