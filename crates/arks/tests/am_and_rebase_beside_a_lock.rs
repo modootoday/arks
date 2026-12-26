@@ -25,6 +25,9 @@ const ROWS: &[(&str, &str, &[i32])] = &[
     // git 2.43.0 ends the first of them with 128.
     ("$P checkout -q topic", "rebase --apply main", &[1, 128]),
     ("$P checkout -q topic", "rebase main", &[1]),
+    ("$P checkout -q topic", "rebase main topic", &[1]),
+    ("$P checkout -q main", "rebase main topic", &[1]),
+    ("$P checkout -q main", "rebase main main", &[1]),
     (STOPPED_REBASE, "rebase --continue", &[1]),
     (STOPPED_APPLY, "rebase --continue", &[1]),
     (STOPPED_REBASE, "rebase --skip", &[128]),
