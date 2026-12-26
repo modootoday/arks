@@ -87,9 +87,8 @@ fn editor_command() -> Option<String> {
         .find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
 }
 
-/// Run the editor on `seed` through `.git/COMMIT_EDITMSG`; returns the file.
-fn run_editor(repo: &Repository, seed: &str, cleanup: Cleanup) -> CliResult<String> {
-    let path = repo.git_dir().join("COMMIT_EDITMSG");
+/// `seed` as the user gets it in the editor: an empty line and the notes follow.
+pub(crate) fn with_notes(seed: &str, cleanup: Cleanup) -> String {
     let mut text = seed.to_string();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
@@ -103,6 +102,13 @@ fn run_editor(repo: &Repository, seed: &str, cleanup: Cleanup) -> CliResult<Stri
     } else {
         text.push_str(" Lines starting\n# with '#' will be kept; you may remove them yourself if you want to.\n# An empty message aborts the commit.\n");
     }
+    text
+}
+
+/// Run the editor on `seed` through `.git/COMMIT_EDITMSG`; returns the file.
+fn run_editor(repo: &Repository, seed: &str, cleanup: Cleanup) -> CliResult<String> {
+    let path = repo.git_dir().join("COMMIT_EDITMSG");
+    let text = with_notes(seed, cleanup);
     fs::write(&path, &text)?;
     let Some(editor) = editor_command() else {
         return Ok(text);
