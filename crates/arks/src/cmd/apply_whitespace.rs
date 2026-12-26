@@ -4,7 +4,7 @@
 //! <https://git-scm.com/docs/git-config> (`apply.whitespace`). When git refuses and how it
 //! counts was measured with git 2.43.0 and 2.56.1.
 
-use super::whitespace::{Judged, WhitespaceRules, is_blank, last_value};
+use super::whitespace::{WhitespaceRules, is_blank, last_value};
 use crate::error::{CliError, CliResult};
 use arks_config::ConfigSet;
 use arks_object::{FilePatch, Hunk, HunkLine, apply_hunks};
@@ -54,15 +54,27 @@ impl Whitespace {
     }
 
     /// Count the added lines of `patch` that have an error, and mend them if that is asked for.
-    pub(crate) fn check_lines(&mut self, patch: &mut FilePatch, rules: &WhitespaceRules) {
+    /// When the patch has an old line with a carriage return at its end, that is no error in the
+    /// lines after it, and every added line of the file keeps its own.
+    pub(crate) fn check_lines(&mut self, patch: &mut FilePatch, rules: &mut WhitespaceRules) {
         if self.action == Action::Ignore {
+            return;
+        }
+        for line in patch.hunks.iter().flat_map(|hunk| &hunk.lines) {
+            match line {
+                HunkLine::Add(line) => self.errors += usize::from(rules.judge(line).is_error),
+                HunkLine::Context(line) | HunkLine::Del(line) => {
+                    rules.cr_at_eol |= line.ends_with(b"\r\n");
+                }
+            }
+        }
+        if self.action != Action::Fix {
             return;
         }
         for line in patch.hunks.iter_mut().flat_map(|hunk| &mut hunk.lines) {
             let HunkLine::Add(line) = line else { continue };
-            let Judged { is_error, fixed } = rules.judge(line);
-            self.errors += usize::from(is_error);
-            if self.action == Action::Fix && fixed != *line {
+            let fixed = rules.judge(line).fixed;
+            if fixed != *line {
                 *line = fixed;
                 self.fixed += 1;
             }
