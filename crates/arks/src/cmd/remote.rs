@@ -12,10 +12,15 @@ pub(crate) fn write_fetch_head(
     remote_name: &str,
     url: &str,
     wanted: &[String],
+    asked_tags: &[(String, arks_oid::Oid)],
 ) -> CliResult<()> {
     let prefix = format!("refs/remotes/{remote_name}/");
     let mut lines = String::new();
-    if wanted.is_empty() {
+    for (name, oid) in asked_tags {
+        let tag = name.trim_start_matches("refs/tags/");
+        lines.push_str(&format!("{}\t\ttag '{tag}' of {url}\n", oid.to_hex()));
+    }
+    if wanted.is_empty() && asked_tags.is_empty() {
         let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
         let upstream = match repo.head_target() {
             Ok(arks_refs::RefTarget::Symbolic(s)) => {
