@@ -538,7 +538,10 @@ pub fn cmd_update_ref(args: &[String]) -> CliResult<()> {
     op.apply(&mut repo, &target, &opts)
 }
 
-pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
+pub fn cmd_rev_parse(mut args: &[String]) -> CliResult<()> {
+    if crate::cmd::other_repository::lists_variables_first(&mut args) {
+        return Ok(());
+    }
     // Sy-1: `--abbrev-ref` / `--verify` / `--symbolic-full-name` (git-rev-parse).
     // Cloud drop-in §O: `--short[=n]`, `-q`, `--show-toplevel`, `--git-dir`,
     // `--absolute-git-dir`, `--git-common-dir`, `--show-prefix`, `--show-cdup`,
@@ -589,6 +592,7 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
                 }
             }
             "--show-cdup" => place.show_cdup(),
+            "--local-env-vars" => crate::cmd::other_repository::list_variables(),
             "--is-inside-work-tree" => println!("{}", place.in_work_tree),
             "--is-inside-git-dir" => {
                 println!("{}", place.cwd.starts_with(canon(repo.git_dir())))
@@ -819,21 +823,6 @@ pub(crate) fn add_signoff(message: &str) -> String {
     }
 }
 
-/// git-commit summary (builtin/commit.c `print_summary`): `[<branch> <abbrev>] <subject>`,
-/// ` Author:` when it differs from the committer, ` Date:` for amend, then the
-/// shortstat line and `create mode` / `delete mode` lines.
-/// Subject as the summary shows it: the first paragraph's lines joined with
-/// a space, trailing whitespace dropped, leading whitespace kept.
-fn summary_subject(msg: &str) -> String {
-    msg.split("\n\n")
-        .next()
-        .unwrap_or("")
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 pub fn cmd_status(args: &[String]) -> CliResult<()> {
     status::cmd_status(args, false)
 }
@@ -845,6 +834,9 @@ pub(crate) fn amend_status(args: &[String]) -> CliResult<()> {
 
 /// git `print_commit_summary`; the author date shows when it differs from the committer date (amend,
 /// sequencer commits).
+/// git-commit summary (builtin/commit.c `print_summary`): `[<branch> <abbrev>] <subject>`,
+/// ` Author:` when it differs from the committer, ` Date:` for amend, then the
+/// shortstat line and `create mode` / `delete mode` lines.
 pub(crate) fn print_commit_summary(repo: &Repository, coid: &Oid) -> CliResult<()> {
     print_commit_summary_dated(repo, coid, None)
 }
@@ -874,7 +866,7 @@ pub(crate) fn print_commit_summary_dated(
     let mut out = format!(
         "[{label}{root} {}] {}\n",
         crate::cmd::shared::abbrev_hex(repo, coid, 7),
-        summary_subject(&c.message)
+        crate::cmd::log_format::summary_subject(&c.message)
     );
     if (c.author.name.as_str(), c.author.email.as_str())
         != (c.committer.name.as_str(), c.committer.email.as_str())

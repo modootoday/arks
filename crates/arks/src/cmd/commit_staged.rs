@@ -9,7 +9,8 @@
 use super::commit_paths::unmerged_files;
 use super::core::INTENT_TO_ADD;
 use super::dry_run_index::DryRunIndex;
-use super::hooks::{executable_hook_path, hook_env_path, run_sync_hook_with_env};
+use super::hook_env::IndexOfHooks;
+use super::hooks::{executable_hook_path, run_sync_hook_with_args};
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
 use arks_index::{CacheTree, Index, IndexEntry};
@@ -140,34 +141,69 @@ fn keep_tree(repo: &Repository, index: &Index, tree: Oid, cache_tree: &CacheTree
     }
 }
 
+/// The index that the hooks of a commit are told of, when it is not simply the usual one.
+pub(super) struct HookIndex {
+    own: Option<DryRunIndex>,
+    _told: Option<IndexOfHooks>,
+}
+
+impl HookIndex {
+    /// With `paths` the commit is made of `HEAD` and the named paths, and the index keeps
+    /// what else is staged. The hooks then get an index of the commit, which goes away with
+    /// it: what `pre-commit` stages is in the commit, and not in the index.
+    ///
+    /// `staged_now`: `-a` or paths have staged something for this commit. git names the index
+    /// with its whole path then.
+    pub(super) fn new(
+        repo: &Repository,
+        no_verify: bool,
+        paths: Option<&[IndexEntry]>,
+        staged_now: bool,
+    ) -> CliResult<Self> {
+        let mut asked = vec!["prepare-commit-msg"];
+        if !no_verify {
+            asked.extend([PRE_COMMIT, "commit-msg"]);
+        }
+        let mut any = false;
+        for hook in asked {
+            any |= executable_hook_path(repo, hook)?.is_some();
+        }
+        if !any {
+            let (own, _told) = (None, None);
+            return Ok(Self { own, _told });
+        }
+        let own = paths.map(|entries| index_of(repo, entries)).transpose()?;
+        let _told = match &own {
+            Some(own) => Some(IndexOfHooks::is(own.path())),
+            None => staged_now.then(|| IndexOfHooks::is(&repo.index_path())),
+        };
+        Ok(Self { own, _told })
+    }
+}
+
+const PRE_COMMIT: &str = "pre-commit";
+
 /// Run `pre-commit`, and say what is staged then; `None` when there is no such hook.
-///
-/// With `paths` the commit is made of `HEAD` and the named paths, and the index keeps
-/// what else is staged. The hook then gets an index of the commit, which goes away with
-/// it: what the hook stages is in the commit, and not in the index.
 pub(super) fn after_pre_commit(
     repo: &Repository,
     no_verify: bool,
-    paths: Option<&[IndexEntry]>,
+    index: &mut HookIndex,
     whole: bool,
 ) -> CliResult<Option<Staged>> {
-    const HOOK: &str = "pre-commit";
-    if no_verify || executable_hook_path(repo, HOOK)?.is_none() {
-        return Ok(None);
+    let after = if no_verify || executable_hook_path(repo, PRE_COMMIT)?.is_none() {
+        None
+    } else {
+        run_sync_hook_with_args(repo, false, PRE_COMMIT, &[], None)?;
+        let index = read_index(repo)?;
+        if index.entries.iter().any(|e| e.stage() != 0) {
+            return Err(unmerged_files());
+        }
+        Some(staged(index, whole))
+    };
+    if let Some(own) = &mut index.own {
+        own.set_aside();
     }
-    let own = paths.map(|entries| index_of(repo, entries)).transpose()?;
-    let own_path = own.as_ref().map(|own| hook_env_path(own.path()));
-    let env: Vec<_> = own_path
-        .as_deref()
-        .map(|p| ("GIT_INDEX_FILE", p))
-        .into_iter()
-        .collect();
-    run_sync_hook_with_env(repo, false, HOOK, &[], None, &env)?;
-    let index = read_index(repo)?;
-    if index.entries.iter().any(|e| e.stage() != 0) {
-        return Err(unmerged_files());
-    }
-    Ok(Some(staged(index, whole)))
+    Ok(after)
 }
 
 /// An index with `entries`; those that the real index has too keep the file times.

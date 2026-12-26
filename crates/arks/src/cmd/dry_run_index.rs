@@ -17,7 +17,7 @@ const LEFT_BEHIND: Duration = Duration::from_secs(24 * 60 * 60);
 /// While this lives, commands of this process read and write the copy.
 pub(super) struct DryRunIndex {
     copy: PathBuf,
-    _stand_in: IndexStandIn,
+    stand_in: Option<IndexStandIn>,
 }
 
 /// Git takes `index.lock` for every dry run, and stops when it is there.
@@ -41,6 +41,11 @@ impl DryRunIndex {
         &self.copy
     }
 
+    /// Keep the file for the hooks; the commands of this process take the index again.
+    pub(super) fn set_aside(&mut self) {
+        self.stand_in = None;
+    }
+
     pub(super) fn new(repo: &Repository) -> CliResult<Self> {
         let index = repo.index_path();
         remove_left_behind(repo.git_dir());
@@ -49,7 +54,7 @@ impl DryRunIndex {
         let _ = fs::remove_file(&copy);
         let this = Self {
             copy: copy.clone(),
-            _stand_in: IndexStandIn::new(index.clone(), copy.clone()),
+            stand_in: Some(IndexStandIn::new(index.clone(), copy.clone())),
         };
         if index.exists() {
             fs::copy(&index, &copy)?;

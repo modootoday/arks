@@ -71,7 +71,7 @@ pub(crate) fn asked_work_tree() -> Option<PathBuf> {
     option.or_else(|| env::var_os("GIT_WORK_TREE").map(PathBuf::from))
 }
 
-fn effective_git_dir() -> Option<PathBuf> {
+pub(crate) fn effective_git_dir() -> Option<PathBuf> {
     if let Ok(g) = CLI_GIT_DIR.lock()
         && let Some(p) = g.clone()
     {
@@ -82,7 +82,7 @@ fn effective_git_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn effective_work_tree() -> Option<PathBuf> {
+pub(crate) fn effective_work_tree() -> Option<PathBuf> {
     if let Ok(g) = CLI_WORK_TREE.lock()
         && let Some(p) = g.clone()
     {

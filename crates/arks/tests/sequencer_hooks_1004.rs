@@ -81,7 +81,7 @@ fn logging_hook(name: &str) -> String {
         "applypatch-msg" => "$(basename \"$1\")",
         _ => "",
     };
-    format!("echo \"{name} {detail}\" >> \"$GIT_DIR/hooks.log\"")
+    format!("echo \"{name} {detail}\" >> \"${{GIT_DIR:-.git}}/hooks.log\"")
 }
 
 /// `main`: base - m1. `topic`: base - t1 - t2. A bare `up.git` is `origin`.
