@@ -219,7 +219,6 @@ file	crates/arks-vfs/src/watcher.rs	1350
 file	crates/arks/src/cmd/add_patch.rs	1400
 file	crates/arks/src/cmd/blame/engine.rs	1050
 file	crates/arks/src/cmd/blame/mod.rs	1100
-file	crates/arks/src/cmd/branch.rs	1050
 file	crates/arks/src/cmd/bridge/filter_branch/mod.rs	1050
 file	crates/arks/src/cmd/bridge/send_email/mod.rs	1150
 file	crates/arks/src/cmd/commit_graph.rs	1150
@@ -255,7 +254,7 @@ file	crates/arks/src/cmd/revwalk.rs	1400
 file	crates/arks/src/cmd/server/mod.rs	1150
 file	crates/arks/src/cmd/shared.rs	1650
 file	crates/arks/src/cmd/sparse_checkout.rs	1050
-file	crates/arks/src/cmd/stash.rs	1100
+file	crates/arks/src/cmd/stash.rs	1050
 file	crates/arks/src/cmd/status_report.rs	1150
 file	crates/arks/src/cmd/update_self.rs	1600
 file	crates/arks/src/cmd/working_tree.rs	1200
@@ -373,7 +372,7 @@ function	crates/arks/src/cmd/am.rs::cmd_am	200
 function	crates/arks/src/cmd/apply.rs::cmd_apply	500
 function	crates/arks/src/cmd/blame/engine.rs::<'a>Engine<'a>::pass_blame	300
 function	crates/arks/src/cmd/blame/mod.rs::run_inner	850
-function	crates/arks/src/cmd/branch.rs::restore_paths_mode	250
+function	crates/arks/src/cmd/branch.rs::restore_paths_mode	200
 function	crates/arks/src/cmd/branch_cmd.rs::cmd_branch	200
 function	crates/arks/src/cmd/branch_cmd.rs::list_branches	200
 function	crates/arks/src/cmd/bridge/filter_branch/mod.rs::<'a>Rewrite<'a>::rewrite_one	200

@@ -7,7 +7,8 @@
 //! Cite: <https://git-scm.com/docs/git-am> (`--3way`).
 
 use crate::cmd::merge_engine::{
-    Favor, MergeLabels, MergeResult, merge_trees_in_memory, merge_trees_worktree,
+    Favor, MergeLabels, MergeResult, edited, may_merge_in_worktree, merge_trees_in_memory,
+    merge_trees_worktree,
 };
 use crate::cmd::merge_helpers::{Side, entry_for, tree_sides};
 use crate::cmd::merge_strategies::{empty_tree, tree_of};
@@ -67,10 +68,16 @@ fn write(
         favor: Favor::None,
     };
     let work = work_tree(repo)?;
-    if let Some(why) = make_room(repo, &work, ours, theirs)? {
+    // All that refuses the merge comes before the first directory is taken away.
+    let merged = may_merge_in_worktree(repo, &work, [base, ours, theirs], &labels);
+    if let Ok(files) = &merged
+        && let Some(why) = make_room(repo, &work, ours, files)?
+    {
         return Ok(Err(format!("{why}\n{FAILED}")));
     }
-    match merge_trees_worktree(repo, &work, base, ours, theirs, true, &labels) {
+    let merged =
+        merged.and_then(|_| merge_trees_worktree(repo, &work, base, ours, theirs, true, &labels));
+    match merged {
         Ok(result) => Ok(Ok(result)),
         // Files of the user are in the way.
         Err(CliError::Exit(1, why)) => Ok(Err(format!("{why}\n{FAILED}"))),
@@ -78,21 +85,48 @@ fn write(
     }
 }
 
-/// Take away the directories in the place of the new files of `theirs`. The text says which ones
-/// have files that git keeps: nothing is taken away then.
+/// Take away the directories in the place of the new ones of the files that the merge writes. A
+/// name that only the mail has does not count: its change can belong to a file that we have
+/// renamed, and what lies there stays. The text names the edited
+/// files in them, or the directories with files that git keeps: nothing is taken away then.
 fn make_room(
     repo: &Repository,
     work: &Path,
     ours: &Oid,
-    theirs: &Oid,
+    files: &BTreeSet<String>,
 ) -> CliResult<Option<String>> {
-    let (head, theirs) = (tree_sides(repo, ours)?, tree_sides(repo, theirs)?);
+    let head = tree_sides(repo, ours)?;
     let is_dir = |path: &&String| {
         non_directory_parent(work, path).is_none()
             && work.join(path).symlink_metadata().is_ok_and(|m| m.is_dir())
     };
-    let new = theirs.keys().filter(|path| !head.contains_key(*path));
+    let new = files.iter().filter(|path| !head.contains_key(*path));
     let directories: Vec<&String> = new.filter(is_dir).collect();
+    let mut changed = String::new();
+    for entry in &read_index(repo)?.entries {
+        let below = |dir: &&String| {
+            let rest = entry.path.strip_prefix(dir.as_str());
+            rest.is_some_and(|rest| rest.starts_with('/'))
+        };
+        if directories.iter().any(below) && edited(repo, work, entry)? {
+            changed.push_str(&format!("\t{}\n", entry.path));
+        }
+    }
+    if !changed.is_empty() {
+        return Ok(Some(format!(
+            "error: Your local changes to the following files would be overwritten by merge:\n{changed}Please commit your changes or stash them before you merge.\nAborting"
+        )));
+    }
+    // The directory that `am` was started in stays.
+    let here = std::env::current_dir().and_then(|dir| dir.canonicalize());
+    let is_here = |path: &&&String| {
+        let dir = work.join(path).canonicalize();
+        dir.is_ok_and(|dir| here.as_ref().is_ok_and(|here| dir == *here))
+    };
+    if let Some(path) = directories.iter().find(is_here) {
+        let what = "Refusing to remove the current working directory";
+        return Ok(Some(format!("error: {what}:\n\t{path}\n\nAborting")));
+    }
     let mut room = Room::new(work, |path: &str| head.contains_key(path));
     let mut kept = String::new();
     for path in &directories {
@@ -299,6 +333,11 @@ pub(super) fn merge(
     if let Some(fp) = other.first() {
         return only_files(fp);
     }
+    if let Some((file, below)) = stays_in_the_way(&result.conflicts, &sides.theirs, &head) {
+        return Ok(Merged::Stopped(format!(
+            "error: {file}: a file is where {below} needs a directory\n{FAILED}"
+        )));
+    }
     // A new file that the merge does not name would be left out: nothing is written then.
     let is_left_out = |path: &&String| {
         let (ours, theirs) = (head.get(*path), sides.theirs.get(*path));
@@ -345,6 +384,26 @@ fn in_the_way<'a>(sides: &'a Sides, head: &'a Files) -> Option<(&'a str, &'a str
                 let file = dirs.find(|dir| sides.theirs.contains_key(*dir))?;
                 Some((file, path.as_str()))
             })
+    })
+}
+
+/// The same for a file that the mail deletes and `HEAD` has changed: it stays, as a conflict.
+fn stays_in_the_way<'a>(
+    conflicts: &'a [String],
+    theirs: &'a Files,
+    head: &Files,
+) -> Option<(&'a str, &'a str)> {
+    let mut ours = conflicts.iter().filter(|path| head.contains_key(*path));
+    ours.find_map(|path| {
+        let mut dirs = path.match_indices('/').map(|(end, _)| &path[..end]);
+        if let Some(file) = dirs.find(|dir| theirs.contains_key(*dir)) {
+            return Some((file, path.as_str()));
+        }
+        let dir = format!("{path}/");
+        let (below, _) = theirs.range(dir.clone()..).next()?;
+        below
+            .starts_with(&dir)
+            .then_some((path.as_str(), below.as_str()))
     })
 }
 

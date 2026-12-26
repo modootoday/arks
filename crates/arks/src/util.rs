@@ -427,6 +427,15 @@ where
 
 /// Read `$GIT_DIR/index`, automatically expanding `SDIR` sparse-directory entries into a
 /// full in-memory index so non-sparse-aware commands never corrupt sparse indices.
+/// [`work_tree`] with git's refusal where there is none: a bare repository, and the inside of
+/// a git directory. `core.bare` beside `core.worktree` has git's own words in [`work_tree`].
+pub fn require_work_tree(repo: &Repository) -> CliResult<PathBuf> {
+    if repo.work_tree().is_none() && !repo.bare_and_worktree_conflict() {
+        return Err(CliError::fatal("this operation must be run in a work tree"));
+    }
+    work_tree(repo)
+}
+
 pub fn read_index(repo: &Repository) -> CliResult<Index> {
     let mut idx = read_index_raw(repo)?;
     let _ = expand_index_if_sparse(repo, &mut idx)?;

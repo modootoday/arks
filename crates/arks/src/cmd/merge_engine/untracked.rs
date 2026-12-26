@@ -84,6 +84,19 @@ pub(crate) fn ignored_in_the_way<'a>(
     in_the_way(repo, work, paths, true)
 }
 
+/// The files that `ops` writes into the work tree. With `keep` our files are there already.
+pub(super) fn files_written(ops: &[WorkOp], keep: bool) -> impl Iterator<Item = &str> {
+    ops.iter().filter_map(move |op| match op {
+        WorkOp::Remove(_) => None,
+        WorkOp::Write { ours, .. } if keep && *ours => None,
+        WorkOp::Write { side, .. } if side.mode == 0o160000 => None,
+        WorkOp::Merged { path, .. }
+        | WorkOp::ConflictText { path, .. }
+        | WorkOp::Conflict { path, .. }
+        | WorkOp::Write { path, .. } => Some(path.as_str()),
+    })
+}
+
 /// Refuse, before anything is changed, to write over such files.
 /// Cite: <https://git-scm.com/docs/git-merge#_pre_merge_checks>
 pub(super) fn refuse_untracked(
@@ -92,16 +105,7 @@ pub(super) fn refuse_untracked(
     ops: &[WorkOp],
     keep: bool,
 ) -> CliResult<()> {
-    let written = ops.iter().filter_map(|op| match op {
-        WorkOp::Remove(_) => None,
-        WorkOp::Write { ours, .. } if keep && *ours => None,
-        WorkOp::Write { side, .. } if side.mode == 0o160000 => None,
-        WorkOp::Merged { path, .. }
-        | WorkOp::ConflictText { path, .. }
-        | WorkOp::Conflict { path, .. }
-        | WorkOp::Write { path, .. } => Some(path.as_str()),
-    });
-    let in_the_way = untracked_in_the_way(repo, work, written)?;
+    let in_the_way = untracked_in_the_way(repo, work, files_written(ops, keep))?;
     if in_the_way.is_empty() {
         return Ok(());
     }

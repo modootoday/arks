@@ -6,6 +6,7 @@
 
 use crate::cmd::shared::committer_signature;
 use crate::error::{CliError, CliResult};
+use arks_object::Signature;
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs::{self, OpenOptions};
@@ -138,23 +139,25 @@ fn ends_with_line(path: &Path, line: &str) -> std::io::Result<bool> {
         .any(|part| part == line.as_bytes()))
 }
 
+/// One line of a reflog. Without `old` the ref is new; without a message there is no tab.
+pub(crate) fn log_line(old: Option<&Oid>, new: &Oid, sig: &Signature, message: &str) -> String {
+    let new = new.to_hex();
+    let old = old.map_or_else(|| zero_oid_hex(new.len()), Oid::to_hex);
+    let (name, email, time, zone) = (&sig.name, &sig.email, &sig.timestamp, &sig.timezone);
+    let tab = if message.is_empty() { "" } else { "\t" };
+    format!("{old} {new} {name} <{email}> {time} {zone}{tab}{message}\n")
+}
+
 /// Append one reflog line for `refname` using the supplied signature.
 pub fn append_reflog_with_sig(
     repo: &Repository,
     refname: &str,
     old: Option<&Oid>,
     new: &Oid,
-    sig: &arks_object::Signature,
+    sig: &Signature,
     message: &str,
 ) -> CliResult<()> {
-    let new_hex = new.to_hex();
-    let old_hex = old
-        .map(Oid::to_hex)
-        .unwrap_or_else(|| zero_oid_hex(new_hex.len()));
-    let line = format!(
-        "{} {} {} <{}> {} {}\t{}\n",
-        old_hex, new_hex, sig.name, sig.email, sig.timestamp, sig.timezone, message
-    );
+    let line = log_line(old, new, sig, message);
     append_line(repo, refname, &line)
 }
 

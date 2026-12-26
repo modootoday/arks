@@ -2,7 +2,8 @@
 
 use super::WorkOp;
 use crate::cmd::core::normalize_checkin_bytes;
-use crate::cmd::shared::{index_file_mtime, index_stat_matches_clean, read_link_git_bytes};
+use crate::cmd::file_record::FileRecords;
+use crate::cmd::shared::read_link_git_bytes;
 use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject};
@@ -20,17 +21,7 @@ pub(super) fn refuse_edited(
     ops: &[WorkOp],
     keep: bool,
 ) -> CliResult<()> {
-    let changed: BTreeSet<&str> = ops
-        .iter()
-        .filter_map(|op| match op {
-            WorkOp::Write { ours, .. } if keep && *ours => None,
-            WorkOp::Remove(path)
-            | WorkOp::Merged { path, .. }
-            | WorkOp::ConflictText { path, .. }
-            | WorkOp::Conflict { path, .. }
-            | WorkOp::Write { path, .. } => Some(path.as_str()),
-        })
-        .collect();
+    let changed = super::records::paths_written(ops, keep);
     // A submodule that moves or goes: a directory or a file in its place is no edit of it.
     let moved: BTreeSet<&str> = ops
         .iter()
@@ -46,12 +37,13 @@ pub(super) fn refuse_edited(
             && moved.contains(e.path.as_str())
             && place.is_ok_and(|m| m.is_dir() || m.is_file())
     };
+    let files = FileRecords::load(repo)?;
     let mut list = String::new();
     for e in &crate::util::read_index(repo)?.entries {
         if e.stage() == 0
-            && changed.contains(e.path.as_str())
+            && changed.contains(&e.path)
             && !stays(e)
-            && touched(repo, work, e)?
+            && touched(repo, work, e, files)?
         {
             list.push_str(&format!("\t{}\n", e.path));
         }
@@ -67,11 +59,16 @@ pub(super) fn refuse_edited(
     ))
 }
 
-/// As `edited`, but a file with the size and time of its entry is not read.
-pub(crate) fn touched(repo: &Repository, work: &Path, e: &IndexEntry) -> CliResult<bool> {
+/// As `edited`, but a file that is unchanged by its record is not read.
+pub(crate) fn touched(
+    repo: &Repository,
+    work: &Path,
+    e: &IndexEntry,
+    files: FileRecords,
+) -> CliResult<bool> {
     let current = fs::symlink_metadata(work.join(&e.path)).is_ok_and(|m| {
         let same_mode = !mode_counts(repo) || crate::cmd::shared::file_mode(&m) == e.mode;
-        m.is_file() && same_mode && index_stat_matches_clean(e, &m, index_file_mtime(repo))
+        m.is_file() && same_mode && files.hold(e, &m)
     });
     Ok(!current && edited(repo, work, e)?)
 }

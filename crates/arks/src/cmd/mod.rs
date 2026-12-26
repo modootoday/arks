@@ -40,6 +40,7 @@ pub mod diffcore;
 mod dry_run_index;
 pub mod fast_export;
 pub mod fetch;
+mod file_record;
 pub mod for_each_ref;
 pub mod format_patch;
 pub mod git_replay;
@@ -151,6 +152,7 @@ pub mod update_check;
 pub mod update_self;
 pub mod working_tree;
 pub mod worktree;
+pub(crate) mod written_file;
 
 pub use am::cmd_am;
 pub use apply::cmd_apply;

@@ -12,9 +12,7 @@
 //! `.spec/sot/multi-agent-git-concurrency-scenarios.sot.md`.
 
 use crate::cmd::replay_room::{Room, non_directory_parent, would_be_overwritten};
-use crate::cmd::shared::{
-    committer_signature, flatten_tree, head_blob_map, index_stat_matches, resolve_rev,
-};
+use crate::cmd::shared::{committer_signature, flatten_tree, head_blob_map, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use crate::write_tree::write_tree_from_index;
@@ -807,6 +805,7 @@ pub(crate) fn ensure_clean(repo: &Repository) -> CliResult<HashMap<String, Oid>>
     } else {
         HashMap::new()
     };
+    let files = super::file_record::FileRecords::load(repo)?;
     let index = read_index(repo)?;
     let mut index_map = HashMap::new();
     for entry in index.entries.iter().filter(|e| e.stage() == 0) {
@@ -867,7 +866,7 @@ pub(crate) fn ensure_clean(repo: &Repository) -> CliResult<HashMap<String, Oid>>
                         "worktree path '{path}' is dirty; clean apply refused"
                     )));
                 }
-                if entry.oid == *oid && index_stat_matches(entry, &meta) {
+                if entry.oid == *oid && files.hold(entry, &meta) {
                     continue;
                 }
             }

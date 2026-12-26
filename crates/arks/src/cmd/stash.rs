@@ -16,6 +16,7 @@
 mod apply;
 mod autostash;
 mod entry;
+mod list;
 mod merge;
 mod selected;
 mod staged;
@@ -39,7 +40,7 @@ use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::marked::{self, Refusal};
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, work_tree, write_index};
+use crate::util::{open_repo, read_index, require_work_tree, work_tree, write_index};
 use crate::write_tree::write_tree_from_index;
 use arks_index::{IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject};
@@ -54,6 +55,7 @@ use std::path::Path;
 pub fn cmd_stash(args: &[String]) -> CliResult<()> {
     use crate::cmd::opt_parse::{Mode, parse};
     use crate::cmd::porcelain_opts as t;
+    require_work_tree(&open_repo()?)?;
     let (sub, rest) = match args.first().map(String::as_str) {
         None => ("push", &args[..0]),
         Some(s) if s.starts_with('-') => ("push", args),
@@ -184,7 +186,12 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
             let msg = p
                 .value("message")
                 .unwrap_or_else(|| "Created via \"git stash store\".".into());
-            store(&repo, oid, &msg)
+            list::add(&repo, &oid, &msg).map_err(|why| {
+                let failed = "update_ref failed for ref 'refs/stash'";
+                let oid = oid.to_hex();
+                let text = format!("error: {failed}: {why}\nCannot update refs/stash with {oid}");
+                CliError::Exit(128, text)
+            })
         }
         other => Err(CliError::fatal(format!(
             "subcommand wasn't specified; 'push' can't be assumed due to unexpected token '{other}'"
@@ -369,17 +376,14 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     }))
 }
 
-/// Point `refs/stash` at `w` and log `msg` (`stash store`).
-fn store(repo: &Repository, w: Oid, msg: &str) -> CliResult<()> {
-    let mut repo_mut = open_repo()?;
-    let old = repo.refs().resolve("refs/stash").ok();
-    if old == Some(w) {
-        // Storing the current entry again changes nothing (no reflog line).
-        return Ok(());
+/// What `stash push` says when there is no new entry, as git does.
+fn not_saved(why: String) -> CliError {
+    let mut text = "Cannot save the current status".to_string();
+    if why.contains("File exists") {
+        // The gate G17 looks for this mark.
+        text.push_str("\n(STASH-001 — another process holds refs/stash.lock)");
     }
-    repo_mut.refs_mut().update("refs/stash", &w, old.as_ref())?;
-    crate::reflog::append_reflog(repo, "refs/stash", old.as_ref(), &w, msg)?;
-    Ok(())
+    CliError::Exit(128, text)
 }
 
 fn stash_repo_flags(repo: &Repository) -> (bool, bool) {
@@ -465,19 +469,13 @@ fn remove_empty_parents(work: &Path, abs: &Path) {
 
 fn stash_push(o: &PushOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
-    if repo.git_dir().join("refs").join("stash.lock").is_file() {
-        return Err(CliError::Msg(
-            "Unable to create refs/stash.lock (STASH-001 — concurrent stash push fail-closed; lease ≠ skip)"
-                .into(),
-        ));
-    }
     let Some(c) = create_stash(&mut repo, o)? else {
         if !o.quiet {
             println!("No local changes to save");
         }
         return Ok(());
     };
-    store(&repo, c.commit, &c.message)?;
+    list::add(&repo, &c.commit, &c.message).map_err(not_saved)?;
     if !o.quiet {
         println!("Saved working directory and index state {}", c.message);
     }
@@ -573,29 +571,6 @@ fn head_entry_map(repo: &Repository, tree: &Oid) -> CliResult<HashMap<String, (O
     Ok(out)
 }
 
-/// `refs/stash` reflog entries, newest first: (new OID, message).
-fn stash_entries(repo: &Repository) -> Vec<(Oid, String)> {
-    let path = repo.common_dir().join("logs").join("refs").join("stash");
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut out: Vec<(Oid, String)> = text
-        .lines()
-        .filter_map(|l| {
-            let (head, msg) = l.split_once('\t').unwrap_or((l, ""));
-            let new = head.split(' ').nth(1)?;
-            Some((Oid::from_hex(new).ok()?, msg.to_string()))
-        })
-        .collect();
-    out.reverse();
-    if out.is_empty()
-        && let Ok(o) = repo.refs().resolve("refs/stash")
-    {
-        out.push((o, String::new()));
-    }
-    out
-}
-
 fn stash_list(args: &[String]) -> CliResult<()> {
     // `stash list [<log-options>]`: the diff-output and --oneline subset is
     // rendered here; other log options need reflog walking (`log -g`).
@@ -614,7 +589,7 @@ fn stash_list(args: &[String]) -> CliResult<()> {
         }
     }
     let repo = open_repo()?;
-    let entries = stash_entries(&repo);
+    let entries = list::logged(&repo);
     for (i, (oid, msg)) in entries.iter().enumerate() {
         if oneline {
             println!("{} refs/stash@{{{i}}}: {msg}", abbrev_hex(&repo, oid, 7));
@@ -915,6 +890,26 @@ fn apply_tracked(
     Ok(conflicted)
 }
 
+/// Whether the work tree has something else than the blob and mode `expected` at `path`.
+pub(crate) fn holds_another_blob(
+    repo: &Repository,
+    work: &Path,
+    path: &str,
+    expected: (Oid, u32),
+) -> CliResult<bool> {
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    let (filemode, symlinks) = stash_repo_flags(repo);
+    worktree_differs(
+        repo,
+        work,
+        path,
+        Some(expected),
+        &eol_cfg,
+        filemode,
+        symlinks,
+    )
+}
+
 fn worktree_differs(
     repo: &Repository,
     work: &Path,
@@ -960,40 +955,16 @@ fn worktree_differs(
     }
 }
 
-/// Remove entry `n`: rewrite the `refs/stash` reflog without it and point
-/// `refs/stash` at the newest remaining entry (deleting it when none remain).
+/// Take the entry out of the list and say so.
 fn stash_drop(repo: &Repository, named: &Entry, quiet: bool) -> CliResult<()> {
-    let n = named.place(repo)?;
-    let path = repo.common_dir().join("logs").join("refs").join("stash");
-    let text = fs::read_to_string(&path).unwrap_or_default();
-    let mut lines: Vec<&str> = text.lines().collect();
-    if !lines.is_empty() {
-        let idx = lines.len() - 1 - n;
-        lines.remove(idx);
-        // Keep the old-OID chain consistent for the entry after the removed one.
-    }
-    let mut repo_mut = open_repo()?;
-    match lines.last() {
-        Some(last) => {
-            let new = last
-                .split(' ')
-                .nth(1)
-                .and_then(|h| Oid::from_hex(h).ok())
-                .ok_or_else(|| CliError::Msg("corrupt refs/stash reflog".into()))?;
-            let cur = repo_mut.refs().resolve("refs/stash").ok();
-            repo_mut
-                .refs_mut()
-                .update("refs/stash", &new, cur.as_ref())?;
-            let mut body = lines.join("\n");
-            body.push('\n');
-            fs::write(&path, body)?;
-        }
-        None => {
-            let cur = repo_mut.refs().resolve("refs/stash").ok();
-            repo_mut.refs_mut().delete("refs/stash", cur.as_ref())?;
-            let _ = fs::remove_file(&path);
-        }
-    }
+    let place = named.place(repo)?;
+    list::take_out(repo, named, place).map_err(|why| {
+        let text = format!(
+            "error: {why}\nerror: {}: Could not drop stash entry",
+            named.shown
+        );
+        CliError::Exit(128, text)
+    })?;
     if !quiet {
         println!("Dropped {} ({})", named.shown, named.commit.to_hex());
     }
@@ -1001,12 +972,7 @@ fn stash_drop(repo: &Repository, named: &Entry, quiet: bool) -> CliResult<()> {
 }
 
 fn stash_clear() -> CliResult<()> {
-    let mut repo = open_repo()?;
-    if let Ok(oid) = repo.refs().resolve("refs/stash") {
-        let _ = repo.refs_mut().delete("refs/stash", Some(&oid));
-    }
-    let _ = fs::remove_file(repo.common_dir().join("logs").join("refs").join("stash"));
-    Ok(())
+    list::clear(&open_repo()?).map_err(CliError::Msg)
 }
 
 /// `stash push -p`: record a stash whose index is the current index and
@@ -1067,7 +1033,7 @@ pub(crate) fn push_patch_stash(
     };
     let w_commit = commit(w_tree, vec![head, i_commit], w_msg.clone())?;
     let repo = open_repo()?;
-    store(&repo, w_commit, &w_msg)?;
+    list::add(&repo, &w_commit, &w_msg).map_err(not_saved)?;
     if !quiet {
         println!("Saved working directory and index state {w_msg}");
     }
