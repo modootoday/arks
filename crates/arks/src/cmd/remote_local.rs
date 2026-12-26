@@ -10,6 +10,7 @@
 
 use crate::cmd::configured_upstreams::configured_upstreams;
 use crate::cmd::delete_ref::delete_stale_ref;
+use crate::cmd::fetch_report::{Entry, Origin, Outcome, Report};
 use crate::cmd::fetched_ref::mover;
 use crate::cmd::shared::{abbrev_hex, is_ancestor};
 use crate::cmd::stale_refs::{dangling_after, is_symbolic};
@@ -239,49 +240,6 @@ pub(crate) struct LocalFetchOpts {
     pub set_upstream: bool,
     /// What an entry in a reflog begins with.
     pub action: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Origin {
-    Spec,
-    Tag,
-    Opportunistic,
-}
-
-#[derive(Clone)]
-struct Entry {
-    src: String,
-    oid: Oid,
-    dst: Option<String>,
-    force: bool,
-    merge: bool,
-    origin: Origin,
-}
-
-/// Fetch report line state.
-enum Outcome {
-    FetchHeadOnly,
-    UpToDate,
-    New,
-    FastForward(Oid),
-    Forced(Oid),
-    TagUpdate(Oid),
-    Rejected(Option<Oid>, &'static str),
-}
-
-/// git's ref-column width: at least 10, widened to the longest source name.
-fn refcol(names: impl Iterator<Item = usize>) -> usize {
-    names.fold(10, usize::max)
-}
-
-fn kind_of(name: &str) -> &'static str {
-    if name.starts_with("refs/tags/") {
-        "tag"
-    } else if name.starts_with("refs/heads/") || name == "HEAD" {
-        "branch"
-    } else {
-        "ref"
-    }
 }
 
 /// `fetch` from a local repository. Returns `Err(Exit(1))` when a ref update
@@ -580,154 +538,17 @@ pub(crate) fn fetch_local(
         }
     }
 
-    // Reports.
-    let width = refcol(
-        plan.iter()
-            .map(|e| short_ref(&e.src).len())
-            .chain(std::iter::once(6).filter(|_| !pruned.is_empty())),
-    );
-    // git 2.56.1 does not align the words of the lines when a ref is rejected.
-    let words = if rejected { 0 } else { 17 };
-    let mut lines: Vec<String> = Vec::new();
-    let mut porcelain: Vec<String> = Vec::new();
-    let zero = "0".repeat(plan.first().map_or(40, |e| e.oid.to_hex().len()));
-    for (n, oid) in &pruned {
-        lines.push(format!(
-            " - {:<17} {:<width$} -> {}",
-            "[deleted]",
-            "(none)",
-            short_ref(n)
-        ));
-        porcelain.push(format!("- {} {zero} {n}", oid.to_hex()));
-    }
-    lines.extend(dangling.iter().map(|line| format!("   {line}")));
-    for (e, out) in plan.iter().zip(&outcomes) {
-        let s = short_ref(&e.src);
-        let d = e.dst.as_deref().map(short_ref).unwrap_or("FETCH_HEAD");
-        let hex = |x: &Oid| abbrev_hex(&repo, x, 7);
-        let (flag, summary, suffix, pflag, old): (char, String, &str, char, Option<Oid>) = match out
-        {
-            Outcome::FetchHeadOnly => {
-                let k = match kind_of(&e.src) {
-                    "ref" => "",
-                    k => k,
-                };
-                lines.push(format!(
-                    " * {k:<words$} {:<width$} -> FETCH_HEAD",
-                    if e.src == "HEAD" { "HEAD" } else { s }
-                ));
-                continue;
-            }
-            Outcome::UpToDate => {
-                if o.verbose {
-                    lines.push(format!(" = {:<words$} {s:<width$} -> {d}", "[up to date]"));
-                }
-                continue;
-            }
-            Outcome::New => {
-                let what = match e.dst.as_deref() {
-                    Some(x) if x.starts_with("refs/tags/") => "[new tag]",
-                    Some(x) if x.starts_with("refs/heads/") && e.src.starts_with("refs/heads/") => {
-                        "[new branch]"
-                    }
-                    Some(x)
-                        if x.starts_with("refs/remotes/") || x.starts_with("refs/prefetch/") =>
-                    {
-                        if e.src.starts_with("refs/heads/") {
-                            "[new branch]"
-                        } else {
-                            "[new ref]"
-                        }
-                    }
-                    Some(_) if e.src.starts_with("refs/heads/") => "[new branch]",
-                    _ => "[new ref]",
-                };
-                ('*', what.to_string(), "", '*', None)
-            }
-            Outcome::FastForward(old) => (
-                ' ',
-                format!("{}..{}", hex(old), hex(&e.oid)),
-                "",
-                ' ',
-                Some(*old),
-            ),
-            Outcome::Forced(old) => (
-                '+',
-                format!("{}...{}", hex(old), hex(&e.oid)),
-                "  (forced update)",
-                '+',
-                Some(*old),
-            ),
-            Outcome::TagUpdate(old) => ('t', "[tag update]".into(), "", 't', Some(*old)),
-            Outcome::Rejected(old, why) => {
-                lines.push(format!(
-                    " ! {:<words$} {s:<width$} -> {d}  ({why})",
-                    "[rejected]"
-                ));
-                porcelain.push(format!(
-                    "! {} {} {}",
-                    old.map(|x| x.to_hex()).unwrap_or_else(|| zero.clone()),
-                    e.oid.to_hex(),
-                    e.dst.as_deref().unwrap_or("")
-                ));
-                continue;
-            }
-        };
-        lines.push(format!(
-            " {flag} {summary:<words$} {s:<width$} -> {d}{suffix}"
-        ));
-        porcelain.push(format!(
-            "{pflag} {} {} {}",
-            old.map(|x| x.to_hex()).unwrap_or_else(|| zero.clone()),
-            e.oid.to_hex(),
-            e.dst.as_deref().unwrap_or("")
-        ));
-    }
-    if o.porcelain {
-        let mut out = std::io::stdout().lock();
-        for l in &porcelain {
-            writeln!(out, "{l}")?;
-        }
-        for l in dangling.iter().filter(|_| !o.quiet) {
-            eprintln!("   {l}");
-        }
-    } else if !o.quiet && !lines.is_empty() {
-        eprintln!("From {}", display_url(url));
-        for l in &lines {
-            eprintln!("{l}");
-        }
-    }
-
-    // FETCH_HEAD: for-merge entries first, then the rest (git-fetch OUTPUT).
-    if o.write_fetch_head && !o.dry_run && apply {
-        let shown = display_url(url);
-        let mut body = String::new();
-        for pass in [true, false] {
-            for e in plan
-                .iter()
-                .filter(|e| e.origin != Origin::Opportunistic && e.merge == pass)
-            {
-                let tracking = e.src.strip_prefix("refs/remotes/");
-                let label = match (kind_of(&e.src), tracking) {
-                    _ if e.src == "HEAD" => String::new(),
-                    (_, Some(b)) => format!("remote-tracking branch '{b}' of "),
-                    ("ref", _) => format!("'{}' of ", e.src),
-                    (k, _) => format!("{k} '{}' of ", short_ref(&e.src)),
-                };
-                let tag = if e.merge { "" } else { "not-for-merge" };
-                body.push_str(&format!("{}\t{tag}\t{label}{shown}\n", e.oid.to_hex()));
-            }
-        }
-        let path = repo.git_dir().join("FETCH_HEAD");
-        if o.append {
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?;
-            f.write_all(body.as_bytes())?;
-        } else {
-            fs::write(&path, body)?;
-        }
+    let report = Report {
+        repo: &repo,
+        url,
+        plan: &plan,
+        outcomes: &outcomes,
+        pruned: &pruned,
+        dangling: &dangling,
+    };
+    report.print(o)?;
+    if o.write_fetch_head && apply {
+        report.write_fetch_head(o.append)?;
     }
 
     // --set-upstream: the single fetched branch becomes the current branch's upstream.

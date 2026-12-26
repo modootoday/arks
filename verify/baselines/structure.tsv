@@ -470,7 +470,7 @@ function	crates/arks/src/cmd/push.rs::cmd_push	450
 function	crates/arks/src/cmd/range_diff/assign.rs::assign	200
 function	crates/arks/src/cmd/rebase.rs::pick	200
 function	crates/arks/src/cmd/rebase.rs::start	350
-function	crates/arks/src/cmd/remote_local.rs::fetch_local	500
+function	crates/arks/src/cmd/remote_local.rs::fetch_local	350
 function	crates/arks/src/cmd/rev_list.rs::cmd_rev_list	400
 function	crates/arks/src/cmd/revwalk.rs::raw_walk	200
 function	crates/arks/src/cmd/revwalk.rs::walk	300
