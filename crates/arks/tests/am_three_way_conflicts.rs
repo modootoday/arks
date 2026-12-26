@@ -312,3 +312,94 @@ fn the_second_mail_is_refused() {
         assert_eq!(end[1], start[1], "{program}");
     }
 }
+
+/// We have renamed the file `c`, and `c` is a directory now with something that is not tracked.
+/// The mail changes `c`: the change comes to our new name, and the directory stays.
+#[test]
+fn a_directory_at_the_old_name_stays() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    for inside in ["u.o", "two", "sub/u.o", "u", "repository", "nothing"] {
+        for (new, changed) in [("g", false), ("g", true), ("q/g", false)] {
+            let [expected, got] = ["git", ARKS].map(|program| {
+                let outer = TempDir::new().unwrap();
+                let dir = outer.path().join("r");
+                fs::create_dir(&dir).unwrap();
+                git(&dir, &["init", "-q", "-b", "main"]);
+                git(&dir, &["config", "core.autocrlf", "false"]);
+                write(&dir, ".gitignore", "*.o\n");
+                write(&dir, "c", LINES);
+                commit(&dir, "base");
+                git(&dir, &["checkout", "-qb", "side"]);
+                write(&dir, "c", &format!("theirs\n{LINES}"));
+                commit(&dir, "side");
+                let mail = git(&dir, &["format-patch", "-1", "-o", "../mails"]);
+                git(&dir, &["checkout", "-q", "main"]);
+                fs::create_dir_all(dir.join("q")).unwrap();
+                git(&dir, &["mv", "c", new]);
+                let _ = fs::remove_dir(dir.join("q"));
+                if changed {
+                    write(&dir, new, &format!("{LINES}ours\n"));
+                }
+                commit(&dir, "ours");
+                match inside {
+                    "nothing" => fs::create_dir(dir.join("c")).unwrap(),
+                    "repository" => {
+                        git(&dir, &["init", "-q", "c"]);
+                    }
+                    "two" => {
+                        write(&dir, "c/u.o", "mine\n");
+                        write(&dir, "c/v.o", "mine\n");
+                    }
+                    name => write(&dir, &format!("c/{name}"), "mine\n"),
+                }
+                let code = run(program, &dir, &["am", "-q", "-3", mail.trim()]).0;
+                (code, state(&dir))
+            });
+            assert_eq!(expected.0, Some(0), "{inside}, {new}, {changed}");
+            assert!(expected.1[0].contains("\"c\": \"directory\""), "{inside}");
+            assert_eq!(got, expected, "{inside}, {new}, {changed}");
+        }
+    }
+}
+
+/// The merge writes the new file `c`, with a rename of ours in the other file of the mail and
+/// without one: an ignored file gives way, any other stops `am` before the first change.
+#[test]
+fn a_directory_where_the_merge_writes_a_file() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    for (inside, code) in [("u.o", 0), ("u", 128)] {
+        for renamed in [false, true] {
+            let [expected, got] = ["git", ARKS].map(|program| {
+                let outer = TempDir::new().unwrap();
+                let dir = outer.path().join("r");
+                fs::create_dir(&dir).unwrap();
+                git(&dir, &["init", "-q", "-b", "main"]);
+                git(&dir, &["config", "core.autocrlf", "false"]);
+                write(&dir, ".gitignore", "*.o\n");
+                write(&dir, "k", LINES);
+                commit(&dir, "base");
+                git(&dir, &["checkout", "-qb", "side"]);
+                write(&dir, "k", &format!("theirs\n{LINES}"));
+                write(&dir, "c", "new\n");
+                commit(&dir, "side");
+                let mail = git(&dir, &["format-patch", "-1", "-o", "../mails"]);
+                git(&dir, &["checkout", "-q", "main"]);
+                if renamed {
+                    git(&dir, &["mv", "k", "g"]);
+                } else {
+                    write(&dir, "k", &LINES.replace("3\n", "3 ours\n"));
+                }
+                commit(&dir, "ours");
+                write(&dir, &format!("c/{inside}"), "mine\n");
+                let code = run(program, &dir, &["am", "-q", "-3", mail.trim()]).0;
+                (code, state(&dir))
+            });
+            assert_eq!(expected.0, Some(code), "{inside}, {renamed}");
+            assert_eq!(got, expected, "{inside}, {renamed}");
+        }
+    }
+}
