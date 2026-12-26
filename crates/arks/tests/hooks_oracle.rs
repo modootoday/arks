@@ -71,7 +71,7 @@ fn run_git(cwd: &Path, global_cfg: &Path, args: &[&str]) -> Output {
 
 fn init_repo_with_remote(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let global_cfg = root.join("empty.gitconfig");
-    fs::write(&global_cfg, "").unwrap();
+    fs::write(&global_cfg, "[maintenance]\n\tauto = false\n").unwrap();
 
     let remote = root.join("remote.git");
     let repo = root.join("repo");

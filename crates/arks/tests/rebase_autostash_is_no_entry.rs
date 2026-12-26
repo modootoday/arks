@@ -88,7 +88,10 @@ fn sh(dir: &Path, program: &str, script: &str) -> (Option<i32>, String) {
         .env("P", program)
         .env("HOME", dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stock-git.config"),
+        )
         .env("GIT_AUTHOR_NAME", "n")
         .env("GIT_AUTHOR_EMAIL", "n@example.invalid")
         .env("GIT_COMMITTER_NAME", "n")
