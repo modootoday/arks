@@ -6,10 +6,13 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-am>.
 
-use super::not_resuming;
 use crate::error::{CliError, CliResult};
 use std::fs;
 use std::path::Path;
+
+pub(super) fn not_resuming() -> CliError {
+    CliError::fatal("Resolve operation not in progress, we are not resuming.")
+}
 
 /// An open session takes no other mails.
 pub(super) fn check_mails(dir: &Path) -> CliResult<()> {

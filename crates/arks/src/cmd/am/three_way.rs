@@ -69,6 +69,7 @@ fn write(
         ..Default::default()
     };
     let work = work_tree(repo)?;
+    let _lock = crate::index_lock::keep(repo)?;
     // All that refuses the merge comes before the first directory is taken away.
     let merged = may_merge_in_worktree(repo, &work, [base, ours, theirs], &labels);
     if let Ok(files) = &merged
