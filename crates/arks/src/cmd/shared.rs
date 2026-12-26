@@ -1204,27 +1204,33 @@ fn ident_signature(role: arks_config::IdentRole) -> CliResult<Signature> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let cfg = arks_config::ConfigSet::load_discovered(&cwd);
     let ident = arks_config::resolve_ident(&cfg, role).map_err(|e| CliError::Msg(e.to_string()))?;
-    let date_var = match role {
-        arks_config::IdentRole::Author => "GIT_AUTHOR_DATE",
-        arks_config::IdentRole::Committer => "GIT_COMMITTER_DATE",
-    };
-    let (timestamp, timezone) = match std::env::var(date_var) {
-        Ok(v) if !v.trim().is_empty() => parse_git_date(&v)
-            .ok_or_else(|| CliError::fatal(format!("invalid date format: {v}")))?,
-        _ => {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            (now, crate::cmd::date_text::system_zone(now))
-        }
-    };
+    let (timestamp, timezone) = ident_date(role)?;
     Ok(Signature {
         name: ident.name,
         email: ident.email,
         timestamp,
         timezone,
     })
+}
+
+/// The date for a line of `role`: its variable, else now.
+pub(crate) fn ident_date(role: arks_config::IdentRole) -> CliResult<(i64, String)> {
+    let date_var = match role {
+        arks_config::IdentRole::Author => "GIT_AUTHOR_DATE",
+        arks_config::IdentRole::Committer => "GIT_COMMITTER_DATE",
+    };
+    match std::env::var(date_var) {
+        Ok(v) if !v.trim().is_empty() => {
+            parse_git_date(&v).ok_or_else(|| CliError::fatal(format!("invalid date format: {v}")))
+        }
+        _ => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            Ok((now, crate::cmd::date_text::system_zone(now)))
+        }
+    }
 }
 
 /// A date that names one moment, as `GIT_AUTHOR_DATE` takes it: Unix time and `+HHMM`.
