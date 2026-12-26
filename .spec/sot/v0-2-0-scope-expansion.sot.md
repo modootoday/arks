@@ -3,7 +3,7 @@ id: sot:root/v0-2-0-scope-expansion
 title: v0.2.0 scope expansion (E1–E8) — OAuth Device Flow, Actions CLI, replay, maintenance/subtree, reftable, LFS, serve web UI
 status: active
 created: 2026-11-28T09:25:00Z
-updated: 2026-12-26T08:45:00Z
+updated: 2026-12-26T12:30:00Z
 tags: [sot, v0-2-0, scope-expansion, reftable, git-replay, git-lfs, oauth-device-flow, github-actions, maintenance, subtree, self-host-ui]
 verify: docker
 rel:
@@ -23,7 +23,7 @@ rel:
 
 # v0.2.0 scope expansion (E1–E8)
 
-Version **0.2.1** (E1–E8 at 0.2.0: **Verified (Docker)** — receipt `.spec/evidence/20261128140500-v0-2-0-e1-e8-cleanroom/receipt.json`). Normative specification for expanding `arks` beyond
+Version **0.2.2** (E1–E8 at 0.2.0: **Verified (Docker)** — receipt `.spec/evidence/20261128140500-v0-2-0-e1-e8-cleanroom/receipt.json`). Normative specification for expanding `arks` beyond
 the `v0.1.x` baseline to remove the top real-world adoption friction points while deepening
 multi-agent concurrency and self-host ergonomics.
 
@@ -129,8 +129,8 @@ Executable ladder: [[plan:root/20261128092500]].
 - A ref update is done when `tables.list` is renamed. When the tables cannot be joined after it,
   the command says so and goes on; its exit code does not change. `pack-refs` ends with 255.
 - Until `arks` reads and writes reflogs in the tables, it MUST NOT lose what is there:
-  `stash pop`, `drop`, `clear`, `branch` and `--autostash` refuse before any change when the tables
-  have an entry of `refs/stash` that `.git/logs` has not, and `refs migrate` refuses before any
+  `stash pop`, `drop`, `clear` and `branch` refuse before any change when the tables have an entry
+  of `refs/stash` that `.git/logs` has not (`--autostash` takes no entry away), and `refs migrate` refuses before any
   change when there are reflogs, unless `--no-reflog` is given.
 
 ### 2.7 E6 & E7 — Native Git LFS Client and Server
