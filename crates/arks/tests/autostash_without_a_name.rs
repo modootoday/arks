@@ -69,7 +69,14 @@ const STARTS: [&str; 2] = [
     "echo 4 > a; $P commit -qm four a; $P merge --autostash side",
 ];
 
-const ENDS: [&str; 3] = ["reset -q --hard", "reset -q --merge", "merge --quit"];
+const ENDS: [&str; 6] = [
+    "reset -q --hard",
+    "reset -q --merge",
+    "merge --quit",
+    "checkout -q -f",
+    "checkout -q -f side",
+    "checkout -b new",
+];
 
 /// The edit is the newest entry, and nothing else waits for it.
 fn is_an_entry(dir: &Path, what: &str) {
