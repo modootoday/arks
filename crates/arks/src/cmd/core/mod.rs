@@ -804,12 +804,10 @@ fn abbreviate_ref(repo: &Repository, rev: &str) -> CliResult<String> {
 }
 
 fn symbolic_full_name(repo: &Repository, rev: &str) -> CliResult<String> {
-    if rev == "HEAD" {
+    if matches!(rev, "HEAD" | "@") {
         return match repo.head_target()? {
             RefTarget::Symbolic(s) => Ok(s),
-            RefTarget::Direct(_) => Err(CliError::Msg(
-                "rev-parse --symbolic-full-name: detached HEAD".into(),
-            )),
+            RefTarget::Direct(_) => Ok("HEAD".into()),
         };
     }
     if rev.starts_with("refs/") {

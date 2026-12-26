@@ -2,7 +2,7 @@
 //!
 //! Cite: <https://git-scm.com/docs/gitrevisions> ("A path starting with ./ or ../ is relative to
 //! the current working directory"), <https://git-scm.com/docs/git-cat-file> (`--batch`,
-//! `--buffer`). Every row
+//! `--buffer`) and <https://git-scm.com/docs/git-rev-parse> (`--symbolic-full-name`). Every row
 //! was measured with git 2.43.0 and 2.56.1.
 
 use std::fs;
@@ -144,4 +144,13 @@ fn two_contents_are_compared_under_their_paths() {
     assert_eq!(code, Some(128));
     assert_eq!(err, "fatal: more than two blobs given: 'HEAD:d/in'\n");
     assert_eq!(run(dir.path(), &["diff", "HEAD:a", "HEAD"]).0, Some(129));
+}
+
+#[test]
+fn a_detached_head_is_its_own_full_name() {
+    let dir = repository();
+    let full = ["rev-parse", "--symbolic-full-name", "HEAD"];
+    assert_eq!(stdout(dir.path(), &full), "refs/heads/main\n");
+    stdout(dir.path(), &["checkout", "-q", "--detach"]);
+    assert_eq!(stdout(dir.path(), &full), "HEAD\n");
 }
