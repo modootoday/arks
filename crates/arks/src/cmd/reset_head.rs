@@ -1,0 +1,99 @@
+//! `HEAD` in `reset`: a branch without a commit, and the move to another commit.
+//!
+//! Primary: <https://git-scm.com/docs/git-reset>.
+
+use crate::cmd::shared::{peel_tags, resolve_rev};
+use crate::error::{CliError, CliResult};
+use arks_object::ObjectKind;
+use arks_oid::Oid;
+use arks_refs::RefTarget;
+use arks_repo::Repository;
+use std::fs;
+
+/// `HEAD` names a branch that has no commit yet.
+pub(super) fn on_unborn_branch(repo: &Repository) -> CliResult<bool> {
+    let RefTarget::Symbolic(name) = repo.head_target()? else {
+        return Ok(false);
+    };
+    let found = repo.refs().resolve(&name);
+    Ok(matches!(found, Err(arks_refs::RefsError::NotFound(_))))
+}
+
+/// Whether an argument in front of `--` can be meant as a path: a pattern, or a name that is
+/// there.
+pub(super) fn may_be_path(arg: &str) -> bool {
+    arg.starts_with(':') || arg.contains(['*', '?', '[']) || fs::symlink_metadata(arg).is_ok()
+}
+
+/// The error for an argument that is neither a revision nor a path.
+pub(super) fn neither(arg: &str) -> CliError {
+    CliError::fatal(format!(
+        "ambiguous argument '{arg}': unknown revision or path not in the working tree.\n\
+         Use '--' to separate paths from revisions, like this:\n\
+         'git <command> [<revision>...] -- [<file>...]'"
+    ))
+}
+
+/// The commit that `rev` names, and with paths also a tree. What is neither is refused before
+/// anything is written: the branch would name it.
+pub(super) fn target(repo: &Repository, rev: &str, with_paths: bool) -> CliResult<Oid> {
+    let named = resolve_rev(repo, rev)?;
+    let (found, kind) = if named == super::switch_tree::empty_tree(repo)? {
+        // git knows this tree also where the repository does not have it.
+        (named, Some(ObjectKind::Tree))
+    } else {
+        let found = peel_tags(repo, &named).unwrap_or(named);
+        let object = repo.store().get_shared(&found);
+        (found, object.ok().map(|object| object.kind))
+    };
+    let why = match kind {
+        Some(ObjectKind::Commit) => return Ok(found),
+        Some(ObjectKind::Tree) if with_paths => return Ok(found),
+        Some(kind) if !with_paths => {
+            let (id, kind) = (named.to_hex(), kind.as_str());
+            format!("error: object {id} is a {kind}, not a commit\n")
+        }
+        _ => String::new(),
+    };
+    let text = format!("{why}fatal: Could not parse object '{rev}'.");
+    Err(CliError::Exit(128, text))
+}
+
+/// The error of `--keep` without a commit: there is nothing to compare the files with.
+pub(super) fn nothing_to_keep(rev: &str) -> CliError {
+    let last = super::merge_reset::reset_failed(rev);
+    let text = format!("error: You do not have a valid HEAD.\nfatal: {last}");
+    CliError::Exit(128, text)
+}
+
+/// Let the branch of `HEAD`, or a detached `HEAD`, name `target`.
+pub(super) fn move_head(
+    repo: &mut Repository,
+    rev: &str,
+    target: &Oid,
+    old: Option<&Oid>,
+) -> CliResult<()> {
+    let branch = match repo.head_target()? {
+        RefTarget::Symbolic(name) => Some(name),
+        RefTarget::Direct(_) => None,
+    };
+    let moved = branch.as_deref().unwrap_or("HEAD");
+    repo.refs_mut().update(moved, target, old)?;
+    if let Some(old) = old {
+        let _ = repo.refs_mut().update("ORIG_HEAD", old, None);
+    }
+    let why = format!("reset: moving to {rev}");
+    let _ = match &branch {
+        Some(name) => crate::reflog::append_head_and_branch(repo, name, old, target, &why),
+        None => crate::reflog::append_reflog(repo, "HEAD", old, target, &why),
+    };
+    Ok(())
+}
+
+/// The message of `merge --squash` goes with every kind of reset, and with it what a conflict
+/// in that squash added.
+pub(super) fn forget_squash(repo: &Repository) {
+    if fs::remove_file(repo.git_dir().join("SQUASH_MSG")).is_ok() {
+        let _ = fs::remove_file(repo.git_dir().join("MERGE_MSG"));
+    }
+}

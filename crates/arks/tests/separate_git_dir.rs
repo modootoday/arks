@@ -1,5 +1,5 @@
-//! End-to-end CLI tests: `clone --separate-git-dir` with a place that is taken. What is
-//! expected comes from runs of git, which each case repeats where git is installed.
+//! End-to-end CLI tests: `--separate-git-dir` of `clone` and `init`, also with a place that is
+//! taken. What is expected comes from runs of git, which each case repeats where git is installed.
 //!
 //! Primary: <https://git-scm.com/docs/git-clone>.
 
@@ -156,6 +156,45 @@ fn a_new_directory_is_used() {
         assert!(out.status.success(), "{program}: {out:?}");
         assert!(dir.join("g/HEAD").is_file(), "{program}");
         assert!(dir.join("t/.git").is_file(), "{program}");
+    });
+}
+
+/// The path that `init` and `clone` write into the `.git` file, and that `init` tells, is the one
+/// of git, on Windows `C:/...`, and git finds the repository there.
+#[test]
+fn the_file_names_the_directory_as_git_does() {
+    both(|program, dir| {
+        source(dir);
+        let top = dir.canonicalize().unwrap().display().to_string();
+        let top = match top.strip_prefix(r"\\?\") {
+            Some(path) => path.replace('\\', "/"),
+            None => top,
+        };
+        for (target, args) in [
+            (
+                "t",
+                &["clone", "-q", "--separate-git-dir=g", "source", "t"][..],
+            ),
+            ("n", &["init", "--separate-git-dir=h", "n"]),
+        ] {
+            let out = run(program, dir, args);
+            assert!(out.status.success(), "{program} {args:?}: {out:?}");
+            let (git_dir, told) = match target {
+                "t" => ("g", String::new()),
+                _ => (
+                    "h",
+                    format!("Initialized empty Git repository in {top}/h/\n"),
+                ),
+            };
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), told, "{program}");
+            let text = fs::read_to_string(dir.join(target).join(".git")).unwrap();
+            assert_eq!(text, format!("gitdir: {top}/{git_dir}\n"), "{program}");
+            let git = Command::new("git").arg("--version").output().is_ok();
+            for reader in [Some(ARKS), git.then_some("git")].into_iter().flatten() {
+                let out = run(reader, &dir.join(target), &["status", "--porcelain"]);
+                assert!(out.status.success(), "{program}, {reader}: {out:?}");
+            }
+        }
     });
 }
 

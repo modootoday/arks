@@ -35,7 +35,7 @@ struct Pat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IgnoreMatch {
     /// Source file as git shows it (`.gitignore`, `dir/.gitignore`,
-    /// `.git/info/exclude`, or the global excludes path).
+    /// `.git/info/exclude` or where else that is, or the global excludes path).
     pub source: String,
     pub line: usize,
     pub pattern: String,
@@ -237,6 +237,21 @@ impl InIndex {
     }
 }
 
+/// The git directory of the work tree `work`: the one in use, or what `.git` in it is or names,
+/// as in a submodule.
+fn git_dir_of(work: &Path) -> Option<PathBuf> {
+    if let Some(dir) = crate::repository_in_use::git_dir_of(work) {
+        return Some(dir.to_path_buf());
+    }
+    let dot_git = work.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    let named = fs::read_to_string(&dot_git).ok()?;
+    let dir = work.join(named.trim().strip_prefix("gitdir:")?.trim());
+    dir.is_dir().then_some(dir)
+}
+
 /// Lazily loaded exclude rules for one work tree.
 pub struct Ignore {
     work: PathBuf,
@@ -246,6 +261,8 @@ pub struct Ignore {
     /// Why rules are missing that the index has.
     damage: Option<String>,
     info: Vec<Pat>,
+    /// The directory that `info/exclude` is in.
+    common: Option<PathBuf>,
     global: Vec<Pat>,
     global_name: String,
     /// Command-line patterns (`ls-files -x` / `-X`), checked first.
@@ -260,39 +277,18 @@ pub struct Ignore {
 impl Ignore {
     pub fn new(work: &Path) -> Self {
         let read = |p: &Path| fs::read_to_string(p).map(|t| parse(&t)).unwrap_or_default();
-        let dot_git = work.join(".git");
-        let git_dir = if dot_git.is_dir() {
-            Some(dot_git)
-        } else if dot_git.is_file() {
-            fs::read_to_string(&dot_git)
-                .ok()
-                .and_then(|t| {
-                    t.trim()
-                        .strip_prefix("gitdir:")
-                        .map(|s| s.trim().to_string())
-                })
-                .map(|raw| {
-                    let p = PathBuf::from(raw);
-                    if p.is_absolute() { p } else { work.join(p) }
-                })
-        } else {
-            None
-        };
-        let common_dir = git_dir.as_deref().map(|gd| {
-            fs::read_to_string(gd.join("commondir"))
-                .ok()
-                .map(|c| {
-                    let p = PathBuf::from(c.trim());
-                    if p.is_absolute() { p } else { gd.join(p) }
-                })
-                .unwrap_or_else(|| gd.to_path_buf())
-        });
-        let info = common_dir
+        let git_dir = git_dir_of(work);
+        let common = git_dir
             .as_deref()
-            .filter(|d| d.is_dir())
-            .map(|d| read(&d.join("info").join("exclude")))
+            .map(|dir| arks_repo::resolve_common_dir(dir).unwrap_or_else(|_| dir.to_path_buf()));
+        let info = common
+            .as_deref()
+            .map(|dir| read(&dir.join("info/exclude")))
             .unwrap_or_default();
-        let cfg = arks_config::ConfigSet::load_discovered(work);
+        let cfg = match &git_dir {
+            Some(dir) => arks_config::ConfigSet::load(Some(dir)),
+            None => arks_config::ConfigSet::load_discovered(work),
+        };
         let global_path = cfg
             .get("core.excludesFile")
             .map(|v| {
@@ -324,6 +320,7 @@ impl Ignore {
             in_index: None,
             damage: None,
             info,
+            common,
             global,
             global_name,
             cli: Vec::new(),
@@ -459,7 +456,9 @@ impl Ignore {
             };
         }
         if let Some(p) = Self::decide(&self.info, rel, &basename, is_dir) {
-            return Some(found(".git/info/exclude".to_string(), p));
+            let common = self.common.as_deref().unwrap_or(Path::new(".git"));
+            let common = crate::repository_in_use::shown(&self.work, common);
+            return Some(found(format!("{common}/info/exclude"), p));
         }
         Self::decide(&self.global, rel, &basename, is_dir)
             .map(|p| found(self.global_name.clone(), p))

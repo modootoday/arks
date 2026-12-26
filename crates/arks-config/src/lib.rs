@@ -31,7 +31,7 @@ pub use policy::{
     RefsPolicy, RepoPolicy, TrunkMode, TrunkPolicy, WorktreePolicy,
 };
 pub use set::{
-    ConfigEntry, ConfigScope, ConfigSet, cli_overrides, common_dir_for_started_in, parse_bool,
-    push_cli_override,
+    ConfigEntry, ConfigScope, ConfigSet, cli_overrides, common_dir_for_started_in,
+    in_another_repository, name_git_dir, parse_bool, push_cli_override,
 };
 pub use text::{Entries, Entry, config_bool, config_number, entries};

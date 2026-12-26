@@ -4,6 +4,7 @@ use crate::RepoError;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// How a Git directory was discovered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +36,21 @@ pub(crate) fn read_git_file(path: &Path) -> Result<PathBuf, RepoError> {
         return Err(RepoError::Fatal(text));
     }
     Ok(fs::canonicalize(&dir).unwrap_or(dir))
+}
+
+/// `path`, which is absolute, without `..`, so that it names the same directory after a
+/// command has taken away the one it was started in: `d/../.git` leads through `d`. A path
+/// that leads nowhere is returned as it is.
+///
+/// Links are followed first, since `..` after a link is beside the directory it leads to.
+/// Windows drops `..` from the text before it looks at links, so the text is enough there,
+/// and a `subst` or mapped drive letter stays.
+pub fn resolved_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let resolved = std::path::absolute(path);
+    #[cfg(not(windows))]
+    let resolved = fs::canonicalize(path);
+    resolved.unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Parse a `.git` file body (`gitdir: <path>`). Relative paths resolve against `file_parent`.
@@ -94,6 +110,19 @@ pub fn parse_commondir(contents: &str, git_dir: &Path) -> Result<PathBuf, RepoEr
     Ok(fs::canonicalize(&resolved).unwrap_or(resolved))
 }
 
+/// The directory that `GIT_COMMON_DIR` names, seen from where the command was when it first
+/// asked: the start directory may be gone later. `Err` is a relative name that leads nowhere.
+fn named_common_dir(named: &Path) -> Result<PathBuf, ()> {
+    static NAMED: OnceLock<Result<PathBuf, ()>> = OnceLock::new();
+    NAMED
+        .get_or_init(|| match fs::canonicalize(named) {
+            Ok(real) => Ok(real),
+            Err(_) if named.is_absolute() => Ok(named.to_path_buf()),
+            Err(_) => Err(()),
+        })
+        .clone()
+}
+
 /// Resolve `$GIT_COMMON_DIR` for a private `$GIT_DIR`.
 /// Order: env `$GIT_COMMON_DIR` (only for the repository that the command works on), then
 /// `commondir` file, else `git_dir` itself.
@@ -102,20 +131,22 @@ pub fn parse_commondir(contents: &str, git_dir: &Path) -> Result<PathBuf, RepoEr
 /// repository's own common directory. With another, a missing or an empty one there is no
 /// repository (empty and missing measured: stock git 2.43.0 and 2.56.1, host, advisory).
 pub fn resolve_common_dir(git_dir: &Path) -> Result<PathBuf, RepoError> {
-    let Ok(env_cd) = env::var("GIT_COMMON_DIR") else {
+    let Some(named) = env::var_os("GIT_COMMON_DIR").map(PathBuf::from) else {
         return own_common_dir(git_dir);
     };
     if !crate::named_index::common_dir_counts_for(git_dir) {
         return own_common_dir(git_dir);
     }
-    let named = PathBuf::from(env_cd);
-    if named.is_absolute() {
-        return Ok(fs::canonicalize(&named).unwrap_or(named));
+    let real = named_common_dir(&named);
+    if named.is_absolute()
+        && let Ok(real) = real
+    {
+        return Ok(real);
     }
     let own = own_common_dir(git_dir)
         .ok()
         .and_then(|own| fs::canonicalize(own).ok());
-    match (fs::canonicalize(&named), own) {
+    match (real, own) {
         (Ok(named), Some(own)) if named == own => Ok(named),
         _ => Err(RepoError::NotFound(git_dir.display().to_string())),
     }

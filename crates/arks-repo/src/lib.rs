@@ -42,7 +42,7 @@ pub use arks_config::{config_bool, config_number};
 pub use config_place::config_place;
 pub use discover::{
     Discovery, GitDirKind, discover, discover_git_dir, parse_commondir, parse_gitdir_file,
-    resolve_common_dir,
+    resolve_common_dir, resolved_path,
 };
 pub use error::RepoError;
 pub use index_stand_in::IndexStandIn;
