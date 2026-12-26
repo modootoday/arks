@@ -273,7 +273,7 @@ fn not_begun(repo: &Repository, e: &RefsError) -> String {
         RefsError::LockFailed(_) => not_locked(&path, &ErrorKind::AlreadyExists.into()),
         RefsError::Io(why) => {
             let why = without_number(why);
-            format!("Unable to create '{}': {why}", path.display())
+            format!("Unable to create '{}': {why}", slashed(&path))
         }
         other => return other.to_string(),
     };
@@ -281,7 +281,7 @@ fn not_begun(repo: &Repository, e: &RefsError) -> String {
 }
 
 fn not_locked(path: &Path, e: &Error) -> String {
-    let path = path.display();
+    let path = slashed(path);
     if e.kind() != ErrorKind::AlreadyExists {
         return format!("Unable to create '{path}': {}", text(e));
     }
@@ -306,5 +306,14 @@ fn shown(repo: &Repository, path: &Path) -> String {
     let below = path.strip_prefix(common).ok();
     let below = below.filter(|_| common.ends_with(".git") && repo.git_dir() == common);
     let path = below.map_or_else(|| path.to_path_buf(), |below| Path::new(".git").join(below));
-    path.display().to_string()
+    slashed(&path)
+}
+
+/// A path as git writes it, on Windows too.
+fn slashed(path: &Path) -> String {
+    let path = path.display().to_string();
+    if cfg!(windows) {
+        return path.replace('\\', "/");
+    }
+    path
 }
