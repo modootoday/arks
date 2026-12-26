@@ -1012,7 +1012,7 @@ fn check<W: Write>(
             }
         }
         // More blank lines at the end than before; a file of blank lines has no end of its own.
-        let blank = |line: &&&[u8]| line.iter().all(u8::is_ascii_whitespace);
+        let blank = |line: &&&[u8]| line.iter().all(xdiff::is_space);
         let at_end = |lines: &[&[u8]]| lines.iter().rev().take_while(blank).count();
         let (before, after) = (at_end(&al), at_end(&bl));
         if after > before && after < bl.len() {
@@ -1520,12 +1520,12 @@ fn words(t: &[u8], re: Option<&crate::cmd::bre::Bre>) -> Vec<(usize, usize)> {
         None => {
             let mut i = 0;
             while i < t.len() {
-                if t[i].is_ascii_whitespace() {
+                if xdiff::is_space(&t[i]) {
                     i += 1;
                     continue;
                 }
                 let s = i;
-                while i < t.len() && !t[i].is_ascii_whitespace() {
+                while i < t.len() && !xdiff::is_space(&t[i]) {
                     i += 1;
                 }
                 v.push((s, i));

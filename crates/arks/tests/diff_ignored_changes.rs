@@ -239,7 +239,7 @@ fn the_end_of_a_line_and_blanks_follow_git() {
             "2\t0\tf\n",
         ),
         ("a\nb\n", "a\n\nx\nb\n", "-I^x -I^$", ""),
-        // git finds `^$` behind the end of each line.
+        // As measured with git, `^$` is found in every line that has an end.
         ("x\n", "y\n", "-I^$", ""),
         ("x", "y", "-I^$", "1\t1\tf\n"),
     ];
@@ -249,5 +249,44 @@ fn the_end_of_a_line_and_blanks_follow_git() {
             shown,
             "{old:?} {new:?} {options}"
         );
+    }
+}
+
+#[test]
+fn a_form_feed_and_a_vertical_tab_are_text() {
+    let dir = repository();
+    let status = |old: &str, new: &str, options: &str| {
+        commit(dir.path(), &[("f", old)], "old");
+        fs::write(dir.path().join("f"), new).unwrap();
+        let status = arks(dir.path(), &format!("diff --exit-code {options}")).0;
+        ok(dir.path(), "commit --allow-empty -qam new");
+        status
+    };
+    let (same, other) = (Some(0), Some(1));
+    for (space, want) in [
+        (" ", same),
+        ("\t", same),
+        ("\r", same),
+        ("\x0c", other),
+        ("\x0b", other),
+    ] {
+        for options in ["-w", "-b", "--ignore-space-at-eol"] {
+            let got = status("a\nb\n", &format!("a{space}\nb\n"), options);
+            assert_eq!(got, want, "{space:?} at the end, {options}");
+        }
+        let got = status("a b\n", &format!("a{space}b\n"), "-b");
+        assert_eq!(got, want, "{space:?} between words");
+        let alone = format!("a\n{space}\nb\n");
+        let got = status("a\nb\n", &alone, "-w --ignore-blank-lines");
+        assert_eq!(got, want, "{space:?} alone");
+        assert_eq!(status("a\nb\n", &alone, "--ignore-blank-lines"), other);
+    }
+    // A last line of one character without an end counts as blank, whatever it is. That is the
+    // measured result of git 2.43.0 and 2.56.1; the document does not name it.
+    commit(dir.path(), &[("f", "a\n")], "old");
+    for (last, shown) in [("x", false), ("xy", true), ("x\n", true)] {
+        fs::write(dir.path().join("f"), format!("a\n{last}")).unwrap();
+        let patch = ok(dir.path(), "diff --ignore-blank-lines");
+        assert_eq!(!patch.is_empty(), shown, "{last:?}");
     }
 }
