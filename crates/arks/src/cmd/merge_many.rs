@@ -10,8 +10,9 @@
 
 use crate::cmd::hook_points;
 use crate::cmd::merge_message::{MessageRules, leave_open, message_of_merge};
-use crate::cmd::merge_options::{Ff, cannot_fast_forward, not_mergeable};
-use crate::cmd::merge_strategies::{OctopusRemote, commit_of, index_tree, octopus, tree_of};
+use crate::cmd::merge_options::{Ff, cannot_fast_forward};
+use crate::cmd::merge_strategies::{OctopusRemote, index_tree, octopus, tree_of};
+use crate::cmd::merge_tree::commit_to_merge;
 use crate::cmd::shared::is_ancestor;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
@@ -75,33 +76,19 @@ fn label_line(repo: &Repository, name: &str, oid: &Oid) -> String {
     format!("{}\t\t{desc} of .\n", oid.to_hex())
 }
 
-/// The heads in `names` that are not contained in `HEAD` or in another head.
-fn heads_to_merge(
+/// The heads that no other of them contains, each once.
+pub(super) fn without_contained(
     repo: &Repository,
-    names: &[String],
-    head: Option<&Oid>,
+    heads: &[(String, Oid)],
 ) -> CliResult<Vec<(String, Oid)>> {
-    let mut heads: Vec<(String, Oid)> = Vec::new();
-    for n in names {
-        let oid = commit_of(repo, n).map_err(|_| not_mergeable(n))?;
-        heads.push((n.clone(), oid));
-    }
     let mut kept: Vec<(String, Oid)> = Vec::new();
-    for (i, (n, oid)) in heads.iter().enumerate() {
-        if let Some(head) = head
-            && (oid == head || is_ancestor(repo, oid, head)?)
-        {
-            continue;
+    for (name, oid) in heads {
+        let mut covered = kept.iter().any(|(_, k)| k == oid);
+        for (_, other) in heads {
+            covered = covered || other != oid && is_ancestor(repo, oid, other)?;
         }
-        let mut covered = false;
-        for (j, (_, other)) in heads.iter().enumerate() {
-            if i != j && other != oid && is_ancestor(repo, oid, other)? {
-                covered = true;
-                break;
-            }
-        }
-        if !covered && !kept.iter().any(|(_, k)| k == oid) {
-            kept.push((n.clone(), *oid));
+        if !covered {
+            kept.push((name.clone(), *oid));
         }
     }
     Ok(kept)
@@ -110,8 +97,18 @@ fn heads_to_merge(
 /// Merge every head in `names` into `HEAD`.
 pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutcome> {
     let mut repo = open_repo()?;
-    let head = crate::cmd::pull::head_if_born(&repo)?;
-    let kept = heads_to_merge(&repo, names, head.as_ref())?;
+    let head = repo.head_oid()?;
+    let mut heads: Vec<(String, Oid)> = Vec::new();
+    for n in names {
+        let oid = commit_to_merge(&repo, n, "merge")?;
+        heads.push((n.clone(), oid));
+    }
+    let mut kept = Vec::new();
+    for (n, oid) in without_contained(&repo, &heads)? {
+        if oid != head && !is_ancestor(&repo, &oid, &head)? {
+            kept.push((n, oid));
+        }
+    }
     match kept.len() {
         0 => {
             if !o.quiet {
@@ -123,11 +120,6 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
         1 => return Ok(ManyOutcome::Single(kept[0].0.clone())),
         _ => {}
     }
-    let Some(head) = head else {
-        return Err(CliError::fatal(
-            "Can merge only exactly one commit into empty head",
-        ));
-    };
     let strategy = o.strategy.clone().unwrap_or_else(|| "octopus".to_string());
     if o.ff == Ff::Only {
         let config = arks_config::ConfigSet::load(Some(repo.common_dir()));

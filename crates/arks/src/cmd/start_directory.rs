@@ -12,8 +12,10 @@ use arks_repo::Repository;
 use std::fs;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 static START: OnceLock<Option<PathBuf>> = OnceLock::new();
+static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 
 /// Note the directory before the command can leave it or take it away.
 pub(crate) fn remember(command: &str, args: &[String]) {
@@ -33,7 +35,13 @@ fn here() -> Option<PathBuf> {
 }
 
 fn start() -> Option<&'static Path> {
-    START.get_or_init(here).as_deref()
+    let start = START.get_or_init(here).as_deref();
+    start.filter(|_| !GIVEN_UP.load(Ordering::Relaxed))
+}
+
+/// `merge` on a branch without a commit does not keep the start directory.
+pub(crate) fn give_up() {
+    GIVEN_UP.store(true, Ordering::Relaxed);
 }
 
 /// Work from the top of the work tree, as git does: what the command brings may not have the

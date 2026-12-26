@@ -572,6 +572,12 @@ pub(crate) fn head_if_born(repo: &arks_repo::Repository) -> CliResult<Option<Oid
 pub(crate) fn start_branch(repo: &arks_repo::Repository, theirs: &Oid) -> CliResult<()> {
     let work = crate::util::work_tree(repo)?;
     crate::cmd::in_the_way::refuse_ignored(repo, &work, (None, theirs), ("merge", "merge"))?;
+    start_at(repo, theirs)
+}
+
+/// The same where ignored files give way.
+pub(super) fn start_at(repo: &arks_repo::Repository, theirs: &Oid) -> CliResult<()> {
+    let work = crate::util::work_tree(repo)?;
     crate::cmd::switch_tree::two_way_switch(repo, &work, None, theirs).map_err(of_a_merge)?;
     let mut repo_mut = open_repo()?;
     let mut branch = "HEAD".to_string();
