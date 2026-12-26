@@ -25,7 +25,10 @@ fn with_env(cmd: &mut Command, dir: &Path, global: Option<&Path>) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env(
             "GIT_CONFIG_GLOBAL",
-            global.unwrap_or(Path::new("/dev/null")),
+            global.unwrap_or(Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/stock-git.config"
+            ))),
         )
         .env("GIT_AUTHOR_NAME", "p")
         .env("GIT_AUTHOR_EMAIL", "p@example.invalid")

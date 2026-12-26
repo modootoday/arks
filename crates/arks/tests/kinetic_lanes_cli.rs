@@ -56,6 +56,9 @@ fn assert_git_fsck_clean(cwd: &Path) {
     let out = Command::new("git")
         .args(["fsck", "--full", "--strict"])
         .current_dir(cwd)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "maintenance.auto")
+        .env("GIT_CONFIG_VALUE_0", "false")
         .output()
         .expect("spawn git fsck");
     assert!(
