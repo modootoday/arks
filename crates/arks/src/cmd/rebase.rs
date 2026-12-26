@@ -27,7 +27,7 @@ mod state;
 use crate::cmd::hook_points;
 use crate::cmd::log_format::{ChildFirst, child_first_order};
 use crate::cmd::marked::Refusal;
-use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree};
+use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -72,6 +72,7 @@ struct Opts {
     reapply_cherry_picks: bool,
     autostash: bool,
     favor: Favor,
+    renames: Renames,
     strategy: Option<String>,
     sign_args: Vec<String>,
     exec: Vec<String>,
@@ -185,11 +186,12 @@ pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
 
 fn options(p: &Parsed) -> CliResult<Opts> {
     let mut favor = Favor::None;
+    let mut renames = Renames::default();
     for x in p.values("strategy-option") {
         match x.as_str() {
             "ours" => favor = Favor::Ours,
             "theirs" => favor = Favor::Theirs,
-            _ => {}
+            x => drop(renames.apply(x)),
         }
     }
     let strategy = p.value("strategy");
@@ -251,6 +253,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
             .flag("autostash")
             .unwrap_or_else(|| truthy("rebase.autoStash")),
         favor,
+        renames,
         strategy,
         sign_args: crate::cmd::commit::sign_args(p),
         exec: p.values("exec"),
@@ -816,8 +819,12 @@ fn write_opts(dir: &Path, o: &Opts) -> CliResult<()> {
         Favor::Theirs => "theirs",
         _ => "",
     };
+    let mut options = o.renames.to_options();
     if !favor.is_empty() {
-        fs::write(dir.join("strategy_opts"), favor)?;
+        options.push(favor.to_string());
+    }
+    if !options.is_empty() {
+        fs::write(dir.join("strategy_opts"), options.join("\n"))?;
     }
     if !o.sign_args.is_empty() {
         fs::write(dir.join("gpg_sign_opt"), o.sign_args.join("\n"))?;
@@ -935,6 +942,11 @@ fn rearrange_autosquash(
 
 fn read_opts(dir: &Path) -> Opts {
     let has = |n: &str| dir.join(n).exists();
+    let strategy_options = fs::read_to_string(dir.join("strategy_opts")).unwrap_or_default();
+    let mut renames = Renames::default();
+    for x in strategy_options.lines() {
+        renames.apply(x);
+    }
     Opts {
         quiet: has("opt-quiet"),
         verbose: has("opt-verbose"),
@@ -952,14 +964,14 @@ fn read_opts(dir: &Path) -> Opts {
         update_refs: has("opt-update-refs"),
         reapply_cherry_picks: has("opt-reapply-cherry-picks"),
         autostash: has("autostash"),
-        favor: match fs::read_to_string(dir.join("strategy_opts"))
-            .ok()
-            .as_deref()
-        {
-            Some("ours") => Favor::Ours,
-            Some("theirs") => Favor::Theirs,
-            _ => Favor::None,
+        favor: if strategy_options.lines().any(|x| x == "ours") {
+            Favor::Ours
+        } else if strategy_options.lines().any(|x| x == "theirs") {
+            Favor::Theirs
+        } else {
+            Favor::None
         },
+        renames,
         strategy: fs::read_to_string(dir.join("strategy")).ok(),
         sign_args: fs::read_to_string(dir.join("gpg_sign_opt"))
             .map(|s| s.lines().map(String::from).collect())
@@ -1259,23 +1271,25 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         None => empty_tree,
     };
     let work = work_tree(&repo).map_err(refuse)?;
-    let desc = format!(
-        "{} ({})",
-        abbrev_hex(&repo, oid, 7),
-        crate::cmd::log_format::subject_line(&c.message)
-    );
+    // `--apply` names the patch, and not its commit.
+    let subject = crate::cmd::log_format::subject_line(&c.message);
+    let desc = match o.apply {
+        true => subject.to_string(),
+        false => format!("{} ({subject})", abbrev_hex(&repo, oid, 7)),
+    };
     let labels = MergeLabels {
         ours: "HEAD".into(),
         base: format!("parent of {desc}"),
         theirs: desc.clone(),
         diff3: false,
         favor: o.favor,
+        renames: o.renames,
+        ..Default::default()
     };
     let result = if o.strategy.as_deref() == Some("ours") {
         crate::cmd::merge_engine::MergeResult {
             tree: Some(head_tree),
-            conflicts: Vec::new(),
-            auto_merged: Vec::new(),
+            ..Default::default()
         }
     } else {
         merge_trees_worktree(
@@ -1303,14 +1317,7 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         _ => None,
     };
     if !result.conflicts.is_empty() {
-        conflict::tell(
-            &repo,
-            &result,
-            [&parent_tree, &c.tree, &head_tree],
-            &desc,
-            o.apply,
-        )
-        .map_err(refuse)?;
+        conflict::tell(&repo, &result, [&parent_tree, &c.tree], &desc, o.apply).map_err(refuse)?;
         let mut msg = match &run {
             Some(run) => run.template(),
             None => step_message(dir, o, kind, &c).map_err(refuse)?,

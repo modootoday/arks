@@ -197,6 +197,8 @@ impl UnmergedPaths {
             theirs: "theirs".into(),
             diff3: with_base,
             favor: Default::default(),
+            renames: Default::default(),
+            ..Default::default()
         };
         let eol = crate::cmd::attr::EolConfig::load(repo.common_dir());
         for path in paths {

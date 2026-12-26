@@ -4,11 +4,12 @@ use super::WorkOp;
 use crate::cmd::core::normalize_checkin_bytes;
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::shared::read_link_git_bytes;
+use crate::cmd::switch_tree::TreeFile;
 use crate::error::{CliError, CliResult};
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -57,6 +58,24 @@ pub(super) fn refuse_edited(
             "error: Your local changes to the following files would be overwritten by merge:\n{list}Please commit your changes or stash them before you merge.\nAborting"
         ),
     ))
+}
+
+/// Does a merge leave the file at `path` alone? `sides` are the base, ours and theirs. It does
+/// where their side has no change, and where they deleted a file that we changed; our version
+/// stays in that conflict. An edit there is not in the way. Renames are not looked at:
+/// [`refuse_edited`] sees what the merge writes.
+pub(crate) fn stays(work: &Path, path: &str, sides: [&HashMap<String, TreeFile>; 3]) -> bool {
+    let [base, ours, theirs] = sides.map(|side| side.get(path));
+    if base == theirs && theirs.is_some() {
+        return true;
+    }
+    if fs::symlink_metadata(work.join(path)).is_err() {
+        return false;
+    }
+    if base == theirs {
+        return true;
+    }
+    theirs.is_none() && ours.is_some_and(|ours| ours.mode != 0o160000) && ours != base
 }
 
 /// As `edited`, but a file that is unchanged by its record is not read.

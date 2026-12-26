@@ -552,6 +552,8 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                             theirs: "theirs".into(),
                             diff3: false,
                             favor: crate::cmd::merge_engine::Favor::None,
+                            renames: Default::default(),
+                            ..Default::default()
                         };
                         let np = p.new_path.clone().unwrap_or(op.clone());
                         let result = crate::cmd::merge_driver::merge_content(

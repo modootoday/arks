@@ -95,6 +95,12 @@ fn has_content(
 pub(super) fn paths_written(ops: &[WorkOp], keep: bool) -> HashSet<String> {
     let path = |op: &WorkOp| match op {
         WorkOp::Write { ours, .. } if keep && *ours => None,
+        // Ours stays, also with an edit in it.
+        WorkOp::Conflict {
+            ours: Some(ours),
+            theirs: None,
+            ..
+        } if keep && ours.mode != 0o160000 => None,
         WorkOp::Remove(path)
         | WorkOp::Merged { path, .. }
         | WorkOp::ConflictText { path, .. }
