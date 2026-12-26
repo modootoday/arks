@@ -321,5 +321,12 @@ mod run {
         }
         let skips = arks(&root, &["bisect", "run", "sh", "-c", "exit 125"]);
         assert_eq!(skips.status.code(), Some(2));
+        // Each of the six commits between the marks was tried once.
+        assert_eq!(
+            bisect_refs(&root).iter().filter(|r| *r == "skip").count(),
+            6
+        );
+        let text = String::from_utf8_lossy(&skips.stdout).into_owned();
+        assert_eq!(text.matches("running 'sh'").count(), 6);
     }
 }

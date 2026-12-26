@@ -672,7 +672,9 @@ fn by_distance(range: &[Candidate]) -> Vec<&Candidate> {
 }
 
 /// The middle of the range and the commit to test. Those differ when the
-/// middle is skipped: then it is the best commit that is not.
+/// middle is skipped. The neighbours of a commit that cannot be tested often
+/// cannot be tested either, so the next one is drawn by chance then, more
+/// likely one near the middle (git-bisect-lk2009, "Skip algorithm").
 fn next_to_test<'a>(
     range: &'a [Candidate],
     skipped: &[Oid],
@@ -682,8 +684,28 @@ fn next_to_test<'a>(
         return Some((middle, middle));
     }
     let sorted = by_distance(range);
-    let next = sorted.iter().find(|c| !skipped.contains(&c.oid));
-    Some((*sorted.first()?, *next.or(sorted.last())?))
+    let middle = *sorted.first()?;
+    let left: Vec<&Candidate> = sorted
+        .iter()
+        .filter(|c| !skipped.contains(&c.oid))
+        .copied()
+        .collect();
+    // The bad commit is the last one: it is no test, but the result.
+    let tests = left.len().saturating_sub(1);
+    if !skipped.contains(&middle.oid) || tests == 0 {
+        return Some((middle, left.first().or(sorted.last())?));
+    }
+    let chance = drawn(skipped);
+    let place = (chance * chance.sqrt() * tests as f64) as usize;
+    Some((middle, *left.get(place)?))
+}
+
+/// A number from 0 to below 1 that depends on the skipped commits only, so
+/// that `bisect next` and `bisect replay` come to the same commit.
+fn drawn(skipped: &[Oid]) -> f64 {
+    let bits = |oid: &Oid| u32::from_str_radix(&oid.to_hex()[..8], 16).unwrap_or(0);
+    let mixed = skipped.iter().fold(0, |all, oid| all ^ bits(oid));
+    f64::from(mixed) / (f64::from(u32::MAX) + 1.0)
 }
 
 /// Check `oid` out as the commit to test.
