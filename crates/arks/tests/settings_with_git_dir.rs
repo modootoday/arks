@@ -150,3 +150,46 @@ fn replace_reads_the_editor_from_a_git_directory_of_any_name() {
         assert_eq!(shown, named(&["hash-object", "new"]), "{program}");
     }
 }
+
+/// The command of `rebase --exec` and of `bisect run`, an editor and a merge driver work in the
+/// named repository too.
+#[test]
+fn a_command_that_is_started_finds_the_named_repository() {
+    for program in programs() {
+        let root = TempDir::new().unwrap();
+        two_repositories(root.path(), true);
+        let work = root.path().join("work");
+        let named = |args: &[&str]| {
+            let at = ["--git-dir=../named", "--work-tree=."];
+            ok(program, &work, &[&at[..], args].concat())
+        };
+        for text in ["1", "2", "3"] {
+            fs::write(work.join("f"), text).unwrap();
+            named(&["add", "f"]);
+            named(&["commit", "-qm", text]);
+        }
+        let ask = format!(
+            "'{}' config user.name >>../seen",
+            program.replace('\\', "/")
+        );
+        named(&["rebase", "-q", "--exec", &ask, "HEAD~1"]);
+        named(&["bisect", "start", "HEAD", "HEAD~2"]);
+        named(&["bisect", "run", "sh", "-c", &format!("{ask}; false")]);
+        named(&["bisect", "reset"]);
+        for (key, command) in [
+            ("core.editor", format!("{ask}; :")),
+            ("merge.ask.driver", format!("{ask}; exit 0")),
+        ] {
+            let file = ["config", "--file", "../named/config", key];
+            ok(ARKS, &work, &[&file[..], &[command.as_str()]].concat());
+        }
+        named(&["config", "--edit"]);
+        fs::write(root.path().join("named/info/attributes"), "f merge=ask\n").unwrap();
+        named(&["checkout", "-q", "-b", "side", "HEAD~1"]);
+        fs::write(work.join("f"), "4").unwrap();
+        named(&["commit", "-qam", "4", "--no-edit"]);
+        named(&["merge", "-q", "--no-edit", "main"]);
+        let seen = fs::read_to_string(root.path().join("seen")).unwrap();
+        assert_eq!(seen, "Named\n".repeat(4), "{program}");
+    }
+}

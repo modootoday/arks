@@ -923,6 +923,7 @@ fn run_bisect_command(args: &[String]) -> std::io::Result<std::process::ExitStat
     }
     let mut cmd = Command::new(prog);
     cmd.args(&args[1..]);
+    crate::util::export_named_repository(&mut cmd);
     crate::cmd::hooks::apply_windows_shell_path(&mut cmd);
     match cmd.status() {
         Ok(st) => Ok(st),
@@ -934,6 +935,7 @@ fn run_bisect_command(args: &[String]) -> std::io::Result<std::process::ExitStat
             {
                 let mut c = Command::new(resolved);
                 c.args(&args[1..]);
+                crate::util::export_named_repository(&mut c);
                 crate::cmd::hooks::apply_windows_shell_path(&mut c);
                 return c.status();
             }

@@ -181,7 +181,9 @@ fn run_merge_program(pgm: &str, u: &Unmerged) -> CliResult<bool> {
         return Ok(code == 0);
     }
     std::io::stdout().flush()?;
-    match std::process::Command::new(pgm).args(&argv).status() {
+    let mut program = std::process::Command::new(pgm);
+    crate::util::export_named_repository(&mut program);
+    match program.args(&argv).status() {
         Ok(st) => Ok(st.success()),
         Err(e) => {
             let why = if e.kind() == std::io::ErrorKind::NotFound {

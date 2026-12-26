@@ -271,6 +271,19 @@ pub fn apply_global_child_env(cmd: &mut std::process::Command) {
     }
 }
 
+/// Name the repository of `--git-dir` and `--work-tree` to a program that arks starts, as git
+/// does: `GIT_DIR` and `GIT_WORK_TREE`. What the environment names already goes there by itself.
+pub(crate) fn export_named_repository(cmd: &mut std::process::Command) {
+    for (name, given) in [("GIT_DIR", &CLI_GIT_DIR), ("GIT_WORK_TREE", &CLI_WORK_TREE)] {
+        if let Ok(given) = given.lock()
+            && let Some(dir) = given.as_ref()
+            && let Ok(here) = env::current_dir()
+        {
+            cmd.env(name, crate::cmd::hooks::hook_env_path(&here.join(dir)));
+        }
+    }
+}
+
 /// No `--git-dir`/`GIT_DIR`, and discovery from the current directory found a git
 /// directory as itself. A work tree given as well (`--work-tree`, `GIT_WORK_TREE`) does
 /// not change that (measured: stock git 2.43.0, host, advisory).

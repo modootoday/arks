@@ -37,6 +37,7 @@ pub fn config_parameters() -> Option<String> {
 pub fn shell(script: &str, name: &str, args: &[String]) -> Command {
     let mut c = Command::new(shell_path());
     c.arg("-c").arg(script).arg(name).args(args);
+    crate::util::export_named_repository(&mut c);
     if let Some(p) = config_parameters() {
         c.env("GIT_CONFIG_PARAMETERS", p);
     }
