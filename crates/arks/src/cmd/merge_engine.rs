@@ -7,18 +7,20 @@
 mod base_tree;
 mod check;
 mod edited;
+mod plan;
 mod records;
 mod removed;
+mod renames;
 mod untracked;
 
 pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
 pub(crate) use check::may_merge_in_worktree;
-pub(crate) use edited::{edited, mode_counts, touched};
+pub(crate) use edited::{edited, mode_counts, stays, touched};
 pub(crate) use untracked::{
     ignored_in_the_way, in_the_place_of, refused_as, untracked_in_the_way, would_be_overwritten,
 };
 
-use crate::cmd::merge_driver::{merge_content, merge_mode};
+use crate::cmd::merge_driver::{MARKER, merge_content, merge_mode};
 use crate::cmd::merge_helpers::set_exec;
 use crate::error::{CliError, CliResult};
 use crate::util::write_index;
@@ -28,7 +30,9 @@ use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use plan::plan_trees;
+pub(crate) use renames::Renames;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -38,12 +42,39 @@ struct Side {
     oid: Oid,
 }
 
+/// The files of a tree by path.
+type Files = BTreeMap<String, Side>;
+
 #[derive(Default)]
 pub(crate) struct MergeResult {
     pub tree: Option<Oid>,
     pub conflicts: Vec<String>,
     /// Paths that went through a content merge (git prints `Auto-merging`).
     pub auto_merged: Vec<String>,
+    /// What to say about a conflicted path in place of the usual line: where it was renamed.
+    /// About another path: what to say after the usual line.
+    pub words: BTreeMap<String, Vec<String>>,
+    /// The conflicted paths that the base, our side and their side have.
+    pub stages: BTreeMap<String, [bool; 3]>,
+}
+
+impl MergeResult {
+    /// Which of the base, our side and their side has `path`, after the renames.
+    pub(crate) fn has(&self, path: &str) -> [bool; 3] {
+        self.stages.get(path).copied().unwrap_or_default()
+    }
+
+    /// The paths that the merge says something about, in their order: both sides changed them.
+    pub(crate) fn spoken_of(&self) -> std::collections::BTreeSet<&String> {
+        self.auto_merged.iter().chain(&self.conflicts).collect()
+    }
+
+    /// What to say about a path that both sides changed and that is no conflict.
+    pub(crate) fn merged_lines(&self, path: &str) -> Vec<String> {
+        let more = self.words.get(path).cloned().unwrap_or_default();
+        let first = format!("Auto-merging {path}");
+        std::iter::once(first).chain(more).collect()
+    }
 }
 
 /// One file of an in-memory re-merge (`log --remerge-diff`): its mode and
@@ -70,21 +101,26 @@ pub(crate) fn remerge_files(
     let plan = plan_trees(repo, base, ours, theirs, labels)?;
     let mut files = BTreeMap::new();
     let mut msgs = Vec::new();
+    for (path, words) in &plan.words {
+        let words = words.iter().filter(|line| line.starts_with("CONFLICT "));
+        msgs.extend(words.map(|line| (path.clone(), line.clone())));
+    }
     for op in plan.ops {
         match op {
             WorkOp::Write { path, side, .. } => {
+                let bytes = plan.made.get(&side.oid).cloned();
                 files.insert(
                     path,
                     RemergeFile {
                         mode: side.mode,
-                        oid: Some(side.oid),
-                        bytes: None,
+                        oid: bytes.is_none().then_some(side.oid),
+                        bytes,
                     },
                 );
             }
             WorkOp::Remove(_) => {}
             WorkOp::Merged { path, bytes, mode } | WorkOp::ConflictText { path, bytes, mode } => {
-                if plan.conflicts.contains(&path) {
+                if plan.conflicts.contains(&path) && !plan.words.contains_key(&path) {
                     msgs.push((
                         path.clone(),
                         format!("CONFLICT (content): Merge conflict in {path}"),
@@ -166,8 +202,14 @@ pub(crate) fn merge_trees_worktree(
     let mut entries = plan.entries;
     let conflicts = plan.conflicts;
     let auto_merged = plan.auto_merged;
+    let words = plan.words;
     edited::refuse_edited(repo, work, &plan.ops, keep)?;
     untracked::refuse_untracked(repo, work, &plan.ops, keep)?;
+    for text in plan.made.into_values() {
+        let format = repo.object_format();
+        repo.store_mut()
+            .put(format, &RawObject::new(ObjectKind::Blob, text))?;
+    }
     // Remove deleted paths before writing so replaced symlinks are unlinked first.
     let files = crate::cmd::file_record::FileRecords::load(repo)?;
     let before = crate::util::read_index(repo)?;
@@ -219,6 +261,12 @@ pub(crate) fn merge_trees_worktree(
                 }
             }
             WorkOp::Remove(_) => {}
+            // Ours stays: also with the user's edit in it.
+            WorkOp::Conflict {
+                ours: Some(ours),
+                theirs: None,
+                ..
+            } if keep && ours.mode != 0o160000 => {}
             WorkOp::Conflict { path, ours, theirs } => {
                 write_conflict_file(repo, work, &path, ours.as_ref(), theirs.as_ref())?;
             }
@@ -236,10 +284,16 @@ pub(crate) fn merge_trees_worktree(
     write_index(repo, &index)?;
 
     if !conflicts.is_empty() {
+        let mut stages: BTreeMap<String, [bool; 3]> = BTreeMap::new();
+        for entry in index.entries.iter().filter(|e| e.stage() > 0) {
+            stages.entry(entry.path.clone()).or_default()[usize::from(entry.stage()) - 1] = true;
+        }
         return Ok(MergeResult {
             tree: None,
             conflicts,
             auto_merged,
+            words,
+            stages,
         });
     }
 
@@ -255,6 +309,8 @@ pub(crate) fn merge_trees_worktree(
         tree: Some(tree),
         conflicts,
         auto_merged,
+        words,
+        ..Default::default()
     })
 }
 
@@ -288,129 +344,15 @@ enum WorkOp {
 
 /// Pure three-way tree merge plan: result index entries (stage 0 or 1/2/3),
 /// conflicted paths and the work-tree operations a checkout merge applies.
+#[derive(Default)]
 struct MergePlan {
     entries: Vec<IndexEntry>,
     conflicts: Vec<String>,
     ops: Vec<WorkOp>,
     auto_merged: Vec<String>,
-}
-
-fn detect_renames(
-    repo: &Repository,
-    base_side: &BTreeMap<String, Side>,
-    side: &BTreeMap<String, Side>,
-) -> CliResult<BTreeMap<String, String>> {
-    let deleted: Vec<&String> = base_side
-        .iter()
-        .filter(|(p, s)| s.mode != 0o160000 && !side.contains_key(*p))
-        .map(|(p, _)| p)
-        .collect();
-    let added: Vec<&String> = side
-        .iter()
-        .filter(|(p, s)| s.mode != 0o160000 && !base_side.contains_key(*p))
-        .map(|(p, _)| p)
-        .collect();
-    if deleted.is_empty() || added.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-
-    let mut renames = BTreeMap::new();
-    let mut used_del: HashSet<&str> = HashSet::new();
-    let mut used_add: HashSet<&str> = HashSet::new();
-
-    // Phase 1: exact OID match in deterministic sorted order.
-    for d in &deleted {
-        let bs = &base_side[*d];
-        for a in &added {
-            if used_add.contains(a.as_str()) {
-                continue;
-            }
-            let ts = &side[*a];
-            if bs.oid == ts.oid && (bs.mode == 0o120000) == (ts.mode == 0o120000) {
-                renames.insert((*d).clone(), (*a).clone());
-                used_del.insert(d.as_str());
-                used_add.insert(a.as_str());
-                break;
-            }
-        }
-    }
-
-    // Phase 2: line-multiset similarity (>= 50%) for remaining non-binary regular blobs.
-    let load_text = |s: &Side| -> CliResult<Option<Vec<u8>>> {
-        if s.mode == 0o120000 || s.mode == 0o160000 {
-            return Ok(None);
-        }
-        let bytes = repo.get_object(&s.oid)?.payload;
-        if bytes.is_empty() || bytes[..bytes.len().min(8000)].contains(&0) {
-            return Ok(None);
-        }
-        Ok(Some(bytes))
-    };
-
-    let mut del_blobs: Vec<(&str, Vec<u8>)> = Vec::new();
-    for d in &deleted {
-        if !used_del.contains(d.as_str())
-            && let Some(bytes) = load_text(&base_side[*d])?
-        {
-            del_blobs.push((d.as_str(), bytes));
-        }
-    }
-    let mut add_blobs: Vec<(&str, Vec<u8>)> = Vec::new();
-    for a in &added {
-        if !used_add.contains(a.as_str())
-            && let Some(bytes) = load_text(&side[*a])?
-        {
-            add_blobs.push((a.as_str(), bytes));
-        }
-    }
-
-    if del_blobs.is_empty() || add_blobs.is_empty() {
-        return Ok(renames);
-    }
-
-    let mut candidates: Vec<(u64, &str, &str)> = Vec::new();
-    for (d, old_bytes) in &del_blobs {
-        let mut counts: HashMap<&[u8], usize> = HashMap::new();
-        for line in old_bytes.split_inclusive(|&b| b == b'\n') {
-            *counts.entry(line).or_insert(0) += 1;
-        }
-        for (a, new_bytes) in &add_blobs {
-            let max_len = old_bytes.len().max(new_bytes.len());
-            if max_len == 0 {
-                continue;
-            }
-            let mut rem = counts.clone();
-            let mut shared: usize = 0;
-            for line in new_bytes.split_inclusive(|&b| b == b'\n') {
-                if let Some(c) = rem.get_mut(line)
-                    && *c > 0
-                {
-                    *c -= 1;
-                    shared += line.len();
-                }
-            }
-            let score = (shared as u64 * 100) / (max_len as u64);
-            if score >= 50 {
-                candidates.push((score, d, a));
-            }
-        }
-    }
-    candidates.sort_by(|x, y| {
-        y.0.cmp(&x.0)
-            .then_with(|| x.1.cmp(y.1))
-            .then_with(|| x.2.cmp(y.2))
-    });
-    for (_, d, a) in candidates {
-        if used_del.insert(d) && used_add.insert(a) {
-            renames.insert(d.to_string(), a.to_string());
-        } else {
-            // Ensure partial insert doesn't lock one side if the other was already used.
-            if !renames.contains_key(d) {
-                used_del.remove(d);
-            }
-        }
-    }
-    Ok(renames)
+    words: BTreeMap<String, Vec<String>>,
+    /// Texts that are not in the repository yet.
+    made: HashMap<Oid, Vec<u8>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -474,9 +416,21 @@ fn merge_path_sides(
                 ours: ours_at_target,
             });
         }
+        // One side changed the mode, the other the text.
+        (Some(x), Some(y), Some(z)) if y.oid == z.oid || y.oid == x.oid || z.oid == x.oid => {
+            let side = Side {
+                mode: merge_mode(Some(x.mode), y.mode, z.mode),
+                oid: if y.oid == x.oid { z.oid } else { y.oid },
+            };
+            plan.ops
+                .push(take(&mut plan.entries, path, &side, side == *y));
+        }
         (_, Some(y), Some(z)) if y.mode != 0o160000 && z.mode != 0o160000 => {
             // Both sides changed the content: line-level three-way merge.
-            let blob = |s: &Side| -> CliResult<Vec<u8>> { Ok(repo.get_object(&s.oid)?.payload) };
+            let blob = |s: &Side| match plan.made.get(&s.oid) {
+                Some(text) => CliResult::Ok(text.clone()),
+                None => Ok(repo.get_object(&s.oid)?.payload),
+            };
             let base = b.map(blob).transpose()?;
             let m = merge_content(repo, path, base.as_deref(), &blob(y)?, &blob(z)?, labels)?;
             if m.merged {
@@ -531,143 +485,6 @@ fn merge_path_sides(
     Ok(())
 }
 
-fn plan_trees(
-    repo: &Repository,
-    base: &Oid,
-    ours: &Oid,
-    theirs: &Oid,
-    labels: &MergeLabels,
-) -> CliResult<MergePlan> {
-    let base_side = blob_sides(repo, base)?;
-    let ours_side = blob_sides(repo, ours)?;
-    let theirs_side = blob_sides(repo, theirs)?;
-
-    let ours_renames = detect_renames(repo, &base_side, &ours_side)?;
-    let theirs_renames = detect_renames(repo, &base_side, &theirs_side)?;
-
-    let mut plan = MergePlan {
-        entries: Vec::new(),
-        conflicts: Vec::new(),
-        ops: Vec::new(),
-        auto_merged: Vec::new(),
-    };
-    let mut handled: BTreeSet<String> = BTreeSet::new();
-
-    for (old_p, b_p) in &ours_renames {
-        if handled.contains(old_p) || handled.contains(b_p) {
-            continue;
-        }
-        if let Some(c_p) = theirs_renames.get(old_p) {
-            if b_p != c_p {
-                if !handled.contains(c_p) {
-                    handled.insert(old_p.clone());
-                    handled.insert(b_p.clone());
-                    handled.insert(c_p.clone());
-                    plan.ops.push(WorkOp::Remove(old_p.clone()));
-                    plan.conflicts.push(old_p.clone());
-                    if let Some(x) = base_side.get(old_p) {
-                        plan.entries.push(stage_n(old_p, x, 1));
-                    }
-                    if let Some(y) = ours_side.get(b_p) {
-                        plan.entries.push(stage_n(b_p, y, 2));
-                        plan.ops.push(WorkOp::Write {
-                            path: b_p.clone(),
-                            side: y.clone(),
-                            ours: true,
-                        });
-                    }
-                    if let Some(z) = theirs_side.get(c_p) {
-                        plan.entries.push(stage_n(c_p, z, 3));
-                        plan.ops.push(WorkOp::Write {
-                            path: c_p.clone(),
-                            side: z.clone(),
-                            ours: false,
-                        });
-                    }
-                }
-            } else {
-                handled.insert(old_p.clone());
-                handled.insert(b_p.clone());
-                plan.ops.push(WorkOp::Remove(old_p.clone()));
-                merge_path_sides(
-                    repo,
-                    labels,
-                    b_p,
-                    base_side.get(old_p),
-                    ours_side.get(b_p),
-                    theirs_side.get(b_p),
-                    true,
-                    &mut plan,
-                )?;
-            }
-        } else if theirs_side.contains_key(old_p) && !theirs_side.contains_key(b_p) {
-            handled.insert(old_p.clone());
-            handled.insert(b_p.clone());
-            plan.ops.push(WorkOp::Remove(old_p.clone()));
-            merge_path_sides(
-                repo,
-                labels,
-                b_p,
-                base_side.get(old_p),
-                ours_side.get(b_p),
-                theirs_side.get(old_p),
-                true,
-                &mut plan,
-            )?;
-        }
-    }
-
-    for (old_p, new_p) in &theirs_renames {
-        if handled.contains(old_p) || handled.contains(new_p) {
-            continue;
-        }
-        if !ours_renames.contains_key(old_p)
-            && ours_side.contains_key(old_p)
-            && !ours_side.contains_key(new_p)
-        {
-            handled.insert(old_p.clone());
-            handled.insert(new_p.clone());
-            plan.ops.push(WorkOp::Remove(old_p.clone()));
-            merge_path_sides(
-                repo,
-                labels,
-                new_p,
-                base_side.get(old_p),
-                ours_side.get(old_p),
-                theirs_side.get(new_p),
-                false,
-                &mut plan,
-            )?;
-        }
-    }
-
-    let mut paths = BTreeSet::new();
-    paths.extend(base_side.keys().cloned());
-    paths.extend(ours_side.keys().cloned());
-    paths.extend(theirs_side.keys().cloned());
-
-    for path in paths {
-        if handled.contains(&path) {
-            continue;
-        }
-        merge_path_sides(
-            repo,
-            labels,
-            &path,
-            base_side.get(&path),
-            ours_side.get(&path),
-            theirs_side.get(&path),
-            true,
-            &mut plan,
-        )?;
-    }
-    // A path our side does not have is not in the work tree through git: a
-    // file there is the user's (for example kept by `rm --cached`).
-    plan.ops
-        .retain(|op| !matches!(op, WorkOp::Remove(p) if !ours_side.contains_key(p)));
-    Ok(plan)
-}
-
 /// Merge three trees in memory (git-merge-tree): writes result tree objects
 /// only — never the index or the work tree. Returns the result tree when
 /// conflict-free, else the conflicted paths.
@@ -684,10 +501,16 @@ pub(crate) fn merge_trees_in_memory(
             tree: None,
             conflicts: plan.conflicts,
             auto_merged: plan.auto_merged,
+            words: plan.words,
+            ..Default::default()
         });
     }
     sort_entries(&mut plan.entries);
     let format = repo.object_format();
+    for text in plan.made.into_values() {
+        repo.store_mut()
+            .put(format, &RawObject::new(ObjectKind::Blob, text))?;
+    }
     for op in &plan.ops {
         if let WorkOp::Merged { bytes, .. } = op {
             repo.store_mut()
@@ -704,6 +527,8 @@ pub(crate) fn merge_trees_in_memory(
         tree: Some(tree),
         conflicts: Vec::new(),
         auto_merged: plan.auto_merged,
+        words: plan.words,
+        ..Default::default()
     })
 }
 
@@ -805,6 +630,16 @@ fn stage_n(path: &str, s: &Side, stage: u16) -> IndexEntry {
         flags_extended: None,
         path: path.to_owned(),
     }
+}
+
+/// Write one version of the file at `path`.
+pub(crate) fn write_version(
+    repo: &Repository,
+    work: &Path,
+    path: &str,
+    (mode, oid): (u32, Oid),
+) -> CliResult<()> {
+    write_blob(repo, work, path, &Side { mode, oid })
 }
 
 fn write_blob(repo: &Repository, work: &Path, path: &str, s: &Side) -> CliResult<()> {
@@ -909,6 +744,10 @@ pub(crate) struct MergeLabels {
     pub diff3: bool,
     /// `-X ours` / `-X theirs` / `-X union`: resolve conflicting hunks.
     pub favor: Favor,
+    /// `-X no-renames`, `-X find-renames`.
+    pub renames: Renames,
+    /// The number of characters in a conflict marker.
+    pub marker: usize,
 }
 
 /// Side taken for conflicting hunks of a content merge.
@@ -929,6 +768,8 @@ impl Default for MergeLabels {
             theirs: "theirs".into(),
             diff3: false,
             favor: Favor::None,
+            renames: Renames::default(),
+            marker: MARKER,
         }
     }
 }
@@ -941,6 +782,17 @@ pub(crate) fn merge_text(
     ours: &[u8],
     theirs: &[u8],
     labels: &MergeLabels,
+) -> (Vec<u8>, bool) {
+    merge_text_with(base, ours, theirs, labels, labels.marker)
+}
+
+/// The same with conflict markers of `marker` characters.
+pub(crate) fn merge_text_with(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    labels: &MergeLabels,
+    marker: usize,
 ) -> (Vec<u8>, bool) {
     use crate::cmd::plumbing_ext::{MergeFavor, MergeStyle, merge_three};
     let style = if labels.diff3 {
@@ -955,7 +807,7 @@ pub(crate) fn merge_text(
         Favor::Union => MergeFavor::Union,
     };
     let names = [&*labels.ours, &*labels.base, &*labels.theirs];
-    let (merged, conflicts) = merge_three(base, ours, theirs, names, style, favor, 7);
+    let (merged, conflicts) = merge_three(base, ours, theirs, names, style, favor, marker);
     (merged, conflicts > 0)
 }
 

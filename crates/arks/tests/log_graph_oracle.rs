@@ -19,7 +19,10 @@ fn run(dir: &Path, prog: &str, args: &[&str]) -> (bool, Vec<u8>) {
         .args(args)
         .current_dir(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stock-git.config"),
+        )
         .env("GIT_PAGER", "cat")
         .env("TZ", "UTC")
         .env("ARKS_PERSONALITY", "git")
@@ -57,7 +60,10 @@ fn build(dag: &[(&str, &[&str])], head: &str) -> tempfile::TempDir {
             .args(&args)
             .current_dir(dir)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stock-git.config"),
+            )
             .env("GIT_AUTHOR_NAME", "A U Thor")
             .env("GIT_AUTHOR_EMAIL", "author@example.com")
             .env("GIT_COMMITTER_NAME", "C O Mitter")

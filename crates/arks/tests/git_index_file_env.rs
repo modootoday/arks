@@ -107,7 +107,10 @@ fn after_with_submodule(program: &str, args: &[&str], index: Option<&str>) -> Ve
                 ("GIT_COMMITTER_EMAIL", "t@example.com"),
                 ("GIT_COMMITTER_DATE", "1700000000 +0000"),
                 ("GIT_CONFIG_NOSYSTEM", "1"),
-                ("GIT_CONFIG_GLOBAL", "no-such-file"),
+                (
+                    "GIT_CONFIG_GLOBAL",
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stock-git.config"),
+                ),
                 ("GIT_CONFIG_COUNT", "1"),
                 ("GIT_CONFIG_KEY_0", "protocol.file.allow"),
                 ("GIT_CONFIG_VALUE_0", "always"),

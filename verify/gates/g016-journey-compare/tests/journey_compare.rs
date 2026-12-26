@@ -76,6 +76,9 @@ fn arks_bin() -> PathBuf {
 
 fn pin_env(cmd: &mut Command) {
     cmd.env("GIT_AUTHOR_NAME", "arks")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "maintenance.auto")
+        .env("GIT_CONFIG_VALUE_0", "false")
         .env("GIT_AUTHOR_EMAIL", "arks@example.com")
         .env("GIT_COMMITTER_NAME", "arks")
         .env("GIT_COMMITTER_EMAIL", "arks@example.com")

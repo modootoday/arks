@@ -29,7 +29,10 @@ fn output(program: &str, dir: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("ARKS_PERSONALITY", "git")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", dir.join("no-config"))
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stock-git.config"),
+        )
         .env("GIT_EDITOR", "true")
         .output()
         .unwrap()

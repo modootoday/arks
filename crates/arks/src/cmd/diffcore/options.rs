@@ -114,8 +114,8 @@ pub struct DiffOptions {
     pub word_regex: Option<String>,
     // Renames.
     pub detect: Detect,
+    /// How much of a source is in the file at least: the number of the last `-M` or `-C`.
     pub rename_score: u32,
-    pub copy_score: u32,
     pub find_copies_harder: bool,
     pub break_rewrites: Option<(u32, u32)>,
     pub irreversible_delete: bool,
@@ -182,7 +182,6 @@ impl Default for DiffOptions {
             word_regex: None,
             detect: Detect::Off,
             rename_score: MAX_SCORE / 2,
-            copy_score: MAX_SCORE / 2,
             find_copies_harder: false,
             break_rewrites: None,
             irreversible_delete: false,
@@ -444,10 +443,7 @@ impl DiffOptions {
             "--no-color-moved" => self.color_moved = false,
             "--no-color-moved-ws" => {}
             "-D" | "--irreversible-delete" => self.irreversible_delete = true,
-            "--find-copies-harder" => {
-                self.find_copies_harder = true;
-                self.detect = Detect::Copies;
-            }
+            "--find-copies-harder" => self.find_copies_harder = true,
             "--no-find-copies-harder" => self.find_copies_harder = false,
             "--no-renames" => {
                 self.no_renames = true;
@@ -610,24 +606,27 @@ impl DiffOptions {
             }
             self.break_rewrites = Some((b, m));
         } else if let Some(v) = a.long_opt("--find-renames").or_else(|| a.short_opt('M')) {
-            if let Some(v) = v {
-                self.rename_score = parse_score(&v).ok_or_else(|| bad_score(cur))?;
-            }
-            if self.detect == Detect::Off {
-                self.detect = Detect::Renames;
-            }
+            self.rename_score = least_score(cur, v.as_deref())?;
+            self.detect = Detect::Renames;
             self.no_renames = false;
         } else if let Some(v) = a.long_opt("--find-copies").or_else(|| a.short_opt('C')) {
-            if let Some(v) = v {
-                self.copy_score = parse_score(&v).ok_or_else(|| bad_score(cur))?;
-            }
+            self.rename_score = least_score(cur, v.as_deref())?;
             if self.detect == Detect::Copies {
                 self.find_copies_harder = true;
             }
             self.detect = Detect::Copies;
             self.no_renames = false;
         } else if let Some(v) = a.short_req('l')? {
-            self.rename_limit = Some(num(&v, "-l")?);
+            let limit = crate::cmd::config::parse_int(&v)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| {
+                    CliError::Exit(
+                        129,
+                        "error: switch `l' expects an integer value with an optional k/m/g suffix"
+                            .into(),
+                    )
+                })?;
+            self.rename_limit = Some(usize::try_from(limit).unwrap_or(0));
         } else if let Some(v) = a.long_req("--diff-algorithm")? {
             self.line.algo = Algo::parse(&v).ok_or_else(|| {
                 CliError::fatal(
@@ -748,7 +747,7 @@ impl DiffOptions {
         if self.word_diff == Some(WordDiff::Color) && self.color.is_none() {
             self.color = Some(true);
         }
-        if self.find_copies_harder && self.detect == Detect::Off {
+        if self.find_copies_harder {
             self.detect = Detect::Copies;
         }
         Ok(())
@@ -756,6 +755,15 @@ impl DiffOptions {
 
     pub fn use_color(&self) -> bool {
         self.color.unwrap_or(false)
+    }
+}
+
+/// The number of `-M<n>` or `-C<n>`; without one, and with 0, it is 50%.
+fn least_score(opt: &str, number: Option<&str>) -> CliResult<u32> {
+    let score = number.map_or(Some(0), parse_score);
+    match score.ok_or_else(|| bad_score(opt))? {
+        0 => Ok(MAX_SCORE / 2),
+        score => Ok(score),
     }
 }
 

@@ -31,7 +31,7 @@ fn with_env(cmd: &mut Command, dir: &Path) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env(
             "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stock-git.config"),
         )
         .env("GIT_AUTHOR_NAME", "p")
         .env("GIT_AUTHOR_EMAIL", "p@example.invalid")

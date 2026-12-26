@@ -1,8 +1,9 @@
 //! History selection helpers for `log`: `-L` line log, `--follow` rename
 //! tracking, and `--source` tip attribution.
 
+use super::follow;
 use super::options::LogOpts;
-use crate::cmd::diffcore::{self, Content};
+use crate::cmd::diffcore::Content;
 use crate::cmd::log_format::read_commit;
 use crate::cmd::revwalk::{self, Walked};
 use crate::error::{CliError, CliResult};
@@ -48,7 +49,7 @@ pub(super) fn line_log_select(
         return Ok(HashMap::new());
     };
     let pairs: Vec<(Oid, Commit)> = list.iter().map(|w| (w.oid, w.commit.clone())).collect();
-    let shown = crate::cmd::line_log::filter(repo, &pairs, tip, &specs, opts.rev.first_parent)?;
+    let shown = crate::cmd::line_log::filter(repo, &pairs, tip, &specs, opts.rev.first_parent, d)?;
     let mut patches = HashMap::new();
     let mut keep = Vec::new();
     let mut all: Vec<Option<Walked>> = list.drain(..).map(Some).collect();
@@ -97,10 +98,13 @@ pub(super) fn follow_select(
     let mut topo_list = revwalk::walk(repo, &base_rev, tips)?;
     let target_path = opts.rev.specs[0].clone();
     let content = Content::new(repo);
-    let mut detect_opts = opts.diff.clone();
-    if detect_opts.detect == diffcore::options::Detect::Off {
-        detect_opts.detect = diffcore::options::Detect::Renames;
-    }
+    let source_of = |parent: &Oid, tree: &Oid, path: &str| -> CliResult<Option<String>> {
+        let pair = follow::pair_of(&content, &opts.diff, Some(parent), tree, path)?;
+        Ok(pair
+            .filter(|pair| pair.is_rename_or_copy())
+            .and_then(|pair| pair.old)
+            .map(|side| side.path))
+    };
 
     let mut active_paths: HashMap<Oid, String> = HashMap::new();
     for tip in &tips.include {
@@ -189,28 +193,12 @@ pub(super) fn follow_select(
                 let p0_tree = commit_tree(&p0)?;
                 let p0_entry = crate::cmd::shared::tree_entry_mode_at(repo, &p0_tree, &tracked);
                 let mut next_path = tracked.clone();
-                if cur_entry.is_some() && p0_entry.is_none() {
-                    let mut pairs = diffcore::tree_pairs(
-                        repo,
-                        Some(&p0_tree),
-                        Some(&w.commit.tree),
-                        true,
-                        false,
-                        &[],
-                    )?;
-                    diffcore::rename::detect(&content, &detect_opts, &mut pairs, &[])?;
-                    if let Some(old_path) = pairs.iter().find_map(|pair| {
-                        if pair.is_rename_or_copy()
-                            && pair.new.as_ref().is_some_and(|s| s.path == tracked)
-                        {
-                            pair.old.as_ref().map(|s| s.path.clone())
-                        } else {
-                            None
-                        }
-                    }) {
-                        commit_spec.push(old_path.clone());
-                        next_path = old_path;
-                    }
+                if cur_entry.is_some()
+                    && p0_entry.is_none()
+                    && let Some(old_path) = source_of(&p0_tree, &w.commit.tree, &tracked)?
+                {
+                    commit_spec.push(old_path.clone());
+                    next_path = old_path;
                 }
                 commit_spec.push(tracked);
                 shown = true;
@@ -230,18 +218,7 @@ pub(super) fn follow_select(
                 }
                 active_paths.entry(p).or_insert(tracked);
             } else if cur_entry.is_some() && par_entry.is_none() {
-                let mut pairs =
-                    diffcore::tree_pairs(repo, Some(&pt), Some(&w.commit.tree), true, false, &[])?;
-                diffcore::rename::detect(&content, &detect_opts, &mut pairs, &[])?;
-                let renamed_from = pairs.iter().find_map(|pair| {
-                    if pair.is_rename_or_copy()
-                        && pair.new.as_ref().is_some_and(|s| s.path == tracked)
-                    {
-                        pair.old.as_ref().map(|s| s.path.clone())
-                    } else {
-                        None
-                    }
-                });
+                let renamed_from = source_of(&pt, &w.commit.tree, &tracked)?;
                 shown = true;
                 if let Some(old_path) = renamed_from {
                     commit_spec.push(old_path.clone());

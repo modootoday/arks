@@ -21,7 +21,7 @@ mod tests;
 
 pub(crate) use edit::read_to_edit;
 pub(crate) use types::bool_value;
-pub(crate) use types::{expiry_date, parse_color};
+pub(crate) use types::{expiry_date, parse_color, parse_int};
 
 use crate::cmd::opt_parse::{self, OptDef, Takes::*, o};
 use crate::error::{CliError, CliResult};

@@ -40,7 +40,7 @@ pub fn interdiff(repo: &Repository, previous: &str, tip: &Oid, binary: bool) -> 
         |o: &Oid| -> CliResult<Oid> { Ok(crate::cmd::log_format::read_commit(repo, o)?.tree) };
     let (a, b) = (tree(&from)?, tree(tip)?);
     let mut o = DiffOptions::default();
-    crate::cmd::diff_cmd::porcelain_defaults(Some(repo), &mut o);
+    crate::cmd::diff_cmd::porcelain_defaults(Some(repo), &mut o)?;
     o.patch = true;
     o.binary = binary;
     o.color = None;

@@ -81,7 +81,7 @@ fn setup(files: &[(&str, &str)]) -> TempDir {
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["add", "a"],
-        &["commit", "-q", "-m", "one"],
+        &["-c", "maintenance.auto=false", "commit", "-q", "-m", "one"],
         &["worktree", "add", "-q", "../l"],
         &["clone", "-q", "--bare", ".", "../b.git"],
     ] {
