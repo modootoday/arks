@@ -1,5 +1,6 @@
-//! What the change of a commit is when commits are compared: the mode and the content of a binary
-//! file belong to it (git-cherry(1), git-patch-id(1)). Each history runs with git and with arks.
+//! What a rebase leaves out: only commits whose whole change upstream has already. A change of
+//! the mode and the content of a binary file belong to the change (git-rebase(1), git-cherry(1),
+//! git-patch-id(1)). Each history runs with git and with arks and has to end the same.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,181 @@ fn history(dir: &TempDir, name: &str, upstream: &[Step], topic: &[Step]) -> Path
     commit(&root, "upstream", upstream);
     commit(&root, "topic", topic);
     root
+}
+
+/// The subjects from the newest on, and the files of HEAD with their modes.
+fn result(root: &Path) -> (String, String) {
+    (
+        git(root, &["log", "--format=%s"]).replace('\n', " "),
+        git(root, &["ls-tree", "-r", "HEAD"]),
+    )
+}
+
+/// Run `args` with git and with arks. Both have to end with the subjects `want` and the same
+/// files.
+fn same(args: &[&str], upstream: &[Step], topic: &[Step], want: &str) {
+    let dir = TempDir::new().unwrap();
+    let mut files = Vec::new();
+    for (name, program) in [("git", "git"), ("arks", ARKS)] {
+        let root = history(&dir, name, upstream, topic);
+        let out = run(program, &root, args);
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name} {args:?}: {why}");
+        let (subjects, tree) = result(&root);
+        assert_eq!(subjects.trim_end(), want, "{name} {args:?}: {why}");
+        assert_eq!(git(&root, &["status", "--porcelain"]), "", "{name}");
+        files.push(tree);
+    }
+    assert_eq!(files[0], files[1], "{args:?}");
+}
+
+const FORMS: [&[&str]; 5] = [
+    &["rebase", "upstream"],
+    &["rebase", "--apply", "upstream"],
+    &["rebase", "-i", "upstream"],
+    &["rebase", "--no-reapply-cherry-picks", "upstream"],
+    &["rebase", "--reapply-cherry-picks", "upstream"],
+];
+
+#[test]
+fn a_mode_change_is_kept_beside_one_of_another_file() {
+    for form in FORMS {
+        let want = "topic-1 upstream-1 base";
+        same(form, &[Mode("two", "+x")], &[Mode("one", "+x")], want);
+    }
+}
+
+#[test]
+fn a_mode_change_is_kept_beside_a_commit_without_a_change() {
+    for form in FORMS {
+        let want = "topic-1 upstream-1 base";
+        same(form, &[Nothing], &[Mode("one", "+x")], want);
+    }
+}
+
+#[test]
+fn a_commit_without_a_change_is_kept_beside_another_one() {
+    for form in FORMS {
+        // Measured: with `--apply` two commits without a change are the same change.
+        let want = match form[1] {
+            "--apply" => "topic-2 upstream-1 base",
+            _ => "topic-2 topic-1 upstream-1 base",
+        };
+        same(form, &[Nothing], &[Nothing, Mode("one", "+x")], want);
+    }
+}
+
+#[test]
+fn a_mode_change_with_an_edit_that_upstream_has_is_kept() {
+    let edit = b"1\n2\n3\n4\n";
+    for form in FORMS {
+        same(
+            form,
+            &[Write("one", edit)],
+            &[WriteMode("one", edit, "+x")],
+            "topic-1 upstream-1 base",
+        );
+        // Upstream has taken the edit back.
+        same(
+            form,
+            &[Write("one", edit), Write("one", b"1\n2\n3\n")],
+            &[WriteMode("one", edit, "+x")],
+            "topic-1 upstream-2 upstream-1 base",
+        );
+        same(
+            form,
+            &[Write("bin", SECOND)],
+            &[WriteMode("bin", SECOND, "+x")],
+            "topic-1 upstream-1 base",
+        );
+    }
+}
+
+#[test]
+fn another_change_of_a_binary_file_is_kept() {
+    for form in FORMS {
+        same(
+            form,
+            &[Write("bin", SECOND), Write("bin", FIRST)],
+            &[Write("bin", THIRD)],
+            "topic-1 upstream-2 upstream-1 base",
+        );
+    }
+}
+
+#[test]
+fn a_change_that_upstream_has_is_left_out() {
+    let left_out = "topic-2 upstream-2 upstream-1 base";
+    let new = || Write("new", b"n\n");
+    for form in &FORMS[..4] {
+        let there = [Write("two", b"u\n"), Write("bin", SECOND)];
+        same(form, &there, &[Write("bin", SECOND), new()], left_out);
+        let there = [Write("two", b"u\n"), Mode("one", "+x")];
+        same(form, &there, &[Mode("one", "+x"), new()], left_out);
+    }
+}
+
+#[test]
+fn an_edit_that_upstream_has_in_another_state_of_the_file_is_left_out() {
+    // The files differ in a line far from the edit: the change is the same, the contents are not.
+    let far = b"0\n2\n3\n4\n5\n6\n7\n8\n9\n";
+    let both = b"0\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    let near = b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    let start = b"1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+    let dir = TempDir::new().unwrap();
+    for (name, program) in [("git", "git"), ("arks", ARKS)] {
+        let root = history(&dir, name, &[], &[Write("one", start)]);
+        git(&root, &["branch", "-f", "upstream", "topic"]);
+        commit(&root, "upstream", &[Write("one", far), Write("one", both)]);
+        git(&root, &["checkout", "-q", "topic"]);
+        fs::write(root.join("one"), near).unwrap();
+        git(&root, &["commit", "-q", "-a", "-m", "last"]);
+        let out = run(program, &root, &["rebase", "upstream"]);
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{name}: {said}");
+        assert!(
+            said.contains("skipped previously applied commit"),
+            "{name}: {said}"
+        );
+        assert_eq!(
+            git(&root, &["rev-parse", "HEAD"]),
+            git(&root, &["rev-parse", "upstream"]),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn keep_base_keeps_what_upstream_has() {
+    for form in [
+        &["rebase", "--keep-base", "upstream"][..],
+        &[
+            "rebase",
+            "--keep-base",
+            "--no-reapply-cherry-picks",
+            "upstream",
+        ],
+        &[
+            "rebase",
+            "--keep-base",
+            "--reapply-cherry-picks",
+            "upstream",
+        ],
+    ] {
+        same(
+            form,
+            &[Write("two", b"u\n"), Write("one", b"new\n")],
+            &[Write("one", b"new\n"), Mode("two", "+x")],
+            "topic-2 topic-1 base",
+        );
+        // Upstream has taken the edit back: with the commit its content would be gone.
+        same(
+            form,
+            &[Write("one", b"new\n"), Write("one", b"1\n2\n3\n")],
+            &[WriteMode("one", b"new\n", "+x")],
+            "topic-1 base",
+        );
+    }
 }
 
 /// Histories for the commands that only read: upstream, topic.
