@@ -61,6 +61,24 @@ fn best(repo: &Repository, set: &HashSet<Oid>) -> CliResult<Vec<Oid>> {
     Ok(dated.into_iter().map(|(_, o)| o).collect())
 }
 
+/// Where `commit` left the ref `full`, by the entries of its reflog: they name the commits that
+/// it had before it was rewritten.
+pub(crate) fn fork_point(repo: &Repository, full: &str, commit: &Oid) -> CliResult<Option<Oid>> {
+    let mut cands: Vec<Oid> = vec![commit_of(repo, full)?];
+    for (old, new, _) in crate::reflog::read_entries(repo, full).into_iter().rev() {
+        cands.push(new);
+        cands.extend(old);
+    }
+    let mut seen = HashSet::new();
+    let in_log: Vec<Oid> = cands.into_iter().filter(|c| seen.insert(*c)).collect();
+    let in_set: HashSet<Oid> = in_log.iter().copied().collect();
+    // Best common ancestors of the commit and a merge of every reflog entry; the fork point is
+    // one that is itself an entry.
+    let found = merge_bases_of_many(repo, commit, &in_log)?;
+    let common: HashSet<Oid> = found.into_iter().filter(|b| in_set.contains(b)).collect();
+    Ok(best(repo, &common)?.first().copied())
+}
+
 pub fn cmd_merge_base(args: &[String]) -> CliResult<()> {
     // Cite: https://git-scm.com/docs/git-merge-base
     let mut all = false;
@@ -122,20 +140,7 @@ pub fn cmd_merge_base(args: &[String]) -> CliResult<()> {
                 .map(|p| format!("{p}{name}"))
                 .find(|n| repo.refs().resolve(n).is_ok())
                 .ok_or_else(|| CliError::fatal(format!("Not a valid object name: '{name}'")))?;
-            let tip = commit_of(&repo, &full)?;
-            let mut cands: Vec<Oid> = vec![tip];
-            for (old, new, _) in crate::reflog::read_entries(&repo, &full).into_iter().rev() {
-                cands.push(new);
-                cands.extend(old);
-            }
-            let mut seen = HashSet::new();
-            let in_log: Vec<Oid> = cands.into_iter().filter(|c| seen.insert(*c)).collect();
-            let in_set: HashSet<Oid> = in_log.iter().copied().collect();
-            // Best common ancestors of the commit and a merge of every
-            // reflog entry; the fork point is one that is itself an entry.
-            let found = merge_bases_of_many(&repo, &commit, &in_log)?;
-            let common: HashSet<Oid> = found.into_iter().filter(|b| in_set.contains(b)).collect();
-            match best(&repo, &common)?.first() {
+            match fork_point(&repo, &full, &commit)? {
                 Some(b) => {
                     println!("{}", b.to_hex());
                     Ok(())
