@@ -8,7 +8,7 @@
 
 use crate::cmd::merge_engine::{
     Favor, MergeLabels, MergeResult, edited, may_merge_in_worktree, merge_trees_in_memory,
-    merge_trees_worktree,
+    merge_trees_worktree, write_version,
 };
 use crate::cmd::merge_helpers::{Side, entry_for, tree_sides};
 use crate::cmd::merge_strategies::{empty_tree, tree_of};
@@ -66,6 +66,7 @@ fn write(
         theirs: subject.to_owned(),
         diff3: false,
         favor: Favor::None,
+        ..Default::default()
     };
     let work = work_tree(repo)?;
     // All that refuses the merge comes before the first directory is taken away.
@@ -78,11 +79,31 @@ fn write(
     let merged =
         merged.and_then(|_| merge_trees_worktree(repo, &work, base, ours, theirs, true, &labels));
     match merged {
-        Ok(result) => Ok(Ok(result)),
+        Ok(result) => {
+            write_kept(repo, &work, ours, &result)?;
+            Ok(Ok(result))
+        }
         // Files of the user are in the way.
         Err(CliError::Exit(1, why)) => Ok(Err(format!("{why}\n{FAILED}"))),
         Err(e) => Err(e),
     }
+}
+
+/// Our version of each file that the mail deletes and we changed, unless there is a file already.
+fn write_kept(repo: &Repository, work: &Path, ours: &Oid, result: &MergeResult) -> CliResult<()> {
+    let kept = |path: &&String| result.has(path) == [true, true, false];
+    let kept: Vec<&String> = result.conflicts.iter().filter(kept).collect();
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let files = tree_sides(repo, ours)?;
+    for path in kept {
+        let is_free = work.join(path).symlink_metadata().is_err();
+        if let Some(side) = files.get(path).filter(|_| is_free) {
+            write_version(repo, work, path, (side.mode, side.oid))?;
+        }
+    }
+    Ok(())
 }
 
 /// Take away the directories in the place of the new ones of the files that the merge writes. A
@@ -316,7 +337,7 @@ pub(super) fn merge(
     let result = merge_trees_in_memory(repo, &base, &ours, &theirs)?;
     if let Some(merged) = result.tree {
         for path in &result.auto_merged {
-            say(&format!("Auto-merging {path}"));
+            result.merged_lines(path).iter().for_each(|line| say(line));
         }
         if merged == ours {
             say("No changes -- Patch already applied.");
@@ -444,7 +465,7 @@ fn conflicts(result: &MergeResult, index: &[IndexEntry], subject: &str) -> Vec<S
     let mut lines = Vec::new();
     for path in &result.auto_merged {
         if !result.conflicts.contains(path) {
-            lines.push(format!("Auto-merging {path}"));
+            lines.extend(result.merged_lines(path));
         }
     }
     for path in &result.conflicts {

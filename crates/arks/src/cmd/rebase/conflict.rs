@@ -5,9 +5,9 @@ use crate::cmd::merge_engine::MergeResult;
 use crate::error::CliResult;
 use arks_oid::Oid;
 use arks_repo::Repository;
+use std::collections::BTreeMap;
 
-/// `trees` are the parent of the picked commit, the commit, and HEAD; `desc`
-/// names the commit.
+/// `trees` are the parent of the picked commit, the commit and `HEAD`; `desc` names the commit.
 pub(super) fn tell(
     repo: &Repository,
     result: &MergeResult,
@@ -18,45 +18,52 @@ pub(super) fn tell(
     let [base, theirs, head] = trees;
     if apply {
         println!("Using index info to reconstruct a base tree...");
-        let base_map = tree_map(repo, base)?;
         let new_map = tree_map(repo, theirs)?;
-        let mut paths: Vec<&String> = base_map.keys().chain(new_map.keys()).collect();
-        paths.sort();
-        paths.dedup();
-        for p in paths {
-            let st = match (base_map.get(p), new_map.get(p)) {
-                (None, Some(_)) => 'A',
-                (Some(_), None) => 'D',
-                (a, b) if a != b => 'M',
-                _ => continue,
-            };
-            println!("{st}\t{p}");
+        let head_map = tree_map(repo, head)?;
+        // The files of the patch that `HEAD` does not have, or has with other content.
+        for (path, before) in tree_map(repo, base)?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>()
+        {
+            match head_map.get(&path) {
+                _ if new_map.get(&path) == Some(&before) => {}
+                None => println!("A\t{path}"),
+                Some(now) if *now != before => println!("M\t{path}"),
+                Some(_) => {}
+            }
         }
         println!("Falling back to patching base and 3-way merge...");
     }
-    for p in result
-        .auto_merged
-        .iter()
-        .filter(|p| !result.conflicts.contains(p))
-    {
-        println!("Auto-merging {p}");
-    }
-    let base_map = tree_map(repo, base)?;
-    let head_map = tree_map(repo, head)?;
-    for p in &result.conflicts {
-        let kind = match (base_map.contains_key(p), head_map.contains_key(p)) {
-            (true, true) => "content",
-            (false, true) => "add/add",
-            _ => "modify/delete",
-        };
-        if kind == "modify/delete" {
-            println!(
-                "CONFLICT (modify/delete): {p} deleted in HEAD and modified in {desc}.  Version {desc} of {p} left in tree."
-            );
-        } else {
-            println!("Auto-merging {p}");
-            println!("CONFLICT ({kind}): Merge conflict in {p}");
+    for p in result.spoken_of() {
+        if !result.conflicts.contains(p) {
+            let lines = result.merged_lines(p);
+            lines.iter().for_each(|line| println!("{line}"));
+            continue;
         }
+        if let Some(words) = result.words.get(p) {
+            words.iter().for_each(|line| println!("{line}"));
+            continue;
+        }
+        let kind = match result.has(p) {
+            [_, true, false] => {
+                println!(
+                    "CONFLICT (modify/delete): {p} deleted in {desc} and modified in HEAD.  Version HEAD of {p} left in tree."
+                );
+                continue;
+            }
+            [_, false, _] => {
+                println!(
+                    "CONFLICT (modify/delete): {p} deleted in HEAD and modified in {desc}.  Version {desc} of {p} left in tree."
+                );
+                continue;
+            }
+            [true, ..] => "content",
+            [false, ..] => "add/add",
+        };
+        if result.auto_merged.contains(p) {
+            println!("Auto-merging {p}");
+        }
+        println!("CONFLICT ({kind}): Merge conflict in {p}");
     }
     Ok(())
 }

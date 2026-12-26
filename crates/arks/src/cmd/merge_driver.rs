@@ -6,7 +6,7 @@
 //! <https://git-scm.com/docs/gitattributes#_performing_a_three_way_merge>.
 
 use crate::cmd::attr::{AttrValue, Attributes};
-use crate::cmd::merge_engine::{Favor, MergeLabels, merge_text};
+use crate::cmd::merge_engine::{Favor, MergeLabels, merge_text, merge_text_with};
 use crate::error::{CliError, CliResult};
 use arks_repo::Repository;
 use std::fs;
@@ -60,6 +60,9 @@ pub(crate) struct MergedContent {
     pub merged: bool,
 }
 
+/// The usual number of characters in a conflict marker.
+pub(crate) const MARKER: usize = 7;
+
 /// Merge three versions of the file at `path`, without `base` when both sides added it.
 /// Content that one side left alone is taken from the other. Otherwise the `merge`
 /// attribute picks the driver (gitattributes(5)); a binary file keeps our version and
@@ -71,6 +74,19 @@ pub(crate) fn merge_content(
     ours: &[u8],
     theirs: &[u8],
     labels: &MergeLabels,
+) -> CliResult<MergedContent> {
+    merge_content_with(repo, path, base, ours, theirs, labels, labels.marker)
+}
+
+/// The same with conflict markers of `marker` characters.
+pub(crate) fn merge_content_with(
+    repo: &Repository,
+    path: &str,
+    base: Option<&[u8]>,
+    ours: &[u8],
+    theirs: &[u8],
+    labels: &MergeLabels,
+    marker: usize,
 ) -> CliResult<MergedContent> {
     let unmerged = |bytes: &[u8]| {
         Ok(MergedContent {
@@ -101,13 +117,13 @@ pub(crate) fn merge_content(
     };
     match (driver_for(repo, path), repo.work_tree()) {
         (Driver::Custom(command), Some(work)) => done(
-            run_custom(work, &command, path, base, ours, theirs, labels)?,
+            run_custom(work, &command, path, [base, ours, theirs], labels, marker)?,
             false,
         ),
         (Driver::Binary, _) => done((ours.to_vec(), true), true),
         _ if nul => done((ours.to_vec(), true), true),
         (Driver::Union, _) => done(merge_union(base, ours, theirs, labels), false),
-        _ => done(merge_text(base, ours, theirs, labels), false),
+        _ => done(merge_text_with(base, ours, theirs, labels, marker), false),
     }
 }
 
@@ -130,11 +146,8 @@ pub(crate) fn merge_mode(base: Option<u32>, ours: u32, theirs: u32) -> u32 {
 /// Merge with the `union` driver: both sides of a conflicting hunk are kept.
 fn merge_union(base: &[u8], ours: &[u8], theirs: &[u8], labels: &MergeLabels) -> (Vec<u8>, bool) {
     let union = MergeLabels {
-        ours: labels.ours.clone(),
-        base: labels.base.clone(),
-        theirs: labels.theirs.clone(),
-        diff3: labels.diff3,
         favor: Favor::Union,
+        ..labels.clone()
     };
     merge_text(base, ours, theirs, &union)
 }
@@ -147,10 +160,9 @@ fn run_custom(
     work: &Path,
     command: &str,
     path: &str,
-    base: &[u8],
-    ours: &[u8],
-    theirs: &[u8],
+    versions: [&[u8]; 3],
     labels: &MergeLabels,
+    marker: usize,
 ) -> CliResult<(Vec<u8>, bool)> {
     let pid = std::process::id();
     let names: Vec<String> = ["O", "A", "B"]
@@ -171,13 +183,13 @@ fn run_custom(
             let _ = fs::remove_file(work.join(n));
         }
     };
-    for (name, bytes) in names.iter().zip([base, ours, theirs]) {
+    for (name, bytes) in names.iter().zip(versions) {
         if let Err(e) = fs::write(work.join(name), bytes) {
             cleanup(&names);
             return Err(e.into());
         }
     }
-    let expanded = expand(command, &names, path, labels);
+    let expanded = expand(command, &names, path, labels, marker);
     let status = crate::cmd::hooks::shell_command()
         .arg("-c")
         .arg(&expanded)
@@ -194,7 +206,13 @@ fn run_custom(
 /// Substitute the placeholders of `merge.<name>.driver`: `%O` `%A` `%B` (the
 /// temporary files), `%L` (conflict marker size), `%P` (the path), `%S` `%X`
 /// `%Y` (labels of base, ours, theirs) and `%%`.
-fn expand(command: &str, names: &[String], path: &str, labels: &MergeLabels) -> String {
+fn expand(
+    command: &str,
+    names: &[String],
+    path: &str,
+    labels: &MergeLabels,
+    marker: usize,
+) -> String {
     let mut out = String::with_capacity(command.len() + 64);
     let mut chars = command.chars();
     while let Some(c) = chars.next() {
@@ -206,7 +224,7 @@ fn expand(command: &str, names: &[String], path: &str, labels: &MergeLabels) -> 
             Some('O') => out.push_str(&names[0]),
             Some('A') => out.push_str(&names[1]),
             Some('B') => out.push_str(&names[2]),
-            Some('L') => out.push('7'),
+            Some('L') => out.push_str(&marker.to_string()),
             Some('P') => out.push_str(&sh_quote(path)),
             Some('S') => out.push_str(&sh_quote(&labels.base)),
             Some('X') => out.push_str(&sh_quote(&labels.ours)),
@@ -245,7 +263,8 @@ mod tests {
                 "drv %O %A %B %L %P %S %X %Y 100%% %Z",
                 &names,
                 "d/f x",
-                &labels
+                &labels,
+                MARKER
             ),
             "drv o a b 7 'd/f x' 'base' 'HEAD' 'it'\\''s' 100% %Z"
         );

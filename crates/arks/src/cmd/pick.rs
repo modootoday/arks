@@ -10,7 +10,7 @@
 //! <https://git-scm.com/docs/git-revert>, <https://git-scm.com/docs/git-sequencer>
 //! (behaviour, not code).
 
-use crate::cmd::merge_engine::{Favor, MergeLabels, merge_trees_worktree, refused_as};
+use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree, refused_as};
 use crate::cmd::merge_reset::{merge_reset_tree, reset_failed};
 use crate::cmd::opt_parse::{Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, committer_signature, resolve_rev};
@@ -594,6 +594,7 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         .filter(|k| base_map.get(*k) != theirs_map.get(*k))
         // Where HEAD has the same version already, the file is not written.
         .filter(|k| !theirs_map.contains_key(*k) || head_map.get(*k) != theirs_map.get(*k))
+        .filter(|k| !crate::cmd::merge_engine::stays(&work, k, [&base_map, &head_map, &theirs_map]))
         .collect();
     touched.sort();
     touched.dedup();
@@ -622,11 +623,12 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         .get("merge.conflictStyle")
         .unwrap_or_default();
     let mut favor = Favor::None;
+    let mut renames = Renames::default();
     for x in &o.strategy_options {
         match x.as_str() {
             "ours" => favor = Favor::Ours,
             "theirs" => favor = Favor::Theirs,
-            _ => {}
+            x => drop(renames.apply(x)),
         }
     }
     let labels = MergeLabels {
@@ -641,13 +643,14 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         },
         diff3: matches!(style.as_str(), "diff3" | "zdiff3"),
         favor,
+        renames,
+        ..Default::default()
     };
     let result = if o.strategy.as_deref() == Some("ours") {
         // `-s ours`: keep HEAD's tree.
         crate::cmd::merge_engine::MergeResult {
             tree: Some(head_c.tree),
-            conflicts: Vec::new(),
-            auto_merged: Vec::new(),
+            ..Default::default()
         }
     } else {
         merge_trees_worktree(
@@ -680,13 +683,6 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         crate::util::write_index(&repo, &now)?;
     }
     let mut msg = message_for(&repo, op, oid, &c, o)?;
-    for p in result
-        .auto_merged
-        .iter()
-        .filter(|p| !result.conflicts.contains(p))
-    {
-        println!("Auto-merging {p}");
-    }
     let git_dir = repo.git_dir().to_path_buf();
     let write_head_file = |with: bool| -> CliResult<()> {
         if with {
@@ -696,39 +692,45 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
     };
     // Revert keeps REVERT_HEAD even with --no-commit; cherry-pick does not.
     let keep_head_file = !o.no_commit || op == Op::Revert;
-    if !result.conflicts.is_empty() {
-        for p in &result.conflicts {
-            let kind = match (
-                base_map.contains_key(p),
-                head_map.contains_key(p),
-                theirs_map.contains_key(p),
-            ) {
-                (true, true, true) => "content",
-                (false, true, true) => "add/add",
-                _ => "modify/delete",
-            };
-            if kind == "modify/delete" {
-                let theirs_label = if parent.is_none() && op == Op::Revert {
-                    "(empty tree)".to_string()
-                } else {
-                    labels.theirs.clone()
-                };
-                let (gone, kept) = if head_map.contains_key(p) {
-                    (theirs_label, "HEAD".to_string())
-                } else {
-                    ("HEAD".to_string(), theirs_label)
-                };
-                println!(
-                    "CONFLICT (modify/delete): {p} deleted in {gone} and modified in {kept}.  Version {kept} of {p} left in tree."
-                );
-            } else {
-                // Not merged: the same content on both sides, with different modes.
-                if result.auto_merged.contains(p) {
-                    println!("Auto-merging {p}");
-                }
-                println!("CONFLICT ({kind}): Merge conflict in {p}");
-            }
+    for p in result.spoken_of() {
+        if !result.conflicts.contains(p) {
+            let lines = result.merged_lines(p);
+            lines.iter().for_each(|line| println!("{line}"));
+            continue;
         }
+        if let Some(words) = result.words.get(p) {
+            words.iter().for_each(|line| println!("{line}"));
+            continue;
+        }
+        let has = result.has(p);
+        let kind = match has {
+            [true, true, true] => "content",
+            [false, true, true] => "add/add",
+            _ => "modify/delete",
+        };
+        if kind == "modify/delete" {
+            let theirs_label = if parent.is_none() && op == Op::Revert {
+                "(empty tree)".to_string()
+            } else {
+                labels.theirs.clone()
+            };
+            let (gone, kept) = if has[1] {
+                (theirs_label, "HEAD".to_string())
+            } else {
+                ("HEAD".to_string(), theirs_label)
+            };
+            println!(
+                "CONFLICT (modify/delete): {p} deleted in {gone} and modified in {kept}.  Version {kept} of {p} left in tree."
+            );
+        } else {
+            // Not merged: the same content on both sides, with different modes.
+            if result.auto_merged.contains(p) {
+                println!("Auto-merging {p}");
+            }
+            println!("CONFLICT ({kind}): Merge conflict in {p}");
+        }
+    }
+    if !result.conflicts.is_empty() {
         msg.push_str("\n# Conflicts:\n");
         for p in &result.conflicts {
             msg.push_str(&format!("#\t{p}\n"));

@@ -1,5 +1,7 @@
 //! Core blame attribution engine, line buffer, and parent pass-through logic.
 
+use crate::cmd::diffcore;
+use crate::cmd::diffcore::options::{Detect, DiffOptions};
 use crate::cmd::diffcore::xdiff::{LineOpts, Op, diff_lines};
 use crate::cmd::log_format::read_commit;
 use crate::error::{CliError, CliResult};
@@ -478,34 +480,28 @@ impl<'a> Engine<'a> {
         if self.children.is_some() || Some(child) == self.fake {
             return Ok(None);
         }
-        // Whole-file rename: the most similar file deleted by `child`.
+        // The file was made by `child`: the deleted file that it is a rename of, looked for as
+        // with `-M`, but for this file only (measured with git 2.43.0 and 2.56.1).
         let ptree = self.commit_lite(parent)?.tree;
         let ctree = self.commit_lite(child)?.tree;
-        let pf = crate::cmd::diffcore::flat_tree(self.repo, &ptree)?;
-        let cf = crate::cmd::diffcore::flat_tree(self.repo, &ctree)?;
-        let Some((_, dst_oid)) = cf.get(path) else {
+        let mut pairs =
+            diffcore::tree_pairs(self.repo, Some(&ptree), Some(&ctree), true, false, &[])?;
+        let search = DiffOptions {
+            detect: Detect::Renames,
+            rename_limit: Some(0),
+            ..DiffOptions::default()
+        };
+        let content = diffcore::Content::new(self.repo);
+        diffcore::rename::detect(&content, &search, &mut pairs, &[], Some(path))?;
+        let source = pairs
+            .into_iter()
+            .find(|pair| pair.path() == path)
+            .and_then(|pair| pair.old);
+        let Some(side) = source else {
             return Ok(None);
         };
-        let dst = self.repo.store().get_shared(dst_oid)?;
-        let max = crate::cmd::diffcore::options::MAX_SCORE;
-        let min = max / 2;
-        let mut best: Option<(u32, String, Oid)> = None;
-        for (p, (mode, oid)) in &pf {
-            if cf.contains_key(p) || (mode & 0o170000) == 0o160000 {
-                continue;
-            }
-            let score = if oid == dst_oid {
-                max
-            } else {
-                let src = self.repo.store().get_shared(oid)?;
-                crate::cmd::diffcore::rename::similarity(&src.payload, &dst.payload, min)
-            };
-            if score >= min && best.as_ref().is_none_or(|b| score > b.0) {
-                best = Some((score, p.clone(), *oid));
-            }
-        }
-        match best {
-            Some((_, p, oid)) => Ok(Some(self.get_origin(parent, &p, oid)?)),
+        match self.blob_in(parent, &side.path)? {
+            Some(blob) => Ok(Some(self.get_origin(parent, &side.path, blob)?)),
             None => Ok(None),
         }
     }

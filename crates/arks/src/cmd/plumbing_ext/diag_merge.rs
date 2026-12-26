@@ -1,6 +1,7 @@
 //! Diagnostics archive writer, scratch directory guard, and three-way line merge.
 
 use crate::error::{CliError, CliResult};
+use std::collections::{HashMap, HashSet};
 
 /// A unique `.merge_file_XXXXXX` name in `dir`.
 pub(crate) fn unique_merge_file_name(dir: &std::path::Path) -> std::path::PathBuf {
@@ -361,54 +362,130 @@ fn split_lines(t: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// Changed regions `(a0, a1, b0, b1)` between `a` and `b` (LCS based, with
-/// common prefix/suffix trimmed first).
-fn diff_hunks(a: &[&[u8]], b: &[&[u8]]) -> Vec<(usize, usize, usize, usize)> {
-    let mut pre = 0;
-    while pre < a.len() && pre < b.len() && a[pre] == b[pre] {
-        pre += 1;
+/// Pairs of equal lines that keep their order, of two sequences of line numbers that start
+/// at the given offsets: the common ends, then a longest common subsequence. When its table
+/// would be too large, the lines that occur once on both sides split the range; a range
+/// without such lines is left without pairs, which makes it one change.
+fn match_lines(a: (&[u32], usize), b: (&[u32], usize), pairs: &mut Vec<(usize, usize)>) {
+    let ((mut x, mut x0), (mut y, mut y0)) = (a, b);
+    let pre = x.iter().zip(y).take_while(|(p, q)| p == q).count();
+    pairs.extend((0..pre).map(|k| (x0 + k, y0 + k)));
+    (x, y, x0, y0) = (&x[pre..], &y[pre..], x0 + pre, y0 + pre);
+    let suf = x
+        .iter()
+        .rev()
+        .zip(y.iter().rev())
+        .take_while(|(p, q)| p == q)
+        .count();
+    let ends = (x0 + x.len() - suf, y0 + y.len() - suf);
+    (x, y) = (&x[..x.len() - suf], &y[..y.len() - suf]);
+    if !x.is_empty() && !y.is_empty() {
+        // Lines that the other side does not have cannot match.
+        let (in_x, in_y): (HashSet<u32>, HashSet<u32>) =
+            (x.iter().copied().collect(), y.iter().copied().collect());
+        let kept = |lines: &[u32], other: &HashSet<u32>| -> Vec<usize> {
+            (0..lines.len())
+                .filter(|k| other.contains(&lines[*k]))
+                .collect()
+        };
+        let (kx, ky) = (kept(x, &in_y), kept(y, &in_x));
+        if kx.len().saturating_mul(ky.len()) <= TABLE_CELLS {
+            longest_common(x, y, &kx, &ky, (x0, y0), pairs);
+        } else {
+            let (mut i, mut j) = (0, 0);
+            for (p, q) in unique_common_lines(x, y) {
+                match_lines((&x[i..p], x0 + i), (&y[j..q], y0 + j), pairs);
+                pairs.push((x0 + p, y0 + q));
+                (i, j) = (p + 1, q + 1);
+            }
+            if i > 0 {
+                match_lines((&x[i..], x0 + i), (&y[j..], y0 + j), pairs);
+            }
+        }
     }
-    let mut suf = 0;
-    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf]
-    {
-        suf += 1;
+    pairs.extend((0..suf).map(|k| (ends.0 + k, ends.1 + k)));
+}
+
+/// Longest common subsequence of the lines `kx` of `x` and `ky` of `y`.
+fn longest_common(
+    x: &[u32],
+    y: &[u32],
+    kx: &[usize],
+    ky: &[usize],
+    offset: (usize, usize),
+    pairs: &mut Vec<(usize, usize)>,
+) {
+    let (n, m) = (kx.len(), ky.len());
+    let mut t = vec![0u32; (n + 1) * (m + 1)];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            t[i * (m + 1) + j] = if x[kx[i]] == y[ky[j]] {
+                t[(i + 1) * (m + 1) + j + 1] + 1
+            } else {
+                t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1])
+            };
+        }
     }
-    let (am, bm) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
-    let (n, m) = (am.len(), bm.len());
-    if n == 0 && m == 0 {
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if x[kx[i]] == y[ky[j]] {
+            pairs.push((offset.0 + kx[i], offset.1 + ky[j]));
+            i += 1;
+            j += 1;
+        } else if t[(i + 1) * (m + 1) + j] >= t[i * (m + 1) + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+}
+
+/// The lines that occur once in `x` and once in `y`, as the longest run in the same order.
+fn unique_common_lines(x: &[u32], y: &[u32]) -> Vec<(usize, usize)> {
+    let once = |lines: &[u32]| {
+        let mut at: HashMap<u32, Option<usize>> = HashMap::new();
+        for (k, l) in lines.iter().enumerate() {
+            at.entry(*l).and_modify(|e| *e = None).or_insert(Some(k));
+        }
+        at
+    };
+    let in_y = once(y);
+    let mut found: Vec<(usize, usize)> = once(x)
+        .into_iter()
+        .filter_map(|(l, p)| Some((p?, (*in_y.get(&l)?)?)))
+        .collect();
+    found.sort_unstable();
+    crate::cmd::diffcore::xdiff::lis(&found)
+}
+
+/// Largest table of [`match_lines`], in cells of four bytes.
+const TABLE_CELLS: usize = 16_000_000;
+
+/// One number for each different line.
+fn line_ids<'a>(lines: &[&'a [u8]], ids: &mut HashMap<&'a [u8], u32>) -> Vec<u32> {
+    let mut out = Vec::with_capacity(lines.len());
+    for l in lines {
+        let next = ids.len() as u32;
+        out.push(*ids.entry(l).or_insert(next));
+    }
+    out
+}
+
+/// Changed regions `(a0, a1, b0, b1)` between `a` and `b`.
+fn diff_hunks<'a>(a: &[&'a [u8]], b: &[&'a [u8]]) -> Vec<(usize, usize, usize, usize)> {
+    if a == b {
         return Vec::new();
     }
-    // Matched pairs via LCS table (falls back to one hunk when too large).
+    let mut ids: HashMap<&[u8], u32> = HashMap::new();
+    let (ia, ib) = (line_ids(a, &mut ids), line_ids(b, &mut ids));
+    let (n, m) = (a.len(), b.len());
     let mut pairs: Vec<(usize, usize)> = Vec::new();
-    if n > 0 && m > 0 && n.saturating_mul(m) <= 16_000_000 {
-        let mut t = vec![0u32; (n + 1) * (m + 1)];
-        for i in (0..n).rev() {
-            for j in (0..m).rev() {
-                t[i * (m + 1) + j] = if am[i] == bm[j] {
-                    t[(i + 1) * (m + 1) + j + 1] + 1
-                } else {
-                    t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1])
-                };
-            }
-        }
-        let (mut i, mut j) = (0, 0);
-        while i < n && j < m {
-            if am[i] == bm[j] {
-                pairs.push((i, j));
-                i += 1;
-                j += 1;
-            } else if t[(i + 1) * (m + 1) + j] >= t[i * (m + 1) + j + 1] {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
-    }
+    match_lines((&ia, 0), (&ib, 0), &mut pairs);
     let mut out: Vec<(usize, usize, usize, usize)> = Vec::new();
     let (mut i, mut j) = (0, 0);
     for (pi, pj) in pairs.into_iter().chain(std::iter::once((n, m))) {
         if pi > i || pj > j {
-            out.push((pre + i, pre + pi, pre + j, pre + pj));
+            out.push((i, pi, j, pj));
         }
         i = pi + 1;
         j = pj + 1;

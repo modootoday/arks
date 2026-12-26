@@ -74,7 +74,7 @@ pub(crate) fn bool_value(v: Option<&str>) -> Option<bool> {
 }
 
 /// git signed integer with optional k/m/g unit.
-fn parse_int(v: &str) -> Option<i64> {
+pub(crate) fn parse_int(v: &str) -> Option<i64> {
     let v = v.trim();
     if v.is_empty() {
         return None;

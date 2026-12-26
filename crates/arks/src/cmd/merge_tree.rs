@@ -338,6 +338,8 @@ fn write_tree_merge(
         theirs: b2.to_string(),
         diff3: false,
         favor: opts.recursive.favor,
+        renames: opts.recursive.renames,
+        ..Default::default()
     };
     let (tree, conflicted, messages) =
         merge_trees(repo, &base_tree, &ours_tree, &their_tree, &labels)?;
@@ -571,6 +573,8 @@ fn trivial_merge(base: &str, ours: &str, theirs: &str) -> CliResult<()> {
         theirs: ".their".into(),
         diff3: false,
         favor: Favor::None,
+        renames: Default::default(),
+        ..Default::default()
     };
     for path in paths {
         let (b, o, t) = (bs.get(path), os.get(path), ts.get(path));

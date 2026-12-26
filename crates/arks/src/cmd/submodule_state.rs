@@ -4,7 +4,7 @@
 //! <https://git-scm.com/docs/git-diff> (`--ignore-submodules`),
 //! <https://git-scm.com/docs/gitmodules>.
 
-use crate::cmd::status_report::{Untracked, collect_inner};
+use crate::cmd::status_report::{RenameChoice, Untracked, collect_inner};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::{HashMap, HashSet};
@@ -436,6 +436,7 @@ pub fn inspect_submodule(
         Some(IgnoreSubmodules::None),
         depth + 1,
         false,
+        RenameChoice::default(),
     ) {
         Ok(st) => (
             !st.staged.is_empty() || !st.unstaged.is_empty() || !st.unmerged.is_empty(),

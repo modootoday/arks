@@ -22,7 +22,10 @@ fn run(program: &str, dir: &Path, args: &[&str]) -> (Option<i32>, String) {
         .current_dir(dir)
         .env("ARKS_PERSONALITY", "git")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", dir.join("no-config"))
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stock-git.config"),
+        )
         .output()
         .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();

@@ -22,7 +22,7 @@ pub(crate) use types::bool_value;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use types::{expiry_date, parse_color};
+pub(crate) use types::{expiry_date, parse_color, parse_int};
 
 use crate::cmd::opt_parse::{self, OptDef, Takes::*, o};
 use crate::error::{CliError, CliResult};

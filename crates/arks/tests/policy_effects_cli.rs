@@ -693,6 +693,9 @@ fn issue_787_measured_mutations_match_help_json_and_explain_effects() {
             .args(args)
             .current_dir(cwd)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "maintenance.auto")
+            .env("GIT_CONFIG_VALUE_0", "false")
             .output()
             .expect("spawn git oracle")
     }

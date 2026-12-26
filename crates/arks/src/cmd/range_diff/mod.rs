@@ -85,7 +85,7 @@ fn usage_exit(msg: &str) -> CliError {
 pub fn cmd_range_diff(args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
     let mut diff = DiffOptions::default();
-    crate::cmd::diff_cmd::porcelain_defaults(Some(&repo), &mut diff);
+    crate::cmd::diff_cmd::porcelain_defaults(Some(&repo), &mut diff)?;
     let rest = diff.parse_all(args)?;
     diff.finish()?;
     let p = parse("range-diff", &rest, OPTS, Mode::default())?;
@@ -356,7 +356,7 @@ fn load_items(
     notes: &[(String, HashMap<String, Oid>)],
 ) -> CliResult<Vec<Item>> {
     let mut inner = DiffOptions::default();
-    crate::cmd::diff_cmd::porcelain_defaults(Some(repo), &mut inner);
+    crate::cmd::diff_cmd::porcelain_defaults(Some(repo), &mut inner)?;
     inner.context = None;
     inner.color = None;
     let mut out = Vec::with_capacity(commits.len());

@@ -53,7 +53,15 @@ fn setup() -> TempDir {
             &["init", "-q", "-b", "main"][..],
             &["config", "my.name", name],
             &["config", "extensions.worktreeConfig", "true"],
-            &["commit", "-q", "--allow-empty", "-m", "one"],
+            &[
+                "-c",
+                "maintenance.auto=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "one",
+            ],
         ] {
             assert_eq!(run("git", root, name, &[], args).0, 0, "git {args:?}");
         }
