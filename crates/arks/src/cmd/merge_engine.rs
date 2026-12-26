@@ -175,8 +175,12 @@ pub(crate) fn merge_three_way_labeled(
     ours_checked_out: bool,
     labels: &MergeLabels,
 ) -> CliResult<MergeResult> {
-    let base = merge_base_tree(repo, ours, theirs)?
-        .ok_or_else(|| CliError::Msg("merge: no common ancestor".into()))?;
+    // Without a common commit everything was added on its side: `--allow-unrelated-histories`,
+    // which the caller has asked for.
+    let base = match merge_base_tree(repo, ours, theirs)? {
+        Some(base) => base,
+        None => crate::cmd::merge_strategies::empty_tree(repo)?,
+    };
     let ours_c = load_commit(repo, ours)?;
     let theirs_c = load_commit(repo, theirs)?;
     merge_trees_worktree(
