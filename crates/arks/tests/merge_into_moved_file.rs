@@ -212,3 +212,67 @@ fn of_two_files_with_the_name_the_nearer_one_is_taken() {
         );
     }
 }
+
+/// We rename `a` to `e` and they rename it to `n`; `own` are the files that the other side has
+/// under the new name, as files of their own. None of the two contents is left out.
+#[test]
+fn two_new_names_keep_the_other_files_of_these_names() {
+    let git = Command::new("git").arg("--version").output().is_ok();
+    for own in [&[][..], &["n"], &["e"], &["e", "n"]] {
+        for verb in ["merge", "cherry-pick", "rebase"] {
+            let results = ["git", ARKS].into_iter().filter(|p| git || *p == ARKS);
+            for program in results {
+                let outer = TempDir::new().unwrap();
+                let root = outer.path();
+                let new_file = |name: &str| {
+                    if own.contains(&name) {
+                        fs::write(root.join(name), format!("own {name}\n")).unwrap();
+                        ok(root, &["add", name]);
+                    }
+                };
+                ok(root, &["init", "-q", "-b", "main"]);
+                fs::write(root.join("a"), text(0, "")).unwrap();
+                ok(root, &["add", "a"]);
+                ok(root, &["commit", "-q", "-m", "base"]);
+                ok(root, &["checkout", "-q", "-b", "side"]);
+                ok(root, &["mv", "a", "n"]);
+                new_file("e");
+                ok(root, &["commit", "-q", "-m", "side"]);
+                ok(root, &["checkout", "-q", "main"]);
+                ok(root, &["mv", "a", "e"]);
+                new_file("n");
+                ok(root, &["commit", "-q", "-m", "main"]);
+                let out = run(program, root, &[verb, "side"]);
+                let name = format!("{program} {verb}, {own:?}: {out:?}");
+                assert_eq!(out.status.code(), Some(1), "{name}");
+                // A rebase has the sides the other way round.
+                let ours = if verb == "rebase" { "3" } else { "2" };
+                let theirs = if verb == "rebase" { "2" } else { "3" };
+                let mut expected = vec![["a", "1"], ["e", ours], ["n", theirs]];
+                if own.contains(&"n") {
+                    expected.push(["n", ours]);
+                }
+                if own.contains(&"e") {
+                    expected.push(["e", theirs]);
+                }
+                expected.sort_unstable();
+                let list = run(ARKS, root, &["ls-files", "-s"]).stdout;
+                let list = String::from_utf8(list).unwrap();
+                let stages: Vec<[&str; 2]> = list
+                    .lines()
+                    .map(|line| {
+                        let (entry, path) = line.split_once('\t').unwrap();
+                        [path, entry.rsplit(' ').next().unwrap()]
+                    })
+                    .collect();
+                assert_eq!(stages, expected, "{name}");
+                for file in own {
+                    let text = fs::read_to_string(root.join(file)).unwrap();
+                    assert!(text.contains(&format!("own {file}\n")), "{name}: {text}");
+                    assert!(text.contains("a5\n"), "{name}: {text}");
+                }
+                assert!(!root.join("a").exists(), "{name}");
+            }
+        }
+    }
+}
