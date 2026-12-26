@@ -66,7 +66,7 @@ Version **0.5.0**. Unit SoT for Ring 7 primary package + binary `arks` ([[sot:ro
 | `update-ref` | `arks-refs` | Create/update/delete + optional old | `--stdin` batch; reftable |
 | `rev-parse` | refs/repo | `HEAD`, full refnames, full OID hex | Peel chains; `--parseopt` |
 | `add` | object/index/repo | Stage file paths into index v2 | `--all`/`-A`/`-u` |
-| `status` | index/repo/worktree | Short staged/unstaged/untracked; `--no-optional-locks` / agent profile (never takes optional index.lock) | porcelain v2 full |
+| `status` | index/repo/worktree | Short staged/unstaged/untracked; writes newer stat data back into the index as Git, not under `--no-optional-locks` / agent profile | porcelain v2 full |
 | `lock` | git_dir/common_dir `*.lock` | M12 Cm-1: `inspect` / `clear --stale` (refuse live PID; lease ≠ skip locks) | auto-evict / dialect invention |
 | `commit` | object/store/index/refs + `ssh-keygen -Y` (SSH sign) | Tree+commit; `-m` required; append reflog; **`-S`/`--gpg-sign`** / `commit.gpgSign` when `gpg.format=ssh` (FW-GPGSIG) | OpenPGP/X.509 `-S`; empty without `--allow-empty` |
 | `verify-commit` | object + `ssh-keygen -Y verify` | Cryptographic verify for SSH `gpgsig` commits ([git-verify-commit](https://git-scm.com/docs/git-verify-commit)) | OpenPGP/X.509; `verify-tag` |
