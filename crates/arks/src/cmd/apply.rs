@@ -24,7 +24,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
 use arks_object::{FilePatch, HunkLine, NameRules, ObjectKind, RawObject};
-use arks_object::{apply_fitting_hunks, apply_hunks, parse_unified_diff_as, rejected_text};
+use arks_object::{parse_unified_diff_as, rejected_text};
 use arks_store::ObjectStore;
 use std::fs;
 use std::path::Path;
@@ -57,6 +57,7 @@ struct Opts {
     /// `--include` / `--exclude` rules in order: (glob, include).
     rules: Vec<(String, bool)>,
     whitespace: Action,
+    ignores_blanks: bool,
     fake_ancestor: Option<String>,
     files: Vec<String>,
 }
@@ -99,6 +100,7 @@ fn parse_opts(args: &[String], whitespace: Action) -> CliResult<Opts> {
         directory: p.value("directory"),
         rules: Vec::new(),
         whitespace,
+        ignores_blanks: p.on("ignore-whitespace") || p.on("ignore-space-change"),
         fake_ancestor: p.value("build-fake-ancestor"),
         files: p.args(),
     };
@@ -475,11 +477,12 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let quote_high = arks_config::ConfigSet::load(common.as_deref()).get_bool("core.quotePath");
     let quote_high = quote_high.unwrap_or(true);
     let quoted = |name: &str| quote_as_set(name, quote_high);
-    let mut rules = whitespace_rules(&patches, core_rules)?;
-    let mut whitespace = Whitespace::new(o.whitespace);
-    for (p, rules) in patches.iter_mut().zip(&mut rules) {
-        whitespace.check_lines(p, rules);
-    }
+    let rules = whitespace_rules(&patches, core_rules)?;
+    let mut whitespace = Whitespace::new(o.whitespace, o.ignores_blanks);
+    let rules = patches.iter().zip(rules);
+    let rules: Vec<_> = rules
+        .map(|(p, rules)| whitespace.check_lines(p, rules, o.reverse))
+        .collect();
     if o.no_add {
         // `--no-add`: apply only the deletions.
         for p in &mut patches {
@@ -631,9 +634,10 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                 continue;
             }
         }
-        match apply_hunks(&current, p) {
-            Ok(new) => {
-                let new = whitespace.check_end(&current, p, new, rules);
+        let applied = whitespace.apply(&current, p, rules);
+        match applied.rejected.first().map(|bad| p.hunks[*bad].old_start) {
+            None => {
+                let new = whitespace.check_end(&current, p, applied, rules);
                 let mode = p
                     .new_mode
                     .or_else(|| {
@@ -660,7 +664,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                     }
                 }
             }
-            Err(line) => {
+            Some(line) => {
                 let op = p.old_path.as_deref().unwrap_or(&path).to_string();
                 if o.reject && p.new_path.is_none() {
                     errors.push(format!(
@@ -670,7 +674,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                 }
                 if o.reject {
                     // Apply what applies; keep the rest for `<path>.rej`.
-                    let (content, bad) = apply_fitting_hunks(&current, p);
+                    let (content, bad) = (applied.content, applied.rejected);
                     let bad_hunks = bad.iter().map(|k| p.hunks[*k].clone()).collect();
                     let bad = bad.iter().map(|k| k + 1).collect();
                     eprintln!("error: patch failed: {op}:{line}");
@@ -684,7 +688,9 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                 if o.three_way {
                     // Fall back to a three-way merge with the pre-image blob.
                     let base = pre_image(&repo, p);
-                    let theirs = base.as_ref().and_then(|b| apply_hunks(b, p).ok());
+                    let theirs = base.as_ref().map(|b| whitespace.apply(b, p, rules));
+                    let theirs = theirs.filter(|made| made.rejected.is_empty());
+                    let theirs = theirs.map(|made| made.content);
                     if let (Some(base), Some(theirs)) = (base, theirs) {
                         three_way_msgs.push(format!(
                             "error: patch failed: {op}:{line}\nFalling back to three-way merge..."
