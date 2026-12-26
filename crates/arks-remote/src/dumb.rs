@@ -114,7 +114,7 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
         ensure_object_closure(transport, repo, url, tip)?;
     }
 
-    let specs = fetch_specs_for(&repo.git_dir().join("config"), remote_name);
+    let specs = fetch_specs_for(&repo.common_dir().join("config"), remote_name);
     let mut updated = Vec::new();
     for r in &ad.refs {
         for spec in &specs {

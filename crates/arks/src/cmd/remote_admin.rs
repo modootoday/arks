@@ -316,7 +316,7 @@ fn remote_add(args: &[String]) -> CliResult<()> {
         ));
     }
     let repo = open_repo()?;
-    let path = repo.git_dir().join("config");
+    let path = repo.common_dir().join("config");
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     if configured_source(&cfg, name).is_some() {
         return Err(CliError::Exit(
@@ -404,7 +404,7 @@ fn remote_rename(args: &[String]) -> CliResult<()> {
             "'{new}' is not a valid remote name"
         )));
     }
-    let path = repo.git_dir().join("config");
+    let path = repo.common_dir().join("config");
     let mut cf = ConfigFile::load(&path)?;
     cf.rename_section("remote", old, new);
     // Default-shaped fetch refspecs follow the rename.
@@ -460,7 +460,7 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
     let Some(src) = configured_source(&cfg, name) else {
         return Err(no_such(name));
     };
-    let path = repo.git_dir().join("config");
+    let path = repo.common_dir().join("config");
     let mut cf = ConfigFile::load(&path)?;
     for b in cf.subs_with("branch", "remote", name) {
         for k in ["remote", "merge", "pushremote"] {
@@ -570,7 +570,7 @@ fn remote_set_branches(args: &[String]) -> CliResult<()> {
     if configured_source(&cfg, name).is_none() {
         return Err(no_such(name));
     }
-    let path = repo.git_dir().join("config");
+    let path = repo.common_dir().join("config");
     let mut cf = ConfigFile::load(&path)?;
     if !p.on("add") {
         cf.unset_where("remote", Some(name), "fetch", &|_| true);
@@ -644,7 +644,7 @@ fn remote_set_url(args: &[String]) -> CliResult<()> {
     if configured_source(&cfg, name).is_none() {
         return Err(no_such(name));
     }
-    let path = repo.git_dir().join("config");
+    let path = repo.common_dir().join("config");
     let mut cf = ConfigFile::load(&path)?;
     let current = cf.get_all("remote", Some(name), key);
     let new = operands[1].clone();

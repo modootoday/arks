@@ -134,7 +134,7 @@ fn default_upstream(repo: &Repository) -> CliResult<Oid> {
             ));
         }
     };
-    let cfg = fs::read_to_string(repo.git_dir().join("config")).unwrap_or_default();
+    let cfg = fs::read_to_string(repo.common_dir().join("config")).unwrap_or_default();
     let remote =
         config_val(&cfg, &format!("branch.{branch}.remote")).unwrap_or_else(|| "origin".into());
     let merge = config_val(&cfg, &format!("branch.{branch}.merge")).ok_or_else(|| {
