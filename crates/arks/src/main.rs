@@ -15,11 +15,13 @@ mod error;
 mod factory;
 mod reflog;
 mod repository_in_use;
+mod start_of_paths;
 mod util;
 mod write_tree;
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    arks_remote::start_relative_paths_at(start_of_paths::of_a_remote);
     factory::dispatch_argv()
 }

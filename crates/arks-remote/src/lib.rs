@@ -84,7 +84,9 @@ pub use fetch::{
 };
 pub use filter_required::filter_required;
 pub use http::{UreqTransport, http_get};
-pub use local::{copy_objects, is_local_remote, local_refs, open_local_remote};
+pub use local::{
+    copy_objects, is_local_remote, local_refs, open_local_remote, start_relative_paths_at,
+};
 pub use ls_remote::{RemoteRef, ls_remote, ls_remote_for_push, ls_remote_with_head};
 pub use os_store::{OsStore, run_os_store_helper, select_os_store};
 pub use push::{
