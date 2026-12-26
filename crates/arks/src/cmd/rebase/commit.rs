@@ -3,6 +3,7 @@
 
 use super::squash::{Run, end_run, melds, squashed};
 use super::state::{read_lines, read_oid, record_stopped, stopped_name};
+use super::upstream::changes_nothing;
 use super::{
     Kind, Opts, Stop, edit_stop, is_squashing, put, read_commit, run_editor, sequence_editor_plain,
     set_head, stopped_at, with_line,
@@ -62,12 +63,8 @@ pub(super) fn commit_step(
     let head_commit = head_commit.map_err(fail)?;
     // Becoming empty: drop (default), keep, or stop.
     let head_tree = head_commit.as_ref().map(|h| h.tree);
-    let parent_tree = match c.parents.first() {
-        Some(p) => Some(read_commit(repo, p).map_err(fail)?.tree),
-        None => None,
-    };
-    let originally_empty = parent_tree == Some(c.tree);
-    if !squashing && Some(tree) == head_tree && !originally_empty {
+    let is_there = !squashing && Some(tree) == head_tree;
+    if is_there && !changes_nothing(repo, c).map_err(fail)? {
         let ask = o.interactive.then_some("ask");
         match o.empty.as_deref().or(ask) {
             Some("keep") => {}
