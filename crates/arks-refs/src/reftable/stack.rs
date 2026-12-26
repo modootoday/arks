@@ -12,7 +12,7 @@ use crate::target::RefTarget;
 use arks_oid::{Oid, OidKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// Summary of a verified reftable stack.
@@ -54,7 +54,7 @@ impl ReftableStack {
     }
 
     pub fn is_initialized(&self) -> bool {
-        self.tables_list_path().is_file()
+        is_there(&self.tables_list_path())
     }
 
     /// Initialize an empty `reftable/` directory with an empty `tables.list`.
@@ -83,11 +83,14 @@ impl ReftableStack {
 
     pub fn table_names(&self) -> Result<Vec<String>, RefsError> {
         let list_path = self.tables_list_path();
-        if !list_path.is_file() {
-            return Ok(Vec::new());
-        }
-        let text = fs::read_to_string(&list_path)
-            .map_err(|e| RefsError::Io(format!("read {}: {e}", list_path.display())))?;
+        let text = match read_list(&list_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                let path = list_path.display();
+                return Err(RefsError::Io(format!("read {path}: {e}")));
+            }
+        };
         Ok(text
             .lines()
             .map(str::trim)
@@ -96,7 +99,8 @@ impl ReftableStack {
             .collect())
     }
 
-    /// The tables of the list. When one has gone, somebody has joined it, and the list is another.
+    /// The tables of the list. When one cannot be read and the list is another by now, somebody
+    /// has joined that table.
     fn load_tables(&self) -> Result<Vec<(String, TableReader)>, RefsError> {
         let mut names = self.table_names()?;
         'again: loop {
@@ -107,7 +111,7 @@ impl ReftableStack {
                     Ok(bytes) => bytes,
                     Err(e) => {
                         let now = self.table_names()?;
-                        if e.kind() == std::io::ErrorKind::NotFound && now != names {
+                        if now != names {
                             names = now;
                             continue 'again;
                         }
@@ -487,6 +491,25 @@ impl ReftableStack {
             total_refs: live.len(),
             max_update_index: prev_max,
         })
+    }
+}
+
+/// Whether `path` exists; also when nothing more can be learned about it.
+pub(super) fn is_there(path: &Path) -> bool {
+    use ErrorKind::{NotADirectory, NotFound};
+    fs::metadata(path).map_or_else(|e| !matches!(e.kind(), NotFound | NotADirectory), |_| true)
+}
+
+/// The text of `tables.list`. Windows can refuse to open a file while another process renames a
+/// new one over it.
+fn read_list(path: &Path) -> io::Result<String> {
+    let mut tries = if cfg!(windows) { 10 } else { 0 };
+    loop {
+        match fs::read_to_string(path) {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && tries > 0 => tries -= 1,
+            done => return done,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
