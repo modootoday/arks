@@ -1316,8 +1316,13 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         }
         _ => None,
     };
+    // `--apply` also names a merge with more to say than "Auto-merging"; `--merge` does not.
+    let is_told = |path: &String| result.words.contains_key(path);
+    if !result.conflicts.is_empty() || (o.apply && result.auto_merged.iter().any(is_told)) {
+        let trees = [&parent_tree, &c.tree, &head_tree];
+        conflict::tell(&repo, &result, trees, &desc, o.apply).map_err(refuse)?;
+    }
     if !result.conflicts.is_empty() {
-        conflict::tell(&repo, &result, [&parent_tree, &c.tree], &desc, o.apply).map_err(refuse)?;
         let mut msg = match &run {
             Some(run) => run.template(),
             None => step_message(dir, o, kind, &c).map_err(refuse)?,

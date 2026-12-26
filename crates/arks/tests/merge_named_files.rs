@@ -1,4 +1,4 @@
-//! What `merge -q` and `pull -q` say about the files that both sides changed.
+//! What `merge -q`, `pull -q` and `rebase --apply` say about the files that both sides changed.
 //!
 //! The expected lines are those of git 2.43.0 and 2.56.1, which run here too when git is
 //! installed.
@@ -101,6 +101,24 @@ fn quiet_still_names_the_files() {
                 assert!(said(&out).starts_with(lines), "{name}");
                 assert_eq!(said(&out).ends_with(FAILED), exit == 1, "{name}");
             }
+        }
+    }
+}
+
+/// The files that differ from those the patch was made for: changed, or gone.
+#[test]
+fn rebase_apply_lists_the_files_of_the_patch() {
+    for (side, line) in [(Some(2), "M\ta\n"), (None, "A\ta\n")] {
+        for program in programs() {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path();
+            repository(root, side);
+            let out = run(program, root, &["rebase", "--apply", "side"]);
+            assert_eq!(out.status.code(), Some(1), "{program}: {out:?}");
+            let expected = format!(
+                "Using index info to reconstruct a base tree...\n{line}Falling back to patching"
+            );
+            assert!(said(&out).contains(&expected), "{program}: {out:?}");
         }
     }
 }

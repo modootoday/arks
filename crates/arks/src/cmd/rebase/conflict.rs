@@ -5,31 +5,32 @@ use crate::cmd::merge_engine::MergeResult;
 use crate::error::CliResult;
 use arks_oid::Oid;
 use arks_repo::Repository;
+use std::collections::BTreeMap;
 
-/// `trees` are the parent of the picked commit and the commit; `desc` names the commit.
+/// `trees` are the parent of the picked commit, the commit and `HEAD`; `desc` names the commit.
 pub(super) fn tell(
     repo: &Repository,
     result: &MergeResult,
-    trees: [&Oid; 2],
+    trees: [&Oid; 3],
     desc: &str,
     apply: bool,
 ) -> CliResult<()> {
-    let [base, theirs] = trees;
+    let [base, theirs, head] = trees;
     if apply {
         println!("Using index info to reconstruct a base tree...");
-        let base_map = tree_map(repo, base)?;
         let new_map = tree_map(repo, theirs)?;
-        let mut paths: Vec<&String> = base_map.keys().chain(new_map.keys()).collect();
-        paths.sort();
-        paths.dedup();
-        for p in paths {
-            let st = match (base_map.get(p), new_map.get(p)) {
-                (None, Some(_)) => 'A',
-                (Some(_), None) => 'D',
-                (a, b) if a != b => 'M',
-                _ => continue,
-            };
-            println!("{st}\t{p}");
+        let head_map = tree_map(repo, head)?;
+        // The files of the patch that `HEAD` does not have, or has with other content.
+        for (path, before) in tree_map(repo, base)?
+            .into_iter()
+            .collect::<BTreeMap<_, _>>()
+        {
+            match head_map.get(&path) {
+                _ if new_map.get(&path) == Some(&before) => {}
+                None => println!("A\t{path}"),
+                Some(now) if *now != before => println!("M\t{path}"),
+                Some(_) => {}
+            }
         }
         println!("Falling back to patching base and 3-way merge...");
     }
