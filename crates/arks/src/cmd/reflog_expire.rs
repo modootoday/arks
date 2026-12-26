@@ -295,9 +295,14 @@ fn not_locked(path: &std::path::Path, e: &std::io::Error) -> String {
     )
 }
 
-/// The lock of the ref itself, under which git appends to its log.
+/// The lock of the ref itself, under which git appends to its log. Refs in tables have one
+/// lock for all.
 fn lock_ref(repo: &Repository, refname: &str) -> Result<HeldLock, Kept> {
-    let path = arks_refs::ref_lock_path(&reflog_reach::ref_path(repo, refname));
+    let place = match repo.refs().reftable_stack_for(refname) {
+        Some(stack) => stack.tables_list_path(),
+        None => reflog_reach::ref_path(repo, refname),
+    };
+    let path = arks_refs::ref_lock_path(&place);
     if let Some(dir) = path.parent() {
         // Of a ref that is gone the directory can be gone as well. When it cannot be made,
         // the lock says why.

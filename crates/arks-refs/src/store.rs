@@ -149,7 +149,7 @@ impl FilesystemRefStore {
     /// Select the reftable stack that owns `name`, or `None` when loose/packed
     /// storage should be used (either non-reftable repo, or a per-worktree ref
     /// in a linked worktree without `$GIT_DIR/reftable`).
-    fn reftable_stack_for(&self, name: &str) -> Option<crate::reftable::ReftableStack> {
+    pub fn reftable_stack_for(&self, name: &str) -> Option<crate::reftable::ReftableStack> {
         if !self.is_reftable() {
             return None;
         }
