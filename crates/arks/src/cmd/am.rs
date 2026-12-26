@@ -238,15 +238,6 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
         f
     };
     leftover::check_mails(&dir)?;
-    {
-        let git = repo.git_dir();
-        if git.join("rebase-merge").is_dir() {
-            return Err(CliError::Msg(
-                "am refused: sequencer/apply state present (SEQ-007 / MISC-007); no dual-am dialect"
-                    .into(),
-            ));
-        }
-    }
     // Read the mailbox(es).
     let mut texts = Vec::new();
     if files.is_empty() {
@@ -295,6 +286,8 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
         let mut r = open_repo()?;
         let _ = r.refs_mut().update("ORIG_HEAD", &head, None);
     }
+    // The commit where a rebase has stopped is not the one that the mails stop at.
+    let _ = fs::remove_file(repo.git_dir().join("REBASE_HEAD"));
     drop(repo);
     if interactive {
         let first = &messages[0];
@@ -653,23 +646,39 @@ fn edited_files(repo: &Repository, work: &Path, patch: &[FilePatch]) -> CliResul
     Ok(edited)
 }
 
-/// Apply and commit one mailbox message on top of HEAD.
-fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
-    let mut repo = open_repo()?;
-    let head_map = crate::cmd::shared::head_blob_map(&repo)?;
-    let index = read_index(&repo)?;
+/// A staged change or a conflict stops `am` before it reads a mail.
+fn check_index(repo: &Repository, index: &arks_index::Index) -> CliResult<()> {
     let dirty = match repo.head_oid() {
-        Ok(head) => crate::cmd::merge_strategies::staged_changes(&repo, &head)?,
+        Ok(head) => crate::cmd::merge_strategies::staged_changes(repo, &head)?,
         Err(_) => index.entries.iter().map(|e| e.path.clone()).collect(),
     };
     if !dirty.is_empty() {
+        let mut unmerged: Vec<&str> = index
+            .entries
+            .iter()
+            .filter(|e| e.stage() != 0)
+            .map(|e| e.path.as_str())
+            .collect();
+        unmerged.dedup();
+        for path in unmerged {
+            println!("{path}: needs merge");
+        }
         // The mails stay for `--skip`, `--abort` and `--quit`.
-        fs::write(state_dir(&repo).join(NOT_BEGUN), "")?;
+        fs::write(state_dir(repo).join(NOT_BEGUN), "")?;
         return Err(CliError::fatal(format!(
             "Dirty index: cannot apply patches (dirty: {})",
             dirty.join(" ")
         )));
     }
+    Ok(())
+}
+
+/// Apply and commit one mailbox message on top of HEAD.
+fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
+    let mut repo = open_repo()?;
+    let head_map = crate::cmd::shared::head_blob_map(&repo)?;
+    let index = read_index(&repo)?;
+    check_index(&repo, &index)?;
     // The file that an error names, and that the user can look at or apply by hand.
     fs::write(state_dir(&repo).join("patch"), &msg.patch)?;
     let subject = message_subject(msg, o);

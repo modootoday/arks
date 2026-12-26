@@ -113,3 +113,44 @@ fn mails_do_not_end_our_own_rebase_apply() {
     assert_eq!(code, 0, "{err}");
     assert_eq!(log(root), "ours,base,one,");
 }
+
+#[test]
+fn a_mail_is_applied_while_a_rebase_has_stopped() {
+    for (last, commits) in [
+        ("--continue", "theirs,other,base,one,"),
+        ("--skip", "theirs,other,base,one,"),
+        ("--abort", "ours,base,one,"),
+    ] {
+        let dir = repository();
+        let root = dir.path();
+        assert_ne!(all(ARKS, root, &["rebase", "clash"]).0, 0);
+        git(root, &["reset", "-q", "--hard"]);
+        let (code, out, err) = all(ARKS, root, &["am", "p.patch"]);
+        let said = (code, out.as_str(), err.as_str());
+        assert_eq!(said, (0, "Applying: theirs\n", ""));
+        assert!(root.join(".git/rebase-merge").is_dir());
+        assert_eq!(log(root), "theirs,other,base,one,");
+        let (code, _, err) = all(ARKS, root, &["rebase", last]);
+        assert_eq!(code, 0, "{last}: {err}");
+        assert_eq!(log(root), commits, "{last}");
+        assert!(!root.join(".git/rebase-merge").exists());
+        assert_eq!(git(root, &["status", "--porcelain"]), "");
+    }
+}
+
+#[test]
+fn a_mail_does_not_go_over_a_conflict_of_a_rebase() {
+    let dir = repository();
+    let root = dir.path();
+    assert_ne!(all(ARKS, root, &["rebase", "clash"]).0, 0);
+    let before = fs::read(root.join("a")).unwrap();
+    let (code, out, err) = all(ARKS, root, &["am", "p.patch"]);
+    let expected = "fatal: Dirty index: cannot apply patches (dirty: a)\n";
+    assert_eq!((code, err.as_str()), (128, expected));
+    assert_eq!(out, "a: needs merge\n");
+    assert_eq!(git(root, &["status", "--porcelain"]), "UU a\n");
+    assert_eq!(fs::read(root.join("a")).unwrap(), before);
+    assert_eq!(all(ARKS, root, &["am", "--quit"]).0, 0);
+    assert_eq!(all(ARKS, root, &["rebase", "--abort"]).0, 0);
+    assert_eq!(log(root), "ours,base,one,");
+}
