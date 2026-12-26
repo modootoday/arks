@@ -17,6 +17,7 @@ use crate::util::open_repo;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 
@@ -332,9 +333,9 @@ pub(crate) fn fetch_local(
             s.force = true;
         }
     }
-    if tags_mode == Some(true) && !o.prefetch {
-        specs.push(parse_refspec("+refs/tags/*:refs/tags/*"));
-    } else if o.prune_tags && !o.prefetch {
+    // The refspec of `--tags` removes no tag with `--prune`.
+    let mut prune_specs = specs.clone();
+    if (tags_mode == Some(true) || o.prune_tags) && !o.prefetch {
         // git-fetch --prune-tags: shorthand for a `refs/tags/*:refs/tags/*` refspec.
         specs.push(parse_refspec("refs/tags/*:refs/tags/*"));
     }
@@ -392,6 +393,9 @@ pub(crate) fn fetch_local(
             origin: Origin::Spec,
         });
     }
+    // Two refspecs may take the same ref to the same place, as `--tags` does with one for tags.
+    let mut taken = HashSet::new();
+    plan.retain(|e| e.dst.is_none() || taken.insert((e.src.clone(), e.dst.clone())));
     let stores_refs = plan.iter().any(|e| e.dst.is_some());
 
     // git truncates FETCH_HEAD before it updates any ref.
@@ -496,19 +500,11 @@ pub(crate) fn fetch_local(
     let mut pruned: Vec<(String, Oid)> = Vec::new();
     // `--prune-tags` alone only adds the tag refspec; deleting needs --prune.
     if o.prune {
-        let mut pspecs: Vec<Refspec> = specs.clone();
-        if o.prune_tags
-            && !specs
-                .iter()
-                .any(|s| s.dst.as_deref() == Some("refs/tags/*"))
-        {
-            pspecs.push(parse_refspec("refs/tags/*:refs/tags/*"));
+        if o.prune_tags {
+            prune_specs.push(parse_refspec("refs/tags/*:refs/tags/*"));
         }
         let local = repo.refs().list_refs("refs/")?;
-        for s in pspecs.iter().filter(|s| !s.negative && s.is_glob()) {
-            if !o.prune && s.dst.as_deref() != Some("refs/tags/*") {
-                continue;
-            }
+        for s in prune_specs.iter().filter(|s| !s.negative && s.is_glob()) {
             for (n, oid) in &local {
                 let Some(srcname) = s.map_dst(n) else {
                     continue;
@@ -600,6 +596,8 @@ pub(crate) fn fetch_local(
             .map(|e| short_ref(&e.src).len())
             .chain(std::iter::once(6).filter(|_| !pruned.is_empty())),
     );
+    // git 2.56.1 does not align the words of the lines when a ref is rejected.
+    let words = if rejected { 0 } else { 17 };
     let mut lines: Vec<String> = Vec::new();
     let mut porcelain: Vec<String> = Vec::new();
     let zero = "0".repeat(plan.first().map_or(40, |e| e.oid.to_hex().len()));
@@ -625,14 +623,14 @@ pub(crate) fn fetch_local(
                     k => k,
                 };
                 lines.push(format!(
-                    " * {k:<17} {:<width$} -> FETCH_HEAD",
+                    " * {k:<words$} {:<width$} -> FETCH_HEAD",
                     if e.src == "HEAD" { "HEAD" } else { s }
                 ));
                 continue;
             }
             Outcome::UpToDate => {
                 if o.verbose {
-                    lines.push(format!(" = {:<17} {s:<width$} -> {d}", "[up to date]"));
+                    lines.push(format!(" = {:<words$} {s:<width$} -> {d}", "[up to date]"));
                 }
                 continue;
             }
@@ -673,7 +671,7 @@ pub(crate) fn fetch_local(
             Outcome::TagUpdate(old) => ('t', "[tag update]".into(), "", 't', Some(*old)),
             Outcome::Rejected(old, why) => {
                 lines.push(format!(
-                    " ! {:<17} {s:<width$} -> {d}  ({why})",
+                    " ! {:<words$} {s:<width$} -> {d}  ({why})",
                     "[rejected]"
                 ));
                 porcelain.push(format!(
@@ -685,7 +683,9 @@ pub(crate) fn fetch_local(
                 continue;
             }
         };
-        lines.push(format!(" {flag} {summary:<17} {s:<width$} -> {d}{suffix}"));
+        lines.push(format!(
+            " {flag} {summary:<words$} {s:<width$} -> {d}{suffix}"
+        ));
         porcelain.push(format!(
             "{pflag} {} {} {}",
             old.map(|x| x.to_hex()).unwrap_or_else(|| zero.clone()),
@@ -767,11 +767,6 @@ pub(crate) fn fetch_local(
     }
 
     if rejected {
-        if o.atomic {
-            eprintln!("error: ");
-        } else if !o.porcelain {
-            eprintln!("error: some local refs could not be updated");
-        }
         return Err(CliError::silent(1));
     }
     Ok(())

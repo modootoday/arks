@@ -53,6 +53,7 @@ mod smudge_rules;
 mod ssh;
 pub mod ssh_agent;
 pub mod ssh_config;
+mod store_refs;
 mod transport;
 mod unfinished;
 mod url;
@@ -106,6 +107,7 @@ pub use push::{
     push_git_with, push_http, push_http_report, push_http_with, push_remote, push_remote_report,
     push_remote_with, push_ssh, push_ssh_report, push_ssh_with,
 };
+pub use store_refs::KeptTag;
 pub use transport::{HttpRequest, HttpResponse, RecordedExchange, RecordedTransport, Transport};
 pub use unfinished::{UnfinishedClone, clear_unfinished_clones, clones_are_ending};
 pub use url::{GitDaemonUrl, HttpRemoteUrl, LocalRemoteUrl, SshRemoteUrl};

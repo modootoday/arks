@@ -12,10 +12,10 @@
 //! `DELETE` for zero-oid updates.
 
 use crate::advertise::{AdvertisedRef, Advertisement};
-use crate::config::{fetch_specs_for, map_refspec};
 use crate::error::RemoteError;
 use crate::fetch::{FetchOptions, FetchOutcome};
 use crate::push::{PushOptions, PushUpdate, objects_to_send, zero_oid};
+use crate::store_refs::{specs_of, store_refs};
 use crate::transport::{HttpRequest, Transport, header, require_success};
 use crate::url::join_url;
 use arks_object::{
@@ -107,9 +107,9 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
             }
         }
         return Ok(FetchOutcome {
-            updated: Vec::new(),
             head_branch,
             head_oid,
+            ..Default::default()
         });
     }
 
@@ -131,19 +131,8 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
         ensure_object_closure(transport, repo, url, tip)?;
     }
 
-    let specs = fetch_specs_for(&repo.common_dir().join("config"), remote_name);
-    let mut updated = Vec::new();
-    for r in &ad.refs {
-        for spec in &specs {
-            if let Some(dest) = map_refspec(spec, &r.name) {
-                repo.refs_mut()
-                    .update(&dest, &r.oid, None)
-                    .map_err(|e| RemoteError::Msg(e.to_string()))?;
-                updated.push((dest, r.oid));
-                break;
-            }
-        }
-    }
+    let specs = specs_of(repo, remote_name, ad, opts)?;
+    let stored = store_refs(repo, ad, &specs, opts)?;
     if let Some(branch) = &head_branch
         && let Some(rest) = branch.strip_prefix("refs/heads/")
     {
@@ -160,7 +149,9 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
     }
 
     Ok(FetchOutcome {
-        updated,
+        updated: stored.updated,
+        kept_tags: stored.kept_tags,
+        asked_tags: stored.asked_tags,
         head_branch,
         head_oid,
     })
