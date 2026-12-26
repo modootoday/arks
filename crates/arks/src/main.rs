@@ -14,6 +14,7 @@ mod cmd;
 mod error;
 mod factory;
 mod reflog;
+mod repository_in_use;
 mod util;
 mod write_tree;
 

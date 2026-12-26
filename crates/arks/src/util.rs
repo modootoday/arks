@@ -154,6 +154,7 @@ pub(crate) fn open_repo_unchecked() -> CliResult<Option<Repository>> {
     }
     arks_repo::index_file_for_started_in(repo.git_dir());
     arks_config::common_dir_for_started_in(repo.git_dir());
+    crate::repository_in_use::remember(&repo, effective_git_dir());
     Ok(Some(repo))
 }
 
