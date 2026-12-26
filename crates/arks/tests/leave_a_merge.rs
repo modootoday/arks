@@ -148,7 +148,9 @@ fn matches_stock_git() {
         for leave in LEAVES {
             let (mut git, mut arks) = (run("git", start, leave), run(ARKS, start, leave));
             // The same path, in the words of the present directory.
-            git.0.2 = git.0.2.replace(":(,prefix:0)", "");
+            for said in [&mut git.0.2, &mut arks.0.2] {
+                *said = said.replace(":(,prefix:0)", "").replace(":(prefix:0)", "");
+            }
             // `checkout` of the present branch does not list the changes, and
             // nothing says which commit a detached HEAD was at.
             if git.0.0 == Some(0) {

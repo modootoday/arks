@@ -126,7 +126,7 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                     "options '--staged' and '--include-untracked' cannot be used together",
                 ));
             }
-            stash_push(&o)
+            stash_push(&o).map_err(|why| selected::status(args, why))
         }
         "list" => stash_list(rest),
         "pop" | "apply" => {
