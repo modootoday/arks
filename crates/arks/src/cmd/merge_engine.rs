@@ -442,15 +442,18 @@ fn plan_trees(
         if let Some(c_p) = theirs_renames.get(old_p) {
             if b_p != c_p {
                 if !handled.contains(c_p) {
+                    // A new name that the other side has too, as a file of its own, is merged
+                    // below as a file that both sides added.
                     handled.insert(old_p.clone());
-                    handled.insert(b_p.clone());
-                    handled.insert(c_p.clone());
                     plan.ops.push(WorkOp::Remove(old_p.clone()));
                     plan.conflicts.push(old_p.clone());
                     if let Some(x) = base_side.get(old_p) {
                         plan.entries.push(stage_n(old_p, x, 1));
                     }
-                    if let Some(y) = ours_side.get(b_p) {
+                    if let Some(y) = ours_side.get(b_p)
+                        && !theirs_side.contains_key(b_p)
+                    {
+                        handled.insert(b_p.clone());
                         plan.entries.push(stage_n(b_p, y, 2));
                         plan.ops.push(WorkOp::Write {
                             path: b_p.clone(),
@@ -458,7 +461,10 @@ fn plan_trees(
                             ours: true,
                         });
                     }
-                    if let Some(z) = theirs_side.get(c_p) {
+                    if let Some(z) = theirs_side.get(c_p)
+                        && !ours_side.contains_key(c_p)
+                    {
+                        handled.insert(c_p.clone());
                         plan.entries.push(stage_n(c_p, z, 3));
                         plan.ops.push(WorkOp::Write {
                             path: c_p.clone(),
