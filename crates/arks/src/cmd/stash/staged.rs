@@ -263,6 +263,7 @@ fn patch(path: &str, old: &[u8], new: &[u8]) -> FilePatch {
                 new_start: h.b0 + usize::from(h.b_len > 0),
                 new_count: h.b_len,
                 lines,
+                text: Vec::new(),
             }
         })
         .collect();

@@ -189,11 +189,20 @@ pub(super) struct Reading<'a> {
     pub is_applied: bool,
 }
 
+/// A patch that has been read through.
+pub(super) struct Checked {
+    /// It, without what belongs to no file.
+    pub text: Vec<u8>,
+    /// The header of each hunk as it stood there before `--recount`.
+    pub headers: Vec<Vec<u8>>,
+}
+
 /// `patch` without what belongs to no file, if the counts of every hunk are those of its lines.
-pub(super) fn checked(patch: &[u8], reading: Reading<'_>) -> Result<Vec<u8>, String> {
+pub(super) fn checked(patch: &[u8], reading: Reading<'_>) -> Result<Checked, String> {
     let Reading { name, recount, .. } = reading;
     let lines: Vec<&[u8]> = patch.split_inclusive(|b| *b == b'\n').collect();
     let mut out = Vec::with_capacity(patch.len());
+    let mut headers = Vec::new();
     // Git counts a line `diff --git` that begins no header twice.
     let (mut at, mut in_file, mut twice) = (0, false, 0);
     while let Some(line) = lines.get(at) {
@@ -207,6 +216,7 @@ pub(super) fn checked(patch: &[u8], reading: Reading<'_>) -> Result<Vec<u8>, Str
             let fitting = fitting.flatten().unwrap_or_else(|| line.to_vec());
             let counts = Header::read(&fitting).map_or((0, 0), |header| (header.old, header.new));
             let end = end_of_hunk(&lines, at + 1, counts, recount).map_err(corrupt)?;
+            headers.push(line.to_vec());
             out.extend_from_slice(&fitting);
             out.extend(lines[at + 1..end].concat());
             at = end;
@@ -241,7 +251,7 @@ pub(super) fn checked(patch: &[u8], reading: Reading<'_>) -> Result<Vec<u8>, Str
         out.extend(lines[at..end].concat());
         at = end;
     }
-    Ok(out)
+    Ok(Checked { text: out, headers })
 }
 
 #[cfg(test)]
@@ -257,7 +267,7 @@ mod tests {
             recount,
             is_applied: true,
         };
-        checked(patch.as_bytes(), reading).map(|p| String::from_utf8(p).unwrap())
+        checked(patch.as_bytes(), reading).map(|p| String::from_utf8(p.text).unwrap())
     }
 
     #[test]
