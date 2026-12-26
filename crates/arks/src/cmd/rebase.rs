@@ -17,6 +17,7 @@ mod changes;
 mod check;
 mod commit;
 mod conflict;
+mod fork_point;
 mod from_git;
 mod onto;
 mod refs;
@@ -46,7 +47,8 @@ use commit::{
     At, amend, commit_step, follow_rewritten, record_left_out, remove_commit_files, rewritten,
     settle_run, step_message,
 };
-use onto::{named_onto, resolve_commit};
+use fork_point::Upstream;
+use onto::named_onto;
 use squash::{Run, end_run, melds};
 use start::tell_skipped;
 use state::{
@@ -346,43 +348,16 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         Some(name) => Some(start::named(&repo, name)?),
         None => None,
     };
-    // The upstream: argument, else the branch's configured upstream, which git names in full.
-    let mut configured = None;
-    let upstream: Option<Oid> = match &upstream_arg {
-        Some(u) => Some(
-            resolve_commit(&repo, u)
-                .map_err(|_| CliError::fatal(format!("invalid upstream '{u}'")))?,
-        ),
-        None if root => None,
-        None => {
-            let branch = crate::cmd::shared::current_branch_name(&repo).ok();
-            let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-            let up = branch.as_ref().and_then(|b| {
-                let remote = cfg.get(&format!("branch.{b}.remote"))?;
-                let merge = cfg.get(&format!("branch.{b}.merge"))?;
-                let short = merge.trim_start_matches("refs/heads/").to_string();
-                Some(if remote == "." {
-                    format!("refs/heads/{short}")
-                } else {
-                    format!("refs/remotes/{remote}/{short}")
-                })
-            });
-            configured.clone_from(&up);
-            match up.and_then(|u| repo.refs().resolve(&u).ok()) {
-                Some(o) => Some(o),
-                None => {
-                    let b = branch.unwrap_or_else(|| "<branch>".into());
-                    print!(
-                        "{}",
-                        format_args!(
-                            "There is no tracking information for the current branch.\nPlease specify which branch you want to rebase against.\nSee git-rebase(1) for details.\n\n    git rebase '<branch>'\n\nIf you wish to set tracking information for this branch you can do so with:\n\n    git branch --set-upstream-to=<remote>/<branch> {b}\n\n"
-                        )
-                    );
-                    return Err(CliError::silent(1));
-                }
-            }
-        }
+    // The upstream: argument, else the branch's configured upstream.
+    let with_log = fork_point::counts_log(&repo, p)?;
+    let found = Upstream::find(&repo, upstream_arg.as_deref(), root)?;
+    let log = match &found {
+        Some(found) if with_log => Some(found.log_of(&repo)?),
+        _ => None,
     };
+    let upstream = found.as_ref().map(|found| found.oid);
+    // Without an argument git names the configured upstream in full.
+    let configured = found.map(|found| found.name);
     let onto_arg = p.value("onto");
     if onto_arg.is_some() && p.on("keep-base") {
         return Err(CliError::fatal(
@@ -433,7 +408,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         .strip_prefix("refs/heads/")
         .unwrap_or(&head_name)
         .to_string();
-    let onto: Oid = match (given_onto, p.on("keep-base"), upstream) {
+    let mut onto: Oid = match (given_onto, p.on("keep-base"), upstream) {
         (Some(onto), _, _) => onto,
         (None, true, Some(u)) => arks_repo::merge_base_oid(&repo, &u, &head)?
             .ok_or_else(|| CliError::fatal("no merge base for --keep-base"))?,
@@ -445,11 +420,23 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     };
     let root_onto = root && onto_arg.is_none();
     // Commits to replay, oldest first.
-    let stop: HashSet<Oid> = match upstream {
+    let mut stop: HashSet<Oid> = match upstream {
         Some(u) => arks_repo::ancestor_set(&repo, u)?,
         None if !root_onto => arks_repo::ancestor_set(&repo, onto)?,
         None => HashSet::new(),
     };
+    // Without those that the branch took over from upstream before upstream was rewritten.
+    let fork = match &log {
+        Some(full) => crate::cmd::merge_base::fork_point(&repo, full, &head)?,
+        None => None,
+    };
+    if let Some(fork) = fork {
+        // With --rebase-merges a commit stays on a parent that is not replayed.
+        if p.on("rebase-merges") && fork != head && !stop.contains(&fork) {
+            onto = fork;
+        }
+        stop.extend(arks_repo::ancestor_set(&repo, fork)?);
+    }
     let mut commits = Vec::new();
     let mut has_merges = false;
     let mut queue = vec![head];
@@ -499,6 +486,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     let up_to_date = !root_onto
         && mb == Some(onto)
         && upstream_base == Some(onto)
+        && fork.is_none_or(|fork| fork == onto)
         && todo_commits.iter().all(|c| {
             read_commit(&repo, c)
                 .map(|cc| cc.parents.len() == 1)
@@ -656,23 +644,18 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     };
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
     crate::cmd::hooks::run_post_checkout_best_effort(&repo, &at, &onto);
+    let new_base = onto_arg.or(upstream_arg).or(configured);
+    let base = new_base.clone().unwrap_or_else(|| onto.to_hex());
     let _ = crate::reflog::append_reflog(
         &repo,
         "HEAD",
         Some(&at),
         &onto,
-        &format!(
-            "rebase (start): checkout {}",
-            onto_arg
-                .clone()
-                .or(upstream_arg.clone())
-                .or(configured.clone())
-                .unwrap_or_else(|| onto.to_hex())
-        ),
+        &format!("rebase (start): checkout {base}"),
     );
     drop(repo);
     if o.apply && mb == Some(head) {
-        fast_forwarded(&head_name, onto_arg.or(upstream_arg).or(configured), &onto);
+        fast_forwarded(&head_name, new_base, &onto);
         return finish(&dir, &o);
     }
     if o.interactive {
