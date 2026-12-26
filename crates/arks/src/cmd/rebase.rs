@@ -23,6 +23,7 @@ mod squash;
 mod start;
 mod start_dir;
 mod state;
+mod upstream;
 
 use crate::cmd::hook_points;
 use crate::cmd::log_format::{ChildFirst, child_first_order};
@@ -464,35 +465,12 @@ fn start(p: &Parsed) -> CliResult<()> {
         }
     }
     let order = topo_oldest_first(&repo, &commits)?;
-    // Drop commits whose change is already upstream (patch-equivalent).
-    let mut skipped = Vec::new();
-    let mut todo_commits = Vec::new();
-    if let (false, Some(u)) = (o.reapply_cherry_picks, upstream) {
-        let ours_set = arks_repo::ancestor_set(&repo, head)?;
-        let mut theirs_changes = HashSet::new();
-        let mut q = vec![u];
-        let mut seen = HashSet::new();
-        while let Some(c) = q.pop() {
-            if ours_set.contains(&c) || !seen.insert(c) {
-                continue;
-            }
-            let commit = read_commit(&repo, &c)?;
-            q.extend(commit.parents.iter().copied());
-            if commit.parents.len() == 1 {
-                theirs_changes.insert(change_key(&repo, &commit)?);
-            }
-        }
-        for c in order {
-            let commit = read_commit(&repo, &c)?;
-            if !theirs_changes.is_empty() && theirs_changes.contains(&change_key(&repo, &commit)?) {
-                skipped.push(c);
-            } else {
-                todo_commits.push(c);
-            }
-        }
-    } else {
-        todo_commits = order;
-    }
+    // With `--keep-base` upstream is not below the result, so nothing is there already.
+    let compared = upstream.filter(|_| !o.reapply_cherry_picks && !p.on("keep-base"));
+    let (skipped, todo_commits) = match compared {
+        Some(u) => upstream::part(&repo, order, u, head, o.apply)?,
+        None => (Vec::new(), order),
+    };
     // Nothing to do: the branch already sits on onto. git's test is that onto
     // is the merge base of both (onto, HEAD) and (upstream, HEAD); an upstream
     // that is merely an ancestor of HEAD is not enough, because
@@ -727,26 +705,6 @@ fn topo_oldest_first(repo: &Repository, range: &[Oid]) -> CliResult<Vec<Oid>> {
     order.retain(|c| parents[c].len() < 2);
     order.reverse();
     Ok(order)
-}
-
-/// What a commit changes (path, before, after), to spot patch-equivalent picks.
-/// (path, before, after) for each path a commit changes.
-type ChangeKey = Vec<(String, Option<Oid>, Option<Oid>)>;
-
-fn change_key(repo: &Repository, c: &Commit) -> CliResult<ChangeKey> {
-    let mine = tree_map(repo, &c.tree)?;
-    let parent = match c.parents.first() {
-        Some(p) => tree_map(repo, &read_commit(repo, p)?.tree)?,
-        None => HashMap::new(),
-    };
-    let mut keys: Vec<&String> = mine.keys().chain(parent.keys()).collect();
-    keys.sort();
-    keys.dedup();
-    Ok(keys
-        .into_iter()
-        .filter(|k| mine.get(*k) != parent.get(*k))
-        .map(|k| (k.clone(), parent.get(k).copied(), mine.get(k).copied()))
-        .collect())
 }
 
 fn print_stat(repo: &Repository, from: &Oid, to: &Oid, summary: bool) -> CliResult<()> {

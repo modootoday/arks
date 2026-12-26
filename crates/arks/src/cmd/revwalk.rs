@@ -1037,36 +1037,8 @@ fn simplify_merges(
 
 /// Patch id of a commit's first-parent diff (for `--cherry-*`).
 pub fn patch_id(repo: &Repository, oid: &Oid, c: &Commit) -> CliResult<Option<String>> {
-    if c.parents.len() > 1 {
-        return Ok(None);
-    }
-    let parent_tree = match c.parents.first() {
-        Some(p) => Some(read_commit(repo, p)?.tree),
-        None => None,
-    };
     let _ = oid;
-    let content = crate::cmd::diffcore::Content::new(repo);
-    let pairs = crate::cmd::diffcore::tree_pairs(
-        repo,
-        parent_tree.as_ref(),
-        Some(&c.tree),
-        true,
-        false,
-        &[],
-    )?;
-    let mut o = crate::cmd::diffcore::options::DiffOptions {
-        patch: true,
-        ..Default::default()
-    };
-    o.finish()?;
-    let mut buf = Vec::new();
-    crate::cmd::diffcore::emit::emit(&mut buf, &content, &o, Default::default(), &pairs)?;
-    Ok(
-        crate::cmd::patch_id::patch_ids(&buf, crate::cmd::patch_id::Mode::Stable)
-            .into_iter()
-            .next()
-            .map(|(id, _)| id),
-    )
+    crate::cmd::patch_id::of_commit(repo, c)
 }
 
 /// Run the walk: tips, limiting, simplification, ordering and `--boundary`.
@@ -1248,22 +1220,16 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
     }
     // Symmetric-difference sides.
     if tips.symmetric && (o.cherry_pick || o.cherry_mark) {
-        let mut ids: HashMap<Oid, String> = HashMap::new();
-        for w in &list {
-            if let Some(id) = patch_id(repo, &w.oid, &w.commit)? {
-                ids.insert(w.oid, id);
-            }
-        }
-        let left: HashSet<&String> = list
-            .iter()
-            .filter(|w| w.side == Some('<'))
-            .filter_map(|w| ids.get(&w.oid))
-            .collect();
-        let right: HashSet<&String> = list
-            .iter()
-            .filter(|w| w.side == Some('>'))
-            .filter_map(|w| ids.get(&w.oid))
-            .collect();
+        let side = |mark: char| -> Vec<Oid> {
+            let on_it = list.iter().filter(|w| w.side == Some(mark));
+            on_it.map(|w| w.oid).collect()
+        };
+        let (left, right) = (side('<'), side('>'));
+        let ids = crate::cmd::patch_id::of_both_sides(repo, &left, &right)?;
+        let of = |side: &[Oid]| -> HashSet<&String> {
+            side.iter().filter_map(|oid| ids.get(oid)).collect()
+        };
+        let (left, right) = (of(&left), of(&right));
         let equiv: HashSet<Oid> = list
             .iter()
             .filter(|w| {
