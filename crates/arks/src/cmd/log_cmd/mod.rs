@@ -28,6 +28,7 @@ mod walk;
 pub(crate) use render::{decoration_labels, format_commit_header};
 pub use show::cmd_show;
 
+use crate::cmd::diffcore::exit_status::walk_status;
 use crate::cmd::diffcore::{self, Content, combined};
 use crate::cmd::log_format::{FmtCtx, Pretty};
 use crate::cmd::log_graph::Graph;
@@ -156,7 +157,7 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
     };
     let merges = opts.merges_or(otherwise);
     // `-q` in log does not suppress diffs (only `show -q` does).
-    let wants_diff = opts.diff.any_format();
+    let wants_diff = opts.diff.any_format() || opts.diff.exit_code;
     let diff_filter_opts = opts.diff.clone();
     // Pickaxe / --diff-filter limit commits by their (first-parent) diff.
     if selects {
@@ -465,7 +466,7 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
         )?;
     }
     out.flush()?;
-    Ok(())
+    walk_status(&opts.diff)
 }
 
 thread_local! {

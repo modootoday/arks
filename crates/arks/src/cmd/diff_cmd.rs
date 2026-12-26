@@ -10,6 +10,7 @@
 //! <https://git-scm.com/docs/git-config> (`diff.*`).
 
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
+use crate::cmd::diffcore::exit_status::exit_status;
 use crate::cmd::diffcore::options::{Detect, DiffOptions};
 use crate::cmd::diffcore::sources::{
     WorktreeSourceCtx, index_entries, index_side, tree_sides, worktree_side_if_changed_at_with_ctx,
@@ -185,30 +186,19 @@ pub fn finish_output(
     ctx: EmitCtx,
     pairs: &[Pair],
 ) -> CliResult<()> {
-    if !o.quiet {
-        if let Some(path) = &o.output {
-            let mut f = io::BufWriter::new(std::fs::File::create(path).map_err(|e| {
+    if let Some(path) = o.output.as_ref().filter(|_| !o.quiet) {
+        let mut f =
+            io::BufWriter::new(std::fs::File::create(path).map_err(|e| {
                 CliError::fatal(format!("could not open '{path}' for writing: {e}"))
             })?);
-            emit(&mut f, c, o, ctx, pairs)?;
-            f.flush()?;
-        } else {
-            let mut out = io::BufWriter::with_capacity(256 * 1024, io::stdout().lock());
-            emit(&mut out, c, o, ctx, pairs)?;
-            out.flush()?;
-        }
+        emit(&mut f, c, o, ctx, pairs)?;
+        f.flush()?;
+    } else {
+        let mut out = io::BufWriter::with_capacity(256 * 1024, io::stdout().lock());
+        emit(&mut out, c, o, ctx, pairs)?;
+        out.flush()?;
     }
-    if o.check && crate::cmd::diffcore::emit::check_failed() {
-        return Err(CliError::silent(if o.exit_code && !pairs.is_empty() {
-            3
-        } else {
-            2
-        }));
-    }
-    if o.exit_code && !pairs.is_empty() {
-        return Err(CliError::silent(1));
-    }
-    Ok(())
+    exit_status(o)
 }
 
 pub fn cmd_diff(args: &[String]) -> CliResult<()> {

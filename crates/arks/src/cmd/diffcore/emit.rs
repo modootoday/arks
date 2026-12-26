@@ -10,8 +10,10 @@
 //! Partial: `--binary` emits literal (not delta) binary patches;
 //! `--color-moved` colours moved lines as ordinary changes.
 
+use super::exit_status::{BAD_WHITESPACE, FOUND, note};
+use super::ignored::{hunk_options, left_over, run_ignorable, shown_counts};
 use super::options::{DiffOptions, DirstatMode, MAX_SCORE, WordDiff};
-use super::xdiff::{self, HunkOpts, Op};
+use super::xdiff::{self, Op};
 use super::{Content, MODE_GITLINK, Pair, Side};
 use crate::error::CliResult;
 use std::io::Write;
@@ -175,7 +177,7 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
     if o.irreversible_delete && p.new.is_none() {
         return Ok(Stat::Lines(0, xdiff::count_lines_bytes(&a)));
     }
-    let (i, d) = xdiff::stat_counts(&a, &b, &o.line);
+    let (i, d) = shown_counts(o, &a, &b);
     Ok(Stat::Lines(i, d))
 }
 
@@ -198,7 +200,15 @@ pub fn emit(
     ctx: EmitCtx,
     pairs: &[Pair],
 ) -> CliResult<()> {
-    if o.no_output || pairs.is_empty() {
+    let any = !pairs.is_empty();
+    let named = left_over(c, o, pairs, !o.line.compares_lines_loosely())?;
+    let pairs = &*left_over(c, o, pairs, false)?;
+    // Without a format nothing is compared line by line, so that nothing counts with `-w`.
+    let compared = o.any_format() || o.no_output || !o.line.compares_lines_loosely();
+    if o.exit_code && compared && !pairs.is_empty() {
+        note(FOUND);
+    }
+    if o.no_output || o.quiet || !any {
         return Ok(());
     }
     let color = o.use_color();
@@ -210,12 +220,25 @@ pub fn emit(
     let mut separator = false;
     // name-only / name-status / check override the other formats.
     let exclusive = o.name_only || o.name_status || o.check;
+    let wants_stats = o.numstat
+        || o.stat
+        || o.shortstat
+        || o.dirstat
+            .as_ref()
+            .is_some_and(|d| d.mode == DirstatMode::Lines);
+    if named.is_empty() {
+        // The blank line before the patch stays where every file is left out.
+        if o.patch && !exclusive && (o.raw || wants_stats) {
+            out.line("", "")?;
+        }
+        return Ok(());
+    }
     if o.check {
-        check(&mut out, c, o, pairs)?;
+        check(&mut out, c, o, &named)?;
         return Ok(());
     }
     if o.raw || o.name_only || o.name_status {
-        for p in pairs {
+        for p in &*named {
             if o.name_only {
                 write_name_only(&mut out, o, p)?;
             } else if o.name_status {
@@ -229,12 +252,6 @@ pub fn emit(
     if exclusive {
         return Ok(());
     }
-    let wants_stats = o.numstat
-        || o.stat
-        || o.shortstat
-        || o.dirstat
-            .as_ref()
-            .is_some_and(|d| d.mode == DirstatMode::Lines);
     let mut stats: Vec<(usize, Stat)> = Vec::new();
     if wants_stats {
         for (i, p) in pairs.iter().enumerate() {
@@ -272,8 +289,8 @@ pub fn emit(
     if let Some(d) = &o.dirstat
         && d.mode != DirstatMode::Lines
     {
+        // Unlike the count of lines, this one is not set off from the patch.
         dirstat(&mut out, c, o, pairs, None)?;
-        separator = true;
     }
     if o.summary {
         let mut any = false;
@@ -862,13 +879,9 @@ fn check<W: Write>(
         let (al, bl) = (xdiff::split_lines(&a), xdiff::split_lines(&b));
         let ops = xdiff::diff_lines(&al, &bl, &o.line);
         let mut bi = 0;
-        let mut last_added_blank_at_eof = false;
         for op in &ops {
             match op {
-                Op::Eq => {
-                    bi += 1;
-                    last_added_blank_at_eof = false;
-                }
+                Op::Eq => bi += 1,
                 Op::Del => {}
                 Op::Ins => {
                     let line = bl[bi];
@@ -911,35 +924,23 @@ fn check<W: Write>(
                             &format!("{}:{bi}: leftover conflict marker", quote_path(p.path())),
                         )?;
                     }
-                    last_added_blank_at_eof = body.iter().all(|c| c.is_ascii_whitespace());
                 }
             }
         }
-        if last_added_blank_at_eof && bi == bl.len() && !bl.is_empty() {
+        // More blank lines at the end than before; a file of blank lines has no end of its own.
+        let blank = |line: &&&[u8]| line.iter().all(u8::is_ascii_whitespace);
+        let at_end = |lines: &[&[u8]]| lines.iter().rev().take_while(blank).count();
+        let (before, after) = (at_end(&al), at_end(&bl));
+        if after > before && after < bl.len() {
             bad = true;
-            out.line(
-                "",
-                &format!(
-                    "{}:{}: new blank line at EOF.",
-                    quote_path(p.path()),
-                    bl.len()
-                ),
-            )?;
+            let (path, line) = (quote_path(p.path()), bl.len() - after + 1);
+            out.line("", &format!("{path}:{line}: new blank line at EOF."))?;
         }
     }
     if bad {
-        CHECK_FAILED.with(|f| f.set(true));
+        note(BAD_WHITESPACE);
     }
     Ok(())
-}
-
-thread_local! {
-    static CHECK_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Did a `--check` run report problems (exit status 2)?
-pub fn check_failed() -> bool {
-    CHECK_FAILED.with(|f| f.get())
 }
 
 /// Default xfuncname: a line starting with a letter, `_` or `$`.
@@ -1027,9 +1028,6 @@ fn write_patch<W: Write>(
         let a = Pair::new(None, p.new.clone());
         write_patch(out, c, o, &d)?;
         return write_patch(out, c, o, &a);
-    }
-    if all_changes_ignorable(c, o, p)? {
-        return Ok(());
     }
     let (sp, dp) = (&o.src_prefix, &o.dst_prefix);
     let old_name = p.old_path();
@@ -1170,11 +1168,7 @@ fn write_patch<W: Write>(
     } else {
         xdiff::diff_lines(&al, &bl, &o.line)
     };
-    let ho = HunkOpts {
-        context: o.context(),
-        inter: o.inter_hunk,
-        function_context: o.function_context,
-    };
+    let ho = hunk_options(o);
     let ignorable = |s: usize, e: usize| -> bool { run_ignorable(o, &ops, &al, &bl, s, e) };
     let hunks = xdiff::hunks(&ops, &al, ho, &ignorable, &is_funcname);
     if hunks.is_empty() {
@@ -1243,65 +1237,6 @@ fn write_patch<W: Write>(
         }
     }
     Ok(())
-}
-
-/// `-I` / `--ignore-blank-lines`: a text pair whose every change is
-/// ignorable produces no patch at all.
-fn all_changes_ignorable(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<bool> {
-    if !o.line.ignore_blank_lines && o.line.ignore_regex.is_empty() {
-        return Ok(false);
-    }
-    if p.old.is_none() || p.new.is_none() {
-        return Ok(false);
-    }
-    let (a, b, binary) = pair_lines(c, o, p)?;
-    if binary {
-        return Ok(false);
-    }
-    let (al, bl) = (xdiff::split_lines(&a), xdiff::split_lines(&b));
-    let ops = xdiff::diff_lines(&al, &bl, &o.line);
-    let mut i = 0;
-    let mut any = false;
-    while i < ops.len() {
-        if ops[i] == Op::Eq {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < ops.len() && ops[i] != Op::Eq {
-            i += 1;
-        }
-        any = true;
-        if !run_ignorable(o, &ops, &al, &bl, s, i) {
-            return Ok(false);
-        }
-    }
-    Ok(any)
-}
-
-pub(super) fn run_ignorable(
-    o: &DiffOptions,
-    ops: &[Op],
-    al: &[&[u8]],
-    bl: &[&[u8]],
-    s: usize,
-    e: usize,
-) -> bool {
-    if !o.line.ignore_blank_lines && o.line.ignore_regex.is_empty() {
-        return false;
-    }
-    let pos = xdiff::positions(&ops[..e]);
-    (s..e).all(|i| {
-        let (ai, bi) = pos[i];
-        let line = match ops[i] {
-            Op::Del => al[ai],
-            Op::Ins => bl[bi],
-            Op::Eq => return true,
-        };
-        let body = line.strip_suffix(b"\n").unwrap_or(line);
-        (o.line.ignore_blank_lines && body.iter().all(|c| c.is_ascii_whitespace()))
-            || o.line.ignore_regex.iter().any(|r| r.is_match(body))
-    })
 }
 
 /// One `+`/`-`/context body line with git's colouring (added lines show

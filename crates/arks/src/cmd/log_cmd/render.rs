@@ -433,7 +433,14 @@ impl Printer<'_> {
             RecordDiff::Text(t) => t.is_empty(),
             RecordDiff::Remerge(p, _) => p.is_empty(),
         };
-        if !d.any_format() || d.no_output || (empty && !force_sep) {
+        let written = d.any_format() && !d.no_output;
+        if !written
+            && d.exit_code
+            && let RecordDiff::Pairs(p) = diff
+        {
+            emit(&mut std::io::sink(), self.content, d, EmitCtx::default(), p)?;
+        }
+        if !written || (empty && !force_sep) {
             return Ok(String::new());
         }
         let mut text = String::new();
@@ -442,12 +449,7 @@ impl Printer<'_> {
         if (is_combined || !matches!(self.opts.pretty, Pretty::Oneline)) && !self.format_is_empty()
         {
             text.push_str(&d.line_prefix);
-            if !is_combined
-                && (d.stat || d.numstat || d.shortstat || d.dirstat.is_some() || d.summary)
-                && d.patch
-                && !d.name_only
-                && !d.name_status
-            {
+            if !is_combined && d.stat && d.patch && !d.name_only && !d.name_status {
                 text.push_str("---");
             }
             text.push('\n');
