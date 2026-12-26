@@ -198,7 +198,6 @@ pub fn cmd_index_pack(args: &[String]) -> CliResult<()> {
     if o.verify {
         return verify(&o, repo.as_ref(), index_path, rev_path);
     }
-    refuse_beside_a_writer(&o, repo.as_ref())?;
     let new = o.pack.as_ref().filter(|_| o.stdin);
     let new = new.map(|pack| create(pack)).transpose()?;
     let input = read::input(&o, repo.as_ref(), new)?;
@@ -402,31 +401,6 @@ fn verify(
     if let (Some(totals), Some(pack)) = (o.stat, &o.pack) {
         let (pack, index) = (Path::new(pack), Path::new(&index_path));
         print!("{}", verify_one_pack(pack, index, *format, true, totals)?);
-    }
-    Ok(())
-}
-
-/// PACK-008: no index beside a program that writes one.
-fn refuse_beside_a_writer(o: &Opts, repo: Option<&Repository>) -> CliResult<()> {
-    if let Some(pack) = &o.pack {
-        let lock = format!("{pack}.lock");
-        if Path::new(&lock).is_file() {
-            return Err(CliError::Msg(format!(
-                "Unable to create '{lock}' (PACK-008 — concurrent index-pack / colliding pack lock refuse; lease ≠ skip)"
-            )));
-        }
-    }
-    let dir = repo.map(|repo| repo.common_dir().join("objects/pack"));
-    let names = dir.into_iter().flat_map(fs::read_dir).flatten().flatten();
-    let mut names = names.map(|entry| entry.file_name().to_string_lossy().into_owned());
-    let is_writing = |name: String| {
-        name.ends_with(".lock")
-            && (name.contains("tmp_pack") || name.ends_with(".pack.lock") || name.contains(".tmp"))
-    };
-    if names.any(is_writing) {
-        return Err(CliError::Msg(
-            "PACK-008 — colliding objects/pack/*.tmp / index-pack lock present; refuse concurrent index-pack".into(),
-        ));
     }
     Ok(())
 }
