@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
+const SUBMODULE: u32 = 0o160000;
 const NOT_A_DIRECTORY: &str = "Not a directory";
 const NOT_EMPTY: &str = "Directory not empty";
 
@@ -57,6 +58,30 @@ pub(super) fn stops_at(
         .map(|blocked| blocked.at))
 }
 
+/// A file that is not tracked, ignored or not, and that a submodule of the mail would replace:
+/// one in the directory of the submodule, or one above it.
+pub(super) fn below_a_submodule(
+    repo: &Repository,
+    head: &HashMap<String, Oid>,
+    files: &[FilePatch],
+) -> CliResult<Option<String>> {
+    let work = work_tree(repo)?;
+    let mut room = Room::that_keeps_ignored(&work, |path: &str| head.contains_key(path));
+    let added = files
+        .iter()
+        .filter(|file| file.new_mode == Some(SUBMODULE))
+        .filter_map(|file| file.new_path.as_ref())
+        .filter(|path| !head.contains_key(*path));
+    for path in added {
+        let way = room.untracked_in_the_way(path, false);
+        let is_file = way.as_ref() == Some(path) && !work.join(path).is_dir();
+        if way.is_some() && !is_file {
+            return Ok(way);
+        }
+    }
+    Ok(None)
+}
+
 /// The errors for new files where a file is, and the first one without room for another reason.
 /// With `ignored` an ignored file is in the way too.
 fn look(
@@ -81,10 +106,13 @@ fn look(
         let Some(path) = file.new_path.as_ref() else {
             continue;
         };
-        if mode == 0o160000 || tracked(path) {
+        if tracked(path) {
             continue;
         }
         let untracked = room.untracked_in_the_way(path, false);
+        if mode == SUBMODULE && (untracked.as_ref() != Some(path) || work.join(path).is_dir()) {
+            continue;
+        }
         if untracked.as_ref() == Some(path) {
             exists.push(format!(
                 "error: {path}: already exists in working directory"
