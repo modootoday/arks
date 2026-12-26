@@ -117,11 +117,7 @@ pub(super) fn set_kind(git_dir: &Path, is_bare: bool, work_tree: Option<&Path>) 
     if git_dir.join("commondir").is_file() {
         return Ok(());
     }
-    let file = config.display().to_string();
-    let set = |key: &str, value: &str| {
-        let args = ["--file", &file, key, value];
-        crate::cmd::config::cmd_config(&args.map(String::from))
-    };
+    let set = |key: &str, value: &str| crate::cmd::config::set_in_file(&config, key, value);
     // Always: an empty value and `yes` become `false` and `true` as well.
     set("core.bare", if is_bare { "true" } else { "false" })?;
     if let Some(work_tree) = work_tree {
