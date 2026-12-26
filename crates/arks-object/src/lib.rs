@@ -29,8 +29,8 @@ pub use tree::{
     tree_sort_key,
 };
 pub use unified_patch::{
-    FilePatch, Hunk, HunkLine, apply_fitting_hunks, apply_hunks, parse_unified_diff,
-    parse_unified_diff_as, rejected_text,
+    Applied, FilePatch, Hunk, HunkLine, Mending, apply_fitting_hunks, apply_hunks, apply_mending,
+    parse_unified_diff, parse_unified_diff_as, rejected_text,
 };
 
 use arks_hash::{Digest, HashError, ObjectFormat, hash_object};
