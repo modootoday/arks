@@ -9,6 +9,8 @@ use std::env;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Where an entry came from (low → high precedence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -315,7 +317,8 @@ impl ConfigSet {
         }
     }
 
-    /// Load with the repository found by walking up from `start` (or `GIT_DIR`).
+    /// Load with the repository found by walking up from `start`, or the one that
+    /// `--git-dir` or `GIT_DIR` names.
     pub fn load_discovered(start: &Path) -> Self {
         Self::load(discover_git_dir(start).as_deref())
     }
@@ -599,10 +602,56 @@ fn global_config_paths() -> Vec<PathBuf> {
     out
 }
 
-/// `GIT_DIR` or the nearest `.git` (dir or gitfile) walking up from `start`.
+/// The git directory that the option `--git-dir` names, absolute from the first question on: a
+/// command can go to another directory later.
+static NAMED_GIT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Whether the command works in another repository than the one that was named.
+static IN_ANOTHER: AtomicBool = AtomicBool::new(false);
+
+/// Take the settings of `git_dir` from now on, whatever directory a command starts in: the
+/// option `--git-dir` counts like `GIT_DIR`, and before it.
+///
+/// Cite: <https://git-scm.com/docs/git#Documentation/git.txt---git-dirpath>.
+pub fn name_git_dir(git_dir: &Path) {
+    if let Ok(mut named) = NAMED_GIT_DIR.lock() {
+        *named = Some(git_dir.to_path_buf());
+    }
+}
+
+/// Run `work`, which works in another repository, as in a submodule: the settings are those of
+/// the repository found from the current directory, not of the named one.
+pub fn in_another_repository<T>(work: impl FnOnce() -> T) -> T {
+    let before = IN_ANOTHER.swap(true, Ordering::Relaxed);
+    let done = work();
+    IN_ANOTHER.store(before, Ordering::Relaxed);
+    done
+}
+
+/// What `--git-dir` or else `GIT_DIR` names.
+fn named_git_dir() -> Option<PathBuf> {
+    if IN_ANOTHER.load(Ordering::Relaxed) {
+        return None;
+    }
+    if let Ok(mut named) = NAMED_GIT_DIR.lock()
+        && let Some(dir) = named.as_mut()
+    {
+        if dir.is_relative()
+            && let Ok(here) = env::current_dir()
+        {
+            *dir = here.join(&*dir);
+        }
+        return Some(dir.clone());
+    }
+    let dir = env::var_os("GIT_DIR").filter(|dir| !dir.is_empty())?;
+    Some(PathBuf::from(dir))
+}
+
+/// The git directory that `--git-dir` or `GIT_DIR` names, or the nearest `.git` (dir or gitfile)
+/// walking up from `start`.
 pub fn discover_git_dir(start: &Path) -> Option<PathBuf> {
-    if let Some(d) = env::var_os("GIT_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(d));
+    if let Some(named) = named_git_dir() {
+        return Some(named);
     }
     let mut cur = Some(start);
     while let Some(dir) = cur {
@@ -633,6 +682,18 @@ pub fn common_dir_for_started_in(git_dir: &Path) {
     let _ = STARTED_IN.set(git_dir.to_path_buf());
 }
 
+/// The directory that `GIT_COMMON_DIR` names, seen from where the command was when it first
+/// asked: the start directory may be gone later.
+fn named_common_dir() -> Option<PathBuf> {
+    static NAMED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    NAMED
+        .get_or_init(|| {
+            let named = PathBuf::from(env::var_os("GIT_COMMON_DIR").filter(|v| !v.is_empty())?);
+            Some(fs::canonicalize(&named).unwrap_or(named))
+        })
+        .clone()
+}
+
 /// Resolve the common Git directory for `git_dir` (`$GIT_COMMON_DIR`, then
 /// `<git_dir>/commondir`, else `git_dir` itself).
 ///
@@ -641,9 +702,8 @@ pub fn resolve_common_dir(git_dir: &Path) -> PathBuf {
     let counts = STARTED_IN
         .get()
         .is_none_or(|started_in| !paths_differ(started_in, git_dir));
-    if counts && let Some(env_cd) = env::var_os("GIT_COMMON_DIR").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(env_cd);
-        return fs::canonicalize(&p).unwrap_or(p);
+    if counts && let Some(named) = named_common_dir() {
+        return named;
     }
     let commondir_file = git_dir.join("commondir");
     if let Ok(text) = fs::read_to_string(&commondir_file)

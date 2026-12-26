@@ -458,7 +458,9 @@ fn run_editor_on_text(initial: &str) -> CliResult<String> {
         return Err(CliError::Usage("empty editor".into()));
     }
     argv.push(path.display().to_string());
-    let status = std::process::Command::new(&argv[0])
+    let mut command = std::process::Command::new(&argv[0]);
+    crate::util::export_named_repository(&mut command);
+    let status = command
         .args(&argv[1..])
         .status()
         .map_err(|e| CliError::Msg(format!("spawn editor: {e}")))?;

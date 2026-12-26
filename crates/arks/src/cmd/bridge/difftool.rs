@@ -364,6 +364,7 @@ fn dir_diff(
         Runner::Ext(x) => {
             let mut c = std::process::Command::new(x);
             c.arg(&l).arg(&r).current_dir(top);
+            crate::util::export_named_repository(&mut c);
             if let Some(p) = proc::config_parameters() {
                 c.env("GIT_CONFIG_PARAMETERS", p);
             }

@@ -640,7 +640,7 @@ fn in_submodule<T>(
 ) -> CliResult<T> {
     let prev = std::env::current_dir()?;
     std::env::set_current_dir(dir)?;
-    let r = Super::at(dir).and_then(f);
+    let r = arks_config::in_another_repository(|| Super::at(dir).and_then(f));
     let _ = std::env::set_current_dir(prev);
     r.map_err(|inside| {
         let words = match &inside {

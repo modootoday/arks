@@ -2,7 +2,7 @@
 
 use crate::RepoError;
 use crate::config_place;
-use crate::discover::{GitDirKind, discover, resolve_common_dir};
+use crate::discover::{GitDirKind, discover, resolve_common_dir, resolved_path};
 use crate::work_tree::{
     CoreLayout, GitDirReached, WorkTreeRequest, is_bare, read_core_layout, resolve_work_tree,
 };
@@ -101,18 +101,29 @@ impl Repository {
         git_dir: Option<&Path>,
         request: &WorkTreeRequest,
     ) -> Result<Self, RepoError> {
-        let Some(typed) = git_dir else {
-            return Self::discover_with(&request.cwd, request);
-        };
-        let git_dir = request.cwd.join(typed);
+        match git_dir {
+            Some(typed) => {
+                Self::open_named(typed, &resolved_path(&request.cwd.join(typed)), request)
+            }
+            None => Self::discover_with(&request.cwd, request),
+        }
+    }
+
+    /// [`Self::open_for_command`] for the git directory that was given as `typed`, which is how
+    /// messages name it, and that is `git_dir` (see [`resolved_path`]).
+    pub fn open_named(
+        typed: &Path,
+        git_dir: &Path,
+        request: &WorkTreeRequest,
+    ) -> Result<Self, RepoError> {
         // A `GIT_DIR` that names a `.git` file is followed, as in git(1).
-        let git_dir = if git_dir.is_file() {
-            crate::discover::read_git_file(&git_dir)?
-        } else {
-            git_dir
+        let followed = git_dir.is_file();
+        let git_dir = match followed {
+            true => crate::discover::read_git_file(git_dir)?,
+            false => git_dir.to_path_buf(),
         };
         let kind = kind_of_named_git_dir(&git_dir);
-        let place = config_place::of_named(typed, &git_dir, &request.cwd);
+        let place = config_place::of_named(typed, &git_dir, followed);
         Self::open_git_dir(
             git_dir,
             kind,

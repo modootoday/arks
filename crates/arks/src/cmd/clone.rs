@@ -765,10 +765,7 @@ fn init_clone_layout_and_config(
     } else if let Some(sep) = p.value("separate-git-dir") {
         fs::create_dir_all(&sep)?;
         let sep_abs = Path::new(&sep).canonicalize()?;
-        fs::write(
-            dest_abs.join(".git"),
-            format!("gitdir: {}\n", sep_abs.display()),
-        )?;
+        super::git_file::write(&dest_abs, &sep_abs)?;
         sep_abs
     } else {
         dest_abs.join(".git")

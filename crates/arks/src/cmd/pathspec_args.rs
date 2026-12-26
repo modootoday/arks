@@ -122,8 +122,9 @@ fn read_in(
     Pathspec::parse(args, &place, &settings).map_err(|e| CliError::fatal(e.to_string()))
 }
 
-/// The directory as Git for Windows writes it in a message, `C:/r`; elsewhere as it is.
-fn shown(directory: &Path) -> String {
+/// The directory as Git for Windows writes it in a message and in a `.git` file, `C:/r`;
+/// elsewhere as it is.
+pub(crate) fn shown(directory: &Path) -> String {
     let text = directory.display().to_string();
     if cfg!(windows) {
         super::diffcore::strip_windows_verbatim_str(&text).replace('\\', "/")

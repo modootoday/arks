@@ -222,7 +222,7 @@ function	crates/arks/src/cmd/lease.rs::lease_inspect	300
 function	crates/arks/src/cmd/lock.rs::print_lock_honesty_notes	450
 function	crates/arks/src/cmd/log_cmd/mod.rs::run_log	450
 function	crates/arks/src/cmd/log_cmd/walk.rs::follow_select	250
-function	crates/arks/src/cmd/ls_files.rs::cmd_ls_files	400
+function	crates/arks/src/cmd/ls_files.rs::cmd_ls_files	350
 function	crates/arks/src/cmd/maint.rs::cmd_maintenance_run	200
 function	crates/arks/src/cmd/maint.rs::run_repack	250
 function	crates/arks/src/cmd/matrix_cmds/metadata.rs::cmd_check_attr	200

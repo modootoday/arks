@@ -77,11 +77,11 @@ fn everything(path: &Path, repositories: bool) -> Kind {
     if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
         return Kind::File;
     }
-    if holds_repository(path) {
-        return match repositories {
-            true => Kind::Repository,
-            false => Kind::Skipped,
-        };
+    let in_use = crate::repository_in_use::is_git_dir(&path.join(".git"));
+    match repositories {
+        true if holds_repository(path) => return Kind::Repository,
+        false if in_use || holds_repository(path) => return Kind::Skipped,
+        _ => {}
     }
     let mut entries = Vec::new();
     let mut kept = false;
@@ -121,24 +121,42 @@ const HEAD_BYTES: u64 = 255;
 /// The longest `.git` file that git 2.43.0 follows; with one byte more it does not.
 const GITFILE_BYTES: u64 = 1024 * 1024;
 
-/// What `stash -u` and, with `all`, `stash -a` remove besides the files they have saved: an
-/// untracked directory that is empty now, and in it a `.git` that is no repository. A file
-/// that is found here has not been saved, so its directory stays.
-pub(crate) fn remove_empty_directories(work: &Path, index: &[IndexEntry], all: bool) {
+/// What `clean -d` takes, and with `all` what `clean -d -x` takes.
+fn untracked(work: &Path, index: &[IndexEntry], all: bool) -> CliResult<Vec<Entry>> {
     let rules = match all {
         true => Ignore::explicit(work),
         false => Ignore::new(work),
     };
-    let selected = Selection {
+    let selection = Selection {
         work,
         rules,
         only_ignored: false,
         directories: true,
         nested_repositories: false,
         paths: None,
+    };
+    selection.entries(index)
+}
+
+/// Whether `clean -d`, or `clean -d -x` with `all`, skips the directory `dir` of `work`, which
+/// has the git directory in use in it. Where something in `dir` is tracked or stays, it does not:
+/// the other files go one by one.
+pub(crate) fn skips(work: &Path, dir: &Path, index: &[IndexEntry], all: bool) -> bool {
+    fn among(entries: &[Entry], dir: &Path) -> bool {
+        entries.iter().any(|entry| match &entry.kind {
+            Kind::Skipped => entry.path == dir,
+            Kind::Directory { entries, .. } => among(entries, dir),
+            Kind::File | Kind::Repository => false,
+        })
     }
-    .entries(index);
-    let Ok(entries) = selected else {
+    untracked(work, index, all).is_ok_and(|entries| among(&entries, dir))
+}
+
+/// What `stash -u` and, with `all`, `stash -a` remove besides the files they have saved: an
+/// untracked directory that is empty now, and in it a `.git` that is no repository. A file
+/// that is found here has not been saved, so its directory stays.
+pub(crate) fn remove_empty_directories(work: &Path, index: &[IndexEntry], all: bool) {
+    let Ok(entries) = untracked(work, index, all) else {
         return;
     };
     let mut remover = Remover {
@@ -182,6 +200,10 @@ pub(crate) fn leave_out_repositories(work: &Path, paths: &mut Vec<String>) {
 /// Whether `dir` is the work tree of a repository of its own: its `.git` is one, or is a
 /// file that says where one is (gitrepository-layout(5), "gitdir: <path>").
 ///
+/// The repository in use is none of its own when its git directory is `.git` in `dir` and its
+/// work tree begins above (`core.worktree`, `GIT_WORK_TREE`). With a `.git` file it is one, as
+/// in git 2.43.0 and 2.56.1.
+///
 /// A `.git` file or a `commondir` that cannot be read or used counts as one, since
 /// `clean` deletes the rest.
 pub(crate) fn holds_repository(dir: &Path) -> bool {
@@ -190,7 +212,9 @@ pub(crate) fn holds_repository(dir: &Path) -> bool {
         return false;
     };
     if !meta.is_file() {
-        return meta.is_dir() && is_git_dir(&dot_git);
+        return meta.is_dir()
+            && is_git_dir(&dot_git)
+            && !crate::repository_in_use::is_git_dir(&dot_git);
     }
     if meta.len() > GITFILE_BYTES {
         return false;
