@@ -161,7 +161,7 @@ pub(super) fn pair_lines(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResul
         Some(s) if !s.is_tree() => c.bytes(s)?,
         _ => empty(),
     };
-    let binary = !o.text && (xdiff::is_binary(&a) || xdiff::is_binary(&b));
+    let binary = !o.text && c.is_binary(p.path(), &[&a, &b]);
     Ok((a, b, binary))
 }
 
@@ -170,8 +170,8 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
         return Ok(Stat::Unmerged);
     }
     let (a, b, _) = pair_lines(c, o, p)?;
-    // Diffstat decides binary-ness from the content alone (`-a` is ignored).
-    if xdiff::is_binary(&a) || xdiff::is_binary(&b) {
+    // `-a` does not count here.
+    if c.is_binary(p.path(), &[&a, &b]) {
         return Ok(Stat::Binary(a.len(), b.len()));
     }
     if o.irreversible_delete && p.new.is_none() {
@@ -1068,7 +1068,7 @@ fn write_patch<W: Write>(
     }
     let is_bin = {
         let (a, b, _) = pair_lines(c, o, p)?;
-        xdiff::is_binary(&a) || xdiff::is_binary(&b)
+        c.is_binary(p.path(), &[&a, &b])
     };
     if p.new.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)
         || p.old.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)
