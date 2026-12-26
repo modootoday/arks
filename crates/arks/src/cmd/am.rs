@@ -583,7 +583,8 @@ fn read_patch(msg: &MailMessage, o: &Opts) -> Result<Vec<FilePatch>, String> {
 }
 
 /// Whether every file of the patch can be changed as it is in `HEAD`, and nothing is in the place
-/// of a new one. With `over_directories` a directory in its place does not count.
+/// of a new one but a directory that the patch empties. With `over_directories` no directory in
+/// its place counts.
 fn applies(
     repo: &Repository,
     files: &[FilePatch],
@@ -594,6 +595,9 @@ fn applies(
         let mut others = files.iter().filter(|fp| fp.old_path.as_ref() == Some(path));
         others.any(|fp| fp.new_path.as_ref() != Some(path))
     };
+    let gone = files.iter().filter(|fp| fp.new_path.is_none());
+    let gone: HashSet<&str> = gone.filter_map(|fp| fp.old_path.as_deref()).collect();
+    let is_deleted = |path: &str| head_map.contains_key(path) && gone.contains(path);
     let work = work_tree(repo)?;
     for fp in files {
         let is_taken = |new: &&String| {
@@ -601,7 +605,8 @@ fn applies(
                 return fp.old_path.as_ref() != Some(new) && !frees(new);
             }
             let found = work.join(new).symlink_metadata();
-            found.is_ok_and(|m| !(over_directories && m.is_dir()))
+            let goes = || over_directories || in_the_way::is_emptied(&work, new, &is_deleted);
+            found.is_ok_and(|m| !(m.is_dir() && goes()))
         };
         let base = fp.old_path.as_ref().and_then(|p| head_map.get(p));
         if fp.binary
