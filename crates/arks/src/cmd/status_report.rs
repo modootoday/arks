@@ -18,6 +18,7 @@ mod sparse_index;
 pub use renames::RenameChoice;
 use sparse_index::diff_head_vs_sparse_index;
 
+use crate::cmd::index_refresh::IndexRefresh;
 use crate::cmd::shared::{
     collapse_untracked_dirs_sorted, collect_untracked_sorted, commit_tree_fast, file_mode,
     index_contains_path, tree_entry_at,
@@ -112,6 +113,7 @@ pub enum Untracked {
 
 #[derive(Clone, Copy)]
 struct WorktreeCheckCtx<'a> {
+    refresh: Option<&'a IndexRefresh>,
     repo: &'a arks_repo::Repository,
     work: &'a Path,
     eol_cfg: &'a crate::cmd::attr::EolConfig,
@@ -185,21 +187,44 @@ fn check_worktree_entry(
             .into_owned()
     };
     let oid = RawObject::new(ObjectKind::Blob, bytes).oid(ctx.format)?;
-    Ok(((oid != e.oid).then(|| (e.path.clone(), 'M')), None))
+    if oid != e.oid {
+        return Ok((Some((e.path.clone(), 'M')), None));
+    }
+    if let Some(refresh) = ctx.refresh {
+        refresh.note(e, &meta);
+    }
+    Ok((None, None))
+}
+
+/// [`collect`], and newer stat data of unchanged files go into the index.
+pub(crate) fn collect_and_refresh(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
+    let refresh = IndexRefresh::new(repo, true);
+    let data = collect_with_options(
+        repo,
+        mode,
+        None,
+        false,
+        RenameChoice::default(),
+        Some(&refresh),
+    )?;
+    refresh.write(repo);
+    Ok(data)
 }
 
 pub fn collect(repo: &Repository, mode: Untracked) -> CliResult<StatusData> {
-    collect_inner(repo, mode, None, 0, false, RenameChoice::default())
+    collect_inner(repo, mode, None, 0, false, RenameChoice::default(), None)
 }
 
-pub fn collect_with_options(
+/// Files that are read and found unchanged go into `refresh`.
+pub(crate) fn collect_with_options(
     repo: &Repository,
     mode: Untracked,
     ignore_submodules: Option<IgnoreSubmodules>,
     amend: bool,
     renames: RenameChoice,
+    refresh: Option<&IndexRefresh>,
 ) -> CliResult<StatusData> {
-    collect_inner(repo, mode, ignore_submodules, 0, amend, renames)
+    collect_inner(repo, mode, ignore_submodules, 0, amend, renames, refresh)
 }
 
 pub(crate) fn collect_inner(
@@ -209,6 +234,7 @@ pub(crate) fn collect_inner(
     depth: u8,
     amend: bool,
     renames: RenameChoice,
+    refresh: Option<&IndexRefresh>,
 ) -> CliResult<StatusData> {
     let work = work_tree(repo)?;
     let cwd_opt = crate::util::cwd().ok();
@@ -339,6 +365,7 @@ pub(crate) fn collect_inner(
 
     let format = repo.object_format();
     let check_ctx = WorktreeCheckCtx {
+        refresh,
         repo,
         work: &work,
         eol_cfg: &eol_cfg,
@@ -862,6 +889,7 @@ mod tests {
             cli_ignore_submodules: None,
             depth: 0,
             present: false,
+            refresh: None,
         };
         assert_eq!(check_worktree_entry(ctx, &skipped).unwrap(), (None, None));
         assert_eq!(

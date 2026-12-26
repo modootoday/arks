@@ -36,7 +36,7 @@ Chosen Open mitigate IDs: IDX-002, AGENT-005, AGENT-007, CORR-001, FS-006 (roadm
 
 | ID | Induce sketch | git pathology oracle | arks resolved oracle | Required | Harness |
 |----|---------------|----------------------|----------------------|----------|---------|
-| IDX-002 | Background/optional status lock vs foreground writer | Held optional-class `index.lock` blocks `git add` | Default `arks status` takes no optional locks; writer proceeds when unlocked | yes | `verify/gates/g017-concurrency-issue-compare` |
+| IDX-002 | Background/optional status lock vs foreground writer | Held optional-class `index.lock` blocks `git add` | As Git: `status` renews the index, is silent under a held lock and leaves no lock; writer proceeds when unlocked | yes | `verify/gates/g017-concurrency-issue-compare` |
 | AGENT-005 | Plant dead-PID lock (evicted container class) | Stale lock blocks next `git add` | `lock inspect` + `clear --stale` recover; AGENT-005 eviction honesty; live refuse | yes | `verify/gates/g017-concurrency-issue-compare` |
 | AGENT-007 | Linked worktree + submodule; plant multi-domain locks | Writers fail across composed lock domains | Fail-closed on each domain; inspect multi-domain AGENT-007 honesty | yes | `verify/gates/g017-concurrency-issue-compare` |
 | CORR-001 | `git gc --prune=now` under writer-risk class | Stock prune=now path available | `arks gc`/`repack`/`maintenance` refuse-closed citing CORR-001 | yes | `verify/gates/g017-concurrency-issue-compare` |

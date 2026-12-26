@@ -437,6 +437,7 @@ pub fn inspect_submodule(
         depth + 1,
         false,
         RenameChoice::default(),
+        None,
     ) {
         Ok(st) => (
             !st.staged.is_empty() || !st.unstaged.is_empty() || !st.unmerged.is_empty(),

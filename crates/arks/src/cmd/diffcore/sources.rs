@@ -10,6 +10,7 @@
 
 use super::{MODE_GITLINK, MODE_LINK, Side};
 use crate::cmd::file_record::FileRecords;
+use crate::cmd::index_refresh::IndexRefresh;
 use crate::cmd::submodule_state::{IgnoreSubmodules, SubmoduleIgnoreConfig, inspect_submodule};
 use crate::error::{CliError, CliResult};
 use crate::util::read_index;
@@ -19,6 +20,7 @@ use arks_repo::Repository;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Stage-0 index entries by path, plus the unmerged paths.
 pub fn index_entries(
@@ -51,9 +53,24 @@ pub struct DiffWorktreeCtx {
     pub cli_ignore_submodules: Option<IgnoreSubmodules>,
     /// A file that is there counts although its entry has the skip-worktree bit.
     pub present: bool,
+    /// Where files go that are read and found unchanged.
+    pub(crate) refresh: Option<Arc<IndexRefresh>>,
 }
 
 impl DiffWorktreeCtx {
+    /// The context of `diff`, which writes newer stat data back.
+    pub(crate) fn for_diff(
+        repo: &Repository,
+        work: &Path,
+        ignore: Option<IgnoreSubmodules>,
+        refresh: &Arc<IndexRefresh>,
+    ) -> CliResult<Self> {
+        Ok(Self {
+            refresh: Some(refresh.clone()),
+            ..Self::load_with_opts(repo, work, ignore)?
+        })
+    }
+
     /// To be asked for before the index is read.
     pub fn load(repo: &Repository) -> CliResult<Self> {
         let work = repo.work_tree().unwrap_or_else(|| Path::new("."));
@@ -85,6 +102,7 @@ impl DiffWorktreeCtx {
             sub_ignore,
             cli_ignore_submodules,
             present: crate::cmd::marked::are_present_files_looked_at(repo),
+            refresh: None,
         })
     }
 }
@@ -216,6 +234,9 @@ pub fn worktree_side_if_changed_at_with_ctx(
         // Keep `side.oid = None` (unstaged zero OID in `--raw`) for mode/type changes
         // (including `120000 -> 100644` with identical bytes).
         if oid == e.oid && mode == e.mode {
+            if let Some(refresh) = &ctx.refresh {
+                refresh.note(e, &meta);
+            }
             return Ok(None);
         }
     }
@@ -484,6 +505,7 @@ mod tests {
             sub_ignore: SubmoduleIgnoreConfig::default(),
             cli_ignore_submodules: None,
             present: false,
+            refresh: None,
         };
 
         let res =

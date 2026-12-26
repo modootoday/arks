@@ -113,9 +113,16 @@ fn may_leave(
     }
     let lock = crate::index_lock::keep(repo)?;
     if !o.force {
-        operation::refuse_unmerged(repo)?;
+        look_at_index(repo)?;
     }
     Ok(lock)
+}
+
+/// Under the lock of the index: no conflict is open, and unchanged files get their records.
+fn look_at_index(repo: &arks_repo::Repository) -> CliResult<()> {
+    operation::refuse_unmerged(repo)?;
+    crate::cmd::index_refresh::renew_index(repo);
+    Ok(())
 }
 
 /// The branch `@{-n}` names (n-th previous `checkout: moving from X to Y`).
@@ -247,7 +254,7 @@ fn create_and_switch(
         give_up_edits(&repo, &work, &oid, o)?;
         Vec::new()
     } else {
-        operation::refuse_unmerged(&repo)?;
+        look_at_index(&repo)?;
         move_files(&repo, &work, last_commit(&repo).as_ref(), &oid, o)?
     };
     drop(lock);
@@ -626,7 +633,7 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     }
     let _lock = crate::index_lock::keep(&repo)?;
     if !o.force {
-        operation::refuse_unmerged(&repo)?;
+        look_at_index(&repo)?;
     }
     // Same-commit switch (e.g. `branch topic` then `checkout topic`): update
     // HEAD only — skip worktree/index rewrite (git short-circuit class; M17).

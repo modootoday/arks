@@ -261,6 +261,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         .head_oid()
         .map_err(|_| CliError::fatal("You do not have the initial commit yet"))?;
     let work = work_tree(repo)?;
+    crate::cmd::index_refresh::renew_index(repo);
     let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let mut index = read_index(repo)?;
     marked::look_at_present_files(repo, &work, &mut index.entries);

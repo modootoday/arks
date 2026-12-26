@@ -82,6 +82,7 @@ pub mod ignore;
 mod in_the_way;
 pub mod index_pack;
 pub mod index_plumbing;
+pub(crate) mod index_refresh;
 pub mod inspect;
 pub mod interactive_patch;
 pub mod internal_helpers;

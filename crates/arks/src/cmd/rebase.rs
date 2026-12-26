@@ -387,6 +387,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         None => upstream,
     };
     // Local changes block a rebase unless --autostash.
+    crate::cmd::index_refresh::renew_index(&repo);
     let dirty = worktree_state(&repo)?;
     if let Some(msg) = &dirty
         && !o.autostash

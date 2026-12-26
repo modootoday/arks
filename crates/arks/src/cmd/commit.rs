@@ -517,6 +517,11 @@ fn prepare_index(o: &Opts, lock: &mut Option<CommitLock>) -> CliResult<Staged> {
     } else {
         *lock = Some(CommitLock::new(&repo, stages(o))?);
     }
+    // `add -u` does it itself.
+    let renewed = match o.all {
+        true => None,
+        false => crate::cmd::index_refresh::renew_index(&repo),
+    };
     if o.all {
         cmd_add(&["-u".into()])?;
     }
@@ -537,10 +542,12 @@ fn prepare_index(o: &Opts, lock: &mut Option<CommitLock>) -> CliResult<Staged> {
         stage_named_paths(&o.pathspecs, o.include)?;
     }
     let repo = open_repo()?;
-    let mut index = if o.pathspecs.is_empty() || o.include || o.patch || o.interactive {
-        read_index_raw(&repo)?
-    } else {
-        read_index(&repo)?
+    let mut index = match renewed.filter(|_| !stages(o)) {
+        Some(index) => index,
+        None if o.pathspecs.is_empty() || o.include || o.patch || o.interactive => {
+            read_index_raw(&repo)?
+        }
+        None => read_index(&repo)?,
     };
     // An unmerged path has no stage-0 entry, so committing now would record
     // it as deleted (#1003). Git refuses the same way (git-commit(1)), except
