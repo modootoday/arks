@@ -93,6 +93,43 @@ fn record(scenario_id: &str, git_outcome: &str, arks_outcome: &str, notes: &str)
     );
 }
 
+/// Every file of the work tree, and the index.
+fn files_of(repo: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = vec![(PathBuf::from("index"), fs::read(repo.join(".git/index")).unwrap())];
+    let mut dirs = vec![repo.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().is_some_and(|name| name == ".git") {
+                continue;
+            }
+            match path.is_dir() {
+                true => dirs.push(path),
+                false => found.push((path.clone(), fs::read(&path).unwrap())),
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Beside an `index.lock` of another command arks ends as git does: status 128 and git's words.
+/// Nothing is written, and the lock of the other command stays.
+fn refused_beside_index_lock(repo: &Path, args: &[&str], scenario: &str) {
+    let lock = repo.join(".git/index.lock");
+    fs::write(&lock, b"1\n").unwrap();
+    let before = files_of(repo);
+    let out = run_in("arks", repo, args);
+    let err = stderr_str(&out);
+    assert_eq!(out.status.code(), Some(128), "{scenario}: {args:?}; stderr={err}");
+    for words in ["Unable to create", "index.lock': File exists.", "Another git process seems"] {
+        assert!(err.contains(words), "{scenario}: {args:?}; stderr={err}");
+    }
+    assert_eq!(fs::read(&lock).unwrap(), b"1\n", "{scenario}: the lock stays");
+    assert!(before == files_of(repo), "{scenario}: {args:?} has written");
+    fs::remove_file(&lock).unwrap();
+}
+
 fn init_repo(peer: &str, root: &Path, name: &str) -> PathBuf {
     let repo = root.join(name);
     fs::create_dir_all(&repo).unwrap();
@@ -1209,15 +1246,9 @@ fn cx1_lock001_exclusive_create() {
 
     let arks_repo = init_repo("arks", root, "arks-lock001");
     fs::write(arks_repo.join("l.txt"), b"l\n").unwrap();
+    refused_beside_index_lock(&arks_repo, &["add", "l.txt"], "LOCK-001");
     let lock = arks_repo.join(".git/index.lock");
     fs::write(&lock, b"1\n").unwrap();
-    let add = run_in("arks", &arks_repo, &["add", "l.txt"]);
-    let err = stderr_str(&add);
-    assert!(!ok(&add), "arks add must fail-closed under exclusive lock");
-    assert!(
-        err.contains("LOCK-001") || err.contains("index.lock") || err.contains("locked"),
-        "arks must cite exclusive lock honesty: {err}"
-    );
     let insp = run_in("arks", &arks_repo, &["lock", "inspect"]);
     assert!(ok(&insp), "{}", stderr_str(&insp));
     assert!(
@@ -1540,47 +1571,53 @@ fn cx1_ref018_pseudoref_merge_head() {
     );
 }
 
-/// MISC-012 — parallel update-index --refresh under lock.
+/// MISC-012 — `update-index --refresh` under lock. It goes on without the lock, and ends with 128
+/// only when it would have to write. The times are fixed: README is older than the index.
 #[test]
 fn cx1_misc012_update_index_refresh_lock() {
     require_git();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
+    let refresh = &["update-index", "--refresh"];
+    let set_time = |repo: &Path, seconds: u64| {
+        let file = fs::File::options().write(true).open(repo.join("README")).unwrap();
+        file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(seconds)).unwrap();
+    };
 
-    let git_repo = init_repo("git", root, "git-misc012");
-    let lock = git_repo.join(".git/index.lock");
-    fs::write(&lock, b"1\n").unwrap();
-    let refresh = run_in("git", &git_repo, &["update-index", "--refresh"]);
-    let git_pathology = !ok(&refresh);
-    assert!(
-        git_pathology,
-        "git update-index --refresh under lock must fail; stderr={}",
-        stderr_str(&refresh)
-    );
-    fs::remove_file(&lock).ok();
-
-    let arks_repo = init_repo("arks", root, "arks-misc012");
-    let lock = arks_repo.join(".git/index.lock");
-    fs::write(&lock, b"1\n").unwrap();
-    let refresh = run_in("arks", &arks_repo, &["update-index", "--refresh"]);
-    let err = stderr_str(&refresh);
-    assert!(
-        !ok(&refresh) && err.contains("MISC-012"),
-        "arks refresh must fail-closed MISC-012; stderr={err}"
-    );
-    fs::remove_file(&lock).ok();
-    let refresh_ok = run_in("arks", &arks_repo, &["update-index", "--refresh"]);
-    assert!(
-        ok(&refresh_ok),
-        "unlocked refresh OK: {}",
-        stderr_str(&refresh_ok)
-    );
+    for peer in ["git", "arks"] {
+        let repo = init_repo(peer, root, &format!("{peer}-misc012"));
+        let lock = repo.join(".git/index.lock");
+        set_time(&repo, 1_000_000_000);
+        assert!(ok(&run_in(peer, &repo, refresh)), "{peer}: refresh without a lock");
+        let index = fs::read(repo.join(".git/index")).unwrap();
+        let beside_lock = |state: &str, status: i32, says: &str| {
+            fs::write(&lock, b"1\n").unwrap();
+            let before = files_of(&repo);
+            let out = run_in(peer, &repo, refresh);
+            let err = stderr_str(&out);
+            assert_eq!(out.status.code(), Some(status), "{peer}, {state}; stderr={err}");
+            assert_eq!(stdout_str(&out), says, "{peer}, {state}");
+            assert_eq!(fs::read(&lock).unwrap(), b"1\n", "{peer}, {state}: the lock stays");
+            assert!(before == files_of(&repo), "{peer}, {state}: written");
+            assert_eq!(err.contains("index.lock': File exists."), status == 128, "{peer}: {err}");
+            fs::remove_file(&lock).unwrap();
+        };
+        beside_lock("nothing to refresh", 0, "");
+        set_time(&repo, 1_000_086_400);
+        beside_lock("another file time", 128, "");
+        fs::write(repo.join("README"), b"a real edit\n").unwrap();
+        beside_lock("an edit", 1, "README: needs update\n");
+        assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index, "{peer}");
+    }
+    let arks_repo = root.join("arks-misc012");
+    fs::write(arks_repo.join("README"), b"seed\n").unwrap();
+    refused_beside_index_lock(&arks_repo, refresh, "MISC-012");
 
     record(
         "MISC-012",
         "pathology_pass",
         "resolved_pass",
-        "update-index --refresh honors index.lock (MISC-012)",
+        "update-index --refresh under index.lock: 0, 128 or 1 as git, no index written (MISC-012)",
     );
 }
 
@@ -1935,14 +1972,9 @@ fn cx2_stash002_pop_under_index_lock() {
     let arks_repo = init_repo("arks", root, "arks-stash002");
     fs::write(arks_repo.join("README"), b"s\n").unwrap();
     assert!(ok(&run_in("arks", &arks_repo, &["stash", "push"])));
-    let lock = arks_repo.join(".git/index.lock");
-    fs::write(&lock, b"1\n").unwrap();
-    let pop = run_in("arks", &arks_repo, &["stash", "pop"]);
-    let err = stderr_str(&pop);
-    assert!(
-        !ok(&pop) && err.contains("STASH-002"),
-        "arks stash pop must refuse STASH-002; stderr={err}"
-    );
+    refused_beside_index_lock(&arks_repo, &["stash", "pop"], "STASH-002");
+    let list = run_in("arks", &arks_repo, &["stash", "list"]);
+    assert_eq!(stdout_str(&list).lines().count(), 1, "the entry stays in the stash");
 
     record(
         "STASH-002",
@@ -2098,14 +2130,9 @@ fn cx2_misc005_reset_hard_lock() {
     fs::remove_file(&lock).ok();
 
     let arks_repo = init_repo("arks", root, "arks-misc005");
-    let lock = arks_repo.join(".git/index.lock");
-    fs::write(&lock, b"1\n").unwrap();
-    let reset = run_in("arks", &arks_repo, &["reset", "--hard"]);
-    let err = stderr_str(&reset);
-    assert!(
-        !ok(&reset) && err.contains("MISC-005"),
-        "arks reset --hard must refuse MISC-005; stderr={err}"
-    );
+    // An edit that a reset would take back.
+    fs::write(arks_repo.join("README"), b"edit\n").unwrap();
+    refused_beside_index_lock(&arks_repo, &["reset", "--hard"], "MISC-005");
 
     record(
         "MISC-005",
@@ -2161,16 +2188,10 @@ fn cx2_lock004_porcelain_die_class() {
 
     let arks_repo = init_repo("arks", root, "arks-lock004");
     fs::write(arks_repo.join("l.txt"), b"l\n").unwrap();
+    refused_beside_index_lock(&arks_repo, &["add", "l.txt"], "LOCK-004");
     let lock = arks_repo.join(".git/index.lock");
     fs::write(&lock, b"1\n").unwrap();
-    let add = run_in("arks", &arks_repo, &["add", "l.txt"]);
-    let err = stderr_str(&add);
     let insp = run_in("arks", &arks_repo, &["lock", "inspect"]);
-    assert!(!ok(&add), "arks add must die-class under lock");
-    assert!(
-        err.contains("LOCK-004") || err.contains("LOCK-001"),
-        "arks must cite LOCK-004/LOCK-001 die-class; stderr={err}"
-    );
     assert!(ok(&insp), "{}", stderr_str(&insp));
     assert!(
         stdout_str(&insp).contains("LOCK-004"),
@@ -2285,15 +2306,7 @@ fn cx3_idx014_read_tree_lock() {
     let head = stdout_str(&run_in("arks", &arks_repo, &["rev-parse", "HEAD"]))
         .trim()
         .to_string();
-    let lock = arks_repo.join(".git/index.lock");
-    fs::write(&lock, b"1\n").unwrap();
-    let out = run_in("arks", &arks_repo, &["read-tree", &head]);
-    let err = stderr_str(&out);
-    assert!(
-        !ok(&out) && err.contains("IDX-014"),
-        "arks read-tree must refuse IDX-014; stderr={err}"
-    );
-    fs::remove_file(&lock).ok();
+    refused_beside_index_lock(&arks_repo, &["read-tree", &head], "IDX-014");
 
     record(
         "IDX-014",
@@ -2378,15 +2391,7 @@ fn cx3_misc018_reapply_index_lock() {
         &arks_repo,
         &["sparse-checkout", "set", "src"]
     )));
-    let lock = arks_repo.join(".git/index.lock");
-    fs::write(&lock, b"1\n").unwrap();
-    let out = run_in("arks", &arks_repo, &["sparse-checkout", "reapply"]);
-    let err = stderr_str(&out);
-    assert!(
-        !ok(&out) && (err.contains("MISC-018") || err.contains("SPARSE-001")),
-        "arks reapply must refuse MISC-018; stderr={err}"
-    );
-    fs::remove_file(&lock).ok();
+    refused_beside_index_lock(&arks_repo, &["sparse-checkout", "reapply"], "MISC-018");
 
     record(
         "MISC-018",
@@ -2824,19 +2829,7 @@ fn cx4_idx013_chmod_lock() {
     fs::remove_file(&lock).ok();
 
     let arks_repo = init_repo("arks", root, "arks-idx013");
-    let lock = arks_repo.join(".git/index.lock");
-    fs::write(&lock, b"1\n").unwrap();
-    let out = run_in(
-        "arks",
-        &arks_repo,
-        &["update-index", "--chmod=+x", "README"],
-    );
-    let err = stderr_str(&out);
-    assert!(
-        !ok(&out) && err.contains("IDX-013"),
-        "arks update-index --chmod must refuse IDX-013; stderr={err}"
-    );
-    fs::remove_file(&lock).ok();
+    refused_beside_index_lock(&arks_repo, &["update-index", "--chmod=+x", "README"], "IDX-013");
 
     record(
         "IDX-013",
@@ -2865,19 +2858,7 @@ fn cx4_idx010_skip_worktree_lock() {
     fs::remove_file(&lock).ok();
 
     let arks_repo = init_repo("arks", root, "arks-idx010");
-    let lock = arks_repo.join(".git/index.lock");
-    fs::write(&lock, b"1\n").unwrap();
-    let out = run_in(
-        "arks",
-        &arks_repo,
-        &["update-index", "--skip-worktree", "README"],
-    );
-    let err = stderr_str(&out);
-    assert!(
-        !ok(&out) && err.contains("IDX-010"),
-        "arks update-index --skip-worktree must refuse IDX-010; stderr={err}"
-    );
-    fs::remove_file(&lock).ok();
+    refused_beside_index_lock(&arks_repo, &["update-index", "--skip-worktree", "README"], "IDX-010");
 
     record(
         "IDX-010",
@@ -2951,15 +2932,7 @@ fn cx4_hook005_nested_index_write() {
 
     let arks_repo = init_repo("arks", root, "arks-hook005");
     fs::write(arks_repo.join("n.txt"), b"n\n").unwrap();
-    let lock = arks_repo.join(".git/index.lock");
-    fs::write(&lock, b"1\n").unwrap();
-    let out = run_in("arks", &arks_repo, &["add", "n.txt"]);
-    let err = stderr_str(&out);
-    assert!(
-        !ok(&out) && err.contains("HOOK-005"),
-        "arks add must refuse HOOK-005; stderr={err}"
-    );
-    fs::remove_file(&lock).ok();
+    refused_beside_index_lock(&arks_repo, &["add", "n.txt"], "HOOK-005");
 
     record(
         "HOOK-005",

@@ -58,7 +58,7 @@ Local filesystem / ref / worktree / sequencer races still unclaimed after M12/M1
 | SEQ-002 | Plant `MERGE_HEAD` then start merge | Stock refuses “not concluded” / MERGE_HEAD class | arks rebase refuse SEQ-002 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | SEQ-003 | Plant `CHERRY_PICK_HEAD` | Second cherry-pick fails | arks cherry-pick refuse SEQ-003 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | REF-018 | Plant `MERGE_HEAD` then conflicting merge start | Stock refuses MERGE_HEAD / not-concluded class | arks refuse REF-018 on conflicting porcelain | yes | `verify/gates/g017-concurrency-issue-compare` |
-| MISC-012 | Plant `index.lock`; `update-index --refresh` | Stock refresh fails under lock | arks refresh fail-closed under lock; unlocked OK | yes | `verify/gates/g017-concurrency-issue-compare` |
+| MISC-012 | Plant `index.lock`; `update-index --refresh`: README as in the index; with another file time; edited | 0; 128; 1 with "README: needs update" | the same as git; index, files and the lock unchanged | yes | `verify/gates/g017-concurrency-issue-compare` |
 | TOCTOU-005 | Held lock + poll-absence temptation | Stock still fails under lock (O_EXCL) | arks never clears/skips after poll; inspect TOCTOU-005 | yes | `verify/gates/g017-concurrency-issue-compare` |
 
 Wave Cx-1 **Done** = Docker G17 PASS for **all ten** Cx-1 rows + Cm-1..Cm-3 regression green.
@@ -75,10 +75,10 @@ Local mitigate-with-compat races still unclaimed after Cx-1. Plan: `plan:root/20
 | SEQ-007 | Plant `rebase-apply` that is no session; `am` | 128, "Stray .git/rebase-apply directory found.", nothing changed; `am --abort` takes it away and the mail applies | the same as git; index, files, `HEAD` and the directory compared before and after | yes | `verify/gates/g017-concurrency-issue-compare` |
 | MISC-007 | Empty `rebase-apply`; an `am` that has stopped; `am` again | 128, "Stray .git/rebase-apply directory found."; 128, "previous rebase directory .git/rebase-apply still exists but mbox given."; nothing changed | the same as git; index, files, `HEAD` and the directory compared before and after | yes | `verify/gates/g017-concurrency-issue-compare` |
 | STASH-001 | Plant `refs/stash.lock` | Stock stash fails | arks refuse STASH-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| STASH-002 | Plant `index.lock`; stash pop | Stock pop fails | arks refuse STASH-002 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| STASH-002 | Plant `index.lock`; stash pop | Stock pop fails, the entry stays | arks ends with 128 and git's words; the entry stays; index, files and the lock unchanged | yes | `verify/gates/g017-concurrency-issue-compare` |
 | REF-021 | Plant `HEAD.lock`; symbolic-ref | Stock fails | arks fail-closed REF-021 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | TOCTOU-003 | Dirty WT; checkout other | Stock overwrite refuse | arks refuses with the words of git; the edit stays | yes | `verify/gates/g017-concurrency-issue-compare` |
-| MISC-005 | Plant `index.lock`; reset --hard | Stock fails | arks refuse MISC-005 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| MISC-005 | Plant `index.lock`; reset --hard | Stock fails | arks ends with 128 and git's words; index, files and the lock unchanged | yes | `verify/gates/g017-concurrency-issue-compare` |
 | CORR-002 | `gc --force` available | Stock offers --force | arks refuse CORR-002 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | LOCK-004 | Plant lock; porcelain add | Stock die-class | arks die-class + LOCK-004 inspect | yes | `verify/gates/g017-concurrency-issue-compare` |
 
@@ -92,9 +92,9 @@ Research: `.spec/research/20261110021546-git-concurrency-contention-resolution.r
 |----|---------------|----------------------|----------------------|----------|---------|
 | REF-012 | Plant `packed-refs.lock` | `pack-refs` fails | Fail-closed REF-012 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | REF-016 | Plant `refs/notes/commits.lock` | `notes add` fails | Fail-closed REF-016 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| IDX-014 | Plant `index.lock` | `read-tree` fails | Fail-closed IDX-014 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| IDX-014 | Plant `index.lock` | `read-tree` fails | arks ends with 128 and git's words; index, files and the lock unchanged | yes | `verify/gates/g017-concurrency-issue-compare` |
 | SPARSE-001 | Plant `info/sparse-checkout.lock` | `sparse-checkout set` fails / race | Fail-closed SPARSE-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| MISC-018 | Plant `index.lock`; reapply | reapply fails | Fail-closed MISC-018 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| MISC-018 | Plant `index.lock`; reapply | reapply fails | arks ends with 128 and git's words; index, files and the lock unchanged | yes | `verify/gates/g017-concurrency-issue-compare` |
 | SUB-008 | `modules/` + move | stock move refuses | Refuse SUB-008 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | TOCTOU-007 | Record in the making + prune | Locked, stays | Locked, stays | yes | `verify/gates/g017-concurrency-issue-compare` |
 | PACK-009 | Plant `*.keep` | keep blocks GC class | Inspect PACK-009 | yes | `verify/gates/g017-concurrency-issue-compare` |
@@ -113,10 +113,10 @@ Research: `.spec/research/20261110021546-git-concurrency-contention-resolution.r
 |----|---------------|----------------------|----------------------|----------|---------|
 | REF-009 | Plant `logs/HEAD.lock` | commit/update-ref class fails / lock race | Refuse REF-009 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | REF-022 | Plant `packed-refs.lock` | for-each-ref reader-safe | Reader OK + inspect REF-022 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| IDX-013 | Plant `index.lock`; `--chmod` | chmod fails | Refuse IDX-013 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| IDX-010 | Plant `index.lock`; `--skip-worktree` | flip fails | Refuse IDX-010 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| IDX-013 | Plant `index.lock`; `--chmod` | chmod fails | arks ends with 128 and git's words; index, files and the lock unchanged | yes | `verify/gates/g017-concurrency-issue-compare` |
+| IDX-010 | Plant `index.lock`; `--skip-worktree` | flip fails | arks ends with 128 and git's words; index, files and the lock unchanged | yes | `verify/gates/g017-concurrency-issue-compare` |
 | HOOK-002 | pre-auto-gc / inspect | hook can block auto-gc | gc/inspect cites HOOK-002 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| HOOK-005 | Plant `index.lock`; nested add | add fails | Refuse HOOK-005 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| HOOK-005 | Plant `index.lock`; nested add | add fails | arks ends with 128 and git's words; index, files and the lock unchanged | yes | `verify/gates/g017-concurrency-issue-compare` |
 | MISC-014 | Plant logs lock; `reflog expire` | expire fails | Refuse MISC-014 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | MISC-011 | Mid-flight hooks swap marker | non-atomic hooks deploy class | Inspect MISC-011 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | SHAL-001 | Plant `shallow.lock` | deepen/fetch class fails | Refuse SHAL-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
