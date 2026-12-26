@@ -112,6 +112,27 @@ fn parse(args: &[String]) -> CliResult<Opts> {
     Ok(o)
 }
 
+/// The object that `name` names; a search in the messages (`:/text`) is none here, only in a batch.
+fn object_of(repo: &Repository, name: &str) -> CliResult<Oid> {
+    if name.starts_with(":/") {
+        return Err(CliError::fatal(format!("Not a valid object name {name}")));
+    }
+    resolve_rev(repo, name).map_err(|e| no_object(name, e))
+}
+
+/// The error for `name`: git's own where a path is not there, without the hint for another one.
+fn no_object(name: &str, error: CliError) -> CliError {
+    let CliError::Exit(128, text) = &error else {
+        return CliError::fatal(format!("Not a valid object name {name}"));
+    };
+    match name.split_once(':') {
+        Some((rev, path)) if text.contains("\nhint: ") && !rev.is_empty() => {
+            CliError::fatal(format!("path '{path}' does not exist in '{rev}'"))
+        }
+        _ => error,
+    }
+}
+
 /// Rewrite `author` / `committer` / `tagger` idents through the mailmap.
 fn apply_mailmap(mm: &Mailmap, payload: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(payload);
@@ -463,8 +484,7 @@ pub fn cmd_cat_file(args: &[String]) -> CliResult<()> {
             _ => return Err(usage()),
         };
         let repo = open_repo()?;
-        let oid = resolve_rev(&repo, &name)
-            .map_err(|_| CliError::fatal(format!("Not a valid object name {name}")))?;
+        let oid = object_of(&repo, &name)?;
         let obj = repo.get_object(&oid)?;
         io::stdout().write_all(&obj.payload)?;
         return Ok(());
@@ -475,8 +495,7 @@ pub fn cmd_cat_file(args: &[String]) -> CliResult<()> {
             return Err(usage());
         };
         let repo = open_repo()?;
-        let oid = resolve_rev(&repo, object)
-            .map_err(|_| CliError::fatal(format!("Not a valid object name {object}")))?;
+        let oid = object_of(&repo, object)?;
         let want = ObjectKind::parse(kind)
             .map_err(|_| CliError::fatal(format!("invalid object type \"{kind}\"")))?;
         let mut obj = repo.get_object(&oid)?;
@@ -499,8 +518,7 @@ pub fn cmd_cat_file(args: &[String]) -> CliResult<()> {
         return Err(usage());
     };
     let repo = open_repo()?;
-    let oid = resolve_rev(&repo, object)
-        .map_err(|_| CliError::fatal(format!("Not a valid object name {object}")))?;
+    let oid = object_of(&repo, object)?;
     let obj = match repo.get_object(&oid) {
         Ok(x) => x,
         Err(_) if mode == "-e" => return Err(CliError::silent(1)),

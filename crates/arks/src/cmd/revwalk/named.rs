@@ -6,6 +6,7 @@
 use super::parents::with_parents;
 use super::{Tips, merge_bases, peel_commit, select_refs};
 use crate::cmd::log_format::read_commit;
+use crate::cmd::rev_path;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
@@ -68,10 +69,16 @@ impl Tips {
                 }
             }
         } else if body.contains("..") {
-            if excluded {
-                return Err(CliError::fatal(format!("bad revision '{text}'")));
+            if !excluded {
+                return self.add_range(repo, body, false);
             }
-            return self.add_range(repo, body, false);
+            // The dots of a search or of a path are no range.
+            let bad = || CliError::fatal(format!("bad revision '{text}'"));
+            if rev_path::range(repo, body).is_some() {
+                return Err(bad());
+            }
+            let oid = resolve_rev(repo, body).map_err(|_| bad())?;
+            self.add(repo, oid, body, true)?;
         } else if let Some((base, commits, parents)) = with_parents(repo, body)? {
             for oid in parents {
                 self.add(repo, oid, base, !excluded)?;
@@ -86,32 +93,25 @@ impl Tips {
         Ok(None)
     }
 
-    fn add_range<'t>(
-        &mut self,
-        repo: &Repository,
-        text: &'t str,
-        not: bool,
-    ) -> CliResult<Option<Oid>> {
-        let both = text.split_once("...");
-        let Some((left, right)) = both.or_else(|| text.split_once("..")) else {
+    fn add_range(&mut self, repo: &Repository, text: &str, not: bool) -> CliResult<Option<Oid>> {
+        let Some(range) = rev_path::range(repo, text) else {
+            let oid = resolve_rev(repo, text).map_err(|e| rev_path::unresolved(text, e))?;
+            self.add(repo, oid, text, not)?;
             return Ok(None);
         };
-        let side = |text: &'t str| -> CliResult<(&'t str, Oid)> {
-            let name = if text.is_empty() { "HEAD" } else { text };
-            let oid = resolve_rev(repo, name)?;
-            Ok((name, peel_commit(repo, &oid)?.unwrap_or(oid)))
-        };
-        let ((left, a), (right, b)) = (side(left)?, side(right)?);
-        if both.is_some() {
+        let ((left, right), (a, b)) = (range.names, range.oids);
+        let a = peel_commit(repo, &a)?.unwrap_or(a);
+        let b = peel_commit(repo, &b)?.unwrap_or(b);
+        if range.symmetric {
             for base in merge_bases(repo, &a, &b)? {
                 self.add(repo, base, "", !not)?;
                 self.bases.extend((a != b).then_some(base));
             }
             self.symmetric = true;
         }
-        self.add(repo, a, left, both.is_some() == not)?;
+        self.add(repo, a, left, range.symmetric == not)?;
         self.add(repo, b, right, not)?;
-        Ok((both.is_some() && !not).then_some(a))
+        Ok((range.symmetric && !not).then_some(a))
     }
 }
 
