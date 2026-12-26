@@ -13,6 +13,7 @@ use crate::cmd::delete_ref::delete_stale_ref;
 use crate::cmd::shared::{abbrev_hex, is_ancestor};
 use crate::cmd::stale_refs::{dangling_after, is_symbolic};
 use crate::error::{CliError, CliResult};
+use crate::reflog::kept::KeptLogs;
 use crate::util::open_repo;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -562,6 +563,7 @@ pub(crate) fn fetch_local(
 
     if apply {
         super::unreadable_refs::refuse_fetch(&repo)?;
+        let logs = KeptLogs::of(&repo)?;
         for (n, _) in &pruned {
             delete_stale_ref(&mut repo, n)?;
         }
@@ -577,7 +579,7 @@ pub(crate) fn fetch_local(
                 continue;
             }
             repo.refs_mut().update(dst, &e.oid, None)?;
-            if dst.starts_with("refs/heads/") || dst.starts_with("refs/remotes/") {
+            if logs.takes(&repo, dst) {
                 let name = source.name.as_deref().unwrap_or(url);
                 let _ = crate::reflog::append_reflog(
                     &repo,
