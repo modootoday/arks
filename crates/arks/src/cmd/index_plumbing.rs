@@ -1106,14 +1106,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         ));
     }
     let mut repo = open_repo()?;
-    // IDX-014 (M20 Cx-3): parallel read-tree contends on index.lock.
-    let lock = arks_index::index_lock_path(&repo.index_path());
-    if lock.is_file() {
-        return Err(CliError::Msg(format!(
-            "{} (IDX-014 — read-tree honors exclusive index.lock; no parallel merge dialect)",
-            lock.display()
-        )));
-    }
+    let _lock = crate::index_lock::hold(&repo)?;
     let work = match merging && !index_only {
         true => Some(work_tree(&repo)?),
         false => work_tree(&repo).ok(),

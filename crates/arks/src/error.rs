@@ -262,9 +262,10 @@ impl From<arks_object::ObjectError> for CliError {
 impl From<arks_index::IndexError> for CliError {
     fn from(e: arks_index::IndexError) -> Self {
         match e {
-            arks_index::IndexError::LockFailed(m) => Self::Msg(format!(
-                "{m}; wait and retry with jitter (consider isolated workspaces via `arks workspace spawn` or `arks lease`)"
-            )),
+            arks_index::IndexError::LockFailed(lock) => {
+                Self::fatal(crate::index_lock::is_there(lock))
+            }
+            e @ arks_index::IndexError::LockNotMade { .. } => Self::fatal(e.to_string()),
             other => Self::Msg(other.to_string()),
         }
     }

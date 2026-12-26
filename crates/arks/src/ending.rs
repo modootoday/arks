@@ -1,12 +1,12 @@
-//! The end of a `clone` by a signal: what it has made goes first, then the process
-//! ends by that signal.
+//! The end of a command by a signal: the locks of the index that it has made, and what a `clone`
+//! has made, go first. Then the process ends by that signal.
 
 use arks_remote::{clear_unfinished_clones, clones_are_ending};
 use std::sync::Once;
 
 /// Watch for the signals that end a command. One that is ignored, or that somebody
 /// handles already, stays as it is.
-pub(super) fn clear_on_signal() {
+pub(crate) fn clear_on_signal() {
     static ONCE: Once = Once::new();
     ONCE.call_once(watch);
 }
@@ -58,6 +58,7 @@ fn watch() {
         if woken.read_exact(&mut signal).is_err() {
             return;
         }
+        arks_index::remove_index_locks();
         clear_unfinished_clones();
         let signal = libc::c_int::from(signal[0]);
         // SAFETY: gives the signal its default action back and sends it to this process.
@@ -96,6 +97,7 @@ fn watch() {
 
     extern "C" fn on_signal(_signal: libc::c_int) {
         clones_are_ending();
+        arks_index::remove_index_locks();
         clear_unfinished_clones();
         std::process::exit(ENDED_BY_CTRL_C as i32);
     }

@@ -11,9 +11,11 @@
 //! Git porcelain remains Claimed-path via factory::git_dispatch.
 
 mod cmd;
+mod ending;
 mod error;
 mod factory;
 mod gap_log;
+mod index_lock;
 mod reflog;
 mod repository_in_use;
 mod start_of_paths;
@@ -44,6 +46,7 @@ fn install_broken_pipe_guard() {
             || full.contains("failed printing to stdout")
             || full.contains("The pipe is being closed")
         {
+            arks_index::remove_index_locks();
             std::process::exit(0);
         }
         prev(info);
