@@ -17,7 +17,10 @@ fn run(program: &str, root: &Path, args: &[&str]) -> Output {
     cmd.args(args)
         .current_dir(root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", root.join("no-such-config"))
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stock-git.config"),
+        )
         .env("LC_ALL", "C")
         .env("ARKS_PERSONALITY", "git")
         .env("GIT_AUTHOR_NAME", "Index Tester")

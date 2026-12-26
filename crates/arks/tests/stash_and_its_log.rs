@@ -18,7 +18,10 @@ fn run(program: &str, dir: &Path, args: &[&str]) -> (i32, String, String) {
         .current_dir(dir)
         .env("ARKS_PERSONALITY", "git")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", dir.join("no-such-file"));
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stock-git.config"),
+        );
     for who in ["AUTHOR", "COMMITTER"] {
         command.env(format!("GIT_{who}_NAME"), "t");
         command.env(format!("GIT_{who}_EMAIL"), "t@example.com");

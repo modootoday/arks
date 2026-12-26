@@ -51,7 +51,7 @@ fn is_bare(settings: [Option<bool>; 4], in_linked: bool) -> String {
     git(&["init", "-q"]);
     std::fs::write(repo.join("file"), "a\n").unwrap();
     git(&["add", "file"]);
-    git(&["commit", "-qm", "one"]);
+    git(&["-c", "maintenance.auto=false", "commit", "-qm", "one"]);
     git(&["worktree", "add", "-q", "../linked"]);
     std::fs::write(repo.join("file"), "edited\n").unwrap();
     std::fs::write(temp.path().join("linked/file"), "edited\n").unwrap();

@@ -62,7 +62,7 @@ fn git(root: &Path, dir: &str, args: &[&str]) -> String {
 fn setup() -> TempDir {
     let temp = TempDir::new().unwrap();
     let root = temp.path();
-    fs::write(root.join("global"), "").unwrap();
+    fs::write(root.join("global"), "[maintenance]\n\tauto = false\n").unwrap();
     git(root, ".", &["init", "-q", "-b", "main", "src"]);
     fs::write(root.join("src/a"), "a\n").unwrap();
     git(root, "src", &["add", "."]);
