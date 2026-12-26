@@ -13,6 +13,7 @@ use super::core::{
     LayerId, print_version, wants_help_flag,
 };
 use super::exit_code::{ExitClass, ExitCodePolicy};
+use super::git_dispatch;
 use super::global_opts::{GlobalOptions, GlobalParseAction, parse_global_options};
 use super::help_render;
 use super::layers;
@@ -217,7 +218,7 @@ impl CommandRegistry {
 
     /// Dispatch a parsed command invocation through the registry.
     pub fn dispatch(&self, personality: Personality, raw_args: Vec<String>) -> ExitCode {
-        match self.parse_checked(personality, raw_args) {
+        match self.parse_expanding_aliases(personality, raw_args) {
             GlobalParseAction::PrintHelp => {
                 help_render::print_top_help(self, personality);
                 ExitCode::SUCCESS
@@ -235,6 +236,73 @@ impl CommandRegistry {
                 self.dispatch_command(personality, &cmd, &args, &opts)
             }
         }
+    }
+
+    /// Parse the global options and expand `alias.*` names until the command
+    /// word is a command (or not an alias). A `!` alias runs here and comes
+    /// back as its exit code.
+    pub fn parse_expanding_aliases(
+        &self,
+        personality: Personality,
+        mut raw_args: Vec<String>,
+    ) -> GlobalParseAction {
+        // Alias names already expanded in this invocation (loop detection).
+        let mut expanded: Vec<String> = Vec::new();
+        loop {
+            let (cmd, args, opts) = match self.parse_checked(personality, raw_args) {
+                GlobalParseAction::Dispatch { cmd, args, opts } => (cmd, args, opts),
+                other => return other,
+            };
+            // A command always wins over an alias of the same name.
+            let alias = if self.is_command_name(personality, &cmd) {
+                None
+            } else {
+                super::alias::lookup(&cmd)
+            };
+            match alias {
+                None => return GlobalParseAction::Dispatch { cmd, args, opts },
+                Some(Err(msg)) => {
+                    eprintln!("fatal: {msg}");
+                    return GlobalParseAction::Exit(ExitCode::from(128));
+                }
+                Some(Ok(super::alias::Alias::Shell(command))) => {
+                    return GlobalParseAction::Exit(super::alias::run_shell(&command, &args));
+                }
+                Some(Ok(super::alias::Alias::Words(mut words))) => {
+                    if expanded.contains(&cmd) {
+                        // Git marks where the loop is entered and where it closes.
+                        let last = expanded.len() - 1;
+                        let chain: Vec<String> = expanded
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                let enter = if *name == cmd { " <==" } else { "" };
+                                let close = if i == last { " ==>" } else { "" };
+                                format!("  {name}{enter}{close}")
+                            })
+                            .collect();
+                        eprintln!(
+                            "fatal: alias loop detected: expansion of '{}' does not terminate:\n{}",
+                            expanded[0],
+                            chain.join("\n")
+                        );
+                        return GlobalParseAction::Exit(ExitCode::from(128));
+                    }
+                    expanded.push(cmd);
+                    words.extend(args);
+                    raw_args = words;
+                }
+            }
+        }
+    }
+
+    /// Whether `name` is a command of this personality or of the Git matrix.
+    fn is_command_name(&self, personality: Personality, name: &str) -> bool {
+        self.resolve(personality, name).is_some()
+            || git_dispatch::GIT_LEAF_CATALOG.iter().any(|leaf| {
+                leaf.category != "external-refuse"
+                    && (leaf.name == name || leaf.aliases.contains(&name))
+            })
     }
 
     fn dispatch_command(
