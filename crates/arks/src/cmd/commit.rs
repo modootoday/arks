@@ -22,6 +22,7 @@ use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_
 use crate::cmd::dry_run_index::{self, DryRunIndex};
 use crate::cmd::hook_env::HookPlace;
 use crate::cmd::hook_points;
+use crate::cmd::merge_heads;
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
 use crate::cmd::sign::{sign_commit, want_sign_commit};
@@ -787,7 +788,7 @@ pub(super) fn scan_staged_commit_secrets(
     )))
 }
 
-/// The message as the commit has it: `seed` with its trailers, and after the hooks and the editor.
+/// `seed` with its trailers, after the hooks and the editor and before the clean-up.
 fn message_of(repo: &Repository, o: &Opts, seed: &Seed) -> CliResult<String> {
     let mut text = seed.text.clone();
     if o.signoff {
@@ -811,14 +812,19 @@ fn message_of(repo: &Repository, o: &Opts, seed: &Seed) -> CliResult<String> {
         text = trailers::process(&text, &new, &trailers::Opts::default());
     }
     prepare_message(repo, o, seed, &mut text)?;
-    let edited = seed.editor && editor_command().is_some();
     if seed.editor {
         let raw = run_editor(repo, &text, o.cleanup)?;
         text = raw;
     }
     // The hook gets the message with its comments; the clean-up comes last.
     crate::cmd::hooks::run_commit_msg_hook(repo, o.no_verify, &mut text)?;
-    let message = trailers::cleanup(&text, o.cleanup, edited);
+    Ok(text)
+}
+
+/// The message as the commit has it, or a refusal when there is none.
+fn clean_message(o: &Opts, seed: &Seed, text: &str) -> CliResult<String> {
+    let edited = seed.editor && editor_command().is_some();
+    let message = trailers::cleanup(text, o.cleanup, edited);
     if message.trim().is_empty() && !o.allow_empty_message {
         return Err(CliError::Exit(
             1,
@@ -885,19 +891,14 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
         prepare_index(&o, &mut lock)?
     };
     let mut repo = open_repo()?;
-    let merge_heads: Vec<Oid> = fs::read_to_string(repo.git_dir().join("MERGE_HEAD"))
-        .map(|t| {
-            t.lines()
-                .filter_map(|l| Oid::from_hex(l.trim()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let merge_heads = merge_heads::read(&repo);
+    let is_merge = merge_heads != Ok(None);
     let first = tree_of(&mut repo, &entries)?;
     if let Some(index) = &index {
         keep_tree(&repo, index, &first);
     }
     let lock = lock.and_then(CommitLock::after_writing);
-    let may_be_empty = !merge_heads.is_empty() || o.allow_empty || reword;
+    let may_be_empty = is_merge || o.allow_empty || reword;
     let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
     let whole = o.pathspecs.is_empty();
     let staged_now = !reword && stages(&o);
@@ -926,13 +927,6 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     }
     let after = after.filter(|_| !reword);
     let tree = tree_to_commit(&mut repo, first, after, &entries)?;
-    let parents: Vec<Oid> = match &prev {
-        Some(c) => c.parents.clone(),
-        None => head
-            .into_iter()
-            .chain(merge_heads.iter().copied())
-            .collect(),
-    };
     scan_staged_commit_secrets(&repo, &tree, head.as_ref())?;
     // Message.
     let Some(seed) = seed else {
@@ -941,7 +935,14 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
             "Aborting commit due to empty commit message.".into(),
         ));
     };
-    let message = message_of(&repo, &o, &seed)?;
+    let text = message_of(&repo, &o, &seed)?;
+    // Git reads `MERGE_HEAD` here, behind the hooks and the editor.
+    let sides = merge_heads.map_err(CliError::fatal)?.unwrap_or_default();
+    let parents: Vec<Oid> = match &prev {
+        Some(c) => c.parents.clone(),
+        None => head.into_iter().chain(sides).collect(),
+    };
+    let message = clean_message(&o, &seed, &text)?;
     // Author.
     let picked = commit_at_stop::picked(&repo)?;
     let mut author = author_before_options(&repo, &o, picked.as_ref(), prev.as_ref())?;
@@ -965,7 +966,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     let coid = repo.store_mut().put(format, &cobj)?;
     let what = if prev.is_some() {
         "commit (amend)"
-    } else if !merge_heads.is_empty() {
+    } else if is_merge {
         "commit (merge)"
     } else if picked.is_some() {
         "commit (cherry-pick)"
