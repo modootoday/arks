@@ -4,6 +4,7 @@ use crate::cmd::branch::restore_paths_mode;
 use crate::cmd::marked::{self, Refusal};
 use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed};
 use crate::cmd::mv_target;
+use crate::cmd::reset_head::{self, may_be_path, move_head, on_unborn_branch};
 use crate::cmd::shared::{head_blob_map, resolve_rev};
 use crate::cmd::unmerged_paths::{Unmerged, check_options};
 use crate::error::{CliError, CliResult};
@@ -11,7 +12,6 @@ use crate::util::{open_repo, read_index, rel_path_from_worktree, work_tree, writ
 use arks_index::{Index, IndexEntry, sort_entries};
 use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
-use arks_refs::RefTarget;
 use arks_repo::Repository;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -122,9 +122,14 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     let mut repo = open_repo()?;
     let positional: Vec<&String> = opts.iter().collect();
     let mut rev = "HEAD".to_string();
+    let unborn = on_unborn_branch(&repo)?;
     for (i, p) in positional.iter().enumerate() {
         if i == 0 && resolve_rev(&repo, p).is_ok() {
             rev = (*p).clone();
+        } else if i == 0 && unborn && !paths.is_empty() && *p == "HEAD" {
+            continue;
+        } else if i == 0 && unborn && paths.is_empty() && !may_be_path(p) {
+            return Err(reset_head::neither(p));
         } else {
             paths.push((*p).clone());
         }
@@ -141,7 +146,12 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             ));
         }
     }
-    let target = resolve_rev(&repo, &rev)?;
+    // On a branch without a commit, `HEAD` stands for no files.
+    let unborn = unborn && rev == "HEAD";
+    let target = match unborn {
+        true => crate::cmd::switch_tree::empty_tree(&repo)?,
+        false => resolve_rev(&repo, &rev)?,
+    };
     let target_files = crate::cmd::switch_tree::commit_files(&repo, &target)?;
     let work = work_tree(&repo)?;
     if !paths.is_empty() {
@@ -172,6 +182,9 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         }
         return Ok(());
     }
+    if mode == "keep" && unborn {
+        return Err(reset_head::nothing_to_keep(&rev));
+    }
     if mode == "keep" {
         keep_or_merge_check(&repo, &work, &target, true, &reset_failed(&rev))?;
     }
@@ -192,32 +205,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         }
         _ => {}
     }
-    match repo.head_target()? {
-        RefTarget::Symbolic(name) => {
-            repo.refs_mut().update(&name, &target, old.as_ref())?;
-        }
-        RefTarget::Direct(_) => {
-            repo.refs_mut().update("HEAD", &target, old.as_ref())?;
-        }
+    if !unborn {
+        move_head(&mut repo, &rev, &target, old.as_ref())?;
     }
-    if let Some(o) = old {
-        let _ = repo.refs_mut().update("ORIG_HEAD", &o, None);
-    }
-    {
-        let msg = format!("reset: moving to {rev}");
-        let _ = match repo.head_target()? {
-            RefTarget::Symbolic(name) => {
-                crate::reflog::append_head_and_branch(&repo, &name, old.as_ref(), &target, &msg)
-            }
-            RefTarget::Direct(_) => {
-                crate::reflog::append_reflog(&repo, "HEAD", old.as_ref(), &target, &msg)
-            }
-        };
-    }
-    if fs::remove_file(repo.git_dir().join("SQUASH_MSG")).is_ok() {
-        // `--soft` too: what a conflict in that squash added.
-        let _ = fs::remove_file(repo.git_dir().join("MERGE_MSG"));
-    }
+    reset_head::forget_squash(&repo);
     // A reset that rewrites the index ends a merge, cherry-pick or revert in
     // progress; a `MERGE_HEAD` left behind would turn the next ordinary commit
     // into a merge commit (#1003; git-reset(1), git-merge(1) `--abort`).
@@ -232,7 +223,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     if mode == "hard" {
-        if !quiet {
+        if !quiet && !unborn {
             let subject = crate::cmd::log_format::read_commit(&repo, &target)
                 .map(|c| c.subject().to_string())
                 .unwrap_or_default();
@@ -430,7 +421,10 @@ fn reset_tree_paths(
     )?;
     let own = target_files.iter().filter(|(_, f)| f.mode == 0o160000);
     crate::cmd::submodule_state::make_room(work, own.map(|(path, f)| (path, &f.oid)))?;
-    arks_remote::checkout_commit_except(repo, work, target, &marks.leave)?;
+    // The empty tree of a branch without a commit is no object to read.
+    if !target_files.is_empty() {
+        arks_remote::checkout_commit_except(repo, work, target, &marks.leave)?;
+    }
     marks.put_back(repo)
 }
 
