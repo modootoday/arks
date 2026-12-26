@@ -6,8 +6,9 @@
 //! Primary: <https://git-scm.com/docs/git-archive>; tar layout
 //! (`pax_global_header` with `comment=<commit>`, `root` owner names,
 //! `tar.umask` 0002, 10240-byte records) from observed stock git output;
-//! ustar / pax: POSIX.1-2001 `pax`; zip: PKWARE APPNOTE (local headers,
-//! central directory, `UT` extra field); gzip: RFC 1952.
+//! ustar / pax: POSIX.1-2001 `pax`, whose extended header (type `x`) holds a path or a link
+//! target that the ustar header has no room for; zip: PKWARE APPNOTE (local headers, central
+//! directory, `UT` extra field, bit 11 for names in UTF-8); gzip: RFC 1952.
 
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::cmd::shared::resolve_rev;
@@ -51,6 +52,9 @@ struct Member {
     data: Option<Vec<u8>>,
     mode: u32,
     symlink: Option<String>,
+    /// The object id in hexadecimal, or the number of an added file in its place. It names the
+    /// entry where the path is in an extended header.
+    id: String,
 }
 
 pub fn cmd_archive(args: &[String]) -> CliResult<()> {
@@ -151,6 +155,7 @@ fn archive_bytes(repo: &Repository, p: &crate::cmd::opt_parse::Parsed) -> CliRes
             data: None,
             mode: 0o40775,
             symlink: None,
+            id: tree.to_hex(),
         });
     }
     // `export-ignore` comes from the `.gitattributes` files of the tree
@@ -176,6 +181,12 @@ fn archive_bytes(repo: &Repository, p: &crate::cmd::opt_parse::Parsed) -> CliRes
     // `--add-file` takes the `--prefix` given before it; `--add-virtual-file`
     // paths are used as given.
     let mut cur_prefix = String::new();
+    let digits = tree.to_hex().len();
+    let mut added = 0u64;
+    let mut added_id = || {
+        added += 1;
+        format!("{:0<digits$}", format!("{added:016x}"))
+    };
     for occurrence in p.opts() {
         match occurrence {
             ("prefix", Some(v), false) => cur_prefix = v.to_string(),
@@ -193,6 +204,7 @@ fn archive_bytes(repo: &Repository, p: &crate::cmd::opt_parse::Parsed) -> CliRes
                     data: Some(data),
                     mode: if exec { 0o100775 } else { 0o100664 },
                     symlink: None,
+                    id: added_id(),
                 });
             }
             ("add-virtual-file", Some(v), false) => {
@@ -204,6 +216,7 @@ fn archive_bytes(repo: &Repository, p: &crate::cmd::opt_parse::Parsed) -> CliRes
                     data: Some(content.as_bytes().to_vec()),
                     mode: 0o100664,
                     symlink: None,
+                    id: added_id(),
                 });
             }
             _ => {}
@@ -367,6 +380,7 @@ fn collect_tree(
                         data: None,
                         mode: 0o40775,
                         symlink: None,
+                        id: e.oid.to_hex(),
                     });
                 }
                 if descend {
@@ -380,6 +394,7 @@ fn collect_tree(
                         data: None,
                         mode: 0o40775,
                         symlink: None,
+                        id: e.oid.to_hex(),
                     });
                 }
             }
@@ -404,6 +419,7 @@ fn collect_tree(
                     },
                     mode,
                     symlink,
+                    id: e.oid.to_hex(),
                 });
             }
         }
@@ -420,31 +436,41 @@ fn octal(dst: &mut [u8], value: u64) {
     dst[width] = 0;
 }
 
+/// `path` as the prefix (at most 155 bytes) and the name (1 to 100 bytes) of a ustar header.
+fn ustar_name(path: &[u8]) -> Option<(&[u8], &[u8])> {
+    if path.len() <= 100 {
+        return Some((b"", path));
+    }
+    // A directory keeps its last `/` in the name.
+    let split = path[..(path.len() - 1).min(156)]
+        .iter()
+        .rposition(|&b| b == b'/')
+        .filter(|&i| i > 0 && (1..=100).contains(&(path.len() - i - 1)))?;
+    Some((&path[..split], &path[split + 1..]))
+}
+
+/// One record `<length> <key>=<value>` of a pax header; the length counts its own digits.
+fn pax_record(key: &str, value: &str) -> String {
+    let body = format!("{key}={value}\n");
+    let mut len = body.len() + 2;
+    while len.to_string().len() + 1 + body.len() != len {
+        len += 1;
+    }
+    format!("{len} {body}")
+}
+
 /// One 512-byte ustar header (stock git field values).
 fn tar_header(
-    name: &str,
+    (prefix, name): (&[u8], &[u8]),
     mode: u32,
     size: u64,
     mtime: i64,
     typeflag: u8,
     link: &str,
-) -> CliResult<[u8; 512]> {
+) -> [u8; 512] {
     let mut h = [0u8; 512];
-    let bytes = name.as_bytes();
-    if bytes.len() <= 100 {
-        h[..bytes.len()].copy_from_slice(bytes);
-    } else {
-        // ustar split: prefix (<= 155) '/' name (<= 100).
-        let split = bytes[..bytes.len().min(156)]
-            .iter()
-            .rposition(|&b| b == b'/')
-            .filter(|&i| bytes.len() - i - 1 <= 100 && i > 0)
-            .ok_or_else(|| {
-                CliError::NotImplemented(format!("archive: path too long for ustar: {name}"))
-            })?;
-        h[345..345 + split].copy_from_slice(&bytes[..split]);
-        h[..bytes.len() - split - 1].copy_from_slice(&bytes[split + 1..]);
-    }
+    h[..name.len()].copy_from_slice(name);
+    h[345..345 + prefix.len()].copy_from_slice(prefix);
     octal(&mut h[100..108], u64::from(mode & 0o7777));
     octal(&mut h[108..116], 0);
     octal(&mut h[116..124], 0);
@@ -452,11 +478,6 @@ fn tar_header(
     octal(&mut h[136..148], mtime.max(0) as u64);
     h[156] = typeflag;
     let lb = link.as_bytes();
-    if lb.len() > 100 {
-        return Err(CliError::NotImplemented(format!(
-            "archive: symlink target too long for ustar: {name}"
-        )));
-    }
     h[157..157 + lb.len()].copy_from_slice(lb);
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
@@ -467,7 +488,7 @@ fn tar_header(
     h[148..156].fill(b' ');
     let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
     octal(&mut h[148..156], sum);
-    Ok(h)
+    h
 }
 
 fn push_padded(out: &mut Vec<u8>, data: &[u8]) {
@@ -482,24 +503,11 @@ fn push_padded(out: &mut Vec<u8>, data: &[u8]) {
 fn tar_bytes(members: &[Member], mtime: i64, comment: Option<&str>) -> Vec<u8> {
     let mut out = Vec::new();
     if let Some(c) = comment {
-        let body = format!("comment={c}\n");
-        // The record length counts its own digits.
-        let mut len = body.len() + 3;
-        while format!("{len} {body}").len() != len {
-            len += 1;
-        }
-        let record = format!("{len} {body}");
-        if let Ok(h) = tar_header(
-            "pax_global_header",
-            0o666,
-            record.len() as u64,
-            mtime,
-            b'g',
-            "",
-        ) {
-            out.extend_from_slice(&h);
-            push_padded(&mut out, record.as_bytes());
-        }
+        let record = pax_record("comment", c);
+        let name = (&b""[..], &b"pax_global_header"[..]);
+        let size = record.len() as u64;
+        out.extend_from_slice(&tar_header(name, 0o666, size, mtime, b'g', ""));
+        push_padded(&mut out, record.as_bytes());
     }
     for m in members {
         let (typeflag, size, link) = match (&m.data, &m.symlink) {
@@ -507,10 +515,27 @@ fn tar_bytes(members: &[Member], mtime: i64, comment: Option<&str>) -> Vec<u8> {
             (Some(_), Some(target)) => (b'2', 0, target.as_str()),
             (Some(d), None) => (b'0', d.len() as u64, ""),
         };
-        match tar_header(&m.path, m.mode, size, mtime, typeflag, link) {
-            Ok(h) => out.extend_from_slice(&h),
-            Err(_) => continue,
+        let extended = format!("{}.paxheader", m.id);
+        let replaced = format!("{}.data", m.id);
+        let see = format!("see {extended}");
+        let mut records = String::new();
+        let name = ustar_name(m.path.as_bytes()).unwrap_or_else(|| {
+            records += &pax_record("path", &m.path);
+            (b"", replaced.as_bytes())
+        });
+        let link = if link.len() > 100 {
+            records += &pax_record("linkpath", link);
+            see.as_str()
+        } else {
+            link
+        };
+        if !records.is_empty() {
+            let name = (&b""[..], extended.as_bytes());
+            let size = records.len() as u64;
+            out.extend_from_slice(&tar_header(name, 0o666, size, mtime, b'x', ""));
+            push_padded(&mut out, records.as_bytes());
         }
+        out.extend_from_slice(&tar_header(name, m.mode, size, mtime, typeflag, link));
         if let (Some(d), None) = (&m.data, &m.symlink) {
             push_padded(&mut out, d);
         }
@@ -563,8 +588,9 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// MS-DOS date/time pair for a Unix timestamp (UTC).
+/// MS-DOS date/time pair for a Unix timestamp, in the local time zone.
 fn dos_datetime(t: i64) -> (u16, u16) {
+    let t = t + crate::cmd::date_spec::local_offset(t);
     let days = t.div_euclid(86400);
     let secs = t.rem_euclid(86400);
     // Civil from days (proleptic Gregorian).
@@ -616,10 +642,19 @@ fn zip_bytes(members: &[Member], mtime: i64, comment: Option<&str>, level: u8) -
         le16(&mut extra, 5);
         extra.push(1);
         le32(&mut extra, mtime.max(0) as u32);
-        let version = if method == 8 { 20 } else { 10 };
+        let version = 10;
+        // Bit 11: the name is UTF-8.
+        let flags = if m.path.is_ascii() { 0 } else { 0x800 };
+        // Only a link and a program bring their mode, and Unix as the system they are from.
+        let mode = if m.symlink.is_some() {
+            m.mode
+        } else {
+            0o100_755
+        };
+        let unix = m.symlink.is_some() || (m.data.is_some() && m.mode & 0o111 != 0);
         le32(&mut out, 0x0403_4b50);
         le16(&mut out, version);
-        le16(&mut out, 0);
+        le16(&mut out, flags);
         le16(&mut out, method);
         le16(&mut out, time);
         le16(&mut out, date);
@@ -632,9 +667,9 @@ fn zip_bytes(members: &[Member], mtime: i64, comment: Option<&str>, level: u8) -
         out.extend_from_slice(&extra);
         out.extend_from_slice(&body);
         le32(&mut central, 0x0201_4b50);
-        le16(&mut central, 0x0317);
+        le16(&mut central, if unix { 0x0317 } else { 0 });
         le16(&mut central, version);
-        le16(&mut central, 0);
+        le16(&mut central, flags);
         le16(&mut central, method);
         le16(&mut central, time);
         le16(&mut central, date);
@@ -648,7 +683,11 @@ fn zip_bytes(members: &[Member], mtime: i64, comment: Option<&str>, level: u8) -
         le16(&mut central, 0);
         le32(
             &mut central,
-            (m.mode << 16) | if m.data.is_none() { 0x10 } else { 0 },
+            match m.data {
+                None => 0x10,
+                Some(_) if unix => mode << 16,
+                Some(_) => 0,
+            },
         );
         le32(&mut central, offset);
         central.extend_from_slice(name);
