@@ -4,6 +4,7 @@
 //! Cite: <https://git-scm.com/docs/git-fast-import>, sections "from", "reset", "checkpoint" and
 //! "Parallel Operation". What the page leaves open is in [[sot:root/cli-surface]].
 
+use crate::cmd::fast_import_marks::Marks;
 use crate::cmd::plumbing_ext::RefOp;
 use crate::cmd::shared::{ObjKind, is_ancestor, parse_git_date, peel_to_kind, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -13,7 +14,7 @@ use arks_object::ObjectKind;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 struct Branch {
     name: String,
@@ -76,7 +77,7 @@ impl StreamRefs {
     pub(super) fn from(
         &self,
         repo: &Repository,
-        marks: &BTreeMap<u32, Oid>,
+        marks: &Marks,
         of: &str,
         rev: &str,
     ) -> CliResult<Option<Oid>> {
@@ -89,7 +90,7 @@ impl StreamRefs {
             return Ok(b.tip);
         }
         if rev.starts_with(':') {
-            return marked_commit(repo, marks, rev).map(Some);
+            return marked_commit(repo, marks, "from", rev).map(Some);
         }
         if is_null(rev) {
             return Ok(None);
@@ -101,12 +102,7 @@ impl StreamRefs {
     }
 
     /// `merge <commit-ish>`. A branch without a commit gives the all-zero id, as it does in git.
-    pub(super) fn merge(
-        &self,
-        repo: &Repository,
-        marks: &BTreeMap<u32, Oid>,
-        rev: &str,
-    ) -> CliResult<Oid> {
+    pub(super) fn merge(&self, repo: &Repository, marks: &Marks, rev: &str) -> CliResult<Oid> {
         if let Some(b) = self.known(rev) {
             return match b.tip {
                 Some(oid) => Ok(oid),
@@ -114,26 +110,21 @@ impl StreamRefs {
             };
         }
         if rev.starts_with(':') {
-            return marked_commit(repo, marks, rev);
+            return marked_commit(repo, marks, "merge", rev);
         }
         peel_to_kind(repo, &expression(repo, rev)?, ObjKind::Commit, rev)
             .map_err(|_| CliError::fatal(format!("Not a valid commit: {rev}")))
     }
 
     /// `from` of a `tag`: an object of any kind, an annotated tag as it is.
-    pub(super) fn tagged(
-        &self,
-        repo: &Repository,
-        marks: &BTreeMap<u32, Oid>,
-        rev: &str,
-    ) -> CliResult<Oid> {
+    pub(super) fn tagged(&self, repo: &Repository, marks: &Marks, rev: &str) -> CliResult<Oid> {
         if let Some(b) = self.known(rev) {
             return b
                 .tip
                 .ok_or_else(|| CliError::fatal("Can't tag an empty branch."));
         }
         if rev.starts_with(':') {
-            return mark(marks, rev);
+            return marks.object("from", rev);
         }
         expression(repo, rev)
     }
@@ -331,15 +322,8 @@ fn expression(repo: &Repository, rev: &str) -> CliResult<Oid> {
         .map_err(|_| CliError::fatal(format!("Invalid ref name or SHA1 expression: {rev}")))
 }
 
-fn mark(marks: &BTreeMap<u32, Oid>, rev: &str) -> CliResult<Oid> {
-    let number = rev[1..].parse::<u32>().ok();
-    number
-        .and_then(|n| marks.get(&n).copied())
-        .ok_or_else(|| CliError::fatal(format!("mark {rev} not declared")))
-}
-
-fn marked_commit(repo: &Repository, marks: &BTreeMap<u32, Oid>, rev: &str) -> CliResult<Oid> {
-    let oid = mark(marks, rev)?;
+fn marked_commit(repo: &Repository, marks: &Marks, command: &str, rev: &str) -> CliResult<Oid> {
+    let oid = marks.object(command, rev)?;
     if repo.get_object(&oid)?.kind != ObjectKind::Commit {
         return Err(CliError::fatal(format!("Mark {rev} not a commit")));
     }

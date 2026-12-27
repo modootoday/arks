@@ -4,6 +4,7 @@
 
 use crate::cmd::fast_import_files::{Files, check_kind, path_to_modify};
 use crate::cmd::fast_import_ident::person;
+use crate::cmd::fast_import_marks::Marks;
 use crate::cmd::fast_import_options::Settings;
 use crate::cmd::fast_import_reader::StreamReader;
 use crate::cmd::fast_import_refs::{StreamRefs, is_null};
@@ -13,7 +14,7 @@ use crate::util::{open_repo, refuse_unknown_flags};
 use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::Oid;
 use arks_store::ObjectStore;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::io::{self, Read};
 
 /// `commit-graph`: see [`crate::cmd::commit_graph`].
@@ -135,7 +136,7 @@ fn import_stream(args: &[String]) -> CliResult<()> {
 /// The objects that the stream has sent so far.
 #[derive(Default)]
 struct Sent {
-    marks: BTreeMap<u32, Oid>,
+    marks: Marks,
     /// Known to be blobs, so that they need not be read again.
     blobs: HashSet<Oid>,
 }
@@ -153,7 +154,7 @@ fn import_blob(
     reader: &mut StreamReader<'_>,
     sent: &mut Sent,
 ) -> CliResult<()> {
-    let mark = reader.mark()?;
+    let mark = reader.mark();
     reader.after("original-oid ");
     let data = reader.data()?;
     let format = repo.object_format();
@@ -163,9 +164,7 @@ fn import_blob(
         .put(format, &obj)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     sent.blobs.insert(oid);
-    if let Some(m) = mark {
-        sent.marks.insert(m, oid);
-    }
+    sent.marks.declare(mark, oid);
     Ok(())
 }
 
@@ -173,7 +172,7 @@ fn import_reset(
     repo: &arks_repo::Repository,
     reader: &mut StreamReader<'_>,
     refname: &str,
-    marks: &BTreeMap<u32, Oid>,
+    marks: &Marks,
     refs: &mut StreamRefs,
 ) -> CliResult<()> {
     refs.open(refname)?;
@@ -195,7 +194,7 @@ fn import_tag(
     refs: &mut StreamRefs,
     settings: &Settings,
 ) -> CliResult<()> {
-    let mark = reader.mark()?;
+    let mark = reader.mark();
     let Some(rev) = reader.after("from ") else {
         let found = reader.peek_line().unwrap_or_default();
         let why = format!("expected from command, got {found}");
@@ -229,9 +228,7 @@ fn import_tag(
         .store_mut()
         .put(format, &RawObject::new(ObjectKind::Tag, bytes))
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    if let Some(m) = mark {
-        sent.marks.insert(m, oid);
-    }
+    sent.marks.declare(mark, oid);
     refs.add_tag(format!("refs/tags/{name}"), oid);
     Ok(())
 }
@@ -245,7 +242,7 @@ fn import_commit(
     settings: &Settings,
 ) -> CliResult<()> {
     let mut base = refs.open(refname)?;
-    let mark = reader.mark()?;
+    let mark = reader.mark();
     reader.after("original-oid ");
     let author = reader.after("author ");
     let author = author
@@ -312,9 +309,7 @@ fn import_commit(
         .store_mut()
         .put(format, &RawObject::new(ObjectKind::Commit, payload))
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    if let Some(m) = mark {
-        sent.marks.insert(m, oid);
-    }
+    sent.marks.declare(mark, oid);
     refs.set(refname, Some(oid), false);
     Ok(())
 }
@@ -330,8 +325,14 @@ fn apply_modify(
     let (mode, after_mode) = mode
         .and_then(|(mode, rest)| Some((TreeMode::parse(mode.trim_start_matches('0')).ok()?, rest)))
         .ok_or_else(|| CliError::fatal(format!("corrupt mode: M {rest}")))?;
-    let (dataref, path) = after_mode
-        .split_once(' ')
+    let marked = after_mode.starts_with(':').then(|| {
+        let line = format!("M {rest}");
+        sent.marks.object_and_rest(after_mode, &line)
+    });
+    let marked = marked.transpose()?;
+    let (dataref, path) = marked
+        .map(|(_, path)| (":", path))
+        .or_else(|| after_mode.split_once(' '))
         .ok_or_else(|| CliError::fatal(format!("invalid dataref: M {rest}")))?;
     let path = path_to_modify(path, rest, mode == TreeMode::Tree)?;
     let oid = if dataref == "inline" {
@@ -340,14 +341,8 @@ fn apply_modify(
         repo.store_mut()
             .put(format, &RawObject::new(ObjectKind::Blob, data))
             .map_err(|e| CliError::Msg(e.to_string()))?
-    } else if let Some(m_tok) = dataref.strip_prefix(':') {
-        let m: u32 = m_tok
-            .parse()
-            .map_err(|_| CliError::Msg("fast-import: bad M mark".into()))?;
-        *sent
-            .marks
-            .get(&m)
-            .ok_or_else(|| CliError::Msg(format!("mark :{m} not declared")))?
+    } else if let Some((oid, _)) = marked {
+        oid
     } else {
         Oid::from_hex(dataref)
             .map_err(|e| CliError::Msg(format!("fast-import: bad oid {dataref}: {e}")))?

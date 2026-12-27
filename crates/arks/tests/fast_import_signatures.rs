@@ -1,10 +1,10 @@
-//! `fast-import`: signed commits and tags.
+//! `fast-import`: signed commits and tags, and the numbers of marks.
 //! Every expected value is what git 2.56.1 gives for the same stream, without its line on a crash
 //! report. The modes that check a signature are not there yet: git ends with 0 there, and the test
 //! says how arks refuses them.
 //!
 //! Cite: <https://git-scm.com/docs/git-fast-import> (`--signed-commits`, `--signed-tags`,
-//! "gpgsig").
+//! "gpgsig", "mark").
 
 use std::io::Write;
 use std::path::Path;
@@ -231,4 +231,41 @@ fn the_command_line_counts_more_than_the_stream() {
     let signed = commit(&signature("sha1 openpgp", PGP));
     let stream = format!("option git signed-commits=abort\n{signed}");
     assert_eq!(import(&["--signed-commits", "strip"], &stream).2, "\nm\n");
+}
+
+#[test]
+fn a_mark_is_a_number_of_64_bits() {
+    // A larger one is the largest, and `:-1` as well.
+    for (mark, name) in [
+        ("4294967296", "4294967296"),
+        ("18446744073709551615", "18446744073709551615"),
+        ("18446744073709551616", "18446744073709551615"),
+        ("-1", "18446744073709551615"),
+    ] {
+        let stream = tag("t\n").replace(":1\n", &format!(":{mark}\n"));
+        let again = stream.replace(&format!("from :{mark}"), &format!("from :{name}"));
+        for stream in [stream, again] {
+            let expected = (0, String::new(), "\nm\n".into(), "\nt\n".into());
+            assert_eq!(import(&[], &stream), expected);
+        }
+        let blob = format!("blob\nmark :{mark}\n{}", data("b"));
+        let file = format!("{blob}{}M 644 :{name} a\n", commit("").trim_end());
+        assert_eq!(import(&[], &file.replace("M 644", "\nM 644")).0, 0);
+    }
+}
+
+#[test]
+fn a_mark_that_is_not_declared_or_no_number_ends_the_import() {
+    for (from, why) in [
+        (":0", "mark :0 not declared"),
+        (":02", "mark :2 not declared"),
+        (":1x", "garbage after mark: from :1x"),
+        (":x", "no value after ':' in mark: from :x"),
+    ] {
+        // The mark 0 is taken, but nothing is kept under it.
+        let stream = format!("blob\nmark :0\n{}{}", data("b"), tag("t\n"));
+        let stream = stream.replace("from :1", &format!("from {from}"));
+        let expected = (128, format!("fatal: {why}\n"), String::new(), String::new());
+        assert_eq!(import(&[], &stream), expected);
+    }
 }
