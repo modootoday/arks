@@ -78,7 +78,7 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
 }
 
 /// The branch `@{-n}` names (n-th previous `checkout: moving from X to Y`).
-fn previous_branch(repo: &arks_repo::Repository, n: usize) -> Option<String> {
+pub(crate) fn previous_branch(repo: &arks_repo::Repository, n: usize) -> Option<String> {
     crate::reflog::read_entries(repo, "HEAD")
         .iter()
         .rev()

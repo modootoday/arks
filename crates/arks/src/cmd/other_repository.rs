@@ -8,12 +8,12 @@ use crate::error::{CliError, CliResult};
 use std::path::Path;
 use std::process::Command;
 
-/// The variables of `git rev-parse --local-env-vars` that stay behind. The other two,
-/// `GIT_CONFIG_PARAMETERS` and `GIT_CONFIG_COUNT`, are settings like `-c`: they count there
-/// too.
-const LOCAL_TO_A_REPOSITORY: [&str; 13] = [
+/// The variables that `git rev-parse --local-env-vars` lists, in its order.
+const LOCAL_TO_A_REPOSITORY: [&str; 15] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CONFIG",
+    SETTINGS[0],
+    SETTINGS[1],
     "GIT_OBJECT_DIRECTORY",
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -27,6 +27,25 @@ const LOCAL_TO_A_REPOSITORY: [&str; 13] = [
     "GIT_COMMON_DIR",
 ];
 
+/// Two of them are settings like `-c`, which count in the other repository too.
+const SETTINGS: [&str; 2] = ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"];
+
+/// `rev-parse --local-env-vars`: what a hook has to unset before it works in another repository.
+pub(crate) fn list_variables() {
+    for name in LOCAL_TO_A_REPOSITORY {
+        println!("{name}");
+    }
+}
+
+/// `rev-parse --local-env-vars` in front of everything else, where it needs no repository.
+/// Whether nothing else is asked for.
+pub(crate) fn lists_variables_first(args: &mut &[String]) -> bool {
+    let asked = args.iter().take_while(|a| *a == "--local-env-vars").count();
+    (0..asked).for_each(|_| list_variables());
+    *args = &args[asked..];
+    asked > 0 && args.is_empty()
+}
+
 /// Start `program` in the submodule at `dir`. As in git, `GIT_DIR` keeps it there: it does not
 /// go on in the superproject when the `.git` of the submodule goes away.
 pub(crate) fn work_in_submodule<'a>(program: &'a mut Command, dir: &Path) -> &'a mut Command {
@@ -38,7 +57,9 @@ pub(crate) fn work_in_submodule<'a>(program: &'a mut Command, dir: &Path) -> &'a
 /// Let `program` find its repository where it works, not in the environment.
 pub(crate) fn without_the_named_repository(program: &mut Command) -> &mut Command {
     for name in LOCAL_TO_A_REPOSITORY {
-        program.env_remove(name);
+        if !SETTINGS.contains(&name) {
+            program.env_remove(name);
+        }
     }
     if let Some(given) = crate::cmd::bridge::proc::config_parameters() {
         program.env("GIT_CONFIG_PARAMETERS", given);

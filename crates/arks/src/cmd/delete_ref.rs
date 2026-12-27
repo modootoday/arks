@@ -10,9 +10,15 @@ use std::fs;
 /// The store takes the lock of `packed-refs` before it reads the file. Without it, the refs
 /// that another program packs in between would be lost, because it removes their files.
 pub(crate) fn delete_ref_any(repo: &mut Repository, name: &str) -> CliResult<()> {
-    let locks = repo.common_dir().to_path_buf();
-    repo.refs_mut().delete(name, None).map_err(|e| match e {
+    let gone = repo.refs_mut().delete(name, None);
+    gone.map_err(|e| not_deleted(repo, name, e))
+}
+
+/// Why the ref `name` could not be deleted, in the words of git where a lock is the reason.
+pub(crate) fn not_deleted(repo: &Repository, name: &str, e: RefsError) -> CliError {
+    match e {
         RefsError::LockFailed(why) => {
+            let locks = repo.common_dir();
             let packed = locks.join("packed-refs.lock");
             let own = locks.join(format!("{name}.lock"));
             if why.contains("packed-refs.lock") {
@@ -28,12 +34,18 @@ pub(crate) fn delete_ref_any(repo: &mut Repository, name: &str) -> CliResult<()>
             }
         }
         other => other.into(),
-    })
+    }
 }
 
 /// Delete the ref `name` and its reflog, as git does for a ref that the user removes.
 pub(crate) fn delete_ref_and_log(repo: &mut Repository, name: &str) -> CliResult<()> {
     delete_ref_any(repo, name)?;
+    delete_log(repo, name);
+    Ok(())
+}
+
+/// Delete the reflog of the ref `name`, which is gone.
+pub(crate) fn delete_log(repo: &Repository, name: &str) {
     let logs = repo.common_dir().join("logs");
     let log = logs.join(name);
     if fs::remove_file(&log).is_ok() {
@@ -49,7 +61,6 @@ pub(crate) fn delete_ref_and_log(repo: &mut Repository, name: &str) -> CliResult
             }
         }
     }
-    Ok(())
 }
 
 /// Delete a ref for `fetch --prune` and `remote`, which name a failure so.

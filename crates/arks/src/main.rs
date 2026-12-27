@@ -16,6 +16,7 @@ mod factory;
 mod gap_log;
 mod reflog;
 mod repository_in_use;
+mod start_of_paths;
 mod util;
 mod write_tree;
 
@@ -51,5 +52,6 @@ fn install_broken_pipe_guard() {
 
 fn main() -> ExitCode {
     install_broken_pipe_guard();
+    arks_remote::start_relative_paths_at(start_of_paths::of_a_remote);
     factory::dispatch_argv()
 }

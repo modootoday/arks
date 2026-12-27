@@ -7,6 +7,7 @@
 //!
 //! Spec: `.spec/sot/arks-cli-personality-factory.sot.md` rules 23-30.
 
+use super::alias;
 use super::config_check;
 use super::core::{
     Command, CommandContext, CommandLayer, CommandMeta, CommandTier, FlagExtension,
@@ -19,7 +20,7 @@ use super::global_opts::{GlobalOptions, GlobalParseAction, parse_global_options}
 use super::help_render;
 use super::layers::default_layers;
 use super::personality::{Personality, resolve_personality};
-use crate::error::CliError;
+use crate::error::{CliError, CliResult};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::process::ExitCode;
@@ -382,22 +383,49 @@ impl CommandRegistry {
                 GlobalParseAction::Dispatch { cmd, args, opts } => (cmd, args, opts),
                 other => return other,
             };
-            // A command always wins over an alias of the same name.
-            let alias = if self.is_command_name(personality, &cmd) {
-                None
-            } else {
-                super::alias::lookup(&cmd)
+            let value = match self.alias_value(personality, &cmd) {
+                Ok(Some(value)) => value,
+                Ok(None) => match expanded.first() {
+                    Some(name) if !self.is_command_name(personality, &cmd) => {
+                        return GlobalParseAction::Exit(alias::leads_nowhere(name, &cmd));
+                    }
+                    _ => return GlobalParseAction::Dispatch { cmd, args, opts },
+                },
+                Err(error) => {
+                    eprintln!("{error}");
+                    return GlobalParseAction::Exit(ExitCode::from(128));
+                }
             };
-            match alias {
-                None => return GlobalParseAction::Dispatch { cmd, args, opts },
-                Some(Err(msg)) => {
+            if args.first().is_some_and(|a| a == "--help") {
+                match self.help_of_alias(personality, &cmd, &value) {
+                    Ok(words) => {
+                        raw_args = words;
+                        continue;
+                    }
+                    Err(code) => return GlobalParseAction::Exit(code),
+                }
+            }
+            if matches!(args.as_slice(), [only] if only == "-h") {
+                eprintln!("{}", alias::described(&cmd, &value));
+            }
+            match alias::parse(&cmd, &value) {
+                Err(msg) => {
                     eprintln!("fatal: {msg}");
                     return GlobalParseAction::Exit(ExitCode::from(128));
                 }
-                Some(Ok(super::alias::Alias::Shell(command))) => {
-                    return GlobalParseAction::Exit(super::alias::run_shell(&command, &args));
+                Ok(alias::Alias::Shell(command)) => {
+                    return GlobalParseAction::Exit(alias::run_shell(&cmd, &command, &args));
                 }
-                Some(Ok(super::alias::Alias::Words(mut words))) => {
+                Ok(alias::Alias::Words(mut words)) => {
+                    let name = expanded.first().unwrap_or(&cmd);
+                    let command = match alias::command_word(name, &cmd, &words) {
+                        Ok(command) => command,
+                        Err(code) => return GlobalParseAction::Exit(code),
+                    };
+                    if *command == cmd {
+                        eprintln!("fatal: recursive alias: {cmd}");
+                        return GlobalParseAction::Exit(ExitCode::from(128));
+                    }
                     if expanded.contains(&cmd) {
                         // Git marks where the loop is entered and where it closes.
                         let last = expanded.len() - 1;
@@ -423,6 +451,33 @@ impl CommandRegistry {
                 }
             }
         }
+    }
+
+    /// The value of the alias `name`; a command always wins over an alias of the same name.
+    pub fn alias_value(&self, personality: Personality, name: &str) -> CliResult<Option<String>> {
+        if self.is_command_name(personality, name) {
+            return Ok(None);
+        }
+        alias::value_of(name)
+    }
+
+    /// `<alias> --help`: the help of the command that the alias begins with.
+    fn help_of_alias(
+        &self,
+        personality: Personality,
+        name: &str,
+        value: &str,
+    ) -> Result<Vec<String>, ExitCode> {
+        let words = alias::help_words(name, value)?;
+        let Some(first) = words.into_iter().next() else {
+            return Ok(vec!["help".into()]);
+        };
+        if self.is_command_name(personality, &first) {
+            return Ok(vec!["help".into(), first]);
+        }
+        // git leaves this to `man`, which ends with 16.
+        eprintln!("No manual entry for git{first}");
+        Err(ExitCode::from(16))
     }
 
     /// Whether `name` is a command of this personality or of the Git matrix.

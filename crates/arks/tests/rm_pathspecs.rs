@@ -272,7 +272,7 @@ fn a_hook_gets_the_options() {
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(
         &hook,
-        "#!/bin/sh\necho \"$GIT_LITERAL_PATHSPECS $GIT_ICASE_PATHSPECS\" >>\"$GIT_DIR/seen\"\n",
+        "#!/bin/sh\necho \"$GIT_LITERAL_PATHSPECS $GIT_ICASE_PATHSPECS\" >>\"${GIT_DIR:-.git}/seen\"\n",
     )
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();

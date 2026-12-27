@@ -247,6 +247,11 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
             args.remove(0);
             continue;
         }
+        match first.as_str() {
+            "--no-replace-objects" => crate::util::tell_programs("GIT_NO_REPLACE_OBJECTS", "1"),
+            "--no-optional-locks" => crate::util::tell_programs("GIT_OPTIONAL_LOCKS", "0"),
+            _ => {}
+        }
         if matches!(
             first.as_str(),
             "--no-pager"

@@ -1,0 +1,169 @@
+//! Where a hook runs and what its environment says about the repository.
+//!
+//! git(1) sets `GIT_DIR` and `GIT_WORK_TREE` for a hook only when the repository cannot be
+//! found from its directory alone. A hook that goes into another repository works there.
+//!
+//! Cite: <https://git-scm.com/docs/githooks>.
+
+use crate::cmd::hooks::hook_env_path;
+use arks_repo::{GitDirKind, Repository};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+/// The hooks around a commit, which are told where its index is.
+const WITH_INDEX: [&str; 5] = [
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+];
+
+static INDEX: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// While this lives, hooks are told of another index than the usual one.
+#[must_use = "the hooks get the usual index again when the guard is dropped"]
+pub(super) struct IndexOfHooks(());
+
+impl IndexOfHooks {
+    pub(super) fn is(path: &Path) -> Self {
+        *INDEX.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+        Self(())
+    }
+}
+
+impl Drop for IndexOfHooks {
+    fn drop(&mut self) {
+        *INDEX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+pub(crate) struct HookPlace {
+    /// The top of the work tree, or where the command was called when there is none.
+    dir: PathBuf,
+    /// `GIT_DIR`; without it the hook finds `.git` in its directory.
+    git_dir: Option<PathBuf>,
+    /// `GIT_WORK_TREE`.
+    work_tree: Option<PathBuf>,
+    /// `GIT_PREFIX`: from `dir` to where the command was called.
+    prefix: OsString,
+    /// The repository is the one that the command was called in.
+    own: bool,
+}
+
+fn real(path: &Path) -> PathBuf {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    arks_repo::without_verbatim_prefix(path)
+}
+
+impl HookPlace {
+    pub(crate) fn of(repo: &Repository) -> Self {
+        let top = crate::util::work_tree(repo).ok();
+        Self::in_the_own_repository(repo, top.as_deref()).unwrap_or_else(|| Self {
+            dir: top.clone().unwrap_or_else(|| repo.git_dir().to_path_buf()),
+            git_dir: Some(repo.git_dir().to_path_buf()),
+            work_tree: top,
+            prefix: OsString::new(),
+            own: false,
+        })
+    }
+
+    /// `None` when `repo` is another repository, such as the one of a submodule or a lane.
+    fn in_the_own_repository(repo: &Repository, top: Option<&Path>) -> Option<Self> {
+        let called_in = crate::util::cwd().ok()?;
+        let git_dir = real(repo.git_dir());
+        let used = crate::util::open_repo().ok()?;
+        if real(used.git_dir()) != git_dir {
+            return None;
+        }
+        let given = crate::util::effective_git_dir();
+        let Some(top) = top else {
+            let git_dir = given.unwrap_or_else(|| match real(&called_in) == git_dir {
+                true => PathBuf::from("."),
+                false => git_dir,
+            });
+            return Some(Self {
+                dir: called_in,
+                git_dir: Some(git_dir),
+                work_tree: None,
+                prefix: OsString::new(),
+                own: true,
+            });
+        };
+        let (from, to) = (real(&called_in), real(top));
+        let mut prefix = OsString::new();
+        if let Ok(below) = from.strip_prefix(&to)
+            && !below.as_os_str().is_empty()
+        {
+            prefix = below.as_os_str().to_os_string();
+            prefix.push("/");
+        }
+        #[cfg(windows)]
+        let prefix = OsString::from(prefix.to_string_lossy().replace('\\', "/"));
+        let named = crate::util::effective_work_tree().is_some();
+        let is_file = match &given {
+            Some(dir) => called_in.join(dir).is_file(),
+            None => used.kind() == GitDirKind::DotGitFile,
+        };
+        let says = |key| arks_config::ConfigSet::load(Some(repo.common_dir())).get(key);
+        let git_dir = if is_file {
+            Some(git_dir)
+        } else if given.is_none() && !named && says("core.worktree").is_none() {
+            None
+        } else if from == to {
+            Some(given.unwrap_or_else(|| PathBuf::from(".git")))
+        } else if from.starts_with(&to) {
+            Some(git_dir)
+        } else {
+            let below = git_dir.strip_prefix(&to).map(Path::to_path_buf);
+            Some(below.unwrap_or(git_dir))
+        };
+        Some(Self {
+            dir: top.to_path_buf(),
+            git_dir,
+            work_tree: named.then(|| PathBuf::from(".")),
+            prefix,
+            own: true,
+        })
+    }
+
+    /// `path` as the hook is told of it: from the git directory, when it is in there.
+    fn named(&self, repo: &Repository, path: &Path) -> PathBuf {
+        let Ok(below) = path.strip_prefix(repo.git_dir()) else {
+            return path.to_path_buf();
+        };
+        let git_dir = self.git_dir.as_deref().unwrap_or(Path::new(".git"));
+        let git_dir = git_dir.components().filter(|c| *c != Component::CurDir);
+        git_dir.collect::<PathBuf>().join(below)
+    }
+
+    /// [`Self::named`] for an argument or a message.
+    pub(crate) fn shown(&self, repo: &Repository, path: &Path) -> String {
+        let path = hook_env_path(&self.named(repo, path));
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Let `hook` start here, with the variables that git sets.
+    pub(crate) fn apply(&self, hook: &mut Command, repo: &Repository, name: &str) {
+        hook.current_dir(&self.dir).env("GIT_PREFIX", &self.prefix);
+        if let Some(dir) = &self.git_dir {
+            hook.env("GIT_DIR", hook_env_path(dir));
+        }
+        if let Some(dir) = &self.work_tree {
+            hook.env("GIT_WORK_TREE", hook_env_path(dir));
+        }
+        if !self.own || !WITH_INDEX.contains(&name) {
+            return;
+        }
+        let other = INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let given = std::env::var_os("GIT_INDEX_FILE").is_some_and(|name| !name.is_empty());
+        if let Some(index) = other {
+            hook.env("GIT_INDEX_FILE", hook_env_path(&index));
+        } else if !given {
+            let index = self.named(repo, &repo.git_dir().join("index"));
+            hook.env("GIT_INDEX_FILE", hook_env_path(&index));
+        }
+    }
+}

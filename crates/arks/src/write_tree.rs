@@ -24,7 +24,63 @@ pub fn write_tree_and_cache_tree(
     format: ObjectFormat,
 ) -> CliResult<(Oid, CacheTree)> {
     let staged: Vec<&IndexEntry> = entries.iter().filter(|e| e.stage() == 0).collect();
-    write_tree_level(store, &staged, "", "", format)
+    write_tree_level(store, &staged, "", "", format, &mut Contents::NotLookedAt)
+}
+
+/// As [`write_tree_and_cache_tree`], and the first file whose content the store does not have, in
+/// the words of git. Then the trees above it are not written. The files of a tree that is there
+/// already are not looked at again, and in a partial clone the other side may have the content.
+///
+/// Cite: <https://git-scm.com/docs/git-write-tree#Documentation/git-write-tree.txt---missing-ok>.
+pub fn write_tree_of_known_files(
+    repo: &mut Repository,
+    entries: &[IndexEntry],
+) -> CliResult<(Oid, CacheTree, Option<String>)> {
+    let staged: Vec<&IndexEntry> = entries.iter().filter(|e| e.stage() == 0).collect();
+    let mut contents = match crate::cmd::backfill::is_partial_clone(repo) {
+        true => Contents::NotLookedAt,
+        false => Contents::AllThere,
+    };
+    let format = repo.object_format();
+    let store = repo.store_mut();
+    let (oid, cache_tree) = write_tree_level(store, &staged, "", "", format, &mut contents)?;
+    let missing = match contents {
+        Contents::Missing(what) => Some(what),
+        Contents::AllThere | Contents::NotLookedAt => None,
+    };
+    Ok((oid, cache_tree, missing))
+}
+
+/// Whether the store has the content of the files so far.
+enum Contents {
+    NotLookedAt,
+    AllThere,
+    Missing(String),
+}
+
+impl Contents {
+    /// Look at the `files` of the tree `oid`; whether the tree may be written.
+    fn look_at(
+        &mut self,
+        store: &FilesystemGitStore,
+        files: &BTreeMap<&str, &IndexEntry>,
+        oid: &Oid,
+    ) -> CliResult<bool> {
+        match self {
+            Self::NotLookedAt => return Ok(true),
+            Self::Missing(_) => return Ok(false),
+            Self::AllThere if store.exists(oid)? => return Ok(true),
+            Self::AllThere => {}
+        }
+        for e in files.values() {
+            if TreeMode::from_index_mode(e.mode)? != TreeMode::Gitlink && !store.exists(&e.oid)? {
+                let (oid, path) = (e.oid.to_hex(), &e.path);
+                *self = Self::Missing(format!("invalid object {:06o} {oid} for '{path}'", e.mode));
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 fn write_tree_level(
@@ -33,6 +89,7 @@ fn write_tree_level(
     name: &str,
     prefix: &str,
     format: ObjectFormat,
+    contents: &mut Contents,
 ) -> CliResult<(Oid, CacheTree)> {
     let mut files: BTreeMap<&str, &IndexEntry> = BTreeMap::new();
     let mut sparse_dirs: BTreeMap<&str, &IndexEntry> = BTreeMap::new();
@@ -108,7 +165,8 @@ fn write_tree_level(
         } else {
             format!("{prefix}/{dname}")
         };
-        let (oid, child_ct) = write_tree_level(store, &children, dname, &child_prefix, format)?;
+        let (oid, child_ct) =
+            write_tree_level(store, &children, dname, &child_prefix, format, contents)?;
         total_count += child_ct.entry_count;
         subtrees.push(child_ct);
         tree_entries.push(TreeEntry {
@@ -121,7 +179,10 @@ fn write_tree_level(
 
     let tree = Tree::new(tree_entries)?;
     let obj = RawObject::new(ObjectKind::Tree, tree.encode()?);
-    let oid = store.put(format, &obj)?;
+    let mut oid = obj.oid(format)?;
+    if contents.look_at(store, &files, &oid)? {
+        oid = store.put(format, &obj)?;
+    }
     Ok((
         oid,
         CacheTree {

@@ -59,7 +59,7 @@ pub(super) fn write_patch<W: Write>(
         function_context: o.function_context,
     };
     let ignorable =
-        |s: usize, e: usize| -> bool { super::emit::run_ignorable(o, &ops, &al, &bl, s, e) };
+        |s: usize, e: usize| -> bool { super::ignored::run_ignorable(o, &ops, &al, &bl, s, e) };
     let hunks = xdiff::hunks(&ops, &al, ho, &ignorable, &|l| section(l).is_some());
     let pos = xdiff::positions(&ops);
     for h in hunks {

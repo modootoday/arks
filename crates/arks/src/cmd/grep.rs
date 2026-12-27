@@ -16,9 +16,13 @@
 //! alternative. Exit status 1 when nothing matched.
 //! Primary: <https://git-scm.com/docs/git-grep>.
 
+mod literal;
+
 use crate::cmd::bre::Bre;
+use crate::cmd::file_kind::FileKinds;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
+use literal::{BmhSearcher, LiteralPrefilter};
 use std::fs;
 use std::io::Write;
 
@@ -583,164 +587,11 @@ impl<W: Write> Out<'_, W> {
     }
 }
 
-/// Zero-dependency Boyer-Moore-Horspool byte searcher for literal needles.
-struct BmhSearcher<'a> {
-    needle: &'a [u8],
-    skip: [usize; 256],
-}
-
-impl<'a> BmhSearcher<'a> {
-    fn new(needle: &'a [u8]) -> Self {
-        let n = needle.len();
-        let mut skip = [n.max(1); 256];
-        if n > 1 {
-            let last = n - 1;
-            for (i, &b) in needle[..last].iter().enumerate() {
-                skip[b as usize] = last - i;
-            }
-        }
-        Self { needle, skip }
-    }
-
-    #[inline]
-    fn find(&self, haystack: &[u8]) -> Option<usize> {
-        let n = self.needle.len();
-        if n == 0 {
-            return Some(0);
-        }
-        if haystack.len() < n {
-            return None;
-        }
-        if n == 1 {
-            let b0 = self.needle[0];
-            return haystack.iter().position(|&b| b == b0);
-        }
-        let last = n - 1;
-        let last_b = self.needle[last];
-        let limit = haystack.len() - n;
-        let mut i = 0usize;
-        while i <= limit {
-            let c = haystack[i + last];
-            if c == last_b && &haystack[i..i + n] == self.needle {
-                return Some(i);
-            }
-            i += self.skip[c as usize];
-        }
-        None
-    }
-
-    #[inline]
-    fn contains(&self, haystack: &[u8]) -> bool {
-        self.find(haystack).is_some()
-    }
-}
-
-/// Whole-buffer byte prefilter for single positive literal patterns.
-///
-/// When present, any file whose raw bytes do not contain the literal needle
-/// cannot possibly match any line, letting workers skip line splitting and
-/// `Bre` matching in sub-microsecond time without relaxing any grep flag.
-enum LiteralPrefilter<'a> {
-    Exact(Box<BmhSearcher<'a>>),
-    AsciiIcase(Vec<u8>),
-}
-
-impl<'a> LiteralPrefilter<'a> {
-    fn from_query(o: &Opts, expr: &Expr, patterns: &'a [String]) -> Option<Self> {
-        if !matches!(expr, Expr::Pat(0)) || o.invert || o.files_without {
-            return None;
-        }
-        let pat = patterns.first()?.as_str();
-        if pat.is_empty() || pat.contains('\n') {
-            return None;
-        }
-        let is_literal = match o.syntax {
-            Syntax::Fixed => true,
-            Syntax::Basic => !pat
-                .bytes()
-                .any(|b| matches!(b, b'.' | b'[' | b']' | b'\\' | b'*' | b'^' | b'$')),
-            Syntax::Extended | Syntax::Perl => !pat.bytes().any(|b| {
-                matches!(
-                    b,
-                    b'.' | b'['
-                        | b']'
-                        | b'\\'
-                        | b'*'
-                        | b'^'
-                        | b'$'
-                        | b'+'
-                        | b'?'
-                        | b'('
-                        | b')'
-                        | b'|'
-                        | b'{'
-                        | b'}'
-                )
-            }),
-        };
-        if !is_literal {
-            return None;
-        }
-        if !o.icase {
-            Some(Self::Exact(Box::new(BmhSearcher::new(pat.as_bytes()))))
-        } else if pat.is_ascii() {
-            Some(Self::AsciiIcase(
-                pat.as_bytes().iter().map(u8::to_ascii_lowercase).collect(),
-            ))
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn may_match(&self, bytes: &[u8]) -> bool {
-        match self {
-            Self::Exact(bmh) => bmh.contains(bytes),
-            Self::AsciiIcase(lower) => contains_ascii_icase(bytes, lower),
-        }
-    }
-
-    #[inline]
-    fn exact_bmh(&self) -> Option<&BmhSearcher<'a>> {
-        match self {
-            Self::Exact(bmh) => Some(bmh.as_ref()),
-            Self::AsciiIcase(_) => None,
-        }
-    }
-}
-
-#[inline]
-fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    let n = needle_lower.len();
-    if n == 0 {
-        return true;
-    }
-    if haystack.len() < n {
-        return false;
-    }
-    let first = needle_lower[0];
-    let last_idx = n - 1;
-    let last = needle_lower[last_idx];
-    let end = haystack.len() - last_idx;
-    let mut pos = 0;
-    while let Some(rel) = haystack[pos..end]
-        .iter()
-        .position(|b| b.to_ascii_lowercase() == first)
-    {
-        let i = pos + rel;
-        if haystack[i + last_idx].to_ascii_lowercase() == last
-            && haystack[i..i + n].eq_ignore_ascii_case(needle_lower)
-        {
-            return true;
-        }
-        pos = i + 1;
-    }
-    false
-}
-
 /// One searched file: display name and bytes.
 struct Source {
     name: String,
+    /// From the top of the work tree.
+    path: String,
     bytes: Vec<u8>,
 }
 
@@ -915,6 +766,7 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
             &cwd,
             true,
             "",
+            &FileKinds::new(None),
             &files,
         );
     }
@@ -969,6 +821,7 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
             && depth_ok(p, &specs, o.max_depth)
     };
 
+    let kinds = FileKinds::new(Some(&repo));
     if revs.is_empty() && !o.cached {
         // Streaming parallel working-tree grep: avoid loading all files into RAM
         // and skip parsing full `IndexEntry` metadata when scanning the whole index.
@@ -1042,6 +895,7 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
             &work,
             cwd_is_work,
             &prefix,
+            &kinds,
             &wt_paths,
         );
     }
@@ -1065,6 +919,7 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
             }
             sources.push(Source {
                 name: format_display_path(&e.path, &prefix, o.full_name),
+                path: e.path.clone(),
                 bytes: obj.payload.clone(),
             });
         }
@@ -1083,12 +938,14 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
                 }
                 sources.push(Source {
                     name: format!("{name}:{}", format_display_path(k, &prefix, o.full_name)),
+                    path: k.clone(),
                     bytes: obj.payload.clone(),
                 });
             }
         }
     }
-    search(&o, &expr, &pats, &positive, prefilter.as_ref(), &sources)
+    let prefilter = prefilter.as_ref();
+    search(&o, &expr, &pats, &positive, prefilter, &kinds, &sources)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1101,6 +958,7 @@ fn search_worktree_streaming(
     base_dir: &std::path::Path,
     use_rel_paths: bool,
     prefix: &str,
+    kinds: &FileKinds,
     files: &[String],
 ) -> CliResult<()> {
     let pager_on = match &o.pager {
@@ -1215,6 +1073,7 @@ fn search_worktree_streaming(
                                 pager_on,
                                 ctx_on,
                                 name,
+                                &|| kinds.binary(rel),
                                 &buf,
                                 &mut one,
                                 &mut first_local,
@@ -1240,6 +1099,7 @@ fn search_worktree_streaming(
                                 pager_on,
                                 ctx_on,
                                 name,
+                                &|| kinds.binary(rel),
                                 &buf,
                                 &mut flat_out,
                                 &mut first_local,
@@ -1334,7 +1194,7 @@ fn process_file_literal_fast<W: Write>(
     pager_on: bool,
     name: &str,
     bytes: &[u8],
-    binary: bool,
+    binary: &dyn Fn() -> bool,
     out: &mut Out<'_, W>,
     first_file: &mut bool,
     printed_any_group: &mut bool,
@@ -1374,7 +1234,7 @@ fn process_file_literal_fast<W: Write>(
             listed_without: false,
         });
     }
-    if binary && !o.count {
+    if !o.count && binary() {
         writeln!(out.w, "Binary file {name} matches")?;
         return Ok(FileResult {
             any: true,
@@ -1462,6 +1322,7 @@ fn process_file<W: Write>(
     pager_on: bool,
     ctx_on: bool,
     name: &str,
+    kind: &dyn Fn() -> Option<bool>,
     bytes: &[u8],
     out: &mut Out<'_, W>,
     first_file: &mut bool,
@@ -1476,8 +1337,10 @@ fn process_file<W: Write>(
             listed_without: false,
         });
     }
-    let binary = !o.text && bytes[..bytes.len().min(8000)].contains(&0);
-    if binary && o.skip_binary {
+    // Asked only where lines would be shown: most files have no hit.
+    let by_content = || bytes[..bytes.len().min(8000)].contains(&0);
+    let binary = || !o.text && kind().unwrap_or_else(by_content);
+    if o.skip_binary && binary() {
         return Ok(FileResult {
             any: false,
             listed_without: false,
@@ -1501,7 +1364,7 @@ fn process_file<W: Write>(
             pager_on,
             name,
             bytes,
-            binary,
+            &binary,
             out,
             first_file,
             printed_any_group,
@@ -1600,7 +1463,7 @@ fn process_file<W: Write>(
             listed_without: false,
         });
     }
-    if binary {
+    if binary() {
         writeln!(out.w, "Binary file {name} matches")?;
         return Ok(FileResult {
             any,
@@ -1731,6 +1594,7 @@ fn search(
     pats: &[Bre],
     positive: &[usize],
     prefilter: Option<&LiteralPrefilter<'_>>,
+    kinds: &FileKinds,
     sources: &[Source],
 ) -> CliResult<()> {
     let stdout = std::io::stdout();
@@ -1765,6 +1629,7 @@ fn search(
             pager_on,
             ctx_on,
             &src.name,
+            &|| kinds.binary(&src.path),
             &src.bytes,
             &mut out,
             &mut first_file,

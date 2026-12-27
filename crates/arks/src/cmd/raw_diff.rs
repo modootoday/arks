@@ -16,6 +16,7 @@
 use crate::cmd::diff_cmd::finish_output;
 use crate::cmd::diffcore::combined;
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
+use crate::cmd::diffcore::exit_status::exit_status;
 use crate::cmd::diffcore::options::{Args, DiffOptions};
 use crate::cmd::diffcore::sources::{
     DiffWorktreeCtx, index_entries, index_side, tree_sides, worktree_side_with_ctx,
@@ -130,13 +131,6 @@ fn defaults(o: &mut Opts) {
     }
 }
 
-fn status_of(o: &Opts, pairs: &[Pair]) -> CliResult<()> {
-    if o.diff.exit_code && !pairs.is_empty() {
-        return Err(CliError::silent(1));
-    }
-    Ok(())
-}
-
 fn tree_of(repo: &Repository, r: &str) -> CliResult<Oid> {
     let oid = resolve_rev(repo, r).map_err(|_| {
         CliError::fatal(format!(
@@ -214,9 +208,8 @@ fn commit_header(
     Ok(())
 }
 
-/// One commit as `diff-tree <commit>` shows it. Returns whether anything
-/// differed.
-fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) -> CliResult<bool> {
+/// One commit as `diff-tree <commit>` shows it.
+fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) -> CliResult<()> {
     let repo = c.repo;
     let cm = read_commit(repo, commit)?;
     let ctx = EmitCtx {
@@ -228,7 +221,7 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
             let parents: Vec<Oid> = cm.parents.to_vec();
             let entries = combined::entries(c, &o.diff, &parents, commit, &o.specs)?;
             if entries.is_empty() && !o.always && !o.diff.no_output {
-                return Ok(false);
+                return Ok(());
             }
             let first_parent = if combined::wants_stat(&o.diff) {
                 let pt = read_commit(repo, &parents[0])?.tree;
@@ -250,15 +243,14 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
                 &first_parent,
                 &entries,
             )?;
-            return Ok(!entries.is_empty());
+            return Ok(());
         }
         if !o.split_merges {
             if o.always {
                 commit_header(out, repo, o, commit, None)?;
             }
-            return Ok(false);
+            return Ok(());
         }
-        let mut any = false;
         for p in &cm.parents {
             let pt = read_commit(repo, p)?.tree;
             let pairs = tree_queue(c, o, Some(&pt), Some(&cm.tree))?;
@@ -267,9 +259,8 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
             }
             commit_header(out, repo, o, commit, None)?;
             emit(out, c, &o.diff, ctx, &pairs)?;
-            any |= !pairs.is_empty();
         }
-        return Ok(any);
+        return Ok(());
     }
     let parent_tree = match cm.parents.first() {
         Some(p) => Some(read_commit(repo, p)?.tree),
@@ -278,16 +269,15 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
             if o.always || o.diff.no_output {
                 commit_header(out, repo, o, commit, None)?;
             }
-            return Ok(false);
+            return Ok(());
         }
     };
     let pairs = tree_queue(c, o, parent_tree.as_ref(), Some(&cm.tree))?;
     if pairs.is_empty() && !o.always && !o.diff.no_output {
-        return Ok(false);
+        return Ok(());
     }
     commit_header(out, repo, o, commit, None)?;
-    emit(out, c, &o.diff, ctx, &pairs)?;
-    Ok(!pairs.is_empty())
+    emit(out, c, &o.diff, ctx, &pairs)
 }
 
 fn resolve_cwd_context(repo: &Repository, o: &mut Opts) -> CliResult<()> {
@@ -328,7 +318,6 @@ pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
         // Paths given on the command line stay pathspecs.
         o.specs.append(&mut o.revs);
         resolve_cwd_context(&repo, &mut o)?;
-        let mut any = false;
         for line in io::stdin().lock().lines() {
             let line = line?;
             let words: Vec<&str> = line.split_whitespace().collect();
@@ -347,10 +336,9 @@ pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
                         writeln!(out, "{} {}", a.to_hex(), b.to_hex())?;
                     }
                     emit(&mut out, &c, &o.diff, ctx, &pairs)?;
-                    any |= !pairs.is_empty();
                 }
                 [Some(a), ..] => {
-                    any |= diff_commit(&mut out, &c, &o, a)?;
+                    diff_commit(&mut out, &c, &o, a)?;
                 }
                 _ => {
                     writeln!(out, "{line}")?;
@@ -359,11 +347,7 @@ pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
             out.flush()?;
         }
         out.flush()?;
-        return if o.diff.exit_code && any {
-            Err(CliError::silent(1))
-        } else {
-            Ok(())
-        };
+        return exit_status(&o.diff);
     }
     let mut revs = o.revs.clone();
     // Arguments after the tree-ishes are paths.
@@ -388,12 +372,9 @@ pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
             let Some(commit) = is_commit else {
                 return Err(CliError::fatal(format!("{one}: not a commit")));
             };
-            let any = diff_commit(&mut out, &c, &o, &commit)?;
+            diff_commit(&mut out, &c, &o, &commit)?;
             out.flush()?;
-            if o.diff.exit_code && any {
-                return Err(CliError::silent(1));
-            }
-            Ok(())
+            exit_status(&o.diff)
         }
         [a, b] => {
             let (mut ta, tb) = (tree_of(&repo, a)?, tree_of(&repo, b)?);
@@ -406,7 +387,7 @@ pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
             let pairs = tree_queue(&c, &o, Some(&ta), Some(&tb))?;
             emit(&mut out, &c, &o.diff, ctx, &pairs)?;
             out.flush()?;
-            status_of(&o, &pairs)
+            exit_status(&o.diff)
         }
         _ => Err(CliError::Usage(
             "git diff-tree [--stdin] [-m] [-s] [-v] [--no-commit-id] [--pretty]\n              \

@@ -15,6 +15,7 @@ pub(crate) use add::{
 };
 
 use crate::cmd::pathspec_args::shown;
+use crate::cmd::rev_path;
 use crate::cmd::shared::{committer_signature, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{FORMAT, cwd, open_repo};
@@ -536,7 +537,10 @@ pub fn cmd_update_ref(args: &[String]) -> CliResult<()> {
     op.apply(&mut repo, &target, &opts)
 }
 
-pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
+pub fn cmd_rev_parse(mut args: &[String]) -> CliResult<()> {
+    if crate::cmd::other_repository::lists_variables_first(&mut args) {
+        return Ok(());
+    }
     // Sy-1: `--abbrev-ref` / `--verify` / `--symbolic-full-name` (git-rev-parse).
     // Cloud drop-in §O: `--short[=n]`, `-q`, `--show-toplevel`, `--git-dir`,
     // `--absolute-git-dir`, `--git-common-dir`, `--show-prefix`, `--show-cdup`,
@@ -637,6 +641,7 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
                 Some(w) => println!("{}", shown(w)),
                 None => {}
             },
+            "--local-env-vars" => crate::cmd::other_repository::list_variables(),
             "--is-inside-work-tree" => println!("{inside_work}"),
             "--is-inside-git-dir" => {
                 println!("{}", canon(&cwd).starts_with(canon(repo.git_dir())))
@@ -729,16 +734,10 @@ pub fn cmd_rev_parse(args: &[String]) -> CliResult<()> {
 /// One non-`--verify` rev-parse argument: `<rev>`, `^<rev>`, `A..B`, `A...B`;
 /// an unresolvable argument is echoed and must name a working-tree path.
 fn print_rev_arg(repo: &Repository, rev: &str, work: Option<&Path>) -> CliResult<()> {
-    let res = |r: &str| resolve_rev(repo, if r.is_empty() { "HEAD" } else { r });
-    let range = match rev.split_once("...") {
-        Some((l, r)) => Some((l, r, true)),
-        None => rev.split_once("..").map(|(l, r)| (l, r, false)),
-    };
-    if let Some((l, r, symmetric)) = range
-        && let (Ok(a), Ok(b)) = (res(l), res(r))
-    {
+    if let Some(range) = rev_path::range(repo, rev) {
+        let (a, b) = range.oids;
         println!("{}", b.to_hex());
-        if !symmetric {
+        if !range.symmetric {
             println!("^{}", a.to_hex());
         } else {
             println!("{}", a.to_hex());
@@ -750,28 +749,27 @@ fn print_rev_arg(repo: &Repository, rev: &str, work: Option<&Path>) -> CliResult
     }
     // A range that does not resolve is still tried whole: the dots may sit
     // inside a `:/<text>` or `^{/<text>}` search text (gitrevisions).
-    if let Some(x) = rev.strip_prefix('^') {
-        if let Ok(o) = resolve_rev(repo, x) {
-            println!("^{}", o.to_hex());
+    let (mark, name) = match rev.strip_prefix('^') {
+        Some(name) => ("^", name),
+        None => ("", rev),
+    };
+    let error = match resolve_rev(repo, name) {
+        Ok(oid) => {
+            println!("{mark}{}", oid.to_hex());
             return Ok(());
         }
-    } else if let Ok(o) = resolve_rev(repo, rev) {
-        println!("{}", o.to_hex());
-        return Ok(());
+        Err(error) => rev_path::unresolved(rev, error),
+    };
+    // A path that leads out ends the command before the word is printed.
+    if rev_path::leads_out(repo, name) {
+        return Err(error);
     }
     println!("{rev}");
     let exists = work.is_some_and(|w| {
         let cwd = crate::util::cwd().unwrap_or_else(|_| w.to_path_buf());
         cwd.join(rev).exists()
     });
-    if !exists {
-        return Err(CliError::fatal(format!(
-            "ambiguous argument '{rev}': unknown revision or path not in the working tree.\n\
-             Use '--' to separate paths from revisions, like this:\n\
-             'git <command> [<revision>...] -- [<file>...]'"
-        )));
-    }
-    Ok(())
+    if exists { Ok(()) } else { Err(error) }
 }
 
 /// Short unambiguous ref name (`git rev-parse --abbrev-ref`).
@@ -804,12 +802,10 @@ fn abbreviate_ref(repo: &Repository, rev: &str) -> CliResult<String> {
 }
 
 fn symbolic_full_name(repo: &Repository, rev: &str) -> CliResult<String> {
-    if rev == "HEAD" {
+    if matches!(rev, "HEAD" | "@") {
         return match repo.head_target()? {
             RefTarget::Symbolic(s) => Ok(s),
-            RefTarget::Direct(_) => Err(CliError::Msg(
-                "rev-parse --symbolic-full-name: detached HEAD".into(),
-            )),
+            RefTarget::Direct(_) => Ok("HEAD".into()),
         };
     }
     if rev.starts_with("refs/") {
@@ -844,42 +840,14 @@ fn shorten_ref_name(full: &str) -> String {
 /// `-s`: append `Signed-off-by: <committer>` unless it is already the last
 /// trailer; a message ending in a trailer block gets no blank separator.
 /// Cite: https://git-scm.com/docs/git-commit#Documentation/git-commit.txt---signoff
-pub(crate) fn add_signoff(message: &str) -> String {
+///
+/// `at_end`: see [`append_line`](crate::cmd::trailers::append_line).
+pub(crate) fn add_signoff(message: &str, at_end: bool) -> String {
     let Ok(c) = committer_signature() else {
         return message.to_string();
     };
     let line = format!("Signed-off-by: {} <{}>", c.name, c.email);
-    let body = message.trim_end_matches('\n');
-    if body.lines().last() == Some(line.as_str()) {
-        return format!("{body}\n");
-    }
-    let last_para = body.rsplit("\n\n").next().unwrap_or("");
-    let is_trailer = |l: &str| {
-        l.split_once(": ").is_some_and(|(k, _)| {
-            !k.is_empty() && k.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
-        })
-    };
-    let has_paragraphs = body.contains("\n\n");
-    if has_paragraphs && !last_para.is_empty() && last_para.lines().all(is_trailer) {
-        format!("{body}\n{line}\n")
-    } else {
-        format!("{body}\n\n{line}\n")
-    }
-}
-
-/// git-commit summary (builtin/commit.c `print_summary`): `[<branch> <abbrev>] <subject>`,
-/// ` Author:` when it differs from the committer, ` Date:` for amend, then the
-/// shortstat line and `create mode` / `delete mode` lines.
-/// Subject as the summary shows it: the first paragraph's lines joined with
-/// a space, trailing whitespace dropped, leading whitespace kept.
-fn summary_subject(msg: &str) -> String {
-    msg.split("\n\n")
-        .next()
-        .unwrap_or("")
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join(" ")
+    crate::cmd::trailers::append_line(message, &line, at_end)
 }
 
 pub fn cmd_status(args: &[String]) -> CliResult<()> {
@@ -891,8 +859,9 @@ pub(crate) fn amend_status(args: &[String]) -> CliResult<()> {
     status::cmd_status(args, true)
 }
 
-/// git `print_commit_summary`; the author date shows when it differs from the committer date (amend,
-/// sequencer commits).
+/// The lines after a commit: `[<branch> <abbrev>] <subject>`, ` Author:` when it differs from the
+/// committer, ` Date:` when the two dates differ (amend, sequencer commits), then the shortstat
+/// line and the `create mode` / `delete mode` lines.
 pub(crate) fn print_commit_summary(repo: &Repository, coid: &Oid) -> CliResult<()> {
     print_commit_summary_dated(repo, coid, None)
 }
@@ -922,7 +891,7 @@ pub(crate) fn print_commit_summary_dated(
     let mut out = format!(
         "[{label}{root} {}] {}\n",
         crate::cmd::shared::abbrev_hex(repo, coid, 7),
-        summary_subject(&c.message)
+        crate::cmd::log_format::summary_subject(&c.message)
     );
     if (c.author.name.as_str(), c.author.email.as_str())
         != (c.committer.name.as_str(), c.committer.email.as_str())

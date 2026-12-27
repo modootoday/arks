@@ -580,6 +580,33 @@ pub(super) fn open_populated(sp: &Super, path: &str) -> CliResult<Option<Reposit
     crate::util::find_repo_at(&sp.work.join(path))
 }
 
+/// Run `f` with the current directory at `dir`.
+pub(super) fn at_directory<T>(dir: &Path, f: impl FnOnce() -> CliResult<T>) -> CliResult<T> {
+    let prev = std::env::current_dir()?;
+    std::env::set_current_dir(dir)?;
+    let result = f();
+    let _ = std::env::set_current_dir(prev);
+    result
+}
+
+/// Refuse an address that `submodule add` cannot record: it is absolute, has a colon, or begins
+/// with `./` or `../`, and the last two only at the top of the work tree (`below` is false).
+/// The words are those of git.
+pub(super) fn check_address(url: &str, below: bool) -> CliResult<()> {
+    if is_relative_url(url) {
+        if below {
+            return Err(CliError::fatal(
+                "Relative path can only be used from the toplevel of the working tree",
+            ));
+        }
+    } else if !Path::new(url).is_absolute() && !url.starts_with('/') && !url.contains(':') {
+        return Err(CliError::fatal(format!(
+            "repo URL: '{url}' must be absolute or begin with ./|../"
+        )));
+    }
+    Ok(())
+}
+
 /// Run `f` for the submodule at `dir`, with the current directory there. `stopped` says that
 /// it went wrong inside, after the words for what it was.
 pub(super) fn in_submodule<T>(
@@ -587,10 +614,9 @@ pub(super) fn in_submodule<T>(
     stopped: &str,
     f: impl FnOnce(Super) -> CliResult<T>,
 ) -> CliResult<T> {
-    let prev = std::env::current_dir()?;
-    std::env::set_current_dir(dir)?;
-    let r = arks_config::in_another_repository(|| Super::at(dir).and_then(f));
-    let _ = std::env::set_current_dir(prev);
+    let r = at_directory(dir, || {
+        arks_config::in_another_repository(|| Super::at(dir).and_then(f))
+    });
     r.map_err(|inside| {
         let words = match &inside {
             CliError::Msg(words) => format!("error: {words}\n"),

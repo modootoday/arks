@@ -500,6 +500,18 @@ fn join(it: impl Iterator<Item = String>) -> String {
     it.collect::<Vec<_>>().join(" ")
 }
 
+/// Subject as the summary shows it: the first paragraph's lines joined with
+/// a space, trailing whitespace dropped, leading whitespace kept.
+pub(crate) fn summary_subject(msg: &str) -> String {
+    msg.split("\n\n")
+        .next()
+        .unwrap_or("")
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Subject = first paragraph joined with spaces (git `%s`).
 pub fn subject_line(msg: &str) -> String {
     msg.split("\n\n")

@@ -72,12 +72,13 @@ pub use clone::{
     clone_ssh, clone_ssh_with,
 };
 pub use config::{
-    RemoteConfig, add_remote, get_remote, list_remotes, remove_remote, set_remote_url,
+    RemoteConfig, add_remote, get_remote, list_remotes, map_refspec, remove_remote, set_remote_url,
 };
 pub use credential::{
     Credential, CredentialSource, approve as credential_approve, fill as credential_fill,
     reject as credential_reject, run_helper as credential_run_helper,
 };
+pub use dumb::{head_branch_without_file, own_files_of_refs};
 pub use error::RemoteError;
 pub use feed::feed_and_wait;
 pub use fetch::{
@@ -95,7 +96,9 @@ pub use kinetic::{
     kinetic_api_base, kinetic_v1_command_http, kinetic_v1_command_ssh, probe_kinetic_v1_v2_http,
     push_onto_http,
 };
-pub use local::{copy_objects, is_local_remote, local_refs, open_local_remote};
+pub use local::{
+    copy_objects, is_local_remote, local_refs, open_local_remote, start_relative_paths_at,
+};
 pub use ls_remote::{RemoteRef, ls_remote, ls_remote_for_push, ls_remote_with_head};
 pub use os_store::{OsStore, run_os_store_helper, select_os_store};
 pub use push::{

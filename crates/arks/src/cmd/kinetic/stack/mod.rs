@@ -17,6 +17,7 @@ use crate::cmd::kinetic::{
     flatten_tree_local, load_view_and_dag, materialize_commit_to_worktree, open_kinetic_and_sync,
     open_kinetic_if_enabled, wants_help_flag,
 };
+use crate::cmd::push_peer::PeerRefs;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_hub::stack::{
@@ -34,7 +35,7 @@ use arks_object::Commit;
 use arks_oid::{Oid, OidKind};
 use arks_remote::{
     FetchOptions, GitDaemonUrl, PushOptions, PushRefStatus, PushUpdate, SshRemoteUrl,
-    fetch_remote_with, ls_remote_for_push, push_git_report, push_http_report, push_ssh_report,
+    fetch_remote_with, push_git_report, push_http_report, push_ssh_report,
 };
 use arks_repo::Repository;
 use serde::Serialize;
@@ -232,13 +233,15 @@ fn push_stack_branches(
     }
 
     // Query receive-pack ref advertisement first to populate `expected_old` per branch.
-    let advertised = ls_remote_for_push(remote_url).map_err(|e| {
-        CliError::Msg(format!(
-            "stack push failed to query remote refs at `{remote_url}`: {e}"
-        ))
-    })?;
-    let remote_refs: HashMap<String, Oid> =
-        advertised.into_iter().map(|r| (r.name, r.oid)).collect();
+    let names = specs.iter().map(|s| format!("refs/heads/{}", s.branch));
+    let advertised = PeerRefs::of(remote_url)
+        .and_then(|mut refs| refs.ask(names).map(|()| refs))
+        .map_err(|e| {
+            CliError::Msg(format!(
+                "stack push failed to query remote refs at `{remote_url}`: {e}"
+            ))
+        })?;
+    let remote_refs: HashMap<String, Oid> = advertised.iter().cloned().collect();
 
     let absent_expected = zero_oid_for_kind(repo.oid_kind());
 

@@ -413,8 +413,23 @@ impl DiffOptions {
     }
 
     fn set_patch(&mut self) {
-        self.patch = true;
+        self.format().patch = true;
+    }
+
+    /// A format lifts an earlier `-s`.
+    fn format(&mut self) -> &mut Self {
         self.no_output = false;
+        self
+    }
+
+    /// `-s` takes back every format before it.
+    fn drop_formats(&mut self) {
+        (self.patch, self.raw, self.stat) = (false, false, false);
+        (self.name_only, self.name_status) = (false, false);
+        (self.numstat, self.shortstat) = (false, false);
+        (self.summary, self.check) = (false, false);
+        self.dirstat = None;
+        self.no_output = true;
     }
 
     /// Try to consume the option at `a.cur()` (and its value).
@@ -423,9 +438,8 @@ impl DiffOptions {
         let cur = a.cur();
         match cur {
             "-p" | "-u" | "--patch" => self.set_patch(),
-            "-s" | "--no-patch" => self.no_output = true,
-            // Only the patch options lift an earlier `-s` (pin 2.39.5).
-            "--raw" => self.raw = true,
+            "-s" | "--no-patch" => self.drop_formats(),
+            "--raw" => self.format().raw = true,
             "--patch-with-raw" => {
                 self.set_patch();
                 self.raw = true;
@@ -434,18 +448,19 @@ impl DiffOptions {
                 self.set_patch();
                 self.stat = true;
             }
-            "--numstat" => self.numstat = true,
-            "--shortstat" => self.shortstat = true,
+            "--numstat" => self.format().numstat = true,
+            "--shortstat" => self.format().shortstat = true,
             "--name-only" => self.name_only = true,
             "--name-status" => self.name_status = true,
-            "--summary" => self.summary = true,
+            "--summary" => self.format().summary = true,
             "--check" => self.check = true,
             "--cumulative" => {
-                self.dirstat.get_or_insert_with(Default::default).cumulative = true;
+                let d = &mut self.format().dirstat;
+                d.get_or_insert_with(Default::default).cumulative = true;
             }
             "--compact-summary" => {
                 self.compact_summary = true;
-                self.stat = true;
+                self.format().stat = true;
             }
             "--no-compact-summary" => self.compact_summary = false,
             "-W" | "--function-context" => self.function_context = true,
@@ -531,7 +546,7 @@ impl DiffOptions {
             }
             self.set_patch();
         } else if let Some(v) = a.long_opt("--stat") {
-            self.stat = true;
+            self.format().stat = true;
             if let Some(v) = v {
                 let mut it = v.split(',');
                 if let Some(w) = it.next().filter(|s| !s.is_empty()) {
@@ -545,24 +560,24 @@ impl DiffOptions {
                 }
             }
         } else if let Some(v) = a.long_req("--stat-width")? {
-            self.stat = true;
+            self.format().stat = true;
             self.stat_opts.width = Some(num(&v, "--stat-width")?);
         } else if let Some(v) = a.long_req("--stat-name-width")? {
-            self.stat = true;
+            self.format().stat = true;
             self.stat_opts.name_width = Some(num(&v, "--stat-name-width")?);
         } else if let Some(v) = a.long_req("--stat-graph-width")? {
-            self.stat = true;
+            self.format().stat = true;
             self.stat_opts.graph_width = Some(num(&v, "--stat-graph-width")?);
         } else if let Some(v) = a.long_req("--stat-count")? {
-            self.stat = true;
+            self.format().stat = true;
             self.stat_opts.count = Some(num(&v, "--stat-count")?);
         } else if let Some(v) = a.long_opt("--dirstat").or_else(|| a.short_opt('X')) {
-            let d = self.dirstat.get_or_insert_with(Default::default);
+            let d = self.format().dirstat.get_or_insert_with(Default::default);
             if let Some(v) = v {
                 parse_dirstat(d, &v)?;
             }
         } else if let Some(v) = a.long_opt("--dirstat-by-file") {
-            let d = self.dirstat.get_or_insert_with(Default::default);
+            let d = self.format().dirstat.get_or_insert_with(Default::default);
             d.mode = DirstatMode::Files;
             if let Some(v) = v {
                 parse_dirstat(d, &v)?;

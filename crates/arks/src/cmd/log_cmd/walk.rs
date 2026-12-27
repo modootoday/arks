@@ -103,6 +103,7 @@ pub(super) fn try_fast_linear_oneline(
     if cmd != "log"
         || !matches!(opts.pretty, Pretty::Oneline)
         || opts.diff.any_format()
+        || opts.diff.exit_code
         || selects
         || opts.graph
         || opts.source

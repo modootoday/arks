@@ -223,13 +223,13 @@ file	crates/arks/src/cmd/bridge/filter_branch/mod.rs	1050
 file	crates/arks/src/cmd/bridge/send_email/mod.rs	1150
 file	crates/arks/src/cmd/commit_graph.rs	1150
 file	crates/arks/src/cmd/core/mod.rs	1200
-file	crates/arks/src/cmd/diffcore/emit.rs	1850
+file	crates/arks/src/cmd/diffcore/emit.rs	1800
 file	crates/arks/src/cmd/diffcore/mod.rs	1100
 file	crates/arks/src/cmd/fast_export.rs	1150
 file	crates/arks/src/cmd/for_each_ref.rs	1700
 file	crates/arks/src/cmd/gitk/tui.rs	1200
 file	crates/arks/src/cmd/gitk/web.rs	1350
-file	crates/arks/src/cmd/grep.rs	1850
+file	crates/arks/src/cmd/grep.rs	1750
 file	crates/arks/src/cmd/index_plumbing.rs	1700
 file	crates/arks/src/cmd/kinetic/colocated.rs	2000
 file	crates/arks/src/cmd/kinetic/lane.rs	2650
@@ -248,10 +248,9 @@ file	crates/arks/src/cmd/onboarding.rs	1100
 file	crates/arks/src/cmd/pick.rs	1050
 file	crates/arks/src/cmd/plumbing.rs	1050
 file	crates/arks/src/cmd/rebase.rs	1600
-file	crates/arks/src/cmd/remote_local.rs	1100
 file	crates/arks/src/cmd/revwalk.rs	1400
 file	crates/arks/src/cmd/server/mod.rs	1150
-file	crates/arks/src/cmd/shared.rs	1650
+file	crates/arks/src/cmd/shared.rs	1600
 file	crates/arks/src/cmd/sparse_checkout.rs	1050
 file	crates/arks/src/cmd/stash.rs	1050
 file	crates/arks/src/cmd/status_report.rs	1050
@@ -316,7 +315,6 @@ function	crates/arks-net/src/h2/client.rs::process_client_frame	250
 function	crates/arks-net/src/h2/server.rs::process_server_frame	300
 function	crates/arks-pack/src/bitmap.rs::PackBitmap::from_bytes	250
 function	crates/arks-pack/src/midx.rs::MultiPackIndex::from_bytes	200
-function	crates/arks-remote/src/dumb.rs::push_dumb_with	200
 function	crates/arks-remote/src/fetch.rs::apply_fetch_from_ad	250
 function	crates/arks-remote/src/fetch.rs::apply_fetch_v2	350
 function	crates/arks-revset/src/core_eval.rs::eval_pure_depth	300
@@ -383,7 +381,7 @@ function	crates/arks/src/cmd/config/mod.rs::cmd_config	200
 function	crates/arks/src/cmd/core/add.rs::cmd_add	750
 function	crates/arks/src/cmd/core/mod.rs::cmd_init	200
 function	crates/arks/src/cmd/core/mod.rs::cmd_rev_parse	200
-function	crates/arks/src/cmd/core/status.rs::cmd_status	450
+function	crates/arks/src/cmd/core/status.rs::cmd_status	400
 function	crates/arks/src/cmd/core/status.rs::write_porcelain_v2	200
 function	crates/arks/src/cmd/diff_cmd.rs::diff_queue	250
 function	crates/arks/src/cmd/diffcore/combined.rs::patch	250
@@ -467,7 +465,6 @@ function	crates/arks/src/cmd/plumbing_ext/diag_merge.rs::merge_three	300
 function	crates/arks/src/cmd/plumbing_ext/refs_tx.rs::update_ref_stdin	200
 function	crates/arks/src/cmd/plumbing_ext/text_format.rs::fmt_merge_msg	300
 function	crates/arks/src/cmd/policy.rs::evaluate_policy_with_context	300
-function	crates/arks/src/cmd/pull.rs::cmd_pull	200
 function	crates/arks/src/cmd/push.rs::cmd_push	450
 function	crates/arks/src/cmd/range_diff/assign.rs::assign	200
 function	crates/arks/src/cmd/rebase.rs::pick	200

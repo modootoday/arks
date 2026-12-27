@@ -50,6 +50,21 @@ pub struct PushUpdate {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PushOptions {
     pub push_options: Vec<String>,
+    /// The refs of the peer as the caller read them when it decided on this push. The peer gets
+    /// these ids as the old ones, so it refuses a ref that has moved since. Without them, the
+    /// ids are those of the advertisement of this connection.
+    pub seen: Option<Vec<(String, Oid)>>,
+}
+
+impl PushOptions {
+    /// The id that `name` has on the peer, as far as this push knows; zero when it is not there.
+    pub(crate) fn old_id(&self, ad: &Advertisement, name: &str) -> Oid {
+        let old = match &self.seen {
+            Some(seen) => seen.iter().find(|(n, _)| n == name).map(|(_, id)| *id),
+            None => ad.refs.iter().find(|r| r.name == name).map(|r| r.oid),
+        };
+        old.unwrap_or_else(zero_oid)
+    }
 }
 
 /// Outcome of one ref of a push ([[sot:root/arks-remote]] 7d).
@@ -87,7 +102,7 @@ fn all_or_nothing(report: Vec<PushRefResult>) -> Result<(), RemoteError> {
     }
 }
 
-/// Every update reported as accepted (dumb push and empty dialogs).
+/// Every update reported as accepted (empty dialogs, and a dumb push before its refusals).
 fn all_ok(updates: &[PushUpdate], skipped: &HashSet<String>) -> Vec<PushRefResult> {
     updates
         .iter()
@@ -288,8 +303,14 @@ pub(crate) fn push_report_with<T: Transport>(
         }
         // Dumb force-with-lease: CAS under exclusive WebDAV LOCK (re-GET tip
         // before PUT). Smart-pack lease remains the primary Claimed path.
-        crate::dumb::push_dumb_with(transport, repo, url, updates, &info.body)?;
-        return Ok(all_ok(updates, &HashSet::new()));
+        let refused = crate::dumb::push_dumb_with(transport, repo, url, updates, &info.body, opts)?;
+        let mut report = all_ok(updates, &HashSet::new());
+        for (name, why) in refused {
+            for r in report.iter_mut().filter(|r| r.refname == name) {
+                r.status = PushRefStatus::Rejected(why.clone());
+            }
+        }
+        return Ok(report);
     }
     if !content_type_is(
         header(&info.headers, "content-type"),
@@ -364,12 +385,7 @@ fn build_push_body(
     let mut skipped = HashSet::new();
     let mut any_delete = false;
     for update in updates {
-        let advertised = ad
-            .refs
-            .iter()
-            .find(|r| r.name == update.refname)
-            .map(|r| r.oid)
-            .unwrap_or_else(zero_oid);
+        let advertised = opts.old_id(ad, &update.refname);
         let old = if let Some(expect) = update.expected_old {
             // Fail closed early when the tip already moved (force-with-lease).
             if advertised != expect {

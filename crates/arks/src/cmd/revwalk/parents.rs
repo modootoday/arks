@@ -2,8 +2,9 @@
 //!
 //! Cite: <https://git-scm.com/docs/gitrevisions>.
 
-use super::{int, peel_commit};
+use super::{NOT_RANGE, int, peel_commit};
 use crate::cmd::log_format::read_commit;
+use crate::cmd::rev_path;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
@@ -14,7 +15,17 @@ pub(super) fn is_limiting(rev: &str) -> bool {
     let parent_left_out = rev
         .rsplit_once("^-")
         .is_some_and(|(_, n)| n.bytes().all(|b| b.is_ascii_digit()));
-    rev.starts_with('^') || rev.contains("..") || rev.ends_with("^!") || parent_left_out
+    rev.starts_with('^') || is_range(rev) || rev.ends_with("^!") || parent_left_out
+}
+
+/// Whether the dots of `rev` make a range, and do not belong to a path or a search.
+fn is_range(rev: &str) -> bool {
+    let one_object = || {
+        let repo = crate::util::open_repo().ok();
+        repo.is_some_and(|repo| rev_path::range(&repo, rev).is_none())
+    };
+    let may_be_one = rev.contains([':', '{']) && !rev.starts_with(NOT_RANGE);
+    rev.contains("..") && !(may_be_one && one_object())
 }
 
 /// `<rev>`, what is shown, and what is left out with its history.

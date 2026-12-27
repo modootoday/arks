@@ -628,6 +628,11 @@ pub fn in_another_repository<T>(work: impl FnOnce() -> T) -> T {
     done
 }
 
+/// Whether [`in_another_repository`] is at work.
+pub fn is_in_another_repository() -> bool {
+    IN_ANOTHER.load(Ordering::Relaxed)
+}
+
 /// What `--git-dir` or else `GIT_DIR` names.
 fn named_git_dir() -> Option<PathBuf> {
     if IN_ANOTHER.load(Ordering::Relaxed) {

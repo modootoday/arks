@@ -15,6 +15,7 @@
 
 mod apply;
 mod autostash;
+mod cannot_save;
 mod entry;
 mod in_tables;
 mod list;
@@ -26,6 +27,7 @@ mod untracked;
 mod work_tree_entry;
 
 use self::apply::{Stop, apply_and_tell};
+use self::cannot_save::{index_tree, no_index_tree, not_saved};
 use self::entry::{Entry, Says, entry};
 use self::in_tables::refuse_to_lose_entries;
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
@@ -85,6 +87,7 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
             }
             let mut o = PushOpts {
                 message: p.value("message"),
+                unnamed: args.first().is_none_or(|arg| arg.starts_with('-')),
                 quiet: p.on("quiet"),
                 keep_index: p.on("keep-index"),
                 staged: p.on("staged"),
@@ -214,6 +217,8 @@ enum Untracked {
 #[derive(Default)]
 struct PushOpts {
     message: Option<String>,
+    /// `stash` without the word `push`: git 2.56.1 ends it with another status when it refuses.
+    unnamed: bool,
     quiet: bool,
     keep_index: bool,
     staged: bool,
@@ -274,7 +279,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     let matches = |p: &str| matched.contains(p);
     let indexed: std::collections::HashSet<String> =
         index.entries.iter().map(|e| e.path.clone()).collect();
-    let i_tree = tree_of(repo, &index.entries)?;
+    let (i_tree, missing) = index_tree(repo, &index.entries)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let flags = stash_repo_flags(repo);
     // Work-tree state of tracked files (deleted files drop out); outside the
@@ -319,6 +324,9 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
     tracked.dedup();
     if tracked.len() == beside && !any_untracked {
         return Ok(None);
+    }
+    if let Some(what) = missing {
+        return Err(no_index_tree(&what, o));
     }
     if !o.staged {
         work_tree_entry::refuse_later_files(&work, &index.entries)?;
@@ -376,16 +384,6 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         tracked,
         untracked,
     }))
-}
-
-/// What `stash push` says when there is no new entry, as git does.
-fn not_saved(why: String) -> CliError {
-    let mut text = "Cannot save the current status".to_string();
-    if why.contains("File exists") {
-        // The gate G17 looks for this mark.
-        text.push_str("\n(STASH-001 — another process holds refs/stash.lock)");
-    }
-    CliError::Exit(128, text)
 }
 
 fn stash_repo_flags(repo: &Repository) -> (bool, bool) {
