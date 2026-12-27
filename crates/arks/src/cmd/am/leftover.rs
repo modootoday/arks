@@ -26,7 +26,7 @@ pub(super) fn check_action(dir: &Path, action: &str) -> CliResult<bool> {
     if is_session(dir) {
         return Ok(true);
     }
-    // The state of our own `rebase --apply` is for `rebase` only.
+    // The state of a `rebase --apply` is for `rebase` only.
     if is_rebase(dir) || dir.symlink_metadata().is_err() {
         return Err(not_resuming());
     }
@@ -39,8 +39,9 @@ pub(super) fn check_action(dir: &Path, action: &str) -> CliResult<bool> {
     Ok(false)
 }
 
+/// The numbers alone do not tell: `rebase --apply` has them too.
 fn is_session(dir: &Path) -> bool {
-    dir.join("next").exists() && dir.join("last").exists()
+    dir.join("next").exists() && dir.join("last").exists() && !is_rebase(dir)
 }
 
 fn is_rebase(dir: &Path) -> bool {

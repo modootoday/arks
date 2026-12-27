@@ -263,8 +263,12 @@ pub(super) fn first(dir: &Path, before: &str) -> CliResult<()> {
     edited(dir, &without_comments(dir))
 }
 
-/// Before `--continue` and `--skip` go on.
+/// Before `--continue` and `--skip` go on. Nobody edits the list of the apply backend: a step
+/// that cannot be read stops it when its turn comes.
 pub(super) fn go_on(dir: &Path) -> CliResult<()> {
+    if dir.ends_with("rebase-apply") {
+        return Ok(());
+    }
     let repo = open_repo()?;
     let text = fs::read_to_string(dir.join("git-rebase-todo")).unwrap_or_default();
     let mut found = faults(&repo, &text, dir.join("done").exists());

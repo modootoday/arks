@@ -17,6 +17,7 @@ mod changes;
 mod check;
 mod commit;
 mod conflict;
+mod from_git;
 mod onto;
 mod refs;
 mod root;
@@ -49,8 +50,8 @@ use onto::{named_onto, resolve_commit};
 use squash::{Run, end_run, melds};
 use start::{go_back, tell_skipped};
 use state::{
-    begin_step, forget_stop, line_commit, read_lines, read_oid, record_stopped, write_state,
-    write_todo,
+    begin_step, forget_stop, line_commit, read_lines, read_oid, record_stopped, stopped_name,
+    write_state, write_todo,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -1361,18 +1362,6 @@ fn stopped_at(repo: &Repository, oid: &Oid, c: &Commit) -> String {
     format!("{}... {subject}", abbrev_hex(repo, oid, 7))
 }
 
-fn kind_name(k: Kind) -> &'static str {
-    match k {
-        Kind::Pick => "pick",
-        Kind::Reword => "reword",
-        Kind::Edit => "edit",
-        Kind::Squash => "squash",
-        Kind::Fixup => "fixup",
-        Kind::FixupUseMsg => "fixup-C",
-        Kind::FixupReword => "fixup-c",
-    }
-}
-
 /// An `edit` stop, and a stop in a run of squashes, hand HEAD to the user.
 /// `--continue` puts what is staged into it, while HEAD is still that commit.
 fn hand_over_head(repo: &Repository, dir: &Path) -> CliResult<()> {
@@ -1454,7 +1443,6 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
 /// `--continue`: commit what the stop left staged (if anything), then run the
 /// rest.
 fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
-    let o = read_opts(dir);
     let mut repo = open_repo()?;
     let (unstaged, staged) = changes::local_changes(&repo)?;
     if unstaged {
@@ -1470,13 +1458,15 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
         println!("{}", changes::UNSTAGED);
         return Err(CliError::silent(1));
     }
+    from_git::read(dir, false)?;
+    let o = read_opts(dir);
     check::go_on(dir)?;
     let head = repo.head_oid().ok();
     let amended = read_oid(&dir.join("amend"));
     if let (Some(from), Some(to)) = (&amended, &head) {
         follow_rewritten(dir, from, to);
     }
-    let stopped = read_oid(&dir.join("stopped-sha"));
+    let stopped = read_oid(&dir.join(stopped_name(dir)));
     if staged || (o.apply && stopped.is_some()) {
         commit_staged(&mut repo, dir, &o, head, amended, stopped, staged)?;
     } else {
@@ -1558,6 +1548,7 @@ fn skip(dir: &Path) -> CliResult<()> {
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h, Refusal::All(last))?;
     }
     remove_commit_files(&repo);
+    from_git::read(dir, true)?;
     check::go_on(dir)?;
     let at = read_oid(&dir.join("amend"));
     record_left_out(&repo, dir, at.as_ref());
