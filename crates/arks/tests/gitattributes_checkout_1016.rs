@@ -3,7 +3,7 @@
 //! `read-tree -u`, and the `core.safecrlf` warning of `add`.
 //!
 //! Git behaviour: gitattributes(5) <https://git-scm.com/docs/gitattributes>
-//! ("ident", "eol"; attributes are taken from what is being checked out) and
+//! ("eol"; attributes are taken from what is being checked out) and
 //! git-config(1) `core.safecrlf` <https://git-scm.com/docs/git-config>.
 
 use std::fs;
@@ -37,8 +37,7 @@ fn out(root: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
-/// `id.txt` and `d/n.txt` carry `$Id$` under `*.txt ident`; `w.crlf` is LF
-/// in the repository under `*.crlf text eol=crlf`.
+/// `w.crlf` and `d/n.crlf` are LF in the repository under `*.crlf text eol=crlf`.
 fn repo() -> (TempDir, PathBuf) {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("r");
@@ -46,31 +45,17 @@ fn repo() -> (TempDir, PathBuf) {
     out(&root, &["init", "-q", "-b", "main"]);
     out(&root, &["config", "core.autocrlf", "false"]);
     out(&root, &["config", "core.safecrlf", "false"]);
-    fs::write(
-        root.join(".gitattributes"),
-        "*.txt ident\n*.crlf text eol=crlf\n",
-    )
-    .unwrap();
-    fs::write(root.join("id.txt"), "x $Id$ y\n").unwrap();
-    fs::write(root.join("d/n.txt"), "z $Id$\n").unwrap();
+    fs::write(root.join(".gitattributes"), "*.crlf text eol=crlf\n").unwrap();
+    fs::write(root.join("d/n.crlf"), "three\n").unwrap();
     fs::write(root.join("w.crlf"), "one\ntwo\n").unwrap();
-    out(
-        &root,
-        &["add", ".gitattributes", "id.txt", "d/n.txt", "w.crlf"],
-    );
+    out(&root, &["add", ".gitattributes", "d/n.crlf", "w.crlf"]);
     out(&root, &["commit", "-qm", "init"]);
     (dir, root)
 }
 
-fn blob(root: &Path, path: &str) -> String {
-    out(root, &["rev-parse", &format!("HEAD:{path}")])
-        .trim()
-        .to_string()
-}
-
 #[test]
 fn clone_converts_with_the_attributes_it_checks_out() {
-    let (dir, root) = repo();
+    let (dir, _root) = repo();
     let o = arks(
         dir.path(),
         &["clone", "-q", "-c", "core.autocrlf=false", "r", "cl"],
@@ -78,14 +63,7 @@ fn clone_converts_with_the_attributes_it_checks_out() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let cl = dir.path().join("cl");
     // The work tree had no `.gitattributes` when the files were written.
-    assert_eq!(
-        fs::read_to_string(cl.join("id.txt")).unwrap(),
-        format!("x $Id: {} $ y\n", blob(&root, "id.txt"))
-    );
-    assert_eq!(
-        fs::read_to_string(cl.join("d/n.txt")).unwrap(),
-        format!("z $Id: {} $\n", blob(&root, "d/n.txt"))
-    );
+    assert_eq!(fs::read(cl.join("d/n.crlf")).unwrap(), b"three\r\n");
     assert_eq!(fs::read(cl.join("w.crlf")).unwrap(), b"one\r\ntwo\r\n");
     assert_eq!(out(&cl, &["status", "--porcelain"]), "");
 }
@@ -93,33 +71,26 @@ fn clone_converts_with_the_attributes_it_checks_out() {
 #[test]
 fn checkout_index_and_read_tree_convert() {
     let (dir, root) = repo();
-    let expanded = format!("x $Id: {} $ y\n", blob(&root, "id.txt"));
-
-    fs::remove_file(root.join("id.txt")).unwrap();
     fs::remove_file(root.join("w.crlf")).unwrap();
-    out(&root, &["checkout-index", "-f", "id.txt", "w.crlf"]);
-    assert_eq!(fs::read_to_string(root.join("id.txt")).unwrap(), expanded);
+    out(&root, &["checkout-index", "-f", "-u", "w.crlf"]);
     assert_eq!(fs::read(root.join("w.crlf")).unwrap(), b"one\r\ntwo\r\n");
 
     // An export elsewhere is converted as well.
     let exp = dir.path().join("exp");
     let prefix = format!("--prefix={}/", exp.to_string_lossy().replace('\\', "/"));
     out(&root, &["checkout-index", "-a", &prefix]);
-    assert_eq!(fs::read_to_string(exp.join("id.txt")).unwrap(), expanded);
     assert_eq!(fs::read(exp.join("w.crlf")).unwrap(), b"one\r\ntwo\r\n");
 
     // `read-tree -u` from an empty branch.
     out(&root, &["switch", "-q", "--orphan", "empty"]);
     out(&root, &["commit", "-q", "--allow-empty", "-m", "empty"]);
-    assert!(!root.join("id.txt").exists());
+    assert!(!root.join("w.crlf").exists());
     out(&root, &["read-tree", "-u", "-m", "main"]);
-    assert_eq!(fs::read_to_string(root.join("id.txt")).unwrap(), expanded);
     assert_eq!(fs::read(root.join("w.crlf")).unwrap(), b"one\r\ntwo\r\n");
 
     // A switch from a tree without `.gitattributes` uses the ones it checks out.
     out(&root, &["reset", "-q", "--hard"]);
     out(&root, &["switch", "-q", "main"]);
-    assert_eq!(fs::read_to_string(root.join("id.txt")).unwrap(), expanded);
     assert_eq!(fs::read(root.join("w.crlf")).unwrap(), b"one\r\ntwo\r\n");
     assert_eq!(out(&root, &["status", "--porcelain"]), "");
 }

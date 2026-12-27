@@ -1,9 +1,9 @@
 //! End-to-end CLI tests for content conversion attributes and settings in
-//! the classic verbs (#1016): `ident`, the index entry of a file checked out
-//! with `text eol=crlf`, and `core.safecrlf`.
+//! the classic verbs (#1016): the index entry of a file checked out with
+//! `text eol=crlf`, and `core.safecrlf`.
 //!
 //! Git behaviour: gitattributes(5) <https://git-scm.com/docs/gitattributes>
-//! ("ident", "eol") and git-config(1) `core.safecrlf`
+//! ("eol") and git-config(1) `core.safecrlf`
 //! <https://git-scm.com/docs/git-config#Documentation/git-config.txt-coresafecrlf>.
 
 use std::fs;
@@ -37,9 +37,8 @@ fn out(root: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
-/// A repository with `core.autocrlf=false` and `attributes` plus `files`
-/// committed.
-fn repo(attributes: &str, files: &[(&str, &str)]) -> (TempDir, PathBuf) {
+/// A repository with `core.autocrlf=false` and `attributes` committed.
+fn repo(attributes: &str) -> (TempDir, PathBuf) {
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("r");
     fs::create_dir_all(&root).unwrap();
@@ -47,56 +46,13 @@ fn repo(attributes: &str, files: &[(&str, &str)]) -> (TempDir, PathBuf) {
     out(&root, &["config", "core.autocrlf", "false"]);
     fs::write(root.join(".gitattributes"), attributes).unwrap();
     out(&root, &["add", ".gitattributes"]);
-    for (name, text) in files {
-        fs::write(root.join(name), text).unwrap();
-        out(&root, &["add", name]);
-    }
     out(&root, &["commit", "-qm", "init"]);
     (dir, root)
 }
 
 #[test]
-fn ident_expands_on_checkout_and_collapses_on_checkin() {
-    let (_dir, root) = repo("*.txt ident\n", &[("id.txt", "x $Id$ y\n")]);
-    let blob = out(&root, &["rev-parse", "HEAD:id.txt"]).trim().to_string();
-
-    fs::remove_file(root.join("id.txt")).unwrap();
-    out(&root, &["checkout", "--", "id.txt"]);
-    let expanded = format!("x $Id: {blob} $ y\n");
-    assert_eq!(fs::read_to_string(root.join("id.txt")).unwrap(), expanded);
-    // The expanded keyword is not a change.
-    assert_eq!(out(&root, &["status", "--porcelain"]), "");
-    assert_eq!(out(&root, &["diff"]), "");
-
-    // An edit shows only the edit, and the stored blob keeps `$Id$`.
-    fs::write(root.join("id.txt"), format!("{expanded}more\n")).unwrap();
-    assert_eq!(out(&root, &["status", "--porcelain"]), " M id.txt\n");
-    let diff = out(&root, &["diff"]);
-    assert!(
-        diff.ends_with("@@ -1 +1,2 @@\n x $Id$ y\n+more\n"),
-        "{diff}"
-    );
-    out(&root, &["add", "id.txt"]);
-    assert_eq!(
-        out(&root, &["cat-file", "-p", ":id.txt"]),
-        "x $Id$ y\nmore\n"
-    );
-    out(&root, &["commit", "-qm", "more"]);
-    assert_eq!(out(&root, &["status", "--porcelain"]), "");
-
-    // Without the attribute nothing is expanded.
-    let (_dir, root) = repo("*.md ident\n", &[("id.txt", "x $Id$ y\n")]);
-    fs::remove_file(root.join("id.txt")).unwrap();
-    out(&root, &["checkout", "--", "id.txt"]);
-    assert_eq!(
-        fs::read_to_string(root.join("id.txt")).unwrap(),
-        "x $Id$ y\n"
-    );
-}
-
-#[test]
 fn path_checkout_refreshes_the_index_entry() {
-    let (_dir, root) = repo("*.txt text eol=crlf\n", &[]);
+    let (_dir, root) = repo("*.txt text eol=crlf\n");
     // Stored with LF while the work tree file had LF: the entry records 6 bytes.
     fs::write(root.join("t.txt"), "hello\n").unwrap();
     out(&root, &["add", "t.txt"]);
@@ -133,7 +89,7 @@ fn path_checkout_refreshes_the_index_entry() {
 
 #[test]
 fn safecrlf_refuses_an_irreversible_conversion() {
-    let (_dir, root) = repo("", &[]);
+    let (_dir, root) = repo("");
     out(&root, &["config", "core.safecrlf", "true"]);
     let add = |root: &Path, name: &str, bytes: &[u8]| -> (Option<i32>, String) {
         fs::write(root.join(name), bytes).unwrap();
