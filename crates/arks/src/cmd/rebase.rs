@@ -647,12 +647,14 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     if root_onto {
         root::record_start(&dir, &onto)?;
     }
-    let at = match start::switch_files(&repo, &work, at, &onto) {
+    if o.apply && !o.quiet {
+        println!("First, rewinding head to replay your work on top of it...");
+    }
+    let at = match start::detach(&mut repo, &work, at, &onto) {
         Ok(at) => at,
         Err(why) => return Err(start::not_detached(&repo, &dir, &o, &why)?),
     };
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
-    repo.refs_mut().update("HEAD", &onto, None)?;
     crate::cmd::hooks::run_post_checkout_best_effort(&repo, &at, &onto);
     let _ = crate::reflog::append_reflog(
         &repo,
@@ -668,9 +670,6 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
                 .unwrap_or_else(|| onto.to_hex())
         ),
     );
-    if o.apply && !o.quiet {
-        println!("First, rewinding head to replay your work on top of it...");
-    }
     drop(repo);
     if o.apply && mb == Some(head) {
         fast_forwarded(&head_name, onto_arg.or(upstream_arg).or(configured), &onto);

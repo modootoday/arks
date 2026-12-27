@@ -27,14 +27,34 @@ pub(super) fn named(repo: &Repository, name: &str) -> CliResult<(Oid, String)> {
 }
 
 /// Give the work tree and the index the files of `to`. The commit that they had is returned.
-pub(super) fn switch_files(
-    repo: &Repository,
-    work: &Path,
-    at: Option<Oid>,
-    to: &Oid,
-) -> CliResult<Oid> {
+fn switch_files(repo: &Repository, work: &Path, at: Option<Oid>, to: &Oid) -> CliResult<Oid> {
     let at = at.ok_or_else(|| CliError::Msg("could not determine HEAD revision".into()))?;
     crate::cmd::switch_tree::two_way_switch(repo, work, Some(&at), to)?;
+    refuse_moved(repo, &at)?;
+    Ok(at)
+}
+
+/// Another process gave HEAD another commit while the files were written.
+fn refuse_moved(repo: &Repository, head: &Oid) -> CliResult<()> {
+    match repo.head_oid() {
+        Ok(now) if now != *head => Err(CliError::Msg(format!(
+            "update_ref failed for ref 'HEAD': cannot lock ref 'HEAD': is at {} but expected {}",
+            now.to_hex(),
+            head.to_hex()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Check out the new base. The commit that HEAD had is returned.
+pub(super) fn detach(
+    repo: &mut Repository,
+    work: &Path,
+    at: Option<Oid>,
+    onto: &Oid,
+) -> CliResult<Oid> {
+    let at = switch_files(repo, work, at, onto)?;
+    repo.refs_mut().update("HEAD", onto, None)?;
     Ok(at)
 }
 
