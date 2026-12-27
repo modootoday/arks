@@ -357,3 +357,47 @@ fn refs_are_noted_where_the_configuration_says_so() {
         }
     }
 }
+
+/// Only `HEAD` notes the branch that it is on. The date is then looked at when the branches are
+/// written, and the tags are not.
+#[test]
+fn a_date_that_only_head_needs_is_read_after_the_branches() {
+    let bad_date = [("GIT_COMMITTER_DATE", Some("nonsense"))];
+    let tag = "tag v1\nfrom refs/heads/a\ntagger A <a@example.com> 1700000001 +0000\ndata 2\nt\n";
+    let main = commit("refs/heads/main", "one", "");
+    let a = commit("refs/heads/a", "two", "");
+    let z = commit("refs/heads/z", "three", "");
+    for (stream, code, refs) in [
+        (
+            main.clone() + &a + &z + tag,
+            128,
+            "refs/heads/a refs/heads/main refs/heads/z",
+        ),
+        (
+            a.clone() + &z + tag,
+            0,
+            "refs/heads/a refs/heads/z refs/tags/v1",
+        ),
+        (commit("HEAD", "one", "") + &a + tag, 128, ""),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        ok(d, &["init", "-q", "-b", "main"]);
+        let config = d.join(".git/config");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text + "[core]\n\tlogAllRefUpdates = false\n").unwrap();
+        std::fs::create_dir_all(d.join(".git/logs")).unwrap();
+        std::fs::write(d.join(".git/logs/HEAD"), "").unwrap();
+        let o = run(d, &["fast-import", "--quiet"], &stream, &bad_date);
+        assert_eq!(o.code, code, "{}", o.err);
+        if code != 0 {
+            assert_eq!(o.err, "fatal: invalid date format: nonsense");
+        }
+        let written = ok(d, &["for-each-ref", "--format=%(refname)"]);
+        assert_eq!(written.replace('\n', " "), refs);
+        assert_eq!(
+            std::fs::read_to_string(d.join(".git/logs/HEAD")).unwrap(),
+            ""
+        );
+    }
+}

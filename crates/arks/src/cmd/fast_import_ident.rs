@@ -4,6 +4,7 @@
 //! `tagger` on the same page: `(SP <name>)? SP LT <email> GT SP <when>`.
 
 use crate::cmd::date_spec::{self, local_offset, zone_text};
+use crate::cmd::date_text;
 use crate::error::{CliError, CliResult};
 use arks_object::Signature;
 
@@ -32,9 +33,13 @@ impl DateFormat {
 
     fn when(self, text: &str) -> Option<(i64, String)> {
         match self {
-            Self::Raw => raw(text).filter(|(_, zone)| zone.len() == 5),
+            Self::Raw => raw(text).filter(|(_, zone)| {
+                zone[1..]
+                    .parse::<u32>()
+                    .is_ok_and(|zone| zone <= WIDEST_ZONE)
+            }),
             Self::RawPermissive => raw(text),
-            Self::Rfc2822 => crate::cmd::patch::parse_rfc2822_date(text),
+            Self::Rfc2822 => date_text::exact(text),
             Self::Now if text == "now" => {
                 let now = date_spec::now();
                 let zone = zone_text(local_offset(now));
@@ -43,14 +48,29 @@ impl DateFormat {
             Self::Now => None,
         }
     }
+
+    /// Why [`Self::when`] could not read the date of a person.
+    fn wrong(self, date: &str, person: &str) -> CliError {
+        CliError::fatal(match self {
+            Self::Raw | Self::RawPermissive => {
+                format!("invalid raw date \"{date}\" in ident: {person}")
+            }
+            Self::Rfc2822 => format!("invalid rfc2822 date \"{date}\" in ident: {person}"),
+            Self::Now => format!("date in ident must be 'now': {date}"),
+        })
+    }
 }
+
+/// The offset of a `raw` date goes from -1400 to +1400.
+const WIDEST_ZONE: u32 = 1400;
 
 /// `<seconds> SP <offset>`.
 fn raw(text: &str) -> Option<(i64, String)> {
     let (seconds, zone) = text.split_once(' ')?;
     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit());
     let digits = zone.strip_prefix(['+', '-'])?;
-    if !is_number(seconds) || !is_number(digits) {
+    // Also a moment before 1970.
+    if !is_number(seconds.strip_prefix('-').unwrap_or(seconds)) || !is_number(digits) {
         return None;
     }
     Some((seconds.parse().ok()?, zone.to_owned()))
@@ -71,9 +91,7 @@ pub(super) fn person(text: &str, dates: DateFormat) -> CliResult<Signature> {
     if name.contains('>') || email.contains('<') {
         return Err(wrong("misplaced < or >"));
     }
-    let (timestamp, timezone) = dates
-        .when(when)
-        .ok_or_else(|| wrong(&format!("invalid date \"{when}\"")))?;
+    let (timestamp, timezone) = dates.when(when).ok_or_else(|| dates.wrong(when, text))?;
     Ok(Signature {
         name: name.strip_suffix(' ').unwrap_or(name).to_owned(),
         email: email.to_owned(),
