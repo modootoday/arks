@@ -167,7 +167,7 @@ pub(crate) fn list_with_format(
 
 pub fn cmd_branch(args: &[String]) -> CliResult<()> {
     // Every option of `git branch -h`. Cite: https://git-scm.com/docs/git-branch
-    use crate::cmd::opt_parse::{Item, Mode, parse};
+    use crate::cmd::opt_parse::{Item, Mode, parse, wrong_together};
     let args = lastarg_default(args, &["merged", "no-merged", "contains", "no-contains"]);
     let p = parse(
         "branch",
@@ -258,18 +258,27 @@ pub fn cmd_branch(args: &[String]) -> CliResult<()> {
     if p.flag("abbrev") == Some(false) {
         lo.abbrev = 40;
     }
-    if lo.merged.is_some()
+    // An option that chooses what a list shows makes it a list.
+    list |= lo.merged.is_some()
         || lo.no_merged.is_some()
         || lo.contains.is_some()
         || lo.no_contains.is_some()
-        || lo.points_at.is_some()
-        || p.value("format").is_some()
-        || p.value("sort").is_some()
-    {
-        list = true;
-    }
+        || lo.points_at.is_some();
     let mut positional = p.args();
     positional.extend(p.after_dashdash());
+    let actions = [
+        list,
+        delete > 0,
+        rename,
+        copy,
+        show_current,
+        p.value("set-upstream-to").is_some(),
+        p.on("unset-upstream"),
+        p.on("edit-description"),
+    ];
+    if actions.iter().filter(|&&is_asked| is_asked).count() > 1 {
+        return Err(wrong_together("branch"));
+    }
     if show_current {
         if let Ok(RefTarget::Symbolic(s)) = repo.head_target() {
             println!("{}", s.strip_prefix("refs/heads/").unwrap_or(&s));
@@ -286,6 +295,9 @@ pub fn cmd_branch(args: &[String]) -> CliResult<()> {
         return edit_description(&repo, positional.first().map(String::as_str));
     }
     if delete > 0 {
+        if lo.all && !positional.is_empty() {
+            return Err(CliError::fatal("cannot use -a with -d"));
+        }
         return delete_branches(&positional, delete == 2 || force, lo.remotes, quiet);
     }
     if rename || copy {
@@ -307,6 +319,12 @@ pub fn cmd_branch(args: &[String]) -> CliResult<()> {
         }
         lo.patterns = positional;
         return list_branches(&repo, &lo);
+    }
+    if lo.all || lo.remotes {
+        return Err(CliError::fatal(
+            "the -a, and -r, options to 'git branch' do not take a branch name.\n\
+             Did you mean to use: -a|-r --list <pattern>?",
+        ));
     }
     drop(repo);
     create_branch(&positional, force)?;

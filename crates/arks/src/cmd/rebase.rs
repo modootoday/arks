@@ -17,6 +17,7 @@ mod changes;
 mod check;
 mod commit;
 mod conflict;
+mod onto;
 mod refs;
 mod root;
 mod squash;
@@ -43,6 +44,7 @@ use commit::{
     At, amend, commit_step, follow_rewritten, remove_commit_files, rewritten, settle_run,
     step_message,
 };
+use onto::{named_onto, resolve_commit};
 use squash::{Run, end_run, melds};
 use start::{go_back, tell_skipped};
 use state::{
@@ -328,10 +330,6 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     } else {
         (pos.first().cloned(), pos.get(1).cloned())
     };
-    let resolve_commit = |repo: &Repository, rev: &str| -> CliResult<Oid> {
-        let oid = resolve_rev(repo, rev)?;
-        crate::cmd::shared::peel_to_kind(repo, &oid, crate::cmd::shared::ObjKind::Commit, rev)
-    };
     // Switch to <branch> first, as git does.
     if let Some(b) = &branch_arg
         && repo.refs().resolve(&format!("refs/heads/{b}")).is_err()
@@ -390,6 +388,11 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             "--root without --onto requires the merge backend",
         ));
     }
+    // Before anything moves: also for <branch>, a `HEAD` in it is the one from before.
+    let given_onto = match &onto_arg {
+        Some(x) => Some(named_onto(&repo, x)?),
+        None => None,
+    };
     // Local changes block a rebase unless --autostash.
     let dirty = worktree_state(&repo)?;
     if let Some(msg) = &dirty
@@ -401,8 +404,10 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         true => "rebase-apply",
         false => "rebase-merge",
     });
-    if dirty.is_some() && branch_arg.is_some() {
-        *early = autostash::set_aside(&dir)?;
+    // Before anything else, as git does: also where the branch turns out to be up to date. The
+    // commit with the edits needs a person here, and an up-to-date branch does without one.
+    if dirty.is_some() && (branch_arg.is_some() || crate::cmd::merge_autostash::has_person()) {
+        *early = autostash::set_aside(&repo, &dir)?;
     }
     let mut switched_from = None;
     if let Some(b) = &branch_arg {
@@ -427,23 +432,8 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         .strip_prefix("refs/heads/")
         .unwrap_or(&head_name)
         .to_string();
-    let onto: Oid = match (&onto_arg, p.on("keep-base"), upstream) {
-        (Some(x), _, _) => {
-            let (a, b) = match x.split_once("...") {
-                Some((a, b)) => (Some(a), Some(b)),
-                None => (None, None),
-            };
-            if let (Some(a), Some(b)) = (a, b) {
-                let a = resolve_commit(&repo, if a.is_empty() { "HEAD" } else { a })?;
-                let b = resolve_commit(&repo, if b.is_empty() { "HEAD" } else { b })?;
-                arks_repo::merge_base_oid(&repo, &a, &b)?
-                    .ok_or_else(|| CliError::fatal(format!("'{x}': need exactly one merge base")))?
-            } else {
-                resolve_commit(&repo, x).map_err(|_| {
-                    CliError::fatal(format!("Does not point to a valid commit '{x}'"))
-                })?
-            }
-        }
+    let onto: Oid = match (given_onto, p.on("keep-base"), upstream) {
+        (Some(onto), _, _) => onto,
         (None, true, Some(u)) => arks_repo::merge_base_oid(&repo, &u, &head)?
             .ok_or_else(|| CliError::fatal("no merge base for --keep-base"))?,
         (None, _, Some(u)) => u,
@@ -487,21 +477,24 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         Some(u) => upstream::part(&repo, order, u, head, o.apply)?,
         None => (Vec::new(), order),
     };
-    // Nothing to do: the branch already sits on onto.
+    // Nothing to do: the branch already sits on onto. git's test is that onto
+    // is the merge base of both (onto, HEAD) and (upstream, HEAD); an upstream
+    // that is merely an ancestor of HEAD is not enough, because
+    // `--onto <newbase> <upstream>` with <newbase> behind <upstream> must still
+    // move the branch (git-rebase(1): `git rebase --onto topicA~5 topicA~3 topicA`).
+    // Commits that upstream has as well do not count: here <newbase> does not have them.
     let mb = if root_onto {
         None
     } else {
         arks_repo::merge_base_oid(&repo, &onto, &head)?
     };
+    let upstream_base = match upstream {
+        Some(u) if u != onto && !root_onto => arks_repo::merge_base_oid(&repo, &u, &head)?,
+        other => other,
+    };
     let up_to_date = !root_onto
         && mb == Some(onto)
-        && upstream.is_some_and(|u| {
-            u == onto
-                || p.on("keep-base")
-                || arks_repo::ancestor_set(&repo, head)
-                    .map(|s| s.contains(&u))
-                    .unwrap_or(false)
-        })
+        && upstream_base == Some(onto)
         && todo_commits.iter().all(|c| {
             read_commit(&repo, c)
                 .map(|cc| cc.parents.len() == 1)
@@ -509,11 +502,16 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         })
         && !has_merges
         && o.exec.is_empty()
-        && !o.interactive
-        && skipped.is_empty();
+        && !o.interactive;
+    // git names a detached HEAD plainly: "HEAD is up to date."
+    let up_to_date_subject = if head_name.starts_with("refs/") {
+        format!("Current branch {branch_label}")
+    } else {
+        "HEAD".to_string()
+    };
     if up_to_date && !o.rewrites() {
         if !o.quiet {
-            println!("Current branch {branch_label} is up to date.");
+            println!("{up_to_date_subject} is up to date.");
         }
         return Ok(());
     }
@@ -531,7 +529,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         ));
     }
     if up_to_date && !o.quiet && o.rewrites() {
-        println!("Current branch {branch_label} is up to date, rebase forced.");
+        println!("{up_to_date_subject} is up to date, rebase forced.");
     }
     if o.stat
         && !root_onto
@@ -587,7 +585,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     }
     // Before there is a rebase that `--abort` could end: that resets the work tree.
     if early.is_none() && dirty.is_some() {
-        *early = autostash::set_aside(&dir)?;
+        *early = autostash::set_aside(&repo, &dir)?;
     }
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("head-name"), format!("{head_name}\n"))?;

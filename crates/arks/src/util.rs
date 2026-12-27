@@ -54,6 +54,23 @@ pub fn set_cli_bare() {
     CLI_BARE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether `--bare` stood before the command.
+pub(crate) fn is_bare_asked() -> bool {
+    CLI_BARE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `--git-dir` or `GIT_DIR` as it is given, which may be an empty path.
+pub(crate) fn asked_git_dir() -> Option<PathBuf> {
+    let option = CLI_GIT_DIR.lock().ok().and_then(|dir| dir.clone());
+    option.or_else(|| env::var_os("GIT_DIR").map(PathBuf::from))
+}
+
+/// `--work-tree` or `GIT_WORK_TREE` as it is given, which may be an empty path.
+pub(crate) fn asked_work_tree() -> Option<PathBuf> {
+    let option = CLI_WORK_TREE.lock().ok().and_then(|dir| dir.clone());
+    option.or_else(|| env::var_os("GIT_WORK_TREE").map(PathBuf::from))
+}
+
 fn effective_git_dir() -> Option<PathBuf> {
     if let Ok(g) = CLI_GIT_DIR.lock()
         && let Some(p) = g.clone()

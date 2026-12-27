@@ -369,3 +369,47 @@ fn a_fast_forward_keeps_an_edit_beside_a_submodule() {
         assert!(root.join("sub/file").is_file());
     }
 }
+
+/// As in git: the edits are set aside before the pull looks what is to be done, so staged ones
+/// come back unstaged, and a locked index ends the command.
+#[test]
+fn a_branch_that_is_up_to_date_gets_its_edits_back() {
+    for configured in [false, true] {
+        let (_dir, root) = repo();
+        out(&root, &["branch", "old", "main~1"]);
+        let mut pull = vec!["pull", "--rebase", ".", "old"];
+        if configured {
+            out(&root, &["config", "rebase.autoStash", "true"]);
+            out(&root, &["config", "pull.rebase", "true"]);
+            pull.remove(1);
+        } else {
+            pull.insert(2, "--autostash");
+        }
+        out(&root, &["add", "a"]);
+        let lock = root.join(".git/index.lock");
+        fs::write(&lock, "").unwrap();
+        let o = arks(&root, &pull);
+        assert_eq!(o.status.code(), Some(128), "{pull:?}");
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(said.contains("fatal: Cannot autostash"), "{said}");
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(out(&root, &["status", "--porcelain"]), "M  a\n");
+
+        let o = arks(&root, &pull);
+        let said = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert_eq!(o.status.code(), Some(0), "{said}");
+        assert!(said.contains("Created autostash: "), "{said}");
+        assert!(
+            said.ends_with("Current branch main is up to date.\n"),
+            "{said}"
+        );
+        assert_edit_restored(&root, "main\ninit\n", "up to date");
+
+        // Nothing is set aside where nothing is edited.
+        out(&root, &["checkout", "-q", "a"]);
+        fs::write(&lock, "").unwrap();
+        let o = arks(&root, &pull);
+        assert_eq!(o.status.code(), Some(0), "{pull:?}");
+        fs::remove_file(&lock).unwrap();
+    }
+}

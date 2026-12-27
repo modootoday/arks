@@ -27,6 +27,7 @@ use crate::cmd::opt_parse::{self, OptDef, Takes::*, o};
 use crate::error::{CliError, CliResult};
 use loc::{Loc, find, load, resolve_loc};
 use query::{colorbool, edit, get, get_urlmatch, list};
+use std::path::Path;
 use types::canonical_lookup;
 use writer::write_action;
 
@@ -262,6 +263,20 @@ pub fn cmd_config(args: &[String]) -> CliResult<()> {
         "edit" => edit(&loc),
         _ => write_action(&loc, action, &pos, &ctx),
     }
+}
+
+/// Set `key` in the configuration file `path`, without a look at the repository of the current
+/// directory: that one can be another.
+pub(crate) fn set_in_file(path: &Path, key: &str, value: &str) -> CliResult<()> {
+    let loc = Loc::File {
+        path: path.to_path_buf(),
+        scope: "command",
+    };
+    let ctx = Ctx {
+        ty: None,
+        fixed: false,
+    };
+    write_action(&loc, "set", &[key.into(), value.into()], &ctx)
 }
 
 pub(super) struct Out {
