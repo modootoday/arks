@@ -5,6 +5,7 @@
 //! a branch name, and what lies in their place is not tracked. An index without entries is
 //! something else: there each file is a staged deletion. Measured with git 2.43.0 and 2.56.1.
 
+use crate::cmd::in_the_way::refuse_ignored;
 use crate::cmd::merge_engine::{in_the_place_of, untracked_in_the_way};
 use crate::cmd::replay_room::Room;
 use crate::cmd::switch_tree::{commit_files, two_way_switch};
@@ -18,13 +19,19 @@ use std::path::Path;
 
 /// Write the files of `to` and the index if there is no index. Says whether that was so. It is
 /// refused, before anything is changed, when files or directories are in the way, or lie where
-/// only `from` (HEAD) has a file.
+/// only `from` (HEAD) has a file. `keeps_ignored` is `--no-overwrite-ignore`, with or without
+/// an index.
 pub(super) fn first_checkout(
     repo: &Repository,
     work: &Path,
     from: Option<&Oid>,
     to: &Oid,
+    keeps_ignored: bool,
 ) -> CliResult<bool> {
+    if keeps_ignored {
+        let words = ("checkout", "switch branches");
+        refuse_ignored(repo, work, (from, to), words)?;
+    }
     if fs::symlink_metadata(repo.index_path()).is_ok() {
         return Ok(false);
     }
@@ -91,8 +98,9 @@ pub(super) fn move_files(
     work: &Path,
     from: Option<&Oid>,
     to: &Oid,
+    keeps_ignored: bool,
 ) -> CliResult<Vec<String>> {
-    if first_checkout(repo, work, from, to)? {
+    if first_checkout(repo, work, from, to, keeps_ignored)? {
         return Ok(Vec::new());
     }
     two_way_switch(repo, work, from, to)

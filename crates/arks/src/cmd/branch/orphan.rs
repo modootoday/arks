@@ -45,7 +45,7 @@ pub(super) fn checkout_orphan(
             crate::cmd::working_tree::hard_reset_tree(&repo, &work, &start, Refusal::First)?;
             Vec::new()
         }
-        Some(start) => move_files(&repo, &work, head.as_ref(), &start)?,
+        Some(start) => move_files(&repo, &work, head.as_ref(), &start, o.keeps_ignored)?,
         None => Vec::new(),
     };
     // Unborn branch: symbolic HEAD only — do not create refs/heads/<name> yet.
