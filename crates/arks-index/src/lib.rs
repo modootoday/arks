@@ -34,6 +34,7 @@ pub use lock::{
     index_lock_path, index_locked_by_another, keep_index_lock, keep_index_lock_after_reading,
     remove_index_locks, remove_with_index_locks, update_index_locked, write_index_locked,
 };
+pub use marks::has_cut_entries;
 pub use saved::SavedIndex;
 pub use seen::{forget_seen_indexes, index_metadata};
 

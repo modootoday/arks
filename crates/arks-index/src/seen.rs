@@ -93,14 +93,20 @@ fn bytes_of(path: &Path) -> Result<Vec<u8>, IndexError> {
     }
 }
 
+/// The kind of object names is not known here; an index of one kind hardly ever reads as one of
+/// the other.
 fn same_entries(a: &[u8], b: &[u8]) -> bool {
+    [OidKind::Sha1, OidKind::Sha256]
+        .into_iter()
+        .any(|kind| same_entries_of(a, b, kind))
+}
+
+fn same_entries_of(a: &[u8], b: &[u8], kind: OidKind) -> bool {
     let entries = |bytes: &[u8]| {
         if bytes.is_empty() {
             return Some(Vec::new());
         }
-        let read = |kind| Index::read(bytes, kind).ok();
-        let index = read(OidKind::Sha1).or_else(|| read(OidKind::Sha256));
-        index.map(|index| index.entries)
+        Index::read(bytes, kind).ok().map(|index| index.entries)
     };
     let (Some(a), Some(b)) = (entries(a), entries(b)) else {
         return false;
@@ -128,6 +134,14 @@ impl Index {
         let index = first_of(&path, file.as_ref(), kind);
         FIRST.set(Some(First { path, file }));
         index
+    }
+
+    /// The index at `path` counts as one without entries for this thread, until it writes the
+    /// index or gives its lock back.
+    pub fn count_as_empty(path: &Path) {
+        forget(path);
+        let path = path.to_path_buf();
+        FIRST.set(Some(First { path, file: None }));
     }
 
     /// What [`Self::read_path_first`] has read of `path`, when it still counts.

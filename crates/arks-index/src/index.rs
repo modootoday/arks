@@ -29,8 +29,9 @@ impl Index {
         if bytes.len() < offset + csum_len {
             return Err(IndexError::Truncated);
         }
-        let csum_start = bytes.len() - csum_len;
 
+        // As in git, the checksum itself is not compared here: `index.skipHash`
+        // leaves zeros in its place.
         let mut entries = Vec::with_capacity((count as usize).min(bytes.len() / 40));
         let mut prev_path = String::new();
         for _ in 0..count {
@@ -48,11 +49,7 @@ impl Index {
             offset = next;
             entries.push(entry);
         }
-        let (extensions, ext_end) = if offset < csum_start {
-            read_extensions(bytes, offset, csum_len)?
-        } else {
-            (Vec::new(), offset)
-        };
+        let extensions = read_extensions(bytes, offset, csum_len)?;
         if entries.iter().any(IndexEntry::is_sparse_dir)
             && !extensions.iter().any(|e| e.signature == SDIR_SIGNATURE)
         {
@@ -60,16 +57,6 @@ impl Index {
                 "sparse directory entry present without sdir extension".into(),
             ));
         }
-        // As in git, the checksum itself is not compared here: `index.skipHash`
-        // leaves zeros in its place.
-        if ext_end != csum_start {
-            return Err(if ext_end > csum_start {
-                IndexError::Truncated
-            } else {
-                IndexError::Corrupt("trailing bytes before the checksum".into())
-            });
-        }
-
         Ok(Self {
             version,
             entries,
@@ -133,13 +120,12 @@ impl Index {
         if bytes.len() < offset + csum_len {
             return Err(IndexError::Truncated);
         }
-        let csum_start = bytes.len() - csum_len;
         let oid_len = hash_kind.digest_len();
         let fixed_after_header = 40 + oid_len + 2;
 
         enum ScanOutcome<E> {
             Sparse,
-            Done(usize, Result<(), E>),
+            Done(Result<(), E>),
         }
 
         let mut scan_all = || -> Result<ScanOutcome<E>, IndexError> {
@@ -174,13 +160,10 @@ impl Index {
                 }
                 let name_len = (flags & crate::entry::CE_NAMEMASK) as usize;
                 let path_slice = if name_len < crate::entry::CE_NAMEMASK as usize {
-                    if bytes.len() < r + name_len + 1 {
-                        return Err(IndexError::Truncated);
-                    }
-                    if bytes[r + name_len] != 0 {
+                    let slice = bytes.get(r..r + name_len).ok_or(IndexError::Truncated)?;
+                    if bytes.get(r + name_len).is_some_and(|b| *b != 0) {
                         return Err(IndexError::Corrupt("missing path NUL".into()));
                     }
-                    let slice = &bytes[r..r + name_len];
                     if slice.contains(&0) {
                         return Err(IndexError::PathNul);
                     }
@@ -199,33 +182,21 @@ impl Index {
                 }
                 let consumed = (r + path_slice.len() + 1) - entry_start;
                 let pad = (8 - (consumed % 8)) % 8;
-                let next = entry_start + consumed + pad;
-                if bytes.len() < next {
-                    return Err(IndexError::Truncated);
-                }
-                offset = next;
+                offset = entry_start + consumed + pad;
             }
-            let (ext_end, has_sdir) = if offset < csum_start {
-                crate::extension::validate_extensions(&bytes, offset, csum_len)?
-            } else {
-                (offset, false)
-            };
+            let has_sdir = crate::extension::validate_extensions(&bytes, offset, csum_len)?;
             if has_sdir {
                 return Ok(ScanOutcome::Sparse);
             }
-            Ok(ScanOutcome::Done(ext_end, cb_res))
+            Ok(ScanOutcome::Done(cb_res))
         };
 
         // Read-only path visitors (`ls-files`, `grep`) validate header, entry
-        // framing, NUL terminators, extension signatures/bounds, and exact
-        // trailing checksum length without re-hashing the full index file,
-        // as `Index::read` does.
-        let ScanOutcome::Done(ext_end, cb_res) = scan_all()? else {
+        // framing, NUL terminators and extension signatures as `Index::read`
+        // does, without a copy of the entries.
+        let ScanOutcome::Done(cb_res) = scan_all()? else {
             return Ok(None);
         };
-        if ext_end + csum_len != bytes.len() {
-            return Err(IndexError::Truncated);
-        }
         Ok(Some(cb_res))
     }
 

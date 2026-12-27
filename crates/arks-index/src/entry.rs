@@ -121,117 +121,91 @@ pub fn entries_sorted(entries: &[IndexEntry]) -> bool {
         .all(|w| cmp_entries(&w[0], &w[1]) != std::cmp::Ordering::Greater)
 }
 
-pub(crate) fn read_entry_v2_v3(
+/// The fields of an entry before its name, and where the name begins.
+fn read_fields(
     data: &[u8],
     offset: usize,
     version: u32,
     hash_kind: OidKind,
 ) -> Result<(IndexEntry, usize), IndexError> {
     let oid_len = hash_kind.digest_len();
-    let min = offset + 40 + oid_len + 2;
-    if data.len() < min {
-        return Err(IndexError::Truncated);
-    }
-    let mut r = offset;
-    let read_u32 = |d: &[u8], o: &mut usize| -> u32 {
-        let v = u32::from_be_bytes([d[*o], d[*o + 1], d[*o + 2], d[*o + 3]]);
-        *o += 4;
-        v
+    let fixed = data.get(offset..).and_then(|d| d.get(..40 + oid_len + 2));
+    let fixed = fixed.ok_or(IndexError::Truncated)?;
+    let number = |field: usize| {
+        let at = 4 * field;
+        u32::from_be_bytes([fixed[at], fixed[at + 1], fixed[at + 2], fixed[at + 3]])
     };
-    let ctime_sec = read_u32(data, &mut r);
-    let ctime_nsec = read_u32(data, &mut r);
-    let mtime_sec = read_u32(data, &mut r);
-    let mtime_nsec = read_u32(data, &mut r);
-    let dev = read_u32(data, &mut r);
-    let ino = read_u32(data, &mut r);
-    let mode = read_u32(data, &mut r);
-    let uid = read_u32(data, &mut r);
-    let gid = read_u32(data, &mut r);
-    let size = read_u32(data, &mut r);
-    let oid = Oid::from_bytes(hash_kind, &data[r..r + oid_len])
+    let oid = Oid::from_bytes(hash_kind, &fixed[40..40 + oid_len])
         .map_err(|e| IndexError::Corrupt(format!("oid: {e}")))?;
-    r += oid_len;
-    let flags = u16::from_be_bytes([data[r], data[r + 1]]);
-    r += 2;
-    let flags_extended = if flags & CE_EXTENDED != 0 {
+    let flags = u16::from_be_bytes([fixed[40 + oid_len], fixed[41 + oid_len]]);
+    let mut name_at = offset + fixed.len();
+    let mut flags_extended = None;
+    if flags & CE_EXTENDED != 0 {
         if version < 3 {
             return Err(IndexError::Corrupt(
                 "extended flags in index version < 3".into(),
             ));
         }
-        if data.len() < r + 2 {
-            return Err(IndexError::Truncated);
-        }
-        let ext = u16::from_be_bytes([data[r], data[r + 1]]);
-        r += 2;
-        Some(ext)
-    } else {
-        None
+        let more = data.get(name_at..name_at + 2);
+        let more = more.ok_or(IndexError::Truncated)?;
+        flags_extended = Some(u16::from_be_bytes([more[0], more[1]]));
+        name_at += 2;
+    }
+    let entry = IndexEntry {
+        ctime_sec: number(0),
+        ctime_nsec: number(1),
+        mtime_sec: number(2),
+        mtime_nsec: number(3),
+        dev: number(4),
+        ino: number(5),
+        mode: number(6),
+        uid: number(7),
+        gid: number(8),
+        size: number(9),
+        oid,
+        flags,
+        flags_extended,
+        path: String::new(),
     };
-    let name_len = (flags & CE_NAMEMASK) as usize;
-    let path_start = r;
-    let path = if name_len < CE_NAMEMASK as usize {
-        if data.len() < r + name_len + 1 {
-            return Err(IndexError::Truncated);
-        }
-        if data[r + name_len] != 0 {
-            return Err(IndexError::Corrupt("missing path NUL".into()));
-        }
-        let slice = &data[r..r + name_len];
-        if slice.contains(&0) {
-            return Err(IndexError::PathNul);
-        }
-        std::str::from_utf8(slice)
-            .map_err(|_| IndexError::Corrupt("path not utf-8".into()))?
-            .to_owned()
-    } else {
-        // gitformat-index: name_len == 0x0fff signals path >= 4095 bytes; scan to NUL.
-        read_path_nul(data, r)?
-    };
-    let path_end = path_start + path.len() + 1;
-    if data.len() < path_end {
-        return Err(IndexError::Truncated);
-    }
-    if data[path_end - 1] != 0 {
-        return Err(IndexError::Corrupt("missing path NUL".into()));
-    }
-    let entry_start = offset;
-    let consumed = path_end - entry_start;
-    let pad = (8 - (consumed % 8)) % 8;
-    if data.len() < entry_start + consumed + pad {
-        return Err(IndexError::Truncated);
-    }
-    let total = consumed + pad;
-    Ok((
-        IndexEntry {
-            ctime_sec,
-            ctime_nsec,
-            mtime_sec,
-            mtime_nsec,
-            dev,
-            ino,
-            mode,
-            uid,
-            gid,
-            size,
-            oid,
-            flags,
-            flags_extended,
-            path,
-        },
-        entry_start + total,
-    ))
+    Ok((entry, name_at))
 }
 
-fn read_path_nul(data: &[u8], start: usize) -> Result<String, IndexError> {
-    let rest = &data[start..];
-    let nul = rest
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or(IndexError::Truncated)?;
-    let p = std::str::from_utf8(&rest[..nul])
-        .map_err(|_| IndexError::Corrupt("path not utf-8".into()))?;
-    Ok(p.to_owned())
+pub(crate) fn read_entry_v2_v3(
+    data: &[u8],
+    offset: usize,
+    version: u32,
+    hash_kind: OidKind,
+) -> Result<(IndexEntry, usize), IndexError> {
+    let (mut entry, name_at) = read_fields(data, offset, version, hash_kind)?;
+    let name_len = usize::from(entry.flags & CE_NAMEMASK);
+    entry.path = if name_len < usize::from(CE_NAMEMASK) {
+        let name = data.get(name_at..name_at + name_len);
+        let name = name.ok_or(IndexError::Truncated)?;
+        if data.get(name_at + name_len).is_some_and(|b| *b != 0) {
+            return Err(IndexError::Corrupt("missing path NUL".into()));
+        }
+        if name.contains(&0) {
+            return Err(IndexError::PathNul);
+        }
+        path(name.to_vec())?
+    } else {
+        // gitformat-index: name_len == 0x0fff signals path >= 4095 bytes; scan to NUL.
+        path(until_nul(data, name_at)?.to_vec())?
+    };
+    // One to eight NUL bytes bring the entry to a multiple of eight. A file
+    // that ends before them has lost nothing of the entry.
+    let len = (name_at + entry.path.len() + 1 - offset).next_multiple_of(8);
+    Ok((entry, offset + len))
+}
+
+fn path(name: Vec<u8>) -> Result<String, IndexError> {
+    String::from_utf8(name).map_err(|_| IndexError::Corrupt("path not utf-8".into()))
+}
+
+fn until_nul(data: &[u8], start: usize) -> Result<&[u8], IndexError> {
+    let rest = data.get(start..).unwrap_or_default();
+    let nul = rest.iter().position(|b| *b == 0);
+    Ok(&rest[..nul.ok_or(IndexError::Truncated)?])
 }
 
 pub(crate) fn read_entry_v4(
@@ -240,82 +214,18 @@ pub(crate) fn read_entry_v4(
     prev_path: &str,
     hash_kind: OidKind,
 ) -> Result<(IndexEntry, usize), IndexError> {
-    let oid_len = hash_kind.digest_len();
-    if data.len() < offset + 40 + oid_len + 2 {
-        return Err(IndexError::Truncated);
-    }
-    let mut r = offset;
-    let read_u32 = |d: &[u8], o: &mut usize| -> u32 {
-        let v = u32::from_be_bytes([d[*o], d[*o + 1], d[*o + 2], d[*o + 3]]);
-        *o += 4;
-        v
-    };
-    let ctime_sec = read_u32(data, &mut r);
-    let ctime_nsec = read_u32(data, &mut r);
-    let mtime_sec = read_u32(data, &mut r);
-    let mtime_nsec = read_u32(data, &mut r);
-    let dev = read_u32(data, &mut r);
-    let ino = read_u32(data, &mut r);
-    let mode = read_u32(data, &mut r);
-    let uid = read_u32(data, &mut r);
-    let gid = read_u32(data, &mut r);
-    let size = read_u32(data, &mut r);
-    let oid = Oid::from_bytes(hash_kind, &data[r..r + oid_len])
-        .map_err(|e| IndexError::Corrupt(format!("oid: {e}")))?;
-    r += oid_len;
-    let flags = u16::from_be_bytes([data[r], data[r + 1]]);
-    r += 2;
-    let flags_extended = if flags & CE_EXTENDED != 0 {
-        if data.len() < r + 2 {
-            return Err(IndexError::Truncated);
-        }
-        let ext = u16::from_be_bytes([data[r], data[r + 1]]);
-        r += 2;
-        Some(ext)
-    } else {
-        None
-    };
+    let (mut entry, name_at) = read_fields(data, offset, 4, hash_kind)?;
     // gitformat-index v4: offset varint `strip`, then the NUL-terminated
-    // suffix; entries are not padded.
-    let (strip, r2) = read_varint(data, r)?;
-    let suffix_len = data[r2..]
-        .iter()
-        .position(|b| *b == 0)
-        .ok_or(IndexError::Truncated)?;
-    let prev_bytes = prev_path.as_bytes();
-    if strip > prev_bytes.len() {
-        return Err(IndexError::Corrupt(
-            "v4 path strip exceeds previous path".into(),
-        ));
-    }
-    let mut path_bytes = Vec::with_capacity(prev_bytes.len() - strip + suffix_len);
-    path_bytes.extend_from_slice(&prev_bytes[..prev_bytes.len() - strip]);
-    path_bytes.extend_from_slice(&data[r2..r2 + suffix_len]);
-    if path_bytes.contains(&0) {
-        return Err(IndexError::PathNul);
-    }
-    let path =
-        String::from_utf8(path_bytes).map_err(|_| IndexError::Corrupt("path not utf-8".into()))?;
-    let consumed = r2 - offset + suffix_len + 1;
-    Ok((
-        IndexEntry {
-            ctime_sec,
-            ctime_nsec,
-            mtime_sec,
-            mtime_nsec,
-            dev,
-            ino,
-            mode,
-            uid,
-            gid,
-            size,
-            oid,
-            flags,
-            flags_extended,
-            path,
-        },
-        offset + consumed,
-    ))
+    // suffix; entries are not padded. A name can end inside of a character
+    // that the next name shares, so names are put together as bytes.
+    let (strip, suffix_at) = read_varint(data, name_at)?;
+    let suffix = until_nul(data, suffix_at)?;
+    let kept = prev_path
+        .len()
+        .checked_sub(strip)
+        .ok_or_else(|| IndexError::Corrupt("v4 path strip exceeds previous path".into()))?;
+    entry.path = path([&prev_path.as_bytes()[..kept], suffix].concat())?;
+    Ok((entry, suffix_at + suffix.len() + 1))
 }
 
 fn read_varint(data: &[u8], mut offset: usize) -> Result<(usize, usize), IndexError> {
@@ -331,12 +241,12 @@ fn read_varint(data: &[u8], mut offset: usize) -> Result<(usize, usize), IndexEr
         if offset - start > 1 {
             value += 1;
         }
+        if value > usize::MAX >> 7 {
+            return Err(IndexError::Corrupt("varint too long".into()));
+        }
         value = (value << 7) | (b & 0x7f) as usize;
         if b & 0x80 == 0 {
             break;
-        }
-        if offset - start > 10 {
-            return Err(IndexError::Corrupt("varint too long".into()));
         }
     }
     Ok((value, offset))
