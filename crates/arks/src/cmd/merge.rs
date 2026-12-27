@@ -264,6 +264,7 @@ fn merge_named(positional: &[String], o: &MergeOpts) -> CliResult<()> {
             log: o.log,
             autostash: o.autostash,
             rules: o.rules(),
+            allow_unrelated: o.allow_unrelated,
         };
         return match crate::cmd::merge_many::merge_heads(positional, &many)? {
             crate::cmd::merge_many::ManyOutcome::Single(one) => merge_one(&one, o),
