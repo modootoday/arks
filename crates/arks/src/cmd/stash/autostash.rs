@@ -2,6 +2,7 @@
 //! entry of the stash unless they cannot be brought back.
 
 use super::apply::stash_apply;
+use super::cannot_save::NO_INDEX_TREE;
 use super::entry::Says;
 use super::{PushOpts, create_stash, entry, list, stash_drop};
 use crate::cmd::marked::Refusal;
@@ -49,7 +50,10 @@ pub(crate) fn autostash_set_aside(
 /// The command says that it stops there when the work tree cannot be recorded.
 fn refused(why: CliError) -> CliError {
     match why {
-        CliError::Exit(128, text) if text.ends_with("Cannot save the current worktree state") => {
+        CliError::Exit(128, text)
+            if text == NO_INDEX_TREE
+                || text.ends_with("Cannot save the current worktree state") =>
+        {
             CliError::Exit(128, format!("{text}\nfatal: Cannot autostash"))
         }
         other => other,

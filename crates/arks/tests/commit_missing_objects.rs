@@ -128,3 +128,50 @@ fn a_hook_makes_no_broken_commit_in_another_repository() {
     assert_eq!(ok(&other, &["log", "--format=%s"]), "one\n");
     assert_eq!(ok(&r, &["log", "--format=%s"]), "one\n");
 }
+
+/// The entry would not come back, so nothing is saved and the edits stay in the work tree.
+#[test]
+fn a_stash_with_a_missing_object_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let r = repository(dir.path(), "r");
+    fs::write(r.join("d/b"), "staged\n").unwrap();
+    ok(&r, &["add", "d/b"]);
+    let blob = ok(&r, &["rev-parse", ":d/b"]);
+    let (front, back) = blob.trim().split_at(2);
+    fs::remove_file(r.join(".git/objects").join(front).join(back)).unwrap();
+    fs::write(r.join("d/b"), "edited\n").unwrap();
+    fs::write(r.join("a"), "edited\n").unwrap();
+    fs::write(r.join("new"), "new\n").unwrap();
+    let line = format!("error: invalid object 100644 {} for 'd/b'\n", blob.trim());
+    let words = format!("{line}Cannot save the current index state\n");
+    let rows: [&[&str]; 9] = [
+        &["stash"],
+        &["stash", "--keep-index"],
+        &["stash", "-u"],
+        &["stash", "--staged"],
+        &["stash", "push", "d/b"],
+        &["stash", "push", "a"],
+        &["stash", "push", "--keep-index", "a"],
+        &["stash", "save", "w"],
+        &["stash", "create"],
+    ];
+    for args in rows {
+        let out = arks(&r, args);
+        assert_eq!(String::from_utf8_lossy(&out.stderr), words, "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        // git 2.43.0 ends all of them with 1, 2.56.1 those with a word after `stash` with 128.
+        assert!(matches!(out.status.code(), Some(1 | 128)), "{args:?}");
+        assert_eq!(ok(&r, &["stash", "list"]), "", "{args:?}");
+        for (path, text) in [("a", "edited\n"), ("d/b", "edited\n"), ("new", "new\n")] {
+            assert_eq!(fs::read_to_string(r.join(path)).unwrap(), text, "{args:?}");
+        }
+    }
+    let quiet = arks(&r, &["stash", "-q"]);
+    assert_eq!(String::from_utf8_lossy(&quiet.stderr), line);
+    ok(&r, &["checkout", "-q", "-b", "side"]);
+    let rebase = arks(&r, &["rebase", "--autostash", "main"]);
+    let words = format!("{words}fatal: Cannot autostash\n");
+    assert_eq!(String::from_utf8_lossy(&rebase.stderr), words);
+    assert_eq!(rebase.status.code(), Some(128));
+    assert_eq!(fs::read_to_string(r.join("a")).unwrap(), "edited\n");
+}
