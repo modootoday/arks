@@ -192,7 +192,12 @@ fn exchange_cleartext(
         match TcpStream::connect((host.as_str(), port)) {
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             res => {
-                break res.map_err(|e| RemoteError::Http(format!("connect {host}:{port}: {e}")))?;
+                break res.map_err(|e| {
+                    RemoteError::Http(format!(
+                        "connect {}: {e}",
+                        arks_net::ipv6::format_host_port(&host, port)
+                    ))
+                })?;
             }
         }
     };
@@ -259,20 +264,13 @@ fn split_http_url(url: &str) -> Result<(String, u16, String), RemoteError> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    if authority.is_empty() {
-        return Err(RemoteError::Http(format!("missing host in {url}")));
-    }
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        if h.contains(':') {
-            return Err(RemoteError::Http(format!("unsupported host in {url}")));
-        }
-        let port: u16 = p
-            .parse()
-            .map_err(|_| RemoteError::Http(format!("invalid port in {url}")))?;
-        (h.to_string(), port)
-    } else {
-        (authority.to_string(), 80)
-    };
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let (host, port_opt) = arks_net::ipv6::parse_authority_host_port(host_port)
+        .map_err(|e| RemoteError::Http(format!("{e} in {url}")))?;
+    let port = port_opt.unwrap_or(80);
     let path_query = if path.is_empty() {
         "/".to_string()
     } else {
@@ -296,12 +294,8 @@ fn write_http_request(
     hdr.push(b' ');
     hdr.extend_from_slice(path_query.as_bytes());
     hdr.extend_from_slice(b" HTTP/1.1\r\nHost: ");
-    hdr.extend_from_slice(host.as_bytes());
-    if port != 80 {
-        hdr.push(b':');
-        let mut port_buf = [0u8; 5];
-        hdr.extend_from_slice(write_decimal_u16(port, &mut port_buf));
-    }
+    let host_header = arks_net::ipv6::format_http_host_header(host, Some(port), 80);
+    hdr.extend_from_slice(host_header.as_bytes());
     // Explicit close: matches git http-backend CGI; avoids half-closed reuse.
     hdr.extend_from_slice(b"\r\nUser-Agent: arks/0.0.0\r\nConnection: close\r\n");
     for (name, value) in &request.headers {
@@ -372,20 +366,6 @@ fn write_vectored_retry_eintr<W: Write>(
             other => return other,
         }
     }
-}
-
-fn write_decimal_u16(mut n: u16, buf: &mut [u8; 5]) -> &[u8] {
-    if n == 0 {
-        buf[4] = b'0';
-        return &buf[4..];
-    }
-    let mut i = 5;
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    &buf[i..]
 }
 
 fn write_decimal_usize(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
@@ -643,5 +623,18 @@ mod eintr_tests {
         let n = write_vectored_retry_eintr(&mut writer, &bufs).expect("retry write_vectored");
         assert_eq!(n, 11);
         assert_eq!(writer.written, b"HDR\r\n\r\nBODY");
+    }
+
+    #[test]
+    fn split_http_url_accepts_ipv6_literals() {
+        let (host, port, path) = split_http_url("http://[::1]:8080/repo.git/info/refs").unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(port, 8080);
+        assert_eq!(path, "/repo.git/info/refs");
+
+        let (host2, port2, path2) = split_http_url("http://[2001:db8::1]/r.git").unwrap();
+        assert_eq!(host2, "2001:db8::1");
+        assert_eq!(port2, 80);
+        assert_eq!(path2, "/r.git");
     }
 }

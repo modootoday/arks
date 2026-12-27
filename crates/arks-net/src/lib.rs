@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ipv6;
+
 use arks_config::ConfigSet;
 use std::env;
 use std::fs::File;
