@@ -1,6 +1,8 @@
 //! Superproject context, `.gitmodules` parsing, config editing, module listing, and subcommand option parsing.
 
 use super::usage;
+use super::written::{edit_gitmodules, not_in_gitmodules};
+use crate::cmd::config::then_for_a_section;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_oid::Oid;
@@ -414,42 +416,6 @@ pub(super) fn cfg_remove_section(text: &str, section: &str) -> String {
     out
 }
 
-/// Rewrite a config file under git's `<file>.lock` protocol: a held lock
-/// (another writer, e.g. SUB-009 sync vs update) is refused, not raced.
-pub(super) fn edit_file(path: &Path, f: impl FnOnce(&str) -> String) -> CliResult<()> {
-    let mut lock_name = path.as_os_str().to_owned();
-    lock_name.push(".lock");
-    let lock = PathBuf::from(lock_name);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock)
-        .map_err(|_| {
-            CliError::Exit(
-                255,
-                format!(
-                    "error: could not lock config file {}: File exists",
-                    path.display()
-                ),
-            )
-        })?;
-    let text = match crate::cmd::config::read_to_edit(path) {
-        Ok(text) => text,
-        Err(e) => {
-            let _ = fs::remove_file(&lock);
-            return Err(e);
-        }
-    };
-    let res = std::io::Write::write_all(&mut file, f(&text).as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&lock, path));
-    if res.is_err() {
-        let _ = fs::remove_file(&lock);
-    }
-    res?;
-    Ok(())
-}
-
 // ------------------------------------------------- rm / mv of a submodule --
 
 /// The git directory a populated submodule at `sub_dir` points to through a
@@ -489,10 +455,25 @@ pub(crate) fn restage_gitmodules(
         return Ok(false);
     };
     let section = format!("submodule.{}", module.name);
-    edit_file(&gm, |t| match new {
+    let written = edit_gitmodules(&gm, |t| match new {
         Some(n) => cfg_set(t, &section, "path", n),
         None => cfg_remove_section(t, &section),
-    })?;
+    });
+    let refused = written.map_err(|why| match new {
+        Some(_) => not_in_gitmodules(why, &section, "path"),
+        None => {
+            let next = format!("warning: Could not remove .gitmodules entry for {path}");
+            then_for_a_section(why, 1, &next)
+        }
+    });
+    match refused {
+        // Measured: `rm` and `mv` say it and go on.
+        Err(CliError::Exit(1, why)) => {
+            eprintln!("{why}");
+            return Ok(true);
+        }
+        done => done?,
+    }
     let bytes = fs::read(&gm)?;
     let format = repo.object_format();
     let oid = repo.store_mut().put(

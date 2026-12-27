@@ -17,12 +17,14 @@ pub(crate) mod context;
 mod inspect;
 pub(crate) mod lifecycle;
 mod why_kept;
+mod written;
 
 #[cfg(test)]
 mod tests;
 
 use crate::error::{CliError, CliResult};
 use add_admin::{sm_absorbgitdirs, sm_add, sm_set_branch, sm_set_url, sm_sync};
+use context::{Module, Super, cfg_set};
 use inspect::{sm_foreach, sm_status, sm_summary};
 use lifecycle::{sm_deinit, sm_init, sm_update};
 
