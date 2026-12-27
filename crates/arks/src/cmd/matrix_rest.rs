@@ -7,7 +7,6 @@ use crate::cmd::fast_import_ident::{DateFormat, person};
 use crate::cmd::fast_import_options::Settings;
 use crate::cmd::fast_import_reader::StreamReader;
 use crate::cmd::fast_import_refs::{StreamRefs, is_null};
-use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
 use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
@@ -374,38 +373,5 @@ pub fn cmd_http_fetch(args: &[String]) -> CliResult<()> {
     for (name, oid) in out.updated {
         println!("{} {}", oid.to_hex(), name);
     }
-    Ok(())
-}
-
-/// `arks http-push <remote-url> [<local-ref>]` — legacy HTTP push (subset).
-pub fn cmd_http_push(args: &[String]) -> CliResult<()> {
-    if let Err(e) = refuse_unknown_flags(
-        args,
-        &["--all", "--force", "-v", "--verbose", "-d", "--dry-run"],
-    ) {
-        return Err(CliError::fatal(e.to_string()));
-    }
-    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-    let url = positional
-        .first()
-        .ok_or_else(|| CliError::Exit(129, "usage: git http-push <remote-url> [<ref>]".into()))?;
-    let refspec = positional.get(1).map(|s| s.as_str()).unwrap_or("HEAD");
-    let repo = open_repo()?;
-    let oid = resolve_rev(&repo, refspec)?;
-    let refname = if refspec.starts_with("refs/") {
-        refspec.to_string()
-    } else if refspec == "HEAD" {
-        "refs/heads/master".into()
-    } else {
-        format!("refs/heads/{refspec}")
-    };
-    let updates = [arks_remote::PushUpdate {
-        refname: refname.clone(),
-        new_oid: oid,
-        expected_old: None,
-    }];
-    arks_remote::push_http_with(&repo, url, &updates, &Default::default())
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    println!("ok {refname}");
     Ok(())
 }
