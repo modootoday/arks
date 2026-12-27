@@ -63,6 +63,16 @@ fn count(good: &[u8], count: u32) -> Vec<u8> {
     bytes
 }
 
+/// `good` in version 3, and its first entry has these extended flags.
+fn extended_flags(good: &[u8], flags: u16) -> Vec<u8> {
+    let mut bytes = good[..12 + 62].to_vec();
+    bytes[7] = 3;
+    bytes[12 + 60] |= 0x40;
+    bytes.extend(flags.to_be_bytes());
+    bytes.extend(b"a\0\0\0\0\0\0\0");
+    [&bytes, &good[12 + 64..]].concat()
+}
+
 #[test]
 fn what_is_broken_behind_the_entries_is_left_out() {
     let tmp = tempfile::tempdir().unwrap();
@@ -174,7 +184,9 @@ fn a_file_that_is_no_index_stops_every_command() {
     let mut version = good.clone();
     version[7] = 9;
     let extension = behind_the_entries(&good, &[&b"abcd\0\0\0\0"[..], &[0; 20]].concat());
-    for (n, kind) in [signature, version, extension, Vec::new()]
+    let flags = extended_flags(&good, 1);
+    let reserved = extended_flags(&good, 0x8000);
+    for (n, kind) in [signature, version, extension, flags, reserved, Vec::new()]
         .iter()
         .enumerate()
     {

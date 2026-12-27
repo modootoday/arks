@@ -79,7 +79,9 @@ impl Index {
         hash_kind: OidKind,
     ) -> Result<Self, IndexError> {
         Self::read(bytes, hash_kind).map_err(|e| match e {
-            IndexError::Io(_) | IndexError::RefusedExtension(_) => e,
+            IndexError::Io(_)
+            | IndexError::RefusedExtension(_)
+            | IndexError::UnknownEntryFormat(_) => e,
             other => IndexError::ReadPath {
                 path: path.to_path_buf(),
                 message: other.to_string(),
@@ -153,9 +155,8 @@ impl Index {
                             "extended flags in index version < 3".into(),
                         ));
                     }
-                    if bytes.len() < r + 2 {
-                        return Err(IndexError::Truncated);
-                    }
+                    let more = bytes.get(r..r + 2).ok_or(IndexError::Truncated)?;
+                    crate::entry::extended_flags([more[0], more[1]])?;
                     r += 2;
                 }
                 let name_len = (flags & crate::entry::CE_NAMEMASK) as usize;

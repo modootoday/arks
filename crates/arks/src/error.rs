@@ -269,10 +269,11 @@ impl From<arks_index::IndexError> for CliError {
                 let lock = crate::cmd::pathspec_args::shown(std::path::Path::new(&lock));
                 crate::index_lock::refusal(format!("Unable to create '{lock}': {why}"))
             }
-            // Such an index is sound: nobody should delete it.
+            // These have words of their own; most of them are about a sound index.
             e @ (arks_index::IndexError::Changed
             | arks_index::IndexError::Io(_)
-            | arks_index::IndexError::RefusedExtension(_)) => Self::fatal(e.to_string()),
+            | arks_index::IndexError::RefusedExtension(_)
+            | arks_index::IndexError::UnknownEntryFormat(_)) => Self::fatal(e.to_string()),
             other => {
                 let text = format!("error: {other}\nfatal: index file corrupt");
                 Self::Exit(128, text)

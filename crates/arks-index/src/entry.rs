@@ -121,6 +121,16 @@ pub fn entries_sorted(entries: &[IndexEntry]) -> bool {
         .all(|w| cmp_entries(&w[0], &w[1]) != std::cmp::Ordering::Greater)
 }
 
+/// The extended flags of an entry. gitformat-index: the first bit is reserved, and all bits behind
+/// skip-worktree and intent-to-add must be zero.
+pub(crate) fn extended_flags(bytes: [u8; 2]) -> Result<u16, IndexError> {
+    let flags = u16::from_be_bytes(bytes);
+    match flags & !(CE_SKIP_WORKTREE | CE_INTENT_TO_ADD) {
+        0 => Ok(flags),
+        _ => Err(IndexError::UnknownEntryFormat(u32::from(flags) << 16)),
+    }
+}
+
 /// The fields of an entry before its name, and where the name begins.
 fn read_fields(
     data: &[u8],
@@ -148,7 +158,7 @@ fn read_fields(
         }
         let more = data.get(name_at..name_at + 2);
         let more = more.ok_or(IndexError::Truncated)?;
-        flags_extended = Some(u16::from_be_bytes([more[0], more[1]]));
+        flags_extended = Some(extended_flags([more[0], more[1]])?);
         name_at += 2;
     }
     let entry = IndexEntry {
