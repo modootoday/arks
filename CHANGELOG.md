@@ -11,6 +11,7 @@ Changes slated for future `2.x` maintenance releases will be recorded here.
 ### Fixed
 
 - Two commands that change the index at the same time no longer drop each other's change while both end with status 0: `add`, `rm`, `mv`, `reset`, `restore`, `checkout`, `switch`, `apply`, `stash`, `merge`, `rebase`, `cherry-pick` and the others take `index.lock` before they read the index. Beside a lock of another command they end with git's words and status, before a file, a ref or the index has changed (`#1737`).
+- An index with zeros in place of its checksum, as `index.skipHash` and `feature.manyFiles` leave it, or with a wrong checksum no longer stops a command. `fsck` names a wrong one and ends with 128, as git does (part of `#1993`).
 - **Workspace VFS probe (`crates/arks-vfs/`, `crates/arks/`):**
   - `arks ws vfs-probe` now derives `cow_reflink_supported` from a real clone of a temporary file from the current worktree into the default `ws spawn --cow` parent directory (or `--path <dir>`) instead of reporting `true` on every Linux, macOS, and Windows volume; the probe uses one temporary file per directory: unnamed `O_TMPFILE` files on Linux (named files only where the filesystem rejects `O_TMPFILE`; those can be left behind if the process is killed mid-probe), delete-on-close files on Windows, and named files on macOS that can be left behind if the process is killed mid-probe (issue `#1149`).
   - Text mode names a supported clone method with the JSON spelling (for example `linux-ficlone`).

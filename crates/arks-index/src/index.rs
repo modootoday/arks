@@ -1,10 +1,7 @@
 //! `Index` read/write orchestration.
 
 use crate::cache_tree::{CacheTree, TREE_SIGNATURE};
-use crate::checksum::{
-    append_checksum, checksum_len, object_format, read_and_verify_checksum,
-    verify_checksum_precomputed,
-};
+use crate::checksum::{append_checksum, checksum_len};
 use crate::entry::{
     IndexEntry, MODE_SPARSE_DIR, cmp_entries, entries_sorted, read_entry_v2_v3, read_entry_v4,
     validate_sparse_dir_entry, write_entry_v2,
@@ -15,10 +12,6 @@ use crate::header::{parse_header, validate_version, write_header};
 use arks_oid::OidKind;
 use std::fs;
 use std::path::Path;
-
-/// Minimum index byte size before spawning a scoped thread to overlap trailer
-/// checksum verification with entry parsing.
-const PARALLEL_CHECKSUM_MIN_BYTES: usize = 128 * 1024;
 
 /// Parsed `.git/index` (subset of `gitformat-index`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,60 +31,44 @@ impl Index {
         }
         let csum_start = bytes.len() - csum_len;
 
-        let mut parse_body =
-            || -> Result<(Vec<IndexEntry>, Vec<IndexExtension>, usize), IndexError> {
-                let mut entries = Vec::with_capacity((count as usize).min(bytes.len() / 40));
-                let mut prev_path = String::new();
-                for _ in 0..count {
-                    let (entry, next) = if version == 4 {
-                        read_entry_v4(bytes, offset, &prev_path, hash_kind)?
-                    } else {
-                        read_entry_v2_v3(bytes, offset, version, hash_kind)?
-                    };
-                    if entry.mode == MODE_SPARSE_DIR {
-                        validate_sparse_dir_entry(&entry)?;
-                    }
-                    if version == 4 {
-                        prev_path = entry.path.clone();
-                    }
-                    offset = next;
-                    entries.push(entry);
-                }
-                let (extensions, ext_end) = if offset < csum_start {
-                    read_extensions(bytes, offset, csum_len)?
-                } else {
-                    (Vec::new(), offset)
-                };
-                if entries.iter().any(IndexEntry::is_sparse_dir)
-                    && !extensions.iter().any(|e| e.signature == SDIR_SIGNATURE)
-                {
-                    return Err(IndexError::Corrupt(
-                        "sparse directory entry present without sdir extension".into(),
-                    ));
-                }
-                Ok((entries, extensions, ext_end))
+        let mut entries = Vec::with_capacity((count as usize).min(bytes.len() / 40));
+        let mut prev_path = String::new();
+        for _ in 0..count {
+            let (entry, next) = if version == 4 {
+                read_entry_v4(bytes, offset, &prev_path, hash_kind)?
+            } else {
+                read_entry_v2_v3(bytes, offset, version, hash_kind)?
             };
-
-        let (entries, extensions) = if bytes.len() >= PARALLEL_CHECKSUM_MIN_BYTES {
-            let fmt = object_format(hash_kind);
-            let (parsed, digest_res) = std::thread::scope(|s| {
-                let hash_handle =
-                    s.spawn(move || arks_hash::hash_container_bytes(fmt, &bytes[..csum_start]));
-                let parsed = parse_body();
-                let digest_res = hash_handle
-                    .join()
-                    .map_err(|_| IndexError::Corrupt("index checksum thread panicked".into()));
-                (parsed, digest_res)
-            });
-            let (entries, extensions, ext_end) = parsed?;
-            let digest = digest_res?;
-            verify_checksum_precomputed(bytes, ext_end, hash_kind, digest)?;
-            (entries, extensions)
+            if entry.mode == MODE_SPARSE_DIR {
+                validate_sparse_dir_entry(&entry)?;
+            }
+            if version == 4 {
+                prev_path = entry.path.clone();
+            }
+            offset = next;
+            entries.push(entry);
+        }
+        let (extensions, ext_end) = if offset < csum_start {
+            read_extensions(bytes, offset, csum_len)?
         } else {
-            let (entries, extensions, ext_end) = parse_body()?;
-            read_and_verify_checksum(bytes, ext_end, hash_kind)?;
-            (entries, extensions)
+            (Vec::new(), offset)
         };
+        if entries.iter().any(IndexEntry::is_sparse_dir)
+            && !extensions.iter().any(|e| e.signature == SDIR_SIGNATURE)
+        {
+            return Err(IndexError::Corrupt(
+                "sparse directory entry present without sdir extension".into(),
+            ));
+        }
+        // As in git, the checksum itself is not compared here: `index.skipHash`
+        // leaves zeros in its place.
+        if ext_end != csum_start {
+            return Err(if ext_end > csum_start {
+                IndexError::Truncated
+            } else {
+                IndexError::Corrupt("trailing bytes before the checksum".into())
+            });
+        }
 
         Ok(Self {
             version,
@@ -140,7 +117,7 @@ impl Index {
     /// Returns `Ok(None)` for v4 indices or sparse indices (any `MODE_SPARSE_DIR`
     /// entry or `SDIR` extension marker) so callers cleanly fall back to [`Self::read_path`].
     /// Callers MUST buffer output and only flush after this function returns `Ok(Some(()))`
-    /// so corrupt checksums or sparse-index fallbacks never leak partial paths.
+    /// so a damaged index or sparse-index fallbacks never leak partial paths.
     pub fn visit_paths_v2_v3<E>(
         path: &Path,
         hash_kind: OidKind,
@@ -242,8 +219,7 @@ impl Index {
         // Read-only path visitors (`ls-files`, `grep`) validate header, entry
         // framing, NUL terminators, extension signatures/bounds, and exact
         // trailing checksum length without re-hashing the full index file,
-        // matching stock Git's read-only index path (`read-cache.c`).
-        // Full `Index::read` / `Index::read_path` retain full trailer verification.
+        // as `Index::read` does.
         let ScanOutcome::Done(ext_end, cb_res) = scan_all()? else {
             return Ok(None);
         };
