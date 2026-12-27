@@ -2005,6 +2005,7 @@ fn cx2_toctou003_dirty_checkout() {
         git_pathology,
         "git checkout must refuse dirty overwrite; out={err_g}"
     );
+    let code_g = co.status.code();
 
     let arks_repo = init_repo("arks", root, "arks-toctou003");
     // Seed commit is on default branch; create diverging `other` then return and dirty.
@@ -2027,11 +2028,13 @@ fn cx2_toctou003_dirty_checkout() {
     assert!(ok(&run_in("arks", &arks_repo, &["checkout", "base"])));
     fs::write(arks_repo.join("README"), b"dirty\n").unwrap();
     let co = run_in("arks", &arks_repo, &["checkout", "other"]);
-    let err = stderr_str(&co);
-    assert!(
-        !ok(&co) && err.contains("would be overwritten by checkout"),
-        "arks checkout must refuse dirty overwrite (TOCTOU-003); stderr={err}"
+    let err = format!("{}{}", stderr_str(&co), stdout_str(&co));
+    assert_eq!(
+        (co.status.code(), err.as_str()),
+        (code_g, err_g.as_str()),
+        "arks checkout must refuse a dirty overwrite as git does (TOCTOU-003)"
     );
+    assert_eq!(fs::read(arks_repo.join("README")).unwrap(), b"dirty\n");
 
     record(
         "TOCTOU-003",
