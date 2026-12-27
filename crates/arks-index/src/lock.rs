@@ -4,7 +4,7 @@
 //! Cite: <https://git-scm.com/docs/gitformat-index>
 
 use crate::error::IndexError;
-use crate::seen::{forget, refuse_changed};
+use crate::seen::{end_first, forget, refuse_changed};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -146,6 +146,7 @@ impl Drop for IndexLockGuard {
     fn drop(&mut self) {
         if let Some(lock) = &self.lock {
             let _ = end(lock, None);
+            end_first(&lock.with_extension(""));
         }
     }
 }
@@ -187,6 +188,16 @@ pub fn hold_index_lock_as_read(index_path: &Path) -> Result<IndexLockGuard, Inde
         refuse_changed(index_path)?;
     }
     Ok(guard)
+}
+
+/// [`keep_index_lock`] for a command that has read the index with
+/// [`crate::Index::read_path_first`] and goes on with that.
+pub fn keep_index_lock_after_reading(index_path: &Path) -> Result<IndexLockGuard, IndexError> {
+    let lock = index_lock_path(index_path);
+    let made = take(lock.clone(), true).inspect_err(|_| end_first(index_path))?;
+    Ok(IndexLockGuard {
+        lock: made.then_some(lock),
+    })
 }
 
 /// Whether this thread has the lock of this index: then nobody else has changed it.
