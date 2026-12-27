@@ -222,6 +222,7 @@ pub(super) fn cmd_status(args_in: &[String], amend: bool) -> CliResult<()> {
             .retain(|k, _| hit(k) || d.staged_renames.get(k).is_some_and(|(old, _)| hit(old)));
         d.staged_renames.retain(|k, (old, _)| hit(k) || hit(old));
         d.unstaged.retain(|k, _| hit(k));
+        d.unmerged.retain(|k, _| hit(k));
         d.submodule_states.retain(|k, _| hit(k));
         d.ignored.retain(|k| hit(k));
         // A collapsed untracked directory shown through a deeper pathspec is
