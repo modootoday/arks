@@ -116,12 +116,12 @@ impl Transport for UreqTransport {
         if !self.discovered && !url_has_userinfo(&request.url) {
             match self.exchange_once(request, &request.url, None) {
                 Ok(response) => return Ok(response),
-                Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 401") => {
+                Err(asks) if asks.status() == Some(401) => {
                     self.ensure_discovered();
                     let prepared = prepare_url_with_source(&request.url, &self.source)?;
                     let auth = resolve_authorization(&request.url, &self.source)?;
                     if auth.is_none() {
-                        return Err(RemoteError::Http(msg));
+                        return Err(asks);
                     }
                     return self.exchange_once(request, &prepared.url, auth.as_deref());
                 }
@@ -131,13 +131,11 @@ impl Transport for UreqTransport {
         let prepared = prepare_url_with_source(&request.url, &self.source)?;
         match self.exchange_once(request, &prepared.url, prepared.authorization.as_deref()) {
             Ok(response) => Ok(response),
-            Err(RemoteError::Http(msg))
-                if msg.starts_with("HTTP 401") && prepared.authorization.is_none() =>
-            {
+            Err(asks) if asks.status() == Some(401) && prepared.authorization.is_none() => {
                 self.ensure_discovered();
                 let auth = resolve_authorization(&request.url, &self.source)?;
                 if auth.is_none() {
-                    return Err(RemoteError::Http(msg));
+                    return Err(asks);
                 }
                 self.exchange_once(request, &prepared.url, auth.as_deref())
             }
@@ -241,13 +239,13 @@ impl UreqTransport {
         };
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
-            let mut snippet = String::new();
+            let mut text = String::new();
             let _ = resp
                 .into_body()
                 .into_reader()
                 .take(512)
-                .read_to_string(&mut snippet);
-            return Err(RemoteError::Http(format!("HTTP {status}: {snippet}")));
+                .read_to_string(&mut text);
+            return Err(RemoteError::Status { code: status, text });
         }
         read_ureq_response(resp)
     }
@@ -287,11 +285,11 @@ fn exchange_http2(
         Err(err) => return Err(H2ExchangeError::Fatal(RemoteError::Http(err))),
     };
     if !(200..300).contains(&resp.status) {
-        let snippet = String::from_utf8_lossy(&resp.body[..resp.body.len().min(512)]);
-        return Err(H2ExchangeError::Fatal(RemoteError::Http(format!(
-            "HTTP {}: {snippet}",
-            resp.status
-        ))));
+        let text = String::from_utf8_lossy(&resp.body[..resp.body.len().min(512)]).into_owned();
+        return Err(H2ExchangeError::Fatal(RemoteError::Status {
+            code: resp.status,
+            text,
+        }));
     }
     Ok(HttpResponse {
         status: resp.status,

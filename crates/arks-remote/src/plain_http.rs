@@ -326,8 +326,8 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteErr
         body
     };
     if !(200..300).contains(&status) {
-        let snippet = String::from_utf8_lossy(&body[..body.len().min(512)]);
-        return Err(RemoteError::Http(format!("HTTP {status}: {snippet}")));
+        let text = String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned();
+        return Err(RemoteError::Status { code: status, text });
     }
     // 204 has no body, whatever length is named.
     if left > 0 && status != 204 {
@@ -564,6 +564,17 @@ mod eintr_tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_refusal_carries_its_status() {
+        let mut answer = std::io::Cursor::new(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 8\r\n\r\nHTTP 401".as_slice(),
+        );
+        let err = read_http_response(&mut answer).expect_err("404 is no success");
+        assert_eq!(err.status(), Some(404));
+        assert_eq!(err.to_string(), "http: HTTP 404: HTTP 401");
+        assert_eq!(RemoteError::Http("HTTP 404".into()).status(), None);
     }
 
     #[test]
