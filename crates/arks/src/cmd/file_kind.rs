@@ -80,6 +80,20 @@ impl FileKinds {
         }
     }
 
+    /// Whether the attributes choose a program that makes text of `path`.
+    pub(crate) fn has_textconv(&self, path: &str) -> bool {
+        self.driver(path).textconv.is_some()
+    }
+
+    /// `content` of the file `path` as text by the program of its driver, `None` without one.
+    pub(crate) fn as_text(&self, path: &str, content: &[u8]) -> CliResult<Option<Vec<u8>>> {
+        let program = self.driver(path).textconv;
+        let (Some(program), Some((_, common))) = (program, self.place.as_ref()) else {
+            return Ok(None);
+        };
+        run_textconv(common, &program, path, content).map(Some)
+    }
+
     /// The settings `diff.<name>.binary` and `diff.<name>.textconv`, read once.
     fn named(&self, git_dir: &Path, name: &str) -> DiffDriver {
         let known = || self.drivers.lock().unwrap_or_else(|e| e.into_inner());

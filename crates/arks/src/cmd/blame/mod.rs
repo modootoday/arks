@@ -25,7 +25,9 @@ mod engine;
 #[cfg(test)]
 mod tests;
 
+use crate::cmd::diffcore;
 use crate::cmd::diffcore::xdiff::{Algo, LineOpts};
+use crate::cmd::file_kind::FileKinds;
 use crate::cmd::log_format::subject_line;
 use crate::cmd::opt_parse::{Item, Mode, OptDef, Takes, o, parse};
 use crate::cmd::shared::{ObjKind, abbrev_hex, peel_to_kind, resolve_rev};
@@ -34,7 +36,7 @@ use crate::util::{open_repo, work_tree};
 use arks_object::{Commit, Signature};
 use arks_oid::Oid;
 use arks_repo::Repository;
-use engine::{Engine, Entry, LineBuf, Origin, split_path_components};
+use engine::{Engine, Entry, Origin, split_path_components};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
@@ -119,6 +121,8 @@ struct RevOpts {
     first_parent: bool,
     date: Option<String>,
     since: Option<i64>,
+    /// Convert with `diff.<driver>.textconv`.
+    textconv: bool,
 }
 
 fn take_rev_opts(unknown: &[String]) -> CliResult<RevOpts> {
@@ -127,12 +131,15 @@ fn take_rev_opts(unknown: &[String]) -> CliResult<RevOpts> {
         first_parent: false,
         date: None,
         since: None,
+        textconv: true,
     };
     for u in unknown {
         match u.as_str() {
             "--reverse" => r.reverse = true,
             "--first-parent" => r.first_parent = true,
             "--relative-date" => r.date = Some("relative".into()),
+            "--textconv" => r.textconv = true,
+            "--no-textconv" => r.textconv = false,
             _ => {
                 if let Some(v) = u.strip_prefix("--date=") {
                     r.date = Some(v.to_string());
@@ -192,6 +199,20 @@ fn run_in_repo(
     sink: &mut dyn Write,
 ) -> CliResult<()> {
     run_inner(Some((repo, work)), args, annotate, sink)
+}
+
+/// The name of the file of `--contents` as the attributes know it: from the top of the work tree,
+/// the last part alone for a file elsewhere.
+fn name_of_contents(work: &Path, file: &str) -> String {
+    let file = Path::new(file);
+    let name = file.file_name().unwrap_or_default();
+    let directory = match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let whole = diffcore::normalize_for_prefix(directory).join(name);
+    let below = diffcore::relative_work_path(&whole, &diffcore::normalize_for_prefix(work));
+    below.unwrap_or_else(|| name.to_string_lossy().into_owned())
 }
 
 fn run_inner(
@@ -411,6 +432,7 @@ fn run_inner(
 
     let mut eng = Engine {
         repo,
+        kinds: rev.textconv.then(|| FileKinds::new(Some(repo))),
         target_path: path.clone(),
         target_path_parts,
         origins: Vec::new(),
@@ -566,6 +588,13 @@ fn run_inner(
             None => std::fs::read(work.join(&path))
                 .map_err(|_| CliError::fatal(format!("no such path '{path}' in HEAD")))?,
         };
+        // The name by which the attributes choose a program that makes text of it.
+        let named = match &contents {
+            Some(f) if f == "-" => None,
+            Some(f) => Some(name_of_contents(work, f)),
+            None if work.join(&path).is_symlink() => None,
+            None => Some(path.clone()),
+        };
         let mut clean_head_origin: Option<usize> = None;
         if contents.is_none() {
             let head_blob = match parent {
@@ -587,7 +616,7 @@ fn run_inner(
             {
                 let head_obj = repo.store().get_shared(&hb)?;
                 if head_obj.payload == content {
-                    clean_head_origin = Some(eng.get_origin_from_object(h, &path, hb, head_obj));
+                    clean_head_origin = Some(eng.get_origin_from_object(h, &path, hb, head_obj)?);
                 }
             }
         }
@@ -626,7 +655,7 @@ fn run_inner(
                 commit: fake,
                 path: path.clone(),
                 blob: None,
-                lines: LineBuf::from_bytes(content),
+                lines: eng.lines_of(named.as_deref(), content)?,
                 previous: None,
             });
             final_origin = eng.origins.len() - 1;
@@ -669,7 +698,7 @@ fn run_inner(
         });
     }
 
-    let mailmap = crate::cmd::mailmap::Mailmap::load(&repo, &cfg);
+    let mailmap = crate::cmd::mailmap::Mailmap::load(repo, &cfg);
     let mut out = std::io::BufWriter::new(sink);
 
     // The walk: newest commit first; ties in insertion order.
