@@ -17,7 +17,8 @@ pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
 pub(crate) use check::may_merge_in_worktree;
 pub(crate) use edited::{edited, mode_counts, stays, touched};
 pub(crate) use untracked::{
-    ignored_in_the_way, in_the_place_of, refused_as, untracked_in_the_way, would_be_overwritten,
+    ignored_in_the_way, in_the_place_of, is_tracked_by_other_case, refused_as,
+    untracked_in_the_way, would_be_overwritten,
 };
 
 use crate::cmd::merge_driver::{MARKER, merge_content, merge_mode};
@@ -217,14 +218,17 @@ pub(crate) fn merge_trees_worktree(
     let written = records::paths_written(&plan.ops, keep);
     let records = records::Records::new(repo, work, &before, files, &written);
     let deferred = removed::remove(work, plan.ops, &before);
+    let mut room = crate::cmd::replay_room::Room::new(work, |_: &str| false);
     for op in &deferred {
         match op {
             WorkOp::Merged { path, .. }
             | WorkOp::ConflictText { path, .. }
             | WorkOp::Conflict { path, .. } => {
+                room.make(path, false);
                 crate::cmd::switch_tree::verify_no_symlink_ancestors(work, path)?;
             }
-            WorkOp::Write { path, ours, .. } if !(keep && *ours) => {
+            WorkOp::Write { path, side, ours } if !(keep && *ours) => {
+                room.make(path, side.mode == 0o160000);
                 crate::cmd::switch_tree::verify_no_symlink_ancestors(work, path)?;
             }
             _ => {}

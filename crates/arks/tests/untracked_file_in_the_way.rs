@@ -365,6 +365,12 @@ fn a_directory_renamed_in_case_only() {
     ]);
     ok(&["commit", "-q", "-m", "case"]);
     ok(&["reset", "-q", "--hard"]);
+    // Elsewhere `d/x` is a file of its own, which no entry has.
+    let is_d = |e: &fs::DirEntry| e.file_name().eq_ignore_ascii_case("d");
+    let found = fs::read_dir(dir).unwrap().map(Result::unwrap);
+    if found.filter(is_d).count() == 2 {
+        fs::remove_dir_all(dir.join("d")).unwrap();
+    }
     ok(&["checkout", "-q", "main"]);
     fs::write(dir.join("main"), "main\n").unwrap();
     ok(&["add", "main"]);

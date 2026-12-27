@@ -246,6 +246,7 @@ pub(crate) fn octopus(
         if !non_ff && mrc.len() == 1 && mrc[0].0 == common_hex {
             println!("Fast-forwarding to: {}", r.name);
             crate::cmd::switch_tree::two_way_switch(repo, &work, Some(&mrc[0].1), &r.oid)
+                .map_err(crate::cmd::switch_tree::of_a_merge)
                 .map_err(|e| CliError::Exit(2, format!("error: {e}")))?;
             mrc = vec![(r.arg.clone(), r.oid)];
             mrt = tree_of(repo, &r.oid)?;
