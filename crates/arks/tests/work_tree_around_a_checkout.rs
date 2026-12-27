@@ -282,6 +282,53 @@ fn a_staged_file_above_a_new_one_is_not_left_beside_it() {
     }
 }
 
+/// The next commit, and the branch from before, have a file in the place of the directory `p`.
+#[test]
+fn a_rebase_that_cannot_go_back_or_on_changes_nothing() {
+    type Change = fn(&Path);
+    let untracked: Change = |dir| write(dir, "p/y", "mine\n");
+    let edited: Change = |dir| {
+        write(dir, "p/y", "mine\n");
+        write(dir, "p/x", "edited\n");
+    };
+    let ignored: Change = |dir| {
+        write(dir, ".git/info/exclude", "y\n");
+        write(dir, "p/y", "mine\n");
+    };
+    let staged: Change = |dir| {
+        write(dir, "p/y", "staged\n");
+        git(dir, &["add", "p/y"]);
+        write(dir, "p/y", "edited\n");
+    };
+    let cases = [
+        ("untracked", untracked, false),
+        ("untracked, and an edit", edited, false),
+        ("ignored", ignored, true),
+        ("staged", staged, true),
+    ];
+    for (name, change, goes_on) in cases {
+        for end in ["--abort", "--skip"] {
+            let [theirs, ours] = ["git", ARKS].map(|program| {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path();
+                history(dir);
+                write(dir, "keep", "main\n");
+                git(dir, &["commit", "-qam", "keep of main"]);
+                git(dir, &["checkout", "-q", "-b", "topic", "main~2"]);
+                write(dir, "keep", "topic\n");
+                git(dir, &["commit", "-qam", "keep of topic"]);
+                git(dir, &["cherry-pick", "up"]);
+                assert_eq!(run(program, dir, &["rebase", "main"]).0, Some(1));
+                change(dir);
+                let (code, _) = run(program, dir, &["rebase", end]);
+                (code, state(dir))
+            });
+            assert_eq!(theirs.0 == Some(0), goes_on, "{name}: {end}");
+            assert_eq!(ours, theirs, "{name}: {end}");
+        }
+    }
+}
+
 #[test]
 fn nothing_is_written_while_the_index_is_locked() {
     for command in COMMANDS {

@@ -177,14 +177,6 @@ fn directories_in_the_way(
     Ok(InTheWay::of(work, dirs.into_iter(), false, known))
 }
 
-/// git's text for `merge` and `reset`.
-pub(crate) fn would_be_overwritten(paths: &BTreeSet<&str>, by: &str) -> String {
-    let list: String = paths.iter().map(|p| format!("\t{p}\n")).collect();
-    format!(
-        "error: The following untracked working tree files would be overwritten by {by}:\n{list}Please move or remove them before you {by}.\nAborting"
-    )
-}
-
 /// The refusal of a merge step in the words of the command: its exit status and
 /// its last line.
 pub(crate) fn refused_as(e: CliError, code: u8, last: &str) -> CliError {

@@ -17,8 +17,7 @@ pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
 pub(crate) use check::may_merge_in_worktree;
 pub(crate) use edited::{edited, mode_counts, stays, touched};
 pub(crate) use untracked::{
-    ignored_in_the_way, in_the_place_of, is_tracked_by_other_case, refused_as,
-    untracked_in_the_way, would_be_overwritten,
+    ignored_in_the_way, in_the_place_of, is_tracked_by_other_case, refused_as, untracked_in_the_way,
 };
 
 use crate::cmd::merge_driver::{MARKER, merge_content, merge_mode};
