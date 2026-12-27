@@ -93,12 +93,13 @@ impl Column {
         (Some(column(cut)), cut.is_some())
     }
 
-    /// Fit what `out` has from `start` on. Returns where it starts now.
-    pub(super) fn fit(self, out: &mut Vec<u8>, mut start: usize) -> usize {
+    /// Fit what `out` has from `start` on; `indent` columns stand in front of each line.
+    /// Returns where it starts now.
+    pub(super) fn fit(self, out: &mut Vec<u8>, mut start: usize, indent: usize) -> usize {
         let line = out[..start].iter().rposition(|b| *b == b'\n');
         let mut room = if self.to_column {
             let before = width(&out[line.map_or(0, |end| end + 1)..start]);
-            self.width.saturating_sub(before)
+            self.width.saturating_sub(before + indent)
         } else {
             self.width
         };

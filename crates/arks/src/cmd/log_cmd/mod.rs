@@ -300,6 +300,7 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
                 reflog: None,
                 mark: None,
                 mailmap: mailmap.as_ref(),
+                indent: 0,
             },
         },
         shown_one: false,

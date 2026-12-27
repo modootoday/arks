@@ -566,6 +566,7 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         reflog: None,
         mark: None,
         mailmap: None,
+        indent: 0,
     };
     let mut ex: Vec<Oid> = Vec::new();
     if out.objects {

@@ -170,3 +170,29 @@ fn signs_add_or_drop_the_line_before_a_text() {
     ];
     check("long subject", &[], &rows);
 }
+
+#[test]
+fn a_column_of_the_line_counts_the_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path();
+    output(at, "abc", &["init", "-q", "-b", "main"]);
+    let commit = |name: &str| {
+        output(at, "abc", &["commit", "-q", "--allow-empty", "-m", name]);
+    };
+    commit("one");
+    output(at, "abc", &["checkout", "-q", "-b", "side"]);
+    commit("two");
+    output(at, "abc", &["checkout", "-q", "main"]);
+    commit("three");
+    output(at, "abc", &["merge", "-q", "-m", "four", "side"]);
+    let format = "--format=%s%<|(12)%an|";
+    assert_eq!(
+        output(at, "abc", &["log", "--graph", format]),
+        "*   fourabc |\n|\\  \n| * twoabc  |\n* | threeabc|\n|/  \n* oneabc    |\n"
+    );
+    // One that counts from the text does not.
+    assert_eq!(
+        output(at, "abc", &["log", "--graph", "-1", "--format=%<(6)%s|"]),
+        "*   four  |\n|\\  \n"
+    );
+}

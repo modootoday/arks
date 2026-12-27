@@ -491,6 +491,7 @@ impl Printer<'_> {
         diff: &RecordDiff,
         force_sep: bool,
     ) -> CliResult<()> {
+        self.fmt.ctx.indent = self.graph.as_ref().map_or(0, Graph::width);
         let header = self.fmt.header(oid, c, mark, from);
         let diff_text = self.diff_text(diff, force_sep)?;
         if self.graph.is_some() {
