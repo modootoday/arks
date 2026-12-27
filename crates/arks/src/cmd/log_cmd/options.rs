@@ -2,7 +2,8 @@
 
 use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::options::{Args, DiffOptions};
-use crate::cmd::log_format::{Pretty, take_pretty};
+use crate::cmd::log_format::Pretty;
+use crate::cmd::pretty::{Chosen, MailStyle};
 use crate::cmd::revwalk::RevOpts;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -49,6 +50,7 @@ pub(super) struct LogOpts {
     pub(super) children: bool,
     pub(super) log_size: bool,
     pub(super) show_signature: bool,
+    pub(super) mail: MailStyle,
     /// The user asked for a diff format (`-p`, `--stat`, ...).
     pub(super) diff_given: bool,
     /// `-L <range>:<file>` values (line-range history).
@@ -68,20 +70,23 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
         None => (args.to_vec(), Vec::new()),
     };
     let mut head = head;
-    // `--oneline` implies `--abbrev-commit`; the later of it and
+    // `--oneline` is `--pretty=oneline --abbrev-commit`; the later of it and
     // `--no-abbrev-commit` wins.
     let last = |f: &str| head.iter().rposition(|a| a == f);
     let oneline_abbrevs = match (last("--oneline"), last("--no-abbrev-commit")) {
         (Some(a), Some(b)) => a > b,
-        _ => false,
+        (one, _) => one.is_some(),
     };
-    let pretty = take_pretty(&mut head)?;
     let remerge_patch = head.iter().any(|a| a == "--remerge-diff");
     let repo = open_repo().ok();
     let cfg = match &repo {
         Some(r) => arks_config::ConfigSet::load(Some(r.common_dir())),
         None => arks_config::ConfigSet::load(None),
     };
+    let mut chosen = Chosen::from_config(&cfg)?;
+    chosen.take(&mut head, &cfg)?;
+    let short = chosen.date();
+    let pretty = chosen.pretty.unwrap_or(Pretty::Default);
     let default_abbrev = repo.as_ref().map_or(7, |r| {
         crate::cmd::shared::default_abbrev_len_with_cfg(r, &cfg)
     });
@@ -107,6 +112,7 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
         children: false,
         log_size: false,
         show_signature: false,
+        mail: MailStyle::from_config(&cfg),
         diff_given: false,
         line_ranges: Vec::new(),
     };
@@ -121,6 +127,9 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
         }
         if let Some(d) = cfg.get("log.date") {
             o.date = DateStyle::parse(&d)?;
+        }
+        if let Some(short) = short {
+            o.date = short;
         }
         if cfg.get_bool("log.abbrevcommit") == Some(true) {
             o.abbrev_commit = Some(true);
@@ -275,6 +284,8 @@ fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>, default_abbrev: usize) -> Cli
         | "--expand-tabs"
         | "--no-expand-tabs"
         | "--show-linear-break" => {}
+        "--encode-email-headers" => o.mail.set_encode(true),
+        "--no-encode-email-headers" => o.mail.set_encode(false),
         "--remerge-diff" => o.merges = Some(DiffMerges::Remerge),
         _ => {
             if let Some(v) = a.long_opt("--decorate") {

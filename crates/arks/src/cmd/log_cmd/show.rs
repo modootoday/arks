@@ -9,7 +9,7 @@ use super::render::{
 use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::exit_status::walk_status;
 use crate::cmd::diffcore::{Content, combined};
-use crate::cmd::log_format::{FmtCtx, Pretty};
+use crate::cmd::log_format::{FmtCtx, Pretty, rfc2822};
 use crate::cmd::mailmap::Mailmap;
 use crate::cmd::revwalk::{self, LeftOut, RevOpts, Tips, Walked};
 use crate::cmd::shared::{resolve_rev, tag_target};
@@ -145,11 +145,7 @@ fn show_each((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts) -> CliRe
     };
     let content = Content::new(&repo);
     let merges = opts.merges_or(DiffMerges::Dense);
-    let abbrev = match (opts.abbrev_commit, &opts.pretty) {
-        (Some(false), _) => None,
-        (Some(true), _) | (None, Pretty::Oneline) => Some(opts.abbrev),
-        _ => None,
-    };
+    let abbrev = (opts.abbrev_commit == Some(true)).then_some(opts.abbrev);
     let mut out = io::BufWriter::new(io::stdout().lock());
     let mut printer = Printer {
         content: &content,
@@ -165,6 +161,7 @@ fn show_each((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts) -> CliRe
             mailmap: mailmap.as_ref(),
             log_size: opts.log_size,
             show_signature: opts.show_signature,
+            mail: opts.mail.clone(),
             ctx: FmtCtx {
                 date: opts.date.clone(),
                 decorations: decos.as_ref(),
@@ -180,7 +177,7 @@ fn show_each((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts) -> CliRe
         missing_newline: false,
     };
     let mark = match opts.pretty {
-        Pretty::Format(_) | Pretty::TFormat(_) => "",
+        Pretty::Format(_) | Pretty::TFormat(_) | Pretty::Mail { .. } => "",
         _ => "^ ",
     };
     for (name, mut oid) in tips.named.iter().map(|one| (&one.name, one.oid)) {
@@ -344,6 +341,7 @@ fn write_tag(
         let who = format!("{} <{}>", t.name, t.email);
         match pretty {
             Pretty::Oneline => {}
+            Pretty::Mail { .. } => writeln!(out, "From: {who}\nDate: {}", rfc2822(t))?,
             Pretty::Default => writeln!(out, "Tagger: {who}\nDate:   {}", date.format(t))?,
             Pretty::Fuller => {
                 writeln!(out, "Tagger:     {who}\nTaggerDate: {}", date.format(t))?;

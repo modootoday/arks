@@ -7,9 +7,10 @@ use crate::cmd::diffcore::combined;
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
 use crate::cmd::diffcore::options::DiffOptions;
 use crate::cmd::diffcore::{self, Content, Pair};
-use crate::cmd::log_format::{FmtCtx, Pretty, expand_ctx, take_pretty};
+use crate::cmd::log_format::{FmtCtx, Pretty, expand_ctx};
 use crate::cmd::log_graph::Graph;
 use crate::cmd::mailmap::Mailmap;
+use crate::cmd::pretty::{MailStyle, mail};
 use crate::cmd::revwalk::Walked;
 use crate::cmd::shared::{abbrev_hex, tag_target};
 use crate::error::CliResult;
@@ -142,6 +143,7 @@ pub(super) struct HeaderFmt<'a> {
     pub(super) mailmap: Option<&'a Mailmap>,
     pub(super) log_size: bool,
     pub(super) show_signature: bool,
+    pub(super) mail: MailStyle,
     pub(super) ctx: FmtCtx<'a>,
 }
 
@@ -154,11 +156,15 @@ impl HeaderFmt<'_> {
     }
 
     fn person(&self, label: &str, sig: &Signature) -> String {
+        format!("{label}{}\n", self.who(sig))
+    }
+
+    fn who(&self, sig: &Signature) -> String {
         let (n, e) = match self.mailmap {
             Some(m) => m.map(&sig.name, &sig.email),
             None => (sig.name.clone(), sig.email.clone()),
         };
-        format!("{label}{n} <{e}>\n")
+        format!("{n} <{e}>")
     }
 
     /// `-g`: the lines about the entry, below the `commit` line.
@@ -337,6 +343,15 @@ impl HeaderFmt<'_> {
                 }
                 s
             }
+            Pretty::Mail { mboxrd } => {
+                let mut s = format!("From {} Mon Sep 17 00:00:00 2001\n", oid.to_hex());
+                let rest = mail(c, &self.who(&c.author), *mboxrd, &self.mail);
+                if self.log_size {
+                    s.push_str(&format!("log size {}\n", rest.len()));
+                }
+                s.push_str(&rest);
+                s
+            }
             Pretty::TFormat(f) if f.is_empty() => String::new(),
             Pretty::TFormat(f) => {
                 let mut line = expand_ctx(f, oid, c, &self.ctx);
@@ -349,19 +364,17 @@ impl HeaderFmt<'_> {
     }
 }
 
-/// One commit header as `diff-tree --pretty=<spec>` prints it.
+/// One commit header as `diff-tree --pretty` prints it.
 pub(crate) fn format_commit_header(
     repo: &Repository,
     oid: &Oid,
     c: &Commit,
-    spec: &str,
+    pretty: &Pretty,
     date: &DateStyle,
-) -> CliResult<Vec<u8>> {
-    let mut v = vec![format!("--pretty={spec}")];
-    let pretty = take_pretty(&mut v)?;
+) -> Vec<u8> {
     let h = HeaderFmt {
         repo,
-        pretty,
+        pretty: pretty.clone(),
         decorate: false,
         abbrev: None,
         parents: false,
@@ -370,12 +383,13 @@ pub(crate) fn format_commit_header(
         mailmap: None,
         log_size: false,
         show_signature: false,
+        mail: MailStyle::default(),
         ctx: FmtCtx {
             date: date.clone(),
             ..FmtCtx::default()
         },
     };
-    Ok(h.header(oid, c, "", None))
+    h.header(oid, c, "", None)
 }
 
 /// Writes commit records with git's separator / terminator rules.

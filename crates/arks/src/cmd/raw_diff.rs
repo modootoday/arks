@@ -13,6 +13,7 @@
 //! <https://git-scm.com/docs/git-diff-index>, <https://git-scm.com/docs/git-diff-files>,
 //! <https://git-scm.com/docs/diff-format>.
 
+use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diff_cmd::finish_output;
 use crate::cmd::diffcore::combined;
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
@@ -22,7 +23,9 @@ use crate::cmd::diffcore::sources::{
     WorktreeSourceCtx, index_entries, index_side, tree_sides, worktree_side_with_ctx,
 };
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
-use crate::cmd::log_format::read_commit;
+use crate::cmd::log_cmd::format_commit_header;
+use crate::cmd::log_format::{Pretty, read_commit};
+use crate::cmd::pretty::Chosen;
 use crate::cmd::shared::{ObjKind, peel_to_kind, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -48,7 +51,11 @@ struct Opts {
     missing_ok: bool,
     silent_missing: bool,
     stage: Option<u8>,
-    pretty: Option<String>,
+    /// `--pretty` and the like, as given.
+    formats: Vec<String>,
+    pretty: Option<Pretty>,
+    date: DateStyle,
+    has_date: bool,
     revs: Vec<String>,
     specs: Vec<String>,
 }
@@ -104,10 +111,15 @@ fn parse(args: &[String]) -> CliResult<Opts> {
             "-1" | "--base" => o.stage = Some(1),
             "-2" | "--ours" => o.stage = Some(2),
             "-3" | "--theirs" => o.stage = Some(3),
-            "-v" => o.pretty = Some("medium".into()),
-            "--pretty" => o.pretty = Some("medium".into()),
-            x if x.starts_with("--pretty=") => o.pretty = Some(x[9..].to_string()),
-            x if x.starts_with("--format=") => o.pretty = Some(format!("tformat:{}", &x[9..])),
+            "-v" => o.formats.push("--pretty".into()),
+            "--pretty" | "--oneline" => o.formats.push(cur),
+            x if x.starts_with("--pretty=") || x.starts_with("--format=") => o.formats.push(cur),
+            x if x == "--date" || x.starts_with("--date=") => {
+                if let Some(style) = a.long_req("--date")? {
+                    o.date = DateStyle::parse(&style)?;
+                    o.has_date = true;
+                }
+            }
             x if x.starts_with('-') && x.len() > 1 => {
                 return Err(CliError::NotImplemented(format!("unsupported option: {x}")));
             }
@@ -117,6 +129,30 @@ fn parse(args: &[String]) -> CliResult<Opts> {
     }
     o.diff.finish()?;
     Ok(o)
+}
+
+/// Read the format of the commits.
+fn read_format(repo: &Repository, o: &mut Opts) -> CliResult<()> {
+    if o.formats.is_empty() {
+        return Ok(());
+    }
+    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let mut chosen = Chosen::none();
+    chosen.take(&mut o.formats, &config)?;
+    if !o.has_date {
+        o.date = chosen.date().unwrap_or_default();
+    }
+    o.pretty = chosen.pretty;
+    // diff-tree shows full object names unless --abbrev is given.
+    if o.diff.abbrev.is_none()
+        && let Some(Pretty::Format(text) | Pretty::TFormat(text)) = &mut o.pretty
+    {
+        *text = text
+            .replace("%h", "%H")
+            .replace("%t", "%T")
+            .replace("%p", "%P");
+    }
+    Ok(())
 }
 
 /// Raw output is the default; patch / stat formats imply recursion.
@@ -168,31 +204,17 @@ fn commit_header(
     if o.no_commit_id {
         return Ok(());
     }
-    if let Some(p) = &o.pretty {
+    if let Some(pretty) = &o.pretty {
         let c = read_commit(repo, commit)?;
-        let user_format = p.contains('%') || p.starts_with("format:") || p.starts_with("tformat:");
-        // diff-tree shows full object names unless --abbrev is given.
-        let spec = if user_format && o.diff.abbrev.is_none() {
-            p.replace("%h", "%H")
-                .replace("%t", "%T")
-                .replace("%p", "%P")
-        } else {
-            p.clone()
-        };
-        let text = crate::cmd::log_cmd::format_commit_header(
-            repo,
-            commit,
-            &c,
-            &spec,
-            &Default::default(),
-        )?;
+        let text = format_commit_header(repo, commit, &c, pretty, &o.date);
         out.write_all(&text)?;
         // A blank line separates the message from the diff, except after
         // the one-line format.
-        let separate = if user_format {
-            true
-        } else {
-            p != "oneline" && !text.ends_with(b"\n\n")
+        let separate = match pretty {
+            Pretty::Oneline => false,
+            Pretty::Format(text) | Pretty::TFormat(text) => !text.is_empty(),
+            Pretty::Mail { .. } => true,
+            _ => !text.ends_with(b"\n\n"),
         };
         if o.diff.any_format() && !o.diff.no_output && separate {
             out.write_all(b"\n")?;
@@ -308,6 +330,7 @@ pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
     defaults(&mut o);
     let repo = open_repo()?;
     configured_limit(&repo, &mut o)?;
+    read_format(&repo, &mut o)?;
     let c = Content::new(&repo);
     let ctx = EmitCtx {
         raw_full: true,
