@@ -203,7 +203,7 @@ fn commit_header(
     repo: &Repository,
     o: &Opts,
     commit: &Oid,
-    parent: Option<&Oid>,
+    changes: bool,
 ) -> CliResult<()> {
     if o.no_commit_id {
         return Ok(());
@@ -219,7 +219,7 @@ fn commit_header(
         };
         let text = format_commit_header(repo, commit, &c, pretty, &o.date, names);
         out.write_all(&text)?;
-        // A blank line separates the message from the diff, except after
+        // A blank line separates the message from the changes, except after
         // the one-line format.
         let separate = match pretty {
             Pretty::Oneline => false,
@@ -227,16 +227,14 @@ fn commit_header(
             Pretty::Mail { .. } => true,
             _ => !text.ends_with(b"\n\n"),
         };
-        if o.diff.any_format() && !o.diff.no_output && separate {
+        let shown = o.diff.any_format() && !o.diff.no_output && !o.diff.quiet;
+        if changes && shown && separate {
             out.write_all(b"\n")?;
         }
         return Ok(());
     }
     let term: &[u8] = if o.diff.nul { b"\0" } else { b"\n" };
-    match parent {
-        Some(p) => write!(out, "{} (from {})", commit.to_hex(), p.to_hex())?,
-        None => write!(out, "{}", commit.to_hex())?,
-    }
+    write!(out, "{}", commit.to_hex())?;
     out.write_all(term)?;
     Ok(())
 }
@@ -253,16 +251,13 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
         if let Some(mode) = o.combined {
             let parents: Vec<Oid> = cm.parents.to_vec();
             let entries = combined::entries(c, &o.diff, &parents, commit, &o.specs)?;
-            if entries.is_empty() && !o.always && !o.diff.no_output {
-                return Ok(());
-            }
             let first_parent = if combined::wants_stat(&o.diff) {
                 let pt = read_commit(repo, &parents[0])?.tree;
                 tree_queue(c, o, Some(&pt), Some(&cm.tree))?
             } else {
                 Vec::new()
             };
-            commit_header(out, repo, o, commit, None)?;
+            commit_header(out, repo, o, commit, true)?;
             combined::emit(
                 out,
                 c,
@@ -280,7 +275,7 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
         }
         if !o.split_merges {
             if o.always {
-                commit_header(out, repo, o, commit, None)?;
+                commit_header(out, repo, o, commit, false)?;
             }
             return Ok(());
         }
@@ -290,7 +285,7 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
             if pairs.is_empty() && !o.always {
                 continue;
             }
-            commit_header(out, repo, o, commit, None)?;
+            commit_header(out, repo, o, commit, !pairs.is_empty())?;
             emit(out, c, &o.diff, ctx, &pairs)?;
         }
         return Ok(());
@@ -299,17 +294,17 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
         Some(p) => Some(read_commit(repo, p)?.tree),
         None if o.root => None,
         None => {
-            if o.always || o.diff.no_output {
-                commit_header(out, repo, o, commit, None)?;
+            if o.always {
+                commit_header(out, repo, o, commit, false)?;
             }
             return Ok(());
         }
     };
     let pairs = tree_queue(c, o, parent_tree.as_ref(), Some(&cm.tree))?;
-    if pairs.is_empty() && !o.always && !o.diff.no_output {
+    if pairs.is_empty() && !o.always {
         return Ok(());
     }
-    commit_header(out, repo, o, commit, None)?;
+    commit_header(out, repo, o, commit, !pairs.is_empty())?;
     emit(out, c, &o.diff, ctx, &pairs)
 }
 
