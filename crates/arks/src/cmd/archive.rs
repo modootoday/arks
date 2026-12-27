@@ -11,8 +11,10 @@
 //! directory, `UT` extra field, bit 11 for names in UTF-8); gzip: RFC 1952.
 
 mod output;
+mod selected;
 
 use self::output::Output;
+use self::selected::{Place, Selected};
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -66,29 +68,33 @@ pub fn cmd_archive(args: &[String]) -> CliResult<()> {
         let repo = open_repo().ok();
         return Output::open(name.as_deref(), repo.as_ref())?.write(b"tar\ntgz\ntar.gz\nzip\n");
     }
-    let (repo, output) = match p.value("remote") {
+    let (repo, output, place) = match p.value("remote") {
         Some(remote) => {
             let here = open_repo().ok();
             let output = Output::open(name.as_deref(), here.as_ref())?;
-            (remote_repo(&remote)?, output)
+            (remote_repo(&remote)?, output, Place::Top)
         }
         None => {
             let repo = open_repo()?;
             let output = Output::open(name.as_deref(), Some(&repo))?;
-            (repo, output)
+            (repo, output, Place::Here)
         }
     };
-    output.write(&archive_bytes(&repo, &p)?)
+    output.write(&archive_bytes(&repo, &p, place)?)
 }
 
 /// The archive stream for `args` (stock `git archive` options, no
 /// `--remote`), read from `repo`; `upload-archive` serves the same bytes.
 pub(crate) fn archive_bytes_for_args(repo: &Repository, args: &[String]) -> CliResult<Vec<u8>> {
     let p = parse("archive", args, ARCHIVE_OPTS, Mode::default())?;
-    archive_bytes(repo, &p)
+    archive_bytes(repo, &p, Place::Served)
 }
 
-fn archive_bytes(repo: &Repository, p: &crate::cmd::opt_parse::Parsed) -> CliResult<Vec<u8>> {
+fn archive_bytes(
+    repo: &Repository,
+    p: &crate::cmd::opt_parse::Parsed,
+    place: Place,
+) -> CliResult<Vec<u8>> {
     let operands = p.operands();
     let output = p.value("output");
     let format = match p.value("format") {
@@ -135,7 +141,7 @@ fn archive_bytes(repo: &Repository, p: &crate::cmd::opt_parse::Parsed) -> CliRes
         None => commit_time,
     };
     let prefix = p.value("prefix").unwrap_or_default();
-    let pathspecs: Vec<String> = operands[1..].to_vec();
+    let selected = Selected::read(repo, &tree, &operands[1..], place)?;
 
     let mut members = Vec::new();
     if prefix.ends_with('/') {
@@ -154,8 +160,10 @@ fn archive_bytes(repo: &Repository, p: &crate::cmd::opt_parse::Parsed) -> CliRes
     collect_attribute_files(repo, &tree, "", &mut attr_files)?;
     let info = repo.common_dir().join("info").join("attributes");
     let attrs = crate::cmd::attr::Attributes::from_texts(&attr_files, Some(&info));
-    collect_tree(repo, &tree, "", &prefix, &pathspecs, &attrs, &mut members)?;
-    for spec in &pathspecs {
+    if let Some((top, base)) = selected.tree(repo, &tree)? {
+        collect_tree(repo, &top, &base, &prefix, &selected, &attrs, &mut members)?;
+    }
+    for spec in selected.names() {
         let base = spec.trim_end_matches('/');
         let hit = members.iter().any(|m| {
             let rel = m.path.strip_prefix(prefix.as_str()).unwrap_or(&m.path);
@@ -282,26 +290,6 @@ fn peel_tree(repo: &Repository, oid: &Oid) -> CliResult<(Option<(Oid, i64)>, Oid
     }
 }
 
-/// Does `path` (a file or directory) fall under one of the pathspecs?
-fn wanted(path: &str, is_dir: bool, specs: &[String]) -> (bool, bool) {
-    if specs.is_empty() {
-        return (true, true);
-    }
-    let mut take = false;
-    let mut descend = false;
-    for s in specs {
-        let s = s.trim_end_matches('/');
-        if path == s || path.starts_with(&format!("{s}/")) {
-            take = true;
-            descend = true;
-        } else if is_dir && s.starts_with(&format!("{path}/")) {
-            descend = true;
-            take = true;
-        }
-    }
-    (take, descend)
-}
-
 /// Every `.gitattributes` blob of `tree` as `(directory, text)`.
 fn collect_attribute_files(
     repo: &Repository,
@@ -340,7 +328,7 @@ fn collect_tree(
     tree: &Oid,
     base: &str,
     prefix: &str,
-    specs: &[String],
+    selected: &Selected,
     attrs: &crate::cmd::attr::Attributes,
     out: &mut Vec<Member>,
 ) -> CliResult<()> {
@@ -362,24 +350,21 @@ fn collect_tree(
         }
         match e.mode {
             TreeMode::Tree => {
-                let (take, descend) = wanted(&rel, true, specs);
-                if take {
+                if selected.has(&rel, true) {
                     out.push(Member {
-                        path: format!("{prefix}{rel}/"),
+                        path: format!("{prefix}{}/", selected.name(&rel)),
                         data: None,
                         mode: 0o40775,
                         symlink: None,
                         id: e.oid.to_hex(),
                     });
-                }
-                if descend {
-                    collect_tree(repo, &e.oid, &rel, prefix, specs, attrs, out)?;
+                    collect_tree(repo, &e.oid, &rel, prefix, selected, attrs, out)?;
                 }
             }
             TreeMode::Gitlink => {
-                if wanted(&rel, true, specs).0 {
+                if selected.has(&rel, true) {
                     out.push(Member {
-                        path: format!("{prefix}{rel}/"),
+                        path: format!("{prefix}{}/", selected.name(&rel)),
                         data: None,
                         mode: 0o40775,
                         symlink: None,
@@ -388,7 +373,7 @@ fn collect_tree(
                 }
             }
             mode => {
-                if !wanted(&rel, false, specs).0 {
+                if !selected.has(&rel, false) {
                     continue;
                 }
                 let data = repo.get_object(&e.oid)?.payload;
@@ -400,7 +385,7 @@ fn collect_tree(
                     _ => (0o100664, None),
                 };
                 out.push(Member {
-                    path: format!("{prefix}{rel}"),
+                    path: format!("{prefix}{}", selected.name(&rel)),
                     data: if symlink.is_some() {
                         Some(Vec::new())
                     } else {
