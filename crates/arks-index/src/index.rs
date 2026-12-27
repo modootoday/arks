@@ -28,8 +28,9 @@ impl Index {
         if bytes.len() < offset + csum_len {
             return Err(IndexError::Truncated);
         }
-        let csum_start = bytes.len() - csum_len;
 
+        // As in git, the checksum itself is not compared here: `index.skipHash`
+        // leaves zeros in its place.
         let mut entries = Vec::with_capacity((count as usize).min(bytes.len() / 40));
         let mut prev_path = String::new();
         for _ in 0..count {
@@ -44,21 +45,7 @@ impl Index {
             offset = next;
             entries.push(entry);
         }
-        let (extensions, ext_end) = if offset < csum_start && bytes[offset].is_ascii_uppercase() {
-            read_extensions(bytes, offset, csum_len)?
-        } else {
-            (Vec::new(), offset)
-        };
-        // As in git, the checksum itself is not compared here: `index.skipHash`
-        // leaves zeros in its place.
-        if ext_end != csum_start {
-            return Err(if ext_end > csum_start {
-                IndexError::Truncated
-            } else {
-                IndexError::Corrupt("trailing bytes before the checksum".into())
-            });
-        }
-
+        let extensions = read_extensions(bytes, offset, csum_len)?;
         Ok(Self {
             version,
             entries,
@@ -121,11 +108,10 @@ impl Index {
         if bytes.len() < offset + csum_len {
             return Err(IndexError::Truncated);
         }
-        let csum_start = bytes.len() - csum_len;
         let oid_len = hash_kind.digest_len();
         let fixed_after_header = 40 + oid_len + 2;
 
-        let mut scan_all = || -> Result<(usize, Result<(), E>), IndexError> {
+        let mut scan_all = || -> Result<Result<(), E>, IndexError> {
             let mut cb_res: Result<(), E> = Ok(());
             for _ in 0..count {
                 let entry_start = offset;
@@ -147,51 +133,39 @@ impl Index {
                     r += 2;
                 }
                 let name_len = (flags & crate::entry::CE_NAMEMASK) as usize;
-                let path_slice = if flags & crate::entry::CE_EXTENDED != 0 {
+                let path_slice = if name_len < crate::entry::CE_NAMEMASK as usize {
+                    let slice = bytes.get(r..r + name_len).ok_or(IndexError::Truncated)?;
+                    if bytes.get(r + name_len).is_some_and(|b| *b != 0) {
+                        return Err(IndexError::Corrupt("missing path NUL".into()));
+                    }
+                    if slice.contains(&0) {
+                        return Err(IndexError::PathNul);
+                    }
+                    slice
+                } else {
+                    // gitformat-index: name_len == 0x0fff signals path >= 4095 bytes; scan to NUL.
                     let rest = &bytes[r..];
                     let nul = rest
                         .iter()
                         .position(|&b| b == 0)
                         .ok_or(IndexError::Truncated)?;
                     &rest[..nul]
-                } else if name_len < crate::entry::CE_NAMEMASK as usize {
-                    if bytes.len() < r + name_len + 1 {
-                        return Err(IndexError::Truncated);
-                    }
-                    if bytes[r + name_len] != 0 {
-                        return Err(IndexError::Corrupt("missing path NUL".into()));
-                    }
-                    &bytes[r..r + name_len]
-                } else {
-                    return Err(IndexError::Corrupt("invalid name length in flags".into()));
                 };
                 if cb_res.is_ok() {
                     cb_res = on_path(path_slice);
                 }
                 let consumed = (r + path_slice.len() + 1) - entry_start;
                 let pad = (8 - (consumed % 8)) % 8;
-                let next = entry_start + consumed + pad;
-                if bytes.len() < next {
-                    return Err(IndexError::Truncated);
-                }
-                offset = next;
+                offset = entry_start + consumed + pad;
             }
-            let ext_end = if offset < csum_start && bytes[offset].is_ascii_uppercase() {
-                crate::extension::validate_extensions(&bytes, offset, csum_len)?
-            } else {
-                offset
-            };
-            Ok((ext_end, cb_res))
+            crate::extension::validate_extensions(&bytes, offset, csum_len)?;
+            Ok(cb_res)
         };
 
         // Read-only path visitors (`ls-files`, `grep`) validate header, entry
-        // framing, NUL terminators, extension signatures/bounds, and exact
-        // trailing checksum length without re-hashing the full index file,
-        // as `Index::read` does.
-        let (ext_end, cb_res) = scan_all()?;
-        if ext_end + csum_len != bytes.len() {
-            return Err(IndexError::Truncated);
-        }
+        // framing, NUL terminators and extension signatures as `Index::read`
+        // does, without a copy of the entries.
+        let cb_res = scan_all()?;
         Ok(Some(cb_res))
     }
 

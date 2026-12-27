@@ -6,7 +6,7 @@
 use crate::checksum::object_format;
 use crate::cmp_entries;
 use crate::entry::{CE_EXTENDED, CE_NAMEMASK, IndexEntry, read_entry_v2_v3};
-use crate::header::parse_header;
+use crate::header::{parse_header, validate_version};
 use crate::index::Index;
 use crate::young::{MODE_GITLINK, same_but_size};
 use arks_oid::OidKind;
@@ -73,6 +73,26 @@ fn marks(mut file: impl Read, hash_kind: OidKind) -> Option<Vec<IndexEntry>> {
         }
     }
     Some(found)
+}
+
+/// Whether an index has a sound header and entries that do not fit into the file: it was cut, or
+/// the number of entries is too high. For git the entries behind that are empty ones, which a
+/// command that puts a whole tree in the place of the index drops.
+pub fn has_cut_entries(index: &[u8], hash_kind: OidKind) -> bool {
+    let oid_len = hash_kind.digest_len();
+    let Ok((version, count, mut at)) = parse_header(index) else {
+        return false;
+    };
+    if validate_version(version).is_err() || index.len() < at + oid_len {
+        return false;
+    }
+    for _ in 0..count {
+        match entry_len(&index[at..], version, oid_len) {
+            Some(Some(len)) => at += len,
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// The length of the entry at the start of `data`: `Some(None)` when there is

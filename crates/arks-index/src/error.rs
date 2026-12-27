@@ -6,11 +6,11 @@ use std::path::PathBuf;
 pub enum IndexError {
     #[error("index file corrupt: {0}")]
     Corrupt(String),
+    #[error("unsupported index version: {0}")]
+    UnsupportedVersion(u32),
     /// Not returned any more: see [`has_wrong_checksum`](crate::has_wrong_checksum).
     #[error("trailing checksum mismatch")]
     Checksum,
-    #[error("unsupported index version: {0}")]
-    UnsupportedVersion(u32),
     #[error("I/O error: {0}")]
     Io(String),
     /// The lock file, which is there already.

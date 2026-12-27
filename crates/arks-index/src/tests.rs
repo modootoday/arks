@@ -1,7 +1,10 @@
 #[cfg(test)]
 #[allow(clippy::module_inception)]
 mod tests {
-    use crate::{Index, IndexEntry, IndexError, cmp_entries, entries_sorted, sort_entries};
+    use crate::{
+        Index, IndexEntry, IndexError, cmp_entries, entries_sorted, has_wrong_checksum,
+        sort_entries,
+    };
     use arks_oid::{Oid, OidKind};
     use std::fs;
     use std::process::Command;
@@ -127,6 +130,8 @@ mod tests {
                 extensions: vec![],
             };
             let good = idx.write(kind).unwrap();
+            let read = Index::read(&good, kind);
+            assert!(read.is_ok());
             let end = good.len() - kind.digest_len();
             let mut zeros = good.clone();
             zeros[end..].fill(0);
@@ -140,11 +145,113 @@ mod tests {
                 (wrong, true),
                 (nearly_zeros, true),
             ] {
-                assert_eq!(Index::read(&bytes, kind), Ok(idx.clone()));
+                assert_eq!(Index::read(&bytes, kind), read);
                 assert_eq!(has_wrong_checksum(&bytes, kind), named);
             }
             assert!(!has_wrong_checksum(b"DIRC", kind));
         }
+    }
+
+    /// Numbers from a seed, the same in every run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// An index of each version with names that share a part of a character.
+    fn indexes() -> Vec<(OidKind, Vec<u8>)> {
+        let mut all = Vec::new();
+        for kind in [OidKind::Sha1, OidKind::Sha256] {
+            let tree = crate::CacheTree {
+                name: String::new(),
+                entry_count: 5,
+                oid: Some(Oid::from_hex(&"2".repeat(2 * kind.digest_len())).unwrap()),
+                subtrees: Vec::new(),
+            };
+            for version in [2, 3, 4] {
+                let mut entries: Vec<_> = ["a", "d/e", "d/f", "\u{e8}", "\u{e9}"]
+                    .map(|path| sample_entry(path, 0))
+                    .into();
+                for entry in &mut entries {
+                    entry.oid = Oid::from_hex(&"1".repeat(2 * kind.digest_len())).unwrap();
+                }
+                entries[1].flags_extended = (version == 3).then_some(0x2000);
+                let index = Index {
+                    version,
+                    entries,
+                    extensions: vec![crate::IndexExtension {
+                        signature: *b"REUC",
+                        data: vec![1; 9],
+                    }],
+                };
+                let bytes = index.write_with_cache_tree(kind, Some(&tree)).unwrap();
+                all.push((kind, bytes));
+            }
+        }
+        all
+    }
+
+    /// Every reader ends, and with an answer or an error.
+    fn read_all(bytes: &[u8], kind: OidKind, path: &std::path::Path) {
+        if let Ok(index) = Index::read(bytes, kind) {
+            index.cache_tree(kind);
+        }
+        has_wrong_checksum(bytes, kind);
+        fs::write(path, bytes).unwrap();
+        let _ = Index::visit_paths_v2_v3(path, kind, |_| Ok::<(), ()>(()));
+        let _ = Index::entry_count_path(path);
+    }
+
+    #[test]
+    fn a_damaged_index_is_read_or_refused() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("index");
+        let mut numbers = Numbers(1993);
+        for (kind, good) in indexes() {
+            for end in 0..good.len() {
+                read_all(&good[..end], kind, &path);
+            }
+            for at in 0..good.len() - kind.digest_len() {
+                for value in [0, 1, 0x7f, 0x80, 0xff] {
+                    let mut bytes = good.clone();
+                    bytes[at] = value;
+                    read_all(&bytes, kind, &path);
+                }
+            }
+            for _ in 0..500 {
+                let mut bytes = good.clone();
+                for _ in 0..1 + numbers.below(3) {
+                    // Four bytes: a count, a length or a part of a name.
+                    let at = numbers.below(bytes.len() - 4);
+                    let value = [0, 1, 0x7fff_ffff, 0xffff_fff0, u32::MAX][numbers.below(5)];
+                    bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
+                }
+                read_all(&bytes, kind, &path);
+            }
+        }
+    }
+
+    /// A name can end inside of a character that the next name shares.
+    #[test]
+    fn version_4_cuts_names_at_any_byte() {
+        for (kind, bytes) in indexes() {
+            let names: Vec<_> = Index::read(&bytes, kind).unwrap().entries;
+            let names: Vec<_> = names.iter().map(|e| e.path.as_str()).collect();
+            assert_eq!(names, ["a", "d/e", "d/f", "\u{e8}", "\u{e9}"]);
+        }
+    }
+
+    #[test]
+    fn a_cache_tree_of_any_depth_is_read_or_refused() {
+        let mut data = b"\0-1 1\n".repeat(200_000);
+        data.extend_from_slice(b"\0-1 0\n");
+        assert!(crate::CacheTree::decode(&data, OidKind::Sha1).is_err());
     }
 
     #[test]
