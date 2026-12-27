@@ -135,7 +135,7 @@ pub(super) fn refuse_without_paths(
     }
 }
 
-fn refuse<T>(why: String) -> CliResult<T> {
+pub(super) fn refuse<T>(why: String) -> CliResult<T> {
     Err(CliError::fatal(why))
 }
 

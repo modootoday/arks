@@ -2,6 +2,7 @@
 
 mod first_checkout;
 mod for_branches;
+mod guess;
 mod orphan;
 
 use self::orphan::{checkout_orphan, switch_orphan};
@@ -19,6 +20,7 @@ use arks_index::sort_entries;
 use arks_refs::RefTarget;
 use first_checkout::{first_checkout, move_files};
 use for_branches::{is_for_branches, refuse_no_commit, refuse_path_options, refuse_without_paths};
+use guess::{guess_for_checkout, guess_remote_branch};
 use std::collections::HashMap;
 use std::fs;
 
@@ -124,31 +126,6 @@ fn expand_previous(name: &str) -> CliResult<String> {
         }
         _ => Err(CliError::fatal(format!("invalid reference: {spec}"))),
     }
-}
-
-/// A unique `refs/remotes/<remote>/<name>` for `--guess` (`None` when absent or ambiguous).
-fn guess_remote_branch(repo: &arks_repo::Repository, name: &str) -> Option<String> {
-    let dir = repo.common_dir().join("refs/remotes");
-    let mut hits = Vec::new();
-    if let Ok(rd) = fs::read_dir(&dir) {
-        for r in rd.flatten() {
-            let full = format!("refs/remotes/{}/{name}", r.file_name().to_string_lossy());
-            if repo.refs().resolve(&full).is_ok() {
-                hits.push(full);
-            }
-        }
-    }
-    let packed = fs::read_to_string(repo.common_dir().join("packed-refs")).unwrap_or_default();
-    for l in packed.lines() {
-        if let Some((_, r)) = l.split_once(' ')
-            && r.starts_with("refs/remotes/")
-            && r.ends_with(&format!("/{name}"))
-            && !hits.iter().any(|h| h == r)
-        {
-            hits.push(r.to_string());
-        }
-    }
-    (hits.len() == 1).then(|| hits.remove(0))
 }
 
 /// Record `branch.<name>.remote` / `.merge` for `start` (a local or
@@ -378,14 +355,13 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
     let from_file = p.value("pathspec-from-file").is_some();
     let picks_side = unmerged.picks_side();
     let repo = open_repo()?;
-    let mut for_branches = is_for_branches(&repo, &p, &o, picks_side)?;
+    let remote = guess_for_checkout(&repo, &p, &o, picks_side, dashdash)?;
+    let mut for_branches = remote.is_some() || is_for_branches(&repo, &p, &o, picks_side)?;
     if p.on("pathspec-file-nul") && !from_file {
         // `pathspecs_from` refuses it.
         pathspecs_from(&p, Vec::new())?;
     }
-    let guessed = |name| o.guess && guess_remote_branch(&repo, name).is_some();
-    let is_guess = p.after_dashdash().is_empty() && positional.iter().any(guessed);
-    if dashdash && !for_branches && (positional.len() > 1 || !is_guess) {
+    if dashdash && !for_branches {
         refuse_no_commit(&repo, &p)?;
     }
     if p.on("patch") {
@@ -418,6 +394,9 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         return checkout_paths(&paths, source.as_deref(), overlay, unmerged);
     }
     drop(repo);
+    if let Some(remote) = remote {
+        return create_and_switch(&positional[0], Some(&remote), false, &o);
+    }
     if let Some(name) = p.value("orphan") {
         return checkout_orphan(&name, positional.first().map(String::as_str), &o);
     }
@@ -483,13 +462,6 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         if tracked {
             check_options(&p, false)?;
             return checkout_paths(&positional, None, overlay, unmerged.counted());
-        }
-        if o.guess
-            && positional.len() == 1
-            && let Some(remote) = guess_remote_branch(&repo, &first)
-        {
-            drop(repo);
-            return create_and_switch(&first, Some(&remote), false, &o);
         }
         return Err(CliError::Exit(
             1,
@@ -603,7 +575,7 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
         )));
     }
     if o.guess
-        && let Some(remote) = guess_remote_branch(&repo, &name)
+        && let Some(remote) = guess_remote_branch(&repo, &name, true)?
     {
         drop(repo);
         return create_and_switch(&name, Some(&remote), false, &o);
