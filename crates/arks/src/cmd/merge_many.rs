@@ -37,6 +37,7 @@ pub(crate) struct ManyOpts {
     pub log: Option<usize>,
     pub autostash: bool,
     pub rules: MessageRules,
+    pub allow_unrelated: bool,
 }
 
 /// Whether a single-head merge is "really trivial" (no path changed on both
@@ -94,6 +95,27 @@ pub(super) fn without_contained(
     Ok(kept)
 }
 
+/// Whether some commit is in the history of each of `heads` and of `head`.
+fn have_a_common_commit(repo: &Repository, head: &Oid, heads: &[(String, Oid)]) -> CliResult<bool> {
+    let mut base = Some(*head);
+    for (_, oid) in heads {
+        base = match base {
+            Some(base) => arks_repo::merge_base_oid(repo, &base, oid)?,
+            None => None,
+        };
+    }
+    if base.is_some() {
+        return Ok(true);
+    }
+    // Two commits can have several bases, and only one of them was looked at.
+    let mut common = arks_repo::ancestor_set(repo, *head)?;
+    for (_, oid) in heads {
+        let theirs = arks_repo::ancestor_set(repo, *oid)?;
+        common.retain(|commit| theirs.contains(commit));
+    }
+    Ok(!common.is_empty())
+}
+
 /// Merge every head in `names` into `HEAD`.
 pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutcome> {
     let mut repo = open_repo()?;
@@ -119,6 +141,10 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
         }
         1 => return Ok(ManyOutcome::Single(kept[0].0.clone())),
         _ => {}
+    }
+    if !o.allow_unrelated && !have_a_common_commit(&repo, &head, &kept)? {
+        let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
+        return Err(CliError::fatal("refusing to merge unrelated histories"));
     }
     let strategy = o.strategy.clone().unwrap_or_else(|| "octopus".to_string());
     if o.ff == Ff::Only {
