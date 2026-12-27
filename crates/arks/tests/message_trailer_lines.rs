@@ -112,3 +112,26 @@ fn a_comment_line_at_the_end_stays_where_it_is() {
     arks(at, &["am", "-q", "-s", "m"]);
     assert_eq!(message(at), format!("s\n\n{behind}\n"));
 }
+
+/// `-m` with `--cleanup=verbatim`: the line ends are those of the texts, and none is doubled.
+#[test]
+fn texts_of_m_keep_their_line_ends() {
+    let dir = repository();
+    let at = dir.path();
+    let rows: [(&[&str], &str); 8] = [
+        (&["-m", "a"], "a\n"),
+        (&["-m", "a\n"], "a\n"),
+        (&["-m", "a\n\n"], "a\n\n"),
+        (&["-m", "a\n", "-m", "b"], "a\n\nb\n"),
+        (&["-m", "a\n\n", "-m", "b\n"], "a\n\n\nb\n"),
+        (&["-m", "", "-m", "b"], "b\n"),
+        (&["-m", "b", "-m", ""], "b\n\n"),
+        (&["--fixup", "@", "-m", "a\n"], "fixup! b\n\na\n"),
+    ];
+    for (args, want) in rows {
+        let verbatim = ["commit", "-q", "--cleanup=verbatim", "--allow-empty"];
+        arks(at, &[&verbatim[..], args].concat());
+        // `log` ends the message with a line end of its own.
+        assert_eq!(message(at), format!("{want}\n"), "{args:?}");
+    }
+}
