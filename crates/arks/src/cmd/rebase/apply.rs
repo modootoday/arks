@@ -1,7 +1,7 @@
 //! How the apply backend stops and reports, in the words of `am`.
 
 use super::state::{line_commit, read_lines, record_stopped};
-use super::{Kind, read_commit, tree_map, with_line};
+use super::{Kind, from_git, read_commit, tree_map, with_line};
 use crate::cmd::patch_hooks;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -74,7 +74,7 @@ pub(super) fn stop_refused_patch(dir: &Path, line: &str, e: CliError) -> CliErro
     };
     match stop() {
         Ok(CliError::Exit(_, text)) => with_line(e, &text),
-        _ => e,
+        _ => from_git::no_commit(dir, line),
     }
 }
 

@@ -2,7 +2,7 @@
 //! for `post-rewrite`.
 
 use super::squash::{Run, end_run, melds, squashed};
-use super::state::{read_lines, read_oid, record_stopped};
+use super::state::{read_lines, read_oid, record_stopped, stopped_name};
 use super::{
     Kind, Opts, Stop, edit_stop, is_squashing, put, read_commit, run_editor, sequence_editor_plain,
     set_head, stopped_at, with_line,
@@ -513,7 +513,7 @@ pub(super) fn record_left_out(repo: &Repository, dir: &Path, at: Option<&Oid>) {
     if let Some(at) = at {
         follow_rewritten(dir, at, &head);
     }
-    if let Some(old) = read_oid(&dir.join("stopped-sha")) {
+    if let Some(old) = read_oid(&dir.join(stopped_name(dir))) {
         record_rewritten(dir, None, &old, &head);
     }
 }
