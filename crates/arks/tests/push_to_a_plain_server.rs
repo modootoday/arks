@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
 use std::{fs, thread};
 
 fn arks(dir: &Path, args: &[&str]) -> Output {
@@ -30,8 +31,18 @@ fn ok(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_string()
 }
 
-/// Answer one request, as a server that knows nothing about git. Each lock has the same token.
-fn answer(stream: TcpStream, root: &Path) -> Option<()> {
+/// A server that knows nothing about git.
+#[derive(Clone)]
+struct Plain {
+    root: PathBuf,
+    /// A lock on a name without a file makes an empty file, which stays (RFC 4918, 7.3).
+    lock_makes_file: bool,
+    deleted: Arc<Mutex<Vec<String>>>,
+}
+
+/// Answer one request. Each lock has the same token.
+fn answer(stream: TcpStream, server: &Plain) -> Option<()> {
+    let root = &server.root;
     let mut input = BufReader::new(stream.try_clone().ok()?);
     let mut line = String::new();
     input.read_line(&mut line).ok()?;
@@ -69,24 +80,41 @@ fn answer(stream: TcpStream, root: &Path) -> Option<()> {
         },
         "PROPFIND" => 207,
         "MKCOL" => fs::create_dir(&file).map_or(405, |()| 201),
+        "PUT" if target.ends_with("/full") => 507,
         "PUT" => fs::write(&file, &body).map_or(409, |()| 201),
         "MOVE" => {
             let to = headers["destination"].split_once("://").unwrap().1;
             let to = below(to.split_once('/').unwrap().1);
             fs::rename(&file, to).map_or(409, |()| 201)
         }
-        "DELETE" => fs::remove_file(&file).map_or(404, |()| 204),
+        "DELETE" => {
+            server.deleted.lock().unwrap().push(target.clone());
+            fs::remove_file(&file).map_or(404, |()| 204)
+        }
         "LOCK" => {
-            // A lock makes the file when there is none.
-            let open = fs::OpenOptions::new().append(true).create(true).open(&file);
-            open.map_or(409, |_| 200)
-        }
-        "UNLOCK" => {
-            if fs::read(&file).is_ok_and(|content| content.is_empty()) {
-                fs::remove_file(&file).unwrap();
+            if target.ends_with("/moving") {
+                // Somebody else was faster.
+                let listing = root.join("r.git/info/refs");
+                let text = fs::read_to_string(&listing).unwrap();
+                let lines = text.lines().map(|line| match line.split_once('\t') {
+                    Some((_, name)) if target.ends_with(name) => {
+                        format!("{}\t{name}\n", "2".repeat(40))
+                    }
+                    _ => format!("{line}\n"),
+                });
+                fs::write(&listing, lines.collect::<String>()).unwrap();
             }
-            204
+            let mut open = fs::OpenOptions::new();
+            match server.lock_makes_file {
+                true => open
+                    .append(true)
+                    .create(true)
+                    .open(&file)
+                    .map_or(409, |_| 200),
+                false => 200,
+            }
         }
+        "UNLOCK" => 204,
         _ => 501,
     };
     let head = format!(
@@ -103,11 +131,16 @@ struct Case {
     _tmp: tempfile::TempDir,
     server: PathBuf,
     own: PathBuf,
+    deleted: Arc<Mutex<Vec<String>>>,
 }
 
 impl Case {
     /// `main` stands on the server, in a file of its own or packed, and is in the listing.
     fn new(packed: bool) -> Self {
+        Self::with(packed, true)
+    }
+
+    fn with(packed: bool, lock_makes_file: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let (server, own) = (tmp.path().join("srv"), tmp.path().join("own"));
         ok(tmp.path(), &["init", "-q", "-b", "main", "own"]);
@@ -124,10 +157,15 @@ impl Case {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/r.git", listener.local_addr().unwrap());
-        let root = server.clone();
+        let plain = Plain {
+            root: server.clone(),
+            lock_makes_file,
+            deleted: Arc::default(),
+        };
+        let deleted = plain.deleted.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                answer(stream, &root);
+                answer(stream, &plain);
             }
         });
         ok(&own, &["remote", "add", "origin", &url]);
@@ -135,7 +173,17 @@ impl Case {
             _tmp: tmp,
             server: bare,
             own,
+            deleted,
         }
+    }
+
+    /// Another packed branch on the server, at the commit of `main`.
+    fn pack(&self, branch: &str) {
+        let packed = self.server.join("packed-refs");
+        let main = ok(&self.own, &["rev-parse", "main"]);
+        let text = fs::read_to_string(&packed).unwrap();
+        fs::write(&packed, format!("{text}{main} refs/heads/{branch}\n")).unwrap();
+        ok(&self.server, &["update-server-info"]);
     }
 
     fn commit(&self, args: &[&str]) -> String {
@@ -187,6 +235,45 @@ fn a_branch_that_was_just_pushed_can_be_deleted() {
     let (code, said) = case.push(&[":side"]);
     assert_eq!(code, Some(0), "{said}");
     assert_eq!(case.has("side"), None);
+}
+
+#[test]
+fn a_refusal_under_the_lock_leaves_the_server_as_it_was() {
+    for lock_makes_file in [true, false] {
+        let case = Case::with(true, lock_makes_file);
+        case.pack("full");
+        case.pack("moving");
+        let one = ok(&case.own, &["rev-parse", "main"]);
+        case.commit(&["-m", "two"]);
+        // `full` cannot be written, and `moving` gets another id when it is locked.
+        for (branch, expected) in [("full", "507"), ("moving", "is at 2222")] {
+            let (code, said) = case.push(&[&format!("main:{branch}")]);
+            assert_eq!(code, Some(1), "{branch}: {said}");
+            assert!(said.contains(expected), "{branch}: {said}");
+            assert_eq!(case.has(branch), None, "{branch}");
+            let name = format!("refs/heads/{branch}");
+            assert_eq!(ok(&case.server, &["rev-parse", &name]), one, "{branch}");
+        }
+        fs::create_dir_all(case.server.join("refs/tags")).unwrap();
+        let (code, said) = case.push(&["main:refs/tags/full"]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(!case.server.join("refs/tags/full").exists());
+        // The only files that are deleted are those that a lock has made.
+        let deleted = case.deleted.lock().unwrap().len();
+        assert_eq!(deleted, if lock_makes_file { 3 } else { 0 });
+    }
+}
+
+#[test]
+fn a_file_with_content_stays_when_it_cannot_be_written() {
+    let case = Case::new(false);
+    let one = case.has("main").unwrap();
+    fs::write(case.server.join("refs/heads/full"), format!("{one}\n")).unwrap();
+    case.commit(&["-m", "two"]);
+    let (code, said) = case.push(&["main:full"]);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(case.has("full"), Some(one));
+    assert!(case.deleted.lock().unwrap().is_empty());
 }
 
 #[test]
