@@ -28,7 +28,7 @@ use for_branches::{
 };
 pub(crate) use guess::{guess_config, guess_for_worktree};
 use guess::{guess_for_checkout, guess_remote_branch};
-use start::{born_head, head_or_unborn};
+use start::{born_head, commit_of, head_or_unborn, is_plain};
 use start_name::{branch_after_remote, upstream_of};
 pub(crate) use start_name::{full_start, is_of_a_remote};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -207,12 +207,7 @@ fn create_and_switch(
         return Ok(());
     }
     let oid = match start {
-        Some(s) => crate::cmd::shared::peel_to_kind(
-            &repo,
-            &resolve_rev(&repo, s)?,
-            crate::cmd::shared::ObjKind::Commit,
-            s,
-        )?,
+        Some(start) => commit_of(&repo, resolve_rev(&repo, start), start)?,
         None => born_head(&repo)?,
     };
     let existed = repo.refs().resolve(&full).is_ok();
@@ -309,6 +304,35 @@ fn checkout_paths(
     restore_paths_mode(&refs, staged, true, source, overlay, unmerged, marked)
 }
 
+/// `checkout` with `--`, a list of paths or a side of a conflict. `refuse_no_commit` has looked
+/// at what is in front of `--`.
+fn checkout_named_paths(
+    repo: &arks_repo::Repository,
+    p: &Parsed,
+    dashdash: bool,
+    overlay: bool,
+    unmerged: Unmerged,
+) -> CliResult<()> {
+    let positional = p.args();
+    let from_file = p.value("pathspec-from-file").is_some();
+    let known = positional
+        .first()
+        .is_some_and(|rev| resolve_rev(repo, rev).is_ok());
+    let names_tree = dashdash || known && (from_file || positional.len() > 1);
+    let source = positional.first().filter(|_| names_tree);
+    let source = source.map(|rev| expand_previous(rev)).transpose()?;
+    let skip = usize::from(names_tree);
+    let mut paths: Vec<String> = positional.iter().skip(skip).cloned().collect();
+    paths.extend(p.after_dashdash());
+    let paths = pathspecs_from(p, paths)?;
+    if paths.is_empty() {
+        return Err(CliError::fatal("you must specify path(s) to restore"));
+    }
+    check_options(p, source.is_some())?;
+    let marked = p.on("ignore-skip-worktree-bits");
+    checkout_paths(&paths, source.as_deref(), overlay, unmerged, marked)
+}
+
 pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
     guess_config()?;
     hook_points::with_post_checkout(|| checkout_inner(args))
@@ -360,21 +384,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         refuse_without_paths(&repo, &p, picks_side, dashdash)?;
     }
     if !for_branches && (dashdash || from_file || picks_side) {
-        let known = positional
-            .first()
-            .is_some_and(|rev| resolve_rev(&repo, rev).is_ok());
-        let names_tree = dashdash || known && (from_file || positional.len() > 1);
-        let source = positional.first().filter(|_| names_tree);
-        let source = source.map(|rev| expand_previous(rev)).transpose()?;
-        let skip = usize::from(names_tree);
-        let mut paths: Vec<String> = positional.iter().skip(skip).cloned().collect();
-        paths.extend(p.after_dashdash());
-        let paths = pathspecs_from(&p, paths)?;
-        if paths.is_empty() {
-            return Err(CliError::fatal("you must specify path(s) to restore"));
-        }
-        check_options(&p, source.is_some())?;
-        return checkout_paths(&paths, source.as_deref(), overlay, unmerged, marked);
+        return checkout_named_paths(&repo, &p, dashdash, overlay, unmerged);
     }
     drop(repo);
     if let Some(remote) = remote {
@@ -428,8 +438,10 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
     // pathspec (`checkout <path>` == `checkout -- <path>`).
     let repo = open_repo()?;
     let first = positional[0].clone();
-    let is_rev =
-        repo.refs().resolve(&branch_ref(&first)).is_ok() || resolve_rev(&repo, &first).is_ok();
+    let is_rev = match branch_or_rev(&repo, &first) {
+        Err(error) if is_plain(&first, &error) => return Err(error),
+        found => found.is_ok(),
+    };
     if !is_rev {
         crate::cmd::core::refuse_empty_pathspec(&first)?;
         if super::restore_paths::names_tracked(&repo, &first)? {
@@ -482,6 +494,9 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
     let o = switch_opts(&p, "discard-changes")?;
     let mut positional = p.args();
     positional.extend(p.after_dashdash());
+    if positional.len() > 1 {
+        return Err(CliError::fatal("only one reference expected"));
+    }
     let is_known = |name: &String| {
         let repo = open_repo()?;
         CliResult::Ok(expand_previous(name).is_ok_and(|name| branch_or_rev(&repo, &name).is_ok()))
@@ -491,7 +506,9 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
         refuse_merge_with_force(&p)?;
     }
     if let Some(name) = p.value("orphan") {
-        if !positional.is_empty() {
+        if let Some(start) = positional.first() {
+            let repo = open_repo()?;
+            commit_of(&repo, branch_or_rev(&repo, start), start)?;
             return Err(CliError::fatal("'--orphan' cannot take <start-point>"));
         }
         return switch_orphan(&name);
@@ -500,17 +517,14 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
         .value("create")
         .map(|n| (n, false))
         .or(p.value("force-create").map(|n| (n, true)));
-    if positional.len() > 1 {
-        return Err(CliError::Exit(
-            129,
-            "usage: git switch [<options>] [<branch>]".into(),
-        ));
-    }
     if let Some((name, force_create)) = create {
         let start = positional.first().cloned();
         return create_and_switch(&name, start.as_deref(), force_create, &o);
     }
     let Some(first) = positional.first().cloned() else {
+        if o.track.is_some() {
+            return Err(CliError::fatal("--track needs a branch name"));
+        }
         if o.detach {
             return detach_to(None, &o);
         }
@@ -531,26 +545,26 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
         drop(repo);
         return switch_branch(&name, &o);
     }
-    if resolve_rev(&repo, &name).is_ok() {
-        let kind = if repo.refs().resolve(&format!("refs/tags/{name}")).is_ok() {
-            "tag"
-        } else if repo.refs().resolve(&format!("refs/remotes/{name}")).is_ok() {
-            "remote-tracking branch"
-        } else {
-            "commit"
-        };
-        return Err(CliError::fatal(format!(
-            "a branch is expected, got {kind} '{name}'\nhint: If you want to detach HEAD at the commit, try again with the --detach option."
-        )));
-    }
-    if o.guess
+    let found = resolve_rev(&repo, &name);
+    if found.is_err()
+        && o.guess
         && let Some(remote) = guess_remote_branch(&repo, &name, true)?
     {
         refuse_merge_with_force(&p)?;
         drop(repo);
         return create_and_switch(&name, Some(&remote), false, &o);
     }
-    Err(CliError::fatal(format!("invalid reference: {name}")))
+    commit_of(&repo, found, &name)?;
+    let kind = if repo.refs().resolve(&format!("refs/tags/{name}")).is_ok() {
+        "tag"
+    } else if repo.refs().resolve(&format!("refs/remotes/{name}")).is_ok() {
+        "remote-tracking branch"
+    } else {
+        "commit"
+    };
+    Err(CliError::fatal(format!(
+        "a branch is expected, got {kind} '{name}'\nhint: If you want to detach HEAD at the commit, try again with the --detach option."
+    )))
 }
 
 pub(crate) fn branch_ref(name: &str) -> String {
@@ -661,12 +675,7 @@ fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
     let keeps_tree = rev.is_none() && o.keeps_tree;
     let mut repo = open_repo()?;
     let oid = match rev {
-        Some(rev) => crate::cmd::shared::peel_to_kind(
-            &repo,
-            &branch_or_rev(&repo, rev)?,
-            crate::cmd::shared::ObjKind::Commit,
-            rev,
-        )?,
+        Some(rev) => commit_of(&repo, branch_or_rev(&repo, rev), rev)?,
         None => born_head(&repo)?,
     };
     let rev = rev.unwrap_or("HEAD");
