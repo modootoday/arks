@@ -223,7 +223,7 @@ fn download_packs<T: Transport>(
         body: Vec::new(),
     }) {
         Ok(r) => r,
-        Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => return Ok(()),
+        Err(e) if e.status() == Some(404) => return Ok(()),
         Err(e) => return Err(e),
     };
     if resp.status == 404 {
@@ -510,7 +510,7 @@ fn remote_head_symref<T: Transport>(
         body: Vec::new(),
     }) {
         Ok(r) => r,
-        Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => return Ok(None),
+        Err(e) if e.status() == Some(404) => return Ok(None),
         Err(e) => return Err(e),
     };
     if !(200..300).contains(&resp.status) {
@@ -565,7 +565,7 @@ fn upload_loose<T: Transport>(
     }) {
         Ok(resp) if resp.status == 200 => return Ok(()),
         Ok(_) => {}
-        Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => {}
+        Err(e) if e.status() == Some(404) => {}
         Err(e) => return Err(e),
     }
     let fanout = &oid.to_hex()[..2];
@@ -577,8 +577,7 @@ fn upload_loose<T: Transport>(
     }) {
         // 201 created; 405 exists — both OK for git-http-push-class clients.
         Ok(_) => {}
-        Err(RemoteError::Http(msg))
-            if msg.starts_with("HTTP 405") || msg.starts_with("HTTP 409") => {}
+        Err(e) if matches!(e.status(), Some(405 | 409)) => {}
         Err(e) => return Err(e),
     }
     let compressed = zlib_compress(&obj.encode_uncompressed())
@@ -660,9 +659,7 @@ impl DavLock {
         });
         match del {
             Ok(del) if del.status == 404 => Err(RemoteError::Rejected(NO_FILE.into())),
-            Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => {
-                Err(RemoteError::Rejected(NO_FILE.into()))
-            }
+            Err(e) if e.status() == Some(404) => Err(RemoteError::Rejected(NO_FILE.into())),
             del => require_success(&del?, &format!("DELETE {refname}")),
         }
     }
@@ -776,7 +773,7 @@ fn get_if_there<T: Transport>(
     }) {
         Ok(r) => r,
         // UreqTransport maps non-2xx to Err; treat missing tip as None.
-        Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => return Ok(None),
+        Err(e) if e.status() == Some(404) => return Ok(None),
         Err(e) => return Err(e),
     };
     if resp.status == 404 {
@@ -899,8 +896,7 @@ fn has_directory<T: Transport>(transport: &mut T, base: &str, rel: &str) -> bool
     });
     match made {
         Ok(resp) => resp.status == 405 || (200..300).contains(&resp.status),
-        Err(RemoteError::Http(msg)) => msg.starts_with("HTTP 405"),
-        Err(_) => false,
+        Err(e) => e.status() == Some(405),
     }
 }
 

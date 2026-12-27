@@ -106,12 +106,12 @@ impl Transport for UreqTransport {
         if !self.discovered && !url_has_userinfo(&request.url) {
             match self.exchange_once(request, &request.url, None) {
                 Ok(response) => return Ok(response),
-                Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 401") => {
+                Err(asks) if asks.status() == Some(401) => {
                     self.ensure_discovered();
                     let prepared = prepare_url_with_source(&request.url, &self.source)?;
                     let auth = resolve_authorization(&request.url, &self.source)?;
                     if auth.is_none() {
-                        return Err(RemoteError::Http(msg));
+                        return Err(asks);
                     }
                     return self.exchange_once(request, &prepared.url, auth.as_deref());
                 }
@@ -121,13 +121,11 @@ impl Transport for UreqTransport {
         let prepared = prepare_url_with_source(&request.url, &self.source)?;
         match self.exchange_once(request, &prepared.url, prepared.authorization.as_deref()) {
             Ok(response) => Ok(response),
-            Err(RemoteError::Http(msg))
-                if msg.starts_with("HTTP 401") && prepared.authorization.is_none() =>
-            {
+            Err(asks) if asks.status() == Some(401) && prepared.authorization.is_none() => {
                 self.ensure_discovered();
                 let auth = resolve_authorization(&request.url, &self.source)?;
                 if auth.is_none() {
-                    return Err(RemoteError::Http(msg));
+                    return Err(asks);
                 }
                 self.exchange_once(request, &prepared.url, auth.as_deref())
             }
@@ -190,12 +188,9 @@ impl UreqTransport {
         match result {
             Ok(response) => read_ureq_response(response),
             Err(ureq::Error::Status(code, response)) => {
-                let mut snippet = String::new();
-                let _ = response
-                    .into_reader()
-                    .take(512)
-                    .read_to_string(&mut snippet);
-                Err(RemoteError::Http(format!("HTTP {code}: {snippet}")))
+                let mut text = String::new();
+                let _ = response.into_reader().take(512).read_to_string(&mut text);
+                Err(RemoteError::Status { code, text })
             }
             Err(err) => Err(RemoteError::Http(err.to_string())),
         }

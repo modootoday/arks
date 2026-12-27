@@ -15,9 +15,12 @@ pub enum RemoteError {
     /// `.git/config` remote section could not be read or updated.
     #[error("remote config: {0}")]
     Config(String),
-    /// HTTP transport failure or non-success status.
+    /// HTTP transport failure.
     #[error("http: {0}")]
     Http(String),
+    /// The server answered, but not with a success.
+    #[error("http: HTTP {code}: {text}")]
+    Status { code: u16, text: String },
     /// The connection ended before the whole answer had come.
     #[error("transfer closed with {left} bytes remaining to read")]
     CutShort { left: usize },
@@ -39,6 +42,14 @@ pub enum RemoteError {
 }
 
 impl RemoteError {
+    /// The status of an answer that was no success.
+    pub(crate) fn status(&self) -> Option<u16> {
+        match self {
+            Self::Status { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
     /// What an answer that was cut short means when `url` was asked for its refs.
     pub(crate) fn for_refs(self, url: &str) -> Self {
         match self {

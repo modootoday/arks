@@ -90,7 +90,7 @@ impl Proxies {
             return send(login);
         }
         match send(None) {
-            Err(RemoteError::Http(why)) if why.starts_with("HTTP 407") && login.is_some() => {
+            Err(e) if e.status() == Some(407) && login.is_some() => {
                 self.asked_for_user = true;
                 send(login)
             }
