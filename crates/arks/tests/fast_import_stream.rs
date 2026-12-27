@@ -392,3 +392,108 @@ fn lines_are_read_as_they_stand() {
         Ok("1700000000 +0000".into())
     );
 }
+
+/// The files of a commit that has `a`, `a b` and `d d/e`, after the lines of `changes`.
+fn files(changes: &str) -> Result<String, String> {
+    let dir = repo();
+    let stream = "commit refs/heads/x\ncommitter A <a@example.com> 1700000000 +0000\n\
+                  data 1\nm\nM 644 inline a\ndata 1\n1\nM 644 inline \"a b\"\ndata 1\n2\n\
+                  M 644 inline \"d d/e\"\ndata 1\n3\n";
+    let stream = format!("{stream}{changes}\n");
+    let (code, _, err) = arks(dir.path(), &["fast-import", "--quiet"], &stream);
+    if code != 0 {
+        assert_eq!(code, 128, "{changes}: {err}");
+        return Err(err);
+    }
+    let names = arks(dir.path(), &["ls-tree", "-r", "-z", "--name-only", "x"], "").1;
+    Ok(names.trim_end_matches('\0').replace('\0', "|"))
+}
+
+#[test]
+fn a_path_goes_to_the_end_of_the_line() {
+    for (changes, left) in [
+        (
+            "M 644 inline a c\ndata 1\n4\nM 644 inline a d\ndata 1\n5",
+            "a|a b|a c|a d|d d/e",
+        ),
+        ("M 644 inline  c \ndata 1\n4", " c |a|a b|d d/e"),
+        ("M 644 inline c\"d\"\ndata 1\n4", "a|a b|c\"d\"|d d/e"),
+        ("D a b", "a|d d/e"),
+        ("D a ", "a|a b|d d/e"),
+        ("D d d", "a|a b"),
+        ("D d d/e", "a|a b"),
+        ("D none", "a|a b|d d/e"),
+        ("R a c d", "a b|c d|d d/e"),
+        ("R \"a b\" c d", "a|c d|d d/e"),
+        ("R \"d d\" f g", "a|a b|f g/e"),
+        ("R a  c", " c|a b|d d/e"),
+        ("C a c d", "a|a b|c d|d d/e"),
+        ("C \"d d\" f g", "a|a b|d d/e|f g/e"),
+    ] {
+        assert_eq!(files(changes).as_deref(), Ok(left), "{changes}");
+    }
+}
+
+#[test]
+fn a_path_in_quotes_ends_at_the_second_quote() {
+    for (changes, left) in [
+        (
+            "M 644 inline \"c \\101\\\"\"\ndata 1\n4",
+            "a|a b|c A\"|d d/e",
+        ),
+        ("D \"a b\"", "a|d d/e"),
+        ("R \"a b\" \"c d\"", "a|c d|d d/e"),
+        ("C a \"c d\"", "a|a b|c d|d d/e"),
+    ] {
+        assert_eq!(files(changes).as_deref(), Ok(left), "{changes}");
+    }
+    for changes in [
+        "M 644 inline \"c d\" e\ndata 1\n4",
+        "M 644 inline \"c d\ndata 1\n4",
+        "M 644 inline \"c\\qd\"\ndata 1\n4",
+        "M 644 inline \"c\\1d\"\ndata 1\n4",
+        "M 644 inline \"c\\000d\"\ndata 1\n4",
+        "D \"a b\" ",
+        "D \"a b\"x",
+        "D \"a b",
+        "R \"a b\"c",
+        "R \"a b\" \"c d\" x",
+        "C a \"c d\" x",
+    ] {
+        assert!(files(changes).is_err(), "{changes}");
+    }
+}
+
+#[test]
+fn a_path_that_cannot_be_ends_the_import() {
+    for (changes, why) in [
+        ("R a", "missing space after source"),
+        ("R \"a b\"", "missing space after source"),
+        ("R a ", "missing dest"),
+        ("R none c", "path none not in branch"),
+        ("C d d f", "path d not in branch"),
+        ("R a c//d", "empty path component"),
+        ("C a c/", "empty path component"),
+        ("M 644 inline /c\ndata 1\n4", "empty path component"),
+        ("M 644 inline \ndata 1\n4", "root cannot be"),
+        ("R a \"\"", "root cannot be"),
+        ("M  644 inline c\ndata 1\n4", "corrupt mode"),
+        ("M 644 inline", "invalid dataref"),
+    ] {
+        let err = files(changes).unwrap_err();
+        assert!(err.contains(why), "{changes}: {err}");
+    }
+    assert!(files("deleteall ").is_err());
+}
+
+#[test]
+fn the_empty_path_is_the_whole_tree() {
+    assert_eq!(
+        files("D \"\"\nM 644 inline c\ndata 1\n4").as_deref(),
+        Ok("c")
+    );
+    assert_eq!(files("D ").as_deref(), Ok(""));
+    assert_eq!(files("R \"\" n").as_deref(), Ok("n/a|n/a b|n/d d/e"));
+    let copied = "a|a b|d d/e|n/a|n/a b|n/d d/e";
+    assert_eq!(files("C \"\" n").as_deref(), Ok(copied));
+}

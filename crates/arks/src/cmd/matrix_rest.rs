@@ -2,6 +2,7 @@
 //!
 //! Cite: [[sot:root/cli-git-help-matrix]]; never spawn `git`/`gh`.
 
+use crate::cmd::fast_import_files::{Files, path_to_modify};
 use crate::cmd::fast_import_ident::{DateFormat, person};
 use crate::cmd::fast_import_options::Settings;
 use crate::cmd::fast_import_reader::StreamReader;
@@ -9,7 +10,7 @@ use crate::cmd::fast_import_refs::{StreamRefs, is_null};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
-use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeEntry, TreeMode};
+use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::Oid;
 use arks_store::ObjectStore;
 use std::collections::BTreeMap;
@@ -243,36 +244,33 @@ fn import_commit(
         merged.push(refs.merge(repo, marks, &rev)?);
     }
 
-    let mut tree_map: BTreeMap<String, (TreeMode, Oid)> = BTreeMap::new();
-    if let Some(base) = &base {
-        let pc = crate::cmd::log_format::read_commit(repo, base)?;
-        load_tree_map(repo, &pc.tree, "", &mut tree_map)?;
-    }
+    let mut files = match &base {
+        Some(base) => {
+            let tree = crate::cmd::log_format::read_commit(repo, base)?.tree;
+            Files::of_tree(repo, &tree)?
+        }
+        None => Files::default(),
+    };
     let parents: Vec<Oid> = base.into_iter().chain(merged).collect();
 
     while let Some(line) = reader.peek_line() {
         if line == "deleteall" {
             reader.after("deleteall");
-            tree_map.clear();
+            files.clear();
         } else if let Some(rest) = reader.after("M ") {
-            apply_modify(repo, reader, &rest, marks, &mut tree_map)?;
+            apply_modify(repo, reader, &rest, marks, &mut files)?;
         } else if let Some(rest) = reader.after("D ") {
-            let (path, _) = parse_path_token(rest.trim())?;
-            remove_path_or_prefix(&mut tree_map, &path);
+            files.delete(&rest)?;
         } else if let Some(rest) = reader.after("R ") {
-            let (src, rem) = parse_path_token(rest.trim())?;
-            let (dst, _) = parse_path_token(rem.trim())?;
-            rename_or_copy(&mut tree_map, &src, &dst, true);
+            files.copy(&rest, false)?;
         } else if let Some(rest) = reader.after("C ") {
-            let (src, rem) = parse_path_token(rest.trim())?;
-            let (dst, _) = parse_path_token(rem.trim())?;
-            rename_or_copy(&mut tree_map, &src, &dst, false);
+            files.copy(&rest, true)?;
         } else {
             break;
         }
     }
 
-    let tree_oid = write_nested_tree(repo, tree_map)?;
+    let tree_oid = files.write(repo)?;
     let commit = Commit {
         tree: tree_oid,
         parents,
@@ -299,19 +297,16 @@ fn apply_modify(
     reader: &mut StreamReader<'_>,
     rest: &str,
     marks: &BTreeMap<u32, Oid>,
-    tree_map: &mut BTreeMap<String, (TreeMode, Oid)>,
+    files: &mut Files,
 ) -> CliResult<()> {
-    let trimmed = rest.trim();
-    let (mode_s, after_mode) = trimmed
+    let mode = rest.split_once(' ');
+    let (mode, after_mode) = mode
+        .and_then(|(mode, rest)| Some((TreeMode::parse(mode).ok()?, rest)))
+        .ok_or_else(|| CliError::fatal(format!("corrupt mode: M {rest}")))?;
+    let (dataref, path) = after_mode
         .split_once(' ')
-        .ok_or_else(|| CliError::Msg("fast-import: malformed M line".into()))?;
-    let after_mode = after_mode.trim_start();
-    let (dataref, after_ref) = after_mode
-        .split_once(' ')
-        .ok_or_else(|| CliError::Msg("fast-import: malformed M dataref".into()))?;
-    let (path, _) = parse_path_token(after_ref.trim_start())?;
-    let mode = TreeMode::parse(mode_s)
-        .map_err(|_| CliError::Msg(format!("fast-import: bad mode {mode_s}")))?;
+        .ok_or_else(|| CliError::fatal(format!("invalid dataref: M {rest}")))?;
+    let path = path_to_modify(path, rest, mode == TreeMode::Tree)?;
     let oid = if dataref == "inline" {
         let data = reader.data()?;
         let format = repo.object_format();
@@ -329,166 +324,11 @@ fn apply_modify(
         Oid::from_hex(dataref)
             .map_err(|e| CliError::Msg(format!("fast-import: bad oid {dataref}: {e}")))?
     };
-    tree_map.insert(path, (mode, oid));
+    if mode == TreeMode::Tree {
+        return files.set_tree(repo, &path, &oid);
+    }
+    files.set(path, mode, oid);
     Ok(())
-}
-
-fn remove_path_or_prefix(tree_map: &mut BTreeMap<String, (TreeMode, Oid)>, path: &str) {
-    let prefix = format!("{path}/");
-    tree_map.retain(|k, _| k != path && !k.starts_with(&prefix));
-}
-
-fn rename_or_copy(
-    tree_map: &mut BTreeMap<String, (TreeMode, Oid)>,
-    src: &str,
-    dst: &str,
-    remove_src: bool,
-) {
-    let prefix = format!("{src}/");
-    let matched: Vec<(String, (TreeMode, Oid))> = tree_map
-        .iter()
-        .filter(|(k, _)| k.as_str() == src || k.starts_with(&prefix))
-        .map(|(k, v)| {
-            let new_key = if k == src {
-                dst.to_string()
-            } else {
-                format!("{dst}/{}", &k[prefix.len()..])
-            };
-            (new_key, *v)
-        })
-        .collect();
-    if remove_src {
-        remove_path_or_prefix(tree_map, src);
-    }
-    for (k, v) in matched {
-        tree_map.insert(k, v);
-    }
-}
-
-fn parse_path_token(s: &str) -> CliResult<(String, &str)> {
-    if !s.starts_with('"') {
-        return match s.find(' ') {
-            Some(i) => Ok((s[..i].to_string(), &s[i..])),
-            None => Ok((s.to_string(), "")),
-        };
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 1usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                return Ok((String::from_utf8_lossy(&out).into_owned(), &s[i + 1..]));
-            }
-            b'\\' => {
-                i += 1;
-                let Some(&esc) = bytes.get(i) else {
-                    return Err(CliError::Msg(
-                        "fast-import: unterminated path escape".into(),
-                    ));
-                };
-                match esc {
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'a' => out.push(0x07),
-                    b'b' => out.push(0x08),
-                    b'f' => out.push(0x0c),
-                    b'v' => out.push(0x0b),
-                    b'\\' => out.push(b'\\'),
-                    b'"' => out.push(b'"'),
-                    b'0'..=b'7' => {
-                        let mut val = esc - b'0';
-                        for _ in 0..2 {
-                            if let Some(&d @ b'0'..=b'7') = bytes.get(i + 1) {
-                                val = (val << 3) | (d - b'0');
-                                i += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        out.push(val);
-                    }
-                    other => out.push(other),
-                }
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    Err(CliError::Msg(
-        "fast-import: unterminated quoted path".into(),
-    ))
-}
-
-fn load_tree_map(
-    repo: &arks_repo::Repository,
-    tree_oid: &Oid,
-    prefix: &str,
-    out: &mut BTreeMap<String, (TreeMode, Oid)>,
-) -> CliResult<()> {
-    let obj = repo.get_object(tree_oid)?;
-    let t = Tree::decode(&obj.payload, repo.oid_kind())?;
-    for e in t.entries {
-        let path = if prefix.is_empty() {
-            e.name
-        } else {
-            format!("{prefix}/{}", e.name)
-        };
-        if e.mode == TreeMode::Tree {
-            load_tree_map(repo, &e.oid, &path, out)?;
-        } else {
-            out.insert(path, (e.mode, e.oid));
-        }
-    }
-    Ok(())
-}
-
-fn write_nested_tree(
-    repo: &mut arks_repo::Repository,
-    entries: BTreeMap<String, (TreeMode, Oid)>,
-) -> CliResult<Oid> {
-    let mut direct = Vec::new();
-    let mut subdirs: BTreeMap<String, BTreeMap<String, (TreeMode, Oid)>> = BTreeMap::new();
-    for (path, (mode, oid)) in entries {
-        let trimmed = path.trim_start_matches('/');
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((head, tail)) = trimmed.split_once('/') {
-            subdirs
-                .entry(head.to_string())
-                .or_default()
-                .insert(tail.to_string(), (mode, oid));
-        } else {
-            direct.push(TreeEntry {
-                mode,
-                name: trimmed.to_string(),
-                oid,
-            });
-        }
-    }
-    for (dir_name, child_map) in subdirs {
-        if child_map.is_empty() {
-            continue;
-        }
-        let sub_oid = write_nested_tree(repo, child_map)?;
-        direct.push(TreeEntry {
-            mode: TreeMode::Tree,
-            name: dir_name,
-            oid: sub_oid,
-        });
-    }
-    let tree = Tree::new(direct).map_err(|e| CliError::Msg(e.to_string()))?;
-    let payload = tree.encode().map_err(|e| CliError::Msg(e.to_string()))?;
-    let format = repo.object_format();
-    let obj = RawObject::new(ObjectKind::Tree, payload);
-    repo.store_mut()
-        .put(format, &obj)
-        .map_err(|e| CliError::Msg(e.to_string()))
 }
 
 /// `arks http-fetch <commit-id> <url>` — legacy dumb/smart HTTP fetch (subset).
