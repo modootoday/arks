@@ -621,7 +621,7 @@ fn resolve_upstream(repo: &Repository, branch: &str) -> CliResult<Oid> {
     } else {
         branch.to_string()
     };
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(repo);
     let remote = cfg.get(&format!("branch.{name}.remote"));
     let merge = cfg.get(&format!("branch.{name}.merge"));
     let (Some(remote), Some(merge)) = (remote, merge) else {

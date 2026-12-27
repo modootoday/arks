@@ -405,7 +405,7 @@ pub fn cmd_remote_curl(args: &[String]) -> CliResult<()> {
 
 fn configured_url(remote: &str) -> Option<String> {
     let repo = crate::util::open_repo().ok()?;
-    arks_config::ConfigSet::load(Some(repo.common_dir())).get(&format!("remote.{remote}.url"))
+    crate::util::settings(&repo).get(&format!("remote.{remote}.url"))
 }
 
 fn helper_fetch(url: &str, lines: &[String], opts: &HelperOptions) -> CliResult<()> {

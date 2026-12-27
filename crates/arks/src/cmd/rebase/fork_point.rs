@@ -61,7 +61,7 @@ fn configured(repo: &Repository, branch: &str) -> Option<String> {
     let current = || current_branch_name(repo).ok();
     let branch = Some(branch.to_string()).filter(|name| !name.is_empty());
     let branch = branch.or_else(current)?;
-    let config = ConfigSet::load(Some(repo.common_dir()));
+    let config = crate::util::settings(repo);
     let remote = config.get(&format!("branch.{branch}.remote"))?;
     let merge = config.get(&format!("branch.{branch}.merge"))?;
     let short = merge.trim_start_matches("refs/heads/");

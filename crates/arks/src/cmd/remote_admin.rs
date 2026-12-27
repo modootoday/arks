@@ -264,7 +264,7 @@ pub fn cmd_remote(args: &[String]) -> CliResult<()> {
 
 fn list_remotes(verbose: bool) -> CliResult<()> {
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     let mut out = String::new();
     for name in remote_names(&cfg) {
         if verbose {
@@ -318,7 +318,7 @@ fn remote_add(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let path = repo.common_dir().join("config");
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     if configured_source(&cfg, name).is_some() {
         return Err(CliError::Exit(
             3,
@@ -390,7 +390,7 @@ fn remote_rename(args: &[String]) -> CliResult<()> {
     }
     let (old, new) = (&operands[0], &operands[1]);
     let mut repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     let Some(src) = configured_source(&cfg, old) else {
         return Err(no_such(old));
     };
@@ -457,7 +457,7 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
     }
     let name = &operands[0];
     let mut repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     let Some(src) = configured_source(&cfg, name) else {
         return Err(no_such(name));
     };
@@ -515,7 +515,7 @@ fn remote_set_head(args: &[String]) -> CliResult<()> {
         return Err(CliError::Exit(129, USAGE.into()));
     };
     let mut repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     let head_ref = format!("refs/remotes/{name}/HEAD");
     if p.on("delete") {
         let path = repo.common_dir().join(&head_ref);
@@ -567,7 +567,7 @@ fn remote_set_branches(args: &[String]) -> CliResult<()> {
         return Err(CliError::Exit(129, USAGE.into()));
     };
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     if configured_source(&cfg, name).is_none() {
         return Err(no_such(name));
     }
@@ -599,7 +599,7 @@ fn remote_get_url(args: &[String]) -> CliResult<()> {
         return Err(CliError::Exit(129, USAGE.into()));
     };
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     if configured_source(&cfg, name).is_none() {
         return Err(no_such(name));
     }
@@ -641,7 +641,7 @@ fn remote_set_url(args: &[String]) -> CliResult<()> {
     }
     let name = &operands[0];
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     if configured_source(&cfg, name).is_none() {
         return Err(no_such(name));
     }
@@ -727,7 +727,7 @@ fn remote_prune(args: &[String]) -> CliResult<()> {
         return Err(CliError::Exit(129, USAGE.into()));
     }
     let mut repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     for name in &operands {
         let src = configured_source(&cfg, name).ok_or_else(|| no_such(name))?;
         let remote_refs = peer_refs(&src.url)?;
@@ -772,7 +772,7 @@ fn remote_update(args: &[String], verbose: bool) -> CliResult<()> {
     }
     if operands.is_empty() {
         let repo = open_repo()?;
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let cfg = crate::util::settings(&repo);
         if !cfg.get_all("remotes.default").is_empty() {
             fetch.push("--multiple".into());
             fetch.push("default".into());
@@ -813,7 +813,7 @@ fn remote_show(args: &[String], verbose: bool) -> CliResult<()> {
         return list_remotes(verbose);
     }
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     let no_query = p.on("-n");
     let mut out = String::new();
     for name in &operands {

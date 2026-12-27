@@ -236,7 +236,7 @@ pub(crate) fn fetch_local(
     let remote_refs = advertised_refs(&src)?;
     let explicit = !cmdline.is_empty();
     // For-merge: explicit refs, else the current branch's configured upstream.
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     let current = checked_out_branch(&repo);
     let upstreams = configured_upstreams(&cfg, current.as_deref(), source);
     let has_config_specs = source.name.is_some() && !source.config_specs.is_empty();

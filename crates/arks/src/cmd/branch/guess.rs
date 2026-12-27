@@ -81,7 +81,7 @@ pub(super) fn guess_remote_branch(
     name: &str,
     is_switch: bool,
 ) -> CliResult<Option<String>> {
-    let config = ConfigSet::load(Some(repo.common_dir()));
+    let config = crate::util::settings(repo);
     let branch = format!("refs/heads/{name}");
     let written = |remote: &String| {
         let specs = config.get_all(&format!("remote.{remote}.fetch"));
