@@ -8,6 +8,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_object::ObjectKind;
 use arks_oid::Oid;
+use arks_refs::RefsError;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -37,8 +38,13 @@ pub fn cmd_pack_refs(args: &[String]) -> CliResult<()> {
     }
     let mut repo = open_repo()?;
     if repo.refs().is_reftable() {
-        let _ = repo.refs_mut().pack_refs_all()?;
-        return Ok(());
+        // As git: 255 when another process is joining one of the tables.
+        return match repo.refs_mut().pack_refs_all() {
+            Err(why @ RefsError::NotJoined(_)) => Err(CliError::Exit(255, format!("error: {why}"))),
+            // git says nothing here.
+            Err(RefsError::Unreadable { code, .. }) => Err(CliError::silent(code)),
+            other => Ok(other.map(|_| ())?),
+        };
     }
     // REF-012 (M20 Cx-3): pack-refs rewrites packed-refs under one exclusive lock.
     let packed_path = repo.common_dir().join("packed-refs");

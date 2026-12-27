@@ -589,7 +589,8 @@ pub fn cmd_index_pack(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
-fn quote_check_ignore_path(s: &str, quote_high: bool) -> String {
+/// `s` as `core.quotePath` has it: `quote_high` is its value.
+pub(crate) fn quote_as_set(s: &str, quote_high: bool) -> String {
     if quote_high {
         return crate::cmd::diffcore::emit::quote_path(s);
     }
@@ -712,24 +713,22 @@ pub fn cmd_check_ignore(args: &[String]) -> CliResult<()> {
             (Some(m), true) => write!(
                 out,
                 "{}:{}:{}{fs_}{}{eol}",
-                quote_check_ignore_path(&m.source, quote_high),
+                quote_as_set(&m.source, quote_high),
                 m.line,
                 m.pattern,
-                quote_check_ignore_path(p, quote_high),
+                quote_as_set(p, quote_high),
             )?,
             (Some(m), false) if m.excluded => {
                 if nul {
                     write!(out, "{p}{eol}")?;
                 } else {
-                    write!(out, "{}{eol}", quote_check_ignore_path(p, quote_high))?;
+                    write!(out, "{}{eol}", quote_as_set(p, quote_high))?;
                 }
             }
             (None, true) if non_matching && nul => write!(out, "\0\0\0{p}\0")?,
-            (None, true) if non_matching => write!(
-                out,
-                "::{fs_}{}{eol}",
-                quote_check_ignore_path(p, quote_high),
-            )?,
+            (None, true) if non_matching => {
+                write!(out, "::{fs_}{}{eol}", quote_as_set(p, quote_high),)?
+            }
             _ => {}
         }
     }

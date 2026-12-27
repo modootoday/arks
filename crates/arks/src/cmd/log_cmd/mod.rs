@@ -110,6 +110,7 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
         let tips = revwalk::resolve_tips(&repo, &opts.rev, Some("HEAD"))?;
         if tips.include.is_empty() && tips.named.iter().all(|one| one.excluded) {
             if opts.rev.revs.is_empty() && repo.head_oid().is_err() {
+                crate::cmd::unreadable_refs::refuse_history(&repo)?;
                 let branch = crate::reflog::head_label(&repo);
                 return Err(CliError::fatal(format!(
                     "your current branch '{branch}' does not have any commits yet"

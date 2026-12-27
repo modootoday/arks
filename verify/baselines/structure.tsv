@@ -314,7 +314,6 @@ function	crates/arks-kinetic/src/store/mod.rs::KineticStore::reconcile_git_refs	
 function	crates/arks-lease/src/rules.rs::check_intent_conflicts_pure	200
 function	crates/arks-net/src/h2/client.rs::process_client_frame	250
 function	crates/arks-net/src/h2/server.rs::process_server_frame	300
-function	crates/arks-object/src/unified_patch.rs::parse_unified_diff	200
 function	crates/arks-pack/src/bitmap.rs::PackBitmap::from_bytes	250
 function	crates/arks-pack/src/midx.rs::MultiPackIndex::from_bytes	200
 function	crates/arks-remote/src/dumb.rs::push_dumb_with	200

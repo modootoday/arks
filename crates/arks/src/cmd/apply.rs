@@ -15,10 +15,12 @@
 //! and `--allow-overlap` are accepted but hunks still need exact context.
 
 use super::apply_counts::{Reading, checked};
+use super::plumbing::quote_as_set;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
-use arks_object::{FilePatch, HunkLine, ObjectKind, RawObject, apply_hunks, parse_unified_diff};
+use arks_object::{FilePatch, HunkLine, NameRules, ObjectKind, RawObject};
+use arks_object::{apply_hunks, parse_unified_diff_as};
 use arks_store::ObjectStore;
 use std::collections::HashMap;
 use std::fs;
@@ -156,72 +158,12 @@ fn parse_opts(args: &[String]) -> CliResult<Opts> {
     Ok(o)
 }
 
-/// Rewrite header paths for `-p<n>` and `--directory` so the parser's
-/// `a/` / `b/` stripping yields the paths git would use.
-fn rewrite_paths(text: &[u8], o: &Opts) -> CliResult<Vec<u8>> {
-    rewrite_patch_paths(text, o.strip, o.directory.as_deref())
-}
-
-/// [`rewrite_paths`] for callers outside `apply` (`am -p` / `--directory`).
-pub(crate) fn rewrite_patch_paths(
-    text: &[u8],
-    strip: usize,
-    directory: Option<&str>,
-) -> CliResult<Vec<u8>> {
-    if strip == 1 && directory.is_none() {
-        return Ok(text.to_vec());
-    }
-    let dir = directory
-        .map(|d| format!("{}/", d.trim_end_matches('/')))
-        .unwrap_or_default();
-    let fix = |raw: &str, side: &str| -> CliResult<String> {
-        let (path, tail) = match raw.split_once('\t') {
-            Some((p, t)) => (p, format!("\t{t}")),
-            None => (raw, String::new()),
-        };
-        if path == "/dev/null" {
-            return Ok(raw.to_string());
-        }
-        let comps: Vec<&str> = path.split('/').collect();
-        if comps.len() <= strip {
-            return Err(CliError::fatal(format!(
-                "git apply: bad git-diff - expected /dev/null, got {path}"
-            )));
-        }
-        Ok(format!("{side}/{dir}{}{tail}", comps[strip..].join("/")))
-    };
-    let mut out = String::new();
-    for line in String::from_utf8_lossy(text).split_inclusive('\n') {
-        let body = line.trim_end_matches('\n');
-        let nl = if line.ends_with('\n') { "\n" } else { "" };
-        if let Some(rest) = body.strip_prefix("diff --git ") {
-            let mut parts = rest.splitn(2, ' ');
-            let (a, b) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            out.push_str(&format!("diff --git {} {}{nl}", fix(a, "a")?, fix(b, "b")?));
-        } else if let Some(rest) = body.strip_prefix("--- ") {
-            out.push_str(&format!("--- {}{nl}", fix(rest, "a")?));
-        } else if let Some(rest) = body.strip_prefix("+++ ") {
-            out.push_str(&format!("+++ {}{nl}", fix(rest, "b")?));
-        } else if let Some(rest) = body
-            .strip_prefix("rename from ")
-            .map(|r| ("rename from ", r))
-            .or_else(|| body.strip_prefix("rename to ").map(|r| ("rename to ", r)))
-            .map(|(k, r)| format!("{k}{dir}{r}"))
-        {
-            out.push_str(&rest);
-            out.push_str(nl);
-        } else {
-            out.push_str(line);
-        }
-    }
-    Ok(out.into_bytes())
-}
-
 /// Whether `path` passes the `--include` / `--exclude` rules (first match wins;
 /// with only include rules, unmatched paths are left out).
 pub(crate) fn path_selected(path: &str, rules: &[(String, bool)]) -> bool {
     for (glob, include) in rules {
-        if crate::cmd::log_format::path_in_specs(path, std::slice::from_ref(glob))
+        let is_plain = !glob.contains('\\');
+        if is_plain && crate::cmd::log_format::path_in_specs(path, std::slice::from_ref(glob))
             || glob_match(glob, path)
         {
             return *include;
@@ -238,11 +180,25 @@ fn glob_match(pat: &str, s: &str) -> bool {
         match p.first() {
             None => t.is_empty(),
             Some('*') => (0..=t.len()).any(|i| rec(&p[1..], &t[i..])),
+            // A backslash takes the next character as it is.
+            Some('\\') if p.len() > 1 => t.first() == Some(&p[1]) && rec(&p[2..], &t[1..]),
             Some('?') => !t.is_empty() && rec(&p[1..], &t[1..]),
             Some(c) => t.first() == Some(c) && rec(&p[1..], &t[1..]),
         }
     }
     rec(&p, &t)
+}
+
+/// A copy still takes its source away. Before names in quotes were read, a patch with one was
+/// refused; so it is not applied until the source stays.
+pub(crate) fn refuse_quoted_copy(patches: &[FilePatch]) -> Result<(), String> {
+    match patches.iter().find(|p| p.quoted_copy) {
+        Some(p) => Err(format!(
+            "{}: a copy of a file with a name in quotes is not applied yet",
+            p.display_path()
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The patches in the files and on standard input, in the order of the arguments. Each is read
@@ -256,6 +212,10 @@ fn read_patches(o: &Opts) -> CliResult<Vec<FilePatch>> {
             is_applied: !is_shown || o.check || o.apply,
         };
         checked(patch, reading).map_err(|e| CliError::Exit(128, e))
+    };
+    let names = NameRules {
+        strip: o.strip,
+        directory: o.directory.as_deref(),
     };
     let input = ["-".to_owned()];
     let files = if o.files.is_empty() {
@@ -274,10 +234,10 @@ fn read_patches(o: &Opts) -> CliResult<Vec<FilePatch>> {
                 fs::read(f).map_err(|e| CliError::fatal(format!("can't open patch '{f}': {e}")))?;
             (patch, f.as_str())
         };
-        let text = rewrite_paths(&checked(&patch, name)?, o)?;
+        let text = checked(&patch, name)?;
         // Text without a patch is no error of its own.
         let is_empty = text.iter().all(u8::is_ascii_whitespace);
-        let read = match parse_unified_diff(&text) {
+        let read = match parse_unified_diff_as(&text, &names) {
             _ if is_empty => Vec::new(),
             Ok(read) => read,
             Err(e) => return Err(CliError::fatal(e.to_string())),
@@ -299,6 +259,10 @@ fn read_patches(o: &Opts) -> CliResult<Vec<FilePatch>> {
 pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let o = parse_opts(args)?;
     let mut patches = read_patches(&o)?;
+    let common = open_repo().ok().map(|repo| repo.common_dir().to_owned());
+    let quote_high = arks_config::ConfigSet::load(common.as_deref()).get_bool("core.quotePath");
+    let quote_high = quote_high.unwrap_or(true);
+    let quoted = |name: &str| quote_as_set(name, quote_high);
     patches.retain(|p| path_selected(p.display_path(), &o.rules));
     if o.no_add {
         // `--no-add`: apply only the deletions.
@@ -346,15 +310,20 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     if o.numstat {
         for p in &patches {
             let (i, d) = p.line_counts();
-            if p.binary {
-                print!("-\t-\t{}{eol}", p.display_path());
+            let name = if o.nul {
+                p.display_path().to_string()
             } else {
-                print!("{i}\t{d}\t{}{eol}", p.display_path());
+                quoted(p.display_path())
+            };
+            if p.binary {
+                print!("-\t-\t{name}{eol}");
+            } else {
+                print!("{i}\t{d}\t{name}{eol}");
             }
         }
     }
     if o.stat {
-        print_stat(&patches);
+        print_stat(&patches, quoted);
     }
     if o.summary {
         for p in &patches {
@@ -377,6 +346,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     if (o.stat || o.numstat || o.summary) && !o.check && !o.apply {
         return Ok(());
     }
+    refuse_quoted_copy(&patches).map_err(CliError::Msg)?;
     let inspect_only = (o.stat || o.numstat || o.summary || o.check) && !o.apply;
     let repo = open_repo()?;
     let use_work = !o.cached;
@@ -407,7 +377,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let mut three_way_msgs: Vec<String> = Vec::new();
     for p in &patches {
         if o.verbose && !o.quiet {
-            eprintln!("Checking patch {}...", p.display_path());
+            eprintln!("Checking patch {}...", quoted(p.display_path()));
         }
         let path = p.display_path().to_string();
         if p.binary {
@@ -707,13 +677,14 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     }
     if o.verbose && !o.quiet && rejects.is_empty() {
         for p in &patches {
-            eprintln!("Applied patch {} cleanly.", p.display_path());
+            eprintln!("Applied patch {} cleanly.", quoted(p.display_path()));
         }
     }
     if !rejects.is_empty() {
         for (path, bad, total, hunks) in &rejects {
             eprintln!(
-                "Applying patch {path} with {} reject{}...",
+                "Applying patch {} with {} reject{}...",
+                quoted(path),
                 bad.len(),
                 if bad.len() == 1 { "" } else { "s" }
             );
@@ -803,8 +774,9 @@ fn build_fake_ancestor(patches: &[FilePatch], out: &str) -> CliResult<()> {
 /// `apply --stat` (git apply.c `show_stats`): names padded to the longest
 /// (max 50, longer ones shortened with `...`), a 5-wide change count and a
 /// `+`/`-` bar scaled to fit 70 columns, then the diffstat summary line.
-fn print_stat(patches: &[FilePatch]) {
-    let names: Vec<&str> = patches.iter().map(FilePatch::display_path).collect();
+fn print_stat(patches: &[FilePatch], quoted: impl Fn(&str) -> String) {
+    let names = patches.iter().map(|p| quoted(p.display_path()));
+    let names: Vec<String> = names.collect();
     let max_len = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
     let max_change = patches
         .iter()
@@ -827,7 +799,7 @@ fn print_stat(patches: &[FilePatch]) {
             };
             format!("...{tail}")
         } else {
-            name.to_string()
+            name.clone()
         };
         if p.binary {
             println!(" {shown:<width$} |  Bin");

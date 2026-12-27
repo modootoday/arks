@@ -387,20 +387,18 @@ fn a_missing_autostash_makes_no_entry() {
     }
 }
 
-/// The entry leaves the stash only after `MERGE_AUTOSTASH` names the edits.
+/// Nothing changes before `MERGE_AUTOSTASH` names the edits.
 #[test]
-fn a_file_that_cannot_be_written_leaves_the_entry() {
+fn a_file_that_cannot_be_written_leaves_the_edits() {
     if !stock_git() {
         eprintln!("stock git not installed; skipped");
         return;
     }
     for merge in ["--no-commit clean", "side", "--squash clean"] {
-        let start = format!("mkdir .git/MERGE_AUTOSTASH; $P merge --autostash {merge}");
-        let (_, seen, state) = run(ARKS, ("", &start), "git show stash@{0}:e");
+        let block = "mkdir .git/MERGE_AUTOSTASH; : > .git/MERGE_AUTOSTASH/x";
+        let start = format!("{block}; $P merge --autostash {merge}");
+        let (_, seen, state) = run(ARKS, ("", &start), "cat e");
         assert_eq!(seen.1, "e\nmine\n", "{merge}: {seen:?}");
-        assert!(
-            state.1.contains("stash@{0}: autostash"),
-            "{merge}: {state:?}"
-        );
+        assert!(!state.1.contains("autostash"), "{merge}: {state:?}");
     }
 }

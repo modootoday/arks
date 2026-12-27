@@ -87,7 +87,7 @@ fn cmd_refs_verify(args: &[String]) -> CliResult<()> {
 fn cmd_refs_migrate(args: &[String]) -> CliResult<()> {
     let mut target_format: Option<String> = None;
     let mut dry_run = false;
-    let mut _no_reflog = false;
+    let mut no_reflog = false;
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
@@ -108,7 +108,7 @@ fn cmd_refs_migrate(args: &[String]) -> CliResult<()> {
                 i += 1;
             }
             "--no-reflog" => {
-                _no_reflog = true;
+                no_reflog = true;
                 i += 1;
             }
             other => {
@@ -122,21 +122,62 @@ fn cmd_refs_migrate(args: &[String]) -> CliResult<()> {
         CliError::Usage("refs migrate: --ref-format=<reftable|files> is required".into())
     })?;
     match fmt {
-        "reftable" => migrate_to_reftable(dry_run),
-        "files" => migrate_to_files(dry_run),
+        "reftable" => migrate_to_reftable(dry_run, no_reflog),
+        "files" => migrate_to_files(dry_run, no_reflog),
         other => Err(CliError::Usage(format!(
             "refs migrate: unsupported ref format {other:?} (expected reftable|files)"
         ))),
     }
 }
 
-fn migrate_to_reftable(dry_run: bool) -> CliResult<()> {
+/// The migration does not take reflogs along, and the stash is one. So it says what would be
+/// lost before it changes anything.
+fn refuse_to_lose_reflogs(reflogs: usize, stashes: usize) -> CliResult<()> {
+    if reflogs == 0 {
+        return Ok(());
+    }
+    let s = if reflogs == 1 { "" } else { "s" };
+    let entries = if stashes == 1 { "entry" } else { "entries" };
+    Err(CliError::fatal(format!(
+        "refs migrate would lose {reflogs} reflog{s}, with {stashes} stash {entries}; \
+         nothing was changed\nhint: '--no-reflog' drops them and migrates"
+    )))
+}
+
+/// The number of files below `dir` that are not empty.
+fn reflogs_below(dir: &Path) -> usize {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    let count = entries.map(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => reflogs_below(&entry.path()),
+        _ => usize::from(entry.metadata().is_ok_and(|meta| meta.len() > 0)),
+    });
+    count.sum()
+}
+
+/// The reflogs of the repository and of its linked work trees, and the entries of the stash.
+fn reflogs_in_files(common: &Path) -> (usize, usize) {
+    let trees = fs::read_dir(common.join("worktrees")).into_iter().flatten();
+    let linked = trees.flatten().map(|tree| tree.path().join("logs"));
+    let reflogs = linked.chain([common.join("logs")]);
+    let stash = fs::read(common.join("logs/refs/stash")).unwrap_or_default();
+    let stashes = stash.split(|b| *b == b'\n').filter(|line| !line.is_empty());
+    (
+        reflogs.map(|dir| reflogs_below(&dir)).sum(),
+        stashes.count(),
+    )
+}
+
+fn migrate_to_reftable(dry_run: bool, no_reflog: bool) -> CliResult<()> {
     let repo = open_repo()?;
     let common = repo.common_dir().to_path_buf();
     if is_reftable_dir(&common) {
         return Err(CliError::Msg(
             "refs migrate: repository already uses the reftable format".into(),
         ));
+    }
+    if !no_reflog {
+        let (reflogs, stashes) = reflogs_in_files(&common);
+        refuse_to_lose_reflogs(reflogs, stashes)?;
     }
 
     // Collect HEAD (preserving symbolic target if symbolic) + all direct refs under refs/.
@@ -183,7 +224,7 @@ fn migrate_to_reftable(dry_run: bool) -> CliResult<()> {
     Ok(())
 }
 
-fn migrate_to_files(dry_run: bool) -> CliResult<()> {
+fn migrate_to_files(dry_run: bool, no_reflog: bool) -> CliResult<()> {
     let repo = open_repo()?;
     let common = repo.common_dir().to_path_buf();
     if !is_reftable_dir(&common) {
@@ -193,6 +234,13 @@ fn migrate_to_files(dry_run: bool) -> CliResult<()> {
     }
 
     let stack = repo.refs().reftable_stack();
+    if let Err(why) = stack.check_readable() {
+        return Err(CliError::Exit(255, format!("error: {why}")));
+    }
+    if !no_reflog {
+        let stashes = stack.log_of("refs/stash")?.len();
+        refuse_to_lose_reflogs(stack.names_with_logs()?.len(), stashes)?;
+    }
     let merged = stack.merged_refs()?;
     if dry_run {
         println!(

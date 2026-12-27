@@ -3,7 +3,7 @@ id: sot:root/git-compat-surface
 title: Git compatibility surface
 status: active
 created: 2026-11-08T07:19:00Z
-updated: 2026-11-08T10:54:46Z
+updated: 2026-12-27T00:00:00Z
 tags: [git, compatibility, standards-first, engine, formats, protocols, dot-git, layout]
 verify: manual
 rel:
@@ -58,6 +58,17 @@ When GIR implements the corresponding feature, it MUST follow the cited primary 
 ### Remote / host compatibility
 
 Git **formats and wire** alone are not enough for real workflows: arks MUST interoperate as a Git **remote client** with **any** peer speaking claimed protocols (GitHub-class hosts = representative verify peer) and, under **M11**, as a Git **server** (upload-pack / receive-pack for claimed transports). Normative remote/host intent, the (A) Git-wire vs (B) product-API scope split, **locked server role**, and the test-plan sketch live in [[sot:root/remote-host-compatibility-surface]]. Citation catalogs: [[research:root/20261108073228]], [[research:root/20261108071916]]. Host product APIs (REST/GraphQL PRs/Checks/Apps) are design-mapped there but are **not** Git-remote MVP and are **not** production-server.
+
+### Names in a patch
+
+Primary: [git-config(1)](https://git-scm.com/docs/git-config) (`core.quotePath`), [diff-format](https://git-scm.com/docs/diff-format), [git-apply(1)](https://git-scm.com/docs/git-apply). `apply` and `am` read every name in a patch by these rules; where the pages are silent, they are what Git 2.43.0 and 2.56.1 do.
+
+- A name in double quotes stands for its bytes: `\a \b \t \n \v \f \r \" \\` and three octal digits up to `\377`. The closing quote ends the name. With another escape, or without the closing quote, the text is no quoted name and is taken as it is written.
+- Without quotes, a tab ends the name on a `---` or `+++` line; what is behind it is a time.
+- `-p<n>` and `--directory` apply to the name without quotes, and to `copy` lines as to `rename` lines. An empty `--directory=` counts as none. The names on `rename` and `copy` lines have no `a/` or `b/` and lose one directory less. With `-p1` and without `--directory`, a name without a directory on a `---` or `+++` line stays as it is.
+- A `diff --git` line gives the name only if both sides have the same one. `---` or `+++` with another name than a `rename` or `copy` line, or than the header of a new or deleted file, is refused with 128, and so is any name where a new file needs `--- /dev/null` or a deleted one `+++ /dev/null`.
+- A patch that copies a file is refused, and nothing is written, when one of its two names is in quotes. Git applies it; arks does so when a copy keeps its source.
+- `--stat`, `--numstat` and the lines on the progress write a name in quotes as `core.quotePath` has it; `--numstat -z`, `--summary` and errors write it plain.
 
 ### Explicitly out of scope (this SoT)
 

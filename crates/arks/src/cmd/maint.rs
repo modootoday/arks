@@ -123,7 +123,9 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
         let _ = crate::cmd::kinetic::mode::compact_kinetic_if_enabled(&mut repo_k);
     }
     if cfg.get("gc.packrefs").as_deref() != Some("false") {
-        crate::cmd::pack_refs::cmd_pack_refs(&["--all".to_string(), "--prune".to_string()])?;
+        let packed =
+            crate::cmd::pack_refs::cmd_pack_refs(&["--all".to_string(), "--prune".to_string()]);
+        crate::cmd::unreadable_refs::after_pack_refs(packed)?;
     }
     run_repack(&RepackOpts {
         all: true,

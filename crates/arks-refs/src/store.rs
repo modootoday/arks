@@ -149,7 +149,7 @@ impl FilesystemRefStore {
     /// Select the reftable stack that owns `name`, or `None` when loose/packed
     /// storage should be used (either non-reftable repo, or a per-worktree ref
     /// in a linked worktree without `$GIT_DIR/reftable`).
-    fn reftable_stack_for(&self, name: &str) -> Option<crate::reftable::ReftableStack> {
+    pub fn reftable_stack_for(&self, name: &str) -> Option<crate::reftable::ReftableStack> {
         if !self.is_reftable() {
             return None;
         }
@@ -158,6 +158,13 @@ impl FilesystemRefStore {
         } else {
             Some(self.reftable_stack())
         }
+    }
+
+    /// An error when `name` is kept in tables and these cannot be read. Without it, such a
+    /// ref looks as if it did not exist.
+    pub fn check_tables(&self, name: &str) -> Result<(), RefsError> {
+        let stack = self.reftable_stack_for(name);
+        stack.map_or(Ok(()), |stack| stack.check_readable())
     }
 
     fn read_loose_or_packed(&self, name: &str, path: &Path) -> Result<RefTarget, RefsError> {

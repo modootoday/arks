@@ -4,6 +4,7 @@
 //! <https://git-scm.com/docs/git-rebase>.
 
 use crate::cmd::marked::{Marks, Refusal, look_at_present_files};
+use crate::cmd::merge_autostash::{apply_from, put_into_stash, remove_state};
 use crate::cmd::replay::{
     SequencerOp, apply_deltas, cherry_pick_oid, deltas_for_commit, ensure_applicable, ensure_clean,
     first_parent_set, read_commit, refuse_exclusive_sequencer_state, require_branch, tree_map,
@@ -11,18 +12,82 @@ use crate::cmd::replay::{
 use crate::cmd::replay_room::{Room, would_be_overwritten};
 use crate::cmd::replay_undo::Before;
 use crate::cmd::shared::resolve_rev;
+use crate::cmd::stash::autostash_set_aside;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
+use std::fs;
+use std::path::PathBuf;
+
+/// The state directory of a `pull --rebase` with edits that wait. When the process is killed,
+/// `rebase --abort` or `--continue` finds there what it needs, the edits too.
+pub(crate) struct Aside(PathBuf);
+
+impl Aside {
+    /// Set the edits aside, if there are any.
+    pub(crate) fn take(repo: &Repository, onto: &Oid) -> CliResult<Option<Self>> {
+        refuse_exclusive_sequencer_state(repo, SequencerOp::Rebase)?;
+        let state = [
+            ("onto", onto.to_hex()),
+            ("orig-head", repo.head_oid()?.to_hex()),
+            ("head-name", require_branch(repo)?),
+        ];
+        let aside = Self(repo.git_dir().join("rebase-merge"));
+        fs::create_dir_all(&aside.0)?;
+        let edited = autostash_set_aside(&aside.note(), || Ok(()));
+        if !matches!(edited, Ok(true)) {
+            let _ = fs::remove_dir_all(&aside.0);
+        }
+        if !edited? {
+            return Ok(None);
+        }
+        // Only now, as `rebase --abort` resets the work tree.
+        for (name, text) in state {
+            if let Err(e) = fs::write(aside.0.join(name), format!("{text}\n")) {
+                aside.end(true)?;
+                return Err(e.into());
+            }
+        }
+        Ok(Some(aside))
+    }
+
+    fn note(&self) -> PathBuf {
+        self.0.join("autostash")
+    }
+
+    /// The commits that are still to be replayed.
+    fn note_steps(&self, commits: &[Oid]) -> CliResult<()> {
+        let steps = commits.iter().map(|oid| format!("pick {}\n", oid.to_hex()));
+        let steps: String = steps.collect();
+        let list = self.0.join("git-rebase-todo");
+        Ok(arks_refs::write_ref_locked(&list, steps.as_bytes())?)
+    }
+
+    /// Bring the edits `back`, or make them an entry of the stash. Whether they are back.
+    /// The file that names them goes last, with the state: `rebase --abort` resets the work tree.
+    pub(crate) fn end(self, back: bool) -> CliResult<bool> {
+        let repo = open_repo()?;
+        match back {
+            true => drop(apply_from(&repo, &self.note())?),
+            false => drop(put_into_stash(&repo, &self.note())?),
+        }
+        remove_state(&self.0)?;
+        Ok(back)
+    }
+}
 
 /// Non-interactive rebase of `HEAD` onto `upstream_rev` (clean apply only).
 ///
 /// As in Git, the branch moves last: the commits are replayed on a detached
 /// `HEAD`. A replay that stops puts everything back.
-pub(crate) fn rebase_onto(upstream_rev: &str) -> CliResult<()> {
+///
+/// `aside` has the edits that `--autostash` set aside.
+pub(crate) fn rebase_onto(upstream_rev: &str, aside: Option<&Aside>) -> CliResult<()> {
     let repo = open_repo()?;
-    refuse_exclusive_sequencer_state(&repo, SequencerOp::Rebase)?;
+    if aside.is_none() {
+        refuse_exclusive_sequencer_state(&repo, SequencerOp::Rebase)?;
+    }
     let branch = require_branch(&repo)?;
     let head = repo.head_oid()?;
     let upstream = resolve_rev(&repo, upstream_rev)?;
@@ -84,7 +149,7 @@ pub(crate) fn rebase_onto(upstream_rev: &str) -> CliResult<()> {
     let done = if commits.is_empty() {
         fast_forward(&branch, head, upstream, &marks).map(|()| Replayed::OnBranch)
     } else {
-        replay_detached(&branch, head, upstream, &commits, &marks)
+        replay_detached(&branch, head, upstream, &commits, &marks, aside)
     };
     match done {
         Ok(Replayed::OnBranch) => {}
@@ -150,7 +215,11 @@ fn replay_detached(
     upstream: Oid,
     commits: &[Oid],
     marks: &Marks,
+    aside: Option<&Aside>,
 ) -> CliResult<Replayed> {
+    if let Some(aside) = aside {
+        aside.note_steps(commits)?;
+    }
     checkout_files_of(&upstream, marks)?;
     let mut repo = open_repo()?;
     repo.refs_mut().update("HEAD", &upstream, None)?;
@@ -165,7 +234,10 @@ fn replay_detached(
     drop(repo);
     crate::cmd::hooks::run_post_checkout_best_effort(&open_repo()?, &head, &upstream);
     let mut rewritten: Vec<(Oid, Oid)> = Vec::new();
-    for oid in commits {
+    for (done, oid) in commits.iter().enumerate() {
+        if let Some(aside) = aside {
+            aside.note_steps(&commits[done..])?;
+        }
         let before = open_repo()?.head_oid()?;
         cherry_pick_oid(oid, false)?;
         let new = open_repo()?.head_oid()?;

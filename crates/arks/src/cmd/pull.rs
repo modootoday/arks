@@ -6,6 +6,7 @@
 //! <https://git-scm.com/docs/git-fmt-merge-msg> (merge message shape).
 
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
+use crate::cmd::pull_replay::{Aside, rebase_onto};
 use crate::cmd::shared::is_ancestor;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
@@ -264,16 +265,18 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
                 )
             });
         }
-        // Local changes are stashed around the rebase and restored afterwards
+        // Local changes are set aside for the rebase and restored afterwards
         // (#1001), also when it was refused and nothing has moved. When it
-        // stopped later, the entry stays in the stash list.
-        let stashed = rebase_autostash && crate::cmd::stash::autostash_push()?;
+        // stopped later, they become an entry of the stash.
+        let aside = match rebase_autostash {
+            true => Aside::take(&repo, &onto)?,
+            false => None,
+        };
         drop(repo);
-        let res = crate::cmd::pull_replay::rebase_onto(&onto.to_hex());
-        if stashed {
-            if res.is_ok() || open_repo()?.head_oid().ok() == head {
-                crate::cmd::stash::autostash_pop()?;
-            } else {
+        let res = rebase_onto(&onto.to_hex(), aside.as_ref());
+        if let Some(aside) = aside {
+            let back = res.is_ok() || open_repo()?.head_oid().ok() == head;
+            if !aside.end(back)? {
                 eprintln!(
                     "The rebase did not finish; your local changes are kept in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
                 );
@@ -332,15 +335,13 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
     crate::cmd::merge_unfinished::refuse_merge(&repo)?;
     let (up_to_date, fast_forward) = how_heads_relate(&repo, head.as_ref(), &heads, no_ff)?;
     let squash = p.on("squash") && !up_to_date;
-    let merge = || {
-        crate::cmd::merge_autostash::after_a_squash(squash, || {
-            merge_heads(&p, &repo, &heads, head, &msg, ff_only, no_ff)
-        })
-    };
-    if !autostash || up_to_date || (ff_only && !fast_forward) {
-        return merge();
-    }
-    crate::cmd::merge_autostash::around(squash && !fast_forward, merge)
+    let merge = || merge_heads(&p, &repo, &heads, head, &msg, ff_only, no_ff);
+    crate::cmd::merge_autostash::after_a_squash(squash, || {
+        if !autostash || up_to_date || (ff_only && !fast_forward) {
+            return merge();
+        }
+        crate::cmd::merge_autostash::around(squash && !fast_forward, merge)
+    })
 }
 
 /// Whether there is nothing to merge, and whether HEAD can fast-forward.
