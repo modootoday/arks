@@ -4,11 +4,12 @@
 
 use crate::cmd::fast_import_ident::{DateFormat, person};
 use crate::cmd::fast_import_options::Settings;
+use crate::cmd::fast_import_reader::StreamReader;
 use crate::cmd::fast_import_refs::{StreamRefs, is_null};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
-use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeEntry, TreeMode};
 use arks_oid::Oid;
 use arks_store::ObjectStore;
 use std::collections::BTreeMap;
@@ -54,7 +55,7 @@ fn import_stream(args: &[String]) -> CliResult<()> {
     let mut repo = open_repo()?;
     let mut raw = Vec::new();
     io::stdin().read_to_end(&mut raw)?;
-    let mut reader = FastImportReader::new(&raw);
+    let mut reader = StreamReader::new(&raw);
     let mut marks: BTreeMap<u32, Oid> = BTreeMap::new();
     let mut all_written = true;
     let mut done = false;
@@ -62,62 +63,43 @@ fn import_stream(args: &[String]) -> CliResult<()> {
 
     // `feature` and `option git` come before everything else, comments too.
     let mut begun = false;
-    while let Some(raw_line) = reader.next_line() {
-        if settings.read(&raw_line, begun)? {
+    while let Some(line) = reader.first_line() {
+        if settings.read(&line, begun)? {
             continue;
         }
         begun = true;
-        let line = raw_line.trim_end();
-        if line.is_empty() || line.starts_with('#') {
+        if line.starts_with('#') {
             continue;
         }
         if line == "done" {
             done = true;
             break;
         }
-        if line == "checkpoint" {
-            refs.force = settings.force;
-            all_written &= refs.write(&mut repo)?;
-            continue;
-        }
-        if line.starts_with("progress ") {
-            continue;
-        }
         if line == "blob" {
             import_blob(&mut repo, &mut reader, &mut marks)?;
             counts.blobs += 1;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("commit ") {
-            import_commit(
-                &mut repo,
-                &mut reader,
-                rest.trim(),
-                &mut marks,
-                &mut refs,
-                settings.dates,
-            )?;
-            counts.commits += 1;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("reset ") {
-            import_reset(&repo, &mut reader, rest.trim(), &marks, &mut refs)?;
-            counts.refs += 1;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("tag ") {
-            import_tag(
-                &mut repo,
-                &mut reader,
-                rest.trim(),
-                &mut marks,
-                &mut refs,
-                settings.dates,
-            )?;
+        if let Some(name) = line.strip_prefix("tag ") {
+            let dates = settings.dates;
+            import_tag(&mut repo, &mut reader, name, &mut marks, &mut refs, dates)?;
             counts.tags += 1;
             continue;
         }
-        return Err(CliError::fatal(format!("Unsupported command: {line}")));
+        if let Some(name) = line.strip_prefix("commit ") {
+            let dates = settings.dates;
+            import_commit(&mut repo, &mut reader, name, &mut marks, &mut refs, dates)?;
+            counts.commits += 1;
+        } else if let Some(name) = line.strip_prefix("reset ") {
+            import_reset(&repo, &mut reader, name, &marks, &mut refs)?;
+            counts.refs += 1;
+        } else if line == "checkpoint" {
+            refs.force = settings.force;
+            all_written &= refs.write(&mut repo)?;
+        } else if !line.starts_with("progress ") {
+            return Err(CliError::fatal(format!("Unsupported command: {line}")));
+        }
+        reader.end_command();
     }
     if settings.must_be_done && !done {
         return Err(CliError::fatal("stream ends early"));
@@ -145,130 +127,14 @@ struct FastImportCounts {
     refs: usize,
 }
 
-/// Byte-accurate line + `data <n>` scanner for `git fast-import` streams.
-struct FastImportReader<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> FastImportReader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-
-    fn peek_line_end(&self) -> Option<(usize, usize)> {
-        if self.pos >= self.buf.len() {
-            return None;
-        }
-        let mut end = self.pos;
-        while end < self.buf.len() && self.buf[end] != b'\n' {
-            end += 1;
-        }
-        let next_pos = if end < self.buf.len() { end + 1 } else { end };
-        Some((end, next_pos))
-    }
-
-    fn peek_line(&self) -> Option<String> {
-        let (end, _) = self.peek_line_end()?;
-        let mut slice = &self.buf[self.pos..end];
-        if slice.last() == Some(&b'\r') {
-            slice = &slice[..slice.len() - 1];
-        }
-        Some(String::from_utf8_lossy(slice).into_owned())
-    }
-
-    fn next_line(&mut self) -> Option<String> {
-        let (end, next_pos) = self.peek_line_end()?;
-        let mut slice = &self.buf[self.pos..end];
-        if slice.last() == Some(&b'\r') {
-            slice = &slice[..slice.len() - 1];
-        }
-        self.pos = next_pos;
-        Some(String::from_utf8_lossy(slice).into_owned())
-    }
-
-    fn skip_optional_lf(&mut self) {
-        if self.buf.get(self.pos) == Some(&b'\r') && self.buf.get(self.pos + 1) == Some(&b'\n') {
-            self.pos += 2;
-        } else if self.buf.get(self.pos) == Some(&b'\n') {
-            self.pos += 1;
-        }
-    }
-
-    fn read_data(&mut self) -> CliResult<Vec<u8>> {
-        let header = self
-            .next_line()
-            .ok_or_else(|| CliError::Msg("fast-import: expected data".into()))?;
-        let spec = header
-            .trim()
-            .strip_prefix("data ")
-            .ok_or_else(|| CliError::Msg("fast-import: expected 'data <n>'".into()))?;
-        if let Some(delim) = spec.strip_prefix("<<") {
-            let mut out = Vec::new();
-            let mut first = true;
-            loop {
-                let line = self.next_line().ok_or_else(|| {
-                    CliError::Msg("fast-import: unterminated delimited data".into())
-                })?;
-                if line == delim {
-                    break;
-                }
-                if !first {
-                    out.push(b'\n');
-                }
-                first = false;
-                out.extend_from_slice(line.as_bytes());
-            }
-            out.push(b'\n');
-            return Ok(out);
-        }
-        let n: usize = spec
-            .parse()
-            .map_err(|_| CliError::Msg("fast-import: bad data length".into()))?;
-        let end = self
-            .pos
-            .checked_add(n)
-            .filter(|&e| e <= self.buf.len())
-            .ok_or_else(|| CliError::Msg("fast-import: blob data length mismatch".into()))?;
-        let data = self.buf[self.pos..end].to_vec();
-        self.pos = end;
-        self.skip_optional_lf();
-        Ok(data)
-    }
-}
-
-fn parse_optional_mark(reader: &mut FastImportReader<'_>) -> CliResult<Option<u32>> {
-    let Some(peek) = reader.peek_line() else {
-        return Ok(None);
-    };
-    let Some(rest) = peek.trim().strip_prefix("mark :") else {
-        return Ok(None);
-    };
-    let mark: u32 = rest
-        .parse()
-        .map_err(|_| CliError::Msg("fast-import: bad mark number".into()))?;
-    reader.next_line();
-    Ok(Some(mark))
-}
-
-fn skip_optional_original_oid(reader: &mut FastImportReader<'_>) {
-    while let Some(peek) = reader.peek_line() {
-        if peek.trim_start().starts_with("original-oid ") {
-            reader.next_line();
-        } else {
-            break;
-        }
-    }
-}
-
 fn import_blob(
     repo: &mut arks_repo::Repository,
-    reader: &mut FastImportReader<'_>,
+    reader: &mut StreamReader<'_>,
     marks: &mut BTreeMap<u32, Oid>,
 ) -> CliResult<()> {
-    let mark = parse_optional_mark(reader)?;
-    skip_optional_original_oid(reader);
-    let data = reader.read_data()?;
+    let mark = reader.mark()?;
+    reader.after("original-oid ");
+    let data = reader.data()?;
     let format = repo.object_format();
     let obj = RawObject::new(ObjectKind::Blob, data);
     let oid = repo
@@ -283,7 +149,7 @@ fn import_blob(
 
 fn import_reset(
     repo: &arks_repo::Repository,
-    reader: &mut FastImportReader<'_>,
+    reader: &mut StreamReader<'_>,
     refname: &str,
     marks: &BTreeMap<u32, Oid>,
     refs: &mut StreamRefs,
@@ -291,12 +157,9 @@ fn import_reset(
     refs.open(refname)?;
     let mut tip = None;
     let mut delete = false;
-    if let Some(peek) = reader.peek_line()
-        && let Some(rest) = peek.trim().strip_prefix("from ")
-    {
-        reader.next_line();
-        tip = refs.from(repo, marks, refname, rest.trim())?;
-        delete = is_null(rest.trim());
+    if let Some(rev) = reader.after("from ") {
+        tip = refs.from(repo, marks, refname, &rev)?;
+        delete = is_null(&rev);
     }
     refs.set(refname, tip, delete);
     Ok(())
@@ -304,32 +167,23 @@ fn import_reset(
 
 fn import_tag(
     repo: &mut arks_repo::Repository,
-    reader: &mut FastImportReader<'_>,
+    reader: &mut StreamReader<'_>,
     name: &str,
     marks: &mut BTreeMap<u32, Oid>,
     refs: &mut StreamRefs,
     dates: DateFormat,
 ) -> CliResult<()> {
-    let mark = parse_optional_mark(reader)?;
-    skip_optional_original_oid(reader);
-    let mut from: Option<Oid> = None;
-    let mut tagger: Option<Signature> = None;
-    while let Some(peek) = reader.peek_line() {
-        let p = peek.trim();
-        if let Some(rest) = p.strip_prefix("from ") {
-            reader.next_line();
-            from = Some(refs.tagged(repo, marks, rest.trim())?);
-        } else if p.starts_with("original-oid ") {
-            reader.next_line();
-        } else if let Some(rest) = p.strip_prefix("tagger ") {
-            reader.next_line();
-            tagger = Some(person(rest, dates)?);
-        } else {
-            break;
-        }
-    }
-    let msg = reader.read_data()?;
-    let target = from.ok_or_else(|| CliError::Msg("fast-import: tag missing 'from'".into()))?;
+    let mark = reader.mark()?;
+    let Some(rev) = reader.after("from ") else {
+        let found = reader.peek_line().unwrap_or_default();
+        let why = format!("expected from command, got {found}");
+        return Err(CliError::fatal(why));
+    };
+    let target = refs.tagged(repo, marks, &rev)?;
+    reader.after("original-oid ");
+    let tagger = reader.after("tagger ");
+    let tagger = tagger.map(|text| person(&text, dates)).transpose()?;
+    let msg = reader.data()?;
     let target_type = match repo.get_object(&target)?.kind {
         ObjectKind::Commit => "commit",
         ObjectKind::Tree => "tree",
@@ -360,48 +214,33 @@ fn import_tag(
 
 fn import_commit(
     repo: &mut arks_repo::Repository,
-    reader: &mut FastImportReader<'_>,
+    reader: &mut StreamReader<'_>,
     refname: &str,
     marks: &mut BTreeMap<u32, Oid>,
     refs: &mut StreamRefs,
     dates: DateFormat,
 ) -> CliResult<()> {
     let mut base = refs.open(refname)?;
-    let mark = parse_optional_mark(reader)?;
-    skip_optional_original_oid(reader);
-    let mut author: Option<Signature> = None;
-    let mut committer: Option<Signature> = None;
-    while let Some(peek) = reader.peek_line() {
-        let p = peek.trim();
-        if let Some(rest) = p.strip_prefix("author ") {
-            author = Some(person(rest, dates)?);
-            reader.next_line();
-        } else if let Some(rest) = p.strip_prefix("committer ") {
-            committer = Some(person(rest, dates)?);
-            reader.next_line();
-        } else if p.starts_with("encoding ") || p.starts_with("original-oid ") {
-            reader.next_line();
-        } else {
-            break;
-        }
-    }
-    let msg = reader.read_data()?;
+    let mark = reader.mark()?;
+    reader.after("original-oid ");
+    let author = reader.after("author ");
+    let author = author.map(|text| person(&text, dates)).transpose()?;
+    let committer = reader
+        .after("committer ")
+        .ok_or_else(|| CliError::fatal("expected committer but didn't get one"))?;
+    let committer = person(&committer, dates)?;
+    reader.after("encoding ");
+    let msg = reader.data()?;
 
     // The commit starts from `from`, or from what the stream gave the branch before. Commits of
     // `merge` are further parents and add no files.
+    if let Some(rev) = reader.after("from ") {
+        base = refs.from(repo, marks, refname, &rev)?;
+        refs.set(refname, base, false);
+    }
     let mut merged: Vec<Oid> = Vec::new();
-    while let Some(peek) = reader.peek_line() {
-        let p = peek.trim();
-        if let Some(rest) = p.strip_prefix("from ") {
-            reader.next_line();
-            base = refs.from(repo, marks, refname, rest.trim())?;
-            refs.set(refname, base, false);
-        } else if let Some(rest) = p.strip_prefix("merge ") {
-            reader.next_line();
-            merged.push(refs.merge(repo, marks, rest.trim())?);
-        } else {
-            break;
-        }
+    while let Some(rev) = reader.after("merge ") {
+        merged.push(refs.merge(repo, marks, &rev)?);
     }
 
     let mut tree_map: BTreeMap<String, (TreeMode, Oid)> = BTreeMap::new();
@@ -411,27 +250,22 @@ fn import_commit(
     }
     let parents: Vec<Oid> = base.into_iter().chain(merged).collect();
 
-    while let Some(peek) = reader.peek_line() {
-        let p = peek.trim_end();
-        if p == "deleteall" {
-            reader.next_line();
+    while let Some(line) = reader.peek_line() {
+        if line == "deleteall" {
+            reader.after("deleteall");
             tree_map.clear();
-        } else if let Some(rest) = p.strip_prefix("M ") {
-            reader.next_line();
-            apply_modify(repo, reader, rest, marks, &mut tree_map)?;
-        } else if let Some(rest) = p.strip_prefix("D ") {
-            reader.next_line();
-            let (path, _) = parse_path_token(rest.trim_start())?;
+        } else if let Some(rest) = reader.after("M ") {
+            apply_modify(repo, reader, &rest, marks, &mut tree_map)?;
+        } else if let Some(rest) = reader.after("D ") {
+            let (path, _) = parse_path_token(rest.trim())?;
             remove_path_or_prefix(&mut tree_map, &path);
-        } else if let Some(rest) = p.strip_prefix("R ") {
-            reader.next_line();
-            let (src, rem) = parse_path_token(rest.trim_start())?;
-            let (dst, _) = parse_path_token(rem.trim_start())?;
+        } else if let Some(rest) = reader.after("R ") {
+            let (src, rem) = parse_path_token(rest.trim())?;
+            let (dst, _) = parse_path_token(rem.trim())?;
             rename_or_copy(&mut tree_map, &src, &dst, true);
-        } else if let Some(rest) = p.strip_prefix("C ") {
-            reader.next_line();
-            let (src, rem) = parse_path_token(rest.trim_start())?;
-            let (dst, _) = parse_path_token(rem.trim_start())?;
+        } else if let Some(rest) = reader.after("C ") {
+            let (src, rem) = parse_path_token(rest.trim())?;
+            let (dst, _) = parse_path_token(rem.trim())?;
             rename_or_copy(&mut tree_map, &src, &dst, false);
         } else {
             break;
@@ -439,14 +273,11 @@ fn import_commit(
     }
 
     let tree_oid = write_nested_tree(repo, tree_map)?;
-    let committer_sig =
-        committer.ok_or_else(|| CliError::fatal("expected committer but didn't get one"))?;
-    let author_sig = author.unwrap_or_else(|| committer_sig.clone());
     let commit = Commit {
         tree: tree_oid,
         parents,
-        author: author_sig,
-        committer: committer_sig,
+        author: author.unwrap_or_else(|| committer.clone()),
+        committer,
         gpgsig: None,
         message: String::from_utf8_lossy(&msg).into_owned(),
     };
@@ -465,12 +296,12 @@ fn import_commit(
 
 fn apply_modify(
     repo: &mut arks_repo::Repository,
-    reader: &mut FastImportReader<'_>,
+    reader: &mut StreamReader<'_>,
     rest: &str,
     marks: &BTreeMap<u32, Oid>,
     tree_map: &mut BTreeMap<String, (TreeMode, Oid)>,
 ) -> CliResult<()> {
-    let trimmed = rest.trim_start();
+    let trimmed = rest.trim();
     let (mode_s, after_mode) = trimmed
         .split_once(' ')
         .ok_or_else(|| CliError::Msg("fast-import: malformed M line".into()))?;
@@ -482,7 +313,7 @@ fn apply_modify(
     let mode = TreeMode::parse(mode_s)
         .map_err(|_| CliError::Msg(format!("fast-import: bad mode {mode_s}")))?;
     let oid = if dataref == "inline" {
-        let data = reader.read_data()?;
+        let data = reader.data()?;
         let format = repo.object_format();
         repo.store_mut()
             .put(format, &RawObject::new(ObjectKind::Blob, data))

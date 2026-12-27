@@ -268,3 +268,127 @@ fn now_is_the_only_word_of_its_format() {
         );
     }
 }
+
+#[test]
+fn an_empty_line_may_end_some_commands() {
+    let reset = "reset refs/heads/z\n";
+    // The last line end of the text belongs to the contents of its `data`.
+    let blob = "blob\ndata 1\na\n";
+    let tag = "tag t\nfrom refs/heads/x\ntagger A <a@example.com> 5 +0000\ndata 1\nm\n";
+    let commit = COMMIT.split("M 644").next().unwrap();
+    for (before, most) in [
+        (COMMIT.to_string(), 1),
+        (commit.to_string(), 1),
+        (format!("{commit}deleteall\n"), 1),
+        (reset.to_string(), 1),
+        ("checkpoint\n".to_string(), 1),
+        ("progress p\n".to_string(), 1),
+        (blob.to_string(), 0),
+        (format!("{COMMIT}{tag}"), 0),
+        ("blob\ndata 0\n".to_string(), 1),
+        ("blob\ndata <<E\na\nE\n".to_string(), 1),
+        (String::new(), 0),
+        ("feature force\n".to_string(), 0),
+        ("option git quiet\n".to_string(), 0),
+        ("# c\n".to_string(), 0),
+        (format!("{COMMIT}\n# c\n"), 0),
+        (format!("{COMMIT}# c\n"), 1),
+    ] {
+        for lines in 0..=2 {
+            let stream = format!("{before}{}{COMMIT}", "\n".repeat(lines));
+            let (code, err, written) = import(&[], &stream);
+            if lines <= most {
+                assert_eq!((code, written), (0, true), "{stream}\n{err}");
+            } else {
+                assert_eq!((code, written), (128, false), "{stream}\n{err}");
+                assert!(err.ends_with("nsupported command:"), "{stream}\n{err}");
+            }
+        }
+    }
+    taken(&format!("{COMMIT}done\n\n\nanything\n"));
+    refused("\n", "nsupported command:");
+    let (code, err, _) = import(&[], "");
+    assert_eq!((code, err.as_str()), (0, ""));
+}
+
+#[test]
+fn an_empty_line_ends_a_command() {
+    for (from, to) in [
+        ("commit refs/heads/x\n", "commit refs/heads/x\n\n"),
+        ("+0000\n", "+0000\n\n"),
+        ("m\n", "m\n\n"),
+        ("a\n", "a\n\nM 644 inline g\ndata 1\nb\n"),
+    ] {
+        let stream = COMMIT.replacen(from, to, 1);
+        assert_ne!(stream, COMMIT);
+        assert_eq!(import(&[], &stream).0, 128, "{stream}");
+    }
+}
+
+#[test]
+fn comments_may_stand_between_all_lines() {
+    let dir = repo();
+    let stream = "# c\nblob\n# c\nmark :1\n# c\ndata 4\n# d\n\n# c\n\
+                  commit refs/heads/x\n# c\nmark :2\n# c\n\
+                  committer A <a@example.com> 1700000000 +0000\n# c\ndata 1\nm\n# c\n\
+                  M 644 :1 f\n# c\nM 644 :1 g\n# c\n\n\
+                  reset refs/heads/y\n# c\nfrom :2\n\n\
+                  tag t\n# c\nfrom :2\n# c\ntagger A <a@example.com> 5 +0000\n# c\n\
+                  data 2\nt\n# c";
+    let (code, _, err) = arks(dir.path(), &["fast-import", "--quiet"], stream);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let read = |args: &[&str]| arks(dir.path(), args, "").1;
+    let names = read(&["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(names, "refs/heads/x\nrefs/heads/y\nrefs/tags/t");
+    assert_eq!(read(&["ls-tree", "-r", "--name-only", "y"]), "f\ng");
+    assert_eq!(read(&["cat-file", "blob", "x:f"]), "# d");
+}
+
+/// A blank more is not the same line.
+#[test]
+fn lines_are_read_as_they_stand() {
+    for (from, to) in [
+        ("commit refs/heads/x\n", "commit refs/heads/x \n"),
+        ("commit refs/heads/x\n", "commit  refs/heads/x\n"),
+        ("committer", " committer"),
+        ("+0000\n", "+0000 \n"),
+        ("data 1\nm", " data 1\nm"),
+    ] {
+        let stream = COMMIT.replacen(from, to, 1);
+        assert_ne!(stream, COMMIT);
+        assert_eq!(import(&[], &stream).0, 128, "{stream}");
+    }
+    for line in [
+        " # c",
+        "checkpoint ",
+        "done ",
+        " ",
+        "blob \ndata 1\na",
+        "progress",
+    ] {
+        assert_eq!(import(&[], &format!("{COMMIT}{line}\n")).0, 128, "{line:?}");
+    }
+    for from in [
+        "from refs/heads/x \n",
+        " from refs/heads/x\n",
+        "merge refs/heads/x\nfrom refs/heads/x\n",
+    ] {
+        let second = COMMIT
+            .replace("heads/x", "heads/y")
+            .replace("m\nM", &format!("m\n{from}M"));
+        assert_eq!(import(&[], &format!("{COMMIT}{second}")).0, 128, "{second}");
+    }
+    for (format, date) in [
+        ("raw", "5 +0000 "),
+        ("raw", ""),
+        ("rfc2822", ""),
+        ("now", "now "),
+        ("now", ""),
+    ] {
+        assert!(dates(format, date).is_err(), "{format} {date:?}");
+    }
+    assert_eq!(
+        dates("rfc2822", " 1700000000 +0000 "),
+        Ok("1700000000 +0000".into())
+    );
+}
