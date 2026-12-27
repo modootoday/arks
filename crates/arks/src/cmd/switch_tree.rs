@@ -7,7 +7,7 @@
 //! untracked file would be overwritten.
 //! Cite: `.spec/sot/cloud-agent-dropin.sot.md` §O.
 
-use crate::cmd::in_the_way::InTheWay;
+use crate::cmd::in_the_way::{InTheWay, edited_below};
 use crate::cmd::replay_room::Room;
 use crate::cmd::shared::{file_mode, file_times, index_stat_matches};
 use crate::error::{CliError, CliResult};
@@ -359,10 +359,18 @@ pub(crate) fn two_way_switch(
         .collect();
     let new = updates.iter().filter_map(|(p, to)| {
         let same = from.is_none() && is_as_wanted(repo, work, &eol_cfg, p, to.as_ref()?);
-        (to.is_some() && !same && !staged(p) && !makes_room(work, &leaving, p)).then_some(p)
+        let wanted = to.is_some() && !same && !staged(p) && !makes_room(work, &leaving, p);
+        wanted.then_some(p.as_str())
     });
-    // As in git, what is staged below a new file goes with the directory.
-    let in_the_way = InTheWay::of(work, new.map(String::as_str), |below, path| {
+    let new: Vec<&str> = new.collect();
+    let edited = edited_below(repo, work, &index, &new, |path| gone.contains(path))?;
+    if !edited.is_empty() {
+        conflicts.extend(edited);
+        conflicts.sort();
+    }
+    // As in git, what is staged below a new file goes with the directory, when the work tree
+    // still has what was staged.
+    let in_the_way = InTheWay::of(work, new.iter().copied(), |below, path| {
         gone.contains(path)
             || (below.is_some() && staged(path))
             || crate::cmd::merge_engine::is_tracked_by_other_case(work, path, &gone)

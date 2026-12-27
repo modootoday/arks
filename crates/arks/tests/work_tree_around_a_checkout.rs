@@ -161,6 +161,91 @@ fn a_file_that_the_commits_do_not_change_keeps_its_mark() {
     }
 }
 
+/// A file is staged in the directory `p`, that `up` replaces by a file, and changed afterwards.
+#[test]
+fn a_staged_file_goes_only_when_the_work_tree_still_has_what_was_staged() {
+    type Change = fn(&Path, &str);
+    fn stage(dir: &Path, file: &str) {
+        write(dir, file, "staged\n");
+        git(dir, &["add", file]);
+    }
+    let edit: Change = |dir, file| {
+        stage(dir, file);
+        write(dir, file, "edited\n");
+    };
+    let longer: Change = |dir, file| {
+        stage(dir, file);
+        write(dir, file, "edited, and longer\n");
+    };
+    let intent: Change = |dir, file| {
+        write(dir, file, "never staged\n");
+        git(dir, &["add", "-N", file]);
+    };
+    let empty_intent: Change = |dir, file| {
+        write(dir, file, "");
+        git(dir, &["add", "-N", file]);
+    };
+    let gone: Change = |dir, file| {
+        stage(dir, file);
+        fs::remove_file(dir.join(file)).unwrap();
+    };
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut cases = vec![
+        ("unchanged", stage as Change, true),
+        ("gone", gone, true),
+        ("edited", edit, false),
+        ("edited, another size", longer, false),
+        ("add -N", intent, false),
+        ("add -N of an empty file", empty_intent, false),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        cases.push((
+            "another mode",
+            |dir, file| {
+                stage(dir, file);
+                fs::set_permissions(dir.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+            },
+            false,
+        ));
+        cases.push((
+            "a link",
+            |dir, file| {
+                stage(dir, file);
+                fs::remove_file(dir.join(file)).unwrap();
+                symlink(dir.join("keep"), dir.join(file)).unwrap();
+            },
+            false,
+        ));
+    }
+    let commands: [&[&str]; 4] = [
+        &["checkout", "-q", "up"],
+        &["switch", "-q", "up"],
+        &["merge", "-q", "up"],
+        &["pull", "-q", ".", "up"],
+    ];
+    for (name, change, goes_on) in cases {
+        let files = ["p/y", "p/deep/y"];
+        for file in &files[..if name == "edited" { 2 } else { 1 }] {
+            for command in commands {
+                let [theirs, ours] = ["git", ARKS].map(|program| {
+                    let tmp = tempfile::tempdir().unwrap();
+                    history(tmp.path());
+                    git(tmp.path(), &["checkout", "-q", "-b", "old", "main~1"]);
+                    change(tmp.path(), file);
+                    let (code, _) = run(program, tmp.path(), command);
+                    let there = fs::symlink_metadata(tmp.path().join(file)).is_ok();
+                    (code, there, state(tmp.path()))
+                });
+                let row = format!("{name}: {file}, {command:?}");
+                assert_eq!(theirs.0 == Some(0), goes_on, "{row}");
+                assert_eq!(ours, theirs, "{row}");
+            }
+        }
+    }
+}
+
 #[test]
 fn nothing_is_written_while_the_index_is_locked() {
     for command in COMMANDS {
