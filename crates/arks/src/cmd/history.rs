@@ -49,20 +49,35 @@ fn before_nul(text: &[u8]) -> &[u8] {
     text.split(|b| *b == 0).next().unwrap_or_default()
 }
 
-/// The first paragraph of `text` as one line.
+/// The first paragraph of `text` as one line, without a `[PATCH...]` before
+/// it. A commit without any text is `<none>`.
 fn one_line(text: &[u8]) -> Vec<u8> {
+    if text.is_empty() {
+        return b"<none>".to_vec();
+    }
     let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
     let text = before_nul(text);
     let start = text.iter().position(|b| !is_space(b));
+    let mut text = &text[start.unwrap_or(text.len())..];
+    if text.starts_with(b"[PATCH") {
+        let end = text.iter().position(|b| matches!(b, b']' | b'\n'));
+        if let Some(end) = end.filter(|at| text[*at] == b']') {
+            text = &text[end + 1..];
+        }
+    }
     let mut line = Vec::new();
-    for part in text[start.unwrap_or(text.len())..].split(|b| *b == b'\n') {
+    for part in text.split(|b| *b == b'\n') {
         let Some(last) = part.iter().rposition(|b| !is_space(b)) else {
             break;
         };
-        if !line.is_empty() {
+        let part = &part[..=last];
+        if line.is_empty() {
+            let first = part.iter().position(|b| !is_space(b)).unwrap_or(0);
+            line.extend_from_slice(&part[first..]);
+        } else {
             line.push(b' ');
+            line.extend_from_slice(part);
         }
-        line.extend_from_slice(&part[..=last]);
     }
     line
 }
@@ -114,10 +129,11 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
             _ => {
                 if let Some(v) = a.long_req("--group")? {
                     groups.push(match v.as_str() {
-                        "author" => Group::Author,
-                        "committer" => Group::Committer,
+                        x if x.eq_ignore_ascii_case("author") => Group::Author,
+                        x if x.eq_ignore_ascii_case("committer") => Group::Committer,
                         x if x.starts_with("trailer:") => Group::Trailer(x[8..].to_string()),
                         x if x.starts_with("format:") => Group::Format(x[7..].to_string()),
+                        x if x.contains('%') => Group::Format(x.to_string()),
                         x => {
                             return Err(CliError::Exit(
                                 129,
@@ -217,10 +233,10 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
             }
         }
         let mut seen = std::collections::HashSet::new();
-        let line = match &format {
-            Some(f) => one_line(&crate::cmd::log_format::expand_ctx(f, &w.oid, c, &ctx)),
+        let line = one_line(&match &format {
+            Some(f) => crate::cmd::log_format::expand_ctx(f, &w.oid, c, &ctx),
             None => crate::cmd::log_format::subject_line(&c.message).into_bytes(),
-        };
+        });
         for k in keys {
             if seen.insert(k.clone()) {
                 table.entry(k).or_default().push(line.clone());
