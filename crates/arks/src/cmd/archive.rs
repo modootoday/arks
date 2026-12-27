@@ -153,8 +153,15 @@ fn archive_bytes(
             id: tree.to_hex(),
         });
     }
+    // `export-ignore` comes from the `.gitattributes` files of the tree
+    // being archived and from `$GIT_DIR/info/attributes` (git-archive,
+    // "ATTRIBUTES").
+    let mut attr_files = Vec::new();
+    collect_attribute_files(repo, &tree, "", &mut attr_files)?;
+    let info = repo.common_dir().join("info").join("attributes");
+    let attrs = crate::cmd::attr::Attributes::from_texts(&attr_files, Some(&info));
     if let Some((top, base)) = selected.tree(repo, &tree)? {
-        collect_tree(repo, &top, &base, &prefix, &selected, &mut members)?;
+        collect_tree(repo, &top, &base, &prefix, &selected, &attrs, &mut members)?;
     }
     for spec in selected.names() {
         let base = spec.trim_end_matches('/');
@@ -283,12 +290,46 @@ fn peel_tree(repo: &Repository, oid: &Oid) -> CliResult<(Option<(Oid, i64)>, Oid
     }
 }
 
+/// Every `.gitattributes` blob of `tree` as `(directory, text)`.
+fn collect_attribute_files(
+    repo: &Repository,
+    tree: &Oid,
+    base: &str,
+    out: &mut Vec<(String, String)>,
+) -> CliResult<()> {
+    let obj = repo.get_object(tree)?;
+    let t = Tree::decode(&obj.payload, repo.oid_kind())?;
+    for e in &t.entries {
+        match e.mode {
+            TreeMode::Tree => {
+                let rel = if base.is_empty() {
+                    e.name.clone()
+                } else {
+                    format!("{base}/{}", e.name)
+                };
+                collect_attribute_files(repo, &e.oid, &rel, out)?;
+            }
+            TreeMode::Gitlink | TreeMode::Symlink => {}
+            _ if e.name == ".gitattributes" => {
+                let data = repo.get_object(&e.oid)?.payload;
+                out.push((
+                    base.to_string(),
+                    String::from_utf8_lossy(&data).into_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn collect_tree(
     repo: &Repository,
     tree: &Oid,
     base: &str,
     prefix: &str,
     selected: &Selected,
+    attrs: &crate::cmd::attr::Attributes,
     out: &mut Vec<Member>,
 ) -> CliResult<()> {
     let obj = repo.get_object(tree)?;
@@ -299,6 +340,14 @@ fn collect_tree(
         } else {
             format!("{base}/{}", e.name)
         };
+        // A path with `export-ignore` (a directory with everything below
+        // it) is left out of the archive.
+        if matches!(
+            attrs.for_path(&rel).get("export-ignore"),
+            Some(crate::cmd::attr::AttrValue::Set)
+        ) {
+            continue;
+        }
         match e.mode {
             TreeMode::Tree => {
                 if selected.has(&rel, true) {
@@ -309,7 +358,7 @@ fn collect_tree(
                         symlink: None,
                         id: e.oid.to_hex(),
                     });
-                    collect_tree(repo, &e.oid, &rel, prefix, selected, out)?;
+                    collect_tree(repo, &e.oid, &rel, prefix, selected, attrs, out)?;
                 }
             }
             TreeMode::Gitlink => {
