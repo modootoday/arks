@@ -703,6 +703,12 @@ pub(crate) fn read(text: &str) -> i64 {
     read_at(text, now()).0
 }
 
+/// Whether `text` means a time before the present. A text that means nothing does not.
+pub(crate) fn is_past(text: &str) -> bool {
+    let now = now();
+    read_at(text, now).0 < now
+}
+
 /// The moment that `text` means and its zone as `+HHMM`, or `None` when nothing in it is a
 /// date.
 pub(crate) fn read_known(text: &str) -> Option<(i64, String)> {

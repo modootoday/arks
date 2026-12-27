@@ -163,6 +163,7 @@ pub mod update_check;
 pub(crate) mod whitespace;
 pub mod working_tree;
 pub mod worktree;
+mod worktree_prune;
 pub(crate) mod written_file;
 
 pub use am::cmd_am;
