@@ -197,7 +197,7 @@ Refuse unimplemented server transports/options; never advertise unimplemented ca
 
 ### Names and refs of a `fast-import` stream (git-fast-import)
 
-Primary: [git-fast-import(1)](https://git-scm.com/docs/git-fast-import). Where the page is silent, the rule is what Git 2.43.0 and 2.56.1 do, which agree in all of them but for capital letters in the messages (#1818):
+Primary: [git-fast-import(1)](https://git-scm.com/docs/git-fast-import). Where the page is silent, the rule is what Git 2.43.0 and 2.56.1 do, which agree in all of them but for capital letters in the messages (#1818); where a row differs from Git 2.43.0, it is what Git 2.56.1 does:
 
 | Case | Normative meaning |
 |------|-------------------|
@@ -206,7 +206,15 @@ Primary: [git-fast-import(1)](https://git-scm.com/docs/git-fast-import). Where t
 | First `commit` for a name, without `from` | The commit has no ancestor, also when a ref of that name exists. `merge` gives it parents and no files. |
 | `from`, `merge` and the `from` of a tag | A name that the stream has used stands for its commit in the stream. Everything else is a revision as in [gitrevisions(7)](https://git-scm.com/docs/gitrevisions), so `refs/heads/x^0` is the value of the ref. A branch that starts from itself, an unknown name and an object that is no commit are refused with 128. |
 | New value does not contain the old one | The ref stays, a warning names it, the other refs are written, and the exit status is 1. `--force` and `feature force` write it. This holds for every ref that `commit` and `reset` name; a tag of the `tag` command replaces the one before. |
-| Reflog | The message is `fast-import`. `core.logAllRefUpdates` says which refs are noted; unset, a bare repository notes none. Without a name or an address for the committer the refs are written and the exit status is 0; the entry is left out, where Git makes up a name. An invalid `GIT_COMMITTER_DATE` ends with 128 before a ref that would be noted is written. |
+| Reflog | The message is `fast-import`. `core.logAllRefUpdates` says which refs are noted; unset, a bare repository notes none. Without a name or an address for the committer the refs are written and the exit status is 0; the entry is left out, where Git makes up a name. An invalid `GIT_COMMITTER_DATE` ends with 128 before a ref that would be noted is written. When only `HEAD` would be noted, because it is on the branch, every branch is written and no tag. |
+| `feature` | Known are `done`, `force`, `date-format=<format>`, `relative-marks`, `no-relative-marks`, `get-mark`, `cat-blob`, `ls` and `notes`. `export-marks=`, `import-marks=`, `import-marks-if-exists=`, `rewrite-submodules-from=` and `rewrite-submodules-to=` are refused in a stream, because they name files. Every other name, and a known one with a value too many or too few, ends with 128. `--date-format` on the command line counts more than the feature. |
+| `option git` | Known are `quiet`, `stats`, `allow-unsafe-features`, `depth=`, `active-branches=`, `max-pack-size=` and `big-file-threshold=`; every other one and a value that is no number end with 128. A line `option` for another program is skipped. |
+| Place of `feature` and `option git` | Before everything else, comments too. After it they end with 128, also when they are known. |
+| Dates | `raw`: seconds, one space and an offset of at most 1400 in either direction. `raw-permissive`: any offset. `rfc2822`: what `GIT_COMMITTER_DATE` takes, so a date without an offset is in the zone of the system. `now`: only the word `now`. Every other date ends with 128. |
+| Empty lines | One line end after the contents of `data` belongs to `data`, and one empty line may follow `commit`, `reset`, `checkpoint` and `progress`. Every other empty line, and a line of blanks, is an unknown command. Comments may stand between all lines. |
+| Path in `M`, `D`, `R` and `C` | The path goes to the end of the line, with every space in it; only the source of `R` and `C` ends at a space. A path in quotes ends at the second quote, and nothing may follow it. Wrong quotes, an empty part (`a//b`) in a new path and a source that is not in the commit end with 128. The empty path is the whole tree. |
+| Path that is in use | A new path takes the place of the file or directory of that name, and of a file that one of its directories is named after. |
+| Object of `M` | A blob for a file or link, a tree for `040000`, a commit for `160000`. Another kind, and a blob or tree that is missing, end with 128. |
 
 ### UX principles (arks-specific, non-semantic)
 
