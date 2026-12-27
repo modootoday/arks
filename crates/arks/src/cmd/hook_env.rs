@@ -67,14 +67,17 @@ fn from_the_top(from: &Path, given: PathBuf, top: &Path) -> PathBuf {
         return given;
     }
     let whole = from.join(given);
-    let slash = ['/', MAIN_SEPARATOR];
-    let below = whole.to_str().zip(top.to_str()).and_then(|(whole, top)| {
-        let below = whole.strip_prefix(top)?;
-        below
-            .starts_with(slash)
-            .then(|| PathBuf::from(below.trim_start_matches(slash)))
-    });
-    below.unwrap_or(whole)
+    let texts = whole.to_str().zip(top.to_str());
+    let below = texts.and_then(|(whole, top)| below(whole, top, MAIN_SEPARATOR));
+    below.map(PathBuf::from).unwrap_or(whole)
+}
+
+/// What follows the directory `top` in `path`, both as written.
+fn below<'a>(path: &'a str, top: &str, separator: char) -> Option<&'a str> {
+    let slash = ['/', separator];
+    let below = path.strip_prefix(top)?;
+    let starts = below.starts_with(slash);
+    starts.then(|| below.trim_start_matches(slash))
 }
 
 impl HookPlace {
@@ -189,6 +192,32 @@ impl HookPlace {
                 dir => dir.join("index"),
             };
             hook.env("GIT_INDEX_FILE", hook_env_path(&index));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::below;
+
+    #[test]
+    fn a_name_is_told_from_the_top_only_when_it_leads_straight_there() {
+        for (path, top, separator, expected) in [
+            ("/p/r/.git", "/p/r", '/', Some(".git")),
+            ("/p/r//.git", "/p/r", '/', Some(".git")),
+            ("/p/r/../r/.git", "/p/r", '/', Some("../r/.git")),
+            ("/p/c/../r/.git", "/p/r", '/', None),
+            ("/p/../p/r/.git", "/p/r", '/', None),
+            ("/p/./r/.git", "/p/r", '/', None),
+            ("/p/r2/.git", "/p/r", '/', None),
+            // Only Windows takes a backslash for a separator.
+            (r"/p/r\x/.git", "/p/r", '/', None),
+            (r"C:\p\r\.git", r"C:\p\r", '\\', Some(".git")),
+            (r"C:\p\r/.git", r"C:\p\r", '\\', Some(".git")),
+            (r"C:\p\c\../r/.git", r"C:\p\r", '\\', None),
+            ("C:/p/r/.git", r"C:\p\r", '\\', None),
+        ] {
+            assert_eq!(below(path, top, separator), expected, "{path} in {top}");
         }
     }
 }
