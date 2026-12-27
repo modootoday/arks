@@ -260,57 +260,6 @@ fn list_objects(
     Ok(out)
 }
 
-/// On-disk size of an object: the loose file, or its packed entry.
-fn disk_size(repo: &Repository, oid: &Oid, packs: &[(Vec<(Oid, u64)>, u64)]) -> u64 {
-    let hex = oid.to_hex();
-    let loose = repo
-        .common_dir()
-        .join("objects")
-        .join(&hex[..2])
-        .join(&hex[2..]);
-    // git looks objects up in packs before loose files (both may exist).
-    for (entries, pack_len) in packs {
-        if let Ok(i) = entries.binary_search_by(|(o, _)| o.as_bytes().cmp(oid.as_bytes())) {
-            let off = entries[i].1;
-            let mut next = pack_len.saturating_sub(20);
-            for (_, o2) in entries {
-                if *o2 > off && *o2 < next {
-                    next = *o2;
-                }
-            }
-            return next - off;
-        }
-    }
-    std::fs::metadata(&loose).map(|m| m.len()).unwrap_or(0)
-}
-
-fn load_packs(repo: &Repository) -> Vec<(Vec<(Oid, u64)>, u64)> {
-    let mut v = Vec::new();
-    let dir = repo.common_dir().join("objects").join("pack");
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return v;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("idx") {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&p) else {
-            continue;
-        };
-        let Ok(idx) = arks_pack::PackIndex::decode(&bytes, repo.object_format()) else {
-            continue;
-        };
-        let pack_len = std::fs::metadata(p.with_extension("pack"))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let mut entries: Vec<(Oid, u64)> = idx.entries.iter().map(|x| (x.oid, x.offset)).collect();
-        entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        v.push((entries, pack_len));
-    }
-    v
-}
-
 fn human(n: u64) -> String {
     const U: [&str; 5] = ["bytes", "KiB", "MiB", "GiB", "TiB"];
     if n < 1024 {
@@ -491,10 +440,10 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         return Ok(w.flush()?);
     }
     if let Some(human_fmt) = out.disk_usage {
-        let packs = load_packs(&repo);
+        let disk = crate::cmd::object_files::DiskSizes::new(&repo);
         let mut total = 0u64;
         for x in &list {
-            total += disk_size(&repo, &x.oid, &packs);
+            total += disk.of(&x.oid);
         }
         if out.objects {
             let ex: Vec<Oid> = tips
@@ -503,7 +452,7 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
                 .filter_map(|e| read_commit(&repo, e).ok().map(|c| c.tree))
                 .collect();
             for (o, _) in list_objects(&repo, &list, &ex, out.filter)? {
-                total += disk_size(&repo, &o, &packs);
+                total += disk.of(&o);
             }
         }
         if human_fmt {
