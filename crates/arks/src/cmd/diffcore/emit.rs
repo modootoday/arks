@@ -16,6 +16,7 @@ use super::options::{DiffOptions, DirstatMode, MAX_SCORE, SubmoduleFormat, WordD
 use super::quote::ended;
 use super::xdiff::{self, Op};
 use super::{Content, MODE_GITLINK, Pair, Side};
+use crate::cmd::file_kind::run_textconv;
 use crate::error::CliResult;
 use std::io::Write;
 
@@ -174,42 +175,26 @@ pub(super) fn pair_lines(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResul
         Some(s) if !s.is_tree() => c.bytes(s)?,
         _ => empty(),
     };
-    let binary = !o.text && pair_is_binary(c, p, &a, &b);
+    let binary = !o.text && c.is_binary(p.path(), &[&a, &b]);
     Ok((a, b, binary))
-}
-
-/// Whether a pair is shown as binary: the `diff` attribute decides, else
-/// the content (a NUL byte near the start).
-pub(crate) fn pair_is_binary(c: &Content<'_>, p: &Pair, a: &[u8], b: &[u8]) -> bool {
-    match c.diff_driver(p.path()) {
-        super::DiffDriver::Binary => true,
-        super::DiffDriver::Text => false,
-        _ => xdiff::is_binary(a) || xdiff::is_binary(b),
-    }
 }
 
 /// The two sides as the patch body shows them: with `diff.<name>.textconv`
 /// (and `--textconv` in effect) both sides are converted and diffed as text.
 fn pair_patch_text(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<PairBytes> {
     let (a, b, binary) = pair_lines(c, o, p)?;
-    if o.textconv
-        && let super::DiffDriver::Textconv(command) = c.diff_driver(p.path())
-    {
-        let conv = |side: bool, bytes: &std::rc::Rc<Vec<u8>>| -> CliResult<std::rc::Rc<Vec<u8>>> {
-            if side {
-                Ok(std::rc::Rc::new(c.textconv(&command, bytes)?))
-            } else {
-                Ok(std::rc::Rc::new(Vec::new()))
-            }
+    let Some(command) = c.textconv_of(p.path()).filter(|_| o.textconv) else {
+        return Ok((a, b, binary));
+    };
+    let text = |side: &Option<Side>, content: &[u8]| -> CliResult<std::rc::Rc<Vec<u8>>> {
+        let is_there = side.as_ref().is_some_and(|side| !side.is_tree());
+        let text = match is_there {
+            true => run_textconv(c.repo.git_dir(), &command, content)?,
+            false => Vec::new(),
         };
-        let present = |s: &Option<Side>| s.as_ref().is_some_and(|s| !s.is_tree());
-        return Ok((
-            conv(present(&p.old), &a)?,
-            conv(present(&p.new), &b)?,
-            false,
-        ));
-    }
-    Ok((a, b, binary))
+        Ok(std::rc::Rc::new(text))
+    };
+    Ok((text(&p.old, &a)?, text(&p.new, &b)?, false))
 }
 
 #[inline]
@@ -239,7 +224,7 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
         (None, None) => Ok(Stat::Lines(0, 0)),
         (None, Some(ns)) => {
             let b = c.bytes(ns)?;
-            if pair_is_binary(c, p, &[], &b) {
+            if c.is_binary(p.path(), &[&[], &b]) {
                 return Ok(Stat::Binary(0, b.len()));
             }
             if o.line.is_plain_raw() {
@@ -250,7 +235,7 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
         }
         (Some(os), None) => {
             let a = c.bytes(os)?;
-            if pair_is_binary(c, p, &a, &[]) {
+            if c.is_binary(p.path(), &[&a, &[]]) {
                 return Ok(Stat::Binary(a.len(), 0));
             }
             if o.irreversible_delete || o.line.is_plain_raw() {
@@ -264,7 +249,7 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
             let b = c.bytes(ns)?;
             // Diffstat decides binary-ness from the attribute and the
             // content (`-a` is ignored).
-            if pair_is_binary(c, p, &a, &b) {
+            if c.is_binary(p.path(), &[&a, &b]) {
                 let (a, b) = if a == b { (0, 0) } else { (a.len(), b.len()) };
                 return Ok(Stat::Binary(a, b));
             }
@@ -1264,7 +1249,7 @@ fn write_patch<W: Write>(
     }
     let is_bin = {
         let (a, b, _) = pair_lines(c, o, p)?;
-        pair_is_binary(c, p, &a, &b)
+        c.is_binary(p.path(), &[&a, &b])
     };
     if p.new.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)
         || p.old.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)

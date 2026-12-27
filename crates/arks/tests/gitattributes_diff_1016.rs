@@ -95,6 +95,22 @@ fn binary_attribute_hides_the_text_diff() {
 }
 
 #[test]
+fn driver_that_is_not_binary_forces_text_for_content_with_nul() {
+    let (_dir, root) = repo("b diff=words\n");
+    fs::write(root.join("b"), b"x\0y\n").unwrap();
+    out(&root, &["add", "b"]);
+    out(&root, &["commit", "-qm", "b"]);
+    fs::write(root.join("b"), b"x\0z\n").unwrap();
+    let stat = |root: &Path| out(root, &["diff", "--numstat", "--", "b"]);
+    // A driver without a setting leaves it to the content.
+    assert_eq!(stat(&root), "-\t-\tb\n");
+    out(&root, &["config", "diff.words.binary", "false"]);
+    assert_eq!(stat(&root), "1\t1\tb\n");
+    out(&root, &["config", "diff.words.binary", "true"]);
+    assert_eq!(stat(&root), "-\t-\tb\n");
+}
+
+#[test]
 fn diff_attribute_forces_text_for_content_with_nul() {
     let (_dir, root) = repo("b diff\n");
     fs::write(root.join("b"), b"x\0y\n").unwrap();
