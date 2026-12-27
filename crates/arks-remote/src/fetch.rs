@@ -145,15 +145,17 @@ pub(crate) fn fetch_object_info_v2_with<T: Transport>(
     oids: &[Oid],
 ) -> Result<Vec<V2ObjectInfoEntry>, RemoteError> {
     let info_url = join_url(url, "info/refs?service=git-upload-pack");
-    let info = transport.exchange(&HttpRequest {
-        method: "GET".into(),
-        url: info_url,
-        headers: vec![
-            ("Accept".into(), UPLOAD_AD.into()),
-            ("Git-Protocol".into(), "version=2".into()),
-        ],
-        body: Vec::new(),
-    })?;
+    let info = transport
+        .exchange(&HttpRequest {
+            method: "GET".into(),
+            url: info_url,
+            headers: vec![
+                ("Accept".into(), UPLOAD_AD.into()),
+                ("Git-Protocol".into(), "version=2".into()),
+            ],
+            body: Vec::new(),
+        })
+        .map_err(|e| e.for_refs(url))?;
     require_success(&info, "info/refs")?;
     let caps = try_parse_http_v2_capabilities(&info.body, "git-upload-pack").ok_or_else(|| {
         RemoteError::NotImplemented(
@@ -333,12 +335,14 @@ pub(crate) fn fetch_with<T: Transport>(
     if use_v2 {
         info_headers.push(("Git-Protocol".into(), "version=2".into()));
     }
-    let info = transport.exchange(&HttpRequest {
-        method: "GET".into(),
-        url: info_url,
-        headers: info_headers,
-        body: Vec::new(),
-    })?;
+    let info = transport
+        .exchange(&HttpRequest {
+            method: "GET".into(),
+            url: info_url,
+            headers: info_headers,
+            body: Vec::new(),
+        })
+        .map_err(|e| e.for_refs(url))?;
     require_success(&info, "info/refs")?;
     let ct = header(&info.headers, "content-type");
     // Smart clients MUST fall back to dumb when the peer returns a non-smart

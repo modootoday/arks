@@ -234,6 +234,7 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteErr
         parse_cleartext_headers(&buf[..header_end])?;
     // Build the body Vec directly — Vec::split_off allocates+copies the whole
     // upload-pack PACK (multi-MB on J-CLONE-LOCAL).
+    let mut left = 0;
     let body = if is_chunked {
         read_chunked_body(stream, &buf[header_end..])?
     } else if let Some(len) = content_length {
@@ -264,6 +265,7 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteErr
             }
         }
         body.truncate(len);
+        left = len - body.len();
         body
     } else {
         let mut body = buf.split_off(header_end);
@@ -280,6 +282,10 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteErr
     if !(200..300).contains(&status) {
         let snippet = String::from_utf8_lossy(&body[..body.len().min(512)]);
         return Err(RemoteError::Http(format!("HTTP {status}: {snippet}")));
+    }
+    // 204 has no body, whatever length is named.
+    if left > 0 && status != 204 {
+        return Err(RemoteError::CutShort { left });
     }
     let mut headers = Vec::new();
     if let Some(len) = content_length {
@@ -576,9 +582,8 @@ mod eintr_tests {
         let mut huge_cl = std::io::Cursor::new(
             b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\nhi".as_slice(),
         );
-        let resp = read_http_response(&mut huge_cl).expect("capped Content-Length must not panic");
-        assert_eq!(resp.status, 200);
-        assert_eq!(resp.body, b"hi");
+        let err = read_http_response(&mut huge_cl).expect_err("the answer is cut short");
+        assert!(matches!(err, RemoteError::CutShort { .. }));
 
         let mut huge_chunk = std::io::Cursor::new(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nhi"

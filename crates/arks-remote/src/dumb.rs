@@ -102,7 +102,7 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
     // local ODB without rewriting `refs/remotes/*` tracking refs.
     if let Some(oids) = &opts.want_oids {
         if !oids.is_empty() {
-            download_packs(transport, repo, url)?;
+            download_packs(transport, repo, url).map_err(|e| e.for_object(url, &oids[0]))?;
             for tip in oids {
                 ensure_object_closure(transport, repo, url, tip)?;
             }
@@ -115,7 +115,11 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
     }
 
     let specs = specs_of(repo, remote_name, ad, opts)?;
-    download_packs(transport, repo, url)?;
+    let first = first_wanted(repo, ad, head_oid);
+    download_packs(transport, repo, url).map_err(|e| match &first {
+        Some(id) => e.for_object(url, id),
+        None => e,
+    })?;
 
     // The tags that are asked for come with the branches.
     let mut wants: Vec<Oid> = Vec::new();
@@ -168,12 +172,18 @@ fn head_from_dumb<T: Transport>(
     ad: &Advertisement,
 ) -> Result<(Option<String>, Option<Oid>), RemoteError> {
     let head_url = join_url(url, "HEAD");
-    if let Ok(resp) = transport.exchange(&HttpRequest {
+    let answer = transport.exchange(&HttpRequest {
         method: "GET".into(),
         url: head_url,
         headers: Vec::new(),
         body: Vec::new(),
-    }) && resp.status == 200
+    });
+    // As git: `HEAD` is unknown then, and the refs are taken all the same.
+    if matches!(answer, Err(RemoteError::CutShort { .. })) {
+        return Ok((None, None));
+    }
+    if let Ok(resp) = answer
+        && resp.status == 200
         && let Ok(text) = std::str::from_utf8(&resp.body)
     {
         let text = text.trim();
@@ -190,6 +200,14 @@ fn head_from_dumb<T: Transport>(
         return Ok((Some(r.name.clone()), Some(r.oid)));
     }
     Ok((None, None))
+}
+
+/// The object that a fetch needs first: the commit of `HEAD`, else that of the first ref.
+fn first_wanted(repo: &Repository, ad: &Advertisement, head: Option<Oid>) -> Option<Oid> {
+    let tips = || head.into_iter().chain(ad.refs.iter().map(|r| r.oid));
+    tips()
+        .find(|id| !repo.store().exists(id).unwrap_or(false))
+        .or_else(|| tips().next())
 }
 
 fn download_packs<T: Transport>(
@@ -296,7 +314,8 @@ fn fetch_loose<T: Transport>(
 ) -> Result<(), RemoteError> {
     let rel: PathBuf = loose_rel_path(oid);
     let rel = rel.to_string_lossy().replace('\\', "/");
-    let bytes = get_bytes(transport, url, &format!("objects/{rel}"))?;
+    let bytes =
+        get_bytes(transport, url, &format!("objects/{rel}")).map_err(|e| e.for_object(url, oid))?;
     let plain = zlib_decompress(&bytes).map_err(|e| RemoteError::Protocol(e.to_string()))?;
     let obj =
         RawObject::decode_uncompressed(&plain).map_err(|e| RemoteError::Protocol(e.to_string()))?;
