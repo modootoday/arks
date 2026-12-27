@@ -739,13 +739,15 @@ fn print_rev_arg(repo: &Repository, rev: &str, work: Option<&Path>) -> CliResult
         println!("{}", b.to_hex());
         if !range.symmetric {
             println!("^{}", a.to_hex());
-        } else {
-            println!("{}", a.to_hex());
-            for base in arks_repo::merge_bases(repo, &a, &b)? {
+            return Ok(());
+        }
+        println!("{}", a.to_hex());
+        if let Some([left, right]) = range.commits(repo)? {
+            for base in arks_repo::merge_bases(repo, &left, &right)? {
                 println!("^{}", base.to_hex());
             }
+            return Ok(());
         }
-        return Ok(());
     }
     // A range that does not resolve is still tried whole: the dots may sit
     // inside a `:/<text>` or `^{/<text>}` search text (gitrevisions).

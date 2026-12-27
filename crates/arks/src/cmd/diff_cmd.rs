@@ -310,16 +310,8 @@ pub fn diff_queue(args: &[String]) -> CliResult<Queue> {
         if let Some(range) = rev_path::range(&repo, p) {
             let (mut a, b) = range.oids;
             if range.symmetric {
-                let commit = |oid| {
-                    crate::cmd::shared::peel_to_kind(
-                        &repo,
-                        oid,
-                        crate::cmd::shared::ObjKind::Commit,
-                        p,
-                    )
-                };
-                let (Ok(left), Ok(right)) = (commit(&a), commit(&b)) else {
-                    return Err(diff_blobs::no_commits(&repo, p, [&a, &b]));
+                let Some([left, right]) = range.commits(&repo)? else {
+                    return Err(rev_path::not_symmetric(p));
                 };
                 a = merge_base_of_range(&repo, p, [&left, &right])?;
             }

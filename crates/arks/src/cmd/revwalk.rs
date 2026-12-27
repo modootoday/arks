@@ -447,8 +447,13 @@ pub fn resolve_tips(repo: &Repository, o: &RevOpts, default: Option<&str>) -> Cl
     for (i, text) in o.revs.iter().enumerate() {
         match t.add_text(repo, text) {
             Ok(left) => t.left_ends.extend(left),
-            Err(_) if o.from_stdin.contains(&i) => {
-                return Err(CliError::fatal(format!("bad revision '{text}'")));
+            Err(error) if o.from_stdin.contains(&i) => {
+                let text = text.strip_prefix(NOT_RANGE).unwrap_or(text);
+                // A range of objects that are no commits has an error of its own.
+                return Err(match crate::cmd::rev_path::range(repo, text) {
+                    Some(_) => error,
+                    None => CliError::fatal(format!("bad revision '{text}'")),
+                });
             }
             Err(_) if o.ignore_missing => {}
             Err(e) => return Err(e),

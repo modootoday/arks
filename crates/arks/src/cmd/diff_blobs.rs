@@ -108,18 +108,3 @@ fn file(work: &Path, path: &str) -> CliResult<Side> {
         work: Some(at),
     })
 }
-
-/// The error for `<a>...<b>` with a side that is no commit.
-pub(super) fn no_commits(repo: &Repository, text: &str, sides: [&Oid; 2]) -> CliError {
-    let mut lines = String::new();
-    for oid in sides {
-        if let Ok(object) = repo.get_object(oid)
-            && matches!(object.kind, ObjectKind::Blob | ObjectKind::Tree)
-        {
-            let (hex, kind) = (oid.to_hex(), object.kind.as_str());
-            lines += &format!("error: object {hex} is a {kind}, not a commit\n");
-        }
-    }
-    let text = format!("{lines}fatal: Invalid symmetric difference expression {text}");
-    CliError::Exit(128, text)
-}
