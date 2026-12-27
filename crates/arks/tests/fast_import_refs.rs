@@ -289,7 +289,7 @@ const NOBODY: [(&str, Option<&str>); 3] = [
     ("EMAIL", None),
 ];
 
-/// git makes up a name for the reflog entry; here the entry is left out.
+/// The reflog entry has the name of the account then.
 #[test]
 fn an_import_needs_no_committer() {
     for bare in [&[][..], &["--bare"][..]] {
@@ -313,6 +313,8 @@ fn an_import_needs_no_committer() {
                 "{args:?} {bare:?}"
             );
             assert_eq!(subjects(d, "main"), "three two one");
+            let log = std::fs::read_to_string(d.join(".git/logs/refs/heads/a"));
+            assert_eq!(log.is_ok_and(|log| log.contains('@')), bare.is_empty());
         }
     }
 }
