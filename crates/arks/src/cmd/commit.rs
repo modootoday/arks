@@ -8,7 +8,7 @@
 //! `-z`, `--branch`, `-u`, `-v`).
 //! Primary: <https://git-scm.com/docs/git-commit>.
 
-use crate::cmd::commit_amend::{leaves_nothing, show_nothing};
+use crate::cmd::commit_amend::{leaves_nothing, refuse_damaged_head, show_nothing};
 use crate::cmd::commit_at_stop;
 use crate::cmd::commit_author::GivenAuthor;
 use crate::cmd::commit_cleanup;
@@ -856,6 +856,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     if o.amend && head.is_none() {
         return Err(fatal("You have nothing to amend."));
     }
+    refuse_damaged_head(&open_repo()?, head.as_ref())?;
     // A bad `--author` or `--date` counts before the hook.
     let given = GivenAuthor::read(o.author.as_deref(), o.date.as_deref())?;
     let reword = o.fixup.as_deref().is_some_and(|f| f.starts_with("reword:"));
