@@ -20,6 +20,31 @@ pub(crate) fn is_marked(e: &IndexEntry) -> bool {
     e.is_skip_worktree() || e.is_assume_unchanged()
 }
 
+/// Give the entries that a merge makes the marks that the entries `before` have: both marks when
+/// the merge does not change the file, else skip-worktree outside of a sparse checkout, where the
+/// patterns decide. Returns the version of an index with these entries.
+pub(crate) fn keep(repo: &Repository, before: Vec<IndexEntry>, entries: &mut [IndexEntry]) -> u32 {
+    let marked = before
+        .into_iter()
+        .filter(|e| e.stage() == 0 && is_marked(e));
+    let mut marked: HashMap<String, IndexEntry> = marked.map(|e| (e.path.clone(), e)).collect();
+    if marked.is_empty() {
+        return 2;
+    }
+    let sparse = crate::cmd::sparse_checkout::is_sparse(repo);
+    for e in entries.iter_mut().filter(|e| e.stage() == 0) {
+        match marked.remove(&e.path) {
+            Some(old) if (old.oid, old.mode) == (e.oid, e.mode) => *e = old,
+            Some(old) if old.is_skip_worktree() && !sparse => {
+                crate::cmd::sparse_checkout::set_skip_worktree(e, true);
+            }
+            _ => {}
+        }
+    }
+    let is_extended = entries.iter().any(|e| e.flags_extended.is_some());
+    if is_extended { 3 } else { 2 }
+}
+
 /// In a sparse checkout a file that is there, although its entry has the skip-worktree bit, is
 /// a file like any other: the bit is taken away, unless `sparse.expectFilesOutsideOfPatterns`
 /// is set.

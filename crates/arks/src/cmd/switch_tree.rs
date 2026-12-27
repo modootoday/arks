@@ -400,6 +400,7 @@ pub(crate) fn two_way_switch(
         verify_no_symlink_ancestors(work, p)?;
     }
 
+    let sparse = crate::cmd::sparse_checkout::is_sparse(repo);
     let mut inserts: Vec<IndexEntry> = Vec::new();
     let mut replaced_existing = false;
     for (p, f) in writes {
@@ -437,7 +438,7 @@ pub(crate) fn two_way_switch(
         };
         #[cfg(not(unix))]
         let (dev, ino, uid, gid) = (0, 0, 0, 0);
-        let new_entry = IndexEntry {
+        let mut new_entry = IndexEntry {
             ctime_sec,
             ctime_nsec,
             mtime_sec,
@@ -465,6 +466,11 @@ pub(crate) fn two_way_switch(
             .entries
             .binary_search_by(|e| e.path.as_bytes().cmp(p.as_bytes()))
         {
+            // The mark of `update-index --skip-worktree` stays, that of a sparse checkout is set
+            // by its patterns.
+            if !sparse && index.entries[pos].is_skip_worktree() {
+                crate::cmd::sparse_checkout::set_skip_worktree(&mut new_entry, true);
+            }
             index.entries[pos] = new_entry;
             replaced_existing = true;
         } else {
