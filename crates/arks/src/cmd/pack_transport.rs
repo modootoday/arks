@@ -6,8 +6,9 @@
 //! <https://git-scm.com/docs/git-send-pack>.
 
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
+use crate::cmd::push_by_path::push_local;
 use crate::cmd::remote_local::{
-    LocalPush, LocalPushOpts, PushStatus, advertised_refs, dwim, parse_refspec, push_local,
+    LocalPush, LocalPushOpts, PushStatus, advertised_refs, dwim, parse_refspec,
 };
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
