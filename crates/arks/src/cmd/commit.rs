@@ -734,7 +734,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     };
     let mut text = seed.text.clone();
     if o.signoff {
-        text = add_signoff(&text);
+        text = add_signoff(&text, false);
     }
     if !o.trailers.is_empty() {
         let new = o

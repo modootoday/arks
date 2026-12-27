@@ -368,8 +368,8 @@ pub fn process(input: &str, new: &[NewTrailer], opts: &Opts) -> String {
 /// `(cherry picked from commit `. It stands directly below a trailer block, below a blank line
 /// where the message has none; a message whose last trailer it is already stays as it is.
 ///
-/// `at_end` puts it behind blank and comment lines at the end of the message, as `cherry-pick`
-/// and `revert` do; the other commands put it before them, except in a message of blank lines.
+/// `commit` and `merge` put it before blank and comment lines at the end of the message, except
+/// in a message of blank lines; the other commands put it behind them (`at_end`).
 pub fn append_line(msg: &str, line: &str, at_end: bool) -> String {
     let mut text = msg.to_string();
     if !text.ends_with('\n') {
@@ -390,6 +390,11 @@ pub fn append_line(msg: &str, line: &str, at_end: bool) -> String {
         (body, tail)
     };
     let gap = if lay.has_block { "" } else { "\n" };
+    // A last line without its end stays so.
+    let tail = match msg.ends_with('\n') {
+        true => tail,
+        false => tail.trim_end_matches('\n'),
+    };
     format!("{body}{gap}{line}\n{tail}")
 }
 

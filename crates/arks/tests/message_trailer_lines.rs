@@ -87,3 +87,28 @@ fn a_pick_adds_its_lines_to_the_block() {
     let block = format!("Acked-by: A <a@x>\n{from}\n{LINE}");
     assert_eq!(message(at).trim_end(), format!("s\n\n{block}"));
 }
+
+/// Behind a comment line at the end of the message for these; `commit` puts it before.
+#[test]
+fn a_comment_line_at_the_end_stays_where_it_is() {
+    let dir = repository();
+    let at = dir.path();
+    let verbatim = ["commit", "-q", "--cleanup=verbatim", "--allow-empty"];
+    let commit = |args: &[&str]| arks(at, &[&verbatim[..], args].concat());
+    commit(&["-s", "-m", "s\n\ntext\n#x\n"]);
+    let before = format!("s\n\ntext\n\n{LINE}\n#x\n\n");
+    assert_eq!(message(at), before);
+
+    fs::write(at.join("f"), "1\n").unwrap();
+    commit(&["-a", "-m", "s\n\ntext\n#x\n"]);
+    let behind = format!("text\n#x\n\n{LINE}\n");
+    let mail = arks(at, &["format-patch", "-1", "-s", "--stdout"]);
+    assert!(mail.contains(&format!("\n\n{behind}---\n")), "{mail}");
+    let mail = arks(at, &["format-patch", "-1", "--stdout"]);
+    fs::write(at.join("m"), mail).unwrap();
+    arks(at, &["rebase", "-q", "--signoff", "HEAD^"]);
+    assert_eq!(message(at), format!("s\n\n{behind}\n"));
+    arks(at, &["reset", "-q", "--hard", "HEAD^"]);
+    arks(at, &["am", "-q", "-s", "m"]);
+    assert_eq!(message(at), format!("s\n\n{behind}\n"));
+}

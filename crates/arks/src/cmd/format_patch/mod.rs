@@ -705,7 +705,7 @@ fn render_patch(
     if o.signoff {
         let me = committer_signature()?;
         let line = format!("Signed-off-by: {} <{}>", me.name, me.email);
-        let full = crate::cmd::core::add_signoff(format!("{subject}\n\n{body}").trim_end());
+        let full = crate::cmd::core::add_signoff(format!("{subject}\n\n{body}").trim_end(), true);
         body = full
             .split_once("\n\n")
             .map(|(_, b)| b.trim_start_matches('\n').to_string())

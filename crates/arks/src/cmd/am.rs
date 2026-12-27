@@ -554,7 +554,7 @@ fn full_message(msg: &MailMessage, o: &Opts) -> CliResult<String> {
         m = format!("{}\n\nMessage-ID: {id}\n", m.trim_end_matches('\n'));
     }
     if o.signoff {
-        m = crate::cmd::core::add_signoff(&m);
+        m = crate::cmd::core::add_signoff(&m, true);
     }
     Ok(m)
 }
