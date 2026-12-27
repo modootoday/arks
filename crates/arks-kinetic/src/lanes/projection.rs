@@ -13,7 +13,7 @@ use crate::snapshot::ignore::{
     IgnoreRule, append_ignore_file, is_ignored_path, load_initial_ignore_rules,
 };
 use arks_hash::ObjectFormat;
-use arks_index::{Index, IndexEntry, IndexError, sort_entries};
+use arks_index::{Index, IndexEntry, IndexError, IndexLockGuard, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
@@ -1355,20 +1355,25 @@ pub(crate) fn sync_index_to_tree(
         entries,
         extensions: Vec::new(),
     };
+    let unchanged = |e: &IndexEntry| no_hidden_edit(repo, work_tree, e);
+    wait_for_index_lock(&index_path)
+        .and_then(|_lock| index.write_path_checked(&index_path, oid_kind, None, &unchanged))
+        .map_err(|err| KineticError::Io(format!("sync index: {err}")))
+}
+
+/// Take `index.lock` for a Kinetic command that has moved a branch or files already: another
+/// writer gets up to five seconds to finish. An earlier look at the index does not count any more.
+pub fn wait_for_index_lock(index_path: &Path) -> Result<IndexLockGuard, IndexError> {
     let started = Instant::now();
-    let timeout = Duration::from_secs(5);
     let mut attempt = 0u64;
     loop {
-        let unchanged = |e: &IndexEntry| no_hidden_edit(repo, work_tree, e);
-        match index.write_path_checked(&index_path, oid_kind, None, &unchanged) {
-            Ok(()) => return Ok(()),
-            Err(IndexError::LockFailed(_)) if started.elapsed() < timeout => {
+        match arks_index::hold_index_lock(index_path) {
+            Err(IndexError::LockFailed(_)) if started.elapsed() < Duration::from_secs(5) => {
                 attempt = attempt.saturating_add(1);
                 let jitter = (attempt * 19) % 45;
-                let sleep_ms = (20 + jitter).min(90);
-                std::thread::sleep(Duration::from_millis(sleep_ms));
+                std::thread::sleep(Duration::from_millis((20 + jitter).min(90)));
             }
-            Err(err) => return Err(KineticError::Io(format!("sync index: {err}"))),
+            lock => return lock,
         }
     }
 }

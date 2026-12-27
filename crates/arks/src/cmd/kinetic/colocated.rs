@@ -293,6 +293,7 @@ pub fn sync_index_to_tree_oid_at_with_trust(
     };
 
     if index_path == repo.index_path() {
+        let _lock = arks_kinetic::wait_for_index_lock(index_path)?;
         write_index(repo, &index)?;
     } else {
         index.write_path(index_path, oid_kind)?;

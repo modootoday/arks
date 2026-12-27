@@ -6,11 +6,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
-fn run_arks(cwd: &Path, args: &[&str], personality: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_arks"))
+fn arks(cwd: &Path, args: &[&str], personality: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_arks"));
+    command
         .args(args)
         .current_dir(cwd)
         .env("GIT_AUTHOR_NAME", "Undo Tester")
@@ -18,9 +19,12 @@ fn run_arks(cwd: &Path, args: &[&str], personality: &str) -> Output {
         .env("GIT_COMMITTER_NAME", "Undo Tester")
         .env("GIT_COMMITTER_EMAIL", "undo@example.com")
         .env("ARKS_ACTOR", "undo-tester")
-        .env("ARKS_PERSONALITY", personality)
-        .output()
-        .expect("spawn arks")
+        .env("ARKS_PERSONALITY", personality);
+    command
+}
+
+fn run_arks(cwd: &Path, args: &[&str], personality: &str) -> Output {
+    arks(cwd, args, personality).output().expect("spawn arks")
 }
 
 fn ok(out: &Output, ctx: &str) -> String {
@@ -146,4 +150,36 @@ fn undo_after_ws_spawn_says_the_workspace_is_still_there() {
 
     let list = ok(&run_arks(&root, &["ws", "list"], "arks"), "ws list");
     assert!(list.contains("w1"), "{list}");
+}
+
+/// Each one looks at the index before another one writes it.
+#[test]
+fn op_restore_at_the_same_time_leaves_no_failure() {
+    let (_dir, root) = kinetic_repo();
+    let log = ok(&run_arks(&root, &["op", "log", "--json"], "arks"), "op log");
+    let log: serde_json::Value = serde_json::from_str(&log).unwrap();
+    let first = log.as_array().unwrap()[0]["op_id"].as_str().unwrap();
+    for round in 0..3 {
+        for name in ["b", "c"] {
+            fs::write(root.join(name), format!("{round}\n")).unwrap();
+            ok(&run_arks(&root, &["draft", "-m", name], "arks"), "draft");
+        }
+        let children: Vec<_> = (0..4)
+            .map(|_| {
+                arks(&root, &["op", "restore", first], "arks")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for child in children {
+            ok(&child.wait_with_output().unwrap(), "op restore");
+        }
+        let status = ok(
+            &run_arks(&root, &["status", "--porcelain"], "git"),
+            "status",
+        );
+        assert_eq!(status, "", "round {round}");
+    }
 }

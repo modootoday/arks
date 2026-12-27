@@ -16,6 +16,8 @@ pub mod reverted;
 pub mod stale;
 pub mod store;
 
+pub use projection::wait_for_index_lock;
+
 #[cfg(test)]
 mod tests;
 

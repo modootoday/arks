@@ -159,6 +159,7 @@ impl UserStaging {
         if index.entries.iter().any(|e| e.flags_extended.is_some()) && index.version < 3 {
             index.version = 3;
         }
+        let _lock = arks_kinetic::wait_for_index_lock(&index_path)?;
         crate::util::write_index(repo, &index)?;
         overlapped.sort();
         overlapped.dedup();

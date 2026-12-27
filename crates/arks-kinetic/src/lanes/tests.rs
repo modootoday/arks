@@ -1236,6 +1236,27 @@ fn issue_797_submodule_gitlink_lane_bump_assign_commit_and_conflict() {
     );
 }
 
+/// A command looks at the index, waits for a lock, and another run writes the index meanwhile.
+#[test]
+fn an_index_changed_during_a_wait_is_synced_from_its_new_state() {
+    let dir = TempDir::new().unwrap();
+    let (repo, head) = init_repo_with_files(dir.path(), &[("a", b"1\n"), ("b", b"1\n")]);
+    let tree = crate::lanes::projection::commit_tree_oid(&repo, &head).unwrap();
+    let sync = || crate::lanes::projection::sync_index_to_tree(&repo, Some(dir.path()), tree);
+    let path = repo.index_path();
+    sync().unwrap();
+    let mut index = Index::read_path_seen(&path, OidKind::Sha1).unwrap();
+    index.entries.retain(|e| e.path != "a");
+    let bytes = index.write(OidKind::Sha1).unwrap();
+    fs::write(&path, bytes).unwrap();
+    // `a` counts as staged for deletion by the other run; the time of `b` is written anew.
+    fs::write(dir.path().join("b"), "22\n").unwrap();
+    sync().unwrap();
+    let now = Index::read_path(&path, OidKind::Sha1).unwrap();
+    let names: Vec<&str> = now.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(names, ["b"]);
+}
+
 #[test]
 fn issue_798_scan_working_tree_prunes_gitignore_and_trusts_clean_index() {
     use std::time::{Duration, SystemTime};
