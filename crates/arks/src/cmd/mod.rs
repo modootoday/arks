@@ -43,6 +43,7 @@ pub mod diff_render;
 pub mod diffcore;
 mod dry_run_index;
 pub mod fast_export;
+mod fast_import_files;
 mod fast_import_ident;
 mod fast_import_options;
 mod fast_import_reader;
