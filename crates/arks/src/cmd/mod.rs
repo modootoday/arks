@@ -150,6 +150,7 @@ mod push_by_path;
 mod push_peer;
 pub mod range_diff;
 pub mod raw_diff;
+mod read_tree_merge;
 mod read_tree_room;
 pub mod rebase;
 pub mod reflog_walk;
