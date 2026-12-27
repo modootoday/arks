@@ -64,7 +64,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     let p = parse("push", args, PUSH_OPTS, Mode::default())?;
     let operands = p.operands();
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     if p.on("mirror") && (p.on("all") || p.on("branches") || p.on("tags") || p.on("delete")) {
         return Err(CliError::fatal(
             "options '--mirror' and '--all/--branches/--tags/--delete' cannot be used together",

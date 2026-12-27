@@ -157,7 +157,7 @@ pub(crate) fn set_upstream(
 ) -> CliResult<Option<String>> {
     let short = name.trim_start_matches("refs/heads/");
     if mode == Some("inherit") {
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let cfg = crate::util::settings(repo);
         let src = start.trim_start_matches("refs/heads/");
         let (Some(r), Some(m)) = (
             cfg.get(&format!("branch.{src}.remote")),

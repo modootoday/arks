@@ -21,7 +21,7 @@ pub(crate) fn write_fetch_head(
         lines.push_str(&format!("{}\t\ttag '{tag}' of {url}\n", oid.to_hex()));
     }
     if wanted.is_empty() && asked_tags.is_empty() {
-        let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        let cfg = crate::util::settings(repo);
         let upstream = match repo.head_target() {
             Ok(arks_refs::RefTarget::Symbolic(s)) => {
                 let b = s.trim_start_matches("refs/heads/").to_string();

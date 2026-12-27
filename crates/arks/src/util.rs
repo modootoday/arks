@@ -162,6 +162,17 @@ pub(crate) fn config_place() -> Option<arks_config::ConfigPlace> {
     arks_repo::config_place(named.git_dir(), &cwd)
 }
 
+/// The settings that count for a command in `repo`: also those of the `config.worktree` of its
+/// work tree, if `config` sets `extensions.worktreeConfig` (git-worktree(1), "CONFIGURATION
+/// FILE"). A command ends before this when git refuses one of the files.
+pub(crate) fn settings(repo: &Repository) -> arks_config::ConfigSet {
+    let place = config_place()
+        .filter(|place| place.git_dir() == repo.git_dir())
+        .unwrap_or_else(|| arks_config::ConfigPlace::whole(repo.git_dir()));
+    arks_config::ConfigSet::read(Some(&place))
+        .unwrap_or_else(|_| arks_config::ConfigSet::load(Some(repo.common_dir())))
+}
+
 /// Open the repository the command runs in. The work tree is resolved once, here, as
 /// git(1) and git-config(1) describe it (`--work-tree` / `GIT_WORK_TREE`, else
 /// `core.worktree`, else the current directory for an explicit `--git-dir` / `GIT_DIR`,

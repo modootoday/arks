@@ -72,7 +72,7 @@ pub fn cmd_request_pull(args: &[String]) -> CliResult<()> {
     let (start, url_arg) = (&operands[0], &operands[1]);
     let end_arg = operands.get(2).cloned();
     let repo = open_repo()?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(&repo);
     let url = crate::cmd::fetch::configured_source(&cfg, url_arg)
         .map(|s| s.url)
         .unwrap_or_else(|| url_arg.clone());

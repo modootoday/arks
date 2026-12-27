@@ -66,7 +66,7 @@ fn count_only_in(repo: &Repository, tip: &Oid, base: &Oid) -> CliResult<usize> {
 
 /// `[<upstream>: ahead N, behind M]` for `-vv` (None without an upstream).
 fn upstream_info(repo: &Repository, branch: &str, tip: &Oid) -> CliResult<Option<String>> {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(repo);
     let (Some(remote), Some(merge)) = (
         cfg.get(&format!("branch.{branch}.remote")),
         cfg.get(&format!("branch.{branch}.merge")),
@@ -412,7 +412,7 @@ fn unset_upstream_cmd(repo: &Repository, branch: Option<&str>) -> CliResult<()> 
             }
         },
     };
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(repo);
     if cfg.get(&format!("branch.{name}.merge")).is_none() {
         return Err(CliError::fatal(format!(
             "branch '{name}' has no upstream information"
@@ -735,7 +735,7 @@ fn delete_branches(names: &[String], force: bool, remotes: bool, quiet: bool) ->
 }
 
 fn upstream_oid(repo: &Repository, branch: &str) -> Option<Oid> {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let cfg = crate::util::settings(repo);
     let remote = cfg.get(&format!("branch.{branch}.remote"))?;
     let merge = cfg.get(&format!("branch.{branch}.merge"))?;
     let short = merge.trim_start_matches("refs/heads/");

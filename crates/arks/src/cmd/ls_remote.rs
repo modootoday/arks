@@ -109,7 +109,10 @@ pub fn cmd_ls_remote(args: &[String]) -> CliResult<()> {
     let heads = p.on("heads");
     let tags = p.on("tags");
     let repo = open_repo().ok();
-    let cfg = arks_config::ConfigSet::load(repo.as_ref().map(|r| r.common_dir()));
+    let cfg = match &repo {
+        Some(repo) => crate::util::settings(repo),
+        None => arks_config::ConfigSet::load(None),
+    };
     let explicit = operands.first().cloned();
     let remote = match (&explicit, &repo) {
         (Some(r), _) => r.clone(),
