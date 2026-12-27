@@ -16,6 +16,7 @@ mod written;
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::merge_engine::edited;
 use crate::cmd::opt_parse::{self, Item, OptDef, Takes::*, o};
+use crate::cmd::read_tree_merge::Merge;
 use crate::cmd::read_tree_room::make_room;
 use crate::cmd::shared::{TrustedModes, effective_file_mode, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -39,7 +40,7 @@ fn stage_flags(path: &str, stage: u16) -> u16 {
     (path.len().min(0x0fff) as u16) | (stage << 12)
 }
 
-fn zero_entry(path: &str, oid: Oid, mode: u32, stage: u16) -> IndexEntry {
+pub(super) fn zero_entry(path: &str, oid: Oid, mode: u32, stage: u16) -> IndexEntry {
     IndexEntry {
         ctime_sec: 0,
         ctime_nsec: 0,
@@ -828,7 +829,7 @@ const READ_TREE_SPEC: &[OptDef] = &[
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Blob {
-    oid: Oid,
+    pub(super) oid: Oid,
     pub(super) mode: u32,
 }
 
@@ -1034,7 +1035,6 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         .filter(|e| e.stage() == 0)
         .map(|e| (e.path.clone(), e.clone()))
         .collect();
-    let same = |e: &IndexEntry, b: &Blob| e.oid == b.oid && e.mode == b.mode;
     let mut result: Vec<IndexEntry> = Vec::new();
     // Paths whose work-tree file must be (re)written or removed with -u.
     let mut writes: Vec<(String, Option<Blob>)> = Vec::new();
@@ -1102,153 +1102,26 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         for (p, b) in map {
             result.push(zero_entry(&p, b.oid, b.mode, 0));
         }
-    } else if tset.len() == 1 || reset {
-        // One-way merge (`--reset` discards unmerged entries and local changes).
-        let t = &tset[tset.len() - 1];
-        for (p, b) in t {
-            match cur.get(p) {
-                Some(e) if same(e, b) => {
-                    let mut keep = e.clone();
-                    if reset
-                        && update
-                        && let Some(w) = work.as_ref()
-                        && !outside::is_without_file(w, e)
-                        && (fs::symlink_metadata(w.join(p)).is_err()
-                            || !stat_uptodate(&repo, w, records, e))
-                    {
-                        writes.push((p.clone(), Some(*b)));
-                        keep = zero_entry(p, b.oid, b.mode, 0);
-                    }
-                    result.push(keep);
-                }
-                _ => {
-                    if !reset {
-                        check_clean(p, &repo)?;
-                    }
-                    result.push(zero_entry(p, b.oid, b.mode, 0));
-                    writes.push((p.clone(), Some(*b)));
-                }
-            }
-        }
-        for p in cur.keys() {
-            if !t.contains_key(p) {
-                if !reset {
-                    check_clean(p, &repo)?;
-                }
-                writes.push((p.clone(), None));
-            }
-        }
-    } else if tset.len() == 2 {
-        let (h, m) = (&tset[0], &tset[1]);
-        let paths: BTreeSet<&String> = h.keys().chain(m.keys()).chain(cur.keys()).collect();
-        for p in paths {
-            let (hv, mv, iv) = (h.get(p), m.get(p), cur.get(p));
-            let i_is = |b: Option<&Blob>| match (iv, b) {
-                (None, None) => true,
-                (Some(e), Some(b)) => same(e, b),
-                _ => false,
-            };
-            if hv == mv {
-                if let Some(e) = iv {
-                    result.push(e.clone());
-                }
-                continue;
-            }
-            if i_is(mv) {
-                if let Some(e) = iv {
-                    result.push(e.clone());
-                }
-                continue;
-            }
-            if !i_is(hv) {
-                return Err(CliError::Exit(
-                    128,
-                    format!("error: Entry '{p}' would be overwritten by merge. Cannot merge."),
-                ));
-            }
-            check_clean(p, &repo)?;
-            match mv {
-                Some(b) => {
-                    result.push(zero_entry(p, b.oid, b.mode, 0));
-                    writes.push((p.clone(), Some(*b)));
-                }
-                None => writes.push((p.clone(), None)),
-            }
-        }
     } else {
-        let n = tset.len();
-        let (o, a, b) = (&tset[n - 3], &tset[n - 2], &tset[n - 1]);
-        let paths: BTreeSet<&String> = o
-            .keys()
-            .chain(a.keys())
-            .chain(b.keys())
-            .chain(cur.keys())
-            .collect();
-        for p in paths {
-            let (ov, av, bv) = (o.get(p), a.get(p), b.get(p));
-            let iv = cur.get(p);
-            // The index must match HEAD (stage 2) for every path it holds.
-            let index_ok = match (iv, av) {
-                (None, _) => true,
-                (Some(e), Some(x)) => same(e, x),
-                (Some(_), None) => false,
-            };
-            let merged: Option<Option<Blob>> = match (ov, av, bv) {
-                (_, Some(x), Some(y)) if x == y => Some(Some(*x)),
-                (Some(oo), Some(x), Some(y)) if oo == x => Some(Some(*y)),
-                (Some(oo), Some(x), Some(y)) if oo == y => Some(Some(*x)),
-                (None, Some(x), None) => Some(Some(*x)),
-                (None, None, Some(y)) => Some(Some(*y)),
-                (None, None, None) => Some(None),
-                (Some(_), None, None) if aggressive => Some(None),
-                (Some(oo), None, Some(y)) if aggressive && oo == y => Some(None),
-                (Some(oo), Some(x), None) if aggressive && oo == x => Some(None),
-                _ => None,
-            };
-            if !index_ok {
-                // A path the merge leaves exactly as the index has it is fine.
-                let keeps = matches!((merged, iv), (Some(Some(m)), Some(e)) if same(e, &m));
-                if !keeps {
-                    return Err(CliError::Exit(
-                        128,
-                        format!("error: Entry '{p}' would be overwritten by merge. Cannot merge."),
-                    ));
-                }
-            }
-            let changes_index = match (merged, iv) {
-                (Some(Some(m)), Some(e)) => !same(e, &m),
-                (Some(None), Some(_)) => true,
-                (None, Some(_)) => true,
-                (Some(Some(_)), None) => true,
-                _ => false,
-            };
-            if changes_index {
-                check_clean(p, &repo)?;
-            }
-            match merged {
-                Some(Some(m)) => match iv {
-                    Some(e) if same(e, &m) => result.push(e.clone()),
-                    _ => {
-                        result.push(zero_entry(p, m.oid, m.mode, 0));
-                        if av != Some(&m) {
-                            writes.push((p.clone(), Some(m)));
-                        }
-                    }
-                },
-                Some(None) => {
-                    if av.is_some() || iv.is_some() {
-                        writes.push((p.clone(), None));
-                    }
-                }
-                None => {
-                    for (stage, v) in [(1u16, ov), (2, av), (3, bv)] {
-                        if let Some(x) = v {
-                            result.push(zero_entry(p, x.oid, x.mode, stage));
-                        }
-                    }
-                }
-            }
-        }
+        let is_edited = |e: &IndexEntry| {
+            let work = work.as_ref().filter(|_| update);
+            work.is_some_and(|w| {
+                !outside::is_without_file(w, e)
+                    && (fs::symlink_metadata(w.join(&e.path)).is_err()
+                        || !stat_uptodate(&repo, w, records, e))
+            })
+        };
+        let mut merge = Merge {
+            cur: &cur,
+            aggressive,
+            reset,
+            check_clean: &|p| check_clean(p, &repo),
+            is_edited: &is_edited,
+            result,
+            writes,
+        };
+        merge.merge(&tset)?;
+        (result, writes) = (merge.result, merge.writes);
     }
     sort_entries(&mut result);
     result.dedup_by(|a, b| a.path == b.path && a.stage() == b.stage());
