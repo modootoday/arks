@@ -15,7 +15,7 @@ use crate::error::RemoteError;
 use crate::smudge_rules::{attribute_filter_name, without_smudge_command};
 use arks_index::{Index, IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
-use arks_oid::{Oid, OidKind};
+use arks_oid::Oid;
 use arks_repo::Repository;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -46,11 +46,7 @@ pub fn checkout_commit_except(
 /// The text of `.gitattributes` at the top of `tree`, when it has one.
 fn root_gitattributes(repo: &Repository, tree: &Oid) -> Option<String> {
     let obj = repo.get_object(tree).ok()?;
-    let kind = match tree.to_hex().len() {
-        64 => OidKind::Sha256,
-        _ => OidKind::Sha1,
-    };
-    let tree = Tree::decode(&obj.payload, kind).ok()?;
+    let tree = Tree::decode(&obj.payload, repo.oid_kind()).ok()?;
     let entry = tree.entries.iter().find(|e| {
         e.name == ".gitattributes" && matches!(e.mode, TreeMode::File | TreeMode::Executable)
     })?;
@@ -166,7 +162,7 @@ fn load_stage0_index(repo: &Repository) -> Result<HashMap<String, IndexEntry>, R
         return Ok(HashMap::new());
     }
     let index =
-        Index::read_path(&path, OidKind::Sha1).map_err(|e| RemoteError::Msg(e.to_string()))?;
+        Index::read_path(&path, repo.oid_kind()).map_err(|e| RemoteError::Msg(e.to_string()))?;
     let mut map = HashMap::with_capacity(index.entries.len());
     for e in index.entries.into_iter().filter(|e| e.stage() == 0) {
         map.insert(e.path.clone(), e);
@@ -224,7 +220,7 @@ fn collect_jobs(
         )));
     }
     let tree =
-        Tree::decode(&obj.payload, OidKind::Sha1).map_err(|e| RemoteError::Msg(e.to_string()))?;
+        Tree::decode(&obj.payload, repo.oid_kind()).map_err(|e| RemoteError::Msg(e.to_string()))?;
     for entry in tree.entries {
         if entry.name.contains('/')
             || entry.name.contains('\\')
