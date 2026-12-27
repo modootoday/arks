@@ -311,12 +311,16 @@ pub fn parse_v2_fetch_sections(input: &[u8]) -> Result<V2FetchResponse, String> 
     let mut offset = 0usize;
     let mut section = FetchSection::None;
     let mut out = V2FetchResponse::default();
+    let mut ended = false;
 
     while offset < input.len() {
         let (pkt, n) = decode_packet(&input[offset..]).map_err(|e| e.to_string())?;
         offset += n;
         match pkt {
-            Packet::Flush | Packet::ResponseEnd => break,
+            Packet::Flush | Packet::ResponseEnd => {
+                ended = true;
+                break;
+            }
             Packet::Delim => {
                 section = FetchSection::None;
             }
@@ -406,6 +410,10 @@ pub fn parse_v2_fetch_sections(input: &[u8]) -> Result<V2FetchResponse, String> 
                 }
             }
         }
+    }
+    if !ended {
+        // The connection ended before the answer did.
+        return Err("expected flush after ref listing".into());
     }
     Ok(out)
 }
@@ -537,6 +545,9 @@ mod tests {
         );
         assert!(parsed.packfile.starts_with(b"PACK"));
         assert_eq!(parsed.progress, vec!["counting objects\n"]);
+
+        let cut = parse_v2_fetch_sections(&resp[..resp.len() - 4]).unwrap_err();
+        assert_eq!(cut, "expected flush after ref listing");
     }
 
     #[test]
