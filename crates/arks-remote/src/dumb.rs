@@ -174,12 +174,16 @@ fn download_packs<T: Transport>(
     url: &str,
 ) -> Result<(), RemoteError> {
     let packs_url = join_url(url, "objects/info/packs");
-    let resp = transport.exchange(&HttpRequest {
+    let resp = match transport.exchange(&HttpRequest {
         method: "GET".into(),
         url: packs_url,
         headers: Vec::new(),
         body: Vec::new(),
-    })?;
+    }) {
+        Ok(r) => r,
+        Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => return Ok(()),
+        Err(e) => return Err(e),
+    };
     if resp.status == 404 {
         return Ok(());
     }
