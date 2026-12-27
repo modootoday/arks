@@ -16,6 +16,7 @@ use super::options::{DiffOptions, DirstatMode, MAX_SCORE, WordDiff};
 use super::quote::ended;
 use super::xdiff::{self, Op};
 use super::{Content, MODE_GITLINK, Pair, Side};
+use crate::cmd::file_kind::run_textconv;
 use crate::error::CliResult;
 use std::io::Write;
 
@@ -176,6 +177,24 @@ pub(super) fn pair_lines(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResul
     };
     let binary = !o.text && c.is_binary(p.path(), &[&a, &b]);
     Ok((a, b, binary))
+}
+
+/// The two sides as the patch body shows them: with `diff.<name>.textconv`
+/// (and `--textconv` in effect) both sides are converted and diffed as text.
+fn pair_patch_text(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<PairBytes> {
+    let (a, b, binary) = pair_lines(c, o, p)?;
+    let Some(command) = c.textconv_of(p.path()).filter(|_| o.textconv) else {
+        return Ok((a, b, binary));
+    };
+    let text = |side: &Option<Side>, content: &[u8]| -> CliResult<std::rc::Rc<Vec<u8>>> {
+        let is_there = side.as_ref().is_some_and(|side| !side.is_tree());
+        let text = match is_there {
+            true => run_textconv(c.repo.git_dir(), &command, content)?,
+            false => Vec::new(),
+        };
+        Ok(std::rc::Rc::new(text))
+    };
+    Ok((text(&p.old, &a)?, text(&p.new, &b)?, false))
 }
 
 #[inline]
@@ -1208,7 +1227,7 @@ fn write_patch<W: Write>(
     } else {
         "/dev/null".into()
     };
-    let (a, b, binary) = pair_lines(c, o, p)?;
+    let (a, b, binary) = pair_patch_text(c, o, p)?;
     if o.irreversible_delete && p.new.is_none() {
         return Ok(());
     }

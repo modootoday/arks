@@ -346,7 +346,7 @@ fn hash_pair(content: &Content<'_>, pair: &Pair, add: &mut dyn FnMut(&[u8])) -> 
         })
     };
     let (a, b) = (bytes(&pair.old)?, bytes(&pair.new)?);
-    if xdiff::is_binary(&a) || xdiff::is_binary(&b) {
+    if content.is_binary(pair.path(), &[&a, &b]) {
         for side in [&pair.old, &pair.new] {
             let name = side.as_ref().map(|s| content.oid(s)).transpose()?;
             add(name

@@ -255,6 +255,11 @@ impl<'r> Content<'r> {
         self.kinds.binary(path).unwrap_or_else(by_content)
     }
 
+    /// The program that makes text of `path`, if its driver names one.
+    pub(crate) fn textconv_of(&self, path: &str) -> Option<String> {
+        self.kinds.driver(path).textconv
+    }
+
     pub fn new(repo: &'r Repository) -> Self {
         Self {
             repo,
