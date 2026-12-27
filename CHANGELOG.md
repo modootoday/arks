@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `reset`, `reset --hard`, `checkout -f`, `switch -f` and `read-tree --reset` write a whole index in the place of a split or a sparse index of git, and `reset --soft` leaves it as it is. The other commands say that arks cannot read it yet, and no longer call it corrupt.
 - `reset` in a sparse checkout keeps the marks of the files that are not checked out; `status` had shown them as deleted afterwards. After a `reset` of 1.3.16, `git sparse-checkout reapply` sets the marks again and keeps edited files. Make the next commit with git: `commit -a` and `add -A` of arks 1.x still record these files as deleted, with or without the marks (`#1485`).
 - An index of version 4 with neighbouring names that differ inside a character, such as two Korean syllables, no longer stops every command (`#1995`).
+- An index entry with an extended flag that git does not know ends every command with 128, as in git. `reset --hard` replaced such an index (part of `#1993`).
 - An index with a number of entries that is far too high no longer ends arks with a signal, but with 128 (part of `#1993`).
 - `arks status` beside a `commit` in the same repository no longer fails because of the `index.lock` of that commit (`#800`).
 - `arks repack -ad` removes a multi-pack-index that names deleted packs, before it removes them (`#1220`).
