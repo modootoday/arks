@@ -227,12 +227,16 @@ impl HeaderFmt<'_> {
             format!("commit {id_line}\n")
         };
         s.push_str(&self.reflog_lines());
-        if self.show_signature
-            && let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c)
-        {
-            s.push_str(&sig);
-        }
+        s.push_str(&self.signature(c));
         s
+    }
+
+    /// The lines of `--show-signature`; nothing without it.
+    fn signature(&self, c: &Commit) -> String {
+        if !self.show_signature {
+            return String::new();
+        }
+        crate::cmd::sign::verify_commit_for_display(self.repo, c).unwrap_or_default()
     }
 
     /// The first lines, then `log size <n>` (bytes of the rest of the record) when
@@ -334,18 +338,13 @@ impl HeaderFmt<'_> {
             Pretty::Oneline => {
                 let text = match &self.ctx.reflog {
                     Some(line) => format!("{}: {}", line.selector, line.message),
-                    None => crate::cmd::log_format::subject_line(&c.message),
+                    None => self.signature(c) + &crate::cmd::log_format::subject_line(&c.message),
                 };
-                let mut s = format!("{} {text}\n", self.id_line(oid, c, mark, from, true));
-                if self.show_signature
-                    && let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c)
-                {
-                    s.push_str(&sig);
-                }
-                s
+                format!("{} {text}\n", self.id_line(oid, c, mark, from, true))
             }
             Pretty::Mail { mboxrd } => {
                 let mut s = format!("From {} Mon Sep 17 00:00:00 2001\n", oid.to_hex());
+                s.push_str(&self.signature(c));
                 let rest = mail(c, &self.who(&c.author), *mboxrd, &self.mail);
                 if self.log_size {
                     s.push_str(&format!("log size {}\n", rest.len()));
@@ -353,13 +352,15 @@ impl HeaderFmt<'_> {
                 s.push_str(&rest);
                 s
             }
-            Pretty::TFormat(f) if f.is_empty() => String::new(),
-            Pretty::TFormat(f) => {
-                let mut line = expand_ctx(f, oid, c, &self.ctx);
-                line.push(b'\n');
-                return line;
+            Pretty::TFormat(f) if f.is_empty() => self.signature(c),
+            Pretty::TFormat(f) | Pretty::Format(f) => {
+                let mut text = self.signature(c).into_bytes();
+                text.extend(expand_ctx(f, oid, c, &self.ctx));
+                if matches!(self.pretty, Pretty::TFormat(_)) {
+                    text.push(b'\n');
+                }
+                return text;
             }
-            Pretty::Format(f) => return expand_ctx(f, oid, c, &self.ctx),
         };
         text.into_bytes()
     }
