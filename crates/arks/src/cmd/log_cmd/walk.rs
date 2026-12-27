@@ -140,10 +140,7 @@ pub(super) fn try_fast_linear_oneline(
         return Ok(false);
     }
 
-    let abbrev = match opts.abbrev_commit {
-        Some(false) => None,
-        Some(true) | None => Some(opts.abbrev),
-    };
+    let abbrev = (opts.abbrev_commit == Some(true)).then_some(opts.abbrev);
     let max_emit = opts.rev.max_count.unwrap_or(usize::MAX);
     if max_emit == 0 {
         return Ok(true);

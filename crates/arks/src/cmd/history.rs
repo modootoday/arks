@@ -72,12 +72,13 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
     // arguments select: `-s`, `-n`, `-e`, `-c`, `-w`, `--format`, mailmap.
     // Cite: https://git-scm.com/docs/git-shortlog
     use crate::cmd::diffcore::options::Args;
+    use crate::cmd::log_format::Pretty;
     use crate::cmd::revwalk::RevOpts;
     let args = crate::util::split_short_bundles(args, "snec", "");
     let (mut summary, mut numbered, mut email) = (false, false, false);
     let mut groups: Vec<Group> = Vec::new();
     let mut wrap_opt: Option<(usize, usize, usize)> = None;
-    let mut format: Option<String> = None;
+    let mut formats: Vec<String> = Vec::new();
     let mut rev = RevOpts::default();
     let (head, paths): (Vec<String>, Vec<String>) = match args.iter().position(|a| a == "--") {
         Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
@@ -125,7 +126,7 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
                         }
                     });
                 } else if let Some(v) = a.long_req("--format")?.or(a.long_req("--pretty")?) {
-                    format = Some(v.strip_prefix("format:").unwrap_or(&v).to_string());
+                    formats.push(format!("--format={v}"));
                 } else if rev.take(&mut a)? {
                 } else if cur.starts_with('-') && cur.len() > 1 {
                     return Err(CliError::NotImplemented(format!(
@@ -142,6 +143,14 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
         groups.push(Group::Author);
     }
     let repo = open_repo()?;
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let mut chosen = crate::cmd::pretty::Chosen::none();
+    chosen.take(&mut formats, &cfg)?;
+    let date = chosen.date().unwrap_or_default();
+    let format = match chosen.pretty {
+        Some(Pretty::Format(text) | Pretty::TFormat(text)) => Some(text),
+        _ => None,
+    };
     rev.specs.extend(paths);
     let no_revs = rev.revs.is_empty() && !rev.has_ref_selection() && !rev.stdin;
     if no_revs && repo.head_oid().is_err() {
@@ -161,13 +170,13 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
     }
     let tips = crate::cmd::revwalk::resolve_tips(&repo, &rev, Some("HEAD"))?;
     let list = crate::cmd::revwalk::walk(&repo, &rev, &tips)?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     let mailmap =
         crate::cmd::mailmap::Mailmap::load(crate::util::work_tree(&repo).ok().as_deref(), &cfg);
     let mut table: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     for w in &list {
         let c = &w.commit;
         let ctx = crate::cmd::log_format::FmtCtx {
+            date: date.clone(),
             mark: Some(w.mark()),
             ..Default::default()
         };

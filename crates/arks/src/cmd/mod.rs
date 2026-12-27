@@ -129,6 +129,7 @@ pub mod plumbing;
 pub mod plumbing_ext;
 pub mod policy;
 pub mod porcelain_opts;
+pub(crate) mod pretty;
 pub mod pull;
 mod pull_replay;
 pub mod push;

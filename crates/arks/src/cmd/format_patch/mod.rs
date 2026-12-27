@@ -12,7 +12,7 @@
 //! Cite: <https://git-scm.com/docs/git-format-patch>,
 //! <https://git-scm.com/docs/git-patch-id> (behaviour, not code).
 
-mod mail_header;
+pub(crate) mod mail_header;
 mod wrap;
 
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};

@@ -35,65 +35,10 @@ pub enum Pretty {
     Format(String),
     /// `--format=` / `--pretty=tformat:` — terminator semantics.
     TFormat(String),
-}
-
-/// Consume `--format=…`, `--pretty=…`, `--pretty` `<x>`, `--oneline` from `args`.
-pub fn take_pretty(args: &mut Vec<String>) -> CliResult<Pretty> {
-    let mut out = Pretty::Default;
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].clone();
-        if a == "--" {
-            break;
-        }
-        let spec = if let Some(v) = a.strip_prefix("--format=") {
-            Some((v.to_string(), true))
-        } else if let Some(v) = a.strip_prefix("--pretty=") {
-            Some((v.to_string(), false))
-        } else if a == "--pretty" {
-            // Bare `--pretty` means the default (medium) format.
-            Some(("medium".to_string(), false))
-        } else if a == "--format" {
-            let v = args
-                .get(i + 1)
-                .cloned()
-                .ok_or_else(|| CliError::Usage(format!("{a} requires a value")))?;
-            args.remove(i + 1);
-            Some((v, a == "--format"))
-        } else if a == "--oneline" {
-            out = Pretty::Oneline;
-            args.remove(i);
-            continue;
-        } else {
-            None
-        };
-        let Some((v, is_format_flag)) = spec else {
-            i += 1;
-            continue;
-        };
-        args.remove(i);
-        out = if let Some(f) = v.strip_prefix("format:") {
-            Pretty::Format(f.to_string())
-        } else if let Some(f) = v.strip_prefix("tformat:") {
-            Pretty::TFormat(f.to_string())
-        } else {
-            match v.as_str() {
-                "oneline" => Pretty::Oneline,
-                "medium" => Pretty::Default,
-                "short" => Pretty::Short,
-                "full" => Pretty::Full,
-                "fuller" => Pretty::Fuller,
-                "raw" => Pretty::Raw,
-                _ if v.contains('%') || is_format_flag => Pretty::TFormat(v),
-                other => {
-                    return Err(CliError::NotImplemented(format!(
-                        "unsupported pretty format: {other}"
-                    )));
-                }
-            }
-        };
-    }
-    Ok(out)
+    /// `email`, and `mboxrd`, which marks lines of the message that begin with `From `.
+    Mail {
+        mboxrd: bool,
+    },
 }
 
 /// Commits reachable from `include` minus those reachable from `exclude`,
@@ -787,7 +732,7 @@ fn iso_like(sig: &Signature) -> String {
 }
 
 /// git `--date=rfc2822`: `Wed, 15 Nov 2023 05:13:20 +0000`.
-fn rfc2822(sig: &Signature) -> String {
+pub(crate) fn rfc2822(sig: &Signature) -> String {
     let sig = &with_date(sig);
     let c = civil(sig.timestamp, &sig.timezone);
     format!(
@@ -880,17 +825,6 @@ mod tests {
             "0123456\tA U Thor\tsubj line wrapped|%xZ1"
         );
         assert_eq!(expand("%b", &oid, &c), "body text\n");
-    }
-
-    #[test]
-    fn take_pretty_forms() {
-        let mut a: Vec<String> = vec!["--format=%H".into(), "x".into()];
-        assert_eq!(take_pretty(&mut a).unwrap(), Pretty::TFormat("%H".into()));
-        assert_eq!(a, vec!["x".to_string()]);
-        let mut b: Vec<String> = vec!["--pretty=format:%s".into()];
-        assert_eq!(take_pretty(&mut b).unwrap(), Pretty::Format("%s".into()));
-        let mut c: Vec<String> = vec!["--pretty=oneline".into()];
-        assert_eq!(take_pretty(&mut c).unwrap(), Pretty::Oneline);
     }
 
     #[test]

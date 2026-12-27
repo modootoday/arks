@@ -30,7 +30,7 @@ pub use show::cmd_show;
 
 use crate::cmd::diffcore::exit_status::walk_status;
 use crate::cmd::diffcore::{self, Content, combined};
-use crate::cmd::log_format::{FmtCtx, Pretty};
+use crate::cmd::log_format::FmtCtx;
 use crate::cmd::log_graph::Graph;
 use crate::cmd::mailmap::Mailmap;
 use crate::cmd::reflog_walk;
@@ -250,11 +250,7 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
         None
     };
     let source_map = SOURCE.with(|s| s.borrow().clone());
-    let abbrev = match (opts.abbrev_commit, &opts.pretty) {
-        (Some(false), _) => None,
-        (Some(true), _) | (None, Pretty::Oneline) => Some(opts.abbrev),
-        _ => None,
-    };
+    let abbrev = (opts.abbrev_commit == Some(true)).then_some(opts.abbrev);
     let graph_parents: HashMap<Oid, Vec<Oid>> = if opts.graph {
         let shown: HashSet<Oid> = list.iter().map(|w| w.oid).collect();
         list.iter()
@@ -298,6 +294,7 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
             mailmap: mailmap.as_ref(),
             log_size: opts.log_size,
             show_signature: opts.show_signature,
+            mail: opts.mail.clone(),
             ctx: FmtCtx {
                 date: opts.date.clone(),
                 decorations: decos.as_ref(),
