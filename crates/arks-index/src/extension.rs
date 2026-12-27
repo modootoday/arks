@@ -30,12 +30,17 @@ fn next_extension<'a>(
     };
     let sig = [head[0], head[1], head[2], head[3]];
     let size = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
-    if &sig == LINK || &sig == b"link" {
+    let refused = |kind| {
         let name = String::from_utf8_lossy(&sig);
-        return Err(IndexError::RefusedExtension(format!("{name} split-index")));
+        Err(IndexError::RefusedExtension(format!(
+            "{name}, a {kind} index"
+        )))
+    };
+    if &sig == LINK || &sig == b"link" {
+        return refused("split");
     }
-    if &sig == SDIR {
-        return Err(IndexError::RefusedExtension("SDIR sparse directory".into()));
+    if &sig == SDIR || &sig == b"sdir" {
+        return refused("sparse");
     }
     if !sig[0].is_ascii_uppercase() {
         return Err(IndexError::Corrupt(format!(

@@ -219,6 +219,17 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     for (path, f) in &target_files {
         entries.push(index_entry_for(&repo, path, f.oid, f.mode)?);
     }
+    // A file that a sparse checkout has left out is not a deleted one.
+    let left_out: HashSet<&str> = prior_index
+        .iter()
+        .filter(|e| e.is_skip_worktree())
+        .map(|e| e.path.as_str())
+        .collect();
+    for e in &mut entries {
+        if left_out.contains(e.path.as_str()) && fs::symlink_metadata(work.join(&e.path)).is_err() {
+            crate::cmd::sparse_checkout::set_skip_worktree(e, true);
+        }
+    }
     if intent {
         entries.extend(intent_entries(&repo, &prior_index, &target_files)?);
     }
@@ -300,7 +311,7 @@ pub(crate) fn hard_reset_tree(
     refusal: Refusal,
 ) -> CliResult<()> {
     let _lock = crate::index_lock::keep(repo)?;
-    let prior = read_index(repo).map(|i| i.entries).unwrap_or_default();
+    let prior = crate::util::read_index_to_replace(repo)?.entries;
     reset_tree_paths(repo, work, target, &prior, refusal)
 }
 
@@ -357,7 +368,7 @@ fn reset_tree_paths(
     let marks = marked::Marks::before_reset(repo, work, &prior, &target_files, refusal)?;
     refuse_links_above(work, &prior, &target_files)?;
     // Prior tracked paths absent from the target are removed (incl. staged new files).
-    let links = crate::cmd::submodule_state::gitlink_paths(&read_index(repo)?.entries);
+    let links = crate::cmd::submodule_state::gitlink_paths(&prior);
     for p in prior_paths {
         if !target_files.contains_key(p) {
             if links.contains(p) {

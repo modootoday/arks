@@ -308,6 +308,41 @@ pub(crate) fn is_sparse(repo: &arks_repo::Repository) -> bool {
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
 }
 
+fn is_cone(repo: &arks_repo::Repository) -> bool {
+    arks_config::ConfigSet::load(Some(repo.common_dir()))
+        .get("core.sparseCheckoutCone")
+        .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
+}
+
+/// The entries of `HEAD` that the patterns of a sparse checkout leave out and that have no file.
+pub(crate) fn left_out(repo: &arks_repo::Repository) -> CliResult<Vec<IndexEntry>> {
+    let mut out = Vec::new();
+    let (true, Ok(head), Ok(work)) = (is_sparse(repo), repo.head_oid(), work_tree(repo)) else {
+        return Ok(out);
+    };
+    let Ok(text) = fs::read_to_string(repo.git_dir().join("info/sparse-checkout")) else {
+        return Ok(out);
+    };
+    let lines: Vec<String> = text.lines().map(String::from).collect();
+    let dirs = cone_dirs_from_patterns(&text);
+    let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    let cone = is_cone(repo);
+    for (path, file) in crate::cmd::switch_tree::commit_files(repo, &head)? {
+        let included = match cone {
+            true => path_in_cone(&path, &dirs),
+            false => matches_patterns(&path, &lines),
+        };
+        if !included && fs::symlink_metadata(work.join(&path)).is_err() {
+            let mut e =
+                crate::cmd::working_tree::index_entry_for(repo, &path, file.oid, file.mode)?;
+            set_skip_worktree(&mut e, true);
+            out.push(e);
+        }
+    }
+    arks_index::sort_entries(&mut out);
+    Ok(out)
+}
+
 fn sparse_list() -> CliResult<()> {
     let repo = open_repo()?;
     if !is_sparse(&repo) {
@@ -361,10 +396,7 @@ fn sparse_reapply(cone: Option<bool>, sparse_index: Option<bool>) -> CliResult<(
     }
     let path = repo.git_dir().join("info/sparse-checkout");
     let text = fs::read_to_string(&path).unwrap_or_default();
-    let was_cone = arks_config::ConfigSet::load(Some(repo.common_dir()))
-        .get("core.sparseCheckoutCone")
-        .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"));
-    let cone = cone.unwrap_or(was_cone);
+    let cone = cone.unwrap_or_else(|| is_cone(&repo));
     let pats: Vec<String> = if cone {
         cone_dirs_from_patterns(&text)
     } else {
@@ -386,12 +418,7 @@ fn check_rules(nul: bool, cone: Option<bool>, rules_file: Option<String>) -> Cli
         None => {
             let t = fs::read_to_string(repo.git_dir().join("info/sparse-checkout"))
                 .map_err(|_| CliError::fatal("unable to load existing sparse-checkout patterns"))?;
-            let c = arks_config::ConfigSet::load(Some(repo.common_dir()))
-                .get("core.sparseCheckoutCone")
-                .is_none_or(|v| {
-                    matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
-                });
-            (t, c)
+            (t, is_cone(&repo))
         }
     };
     let cone = cone.unwrap_or(default_cone);
