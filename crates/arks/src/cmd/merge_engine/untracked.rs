@@ -1,6 +1,7 @@
 //! Files that git does not track, in the way of a merge result.
 
 use super::WorkOp;
+use crate::cmd::in_the_way::InTheWay;
 use crate::error::{CliError, CliResult};
 use arks_repo::Repository;
 use std::collections::{BTreeSet, HashSet};
@@ -10,7 +11,7 @@ use std::path::Path;
 /// On a file system that ignores case, `path` can name a tracked file whose
 /// name differs in case only, in any part; some directory on the way then does
 /// not list the part as it is written here.
-fn is_tracked_by_other_case(work: &Path, path: &str, known: &HashSet<&str>) -> bool {
+pub(crate) fn is_tracked_by_other_case(work: &Path, path: &str, known: &HashSet<&str>) -> bool {
     let mut dir = work.to_path_buf();
     let as_written = path.split('/').all(|part| {
         let listed = fs::read_dir(&dir).is_ok_and(|mut entries| {
@@ -105,14 +106,46 @@ pub(super) fn refuse_untracked(
     ops: &[WorkOp],
     keep: bool,
 ) -> CliResult<()> {
-    let in_the_way = untracked_in_the_way(repo, work, files_written(ops, keep))?;
+    let written: Vec<&str> = files_written(ops, keep).collect();
+    let files = untracked_in_the_way(repo, work, written.iter().copied())?;
+    let mut in_the_way = directories_in_the_way(repo, work, ops, &written)?;
+    in_the_way.files = files.into_iter().map(str::to_owned).collect();
     if in_the_way.is_empty() {
         return Ok(());
     }
-    Err(CliError::Exit(
-        1,
-        would_be_overwritten(&in_the_way, "merge"),
-    ))
+    let text = in_the_way.text(&[], "merge", "merge");
+    Err(CliError::Exit(1, format!("error: {text}")))
+}
+
+/// The directories in the place of files to write that have untracked files in them.
+fn directories_in_the_way(
+    repo: &Repository,
+    work: &Path,
+    ops: &[WorkOp],
+    written: &[&str],
+) -> CliResult<InTheWay> {
+    let is_dir = |p: &&str| fs::symlink_metadata(work.join(p)).is_ok_and(|m| m.is_dir());
+    let mut dirs: Vec<&str> = written.iter().copied().filter(is_dir).collect();
+    if dirs.is_empty() {
+        return Ok(InTheWay::default());
+    }
+    dirs.sort_unstable();
+    let index = crate::util::read_index(repo)?;
+    let known: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
+    let removed = ops.iter().filter_map(|op| match op {
+        WorkOp::Remove(path) => Some(path.as_str()),
+        _ => None,
+    });
+    let removed: HashSet<&str> = removed.collect();
+    // One side has the file and the other one still has files in the directory.
+    for dir in &dirs {
+        let below = |p: &&str| p.strip_prefix(dir).is_some_and(|p| p.starts_with('/'));
+        if known.iter().any(|p| below(p) && !removed.contains(p)) {
+            return Err(CliError::Msg(format!("{dir}: directory in the way")));
+        }
+    }
+    let known = |_: Option<&str>, path: &str| known.contains(path);
+    Ok(InTheWay::of(work, dirs.into_iter(), known))
 }
 
 /// git's text for `merge` and `reset`.

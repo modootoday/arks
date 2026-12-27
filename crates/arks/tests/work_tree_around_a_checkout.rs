@@ -104,6 +104,40 @@ fn state(dir: &Path) -> String {
 }
 
 #[test]
+fn an_untracked_file_in_a_directory_that_becomes_a_file_is_kept() {
+    let ends = compare("untracked", &|dir| write(dir, "p/mine", "mine\n"));
+    assert_eq!(ends, [false; 4]);
+}
+
+#[test]
+fn an_ignored_file_in_a_directory_that_becomes_a_file_goes() {
+    let ends = compare("ignored", &|dir| {
+        write(dir, ".git/info/exclude", "mine\n");
+        write(dir, "p/mine", "mine\n");
+    });
+    assert_eq!(ends, [true; 4]);
+}
+
+#[test]
+fn what_stands_in_the_place_of_a_new_directory() {
+    let ends = compare("untracked", &|dir| write(dir, "n", "mine\n"));
+    assert_eq!(ends, [false; 4]);
+    let ends = compare("ignored", &|dir| {
+        write(dir, ".git/info/exclude", "n\n");
+        write(dir, "n", "mine\n");
+    });
+    assert_eq!(ends, [true; 4]);
+}
+
+#[test]
+fn an_empty_directory_in_the_place_of_a_new_file_gives_way() {
+    let ends = compare("empty", &|dir| {
+        fs::create_dir_all(dir.join("n/new/deep")).unwrap();
+    });
+    assert_eq!(ends, [true; 4]);
+}
+
+#[test]
 fn nothing_is_written_while_the_index_is_locked() {
     for command in COMMANDS {
         for program in ["git", ARKS] {

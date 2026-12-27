@@ -64,6 +64,7 @@ mod hook_points;
 pub mod hooks;
 pub mod host_skew;
 pub mod ignore;
+mod in_the_way;
 pub mod index_plumbing;
 pub mod inspect;
 pub mod interactive_patch;

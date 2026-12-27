@@ -8,6 +8,7 @@ use crate::cmd::hook_points;
 use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, forget, keep_as_entry};
 use crate::cmd::merge_options::Ff;
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
+use crate::cmd::switch_tree::{of_a_merge, two_way_switch};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_object::{Commit, ObjectKind, RawObject};
@@ -411,8 +412,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     if fast_forward && o.strategy.as_deref() != Some("ours") {
         // Fast-forward keeps non-conflicting local changes (two-way switch).
         let work = work_tree(&repo)?;
-        crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), &theirs)
-            .map_err(|e| CliError::Msg(e.to_string().replace("checkout", "merge")))?;
+        two_way_switch(&repo, &work, Some(&head), &theirs).map_err(of_a_merge)?;
         say(format!(
             "Updating {}..{}",
             crate::cmd::shared::abbrev_hex(&repo, &head, 7),
@@ -461,7 +461,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         crate::cmd::log_format::read_commit(&repo, &head)?.tree
     } else if can_ff {
         // `--no-ff` of a fast-forwardable branch: the result is their tree.
-        crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), &theirs)?;
+        two_way_switch(&repo, &work, Some(&head), &theirs).map_err(of_a_merge)?;
         crate::cmd::log_format::read_commit(&repo, &theirs)?.tree
     } else {
         let style = arks_config::ConfigSet::load(Some(repo.common_dir()))
