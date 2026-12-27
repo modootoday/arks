@@ -24,6 +24,7 @@ use crate::cmd::diffcore::sources::{
 };
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
 use crate::cmd::log_cmd::format_commit_header;
+use crate::cmd::log_format::names::Names;
 use crate::cmd::log_format::{Pretty, read_commit};
 use crate::cmd::pretty::Chosen;
 use crate::cmd::shared::{ObjKind, peel_to_kind, resolve_rev};
@@ -31,6 +32,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
@@ -54,6 +56,8 @@ struct Opts {
     /// `--pretty` and the like, as given.
     formats: Vec<String>,
     pretty: Option<Pretty>,
+    /// What the format shows besides the commit, loaded with the first one.
+    names: OnceCell<Names>,
     date: DateStyle,
     has_date: bool,
     revs: Vec<String>,
@@ -206,7 +210,14 @@ fn commit_header(
     }
     if let Some(pretty) = &o.pretty {
         let c = read_commit(repo, commit)?;
-        let text = format_commit_header(repo, commit, &c, pretty, &o.date);
+        let names = match o.names.get() {
+            Some(names) => names,
+            None => {
+                let names = Names::load(repo, pretty)?;
+                o.names.get_or_init(|| names)
+            }
+        };
+        let text = format_commit_header(repo, commit, &c, pretty, &o.date, names);
         out.write_all(&text)?;
         // A blank line separates the message from the diff, except after
         // the one-line format.

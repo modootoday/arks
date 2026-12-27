@@ -9,6 +9,7 @@
 //! `--topo-order` / `--date-order` (and `--graph`).
 
 mod layout;
+pub(crate) mod names;
 
 use crate::cmd::date_spec::{self, DateStyle, civil, with_date};
 use crate::cmd::mailmap::Mailmap;

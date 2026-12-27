@@ -172,12 +172,24 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
     let list = crate::cmd::revwalk::walk(&repo, &rev, &tips)?;
     let mailmap =
         crate::cmd::mailmap::Mailmap::load(crate::util::work_tree(&repo).ok().as_deref(), &cfg);
+    let grouped = groups.iter().filter_map(|group| match group {
+        Group::Format(format) => Some(format),
+        _ => None,
+    });
+    let refs = format
+        .iter()
+        .chain(grouped)
+        .any(|format| crate::cmd::log_format::names::asks_for_refs(format))
+        .then(|| crate::cmd::log_cmd::decoration_labels(&repo))
+        .transpose()?;
     let mut table: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     for w in &list {
         let c = &w.commit;
         let ctx = crate::cmd::log_format::FmtCtx {
             date: date.clone(),
             mark: Some(w.mark()),
+            mailmap: Some(&mailmap),
+            decorations: refs.as_ref(),
             ..Default::default()
         };
         let ident = |sig: &arks_object::Signature| {

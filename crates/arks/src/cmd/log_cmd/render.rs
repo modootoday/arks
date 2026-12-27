@@ -7,6 +7,7 @@ use crate::cmd::diffcore::combined;
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
 use crate::cmd::diffcore::options::DiffOptions;
 use crate::cmd::diffcore::{self, Content, Pair};
+use crate::cmd::log_format::names::Names;
 use crate::cmd::log_format::{FmtCtx, Pretty, expand_ctx};
 use crate::cmd::log_graph::Graph;
 use crate::cmd::mailmap::Mailmap;
@@ -371,6 +372,7 @@ pub(crate) fn format_commit_header(
     c: &Commit,
     pretty: &Pretty,
     date: &DateStyle,
+    names: &Names,
 ) -> Vec<u8> {
     let h = HeaderFmt {
         repo,
@@ -386,6 +388,8 @@ pub(crate) fn format_commit_header(
         mail: MailStyle::default(),
         ctx: FmtCtx {
             date: date.clone(),
+            decorations: names.refs.as_ref(),
+            mailmap: names.mailmap.as_ref(),
             ..FmtCtx::default()
         },
     };
@@ -650,10 +654,6 @@ pub(super) fn diff_against(
     };
     diffcore::transform_with_sources(content, o, &mut pairs, &unchanged)?;
     Ok(pairs)
-}
-
-pub(super) fn pretty_uses_decoration(p: &Pretty) -> bool {
-    matches!(p, Pretty::Format(f) | Pretty::TFormat(f) if f.contains("%d") || f.contains("%D"))
 }
 
 pub(super) fn mark_of(w: &Walked, o: &LogOpts) -> String {
