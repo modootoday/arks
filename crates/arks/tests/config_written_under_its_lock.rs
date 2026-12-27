@@ -248,6 +248,29 @@ fn init_again_ends_when_the_configuration_is_locked() {
     assert_eq!(ours.0, 128);
 }
 
+/// Stock Git has no such command. When the settings are there already, nothing is written and
+/// the lock does not matter.
+#[test]
+fn lfs_install_does_not_write_a_locked_file() {
+    let temp = setup();
+    let root = temp.path();
+    let (config, lock) = (root.join("r/.git/config"), root.join("r/.git/config.lock"));
+    let before = fs::read(&config).unwrap();
+    fs::write(&lock, "").unwrap();
+    let install = &["lfs", "install", "--local"][..];
+    let (code, out, why) = run(ARKS, root, install);
+    assert_eq!((code, &*out), (255, ""), "{why}");
+    assert!(why.contains("could not lock config file"), "{why}");
+    assert_eq!(fs::read(&config).unwrap(), before);
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(run(ARKS, root, install).0, 0);
+    let after = fs::read(&config).unwrap();
+    assert!(after.starts_with(&before) && after.len() > before.len());
+    fs::write(&lock, "").unwrap();
+    assert_eq!(run(ARKS, root, install).0, 0);
+    assert_eq!(fs::read(&config).unwrap(), after);
+}
+
 /// Eight processes at once, each until its command has ended with 0: no change is lost.
 #[test]
 fn commands_at_the_same_time_lose_no_change() {
