@@ -312,6 +312,36 @@ fn continue_under_apply_wants_staged_changes() {
     same(&format!("{PLAIN}{IN_THE_WAY}"), start, ways);
 }
 
+/// `rebase.backend` counts where no option names a backend or needs the other one.
+#[test]
+fn the_setting_names_the_backend() {
+    let applies: &[&[&str]] = &[&["[ -d .git/rebase-apply ]", "$P rebase --abort"]];
+    for (setting, options) in [
+        ("apply", ""),
+        ("apply", "-f"),
+        ("apply", "--signoff"),
+        ("apply", "--merge"),
+        ("apply", "-i"),
+        ("apply", "--exec true"),
+        ("apply", "--keep-empty"),
+        ("apply", "--no-keep-empty"),
+        ("apply", "--empty=drop"),
+        ("apply", "-X patience"),
+        ("apply", "--reapply-cherry-picks"),
+        ("apply", "--update-refs"),
+        ("merge", ""),
+        ("merge", "--apply"),
+        ("nonsense", ""),
+        ("nonsense", "--merge"),
+        ("nonsense", "--apply"),
+        ("Apply", ""),
+        ("", ""),
+    ] {
+        let start = format!("$P -c rebase.backend={setting} rebase {options} main >/dev/null 2>&1");
+        same(CONFLICT, &start, applies);
+    }
+}
+
 #[test]
 fn a_file_in_the_way_puts_the_step_back() {
     let ways: &[&[&str]] = &[
