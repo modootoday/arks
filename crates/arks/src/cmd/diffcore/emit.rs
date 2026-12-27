@@ -178,21 +178,69 @@ pub(super) fn pair_lines(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResul
     Ok((a, b, binary))
 }
 
+#[inline]
+fn count_lines_bytes(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.last() == Some(&b'\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
 fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
     if p.unmerged {
         return Ok(Stat::Unmerged);
     }
-    let (a, b, _) = pair_lines(c, o, p)?;
-    // `-a` does not count here.
-    if c.is_binary(p.path(), &[&a, &b]) {
-        let (a, b) = if a == b { (0, 0) } else { (a.len(), b.len()) };
-        return Ok(Stat::Binary(a, b));
+    let old_side = p.old.as_ref().filter(|s| !s.is_tree());
+    let new_side = p.new.as_ref().filter(|s| !s.is_tree());
+    match (old_side, new_side) {
+        // Git does not count a submodule at the same commit, whatever is changed in it.
+        (Some(os), Some(ns)) if (os.mode, os.oid) == (MODE_GITLINK, ns.oid) => {
+            Ok(Stat::Lines(0, 0))
+        }
+        (None, None) => Ok(Stat::Lines(0, 0)),
+        (None, Some(ns)) => {
+            let b = c.bytes(ns)?;
+            if c.is_binary(p.path(), &[&[], &b]) {
+                return Ok(Stat::Binary(0, b.len()));
+            }
+            if o.line.is_plain_raw() {
+                return Ok(Stat::Lines(count_lines_bytes(&b), 0));
+            }
+            let (i, d) = shown_counts(o, &[], &b);
+            Ok(Stat::Lines(i, d))
+        }
+        (Some(os), None) => {
+            let a = c.bytes(os)?;
+            if c.is_binary(p.path(), &[&a, &[]]) {
+                return Ok(Stat::Binary(a.len(), 0));
+            }
+            if o.irreversible_delete || o.line.is_plain_raw() {
+                return Ok(Stat::Lines(0, count_lines_bytes(&a)));
+            }
+            let (i, d) = shown_counts(o, &a, &[]);
+            Ok(Stat::Lines(i, d))
+        }
+        (Some(os), Some(ns)) => {
+            let a = c.bytes(os)?;
+            let b = c.bytes(ns)?;
+            // Diffstat decides binary-ness from the attribute and the
+            // content (`-a` is ignored).
+            if c.is_binary(p.path(), &[&a, &b]) {
+                let (a, b) = if a == b { (0, 0) } else { (a.len(), b.len()) };
+                return Ok(Stat::Binary(a, b));
+            }
+            if a.as_slice() == b.as_slice() {
+                return Ok(Stat::Lines(0, 0));
+            }
+            let (i, d) = shown_counts(o, &a, &b);
+            Ok(Stat::Lines(i, d))
+        }
     }
-    if o.irreversible_delete && p.new.is_none() {
-        return Ok(Stat::Lines(0, xdiff::count_lines_bytes(&a)));
-    }
-    let (i, d) = shown_counts(o, &a, &b);
-    Ok(Stat::Lines(i, d))
 }
 
 /// Display name for stat / numstat rows (a pair whose two paths differ,
