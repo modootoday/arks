@@ -130,6 +130,8 @@ Primary: [githooks(5)](https://git-scm.com/docs/githooks) and [git(1)](https://g
 | Refusal of a hook | The command adds no message: the hook has said why. A signal is reported, and a hook that cannot be started. |
 | `GIT_DIR` or `GIT_WORK_TREE` is empty for the command itself | An empty name is no repository, and no path of a work tree: 128. |
 
+`post-merge` runs after every `merge` and `pull` that brings something in, a fast-forward and `--squash` (argument `1`, also when it stops at a conflict) included; its exit status changes nothing. `post-checkout` runs after `checkout`, `switch`, `restore` (argument `0`) and `worktree add` unless `--no-checkout`; after `restore`, `worktree add` and a `checkout` of files its exit status is that of the command. In `worktree add` it starts in the new work tree, without `GIT_DIR`, and the old commit is all zeros. `pull --no-verify` leaves out `pre-merge-commit` and `commit-msg`, as `merge --no-verify` does. The pages do not name the hook after `restore`; the rule is what Git 2.43.0 and 2.56.1 do (#1940).
+
 The hooks that lanes run have an environment of their own and are not part of this table.
 
 ### Layers (CLI vs format)
