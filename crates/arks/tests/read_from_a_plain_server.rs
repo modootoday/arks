@@ -1,4 +1,5 @@
-//! Reading from a server that only gives files (gitprotocol-http, "dumb clients").
+//! Reading from a server that only gives files (gitprotocol-http, "dumb clients"): what it does
+//! not have, and what a fetch of single objects takes along.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -32,6 +33,10 @@ fn ok(dir: &Path, args: &[&str]) -> String {
     let out = arks(dir, args, b"");
     assert!(out.status.success(), "{args:?}: {out:?}");
     String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn has(repo: &Path, id: &str) -> bool {
+    arks(repo, &["cat-file", "-e", id], b"").status.success()
 }
 
 /// Answer one request with the file that it names, or with 404.
@@ -102,9 +107,26 @@ impl Case {
         let _ = fs::remove_file(self.work.join(".git/objects/info/packs"));
     }
 
+    /// A commit on no branch.
+    fn apart(&self) -> String {
+        ok(
+            &self.work,
+            &["commit-tree", "-p", "main", "-m", "apart", "main^{tree}"],
+        )
+    }
+
     fn clone(&self) -> PathBuf {
         ok(&self.top, &["clone", "-q", &self.url, "own"]);
         self.top.join("own")
+    }
+
+    /// What `fetch` starts to get single objects.
+    fn get(&self, own: &Path, id: &str, name: &str) {
+        arks(
+            own,
+            &["remote-http", "origin", &self.url],
+            format!("fetch {id} {name}\n\n").as_bytes(),
+        );
     }
 }
 
@@ -120,4 +142,22 @@ fn clone_and_fetch_go_on_without_a_list_of_packs() {
     ok(&own, &["fetch", "-q", "origin"]);
     assert_eq!(ok(&own, &["log", "--format=%s", "origin/main"]), "two\none");
     ok(&own, &["fsck"]);
+}
+
+#[test]
+fn single_objects_leave_the_refs_as_they_are() {
+    let case = Case::new();
+    case.list();
+    let own = case.clone();
+    let refs = ok(&own, &["for-each-ref"]);
+    let apart = case.apart();
+    ok(&case.work, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let two = ok(&case.work, &["rev-parse", "main"]);
+    ok(&case.work, &["update-ref", "refs/heads/side", &apart]);
+    case.list();
+
+    case.get(&own, &apart, "refs/heads/side");
+    assert!(has(&own, &apart));
+    assert!(!has(&own, &two), "main was not asked for");
+    assert_eq!(ok(&own, &["for-each-ref"]), refs);
 }
