@@ -103,6 +103,22 @@ fn state(dir: &Path) -> String {
     all.join("\n")
 }
 
+/// Whether each command succeeds, and that it ends as with git.
+fn compare(name: &str, setup: &dyn Fn(&Path)) -> Vec<bool> {
+    let ends = COMMANDS.map(|command| {
+        let [theirs, ours] = ["git", ARKS].map(|program| {
+            let tmp = tempfile::tempdir().unwrap();
+            history(tmp.path());
+            setup(tmp.path());
+            let (code, _) = run(program, tmp.path(), command);
+            (code, state(tmp.path()))
+        });
+        assert_eq!(ours, theirs, "{name}: {command:?}");
+        theirs.0 == Some(0)
+    });
+    ends.to_vec()
+}
+
 #[test]
 fn an_untracked_file_in_a_directory_that_becomes_a_file_is_kept() {
     let ends = compare("untracked", &|dir| write(dir, "p/mine", "mine\n"));
@@ -135,6 +151,14 @@ fn an_empty_directory_in_the_place_of_a_new_file_gives_way() {
         fs::create_dir_all(dir.join("n/new/deep")).unwrap();
     });
     assert_eq!(ends, [true; 4]);
+}
+
+#[test]
+fn a_file_that_the_commits_do_not_change_keeps_its_mark() {
+    for mark in ["--skip-worktree", "--assume-unchanged"] {
+        let setup = |dir: &Path| drop(git(dir, &["update-index", mark, "keep"]));
+        assert_eq!(compare(mark, &setup), [true; 4]);
+    }
 }
 
 #[test]

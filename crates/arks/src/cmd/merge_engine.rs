@@ -279,9 +279,10 @@ pub(crate) fn merge_trees_worktree(
     }
 
     records.keep(&mut entries);
+    let version = crate::cmd::marked::keep(repo, before.entries, &mut entries);
     sort_entries(&mut entries);
     let index = Index {
-        version: 2,
+        version,
         entries,
         extensions: Vec::new(),
     };
