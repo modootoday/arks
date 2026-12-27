@@ -12,7 +12,7 @@ use crate::cmd::merge_options::{Ff, cannot_fast_forward, makes_a_commit};
 use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
 use crate::cmd::pull_replay::{Aside, rebase_onto};
 use crate::cmd::shared::is_ancestor;
-use crate::cmd::switch_tree::worktree_clean;
+use crate::cmd::switch_tree::{of_a_merge, two_way_switch, worktree_clean};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
@@ -489,18 +489,6 @@ fn merge_heads(
     crate::cmd::merge::merge_after(Vec::new(), &merge_args, &config)
 }
 
-/// The refusal of a switch in the words of a merge; the lines with files stay as they are.
-fn of_a_merge(e: CliError) -> CliError {
-    let text = e.to_string();
-    let lines = text.lines().map(|line| match line.strip_prefix('\t') {
-        Some(_) => line.to_string(),
-        None => line
-            .replace("by checkout", "by merge")
-            .replace("switch branches", "merge"),
-    });
-    CliError::Msg(lines.collect::<Vec<_>>().join("\n"))
-}
-
 /// Rebase the branch `current` onto the commit `onto` that was fetched.
 fn rebase_branch(
     repo: arks_repo::Repository,
@@ -568,7 +556,7 @@ pub(crate) fn start_branch(repo: &arks_repo::Repository, theirs: &Oid) -> CliRes
 /// The same where ignored files give way.
 pub(super) fn start_at(repo: &arks_repo::Repository, theirs: &Oid) -> CliResult<()> {
     let work = crate::util::work_tree(repo)?;
-    crate::cmd::switch_tree::two_way_switch(repo, &work, None, theirs).map_err(of_a_merge)?;
+    two_way_switch(repo, &work, None, theirs).map_err(of_a_merge)?;
     let mut repo_mut = open_repo()?;
     let mut branch = "HEAD".to_string();
     while let Ok(RefTarget::Symbolic(next)) = repo.refs().read(&branch) {
@@ -591,7 +579,7 @@ fn fast_forward(
     let mut repo_mut = open_repo()?;
     let work = crate::util::work_tree(repo)?;
     let lock = crate::cmd::merge::hold_to_move(repo, head, theirs, quiet)?;
-    crate::cmd::switch_tree::two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
+    two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
     drop(lock);
     match repo.head_target()? {
         RefTarget::Symbolic(branch) => {
@@ -632,7 +620,7 @@ fn squash_fast_forward(
 ) -> CliResult<()> {
     let work = crate::util::work_tree(repo)?;
     let lock = crate::cmd::merge::hold_to_move(repo, head, theirs, quiet)?;
-    crate::cmd::switch_tree::two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
+    two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
     drop(lock);
     crate::cmd::squash_message::write(repo, head, &[*theirs])?;
     if quiet {

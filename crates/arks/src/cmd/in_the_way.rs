@@ -17,11 +17,13 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
-/// Files that would be written over, and directories that would go with untracked files in them.
+/// Files that would be written over or removed, and directories that would go with untracked files
+/// in them.
 #[derive(Default)]
 pub(crate) struct InTheWay {
     pub(crate) files: BTreeSet<String>,
     pub(crate) dirs: BTreeSet<String>,
+    pub(crate) removed: BTreeSet<String>,
 }
 
 impl InTheWay {
@@ -65,8 +67,23 @@ impl InTheWay {
         found
     }
 
+    /// Look for `paths`, files that only the old commit has and the index no longer names. An
+    /// ignored one stays, another one is in the way.
+    pub(crate) fn look_for_removed(&mut self, work: &Path, paths: &[String]) {
+        let mut room = Room::new(work, |_: &str| false);
+        for path in paths {
+            match room.untracked_in_the_way(path, false) {
+                Some(way) if way.starts_with(&format!("{path}/")) => {
+                    self.dirs.insert(path.clone());
+                }
+                Some(way) => drop(self.removed.insert(way)),
+                None => {}
+            }
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.dirs.is_empty()
+        self.files.is_empty() && self.dirs.is_empty() && self.removed.is_empty()
     }
 
     /// git's text, without the word "error: " at its beginning. `by` is the command and `before`
@@ -91,11 +108,13 @@ impl InTheWay {
                 list(&mut self.dirs.iter())
             ));
         }
-        if !self.files.is_empty() {
-            parts.push(format!(
-                "The following untracked working tree files would be overwritten by {by}:\n{}Please move or remove them before you {before}.\n",
-                list(&mut self.files.iter())
-            ));
+        for (what, paths) in [("overwritten", &self.files), ("removed", &self.removed)] {
+            if !paths.is_empty() {
+                parts.push(format!(
+                    "The following untracked working tree files would be {what} by {by}:\n{}Please move or remove them before you {before}.\n",
+                    list(&mut paths.iter())
+                ));
+            }
         }
         format!("{}Aborting", parts.join("error: "))
     }
