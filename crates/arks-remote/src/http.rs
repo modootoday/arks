@@ -403,11 +403,13 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteErr
             return Err(RemoteError::Http("cleartext headers too large".into()));
         }
     }
-    let (status, content_length, content_type, lock_token) =
+    let (status, content_length, is_chunked, content_type, lock_token) =
         parse_cleartext_headers(&buf[..header_end])?;
     // Build the body Vec directly — Vec::split_off allocates+copies the whole
     // upload-pack PACK (multi-MB on J-CLONE-LOCAL).
-    let body = if let Some(len) = content_length {
+    let body = if is_chunked {
+        read_chunked_body(stream, &buf[header_end..])?
+    } else if let Some(len) = content_length {
         let mut body = Vec::with_capacity(len);
         let already = &buf[header_end..];
         let take = already.len().min(len);
@@ -469,6 +471,119 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteErr
     })
 }
 
+fn read_crlf_line<R: Read>(
+    stream: &mut R,
+    pending: &mut Vec<u8>,
+    cursor: &mut usize,
+    scratch: &mut [u8],
+) -> Result<Vec<u8>, RemoteError> {
+    loop {
+        if let Some(rel) = pending[*cursor..].windows(2).position(|w| w == b"\r\n") {
+            let line = pending[*cursor..*cursor + rel].to_vec();
+            *cursor += rel + 2;
+            if *cursor > 4096 && *cursor == pending.len() {
+                pending.clear();
+                *cursor = 0;
+            }
+            return Ok(line);
+        }
+        if pending.len() - *cursor > 16 * 1024 {
+            return Err(RemoteError::Http("chunked header line too large".into()));
+        }
+        if *cursor > 4096 {
+            pending.drain(..*cursor);
+            *cursor = 0;
+        }
+        let n = read_retry_eintr(stream, scratch).map_err(|e| RemoteError::Http(e.to_string()))?;
+        if n == 0 {
+            return Err(RemoteError::Http(
+                "unexpected EOF in chunked HTTP response".into(),
+            ));
+        }
+        pending.extend_from_slice(&scratch[..n]);
+    }
+}
+
+fn read_chunked_body<R: Read>(stream: &mut R, initial: &[u8]) -> Result<Vec<u8>, RemoteError> {
+    let mut pending = initial.to_vec();
+    let mut cursor = 0usize;
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 8192];
+    let mut big_scratch: Option<Vec<u8>> = None;
+
+    loop {
+        let line_bytes = read_crlf_line(stream, &mut pending, &mut cursor, &mut scratch)?;
+        let line = std::str::from_utf8(&line_bytes)
+            .map_err(|_| RemoteError::Http("non-UTF-8 chunk size line".into()))?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| RemoteError::Http(format!("invalid chunk size: {size_hex:?}")))?;
+        if chunk_size == 0 {
+            loop {
+                let trailer = read_crlf_line(stream, &mut pending, &mut cursor, &mut scratch)?;
+                if trailer.is_empty() {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
+        out.reserve(chunk_size.min(64 * 1024));
+        let avail = pending.len() - cursor;
+        let take = avail.min(chunk_size);
+        out.extend_from_slice(&pending[cursor..cursor + take]);
+        cursor += take;
+        let mut remaining = chunk_size - take;
+        if remaining > 0 {
+            pending.clear();
+            cursor = 0;
+            let buf: &mut [u8] = if remaining > 16 * 1024 {
+                big_scratch
+                    .get_or_insert_with(|| vec![0u8; 64 * 1024])
+                    .as_mut_slice()
+            } else {
+                &mut scratch[..]
+            };
+            while remaining > 0 {
+                let n =
+                    read_retry_eintr(stream, buf).map_err(|e| RemoteError::Http(e.to_string()))?;
+                if n == 0 {
+                    return Err(RemoteError::Http(
+                        "unexpected EOF while reading chunk data".into(),
+                    ));
+                }
+                let copy = n.min(remaining);
+                out.extend_from_slice(&buf[..copy]);
+                remaining -= copy;
+                if copy < n {
+                    pending.extend_from_slice(&buf[copy..n]);
+                }
+            }
+        }
+
+        while pending.len() - cursor < 2 {
+            let n = read_retry_eintr(stream, &mut scratch)
+                .map_err(|e| RemoteError::Http(e.to_string()))?;
+            if n == 0 {
+                return Err(RemoteError::Http(
+                    "unexpected EOF before chunk CRLF terminator".into(),
+                ));
+            }
+            pending.extend_from_slice(&scratch[..n]);
+        }
+        if &pending[cursor..cursor + 2] != b"\r\n" {
+            return Err(RemoteError::Http(
+                "missing CRLF terminator after HTTP chunk".into(),
+            ));
+        }
+        cursor += 2;
+        if cursor > 4096 && cursor == pending.len() {
+            pending.clear();
+            cursor = 0;
+        }
+    }
+}
+
 /// Plain HTTP(S) GET for claimed client helpers (e.g. `--bundle-uri` download).
 pub fn http_get(url: &str) -> Result<HttpResponse, RemoteError> {
     let mut transport = UreqTransport::new();
@@ -480,7 +595,7 @@ pub fn http_get(url: &str) -> Result<HttpResponse, RemoteError> {
     })
 }
 
-type CleartextHeaders = (u16, Option<usize>, Option<String>, Option<String>);
+type CleartextHeaders = (u16, Option<usize>, bool, Option<String>, Option<String>);
 
 fn parse_cleartext_headers(header_bytes: &[u8]) -> Result<CleartextHeaders, RemoteError> {
     let header_text = String::from_utf8_lossy(header_bytes);
@@ -492,6 +607,7 @@ fn parse_cleartext_headers(header_bytes: &[u8]) -> Result<CleartextHeaders, Remo
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     let mut content_length = None;
+    let mut is_chunked = false;
     let mut content_type = None;
     let mut lock_token = None;
     for line in lines {
@@ -504,13 +620,20 @@ fn parse_cleartext_headers(header_bytes: &[u8]) -> Result<CleartextHeaders, Remo
         };
         if name.eq_ignore_ascii_case("content-length") {
             content_length = value.trim().parse().ok();
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if value
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+            {
+                is_chunked = true;
+            }
         } else if name.eq_ignore_ascii_case("content-type") {
             content_type = Some(value.trim().to_string());
         } else if name.eq_ignore_ascii_case("lock-token") {
             lock_token = Some(value.trim().to_string());
         }
     }
-    Ok((status, content_length, content_type, lock_token))
+    Ok((status, content_length, is_chunked, content_type, lock_token))
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -623,6 +746,24 @@ mod eintr_tests {
         let n = write_vectored_retry_eintr(&mut writer, &bufs).expect("retry write_vectored");
         assert_eq!(n, 11);
         assert_eq!(writer.written, b"HDR\r\n\r\nBODY");
+    }
+
+    #[test]
+    fn cleartext_http_chunked_response_streams_across_eintr_splits() {
+        let mut reader = FlakyReader {
+            chunks: vec![
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/x-git-upload-pack-result\r\n\r\n",
+                b"5;ext=1\r\nhe",
+                b"llo\r\n",
+                b"6\r\n world\r\n",
+                b"0\r\nX-Trailer: ok\r\n\r\n",
+            ],
+            idx: 0,
+            interrupt_next: true,
+        };
+        let resp = read_http_response(&mut reader).expect("chunked response must decode");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
     }
 
     #[test]
