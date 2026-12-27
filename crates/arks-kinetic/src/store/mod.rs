@@ -660,6 +660,10 @@ impl KineticStore {
     /// cancels duplicate terms (`D + ((C + (B - A)) - C) == D + (B - A)`), preserves
     /// secondary parents on multi-parent merge commits, pins both old and new commits
     /// for GC safety, and preserves `ChangeUid` + lineage edge!
+    ///
+    /// A commit without parent adds all of its files, whatever `old_base_oid` is, so that
+    /// the files of `new_base_oid` stay (`git rebase --root`).
+    /// Cite: <https://git-scm.com/docs/git-rebase>.
     #[allow(clippy::too_many_arguments)]
     pub fn rebase_commit_algebraic(
         &self,
@@ -677,7 +681,13 @@ impl KineticStore {
         let orig_commit = Commit::decode(&orig_raw.payload)?;
         let orig_env = self.get_or_synth_envelope(repo, commit_oid)?;
 
-        let old_base_expr = self.commit_tree_expr(repo, old_base_oid)?;
+        let old_base_expr = if orig_commit.parents.is_empty() {
+            let empty = RawObject::new(ObjectKind::Tree, Vec::new());
+            let format = repo.object_format();
+            ConflictExpr::resolved(Some(repo.store_mut().put(format, &empty)?))
+        } else {
+            self.commit_tree_expr(repo, old_base_oid)?
+        };
         let commit_expr = self.commit_tree_expr(repo, commit_oid)?;
         let new_base_expr = self.commit_tree_expr(repo, new_base_oid)?;
 

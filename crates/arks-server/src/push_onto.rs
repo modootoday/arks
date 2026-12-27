@@ -384,7 +384,8 @@ pub fn execute_push_onto_as(
                 let mut prev_old_base = match old_base_oid {
                     Some(base) => base,
                     None => {
-                        // Fall back to first parent of bottom pushed commit.
+                        // Fall back to first parent of bottom pushed commit. One without
+                        // parent adds all of its files, whatever stands here.
                         match first_parent_oid(&repo, &commit_oids[0]) {
                             Some(p) => p,
                             None => current_tip,
@@ -854,5 +855,73 @@ mod tests {
             res.previous_tip.as_deref(),
             Some(base_oid.to_hex().as_str())
         );
+    }
+
+    /// Store a commit with these files.
+    fn put_commit(repo: &mut Repository, parents: Vec<Oid>, files: &[(&str, &str)]) -> Oid {
+        let format = repo.object_format();
+        let mut put = |kind, payload: Vec<u8>| {
+            let object = RawObject::new(kind, payload);
+            repo.store_mut().put(format, &object).unwrap()
+        };
+        let entries = files
+            .iter()
+            .map(|(name, text)| TreeEntry {
+                mode: TreeMode::File,
+                name: name.to_string(),
+                oid: put(ObjectKind::Blob, text.as_bytes().to_vec()),
+            })
+            .collect();
+        let tree = put(ObjectKind::Tree, Tree { entries }.encode().unwrap());
+        let sig = test_signature(1_700_000_200);
+        let commit = Commit {
+            tree,
+            parents,
+            author: sig.clone(),
+            committer: sig,
+            gpgsig: None,
+            message: "m\n".into(),
+        };
+        put(ObjectKind::Commit, commit.encode().unwrap())
+    }
+
+    #[test]
+    fn a_history_of_its_own_keeps_the_files_of_the_branch() {
+        for (files, second, expected) in [
+            (vec![("b", "b\n")], false, Some(vec!["b", "base.txt"])),
+            (vec![("b", "b\n")], true, Some(vec!["b", "base.txt", "c"])),
+            (vec![("base.txt", "base\n")], false, Some(vec!["base.txt"])),
+            (vec![("b", "b\n"), ("base.txt", "x\n")], false, None),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (mut repo, base) = init_bare_repo(tmp.path());
+            let mut stack = vec![put_commit(&mut repo, Vec::new(), &files)];
+            if second {
+                let files = [files.as_slice(), &[("c", "c\n")]].concat();
+                stack.push(put_commit(&mut repo, stack.clone(), &files));
+            }
+            let req = PushOntoRequest {
+                target_ref: "main".into(),
+                old_base_oid: None,
+                commit_oids: stack.iter().map(Oid::to_hex).collect(),
+                pack_b64: String::new(),
+                envelopes: Vec::new(),
+                actor: None,
+                allow_conflicts: false,
+            };
+            let (status, res) = execute_push_onto(repo.common_dir(), &req);
+            let after = Repository::open(tmp.path()).unwrap();
+            let tip = after.refs().resolve("refs/heads/main").unwrap();
+            let Some(expected) = expected else {
+                assert_eq!((status, tip), (409, base), "{res:?}");
+                continue;
+            };
+            assert_eq!(status, 200, "{res:?}");
+            let commit = Commit::decode(&after.get_object(&tip).unwrap().payload).unwrap();
+            let tree = after.get_object(&commit.tree).unwrap();
+            let tree = Tree::decode(&tree.payload, after.oid_kind()).unwrap();
+            let names: Vec<_> = tree.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, expected);
+        }
     }
 }

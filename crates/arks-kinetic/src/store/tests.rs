@@ -342,6 +342,48 @@ fn rebase_commit_algebraic_preserves_merge_secondary_parents_and_pins_refs() {
 }
 
 #[test]
+fn a_commit_without_parent_keeps_the_files_of_its_new_base() {
+    let dir = TempDir::new().unwrap();
+    let mut repo = init_temp_repo(dir.path());
+    let kstore = KineticStore::open(repo.common_dir()).unwrap();
+    let commit = |repo: &mut Repository, name: &str, text: &[u8], ts| {
+        let tree = put_single_file_tree(repo, name, text);
+        put_raw_commit(repo, tree, vec![], name, ts)
+    };
+    let base = commit(&mut repo, "a.txt", b"a\n", 10);
+    for (name, text, names, conflict) in [
+        ("b.txt", b"b\n", vec!["a.txt", "b.txt"], false),
+        ("a.txt", b"a\n", vec!["a.txt"], false),
+        ("a.txt", b"b\n", vec!["a.txt"], true),
+    ] {
+        let other = commit(&mut repo, name, text, 11);
+        for old_base in [base, other] {
+            let (new, _, outcome) = kstore
+                .rebase_commit_algebraic(
+                    &mut repo,
+                    &other,
+                    &old_base,
+                    &base,
+                    "tester",
+                    MutationCause::Rebase,
+                    SameChangePolicy::Accept,
+                    &ResolverRegistry::default(),
+                    true,
+                )
+                .unwrap();
+            let new = Commit::decode(&repo.get_object(&new).unwrap().payload).unwrap();
+            assert_eq!(new.parents, vec![base], "{name}");
+            let tree = repo.get_object(&new.tree).unwrap();
+            let tree = Tree::decode(&tree.payload, repo.oid_kind()).unwrap();
+            let found: Vec<_> = tree.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(found, names, "{name}");
+            let stop = outcome.conflict_manifest.is_some_and(|m| !m.is_empty());
+            assert_eq!(stop, conflict, "{name}");
+        }
+    }
+}
+
+#[test]
 fn gc_and_prune_all_cleans_obsolete_kmeta_conflicts_and_keep_refs() {
     let dir = TempDir::new().unwrap();
     let mut repo = init_temp_repo(dir.path());
