@@ -305,6 +305,7 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
                 repo: Some(&repo),
                 reflog: None,
                 mark: None,
+                mailmap: mailmap.as_ref(),
             },
         },
         shown_one: false,

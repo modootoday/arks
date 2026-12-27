@@ -339,36 +339,13 @@ impl HeaderFmt<'_> {
             }
             Pretty::TFormat(f) if f.is_empty() => String::new(),
             Pretty::TFormat(f) => {
-                let mut line = self.expand(f, oid, c);
+                let mut line = expand_ctx(f, oid, c, &self.ctx);
                 line.push(b'\n');
                 return line;
             }
-            Pretty::Format(f) => return self.expand(f, oid, c),
+            Pretty::Format(f) => return expand_ctx(f, oid, c, &self.ctx),
         };
         text.into_bytes()
-    }
-
-    fn expand(&self, f: &str, oid: &Oid, c: &Commit) -> Vec<u8> {
-        match self.mailmap {
-            Some(m)
-                if f.contains("%aN")
-                    || f.contains("%aE")
-                    || f.contains("%cN")
-                    || f.contains("%cE") =>
-            {
-                let mut c2 = c.clone();
-                let (an, ae) = m.map(&c.author.name, &c.author.email);
-                let (cn, ce) = m.map(&c.committer.name, &c.committer.email);
-                let f = f
-                    .replace("%aN", &an)
-                    .replace("%aE", &ae)
-                    .replace("%cN", &cn)
-                    .replace("%cE", &ce);
-                c2.message = c.message.clone();
-                expand_ctx(&f, oid, &c2, &self.ctx)
-            }
-            _ => expand_ctx(f, oid, c, &self.ctx),
-        }
     }
 }
 
