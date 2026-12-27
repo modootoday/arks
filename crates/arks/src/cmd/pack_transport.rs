@@ -215,6 +215,7 @@ pub fn cmd_send_pack(args: &[String]) -> CliResult<()> {
             &list,
             &arks_remote::PushOptions {
                 push_options: p.values("push-option"),
+                seen: None,
             },
         )
         .map_err(|e| CliError::Msg(e.to_string()))?;

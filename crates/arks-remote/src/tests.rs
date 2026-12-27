@@ -1454,6 +1454,168 @@ fn dumb_http_force_with_lease_cas_under_lock() {
 }
 
 #[test]
+fn a_dumb_deletion_needs_the_id_that_the_push_has_seen() {
+    use crate::push::{push_http_with, zero_oid};
+    use arks_server::{ServeHttpOptions, spawn_loopback_with_opts, update_server_info};
+    use std::sync::atomic::Ordering;
+
+    let base = tempfile::TempDir::new().unwrap();
+    let bare = base.path().join("repo.git");
+    let (_, tip) = seed_bare_for_daemon(&bare);
+    let mut repo = Repository::open(&bare).unwrap();
+    repo.refs_mut()
+        .update("refs/heads/topic", &tip, None)
+        .unwrap();
+    update_server_info(&repo).unwrap();
+    let options = ServeHttpOptions {
+        dumb_only: true,
+        ..ServeHttpOptions::default()
+    };
+    let (addr, stop, handle) = spawn_loopback_with_opts(bare.clone(), options).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let dest = tempfile::TempDir::new().unwrap();
+    let own = dest.path().join("own");
+    let url = format!("http://{addr}/");
+    crate::clone::clone_http(&url, &own).expect("dumb clone");
+    let own = Repository::discover(&own).unwrap();
+    let gone = [PushUpdate {
+        refname: "refs/heads/topic".into(),
+        new_oid: zero_oid(),
+        expected_old: None,
+    }];
+    let before = Oid::from_hex("1111111111111111111111111111111111111111").unwrap();
+    let push = |seen: Oid| {
+        let opts = PushOptions {
+            seen: Some(vec![("refs/heads/topic".into(), seen)]),
+            ..PushOptions::default()
+        };
+        push_http_with(&own, &url, &gone, &opts)
+    };
+    let err = push(before).unwrap_err();
+    assert!(matches!(err, RemoteError::Rejected(_)), "{err}");
+    assert_eq!(repo.refs().resolve("refs/heads/topic").unwrap(), tip);
+    push(tip).expect("the id that the ref has");
+    assert!(repo.refs().resolve("refs/heads/topic").is_err());
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
+
+/// A server on which another push moves `main` when the first lock is asked for.
+struct Moves {
+    inner: crate::http::UreqTransport,
+    server: std::path::PathBuf,
+    to: Option<Oid>,
+}
+
+impl crate::transport::Transport for Moves {
+    fn exchange(&mut self, request: &HttpRequest) -> Result<HttpResponse, RemoteError> {
+        if request.method == "LOCK"
+            && request.url.ends_with("refs/heads/main")
+            && let Some(to) = self.to.take()
+        {
+            let mut repo = Repository::open(&self.server).unwrap();
+            repo.refs_mut()
+                .update("refs/heads/main", &to, None)
+                .unwrap();
+        }
+        self.inner.exchange(request)
+    }
+}
+
+#[test]
+fn a_dumb_push_compares_the_ref_under_its_lock() {
+    use crate::push::{PushRefStatus, push_report_with};
+    use arks_server::{ServeHttpOptions, spawn_loopback_with_opts, update_server_info};
+
+    let base = tempfile::TempDir::new().unwrap();
+    let bare = base.path().join("repo.git");
+    let (_, tip) = seed_bare_for_daemon(&bare);
+    update_server_info(&Repository::open(&bare).unwrap()).unwrap();
+    let options = ServeHttpOptions {
+        dumb_only: true,
+        ..ServeHttpOptions::default()
+    };
+    let (addr, stop, handle) = spawn_loopback_with_opts(bare.clone(), options).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let url = format!("http://{addr}/");
+    let clone = |name: &str| {
+        let own = base.path().join(name);
+        crate::clone::clone_http(&url, &own).expect("dumb clone");
+        Repository::discover(&own).unwrap()
+    };
+    let (mut other, mut own) = (clone("other"), clone("own"));
+    let to = |refname: &str, new_oid: Oid| PushUpdate {
+        refname: refname.into(),
+        new_oid,
+        expected_old: None,
+    };
+    let theirs = commit_file(&mut other, "a", b"theirs\n", "theirs").unwrap();
+    push_http(&other, &url, &[to("refs/heads/theirs", theirs)]).unwrap();
+    let ours = commit_file(&mut own, "a", b"ours\n", "ours").unwrap();
+
+    let main = || {
+        let repo = Repository::open(&bare).unwrap();
+        repo.refs().resolve("refs/heads/main").unwrap()
+    };
+    let push = |moves_to: Option<Oid>| {
+        let mut transport = Moves {
+            inner: crate::http::UreqTransport::new(),
+            server: bare.clone(),
+            to: moves_to,
+        };
+        let opts = PushOptions {
+            seen: Some(vec![("refs/heads/main".into(), tip)]),
+            ..PushOptions::default()
+        };
+        let list = [to("refs/heads/main", ours)];
+        push_with(&mut transport, &own, &url, &list, &opts)
+    };
+    let err = push(Some(theirs)).unwrap_err();
+    assert!(matches!(err, RemoteError::Rejected(_)), "{err}");
+    assert_eq!(main(), theirs);
+    Repository::open(&bare)
+        .unwrap()
+        .refs_mut()
+        .update("refs/heads/main", &tip, None)
+        .unwrap();
+    push(None).expect("the ref has not moved");
+    assert_eq!(main(), ours);
+
+    // The second of three moves: it alone is refused, and the one behind it is still sent.
+    let mut transport = Moves {
+        inner: crate::http::UreqTransport::new(),
+        server: bare.clone(),
+        to: Some(theirs),
+    };
+    let later = commit_file(&mut own, "a", b"later\n", "later").unwrap();
+    let names = ["refs/heads/first", "refs/heads/main", "refs/heads/third"];
+    let list = names.map(|name| to(name, later));
+    let opts = PushOptions {
+        seen: Some(vec![("refs/heads/main".into(), ours)]),
+        ..PushOptions::default()
+    };
+    let report = push_report_with(&mut transport, &own, &url, &list, &opts).unwrap();
+    let ends: Vec<_> = report.into_iter().map(|r| r.status).collect();
+    let why = format!("is at {} but expected {}", theirs.to_hex(), ours.to_hex());
+    let as_told = [
+        PushRefStatus::Ok,
+        PushRefStatus::Rejected(why),
+        PushRefStatus::Ok,
+    ];
+    assert_eq!(ends, as_told);
+    assert_eq!(main(), theirs);
+    let repo = Repository::open(&bare).unwrap();
+    for name in ["refs/heads/first", "refs/heads/third"] {
+        assert_eq!(repo.refs().resolve(name).unwrap(), later);
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}
+
+#[test]
 fn smart_http_force_with_lease_and_push_options() {
     use crate::push::{PushOptions, PushUpdate, push_http_with};
     use arks_server::spawn_loopback;
@@ -1501,6 +1663,7 @@ fn smart_http_force_with_lease_and_push_options() {
         }],
         &PushOptions {
             push_options: vec!["ci.skip".into()],
+            seen: None,
         },
     )
     .expect("force-with-lease + push-option");
@@ -1646,7 +1809,7 @@ fn receive_pack_listing_reports_advertised_refs() {
     let tip = peer
         .seed_file("refs/heads/main", "README", b"one\n", "one")
         .unwrap();
-    let refs = crate::ls_remote::advertised_http(
+    let (refs, _) = crate::ls_remote::advertised_http(
         &mut peer,
         "http://memory.test/repo.git",
         "git-receive-pack",

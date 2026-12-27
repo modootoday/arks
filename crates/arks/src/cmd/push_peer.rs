@@ -1,0 +1,69 @@
+//! What the receiving end of a push has, as the push sees it.
+
+use crate::error::{CliError, CliResult};
+use arks_oid::Oid;
+use std::collections::HashSet;
+use std::ops::Deref;
+
+/// The refs of the receiving end, for the names, `--prune`, `--mirror` and the decision on each
+/// ref: those of a repository by path, or the receive-pack advertisement of a server.
+pub(crate) struct PeerRefs {
+    url: String,
+    refs: Vec<(String, Oid)>,
+    /// For a server that only hands out files: the refs whose own file was asked for.
+    asked: Option<HashSet<String>>,
+}
+
+impl Deref for PeerRefs {
+    type Target = [(String, Oid)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.refs
+    }
+}
+
+impl PeerRefs {
+    pub fn of(url: &str) -> CliResult<Self> {
+        let (refs, plain) = if arks_remote::is_local_remote(url) {
+            let repo =
+                arks_remote::open_local_remote(url).map_err(|e| CliError::fatal(e.to_string()))?;
+            (repo.refs().list_refs("refs/")?, false)
+        } else {
+            let (refs, plain) = arks_remote::ls_remote_for_push(url)?;
+            let below = refs.into_iter().filter(|r| r.name.starts_with("refs/"));
+            (below.map(|r| (r.name, r.oid)).collect(), plain)
+        };
+        Ok(Self {
+            url: url.to_string(),
+            refs,
+            asked: plain.then(HashSet::new),
+        })
+    }
+
+    /// The listing of a plain server is as old as its last writer, and a push of ours is none: there
+    /// the file of each of these refs counts. Another peer has told its refs already.
+    pub fn ask(&mut self, names: impl IntoIterator<Item = String>) -> CliResult<()> {
+        let Some(asked) = &mut self.asked else {
+            return Ok(());
+        };
+        let new: Vec<String> = names
+            .into_iter()
+            .filter(|n| asked.insert(n.clone()))
+            .collect();
+        for (name, id) in arks_remote::own_files_of_refs(&self.url, &new)? {
+            match self.refs.iter_mut().find(|(n, _)| *n == name) {
+                Some(known) => known.1 = id,
+                None => self.refs.push((name, id)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The same for the refs that `dst` can mean.
+    pub fn ask_short(&mut self, dst: &str) -> CliResult<()> {
+        if dst.is_empty() || dst.starts_with("refs/") {
+            return Ok(());
+        }
+        self.ask(["heads", "tags"].map(|kind| format!("refs/{kind}/{dst}")))
+    }
+}

@@ -15,7 +15,7 @@ use crate::advertise::{AdvertisedRef, Advertisement};
 use crate::config::{fetch_specs_for, map_refspec};
 use crate::error::RemoteError;
 use crate::fetch::{FetchOptions, FetchOutcome};
-use crate::push::{PushUpdate, objects_to_send, zero_oid};
+use crate::push::{PushOptions, PushUpdate, objects_to_send, zero_oid};
 use crate::transport::{HttpRequest, Transport, header, require_success};
 use crate::url::join_url;
 use arks_object::{
@@ -332,14 +332,17 @@ fn get_bytes<T: Transport>(
 /// discovery (smart→dumb fallback; no second GET required).
 ///
 /// Zero `new_oid` updates are remote ref deletes (S3 / WebDAV `DELETE`).
+///
+/// The refs that were refused, with the reason; the others are written.
 pub(crate) fn push_dumb_with<T: Transport>(
     transport: &mut T,
     repo: &Repository,
     url: &str,
     updates: &[PushUpdate],
     info_body: &[u8],
-) -> Result<(), RemoteError> {
-    let ad = parse_dumb_info_refs(info_body)?;
+    opts: &PushOptions,
+) -> Result<Vec<(String, String)>, RemoteError> {
+    let mut ad = parse_dumb_info_refs(info_body)?;
     crate::advertise::ensure_remote_object_format(repo, &ad)?;
     // Optional PROPFIND — arks server always supports exclusive write locks.
     let _ = transport.exchange(&HttpRequest {
@@ -351,18 +354,20 @@ pub(crate) fn push_dumb_with<T: Transport>(
 
     let head_target = remote_head_symref(transport, url)?;
 
+    if opts.seen.is_none() {
+        let names: Vec<String> = updates.iter().map(|u| u.refname.clone()).collect();
+        for (name, oid) in own_files(transport, url, &names)? {
+            ad.refs.retain(|r| r.name != name);
+            ad.refs.push(AdvertisedRef { name, oid });
+        }
+    }
     let mut tips = Vec::new();
     let mut bases = Vec::new();
-    // (advertised_old, new, refname, expected_old lease)
-    let mut planned: Vec<(Oid, Oid, String, Option<Oid>)> = Vec::new();
-    let mut deletes: Vec<String> = Vec::new();
+    // (old, new, refname)
+    let mut planned: Vec<(Oid, Oid, String)> = Vec::new();
+    let mut deletes: Vec<(String, Oid)> = Vec::new();
     for update in updates {
-        let old = ad
-            .refs
-            .iter()
-            .find(|r| r.name == update.refname)
-            .map(|r| r.oid)
-            .unwrap_or_else(zero_oid);
+        let old = opts.old_id(&ad, &update.refname);
         if let Some(expect) = update.expected_old {
             // Fail closed early when the advertised tip already moved.
             if old != expect {
@@ -384,17 +389,16 @@ pub(crate) fn push_dumb_with<T: Transport>(
                     update.refname
                 )));
             }
-            deletes.push(update.refname.clone());
+            deletes.push((update.refname.clone(), old));
             continue;
         }
         if old == update.new_oid {
             continue;
         }
         if !old.as_bytes().iter().all(|b| *b == 0) {
-            // `--force-with-lease` (expected_old set) is a safer force: when the
-            // lease matches, allow non-fast-forward (same honesty as smart-pack).
-            // Without a lease, dumb push stays FF-only.
-            if update.expected_old.is_none() {
+            // A caller that has looked before (`seen`) has decided on a value that is no
+            // fast-forward, and so has a lease. Without either, only a fast-forward goes.
+            if update.expected_old.is_none() && opts.seen.is_none() {
                 let anc = ancestor_set(repo, update.new_oid)
                     .map_err(|e| RemoteError::Msg(e.to_string()))?;
                 if !anc.contains(&old) {
@@ -409,15 +413,10 @@ pub(crate) fn push_dumb_with<T: Transport>(
             }
         }
         tips.push(update.new_oid);
-        planned.push((
-            old,
-            update.new_oid,
-            update.refname.clone(),
-            update.expected_old,
-        ));
+        planned.push((old, update.new_oid, update.refname.clone()));
     }
     if planned.is_empty() && deletes.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let needed = objects_to_send(repo, &tips, &bases)?;
@@ -428,61 +427,65 @@ pub(crate) fn push_dumb_with<T: Transport>(
         upload_loose(transport, url, &oid, obj)?;
     }
 
-    for (_old, new, refname, lease) in &planned {
-        let token = dav_lock(transport, url, refname)?;
-        // CAS-over-DAV subset: under exclusive LOCK, re-GET the tip and refuse
-        // when `--force-with-lease` expected_old no longer matches (O4 dumb).
-        if let Some(expect) = lease {
-            match dav_get_ref_oid(transport, url, refname) {
-                Ok(Some(current)) if current != *expect => {
-                    let _ = dav_unlock(transport, url, refname, &token);
-                    return Err(RemoteError::Rejected(format!(
-                        "force-with-lease failed for {}: expected {}, remote has {}",
-                        refname,
-                        expect.to_hex(),
-                        current.to_hex()
-                    )));
-                }
-                Ok(None) if !expect.as_bytes().iter().all(|b| *b == 0) => {
-                    let _ = dav_unlock(transport, url, refname, &token);
-                    return Err(RemoteError::Rejected(format!(
-                        "force-with-lease failed for {}: expected {}, remote has no tip",
-                        refname,
-                        expect.to_hex()
-                    )));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    let _ = dav_unlock(transport, url, refname, &token);
-                    return Err(e);
-                }
-            }
-        }
-        let ref_url = join_url(url, refname);
-        let body = format!("{}\n", new.to_hex()).into_bytes();
-        let put = transport.exchange(&HttpRequest {
-            method: "PUT".into(),
-            url: ref_url,
-            headers: vec![
-                ("Content-Type".into(), "text/plain".into()),
-                ("If".into(), format!("(<{token}>)")),
-                ("Lock-Token".into(), format!("<{token}>")),
-            ],
-            body,
-        })?;
-        if !(200..300).contains(&put.status) {
-            let _ = dav_unlock(transport, url, refname, &token);
-            return Err(RemoteError::Http(format!(
-                "PUT {refname} -> HTTP {}",
-                put.status
-            )));
-        }
-        dav_unlock(transport, url, refname, &token)?;
+    // Each ref is refused for itself, and those behind it are still sent.
+    let mut refused = Vec::new();
+    let mut written = false;
+    for plan in &planned {
+        let end = dav_put_ref(transport, url, plan);
+        note(end, &plan.2, &mut written, &mut refused)?;
     }
+    for (refname, old) in &deletes {
+        let end = dav_delete_ref(transport, url, refname, old);
+        note(end, refname, &mut written, &mut refused)?;
+    }
+    Ok(refused)
+}
 
-    for refname in &deletes {
-        dav_delete_ref(transport, url, refname)?;
+/// Take down how the push of one ref ended. An error of the connection ends the whole push only
+/// while no ref has been written.
+fn note(
+    end: Result<(), RemoteError>,
+    refname: &str,
+    written: &mut bool,
+    refused: &mut Vec<(String, String)>,
+) -> Result<(), RemoteError> {
+    match end {
+        Ok(()) => *written = true,
+        Err(RemoteError::Rejected(why)) => refused.push((refname.into(), why)),
+        Err(e) if *written => refused.push((refname.into(), e.to_string())),
+        Err(e) => return Err(e),
     }
+    Ok(())
+}
+
+/// Write one ref with its lock held, unless it has moved.
+fn dav_put_ref<T: Transport>(
+    transport: &mut T,
+    url: &str,
+    (old, new, refname): &(Oid, Oid, String),
+) -> Result<(), RemoteError> {
+    let token = dav_lock_unmoved(transport, url, refname, old)?;
+    let ref_url = join_url(url, refname);
+    let body = format!("{}\n", new.to_hex()).into_bytes();
+    let put = transport.exchange(&HttpRequest {
+        method: "PUT".into(),
+        url: ref_url,
+        headers: vec![
+            ("Content-Type".into(), "text/plain".into()),
+            ("If".into(), format!("(<{token}>)")),
+            ("Lock-Token".into(), format!("<{token}>")),
+        ],
+        body,
+    })?;
+    if !(200..300).contains(&put.status) {
+        let _ = dav_unlock(transport, url, refname, &token);
+        return Err(RemoteError::Http(format!(
+            "PUT {refname} -> HTTP {}",
+            put.status
+        )));
+    }
+    // The ref is written, whatever becomes of the lock.
+    let _ = dav_unlock(transport, url, refname, &token);
     Ok(())
 }
 
@@ -515,8 +518,9 @@ fn dav_delete_ref<T: Transport>(
     transport: &mut T,
     base: &str,
     refname: &str,
+    old: &Oid,
 ) -> Result<(), RemoteError> {
-    let token = dav_lock(transport, base, refname)?;
+    let token = dav_lock_unmoved(transport, base, refname, old)?;
     let del = transport.exchange(&HttpRequest {
         method: "DELETE".into(),
         url: join_url(base, refname),
@@ -606,6 +610,73 @@ fn upload_loose<T: Transport>(
         )));
     }
     Ok(())
+}
+
+/// Lock a ref that still has the id `old`; the token of the lock.
+fn dav_lock_unmoved<T: Transport>(
+    transport: &mut T,
+    base: &str,
+    refname: &str,
+    old: &Oid,
+) -> Result<String, RemoteError> {
+    let token = dav_lock(transport, base, refname)?;
+    let still = tip_under_lock(transport, base, refname).and_then(|now| match now == *old {
+        true => Ok(()),
+        false => Err(RemoteError::Rejected(format!(
+            "is at {} but expected {}",
+            now.to_hex(),
+            old.to_hex()
+        ))),
+    });
+    if let Err(e) = still {
+        let _ = dav_unlock(transport, base, refname, &token);
+        return Err(e);
+    }
+    Ok(token)
+}
+
+/// The ids of those of `names` that have a file of their own on a plain server. The file is
+/// right where the listing is old: a push of ours writes the one and not the other. A ref
+/// without a file can be a packed one, and the listing speaks for it.
+pub fn own_files_of_refs(url: &str, names: &[String]) -> Result<Vec<(String, Oid)>, RemoteError> {
+    own_files(&mut crate::http::UreqTransport::new(), url, names)
+}
+
+fn own_files<T: Transport>(
+    transport: &mut T,
+    url: &str,
+    names: &[String],
+) -> Result<Vec<(String, Oid)>, RemoteError> {
+    let mut found = Vec::new();
+    for name in names {
+        if let Some(id) = dav_get_ref_oid(transport, url, name)? {
+            found.push((name.clone(), id));
+        }
+    }
+    Ok(found)
+}
+
+/// The id that the ref has now, zero when there is none; to be asked with its lock held. A
+/// packed ref has no file of its own, so then a fresh listing speaks for it. A plain server does
+/// not keep the listing fresh: a ref that was deleted since is still in it and counts as there.
+fn tip_under_lock<T: Transport>(
+    transport: &mut T,
+    base: &str,
+    refname: &str,
+) -> Result<Oid, RemoteError> {
+    if let Some(now) = dav_get_ref_oid(transport, base, refname)? {
+        return Ok(now);
+    }
+    let listing = transport.exchange(&HttpRequest {
+        method: "GET".into(),
+        url: join_url(base, "info/refs"),
+        headers: Vec::new(),
+        body: Vec::new(),
+    })?;
+    require_success(&listing, "info/refs")?;
+    let listed = parse_dumb_info_refs(&listing.body)?;
+    let entry = listed.refs.iter().find(|r| r.name == refname);
+    Ok(entry.map_or_else(zero_oid, |r| r.oid))
 }
 
 /// Read current tip OID for a ref under dumb HTTP (for CAS-over-DAV lease).

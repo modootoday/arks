@@ -120,6 +120,7 @@ pub mod pull;
 mod pull_replay;
 pub mod push;
 mod push_by_path;
+mod push_peer;
 pub mod range_diff;
 pub mod raw_diff;
 pub mod rebase;
