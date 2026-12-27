@@ -58,7 +58,7 @@ pub fn cmd_add_interactive_helper(args: &[String]) -> CliResult<()> {
     match mode.as_deref() {
         None => ip::cmd_add_interactive(&rest),
         Some("stage") => ip::cmd_add_patch_hunks(&rest),
-        Some("stash") => ip::cmd_stash_patch(&rest),
+        Some("stash") => ip::cmd_stash_patch(&rest, 1),
         Some("reset") => ip::cmd_reset_patch(&rest),
         Some("checkout" | "worktree") => ip::cmd_checkout_patch(&rest),
         Some(m) => Err(CliError::fatal(format!("unknown --patch mode: {m}"))),

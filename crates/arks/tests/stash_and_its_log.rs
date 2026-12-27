@@ -95,7 +95,7 @@ fn no_entry_without_its_log() {
     block_log(r);
     let (code, _, said) = run(ARKS, r, &["stash"]);
     let want = "Cannot save the current status\n";
-    assert_eq!((code, said.as_str()), (128, want));
+    assert_eq!((code, said.as_str()), (1, want));
     let (code, _, said) = run(ARKS, r, &["stash", "store", "-m", "x", commit]);
     let want = format!(
         "error: update_ref failed for ref 'refs/stash': cannot update the ref 'refs/stash': \
@@ -112,6 +112,11 @@ fn no_entry_without_its_log() {
 fn a_locked_ref_leaves_all_as_it_is() {
     for args in [
         &["stash"][..],
+        &["stash", "--", "f"],
+        &["stash", "push"],
+        &["stash", "save", "words"],
+        &["stash", "-q"],
+        &["stash", "push", "-q"],
         &["stash", "drop"],
         &["stash", "drop", "stash@{1}"],
         &["stash", "clear"],
@@ -122,8 +127,12 @@ fn a_locked_ref_leaves_all_as_it_is() {
         lock(r, REF_LOCK);
         let (code, _, said) = run(ARKS, r, args);
         let clear = args.contains(&"clear");
-        assert_eq!(code, if clear { 1 } else { 128 }, "{args:?}: {said}");
-        if args.len() > 1 {
+        // Without the word `push` or `save` a stash ends with 1.
+        let one = clear || matches!(args, ["stash"] | ["stash", "--" | "-q", ..]);
+        assert_eq!(code, if one { 1 } else { 128 }, "{args:?}: {said}");
+        if args.contains(&"-q") {
+            assert_eq!(said, "", "{args:?}");
+        } else if clear || args.contains(&"drop") {
             assert!(said.starts_with("error: cannot lock ref 'refs/stash': Unable to create"));
             assert_eq!(said.contains("Could not drop stash entry"), !clear);
         } else {
