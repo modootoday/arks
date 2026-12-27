@@ -289,6 +289,7 @@ fn dispatch_authenticated_request(
 ) -> HttpResponse {
     if let Some(cfg) = &opts.basic_auth
         && !cfg.check_authorization(req.authorization.as_deref())
+        && !super::connection::has_ssh_lfs_header(req, git_dir, opts)
     {
         return HttpResponse {
             status: 401,

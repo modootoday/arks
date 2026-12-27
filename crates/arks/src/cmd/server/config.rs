@@ -852,6 +852,7 @@ Usage:
 
 Note: Distinct from `arks config` (repository Git config) and `arks hub` client settings.
 Config file: ~/.config/arks/serve.conf (or ARKS_SERVE_CONFIG).
+ARKS_SERVE_PUBLIC_URL: address of this server for LFS over SSH, when a proxy stands in front.
 
 Keys:
   bind, http, ssh, forge, forge_listen, ssh_listen, forge_data,

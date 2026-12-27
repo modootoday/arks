@@ -1061,6 +1061,19 @@ fn resolve_lfs_stream_repo_dir(
     }
 }
 
+/// Whether `req` has a header from `git-lfs-authenticate` that is good for its repository.
+pub(super) fn has_ssh_lfs_header(
+    req: &HttpRequest,
+    git_dir: &Path,
+    opts: &ServeHttpOptions,
+) -> bool {
+    let Some((repo_prefix, _)) = req.path.split_once("/info/lfs/") else {
+        return false;
+    };
+    resolve_lfs_stream_repo_dir(git_dir, repo_prefix, opts.multi_repo_root)
+        .is_some_and(|dir| crate::lfs::ssh_lfs_user(req, &dir).is_some())
+}
+
 fn write_streaming_lfs_200_headers<S: Write>(
     stream: &mut S,
     content_length: u64,

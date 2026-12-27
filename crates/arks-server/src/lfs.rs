@@ -171,6 +171,28 @@ pub fn verify_ssh_lfs_bearer(
     Some(user)
 }
 
+/// The user of a request that has the header from `git-lfs-authenticate`, when the header is
+/// good for the repository in `git_dir` and for what the request asks.
+pub(crate) fn ssh_lfs_user(req: &HttpRequest, git_dir: &Path) -> Option<String> {
+    if !takes_ssh_lfs_header(&req.path) {
+        return None;
+    }
+    let auth = req.authorization.as_deref();
+    if !auth.is_some_and(is_ssh_lfs_bearer_header) {
+        return None;
+    }
+    // The header belongs to the common directory; a linked work tree has another `git_dir`.
+    let common = Repository::open(git_dir).map(|r| r.common_dir().to_path_buf());
+    let common = common.as_deref().unwrap_or(git_dir);
+    verify_ssh_lfs_bearer(auth, common, is_lfs_write_request(req))
+}
+
+/// Whether a request to `path` may have the header from `git-lfs-authenticate`. The lock
+/// requests ask for an account.
+pub(crate) fn takes_ssh_lfs_header(path: &str) -> bool {
+    is_lfs_path(path) && !path.contains("/info/lfs/locks")
+}
+
 /// Returns `true` if `path` targets a Git LFS endpoint under `/info/lfs/`.
 pub fn is_lfs_path(path: &str) -> bool {
     path.contains("/info/lfs/")

@@ -150,6 +150,7 @@ fn build_lfs_authenticate_json(
     repo_common_dir: &Path,
     op_upload: bool,
     effective_user: Option<&str>,
+    reached: Option<std::net::IpAddr>,
 ) -> Result<String, String> {
     let sanitized_rel = sanitize_lfs_repo_arg(repo_arg, is_single_repo)?;
     let base_raw = std::env::var("ARKS_SERVE_LFS_BASE_URL")
@@ -160,7 +161,7 @@ fn build_lfs_authenticate_json(
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
-        .unwrap_or_else(|| "http://127.0.0.1:3000".to_string());
+        .unwrap_or_else(|| crate::serve::http_base_url(reached));
     let base = base_raw.trim().trim_end_matches('/');
     let href = match sanitized_rel {
         Some(rel) => format!("{base}/{rel}/info/lfs"),
@@ -895,6 +896,7 @@ fn dispatch_git_exec_live(
                 repo.common_dir(),
                 is_write,
                 effective_user.as_deref(),
+                pipe.transport.local_ip(),
             ) {
                 Ok(line) => line,
                 Err(reason) => {

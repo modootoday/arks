@@ -824,3 +824,135 @@ fn h2c_and_tls_alpn_h2_serve_smart_http_v2_fetch() {
     tls_stop.store(true, Ordering::SeqCst);
     tls_handle.join().unwrap().unwrap();
 }
+
+#[test]
+fn the_header_of_git_lfs_authenticate_opens_batch_and_objects() {
+    use crate::web_ui::store::{ForgeStore, UserAccount};
+    let root = TempDir::new().unwrap();
+    let repo = root.path().join("r.git");
+    seed_empty_bare(&repo);
+    seed_empty_bare(&root.path().join("other.git"));
+    for name in ["r.git", "other.git"] {
+        let dir = root.path().join(name);
+        let mut store = ForgeStore::load(&dir);
+        store.visibility = "private".into();
+        store.users.push(UserAccount {
+            username: "u".into(),
+            password_hash: "x".into(),
+            role: "maintainer".into(),
+            ssh_keys: Vec::new(),
+            created_at: 1,
+            totp_secret_b32: None,
+            recovery_codes: Vec::new(),
+            external_ids: Vec::new(),
+        });
+        store.save(&dir).unwrap();
+    }
+    let payload = "hello\n";
+    let oid: String = Sha256::digest(payload)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let id = std::process::id();
+    let (download, upload) = (
+        format!("arks_lfs_serve_test_down_{id}"),
+        format!("arks_lfs_serve_test_up_{id}"),
+    );
+    crate::lfs::register_ssh_lfs_token_for_user(download.clone(), &repo, false, 600, Some("u"));
+    crate::lfs::register_ssh_lfs_token_for_user(upload.clone(), &repo, true, 600, Some("u"));
+
+    for (multi_repo_root, basic) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut opts = ServeHttpOptions {
+            basic_auth: basic.then(|| BasicAuthConfig::single("admin", "pw")),
+            multi_repo_root,
+            ..ServeHttpOptions::default()
+        };
+        if multi_repo_root {
+            let pages = crate::web_ui::multi_repo_page_handler_full;
+            opts.pages = Some(pages(root.path(), false, false, false, basic));
+        }
+        let served = if multi_repo_root { root.path() } else { &repo };
+        let (addr, stop, handle) = spawn_loopback_with_opts(served.to_path_buf(), opts).unwrap();
+        let ask = |method: &str, path: &str, token: Option<&str>, body: &str| -> (u16, String) {
+            let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+            let answer = raw_http_exchange(
+                addr,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            let code = answer.split(' ').nth(1).and_then(|c| c.parse().ok());
+            (code.unwrap_or(0), answer)
+        };
+        let what = format!("--root {multi_repo_root}, --basic-auth {basic}");
+        let batch = |operation: &str| {
+            format!(
+                r#"{{"operation":"{operation}","objects":[{{"oid":"{oid}","size":{}}}]}}"#,
+                payload.len()
+            )
+        };
+        let lfs = "/r.git/info/lfs";
+        let batch_path = format!("{lfs}/objects/batch");
+        let (down, up) = (Some(download.as_str()), Some(upload.as_str()));
+        let (code, text) = ask("POST", &batch_path, up, &batch("upload"));
+        assert_eq!(code, 200, "{what}: {text}");
+        assert!(text.contains(&oid), "{what}: {text}");
+        let object = format!("{lfs}/objects/{oid}");
+        assert_eq!(ask("PUT", &object, up, payload).0, 200, "{what}");
+        for token in [down, up] {
+            let (code, text) = ask("POST", &batch_path, token, &batch("download"));
+            assert_eq!(code, 200, "{what}: {text}");
+            assert!(text.contains(&oid), "{what}: {text}");
+            assert!(
+                ask("GET", &object, token, "").1.ends_with(payload),
+                "{what}"
+            );
+        }
+        // The header holds for the operation and the repository that it was made for.
+        assert_eq!(
+            ask("POST", &batch_path, down, &batch("upload")).0,
+            401,
+            "{what}"
+        );
+        assert_eq!(ask("PUT", &object, down, payload).0, 401, "{what}");
+        assert_eq!(
+            ask("POST", &batch_path, None, &batch("download")).0,
+            401,
+            "{what}"
+        );
+        let unknown = Some("arks_lfs_serve_test_unknown");
+        assert_eq!(
+            ask("POST", &batch_path, unknown, &batch("download")).0,
+            401,
+            "{what}"
+        );
+        if multi_repo_root {
+            let other = "/other.git/info/lfs/objects/batch";
+            assert_eq!(ask("POST", other, up, &batch("download")).0, 401, "{what}");
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn the_default_address_for_lfs_is_the_one_of_the_http_listener() {
+    let at = |addr: &str, tls| Some((addr.parse::<SocketAddr>().unwrap(), tls));
+    let reached = Some("192.0.2.7".parse::<IpAddr>().unwrap());
+    for (known, reached, url) in [
+        (
+            at("127.0.0.1:8081", false),
+            reached,
+            "http://127.0.0.1:8081",
+        ),
+        (at("0.0.0.0:8443", true), reached, "https://192.0.2.7:8443"),
+        (at("0.0.0.0:8080", false), None, "http://127.0.0.1:8080"),
+        (at("[::1]:8080", false), None, "http://[::1]:8080"),
+        (None, None, "http://127.0.0.1:8080"),
+    ] {
+        assert_eq!(http_base_url_of(known, reached), url);
+    }
+}

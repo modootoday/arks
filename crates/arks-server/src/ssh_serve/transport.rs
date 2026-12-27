@@ -323,6 +323,11 @@ impl<'a> SshTransport<'a> {
         self.stream.shutdown(Shutdown::Write)
     }
 
+    /// The address of this server that the client has reached.
+    pub(super) fn local_ip(&self) -> Option<std::net::IpAddr> {
+        self.stream.local_addr().ok().map(|a| a.ip())
+    }
+
     pub(super) fn set_read_timeout(&mut self, dur: Option<Duration>) -> std::io::Result<()> {
         self.stream.set_read_timeout(dur)
     }
