@@ -289,3 +289,72 @@ fn an_open_merge_stays() {
         }
     }
 }
+
+/// What is in front of `--` is one branch or commit, and no path.
+#[test]
+fn a_name_in_front_of_two_dashes_is_no_path() {
+    let nul = "fatal: the option '--pathspec-file-nul' requires '--pathspec-from-file'\n";
+    let side = "fatal: '--ours/--theirs' cannot be used with switching branches\n";
+    let overlay = "fatal: '--[no]-overlay' cannot be used with switching branches\n";
+    let two = "fatal: only one reference expected, 2 given.\n";
+    let refused: [(&[&str], &str); 26] = [
+        (&["side", "a", "--"], two),
+        (&["a", "b", "--"], two),
+        (&["a", "--"], "fatal: invalid reference: a\n"),
+        (&["no", "--"], "fatal: invalid reference: no\n"),
+        (&["-", "--"], "fatal: invalid reference: @{-1}\n"),
+        (&["--ours", "side", "--"], side),
+        (&["--ours", "side"], side),
+        (&["-f", "--theirs", "side"], side),
+        (&["--overlay", "side"], overlay),
+        (&["--no-overlay", "side", "--"], overlay),
+        (&["--overlay"], overlay),
+        (&["--ours", "--overlay"], overlay),
+        (&["--no-overlay", "HEAD"], overlay),
+        (&["--ours", "HEAD"], side),
+        (&["side", "a", "--", "a"], two),
+        (&["-f", "side", "a", "--", "b"], two),
+        (&["--no-overlay", "side", "a", "--", "a"], two),
+        (&["a", "b", "--", "a"], two),
+        (&["-p", "side", "a", "--", "a"], two),
+        (&["a", "--", "a"], "fatal: invalid reference: a\n"),
+        (&["no", "--", "a"], "fatal: invalid reference: no\n"),
+        (&["-", "--", "a"], "fatal: invalid reference: @{-1}\n"),
+        (&["--ours", "a", "--", "a"], "fatal: invalid reference: a\n"),
+        (&["--pathspec-file-nul", "a"], nul),
+        (&["--pathspec-file-nul", "side"], nul),
+        (&["--pathspec-file-nul", "-b", "n"], nul),
+    ];
+    for program in programs() {
+        let dir = repository();
+        let root = dir.path();
+        let before = state(root);
+        for (args, message) in refused {
+            let out = run(program, root, &[&["checkout"], args].concat());
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(128), "{program} {args:?}: {said}");
+            assert_eq!(said, message, "{program} {args:?}");
+            assert_eq!(state(root), before, "{program} {args:?}");
+        }
+        // The last branch, by its name and by `-`.
+        for (args, head) in [
+            (&["side", "--"], "refs/heads/side"),
+            (&["-", "--"], "refs/heads/main"),
+            (&["-q", "side", "--"], "refs/heads/side"),
+        ] as [(&[&str], &str); 3]
+        {
+            let out = run(program, root, &[&["checkout"], args].concat());
+            assert_eq!(out.status.code(), Some(0), "{program} {args:?}");
+            assert_eq!(ok(root, &["symbolic-ref", "HEAD"]), head, "{program}");
+            assert_eq!(state(root).0, before.0, "{program} {args:?}");
+            assert_eq!(state(root).1, before.1, "{program} {args:?}");
+        }
+        // Without a name the files stay, and `-f` puts them back.
+        let out = run(program, root, &["checkout", "--"]);
+        assert_eq!(out.status.code(), Some(0), "{program}");
+        assert_eq!(state(root).0, before.0, "{program}");
+        let out = run(program, root, &["checkout", "-f", "main", "--"]);
+        assert_eq!(out.status.code(), Some(0), "{program}");
+        assert_eq!(state(root).0, "one\n", "{program}");
+    }
+}
