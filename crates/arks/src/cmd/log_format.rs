@@ -378,13 +378,36 @@ impl FmtCtx<'_> {
 /// Expand pretty-format placeholders for one commit.
 #[cfg(test)]
 pub fn expand(fmt: &str, oid: &Oid, c: &Commit) -> String {
-    expand_ctx(fmt, oid, c, &FmtCtx::default())
+    String::from_utf8_lossy(&expand_ctx(fmt, oid, c, &FmtCtx::default())).into_owned()
+}
+
+/// What a format gives: text, and with `%x` any bytes.
+#[derive(Default)]
+struct Output(Vec<u8>);
+
+impl Output {
+    fn push(&mut self, c: char) {
+        self.push_str(c.encode_utf8(&mut [0; 4]));
+    }
+
+    fn push_str(&mut self, text: &str) {
+        self.0.extend_from_slice(text.as_bytes());
+    }
+}
+
+/// The byte of two hexadecimal digits. Without two of them nothing is taken.
+fn take_hex_byte(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u8> {
+    let mut probe = chars.clone();
+    let high = probe.next()?.to_digit(16)?;
+    let low = probe.next()?.to_digit(16)?;
+    *chars = probe;
+    u8::try_from(high * 16 + low).ok()
 }
 
 /// [`expand`] honouring `--date=`, decorations, and abbreviation length.
-pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> String {
+pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> Vec<u8> {
     let hex = oid.to_hex();
-    let mut out = String::new();
+    let mut out = Output::default();
     let mut chars = fmt.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch != '%' {
@@ -399,6 +422,10 @@ pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> String 
             '%' => out.push('%'),
             'm' => out.push(ctx.mark.unwrap_or('>')),
             'n' => out.push('\n'),
+            'x' => match take_hex_byte(&mut chars) {
+                Some(byte) => out.0.push(byte),
+                None => out.push_str("%x"),
+            },
             'H' => out.push_str(&hex),
             'h' => out.push_str(&ctx.short_hex(oid)),
             'T' => out.push_str(&c.tree.to_hex()),
@@ -478,7 +505,7 @@ pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> String 
             }
         }
     }
-    out
+    out.0
 }
 
 fn join(it: impl Iterator<Item = String>) -> String {
@@ -786,6 +813,10 @@ mod tests {
         assert_eq!(
             expand("%h %s|%an <%ae>|%%|%x", &oid, &c),
             "0123456 subj line wrapped|A U Thor <author@example.com>|%|%x"
+        );
+        assert_eq!(
+            expand("%h%x09%an%x09%s|%xZ1", &oid, &c),
+            "0123456\tA U Thor\tsubj line wrapped|%xZ1"
         );
         assert_eq!(expand("%b", &oid, &c), "body text\n");
     }

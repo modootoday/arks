@@ -246,7 +246,7 @@ impl HeaderFmt<'_> {
         s
     }
 
-    fn header(&self, oid: &Oid, c: &Commit, mark: &str, from: Option<&Oid>) -> String {
+    fn header(&self, oid: &Oid, c: &Commit, mark: &str, from: Option<&Oid>) -> Vec<u8> {
         let commit_line = || {
             let mut s = String::new();
             if c.parents.len() > 1 && !matches!(self.pretty, Pretty::Raw) {
@@ -264,7 +264,7 @@ impl HeaderFmt<'_> {
             }
             s
         };
-        match &self.pretty {
+        let text = match &self.pretty {
             Pretty::Default => {
                 let mut s = commit_line();
                 s.push_str(&self.person("Author: ", &c.author));
@@ -338,12 +338,17 @@ impl HeaderFmt<'_> {
                 s
             }
             Pretty::TFormat(f) if f.is_empty() => String::new(),
-            Pretty::TFormat(f) => self.expand(f, oid, c) + "\n",
-            Pretty::Format(f) => self.expand(f, oid, c),
-        }
+            Pretty::TFormat(f) => {
+                let mut line = self.expand(f, oid, c);
+                line.push(b'\n');
+                return line;
+            }
+            Pretty::Format(f) => return self.expand(f, oid, c),
+        };
+        text.into_bytes()
     }
 
-    fn expand(&self, f: &str, oid: &Oid, c: &Commit) -> String {
+    fn expand(&self, f: &str, oid: &Oid, c: &Commit) -> Vec<u8> {
         match self.mailmap {
             Some(m)
                 if f.contains("%aN")
@@ -374,7 +379,7 @@ pub(crate) fn format_commit_header(
     c: &Commit,
     spec: &str,
     date: &DateStyle,
-) -> CliResult<String> {
+) -> CliResult<Vec<u8>> {
     let mut v = vec![format!("--pretty={spec}")];
     let pretty = take_pretty(&mut v)?;
     let h = HeaderFmt {
@@ -497,23 +502,24 @@ impl Printer<'_> {
             writeln!(out)?;
         }
         self.shown_one = true;
-        let text = header + &diff_text;
+        let hlen = header.len();
+        let mut text = header;
+        text.extend_from_slice(diff_text.as_bytes());
         if self.opts.graph {
             // `show --graph`: every record is a lone commit.
-            for (i, line) in text.split_inclusive('\n').enumerate() {
+            for (i, line) in text.split_inclusive(|b| *b == b'\n').enumerate() {
                 out.write_all(if i == 0 { b"* " } else { b"  " })?;
-                out.write_all(line.as_bytes())?;
+                out.write_all(line)?;
             }
         } else if lp.is_empty() {
-            out.write_all(text.as_bytes())?;
+            out.write_all(&text)?;
         } else {
             // Diff lines carry the prefix already; prefix header lines.
-            let hlen = text.len() - diff_text.len();
-            for line in text[..hlen].split_inclusive('\n') {
+            for line in text[..hlen].split_inclusive(|b| *b == b'\n') {
                 out.write_all(lp.as_bytes())?;
-                out.write_all(line.as_bytes())?;
+                out.write_all(line)?;
             }
-            out.write_all(diff_text.as_bytes())?;
+            out.write_all(&text[hlen..])?;
         }
         Ok(())
     }
@@ -522,7 +528,7 @@ impl Printer<'_> {
     fn commit_with_graph(
         &mut self,
         out: &mut impl Write,
-        header: &str,
+        header: &[u8],
         diff_text: &str,
     ) -> CliResult<()> {
         let terminator = self.uses_terminator();
@@ -538,23 +544,23 @@ impl Printer<'_> {
         }
         self.shown_one = true;
         let msg = if terminator {
-            header.strip_suffix('\n').unwrap_or(header)
+            header.strip_suffix(b"\n").unwrap_or(header)
         } else {
             header
         };
-        self.missing_newline = !msg.ends_with('\n');
+        self.missing_newline = !msg.ends_with(b"\n");
         while !g.commit_row_next() && !g.finished() {
             writeln!(out, "{}", g.next_row())?;
         }
         out.write_all(g.next_row().as_bytes())?;
-        for (i, line) in msg.split_inclusive('\n').enumerate() {
+        for (i, line) in msg.split_inclusive(|b| *b == b'\n').enumerate() {
             if i > 0 {
                 out.write_all(g.next_row().as_bytes())?;
             }
-            out.write_all(line.as_bytes())?;
+            out.write_all(line)?;
         }
         if !g.finished() {
-            if !msg.is_empty() && !msg.ends_with('\n') {
+            if !msg.is_empty() && !msg.ends_with(b"\n") {
                 writeln!(out)?;
             }
             let mut first = true;
@@ -565,7 +571,7 @@ impl Printer<'_> {
                 first = false;
                 out.write_all(g.next_row().as_bytes())?;
             }
-            if msg.ends_with('\n') {
+            if msg.ends_with(b"\n") {
                 writeln!(out)?;
             }
         }
