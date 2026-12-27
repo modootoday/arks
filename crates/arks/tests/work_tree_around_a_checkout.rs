@@ -246,6 +246,30 @@ fn a_staged_file_goes_only_when_the_work_tree_still_has_what_was_staged() {
     }
 }
 
+/// The name of a file in the index stands above a new file, and an ignore rule matches it.
+#[test]
+fn a_staged_file_above_a_new_one_is_not_left_beside_it() {
+    let setup = |dir: &Path| {
+        git(dir, &["checkout", "-q", "-b", "old", "main~1"]);
+        write(dir, ".git/info/exclude", "n\n");
+        write(dir, "n", "staged\n");
+        git(dir, &["add", "-f", "n"]);
+        write(dir, "n", "edited\n");
+    };
+    let commands: [&[&str]; 2] = [&["checkout", "-q", "up"], &["cherry-pick", "-n", "up"]];
+    for (command, goes_on) in commands.into_iter().zip([true, false]) {
+        let [theirs, ours] = ["git", ARKS].map(|program| {
+            let tmp = tempfile::tempdir().unwrap();
+            history(tmp.path());
+            setup(tmp.path());
+            let (code, _) = run(program, tmp.path(), command);
+            (code == Some(0), state(tmp.path()))
+        });
+        assert_eq!(theirs.0, goes_on, "{command:?}");
+        assert_eq!(ours, theirs, "{command:?}");
+    }
+}
+
 #[test]
 fn nothing_is_written_while_the_index_is_locked() {
     for command in COMMANDS {

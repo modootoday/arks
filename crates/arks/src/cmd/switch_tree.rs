@@ -493,9 +493,14 @@ pub(crate) fn two_way_switch(
     if !inserts.is_empty() {
         let new: std::collections::HashSet<&str> =
             inserts.iter().map(|e| e.path.as_str()).collect();
+        fn above(path: &str) -> impl Iterator<Item = &str> {
+            path.match_indices('/').map(|(end, _)| &path[..end])
+        }
+        let dirs: std::collections::HashSet<&str> =
+            new.iter().flat_map(|path| above(path)).collect();
+        // No name can be a file and a directory.
         index.entries.retain(|e| {
-            let mut ends = e.path.match_indices('/').map(|(end, _)| &e.path[..end]);
-            !ends.any(|dir| new.contains(dir))
+            !dirs.contains(e.path.as_str()) && !above(&e.path).any(|dir| new.contains(dir))
         });
         index.entries.extend(inserts);
         sort_entries(&mut index.entries);

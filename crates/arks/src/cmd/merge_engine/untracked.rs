@@ -107,6 +107,7 @@ pub(super) fn refuse_untracked(
     keep: bool,
 ) -> CliResult<()> {
     let written: Vec<&str> = files_written(ops, keep).collect();
+    refuse_file_above(repo, work, ops, &written)?;
     let files = untracked_in_the_way(repo, work, written.iter().copied())?;
     let mut in_the_way = directories_in_the_way(repo, work, ops, &written)?;
     in_the_way.files = files.into_iter().map(str::to_owned).collect();
@@ -115,6 +116,34 @@ pub(super) fn refuse_untracked(
     }
     let text = in_the_way.text(&[], "merge", "merge");
     Err(CliError::Exit(1, format!("error: {text}")))
+}
+
+/// Refuse where a file of the index stands in the place of a directory that is needed: it does
+/// not give way, ignored or not.
+fn refuse_file_above(
+    repo: &Repository,
+    work: &Path,
+    ops: &[WorkOp],
+    written: &[&str],
+) -> CliResult<()> {
+    let above = |path: &&str| {
+        let place = in_the_place_of(work, path)?;
+        (place.len() < path.len()).then(|| (path.to_string(), place.to_string()))
+    };
+    let above: Vec<(String, String)> = written.iter().filter_map(above).collect();
+    if above.is_empty() {
+        return Ok(());
+    }
+    let index = crate::util::read_index(repo)?;
+    for (path, place) in above {
+        let goes = |op: &WorkOp| matches!(op, WorkOp::Remove(path) if *path == place);
+        if index.entries.iter().any(|e| e.path == place) && !ops.iter().any(goes) {
+            return Err(CliError::Msg(format!(
+                "{path}: non-directory component '{place}' in the way"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The directories in the place of files to write that have untracked files in them.
