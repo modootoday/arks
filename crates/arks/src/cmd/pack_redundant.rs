@@ -5,6 +5,7 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-pack-redundant>.
 
+use super::pathspec_args::shown;
 use crate::error::{CliError, CliResult};
 use crate::util::{asked_git_dir, cwd, open_repo};
 use arks_oid::Oid;
@@ -176,7 +177,7 @@ impl Listed {
         let index = fs::read(self.dir.join(&file)).ok()?;
         match objects_in(&index, repo) {
             Err(why) => {
-                let path = self.shown.join(&file).display().to_string();
+                let path = format!("{}/{file}", self.shown.display());
                 eprintln!("error: {}", why.replace("{}", &path));
                 None
             }
@@ -197,7 +198,7 @@ fn packs_of_alternates(repo: &Repository) -> CliResult<Vec<Listed>> {
     while let Some(store) = stores.pop() {
         if seen.insert(store.objects_dir().to_path_buf()) {
             let dir = store.objects_dir().join("pack");
-            found.extend(packs_in(&dir, &dir)?);
+            found.extend(packs_in(&dir, &as_git_writes(dir.clone()))?);
             stores.extend(store.alternate_stores().iter().rev());
         }
     }
@@ -349,25 +350,36 @@ fn choose(
     }
 }
 
+/// `dir` as Git for Windows writes it, `C:/r`; elsewhere as it is, byte by byte.
+fn as_git_writes(dir: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(shown(&dir))
+    } else {
+        dir
+    }
+}
+
 /// The directory of the local packs as git shows it: from the top of the work tree or from the
 /// directory that is named or used as the repository, else the whole path.
 fn shown_pack_dir(repo: &Repository) -> CliResult<PathBuf> {
     let (common, here) = (repo.common_dir(), cwd()?);
-    let is_common = |dir: &Path| arks_repo::resolved_path(dir) == arks_repo::resolved_path(common);
+    // On Windows a directory has several absolute names, and only this one is the same for all.
+    let real = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let is_common = |dir: &Path| real(dir) == real(common);
     let named = asked_git_dir().filter(|dir| !dir.as_os_str().is_empty());
     let git_dir = if let Some(named) = named {
         is_common(&here.join(&named)).then_some(named)
     } else if is_common(&here) {
         Some(PathBuf::from("."))
     } else {
-        let below = arks_repo::resolved_path(&here).starts_with(arks_repo::resolved_path(common));
+        let below = real(&here).starts_with(real(common));
         let top = repo.work_tree().filter(|_| !below);
         top.filter(|top| is_common(&top.join(".git")))
             .map(|_| PathBuf::from(".git"))
     };
     let objects = git_dir.map(|dir| dir.join("objects"));
     let objects = objects.unwrap_or_else(|| repo.store().objects_dir().to_path_buf());
-    Ok(objects.join("pack"))
+    Ok(as_git_writes(objects.join("pack")))
 }
 
 /// The statistics of `--verbose`, with the pack that was chosen last first, as in git.
