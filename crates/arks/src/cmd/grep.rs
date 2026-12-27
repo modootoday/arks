@@ -21,7 +21,7 @@ mod literal;
 use crate::cmd::bre::Bre;
 use crate::cmd::file_kind::FileKinds;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, read_index, work_tree, work_tree_or_here};
+use crate::util::{open_repo, read_index, work_tree_or_here};
 use literal::{BmhSearcher, LiteralPrefilter};
 use std::fs;
 use std::io::Write;
@@ -688,6 +688,11 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
         paths,
         dashdash,
     } = parse(args)?;
+    crate::cmd::opt_parse::refuse_together(&[
+        ("--no-index", o.no_index),
+        ("--untracked", o.untracked),
+        ("--cached", o.cached),
+    ])?;
     let mut rest = rest.into_iter();
     if !toks.iter().any(|t| matches!(t, Tok::Pat(_))) {
         toks.push(Tok::Pat(
@@ -720,11 +725,6 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
 
     let cwd = crate::util::cwd()?;
     if o.no_index {
-        if o.cached || o.untracked {
-            return Err(CliError::fatal(
-                "--cached or --untracked cannot be used with --no-index",
-            ));
-        }
         let mut all: Vec<String> = rest.chain(paths).collect();
         let specs: Vec<String> = std::mem::take(&mut all)
             .into_iter()
@@ -732,7 +732,7 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
             .collect();
         let (mut ignore, base) = match (o.exclude_standard, open_repo().ok()) {
             (Some(true), Some(repo)) => {
-                let work = work_tree(&repo)?;
+                let work = work_tree_or_here(&repo, false)?;
                 let base = path_below(&work, &cwd);
                 (Some(crate::cmd::ignore::Ignore::new(&work)), base)
             }
@@ -788,7 +788,8 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
             "--cached or --untracked cannot be used with revisions",
         ));
     }
-    let work = work_tree_or_here(&repo, !o.cached && revs.is_empty())?;
+    // `--untracked` searches the current directory then.
+    let work = work_tree_or_here(&repo, !o.cached && !o.untracked && revs.is_empty())?;
     let cwd_is_work = cwd.as_path() == work.as_path();
     let prefix = path_below(&work, &cwd);
     let mut specs: Vec<String> = Vec::new();

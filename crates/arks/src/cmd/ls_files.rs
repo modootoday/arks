@@ -460,7 +460,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
         ));
     }
     let repo = open_repo()?;
-    let reads_files = o.others || o.deleted || o.modified || o.killed || o.eol || has_excludes;
+    let reads_files = o.others || o.deleted || o.modified || o.killed || has_excludes;
     let work = work_tree_or_here(&repo, reads_files)?;
     let cwd_is_work = crate::util::cwd().ok().as_deref() == Some(work.as_path());
     if o.cached

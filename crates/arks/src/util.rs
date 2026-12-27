@@ -462,13 +462,14 @@ pub fn work_tree(repo: &Repository) -> CliResult<PathBuf> {
     }
 }
 
-/// [`work_tree`], or the current directory where there is none and the command reads only
-/// objects and the index: git counts their paths from the top then.
-pub fn work_tree_or_here(repo: &Repository, reads_files: bool) -> CliResult<PathBuf> {
-    match repo.work_tree() {
-        None if !reads_files => cwd(),
-        _ => work_tree(repo),
+/// [`work_tree`], or the current directory where there is none, or where its directory is
+/// missing, and the command can do without: git counts the paths from the top then.
+pub fn work_tree_or_here(repo: &Repository, needs_one: bool) -> CliResult<PathBuf> {
+    let is_there = repo.work_tree().is_some_and(Path::is_dir);
+    if is_there || needs_one {
+        return work_tree(repo);
     }
+    cwd()
 }
 
 pub fn read_index(repo: &Repository) -> CliResult<Index> {
