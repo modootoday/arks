@@ -1419,11 +1419,15 @@ pub fn cmd_clone_with_profile(args: &[String]) -> CliResult<()> {
         clone_cow_helper,
     )
     .map_err(|e| CliError::Msg(e.to_string()))?;
-    if !profile.include.is_empty() {
-        let _ = colocated::set_repo_config_kv(&repo, "core", "sparseCheckout", "true");
+    if !profile.include.is_empty()
+        && let Err(e) = colocated::set_repo_config_kv(&repo, "core", "sparseCheckout", "true")
+    {
+        eprintln!("warning: could not set core.sparseCheckout: {e}");
     }
     colocated::sync_index_to_tree_sparse(&repo, &head_oid, Some(&profile))?;
-    let _ = colocated::configure_kinetic_hide_refs(&repo, true);
+    if let Err(e) = colocated::configure_kinetic_hide_refs(&repo, true) {
+        eprintln!("warning: could not configure repository hideRefs for refs/arks/: {e}");
+    }
     let _ = kstore.reconcile_external_git(&repo, &ws_id);
     // Initialize Merkle dirstate-v2 for fast O(changed) subsequent scans and status queries.
     if let Ok((ds, _)) = DirstateV2::build_full(&dest) {

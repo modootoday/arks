@@ -103,4 +103,9 @@ impl Change {
     pub(crate) fn save(self, text: &str) -> CliResult<()> {
         Ok(self.lock.write(text.as_bytes())?)
     }
+
+    /// Puts `text` in the place of the file. With `durable` it is on the disk before that.
+    pub(crate) fn save_by_rename(self, text: &str, durable: bool) -> CliResult<()> {
+        Ok(self.lock.durable(durable).replace(text.as_bytes())?)
+    }
 }

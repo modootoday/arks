@@ -4,12 +4,13 @@
 //! Ensures stock `git` and `arks` Kinetic operations interoperate losslessly on
 //! the same repository without index/HEAD drift, dangling refs, or leaked sidecar refs.
 
+use crate::cmd::config::{Change, read_to_edit};
 use crate::cmd::kinetic::user_staging::UserStaging;
 use crate::cmd::kinetic::{current_at_op, flatten_tree_local};
 use crate::cmd::shared::file_times;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
-use arks_config::{ConfigScope, ConfigSet};
+use arks_config::{ConfigFile, ConfigScope, ConfigSet};
 use arks_index::{CE_EXTENDED, Index, IndexEntry, sort_entries};
 use arks_kinetic::{ConflictManifest, RefState, RepoView, SparseProfile};
 use arks_object::{Commit, ObjectKind, TreeMode};
@@ -746,56 +747,48 @@ pub fn is_notes_rewrite_configured(repo: &Repository) -> bool {
     has_ref && amend && rebase
 }
 
+/// Changes the shared `config` under its lock, unless `change` gives the text that is there.
+/// With the lock of another process nothing is written.
+fn change_settings(common_dir: &Path, change: &dyn Fn(&str) -> String) -> CliResult<()> {
+    let file = ConfigFile::at(common_dir.join("config"));
+    let now = read_to_edit(&file.path)?;
+    if change(&now) == now {
+        return Ok(());
+    }
+    let held = Change::of_settings(&file).map_err(|why| match why {
+        CliError::Exit(255, words) => CliError::Exit(1, words),
+        other => other,
+    })?;
+    let updated = change(held.text());
+    held.save_by_rename(&updated, arks_kinetic::atomic::fsync_enabled())
+}
+
 /// Idempotently configure Git's native `notes.rewriteRef` and `notes.rewrite.{amend,rebase}`
 /// settings in `$GIT_COMMON_DIR/config` per `git-notes(1)` so stock `git commit --amend`
 /// and `git rebase` automatically carry `refs/notes/arks/*` onto rewritten commits.
 pub fn configure_notes_rewrite_in_config(common_dir: &Path) -> CliResult<()> {
-    let cfg_path = common_dir.join("config");
-    let orig = if cfg_path.is_file() {
-        fs::read_to_string(&cfg_path)?
-    } else {
-        String::new()
-    };
-
-    let step1 = ensure_config_kv(&orig, "notes", "rewriteRef", "refs/notes/arks/*");
-    let step2 = replace_or_append_subsection_config_kv(&step1, "notes", "rewrite", "amend", "true");
-    let updated =
-        replace_or_append_subsection_config_kv(&step2, "notes", "rewrite", "rebase", "true");
-
-    if updated == orig && cfg_path.is_file() {
-        return Ok(());
-    }
-    arks_kinetic::atomic::write_atomic(&cfg_path, updated.as_bytes())
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    Ok(())
+    change_settings(common_dir, &|orig| {
+        let step1 = ensure_config_kv(orig, "notes", "rewriteRef", "refs/notes/arks/*");
+        let step2 =
+            replace_or_append_subsection_config_kv(&step1, "notes", "rewrite", "amend", "true");
+        replace_or_append_subsection_config_kv(&step2, "notes", "rewrite", "rebase", "true")
+    })
 }
 
 /// Idempotently enable automatic bidirectional notes sync (`arks.history.sync = both`)
 /// and append `fetch = +refs/notes/arks/*:refs/notes/arks/*` under `[remote "<remote>"]`
 /// in `$GIT_COMMON_DIR/config` without duplicating existing entries.
 pub fn configure_notes_remote_fetch_spec(common_dir: &Path, remote: &str) -> CliResult<()> {
-    let cfg_path = common_dir.join("config");
-    let orig = if cfg_path.is_file() {
-        fs::read_to_string(&cfg_path)?
-    } else {
-        String::new()
-    };
-
-    let step1 = replace_or_append_subsection_config_kv(&orig, "arks", "history", "sync", "both");
-    let updated = ensure_subsection_config_kv(
-        &step1,
-        "remote",
-        remote,
-        "fetch",
-        "+refs/notes/arks/*:refs/notes/arks/*",
-    );
-
-    if updated == orig && cfg_path.is_file() {
-        return Ok(());
-    }
-    arks_kinetic::atomic::write_atomic(&cfg_path, updated.as_bytes())
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    Ok(())
+    change_settings(common_dir, &|orig| {
+        let step1 = replace_or_append_subsection_config_kv(orig, "arks", "history", "sync", "both");
+        ensure_subsection_config_kv(
+            &step1,
+            "remote",
+            remote,
+            "fetch",
+            "+refs/notes/arks/*:refs/notes/arks/*",
+        )
+    })
 }
 
 /// Best-effort mirror of a commit's Kinetic envelope (and linked attestations) into
@@ -874,27 +867,15 @@ pub fn run_commit_msg_hook(repo: &Repository, message: &str) -> CliResult<String
 /// Set or remove repo-local `transfer.hideRefs = refs/arks/` and
 /// `log.excludeDecoration = refs/arks/` in `$GIT_COMMON_DIR/config`.
 pub fn configure_kinetic_hide_refs(repo: &Repository, enable: bool) -> CliResult<()> {
-    let cfg_path = repo.common_dir().join("config");
-    let orig = if cfg_path.is_file() {
-        fs::read_to_string(&cfg_path)?
-    } else {
-        String::new()
-    };
-
-    let updated = if enable {
-        let with_transfer = ensure_config_kv(&orig, "transfer", "hideRefs", "refs/arks/");
-        ensure_config_kv(&with_transfer, "log", "excludeDecoration", "refs/arks/")
-    } else {
-        let without_transfer = remove_config_kv(&orig, "transfer", "hideRefs", "refs/arks/");
-        remove_config_kv(&without_transfer, "log", "excludeDecoration", "refs/arks/")
-    };
-
-    if updated == orig && cfg_path.is_file() {
-        return Ok(());
-    }
-    arks_kinetic::atomic::write_atomic(&cfg_path, updated.as_bytes())
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    Ok(())
+    change_settings(repo.common_dir(), &|orig| {
+        let change: fn(&str, &str, &str, &str) -> String = if enable {
+            ensure_config_kv
+        } else {
+            remove_config_kv
+        };
+        let transfer = change(orig, "transfer", "hideRefs", "refs/arks/");
+        change(&transfer, "log", "excludeDecoration", "refs/arks/")
+    })
 }
 
 /// Apply the 5 repository-local Kinetic `.git/config` keys (`transfer.hideRefs`,
@@ -956,20 +937,11 @@ pub fn collect_mirror_or_wildcard_push_warnings(repo: &Repository) -> Vec<String
 /// Remove Kinetic `notes.rewriteRef` and `notes.rewrite.{amend,rebase}` entries
 /// added by `ensure_kinetic_repo_config` from `$GIT_COMMON_DIR/config`.
 pub fn remove_notes_rewrite_from_config(common_dir: &Path) -> CliResult<()> {
-    let cfg_path = common_dir.join("config");
-    if !cfg_path.is_file() {
-        return Ok(());
-    }
-    let orig = fs::read_to_string(&cfg_path)?;
-    let step1 = remove_config_kv(&orig, "notes", "rewriteRef", "refs/notes/arks/*");
-    let step2 = remove_subsection_config_kv(&step1, "notes", "rewrite", "amend", "true");
-    let updated = remove_subsection_config_kv(&step2, "notes", "rewrite", "rebase", "true");
-    if updated == orig {
-        return Ok(());
-    }
-    arks_kinetic::atomic::write_atomic(&cfg_path, updated.as_bytes())
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    Ok(())
+    change_settings(common_dir, &|orig| {
+        let step1 = remove_config_kv(orig, "notes", "rewriteRef", "refs/notes/arks/*");
+        let step2 = remove_subsection_config_kv(&step1, "notes", "rewrite", "amend", "true");
+        remove_subsection_config_kv(&step2, "notes", "rewrite", "rebase", "true")
+    })
 }
 
 /// Set or replace a repository-local single-valued key in `$GIT_COMMON_DIR/config`.
@@ -979,19 +951,9 @@ pub fn set_repo_config_kv(
     key: &str,
     value: &str,
 ) -> CliResult<()> {
-    let cfg_path = repo.common_dir().join("config");
-    let orig = if cfg_path.is_file() {
-        fs::read_to_string(&cfg_path)?
-    } else {
-        String::new()
-    };
-    let updated = replace_or_append_config_kv(&orig, section, key, value);
-    if updated == orig && cfg_path.is_file() {
-        return Ok(());
-    }
-    arks_kinetic::atomic::write_atomic(&cfg_path, updated.as_bytes())
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-    Ok(())
+    change_settings(repo.common_dir(), &|orig| {
+        replace_or_append_config_kv(orig, section, key, value)
+    })
 }
 
 fn parse_plain_section_header(line: &str) -> Option<String> {
