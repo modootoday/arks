@@ -304,6 +304,8 @@ pub struct FmtCtx<'a> {
     pub mark: Option<char>,
     /// The names that `%aN` and the like show.
     pub mailmap: Option<&'a Mailmap>,
+    /// Columns in front of each line: those of the graph.
+    pub indent: usize,
 }
 
 impl FmtCtx<'_> {
@@ -404,7 +406,7 @@ pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> Vec<u8>
             out.0.truncate(start);
         }
         if let Some(given) = given {
-            start = given.fit(&mut out.0, start);
+            start = given.fit(&mut out.0, start, ctx.indent);
         }
         let is_empty = out.0.len() == start;
         match sign {
