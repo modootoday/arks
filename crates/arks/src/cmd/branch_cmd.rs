@@ -15,6 +15,7 @@
 mod rename;
 
 use crate::cmd::branch::branch_ref;
+use crate::cmd::reset_head::on_damaged_branch;
 use crate::cmd::shared::{abbrev_hex, is_ancestor, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
@@ -214,7 +215,7 @@ pub fn cmd_branch(args: &[String]) -> CliResult<()> {
     let show_current = p.on("show-current");
     let mut list = p.on("list");
     let repo = open_repo()?;
-    if repo.refs().check_tables("HEAD").is_err() {
+    if repo.refs().check_tables("HEAD").is_err() || on_damaged_branch(&repo) {
         return Err(CliError::fatal("failed to resolve HEAD as a valid ref"));
     }
     let commit_arg = |r: &str| -> CliResult<Oid> {

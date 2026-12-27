@@ -19,6 +19,9 @@ pub(crate) fn status_base(repo: &Repository, amend: bool) -> CliResult<Option<Oi
     let head = repo.head_oid().ok();
     match head.filter(|_| amend) {
         Some(head) => Ok(read_commit(repo, &head)?.parents.first().copied()),
+        None if head.is_some_and(|head| repo.get_object(&head).is_err()) => {
+            Err(CliError::fatal("bad object HEAD"))
+        }
         None => Ok(head),
     }
 }

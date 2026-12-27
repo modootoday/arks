@@ -629,6 +629,9 @@ fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
             crate::util::write_index(&repo, &index)?;
         }
         let head = repo.head_oid().ok();
+        if head.is_some() {
+            refuse_damaged_head(&repo, head.as_ref())?;
+        }
         let base = if o.amend {
             head.and_then(|h| {
                 crate::cmd::log_format::read_commit(&repo, &h)

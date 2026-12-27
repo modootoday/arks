@@ -2,7 +2,7 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-checkout> and <https://git-scm.com/docs/git-switch>.
 
-use super::start::head_or_unborn;
+use super::start::{head_or_unborn, last_commit};
 use super::{SwitchOpts, branch_ref, may_leave, move_files};
 use crate::cmd::marked::Refusal;
 use crate::cmd::operation;
@@ -23,7 +23,7 @@ pub(super) fn checkout_orphan(
     o: &SwitchOpts,
 ) -> CliResult<()> {
     let mut repo = open_repo()?;
-    let head = repo.head_oid().ok();
+    let head = last_commit(&repo);
     // Before the first commit there is nothing to move to.
     let start = match start_point {
         Some(start) => Some(resolve_rev(&repo, start)?),
