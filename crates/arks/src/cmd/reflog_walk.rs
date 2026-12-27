@@ -162,6 +162,7 @@ pub fn walk(
             side: o.left_right.then_some('>'),
             boundary: false,
             same: false,
+            lanes: Vec::new(),
             reflog: Some(line),
         });
     }
