@@ -79,7 +79,7 @@ impl Index {
         hash_kind: OidKind,
     ) -> Result<Self, IndexError> {
         Self::read(bytes, hash_kind).map_err(|e| match e {
-            IndexError::Io(_) => e,
+            IndexError::Io(_) | IndexError::RefusedExtension(_) => e,
             other => IndexError::ReadPath {
                 path: path.to_path_buf(),
                 message: other.to_string(),

@@ -22,7 +22,7 @@ pub enum IndexError {
     Changed,
     #[error("entries are not sorted by path then stage")]
     UnsortedEntries,
-    #[error("refused index extension: {0}")]
+    #[error("arks cannot read an index with the extension {0}, yet")]
     RefusedExtension(String),
     #[error("truncated index file")]
     Truncated,

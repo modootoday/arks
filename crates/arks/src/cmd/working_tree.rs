@@ -315,7 +315,7 @@ pub(crate) fn hard_reset_tree(
     refusal: Refusal,
 ) -> CliResult<()> {
     let _lock = crate::index_lock::keep(repo)?;
-    let prior = read_index(repo).map(|i| i.entries).unwrap_or_default();
+    let prior = crate::util::read_index_to_replace(repo)?.entries;
     reset_tree_paths(repo, work, target, &prior, refusal)
 }
 
@@ -372,7 +372,7 @@ fn reset_tree_paths(
     let marks = marked::Marks::before_reset(repo, work, &prior, &target_files, refusal)?;
     refuse_links_above(work, &prior, &target_files)?;
     // Prior tracked paths absent from the target are removed (incl. staged new files).
-    let links = crate::cmd::submodule_state::gitlink_paths(&read_index(repo)?.entries);
+    let links = crate::cmd::submodule_state::gitlink_paths(&prior);
     for p in prior_paths {
         if !target_files.contains_key(p) {
             if links.contains(p) {

@@ -604,6 +604,27 @@ pub fn read_index_first(repo: &Repository) -> CliResult<Index> {
     Ok(Index::read_path_first(&repo.index_path(), repo.oid_kind())?)
 }
 
+/// [`read_index`] for a command that puts a whole tree in the place of the index. An index that
+/// was cut inside its entries, or has a wrong number of them, counts as one without entries, as
+/// it does for git. So does a kind of index that arks cannot read yet. Every other one that cannot be read is an error.
+pub fn read_index_to_replace(repo: &Repository) -> CliResult<Index> {
+    match read_index(repo) {
+        Err(_) if is_replaceable(repo) => {
+            Index::count_as_empty(&repo.index_path());
+            read_index(repo)
+        }
+        index => index,
+    }
+}
+
+/// Whether the index has cut entries, or is sound and of a kind that arks cannot read yet.
+fn is_replaceable(repo: &Repository) -> bool {
+    let bytes = std::fs::read(repo.index_path()).unwrap_or_default();
+    let read = Index::read(&bytes, repo.oid_kind());
+    arks_index::has_cut_entries(&bytes, repo.oid_kind())
+        || matches!(read, Err(arks_index::IndexError::RefusedExtension(_)))
+}
+
 pub fn write_index(repo: &Repository, index: &Index) -> CliResult<()> {
     write_index_checked(repo, index, None)
 }

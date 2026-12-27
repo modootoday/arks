@@ -1036,7 +1036,10 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         true => Some(work_tree(&repo)?),
         false => work_tree(&repo).ok(),
     };
-    let old = read_index(&repo)?;
+    let old = match reset {
+        true => crate::util::read_index_to_replace(&repo)?,
+        false => read_index(&repo)?,
+    };
     if trees.is_empty() && !empty && !merging {
         eprintln!(
             "warning: read-tree: emptying the index with no arguments is deprecated; use --empty"
