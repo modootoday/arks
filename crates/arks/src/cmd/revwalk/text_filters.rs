@@ -29,7 +29,13 @@ pub fn message_filter(o: &RevOpts) -> impl Fn(&Commit) -> bool + '_ {
     let committers: Vec<Bre> = o.committers.iter().map(|p| compile(p, o)).collect();
     let greps: Vec<Bre> = o.greps.iter().map(|p| compile(p, o)).collect();
     move |c: &Commit| {
-        let who = |s: &arks_object::Signature| format!("{} <{}>", s.name, s.email);
+        let who = |s: &arks_object::Signature| match &o.mailmap {
+            Some(names) => {
+                let (name, email) = names.map(&s.name, &s.email);
+                format!("{name} <{email}>")
+            }
+            None => format!("{} <{}>", s.name, s.email),
+        };
         if !authors.is_empty() {
             let w = who(&c.author);
             if !authors.iter().any(|r| r.is_match(w.as_bytes())) {

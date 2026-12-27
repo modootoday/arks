@@ -46,7 +46,11 @@ impl Mailmap {
         let mut m = Mailmap::default();
         let mut files = Vec::new();
         if let Some(w) = work {
-            files.push(w.join(".mailmap"));
+            let file = w.join(".mailmap");
+            // See the notes of gitmailmap.
+            if std::fs::symlink_metadata(&file).is_ok_and(|found| found.is_file()) {
+                files.push(file);
+            }
         }
         if let Some(p) = cfg.get_path("mailmap.file") {
             files.push(p);
