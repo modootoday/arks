@@ -3,6 +3,7 @@
 //! Cite: <https://git-scm.com/docs/git-fast-import>, sections "Input Format", "Commands" and
 //! "data". Which empty lines a stream may have is in [[sot:root/cli-surface]].
 
+use crate::cmd::fast_import_marks::leading_number;
 use crate::error::{CliError, CliResult};
 
 pub(super) struct StreamReader<'a> {
@@ -72,13 +73,9 @@ impl<'a> StreamReader<'a> {
     }
 
     /// `mark :<number>`
-    pub(super) fn mark(&mut self) -> CliResult<Option<u32>> {
-        let Some(text) = self.after("mark :") else {
-            return Ok(None);
-        };
-        let mark = u32::try_from(number(&text)?);
-        mark.map(Some)
-            .map_err(|_| CliError::fatal(format!("mark :{text} is too large")))
+    pub(super) fn mark(&mut self) -> Option<u64> {
+        let text = self.after("mark :")?;
+        Some(leading_number(&text).map_or(0, |(mark, _)| mark))
     }
 
     /// `data <count>` or `data <<<delimiter>`, with the line end that may follow the contents.

@@ -47,6 +47,7 @@ mod dry_run_index;
 pub mod fast_export;
 mod fast_import_files;
 mod fast_import_ident;
+mod fast_import_marks;
 mod fast_import_options;
 mod fast_import_reader;
 mod fast_import_refs;
