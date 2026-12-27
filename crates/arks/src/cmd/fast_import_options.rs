@@ -4,6 +4,7 @@
 //! The names that are known, and what is refused, are in [[sot:root/cli-surface]].
 
 use crate::cmd::fast_import_ident::DateFormat;
+use crate::cmd::fast_import_signatures::Signed;
 use crate::error::{CliError, CliResult};
 
 /// The settings of one import, from the command line and from the stream.
@@ -17,6 +18,8 @@ pub(super) struct Settings {
     pub(super) dates: DateFormat,
     /// `--date-format` was given: it counts more than the one in the stream.
     dates_are_fixed: bool,
+    pub(super) signed_commits: Signed,
+    pub(super) signed_tags: Signed,
 }
 
 impl Settings {
@@ -36,6 +39,17 @@ impl Settings {
                 settings.dates_are_fixed = true;
                 continue;
             }
+            if let Some((signed, what, inline)) = settings.signed(arg.strip_prefix("--")) {
+                let value = match inline {
+                    Some(value) => value,
+                    None => args.next().ok_or_else(|| {
+                        let why = format!("error: option `signed-{what}' requires a value");
+                        CliError::Exit(129, why)
+                    })?,
+                };
+                signed.set(what, value, false)?;
+                continue;
+            }
             match arg.as_str() {
                 "--force" => settings.force = true,
                 "--done" => settings.must_be_done = true,
@@ -48,6 +62,23 @@ impl Settings {
             }
         }
         Ok(settings)
+    }
+
+    /// The setting of `signed-commits` or `signed-tags`, which of them it is, and the value.
+    fn signed<'a>(
+        &mut self,
+        option: Option<&'a str>,
+    ) -> Option<(&mut Signed, &'static str, Option<&'a str>)> {
+        let option = option?;
+        let (name, value) = match option.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (option, None),
+        };
+        match name {
+            "signed-commits" => Some((&mut self.signed_commits, "commits", value)),
+            "signed-tags" => Some((&mut self.signed_tags, "tags", value)),
+            _ => None,
+        }
     }
 
     /// Follow a `feature` or `option` line. `false`: the line is neither. `begun`: a command
@@ -111,6 +142,9 @@ impl Settings {
     }
 
     fn option(&mut self, option: &str) -> CliResult<()> {
+        if let Some((signed, what, Some(value))) = self.signed(Some(option)) {
+            return signed.set(what, value, true);
+        }
         let unknown = || {
             CliError::fatal(format!(
                 "this version of fast-import does not support option: {option}"

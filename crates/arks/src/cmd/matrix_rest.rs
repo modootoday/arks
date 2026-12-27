@@ -3,10 +3,11 @@
 //! Cite: [[sot:root/cli-git-help-matrix]]; never spawn `git`/`gh`.
 
 use crate::cmd::fast_import_files::{Files, check_kind, path_to_modify};
-use crate::cmd::fast_import_ident::{DateFormat, person};
+use crate::cmd::fast_import_ident::person;
 use crate::cmd::fast_import_options::Settings;
 use crate::cmd::fast_import_reader::StreamReader;
 use crate::cmd::fast_import_refs::{StreamRefs, is_null};
+use crate::cmd::fast_import_signatures::{CommitSignatures, tag_message};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
 use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
@@ -81,14 +82,26 @@ fn import_stream(args: &[String]) -> CliResult<()> {
             continue;
         }
         if let Some(name) = line.strip_prefix("tag ") {
-            let dates = settings.dates;
-            import_tag(&mut repo, &mut reader, name, &mut sent, &mut refs, dates)?;
+            import_tag(
+                &mut repo,
+                &mut reader,
+                name,
+                &mut sent,
+                &mut refs,
+                &settings,
+            )?;
             counts.tags += 1;
             continue;
         }
         if let Some(name) = line.strip_prefix("commit ") {
-            let dates = settings.dates;
-            import_commit(&mut repo, &mut reader, name, &mut sent, &mut refs, dates)?;
+            import_commit(
+                &mut repo,
+                &mut reader,
+                name,
+                &mut sent,
+                &mut refs,
+                &settings,
+            )?;
             counts.commits += 1;
         } else if let Some(name) = line.strip_prefix("reset ") {
             import_reset(&repo, &mut reader, name, &sent.marks, &mut refs)?;
@@ -180,7 +193,7 @@ fn import_tag(
     name: &str,
     sent: &mut Sent,
     refs: &mut StreamRefs,
-    dates: DateFormat,
+    settings: &Settings,
 ) -> CliResult<()> {
     let mark = reader.mark()?;
     let Some(rev) = reader.after("from ") else {
@@ -191,8 +204,10 @@ fn import_tag(
     let target = refs.tagged(repo, &sent.marks, &rev)?;
     reader.after("original-oid ");
     let tagger = reader.after("tagger ");
-    let tagger = tagger.map(|text| person(&text, dates)).transpose()?;
-    let msg = reader.data()?;
+    let tagger = tagger
+        .map(|text| person(&text, settings.dates))
+        .transpose()?;
+    let msg = tag_message(name, reader.data()?, settings.signed_tags)?;
     let target_type = match repo.get_object(&target)?.kind {
         ObjectKind::Commit => "commit",
         ObjectKind::Tree => "tree",
@@ -227,17 +242,20 @@ fn import_commit(
     refname: &str,
     sent: &mut Sent,
     refs: &mut StreamRefs,
-    dates: DateFormat,
+    settings: &Settings,
 ) -> CliResult<()> {
     let mut base = refs.open(refname)?;
     let mark = reader.mark()?;
     reader.after("original-oid ");
     let author = reader.after("author ");
-    let author = author.map(|text| person(&text, dates)).transpose()?;
+    let author = author
+        .map(|text| person(&text, settings.dates))
+        .transpose()?;
     let committer = reader
         .after("committer ")
         .ok_or_else(|| CliError::fatal("expected committer but didn't get one"))?;
-    let committer = person(&committer, dates)?;
+    let committer = person(&committer, settings.dates)?;
+    let signatures = CommitSignatures::read(reader, settings.signed_commits)?;
     reader.after("encoding ");
     let msg = reader.data()?;
 
@@ -287,7 +305,8 @@ fn import_commit(
         gpgsig: None,
         message: String::from_utf8_lossy(&msg).into_owned(),
     };
-    let payload = commit.encode().map_err(|e| CliError::Msg(e.to_string()))?;
+    let mut payload = commit.encode().map_err(|e| CliError::Msg(e.to_string()))?;
+    signatures.add_to(&mut payload);
     let format = repo.object_format();
     let oid = repo
         .store_mut()

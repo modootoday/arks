@@ -50,6 +50,7 @@ mod fast_import_ident;
 mod fast_import_options;
 mod fast_import_reader;
 mod fast_import_refs;
+mod fast_import_signatures;
 pub mod fetch;
 mod fetch_refs;
 mod fetch_report;
