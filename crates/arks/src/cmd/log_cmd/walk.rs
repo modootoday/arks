@@ -104,6 +104,7 @@ pub(super) fn try_fast_linear_oneline(
         || !matches!(opts.pretty, Pretty::Oneline)
         || opts.diff.any_format()
         || opts.diff.exit_code
+        || opts.diff.nul
         || selects
         || opts.graph
         || opts.source

@@ -416,6 +416,11 @@ impl Printer<'_> {
         matches!(self.opts.pretty, Pretty::Oneline | Pretty::TFormat(_))
     }
 
+    /// The byte behind a record: with `-z` NUL, else a line end.
+    fn record_end(&self) -> u8 {
+        if self.opts.diff.nul { 0 } else { b'\n' }
+    }
+
     fn format_is_empty(&self) -> bool {
         matches!(&self.opts.pretty, Pretty::Format(f) | Pretty::TFormat(f) if f.is_empty())
     }
@@ -452,7 +457,11 @@ impl Printer<'_> {
             if !is_combined && d.stat && d.patch && !d.name_only && !d.name_status {
                 text.push_str("---");
             }
-            text.push('\n');
+            text.push(if empty {
+                self.record_end().into()
+            } else {
+                '\n'
+            });
         }
         let mut buf = Vec::new();
         match diff {
@@ -499,11 +508,16 @@ impl Printer<'_> {
         let lp = self.opts.diff.line_prefix.clone();
         if self.shown_one && !self.uses_terminator() {
             write!(out, "{lp}")?;
-            writeln!(out)?;
+            out.write_all(&[self.record_end()])?;
         }
         self.shown_one = true;
         let hlen = header.len();
         let mut text = header;
+        if self.uses_terminator()
+            && let Some(last) = text.last_mut()
+        {
+            *last = self.record_end();
+        }
         text.extend_from_slice(diff_text.as_bytes());
         if self.opts.graph {
             // `show --graph`: every record is a lone commit.
@@ -533,14 +547,15 @@ impl Printer<'_> {
     ) -> CliResult<()> {
         let terminator = self.uses_terminator();
         let format_is_empty = self.format_is_empty();
+        let end = [self.record_end()];
         let Some(g) = self.graph.as_mut() else {
             return Ok(());
         };
         if self.shown_one && !terminator {
-            if !self.missing_newline {
+            if !self.missing_newline && !self.opts.diff.nul {
                 out.write_all(g.separator_row().as_bytes())?;
             }
-            writeln!(out)?;
+            out.write_all(&end)?;
         }
         self.shown_one = true;
         let msg = if terminator {
@@ -579,7 +594,7 @@ impl Printer<'_> {
             if !self.missing_newline {
                 out.write_all(g.next_row().as_bytes())?;
             }
-            writeln!(out)?;
+            out.write_all(&end)?;
         }
         for line in diff_text.split_inclusive('\n') {
             out.write_all(g.next_row().as_bytes())?;
