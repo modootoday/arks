@@ -486,7 +486,13 @@ fn dav_delete_ref<T: Transport>(
     old: &Oid,
 ) -> Result<(), RemoteError> {
     let lock = dav_lock_unmoved(transport, base, refname, old)?;
-    if let Err(e) = lock.delete(transport, base, refname) {
+    // Only the listing names a ref when its file is one that the lock has made.
+    let end = match lock.made_file(transport, base, refname) {
+        Ok(true) => Err(RemoteError::Rejected(NO_FILE.into())),
+        Ok(false) => lock.delete(transport, base, refname),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = end {
         lock.give_up(transport, base, refname);
         return Err(e);
     }
@@ -673,6 +679,19 @@ fn own_files<T: Transport>(
         }
     }
     Ok(found)
+}
+
+/// The branch that the `HEAD` of a plain server names, when it has no file there. git deletes no
+/// ref then.
+pub fn head_branch_without_file(url: &str) -> Result<Option<String>, RemoteError> {
+    let mut transport = crate::http::UreqTransport::new();
+    let Some(head) = remote_head_symref(&mut transport, url)? else {
+        return Ok(None);
+    };
+    if dav_get_ref_oid(&mut transport, url, &head)?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(head))
 }
 
 /// The id that the ref has now, zero when there is none; to be asked with its lock held. A
