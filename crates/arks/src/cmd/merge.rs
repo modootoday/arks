@@ -5,6 +5,7 @@
 //! Fs-2: diverged three-way merge (clean or conflicted index).
 
 use crate::cmd::hook_points;
+use crate::cmd::in_the_way::refuse_ignored;
 use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, forget, keep_as_entry};
 use crate::cmd::merge_options::Ff;
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
@@ -39,6 +40,8 @@ struct MergeOpts {
     renames: crate::cmd::merge_engine::Renames,
     /// `-s subtree` (`Some(None)`) or `-X subtree=<path>` (`Some(Some(path))`).
     subtree_shift: Option<Option<String>>,
+    /// `--no-overwrite-ignore`.
+    keeps_ignored: bool,
 }
 
 const STRATEGIES: &[&str] = &["octopus", "ours", "recursive", "resolve", "subtree", "ort"];
@@ -161,6 +164,7 @@ pub(crate) fn merge_after(
         strategy: strategies.last().cloned(),
         into_name: p.value("into-name"),
         quiet: p.on("quiet"),
+        keeps_ignored: p.flag("overwrite-ignore") == Some(false),
         allow_unrelated: p.on("allow-unrelated-histories"),
         sign_args: crate::cmd::commit::sign_args(&p),
         autostash: wants_autostash(&p),
@@ -359,6 +363,21 @@ fn leave_open(
     Ok(())
 }
 
+/// Take the work tree and the index of a fast-forward along. Only there git reads
+/// `--no-overwrite-ignore`.
+fn move_to(
+    repo: &arks_repo::Repository,
+    work: &std::path::Path,
+    (from, to): (&arks_oid::Oid, &arks_oid::Oid),
+    keeps_ignored: bool,
+) -> CliResult<()> {
+    if keeps_ignored {
+        refuse_ignored(repo, work, (Some(from), to), ("merge", "merge"))?;
+    }
+    two_way_switch(repo, work, Some(from), to).map_err(of_a_merge)?;
+    Ok(())
+}
+
 fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let say = |s: String| {
@@ -412,7 +431,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     if fast_forward && o.strategy.as_deref() != Some("ours") {
         // Fast-forward keeps non-conflicting local changes (two-way switch).
         let work = work_tree(&repo)?;
-        two_way_switch(&repo, &work, Some(&head), &theirs).map_err(of_a_merge)?;
+        move_to(&repo, &work, (&head, &theirs), o.keeps_ignored)?;
         say(format!(
             "Updating {}..{}",
             crate::cmd::shared::abbrev_hex(&repo, &head, 7),

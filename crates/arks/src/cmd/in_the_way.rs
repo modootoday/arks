@@ -5,14 +5,14 @@
 //! <https://git-scm.com/docs/git-merge#_pre_merge_checks>.
 
 use crate::cmd::file_record::FileRecords;
-use crate::cmd::merge_engine::touched;
+use crate::cmd::merge_engine::{is_tracked_by_other_case, touched};
 use crate::cmd::replay_room::Room;
 use crate::error::{CliError, CliResult};
 use arks_index::Index;
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
@@ -101,24 +101,45 @@ impl InTheWay {
     }
 }
 
-/// Refuse the first `pull` of a branch when a file that it writes has something untracked in its
-/// place. Other than in a branch with commits, an ignored file is kept there. Measured with git
-/// 2.43.0 and 2.56.1.
-pub(crate) fn refuse_first_pull(repo: &Repository, work: &Path, to: &Oid) -> CliResult<()> {
+/// Refuse to go from `from` to `to` when an ignored file, or another untracked one, is in the
+/// way: `--no-overwrite-ignore`, and the first `pull` of a branch. As with git, the file is in
+/// the way with equal content too. `by` and `before` are words of the message.
+pub(crate) fn refuse_ignored(
+    repo: &Repository,
+    work: &Path,
+    (from, to): (Option<&Oid>, &Oid),
+    (by, before): (&str, &str),
+) -> CliResult<()> {
     let index = crate::util::read_index(repo)?;
     let staged = |path: &str| {
         let at = |e: &arks_index::IndexEntry| e.path.as_bytes().cmp(path.as_bytes());
         index.entries.binary_search_by(at).is_ok()
     };
     let files = crate::cmd::switch_tree::commit_files(repo, to)?;
-    let new: BTreeSet<&str> = files.keys().map(String::as_str).collect();
-    let new = new.into_iter().filter(|path| !staged(path));
-    let known = |below: Option<&str>, path: &str| below.is_some() && staged(path);
-    let in_the_way = InTheWay::of(work, new, true, known);
+    let old = match from {
+        Some(from) => crate::cmd::switch_tree::commit_files(repo, from)?,
+        None => Default::default(),
+    };
+    let gone: HashSet<&str> = old
+        .keys()
+        .filter(|path| !files.contains_key(*path))
+        .map(String::as_str)
+        .collect();
+    let new: BTreeSet<&str> = files
+        .iter()
+        .filter(|(path, file)| old.get(*path) != Some(*file) && !staged(path))
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let known = |below: Option<&str>, path: &str| {
+        gone.contains(path)
+            || (below.is_some() && staged(path))
+            || is_tracked_by_other_case(work, path, &gone)
+    };
+    let in_the_way = InTheWay::of(work, new.into_iter(), true, known);
     if in_the_way.is_empty() {
         return Ok(());
     }
-    Err(CliError::Msg(in_the_way.text(&[], "merge", "merge")))
+    Err(CliError::Msg(in_the_way.text(&[], by, before)))
 }
 
 /// The files staged below the directories that stand in the place of the new files `new`, when

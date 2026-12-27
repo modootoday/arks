@@ -361,6 +361,45 @@ fn a_rebase_that_cannot_go_back_or_on_changes_nothing() {
     }
 }
 
+/// `--no-overwrite-ignore`: an ignored file is in the way, with equal content too.
+#[test]
+fn an_ignored_file_stays_when_the_command_is_told_so() {
+    let places = [
+        ("other content", "n/new", "mine\n"),
+        ("equal content", "n/new", "new\n"),
+        ("a file where a directory comes", "n", "mine\n"),
+        ("in a directory where a file comes", "p/y", "mine\n"),
+    ];
+    let keeps = "--no-overwrite-ignore";
+    let commands: [(&[&str], bool); 7] = [
+        (&["checkout", keeps, "up"], false),
+        (
+            &["checkout", "-b", "new", "--overwrite-ignore", keeps, "up"],
+            false,
+        ),
+        (&["checkout", keeps, "--overwrite-ignore", "up"], true),
+        (&["switch", keeps, "up"], false),
+        (&["switch", "--detach", keeps, "up"], false),
+        (&["merge", "--ff-only", keeps, "up"], false),
+        (&["merge", "--no-ff", "--no-edit", keeps, "up"], true),
+    ];
+    for (name, file, text) in places {
+        for (command, goes_on) in commands {
+            let [theirs, ours] = ["git", ARKS].map(|program| {
+                let tmp = tempfile::tempdir().unwrap();
+                history(tmp.path());
+                git(tmp.path(), &["checkout", "-q", "-b", "old", "main~1"]);
+                write(tmp.path(), ".git/info/exclude", "n\ny\n");
+                write(tmp.path(), file, text);
+                let (code, _) = run(program, tmp.path(), command);
+                (code, state(tmp.path()))
+            });
+            assert_eq!(theirs.0 == Some(0), goes_on, "{name}: {command:?}");
+            assert_eq!(ours, theirs, "{name}: {command:?}");
+        }
+    }
+}
+
 #[test]
 fn nothing_is_written_while_the_index_is_locked() {
     for command in COMMANDS {
