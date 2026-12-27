@@ -229,3 +229,45 @@ fn a_head_apart_from_the_branches_does_not_stop_a_fetch() {
     assert_eq!(ok(&own, &["rev-parse", "origin/main"]), main);
     ok(&own, &["fsck"]);
 }
+
+/// The tag names a commit that is on no branch.
+#[test]
+fn tags_that_are_asked_for_come_along() {
+    let one = "refs/tags/v1:refs/tags/v1";
+    for packed in [false, true] {
+        let case = Case::new();
+        let apart = case.apart();
+        ok(&case.work, &["tag", "-a", "-m", "v1", "v1", &apart]);
+        if packed {
+            ok(&case.work, &["repack", "-a", "-d", "-q"]);
+        }
+        ok(&case.work, &["update-server-info"]);
+        let calls: [&[&str]; 3] = [
+            &["fetch", "-q", "origin", one],
+            &["fetch", "-q", "--no-tags", "origin", one],
+            &["fetch", "-q", "--tags", "origin"],
+        ];
+        for (n, call) in calls.iter().enumerate() {
+            let name = format!("own{n}");
+            ok(&case.top, &["init", "-q", &name]);
+            let own = case.top.join(name);
+            ok(&own, &["remote", "add", "origin", &case.url]);
+            ok(&own, call);
+            assert_eq!(ok(&own, &["tag"]), "v1", "{call:?}");
+            assert_eq!(
+                ok(&own, &["log", "-1", "--format=%H %s", "v1"]),
+                format!("{apart} apart")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_branch_is_fetched_to_the_name_that_is_asked_for() {
+    let case = Case::new();
+    ok(&case.work, &["update-server-info"]);
+    let own = case.clone();
+    ok(&own, &["fetch", "-q", "origin", "main:refs/heads/mine"]);
+    let id = ok(&case.work, &["rev-parse", "main"]);
+    assert_eq!(ok(&own, &["rev-parse", "mine"]), id);
+}
