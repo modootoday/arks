@@ -418,8 +418,19 @@ fn unset_upstream_cmd(repo: &Repository, branch: Option<&str>) -> CliResult<()> 
             "branch '{name}' has no upstream information"
         )));
     }
-    let _ = crate::cmd::config::cmd_config(&["--unset".into(), format!("branch.{name}.remote")]);
-    let _ = crate::cmd::config::cmd_config(&["--unset".into(), format!("branch.{name}.merge")]);
+    for key in ["remote", "merge"].map(|key| format!("branch.{name}.{key}")) {
+        let next = format!("fatal: could not unset '{key}'");
+        match crate::cmd::config::cmd_config(&["--unset".into(), key]) {
+            // The setting can stand in another file.
+            Err(CliError::Exit(5, why)) if why.is_empty() => {
+                return Err(CliError::Exit(128, next));
+            }
+            Err(CliError::Exit(5, why)) => {
+                return Err(CliError::Exit(128, format!("{why}\n{next}")));
+            }
+            done => done.map_err(|why| crate::cmd::config::then(why, 128, &next))?,
+        }
+    }
     Ok(())
 }
 
@@ -469,10 +480,14 @@ fn edit_description(repo: &Repository, branch: Option<&str>) -> CliResult<()> {
     let desc = crate::cmd::trailers::stripspace(&text, true);
     if desc.is_empty() {
         if cfg.get(&key).is_some() {
-            crate::cmd::config::cmd_config(&["--unset".into(), key])?;
+            let next = format!("fatal: could not unset '{key}'");
+            crate::cmd::config::cmd_config(&["--unset".into(), key])
+                .map_err(|why| crate::cmd::config::then(why, 128, &next))?;
         }
     } else {
-        crate::cmd::config::cmd_config(&[key, desc])?;
+        let next = format!("fatal: could not set '{key}' to '{desc}'");
+        crate::cmd::config::cmd_config(&[key, desc])
+            .map_err(|why| crate::cmd::config::then(why, 128, &next))?;
     }
     Ok(())
 }

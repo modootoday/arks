@@ -4,6 +4,7 @@ mod add;
 mod add_intent;
 mod add_repository;
 mod add_shown;
+mod init_again;
 mod init_place;
 mod place;
 mod required_filter;
@@ -125,6 +126,7 @@ pub fn cmd_init(args: &[String]) -> CliResult<()> {
     if git_dir.join("HEAD").exists() {
         // Re-init keeps HEAD, refs and objects (git-init "Running git init in an
         // existing repository is safe").
+        init_again::refuse_without_lock(&git_dir)?;
         if let Some(b) = &initial_branch {
             eprintln!("warning: re-init: ignored --initial-branch={b}");
         }

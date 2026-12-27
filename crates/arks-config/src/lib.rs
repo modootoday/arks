@@ -24,7 +24,7 @@ mod text;
 pub use command_line::parse_config_parameters;
 pub use ident::{Ident, IdentError, IdentRole, resolve_ident};
 pub use include_if::{include_if_condition, include_if_matches};
-pub use lock::ConfigLock;
+pub use lock::{ConfigLock, link_target};
 pub use parse::{ParseError, RawEntry, parse_config_text};
 pub use place::{ConfigError, ConfigFile, ConfigPlace};
 pub use set::{

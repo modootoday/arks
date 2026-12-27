@@ -223,6 +223,17 @@ pub(crate) struct LocalFetchOpts {
     pub action: String,
 }
 
+/// `--set-upstream`. The fetch is done: git says why the upstream is not set and ends with 0.
+fn set_upstream(branch: &str, remote: &str, merge: &str) -> CliResult<()> {
+    match crate::cmd::config::set_upstream(branch, remote, merge) {
+        Err(CliError::Exit(1, why)) => {
+            eprintln!("{why}");
+            Ok(())
+        }
+        done => done,
+    }
+}
+
 /// `fetch` from a local repository. Returns `Err(Exit(1))` when a ref update
 /// was rejected (after reporting), as git does.
 pub(crate) fn fetch_local(
@@ -555,8 +566,7 @@ pub(crate) fn fetch_local(
         ) {
             (Some(b), [one]) if explicit => {
                 let remote = source.name.clone().unwrap_or_else(|| url.to_string());
-                crate::cmd::config::cmd_config(&[format!("branch.{b}.remote"), remote])?;
-                crate::cmd::config::cmd_config(&[format!("branch.{b}.merge"), one.src.clone()])?;
+                set_upstream(b, &remote, &one.src)?;
             }
             (None, _) => eprintln!(
                 "warning: could not set upstream of HEAD to '{}' from '{}' when it does not point to any branch.",

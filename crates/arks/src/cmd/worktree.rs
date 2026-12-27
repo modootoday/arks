@@ -268,7 +268,11 @@ fn wt_add(args: &[String]) -> CliResult<()> {
                 &full,
                 commit_ish.as_deref().unwrap_or("HEAD"),
                 None,
-            )?
+            )
+            .map_err(|why| match why {
+                CliError::Exit(1, words) => CliError::Exit(255, words),
+                other => other,
+            })?
             && !quiet
         {
             println!("{line}");

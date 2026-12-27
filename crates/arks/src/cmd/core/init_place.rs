@@ -113,7 +113,8 @@ impl InitPlace {
 pub(super) fn set_kind(git_dir: &Path, is_bare: bool, work_tree: Option<&Path>) -> CliResult<()> {
     // A configuration that cannot be read ends here, before anything changes.
     arks_repo::Repository::open(git_dir)?;
-    let config = git_dir.join("config");
+    // A link there stays: `--file` would put a new file in its place.
+    let config = arks_config::link_target(&git_dir.join("config"));
     if git_dir.join("commondir").is_file() {
         return Ok(());
     }
