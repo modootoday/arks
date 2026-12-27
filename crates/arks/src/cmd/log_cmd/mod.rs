@@ -30,17 +30,14 @@ pub use show::cmd_show;
 
 use crate::cmd::diffcore::exit_status::walk_status;
 use crate::cmd::diffcore::{self, Content, combined};
-use crate::cmd::log_format::FmtCtx;
-use crate::cmd::log_format::names::{shows_mapped_names, shows_refs};
 use crate::cmd::log_graph::Graph;
-use crate::cmd::mailmap::Mailmap;
 use crate::cmd::reflog_walk;
 use crate::cmd::revwalk;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, work_tree};
+use crate::util::open_repo;
 use arks_oid::Oid;
-use options::{Decorate, DiffMerges, ParsedLogOpts, parse_opts, pathspecs};
-use render::{HeaderFmt, Printer, RecordDiff, decorations_filtered, diff_against, mark_of};
+use options::{DiffMerges, ParsedLogOpts, parse_opts, pathspecs};
+use render::{HeaderFmt, Printer, RecordDiff, Shown, diff_against, mark_of};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use walk::{follow_select, line_log_select, sources, try_fast_linear_oneline};
@@ -211,22 +208,7 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
         }
         list = keep;
     }
-    let decorate = match opts.decorate {
-        Some(Decorate::No) => false,
-        Some(_) => true,
-        None => false,
-    };
-    let full = opts.decorate == Some(Decorate::Full);
-    let decos = if decorate || shows_refs(&opts.pretty) {
-        Some(decorations_filtered(
-            &repo,
-            full,
-            &opts.decorate_refs,
-            &opts.decorate_refs_exclude,
-        )?)
-    } else {
-        None
-    };
+    let shown_names = Shown::load(&repo, &opts, &parsed_cfg)?;
     let children: Option<HashMap<Oid, Vec<Oid>>> = if opts.children {
         let mut m: HashMap<Oid, Vec<Oid>> = HashMap::new();
         for w in &list {
@@ -242,12 +224,7 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
     } else {
         None
     };
-    let load_names = || Mailmap::load(work_tree(&repo).ok().as_deref(), &parsed_cfg);
-    let mailmap = opts.mailmap.then(load_names);
-    // `%aN` and the like read it in any case.
-    let names = shows_mapped_names(&opts.pretty).then(load_names);
     let source_map = SOURCE.with(|s| s.borrow().clone());
-    let abbrev = (opts.abbrev_commit == Some(true)).then_some(opts.abbrev);
     let graph_parents: HashMap<Oid, Vec<Oid>> = if opts.graph {
         let shown: HashSet<Oid> = list.iter().map(|w| w.oid).collect();
         list.iter()
@@ -281,27 +258,9 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
         content: &content,
         opts: &opts,
         fmt: HeaderFmt {
-            repo: &repo,
-            pretty: opts.pretty.clone(),
-            decorate,
-            abbrev,
-            parents: opts.parents,
             children: children.as_ref(),
             source: opts.source.then_some(&source_map),
-            mailmap: mailmap.as_ref(),
-            log_size: opts.log_size,
-            show_signature: opts.show_signature,
-            mail: opts.mail.clone(),
-            ctx: FmtCtx {
-                date: opts.date.clone(),
-                decorations: decos.as_ref(),
-                abbrev: Some(opts.abbrev),
-                repo: Some(&repo),
-                reflog: None,
-                mark: None,
-                mailmap: names.as_ref(),
-                indent: 0,
-            },
+            ..HeaderFmt::new(&repo, &opts, &shown_names)
         },
         shown_one: false,
         graph: opts.graph.then(Graph::new),
