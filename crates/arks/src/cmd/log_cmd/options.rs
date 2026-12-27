@@ -3,6 +3,7 @@
 use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::options::{Args, DiffOptions};
 use crate::cmd::log_format::Pretty;
+use crate::cmd::mailmap::Mailmap;
 use crate::cmd::pretty::{Chosen, MailStyle};
 use crate::cmd::revwalk::RevOpts;
 use crate::error::{CliError, CliResult};
@@ -105,7 +106,7 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
         abbrev_commit: None,
         abbrev: default_abbrev,
         source: false,
-        mailmap: false,
+        mailmap: true,
         merges: None,
         combined_all_paths: false,
         parents: false,
@@ -119,8 +120,8 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
     // `show` takes each object that is named, unless a later argument asks for a walk.
     o.rev.no_walk = (cmd == "show").then_some(false);
     if repo.is_some() {
-        if cfg.get_bool("log.mailmap") == Some(true) {
-            o.mailmap = true;
+        if cfg.get_bool("log.mailmap") == Some(false) {
+            o.mailmap = false;
         }
         if cfg.get_bool("log.showsignature") == Some(true) {
             o.show_signature = true;
@@ -212,6 +213,11 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
     {
         o.diff.patch = true;
         o.diff_given = true;
+    }
+    // `--author` and `--committer` look at the names that are shown.
+    let looks_for_names = !o.rev.authors.is_empty() || !o.rev.committers.is_empty();
+    if let Some(repo) = repo.as_ref().filter(|_| o.mailmap && looks_for_names) {
+        o.rev.mailmap = Some(Mailmap::load(work_tree(repo).ok().as_deref(), &cfg));
     }
     paths.append(&mut o.rev.specs);
     Ok((o, paths, repo, cfg))
