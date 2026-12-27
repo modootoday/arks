@@ -862,7 +862,8 @@ pub fn cmd_restore_patch(
 
 /// `stash push -p [-m <message>] [-q] [--] [<pathspec>...]`: stash the
 /// selected hunks (index kept), then roll them back from the work tree.
-pub fn cmd_stash_patch(args: &[String]) -> CliResult<()> {
+/// `refused` is the status when the entry cannot be stored.
+pub fn cmd_stash_patch(args: &[String], refused: u8) -> CliResult<()> {
     let mut message: Option<String> = None;
     let mut quiet = false;
     let mut specs = Vec::new();
@@ -894,7 +895,7 @@ pub fn cmd_stash_patch(args: &[String]) -> CliResult<()> {
         .iter()
         .map(|(p, st, _)| (p.clone(), st.clone()))
         .collect();
-    crate::cmd::stash::push_patch_stash(&selected, message.as_deref(), quiet)?;
+    crate::cmd::stash::push_patch_stash(&selected, message.as_deref(), quiet, refused)?;
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     for (p, _, remain) in &applied {

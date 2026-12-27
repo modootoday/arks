@@ -33,6 +33,7 @@ use self::cannot_save::{index_tree, no_index_tree, not_saved};
 use self::entry::{Entry, Says, entry};
 use self::in_tables::refuse_to_lose_entries;
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
+pub(crate) use self::patch::push_patch_stash;
 use self::selected::{Selected, kind};
 use self::staged::ready_index;
 use self::work_tree_entry::work_tree_entry;
@@ -466,7 +467,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         }
         return Ok(());
     };
-    list::add(&repo, &c.commit, &c.message).map_err(not_saved)?;
+    list::add(&repo, &c.commit, &c.message).map_err(|why| not_saved(why, o.refused(), o.quiet))?;
     if !o.quiet {
         println!("Saved working directory and index state {}", c.message);
     }
@@ -975,69 +976,4 @@ fn stash_clear() -> CliResult<()> {
     let repo = open_repo()?;
     refuse_to_lose_entries(&repo)?;
     list::clear(&repo).map_err(CliError::Msg)
-}
-
-/// `stash push -p`: record a stash whose index is the current index and
-/// whose work tree is HEAD with `selected` (path, mode and content, `None`
-/// for a deletion) applied, then print git's "Saved ..." line.
-pub(crate) fn push_patch_stash(
-    selected: &[(String, crate::cmd::add_patch::Side)],
-    message: Option<&str>,
-    quiet: bool,
-) -> CliResult<()> {
-    let mut repo = open_repo()?;
-    let head = repo
-        .head_oid()
-        .map_err(|_| CliError::fatal("You do not have the initial commit yet"))?;
-    let index = read_index(&repo)?;
-    let i_tree = tree_of(&mut repo, &index.entries)?;
-    let h_commit = crate::cmd::log_format::read_commit(&repo, &head)?;
-    let mut map = head_entry_map(&repo, &h_commit.tree)?;
-    for (path, side) in selected {
-        match side {
-            Some((mode, bytes)) => {
-                let oid = put(&mut repo, ObjectKind::Blob, bytes.clone())?;
-                map.insert(path.clone(), (oid, *mode));
-            }
-            None => {
-                map.remove(path);
-            }
-        }
-    }
-    let w_tree = tree_from_map(&mut repo, &map)?;
-    let branch = match repo.head_target()? {
-        RefTarget::Symbolic(s) => s.strip_prefix("refs/heads/").unwrap_or(&s).to_string(),
-        RefTarget::Direct(_) => "(no branch)".to_string(),
-    };
-    let base = format!(
-        "{branch}: {} {}",
-        abbrev_hex(&repo, &head, 7),
-        crate::cmd::log_format::subject_line(&h_commit.message)
-    );
-    let author = commit_signature()?;
-    let committer = committer_signature()?;
-    let mut commit = |tree: Oid, parents: Vec<Oid>, msg: String| -> CliResult<Oid> {
-        let c = Commit {
-            tree,
-            parents,
-            author: author.clone(),
-            committer: committer.clone(),
-            gpgsig: None,
-            message: msg,
-        };
-        let payload = c.encode()?;
-        put(&mut repo, ObjectKind::Commit, payload)
-    };
-    let i_commit = commit(i_tree, vec![head], format!("index on {base}\n"))?;
-    let w_msg = match message {
-        Some(m) => format!("On {branch}: {m}"),
-        None => format!("WIP on {base}"),
-    };
-    let w_commit = commit(w_tree, vec![head, i_commit], w_msg.clone())?;
-    let repo = open_repo()?;
-    list::add(&repo, &w_commit, &w_msg).map_err(not_saved)?;
-    if !quiet {
-        println!("Saved working directory and index state {w_msg}");
-    }
-    Ok(())
 }
