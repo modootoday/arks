@@ -161,6 +161,18 @@ fn a_file_that_the_commits_do_not_change_keeps_its_mark() {
     }
 }
 
+#[test]
+fn a_file_that_the_commits_change_keeps_skip_worktree() {
+    let setup = |dir: &Path| {
+        git(dir, &["checkout", "-q", "up"]);
+        write(dir, "keep", "changed\n");
+        git(dir, &["commit", "-qam", "up, too"]);
+        git(dir, &["checkout", "-q", "main"]);
+        git(dir, &["update-index", "--skip-worktree", "keep"]);
+    };
+    assert_eq!(compare("a marked file", &setup), [true; 4]);
+}
+
 /// A file is staged in the directory `p`, that `up` replaces by a file, and changed afterwards.
 #[test]
 fn a_staged_file_goes_only_when_the_work_tree_still_has_what_was_staged() {
