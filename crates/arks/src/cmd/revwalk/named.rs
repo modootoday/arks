@@ -6,11 +6,13 @@
 use super::parents::with_parents;
 use super::{Tips, merge_bases, peel_commit, select_refs};
 use crate::cmd::log_format::read_commit;
+use crate::cmd::other_heads::heads_for;
 use crate::cmd::rev_path;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
 use arks_repo::Repository;
+use arks_store::ObjectStore;
 use std::collections::HashSet;
 
 /// The mark of a range after `--not`. No argument has a NUL in it.
@@ -67,6 +69,12 @@ impl Tips {
                 if let Some(oid) = oid.or_else(head) {
                     self.add(repo, oid, &name, excluded)?;
                 }
+            }
+            for (name, oid) in heads_for(repo, code)? {
+                if !repo.store().exists(&oid).unwrap_or(false) {
+                    return Err(CliError::fatal(format!("bad object {name}")));
+                }
+                self.add(repo, oid, &name, excluded)?;
             }
         } else if body.contains("..") {
             if !excluded {
