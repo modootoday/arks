@@ -79,6 +79,7 @@ pub(crate) fn keep_or_merge_check(
     };
     let untracked = untracked_in_the_way(repo, work, tgt.keys().map(String::as_str))?;
     let mut room = Room::new(work, |path| known.contains(path));
+    let mut old_room = Room::new(work, |_: &str| false);
     for p in paths {
         let side = |f: &crate::cmd::switch_tree::TreeFile| (f.oid, f.mode);
         let (h, t) = (head.get(p).map(side), tgt.get(p).map(side));
@@ -88,6 +89,27 @@ pub(crate) fn keep_or_merge_check(
             continue;
         }
         let meta = fs::symlink_metadata(work.join(p));
+        if keep && i.is_none() && t.is_none() && !known.contains(p) {
+            let Some(there) = old_room.untracked_in_the_way(p, false) else {
+                continue;
+            };
+            let what = match there.starts_with(&format!("{p}/")) {
+                true => format!("Updating '{p}' would lose untracked files in it"),
+                false => {
+                    format!("Untracked working tree file '{there}' would be removed by merge.")
+                }
+            };
+            return Err(CliError::Exit(
+                128,
+                format!("error: {what}\nfatal: {fatal}"),
+            ));
+        }
+        // The index has the target already: the file stays as it is, with its edits. In a sparse
+        // checkout it need not be there.
+        let is_sparse = idx.get(p).is_some_and(|e| e.is_skip_worktree());
+        if keep && i == t && (is_sparse || i.is_some() == meta.is_ok()) {
+            continue;
+        }
         // A file of the user where a directory has to be.
         let above = file_above(work, p);
         if let Some(e) = idx.get(p) {

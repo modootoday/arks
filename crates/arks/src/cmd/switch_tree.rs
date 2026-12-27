@@ -280,6 +280,12 @@ fn is_as_wanted(
     meta.file_type().is_symlink() == (want.mode == 0o120000) && oid == Some(want.oid)
 }
 
+/// The index has the target of `entry` already: the file stays as it is, with its edits. In a
+/// sparse checkout it need not be there.
+fn stays(work: &Path, entry: &IndexEntry) -> bool {
+    entry.is_skip_worktree() || fs::symlink_metadata(work.join(&entry.path)).is_ok()
+}
+
 /// Switch the index and working tree from `from` (HEAD, `None` = unborn) to `to`.
 /// Returns the carried local changes as `X\tpath` lines (git prints them on stdout).
 pub(crate) fn two_way_switch(
@@ -322,7 +328,8 @@ pub(crate) fn two_way_switch(
         &[],
     )?;
 
-    let mut conflicts = Vec::new();
+    // `only_old`: files of the old commit alone. What stands there, or above, is not tracked.
+    let (mut conflicts, mut only_old) = (Vec::new(), Vec::new());
     let mut updates: Vec<(String, Option<TreeFile>)> = Vec::with_capacity(pairs.len());
     let mut gitlinks: Vec<(String, Option<TreeFile>)> = Vec::new();
     let mut index_matches_to = index_matched_from;
@@ -368,12 +375,11 @@ pub(crate) fn two_way_switch(
             continue;
         }
         if !index_matches(hv) {
-            // The index holds the target already: nothing is written, and an edit made
-            // after that stays, as in git.
-            let edited = || iv.is_some() && fs::symlink_metadata(work.join(p)).is_ok();
-            if index_matches(tv)
-                && (edited() || worktree_clean(repo, work, &eol_cfg, records, p, iv)?)
-            {
+            if iv.is_none() && tv.is_none() {
+                only_old.push(p.to_owned());
+                continue;
+            }
+            if index_matches(tv) && iv.is_some_and(|e| stays(work, e)) {
                 continue;
             }
             index_matches_to = false;
@@ -423,11 +429,12 @@ pub(crate) fn two_way_switch(
     }
     // As in git, what is staged below a new file goes with the directory, when the work tree
     // still has what was staged.
-    let in_the_way = InTheWay::of(work, new.iter().copied(), false, |below, path| {
+    let mut in_the_way = InTheWay::of(work, new.iter().copied(), false, |below, path| {
         gone.contains(path)
             || (below.is_some() && staged(path))
             || crate::cmd::merge_engine::is_tracked_by_other_case(work, path, &gone)
     });
+    in_the_way.look_for_removed(work, &only_old);
     refuse(work, &conflicts, &in_the_way, &new)?;
     index_matches_to &= !leave_to_staged(work, [&mut updates, &mut gitlinks], &index.entries);
     look_above(work, &updates, staged)?;
