@@ -239,6 +239,20 @@ Primary: [git-fast-import(1)](https://git-scm.com/docs/git-fast-import). Where t
 | New value does not contain the old one | The ref stays, a warning names it, the other refs are written, and the exit status is 1. `--force` and `feature force` write it. This holds for every ref that `commit` and `reset` name; a tag of the `tag` command replaces the one before. |
 | Reflog | The message is `fast-import`. `core.logAllRefUpdates` says which refs are noted; unset, a bare repository notes none. Without a name or an address for the committer the refs are written and the exit status is 0; the entry is left out, where Git makes up a name. An invalid `GIT_COMMITTER_DATE` ends with 128 before a ref that would be noted is written. |
 
+### Packs that `pack-redundant` names (git-pack-redundant)
+
+Primary: [git-pack-redundant(1)](https://git-scm.com/docs/git-pack-redundant). Its output goes to `xargs rm`, so a wrong name loses objects. Where the page is silent, the rule is what Git 2.43.0 and 2.56.1 do (#1965):
+
+| Case | Normative meaning |
+|------|-------------------|
+| Without `--i-still-use-this` | Refused with 128; nothing is named. |
+| Which packs are named | A pack is named, with its `.idx` before it, only when each of its objects is in a pack that is not named. Loose objects do not count. `--alt-odb` lets the packs of alternates count; they are not named themselves. An object that standard input gives need not be in any pack. A `.keep`, a `.promisor` and a `multi-pack-index` change nothing. |
+| Which packs stay | Each pack with an object that no other has, then the one with the most of what is still missing, until nothing is. Of several, the one with the most objects is taken, then the one that was ahead in the step before, then the newest by the second. In the same second it is the order of the directory, where the two versions of Git differ; the rule is that of 2.56.1. |
+| Pack names as arguments | Any part of the path of a `.pack` with 40 characters or more. Only the packs that are given are looked at, and only they can stand in for each other; of equal ones the one that is given first is taken. This holds for packs of alternates too. |
+| A `.pack` without `.idx`, or the reverse | It is not named, and its objects do not count. |
+| `--verbose` | Statistics on standard error. With alternates it also changes the choice: when everything that is still missing is in their packs, no further pack stays, also without `--alt-odb`. |
+| Damaged files | Only the `.idx` files are read, and only those of packs that are looked at. One with a wrong size or fanout table gives an error on standard error, and its pack is left out. A damaged `.pack` is not noticed. |
+
 ### UX principles (arks-specific, non-semantic)
 
 11. **Git muscle memory without lying.** Same subcommand names as Git for inventory commands; never advertise full parity before Wave Pc exit.
