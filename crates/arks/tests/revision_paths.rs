@@ -183,3 +183,38 @@ fn a_batch_answers_before_it_reads_on() {
         assert!(child.wait().unwrap().success());
     }
 }
+
+#[test]
+fn a_name_with_the_words_of_an_error_is_a_name() {
+    let dir = repository();
+    let at = dir.path();
+    for name in ["relative path", "outside repository"] {
+        fs::write(at.join(name), "").unwrap();
+        assert_eq!(stdout(at, &["rev-parse", name]), format!("{name}\n"));
+        // The word is printed before the error too.
+        let (code, out, _) = run(&at.join("d"), &["rev-parse", name]);
+        assert_eq!((code, out), (Some(128), format!("{name}\n")));
+        let entry = format!("HEAD:{name}");
+        let (code, out, _) = run(at, &["rev-parse", &entry]);
+        assert_eq!((code, out), (Some(128), format!("{entry}\n")));
+    }
+    let (code, out, _) = run(at, &["rev-parse", "HEAD:../x"]);
+    assert_eq!((code, out.as_str()), (Some(128), ""));
+}
+
+#[test]
+fn cat_file_names_the_path_without_a_hint() {
+    let dir = repository();
+    let below = dir.path().join("d");
+    let (code, _, err) = run(&below, &["cat-file", "-t", "HEAD:in"]);
+    assert_eq!(code, Some(128));
+    assert_eq!(err, "fatal: path 'in' does not exist in 'HEAD'\n");
+    #[cfg(unix)]
+    {
+        let name = "a\nhint: b";
+        fs::write(dir.path().join(name), "").unwrap();
+        let (_, _, err) = run(dir.path(), &["cat-file", "-t", &format!("HEAD:{name}")]);
+        let text = format!("fatal: path '{name}' exists on disk, but not in 'HEAD'\n");
+        assert_eq!(err, text);
+    }
+}

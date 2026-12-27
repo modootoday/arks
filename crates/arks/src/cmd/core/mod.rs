@@ -761,9 +761,7 @@ fn print_rev_arg(repo: &Repository, rev: &str, work: Option<&Path>) -> CliResult
         Err(error) => rev_path::unresolved(rev, error),
     };
     // A path that leads out ends the command before the word is printed.
-    let outside =
-        |text: &str| text.contains("outside repository") || text.contains("relative path");
-    if matches!(&error, CliError::Exit(_, text) if outside(text)) {
+    if rev_path::leads_out(repo, name) {
         return Err(error);
     }
     println!("{rev}");
