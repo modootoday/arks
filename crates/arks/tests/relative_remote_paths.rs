@@ -189,3 +189,64 @@ fn clone_starts_at_the_current_directory() {
     let inner = tip(&dir.path().join("r/o.git"));
     assert_eq!(ok(&sub.join("copy"), "rev-parse HEAD"), inner);
 }
+
+#[test]
+#[cfg_attr(windows, ignore = "a symbolic link needs a right there")]
+fn through_a_symbolic_link_the_top_is_the_real_one() {
+    #[cfg(unix)]
+    {
+        let dir = repositories();
+        let at = dir.path();
+        let outer = tip(&at.join("o.git"));
+        fs::create_dir(at.join("links")).unwrap();
+        std::os::unix::fs::symlink("../r", at.join("links/r")).unwrap();
+        std::os::unix::fs::symlink("../r/sub", at.join("links/sub")).unwrap();
+        ok(at, "clone -q --bare inner links/o.git");
+        for from in ["links/r", "links/r/sub", "links/sub"] {
+            let refs = ok(&at.join(from), "ls-remote o main");
+            assert!(refs.starts_with(outer.trim()), "{from}");
+        }
+    }
+}
+
+/// `r2` is a clone of `r`, which has the submodule `m` with the address `../o.git`; the origin
+/// of `r2` is `../r`, so that the address stays a relative one.
+#[test]
+fn a_submodule_is_cloned_from_the_top_and_added_there() {
+    let dir = repositories();
+    let at = dir.path();
+    let allow = [
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "protocol.file.allow"),
+        ("GIT_CONFIG_VALUE_0", "always"),
+    ];
+    let outer = tip(&at.join("o.git"));
+    let add = "submodule --quiet add ../o.git m";
+    let (code, _, errors) = arks_with(&at.join("r"), add, &allow);
+    assert_eq!(code, Some(0), "{errors}");
+    ok(&at.join("r"), "commit -qm m");
+    ok(at, "clone -q r r2");
+    ok(&at.join("r2"), "config remote.origin.url ../r");
+    let update = "submodule --quiet update --init";
+    let (code, _, errors) = arks_with(&at.join("r2/sub"), update, &allow);
+    assert_eq!(code, Some(0), "{errors}");
+    assert_eq!(ok(&at.join("r2/m"), "rev-parse HEAD"), outer);
+
+    let relative = "fatal: Relative path can only be used from the toplevel of the working tree\n";
+    let other = "fatal: repo URL: 'o.git' must be absolute or begin with ./|../\n";
+    for (from, address, words) in [
+        ("r/sub", "../o.git", relative),
+        ("r/sub", "./o.git", relative),
+        ("r/sub", "o.git", other),
+        ("r", "o.git", other),
+    ] {
+        let line = format!("submodule --quiet add {address} n");
+        let (code, _, errors) = arks_with(&at.join(from), &line, &allow);
+        assert_eq!(
+            (code, errors.as_str()),
+            (Some(128), words),
+            "{from} {address}"
+        );
+        assert!(!at.join(from).join("n").exists());
+    }
+}
