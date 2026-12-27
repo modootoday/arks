@@ -41,8 +41,8 @@ use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use commit::{
-    At, amend, commit_step, follow_rewritten, remove_commit_files, rewritten, settle_run,
-    step_message,
+    At, amend, commit_step, follow_rewritten, record_left_out, remove_commit_files, rewritten,
+    settle_run, step_message,
 };
 use onto::{named_onto, resolve_commit};
 use squash::{Run, end_run, melds};
@@ -1469,6 +1469,7 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
     if staged || (o.apply && stopped.is_some()) {
         commit_staged(&mut repo, dir, &o, head, amended, stopped, staged)?;
     } else {
+        record_left_out(&repo, dir, None);
         settle_run(&mut repo, dir, &o, amended, true)?;
     }
     remove_commit_files(&repo);
@@ -1546,6 +1547,7 @@ fn skip(dir: &Path) -> CliResult<()> {
     remove_commit_files(&repo);
     check::go_on(dir)?;
     let at = read_oid(&dir.join("amend"));
+    record_left_out(&repo, dir, at.as_ref());
     settle_run(&mut repo, dir, &read_opts(dir), at, false)?;
     forget_stop(dir);
     drop(repo);
