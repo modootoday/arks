@@ -473,7 +473,10 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     }
     let order = topo_oldest_first(&repo, &commits)?;
     // With `--keep-base` upstream is not below the result, so nothing is there already.
-    let compared = upstream.filter(|_| !o.reapply_cherry_picks && !p.on("keep-base"));
+    // `--root --onto` compares with the new base.
+    let compared = upstream
+        .or_else(|| (root && !root_onto).then_some(onto))
+        .filter(|_| !o.reapply_cherry_picks && !p.on("keep-base"));
     let (skipped, todo_commits) = match compared {
         Some(u) => upstream::part(&repo, order, u, head, o.apply)?,
         None => (Vec::new(), order),
@@ -585,6 +588,10 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
                 todo.push(format!("update-ref {name}"));
             }
         }
+    }
+    // An empty list would mean "stop" after the editor.
+    if o.interactive && todo.is_empty() {
+        todo.push("noop".into());
     }
     // Before there is a rebase that `--abort` could end: that resets the work tree.
     if early.is_none() && dirty.is_some() {
