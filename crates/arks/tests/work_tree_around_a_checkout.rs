@@ -1,0 +1,119 @@
+//! What `checkout`, `merge`, `cherry-pick` and `rebase` do with things in the work tree and marks
+//! in the index that are not part of the commits: git-checkout(1), "overwrite-ignore";
+//! git-merge(1), "PRE-MERGE CHECKS"; git-update-index(1), "Using assume-unchanged bit",
+//! "Skip-worktree bit". Each case runs with git and with arks and has to end the same.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+const ARKS: &str = env!("CARGO_BIN_EXE_arks");
+const COMMANDS: [&[&str]; 4] = [
+    &["checkout", "-q", "up"],
+    &["merge", "-q", "--no-edit", "up"],
+    &["cherry-pick", "up"],
+    &["rebase", "-q", "up"],
+];
+
+fn run(program: &str, dir: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = Command::new(program)
+        .args(["-c", "core.autocrlf=false"])
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", dir.join(".git/none"))
+        .env("GIT_AUTHOR_NAME", "n")
+        .env("GIT_AUTHOR_EMAIL", "n@example.invalid")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_NAME", "n")
+        .env("GIT_COMMITTER_EMAIL", "n@example.invalid")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+        .env("GIT_EDITOR", "true")
+        .env("LC_ALL", "C")
+        .env("ARKS_PERSONALITY", "git")
+        .output()
+        .expect("spawn");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let (code, out) = run("git", dir, args);
+    assert_eq!(code, Some(0), "{args:?}");
+    out
+}
+
+fn write(dir: &Path, file: &str, text: &str) {
+    let path = dir.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// `up` replaces the directory `p` by a file and adds `n/new`; `main` has a commit of its own.
+fn history(dir: &Path) {
+    git(dir, &["init", "-q", "-b", "main", "."]);
+    git(dir, &["config", "maintenance.auto", "false"]);
+    for file in ["keep", "p/x"] {
+        write(dir, file, "base\n");
+        git(dir, &["add", file]);
+    }
+    git(dir, &["commit", "-qm", "base"]);
+    git(dir, &["checkout", "-q", "-b", "up"]);
+    git(dir, &["rm", "-q", "p/x"]);
+    write(dir, "p", "file\n");
+    write(dir, "n/new", "new\n");
+    git(dir, &["add", "p", "n/new"]);
+    git(dir, &["commit", "-qm", "up"]);
+    git(dir, &["checkout", "-q", "main"]);
+    write(dir, "own", "own\n");
+    git(dir, &["add", "own"]);
+    git(dir, &["commit", "-qm", "own"]);
+}
+
+fn files(root: &Path, dir: &Path, all: &mut Vec<String>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.strip_prefix(root).unwrap().display().to_string();
+        if name == ".git" {
+            continue;
+        }
+        if path.is_dir() {
+            all.push(format!("{name} is a directory"));
+            files(root, &path, all);
+        } else {
+            all.push(format!("{name}: {}", fs::read_to_string(&path).unwrap()));
+        }
+    }
+}
+
+fn state(dir: &Path) -> String {
+    let mut all = Vec::new();
+    files(dir, dir, &mut all);
+    all.sort();
+    all.push(git(dir, &["ls-files", "-s", "-v"]));
+    all.push(git(
+        dir,
+        &["status", "--porcelain", "--untracked-files=all"],
+    ));
+    all.push(git(dir, &["log", "--format=%s"]));
+    all.push(git(dir, &["branch", "--format=%(HEAD) %(refname:short)"]));
+    all.join("\n")
+}
+
+#[test]
+fn nothing_is_written_while_the_index_is_locked() {
+    for command in COMMANDS {
+        for program in ["git", ARKS] {
+            let tmp = tempfile::tempdir().unwrap();
+            history(tmp.path());
+            let before = state(tmp.path());
+            write(tmp.path(), ".git/index.lock", "");
+            assert_ne!(run(program, tmp.path(), command).0, Some(0), "{command:?}");
+            fs::remove_file(tmp.path().join(".git/index.lock")).unwrap();
+            assert_eq!(state(tmp.path()), before, "{program} {command:?}");
+        }
+    }
+}

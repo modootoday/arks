@@ -203,6 +203,7 @@ pub(crate) fn merge_trees_worktree(
     let conflicts = plan.conflicts;
     let auto_merged = plan.auto_merged;
     let words = plan.words;
+    arks_index::refuse_locked(&repo.index_path())?;
     edited::refuse_edited(repo, work, &plan.ops, keep)?;
     untracked::refuse_untracked(repo, work, &plan.ops, keep)?;
     for text in plan.made.into_values() {

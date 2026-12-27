@@ -472,6 +472,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         }
         return Ok(());
     };
+    arks_index::refuse_locked(&repo.index_path())?;
     list::add(&repo, &c.commit, &c.message).map_err(not_saved)?;
     if !o.quiet {
         println!("Saved working directory and index state {}", c.message);
