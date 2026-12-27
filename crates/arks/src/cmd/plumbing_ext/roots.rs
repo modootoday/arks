@@ -141,9 +141,10 @@ pub(crate) fn check_index_checksums(repo: &Repository) -> CliResult<()> {
             let text = "error: bad index file sha1 signature\nfatal: index file corrupt";
             return Err(CliError::Exit(128, text.into()));
         }
-        // arks cannot read a split index yet, and says nothing about it.
+        // arks cannot read a split index or a name that is not UTF-8 yet, and says nothing
+        // about it.
         match Index::read(&index, repo.oid_kind()) {
-            Ok(_) | Err(IndexError::RefusedExtension(_)) => {}
+            Ok(_) | Err(IndexError::RefusedExtension(_) | IndexError::NameNotUtf8) => {}
             Err(why) => return Err(why.into()),
         }
     }
