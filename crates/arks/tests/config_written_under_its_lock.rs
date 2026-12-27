@@ -2,7 +2,7 @@
 //! process, or in a directory where no lock can be made, they change nothing. Every row runs with
 //! stock Git too, on a copy of its own.
 //! Cite: <https://git-scm.com/docs/git-remote>, <https://git-scm.com/docs/git-branch>,
-//! <https://git-scm.com/docs/git-maintenance>.
+//! <https://git-scm.com/docs/git-maintenance>, <https://git-scm.com/docs/git-submodule>.
 
 use std::fs;
 use std::path::Path;
@@ -159,6 +159,13 @@ const BRANCH: &[&[&str]] = &[
     &["fetch", "-q", "--set-upstream", "origin", "main"],
 ];
 
+const SUBMODULE: &[&[&str]] = &[
+    &["submodule", "sync"],
+    &["submodule", "deinit", "-f", "p"],
+    &["submodule", "set-url", "p", "https://example.com/more"],
+    &["submodule", "set-branch", "-b", "more", "p"],
+];
+
 #[test]
 fn with_the_lock_of_another_process_the_remotes_stay() {
     locked("r/.git/config", REMOTE);
@@ -170,9 +177,18 @@ fn with_the_lock_of_another_process_the_upstream_stays() {
 }
 
 #[test]
+fn with_the_lock_of_another_process_the_settings_of_a_submodule_stay() {
+    locked("r/.git/config", SUBMODULE);
+    locked("r/.git/config", &[&["submodule", "add", "../src", "p3"]]);
+    locked("r/.git/modules/p/config", SUBMODULE);
+    locked("r/.gitmodules", SUBMODULE);
+}
+
+#[test]
 fn without_the_lock_the_changes_are_those_of_git() {
     as_git(|_| (), REMOTE, |_| ());
     as_git(|_| (), BRANCH, |_| ());
+    as_git(|_| (), SUBMODULE, |_| ());
 }
 
 /// Only the answers: git writes `maintenance.auto` as well, and arks does not yet.
@@ -342,7 +358,7 @@ mod unix {
             &["config", "--unset", "remote.w.url"],
             &["config", "--rename-section", "remote.w", "remote.q"],
         ];
-        for rows in [config, REMOTE, BRANCH] {
+        for rows in [config, REMOTE, BRANCH, SUBMODULE] {
             as_git(link, rows, still);
         }
         let held = |root: &Path| {

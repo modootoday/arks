@@ -4,6 +4,7 @@
 
 use super::why_kept::why_kept;
 use super::*;
+use crate::cmd::config::{Change, then_for_a_section};
 
 pub(super) fn sm_deinit(args: &[String]) -> CliResult<()> {
     let o = Opts::parse(args, &["-q", "--quiet", "-f", "--force", "--all"], &[])?;
@@ -66,30 +67,36 @@ pub(super) fn sm_deinit(args: &[String]) -> CliResult<()> {
             if !quiet {
                 println!("Cleared directory '{display}'");
             }
-            let mcfg = sp.module_dir(&m.name).join("config");
-            match fs::read_to_string(&mcfg) {
-                Ok(t) => {
-                    if let Some(n) = cfg_unset(&t, "core", "worktree") {
-                        fs::write(&mcfg, n)?;
+            let of_module = ConfigFile {
+                path: sp.module_dir(&m.name).join("config"),
+                shown: format!(".git/modules/{}/config", m.name),
+            };
+            match Change::of_settings(&of_module) {
+                Ok(change) => {
+                    if let Some(text) = cfg_unset(change.text(), "core", "worktree") {
+                        change.save(&text)?;
                     }
                 }
-                Err(_) => {
-                    eprintln!(
-                        "error: could not lock config file .git/modules/{}/config: No such file or directory",
-                        m.name
-                    );
+                Err(CliError::Exit(255, why)) => {
+                    eprintln!("{why}");
                     eprintln!(
                         "warning: Could not unset core.worktree setting in submodule '{display}'"
                     );
                 }
+                Err(why) => return Err(why),
             }
         }
         let cfg = sp.config();
         if let Some(url) = cfg.get(&format!("submodule.{}.url", m.name)) {
             let _ = url;
-            edit_file(&sp.config_path(), |t| {
+            let left = edit_settings(&shared_config(&sp.repo), |t| {
                 cfg_remove_section(t, &format!("submodule.{}", m.name))
-            })?;
+            });
+            match left.map_err(|why| then_for_a_section(why, 0, "")) {
+                // Measured: git says it and goes on.
+                Err(CliError::Exit(0, why)) => eprintln!("{}", why.trim_end()),
+                done => done?,
+            }
             if !quiet {
                 println!(
                     "Submodule '{}' ({}) unregistered for path '{display}'",
