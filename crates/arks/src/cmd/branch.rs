@@ -18,7 +18,7 @@ use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
 use arks_refs::RefTarget;
 use first_checkout::{first_checkout, move_files};
-use for_branches::is_for_branches;
+use for_branches::{is_for_branches, refuse_no_commit, refuse_path_options, refuse_without_paths};
 use std::collections::HashMap;
 use std::fs;
 
@@ -377,7 +377,17 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
     o.keeps_tree &= !dashdash;
     let from_file = p.value("pathspec-from-file").is_some();
     let picks_side = unmerged.picks_side();
-    let for_branches = is_for_branches(&open_repo()?, &p, &o, picks_side)?;
+    let repo = open_repo()?;
+    let mut for_branches = is_for_branches(&repo, &p, &o, picks_side)?;
+    if p.on("pathspec-file-nul") && !from_file {
+        // `pathspecs_from` refuses it.
+        pathspecs_from(&p, Vec::new())?;
+    }
+    let guessed = |name| o.guess && guess_remote_branch(&repo, name).is_some();
+    let is_guess = p.after_dashdash().is_empty() && positional.iter().any(guessed);
+    if dashdash && !for_branches && (positional.len() > 1 || !is_guess) {
+        refuse_no_commit(&repo, &p)?;
+    }
     if p.on("patch") {
         let mut a = vec!["-p".to_string()];
         a.extend(positional);
@@ -386,11 +396,17 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         return crate::cmd::interactive_patch::cmd_checkout_patch(&a);
     }
     let overlay = p.flag("overlay") != Some(false);
+    if !for_branches && !from_file && p.after_dashdash().is_empty() {
+        for_branches = dashdash;
+        refuse_without_paths(&repo, &p, picks_side, dashdash)?;
+    }
     if !for_branches && (dashdash || from_file || picks_side) {
-        let names_tree = dashdash
-            || from_file
-            || positional.len() > 1 && resolve_rev(&open_repo()?, &positional[0]).is_ok();
-        let source = positional.first().filter(|_| names_tree).cloned();
+        let known = positional
+            .first()
+            .is_some_and(|rev| resolve_rev(&repo, rev).is_ok());
+        let names_tree = dashdash || known && (from_file || positional.len() > 1);
+        let source = positional.first().filter(|_| names_tree);
+        let source = source.map(|rev| expand_previous(rev)).transpose()?;
         let skip = usize::from(names_tree);
         let mut paths: Vec<String> = positional.iter().skip(skip).cloned().collect();
         paths.extend(p.after_dashdash());
@@ -401,6 +417,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         check_options(&p, source.is_some())?;
         return checkout_paths(&paths, source.as_deref(), overlay, unmerged);
     }
+    drop(repo);
     if let Some(name) = p.value("orphan") {
         return checkout_orphan(&name, positional.first().map(String::as_str), &o);
     }
@@ -482,6 +499,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         check_options(&p, true)?;
         return checkout_paths(&positional[1..], Some(&first), overlay, unmerged);
     }
+    refuse_path_options(&p, picks_side, true)?;
     let is_branch = repo.refs().resolve(&branch_ref(&first)).is_ok();
     drop(repo);
     // A commit-ish that is not a branch name detaches HEAD (git-checkout).

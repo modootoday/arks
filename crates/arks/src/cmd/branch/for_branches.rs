@@ -65,12 +65,7 @@ pub(super) fn is_for_branches(
             }
         });
     }
-    if picks_side {
-        return refuse("'--ours/--theirs' cannot be used with switching branches".into());
-    }
-    if p.flag("overlay").is_some() {
-        return refuse("'--[no]-overlay' cannot be used with switching branches".into());
-    }
+    refuse_path_options(p, picks_side, true)?;
     if o.detach && new.is_some() {
         return refuse("'--detach' cannot be used with '-b/-B/--orphan'".into());
     }
@@ -84,6 +79,60 @@ pub(super) fn is_for_branches(
         ));
     }
     Ok(true)
+}
+
+/// In front of `--` stands one commit or tree, or nothing. `is_for_branches` has said no.
+pub(super) fn refuse_no_commit(repo: &Repository, p: &Parsed) -> CliResult<()> {
+    let args = p.args();
+    if args.len() > 1 {
+        return refuse(format!(
+            "only one reference expected, {} given.",
+            args.len()
+        ));
+    }
+    let Some(name) = args.first() else {
+        return Ok(());
+    };
+    let name = if name == "-" { "@{-1}" } else { name };
+    match super::expand_previous(name) {
+        Ok(name) => Start::of(repo, Some(&name), true).map(drop),
+        Err(_) => refuse(format!("invalid reference: {name}")),
+    }
+}
+
+/// The options for paths that do not go with a branch, and with nothing at all. `switches`: the
+/// command names a branch, or has an option for one.
+pub(super) fn refuse_path_options(p: &Parsed, picks_side: bool, switches: bool) -> CliResult<()> {
+    if p.flag("overlay").is_some() {
+        return refuse("'--[no]-overlay' cannot be used with switching branches".into());
+    }
+    match picks_side {
+        true if switches => {
+            refuse("'--ours/--theirs' cannot be used with switching branches".into())
+        }
+        true => refuse("'--ours/--theirs' needs the paths to check out".into()),
+        false => Ok(()),
+    }
+}
+
+/// The options for paths where there is no path: the only argument names a branch or a commit, or
+/// there is none.
+pub(super) fn refuse_without_paths(
+    repo: &Repository,
+    p: &Parsed,
+    picks_side: bool,
+    dashdash: bool,
+) -> CliResult<()> {
+    let args = p.args();
+    let is_known = |name: String| branch_or_rev(repo, &name).is_ok();
+    let switches = match args.as_slice() {
+        [name] => dashdash || super::expand_previous(name).is_ok_and(is_known),
+        _ => false,
+    };
+    match switches || args.is_empty() {
+        true => refuse_path_options(p, picks_side, switches),
+        false => Ok(()),
+    }
 }
 
 fn refuse<T>(why: String) -> CliResult<T> {
