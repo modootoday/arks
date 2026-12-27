@@ -1,6 +1,7 @@
 //! Branch / checkout / switch.
 
 mod first_checkout;
+mod for_branches;
 mod orphan;
 
 use self::orphan::{checkout_orphan, switch_orphan};
@@ -17,6 +18,7 @@ use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
 use arks_refs::RefTarget;
 use first_checkout::{first_checkout, move_files};
+use for_branches::is_for_branches;
 use std::collections::HashMap;
 use std::fs;
 
@@ -34,7 +36,7 @@ struct SwitchOpts {
     ignore_other_worktrees: bool,
     /// Without a start point the index and the work tree stay as they are, a
     /// conflict too: always for `switch`, for `checkout` only when `-b <new>`
-    /// is all there is.
+    /// is all there is, without `--`.
     keeps_tree: bool,
 }
 
@@ -368,11 +370,14 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         crate::cmd::porcelain_opts::CHECKOUT,
         Mode::default(),
     )?;
-    let o = switch_opts(&p, "force")?;
+    let mut o = switch_opts(&p, "force")?;
     let unmerged = Unmerged::from_options(&p, o.force)?;
     let mut positional = p.args();
     let dashdash = args.iter().any(|a| a == "--");
+    o.keeps_tree &= !dashdash;
     let from_file = p.value("pathspec-from-file").is_some();
+    let picks_side = unmerged.picks_side();
+    let for_branches = is_for_branches(&open_repo()?, &p, &o, picks_side)?;
     if p.on("patch") {
         let mut a = vec!["-p".to_string()];
         a.extend(positional);
@@ -381,7 +386,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         return crate::cmd::interactive_patch::cmd_checkout_patch(&a);
     }
     let overlay = p.flag("overlay") != Some(false);
-    if dashdash || from_file || unmerged.picks_side() {
+    if !for_branches && (dashdash || from_file || picks_side) {
         let names_tree = dashdash
             || from_file
             || positional.len() > 1 && resolve_rev(&open_repo()?, &positional[0]).is_ok();
@@ -404,16 +409,10 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         .map(|n| (n, false))
         .or(p.value("-B").map(|n| (n, true)));
     if let Some((name, force_create)) = create {
-        if positional.len() > 1 {
-            return Err(CliError::fatal(format!(
-                "'{}' is not a commit and a branch '{name}' cannot be created from it",
-                positional[1]
-            )));
-        }
         let start = positional.first().cloned();
         return create_and_switch(&name, start.as_deref(), force_create, &o);
     }
-    if o.track.as_ref().is_some_and(|t| t.as_deref() != Some("no")) {
+    if o.track.is_some() {
         // `checkout --track <remote>/<branch>` creates the local branch.
         let Some(start) = positional.first().cloned() else {
             return Err(CliError::fatal("--track needs a branch name"));
@@ -426,11 +425,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         return create_and_switch(&short, Some(&start), false, &o);
     }
     if o.detach {
-        return match positional.as_slice() {
-            [] => detach_to(None, &o),
-            [rev] => detach_to(Some(rev), &o),
-            _ => Err(CliError::fatal("'--detach' does not take a path argument")),
-        };
+        return detach_to(positional.first().map(String::as_str), &o);
     }
     if positional.is_empty() {
         return stay_on_head(&o);
