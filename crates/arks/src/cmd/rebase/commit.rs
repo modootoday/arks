@@ -2,7 +2,7 @@
 //! for `post-rewrite`.
 
 use super::squash::{Run, end_run, melds, squashed};
-use super::state::{read_lines, record_stopped};
+use super::state::{read_lines, read_oid, record_stopped};
 use super::{
     Kind, Opts, Stop, edit_stop, is_squashing, put, read_commit, run_editor, sequence_editor_plain,
     set_head, stopped_at, with_line,
@@ -503,6 +503,19 @@ fn record_rewritten(dir: &Path, melded: Option<Oid>, old: &Oid, new: &Oid) {
     let mut lines = read_lines(&path);
     lines.push(format!("{} {}", old.to_hex(), new.to_hex()));
     let _ = fs::write(&path, lines.join("\n") + "\n");
+}
+
+/// A stop ended without a commit of its own: the step was skipped, or the user made the commit.
+/// `post-rewrite` is told that the stopped commit became the one that HEAD is at now. `at` is
+/// where HEAD was at the stop, if the stop recorded it.
+pub(super) fn record_left_out(repo: &Repository, dir: &Path, at: Option<&Oid>) {
+    let Ok(head) = repo.head_oid() else { return };
+    if let Some(at) = at {
+        follow_rewritten(dir, at, &head);
+    }
+    if let Some(old) = read_oid(&dir.join("stopped-sha")) {
+        record_rewritten(dir, None, &old, &head);
+    }
 }
 
 /// The commits that `post-rewrite` is told: the old and the new id of each.

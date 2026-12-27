@@ -97,7 +97,7 @@ fn sh(dir: &Path, program: &str, script: &str) -> (Option<i32>, String, String) 
 const STATE: &str = "git log --format='%an|%s|%b' --name-status main..HEAD; git status --porcelain
 if [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then echo 'in progress'
 for f in REBASE_HEAD MERGE_MSG CHERRY_PICK_HEAD; do [ -e .git/$f ] && echo $f; done; fi
-git reflog --format=%gs";
+git reflog --format=%gs; [ ! -e .git/pairs ] || cat .git/pairs";
 
 /// The words are those of git 2.43. Next to another git only exit status and
 /// state count.
@@ -310,6 +310,21 @@ fn continue_under_apply_wants_staged_changes() {
         &["$P rebase --skip"],
     ];
     same(&format!("{PLAIN}{IN_THE_WAY}"), start, ways);
+}
+
+/// A commit that is skipped, or that the user commits by hand, counts as the commit that HEAD
+/// is at. `STATE` prints what the hook got.
+#[test]
+fn the_hook_is_told_of_a_skipped_commit() {
+    let setup = format!("{CONFLICT}hook post-rewrite 'cat > .git/pairs'\n");
+    let by_hand = "echo mine > a; git commit -qam own";
+    let ways: &[&[&str]] = &[
+        &["$P rebase --skip"],
+        &[RESOLVE, CONTINUE],
+        &[by_hand, CONTINUE],
+    ];
+    same(&setup, "$P rebase --apply main", ways);
+    same(&setup, "$P rebase --merge main", ways);
 }
 
 /// `rebase.backend` counts where no option names a backend or needs the other one.
