@@ -61,9 +61,9 @@ Decisions D1–D6: [[adr:root/20261119180100]].
 ### T — Transport (primary: [git-config `http.*`](https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpproxy))
 
 1. Trust anchors: `http.sslCAInfo` (config) and `GIT_SSL_CAINFO` (env, wins) name a PEM bundle used **in addition to** built-in web roots. `SSL_CERT_FILE` is honored as a fallback anchor file.
-2. Proxy: `http.proxy` (config) then `HTTPS_PROXY` / `https_proxy` / `ALL_PROXY` env for `https://`; `NO_PROXY` / `no_proxy` host-suffix exclusions. HTTPS goes through HTTP `CONNECT`.
+2. Proxy of a git remote, for `http://` and `https://`: `remote.<name>.proxy`, else `http.<url>.proxy` and `http.proxy` by the best match, else the environment: `http_proxy` in small letters for `http://`, `https_proxy` and then `HTTPS_PROXY` for `https://`, then `all_proxy` and `ALL_PROXY`. The first of these that is set decides, also with an empty value, which means no proxy. `no_proxy`, else `NO_PROXY`, names hosts and domains that are asked directly, whatever named the proxy. `https://` goes through HTTP `CONNECT`; for `http://` the proxy gets the whole address of the request.
 3. `url.<base>.insteadOf` rewrites apply before transport selection.
-4. Same trust/proxy resolution is shared by `arks-remote` (smart/dumb HTTP) and `arks-hub` (forge API client).
+4. The trust anchors are shared by `arks-remote` (smart/dumb HTTP) and `arks-hub` (forge API client). `arks-hub` takes its proxy from `http.proxy`, then `https_proxy`, `HTTPS_PROXY`, `all_proxy`, `ALL_PROXY`.
 
 ### C — Config (primary: [git-config FILES + ENVIRONMENT](https://git-scm.com/docs/git-config#FILES))
 
