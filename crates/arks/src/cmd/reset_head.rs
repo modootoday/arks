@@ -4,6 +4,7 @@
 
 use crate::cmd::shared::{peel_tags, resolve_rev};
 use crate::error::{CliError, CliResult};
+use arks_index::{Index, IndexLockGuard};
 use arks_object::ObjectKind;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -64,6 +65,33 @@ pub(super) fn nothing_to_keep(rev: &str) -> CliError {
     let last = super::merge_reset::reset_failed(rev);
     let text = format!("error: You do not have a valid HEAD.\nfatal: {last}");
     CliError::Exit(128, text)
+}
+
+/// The index that a `reset` starts from, and its lock; a soft one needs neither. As in git, the
+/// index is read first and the lock is taken then, and what was read counts. `reset` of all paths
+/// makes a broken index again.
+pub(super) fn read_and_lock(
+    repo: &Repository,
+    mode: &str,
+    all_paths: bool,
+) -> CliResult<(Index, Option<IndexLockGuard>)> {
+    let none = Index {
+        version: 2,
+        entries: Vec::new(),
+        extensions: Vec::new(),
+    };
+    if mode == "soft" {
+        crate::cmd::merge_unfinished::refuse_reset(repo, mode)?;
+        return Ok((none, None));
+    }
+    let index = crate::util::read_index_first(repo);
+    crate::cmd::merge_unfinished::refuse_reset(repo, mode)?;
+    let lock = crate::index_lock::keep_after_reading(repo);
+    let index = match index {
+        Err(why) if mode != "mixed" || !all_paths || lock.is_err() => return Err(why),
+        index => index.unwrap_or(none),
+    };
+    Ok((index, Some(lock?)))
 }
 
 /// Let the branch of `HEAD`, or a detached `HEAD`, name `target`.

@@ -1,5 +1,6 @@
 //! Commands take `.git/index.lock` before they read the index. Of two at the same time each one
 //! takes effect or ends with an error, and beside a lock of another command nothing changes.
+//! `reset` reads the index first and takes the lock then, as git does.
 //!
 //! Git behaviour: <https://git-scm.com/docs/api-lockfile>, and git 2.56.1.
 
@@ -201,6 +202,49 @@ fn beside_a_lock_of_another_command_nothing_changes() {
         fs::write(&lock, "another").unwrap();
         ok(dir, line);
         fs::remove_file(&lock).unwrap();
+    }
+}
+
+/// Which comes first shows with a broken index beside a lock: `reset` reads the index and names
+/// that, the others take the lock and name that.
+#[test]
+fn reset_reads_the_index_before_it_takes_the_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    branches(dir);
+    let (index, lock) = (dir.join(".git/index"), dir.join(".git/index.lock"));
+    let whole = fs::read(&index).unwrap();
+    let head = ok(dir, "rev-parse HEAD");
+    let rows = [
+        ("reset", true),
+        ("reset HEAD~1", true),
+        ("reset -N", true),
+        ("reset -- a", true),
+        ("reset HEAD~1 -- a", true),
+        ("reset --hard", true),
+        ("reset --hard HEAD~1", true),
+        ("reset --keep HEAD~1", true),
+        ("reset --merge HEAD~1", true),
+        ("rm --cached a", false),
+        ("add a", false),
+    ];
+    for (line, reads_first) in rows {
+        fs::write(&index, "DIRC, and nothing that an index has").unwrap();
+        fs::write(&lock, "another").unwrap();
+        let out = run(dir, line);
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "{line}");
+        assert_eq!(
+            !error.contains("index.lock"),
+            reads_first,
+            "{line}: {error}"
+        );
+        assert_eq!(fs::read(&lock).unwrap(), b"another", "{line}");
+        fs::remove_file(&lock).unwrap();
+        let left = fs::read(&index).unwrap();
+        assert_eq!(left, b"DIRC, and nothing that an index has", "{line}");
+        fs::write(&index, &whole).unwrap();
+        assert_eq!(ok(dir, "rev-parse HEAD"), head, "{line}");
     }
 }
 
@@ -741,8 +785,6 @@ fn of_writers_at_the_same_time_each_takes_effect_or_ends_with_an_error() {
         ("update-index --add fN", "edited", true),
         ("rm -q --cached fN", "committed", true),
         ("mv fN gN", "committed", true),
-        // git loses one of these now and then.
-        ("reset -q -- fN", "staged", false),
         ("restore --staged fN", "staged", false),
         ("checkout -q HEAD -- fN", "staged", false),
         ("apply --cached pN", "committed", true),

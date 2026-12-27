@@ -477,6 +477,9 @@ pub fn work_tree_or_here(repo: &Repository, needs_one: bool) -> CliResult<PathBu
 /// Returns an empty v2 index when the index file does not yet exist.
 pub fn read_index_raw(repo: &Repository) -> CliResult<Index> {
     let path = repo.index_path();
+    if let Some(first) = Index::first_read(&path, repo.oid_kind()) {
+        return Ok(first?);
+    }
     if !path.is_file() {
         Index::seen_none(&path);
         return Ok(Index {
@@ -593,6 +596,12 @@ pub fn read_index(repo: &Repository) -> CliResult<Index> {
     let mut idx = read_index_raw(repo)?;
     let _ = expand_index_if_sparse(repo, &mut idx)?;
     Ok(idx)
+}
+
+/// [`read_index`] for a command that takes the lock only afterwards: until it writes the index,
+/// every [`read_index`] gives what was read here.
+pub fn read_index_first(repo: &Repository) -> CliResult<Index> {
+    Ok(Index::read_path_first(&repo.index_path(), repo.oid_kind())?)
 }
 
 pub fn write_index(repo: &Repository, index: &Index) -> CliResult<()> {

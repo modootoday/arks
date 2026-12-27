@@ -141,16 +141,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         true => crate::cmd::switch_tree::empty_tree(&repo)?,
         false => reset_head::target(&repo, &rev, !paths.is_empty())?,
     };
-    crate::cmd::merge_unfinished::refuse_reset(&repo, mode)?;
-    // git takes the lock before it reads the index. Nobody else has a turn until the reset ends.
-    let lock = match mode {
-        "soft" => None,
-        _ => Some(crate::index_lock::keep(&repo)?),
-    };
     let target_files = crate::cmd::switch_tree::commit_files(&repo, &target)?;
+    let (mut index, lock) = reset_head::read_and_lock(&repo, mode, paths.is_empty())?;
     let work = work_tree(&repo)?;
     if !paths.is_empty() {
-        let mut index = read_index(&repo)?;
         let chosen = chosen_paths(&repo, &work, &index, &target_files, &paths)?;
         if mode != "mixed" {
             let why = format!("Cannot do {mode} reset with paths.");
@@ -184,7 +178,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     if mode == "keep" {
         keep_or_merge_check(&repo, &work, &target, true, &reset_failed(&rev))?;
     }
-    let prior_index = read_index(&repo).map(|i| i.entries).unwrap_or_default();
+    let prior_index = index.entries;
     let old = repo.head_oid().ok();
     // Apply worktree/index transitions BEFORE advancing HEAD so a refused checkout
     // (e.g. symlink directory escape or conflict) never leaves HEAD silently moved.

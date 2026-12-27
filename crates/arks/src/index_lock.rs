@@ -30,6 +30,16 @@ pub(crate) fn hold_as_read(repo: &Repository) -> CliResult<IndexLockGuard> {
     Ok(arks_index::hold_index_lock_as_read(&repo.index_path())?)
 }
 
+/// [`keep`] for a command that has read the index before with [`crate::util::read_index_first`],
+/// as git's `reset` does, and goes on with that: a change that another command makes between the
+/// two is written over.
+pub(crate) fn keep_after_reading(repo: &Repository) -> CliResult<IndexLockGuard> {
+    end_with_the_process();
+    Ok(arks_index::keep_index_lock_after_reading(
+        &repo.index_path(),
+    )?)
+}
+
 /// A process that is ended by a signal, or by a panic that aborts it, leaves no lock.
 pub(crate) fn end_with_the_process() {
     static ONCE: Once = Once::new();

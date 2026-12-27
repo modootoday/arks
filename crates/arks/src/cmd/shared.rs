@@ -1462,7 +1462,7 @@ pub(crate) fn index_stat_matches(entry: &arks_index::IndexEntry, meta: &fs::Meta
 /// Index file mtime `(sec, nsec)` used to detect racily-clean index entries
 /// (primary: <https://git-scm.com/docs/racy-git>).
 pub(crate) fn index_file_mtime(repo: &Repository) -> Option<(u32, u32)> {
-    let meta = fs::metadata(repo.index_path()).ok()?;
+    let meta = arks_index::index_metadata(&repo.index_path()).ok()?;
     let (_, _, mtime_sec, mtime_nsec) = file_times(&meta);
     Some((mtime_sec, mtime_nsec))
 }

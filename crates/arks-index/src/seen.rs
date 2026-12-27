@@ -8,10 +8,20 @@ use crate::error::IndexError;
 use crate::index::Index;
 use arks_oid::OidKind;
 use std::cell::RefCell;
-use std::fs;
+use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
 
+/// An index that was read before its lock was taken.
+struct First {
+    path: PathBuf,
+    /// The file as it was; `None` when there was none.
+    file: Option<(Metadata, Vec<u8>)>,
+}
+
 thread_local! {
+    /// What [`Index::read_path_first`] has read, until this thread writes the index.
+    static FIRST: RefCell<Option<First>> = const { RefCell::new(None) };
+
     /// Index files as this thread has read them first since [`forget_seen_indexes`], or written
     /// them.
     static SEEN: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
@@ -26,10 +36,33 @@ pub fn forget_seen_indexes() {
 /// The index at `path` is read again before it is written.
 pub(crate) fn forget(path: &Path) {
     SEEN.with_borrow_mut(|seen| seen.retain(|(p, _)| p != path));
+    end_first(path);
+}
+
+/// The file at `path` counts again, not what was read of it before the lock was taken.
+pub(crate) fn end_first(path: &Path) {
+    FIRST.with_borrow_mut(|first| {
+        if first.as_ref().is_some_and(|first| first.path == path) {
+            *first = None;
+        }
+    });
+}
+
+/// The data of the index file at `path`, or of the one that [`Index::read_path_first`] has read.
+pub fn index_metadata(path: &Path) -> std::io::Result<Metadata> {
+    let first = FIRST.with_borrow(|first| {
+        let first = first.as_ref().filter(|first| first.path == path)?;
+        Some(first.file.as_ref().map(|(data, _)| data.clone()))
+    });
+    match first {
+        Some(data) => data.ok_or_else(|| std::io::ErrorKind::NotFound.into()),
+        None => fs::metadata(path),
+    }
 }
 
 /// This thread writes `bytes`.
 pub(crate) fn wrote(path: &Path, bytes: &[u8]) {
+    end_first(path);
     SEEN.with_borrow_mut(|seen| {
         if let Some((_, known)) = seen.iter_mut().find(|(p, _)| p == path) {
             *known = bytes.to_vec();
@@ -81,6 +114,30 @@ fn same_entries(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Index {
+    /// Read the index for a command that takes the lock only afterwards, and goes on with what it
+    /// has read here: a change that another process makes in between is written over, as git
+    /// does. Every reading of this thread gives the same until it writes the index, or takes the
+    /// lock with [`crate::hold_index_lock`].
+    pub fn read_path_first(path: &Path, kind: OidKind) -> Result<Self, IndexError> {
+        forget(path);
+        let file = match fs::metadata(path) {
+            Ok(data) if data.is_file() => Some((data, Self::bytes_at(path)?)),
+            _ => None,
+        };
+        let path = path.to_path_buf();
+        let index = first_of(&path, file.as_ref(), kind);
+        FIRST.set(Some(First { path, file }));
+        index
+    }
+
+    /// What [`Self::read_path_first`] has read of `path`, when it still counts.
+    pub fn first_read(path: &Path, kind: OidKind) -> Option<Result<Self, IndexError>> {
+        FIRST.with_borrow(|first| {
+            let first = first.as_ref().filter(|first| first.path == path)?;
+            Some(first_of(path, first.file.as_ref(), kind))
+        })
+    }
+
     /// [`Self::read_path`] for a command that may write this index: a later write fails when
     /// another process has changed the entries in between.
     pub fn read_path_seen(path: &Path, kind: OidKind) -> Result<Self, IndexError> {
@@ -93,6 +150,21 @@ impl Index {
     /// There is no index at `path`, and a later write fails when another process has made one.
     pub fn seen_none(path: &Path) {
         see(path, Vec::new());
+    }
+}
+
+fn first_of(
+    path: &Path,
+    file: Option<&(Metadata, Vec<u8>)>,
+    kind: OidKind,
+) -> Result<Index, IndexError> {
+    match file {
+        Some((_, bytes)) => Index::read_at(path, bytes, kind),
+        None => Ok(Index {
+            version: 2,
+            entries: Vec::new(),
+            extensions: Vec::new(),
+        }),
     }
 }
 
@@ -132,6 +204,48 @@ mod tests {
             entries: names.iter().map(entry).collect(),
             extensions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn what_was_read_before_the_lock_counts_until_the_write() {
+        const KIND: OidKind = OidKind::Sha1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index");
+        let put = |index: Index| fs::write(&path, index.write(KIND).unwrap()).unwrap();
+        let names = |index: Index| {
+            index
+                .entries
+                .into_iter()
+                .map(|e| e.path)
+                .collect::<Vec<_>>()
+        };
+        let first = || Index::first_read(&path, KIND).map(|index| names(index.unwrap()));
+        // There was no index, and another process makes one before the lock is taken.
+        assert_eq!(names(Index::read_path_first(&path, KIND).unwrap()), [""; 0]);
+        put(index(&["a"], 7));
+        assert_eq!(first(), Some(Vec::new()));
+        assert!(index_metadata(&path).is_err());
+
+        assert_eq!(names(Index::read_path_first(&path, KIND).unwrap()), ["a"]);
+        let size = index_metadata(&path).unwrap().len();
+        put(index(&["a", "b"], 7));
+        let lock = crate::keep_index_lock_after_reading(&path).unwrap();
+        assert_eq!(first(), Some(vec!["a".to_string()]));
+        assert_eq!(index_metadata(&path).unwrap().len(), size);
+        // Written over, and from now on the file counts.
+        index(&["a", "c"], 7).write_path(&path, KIND).unwrap();
+        assert_eq!(first(), None);
+        assert_eq!(names(Index::read_path(&path, KIND).unwrap()), ["a", "c"]);
+        drop(lock);
+
+        // Without a write it ends with the lock, and with a lock that somebody else has.
+        Index::read_path_first(&path, KIND).unwrap();
+        drop(crate::keep_index_lock_after_reading(&path).unwrap());
+        assert_eq!(first(), None);
+        Index::read_path_first(&path, KIND).unwrap();
+        fs::write(crate::index_lock_path(&path), b"").unwrap();
+        assert!(crate::keep_index_lock_after_reading(&path).is_err());
+        assert_eq!(first(), None);
     }
 
     #[test]
