@@ -16,7 +16,6 @@ use own_server::Server;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
 
 fn arks() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_arks"));
@@ -262,6 +261,8 @@ fn upload_archive_writer_and_checkout_worker_streams() {
 #[cfg(unix)]
 #[test]
 fn credential_cache_daemon_round_trip() {
+    use std::time::{Duration, Instant};
+
     let t = tempfile::tempdir().unwrap();
     let sock = t.path().join("cache").join("socket");
     let s = sock.to_str().unwrap();
