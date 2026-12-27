@@ -387,13 +387,14 @@ fn octal(dst: &mut [u8], value: u64) {
     dst[width] = 0;
 }
 
-/// `path` as the prefix (at most 155 bytes) and the name (1 to 100 bytes) of a ustar header.
+/// `path` as the prefix and the name (1 to 100 bytes) of a ustar header. The prefix field has
+/// 155 bytes; as measured with git, a prefix of 155 goes into an extended header.
 fn ustar_name(path: &[u8]) -> Option<(&[u8], &[u8])> {
     if path.len() <= 100 {
         return Some((b"", path));
     }
     // A directory keeps its last `/` in the name.
-    let split = path[..(path.len() - 1).min(156)]
+    let split = path[..(path.len() - 1).min(155)]
         .iter()
         .rposition(|&b| b == b'/')
         .filter(|&i| i > 0 && (1..=100).contains(&(path.len() - i - 1)))?;

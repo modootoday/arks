@@ -103,3 +103,20 @@ fn a_zip_marks_a_name_that_is_not_ascii() {
         .collect();
     assert_eq!(flags, [0, 0x800]);
 }
+
+/// The prefix field has 155 bytes. git leaves the last one free.
+#[test]
+fn a_directory_of_155_letters_gets_an_extended_header() {
+    for (length, extended) in [(153, false), (154, false), (155, true), (156, true)] {
+        let name = format!("{}/{}", "d".repeat(length), "f".repeat(60));
+        let dir = repository(std::slice::from_ref(&name));
+        let all = members(&arks(dir.path(), &["archive", "--format=tar", "HEAD"]));
+        // The last member is the file, the one before it can be its extended header.
+        let (typeflag, _, _, content) = &all[all.len() - 2];
+        let record = format!("{} path={name}\n", name.len() + 10);
+        let found = *typeflag == 'x' && *content == record;
+        assert_eq!(found, extended, "{length}");
+        let prefix = if extended { "" } else { &name[..length] };
+        assert_eq!(all.last().unwrap().1, prefix, "{length}");
+    }
+}
