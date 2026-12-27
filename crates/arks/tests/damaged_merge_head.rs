@@ -98,6 +98,33 @@ fn a_line_names_a_commit_or_the_commit_is_refused() {
     }
 }
 
+/// Only with `no-ff` in `MERGE_MODE` does a side that another parent contains stay one.
+#[test]
+fn a_contained_side_is_no_parent() {
+    for sides in [
+        "side side",
+        "side side~1",
+        "side~1 side",
+        "main side",
+        "main",
+        "main~1",
+    ] {
+        for mode in ["rm -f", "printf '' >", "printf no-ff >", "echo no-ff >"] {
+            for command in ["commit -m M", "merge --continue"] {
+                let script = format!(
+                    "{mode} .git/MERGE_MODE; git rev-parse {sides} > .git/MERGE_HEAD; $P {command}"
+                );
+                let git = ended("git", &script);
+                assert_eq!(ended(ARKS, &script), git, "{script}");
+                assert_eq!(git.0, Some(0), "{script}: {git:?}");
+            }
+        }
+    }
+    let ahead = "echo n > n; git add n; git rev-parse side > .git/MERGE_HEAD";
+    let script = format!("git reset -q --hard main~1; {ahead}; $P commit -m M");
+    assert_eq!(ended(ARKS, &script), ended("git", &script));
+}
+
 /// Which of several reasons is the one that git gives.
 #[test]
 fn what_is_refused_first() {

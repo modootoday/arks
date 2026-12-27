@@ -107,7 +107,7 @@ pub(super) fn commit_step(
         } else {
             Vec::new()
         };
-        head.into_iter().chain(sides).collect()
+        merge_heads::parents(repo, head, sides).map_err(fail)?
     };
     let more = at == At::Step { more: true };
     // `git commit` makes these: the message goes through the editor, and what
