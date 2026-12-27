@@ -48,6 +48,7 @@ mod local;
 mod ls_remote;
 mod move_ref;
 mod os_store;
+mod plain_http;
 mod push;
 mod shallow;
 mod smudge_rules;
