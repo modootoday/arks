@@ -128,6 +128,9 @@ pub(super) fn commit_step(
             run.plain()
         };
     }
+    if edited {
+        message = offered(repo, message);
+    }
     before_commit(repo, dir, o, &mut message, !edited).map_err(fail)?;
     if edited {
         edit_message(repo, o, &mut message).map_err(fail)?;
@@ -371,6 +374,18 @@ fn prepare_message(
     })
 }
 
+/// The message as the user gets it in the editor, if there is one. A line that the hook or
+/// the editor adds at the end starts a paragraph of its own. `commit.status = false` leaves
+/// out the notes, and with them the empty line.
+fn offered(repo: &Repository, message: String) -> String {
+    let has_notes = arks_config::ConfigSet::load(Some(repo.common_dir())).get_bool("commit.status")
+        != Some(false);
+    match sequence_editor_plain() {
+        Some(_) if has_notes => crate::cmd::commit::with_notes(&message, Cleanup::Strip),
+        _ => message,
+    }
+}
+
 /// Let the user edit the message, as `git commit` does.
 fn edit_message(repo: &Repository, o: &Opts, message: &mut String) -> CliResult<()> {
     let Some(ed) = sequence_editor_plain() else {
@@ -430,7 +445,7 @@ pub(super) fn settle_run(
         return Ok(());
     }
     let mut message = if run.edit {
-        run.template()
+        offered(repo, run.template())
     } else {
         run.plain()
     };
@@ -465,7 +480,7 @@ pub(super) fn amend(
     verb: &str,
 ) -> CliResult<()> {
     let c = read_commit(repo, &head)?;
-    let mut message = c.message.clone();
+    let mut message = offered(repo, c.message.clone());
     prepare_message(repo, &mut message, "commit", false)?;
     edit_message(repo, o, &mut message)?;
     let mut new = head;

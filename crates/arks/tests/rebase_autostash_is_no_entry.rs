@@ -151,6 +151,97 @@ fn the_edits_come_back_without_their_entry() {
     assert!(state.ends_with("base\nedit\nz\n"), "{state}");
 }
 
+/// The edits are set aside before git looks whether there is anything to do.
+#[test]
+fn a_branch_that_is_up_to_date_gets_its_edits_back() {
+    let conflict = "git checkout -q main; echo edit > a; git add a; ";
+    for (before, args, branch, words, edits) in [
+        ("", "--autostash main~1", "topic", "", "k"),
+        (
+            "git config rebase.autoStash true; ",
+            "main~1",
+            "topic",
+            "",
+            "k",
+        ),
+        ("", "--autostash main~1 topic", "topic", "", "k"),
+        ("", "--autostash -f main~1", "topic", ", rebase forced", "k"),
+        (conflict, "--autostash main~1", "main", "", "a k"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (code, text) = sh(tmp.path(), "git", SETUP);
+        assert_eq!(code, Some(0), "{text}");
+        let script = format!(
+            "{before}echo edit > k; git add k; $P rebase {args} 2> .git/err; echo $?
+tr '\\r' '\\n' < .git/err | grep -c '^Applied autostash.$'; git status --porcelain; git stash list"
+        );
+        let said = sh(tmp.path(), ARKS, &script).1;
+        let (first, rest) = said.split_once('\n').unwrap();
+        assert!(first.starts_with("Created autostash: "), "{args}: {said}");
+        let edits: String = edits.split(' ').map(|f| format!(" M {f}\n")).collect();
+        let expected = format!("Current branch {branch} is up to date{words}.\n0\n1\n{edits}");
+        assert_eq!(rest, expected, "{before}{args}");
+    }
+}
+
+/// The command ends before the edits are set aside; `git status` shows them as they were.
+#[test]
+fn what_is_refused_first_leaves_the_edits_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (code, text) = sh(tmp.path(), "git", SETUP);
+    assert_eq!(code, Some(0), "{text}");
+    let script = "echo edit > k; $P add k
+for onto in nope HEAD...nope; do
+  $P rebase --autostash --onto $onto main~1 > .git/said 2>&1; echo $?; grep -c autostash .git/said
+done
+: > .git/index.lock; $P rebase --autostash main~1 > .git/said 2>&1; echo $?
+grep fatal .git/said; rm .git/index.lock
+$P status --porcelain; $P stash list; ls .git | grep rebase";
+    let want = "128\n0\n128\n0\n128\nfatal: Cannot autostash\nM  k\n";
+    assert_eq!(sh(tmp.path(), ARKS, script).1, want);
+}
+
+/// `x` and `y` are merged both ways round, so they have two merge bases.
+#[test]
+fn onto_needs_exactly_one_merge_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (code, text) = sh(tmp.path(), "git", SETUP);
+    assert_eq!(code, Some(0), "{text}");
+    let script = "for b in x y; do
+  git checkout -q -b $b main~1; echo $b > $b; git add $b; git commit -q -m $b
+done
+git merge -q -m yx x; git checkout -q x; git merge -q -m xy y~1; git checkout -q topic
+for onto in x...y y...x x...nope nope...x x...x:k; do
+  $P rebase --onto $onto main~1 > .git/said 2>&1; echo $?; grep fatal .git/said
+done; git status --porcelain; ls .git | grep rebase";
+    let want = ["x...y", "y...x", "x...nope", "nope...x", "x...x:k"]
+        .map(|onto| format!("128\nfatal: '{onto}': need exactly one merge base\n"))
+        .concat();
+    assert_eq!(sh(tmp.path(), ARKS, script).1, want);
+}
+
+/// Nothing is committed there, so nobody has to say who they are.
+#[test]
+fn a_branch_that_is_up_to_date_needs_no_person() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (code, text) = sh(tmp.path(), "git", SETUP);
+    assert_eq!(code, Some(0), "{text}");
+    let unset: Vec<String> = [
+        "AUTHOR_NAME",
+        "AUTHOR_EMAIL",
+        "COMMITTER_NAME",
+        "COMMITTER_EMAIL",
+    ]
+    .map(|name| format!("-u GIT_{name}"))
+    .into();
+    let script = format!(
+        "echo edit > k; env -u EMAIL {} $P rebase --autostash main~1 > .git/said 2>&1; echo $?
+cat k; git stash list; ls .git | grep rebase",
+        unset.join(" ")
+    );
+    assert_eq!(sh(tmp.path(), ARKS, &script).1, "0\nedit\n");
+}
+
 #[test]
 fn quit_puts_the_edits_on_top_of_the_stash() {
     if !stock_git() {

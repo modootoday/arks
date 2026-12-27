@@ -207,6 +207,10 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
         if first == "--bare" {
             args.remove(0);
             opts.bare = true;
+            // The directory at this place of the line: a later `-C` does not move it.
+            if !opts.explicit_git_dir && env::var_os("GIT_DIR").is_none_or(|v| v.is_empty()) {
+                crate::util::set_cli_git_dir(env::current_dir().unwrap_or_else(|_| ".".into()));
+            }
             continue;
         }
         if first == "--namespace" {
@@ -260,9 +264,6 @@ pub fn parse_global_options(personality: Personality, mut args: Vec<String>) -> 
 
     if opts.bare {
         crate::util::set_cli_bare();
-        if !opts.explicit_git_dir && env::var_os("GIT_DIR").is_none_or(|v| v.is_empty()) {
-            crate::util::set_cli_git_dir(env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        }
     }
     if args.is_empty() {
         return GlobalParseAction::PrintHelp;

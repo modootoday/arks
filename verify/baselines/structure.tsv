@@ -367,7 +367,7 @@ function	crates/arks-vfs/src/watcher.rs::collect_dir_states_inner	200
 function	crates/arks/src/cmd/add_patch.rs::ask_file	250
 function	crates/arks/src/cmd/am.rs::am_one	200
 function	crates/arks/src/cmd/am.rs::cmd_am	200
-function	crates/arks/src/cmd/apply.rs::cmd_apply	500
+function	crates/arks/src/cmd/apply.rs::cmd_apply	450
 function	crates/arks/src/cmd/blame/engine.rs::<'a>Engine<'a>::pass_blame	300
 function	crates/arks/src/cmd/blame/mod.rs::run_inner	850
 function	crates/arks/src/cmd/branch.rs::restore_paths_mode	200
@@ -381,7 +381,7 @@ function	crates/arks/src/cmd/commit.rs::commit_with_index_snapshot	200
 function	crates/arks/src/cmd/commit_graph.rs::write_cmd	250
 function	crates/arks/src/cmd/config/mod.rs::cmd_config	200
 function	crates/arks/src/cmd/core/add.rs::cmd_add	750
-function	crates/arks/src/cmd/core/mod.rs::cmd_init	250
+function	crates/arks/src/cmd/core/mod.rs::cmd_init	200
 function	crates/arks/src/cmd/core/mod.rs::cmd_rev_parse	200
 function	crates/arks/src/cmd/core/status.rs::cmd_status	450
 function	crates/arks/src/cmd/core/status.rs::write_porcelain_v2	200

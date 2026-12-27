@@ -5,6 +5,7 @@
 //! Primary: <https://git-scm.com/docs/git-pull>,
 //! <https://git-scm.com/docs/git-fmt-merge-msg> (merge message shape).
 
+use crate::cmd::merge_autostash::has_person;
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::cmd::pull_replay::{Aside, rebase_onto};
 use crate::cmd::shared::is_ancestor;
@@ -243,46 +244,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
             return Err(CliError::fatal("Cannot rebase onto multiple branches."));
         }
         let onto = heads[0].oid;
-        if let Some(h) = head
-            && is_ancestor(&repo, &onto, &h)?
-        {
-            println!(
-                "Current branch {} is up to date.",
-                current.as_deref().unwrap_or("HEAD")
-            );
-            return Ok(());
-        }
-        // Another process has the index: stop before the stash, and before an
-        // ignored file gives way.
-        let lock = arks_index::index_lock_path(&repo.index_path());
-        if lock.exists() {
-            return Err(if rebase_autostash && worktree_dirty(&repo)? {
-                CliError::fatal("Cannot autostash")
-            } else {
-                CliError::Exit(
-                    1,
-                    format!("error: Unable to create '{}': File exists.", lock.display()),
-                )
-            });
-        }
-        // Local changes are set aside for the rebase and restored afterwards
-        // (#1001), also when it was refused and nothing has moved. When it
-        // stopped later, they become an entry of the stash.
-        let aside = match rebase_autostash {
-            true => Aside::take(&repo, &onto)?,
-            false => None,
-        };
-        drop(repo);
-        let res = rebase_onto(&onto.to_hex(), aside.as_ref());
-        if let Some(aside) = aside {
-            let back = res.is_ok() || open_repo()?.head_oid().ok() == head;
-            if !aside.end(back)? {
-                eprintln!(
-                    "The rebase did not finish; your local changes are kept in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
-                );
-            }
-        }
-        return res;
+        return rebase_branch(repo, head, onto, current.as_deref(), rebase_autostash);
     }
 
     // Divergent history needs an explicit choice (git >= 2.33 default).
@@ -459,6 +421,61 @@ fn of_a_merge(e: CliError) -> CliError {
     CliError::Msg(lines.collect::<Vec<_>>().join("\n"))
 }
 
+/// Rebase the branch `current` onto the commit `onto` that was fetched.
+fn rebase_branch(
+    repo: arks_repo::Repository,
+    head: Option<arks_oid::Oid>,
+    onto: arks_oid::Oid,
+    current: Option<&str>,
+    autostash: bool,
+) -> CliResult<()> {
+    let up_to_date = matches!(head, Some(h) if is_ancestor(&repo, &onto, &h)?);
+    let say_so = || {
+        let branch = current.unwrap_or("HEAD");
+        println!("Current branch {branch} is up to date.");
+        Ok(())
+    };
+    // git sets the edits aside before it looks. The commit with them needs a person here.
+    let edited = autostash && worktree_dirty(&repo)?;
+    if up_to_date && !(edited && current.is_some() && has_person()) {
+        return say_so();
+    }
+    // Another process has the index: stop before the stash, and before an
+    // ignored file gives way.
+    let lock = arks_index::index_lock_path(&repo.index_path());
+    if lock.exists() {
+        return Err(if edited {
+            CliError::fatal("Cannot autostash")
+        } else {
+            CliError::Exit(
+                1,
+                format!("error: Unable to create '{}': File exists.", lock.display()),
+            )
+        });
+    }
+    // Local changes are set aside for the rebase and restored afterwards
+    // (#1001), also when it was refused and nothing has moved. When it
+    // stopped later, they become an entry of the stash.
+    let aside = match autostash {
+        true => Aside::take(&repo, &onto)?,
+        false => None,
+    };
+    drop(repo);
+    let res = match up_to_date {
+        true => say_so(),
+        false => rebase_onto(&onto.to_hex(), aside.as_ref()),
+    };
+    if let Some(aside) = aside {
+        let back = res.is_ok() || open_repo()?.head_oid().ok() == head;
+        if !aside.end(back)? {
+            eprintln!(
+                "The rebase did not finish; your local changes are kept in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
+            );
+        }
+    }
+    res
+}
+
 /// The commit of `HEAD`, or `None` for a branch without any. A branch that is there and
 /// cannot be read is an error.
 fn head_if_born(repo: &arks_repo::Repository) -> CliResult<Option<Oid>> {
@@ -632,6 +649,20 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
 fn no_merge_candidates(args: &[String], repo: &arks_repo::Repository) -> CliError {
     let current = crate::cmd::shared::current_branch_name(repo).ok();
     let b = current.as_deref().unwrap_or("<branch>");
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let remote = cfg.get(&format!("branch.{b}.remote"));
+    if let (Some(remote), Some(merge)) = (remote, cfg.get(&format!("branch.{b}.merge")))
+        && current.is_some()
+        && args.first().is_none_or(|named| *named == remote)
+        && args.len() < 2
+    {
+        return CliError::Exit(
+            1,
+            format!(
+                "Your configuration specifies to merge with the ref '{merge}'\nfrom the remote, but no such ref was fetched."
+            ),
+        );
+    }
     match args.first() {
         Some(remote) if args.len() == 1 => CliError::Exit(
             1,

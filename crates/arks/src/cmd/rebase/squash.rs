@@ -26,8 +26,17 @@ pub(super) struct Run {
 }
 
 struct Message {
-    skipped: bool,
+    shown: Shown,
     body: String,
+}
+
+/// How much of a message is left when the comments are gone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Whole,
+    /// All but the subject, which only says where the commit belongs.
+    WithoutSubject,
+    Nothing,
 }
 
 impl Run {
@@ -36,18 +45,20 @@ impl Run {
     pub(super) fn with_step(dir: &Path, head: &str, kind: Kind, message: &str) -> Self {
         let mut run = Self::load(&dir.join(RUN)).unwrap_or_default();
         if run.messages.is_empty() {
-            run.push(false, head);
+            run.push(Shown::Whole, head);
         }
         match kind {
             Kind::FixupUseMsg | Kind::FixupReword => {
                 // It takes the place of what a fixup keeps; a squash keeps all.
                 if !run.squashed {
-                    run.messages.iter_mut().for_each(|m| m.skipped = true);
+                    run.messages
+                        .iter_mut()
+                        .for_each(|m| m.shown = Shown::Nothing);
                 }
-                run.push(false, strip_amend_subject(message));
+                run.push(shown(message, run.squashed), message);
             }
-            Kind::Squash => run.push(false, message),
-            _ => run.push(true, message),
+            Kind::Squash => run.push(shown(message, true), message),
+            _ => run.push(Shown::Nothing, message),
         }
         run.squashed |= kind == Kind::Squash;
         run.edit |= matches!(kind, Kind::Squash | Kind::FixupReword);
@@ -64,9 +75,9 @@ impl Run {
         Self::load(&dir.join(STOPPED))
     }
 
-    fn push(&mut self, skipped: bool, body: &str) {
+    fn push(&mut self, shown: Shown, body: &str) {
         let body = body.trim_end_matches('\n').to_string();
-        self.messages.push(Message { skipped, body });
+        self.messages.push(Message { shown, body });
     }
 
     /// The text git offers in the editor.
@@ -82,22 +93,31 @@ impl Run {
                 format!("commit message #{}", i + 1)
             };
             let gap = if i == 0 { "" } else { "\n" };
-            if m.skipped {
-                let _ = writeln!(out, "{gap}# The {which} will be skipped:\n");
-                for l in m.body.lines() {
-                    let _ = writeln!(out, "#{}{l}", if l.is_empty() { "" } else { " " });
+            let (subject, rest) = split_subject(&m.body);
+            let _ = match m.shown {
+                Shown::Nothing => {
+                    let body = commented(&m.body);
+                    write!(out, "{gap}# The {which} will be skipped:\n\n{body}")
                 }
-            } else {
-                let _ = writeln!(out, "{gap}# This is the {which}:\n\n{}", m.body);
-            }
+                Shown::WithoutSubject => {
+                    let subject = commented(subject);
+                    let end = if rest.is_empty() { "" } else { "\n" };
+                    write!(out, "{gap}# This is the {which}:\n\n{subject}{rest}{end}")
+                }
+                Shown::Whole => writeln!(out, "{gap}# This is the {which}:\n\n{}", m.body),
+            };
         }
         out
     }
 
     /// The message without the editor.
     pub(super) fn plain(&self) -> String {
-        let mut kept = self.messages.iter().filter(|m| !m.skipped);
+        let mut kept = self.messages.iter().filter(|m| m.shown != Shown::Nothing);
         match (kept.next(), kept.next()) {
+            (Some(only), None) if only.shown == Shown::WithoutSubject => {
+                let (_, rest) = split_subject(&only.body);
+                format!("{}\n", rest.trim_start_matches(['\r', '\n']))
+            }
             (Some(only), None) => format!("{}\n", only.body),
             _ => cleanup(&self.template(), Cleanup::Strip, true),
         }
@@ -115,7 +135,8 @@ impl Run {
     fn store(&self, path: &Path) -> CliResult<()> {
         let mut out = format!("{} {}\n", self.edit, self.squashed);
         for m in &self.messages {
-            let _ = write!(out, "{} {}\n{}\n", m.skipped, m.body.len(), m.body);
+            let shown = m.shown.name();
+            let _ = write!(out, "{shown} {}\n{}\n", m.body.len(), m.body);
         }
         Ok(fs::write(path, out)?)
     }
@@ -130,13 +151,59 @@ impl Run {
             messages: Vec::new(),
         };
         while let Some((line, tail)) = rest.split_once('\n') {
-            let (skipped, len) = line.split_once(' ')?;
+            let (shown, len) = line.split_once(' ')?;
             let body = tail.get(..len.parse().ok()?)?;
-            run.push(skipped.parse().ok()?, body);
+            run.push(Shown::named(shown)?, body);
             rest = tail.get(body.len() + 1..)?;
         }
         Some(run)
     }
+}
+
+impl Shown {
+    /// The word in the file of a run.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Whole => "false",
+            Self::WithoutSubject => "subject",
+            Self::Nothing => "true",
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        [Self::Whole, Self::WithoutSubject, Self::Nothing]
+            .into_iter()
+            .find(|shown| shown.name() == name)
+    }
+}
+
+/// What a step adds to the message. In a run with a `squash` the subject of `squash!`,
+/// `fixup!` and `amend!` commits becomes a comment, else only that of `amend!`.
+fn shown(message: &str, is_squashed: bool) -> Shown {
+    let marks: &[&str] = match is_squashed {
+        true => &["squash!", "fixup!", "amend!"],
+        false => &["amend!"],
+    };
+    match marks.iter().any(|mark| message.starts_with(mark)) {
+        true => Shown::WithoutSubject,
+        false => Shown::Whole,
+    }
+}
+
+/// The lines before the first empty one, and the rest.
+fn split_subject(message: &str) -> (&str, &str) {
+    let end: usize = message
+        .split_inclusive('\n')
+        .take_while(|line| !line.trim().is_empty())
+        .map(str::len)
+        .sum();
+    message.split_at(end)
+}
+
+fn commented(text: &str) -> String {
+    let gap = |line: &str| if line.is_empty() { "" } else { " " };
+    let lines = text.lines();
+    lines.map(|l| format!("#{}{l}\n", gap(l))).collect()
 }
 
 /// Is there a `squash` in the run?
@@ -157,16 +224,6 @@ pub(super) fn melds(line: &str) -> bool {
         line.split_whitespace().next(),
         Some("squash" | "s" | "fixup" | "f")
     )
-}
-
-fn strip_amend_subject(msg: &str) -> &str {
-    match msg.split_once('\n') {
-        Some((first, rest)) if first.starts_with("amend! ") => {
-            let rest = rest.trim_start_matches(['\r', '\n']);
-            if rest.is_empty() { msg } else { rest }
-        }
-        _ => msg,
-    }
 }
 
 #[cfg(test)]
@@ -199,9 +256,24 @@ mod tests {
             "amend! one\n\ntwo\n",
         );
         assert_eq!(run.plain(), "two\n");
-        assert!(
-            run.template()
-                .contains("# The 1st commit message will be skipped:\n\n# one\n")
-        );
+        let text = run.template();
+        assert!(text.contains("# The 1st commit message will be skipped:\n\n# one\n"));
+        assert!(text.contains("commit message #2:\n\n# amend! one\n\ntwo\n"));
+        run.save(dir.path()).unwrap();
+        assert_eq!(Run::unfinished(dir.path()).unwrap().template(), text);
+    }
+
+    #[test]
+    fn a_squash_drops_the_subject_that_names_the_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        for (message, left) in [
+            ("squash! one\n\nmore\n", "one\n\nmore\n"),
+            ("fixup!one\nsecond line\n\nmore\n", "one\n\nmore\n"),
+            ("squash! one\n", "one\n"),
+            ("Squash! one\n", "one\n\nSquash! one\n"),
+        ] {
+            let run = Run::with_step(dir.path(), "one\n", Kind::Squash, message);
+            assert_eq!(run.plain(), left, "{message}");
+        }
     }
 }
