@@ -8,7 +8,7 @@
 use crate::cmd::hooks::hook_env_path;
 use arks_repo::{GitDirKind, Repository};
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -56,6 +56,25 @@ pub(crate) struct HookPlace {
 fn real(path: &Path) -> PathBuf {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     arks_repo::without_verbatim_prefix(path)
+}
+
+/// `given`, as the caller in `from` wrote it, for a hook that starts at `top`. An
+/// absolute name stays as it is, and another one gets the directory of the caller before it.
+/// Only a name that leads from there straight into `top` is told from `top`, as measured with
+/// git.
+fn from_the_top(from: &Path, given: PathBuf, top: &Path) -> PathBuf {
+    if given.is_absolute() {
+        return given;
+    }
+    let whole = from.join(given);
+    let slash = ['/', MAIN_SEPARATOR];
+    let below = whole.to_str().zip(top.to_str()).and_then(|(whole, top)| {
+        let below = whole.strip_prefix(top)?;
+        below
+            .starts_with(slash)
+            .then(|| PathBuf::from(below.trim_start_matches(slash)))
+    });
+    below.unwrap_or(whole)
 }
 
 impl HookPlace {
@@ -116,6 +135,8 @@ impl HookPlace {
             Some(given.unwrap_or_else(|| PathBuf::from(".git")))
         } else if from.starts_with(&to) {
             Some(git_dir)
+        } else if let Some(given) = given {
+            Some(from_the_top(&from, given, &to))
         } else {
             let below = git_dir.strip_prefix(&to).map(Path::to_path_buf);
             Some(below.unwrap_or(git_dir))
@@ -146,7 +167,7 @@ impl HookPlace {
     }
 
     /// Let `hook` start here, with the variables that git sets.
-    pub(crate) fn apply(&self, hook: &mut Command, repo: &Repository, name: &str) {
+    pub(crate) fn apply(&self, hook: &mut Command, name: &str) {
         hook.current_dir(&self.dir).env("GIT_PREFIX", &self.prefix);
         if let Some(dir) = &self.git_dir {
             hook.env("GIT_DIR", hook_env_path(dir));
@@ -162,7 +183,11 @@ impl HookPlace {
         if let Some(index) = other {
             hook.env("GIT_INDEX_FILE", hook_env_path(&index));
         } else if !given {
-            let index = self.named(repo, &repo.git_dir().join("index"));
+            // A file name in an argument is written shorter than this one.
+            let index = match self.git_dir.as_deref().unwrap_or(Path::new(".git")) {
+                dir if dir == Path::new(".") => PathBuf::from("index"),
+                dir => dir.join("index"),
+            };
             hook.env("GIT_INDEX_FILE", hook_env_path(&index));
         }
     }
