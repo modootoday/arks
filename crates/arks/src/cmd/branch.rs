@@ -4,6 +4,7 @@ mod first_checkout;
 mod for_branches;
 mod guess;
 mod orphan;
+mod start;
 mod start_name;
 
 use self::orphan::{checkout_orphan, switch_orphan};
@@ -27,6 +28,7 @@ use for_branches::{
 };
 pub(crate) use guess::{guess_config, guess_for_worktree};
 use guess::{guess_for_checkout, guess_remote_branch};
+use start::{born_head, head_or_unborn};
 use start_name::{branch_after_remote, upstream_of};
 pub(crate) use start_name::{full_start, is_of_a_remote};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -191,10 +193,7 @@ fn create_and_switch(
     let mut repo = open_repo()?;
     let head = repo.head_oid().ok();
     let full = branch_ref(name);
-    if start.is_none() && head.is_none() {
-        if repo.refs().check_tables("HEAD").is_err() {
-            return Err(CliError::fatal("You are on a branch yet to be born"));
-        }
+    if start.is_none() && head_or_unborn(&repo)?.is_none() {
         let existed = repo.refs().resolve(&full).is_ok();
         if existed && !force_create {
             return Err(CliError::fatal(format!(
@@ -214,7 +213,7 @@ fn create_and_switch(
             crate::cmd::shared::ObjKind::Commit,
             s,
         )?,
-        None => head.ok_or_else(|| CliError::Msg("HEAD has no commit".into()))?,
+        None => born_head(&repo)?,
     };
     let existed = repo.refs().resolve(&full).is_ok();
     if existed && !force_create {
@@ -421,7 +420,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
             }
         }
     }
-    if positional.len() == 1 && positional[0] == "HEAD" {
+    if positional.len() == 1 && positional[0] == "HEAD" && open_repo()?.head_oid().is_ok() {
         // `checkout [-f] HEAD`: stay on the current branch.
         return stay_on_head(&o);
     }
@@ -457,13 +456,12 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
 fn stay_on_head(o: &SwitchOpts) -> CliResult<()> {
     let repo = open_repo()?;
     let _lock = may_leave(&repo, o)?;
-    if let Ok(head) = repo.head_oid() {
-        let work = work_tree(&repo)?;
-        if o.force {
-            crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head, Refusal::First)?;
-        } else {
-            first_checkout(&repo, &work, Some(&head), &head, false)?;
-        }
+    let head = born_head(&repo)?;
+    let work = work_tree(&repo)?;
+    if o.force {
+        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head, Refusal::First)?;
+    } else {
+        first_checkout(&repo, &work, Some(&head), &head, false)?;
     }
     operation::end(&repo, !o.quiet)
 }
@@ -661,14 +659,17 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
 /// `checkout --detach <rev>` / `switch --detach <rev>` with a two-way switch.
 fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
     let keeps_tree = rev.is_none() && o.keeps_tree;
-    let rev = rev.unwrap_or("HEAD");
     let mut repo = open_repo()?;
-    let oid = crate::cmd::shared::peel_to_kind(
-        &repo,
-        &branch_or_rev(&repo, rev)?,
-        crate::cmd::shared::ObjKind::Commit,
-        rev,
-    )?;
+    let oid = match rev {
+        Some(rev) => crate::cmd::shared::peel_to_kind(
+            &repo,
+            &branch_or_rev(&repo, rev)?,
+            crate::cmd::shared::ObjKind::Commit,
+            rev,
+        )?,
+        None => born_head(&repo)?,
+    };
+    let rev = rev.unwrap_or("HEAD");
     let head = repo.head_oid().ok();
     let _lock = if keeps_tree {
         operation::refuse_switch(&repo)?;
