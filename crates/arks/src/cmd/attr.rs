@@ -233,7 +233,7 @@ impl Attributes {
         }
     }
 
-    fn matches(line: &Line, rel: &str) -> bool {
+    fn matches(line: &Line, rel: &str, is_directory: bool) -> bool {
         let sub = if line.base.is_empty() {
             rel
         } else {
@@ -242,8 +242,14 @@ impl Attributes {
                 None => return false,
             }
         };
-        let pat = line.pattern.strip_prefix('/').unwrap_or(&line.pattern);
-        if line.pattern.contains('/') {
+        // `name/` is for directories, and is found at any depth as `name` is.
+        let pattern = match line.pattern.strip_suffix('/') {
+            Some(_) if !is_directory => return false,
+            Some(pattern) => pattern,
+            None => &line.pattern,
+        };
+        let pat = pattern.strip_prefix('/').unwrap_or(pattern);
+        if pattern.contains('/') {
             crate::cmd::ignore::wildmatch(pat.as_bytes(), sub.as_bytes())
         } else {
             let base = sub.rsplit('/').next().unwrap_or(sub);
@@ -253,8 +259,18 @@ impl Attributes {
 
     /// Every attribute state for `rel` (macros expanded; unspecified kept).
     pub fn for_path(&self, rel: &str) -> BTreeMap<String, AttrValue> {
+        self.states(rel, false)
+    }
+
+    /// [`Self::for_path`] of the directory `rel`: patterns that end with a slash count too.
+    pub(crate) fn for_directory(&self, rel: &str) -> BTreeMap<String, AttrValue> {
+        self.states(rel, true)
+    }
+
+    fn states(&self, rel: &str, is_directory: bool) -> BTreeMap<String, AttrValue> {
         let mut out = BTreeMap::new();
-        for line in self.lines.iter().filter(|l| Self::matches(l, rel)) {
+        let applies = |line: &&Line| Self::matches(line, rel, is_directory);
+        for line in self.lines.iter().filter(applies) {
             for (k, v) in &line.assigns {
                 if let (Some(expansion), AttrValue::Set) = (self.macros.get(k), v) {
                     for (mk, mv) in expansion {
