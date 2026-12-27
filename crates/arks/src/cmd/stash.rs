@@ -41,6 +41,7 @@ use self::selected::{Selected, kind};
 use self::staged::ready_index;
 use self::work_tree_entry::work_tree_entry;
 use crate::cmd::marked::{self, Refusal};
+use crate::cmd::person::log_identity;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -183,7 +184,7 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
             let msg = p
                 .value("message")
                 .unwrap_or_else(|| "Created via \"git stash store\".".into());
-            list::add(&repo, &oid, &msg).map_err(|why| {
+            list::add(&repo, &oid, &msg, &log_identity()?).map_err(|why| {
                 let failed = "update_ref failed for ref 'refs/stash'";
                 let oid = oid.to_hex();
                 let text = format!("error: {failed}: {why}\nCannot update refs/stash with {oid}");
@@ -466,7 +467,8 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         }
         return Ok(());
     };
-    list::add(&repo, &c.commit, &c.message).map_err(|why| not_saved(why, o.refused(), o.quiet))?;
+    list::add(&repo, &c.commit, &c.message, &list::saver()?)
+        .map_err(|why| not_saved(why, o.refused(), o.quiet))?;
     if !o.quiet {
         println!("Saved working directory and index state {}", c.message);
     }

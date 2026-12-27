@@ -128,6 +128,7 @@ mod patch_hooks;
 pub mod patch_id;
 pub(crate) mod pathspec;
 pub(crate) mod pathspec_args;
+pub(crate) mod person;
 pub mod pick;
 pub mod plumbing;
 pub mod plumbing_ext;

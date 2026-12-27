@@ -5,11 +5,12 @@
 //! "Parallel Operation". What the page leaves open is in [[sot:root/cli-surface]].
 
 use crate::cmd::fast_import_marks::Marks;
+use crate::cmd::person::log_identity;
 use crate::cmd::plumbing_ext::RefOp;
-use crate::cmd::shared::{ObjKind, is_ancestor, parse_git_date, peel_to_kind, resolve_rev};
+use crate::cmd::shared::{ObjKind, is_ancestor, peel_to_kind, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::reflog::{append_reflog, log_path_for_ref};
-use arks_config::{ConfigSet, IdentRole};
+use arks_config::ConfigSet;
 use arks_object::ObjectKind;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -252,9 +253,9 @@ fn move_ref(
         logs.extend(on_head.then_some("HEAD"));
         logs.retain(|name| is_logged(repo, cfg, name));
         if !logs.is_empty() {
-            match has_committer(cfg) {
-                Ok(true) => {}
-                Ok(false) => logs.clear(),
+            // An invalid date ends the command before the ref moves, as in git.
+            match log_identity() {
+                Ok(_) => {}
                 Err(e) if name != "HEAD" && logs == ["HEAD"] => {
                     logs.clear();
                     late.get_or_insert(e);
@@ -290,18 +291,6 @@ fn is_logged(repo: &Repository, cfg: &ConfigSet, name: &str) -> bool {
         .unwrap_or_else(|| !repo.is_bare_with(cfg.get_bool("core.bare")));
     let ordinary = name == "HEAD" || kinds.iter().any(|kind| name.starts_with(kind));
     ordinary && set_or_not_bare || log_path_for_ref(repo, name).is_file()
-}
-
-/// Whether there is a name and an address for a reflog entry; without them the refs are written
-/// and the entry is not. An invalid date ends the command before the ref moves, as in git.
-fn has_committer(cfg: &ConfigSet) -> CliResult<bool> {
-    if let Ok(date) = std::env::var("GIT_COMMITTER_DATE")
-        && !date.trim().is_empty()
-        && parse_git_date(&date).is_none()
-    {
-        return Err(CliError::fatal(format!("invalid date format: {date}")));
-    }
-    Ok(arks_config::resolve_ident(cfg, IdentRole::Committer).is_ok())
 }
 
 /// Print what went wrong with one ref, and whether it was written.

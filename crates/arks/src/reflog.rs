@@ -4,7 +4,7 @@
 //! `oldhex newhex Name <email> timestamp tz\tmessage\n`
 //! Cite: git-update-ref(1) / gitrepository-layout `logs/`.
 
-use crate::cmd::shared::committer_signature;
+use crate::cmd::person::log_identity;
 use crate::error::{CliError, CliResult};
 use arks_object::Signature;
 use arks_oid::Oid;
@@ -15,8 +15,8 @@ use std::path::PathBuf;
 
 pub(crate) mod kept;
 
-fn zero_oid_hex() -> String {
-    "0".repeat(40)
+fn zero_oid_hex(len: usize) -> String {
+    "0".repeat(len)
 }
 
 /// `$GIT_DIR/logs/<refname>` per gitrepository-layout: `logs/HEAD` is
@@ -48,27 +48,6 @@ pub fn refuse_if_reflog_locked(repo: &Repository, refname: &str) -> CliResult<()
     Ok(())
 }
 
-/// One line of a reflog. Without `old` the ref is new; without a message there is no tab.
-pub(crate) fn log_line(old: Option<&Oid>, new: &Oid, sig: &Signature, message: &str) -> String {
-    let new = new.to_hex();
-    let old = old.map_or_else(|| "0".repeat(new.len()), Oid::to_hex);
-    let (name, email, time, zone) = (&sig.name, &sig.email, &sig.timestamp, &sig.timezone);
-    let tab = if message.is_empty() { "" } else { "\t" };
-    format!("{old} {new} {name} <{email}> {time} {zone}{tab}{message}\n")
-}
-
-/// Append one reflog line for `refname` (e.g. `HEAD` or `refs/heads/main`).
-pub fn append_reflog(
-    repo: &Repository,
-    refname: &str,
-    old: Option<&Oid>,
-    new: &Oid,
-    message: &str,
-) -> CliResult<()> {
-    let sig = committer_signature()?;
-    append_line(repo, refname, &log_line(old, new, &sig, message))
-}
-
 /// Append `line` to the log of `refname`.
 pub(crate) fn append_line(repo: &Repository, refname: &str, line: &str) -> CliResult<()> {
     // REF-009: honor exclusive logs/*.lock (api-lockfile / update-ref LOGGING).
@@ -80,6 +59,40 @@ pub(crate) fn append_line(repo: &Repository, refname: &str, line: &str) -> CliRe
     let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
     f.write_all(line.as_bytes())?;
     Ok(())
+}
+
+/// One line of a reflog. Without `old` the ref is new; without a message there is no tab.
+pub(crate) fn log_line(old: Option<&Oid>, new: &Oid, sig: &Signature, message: &str) -> String {
+    let new = new.to_hex();
+    let old = old.map_or_else(|| zero_oid_hex(new.len()), Oid::to_hex);
+    let (name, email, time, zone) = (&sig.name, &sig.email, &sig.timestamp, &sig.timezone);
+    let tab = if message.is_empty() { "" } else { "\t" };
+    format!("{old} {new} {name} <{email}> {time} {zone}{tab}{message}\n")
+}
+
+/// Append one reflog line for `refname` using the supplied signature.
+pub fn append_reflog_with_sig(
+    repo: &Repository,
+    refname: &str,
+    old: Option<&Oid>,
+    new: &Oid,
+    sig: &Signature,
+    message: &str,
+) -> CliResult<()> {
+    let line = log_line(old, new, sig, message);
+    append_line(repo, refname, &line)
+}
+
+/// Append one reflog line for `refname` (e.g. `HEAD` or `refs/heads/main`).
+pub fn append_reflog(
+    repo: &Repository,
+    refname: &str,
+    old: Option<&Oid>,
+    new: &Oid,
+    message: &str,
+) -> CliResult<()> {
+    let sig = log_identity()?;
+    append_reflog_with_sig(repo, refname, old, new, &sig, message)
 }
 
 /// `HEAD`'s name for `checkout: moving from <x> to <y>` reflog messages:
@@ -106,7 +119,7 @@ pub fn read_entries(repo: &Repository, refname: &str) -> Vec<(Option<Oid>, Oid, 
             let mut it = head.split(' ');
             let old = Oid::from_hex(it.next()?)
                 .ok()
-                .filter(|o| o.to_hex() != zero_oid_hex());
+                .filter(|o| o.to_hex() != zero_oid_hex(o.to_hex().len()));
             let new = Oid::from_hex(it.next()?).ok()?;
             Some((old, new, msg.to_string()))
         })

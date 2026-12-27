@@ -88,7 +88,8 @@ pub(crate) fn push_patch_stash(
     };
     let w_commit = commit(w_tree, vec![head, i_commit], w_msg.clone())?;
     let repo = open_repo()?;
-    list::add(&repo, &w_commit, &w_msg).map_err(|why| not_saved(why, refused, quiet))?;
+    list::add(&repo, &w_commit, &w_msg, &list::saver()?)
+        .map_err(|why| not_saved(why, refused, quiet))?;
     if !quiet {
         println!("Saved working directory and index state {w_msg}");
     }
