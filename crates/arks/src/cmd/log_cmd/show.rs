@@ -172,6 +172,7 @@ fn show_each((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts) -> CliRe
                 repo: Some(&repo),
                 reflog: None,
                 mark: None,
+                mailmap: mailmap.as_ref(),
             },
         },
         shown_one: false,

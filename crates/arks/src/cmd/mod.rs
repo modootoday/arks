@@ -18,6 +18,7 @@ pub mod bre;
 pub mod bridge;
 pub mod bundle;
 pub mod cat_file;
+pub(crate) mod char_width;
 pub(crate) mod checkout_path;
 pub(crate) mod clean;
 pub mod clone;
