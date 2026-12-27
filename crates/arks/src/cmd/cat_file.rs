@@ -10,6 +10,7 @@
 
 use crate::cmd::diffcore::options::Args;
 use crate::cmd::mailmap::Mailmap;
+use crate::cmd::object_files::{DiskSizes, all_objects};
 use crate::cmd::rev_path;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -17,7 +18,6 @@ use crate::util::{open_repo, work_tree};
 use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_repo::Repository;
-use std::collections::BTreeSet;
 use std::io::{self, BufRead, Write};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,90 +187,9 @@ fn pretty(repo: &Repository, obj: &RawObject) -> CliResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Every object in the repository (loose and packed), sorted by name.
-fn all_objects(repo: &Repository) -> Vec<Oid> {
-    let mut set = BTreeSet::new();
-    let objects = repo.common_dir().join("objects");
-    if let Ok(rd) = std::fs::read_dir(&objects) {
-        for d in rd.flatten() {
-            let name = d.file_name().to_string_lossy().into_owned();
-            if name.len() != 2 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
-                let rest = f.file_name().to_string_lossy().into_owned();
-                if let Ok(oid) = Oid::from_hex(&format!("{name}{rest}")) {
-                    set.insert(oid.to_hex());
-                }
-            }
-        }
-    }
-    if let Ok(rd) = std::fs::read_dir(objects.join("pack")) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("idx") {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&p) else {
-                continue;
-            };
-            if let Ok(idx) = arks_pack::PackIndex::decode(&bytes, repo.object_format()) {
-                for x in idx.entries {
-                    set.insert(x.oid.to_hex());
-                }
-            }
-        }
-    }
-    set.into_iter()
-        .filter_map(|h| Oid::from_hex(&h).ok())
-        .collect()
-}
-
-/// On-disk size: the loose file, else the packed entry's span.
-pub(crate) fn disk_size(repo: &Repository, oid: &Oid) -> u64 {
-    let hex = oid.to_hex();
-    let loose = repo
-        .common_dir()
-        .join("objects")
-        .join(&hex[..2])
-        .join(&hex[2..]);
-    // git looks objects up in packs before loose files (both may exist).
-    let loose_len = || std::fs::metadata(&loose).map(|m| m.len()).unwrap_or(0);
-    let Ok(rd) = std::fs::read_dir(repo.common_dir().join("objects").join("pack")) else {
-        return loose_len();
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("idx") {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&p) else {
-            continue;
-        };
-        let Ok(idx) = arks_pack::PackIndex::decode(&bytes, repo.object_format()) else {
-            continue;
-        };
-        let Some(me) = idx.entries.iter().find(|x| x.oid == *oid) else {
-            continue;
-        };
-        let pack_len = std::fs::metadata(p.with_extension("pack"))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let trailer = oid.to_hex().len() as u64 / 2;
-        let next = idx
-            .entries
-            .iter()
-            .map(|x| x.offset)
-            .filter(|o| *o > me.offset)
-            .min()
-            .unwrap_or(pack_len.saturating_sub(trailer));
-        return next - me.offset;
-    }
-    loose_len()
-}
-
 struct BatchCtx<'a> {
     repo: &'a Repository,
+    disk: DiskSizes<'a>,
     kind: Batch,
     format: String,
     mailmap: Option<Mailmap>,
@@ -297,7 +216,7 @@ impl BatchCtx<'_> {
                     "objectname" => out.push_str(&oid.to_hex()),
                     "objecttype" => out.push_str(obj.kind.as_str()),
                     "objectsize" => out.push_str(&size.to_string()),
-                    "objectsize:disk" => out.push_str(&disk_size(self.repo, oid).to_string()),
+                    "objectsize:disk" => out.push_str(&self.disk.of(oid).to_string()),
                     "deltabase" => out.push_str(&"0".repeat(oid.to_hex().len())),
                     "rest" => out.push_str(rest),
                     _ => out.push_str(&f[i..i + close + 1]),
@@ -384,6 +303,7 @@ fn run_batch(o: &Opts, kind: Batch, fmt: Option<String>) -> CliResult<()> {
     let repo = open_repo()?;
     let ctx = BatchCtx {
         repo: &repo,
+        disk: DiskSizes::new(&repo),
         kind,
         format: fmt.unwrap_or_else(|| "%(objectname) %(objecttype) %(objectsize)".into()),
         mailmap: o.mailmap.then(|| load_mailmap(&repo)),
