@@ -41,14 +41,24 @@ impl Files {
         self.0.clear();
     }
 
+    /// Put a file at `path`, in place of what has that name.
     pub(super) fn set(&mut self, path: String, mode: TreeMode, oid: Oid) {
+        self.make_room(&path);
         self.0.insert(path, (mode, oid));
     }
 
     /// Put a whole tree at `path`.
     pub(super) fn set_tree(&mut self, repo: &Repository, path: &str, tree: &Oid) -> CliResult<()> {
-        self.take(path);
+        self.make_room(path);
         self.load(repo, tree, path)
+    }
+
+    /// Take away what is at `path`, and a file that one of its directories is named after.
+    fn make_room(&mut self, path: &str) {
+        self.take(path);
+        for (at, _) in path.match_indices('/') {
+            self.0.remove(&path[..at]);
+        }
     }
 
     /// `D <path>`. A path that is not there is no error.
@@ -74,8 +84,9 @@ impl Files {
         for (rest, _) in &files {
             check_new_path(&dest, rest.is_empty())?;
         }
-        for (rest, (mode, oid)) in files {
-            self.set(below(&dest, &rest), mode, oid);
+        self.make_room(&dest);
+        for (rest, entry) in files {
+            self.0.insert(below(&dest, &rest), entry);
         }
         Ok(())
     }
@@ -105,6 +116,35 @@ impl Files {
     pub(super) fn write(self, repo: &mut Repository) -> CliResult<Oid> {
         write_tree(repo, self.0)
     }
+}
+
+/// The object that `M` names has to be of the kind that its mode says.
+pub(super) fn check_kind(
+    repo: &Repository,
+    mode: TreeMode,
+    oid: &Oid,
+    is_marked: bool,
+    line: &str,
+) -> CliResult<()> {
+    let (wanted, name) = match mode {
+        TreeMode::Tree => (ObjectKind::Tree, "tree"),
+        TreeMode::Gitlink => (ObjectKind::Commit, "commit"),
+        _ => (ObjectKind::Blob, "blob"),
+    };
+    let wrong = |why: String| CliError::fatal(format!("{why}: M {line}"));
+    if !repo.store().exists(oid).unwrap_or(false) {
+        // The commit of a submodule is in another repository.
+        return match mode {
+            TreeMode::Gitlink if !is_marked => Ok(()),
+            _ => Err(wrong(format!("{name} not found"))),
+        };
+    }
+    let kind = repo.get_object(oid)?.kind;
+    if kind != wanted {
+        let kind = kind.as_str();
+        return Err(wrong(format!("not a {name} (actually a {kind})")));
+    }
+    Ok(())
 }
 
 /// The path of `M`, which is the rest of its line. `line`: all of it, for the message.

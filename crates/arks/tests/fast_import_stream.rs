@@ -497,3 +497,74 @@ fn the_empty_path_is_the_whole_tree() {
     let copied = "a|a b|d d/e|n/a|n/a b|n/d d/e";
     assert_eq!(files("C \"\" n").as_deref(), Ok(copied));
 }
+
+#[test]
+fn a_new_path_takes_the_place_of_the_old_one() {
+    for (changes, left) in [
+        ("M 644 inline a/x/y\ndata 1\n4", "a b|a/x/y|d d/e"),
+        ("M 644 inline d d\ndata 1\n4", "a|a b|d d"),
+        ("R a d d", "a b|d d"),
+        ("R \"d d\" a", "a b|a/e"),
+        ("C a a/b", "a b|a/b|d d/e"),
+        ("C \"d d\" a", "a b|a/e|d d/e"),
+        ("R \"d d\" d d/x", "a|a b|d d/x/e"),
+        ("R \"d d\" \"\"", "e"),
+        ("C \"d d\" \"\"", "e"),
+    ] {
+        assert_eq!(files(changes).as_deref(), Ok(left), "{changes}");
+    }
+}
+
+#[test]
+fn an_object_has_to_be_there_and_of_the_right_kind() {
+    let none = "0000000000000000000000000000000000000001";
+    let blob = "56a6051ca2b02b04ef92d5150c9ef600403cb1de"; // "1"
+    for (changes, left) in [
+        (format!("M 160000 {none} s"), "a|a b|d d/e|s"),
+        (format!("M 0644 {blob} s"), "a|a b|d d/e|s"),
+        (format!("M 0100755 {blob} s"), "a|a b|d d/e|s"),
+        (format!("M 120000 {blob} s"), "a|a b|d d/e|s"),
+    ] {
+        assert_eq!(files(&changes).as_deref(), Ok(left), "{changes}");
+    }
+    for (changes, why) in [
+        (format!("M 644 {none} s"), "blob not found"),
+        (format!("M 040000 {none} s"), "tree not found"),
+        (
+            format!("M 160000 {blob} s"),
+            "not a commit (actually a blob)",
+        ),
+        (format!("M 040000 {blob} s"), "not a tree (actually a blob)"),
+        (
+            "M 040000 inline s\ndata 1\n4".into(),
+            "directories cannot be",
+        ),
+        ("M 160000 inline s\ndata 1\n4".into(), "links cannot be"),
+        ("M 664 inline s\ndata 1\n4".into(), "corrupt mode"),
+    ] {
+        let err = files(&changes).unwrap_err();
+        assert!(err.contains(why), "{changes}: {err}");
+    }
+    // A mark for a commit is no file, and a whole tree can be put at a path.
+    let dir = repo();
+    let first = COMMIT.replacen("committer", "mark :1\ncommitter", 1);
+    let import = |stream: &str| arks(dir.path(), &["fast-import", "--quiet"], stream);
+    let other = "commit refs/heads/z\ncommitter A <a@example.com> 5 +0000\ndata 1\nm\nM 644 :1 g\n";
+    let (code, _, err) = import(&format!("{first}{other}"));
+    assert!(
+        code == 128 && err.contains("not a blob (actually a commit)"),
+        "{err}"
+    );
+    assert_eq!(import(&first).0, 0);
+    let tree = arks(dir.path(), &["rev-parse", "x^{tree}"], "").1;
+    let (code, _, err) = import(&format!("{first}M 644 {tree} g\n"));
+    assert!(
+        code == 128 && err.contains("not a blob (actually a tree)"),
+        "{err}"
+    );
+    let second = COMMIT.replace("heads/x", "heads/y");
+    let (code, _, err) = import(&format!("{second}M 040000 {tree} f\nM 040000 {tree} n/t\n"));
+    assert_eq!((code, err.as_str()), (0, ""));
+    let names = arks(dir.path(), &["ls-tree", "-r", "--name-only", "y"], "").1;
+    assert_eq!(names, "f/f\nn/t/f");
+}
