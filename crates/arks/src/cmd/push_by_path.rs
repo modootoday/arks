@@ -12,7 +12,7 @@ use super::unreadable_refs::{reject_deletion, reject_push};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
-use arks_refs::RefsError;
+use arks_refs::{FilesystemRefStore, RefsError};
 use arks_repo::Repository;
 
 /// Push updates into a local repository: copy objects, refuse non-fast-forward
@@ -117,13 +117,12 @@ fn update(
     old: Option<Oid>,
     s: &mut PushStatus,
 ) -> CliResult<()> {
+    let refs = repo.refs().clone();
     let moved = match old {
-        // A symbolic ref has no id of its own; the one that it leads to is compared.
-        _ if is_symbolic(repo, name) && now(repo, name) != old => {
-            *s = refused(repo, name, old);
-            return Ok(());
+        _ if is_symbolic(repo, name) => {
+            let first = |_: Option<&_>| unmoved(&refs, name, old);
+            repo.refs_mut().update_with(name, new, None, first)
         }
-        _ if is_symbolic(repo, name) => repo.refs_mut().update(name, new, None),
         Some(old) => repo.refs_mut().update(name, new, Some(&old)),
         None => repo.refs_mut().update_if_absent(name, new),
     };
@@ -136,15 +135,30 @@ fn update(
     }
 }
 
+/// A symbolic ref has no id of its own: the one that it leads to is compared, with the lock of the
+/// symbolic ref held.
+fn unmoved(refs: &FilesystemRefStore, name: &str, old: Option<Oid>) -> Result<(), RefsError> {
+    let now = refs.resolve(name).ok();
+    if now == old {
+        return Ok(());
+    }
+    let hex = |id: Option<Oid>| id.map_or_else(|| "(missing)".into(), |id| id.to_hex());
+    Err(RefsError::UpdateRejected {
+        expected: hex(old),
+        actual: hex(now),
+    })
+}
+
 /// Delete `name` and its reflog, unless it has another value than `old` by now.
 fn delete(repo: &mut Repository, name: &str, old: Option<Oid>, s: &mut PushStatus) {
-    let symbolic = is_symbolic(repo, name);
-    if symbolic && now(repo, name) != old {
-        *s = refused(repo, name, old);
-        return;
-    }
-    let own = old.filter(|_| !symbolic);
-    match repo.refs_mut().delete(name, own.as_ref()) {
+    let refs = repo.refs().clone();
+    let gone = if is_symbolic(repo, name) {
+        let first = || unmoved(&refs, name, old);
+        repo.refs_mut().delete_with(name, None, first)
+    } else {
+        repo.refs_mut().delete(name, old.as_ref())
+    };
+    match gone {
         Ok(()) => delete_log(repo, name),
         Err(RefsError::UpdateRejected { .. } | RefsError::NotFound(_)) => {
             *s = refused(repo, name, old);
