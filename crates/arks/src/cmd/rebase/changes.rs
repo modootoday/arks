@@ -1,10 +1,13 @@
 //! Changes of the user that a rebase must not write over.
 
+use super::state::line_commit;
+use super::with_line;
 use crate::cmd::merge_engine::{edited, untracked_in_the_way, would_be_overwritten};
 use crate::cmd::merge_reset::make_room;
+use crate::cmd::shared::resolve_rev;
 use crate::cmd::status_report::{Untracked, collect};
 use crate::error::{CliError, CliResult};
-use crate::util::{read_index, work_tree};
+use crate::util::{open_repo, read_index, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::HashSet;
@@ -82,4 +85,19 @@ pub(super) fn after_exec(command: &str, ok: bool, left: Option<&str>) -> CliResu
         }
     };
     Err(CliError::Exit(1, text))
+}
+
+/// A step that went back on the todo list, with git's advice.
+pub(super) fn rescheduled(e: CliError, line: &str) -> CliError {
+    // git names the commit in full.
+    let full = line_commit(line)
+        .and_then(|rev| Some((rev, resolve_rev(&open_repo().ok()?, rev).ok()?)))
+        .map(|(rev, oid)| line.replacen(rev, &oid.to_hex(), 1));
+    let line = full.as_deref().unwrap_or(line);
+    with_line(
+        e,
+        &format!(
+            "hint: Could not execute the todo command\nhint: \nhint:     {line}\nhint: \nhint: It has been rescheduled; To edit the command before continuing, please\nhint: edit the todo list first:\nhint: \nhint:     git rebase --edit-todo\nhint:     git rebase --continue"
+        ),
+    )
 }
