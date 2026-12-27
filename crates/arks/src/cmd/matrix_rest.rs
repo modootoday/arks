@@ -2,7 +2,7 @@
 //!
 //! Cite: [[sot:root/cli-git-help-matrix]]; never spawn `git`/`gh`.
 
-use crate::cmd::fast_import_files::{Files, path_to_modify};
+use crate::cmd::fast_import_files::{Files, check_kind, path_to_modify};
 use crate::cmd::fast_import_ident::{DateFormat, person};
 use crate::cmd::fast_import_options::Settings;
 use crate::cmd::fast_import_reader::StreamReader;
@@ -13,7 +13,7 @@ use crate::util::{open_repo, refuse_unknown_flags};
 use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::Oid;
 use arks_store::ObjectStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
 
 /// `commit-graph`: see [`crate::cmd::commit_graph`].
@@ -57,7 +57,7 @@ fn import_stream(args: &[String]) -> CliResult<()> {
     let mut raw = Vec::new();
     io::stdin().read_to_end(&mut raw)?;
     let mut reader = StreamReader::new(&raw);
-    let mut marks: BTreeMap<u32, Oid> = BTreeMap::new();
+    let mut sent = Sent::default();
     let mut all_written = true;
     let mut done = false;
     let mut counts = FastImportCounts::default();
@@ -77,22 +77,22 @@ fn import_stream(args: &[String]) -> CliResult<()> {
             break;
         }
         if line == "blob" {
-            import_blob(&mut repo, &mut reader, &mut marks)?;
+            import_blob(&mut repo, &mut reader, &mut sent)?;
             counts.blobs += 1;
             continue;
         }
         if let Some(name) = line.strip_prefix("tag ") {
             let dates = settings.dates;
-            import_tag(&mut repo, &mut reader, name, &mut marks, &mut refs, dates)?;
+            import_tag(&mut repo, &mut reader, name, &mut sent, &mut refs, dates)?;
             counts.tags += 1;
             continue;
         }
         if let Some(name) = line.strip_prefix("commit ") {
             let dates = settings.dates;
-            import_commit(&mut repo, &mut reader, name, &mut marks, &mut refs, dates)?;
+            import_commit(&mut repo, &mut reader, name, &mut sent, &mut refs, dates)?;
             counts.commits += 1;
         } else if let Some(name) = line.strip_prefix("reset ") {
-            import_reset(&repo, &mut reader, name, &marks, &mut refs)?;
+            import_reset(&repo, &mut reader, name, &sent.marks, &mut refs)?;
             counts.refs += 1;
         } else if line == "checkpoint" {
             refs.force = settings.force;
@@ -120,6 +120,14 @@ fn import_stream(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+/// The objects that the stream has sent so far.
+#[derive(Default)]
+struct Sent {
+    marks: BTreeMap<u32, Oid>,
+    /// Known to be blobs, so that they need not be read again.
+    blobs: HashSet<Oid>,
+}
+
 #[derive(Default)]
 struct FastImportCounts {
     blobs: usize,
@@ -131,7 +139,7 @@ struct FastImportCounts {
 fn import_blob(
     repo: &mut arks_repo::Repository,
     reader: &mut StreamReader<'_>,
-    marks: &mut BTreeMap<u32, Oid>,
+    sent: &mut Sent,
 ) -> CliResult<()> {
     let mark = reader.mark()?;
     reader.after("original-oid ");
@@ -142,8 +150,9 @@ fn import_blob(
         .store_mut()
         .put(format, &obj)
         .map_err(|e| CliError::Msg(e.to_string()))?;
+    sent.blobs.insert(oid);
     if let Some(m) = mark {
-        marks.insert(m, oid);
+        sent.marks.insert(m, oid);
     }
     Ok(())
 }
@@ -170,7 +179,7 @@ fn import_tag(
     repo: &mut arks_repo::Repository,
     reader: &mut StreamReader<'_>,
     name: &str,
-    marks: &mut BTreeMap<u32, Oid>,
+    sent: &mut Sent,
     refs: &mut StreamRefs,
     dates: DateFormat,
 ) -> CliResult<()> {
@@ -180,7 +189,7 @@ fn import_tag(
         let why = format!("expected from command, got {found}");
         return Err(CliError::fatal(why));
     };
-    let target = refs.tagged(repo, marks, &rev)?;
+    let target = refs.tagged(repo, &sent.marks, &rev)?;
     reader.after("original-oid ");
     let tagger = reader.after("tagger ");
     let tagger = tagger.map(|text| person(&text, dates)).transpose()?;
@@ -207,7 +216,7 @@ fn import_tag(
         .put(format, &RawObject::new(ObjectKind::Tag, bytes))
         .map_err(|e| CliError::Msg(e.to_string()))?;
     if let Some(m) = mark {
-        marks.insert(m, oid);
+        sent.marks.insert(m, oid);
     }
     refs.add_tag(format!("refs/tags/{name}"), oid);
     Ok(())
@@ -217,7 +226,7 @@ fn import_commit(
     repo: &mut arks_repo::Repository,
     reader: &mut StreamReader<'_>,
     refname: &str,
-    marks: &mut BTreeMap<u32, Oid>,
+    sent: &mut Sent,
     refs: &mut StreamRefs,
     dates: DateFormat,
 ) -> CliResult<()> {
@@ -236,12 +245,12 @@ fn import_commit(
     // The commit starts from `from`, or from what the stream gave the branch before. Commits of
     // `merge` are further parents and add no files.
     if let Some(rev) = reader.after("from ") {
-        base = refs.from(repo, marks, refname, &rev)?;
+        base = refs.from(repo, &sent.marks, refname, &rev)?;
         refs.set(refname, base, false);
     }
     let mut merged: Vec<Oid> = Vec::new();
     while let Some(rev) = reader.after("merge ") {
-        merged.push(refs.merge(repo, marks, &rev)?);
+        merged.push(refs.merge(repo, &sent.marks, &rev)?);
     }
 
     let mut files = match &base {
@@ -258,7 +267,7 @@ fn import_commit(
             reader.after("deleteall");
             files.clear();
         } else if let Some(rest) = reader.after("M ") {
-            apply_modify(repo, reader, &rest, marks, &mut files)?;
+            apply_modify(repo, reader, &rest, sent, &mut files)?;
         } else if let Some(rest) = reader.after("D ") {
             files.delete(&rest)?;
         } else if let Some(rest) = reader.after("R ") {
@@ -286,7 +295,7 @@ fn import_commit(
         .put(format, &RawObject::new(ObjectKind::Commit, payload))
         .map_err(|e| CliError::Msg(e.to_string()))?;
     if let Some(m) = mark {
-        marks.insert(m, oid);
+        sent.marks.insert(m, oid);
     }
     refs.set(refname, Some(oid), false);
     Ok(())
@@ -296,12 +305,12 @@ fn apply_modify(
     repo: &mut arks_repo::Repository,
     reader: &mut StreamReader<'_>,
     rest: &str,
-    marks: &BTreeMap<u32, Oid>,
+    sent: &Sent,
     files: &mut Files,
 ) -> CliResult<()> {
     let mode = rest.split_once(' ');
     let (mode, after_mode) = mode
-        .and_then(|(mode, rest)| Some((TreeMode::parse(mode).ok()?, rest)))
+        .and_then(|(mode, rest)| Some((TreeMode::parse(mode.trim_start_matches('0')).ok()?, rest)))
         .ok_or_else(|| CliError::fatal(format!("corrupt mode: M {rest}")))?;
     let (dataref, path) = after_mode
         .split_once(' ')
@@ -317,13 +326,27 @@ fn apply_modify(
         let m: u32 = m_tok
             .parse()
             .map_err(|_| CliError::Msg("fast-import: bad M mark".into()))?;
-        *marks
+        *sent
+            .marks
             .get(&m)
-            .ok_or_else(|| CliError::Msg(format!("fast-import: unknown mark :{m}")))?
+            .ok_or_else(|| CliError::Msg(format!("mark :{m} not declared")))?
     } else {
         Oid::from_hex(dataref)
             .map_err(|e| CliError::Msg(format!("fast-import: bad oid {dataref}: {e}")))?
     };
+    if dataref == "inline" {
+        let what = match mode {
+            TreeMode::Tree => Some("directories"),
+            TreeMode::Gitlink => Some("Git links"),
+            _ => None,
+        };
+        if let Some(what) = what {
+            let why = format!("{what} cannot be specified 'inline': M {rest}");
+            return Err(CliError::fatal(why));
+        }
+    } else if matches!(mode, TreeMode::Tree | TreeMode::Gitlink) || !sent.blobs.contains(&oid) {
+        check_kind(repo, mode, &oid, dataref.starts_with(':'), rest)?;
+    }
     if mode == TreeMode::Tree {
         return files.set_tree(repo, &path, &oid);
     }
