@@ -150,6 +150,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         eprintln!("Pushing to {url}");
     }
 
+    let _name = arks_remote::talk_to_remote(&remote_name);
     let mut remote_refs = PeerRefs::of(&url)?;
     let local_refs = repo.refs().list_refs("refs/")?;
 

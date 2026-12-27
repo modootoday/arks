@@ -3,20 +3,27 @@
 
 use crate::error::RemoteError;
 use crate::transport::{HttpRequest, HttpResponse};
+use arks_net::proxy::{Proxy, ProxyKind};
 use std::io::{IoSlice, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-/// One TCP connect per request — CGI peers close after each response.
+/// One TCP connect per request — CGI peers close after each response. An HTTP proxy gets the whole
+/// address in place of the path ([RFC 9112](https://www.rfc-editor.org/rfc/rfc9112#section-3.2.2)).
 pub(crate) fn exchange_cleartext(
     request: &HttpRequest,
     url: &str,
+    proxy: Option<&Proxy>,
     authorization: Option<&str>,
     extra_headers: &[(String, String)],
 ) -> Result<HttpResponse, RemoteError> {
-    let (host, port, path_query) = split_http_url(url)?;
+    let (host, port, mut path_query) = split_http_url(url)?;
+    if let Some(proxy) = proxy.filter(|p| p.kind == ProxyKind::Other) {
+        return Err(unknown_kind(proxy, "http"));
+    }
+    let (peer, peer_port) = proxy.map_or((host.as_str(), port), |p| (p.host.as_str(), p.port));
     let mut stream = loop {
-        match TcpStream::connect((host.as_str(), port)) {
+        match TcpStream::connect((peer, peer_port)) {
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             res => {
                 break res.map_err(|e| {
@@ -34,6 +41,20 @@ pub(crate) fn exchange_cleartext(
     tune_cleartext_socket(&stream);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
+    match proxy.map(|p| (p, p.kind)) {
+        None | Some((_, ProxyKind::Other)) => {}
+        Some((_, ProxyKind::Http)) => path_query = with_host(url, &path_query),
+        Some((proxy, ProxyKind::Socks5 { remote_names })) => {
+            let to = if remote_names {
+                host.clone()
+            } else {
+                address_of(&host, port)?
+            };
+            proxy
+                .connect_socks5(&mut stream, &to, port)
+                .map_err(RemoteError::Http)?;
+        }
+    }
     write_http_request(
         &mut stream,
         request,
@@ -44,6 +65,31 @@ pub(crate) fn exchange_cleartext(
         extra_headers,
     )?;
     read_http_response(&mut stream)
+}
+
+/// `http://<host>[:<port>]<path>` for a proxy, without the user of `url`.
+fn with_host(url: &str, path_query: &str) -> String {
+    let rest = url.strip_prefix("http://").unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    format!("http://{host}{path_query}")
+}
+
+/// The address of `host`, for a proxy that wants no names.
+fn address_of(host: &str, port: u16) -> Result<String, RemoteError> {
+    let unknown = |why: String| RemoteError::Http(format!("connect {host}:{port}: {why}"));
+    let mut found = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| unknown(e.to_string()))?;
+    let first = found.next().ok_or_else(|| unknown("no address".into()))?;
+    Ok(first.ip().to_string())
+}
+
+pub(crate) fn unknown_kind(proxy: &Proxy, scheme: &str) -> RemoteError {
+    RemoteError::Http(format!(
+        "a proxy of the kind '{}' is not supported for {scheme}://",
+        proxy.scheme
+    ))
 }
 
 /// Loopback CGI (Linux clean-room): larger RCVBUF absorbs upload-pack in fewer

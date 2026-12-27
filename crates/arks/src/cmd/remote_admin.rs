@@ -554,6 +554,7 @@ fn remote_prune(args: &[String]) -> CliResult<()> {
     let cfg = crate::util::settings(&repo);
     for name in &operands {
         let src = configured_source(&cfg, name).ok_or_else(|| no_such(name))?;
+        let _name = arks_remote::talk_to_remote(name);
         let remote_refs = peer_refs(&src.url)?;
         let stale = stale_refs(&repo, &src.config_specs, &remote_refs)?;
         if stale.is_empty() {
@@ -686,6 +687,7 @@ fn remote_show(args: &[String], verbose: bool) -> CliResult<()> {
             out.push_str("    (matching) pushes to (matching)\n");
             continue;
         }
+        let _name = arks_remote::talk_to_remote(name);
         let remote_refs = peer_refs(&src.url)?;
         let head = remote_head_branch(&src.url);
         out.push_str(&format!(

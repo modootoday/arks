@@ -49,6 +49,7 @@ pub(super) fn clone_network(p: &Parsed, url: &str, dest: &Path) -> CliResult<()>
         ..Default::default()
     };
     let mut extra: Vec<String> = p.values("config");
+    let _name = arks_remote::talk_to_new_remote("origin", &extra);
     let mut cloned = Ok(());
     if p.on("no-checkout") {
         clone_network_no_checkout(p, url, dest, &opts)?;

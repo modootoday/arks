@@ -18,9 +18,11 @@
 
 use crate::credential::{CredentialSource, resolve_authorization};
 use crate::error::RemoteError;
-use crate::plain_http::exchange_cleartext;
+use crate::of_remote::Proxies;
+use crate::plain_http::{exchange_cleartext, unknown_kind};
 use crate::transport::{HttpRequest, HttpResponse, Transport};
 use crate::url::prepare_url_with_source;
+use arks_net::proxy::{Proxy, ProxyKind};
 use std::collections::HashMap;
 use std::io::Read;
 use std::time::Duration;
@@ -31,6 +33,7 @@ pub struct UreqTransport {
     agents: HashMap<(String, Option<String>), ureq::Agent>,
     source: CredentialSource,
     discovered: bool,
+    proxies: Proxies,
 }
 
 impl UreqTransport {
@@ -50,6 +53,7 @@ impl UreqTransport {
             agents: HashMap::new(),
             source,
             discovered,
+            proxies: Proxies::new(),
         }
     }
 
@@ -63,9 +67,18 @@ impl UreqTransport {
 
     /// Built on first exchange per `(host, proxy)` with the shared CA + proxy policy
     /// ([[sot:root/cloud-agent-dropin]] §T).
-    fn https_agent(&mut self, url: &str) -> Result<&ureq::Agent, RemoteError> {
+    fn https_agent(
+        &mut self,
+        url: &str,
+        proxy: Option<&Proxy>,
+    ) -> Result<&ureq::Agent, RemoteError> {
         let host = arks_net::url_host(url).to_ascii_lowercase();
-        let policy = arks_net::HttpsPolicy::from_environment();
+        let mut policy = arks_net::HttpsPolicy::from_environment();
+        if let Some(proxy) = proxy.filter(|p| p.kind != ProxyKind::Http) {
+            return Err(unknown_kind(proxy, "https"));
+        }
+        policy.proxy = proxy.map(Proxy::address);
+        policy.no_proxy.clear();
         let key = (host.clone(), policy.proxy_for(&host));
         if !self.agents.contains_key(&key) {
             let agent = policy
@@ -162,10 +175,8 @@ fn wants_http2(url: &str) -> bool {
 }
 
 enum H2ExchangeError {
-    /// Peer negotiated HTTP/1.1 or an HTTP proxy is configured; retry via `ureq` HTTP/1.1.
-    FallbackToHttp1 {
-        force_ureq: bool,
-    },
+    /// Peer negotiated HTTP/1.1; retry with it.
+    FallbackToHttp1,
     Fatal(RemoteError),
 }
 
@@ -181,20 +192,25 @@ impl UreqTransport {
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
         let effective_auth = if extra_has_auth { None } else { authorization };
-        let mut force_ureq = false;
-        if wants_http2(url) {
+        let proxy = self.proxies.of(url)?;
+        if proxy.is_none() && wants_http2(url) {
             match exchange_http2(request, url, effective_auth, &extra_headers) {
                 Ok(resp) => return Ok(resp),
-                Err(H2ExchangeError::FallbackToHttp1 { force_ureq: u }) => {
-                    force_ureq = u;
-                }
+                Err(H2ExchangeError::FallbackToHttp1) => {}
                 Err(H2ExchangeError::Fatal(err)) => return Err(err),
             }
         }
-        if url.starts_with("http://") && !force_ureq {
-            return exchange_cleartext(request, url, effective_auth, &extra_headers);
+        if url.starts_with("http://") {
+            let Some(proxy) = proxy else {
+                return exchange_cleartext(request, url, None, effective_auth, &extra_headers);
+            };
+            return self.proxies.exchange(&proxy, |login| {
+                let login = login.map(|l| ("Proxy-Authorization".to_string(), l));
+                let headers: Vec<_> = extra_headers.iter().cloned().chain(login).collect();
+                exchange_cleartext(request, url, Some(&proxy), effective_auth, &headers)
+            });
         }
-        let agent = self.https_agent(url)?;
+        let agent = self.https_agent(url, proxy.as_ref())?;
         let mut req_builder = ureq::http::Request::builder()
             .method(request.method.as_str())
             .uri(url);
@@ -254,7 +270,9 @@ fn exchange_http2(
     if let Some(auth) = authorization {
         headers.push(("authorization".into(), auth.to_string()));
     }
-    let policy = arks_net::HttpsPolicy::from_environment();
+    // Without a proxy: the caller has asked the settings of the remote.
+    let mut policy = arks_net::HttpsPolicy::from_environment();
+    policy.proxy = None;
     let resp = match arks_net::h2::h2_request_over_tcp_or_tls(
         url,
         &policy,
@@ -264,9 +282,7 @@ fn exchange_http2(
     ) {
         Ok(r) => r,
         Err(err) if arks_net::h2::is_h2_fallback_error(&err) => {
-            let force_ureq = err.starts_with(arks_net::h2::H2_FALLBACK_PROXY_PREFIX)
-                || url.starts_with("https://");
-            return Err(H2ExchangeError::FallbackToHttp1 { force_ureq });
+            return Err(H2ExchangeError::FallbackToHttp1);
         }
         Err(err) => return Err(H2ExchangeError::Fatal(RemoteError::Http(err))),
     };
@@ -326,9 +342,15 @@ mod tests {
     fn https_agent_caches_independently_per_host() {
         let mut tr = UreqTransport::new();
         assert!(tr.agents.is_empty());
-        let _ = tr.https_agent("https://git.example.com/repo.git").unwrap();
-        let _ = tr.https_agent("https://cdn.example.net/pack.pack").unwrap();
-        let _ = tr.https_agent("https://GIT.EXAMPLE.COM/other.git").unwrap();
+        let _ = tr
+            .https_agent("https://git.example.com/repo.git", None)
+            .unwrap();
+        let _ = tr
+            .https_agent("https://cdn.example.net/pack.pack", None)
+            .unwrap();
+        let _ = tr
+            .https_agent("https://GIT.EXAMPLE.COM/other.git", None)
+            .unwrap();
         assert_eq!(
             tr.agents.len(),
             2,

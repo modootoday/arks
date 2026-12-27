@@ -92,6 +92,7 @@ pub fn cmd_request_pull(args: &[String]) -> CliResult<()> {
     };
 
     // Which ref at the URL carries the end commit.
+    let _name = arks_remote::talk_to_remote(url_arg);
     let remote_refs: Vec<(String, Oid)> = arks_remote::ls_remote(&url)
         .map(|v| v.into_iter().map(|r| (r.name, r.oid)).collect())
         .unwrap_or_default();

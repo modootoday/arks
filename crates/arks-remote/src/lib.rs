@@ -47,6 +47,7 @@ pub mod lfs;
 mod local;
 mod ls_remote;
 mod move_ref;
+mod of_remote;
 mod os_store;
 mod plain_http;
 mod push;
@@ -104,6 +105,7 @@ pub use local::{
 };
 pub use ls_remote::{RemoteRef, ls_remote, ls_remote_for_push, ls_remote_with_head};
 pub use move_ref::MoveRef;
+pub use of_remote::{RemoteName, talk_to_new_remote, talk_to_remote};
 pub use os_store::{OsStore, run_os_store_helper, select_os_store};
 pub use push::{
     PushOptions, PushRefResult, PushRefStatus, PushUpdate, push_git, push_git_report,

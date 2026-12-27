@@ -225,9 +225,9 @@ fn fetch_parsed(p: &Parsed, action: &Action) -> CliResult<()> {
             "no such remote or remote group: {bad}"
         )));
     }
-    let mut first = true;
-    let mut failed = false;
+    let (mut first, mut failed) = (true, false);
     for target in &targets {
+        let _name = arks_remote::talk_to_remote(target);
         let source = match configured_source(&cfg, target) {
             Some(s) => s,
             None if multi => {
