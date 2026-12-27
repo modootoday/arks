@@ -13,6 +13,8 @@
 mod ending;
 mod git_dir;
 
+mod from_bundle;
+
 use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
 use crate::cmd::remote_local::peel;
 use crate::error::{CliError, CliResult};
@@ -20,7 +22,7 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_remote::UnfinishedClone;
 use arks_repo::Repository;
-use arks_store::ObjectStore;
+use arks_store::ObjectFormat;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -433,7 +435,7 @@ fn objects_dir_of(path: &Path) -> Option<PathBuf> {
 
 fn clone_local(p: &Parsed, url: &str, src_path: &Path, dest: &Path, bare: bool) -> CliResult<()> {
     if src_path.is_file() && crate::cmd::bundle::is_bundle_file(src_path) {
-        return clone_bundle(p, url, src_path, dest, bare);
+        return from_bundle::clone_bundle(p, url, src_path, dest, bare);
     }
     let src = Repository::discover(src_path)
         .map_err(|_| CliError::fatal(format!("repository '{url}' does not exist")))?;
@@ -556,8 +558,17 @@ fn clone_into(
     detach: Option<Oid>,
     unfinished: UnfinishedClone,
 ) -> CliResult<()> {
-    let (dest_abs, git_dir, remote_url) =
-        init_clone_layout_and_config(p, url, dest, bare, mirror, single, origin, branch)?;
+    let (dest_abs, git_dir, remote_url) = init_clone_layout_and_config(
+        p,
+        url,
+        dest,
+        bare,
+        mirror,
+        single,
+        origin,
+        branch,
+        src.object_format(),
+    )?;
 
     // Objects: alternates for --shared / --reference, else hardlink or copy.
     let src_objects = src.common_dir().join("objects").canonicalize()?;
@@ -624,130 +635,6 @@ fn clone_into(
     )
 }
 
-/// Clone directly from a local v2/v3 Git bundle file.
-fn clone_bundle(p: &Parsed, url: &str, src_path: &Path, dest: &Path, bare: bool) -> CliResult<()> {
-    let bundle_path = src_path.to_string_lossy();
-    let bundle = crate::cmd::bundle::read_bundle(&bundle_path)?;
-    if !bundle.prereqs.is_empty() {
-        return Err(CliError::fatal(
-            "cannot clone from a bundle with prerequisites",
-        ));
-    }
-    let _ = bundle.version;
-    let single = p.flag("single-branch").unwrap_or(false);
-    let mirror = p.on("mirror");
-    let origin = p.value("origin").unwrap_or_else(|| "origin".to_string());
-    if origin.is_empty() || origin.contains(char::is_whitespace) || origin.contains("..") {
-        return Err(CliError::fatal(format!(
-            "'{origin}' is not a valid remote name"
-        )));
-    }
-
-    let mut head_oid: Option<Oid> = None;
-    let mut src_refs: Vec<(String, Oid)> = Vec::new();
-    for (oid, name) in &bundle.refs {
-        if name == "HEAD" {
-            head_oid = Some(*oid);
-        } else {
-            src_refs.push((name.clone(), *oid));
-        }
-    }
-    let head_branch = if let Some(h) = head_oid {
-        ["refs/heads/main", "refs/heads/master"]
-            .iter()
-            .find(|cand| src_refs.iter().any(|(n, o)| n == *cand && *o == h))
-            .map(|s| (*s).to_string())
-            .or_else(|| {
-                src_refs
-                    .iter()
-                    .find(|(n, o)| n.starts_with("refs/heads/") && *o == h)
-                    .map(|(n, _)| n.clone())
-            })
-    } else {
-        ["refs/heads/main", "refs/heads/master"]
-            .iter()
-            .find(|cand| src_refs.iter().any(|(n, _)| n == *cand))
-            .map(|s| (*s).to_string())
-            .or_else(|| {
-                src_refs
-                    .iter()
-                    .find(|(n, _)| n.starts_with("refs/heads/"))
-                    .map(|(n, _)| n.clone())
-            })
-    };
-
-    let (branch, detach): (Option<String>, Option<Oid>) = match p.value("branch") {
-        Some(b) => {
-            let head = format!("refs/heads/{b}");
-            let tag = format!("refs/tags/{b}");
-            if src_refs.iter().any(|(n, _)| *n == head) {
-                (Some(head), None)
-            } else if let Some((_, o)) = src_refs.iter().find(|(n, _)| *n == tag) {
-                (None, Some(*o))
-            } else {
-                return Err(CliError::fatal(format!(
-                    "Remote branch {b} not found in upstream {origin}"
-                )));
-            }
-        }
-        None => (head_branch.clone(), None),
-    };
-    let detach = detach.or_else(|| {
-        if branch.is_none() && p.value("branch").is_none() {
-            head_oid
-        } else {
-            None
-        }
-    });
-
-    humanish_progress(p, dest, bare);
-    let unfinished = start_unfinished(p, dest, bare)?;
-    let (dest_abs, git_dir, remote_url) =
-        init_clone_layout_and_config(p, url, dest, bare, mirror, single, &origin, &branch)?;
-    let mut repo = Repository::open(&git_dir).map_err(|e| CliError::Msg(e.to_string()))?;
-    let format = repo.object_format();
-    let decoded = arks_pack::DecodedPack::decode(&bundle.pack, format)?;
-    for object in &decoded.objects {
-        let stored = repo.store_mut().put(format, &object.object)?;
-        if stored != object.oid {
-            return Err(CliError::Msg(format!(
-                "pack object id mismatch for {}",
-                object.oid.to_hex()
-            )));
-        }
-    }
-    drop(repo);
-
-    let branch_oid = branch
-        .as_deref()
-        .and_then(|b| src_refs.iter().find(|(n, _)| n == b).map(|(_, o)| *o));
-    let mut detach = detach;
-    if let (None, Some(tag_oid)) = (&branch, detach) {
-        let open_r = Repository::open(&git_dir).map_err(|e| CliError::Msg(e.to_string()))?;
-        detach = Some(peel(&open_r, &tag_oid));
-    }
-    apply_cloned_refs_and_checkout(
-        p,
-        &dest_abs,
-        &git_dir,
-        &remote_url,
-        &src_refs,
-        bare,
-        mirror,
-        single,
-        &origin,
-        &branch,
-        branch_oid,
-        &head_branch,
-        detach,
-        unfinished,
-    )?;
-    if !p.on("quiet") {
-        eprintln!("done.");
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn init_clone_layout_and_config(
     p: &Parsed,
@@ -758,6 +645,7 @@ fn init_clone_layout_and_config(
     single: bool,
     origin: &str,
     branch: &Option<String>,
+    format: ObjectFormat,
 ) -> CliResult<(PathBuf, PathBuf, String)> {
     let dest_abs = dest.canonicalize()?;
     let git_dir = if bare {
@@ -795,7 +683,8 @@ fn init_clone_layout_and_config(
 
     // Config, in the order stock git writes it.
     let mut cfg = ConfigOut::default();
-    let format_version = if p.value("filter").is_some() {
+    let sha256 = format == ObjectFormat::Sha256;
+    let format_version = if sha256 || p.value("filter").is_some() {
         "1"
     } else {
         "0"
@@ -804,6 +693,9 @@ fn init_clone_layout_and_config(
     cfg.set("core.filemode", if cfg!(unix) { "true" } else { "false" });
     cfg.set("core.bare", if bare { "true" } else { "false" });
     cfg.set("core.logallrefupdates", "true");
+    if sha256 {
+        cfg.set("extensions.objectformat", "sha256");
+    }
     for kv in p.values("config") {
         let (k, v) = kv.split_once('=').unwrap_or((kv.as_str(), "true"));
         cfg.set(k, v);
