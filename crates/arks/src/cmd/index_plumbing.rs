@@ -978,10 +978,13 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         Index::count_as_empty(&repo.index_path());
     }
     let records = FileRecords::load(&repo)?;
-    let old = match reset {
+    let mut old = match reset {
         true => crate::util::read_index_to_replace(&repo)?,
         false => read_index(&repo)?,
     };
+    if merging && let Some(w) = work.as_ref() {
+        crate::cmd::marked::look_at_present_files(&repo, w, &mut old.entries);
+    }
     if trees.is_empty() && !empty && !merging {
         eprintln!(
             "warning: read-tree: emptying the index with no arguments is deprecated; use --empty"
@@ -1011,7 +1014,8 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     let mut sparse = outside::Outside::of(&repo, update && merging, reset);
     // unpack-trees `verify_uptodate` / `verify_absent` for a changed path.
     let check_clean = |p: &str, repo: &Repository| -> CliResult<()> {
-        if index_only {
+        let is_marked = |e: &IndexEntry| e.is_assume_unchanged() || e.is_skip_worktree();
+        if index_only || reset && !cur.get(p).is_some_and(is_marked) {
             return Ok(());
         }
         let Some(w) = work.as_ref() else {
@@ -1083,6 +1087,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         };
         let mut merge = Merge {
             cur: &cur,
+            old: &old,
             aggressive,
             reset,
             check_clean: &|p| check_clean(p, &repo),
@@ -1104,7 +1109,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     if update && let Some(w) = work.as_ref() {
-        sparse.leave_out(w, &old.entries, &mut result);
+        sparse.leave_out(w, &old.entries, &mut result, &writes);
         let links = crate::cmd::submodule_state::gitlink_paths(&old.entries);
         crate::cmd::submodule_state::remove_gitlink_dirs(w, &links, &writes);
         for (p, v) in &writes {
@@ -1122,6 +1127,8 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                     {
                         let mut fresh = entry_from_stat(p, b.oid, &meta);
                         fresh.mode = b.mode;
+                        fresh.flags |= e.flags & CE_VALID;
+                        fresh.flags_extended = e.flags_extended;
                         *e = fresh;
                     }
                 }
