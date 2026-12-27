@@ -252,30 +252,29 @@ impl<'r> Content<'r> {
             return d.clone();
         }
         use crate::cmd::attr::AttrValue;
-        let driver = match self.repo.work_tree() {
-            None => DiffDriver::Default,
-            Some(work) => {
-                let attrs = crate::cmd::attr::Attributes::load(work, self.repo.common_dir(), path)
-                    .for_path(path);
-                match attrs.get("diff") {
-                    Some(AttrValue::Unset) => DiffDriver::Binary,
-                    Some(AttrValue::Set) => DiffDriver::Text,
-                    Some(AttrValue::Value(name)) => {
-                        let cfg = arks_config::ConfigSet::load(Some(self.repo.common_dir()));
-                        match cfg
-                            .get(&format!("diff.{name}.textconv"))
-                            .filter(|c| !c.trim().is_empty())
-                        {
-                            Some(cmd) => DiffDriver::Textconv(cmd),
-                            None if cfg.get_bool(&format!("diff.{name}.binary")) == Some(true) => {
-                                DiffDriver::Binary
-                            }
-                            None => DiffDriver::Default,
-                        }
+        // Without a work tree there are `info/attributes` and `core.attributesFile`.
+        let (work, common) = (self.repo.work_tree(), self.repo.common_dir());
+        let in_work = |name: &str| std::fs::read_to_string(work?.join(name)).ok();
+        let top = work.unwrap_or(common);
+        let attrs =
+            crate::cmd::attr::Attributes::load_with(top, common, path, &in_work).for_path(path);
+        let driver = match attrs.get("diff") {
+            Some(AttrValue::Unset) => DiffDriver::Binary,
+            Some(AttrValue::Set) => DiffDriver::Text,
+            Some(AttrValue::Value(name)) => {
+                let cfg = arks_config::ConfigSet::load(Some(common));
+                match cfg
+                    .get(&format!("diff.{name}.textconv"))
+                    .filter(|c| !c.trim().is_empty())
+                {
+                    Some(cmd) => DiffDriver::Textconv(cmd),
+                    None if cfg.get_bool(&format!("diff.{name}.binary")) == Some(true) => {
+                        DiffDriver::Binary
                     }
-                    _ => DiffDriver::Default,
+                    None => DiffDriver::Default,
                 }
             }
+            _ => DiffDriver::Default,
         };
         self.diff_drivers
             .borrow_mut()
