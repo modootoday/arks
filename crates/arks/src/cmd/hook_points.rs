@@ -2,15 +2,17 @@
 //!
 //! Cite: <https://git-scm.com/docs/githooks>.
 
+use crate::cmd::hook_env::HookPlace;
 use crate::cmd::hooks::{
     run_commit_msg_hook, run_post_commit_hook_best_effort, run_prepare_commit_msg_hook_with_env,
-    run_sync_hook_with_args, status_of_hook,
+    run_sync_hook_with_args, status_of_hook, status_of_hook_at,
 };
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set while a `checkout` works in path mode (`checkout [<tree-ish>] -- <paths>`).
@@ -48,6 +50,20 @@ pub(super) fn with_post_checkout(inner: impl FnOnce() -> CliResult<()>) -> CliRe
         0 => Ok(()),
         code if paths => Err(CliError::silent(code.clamp(1, 255) as u8)),
         _ => Err(CliError::silent(1)),
+    }
+}
+
+/// `post-checkout` in the new work tree `top`, whose old commit is all zeros. Its exit status
+/// becomes the one of `worktree add`.
+pub(super) fn after_worktree_add(linked: &Repository, top: &Path, new: &Oid) -> CliResult<()> {
+    let zeros = "0".repeat(linked.oid_kind().hex_len());
+    let args = [zeros.as_str(), &new.to_hex(), "1"];
+    let place = HookPlace::of_new_work_tree(top);
+    // A relative `core.hooksPath` counts from where the command works.
+    let caller = open_repo()?;
+    match status_of_hook_at(&place, &caller, linked, "post-checkout", &args)? {
+        0 => Ok(()),
+        code => Err(CliError::silent(code.clamp(1, 255) as u8)),
     }
 }
 

@@ -51,6 +51,8 @@ pub(crate) struct HookPlace {
     prefix: OsString,
     /// The repository is the one that the command was called in.
     own: bool,
+    /// `GIT_DIR` and `GIT_WORK_TREE` that are not set here are taken away: they name another one.
+    alone: bool,
 }
 
 fn real(path: &Path) -> PathBuf {
@@ -89,7 +91,21 @@ impl HookPlace {
             work_tree: top,
             prefix: OsString::new(),
             own: false,
+            alone: false,
         })
+    }
+
+    /// The work tree `top` that the command has made. The hook finds the repository there.
+    pub(crate) fn of_new_work_tree(top: &Path) -> Self {
+        let called = crate::util::open_repo().map(|repo| Self::of(&repo));
+        Self {
+            dir: top.to_path_buf(),
+            git_dir: None,
+            work_tree: None,
+            prefix: called.map(|place| place.prefix).unwrap_or_default(),
+            own: false,
+            alone: true,
+        }
     }
 
     /// `None` when `repo` is another repository, such as the one of a submodule or a lane.
@@ -112,6 +128,7 @@ impl HookPlace {
                 work_tree: None,
                 prefix: OsString::new(),
                 own: true,
+                alone: false,
             });
         };
         let (from, to) = (real(&called_in), real(top));
@@ -150,6 +167,7 @@ impl HookPlace {
             work_tree: named.then(|| PathBuf::from(".")),
             prefix,
             own: true,
+            alone: false,
         })
     }
 
@@ -186,6 +204,9 @@ impl HookPlace {
         }
         if let Some(dir) = &self.work_tree {
             hook.env("GIT_WORK_TREE", hook_env_path(dir));
+        }
+        if self.alone {
+            hook.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
         }
         if !self.own || !index {
             return;

@@ -335,7 +335,7 @@ fn wt_add(args: &[String]) -> CliResult<()> {
             crate::cmd::shared::abbrev_hex(&repo, &oid, 7)
         );
     }
-    Ok(())
+    crate::cmd::hook_points::after_worktree_add(&linked, &abs_path, &oid)
 }
 
 fn wt_repair(args: &[String]) -> CliResult<()> {

@@ -188,7 +188,15 @@ fn exec_hook_file(
     stdin: Option<&[u8]>,
     extra_envs: &[(&str, &OsStr)],
 ) -> CliResult<()> {
-    match hook_status(repo, path, name, args, stdin, extra_envs)? {
+    match hook_status(
+        &HookPlace::of(repo),
+        repo,
+        path,
+        name,
+        args,
+        stdin,
+        extra_envs,
+    )? {
         0 => Ok(()),
         code if !extra_envs.is_empty() => {
             Err(CliError::Msg(format!("hook {name} failed with {code}")))
@@ -199,6 +207,7 @@ fn exec_hook_file(
 
 /// The exit status of the hook in `path`; one that a signal ends has 128 and the signal.
 fn hook_status(
+    place: &HookPlace,
     repo: &Repository,
     path: &Path,
     name: &str,
@@ -210,7 +219,6 @@ fn hook_status(
     // Windows `sh.exe` (with Git `usr/bin` and `bin` on `PATH`) rather than
     // `bash` so we never hit the Windows System32 WSL `bash.exe` stub when
     // running `#!/bin/sh` hooks.
-    let place = HookPlace::of(repo);
     let start = |mut cmd: Command| {
         cmd.args(args);
         place.apply(&mut cmd, name);
@@ -273,7 +281,24 @@ fn through_shell(path: &Path) -> Command {
 /// Run the hook `name` and give its exit status; 0 when there is none.
 pub(crate) fn status_of_hook(repo: &Repository, name: &str, args: &[&str]) -> CliResult<i32> {
     match executable_hook_path(repo, name)? {
-        Some(path) => hook_status(repo, &path, name, args, None, &[]),
+        Some(path) => {
+            let place = HookPlace::of(repo);
+            hook_status(&place, repo, &path, name, args, None, &[])
+        }
+        None => Ok(0),
+    }
+}
+
+/// [`status_of_hook`] for a hook that starts at `place`.
+pub(crate) fn status_of_hook_at(
+    place: &HookPlace,
+    caller: &Repository,
+    repo: &Repository,
+    name: &str,
+    args: &[&str],
+) -> CliResult<i32> {
+    match executable_hook_path(caller, name)? {
+        Some(path) => hook_status(place, repo, &path, name, args, None, &[]),
         None => Ok(0),
     }
 }
