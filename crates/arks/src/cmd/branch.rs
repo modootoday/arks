@@ -165,8 +165,7 @@ pub(crate) fn set_upstream(
         ) else {
             return Ok(None);
         };
-        crate::cmd::config::cmd_config(&[format!("branch.{short}.remote"), r.clone()])?;
-        crate::cmd::config::cmd_config(&[format!("branch.{short}.merge"), m.clone()])?;
+        crate::cmd::config::set_upstream(short, &r, &m)?;
         let shown = if r == "." {
             m.trim_start_matches("refs/heads/").to_string()
         } else {
@@ -175,8 +174,7 @@ pub(crate) fn set_upstream(
         return Ok(Some(format!("branch '{short}' set up to track '{shown}'.")));
     }
     let (remote, merge, shown) = upstream_of(repo, start)?;
-    crate::cmd::config::cmd_config(&[format!("branch.{short}.remote"), remote])?;
-    crate::cmd::config::cmd_config(&[format!("branch.{short}.merge"), merge])?;
+    crate::cmd::config::set_upstream(short, &remote, &merge)?;
     Ok(Some(format!("branch '{short}' set up to track '{shown}'.")))
 }
 

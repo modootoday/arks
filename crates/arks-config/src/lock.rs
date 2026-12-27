@@ -19,15 +19,22 @@ pub struct ConfigLock {
     lock: PathBuf,
     /// The open lock file; `None` once it has become the file.
     file: Option<fs::File>,
+    durable: bool,
 }
 
 impl ConfigLock {
     /// Creates `<path>.lock`, or that of the file that `path` leads to when it is a link:
-    /// measured, git locks and changes that file, and the link stays. An error of the kind
-    /// `AlreadyExists` means that another process holds the lock. Read the file only after
-    /// this: what was read before may be older than what the last holder of the lock wrote.
+    /// measured, git locks and changes that file, and the link stays. See [`Self::beside`] for
+    /// the rest.
     pub fn behind_links(path: &Path) -> io::Result<Self> {
-        let target = link_target(path);
+        Self::beside(&link_target(path))
+    }
+
+    /// Creates `<path>.lock`. An error of the kind `AlreadyExists` means that another process
+    /// holds it. Read the file only after this, with [`Self::text`]: what was read before may
+    /// be older than what the last holder of the lock wrote.
+    pub fn beside(path: &Path) -> io::Result<Self> {
+        let target = path.to_path_buf();
         let mut lock = target.clone().into_os_string();
         lock.push(".lock");
         let lock = PathBuf::from(lock);
@@ -39,7 +46,27 @@ impl ConfigLock {
             target,
             lock,
             file: Some(file),
+            durable: false,
         })
+    }
+
+    /// Wait for the disk before the new text takes the place of the old one.
+    pub fn durable(mut self, durable: bool) -> Self {
+        self.durable = durable;
+        self
+    }
+
+    /// The bytes of the file; empty if there is none.
+    pub fn text(&self) -> io::Result<Vec<u8>> {
+        match fs::read(&self.target) {
+            Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            read => read,
+        }
+    }
+
+    /// Writes `text` into the file and gives the lock back.
+    pub fn write(self, text: &[u8]) -> io::Result<()> {
+        fs::write(&self.target, text)
     }
 
     /// Puts `text` in the place of the file: the lock gets the text and the name of the file.
@@ -47,7 +74,13 @@ impl ConfigLock {
         let Some(mut file) = self.file.take() else {
             return Ok(());
         };
-        let moved = file.write_all(text);
+        let moved = file.write_all(text).and_then(|()| {
+            if self.durable {
+                file.sync_all()
+            } else {
+                Ok(())
+            }
+        });
         // Closed first: Windows does not rename an open file.
         drop(file);
         let moved = moved.and_then(|()| rename(&self.lock, &self.target));
@@ -67,8 +100,8 @@ impl Drop for ConfigLock {
     }
 }
 
-/// The file behind the link `path`, also one that is not there yet.
-fn link_target(path: &Path) -> PathBuf {
+/// The file behind the link `path`, also one that is not there yet; without a link, `path`.
+pub fn link_target(path: &Path) -> PathBuf {
     let mut at = path.to_path_buf();
     for _ in 0..MAX_LINKS {
         let Ok(named) = fs::read_link(&at) else {
@@ -105,19 +138,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config");
         let lock = dir.path().join("config.lock");
-        let first = ConfigLock::behind_links(&config).unwrap();
-        let why = ConfigLock::behind_links(&config).unwrap_err();
+        let first = ConfigLock::beside(&config).unwrap();
+        assert!(first.text().unwrap().is_empty());
+        let why = ConfigLock::beside(&config).unwrap_err();
         assert_eq!(why.kind(), io::ErrorKind::AlreadyExists);
         assert!(lock.exists(), "a refused holder leaves the lock");
         drop(first);
         assert!(!lock.exists());
         assert!(!config.exists());
-        ConfigLock::behind_links(&config)
+        ConfigLock::beside(&config)
             .unwrap()
             .replace(b"[a]\n")
             .unwrap();
         assert!(!lock.exists());
         assert_eq!(fs::read(&config).unwrap(), b"[a]\n");
+        ConfigLock::beside(&config)
+            .unwrap()
+            .write(b"[b]\n")
+            .unwrap();
+        assert!(!lock.exists());
+        assert_eq!(fs::read(&config).unwrap(), b"[b]\n");
     }
 
     #[test]
@@ -126,7 +166,7 @@ mod tests {
         let config = dir.path().join("config");
         fs::create_dir(&config).unwrap();
         fs::write(config.join("inside"), "").unwrap();
-        let held = ConfigLock::behind_links(&config).unwrap();
+        let held = ConfigLock::beside(&config).unwrap();
         assert!(held.replace(b"[a]\n").is_err());
         assert!(!dir.path().join("config.lock").exists());
         assert!(config.join("inside").exists());

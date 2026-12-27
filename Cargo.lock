@@ -237,6 +237,7 @@ dependencies = [
 name = "arks-remote"
 version = "2.2.5"
 dependencies = [
+ "arks-config",
  "arks-index",
  "arks-kinetic",
  "arks-net",

@@ -3,6 +3,7 @@
 //! Primary reference: Git `Documentation/git-refs.txt` and `Documentation/technical/reftable.txt`.
 //! Spec: `sot:root/v0-2-0-scope-expansion` §2.6 (E5).
 
+use crate::cmd::config::{Change, shared_config};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_refs::RefTarget;
@@ -206,8 +207,8 @@ fn migrate_to_reftable(dry_run: bool, no_reflog: bool) -> CliResult<()> {
         return Ok(());
     }
 
-    // The configuration changes last; find out first whether it can.
-    crate::cmd::config::read_to_edit(&common.join("config"))?;
+    // The configuration changes last; its lock comes first, so that it can.
+    let config = Change::of_settings(&shared_config(&repo))?;
     let oid_kind = detect_oid_kind(&common);
     let stack = ReftableStack::open(common.join("reftable"), oid_kind);
     stack.init()?;
@@ -216,7 +217,7 @@ fn migrate_to_reftable(dry_run: bool, no_reflog: bool) -> CliResult<()> {
         stack.append_transaction(updates, vec![])?;
     }
     write_reftable_stubs(&common)?;
-    set_repo_ref_storage_config(&common, "reftable")?;
+    set_repo_ref_storage_config(config, "reftable")?;
     println!("migrated {count} refs from files to reftable");
     eprintln!(
         "note: reftable requires Git >= 2.45; run `arks refs migrate --ref-format=files` to revert for older clients"
@@ -250,8 +251,8 @@ fn migrate_to_files(dry_run: bool, no_reflog: bool) -> CliResult<()> {
         return Ok(());
     }
 
-    // The configuration changes last; find out first whether it can.
-    crate::cmd::config::read_to_edit(&common.join("config"))?;
+    // The configuration changes last; its lock comes first, so that it can.
+    let config = Change::of_settings(&shared_config(&repo))?;
     // Replace refs/heads sentinel file with standard directories.
     let refs_dir = common.join("refs");
     let heads_stub = refs_dir.join("heads");
@@ -283,7 +284,7 @@ fn migrate_to_files(dry_run: bool, no_reflog: bool) -> CliResult<()> {
     if reftable_dir.is_dir() {
         fs::remove_dir_all(&reftable_dir)?;
     }
-    set_repo_ref_storage_config(&common, "files")?;
+    set_repo_ref_storage_config(config, "files")?;
     println!("migrated {count} refs from reftable to files");
     Ok(())
 }
@@ -292,9 +293,8 @@ fn migrate_to_files(dry_run: bool, no_reflog: bool) -> CliResult<()> {
 ///
 /// When migrating to `"files"`, `extensions.refStorage` is removed (rather than left as
 /// `refStorage = files`) so pre-2.45 Git clients can still read the repository cleanly.
-fn set_repo_ref_storage_config(common_dir: &Path, ref_storage: &str) -> CliResult<()> {
-    let cfg_path = common_dir.join("config");
-    let text = crate::cmd::config::read_to_edit(&cfg_path)?;
+fn set_repo_ref_storage_config(config: Change, ref_storage: &str) -> CliResult<()> {
+    let text = config.text().to_string();
     let is_files = ref_storage.eq_ignore_ascii_case("files");
 
     // Check if any non-refStorage extensions exist (e.g. objectFormat = sha256).
@@ -387,6 +387,5 @@ fn set_repo_ref_storage_config(common_dir: &Path, ref_storage: &str) -> CliResul
     if !is_files && (!has_extensions || !wrote_ref_storage) {
         out.push_str(&format!("[extensions]\n\trefStorage = {ref_storage}\n"));
     }
-    fs::write(&cfg_path, out)?;
-    Ok(())
+    config.save(&out)
 }

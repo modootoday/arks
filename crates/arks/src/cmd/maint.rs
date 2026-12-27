@@ -7,7 +7,9 @@
 // Windows does not delete a pack that a program has open.
 #[cfg(all(test, unix))]
 mod beside_another_program;
+mod settings;
 
+use crate::cmd::config::{shared_config, then};
 use crate::cmd::plumbing_ext::{
     flush_setting, is_to_stay, moment, old_packs, refuse_damaged_index,
 };
@@ -19,8 +21,10 @@ use arks_oid::{Oid, OidHashMap, OidHashSet, OidPrefixBuildHasher};
 use arks_pack::{NameHashVersion, PackIndex, PackIndexView};
 use arks_store::ObjectStore;
 use arks_store::pack_files::{PackContent, clear_leftovers, place_pack, place_whole, remove_pack};
+use settings::{change_auto, register_file};
 use std::collections::HashSet;
 use std::fs;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 const UNUSABLE_INDEX: &str = "cannot open pack index";
@@ -487,39 +491,6 @@ fn repack_for_task(task: &str) -> CliResult<()> {
     })
 }
 
-fn maintenance_config_path(args: &[String]) -> CliResult<std::path::PathBuf> {
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "--config-file" {
-            let p = args.get(i + 1).ok_or_else(|| {
-                CliError::Usage("maintenance: --config-file requires a path".into())
-            })?;
-            return Ok(std::path::PathBuf::from(p));
-        }
-        if let Some(p) = a.strip_prefix("--config-file=") {
-            return Ok(std::path::PathBuf::from(p));
-        }
-        if a == "--force" {
-            i += 1;
-            continue;
-        }
-        return Err(CliError::Usage(format!(
-            "maintenance: unknown option {a:?}"
-        )));
-    }
-    if let Ok(p) = std::env::var("GIT_CONFIG_GLOBAL")
-        && !p.trim().is_empty()
-    {
-        return Ok(std::path::PathBuf::from(p));
-    }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    Ok(home.join(".gitconfig"))
-}
-
 fn canonical_repo_root() -> CliResult<String> {
     let repo = open_repo()?;
     let root = repo
@@ -534,70 +505,80 @@ fn canonical_repo_root() -> CliResult<String> {
 }
 
 fn cmd_maintenance_register(args: &[String]) -> CliResult<()> {
-    let cfg_path = maintenance_config_path(args)?;
+    let list = register_file(args)?;
     let repo_path = canonical_repo_root()?;
-    let mut content = crate::cmd::config::read_to_edit(&cfg_path)?;
-    let local_cfg = open_repo()?.common_dir().join("config");
-    crate::cmd::config::read_to_edit(&local_cfg)?;
+    crate::cmd::config::read_to_edit(list.path())?;
+    // Set local maintenance.strategy = incremental if not yet configured.
+    let local = change_auto(&open_repo()?, "false")?;
+    if !local.text().contains("strategy =") {
+        let mut text = local.text().to_string();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("[maintenance]\n\tstrategy = incremental\n");
+        local.save(&text)?;
+    } else {
+        drop(local);
+    }
     let entry_line = format!("\trepo = {repo_path}");
-    let is_null_dev = cfg_path == std::path::Path::new("/dev/null")
-        || cfg_path
+    let is_null_dev = list.path() == Path::new("/dev/null")
+        || list
+            .path()
             .to_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("NUL"));
-    if !is_null_dev && !content.lines().any(|l| l.trim() == entry_line.trim()) {
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        if !content.contains("[maintenance]") {
-            content.push_str("[maintenance]\n");
-        }
-        content.push_str(&entry_line);
+    if is_null_dev {
+        return Ok(());
+    }
+    let next = format!("fatal: unable to add 'maintenance.repo' value of '{repo_path}'");
+    let change = list.change().map_err(|why| then(why, 128, &next))?;
+    let mut content = change.text().to_string();
+    if content.lines().any(|l| l.trim() == entry_line.trim()) {
+        return Ok(());
+    }
+    if !content.is_empty() && !content.ends_with('\n') {
         content.push('\n');
-        if let Some(parent) = cfg_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&cfg_path, content)?;
     }
-    // Set local maintenance.strategy = incremental if not yet configured.
-    let mut local_raw = crate::cmd::config::read_to_edit(&local_cfg)?;
-    if !local_raw.contains("strategy =") {
-        if !local_raw.is_empty() && !local_raw.ends_with('\n') {
-            local_raw.push('\n');
-        }
-        local_raw.push_str("[maintenance]\n\tstrategy = incremental\n");
-        fs::write(&local_cfg, local_raw)?;
+    if !content.contains("[maintenance]") {
+        content.push_str("[maintenance]\n");
     }
-    Ok(())
+    content.push_str(&entry_line);
+    content.push('\n');
+    change.save(&content)
 }
 
 fn cmd_maintenance_unregister(args: &[String]) -> CliResult<()> {
     let force = args.iter().any(|a| a == "--force");
-    let cfg_path = maintenance_config_path(args)?;
+    let list = register_file(args)?;
     let repo_path = canonical_repo_root()?;
-    let content = crate::cmd::config::read_to_edit(&cfg_path)?;
     let target = format!("repo = {repo_path}");
-    let mut found = false;
-    let mut out_lines = Vec::new();
-    for line in content.lines() {
-        if line.trim() == target {
-            found = true;
-            continue;
+    let is_registered = |text: &str| text.lines().any(|line| line.trim() == target);
+    if !is_registered(&crate::cmd::config::read_to_edit(list.path())?) {
+        if force {
+            return Ok(());
         }
-        out_lines.push(line);
-    }
-    if !found && !force {
         return Err(CliError::Msg(format!(
             "maintenance unregister: repository {repo_path:?} is not registered (use --force to ignore)"
         )));
     }
-    if found {
-        let mut updated = out_lines.join("\n");
-        if !updated.is_empty() {
-            updated.push('\n');
+    let change = match list.change() {
+        Ok(change) => change,
+        // Measured: `--force` tells it and ends with 0.
+        Err(CliError::Exit(255, why)) if force => {
+            eprintln!("{why}");
+            return Ok(());
         }
-        fs::write(&cfg_path, updated)?;
-    }
-    Ok(())
+        Err(why) => {
+            let next = format!("fatal: unable to unset 'maintenance.repo' value of '{repo_path}'");
+            return Err(then(why, 128, &next));
+        }
+    };
+    let left: String = change
+        .text()
+        .lines()
+        .filter(|line| line.trim() != target)
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    change.save(&left)
 }
 
 fn cmd_maintenance_start(args: &[String]) -> CliResult<()> {
@@ -629,29 +610,30 @@ fn cmd_maintenance_start(args: &[String]) -> CliResult<()> {
         )));
     }
     cmd_maintenance_register(&[])?;
-    let repo = open_repo()?;
-    let local_cfg = repo.common_dir().join("config");
-    let mut local_raw = crate::cmd::config::read_to_edit(&local_cfg)?;
-    if !local_raw.contains("auto = true") {
-        if !local_raw.is_empty() && !local_raw.ends_with('\n') {
-            local_raw.push('\n');
-        }
-        local_raw.push_str(&format!(
-            "[maintenance]\n\tauto = true\n\tscheduler = {scheduler}\n"
-        ));
-        fs::write(&local_cfg, local_raw)?;
+    let local = change_auto(&open_repo()?, "true")?;
+    if local.text().contains("auto = true") {
+        return Ok(());
     }
-    Ok(())
+    let mut text = local.text().to_string();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "[maintenance]\n\tauto = true\n\tscheduler = {scheduler}\n"
+    ));
+    local.save(&text)
 }
 
 fn cmd_maintenance_stop(args: &[String]) -> CliResult<()> {
     refuse_unknown_flags(args, &[])?;
     let repo = open_repo()?;
-    let local_cfg = repo.common_dir().join("config");
-    let raw = crate::cmd::config::read_to_edit(&local_cfg)?;
-    let updated = raw.replace("auto = true", "auto = false");
-    fs::write(&local_cfg, updated)?;
-    Ok(())
+    let started = "auto = true";
+    if !crate::cmd::config::read_to_edit(&shared_config(&repo).path)?.contains(started) {
+        return Ok(());
+    }
+    let local = change_auto(&repo, "false")?;
+    let text = local.text().replace(started, "auto = false");
+    local.save(&text)
 }
 
 #[derive(Default)]
