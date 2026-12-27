@@ -92,7 +92,8 @@ fn tag_target(payload: &[u8]) -> Option<Oid> {
         .and_then(|h| Oid::from_hex(h.trim()).ok())
 }
 
-fn peel_tags(repo: &Repository, oid: &Oid) -> Oid {
+/// What a tag names in the end.
+pub(crate) fn peel_tags(repo: &Repository, oid: &Oid) -> Oid {
     let mut cur = *oid;
     while let Ok(obj) = repo.get_object(&cur) {
         match (obj.kind, tag_target(&obj.payload)) {
