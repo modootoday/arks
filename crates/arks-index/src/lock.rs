@@ -8,6 +8,25 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+fn lock_failed(lock: &Path) -> IndexError {
+    // IDX-001 / LOCK-001 / LOCK-004 honesty: exclusive O_CREAT|O_EXCL;
+    // porcelain fail-closed (die class) — no soft skip dialect.
+    IndexError::LockFailed(format!(
+        "{} (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; retry after the holder finishes — no skip)",
+        lock.display()
+    ))
+}
+
+/// Refuse while another command writes the index, so that no file of the work tree is touched
+/// for an index that cannot be written afterwards.
+pub fn refuse_locked(index_path: &Path) -> Result<(), IndexError> {
+    let lock = index_lock_path(index_path);
+    if lock.exists() {
+        return Err(lock_failed(&lock));
+    }
+    Ok(())
+}
+
 /// Path of the exclusive lock sibling for `index_path` (`index` → `index.lock`).
 pub fn index_lock_path(index_path: &Path) -> PathBuf {
     let mut s = index_path.as_os_str().to_os_string();
@@ -43,12 +62,7 @@ pub fn update_index_locked(
         .open(&lock)
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
-                // IDX-001 / LOCK-001 / LOCK-004 honesty: exclusive O_CREAT|O_EXCL;
-                // porcelain fail-closed (die class) — no soft skip dialect.
-                IndexError::LockFailed(format!(
-                    "{} (index locked; LOCK-001 exclusive create; LOCK-004 porcelain die-class; retry after the holder finishes — no skip)",
-                    lock.display()
-                ))
+                lock_failed(&lock)
             } else {
                 IndexError::Io(e.to_string())
             }

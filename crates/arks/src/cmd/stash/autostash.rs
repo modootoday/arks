@@ -33,6 +33,9 @@ pub(crate) fn autostash_set_aside(
         return Ok(false);
     };
     may()?;
+    if arks_index::refuse_locked(&repo.index_path()).is_err() {
+        return Err(CliError::fatal("Cannot autostash"));
+    }
     let work = work_tree(&repo)?;
     crate::cmd::working_tree::may_reset_hard(&repo, &work, &c.head, Refusal::Autostash)?;
     // From here on the file names the edits, also when this process is killed.
