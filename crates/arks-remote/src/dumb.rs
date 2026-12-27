@@ -435,28 +435,22 @@ fn dav_put_ref<T: Transport>(
     url: &str,
     (old, new, refname): &(Oid, Oid, String),
 ) -> Result<(), RemoteError> {
-    let token = dav_lock_unmoved(transport, url, refname, old)?;
-    let ref_url = join_url(url, refname);
+    let lock = dav_lock_unmoved(transport, url, refname, old)?;
     let body = format!("{}\n", new.to_hex()).into_bytes();
+    let mut headers = lock.headers();
+    headers.push(("Content-Type".into(), "text/plain".into()));
     let put = transport.exchange(&HttpRequest {
         method: "PUT".into(),
-        url: ref_url,
-        headers: vec![
-            ("Content-Type".into(), "text/plain".into()),
-            ("If".into(), format!("(<{token}>)")),
-            ("Lock-Token".into(), format!("<{token}>")),
-        ],
+        url: join_url(url, refname),
+        headers,
         body,
-    })?;
-    if !(200..300).contains(&put.status) {
-        let _ = dav_unlock(transport, url, refname, &token);
-        return Err(RemoteError::Http(format!(
-            "PUT {refname} -> HTTP {}",
-            put.status
-        )));
+    });
+    if let Err(e) = put.and_then(|put| require_success(&put, &format!("PUT {refname}"))) {
+        lock.give_up(transport, url, refname);
+        return Err(e);
     }
     // The ref is written, whatever becomes of the lock.
-    let _ = dav_unlock(transport, url, refname, &token);
+    let _ = dav_unlock(transport, url, refname, &lock.token);
     Ok(())
 }
 
@@ -491,25 +485,13 @@ fn dav_delete_ref<T: Transport>(
     refname: &str,
     old: &Oid,
 ) -> Result<(), RemoteError> {
-    let token = dav_lock_unmoved(transport, base, refname, old)?;
-    let del = transport.exchange(&HttpRequest {
-        method: "DELETE".into(),
-        url: join_url(base, refname),
-        headers: vec![
-            ("If".into(), format!("(<{token}>)")),
-            ("Lock-Token".into(), format!("<{token}>")),
-        ],
-        body: Vec::new(),
-    })?;
-    if !(200..300).contains(&del.status) {
-        let _ = dav_unlock(transport, base, refname, &token);
-        return Err(RemoteError::Http(format!(
-            "DELETE {refname} -> HTTP {}",
-            del.status
-        )));
+    let lock = dav_lock_unmoved(transport, base, refname, old)?;
+    if let Err(e) = lock.delete(transport, base, refname) {
+        lock.give_up(transport, base, refname);
+        return Err(e);
     }
     // Lock file may already be gone with the ref; UNLOCK best-effort.
-    let _ = dav_unlock(transport, base, refname, &token);
+    let _ = dav_unlock(transport, base, refname, &lock.token);
     Ok(())
 }
 
@@ -583,14 +565,80 @@ fn upload_loose<T: Transport>(
     Ok(())
 }
 
-/// Lock a ref that still has the id `old`; the token of the lock.
+/// Why a ref is not deleted that the listing names and that has no file; git's words.
+const NO_FILE: &str = "cannot remove";
+
+/// The lock of one ref.
+struct DavLock {
+    token: String,
+    /// The ref had no file before the lock.
+    without_file: bool,
+}
+
+impl DavLock {
+    fn headers(&self) -> Vec<(String, String)> {
+        let token = &self.token;
+        vec![
+            ("If".into(), format!("(<{token}>)")),
+            ("Lock-Token".into(), format!("<{token}>")),
+        ]
+    }
+
+    /// Did the lock make an empty file (RFC 4918, 7.3)? It hides a packed ref of the same name.
+    fn made_file<T: Transport>(
+        &self,
+        transport: &mut T,
+        base: &str,
+        refname: &str,
+    ) -> Result<bool, RemoteError> {
+        Ok(self.without_file
+            && get_if_there(transport, base, refname)?.is_some_and(|content| content.is_empty()))
+    }
+
+    fn delete<T: Transport>(
+        &self,
+        transport: &mut T,
+        base: &str,
+        refname: &str,
+    ) -> Result<(), RemoteError> {
+        let del = transport.exchange(&HttpRequest {
+            method: "DELETE".into(),
+            url: join_url(base, refname),
+            headers: self.headers(),
+            body: Vec::new(),
+        });
+        match del {
+            Ok(del) if del.status == 404 => Err(RemoteError::Rejected(NO_FILE.into())),
+            Err(RemoteError::Http(msg)) if msg.starts_with("HTTP 404") => {
+                Err(RemoteError::Rejected(NO_FILE.into()))
+            }
+            del => require_success(&del?, &format!("DELETE {refname}")),
+        }
+    }
+
+    /// Unlock a ref for which nothing was written, and leave the server as it was before the
+    /// lock. The error that led here is the one to tell.
+    fn give_up<T: Transport>(self, transport: &mut T, base: &str, refname: &str) {
+        if self.made_file(transport, base, refname).unwrap_or(false) {
+            let _ = self.delete(transport, base, refname);
+        }
+        let _ = dav_unlock(transport, base, refname, &self.token);
+    }
+}
+
+/// Lock a ref that still has the id `old`.
 fn dav_lock_unmoved<T: Transport>(
     transport: &mut T,
     base: &str,
     refname: &str,
     old: &Oid,
-) -> Result<String, RemoteError> {
+) -> Result<DavLock, RemoteError> {
+    let without_file = get_if_there(transport, base, refname)?.is_none();
     let token = dav_lock(transport, base, refname)?;
+    let lock = DavLock {
+        token,
+        without_file,
+    };
     let still = tip_under_lock(transport, base, refname).and_then(|now| match now == *old {
         true => Ok(()),
         false => Err(RemoteError::Rejected(format!(
@@ -600,10 +648,10 @@ fn dav_lock_unmoved<T: Transport>(
         ))),
     });
     if let Err(e) = still {
-        let _ = dav_unlock(transport, base, refname, &token);
+        lock.give_up(transport, base, refname);
         return Err(e);
     }
-    Ok(token)
+    Ok(lock)
 }
 
 /// The ids of those of `names` that have a file of their own on a plain server. The file is
@@ -650,12 +698,12 @@ fn tip_under_lock<T: Transport>(
     Ok(entry.map_or_else(zero_oid, |r| r.oid))
 }
 
-/// Read current tip OID for a ref under dumb HTTP (for CAS-over-DAV lease).
-fn dav_get_ref_oid<T: Transport>(
+/// The content of a file on the server, `None` when it is not there.
+fn get_if_there<T: Transport>(
     transport: &mut T,
     base: &str,
     rel: &str,
-) -> Result<Option<Oid>, RemoteError> {
+) -> Result<Option<Vec<u8>>, RemoteError> {
     let resp = match transport.exchange(&HttpRequest {
         method: "GET".into(),
         url: join_url(base, rel),
@@ -676,7 +724,19 @@ fn dav_get_ref_oid<T: Transport>(
             resp.status
         )));
     }
-    let text = std::str::from_utf8(&resp.body)
+    Ok(Some(resp.body))
+}
+
+/// Read current tip OID for a ref under dumb HTTP (for CAS-over-DAV lease).
+fn dav_get_ref_oid<T: Transport>(
+    transport: &mut T,
+    base: &str,
+    rel: &str,
+) -> Result<Option<Oid>, RemoteError> {
+    let Some(body) = get_if_there(transport, base, rel)? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&body)
         .map_err(|e| RemoteError::Protocol(format!("ref body utf-8: {e}")))?;
     let hex = text.split_whitespace().next().unwrap_or("");
     if hex.is_empty() {
