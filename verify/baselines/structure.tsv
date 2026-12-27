@@ -315,7 +315,6 @@ function	crates/arks-net/src/h2/client.rs::process_client_frame	250
 function	crates/arks-net/src/h2/server.rs::process_server_frame	300
 function	crates/arks-pack/src/bitmap.rs::PackBitmap::from_bytes	250
 function	crates/arks-pack/src/midx.rs::MultiPackIndex::from_bytes	200
-function	crates/arks-remote/src/dumb.rs::push_dumb_with	200
 function	crates/arks-remote/src/fetch.rs::apply_fetch_from_ad	250
 function	crates/arks-remote/src/fetch.rs::apply_fetch_v2	350
 function	crates/arks-revset/src/core_eval.rs::eval_pure_depth	300
