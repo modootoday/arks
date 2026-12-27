@@ -5,6 +5,7 @@
 //! Plan: `.spec/plan/20261109022956-worktree-submodule-residual.plan.md`
 
 use crate::cmd::shared::resolve_rev;
+use crate::cmd::worktree_lock::RecordLock;
 use crate::cmd::worktree_prune;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -284,9 +285,8 @@ fn wt_add(args: &[String]) -> CliResult<()> {
         )));
     }
     fs::create_dir_all(&admin)?;
-    if lock {
-        fs::write(admin.join("locked"), reason.clone().unwrap_or_default())?;
-    }
+    let reason = lock.then(|| reason.clone().unwrap_or_default());
+    let _lock = RecordLock::new(&admin, reason.as_deref())?;
     // commondir relative to admin → common
     let rel_common = pathdiff_to(&admin, &common)?;
     fs::write(
@@ -597,7 +597,6 @@ fn wt_prune(args: &[String]) -> CliResult<()> {
         expire,
         dry_run,
         verbose: p.on("verbose"),
-        skip_unfinished: false,
     };
     prune_records(&open_repo()?, &how)
 }
