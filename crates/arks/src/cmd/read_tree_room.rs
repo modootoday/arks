@@ -22,8 +22,8 @@ const GITLINK: u32 = 0o160000;
 type Change<'a> = (&'a str, Option<u32>);
 
 /// Refuse the command, or take the entries in the way of a new file or directory out of `result`,
-/// the new index, and add them to `writes`. They are in neither tree, so that no change of a tree speaks of them.
-/// `unedited` refuses an entry whose file was edited. Untracked files and edits are given up with
+/// the new index, and add them to `writes`. They are in neither tree, so that no change of a tree
+/// speaks of them. `unedited` refuses an entry whose file was edited. Untracked files and edits are given up with
 /// `reset`; the directory that the command was started in never is.
 pub(super) fn make_room(
     repo: &Repository,
@@ -39,34 +39,35 @@ pub(super) fn make_room(
         .map(|(path, blob)| (path.as_str(), blob.map(|b| b.mode)))
         .collect();
     let mut leave = HashSet::new();
-    if !reset {
-        let changed: HashSet<&str> = changes.iter().map(|(path, _)| *path).collect();
-        let new: HashSet<&str> = changes.iter().filter_map(new_path).collect();
-        let new_dirs: HashSet<&str> = new.iter().flat_map(|path| parents(path)).collect();
-        let other = old.entries.iter().filter(|e| e.stage() == 0);
-        for e in other.filter(|e| !changed.contains(e.path.as_str())) {
-            let place = fs::symlink_metadata(work.join(&e.path));
-            if new_dirs.contains(e.path.as_str()) {
-                if place.is_ok_and(|m| !m.is_dir()) {
-                    return Err(overwritten(&e.path));
-                }
-                leave.insert(e.path.clone());
-                continue;
-            }
-            if !parents(&e.path).any(|dir| new.contains(dir)) {
-                continue;
-            }
-            if place.is_ok() && e.flags_extended.is_some_and(|f| f & CE_INTENT_TO_ADD != 0) {
-                return Err(CliError::Exit(
-                    128,
-                    format!("error: Entry '{}' not uptodate. Cannot merge.", e.path),
-                ));
-            }
-            if e.mode != GITLINK {
-                unedited(e)?;
+    let changed: HashSet<&str> = changes.iter().map(|(path, _)| *path).collect();
+    let new: HashSet<&str> = changes.iter().filter_map(new_path).collect();
+    let new_dirs: HashSet<&str> = new.iter().flat_map(|path| parents(path)).collect();
+    let other = old.entries.iter().filter(|e| e.stage() == 0);
+    for e in other.filter(|e| !changed.contains(e.path.as_str())) {
+        let place = fs::symlink_metadata(work.join(&e.path));
+        if new_dirs.contains(e.path.as_str()) {
+            if !reset && place.is_ok_and(|m| !m.is_dir()) {
+                return Err(overwritten(&e.path));
             }
             leave.insert(e.path.clone());
+            continue;
         }
+        if !parents(&e.path).any(|dir| new.contains(dir)) {
+            continue;
+        }
+        let is_intent = e.flags_extended.is_some_and(|f| f & CE_INTENT_TO_ADD != 0);
+        if !reset && is_intent && place.is_ok() {
+            return Err(CliError::Exit(
+                128,
+                format!("error: Entry '{}' not uptodate. Cannot merge.", e.path),
+            ));
+        }
+        if e.mode != GITLINK {
+            unedited(e)?;
+        }
+        leave.insert(e.path.clone());
+    }
+    if !reset {
         keep_untracked(repo, work, old, &changes)?;
     }
     keep_start_directory(work, old, &changes)?;

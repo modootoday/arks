@@ -65,16 +65,30 @@ impl Outside {
     }
 
     /// What was not in the index stays as it is; the file of an entry outside leaves when the
-    /// entry changes, and with `--reset` always.
-    pub(super) fn leave_out(&self, work: &Path, old: &[IndexEntry], result: &mut [IndexEntry]) {
+    /// entry changes, and with `--reset` always. A file inside that is written
+    /// is looked at from now on.
+    pub(super) fn leave_out(
+        &self,
+        work: &Path,
+        old: &[IndexEntry],
+        result: &mut [IndexEntry],
+        writes: &[(String, Option<Blob>)],
+    ) {
         if self.rules.is_none() {
             return;
         }
         let known: HashSet<&str> = old.iter().map(|e| e.path.as_str()).collect();
+        let written: HashSet<&str> = writes.iter().map(|(path, _)| path.as_str()).collect();
         let files = result
             .iter_mut()
             .filter(|e| e.stage() == 0 && e.mode != 0o160000);
-        for e in files.filter(|e| self.is_outside(work, &e.path)) {
+        for e in files {
+            if !self.is_outside(work, &e.path) {
+                if e.is_skip_worktree() && written.contains(e.path.as_str()) {
+                    set_skip_worktree(e, false);
+                }
+                continue;
+            }
             let leaves =
                 known.contains(e.path.as_str()) && (self.reset || self.taken.contains(&e.path));
             let mark = match presence(work, &e.path) {
