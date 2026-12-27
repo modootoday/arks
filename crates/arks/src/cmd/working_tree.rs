@@ -183,7 +183,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         }
         return Ok(());
     }
-    if mode == "keep" && unborn {
+    if mode == "keep" && repo.head_oid().is_err() {
         return Err(reset_head::nothing_to_keep(&rev));
     }
     if mode == "keep" {

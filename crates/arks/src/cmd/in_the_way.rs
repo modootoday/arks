@@ -7,8 +7,9 @@
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::merge_engine::touched;
 use crate::cmd::replay_room::Room;
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use arks_index::Index;
+use arks_oid::Oid;
 use arks_repo::Repository;
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -26,9 +27,11 @@ pub(crate) struct InTheWay {
 impl InTheWay {
     /// Look for the files `paths`, which are in order. `known` says what the command itself takes
     /// away: `known(below, path)`, where `below` is one of `paths` when `path` lies under it.
+    /// With `keeps_ignored` an ignored file does not give way.
     pub(crate) fn of<'a>(
         work: &Path,
         paths: impl Iterator<Item = &'a str>,
+        keeps_ignored: bool,
         known: impl Fn(Option<&str>, &str) -> bool,
     ) -> Self {
         let mut found = Self::default();
@@ -44,7 +47,13 @@ impl InTheWay {
             }
             let is_dir = there.is_some_and(|m| m.is_dir());
             below.set(is_dir.then_some(path));
-            let room = room.get_or_insert_with(|| Room::new(work, |p: &str| known(below.get(), p)));
+            let room = room.get_or_insert_with(|| {
+                let known = |p: &str| known(below.get(), p);
+                match keeps_ignored {
+                    true => Room::that_keeps_ignored(work, known),
+                    false => Room::new(work, known),
+                }
+            });
             match room.untracked_in_the_way(path, false) {
                 None => open = dir,
                 Some(way) if is_dir && way.starts_with(path) => {
@@ -90,6 +99,26 @@ impl InTheWay {
         }
         format!("{}Aborting", parts.join("error: "))
     }
+}
+
+/// Refuse the first `pull` of a branch when a file that it writes has something untracked in its
+/// place. Other than in a branch with commits, an ignored file is kept there. Measured with git
+/// 2.43.0 and 2.56.1.
+pub(crate) fn refuse_first_pull(repo: &Repository, work: &Path, to: &Oid) -> CliResult<()> {
+    let index = crate::util::read_index(repo)?;
+    let staged = |path: &str| {
+        let at = |e: &arks_index::IndexEntry| e.path.as_bytes().cmp(path.as_bytes());
+        index.entries.binary_search_by(at).is_ok()
+    };
+    let files = crate::cmd::switch_tree::commit_files(repo, to)?;
+    let new: BTreeSet<&str> = files.keys().map(String::as_str).collect();
+    let new = new.into_iter().filter(|path| !staged(path));
+    let known = |below: Option<&str>, path: &str| below.is_some() && staged(path);
+    let in_the_way = InTheWay::of(work, new, true, known);
+    if in_the_way.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::Msg(in_the_way.text(&[], "merge", "merge")))
 }
 
 /// The files staged below the directories that stand in the place of the new files `new`, when

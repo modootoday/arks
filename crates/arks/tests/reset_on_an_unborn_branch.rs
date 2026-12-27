@@ -159,4 +159,6 @@ fn what_needs_a_commit_is_refused() {
             "{args:?}"
         );
     }
+    let (code, index) = reset(Branch::Orphan, "", &["--keep", "main"]);
+    assert_eq!((code, index.as_str()), (Some(128), "a\nb\nd/f\n"));
 }

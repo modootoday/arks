@@ -370,7 +370,7 @@ pub(crate) fn two_way_switch(
     }
     // As in git, what is staged below a new file goes with the directory, when the work tree
     // still has what was staged.
-    let in_the_way = InTheWay::of(work, new.iter().copied(), |below, path| {
+    let in_the_way = InTheWay::of(work, new.iter().copied(), false, |below, path| {
         gone.contains(path)
             || (below.is_some() && staged(path))
             || crate::cmd::merge_engine::is_tracked_by_other_case(work, path, &gone)

@@ -174,7 +174,7 @@ fn directories_in_the_way(
         }
     }
     let known = |_: Option<&str>, path: &str| known.contains(path);
-    Ok(InTheWay::of(work, dirs.into_iter(), known))
+    Ok(InTheWay::of(work, dirs.into_iter(), false, known))
 }
 
 /// git's text for `merge` and `reset`.
