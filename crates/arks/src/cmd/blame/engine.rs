@@ -1,14 +1,15 @@
-//! Core blame attribution engine and parent pass-through logic.
+//! Core blame attribution engine, line buffer, and parent pass-through logic.
 
 use crate::cmd::diffcore;
 use crate::cmd::diffcore::options::{Detect, DiffOptions};
-use crate::cmd::diffcore::xdiff::{LineOpts, Op, diff_lines, split_lines};
+use crate::cmd::diffcore::xdiff::{LineOpts, Op, diff_lines};
 use crate::cmd::log_format::read_commit;
-use crate::error::CliResult;
-use arks_object::Commit;
+use crate::error::{CliError, CliResult};
+use arks_object::{Commit, RawObject};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// One run of final lines blamed (so far) on one origin.
 #[derive(Clone, Copy, Debug)]
@@ -23,19 +24,271 @@ pub(super) struct Entry {
     pub(super) ignored: bool,
 }
 
+#[derive(Clone)]
+enum RawBuf {
+    Object(Arc<RawObject>),
+    Bytes(Arc<[u8]>),
+}
+
+impl RawBuf {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Object(obj) => &obj.payload,
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+}
+
+/// Contiguous blob bytes plus line-end offsets (1 allocation per touched blob
+/// instead of one `Vec<u8>` per line).
+#[derive(Clone)]
+pub(super) struct LineBuf {
+    raw: RawBuf,
+    /// End byte offset of each line (`[prev_end..ends[i]]`, matching `xdiff::split_lines`).
+    ends: Arc<Vec<usize>>,
+}
+
+fn compute_line_ends(bytes: &[u8]) -> Vec<usize> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut ends = Vec::with_capacity(bytes.len() / 32 + 4);
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            ends.push(i + 1);
+        }
+    }
+    if bytes.last().copied() != Some(b'\n') {
+        ends.push(bytes.len());
+    }
+    ends
+}
+
+impl LineBuf {
+    fn from_object(obj: Arc<RawObject>) -> Self {
+        let ends = Arc::new(compute_line_ends(&obj.payload));
+        Self {
+            raw: RawBuf::Object(obj),
+            ends,
+        }
+    }
+
+    pub(super) fn from_bytes(bytes: Vec<u8>) -> Self {
+        let ends = Arc::new(compute_line_ends(&bytes));
+        Self {
+            raw: RawBuf::Bytes(Arc::from(bytes)),
+            ends,
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    #[inline]
+    pub(super) fn line(&self, idx: usize) -> &[u8] {
+        let start = if idx == 0 { 0 } else { self.ends[idx - 1] };
+        &self.raw.as_bytes()[start..self.ends[idx]]
+    }
+
+    fn slices(&self) -> Vec<&[u8]> {
+        let bytes = self.raw.as_bytes();
+        let mut out = Vec::with_capacity(self.ends.len());
+        let mut start = 0;
+        for &end in self.ends.iter() {
+            out.push(&bytes[start..end]);
+            start = end;
+        }
+        out
+    }
+
+    fn slices_range(&self, start_line: usize, count: usize) -> Vec<&[u8]> {
+        let bytes = self.raw.as_bytes();
+        let mut out = Vec::with_capacity(count);
+        let mut start = if start_line == 0 {
+            0
+        } else {
+            self.ends[start_line - 1]
+        };
+        for &end in &self.ends[start_line..start_line + count] {
+            out.push(&bytes[start..end]);
+            start = end;
+        }
+        out
+    }
+
+    pub(super) fn alnum_score_range(&self, start_line: usize, count: usize) -> usize {
+        if count == 0 {
+            return 1;
+        }
+        let byte_start = if start_line == 0 {
+            0
+        } else {
+            self.ends[start_line - 1]
+        };
+        let byte_end = self.ends[start_line + count - 1];
+        1 + self.raw.as_bytes()[byte_start..byte_end]
+            .iter()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .count()
+    }
+}
+
 /// A (commit, path) pair and its file content.
 pub(super) struct Origin {
     pub(super) commit: Oid,
     pub(super) path: String,
     pub(super) blob: Option<Oid>,
-    pub(super) lines: std::sync::Arc<Vec<Vec<u8>>>,
+    pub(super) lines: LineBuf,
     pub(super) previous: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct CommitHeaderFast {
+    tree: Oid,
+    first_parent: Option<Oid>,
+    parent_count: usize,
+    committer_ts: i64,
+}
+
+enum ParentBlobProbe {
+    Same,
+    Different(Oid),
+    Missing,
+}
+
+pub(super) fn split_path_components(path: &str) -> Vec<&[u8]> {
+    path.split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .map(str::as_bytes)
+        .collect()
+}
+
+fn parse_commit_header_fast(
+    oid: &Oid,
+    kind: arks_object::ObjectKind,
+    payload: &[u8],
+) -> CliResult<CommitHeaderFast> {
+    if kind != arks_object::ObjectKind::Commit {
+        return Err(CliError::Msg(format!("{}: not a commit", oid.to_hex())));
+    }
+    let mut tree: Option<Oid> = None;
+    let mut first_parent: Option<Oid> = None;
+    let mut parent_count = 0usize;
+    let mut committer_ts: i64 = 0;
+    for line in payload.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix(b"tree ") {
+            let s = std::str::from_utf8(rest)
+                .map_err(|_| CliError::Msg("invalid commit tree utf-8".into()))?;
+            tree = Some(Oid::from_hex(s)?);
+        } else if let Some(rest) = line.strip_prefix(b"parent ") {
+            if parent_count == 0 {
+                let s = std::str::from_utf8(rest)
+                    .map_err(|_| CliError::Msg("invalid commit parent utf-8".into()))?;
+                first_parent = Some(Oid::from_hex(s)?);
+            }
+            parent_count += 1;
+        } else if let Some(rest) = line.strip_prefix(b"committer ") {
+            if let Some(gt) = rest.iter().rposition(|&b| b == b'>')
+                && let Ok(s) = std::str::from_utf8(&rest[gt + 1..])
+                && let Some(ts_str) = s.split_whitespace().next()
+                && let Ok(ts) = ts_str.parse::<i64>()
+            {
+                committer_ts = ts;
+            }
+            break;
+        }
+    }
+    let tree =
+        tree.ok_or_else(|| CliError::Msg(format!("{}: commit missing tree", oid.to_hex())))?;
+    Ok(CommitHeaderFast {
+        tree,
+        first_parent,
+        parent_count,
+        committer_ts,
+    })
+}
+
+fn collect_path_trees(repo: &Repository, root_tree: Oid, parts: &[&[u8]]) -> Option<Vec<Oid>> {
+    if parts.is_empty() {
+        return None;
+    }
+    let oid_kind = repo.oid_kind();
+    let mut trees = Vec::with_capacity(parts.len());
+    let mut cur = root_tree;
+    for &comp in &parts[..parts.len() - 1] {
+        trees.push(cur);
+        let (mode, oid) = crate::cmd::shared::tree_single_entry_bytes(repo, &cur, oid_kind, comp)?;
+        if !mode.is_tree() {
+            return None;
+        }
+        cur = oid;
+    }
+    trees.push(cur);
+    Some(trees)
+}
+
+fn probe_parent_blob(
+    repo: &Repository,
+    p_tree: Oid,
+    parts: &[&[u8]],
+    tb: Oid,
+    cur_trees: &mut [Oid],
+    next_trees: &mut Vec<Oid>,
+) -> ParentBlobProbe {
+    let oid_kind = repo.oid_kind();
+    let last = parts.len() - 1;
+    next_trees.clear();
+    let mut cur = p_tree;
+    for level in 0..last {
+        if cur == cur_trees[level] {
+            cur_trees[..level].copy_from_slice(next_trees);
+            return ParentBlobProbe::Same;
+        }
+        next_trees.push(cur);
+        let Some((mode, oid)) =
+            crate::cmd::shared::tree_single_entry_bytes(repo, &cur, oid_kind, parts[level])
+        else {
+            return ParentBlobProbe::Missing;
+        };
+        if !mode.is_tree() {
+            return ParentBlobProbe::Missing;
+        }
+        cur = oid;
+    }
+    if cur == cur_trees[last] {
+        cur_trees[..last].copy_from_slice(next_trees);
+        return ParentBlobProbe::Same;
+    }
+    let Some((mode, oid)) =
+        crate::cmd::shared::tree_single_entry_bytes(repo, &cur, oid_kind, parts[last])
+    else {
+        return ParentBlobProbe::Missing;
+    };
+    if mode.is_tree() || mode == arks_object::TreeMode::Gitlink {
+        return ParentBlobProbe::Missing;
+    }
+    if oid == tb {
+        cur_trees[..last].copy_from_slice(next_trees);
+        cur_trees[last] = cur;
+        ParentBlobProbe::Same
+    } else {
+        ParentBlobProbe::Different(oid)
+    }
 }
 
 pub(super) struct Engine<'a> {
     pub(super) repo: &'a Repository,
+    pub(super) target_path: String,
+    pub(super) target_path_parts: Vec<Vec<u8>>,
     pub(super) origins: Vec<Origin>,
     pub(super) by_key: HashMap<(Oid, String), usize>,
+    pub(super) seen_commits: HashSet<Oid>,
     pub(super) commits: HashMap<Oid, Commit>,
     pub(super) lites: HashMap<Oid, crate::cmd::shared::CommitLite>,
     pub(super) fake: Option<Oid>,
@@ -57,18 +310,11 @@ pub(super) struct Engine<'a> {
     pub(super) patches: usize,
 }
 
-pub(super) fn alnum_score(lines: &[Vec<u8>]) -> usize {
+pub(super) fn alnum_score(lines: &[&[u8]]) -> usize {
     1 + lines
         .iter()
         .map(|l| l.iter().filter(|c| c.is_ascii_alphanumeric()).count())
         .sum::<usize>()
-}
-
-pub(super) fn to_lines(content: &[u8]) -> Vec<Vec<u8>> {
-    split_lines(content)
-        .into_iter()
-        .map(|l| l.to_vec())
-        .collect()
 }
 
 impl<'a> Engine<'a> {
@@ -96,17 +342,65 @@ impl<'a> Engine<'a> {
         Ok(&self.lites[&oid])
     }
 
+    /// Zero-allocation commit header parse used by the linear pass-through loop.
+    fn commit_header_fast(&self, oid: Oid) -> CliResult<CommitHeaderFast> {
+        if let Some(l) = self.lites.get(&oid) {
+            return Ok(CommitHeaderFast {
+                tree: l.tree,
+                first_parent: l.parents.first().copied(),
+                parent_count: l.parents.len(),
+                committer_ts: l.committer_ts,
+            });
+        }
+        if let Some(c) = self.commits.get(&oid) {
+            return Ok(CommitHeaderFast {
+                tree: c.tree,
+                first_parent: c.parents.first().copied(),
+                parent_count: c.parents.len(),
+                committer_ts: c.committer.timestamp,
+            });
+        }
+        let mut hdr = self.repo.store().visit_object(&oid, |kind, payload| {
+            parse_commit_header_fast(&oid, kind, payload)
+        })??;
+        if self.repo.is_shallow_commit(&oid) {
+            hdr.first_parent = None;
+            hdr.parent_count = 0;
+        }
+        Ok(hdr)
+    }
+
+    fn single_parent_from_hdr(&self, c: Oid, hdr: &CommitHeaderFast) -> Option<Oid> {
+        if let Some(g) = self.grafts.get(&c) {
+            if self.first_parent {
+                g.first().copied()
+            } else if g.len() == 1 {
+                Some(g[0])
+            } else {
+                None
+            }
+        } else if self.first_parent || hdr.parent_count == 1 {
+            hdr.first_parent
+        } else {
+            None
+        }
+    }
+
     pub(super) fn date(&mut self, oid: Oid) -> CliResult<i64> {
         Ok(self.commit_lite(oid)?.committer_ts)
     }
 
     pub(super) fn blob_in(&mut self, commit: Oid, path: &str) -> CliResult<Option<Oid>> {
         let tree = self.commit_lite(commit)?.tree;
-        Ok(
+        let hit = if path == self.target_path {
+            let parts: Vec<&[u8]> = self.target_path_parts.iter().map(Vec::as_slice).collect();
+            crate::cmd::shared::tree_entry_mode_at_parts(self.repo, &tree, &parts)
+        } else {
             crate::cmd::shared::tree_entry_mode_at(self.repo, &tree, path)
-                .filter(|(m, _)| !m.is_tree() && *m != arks_object::TreeMode::Gitlink)
-                .map(|(_, o)| o),
-        )
+        };
+        Ok(hit
+            .filter(|(m, _)| !m.is_tree() && *m != arks_object::TreeMode::Gitlink)
+            .map(|(_, o)| o))
     }
 
     pub(super) fn get_origin(&mut self, commit: Oid, path: &str, blob: Oid) -> CliResult<usize> {
@@ -114,16 +408,30 @@ impl<'a> Engine<'a> {
             return Ok(*i);
         }
         let content = self.repo.store().get_shared(&blob)?;
+        Ok(self.get_origin_from_object(commit, path, blob, content))
+    }
+
+    pub(super) fn get_origin_from_object(
+        &mut self,
+        commit: Oid,
+        path: &str,
+        blob: Oid,
+        content: Arc<RawObject>,
+    ) -> usize {
+        if let Some(i) = self.by_key.get(&(commit, path.to_string())) {
+            return *i;
+        }
         self.origins.push(Origin {
             commit,
             path: path.to_string(),
             blob: Some(blob),
-            lines: std::sync::Arc::new(to_lines(&content.payload)),
+            lines: LineBuf::from_object(content),
             previous: None,
         });
         let i = self.origins.len() - 1;
         self.by_key.insert((commit, path.to_string()), i);
-        Ok(i)
+        self.seen_commits.insert(commit);
+        i
     }
 
     fn get_origin_shared(
@@ -131,7 +439,7 @@ impl<'a> Engine<'a> {
         commit: Oid,
         path: &str,
         blob: Oid,
-        shared_lines: std::sync::Arc<Vec<Vec<u8>>>,
+        shared_lines: LineBuf,
     ) -> usize {
         if let Some(i) = self.by_key.get(&(commit, path.to_string())) {
             return *i;
@@ -145,6 +453,7 @@ impl<'a> Engine<'a> {
         });
         let i = self.origins.len() - 1;
         self.by_key.insert((commit, path.to_string()), i);
+        self.seen_commits.insert(commit);
         i
     }
 
@@ -223,16 +532,8 @@ impl<'a> Engine<'a> {
     ) -> (Vec<Entry>, Vec<Entry>) {
         self.patches += 1;
         let (map, hunks) = {
-            let a: Vec<&[u8]> = self.origins[parent]
-                .lines
-                .iter()
-                .map(|l| l.as_slice())
-                .collect();
-            let b: Vec<&[u8]> = self.origins[target]
-                .lines
-                .iter()
-                .map(|l| l.as_slice())
-                .collect();
+            let a = self.origins[parent].lines.slices();
+            let b = self.origins[target].lines.slices();
             let ops = diff_lines(&a, &b, &self.line_opts);
             let mut map = vec![None; b.len()];
             let mut hunks: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -346,10 +647,10 @@ impl<'a> Engine<'a> {
                 .filter(|(x, y)| !x.is_ascii_whitespace() && !y.is_ascii_whitespace())
                 .collect()
         };
-        let mine = pairs(&self.origins[target].lines[b]);
+        let mine = pairs(self.origins[target].lines.line(b));
         let mut best: Option<(usize, usize)> = None;
         for a in a0..a0 + alen {
-            let theirs = pairs(&self.origins[parent].lines[a]);
+            let theirs = pairs(self.origins[parent].lines.line(a));
             let common = mine.intersection(&theirs).count();
             if common > 0 && best.is_none_or(|(c, _)| common > c) {
                 best = Some((common, a));
@@ -365,15 +666,10 @@ impl<'a> Engine<'a> {
 
     /// Best block of `lines` (an entry's text) found in `cand`'s blob:
     /// (offset in the entry, offset in cand, length, score).
-    fn best_block(&self, text: &[Vec<u8>], cand: usize) -> Option<(usize, usize, usize, usize)> {
-        let a: Vec<&[u8]> = self.origins[cand]
-            .lines
-            .iter()
-            .map(|l| l.as_slice())
-            .collect();
-        let b: Vec<&[u8]> = text.iter().map(|l| l.as_slice()).collect();
-        let ops = diff_lines(&a, &b, &self.line_opts);
-        let mut map = vec![None; b.len()];
+    fn best_block(&self, text: &[&[u8]], cand: usize) -> Option<(usize, usize, usize, usize)> {
+        let a = self.origins[cand].lines.slices();
+        let ops = diff_lines(&a, text, &self.line_opts);
+        let mut map = vec![None; text.len()];
         let (mut ai, mut bi) = (0, 0);
         for op in ops {
             match op {
@@ -388,13 +684,13 @@ impl<'a> Engine<'a> {
         }
         let mut best: Option<(usize, usize, usize, usize)> = None;
         let mut k = 0;
-        while k < b.len() {
+        while k < text.len() {
             let Some(a0) = map[k] else {
                 k += 1;
                 continue;
             };
             let mut n = 1;
-            while k + n < b.len() && map[k + n] == Some(a0 + n) {
+            while k + n < text.len() && map[k + n] == Some(a0 + n) {
                 n += 1;
             }
             let score = alnum_score(&text[k..k + n]);
@@ -414,14 +710,14 @@ impl<'a> Engine<'a> {
         cands: &[usize],
         threshold: usize,
     ) -> (Vec<Entry>, Vec<Entry>) {
+        let target_lines = self.origins[target].lines.clone();
         let mut passed = Vec::new();
         let mut work = entries;
         loop {
             let mut progress = false;
             let mut next = Vec::new();
             for e in work {
-                let text: Vec<Vec<u8>> =
-                    self.origins[target].lines[e.s_lno..e.s_lno + e.num].to_vec();
+                let text = target_lines.slices_range(e.s_lno, e.num);
                 let mut best: Option<(usize, usize, usize, usize, usize)> = None;
                 for &c in cands {
                     if let Some((off, a0, n, score)) = self.best_block(&text, c)
@@ -470,6 +766,7 @@ impl<'a> Engine<'a> {
         &mut self,
         target: usize,
         mut entries: Vec<Entry>,
+        max_other_ts: Option<i64>,
     ) -> CliResult<(Vec<Entry>, Vec<Entry>)> {
         let c = self.origins[target].commit;
         let reverse_bottom = self.reverse_bottom == Some(c);
@@ -480,9 +777,107 @@ impl<'a> Engine<'a> {
         if reverse_bottom {
             self.boundary.insert(c);
         }
+        let target_blob = self.origins[target].blob;
+        let mut prefound_single: Option<(Oid, Option<Oid>)> = None;
+
+        // Tight linear unchanged pass-through fast-forward loop: skips allocating
+        // intermediate Origins, path clones, by_key/pending/queue traffic, and redundant
+        // child-tree lookups across linear commits that leave the target blob unchanged.
+        if self.children.is_none()
+            && Some(c) != self.fake
+            && let Some(tb) = target_blob
+        {
+            let c_hdr = self.commit_header_fast(c)?;
+            if let Some(first_p) = self.single_parent_from_hdr(c, &c_hdr) {
+                let parts_owned: Vec<Vec<u8>>;
+                let parts_vec: Vec<&[u8]> = if self.origins[target].path == self.target_path {
+                    self.target_path_parts.iter().map(Vec::as_slice).collect()
+                } else {
+                    parts_owned = split_path_components(&self.origins[target].path)
+                        .into_iter()
+                        .map(|s| s.to_vec())
+                        .collect();
+                    parts_owned.iter().map(Vec::as_slice).collect()
+                };
+                if let Some(mut cur_trees) = collect_path_trees(self.repo, c_hdr.tree, &parts_vec) {
+                    let mut next_trees = Vec::with_capacity(cur_trees.len());
+                    let p_hdr = self.commit_header_fast(first_p)?;
+                    match probe_parent_blob(
+                        self.repo,
+                        p_hdr.tree,
+                        &parts_vec,
+                        tb,
+                        &mut cur_trees,
+                        &mut next_trees,
+                    ) {
+                        ParentBlobProbe::Same => {
+                            let mut cur_commit = first_p;
+                            let mut cur_hdr = p_hdr;
+                            loop {
+                                if max_other_ts.is_some_and(|t| cur_hdr.committer_ts <= t)
+                                    || self.seen_commits.contains(&cur_commit)
+                                    || self.uninteresting.contains(&cur_commit)
+                                    || self.since.is_some_and(|s| cur_hdr.committer_ts < s)
+                                    || (cur_hdr.parent_count == 0 && !self.show_root)
+                                    || self.ignored.contains(&cur_commit)
+                                {
+                                    break;
+                                }
+                                let Some(next_p) =
+                                    self.single_parent_from_hdr(cur_commit, &cur_hdr)
+                                else {
+                                    break;
+                                };
+                                let next_hdr = self.commit_header_fast(next_p)?;
+                                match probe_parent_blob(
+                                    self.repo,
+                                    next_hdr.tree,
+                                    &parts_vec,
+                                    tb,
+                                    &mut cur_trees,
+                                    &mut next_trees,
+                                ) {
+                                    ParentBlobProbe::Same => {
+                                        cur_commit = next_p;
+                                        cur_hdr = next_hdr;
+                                    }
+                                    ParentBlobProbe::Different(_) | ParentBlobProbe::Missing => {
+                                        break;
+                                    }
+                                }
+                            }
+                            if cur_hdr.parent_count <= 1 && !self.lites.contains_key(&cur_commit) {
+                                self.lites.insert(
+                                    cur_commit,
+                                    crate::cmd::shared::CommitLite {
+                                        tree: cur_hdr.tree,
+                                        parents: cur_hdr.first_parent.into_iter().collect(),
+                                        committer_ts: cur_hdr.committer_ts,
+                                    },
+                                );
+                            }
+                            let path = self.origins[target].path.clone();
+                            let shared = self.origins[target].lines.clone();
+                            let po = self.get_origin_shared(cur_commit, &path, tb, shared);
+                            let moved: Vec<Entry> = entries
+                                .into_iter()
+                                .map(|e| Entry { origin: po, ..e })
+                                .collect();
+                            return Ok((moved, Vec::new()));
+                        }
+                        ParentBlobProbe::Different(b) => {
+                            prefound_single = Some((first_p, Some(b)));
+                        }
+                        ParentBlobProbe::Missing => {
+                            prefound_single = Some((first_p, None));
+                        }
+                    }
+                }
+            }
+        }
+
         let path = self.origins[target].path.clone();
         let parents = self.scapegoats(c)?;
-        let target_blob = self.origins[target].blob;
         let target_tree = if Some(c) != self.fake {
             Some(self.commit_lite(c)?.tree)
         } else {
@@ -491,14 +886,22 @@ impl<'a> Engine<'a> {
         let mut porigins: Vec<Option<usize>> = Vec::new();
         for p in &parents {
             let mut prefound_parent_origin: Option<usize> = None;
-            if let Some(tb) = target_blob {
+            if let Some((sp, maybe_blob)) = prefound_single {
+                if sp == *p
+                    && let Some(b) = maybe_blob
+                {
+                    prefound_parent_origin = Some(self.get_origin(*p, &path, b)?);
+                }
+                // When `maybe_blob` is `None`, path is missing/non-blob in parent;
+                // fall through directly to `find_origin` for whole-file rename detection.
+            } else if let Some(tb) = target_blob {
                 if let Some(tt) = target_tree {
                     let pt = self.commit_lite(*p)?.tree;
                     match crate::cmd::shared::compare_path_in_trees(
                         self.repo, &tt, &pt, &path, false,
                     ) {
                         crate::cmd::shared::TreePathCmp::Same => {
-                            let shared = std::sync::Arc::clone(&self.origins[target].lines);
+                            let shared = self.origins[target].lines.clone();
                             let po = self.get_origin_shared(*p, &path, tb, shared);
                             let moved: Vec<Entry> = entries
                                 .into_iter()
@@ -510,7 +913,7 @@ impl<'a> Engine<'a> {
                             if !m.is_tree() && m != arks_object::TreeMode::Gitlink =>
                         {
                             if b == tb {
-                                let shared = std::sync::Arc::clone(&self.origins[target].lines);
+                                let shared = self.origins[target].lines.clone();
                                 let po = self.get_origin_shared(*p, &path, tb, shared);
                                 let moved: Vec<Entry> = entries
                                     .into_iter()
@@ -523,7 +926,7 @@ impl<'a> Engine<'a> {
                         crate::cmd::shared::TreePathCmp::Differs(_) => {}
                     }
                 } else if self.blob_in(*p, &path)? == Some(tb) {
-                    let shared = std::sync::Arc::clone(&self.origins[target].lines);
+                    let shared = self.origins[target].lines.clone();
                     let po = self.get_origin_shared(*p, &path, tb, shared);
                     let moved: Vec<Entry> = entries
                         .into_iter()

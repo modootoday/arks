@@ -374,6 +374,40 @@ pub(crate) fn tree_entry_mode_at(
     Some((cur_mode, cur))
 }
 
+/// Zero-allocation walk of pre-split raw path components inside `tree`, returning `(TreeMode, Oid)`.
+pub(crate) fn tree_entry_mode_at_parts(
+    repo: &Repository,
+    tree: &Oid,
+    parts: &[&[u8]],
+) -> Option<(arks_object::TreeMode, Oid)> {
+    let mut cur = *tree;
+    let mut cur_mode = arks_object::TreeMode::Tree;
+    let oid_kind = repo.oid_kind();
+    for &comp in parts {
+        if !cur_mode.is_tree() {
+            return None;
+        }
+        let (mode, oid) = tree_single_entry_bytes(repo, &cur, oid_kind, comp)?;
+        cur_mode = mode;
+        cur = oid;
+    }
+    Some((cur_mode, cur))
+}
+
+#[inline]
+pub(crate) fn tree_single_entry_bytes(
+    repo: &Repository,
+    tree: &Oid,
+    oid_kind: arks_oid::OidKind,
+    name: &[u8],
+) -> Option<(arks_object::TreeMode, Oid)> {
+    let obj = repo.store().get_shared(tree).ok()?;
+    if obj.kind != arks_object::ObjectKind::Tree {
+        return None;
+    }
+    arks_object::Tree::find_raw_entry(&obj.payload, oid_kind, name).ok()?
+}
+
 #[inline]
 fn tree_single_entry(
     repo: &Repository,
@@ -381,11 +415,7 @@ fn tree_single_entry(
     oid_kind: arks_oid::OidKind,
     name: &str,
 ) -> Option<(arks_object::TreeMode, Oid)> {
-    let obj = repo.store().get_shared(tree).ok()?;
-    if obj.kind != arks_object::ObjectKind::Tree {
-        return None;
-    }
-    arks_object::Tree::find_raw_entry(&obj.payload, oid_kind, name.as_bytes()).ok()?
+    tree_single_entry_bytes(repo, tree, oid_kind, name.as_bytes())
 }
 
 /// Result of comparing a literal path across two trees with subtree OID short-circuiting.

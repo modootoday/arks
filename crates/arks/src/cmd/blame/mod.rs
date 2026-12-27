@@ -33,9 +33,11 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_object::{Commit, Signature};
 use arks_oid::Oid;
-use engine::{Engine, Entry, Origin, alnum_score, to_lines};
+use arks_repo::Repository;
+use engine::{Engine, Entry, LineBuf, Origin, split_path_components};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
+use std::path::Path;
 
 const USAGE: &str = "usage: git blame [<options>] [<rev-opts>] [<rev>] [--] <file>\n\n    <rev-opts> are documented in git-rev-list(1)\n";
 
@@ -178,6 +180,26 @@ fn digits(n: usize) -> usize {
 }
 
 fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
+    run_inner(None, args, annotate, sink)
+}
+
+#[cfg(test)]
+fn run_in_repo(
+    repo: &Repository,
+    work: &Path,
+    args: &[String],
+    annotate: bool,
+    sink: &mut dyn Write,
+) -> CliResult<()> {
+    run_inner(Some((repo, work)), args, annotate, sink)
+}
+
+fn run_inner(
+    repo_override: Option<(&Repository, &Path)>,
+    args: &[String],
+    annotate: bool,
+    sink: &mut dyn Write,
+) -> CliResult<()> {
     // `--date x` / `--encoding x` take a separate value in the rev-list family.
     let mut argv: Vec<String> = Vec::new();
     let mut i = 0;
@@ -318,8 +340,19 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
     // Positionals: [<rev>...] [--] <file> (also the old `<file> <rev>`).
     let before: Vec<String> = p.args();
     let after: Vec<String> = p.after_dashdash();
-    let repo = open_repo()?;
-    let work = work_tree(&repo)?;
+    let owned_repo: Option<(Repository, std::path::PathBuf)> = match repo_override {
+        Some(_) => None,
+        None => {
+            let r = open_repo()?;
+            let w = work_tree(&r)?;
+            Some((r, w))
+        }
+    };
+    let (repo, work): (&Repository, &Path) = match (repo_override, owned_repo.as_ref()) {
+        (Some((r, w)), _) => (r, w),
+        (None, Some((r, w))) => (r, w.as_path()),
+        (None, None) => return Err(CliError::fatal("failed to open repository")),
+    };
     let (revs, path_arg): (Vec<String>, String) = if !after.is_empty() {
         if after.len() != 1 {
             return Err(usage_err(""));
@@ -331,8 +364,8 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             [f] => (Vec::new(), f.clone()),
             [a, b]
                 if work.join(a).exists()
-                    && resolve_rev(&repo, b).is_ok()
-                    && resolve_rev(&repo, a).is_err() =>
+                    && resolve_rev(repo, b).is_ok()
+                    && resolve_rev(repo, a).is_err() =>
             {
                 (vec![b.clone()], a.clone())
             }
@@ -342,15 +375,19 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             ),
         }
     };
-    let path = crate::cmd::core::path_rel(&work, &path_arg)?;
+    let path = crate::cmd::core::path_rel(work, &path_arg)?;
+    let target_path_parts: Vec<Vec<u8>> = split_path_components(&path)
+        .into_iter()
+        .map(|s| s.to_vec())
+        .collect();
 
     // Revisions: one positive (start), any number of negatives.
     let mut positive: Vec<(String, Oid)> = Vec::new();
     let mut negative: Vec<Oid> = Vec::new();
     let resolve_commit = |r: &str| -> CliResult<Oid> {
         let oid =
-            resolve_rev(&repo, r).map_err(|_| CliError::fatal(format!("bad revision '{r}'")))?;
-        peel_to_kind(&repo, &oid, ObjKind::Commit, r)
+            resolve_rev(repo, r).map_err(|_| CliError::fatal(format!("bad revision '{r}'")))?;
+        peel_to_kind(repo, &oid, ObjKind::Commit, r)
             .map_err(|_| CliError::fatal(format!("bad revision '{r}'")))
     };
     for r in &revs {
@@ -373,9 +410,12 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
     }
 
     let mut eng = Engine {
-        repo: &repo,
+        repo,
+        target_path: path.clone(),
+        target_path_parts,
         origins: Vec::new(),
         by_key: HashMap::new(),
+        seen_commits: HashSet::new(),
         commits: HashMap::new(),
         lites: HashMap::new(),
         fake: None,
@@ -423,15 +463,15 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             if l.is_empty() {
                 continue;
             }
-            let o = resolve_rev(&repo, l)
+            let o = resolve_rev(repo, l)
                 .map_err(|_| CliError::fatal(format!("invalid object name: {l}")))?;
             eng.ignored.insert(o);
         }
     }
     for r in &ignore_revs {
-        let o = resolve_rev(&repo, r)
+        let o = resolve_rev(repo, r)
             .ok()
-            .and_then(|o| peel_to_kind(&repo, &o, ObjKind::Commit, r).ok())
+            .and_then(|o| peel_to_kind(repo, &o, ObjKind::Commit, r).ok())
             .ok_or_else(|| CliError::fatal(format!("cannot find revision {r} to ignore")))?;
         eng.ignored.insert(o);
     }
@@ -456,8 +496,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
         }
     }
     for n in &negative {
-        eng.uninteresting
-            .extend(arks_repo::ancestor_set(&repo, *n)?);
+        eng.uninteresting.extend(arks_repo::ancestor_set(repo, *n)?);
     }
 
     // The final file and its owner.
@@ -465,7 +504,6 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let mut fake_label: Option<(String, String, String)> = None;
     let final_origin: usize;
     if rev.reverse {
         if contents.is_some() {
@@ -485,9 +523,9 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
         };
         // Children within bottom..top.
         let mut children: HashMap<Oid, Vec<Oid>> = HashMap::new();
-        let excluded = arks_repo::ancestor_set(&repo, bottom)?;
+        let excluded = arks_repo::ancestor_set(repo, bottom)?;
         let mut list: Vec<(i64, Oid)> = Vec::new();
-        for c in arks_repo::ancestor_set(&repo, top)? {
+        for c in arks_repo::ancestor_set(repo, top)? {
             if excluded.contains(&c) {
                 continue;
             }
@@ -528,58 +566,73 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             None => std::fs::read(work.join(&path))
                 .map_err(|_| CliError::fatal(format!("no such path '{path}' in HEAD")))?,
         };
+        let mut clean_head_origin: Option<usize> = None;
         if contents.is_none() {
-            let in_head = match parent {
-                Some(h) => eng.blob_in(h, &path)?.is_some(),
-                None => false,
+            let head_blob = match parent {
+                Some(h) => eng.blob_in(h, &path)?,
+                None => None,
             };
-            if !in_head
-                && !crate::util::read_index(&repo)?
+            if head_blob.is_none()
+                && !crate::util::read_index(repo)?
                     .entries
                     .iter()
                     .any(|e| e.path == path)
             {
                 return Err(CliError::fatal(format!("no such path '{path}' in HEAD")));
             }
+            // Clean working-tree short-circuit: if worktree bytes equal HEAD's blob bytes,
+            // start directly at HEAD (skipping fake "Not Committed Yet" + initial full diff).
+            if positive.is_empty()
+                && let (Some(h), Some(hb)) = (parent, head_blob)
+            {
+                let head_obj = repo.store().get_shared(&hb)?;
+                if head_obj.payload == content {
+                    clean_head_origin = Some(eng.get_origin_from_object(h, &path, hb, head_obj));
+                }
+            }
         }
-        let hexlen = parent.map(|o| o.to_hex().len()).unwrap_or(40);
-        let fake =
-            Oid::from_hex(&"0".repeat(hexlen)).map_err(|_| CliError::fatal("bad object format"))?;
-        let (who, mail, src) = match &contents {
-            Some(f) => ("External file (--contents)", "external.file", f.clone()),
-            None => ("Not Committed Yet", "not.committed.yet", path.clone()),
-        };
-        let sig = Signature {
-            name: who.into(),
-            email: mail.into(),
-            timestamp: now,
-            timezone: crate::cmd::date_text::system_zone(now),
-        };
-        let tree = parent
-            .and_then(|h| crate::cmd::shared::commit_tree_fast(&repo, &h).ok())
-            .unwrap_or(fake);
-        eng.commits.insert(
-            fake,
-            Commit {
-                tree,
-                parents: parent.into_iter().collect(),
-                author: sig.clone(),
-                committer: sig,
-                gpgsig: None,
-                message: format!("Version of {path} from {src}\n"),
-            },
-        );
-        eng.fake = Some(fake);
-        fake_label = Some((who.into(), mail.into(), src));
-        eng.origins.push(Origin {
-            commit: fake,
-            path: path.clone(),
-            blob: None,
-            lines: std::sync::Arc::new(to_lines(&content)),
-            previous: None,
-        });
-        final_origin = eng.origins.len() - 1;
-        eng.by_key.insert((fake, path.clone()), final_origin);
+        if let Some(origin) = clean_head_origin {
+            final_origin = origin;
+        } else {
+            let hexlen = parent.map(|o| o.to_hex().len()).unwrap_or(40);
+            let fake = Oid::from_hex(&"0".repeat(hexlen))
+                .map_err(|_| CliError::fatal("bad object format"))?;
+            let (who, mail, src) = match &contents {
+                Some(f) => ("External file (--contents)", "external.file", f.clone()),
+                None => ("Not Committed Yet", "not.committed.yet", path.clone()),
+            };
+            let sig = Signature {
+                name: who.into(),
+                email: mail.into(),
+                timestamp: now,
+                timezone: crate::cmd::date_text::system_zone(now),
+            };
+            let tree = parent
+                .and_then(|h| crate::cmd::shared::commit_tree_fast(repo, &h).ok())
+                .unwrap_or(fake);
+            eng.commits.insert(
+                fake,
+                Commit {
+                    tree,
+                    parents: parent.into_iter().collect(),
+                    author: sig.clone(),
+                    committer: sig,
+                    gpgsig: None,
+                    message: format!("Version of {path} from {src}\n"),
+                },
+            );
+            eng.fake = Some(fake);
+            eng.origins.push(Origin {
+                commit: fake,
+                path: path.clone(),
+                blob: None,
+                lines: LineBuf::from_bytes(content),
+                previous: None,
+            });
+            final_origin = eng.origins.len() - 1;
+            eng.by_key.insert((fake, path.clone()), final_origin);
+            eng.seen_commits.insert(fake);
+        }
     } else {
         let (name, oid) = positive[0].clone();
         let blob = eng
@@ -587,13 +640,14 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             .ok_or_else(|| CliError::fatal(format!("no such path {path} in {name}")))?;
         final_origin = eng.get_origin(oid, &path, blob)?;
     }
-    let _ = fake_label;
 
-    let final_lines = std::sync::Arc::clone(&eng.origins[final_origin].lines);
+    let final_lines = eng.origins[final_origin].lines.clone();
     let total = final_lines.len();
-    let plain: Vec<&[u8]> = final_lines
-        .iter()
-        .map(|l| l.strip_suffix(b"\n").unwrap_or(l))
+    let plain: Vec<&[u8]> = (0..total)
+        .map(|idx| {
+            let l = final_lines.line(idx);
+            l.strip_suffix(b"\n").unwrap_or(l)
+        })
         .collect();
     let spans = if ranges.is_empty() {
         vec![(1, total)]
@@ -634,14 +688,14 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
         seq += 1;
     }
     while !queue.is_empty() {
-        let best = (0..queue.len())
-            .max_by(|&a, &b| {
-                queue[a]
-                    .0
-                    .cmp(&queue[b].0)
-                    .then(queue[b].1.cmp(&queue[a].1))
-            })
-            .expect("non-empty");
+        let Some(best) = (0..queue.len()).max_by(|&a, &b| {
+            queue[a]
+                .0
+                .cmp(&queue[b].0)
+                .then(queue[b].1.cmp(&queue[a].1))
+        }) else {
+            break;
+        };
         let (_, _, c) = queue.remove(best);
         queued.remove(&c);
         let mine: Vec<usize> = pending
@@ -653,7 +707,12 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             let Some(entries) = pending.remove(&o) else {
                 continue;
             };
-            let (passed, kept) = eng.pass_blame(o, entries)?;
+            let mut max_other_ts = queue.iter().map(|&(ts, _, _)| ts).max();
+            if !pending.is_empty() {
+                let c_ts = eng.date(c)?;
+                max_other_ts = Some(max_other_ts.map_or(c_ts, |t| t.max(c_ts)));
+            }
+            let (passed, kept) = eng.pass_blame(o, entries, max_other_ts)?;
             for e in passed {
                 let pc = eng.origins[e.origin].commit;
                 pending.entry(e.origin).or_default().push(e);
@@ -700,21 +759,21 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
         }
         ents.push(e);
     }
-    let mut paths_per_commit: HashMap<Oid, HashSet<String>> = HashMap::new();
-    for e in &ents {
-        let o = &eng.origins[e.origin];
-        paths_per_commit
-            .entry(o.commit)
-            .or_default()
-            .insert(o.path.clone());
-    }
-    for (c, ps) in &paths_per_commit {
-        if ps.len() > 1 {
-            eng.multi_path.insert(*c);
-        }
-    }
 
     if st.porcelain {
+        let mut paths_per_commit: HashMap<Oid, HashSet<String>> = HashMap::new();
+        for e in &ents {
+            let o = &eng.origins[e.origin];
+            paths_per_commit
+                .entry(o.commit)
+                .or_default()
+                .insert(o.path.clone());
+        }
+        for (c, ps) in &paths_per_commit {
+            if ps.len() > 1 {
+                eng.multi_path.insert(*c);
+            }
+        }
         let mut seen: HashSet<Oid> = HashSet::new();
         for e in &ents {
             let oc = eng.origins[e.origin].commit;
@@ -751,14 +810,17 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
         Some(n) => n.max(4),
         None => 7,
     };
+    let mut abbrev_cache: HashMap<Oid, usize> = HashMap::new();
     if !st.long_names && abbrev < hexlen {
         let mut need = abbrev;
         for e in &ents {
             let oc = eng.origins[e.origin].commit;
-            if Some(oc) == eng.fake {
+            if Some(oc) == eng.fake || abbrev_cache.contains_key(&oc) {
                 continue;
             }
-            need = need.max(abbrev_hex(&repo, &oc, abbrev).len());
+            let len = abbrev_hex(repo, &oc, need).len();
+            abbrev_cache.insert(oc, len);
+            need = need.max(len);
         }
         abbrev = need;
     }
@@ -770,14 +832,9 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
     let show_name = st
         .show_name
         .unwrap_or_else(|| ents.iter().any(|e| eng.origins[e.origin].path != path));
-    let author_of = |eng: &mut Engine<'_>, oc: Oid| -> CliResult<Signature> {
-        let a = eng.commit(oc)?.author.clone();
-        if Some(oc) == eng.fake {
-            return Ok(a);
-        }
-        let (name, email) = mailmap.map(&a.name, &a.email);
-        Ok(Signature { name, email, ..a })
-    };
+    let mut authors: HashMap<Oid, Signature> = HashMap::new();
+    let mut hexes: HashMap<Oid, String> = HashMap::new();
+    let mut formatted_times: HashMap<Oid, String> = HashMap::new();
     let mut longest_author = 0;
     let mut longest_file = 0;
     let mut max_orig = 0;
@@ -785,7 +842,19 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
     let mut max_score = 0;
     for e in &ents {
         let oc = eng.origins[e.origin].commit;
-        let a = author_of(&mut eng, oc)?;
+        let a = match authors.get(&oc) {
+            Some(sig) => sig,
+            None => {
+                let raw = eng.commit(oc)?.author.clone();
+                let mapped = if Some(oc) == eng.fake {
+                    raw
+                } else {
+                    let (name, email) = mailmap.map(&raw.name, &raw.email);
+                    Signature { name, email, ..raw }
+                };
+                authors.entry(oc).or_insert(mapped)
+            }
+        };
         let w = if st.email {
             a.email.chars().count() + 2
         } else {
@@ -795,55 +864,96 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
         longest_file = longest_file.max(eng.origins[e.origin].path.chars().count());
         max_orig = max_orig.max(e.s_lno + e.num);
         max_final = max_final.max(e.lno + e.num);
-        let text: Vec<Vec<u8>> = final_lines[e.lno..e.lno + e.num].to_vec();
-        max_score = max_score.max(alnum_score(&text));
+        if st.score_debug {
+            max_score = max_score.max(final_lines.alnum_score_range(e.lno, e.num));
+        }
     }
     // refcnt for --score-debug: entries plus live origins that point back.
-    let mut alive: HashSet<usize> = ents.iter().map(|e| e.origin).collect();
-    let mut stack: Vec<usize> = alive.iter().copied().collect();
-    while let Some(x) = stack.pop() {
-        if let Some(pv) = eng.origins[x].previous
-            && alive.insert(pv)
-        {
-            stack.push(pv);
+    let refcnts: HashMap<usize, usize> = if st.score_debug {
+        let mut alive: HashSet<usize> = ents.iter().map(|e| e.origin).collect();
+        let mut stack: Vec<usize> = alive.iter().copied().collect();
+        while let Some(x) = stack.pop() {
+            if let Some(pv) = eng.origins[x].previous
+                && alive.insert(pv)
+            {
+                stack.push(pv);
+            }
         }
-    }
-    let mut refcnts: HashMap<usize, usize> = HashMap::new();
-    for e in &ents {
-        *refcnts.entry(e.origin).or_default() += 1;
-    }
-    for x in &alive {
-        if let Some(pv) = eng.origins[*x].previous {
-            *refcnts.entry(pv).or_default() += 1;
+        let mut counts: HashMap<usize, usize> = HashMap::new();
+        for e in &ents {
+            *counts.entry(e.origin).or_default() += 1;
         }
-    }
+        for x in &alive {
+            if let Some(pv) = eng.origins[*x].previous {
+                *counts.entry(pv).or_default() += 1;
+            }
+        }
+        counts
+    } else {
+        HashMap::new()
+    };
     let dw = date_width(&st.date);
     let age_colors = if st.color_by_age {
         Some(heat_map(&cfg, now))
     } else {
         None
     };
+    let repeated_line_color: Option<String> = if st.color_lines && age_colors.is_none() {
+        Some(
+            cfg.get("color.blame.repeatedLines")
+                .and_then(|c| crate::cmd::config::parse_color(&c))
+                .unwrap_or_else(|| "\x1b[36m".into()),
+        )
+    } else {
+        None
+    };
+    let orig_width = digits(max_orig);
+    let final_width = digits(max_final);
+    let score_width = if st.score_debug { digits(max_score) } else { 0 };
     for e in &ents {
         let oc = eng.origins[e.origin].commit;
-        let hex = oc.to_hex();
+        let hex = hexes.entry(oc).or_insert_with(|| oc.to_hex());
         let boundary = eng.boundary.contains(&oc);
-        let a = author_of(&mut eng, oc)?;
-        let time = {
-            let mut t = if st.raw_time {
-                format!("{} {}", a.timestamp, a.timezone)
-            } else {
-                crate::cmd::date_spec::format(&st.date, &a)?
-            };
-            if !st.raw_time {
-                let w = t.chars().count();
-                if w < dw {
-                    t.push_str(&" ".repeat(dw - w));
-                }
-            }
-            t
+        let Some(a) = authors.get(&oc) else {
+            return Err(CliError::Msg(format!(
+                "missing cached author for commit {}",
+                oc.to_hex()
+            )));
         };
-        let score = alnum_score(&final_lines[e.lno..e.lno + e.num]);
-        let rc = refcnts.get(&e.origin).copied().unwrap_or(0);
+        let time: &str = match formatted_times.get(&oc) {
+            Some(t) => t.as_str(),
+            None => {
+                let mut t = if st.raw_time {
+                    format!("{} {}", a.timestamp, a.timezone)
+                } else {
+                    crate::cmd::date_spec::format(&st.date, a)?
+                };
+                if !st.raw_time {
+                    let w = t.chars().count();
+                    if w < dw {
+                        t.push_str(&" ".repeat(dw - w));
+                    }
+                }
+                formatted_times.entry(oc).or_insert(t).as_str()
+            }
+        };
+        let who = if st.email {
+            format!("<{}>", a.email)
+        } else {
+            a.name.clone()
+        };
+        let author_pad = " ".repeat(longest_author.saturating_sub(who.chars().count()));
+        let score = if st.score_debug {
+            final_lines.alnum_score_range(e.lno, e.num)
+        } else {
+            0
+        };
+        let rc = if st.score_debug {
+            refcnts.get(&e.origin).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let age_color = age_colors.as_ref().map(|h| heat_color(h, a.timestamp));
         for k in 0..e.num {
             let lno = e.lno + k;
             let s_lno = e.s_lno + k;
@@ -861,11 +971,6 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
             if len > 0 {
                 meta.push_str(&hex[..len.min(hex.len())]);
             }
-            let who = if st.email {
-                format!("<{}>", a.email)
-            } else {
-                a.name.clone()
-            };
             if st.compat {
                 out.write_all(meta.as_bytes())?;
                 write!(out, "\t({who:>10}\t{time:>10}\t{})", lno + 1)?;
@@ -874,7 +979,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
                 continue;
             }
             if st.score_debug {
-                meta.push_str(&format!(" {score:>w$} {rc:02}", w = digits(max_score)));
+                meta.push_str(&format!(" {score:>w$} {rc:02}", w = score_width));
             }
             if show_name {
                 meta.push_str(&format!(
@@ -884,20 +989,15 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
                 ));
             }
             if st.show_number {
-                meta.push_str(&format!(" {:>w$}", s_lno + 1, w = digits(max_orig)));
+                meta.push_str(&format!(" {:>w$}", s_lno + 1, w = orig_width));
             }
             if !st.suppress {
-                let pad = longest_author.saturating_sub(who.chars().count());
-                meta.push_str(&format!(" ({who}{} {time:>10}", " ".repeat(pad)));
+                meta.push_str(&format!(" ({who}{author_pad} {time:>10}"));
             }
-            meta.push_str(&format!(" {:>w$}) ", lno + 1, w = digits(max_final)));
-            let color = match &age_colors {
-                Some(h) => Some(heat_color(h, a.timestamp)),
-                None if st.color_lines && k > 0 => Some(
-                    cfg.get("color.blame.repeatedLines")
-                        .and_then(|c| crate::cmd::config::parse_color(&c))
-                        .unwrap_or_else(|| "\x1b[36m".into()),
-                ),
+            meta.push_str(&format!(" {:>w$}) ", lno + 1, w = final_width));
+            let color: Option<&str> = match &age_color {
+                Some(c) => Some(c.as_str()),
+                None if k > 0 => repeated_line_color.as_deref(),
                 None => None,
             };
             match color {
