@@ -6,9 +6,10 @@
 
 use crate::cmd::fetch::{configured_source, default_remote};
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
+use crate::cmd::push_by_path::push_local;
 use crate::cmd::remote_local::{
-    LocalPush, LocalPushOpts, PushStatus, classify_push, dwim, parse_refspec, push_local,
-    report_push, short_ref,
+    LocalPush, LocalPushOpts, PushStatus, classify_push, dwim, parse_refspec, report_push,
+    short_ref,
 };
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};

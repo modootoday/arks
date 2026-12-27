@@ -119,6 +119,7 @@ pub mod porcelain_opts;
 pub mod pull;
 mod pull_replay;
 pub mod push;
+mod push_by_path;
 pub mod range_diff;
 pub mod raw_diff;
 pub mod rebase;
