@@ -4,7 +4,12 @@
 //! Cite: <https://git-scm.com/docs/git-checkout> (`--overwrite-ignore`),
 //! <https://git-scm.com/docs/git-merge#_pre_merge_checks>.
 
+use crate::cmd::file_record::FileRecords;
+use crate::cmd::merge_engine::touched;
 use crate::cmd::replay_room::Room;
+use crate::error::CliResult;
+use arks_index::Index;
+use arks_repo::Repository;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -85,4 +90,43 @@ impl InTheWay {
         }
         format!("{}Aborting", parts.join("error: "))
     }
+}
+
+/// The files staged below the directories that stand in the place of the new files `new`, when
+/// the work tree has something else than what is staged. A file marked by `add -N` has nothing
+/// staged. `known` are the files that the command has looked at already.
+pub(crate) fn edited_below(
+    repo: &Repository,
+    work: &Path,
+    index: &Index,
+    new: &[&str],
+    known: impl Fn(&str) -> bool,
+) -> CliResult<Vec<String>> {
+    let is_dir = |path: &&str| fs::symlink_metadata(work.join(path)).is_ok_and(|m| m.is_dir());
+    let dirs: Vec<&str> = new.iter().copied().filter(is_dir).collect();
+    let mut edited = Vec::new();
+    if dirs.is_empty() {
+        return Ok(edited);
+    }
+    let records = FileRecords::load(repo)?;
+    let intent = crate::cmd::core::INTENT_TO_ADD;
+    for dir in dirs {
+        let below = format!("{dir}/");
+        let first = index.entries.partition_point(|e| e.path < below);
+        let staged = index.entries[first..].iter();
+        for entry in staged.take_while(|e| e.path.starts_with(&below)) {
+            if known(&entry.path) {
+                continue;
+            }
+            let differs = if entry.flags_extended.is_some_and(|f| f & intent != 0) {
+                fs::symlink_metadata(work.join(&entry.path)).is_ok()
+            } else {
+                touched(repo, work, entry, records)?
+            };
+            if differs {
+                edited.push(entry.path.clone());
+            }
+        }
+    }
+    Ok(edited)
 }
