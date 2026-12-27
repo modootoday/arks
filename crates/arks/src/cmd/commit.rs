@@ -273,9 +273,25 @@ fn opts_from(p: &Parsed) -> CliResult<Opts> {
     })
 }
 
+/// The texts of `-m`, each a paragraph of its own. A text that ends its last line gets no second
+/// line end, and an empty one leaves a blank line, as measured with git.
+fn paragraphs(texts: &[String]) -> String {
+    let mut all = String::new();
+    for text in texts {
+        if !all.is_empty() {
+            all.push('\n');
+        }
+        all.push_str(text);
+        if !all.is_empty() && !all.ends_with('\n') {
+            all.push('\n');
+        }
+    }
+    all
+}
+
 /// Build the message seed (before sign-off, trailers, editor and cleanup).
 fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult<Option<Seed>> {
-    let joined = (!o.messages.is_empty()).then(|| o.messages.join("\n\n"));
+    let joined = (!o.messages.is_empty()).then(|| paragraphs(&o.messages));
     let editor_if = |default: bool| o.edit.unwrap_or(default);
     if let Some(spec) = &o.fixup {
         let (kind, rev) = match spec.split_once(':') {
@@ -290,7 +306,6 @@ fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult
             if let Some(m) = &joined {
                 text.push('\n');
                 text.push_str(m);
-                text.push('\n');
             }
             return Ok(Some(Seed {
                 text,
@@ -321,7 +336,6 @@ fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult
             ));
         }
         text.push_str(m);
-        text.push('\n');
         return Ok(Some(Seed {
             text,
             editor: editor_if(false),
