@@ -1,8 +1,8 @@
 //! Submodule administration and creation subcommands (`sync`, `set-branch`, `set-url`, `absorbgitdirs`, `add`).
 
 use super::context::{
-    Module, Opts, Super, canonical, cfg_set, cfg_unset, edit_file, in_submodule, is_relative_url,
-    module_list, normalize, open_populated,
+    Module, Opts, Super, canonical, cfg_set, cfg_unset, check_address, edit_file, in_submodule,
+    is_relative_url, module_list, normalize, open_populated,
 };
 use super::lifecycle::{UpdateOpts, clone_submodule, link_worktree};
 use super::usage;
@@ -252,6 +252,7 @@ pub(super) fn sm_add(args: &[String]) -> CliResult<()> {
         return Err(CliError::fatal(format!("'{d}' is not a valid depth")));
     }
     let sp = Super::open()?;
+    check_address(&repo_arg, !sp.prefix.is_empty())?;
     // Both files change at the end; find out first whether they can.
     crate::cmd::config::read_to_edit(&sp.config_path())?;
     crate::cmd::config::read_to_edit(&sp.gitmodules_path())?;

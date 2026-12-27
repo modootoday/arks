@@ -1,8 +1,8 @@
 //! Submodule lifecycle subcommands (`init`, `update`, `deinit`) and clone/worktree linking.
 
 use super::context::{
-    Module, Opts, Super, canonical, cfg_remove_section, cfg_set, cfg_unset, edit_file,
-    in_submodule, is_active, module_list, open_populated,
+    Module, Opts, Super, at_directory, canonical, cfg_remove_section, cfg_set, cfg_unset,
+    edit_file, in_submodule, is_active, module_list, open_populated,
 };
 use super::why_kept::why_kept;
 use crate::cmd::other_repository::run_in_submodule;
@@ -448,7 +448,9 @@ pub(super) fn clone_submodule(
     args.push(format!("--separate-git-dir={}", gitdir.display()));
     args.push(url.to_string());
     args.push(abs.to_string_lossy().into_owned());
-    crate::cmd::clone::clone_new(&args, true).map_err(|e| {
+    // A relative address starts at the top of the work tree, `clone` at the current directory.
+    let cloned = at_directory(&sp.work, || crate::cmd::clone::clone_new(&args, true));
+    cloned.map_err(|e| {
         let msg = e.to_string();
         if !msg.trim().is_empty() {
             eprintln!("{}", msg.trim_end());
