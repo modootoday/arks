@@ -110,15 +110,9 @@ fn run(program: &str, (start, end): (&str, &str), edit: &str) -> Outcome {
     // An index written by arks has no times for a merged file.
     let (code, said) = sh(dir, program, &format!("set -e; {edit}"));
     assert_eq!(code, Some(0), "{edit}: {said}");
-    // `reset` does not end the merge yet, as git does.
-    let state = if end.contains("reset") {
-        STATE.replace(" .git/MERGE_HEAD", "")
-    } else {
-        STATE.to_string()
-    };
-    let before = sh(dir, program, &state).1;
+    let before = sh(dir, program, STATE).1;
     let (code, said) = sh(dir, program, end);
-    let after = sh(dir, program, &state).1;
+    let after = sh(dir, program, STATE).1;
     Outcome {
         code,
         said,
