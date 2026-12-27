@@ -3,11 +3,16 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 use std::{fs, thread};
+
+use rcgen::{
+    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 fn arks(dir: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_arks"));
@@ -41,9 +46,9 @@ struct Plain {
 }
 
 /// Answer one request. Each lock has the same token.
-fn answer(stream: TcpStream, server: &Plain) -> Option<()> {
+fn answer(stream: impl Read + Write, server: &Plain) -> Option<()> {
     let root = &server.root;
-    let mut input = BufReader::new(stream.try_clone().ok()?);
+    let mut input = BufReader::new(stream);
     let mut line = String::new();
     input.read_line(&mut line).ok()?;
     let mut words = line.split_whitespace();
@@ -91,6 +96,8 @@ fn answer(stream: TcpStream, server: &Plain) -> Option<()> {
             server.deleted.lock().unwrap().push(target.clone());
             fs::remove_file(&file).map_or(404, |()| 204)
         }
+        // Without a body it would renew a lock (RFC 4918, 9.10.2), and there is none.
+        "LOCK" if body.is_empty() => 412,
         "LOCK" => {
             if target.ends_with("/moving") {
                 // Somebody else was faster.
@@ -122,9 +129,34 @@ fn answer(stream: TcpStream, server: &Plain) -> Option<()> {
          Lock-Token: <opaquelocktoken:one>\r\nConnection: close\r\n\r\n",
         reply.len()
     );
-    let mut stream = stream;
+    let stream = input.get_mut();
     stream.write_all(head.as_bytes()).ok()?;
-    stream.write_all(&reply).ok()
+    stream.write_all(&reply).ok()?;
+    stream.flush().ok()
+}
+
+/// A certificate for 127.0.0.1, and the CA that has signed it.
+fn tls() -> (Arc<rustls::ServerConfig>, String) {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let ca = params.self_signed(&ca_key).unwrap();
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let own = params.signed_by(&key, &ca, &ca_key).unwrap();
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![own.der().clone()], key)
+        .unwrap();
+    (Arc::new(config), ca.pem())
 }
 
 struct Case {
@@ -141,6 +173,10 @@ impl Case {
     }
 
     fn with(packed: bool, lock_makes_file: bool) -> Self {
+        Self::over(None, packed, lock_makes_file)
+    }
+
+    fn over(tls: Option<Arc<rustls::ServerConfig>>, packed: bool, lock_makes_file: bool) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let (server, own) = (tmp.path().join("srv"), tmp.path().join("own"));
         ok(tmp.path(), &["init", "-q", "-b", "main", "own"]);
@@ -156,7 +192,8 @@ impl Case {
         ok(&bare, &["update-server-info"]);
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/r.git", listener.local_addr().unwrap());
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let url = format!("{scheme}://{}/r.git", listener.local_addr().unwrap());
         let plain = Plain {
             root: server.clone(),
             lock_makes_file,
@@ -165,7 +202,13 @@ impl Case {
         let deleted = plain.deleted.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                answer(stream, &plain);
+                match &tls {
+                    None => answer(stream, &plain),
+                    Some(tls) => {
+                        let tls = rustls::ServerConnection::new(tls.clone()).unwrap();
+                        answer(rustls::StreamOwned::new(tls, stream), &plain)
+                    }
+                };
             }
         });
         ok(&own, &["remote", "add", "origin", &url]);
@@ -388,5 +431,32 @@ fn http_push_sends_a_new_branch_and_a_fast_forward_only() {
 
     case.commit(&["--amend", "-m", "three"]);
     assert_eq!(push("main"), Some(254));
+    assert_eq!(case.has("main"), Some(two));
+}
+
+#[test]
+fn a_push_over_https_writes_and_deletes_as_over_http() {
+    let (config, ca) = tls();
+    let case = Case::over(Some(config), false, true);
+    let file = case.own.join("ca.pem");
+    fs::write(&file, ca).unwrap();
+    ok(
+        &case.own,
+        &["config", "http.sslCAInfo", file.to_str().unwrap()],
+    );
+    let url = ok(&case.own, &["remote", "get-url", "origin"]);
+    let one = case.has("main");
+
+    let two = case.commit(&["-m", "two"]);
+    let (code, said) = case.push(&["main:side"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(case.has("side").as_ref(), Some(&two));
+    let (code, said) = case.push(&[":side"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(case.has("side"), None);
+
+    assert_eq!(case.has("main"), one);
+    let out = arks(&case.own, &["http-push", &url, "main"]);
+    assert!(out.status.success(), "{out:?}");
     assert_eq!(case.has("main"), Some(two));
 }

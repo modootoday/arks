@@ -148,16 +148,8 @@ impl UreqTransport {
             return exchange_cleartext(request, url, effective_auth, &extra_headers);
         }
         let agent = self.https_agent(url)?;
-        let mut call = match request.method.as_str() {
-            "GET" => agent.get(url),
-            "POST" => agent.post(url),
-            "PUT" => agent.put(url),
-            other => {
-                return Err(RemoteError::Http(format!(
-                    "unsupported HTTP method {other}"
-                )));
-            }
-        };
+        // Any method: a push to a WebDAV server also needs `LOCK`, `MKCOL` and others.
+        let mut call = agent.request(&request.method, url);
         for (name, value) in &request.headers {
             call = call.set(name, value);
         }
@@ -167,11 +159,12 @@ impl UreqTransport {
         if let Some(auth) = effective_auth {
             call = call.set("Authorization", auth);
         }
-        let result = if request.method == "POST" || request.method == "PUT" {
-            call.send_bytes(&request.body)
-        } else {
-            call.call()
-        };
+        let result =
+            if matches!(request.method.as_str(), "POST" | "PUT") || !request.body.is_empty() {
+                call.send_bytes(&request.body)
+            } else {
+                call.call()
+            };
         match result {
             Ok(response) => read_ureq_response(response),
             Err(ureq::Error::Status(code, response)) => {
