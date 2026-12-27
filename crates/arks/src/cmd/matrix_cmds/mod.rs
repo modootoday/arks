@@ -11,8 +11,8 @@ pub use metadata::{
     cmd_fmt_merge_msg, cmd_show_branch, cmd_stripspace, cmd_var,
 };
 pub use objects::{
-    cmd_mktag, cmd_mktree, cmd_pack_redundant, cmd_prune, cmd_prune_packed, cmd_show_index,
-    cmd_unpack_file, cmd_unpack_objects, cmd_verify_pack,
+    cmd_mktag, cmd_mktree, cmd_prune, cmd_prune_packed, cmd_show_index, cmd_unpack_file,
+    cmd_unpack_objects, cmd_verify_pack,
 };
 pub use ops::{
     cmd_bugreport, cmd_credential_store, cmd_diagnose, cmd_for_each_repo, cmd_get_tar_commit_id,

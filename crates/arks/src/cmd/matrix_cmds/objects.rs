@@ -1,11 +1,11 @@
 //! Object, pack, and tree plumbing commands (`prune`, `prune-packed`, `mktag`,
-//! `mktree`, `show-index`, `unpack-objects`, `verify-pack`, `unpack-file`,
-//! `pack-redundant`).
+//! `mktree`, `show-index`, `unpack-objects`, `verify-pack`,
+//! `unpack-file`).
 
 use super::metadata::refname_ok;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, refuse_unknown_flags};
+use crate::util::open_repo;
 use arks_object::{ObjectKind, RawObject, Tree, TreeEntry, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
@@ -14,7 +14,7 @@ use arks_store::pack_files::clear_leftovers;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::SystemTime;
 
 /// `arks prune [-n] [-v] [--progress] [--expire <time>] [--exclude-promisor-objects] [--] [<head>...]`
@@ -575,52 +575,6 @@ pub fn cmd_unpack_file(args: &[String]) -> CliResult<()> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default()
     );
-    Ok(())
-}
-
-/// `arks pack-redundant` — list `.pack` files whose objects are covered by others (subset).
-pub fn cmd_pack_redundant(args: &[String]) -> CliResult<()> {
-    if let Err(e) = refuse_unknown_flags(args, &["--all", "--i-still-use-this"]) {
-        return Err(CliError::Exit(129, e.to_string()));
-    }
-    let all = args.iter().any(|a| a == "--all");
-    if !all && !args.iter().any(|a| a == "--i-still-use-this") {
-        return Err(CliError::fatal(
-            "pack-redundant: pass --all or --i-still-use-this",
-        ));
-    }
-    let repo = open_repo()?;
-    let pack_dir = repo.git_dir().join("objects/pack");
-    if !pack_dir.is_dir() {
-        return Err(CliError::fatal("Zero packs found!"));
-    }
-    let mut packs: Vec<PathBuf> = Vec::new();
-    for ent in fs::read_dir(&pack_dir)? {
-        let ent = ent?;
-        let path = ent.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("pack") {
-            packs.push(path);
-        }
-    }
-    packs.sort();
-    if packs.is_empty() {
-        return Err(CliError::fatal("Zero packs found!"));
-    }
-    if packs.len() == 1 {
-        return Ok(());
-    }
-    // Subset honesty: without full OID set algebra, only report candidates when --all
-    // and more than one pack exists (operator must verify). Never invent "redundant".
-    if all {
-        for p in &packs {
-            println!("{}", p.display());
-        }
-        eprintln!(
-            "note: pack-redundant subset — listed all packs; full redundancy algebra not claimed"
-        );
-    } else {
-        eprintln!("pack-redundant: pass --all to list packs (full redundancy scan not claimed)");
-    }
     Ok(())
 }
 
