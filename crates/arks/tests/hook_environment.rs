@@ -103,6 +103,7 @@ fn a_hook_gets_the_variables_that_git_sets() {
     fs::create_dir_all(place.top.join("lw/d")).unwrap();
     place.hook("commit-msg", TELL);
     fs::create_dir_all(place.top.join("o")).unwrap();
+    std::os::unix::fs::symlink("o", place.top.join("ol")).unwrap();
     let from_o = "TOP/o/../r/.git";
     let lw = "dir=TOP/r/.git/worktrees/lw tree=no";
     let lw_files = "TOP/r/.git/worktrees/lw/index TOP/r/.git/worktrees/lw/COMMIT_EDITMSG";
@@ -134,6 +135,9 @@ fn a_hook_gets_the_variables_that_git_sets() {
         ("o", vec![("GIT_DIR", "../r/.git"), ("GIT_WORK_TREE", "../r")], "", format!("TOP/r dir={from_o} tree=. prefix= index={from_o}/index {from_o}/COMMIT_EDITMSG")),
         ("o", vec![], "--git-dir=../r/.git --work-tree=../r", format!("TOP/r dir={from_o} tree=. prefix= index={from_o}/index {from_o}/COMMIT_EDITMSG")),
         ("o", vec![("GIT_DIR", "../r/.git")], "", "TOP/o dir=../r/.git tree=no prefix= index=../r/.git/index ../r/.git/COMMIT_EDITMSG".to_string()),
+        ("ol", vec![("GIT_DIR", "../r/.git"), ("GIT_WORK_TREE", "../r")], "", format!("TOP/r dir={from_o} tree=. prefix= index={from_o}/index {from_o}/COMMIT_EDITMSG")),
+        (".", vec![("GIT_DIR", "r/../r/.git"), tree], "", "TOP/r dir=../r/.git tree=. prefix= index=../r/.git/index ../r/.git/COMMIT_EDITMSG".to_string()),
+        (".", vec![("GIT_DIR", "o/../r/.git"), tree], "", format!("TOP/r dir={from_o} tree=. prefix= index={from_o}/index {from_o}/COMMIT_EDITMSG")),
         ("r", vec![("GIT_DIR", "./.git")], "", "TOP/r dir=./.git tree=no prefix= index=./.git/index .git/COMMIT_EDITMSG".to_string()),
         ("lw", vec![], "", format!("TOP/lw {lw} prefix= index={lw_files}")),
         ("lw/d", vec![], "", format!("TOP/lw {lw} prefix=d/ index={lw_files}")),
