@@ -123,10 +123,13 @@ pub(crate) fn refuse_a_target(repo: &Repository, work: &Path, target: &Oid) -> C
     if staged == files.get(&place).is_some_and(|file| is_file(file.mode)) {
         return Ok(());
     }
-    Err(CliError::Exit(
-        128,
-        format!("error: Refusing to remove '{place}' since it is the current working directory."),
-    ))
+    Err(refusal(&place))
+}
+
+pub(crate) fn refusal(place: &str) -> CliError {
+    let text =
+        format!("error: Refusing to remove '{place}' since it is the current working directory.");
+    CliError::Exit(128, text)
 }
 
 /// The same for `reset`, which ends with a line of its own.

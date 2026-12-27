@@ -14,9 +14,10 @@ mod unread;
 mod written;
 
 use crate::cmd::file_record::FileRecords;
+use crate::cmd::merge_engine::edited;
 use crate::cmd::opt_parse::{self, Item, OptDef, Takes::*, o};
+use crate::cmd::read_tree_room::make_room;
 use crate::cmd::shared::{TrustedModes, effective_file_mode, resolve_rev};
-use crate::cmd::switch_tree::worktree_clean;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_index::{CE_EXTENDED, CE_VALID, Index, IndexEntry, IndexLockGuard, sort_entries};
@@ -826,9 +827,9 @@ const READ_TREE_SPEC: &[OptDef] = &[
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Blob {
+pub(super) struct Blob {
     oid: Oid,
-    mode: u32,
+    pub(super) mode: u32,
 }
 
 fn tree_files(repo: &Repository, rev: &str) -> CliResult<BTreeMap<String, Blob>> {
@@ -939,21 +940,15 @@ pub(crate) fn write_worktree_file(
 /// Whether a file can be written over: it is missing, or it is the unchanged file of its entry. A
 /// file that only looks changed counts as changed; an entry that was made without a look at the
 /// file, and one of the second in which the index was written, are compared by content.
-fn stat_uptodate(
-    repo: &Repository,
-    work: &Path,
-    eol_cfg: &crate::cmd::attr::EolConfig,
-    records: FileRecords,
-    e: &IndexEntry,
-) -> bool {
+fn stat_uptodate(repo: &Repository, work: &Path, records: FileRecords, e: &IndexEntry) -> bool {
     let Ok(meta) = fs::symlink_metadata(work.join(&e.path)) else {
         return true;
     };
     let is_recorded = (e.dev, e.ino, e.uid, e.gid) != (0, 0, 0, 0);
-    if is_recorded && !records.fit(e, &meta) {
+    if is_recorded && !(Known { records }).has_stat_of(repo, e, &meta) {
         return false;
     }
-    worktree_clean(repo, work, eol_cfg, records, &e.path, Some(e)).unwrap_or(false)
+    is_recorded && records.is_older(e) || !edited(repo, work, e).unwrap_or(true)
 }
 
 pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
@@ -1012,7 +1007,6 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         Index::count_as_empty(&repo.index_path());
     }
     let records = FileRecords::load(&repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let old = match reset {
         true => crate::util::read_index_to_replace(&repo)?,
         false => read_index(&repo)?,
@@ -1044,7 +1038,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     let mut result: Vec<IndexEntry> = Vec::new();
     // Paths whose work-tree file must be (re)written or removed with -u.
     let mut writes: Vec<(String, Option<Blob>)> = Vec::new();
-    let sparse = outside::Outside::of(&repo, update && merging, reset);
+    let mut sparse = outside::Outside::of(&repo, update && merging, reset);
     // unpack-trees `verify_uptodate` / `verify_absent` for a changed path.
     let check_clean = |p: &str, repo: &Repository| -> CliResult<()> {
         if index_only {
@@ -1054,7 +1048,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             return Ok(());
         };
         if let Some(e) = cur.get(p) {
-            if !stat_uptodate(repo, w, &eol_cfg, records, e) {
+            if !stat_uptodate(repo, w, records, e) {
                 return Err(CliError::Exit(
                     128,
                     format!("error: Entry '{p}' not uptodate. Cannot merge."),
@@ -1120,7 +1114,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                         && let Some(w) = work.as_ref()
                         && !outside::is_without_file(w, e)
                         && (fs::symlink_metadata(w.join(p)).is_err()
-                            || !stat_uptodate(&repo, w, &eol_cfg, records, e))
+                            || !stat_uptodate(&repo, w, records, e))
                     {
                         writes.push((p.clone(), Some(*b)));
                         keep = zero_entry(p, b.oid, b.mode, 0);
@@ -1258,11 +1252,16 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     }
     sort_entries(&mut result);
     result.dedup_by(|a, b| a.path == b.path && a.stage() == b.stage());
+    if update && let Some(w) = work.as_ref() {
+        sparse.take_out(w, &mut result, &mut writes);
+        let unedited = |e: &IndexEntry| check_clean(&e.path, &repo);
+        make_room(&repo, w, &old, &mut result, &mut writes, reset, &unedited)?;
+    }
     if dry_run {
         return Ok(());
     }
     if update && let Some(w) = work.as_ref() {
-        sparse.leave_out(w, &old.entries, &mut result, &mut writes);
+        sparse.leave_out(w, &old.entries, &mut result);
         let links = crate::cmd::submodule_state::gitlink_paths(&old.entries);
         crate::cmd::submodule_state::remove_gitlink_dirs(w, &links, &writes);
         for (p, v) in &writes {
@@ -1395,7 +1394,6 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         false => None,
     };
     let records = FileRecords::load(&repo)?;
-    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let mut index = read_index(&repo)?;
     let start = std::env::current_dir()
         .ok()
@@ -1536,10 +1534,7 @@ pub(crate) fn checkout_index(args: &[String]) -> CliResult<()> {
         }
         let exists = fs::symlink_metadata(&abs).is_ok();
         if exists {
-            if prefix.is_empty()
-                && e.stage() == 0
-                && stat_uptodate(&repo, &work, &eol_cfg, records, &e)
-            {
+            if prefix.is_empty() && e.stage() == 0 && stat_uptodate(&repo, &work, records, &e) {
                 continue;
             }
             if !force {
