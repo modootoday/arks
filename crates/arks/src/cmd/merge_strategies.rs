@@ -235,8 +235,9 @@ pub(crate) fn octopus(
         }
         let tips: Vec<Oid> = mrc.iter().map(|m| m.1).collect();
         let Some(common) = octopus_base(repo, &r.oid, &tips)? else {
+            // As git: a merge that waits for the user, not a strategy that has failed.
             eprintln!("Unable to find common commit with {}", r.name);
-            return Ok(done(2, ff(&mrc)));
+            return Ok(done(1, ff(&mrc)));
         };
         let common_hex = common.to_hex();
         if common_hex == r.arg {
