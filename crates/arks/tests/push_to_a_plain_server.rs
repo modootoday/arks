@@ -332,6 +332,18 @@ fn nothing_is_deleted_when_the_branch_of_head_has_no_file() {
         assert!(said.contains("refs/heads/main"), "{args:?}: {said}");
         assert_eq!(case.refs(), before, "{args:?}");
     }
+    assert!(case.deleted.lock().unwrap().is_empty());
+
+    // The same when no such branch is there at all.
+    let case = Case::new(false);
+    assert_eq!(case.push(&["main:side"]).0, Some(0));
+    fs::write(case.server.join("HEAD"), "ref: refs/heads/none\n").unwrap();
+    let before = case.refs();
+    let (code, said) = case.push(&[":side"]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("refs/heads/none"), "{said}");
+    assert_eq!(case.refs(), before);
+    assert!(case.deleted.lock().unwrap().is_empty());
 }
 
 #[test]
