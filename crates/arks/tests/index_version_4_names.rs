@@ -37,7 +37,6 @@ fn names_of_version_4_can_differ_inside_a_character() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     ok(dir, "init -q -b main");
-    ok(dir, "config core.quotePath false");
     ok(dir, "config core.precomposeUnicode true");
     let names = [
         "\u{e8}",
@@ -55,11 +54,12 @@ fn names_of_version_4_can_differ_inside_a_character() {
     }
     ok(dir, "add .");
     assert_eq!(fs::read(dir.join(".git/index")).unwrap()[7], 4);
-    let all = format!("ab\n{}\n", names.join("\n"));
-    assert_eq!(ok(dir, "ls-files"), all);
+    // With `-z`: how a name is quoted does not matter here.
+    let all = format!("ab\0{}\0", names.join("\0"));
+    assert_eq!(ok(dir, "ls-files -z"), all);
     fs::write(dir.join(names[3]), "edited").unwrap();
-    let changed = ok(dir, "diff --name-only");
-    assert_eq!(changed, format!("{}\n", names[3]));
+    let changed = ok(dir, "diff --name-only -z");
+    assert_eq!(changed, format!("{}\0", names[3]));
     ok(dir, "commit -q -a -m x");
     assert_eq!(ok(dir, "status --porcelain"), "");
 }

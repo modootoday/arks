@@ -764,6 +764,8 @@ fn a_checkout_leaves_nothing_to_refresh() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     branches(dir);
+    // `stash` in there leaves other times in the index than its files have.
+    ok(dir, "update-index --refresh");
     ok(dir, "checkout -q side");
     // As if the files were from long before: no entry is as young as the index.
     let index = fs::File::options().write(true).open(dir.join(".git/index"));
@@ -924,6 +926,8 @@ fn a_signal_takes_the_lock_away_and_only_our_own() {
     let lock = dir.join(".git/index.lock");
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
         let mut held = holder(dir);
+        // Open until the end: `wait` would close it, and the command could end before the signal.
+        let _input = held.stdin.take();
         // SAFETY: a signal to a child that has not been waited for.
         unsafe { libc::kill(held.id() as libc::pid_t, signal) };
         assert_eq!(held.wait().unwrap().signal(), Some(signal));
