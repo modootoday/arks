@@ -5,17 +5,18 @@
 //! - `url.<base>.insteadOf` rewriting
 //! - `http.extraHeader` auth and URL-scoped `[credential "<url>"]` isolation
 
+mod own_server;
+
 use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use arks_store::{ObjectFormat, ObjectStore};
 use base64::Engine as _;
+use own_server::Server;
 use std::fs;
 use std::io::Write as _;
-use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
 fn arks_bin() -> &'static str {
@@ -47,30 +48,6 @@ fn assert_ok(out: &std::process::Output, label: &str) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).to_string()
-}
-
-fn pick_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
-fn wait_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("server did not bind 127.0.0.1:{port}");
-}
-
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 fn make_commit_bytes(tree: Oid, parents: Vec<Oid>, msg: &str, ts: i64) -> Vec<u8> {
@@ -275,24 +252,15 @@ fn smart_http_fetch_refspec_insteadof_extra_header_and_scoped_credential() {
         "clone bare",
     );
 
-    let port = pick_port();
+    let (_srv, port) = Server::on_free_port(|port| {
+        let mut command = Command::new(arks_bin());
+        command
+            .args(["serve-http", "--listen", &format!("127.0.0.1:{port}")])
+            .args(["--basic-auth", "maint:secret123"])
+            .arg(&bare);
+        command
+    });
     let listen = format!("127.0.0.1:{port}");
-    let _srv = ChildGuard(
-        Command::new(arks_bin())
-            .args([
-                "serve-http",
-                "--listen",
-                &listen,
-                "--basic-auth",
-                "maint:secret123",
-                bare.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn serve-http"),
-    );
-    wait_port(port);
 
     // Plant a global config with a github.com-scoped gh helper (matching `gh auth setup-git`)
     // to prove it does NOT fire against http://127.0.0.1:<port>.

@@ -3,8 +3,10 @@
 //! Primary: <https://git-scm.com/docs/gitprotocol-pack>. The expected results are those of
 //! stock git 2.43.0 and 2.56.1.
 
+mod own_server;
+
+use own_server::Server;
 use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
@@ -208,25 +210,16 @@ fn in_time(mut command: Command) -> Output {
 }
 
 /// `arks daemon` for the repositories in `dir`, and the URL of `r.git`.
-fn daemon(dir: &Path) -> (Running, String) {
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
-    let child = arks()
-        .args(["daemon", "--export-all", "--enable=receive-pack"])
-        .arg("--listen=127.0.0.1")
-        .arg(format!("--port={port}"))
-        .arg(format!("--base-path={}", dir.display()))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let running = Running(child);
-    let end = Instant::now() + Duration::from_secs(60);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < end, "the daemon does not listen");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+fn daemon(dir: &Path) -> (Server, String) {
+    let (running, port) = Server::on_free_port(|port| {
+        let mut command = arks();
+        command
+            .args(["daemon", "--export-all", "--enable=receive-pack"])
+            .arg("--listen=127.0.0.1")
+            .arg(format!("--port={port}"))
+            .arg(format!("--base-path={}", dir.display()));
+        command
+    });
     (running, format!("git://127.0.0.1:{port}/r.git"))
 }
 

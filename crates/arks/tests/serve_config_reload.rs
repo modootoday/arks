@@ -8,23 +8,18 @@
 //! held and a fresh old connection still complete (B7 dual-bind drain), and that the
 //! reload does not re-trigger on its own config write.
 
+mod own_server;
+
+use own_server::{Server, free_port, was_lost};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
 fn arks_bin() -> &'static str {
     env!("CARGO_BIN_EXE_arks")
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn connect_within(port: u16, limit: Duration) -> TcpStream {
@@ -49,19 +44,25 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-struct Serve(Child);
-
-impl Drop for Serve {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// Runs the reload scenario. `trigger` fires after the config rewrite (SIGHUP on
 /// unix, nothing on Windows); `change_line` is the server's one-per-reload stderr
 /// line and `signal_value` the `runtime_watch_signal` it records.
-fn reload_scenario(trigger: impl FnOnce(&Child), change_line: &str, signal_value: &str) {
+///
+/// The new address is bound by the running server. When another program took that port, the
+/// server says so before any answer is checked, and the scenario, the reload included, is repeated
+/// with a new server. Each repetition is printed.
+fn reload_scenario(trigger: impl Fn(u32), change_line: &str, signal_value: &str) {
+    for attempt in 1..=5 {
+        if reload_once(&trigger, change_line, signal_value) {
+            return;
+        }
+        eprintln!("attempt {attempt}: another program took the new port, the reload is repeated");
+    }
+    panic!("the new port was lost 5 times");
+}
+
+/// `false` when the server could not have the new port.
+fn reload_once(trigger: &impl Fn(u32), change_line: &str, signal_value: &str) -> bool {
     let dir = tempfile::tempdir().unwrap();
     let bare = dir.path().join("repo.git");
     let init = Command::new(arks_bin())
@@ -72,21 +73,17 @@ fn reload_scenario(trigger: impl FnOnce(&Child), change_line: &str, signal_value
     assert!(init.status.success(), "init: {init:?}");
 
     let config = dir.path().join("serve.conf");
-    let err_path = dir.path().join("serve.err");
-    let (old, new) = (free_port(), free_port());
-    std::fs::write(&config, format!("bind=127.0.0.1:{old}\n")).unwrap();
-
-    let child = Command::new(arks_bin())
-        .args(["serve-http", "--listen", &format!("127.0.0.1:{old}")])
-        .arg(&bare)
-        .env("ARKS_SERVE_CONFIG", &config)
-        .env("HOME", dir.path())
-        .env("USERPROFILE", dir.path())
-        .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&err_path).unwrap())
-        .spawn()
-        .unwrap();
-    let serve = Serve(child);
+    let (serve, old) = Server::on_free_port(|old| {
+        std::fs::write(&config, format!("bind=127.0.0.1:{old}\n")).unwrap();
+        let mut command = Command::new(arks_bin());
+        command
+            .args(["serve-http", "--listen", &format!("127.0.0.1:{old}")])
+            .arg(&bare)
+            .env("ARKS_SERVE_CONFIG", &config)
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path());
+        command
+    });
 
     let mut held = connect_within(old, Duration::from_secs(20));
     held.write_all(b"GET /info/refs HTTP/1.1\r\nHost: held\r\n")
@@ -94,8 +91,17 @@ fn reload_scenario(trigger: impl FnOnce(&Child), change_line: &str, signal_value
 
     // Leave a clear mtime step after the server took its baseline.
     thread::sleep(Duration::from_millis(1100));
+    let new = free_port();
     std::fs::write(&config, format!("bind=127.0.0.1:{new}\n")).unwrap();
-    trigger(&serve.0);
+    trigger(serve.id());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !serve.said().contains("live rebind dual-bind") {
+        if serve.said().contains("live rebind Partial fail") && was_lost(new, &serve.said()) {
+            return false;
+        }
+        assert!(Instant::now() < deadline, "port {new} was never bound");
+        thread::sleep(Duration::from_millis(50));
+    }
 
     let mut fresh_new = connect_within(new, Duration::from_secs(20));
     let mut fresh_old = TcpStream::connect(("127.0.0.1", old)).expect("old listener drains");
@@ -113,13 +119,13 @@ fn reload_scenario(trigger: impl FnOnce(&Child), change_line: &str, signal_value
             resp.starts_with("HTTP/1.1 200 "),
             "{name}: {:?}\nstderr:\n{}",
             &resp[..resp.len().min(120)],
-            read(&err_path)
+            serve.said()
         );
     }
 
     // The reload rewrites the config itself; that write must not trigger again.
     thread::sleep(Duration::from_millis(2500));
-    let err = read(&err_path);
+    let err = serve.said();
     assert_eq!(err.matches(change_line).count(), 1, "stderr:\n{err}");
     assert!(err.contains("live rebind dual-bind"), "stderr:\n{err}");
     let conf = read(&config);
@@ -127,7 +133,7 @@ fn reload_scenario(trigger: impl FnOnce(&Child), change_line: &str, signal_value
         conf.contains(&format!("runtime_watch_signal={signal_value}")),
         "config:\n{conf}"
     );
-    drop(serve);
+    true
 }
 
 #[cfg(windows)]
@@ -144,9 +150,9 @@ fn windows_serve_config_mtime_reload_rebinds_without_signal() {
 #[test]
 fn unix_serve_config_sighup_reload_rebinds() {
     reload_scenario(
-        |child| {
+        |pid| {
             // SAFETY: plain kill(2) on our own child pid.
-            let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+            let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGHUP) };
             assert_eq!(rc, 0, "kill SIGHUP");
         },
         "SIGHUP → serve config apply/reload",

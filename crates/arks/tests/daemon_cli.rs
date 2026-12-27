@@ -5,12 +5,18 @@
 //! Primary: <https://git-scm.com/docs/git-daemon>. Expected strings were taken
 //! from observing stock `git daemon`; stock git is not needed to run these.
 
+mod own_server;
+
+use own_server::Server;
+#[cfg(unix)]
+use own_server::{alive, free_port, listens, was_lost};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+#[cfg(unix)]
+use std::{thread, time::Instant};
 
 fn arks() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_arks"));
@@ -83,158 +89,16 @@ fn err_pkt(text: &str) -> String {
     format!("{:04x}{text}", text.len() + 4)
 }
 
-/// A port that is free now, for a daemon that binds it later.
-///
-/// Ports the OS hands out on its own (a bind to port 0, the source port of
-/// every outgoing connect) come from its ephemeral range (Linux 32768-60999,
-/// macOS and Windows 49152-65535). A port probed there and released can be
-/// handed to any other process on the host before the daemon binds it, and
-/// the test then talks to that process. Probe below those ranges instead,
-/// from an offset that differs per test process.
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    const LOW: u32 = 20_000;
-    const SPAN: u32 = 12_000;
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let seed = std::process::id().wrapping_mul(7_919);
-    for _ in 0..SPAN {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = (LOW + seed.wrapping_add(n) % SPAN) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("no free port in {LOW}..{}", LOW + SPAN);
-}
-
-/// Whether process `pid` holds a listening TCP socket on `port`, from
-/// `/proc`. `None` where that can not be read.
-#[cfg(target_os = "linux")]
-fn owns_listener(pid: u32, port: u16) -> Option<bool> {
-    let mut sockets = Vec::new();
-    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Ok(text) = std::fs::read_to_string(table) else {
-            continue;
-        };
-        for line in text.lines().skip(1) {
-            // sl local_address rem_address st ... inode (field 9); st 0A = LISTEN.
-            let f: Vec<&str> = line.split_whitespace().collect();
-            let local = f
-                .get(1)
-                .and_then(|a| a.rsplit_once(':'))
-                .and_then(|(_, p)| u16::from_str_radix(p, 16).ok());
-            if local == Some(port)
-                && f.get(3) == Some(&"0A")
-                && let Some(inode) = f.get(9)
-            {
-                sockets.push(format!("socket:[{inode}]"));
-            }
-        }
-    }
-    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-    let mut readable = 0usize;
-    let mut denied = 0usize;
-    for entry in fds.filter_map(Result::ok) {
-        match std::fs::read_link(entry.path()) {
-            Ok(link) => {
-                readable += 1;
-                if sockets.iter().any(|s| link.as_os_str() == s.as_str()) {
-                    return Some(true);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                denied += 1;
-            }
-            Err(_) => {}
-        }
-    }
-    if readable == 0 && denied > 0 {
-        return None;
-    }
-    Some(false)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn owns_listener(_pid: u32, _port: u16) -> Option<bool> {
-    None
-}
-
-/// Whether `pid` still runs. A process that exited without being reaped (no
-/// reaping init in a container) is a zombie and counts as gone.
-#[cfg(target_os = "linux")]
-fn alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| {
-            s.rsplit_once(") ")
-                .map(|(_, rest)| !rest.starts_with(['Z', 'X']))
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-}
-
-/// Wait until daemon process `pid` itself listens on `port`. A connect alone
-/// is not enough: it succeeds against whatever process holds the port.
-/// `false` when the daemon went away first, which is how it reports that it
-/// lost the port to another process (`unable to allocate any listen sockets`).
-fn serving(pid: u32, port: u16, mut running: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if !running() {
-            return false;
-        }
-        let ready = match owns_listener(pid, port) {
-            Some(owned) => owned,
-            // No view of socket owners here: any listener counts.
-            None => TcpStream::connect(("127.0.0.1", port)).is_ok(),
-        };
-        if ready {
-            return true;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "daemon {pid} did not listen on {port}"
-        );
-        thread::sleep(Duration::from_millis(30));
-    }
-}
-
-/// Attempts at starting a daemon whose probed port was taken before it bound.
-const START_ATTEMPTS: usize = 5;
-
-struct Running(Child);
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// `arks daemon <args> --port=<free port>`, returned once that very process
-/// listens; started again on another port when it lost the probed one.
-fn start(args: &[String], stderr: &Path) -> (Running, u16) {
-    for _ in 0..START_ATTEMPTS {
-        let port = free_port();
-        let mut child = arks()
+/// `arks daemon <args> --port=<free port>`, returned once that very process listens.
+fn start(args: &[String]) -> (Server, u16) {
+    Server::on_free_port(|port| {
+        let mut command = arks();
+        command
             .arg("daemon")
             .args(args)
-            .arg(format!("--port={port}"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(stderr).unwrap())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        if serving(pid, port, || matches!(child.try_wait(), Ok(None))) {
-            return (Running(child), port);
-        }
-    }
-    panic!("daemon {args:?} lost its port {START_ATTEMPTS} times");
+            .arg(format!("--port={port}"));
+        command
+    })
 }
 
 fn ask(port: u16, payload: &[u8]) -> String {
@@ -370,15 +234,13 @@ fn tcp_errors_hook_and_log_destinations() {
         "--log-destination=none".into(),
         "--verbose".into(),
     ];
-    let quiet = root.path().join("quiet.err");
-    let (d, port) = start(&args, &quiet);
+    let (d, port) = start(&args);
     assert_eq!(
         ask(port, b"git-upload-pack /hidden.git\0"),
         err_pkt("ERR access denied or repository not exported: /hidden.git")
     );
     assert!(ask(port, b"git-upload-pack /pub.git\0host=localhost\0").contains("refs/heads/main"));
-    drop(d);
-    let logged = std::fs::read_to_string(&quiet).unwrap();
+    let logged = d.stop();
     assert!(
         logged.is_empty(),
         "none destination must be silent: {logged}"
@@ -402,8 +264,7 @@ fn tcp_errors_hook_and_log_destinations() {
         args.push(format!("--access-hook={}", hook.display()));
     }
     args.push("--verbose".into());
-    let loud = root.path().join("loud.err");
-    let (d, port) = start(&args, &loud);
+    let (d, port) = start(&args);
     assert_eq!(
         ask(port, b"git-upload-pack /nope.git\0"),
         err_pkt("ERR no such repository: /nope.git")
@@ -417,8 +278,7 @@ fn tcp_errors_hook_and_log_destinations() {
         ask(port, b"git-upload-pack /pub.git\0"),
         err_pkt("ERR no for 127.0.0.1: /pub.git")
     );
-    drop(d);
-    let logged = std::fs::read_to_string(&loud).unwrap();
+    let logged = d.stop();
     assert!(logged.contains("] Ready to rumble\n"), "{logged}");
     assert!(logged.contains("] Connection from 127.0.0.1:"), "{logged}");
     assert!(
@@ -450,7 +310,7 @@ impl Drop for Detached {
 /// that lost the probed port exits, and the daemon is started again.
 #[cfg(unix)]
 fn start_detached(args: &[String], pid_file: &Path) -> (Detached, u16) {
-    for _ in 0..START_ATTEMPTS {
+    for _ in 0..5 {
         let _ = std::fs::remove_file(pid_file);
         let port = free_port();
         let out = arks()
@@ -475,11 +335,13 @@ fn start_detached(args: &[String], pid_file: &Path) -> (Detached, u16) {
             thread::sleep(Duration::from_millis(20));
         };
         let daemon = Detached(pid);
-        if serving(pid, port, || alive(pid)) {
+        if listens(pid, port, || alive(pid)).unwrap() {
             return (daemon, port);
         }
+        // Detached it has no stderr; whether the port was lost shows on the port.
+        assert!(was_lost(port, ""), "the detached daemon ended");
     }
-    panic!("detached daemon lost its port {START_ATTEMPTS} times");
+    panic!("detached daemon lost its port 5 times");
 }
 
 #[cfg(unix)]
@@ -528,10 +390,9 @@ fn user_drops_privileges_after_binding_when_root() {
         String::from_utf8_lossy(&out.stderr).trim_end(),
         "fatal: user not found - no-such-user-arks"
     );
-    let root = tempfile::TempDir::new().unwrap();
     let args: Vec<String> = vec!["--listen=127.0.0.1".into(), "--user=nobody".into()];
-    let (d, _port) = start(&args, &root.path().join("user.err"));
-    let pid = d.0.id().to_string();
+    let (d, _port) = start(&args);
+    let pid = d.id().to_string();
     let deadline = Instant::now() + Duration::from_secs(5);
     while proc_uid(&pid).as_deref() == Some("0") && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));

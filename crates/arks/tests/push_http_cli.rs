@@ -7,11 +7,12 @@
 //! not needed to run these. Governing rules: [[sot:root/arks-remote]] 7d, 7e.
 #![cfg(unix)]
 
-use std::net::{TcpListener, TcpStream};
+mod own_server;
+
+use own_server::Server;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output, Stdio};
 
 fn arks() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_arks"));
@@ -46,20 +47,12 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
-struct Running(Child);
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// A bare remote served over smart HTTP whose `update` hook declines
 /// `refs/heads/main`, plus a clone `w` with one new commit on `main` and a new
 /// branch `topic` at the same commit.
 struct Fixture {
     _tmp: tempfile::TempDir,
-    _server: Running,
+    _server: Server,
     bare: PathBuf,
     work: PathBuf,
     url: String,
@@ -91,27 +84,14 @@ fn fixture() -> Fixture {
     .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let listen = format!("127.0.0.1:{port}");
-    let server = Running(
-        arks()
-            .args(["serve-http", "--listen", &listen, bare.to_str().unwrap()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while TcpStream::connect(&listen).is_err() {
-        assert!(Instant::now() < deadline, "serve-http did not start");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let url = format!("http://{listen}/");
+    let (server, port) = Server::on_free_port(|port| {
+        let mut command = arks();
+        command
+            .args(["serve-http", "--listen", &format!("127.0.0.1:{port}")])
+            .arg(&bare);
+        command
+    });
+    let url = format!("http://127.0.0.1:{port}/");
     ok(tmp.path(), &["clone", "-q", &url, "w"]);
     let work = tmp.path().join("w");
     ok(&work, &["commit", "-q", "--allow-empty", "-m", "two"]);
