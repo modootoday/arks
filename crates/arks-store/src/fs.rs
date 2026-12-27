@@ -172,7 +172,7 @@ impl FilesystemGitStore {
     /// Stores listed in `objects/info/alternates` (absolute paths, or paths
     /// relative to this `objects/` directory; `#` comments skipped).
     /// Cite: <https://git-scm.com/docs/gitrepository-layout> (`objects/info/alternates`).
-    fn alternate_stores(&self) -> &[FilesystemGitStore] {
+    pub fn alternate_stores(&self) -> &[FilesystemGitStore] {
         self.alternates_at(0)
     }
 
