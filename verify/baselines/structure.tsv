@@ -154,7 +154,6 @@ function	crates/arks-hub/src/leaves/pr_checks.rs::fetch_checks	200
 function	crates/arks-hub/src/leaves/ruleset.rs::run	200
 function	crates/arks-hub/src/leaves/search.rs::run	350
 function	crates/arks-hub/src/lib.rs::run_from_args	250
-function	crates/arks-remote/src/dumb.rs::push_dumb_with	200
 function	crates/arks-remote/src/fetch.rs::apply_fetch_from_ad	250
 function	crates/arks-server/src/receive.rs::receive_pack_with	450
 function	crates/arks-server/src/serve/connection.rs::handle_connection_io	700
@@ -231,7 +230,7 @@ function	crates/arks/src/cmd/opt_parse.rs::parse	200
 function	crates/arks/src/cmd/pack_objects/mod.rs::cmd_pack_objects	200
 function	crates/arks/src/cmd/pack_objects/mod.rs::rev_objects	200
 function	crates/arks/src/cmd/pack_objects/repack.rs::build_repack_pack	200
-function	crates/arks/src/cmd/pack_transport.rs::cmd_send_pack	250
+function	crates/arks/src/cmd/pack_transport.rs::cmd_send_pack	200
 function	crates/arks/src/cmd/pick.rs::pick_one	300
 function	crates/arks/src/cmd/plumbing_ext/diag_merge.rs::merge_three	300
 function	crates/arks/src/cmd/plumbing_ext/refs_tx.rs::update_ref_stdin	200

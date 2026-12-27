@@ -633,7 +633,7 @@ fn run_pre_push(
 /// against the receive-pack advertisement, send the ones that need a command,
 /// then map report-status per ref ([[sot:root/arks-remote]] 7d) and print
 /// git-push's status table (<https://git-scm.com/docs/git-push#_output>).
-fn push_network(
+pub(crate) fn push_network(
     repo: &Repository,
     url: &str,
     updates: &[LocalPush],
