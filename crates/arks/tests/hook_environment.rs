@@ -102,6 +102,8 @@ fn a_hook_gets_the_variables_that_git_sets() {
     place.ok("r", "worktree add -q -b lw ../lw");
     fs::create_dir_all(place.top.join("lw/d")).unwrap();
     place.hook("commit-msg", TELL);
+    fs::create_dir_all(place.top.join("o")).unwrap();
+    let from_o = "TOP/o/../r/.git";
     let lw = "dir=TOP/r/.git/worktrees/lw tree=no";
     let lw_files = "TOP/r/.git/worktrees/lw/index TOP/r/.git/worktrees/lw/COMMIT_EDITMSG";
     let whole = "index=TOP/r/.git/index TOP/r/.git/COMMIT_EDITMSG";
@@ -127,6 +129,12 @@ fn a_hook_gets_the_variables_that_git_sets() {
         ("r/sub", vec![], "--git-dir=../.git --work-tree=..", format!("TOP/r dir=TOP/r/.git tree=. prefix=sub/ {whole}")),
         ("r/sub", vec![], "--git-dir=../.git", format!("TOP/r/sub dir=../.git tree=no prefix= {up}")),
         (".", vec![], "--git-dir=r/.git --work-tree=r", format!("TOP/r dir=.git tree=. prefix= {short}")),
+        (".", vec![dir, tree], "", format!("TOP/r dir=TOP/r/.git tree=. prefix= {whole}")),
+        ("o", vec![dir, tree], "", format!("TOP/r dir=TOP/r/.git tree=. prefix= {whole}")),
+        ("o", vec![("GIT_DIR", "../r/.git"), ("GIT_WORK_TREE", "../r")], "", format!("TOP/r dir={from_o} tree=. prefix= index={from_o}/index {from_o}/COMMIT_EDITMSG")),
+        ("o", vec![], "--git-dir=../r/.git --work-tree=../r", format!("TOP/r dir={from_o} tree=. prefix= index={from_o}/index {from_o}/COMMIT_EDITMSG")),
+        ("o", vec![("GIT_DIR", "../r/.git")], "", "TOP/o dir=../r/.git tree=no prefix= index=../r/.git/index ../r/.git/COMMIT_EDITMSG".to_string()),
+        ("r", vec![("GIT_DIR", "./.git")], "", "TOP/r dir=./.git tree=no prefix= index=./.git/index .git/COMMIT_EDITMSG".to_string()),
         ("lw", vec![], "", format!("TOP/lw {lw} prefix= index={lw_files}")),
         ("lw/d", vec![], "", format!("TOP/lw {lw} prefix=d/ index={lw_files}")),
         ("lw", vec![], "--git-dir=.git", format!("TOP/lw {lw} prefix= index={lw_files}")),
@@ -175,6 +183,27 @@ fn a_configured_work_tree_is_named_to_the_hook() {
         // Only the hooks around a commit are told of the index.
         let seen = format!("{seen} index=no ");
         assert!(log.starts_with(&seen), "{cwd} {options}: {log}");
+    }
+}
+
+/// The caller has named the repository, so a hook of git commits there from another one too.
+#[test]
+fn the_repository_that_the_caller_named_counts_in_the_hook() {
+    for (dir, tree) in [("TOP/r/.git", "TOP/r"), ("../r/.git", "../r")] {
+        let place = Place::new();
+        fs::create_dir_all(place.top.join("o")).unwrap();
+        place.ok("o", "init -q -b main");
+        place.ok("o", "commit -q --allow-empty -m other");
+        let commit = "cd ../o && \"$ARKS\" commit -q --no-verify --allow-empty -m hook";
+        place.hook("pre-commit", &format!("#!/bin/sh\n{commit}\n"));
+        fs::write(place.top.join("r/a"), "2\n").unwrap();
+        place.ok("r", "add a");
+        let envs = [("GIT_DIR", dir), ("GIT_WORK_TREE", tree)];
+        let out = place.command("o", &envs, "commit -qm user");
+        assert_eq!(out.status.code(), Some(1), "{dir}: {}", err(&out));
+        let subjects = |r: &str| place.ok(r, "log --format=%s").replace('\n', " ");
+        assert_eq!(subjects("r"), "hook one ", "{dir}");
+        assert_eq!(subjects("o"), "other ", "{dir}");
     }
 }
 
