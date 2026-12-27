@@ -12,6 +12,7 @@
 //! `DELETE` for zero-oid updates.
 
 use crate::advertise::{AdvertisedRef, Advertisement};
+use crate::config::map_refspec;
 use crate::error::RemoteError;
 use crate::fetch::{FetchOptions, FetchOutcome};
 use crate::push::{PushOptions, PushUpdate, objects_to_send, zero_oid};
@@ -113,11 +114,18 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
         });
     }
 
+    let specs = specs_of(repo, remote_name, ad, opts)?;
     download_packs(transport, repo, url)?;
 
+    // The tags that are asked for come with the branches.
     let mut wants: Vec<Oid> = Vec::new();
     for r in &ad.refs {
-        if r.name.starts_with("refs/heads/") && !wants.contains(&r.oid) {
+        let is_wanted = r.name.starts_with("refs/heads/")
+            || (opts.tags == Some(true) && r.name.starts_with("refs/tags/"))
+            || specs
+                .iter()
+                .any(|spec| map_refspec(spec, &r.name).is_some());
+        if is_wanted && !wants.contains(&r.oid) {
             wants.push(r.oid);
         }
     }
@@ -131,7 +139,6 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
         ensure_object_closure(transport, repo, url, tip)?;
     }
 
-    let specs = specs_of(repo, remote_name, ad, opts)?;
     let stored = store_refs(repo, ad, &specs, opts)?;
     if let Some(branch) = &head_branch
         && let Some(rest) = branch.strip_prefix("refs/heads/")
