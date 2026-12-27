@@ -212,6 +212,9 @@ pub fn cmd_branch(args: &[String]) -> CliResult<()> {
     let show_current = p.on("show-current");
     let mut list = p.on("list");
     let repo = open_repo()?;
+    if repo.refs().check_tables("HEAD").is_err() {
+        return Err(CliError::fatal("failed to resolve HEAD as a valid ref"));
+    }
     let commit_arg = |r: &str| -> CliResult<Oid> {
         let o = resolve_rev(&repo, r)
             .map_err(|_| CliError::fatal(format!("malformed object name {r}")))?;

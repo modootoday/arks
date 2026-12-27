@@ -7,7 +7,7 @@ use crate::RefsError;
 use crate::reftable::varint::{get_var_int, put_var_int};
 use arks_oid::{Oid, OidKind};
 use flate2::Compression;
-use flate2::read::ZlibDecoder;
+use flate2::bufread::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use std::io::{Read, Write};
 
@@ -58,16 +58,19 @@ pub struct LogRecord {
     pub update: Option<LogUpdate>,
 }
 
-/// Non-deletion reflog entry payload.
+/// Non-deletion reflog entry payload. Texts are bytes: a commit subject can be in any encoding.
+///
+/// `tz_offset` has the digits of the zone, `130` for `+0130`. The page of the format says minutes;
+/// measured, git 2.56.1 writes and reads the digits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogUpdate {
     pub old_oid: Oid,
     pub new_oid: Oid,
-    pub name: String,
-    pub email: String,
+    pub name: Vec<u8>,
+    pub email: Vec<u8>,
     pub time: u64,
     pub tz_offset: i16,
-    pub message: String,
+    pub message: Vec<u8>,
 }
 
 /// Index record pointing to a child block's start offset in the table.
@@ -82,176 +85,153 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
-/// Encode a single `'r'` block from sorted `RefRecord`s.
-///
-/// `header_off` is `24` (v1) or `28` (v2) when this is the first block in the
-/// table (offset 0), and `0` for subsequent blocks.
-pub fn encode_ref_block(
-    records: &[RefRecord],
-    min_update_index: u64,
-    header_off: usize,
-    restart_interval: usize,
-) -> Result<Vec<u8>, RefsError> {
-    let interval = restart_interval.max(1);
-    let mut body = Vec::new();
-    // Reserve 4-byte block header (block_type + uint24 block_len).
-    body.extend_from_slice(&[BLOCK_TYPE_REF, 0, 0, 0]);
+/// One block in the making. Records go in, in the order of their keys, until one does not fit.
+pub struct BlockWriter {
+    /// The block with its 4-byte header.
+    body: Vec<u8>,
+    restarts: Vec<u32>,
+    last_key: Vec<u8>,
+    count: usize,
+    file_header: usize,
+    limit: usize,
+}
 
-    let mut restarts: Vec<u32> = Vec::new();
-    let mut prev_key: &[u8] = &[];
-
-    for (idx, rec) in records.iter().enumerate() {
-        let key = rec.refname.as_bytes();
-        let is_restart = idx % interval == 0;
-        let prefix_len = if is_restart {
-            let off = (header_off + body.len()) as u32;
-            restarts.push(off);
-            0
-        } else {
-            common_prefix_len(prev_key, key)
-        };
-        let suffix = &key[prefix_len..];
-        let vtype = u64::from(rec.value.value_type());
-        put_var_int(&mut body, prefix_len as u64);
-        put_var_int(&mut body, ((suffix.len() as u64) << 3) | vtype);
-        body.extend_from_slice(suffix);
-
-        let delta = rec
-            .update_index
-            .checked_sub(min_update_index)
-            .ok_or_else(|| {
-                RefsError::Corrupt("reftable: ref update_index < min_update_index".into())
-            })?;
-        put_var_int(&mut body, delta);
-
-        match &rec.value {
-            RefValue::Deletion => {}
-            RefValue::Direct(oid) => body.extend_from_slice(oid.as_bytes()),
-            RefValue::Peeled { value, target } => {
-                body.extend_from_slice(value.as_bytes());
-                body.extend_from_slice(target.as_bytes());
-            }
-            RefValue::Symbolic(target) => {
-                let tb = target.as_bytes();
-                put_var_int(&mut body, tb.len() as u64);
-                body.extend_from_slice(tb);
-            }
+impl BlockWriter {
+    /// `file_header` is the length of the header of the file for the first block in it, and 0
+    /// for every other. That one counts the file header in its length and in its offsets.
+    /// `limit` is the length that the block may have.
+    pub fn new(block_type: u8, file_header: usize, limit: usize) -> Self {
+        Self {
+            body: vec![block_type, 0, 0, 0],
+            restarts: Vec::new(),
+            last_key: Vec::new(),
+            count: 0,
+            file_header,
+            limit,
         }
-        prev_key = key;
     }
 
-    append_restart_table(&mut body, &restarts)?;
-    patch_block_len(&mut body, header_off)?;
-    Ok(body)
-}
-
-/// Encode an `'i'` index block from sorted `IndexRecord`s.
-pub fn encode_index_block(
-    records: &[IndexRecord],
-    restart_interval: usize,
-) -> Result<Vec<u8>, RefsError> {
-    let interval = restart_interval.max(1);
-    let mut body = Vec::new();
-    body.extend_from_slice(&[BLOCK_TYPE_INDEX, 0, 0, 0]);
-
-    let mut restarts: Vec<u32> = Vec::new();
-    let mut prev_key: &[u8] = &[];
-
-    for (idx, rec) in records.iter().enumerate() {
-        let key = rec.last_key.as_slice();
-        let prefix_len = if idx % interval == 0 {
-            restarts.push(body.len() as u32);
+    /// `false` when the record belongs into the next block. The first record always goes in.
+    pub fn add(&mut self, key: &[u8], value_type: u8, value: &[u8]) -> bool {
+        let restart = self.count.is_multiple_of(DEFAULT_RESTART_INTERVAL);
+        let prefix = if restart {
             0
         } else {
-            common_prefix_len(prev_key, key)
+            common_prefix_len(&self.last_key, key)
         };
-        let suffix = &key[prefix_len..];
-        put_var_int(&mut body, prefix_len as u64);
-        put_var_int(&mut body, (suffix.len() as u64) << 3);
-        body.extend_from_slice(suffix);
-        put_var_int(&mut body, rec.offset);
-        prev_key = key;
-    }
+        let suffix = &key[prefix..];
+        let mut record = Vec::with_capacity(suffix.len() + value.len() + 8);
+        put_var_int(&mut record, prefix as u64);
+        put_var_int(
+            &mut record,
+            ((suffix.len() as u64) << 3) | u64::from(value_type),
+        );
+        record.extend_from_slice(suffix);
+        record.extend_from_slice(value);
 
-    append_restart_table(&mut body, &restarts)?;
-    patch_block_len(&mut body, 0)?;
-    Ok(body)
-}
-
-/// Encode a `'g'` (log) block (uncompressed header + zlib-compressed body+restarts).
-pub fn encode_log_block(
-    records: &[LogRecord],
-    restart_interval: usize,
-) -> Result<Vec<u8>, RefsError> {
-    let interval = restart_interval.max(1);
-    let mut raw = Vec::new();
-    let mut restarts: Vec<u32> = Vec::new();
-    let mut prev_key: Vec<u8> = Vec::new();
-
-    for (idx, rec) in records.iter().enumerate() {
-        // Log key = refname + '\0' + (!update_index).to_be_bytes()
-        let mut key = Vec::with_capacity(rec.refname.len() + 9);
-        key.extend_from_slice(rec.refname.as_bytes());
-        key.push(0);
-        key.extend_from_slice(&(!rec.update_index).to_be_bytes());
-
-        let prefix_len = if idx % interval == 0 {
-            restarts.push((4 + raw.len()) as u32);
-            0
-        } else {
-            common_prefix_len(&prev_key, &key)
-        };
-        let suffix = &key[prefix_len..];
-        let vtype: u64 = if rec.update.is_some() { 1 } else { 0 };
-        put_var_int(&mut raw, prefix_len as u64);
-        put_var_int(&mut raw, ((suffix.len() as u64) << 3) | vtype);
-        raw.extend_from_slice(suffix);
-
-        if let Some(u) = &rec.update {
-            raw.extend_from_slice(u.old_oid.as_bytes());
-            raw.extend_from_slice(u.new_oid.as_bytes());
-            put_str(&mut raw, &u.name);
-            put_str(&mut raw, &u.email);
-            put_var_int(&mut raw, u.time);
-            raw.extend_from_slice(&u.tz_offset.to_be_bytes());
-            put_str(&mut raw, &u.message);
+        let restarts = self.restarts.len() + usize::from(restart);
+        let len = self.file_header + self.body.len() + record.len() + 3 * restarts + 2;
+        if self.count > 0 && (len > self.limit || restarts > usize::from(u16::MAX)) {
+            return false;
         }
-        prev_key = key;
+        if restart {
+            let offset = self.file_header + self.body.len();
+            self.restarts.push(offset as u32);
+        }
+        self.body.extend_from_slice(&record);
+        self.last_key = key.to_vec();
+        self.count += 1;
+        true
     }
 
-    append_restart_table(&mut raw, &restarts)?;
+    /// The length that the header of the block will name.
+    pub fn block_len(&self) -> usize {
+        self.file_header + self.body.len() + 3 * self.restarts.len() + 2
+    }
 
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(&raw)
-        .map_err(|e| RefsError::Io(format!("reftable log zlib encode: {e}")))?;
-    let compressed = enc
-        .finish()
-        .map_err(|e| RefsError::Io(format!("reftable log zlib finish: {e}")))?;
+    pub fn last_key(&self) -> &[u8] {
+        &self.last_key
+    }
 
-    let mut block = Vec::with_capacity(4 + compressed.len());
-    block.extend_from_slice(&[BLOCK_TYPE_LOG, 0, 0, 0]);
-    block.extend_from_slice(&compressed);
-    patch_block_len(&mut block, 0)?;
-    Ok(block)
+    pub fn finish(mut self) -> Result<Vec<u8>, RefsError> {
+        append_restart_table(&mut self.body, &self.restarts)?;
+        patch_block_len(&mut self.body, self.file_header)?;
+        Ok(self.body)
+    }
+
+    /// The same for a log block: everything behind its header is deflated, and the header names
+    /// the length before that.
+    pub fn finish_deflated(self) -> Result<Vec<u8>, RefsError> {
+        let plain = self.finish()?;
+        let mut deflated = ZlibEncoder::new(plain[..4].to_vec(), Compression::default());
+        deflated
+            .write_all(&plain[4..])
+            .and_then(|()| deflated.finish())
+            .map_err(|e| RefsError::Io(format!("reftable log zlib encode: {e}")))
+    }
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    put_var_int(out, b.len() as u64);
-    out.extend_from_slice(b);
+/// Key, value type and value of a record.
+pub type Encoded = (Vec<u8>, u8, Vec<u8>);
+
+pub fn encode_ref(rec: &RefRecord, min_update_index: u64) -> Result<Encoded, RefsError> {
+    let delta = rec.update_index.checked_sub(min_update_index);
+    let delta = delta.ok_or_else(|| {
+        RefsError::Corrupt("reftable: ref update_index < min_update_index".into())
+    })?;
+    let mut value = Vec::new();
+    put_var_int(&mut value, delta);
+    match &rec.value {
+        RefValue::Deletion => {}
+        RefValue::Direct(oid) => value.extend_from_slice(oid.as_bytes()),
+        RefValue::Peeled { value: oid, target } => {
+            value.extend_from_slice(oid.as_bytes());
+            value.extend_from_slice(target.as_bytes());
+        }
+        RefValue::Symbolic(target) => put_bytes(&mut value, target.as_bytes()),
+    }
+    let key = rec.refname.as_bytes().to_vec();
+    Ok((key, rec.value.value_type(), value))
+}
+
+pub fn encode_log(rec: &LogRecord) -> Encoded {
+    let mut key = rec.refname.as_bytes().to_vec();
+    key.push(0);
+    key.extend_from_slice(&(!rec.update_index).to_be_bytes());
+    let mut value = Vec::new();
+    let Some(u) = &rec.update else {
+        return (key, 0, value);
+    };
+    value.extend_from_slice(u.old_oid.as_bytes());
+    value.extend_from_slice(u.new_oid.as_bytes());
+    put_bytes(&mut value, &u.name);
+    put_bytes(&mut value, &u.email);
+    put_var_int(&mut value, u.time);
+    value.extend_from_slice(&u.tz_offset.to_be_bytes());
+    put_bytes(&mut value, &u.message);
+    (key, 1, value)
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_var_int(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn get_bytes(buf: &[u8], pos: &mut usize) -> Result<Vec<u8>, RefsError> {
+    let (len, used) = get_var_int(&buf[*pos..])?;
+    *pos += used;
+    let end = usize::try_from(len)
+        .ok()
+        .and_then(|len| pos.checked_add(len));
+    let bytes = end.and_then(|end| buf.get(*pos..end));
+    let bytes = bytes.ok_or_else(|| RefsError::Corrupt("reftable: truncated string".into()))?;
+    *pos += bytes.len();
+    Ok(bytes.to_vec())
 }
 
 fn get_str(buf: &[u8], pos: &mut usize) -> Result<String, RefsError> {
-    let (len, used) = get_var_int(&buf[*pos..])?;
-    *pos += used;
-    let len = len as usize;
-    if *pos + len > buf.len() {
-        return Err(RefsError::Corrupt("reftable: truncated string".into()));
-    }
-    let s = String::from_utf8(buf[*pos..*pos + len].to_vec())
-        .map_err(|_| RefsError::Corrupt("reftable: invalid utf8 string".into()))?;
-    *pos += len;
-    Ok(s)
+    String::from_utf8(get_bytes(buf, pos)?)
+        .map_err(|_| RefsError::Corrupt("reftable: invalid utf8 string".into()))
 }
 
 fn append_restart_table(body: &mut Vec<u8>, restarts: &[u32]) -> Result<(), RefsError> {
@@ -523,24 +503,36 @@ pub fn decode_index_block(block: &[u8]) -> Result<Vec<IndexRecord>, RefsError> {
     Ok(out)
 }
 
-/// Decode all `LogRecord`s from a `'g'` (zlib-compressed) block.
-pub fn decode_log_block(block: &[u8], oid_kind: OidKind) -> Result<Vec<LogRecord>, RefsError> {
-    let (btype, _) = read_block_header(block)?;
+/// Decode the log block at the start of `data`, which can go on behind it. Log blocks are not
+/// aligned: the second value is the length that this one has in the file.
+pub fn decode_log_block(
+    data: &[u8],
+    file_header: usize,
+    oid_kind: OidKind,
+) -> Result<(Vec<LogRecord>, usize), RefsError> {
+    let (btype, block_len) = read_block_header(data)?;
     if btype != BLOCK_TYPE_LOG {
         return Err(RefsError::Corrupt(format!(
             "reftable: expected log block 'g', got 0x{btype:02x}"
         )));
     }
-    let mut dec = ZlibDecoder::new(&block[4..]);
-    let mut raw = Vec::new();
-    dec.read_to_end(&mut raw)
+    // The header names the inflated length.
+    let len = block_len.saturating_sub(file_header);
+    let mut full = Vec::with_capacity(len.max(4));
+    full.extend_from_slice(&data[..4]);
+    let mut inflate = ZlibDecoder::new(&data[4..]);
+    // One byte more than there should be, to see the end or that there is more.
+    let mut plain = inflate.by_ref().take((len as u64).saturating_sub(3));
+    plain
+        .read_to_end(&mut full)
         .map_err(|e| RefsError::Corrupt(format!("reftable: log block zlib inflate: {e}")))?;
-
-    // Re-attach dummy 4-byte header so parse_restarts offsets match.
-    let mut full = Vec::with_capacity(4 + raw.len());
-    full.extend_from_slice(&block[..4]);
-    full.extend_from_slice(&raw);
-    let (rec_end, _restarts) = parse_restarts(&full, 0)?;
+    if full.len() != len {
+        return Err(RefsError::Corrupt(
+            "reftable: log block has another length than its header says".into(),
+        ));
+    }
+    let in_file = 4 + inflate.total_in() as usize;
+    let (rec_end, _restarts) = parse_restarts(&full, file_header)?;
 
     let mut pos = 4usize;
     let mut prev_key = Vec::new();
@@ -578,8 +570,8 @@ pub fn decode_log_block(block: &[u8], oid_kind: OidKind) -> Result<Vec<LogRecord
             0x1 => {
                 let old_oid = read_oid(&full, &mut pos, oid_kind)?;
                 let new_oid = read_oid(&full, &mut pos, oid_kind)?;
-                let name = get_str(&full, &mut pos)?;
-                let email = get_str(&full, &mut pos)?;
+                let name = get_bytes(&full, &mut pos)?;
+                let email = get_bytes(&full, &mut pos)?;
                 let (time, ut) = get_var_int(&full[pos..])?;
                 pos += ut;
                 if pos + 2 > full.len() {
@@ -587,7 +579,7 @@ pub fn decode_log_block(block: &[u8], oid_kind: OidKind) -> Result<Vec<LogRecord
                 }
                 let tz_offset = i16::from_be_bytes([full[pos], full[pos + 1]]);
                 pos += 2;
-                let message = get_str(&full, &mut pos)?;
+                let message = get_bytes(&full, &mut pos)?;
                 Some(LogUpdate {
                     old_oid,
                     new_oid,
@@ -611,5 +603,5 @@ pub fn decode_log_block(block: &[u8], oid_kind: OidKind) -> Result<Vec<LogRecord
             update,
         });
     }
-    Ok(out)
+    Ok((out, in_file))
 }

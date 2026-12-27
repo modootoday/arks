@@ -3,7 +3,7 @@ id: sot:root/v0-2-0-scope-expansion
 title: v0.2.0 scope expansion (E1–E8) — OAuth Device Flow, Actions CLI, replay, maintenance/subtree, reftable, LFS, serve web UI
 status: active
 created: 2026-11-28T09:25:00Z
-updated: 2026-11-28T09:25:00Z
+updated: 2026-12-26T12:30:00Z
 tags: [sot, v0-2-0, scope-expansion, reftable, git-replay, git-lfs, oauth-device-flow, github-actions, maintenance, subtree, self-host-ui]
 verify: docker
 rel:
@@ -23,7 +23,7 @@ rel:
 
 # v0.2.0 scope expansion (E1–E8)
 
-Version **0.2.0** (**Verified (Docker)** — receipt `.spec/evidence/20261128140500-v0-2-0-e1-e8-cleanroom/receipt.json`). Normative specification for expanding `arks` beyond
+Version **0.2.2** (E1–E8 at 0.2.0: **Verified (Docker)** — receipt `.spec/evidence/20261128140500-v0-2-0-e1-e8-cleanroom/receipt.json`). Normative specification for expanding `arks` beyond
 the `v0.1.x` baseline to remove the top real-world adoption friction points while deepening
 multi-agent concurrency and self-host ergonomics.
 
@@ -108,6 +108,39 @@ Executable ladder: [[plan:root/20261128092500]].
 - MUST implement geometric factor-2 compaction and atomic ref transactions across immutable tables.
 - MUST implement `arks refs migrate --ref-format=reftable|files [--no-reflog] [--dry-run]` and
   `arks refs verify [--strict]`.
+- Tables follow the [reftable format](https://git-scm.com/docs/reftable). Where the page and git
+  2.56.1 differ, tables that git wrote decide:
+  - No `r` block is longer than the block size in the header of its table; blocks are filled by
+    size, not by a number of refs. A ref that fits into no block is refused before any change
+    (128, `reftable: transaction failure: entry too large`).
+  - No index block is longer either. An index that needs more has several levels, and the footer
+    names the last one. The page permits one long block, but git 2.56.1 lists no ref at all then.
+  - A `g` block names its inflated length and is not aligned; the next one starts where the
+    deflated data ends. A file that starts with a `g` block has the log position 0, and this
+    block counts the file header in its length and offsets. Two or more `g` blocks are written
+    with a log index and are read without one, too. The time zone has the digits of the zone,
+    not minutes. Names and messages are bytes.
+- Joining tables follows the steps under "Compaction" on that page: `<table>.lock` for each table
+  concerned, `tables.list.lock` free while the new table is written, and only the replaced tables
+  are removed. Log records and deletions are kept as refs are. A table lock that is held is
+  never waited for or removed. A table with an `r` block that is too long, as releases up to 1.3.16
+  and 2.2.5 wrote them, is written anew by the next write and by `pack-refs`; `refs verify`
+  names it.
+- A ref update is done when `tables.list` is renamed. When the tables cannot be joined after it,
+  the command says so and goes on; its exit code does not change. `pack-refs` ends with 255.
+- A `tables.list` that cannot be read, or a table of the list that is missing, damaged or cannot be read,
+  gives what git 2.56.1 gives (git before 2.45 does not know the format). When the list has changed
+  meanwhile, it is read again first, so a list that is only being replaced never counts as empty.
+  - A command that reads sees no refs and no reflogs in the tables. `prune` and `gc` therefore delete what
+    only those refs name, as in git.
+  - A command that changes a ref fails before the change. `pack-refs` and `fetch` end with 254 for the
+    list, 252 for a missing table, 253 for a damaged one and 255 for one that cannot be read; `gc` goes
+    on after `pack-refs` has failed. `refs migrate` ends with 255.
+  - `fsck` and `refs verify` end with 128 and a message; the part of git that checks refs crashes there.
+- Until `arks` reads and writes reflogs in the tables, it MUST NOT lose what is there:
+  `stash pop`, `drop`, `clear` and `branch` refuse before any change when the tables have an entry
+  of `refs/stash` that `.git/logs` has not (`--autostash` takes no entry away), and `refs migrate` refuses before any
+  change when there are reflogs, unless `--no-reflog` is given.
 
 ### 2.7 E6 & E7 — Native Git LFS Client and Server
 - MUST implement canonical Git LFS pointer v1 (`version`, `oid sha256:`, `size`), content-addressed

@@ -25,9 +25,9 @@ pub const REFTABLE_HEAD_STUB: &str = "ref: refs/heads/.invalid\n";
 /// in reftable repositories per Git `Documentation/technical/reftable.txt`.
 pub const REFTABLE_REFS_HEADS_STUB: &str = "this repository uses the reftable format\n";
 
-/// Returns `true` if `git_dir` has an initialized `reftable/tables.list`.
+/// Returns `true` if `git_dir` has a `reftable/tables.list`, also when it cannot be read.
 pub fn is_reftable_dir(git_dir: &Path) -> bool {
-    git_dir.join("reftable").join("tables.list").is_file()
+    stack::is_there(&git_dir.join("reftable").join("tables.list"))
 }
 
 /// Write Git-spec backward-compatibility stubs (`HEAD` and `refs/heads` sentinel file).
@@ -91,9 +91,9 @@ mod tests {
 
     #[test]
     fn table_v1_multi_block_index_and_restart_binary_search() {
-        // Write 150 refs (>64 per block -> triggers multi-block + 'i' index block + restart tables).
+        // More refs than fit into one block: several blocks, an index block and restart tables.
         let mut refs = Vec::new();
-        for i in 0..150u32 {
+        for i in 0..300u32 {
             refs.push(RefRecord {
                 refname: format!("refs/heads/branch-{i:04}"),
                 update_index: 1,

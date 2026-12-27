@@ -1,5 +1,5 @@
-//! The stash as `--autostash` uses it: one entry, made and taken back by the
-//! command itself.
+//! What `--autostash` does with the edits: they are in a commit as `stash` makes it, which is no
+//! entry of the stash unless they cannot be brought back.
 
 use super::apply::stash_apply;
 use super::entry::Says;
@@ -10,15 +10,17 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
+use std::path::Path;
 
-/// `--autostash` of rebase / merge: stash local changes as an entry named
-/// `autostash` and reset the work tree. Returns whether anything was stashed.
-pub(crate) fn autostash_push() -> CliResult<bool> {
-    autostash_push_if(|| Ok(()))
-}
-
-/// The same. `may` can refuse when there is something to stash; nothing has changed then.
-pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResult<bool> {
+/// `--autostash` of rebase, merge and pull: record the local changes in a commit that the file
+/// `note` names, and reset the work tree. As in git, the stash gets no entry. Returns whether
+/// there was anything to set aside.
+///
+/// `may` can refuse when there is something; nothing has changed then.
+pub(crate) fn autostash_set_aside(
+    note: &Path,
+    may: impl FnOnce() -> CliResult<()>,
+) -> CliResult<bool> {
     let mut repo = open_repo()?;
     let o = PushOpts {
         message: Some("autostash".into()),
@@ -30,8 +32,16 @@ pub(crate) fn autostash_push_if(may: impl FnOnce() -> CliResult<()>) -> CliResul
     may()?;
     let work = work_tree(&repo)?;
     crate::cmd::working_tree::may_reset_hard(&repo, &work, &c.head, Refusal::Autostash)?;
-    list::add(&repo, &c.commit, "autostash").map_err(CliError::Msg)?;
-    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head, Refusal::Autostash)?;
+    // From here on the file names the edits, also when this process is killed.
+    arks_refs::write_ref_locked(note, format!("{}\n", c.commit.to_hex()).as_bytes())?;
+    let reset =
+        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &c.head, Refusal::Autostash);
+    if let Err(e) = reset {
+        // The work tree can have lost some of the edits by now.
+        autostash_put(&repo, c.commit);
+        let _ = std::fs::remove_file(note);
+        return Err(e);
+    }
     println!("Created autostash: {}", abbrev_hex(&repo, &c.commit, 7));
     Ok(true)
 }
@@ -46,16 +56,7 @@ fn refused(why: CliError) -> CliError {
     }
 }
 
-/// Take the newest entry out of the stash. `keep` notes its commit, which holds the edits,
-/// before the entry goes: one of the two names them at any time.
-pub(crate) fn autostash_take(keep: impl FnOnce(&Oid) -> CliResult<()>) -> CliResult<()> {
-    let repo = open_repo()?;
-    let newest = entry(&repo, &[])?;
-    keep(&newest.commit)?;
-    stash_drop(&repo, &newest, true)
-}
-
-/// Make edits that were taken out the newest entry again. As in git, what was stopped ends
+/// Make edits that were set aside the newest entry of the stash. As in git, what was stopped ends
 /// also when `refs/stash` is locked; then only the commit has the edits, and its name is told.
 pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> bool {
     let stored = list::add(repo, &edits, "autostash").is_ok();
@@ -65,7 +66,7 @@ pub(crate) fn autostash_put(repo: &Repository, edits: Oid) -> bool {
     stored
 }
 
-/// Bring back edits that were taken out. They become an entry only when they do not apply.
+/// Bring back edits that were set aside. They become an entry only when they do not apply.
 pub(crate) fn autostash_apply(repo: &Repository, edits: Oid) {
     let commit = format!("{}^0", edits.to_hex());
     let applied = stash_apply(&[commit], Says::Nothing, false, false);
@@ -86,7 +87,8 @@ pub(crate) fn autostash_place(repo: &Repository) -> Option<usize> {
     entries.iter().position(|(_, name)| name == "autostash")
 }
 
-/// Re-apply the autostash entry; when it does not apply, keep it and say so.
+/// Re-apply the newest entry, which an older release left; when it does not apply, keep it and
+/// say so.
 pub(crate) fn autostash_pop() -> CliResult<()> {
     let popped = stash_apply(&[], Says::Nothing, false, false).and_then(|()| {
         let repo = open_repo()?;

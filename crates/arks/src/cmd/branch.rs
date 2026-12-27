@@ -211,6 +211,9 @@ fn create_and_switch(
     let head = repo.head_oid().ok();
     let full = branch_ref(name);
     if start.is_none() && head.is_none() {
+        if repo.refs().check_tables("HEAD").is_err() {
+            return Err(CliError::fatal("You are on a branch yet to be born"));
+        }
         let existed = repo.refs().resolve(&full).is_ok();
         if existed && !force_create {
             return Err(CliError::fatal(format!(

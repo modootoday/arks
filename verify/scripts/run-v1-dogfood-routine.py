@@ -3080,7 +3080,7 @@ class DogfoodRunner:
             suite="R11",
             level="D1",
             personality="git",
-            argv=["refs", "migrate", "--ref-format=reftable", "--dry-run"],
+            argv=["refs", "migrate", "--ref-format=reftable", "--no-reflog", "--dry-run"],
             cwd=rt_repo,
             label="R11 refs migrate --ref-format=reftable --dry-run",
         )
@@ -3091,7 +3091,7 @@ class DogfoodRunner:
                 level="D1",
                 severity="P1",
                 title="R11 refs migrate --dry-run mutated .git/reftable",
-                argv=["refs", "migrate", "--ref-format=reftable", "--dry-run"],
+                argv=["refs", "migrate", "--ref-format=reftable", "--no-reflog", "--dry-run"],
                 detail="tables.list created during --dry-run",
             )
         checks.append(rt_dry_ok)
@@ -3100,7 +3100,7 @@ class DogfoodRunner:
             suite="R11",
             level="D2",
             personality="git",
-            argv=["refs", "migrate", "--ref-format=reftable"],
+            argv=["refs", "migrate", "--ref-format=reftable", "--no-reflog"],
             cwd=rt_repo,
             label="R11 refs migrate --ref-format=reftable",
         )
@@ -3111,7 +3111,7 @@ class DogfoodRunner:
                 level="D2",
                 severity="P1",
                 title="R11 refs migrate --ref-format=reftable did not create tables.list",
-                argv=["refs", "migrate", "--ref-format=reftable"],
+                argv=["refs", "migrate", "--ref-format=reftable", "--no-reflog"],
                 detail=f"stdout={r_rt_mig['stdout'][:250]}",
             )
         checks.append(rt_mig_ok)
@@ -3158,7 +3158,7 @@ class DogfoodRunner:
             suite="R11",
             level="D2",
             personality="git",
-            argv=["refs", "migrate", "--ref-format=files"],
+            argv=["refs", "migrate", "--ref-format=files", "--no-reflog"],
             cwd=rt_repo,
             label="R11 refs migrate --ref-format=files round-trip",
         )
@@ -3178,7 +3178,7 @@ class DogfoodRunner:
                 level="D2",
                 severity="P1",
                 title="R11 reftable -> files round-trip lost ref or diverged from stock git",
-                argv=["refs", "migrate", "--ref-format=files"],
+                argv=["refs", "migrate", "--ref-format=files", "--no-reflog"],
                 detail=f"reftable_exists={(rt_repo / '.git/reftable').exists()} git_rc={rc_g_rt} git_sha={out_g_rt.strip()} arks_sha={rt_head_sha} err={err_g_rt[:200]}",
             )
         checks.append(rt_back_ok)

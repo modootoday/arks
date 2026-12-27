@@ -142,10 +142,10 @@ git -C "$R5" commit -q -m "reftable base"
 git -C "$R5" branch feat/rt
 git -C "$R5" tag v0.2.0-rt
 REFS_BEFORE="$(git -C "$R5" show-ref)"
-"$ARKS_BIN" -C "$R5" refs migrate --ref-format=reftable >/dev/null
+"$ARKS_BIN" -C "$R5" refs migrate --ref-format=reftable --no-reflog >/dev/null
 test -f "$R5/.git/reftable/tables.list"
 "$ARKS_BIN" -C "$R5" refs verify --strict >/dev/null
-"$ARKS_BIN" -C "$R5" refs migrate --ref-format=files >/dev/null
+"$ARKS_BIN" -C "$R5" refs migrate --ref-format=files --no-reflog >/dev/null
 REFS_AFTER="$(git -C "$R5" show-ref)"
 [[ "$REFS_BEFORE" == "$REFS_AFTER" ]]
 git -C "$R5" fsck --full --strict >/dev/null

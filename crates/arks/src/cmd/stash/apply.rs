@@ -4,6 +4,7 @@
 //! is kept. Primary: <https://git-scm.com/docs/git-stash>.
 
 use super::entry::Says;
+use super::in_tables::refuse_to_lose_entries;
 use super::{apply_tracked, checkout_blob, commit_entry_map, entry, stash_drop};
 use crate::cmd::status_report::print_long_status;
 use crate::cmd::switch_tree::verify_no_symlink_ancestors;
@@ -91,6 +92,9 @@ pub(super) fn stash_apply(
                     .into(),
             ));
         }
+    }
+    if drop_after {
+        refuse_to_lose_entries(&repo)?;
     }
     let named = entry(&repo, args)?;
     if drop_after {

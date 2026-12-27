@@ -42,6 +42,7 @@ impl From<arks_repo::RepoError> for CliError {
     fn from(e: arks_repo::RepoError) -> Self {
         match e {
             arks_repo::RepoError::Fatal(m) => Self::fatal(m),
+            arks_repo::RepoError::Refs(why @ arks_refs::RefsError::Unreadable { .. }) => why.into(),
             other => Self::Msg(other.to_string()),
         }
     }
@@ -53,6 +54,9 @@ impl From<arks_refs::RefsError> for CliError {
             arks_refs::RefsError::LockFailed(m) => Self::Msg(format!(
                 "{m}; wait and retry with jitter (consider coordinating writers with `arks lease`)"
             )),
+            arks_refs::RefsError::TooLarge | arks_refs::RefsError::Unreadable { .. } => {
+                Self::fatal(e.to_string())
+            }
             other => Self::Msg(other.to_string()),
         }
     }

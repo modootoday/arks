@@ -468,6 +468,7 @@ pub fn resolve_tips(repo: &Repository, o: &RevOpts, default: Option<&str>) -> Cl
             // Without `--default` the command says that there is no commit yet.
             Err(_) if o.default.is_none() => {}
             Err(_) if name == "HEAD" => {
+                crate::cmd::unreadable_refs::refuse_history(repo)?;
                 let branch = crate::reflog::head_label(repo);
                 return Err(CliError::fatal(format!(
                     "your current branch '{branch}' does not have any commits yet"

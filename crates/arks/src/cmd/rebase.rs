@@ -182,7 +182,7 @@ pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
             }
         };
     }
-    start(&p)
+    begin(&p)
 }
 
 fn options(p: &Parsed) -> CliResult<Opts> {
@@ -287,9 +287,21 @@ fn options(p: &Parsed) -> CliResult<Opts> {
 }
 
 /// Start a new rebase.
-fn start(p: &Parsed) -> CliResult<()> {
+fn begin(p: &Parsed) -> CliResult<()> {
+    let mut early = None;
+    let done = start(p, &mut early);
+    if let Some(dir) = early {
+        // It did not come to a rebase.
+        autostash::bring_back(&open_repo()?, &dir)?;
+        fs::remove_dir_all(&dir)?;
+    }
+    done
+}
+
+/// `early` is the state directory with the edits that were set aside, until the rebase begins.
+fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     let o = options(p)?;
-    let mut repo = open_repo()?;
+    let repo = open_repo()?;
     check::refuse_second(&repo, p, &o)?;
     crate::cmd::replay::refuse_exclusive_sequencer_state(
         &repo,
@@ -385,11 +397,12 @@ fn start(p: &Parsed) -> CliResult<()> {
     {
         return Err(CliError::Exit(1, msg.clone()));
     }
-    let mut stashed = false;
+    let dir = repo.git_dir().join(match o.apply {
+        true => "rebase-apply",
+        false => "rebase-merge",
+    });
     if dirty.is_some() && branch_arg.is_some() {
-        drop(repo);
-        stashed = crate::cmd::stash::autostash_push()?;
-        repo = open_repo()?;
+        *early = autostash::set_aside(&dir)?;
     }
     let mut switched_from = None;
     if let Some(b) = &branch_arg {
@@ -511,7 +524,7 @@ fn start(p: &Parsed) -> CliResult<()> {
         root,
         branch_arg.as_deref(),
     ) {
-        go_back(repo, switched_from, stashed)?;
+        go_back(repo, switched_from)?;
         return Err(CliError::Exit(
             1,
             "error: The pre-rebase hook refused to rebase.".into(),
@@ -572,11 +585,10 @@ fn start(p: &Parsed) -> CliResult<()> {
             }
         }
     }
-    let dir = repo.git_dir().join(if o.apply {
-        "rebase-apply"
-    } else {
-        "rebase-merge"
-    });
+    // Before there is a rebase that `--abort` could end: that resets the work tree.
+    if early.is_none() && dirty.is_some() {
+        *early = autostash::set_aside(&dir)?;
+    }
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("head-name"), format!("{head_name}\n"))?;
     fs::write(dir.join("orig-head"), format!("{}\n", head.to_hex()))?;
@@ -614,14 +626,14 @@ fn start(p: &Parsed) -> CliResult<()> {
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .collect();
         if kept.is_empty() {
-            fs::remove_dir_all(&dir)?;
+            if early.is_none() {
+                fs::remove_dir_all(&dir)?;
+            }
             return Err(CliError::Exit(1, "error: nothing to do".into()));
         }
         fs::write(dir.join("end"), format!("{}\n", kept.len()))?;
     }
-    if stashed || (dirty.is_some() && state::set_edits_aside(&dir)?) {
-        autostash::take_out(&dir)?;
-    }
+    early.take();
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
     // Detach HEAD at the new base.
     let work = work_tree(&repo)?;
@@ -1421,8 +1433,8 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
     autostash::bring_back(&repo, dir)?;
     let mut repo = open_repo()?;
     say();
-    let updated = refs::move_others(&mut repo, dir)?;
-    fs::remove_dir_all(dir)?;
+    let updated = refs::move_others(&mut repo, dir).inspect_err(|_| autostash::forget(dir))?;
+    crate::cmd::merge_autostash::remove_state(dir)?;
     if !updated.is_empty() && !o.quiet {
         eprintln!("{updated}");
     }
@@ -1566,7 +1578,7 @@ fn abort(dir: &Path) -> CliResult<()> {
         repo.refs_mut().update("HEAD", &orig, None)?;
     }
     autostash::bring_back(&repo, dir)?;
-    fs::remove_dir_all(dir)?;
+    crate::cmd::merge_autostash::remove_state(dir)?;
     for f in ["MERGE_MSG", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REBASE_HEAD"] {
         let _ = fs::remove_file(repo.git_dir().join(f));
     }
