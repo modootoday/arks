@@ -159,3 +159,16 @@ fn only_fsck_names_a_wrong_checksum() {
     }
     assert_eq!(check(&dir, "fsck").0, Some(0));
 }
+
+/// Without an index a file is one that git does not know: `reset --merge` keeps it.
+#[test]
+fn reset_merge_without_an_index_keeps_an_edited_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repository(tmp.path(), "r");
+    fs::remove_file(dir.join(".git/index")).unwrap();
+    let head = ok(&dir, "rev-parse HEAD");
+    let out = run(&dir, "reset -q --merge HEAD~1");
+    assert_eq!(out.status.code(), Some(128), "{out:?}");
+    assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "edited");
+    assert_eq!(ok(&dir, "rev-parse HEAD"), head);
+}
