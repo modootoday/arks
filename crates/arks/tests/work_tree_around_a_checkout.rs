@@ -258,27 +258,59 @@ fn a_staged_file_goes_only_when_the_work_tree_still_has_what_was_staged() {
     }
 }
 
-/// The name of a file in the index stands above a new file, and an ignore rule matches it.
+/// A file in the index stands in the place of a new directory, in several forms.
 #[test]
 fn a_staged_file_above_a_new_one_is_not_left_beside_it() {
-    let setup = |dir: &Path| {
-        git(dir, &["checkout", "-q", "-b", "old", "main~1"]);
-        write(dir, ".git/info/exclude", "n\n");
-        write(dir, "n", "staged\n");
-        git(dir, &["add", "-f", "n"]);
-        write(dir, "n", "edited\n");
+    type Change = fn(&Path);
+    let edited: Change = |dir| write(dir, "n", "edited\n");
+    let unchanged: Change = |_| ();
+    let unstaged: Change = |dir| {
+        git(dir, &["rm", "-q", "--cached", "n"]);
+        git(dir, &["add", "-f", "-N", "n"]);
     };
-    let commands: [&[&str]; 2] = [&["checkout", "-q", "up"], &["cherry-pick", "-n", "up"]];
-    for (command, goes_on) in commands.into_iter().zip([true, false]) {
-        let [theirs, ours] = ["git", ARKS].map(|program| {
-            let tmp = tempfile::tempdir().unwrap();
-            history(tmp.path());
-            setup(tmp.path());
-            let (code, _) = run(program, tmp.path(), command);
-            (code == Some(0), state(tmp.path()))
-        });
-        assert_eq!(theirs.0, goes_on, "{command:?}");
-        assert_eq!(ours, theirs, "{command:?}");
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut changes = vec![
+        ("edited", edited),
+        ("unchanged", unchanged),
+        ("add -N", unstaged),
+    ];
+    #[cfg(unix)]
+    changes.push(("a link", |dir| {
+        fs::remove_file(dir.join("n")).unwrap();
+        std::os::unix::fs::symlink(dir.join("keep"), dir.join("n")).unwrap();
+    }));
+    let commands: [&[&str]; 3] = [
+        &["checkout", "-q", "up"],
+        &["merge", "-q", "up"],
+        &["cherry-pick", "-n", "up"],
+    ];
+    for (name, change) in changes {
+        for (rule, command) in ["n", "other"]
+            .into_iter()
+            .flat_map(|r| commands.map(|c| (r, c)))
+        {
+            let [theirs, ours] = ["git", ARKS].map(|program| {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path();
+                history(dir);
+                git(dir, &["checkout", "-q", "-b", "old", "main~1"]);
+                write(dir, ".git/info/exclude", &format!("{rule}\n"));
+                write(dir, "n", "staged\n");
+                git(dir, &["add", "-f", "n"]);
+                change(dir);
+                let (code, _) = run(program, dir, command);
+                let kept = fs::symlink_metadata(dir.join("n")).is_ok_and(|m| !m.is_dir());
+                (code == Some(0), kept, state(dir))
+            });
+            let row = format!("{name}, ignored as {rule}: {command:?}");
+            if command[0] == "cherry-pick" {
+                // git goes on, or writes a conflict, where arks stops: the file is kept.
+                assert!(ours.1, "{row}");
+            } else {
+                assert_eq!(theirs.0, rule == "n", "{row}");
+                assert_eq!(ours, theirs, "{row}");
+            }
+        }
     }
 }
 
