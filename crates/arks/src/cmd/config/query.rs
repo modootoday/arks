@@ -4,6 +4,7 @@ use super::loc::{Ent, Loc, common_dir, git_dir};
 use super::types::{bool_value, canonical_lookup, parse_key, typed_out, value_matcher};
 use super::{Ctx, Out};
 use crate::error::{CliError, CliResult};
+use arks_config::UrlParts;
 use std::fs;
 use std::io::Write;
 
@@ -206,72 +207,6 @@ pub(super) fn get_urlmatch(entries: &[Ent], name: &str, url: &str, ctx: &Ctx) ->
     }
     print!("{buf}");
     Ok(())
-}
-
-struct UrlParts {
-    scheme: String,
-    user: Option<String>,
-    host: String,
-    port: Option<String>,
-    path: String,
-}
-
-impl UrlParts {
-    fn parse(u: &str) -> Option<Self> {
-        let (scheme, rest) = u.split_once("://")?;
-        let (auth, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/"),
-        };
-        let (user, hostport) = match auth.rsplit_once('@') {
-            Some((u, h)) => (Some(u.split(':').next().unwrap_or(u).to_string()), h),
-            None => (None, auth),
-        };
-        let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p.to_string())),
-            _ => (hostport, None),
-        };
-        let scheme = scheme.to_ascii_lowercase();
-        let default_port = match scheme.as_str() {
-            "http" => Some("80"),
-            "https" => Some("443"),
-            _ => None,
-        };
-        let port = port.filter(|p| Some(p.as_str()) != default_port);
-        Some(Self {
-            scheme,
-            user,
-            host: host.to_ascii_lowercase(),
-            port,
-            path: path.to_string(),
-        })
-    }
-
-    /// (path length, user match) score when `self` (a config pattern) matches `t`.
-    fn matches(&self, t: &UrlParts) -> Option<(usize, usize)> {
-        if self.scheme != t.scheme || self.port != t.port {
-            return None;
-        }
-        let ph: Vec<&str> = self.host.split('.').collect();
-        let th: Vec<&str> = t.host.split('.').collect();
-        if ph.len() != th.len() || ph.iter().zip(&th).any(|(p, h)| *p != "*" && p != h) {
-            return None;
-        }
-        if let Some(u) = &self.user
-            && t.user.as_deref() != Some(u.as_str())
-        {
-            return None;
-        }
-        let pp = self.path.trim_end_matches('/');
-        let tp = t.path.as_str();
-        let ok = pp.is_empty()
-            || tp == pp
-            || (tp.starts_with(pp) && tp.as_bytes().get(pp.len()) == Some(&b'/'));
-        if !ok {
-            return None;
-        }
-        Some((pp.len() + 1, usize::from(self.user.is_some())))
-    }
 }
 
 fn editor() -> String {

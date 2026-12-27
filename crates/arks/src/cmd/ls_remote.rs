@@ -146,6 +146,7 @@ pub fn cmd_ls_remote(args: &[String]) -> CliResult<()> {
         )));
     }
     let patterns: Vec<&String> = operands.iter().skip(1).collect();
+    let _name = arks_remote::talk_to_remote(&remote);
     let refs = arks_remote::ls_remote(&url).map_err(|e| CliError::fatal(e.to_string()))?;
     let mut rows: Vec<(String, String)> = refs
         .into_iter()

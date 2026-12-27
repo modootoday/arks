@@ -20,6 +20,7 @@ mod parse;
 mod place;
 mod set;
 mod text;
+mod url_match;
 
 pub use command_line::parse_config_parameters;
 pub use ident::{Ident, IdentError, IdentRole, resolve_ident};
@@ -32,3 +33,4 @@ pub use set::{
     in_another_repository, is_in_another_repository, name_git_dir, parse_bool, push_cli_override,
 };
 pub use text::{Entries, Entry, config_bool, config_number, entries};
+pub use url_match::UrlParts;

@@ -18,9 +18,11 @@
 
 use crate::credential::{CredentialSource, resolve_authorization};
 use crate::error::RemoteError;
-use crate::plain_http::exchange_cleartext;
+use crate::of_remote::Proxies;
+use crate::plain_http::{exchange_cleartext, unknown_kind};
 use crate::transport::{HttpRequest, HttpResponse, Transport};
 use crate::url::prepare_url_with_source;
+use arks_net::proxy::{Proxy, ProxyKind};
 use std::io::Read;
 use std::time::Duration;
 
@@ -29,6 +31,7 @@ pub struct UreqTransport {
     agent: Option<ureq::Agent>,
     source: CredentialSource,
     discovered: bool,
+    proxies: Proxies,
 }
 
 impl UreqTransport {
@@ -48,6 +51,7 @@ impl UreqTransport {
             agent: None,
             source,
             discovered,
+            proxies: Proxies::new(),
         }
     }
 
@@ -61,7 +65,11 @@ impl UreqTransport {
 
     /// Built on first `https://` exchange with the shared CA + proxy policy
     /// ([[sot:root/cloud-agent-dropin]] §T).
-    fn https_agent(&mut self, url: &str) -> Result<&ureq::Agent, RemoteError> {
+    fn https_agent(
+        &mut self,
+        url: &str,
+        proxy: Option<&Proxy>,
+    ) -> Result<&ureq::Agent, RemoteError> {
         if self.agent.is_none() {
             let base = ureq::AgentBuilder::new()
                 .redirects(0)
@@ -69,7 +77,13 @@ impl UreqTransport {
                 .timeout_read(Duration::from_secs(120))
                 .timeout_write(Duration::from_secs(120))
                 .user_agent("arks/0.0.0");
-            let builder = arks_net::HttpsPolicy::from_environment()
+            let mut policy = arks_net::HttpsPolicy::from_environment();
+            if let Some(proxy) = proxy.filter(|p| p.kind != ProxyKind::Http) {
+                return Err(unknown_kind(proxy, "https"));
+            }
+            policy.proxy = proxy.map(Proxy::address);
+            policy.no_proxy.clear();
+            let builder = policy
                 .apply(base, arks_net::url_host(url))
                 .map_err(RemoteError::Http)?;
             self.agent = Some(builder.build());
@@ -144,10 +158,18 @@ impl UreqTransport {
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
         let effective_auth = if extra_has_auth { None } else { authorization };
+        let proxy = self.proxies.of(url)?;
         if url.starts_with("http://") {
-            return exchange_cleartext(request, url, effective_auth, &extra_headers);
+            let Some(proxy) = proxy else {
+                return exchange_cleartext(request, url, None, effective_auth, &extra_headers);
+            };
+            return self.proxies.exchange(&proxy, |login| {
+                let login = login.map(|l| ("Proxy-Authorization".to_string(), l));
+                let headers: Vec<_> = extra_headers.iter().cloned().chain(login).collect();
+                exchange_cleartext(request, url, Some(&proxy), effective_auth, &headers)
+            });
         }
-        let agent = self.https_agent(url)?;
+        let agent = self.https_agent(url, proxy.as_ref())?;
         // Any method: a push to a WebDAV server also needs `LOCK`, `MKCOL` and others.
         let mut call = agent.request(&request.method, url);
         for (name, value) in &request.headers {

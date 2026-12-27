@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ipv6;
+pub mod proxy;
 
 use arks_config::ConfigSet;
 use std::env;
