@@ -53,7 +53,8 @@ pub enum Order {
 /// A ref-selection request pending `--exclude` patterns.
 #[derive(Clone, Debug)]
 enum RefSel {
-    All,
+    /// `true`: with the `HEAD` of every other worktree.
+    All(bool),
     Prefix(&'static str, Option<String>),
     Glob(String),
 }
@@ -64,6 +65,8 @@ pub struct RevOpts {
     pub revs: Vec<String>,
     negate: bool,
     pending_excludes: Vec<String>,
+    /// `--single-worktree`, for what `--all` after it means.
+    single_worktree: bool,
     pub max_count: Option<usize>,
     pub skip: usize,
     pub since: Option<i64>,
@@ -136,7 +139,7 @@ impl RevOpts {
     pub fn take(&mut self, a: &mut Args<'_>) -> CliResult<bool> {
         let cur = a.cur();
         match cur {
-            "--all" => self.add_refs(RefSel::All),
+            "--all" => self.add_refs(RefSel::All(!self.single_worktree)),
             "--branches" => self.add_refs(RefSel::Prefix("refs/heads/", None)),
             "--tags" => self.add_refs(RefSel::Prefix("refs/tags/", None)),
             "--remotes" => self.add_refs(RefSel::Prefix("refs/remotes/", None)),
@@ -207,7 +210,8 @@ impl RevOpts {
                 ));
             }
             // Bitmaps, progress and alternates do not change the result.
-            "--use-bitmap-index" | "--alternate-refs" | "--single-worktree" => {}
+            "--use-bitmap-index" | "--alternate-refs" => {}
+            "--single-worktree" => self.single_worktree = true,
             _ => return self.take_valued(a),
         }
         Ok(true)
@@ -311,7 +315,8 @@ impl RevOpts {
         let neg = if self.negate { "^" } else { "" };
         // Encoded as a pseudo revision resolved later.
         let code = match sel {
-            RefSel::All => "all".to_string(),
+            RefSel::All(true) => "all".to_string(),
+            RefSel::All(false) => "here".to_string(),
             RefSel::Prefix(p, pat) => format!("prefix\u{1}{p}\u{1}{}", pat.unwrap_or_default()),
             RefSel::Glob(g) => format!("glob\u{1}{g}"),
         };
@@ -343,7 +348,7 @@ pub(crate) fn select_refs(repo: &Repository, code: &str) -> CliResult<Vec<String
         .collect();
     refs.sort();
     let mut out: Vec<String> = match sel.split('\u{1}').collect::<Vec<_>>().as_slice() {
-        ["all"] => {
+        ["all" | "here"] => {
             let mut v = refs.clone();
             if repo.head_oid().is_ok() {
                 v.push("HEAD".into());

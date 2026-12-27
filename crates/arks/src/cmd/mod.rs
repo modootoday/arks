@@ -101,6 +101,7 @@ pub mod notes;
 mod operation;
 pub mod opt_parse;
 pub(crate) mod other_format;
+pub(crate) mod other_heads;
 pub(crate) mod other_repository;
 pub mod pack_bitmap;
 pub mod pack_objects;
