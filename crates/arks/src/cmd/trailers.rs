@@ -382,14 +382,21 @@ pub fn append_line(msg: &str, line: &str, at_end: bool) -> String {
     let lay = layout(&text, &opts);
     let (body, tail) = text.split_at(text.len() - lay.tail.len());
     if body.trim_end_matches('\n') == line || lay.has_block && body.lines().last() == Some(line) {
-        return text;
+        // Lines behind it stay as they are, also a last one without its end.
+        return if tail.is_empty() {
+            text
+        } else {
+            msg.to_string()
+        };
     }
     let (body, tail) = if at_end || body.trim().is_empty() {
         (&text[..], "")
     } else {
         (body, tail)
     };
-    let gap = if lay.has_block { "" } else { "\n" };
+    // A blank line at the end of the message is the gap already.
+    let parted = !body.trim().is_empty() && body.ends_with("\n\n");
+    let gap = if lay.has_block || parted { "" } else { "\n" };
     // A last line without its end stays so.
     let tail = match msg.ends_with('\n') {
         true => tail,

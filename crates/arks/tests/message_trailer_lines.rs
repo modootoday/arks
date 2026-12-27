@@ -135,3 +135,77 @@ fn texts_of_m_keep_their_line_ends() {
         assert_eq!(message(at), format!("{want}\n"), "{args:?}");
     }
 }
+
+/// A blank line at the end stands between the message and the sign-off, and a message that is
+/// signed already keeps a last line without an end.
+#[test]
+fn blank_lines_at_the_end_are_not_doubled() {
+    let dir = repository();
+    let at = dir.path();
+    let write = |text: &str| {
+        fs::write(at.join("m"), text).unwrap();
+        [
+            "commit",
+            "-q",
+            "--allow-empty",
+            "--cleanup=verbatim",
+            "-F",
+            "m",
+        ]
+    };
+    arks(
+        at,
+        &[&write(&format!("s\n\n{LINE}\n#x"))[..], &["-s"]].concat(),
+    );
+    assert_eq!(message(at), format!("s\n\n{LINE}\n#x\n"));
+
+    fs::write(at.join("f"), "1\n").unwrap();
+    arks(at, &["add", "f"]);
+    arks(at, &write("s\n\ntext\n\n#x\n\n"));
+    let signed = [
+        "rebase",
+        "-q",
+        "--signoff",
+        "--force-rebase",
+        "--apply",
+        "@^",
+    ];
+    arks(at, &signed);
+    assert_eq!(message(at), format!("s\n\ntext\n\n#x\n\n{LINE}\n\n"));
+}
+
+/// A message that ends with the sign-off gets a last line end, in a commit and in a mail.
+#[test]
+fn a_message_that_is_signed_already_ends_its_last_line() {
+    for behind in ["", "\n", "\n#x"] {
+        let dir = repository();
+        let at = dir.path();
+        fs::write(at.join("m"), format!("s\n\ntext\n\n{LINE}{behind}")).unwrap();
+        fs::write(at.join("f"), "1\n").unwrap();
+        arks(at, &["add", "f"]);
+        arks(at, &["commit", "-q", "--cleanup=verbatim", "-F", "m"]);
+        let (last, end) = match behind {
+            "\n#x" => ("#x\n", behind),
+            _ => ("", "\n"),
+        };
+        let mail = arks(at, &["format-patch", "-s", "-1", "--stdout"]);
+        let text = format!("s\n\ntext\n\n{LINE}\n{last}");
+        assert!(mail.contains(&format!("{text}---\n")), "{behind:?}: {mail}");
+
+        let amend = [
+            "commit",
+            "-q",
+            "--amend",
+            "-s",
+            "--no-edit",
+            "--cleanup=verbatim",
+        ];
+        arks(at, &amend);
+        assert_eq!(message(at), format!("s\n\ntext\n\n{LINE}{end}\n"));
+
+        fs::write(at.join("mail"), mail).unwrap();
+        arks(at, &["reset", "-q", "--hard", "@^"]);
+        arks(at, &["am", "-q", "mail"]);
+        assert_eq!(message(at), format!("{text}\n"));
+    }
+}
