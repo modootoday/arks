@@ -10,6 +10,7 @@
 
 use crate::cmd::diffcore::options::Args;
 use crate::cmd::mailmap::Mailmap;
+use crate::cmd::rev_path;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -117,19 +118,14 @@ fn object_of(repo: &Repository, name: &str) -> CliResult<Oid> {
     if name.starts_with(":/") {
         return Err(CliError::fatal(format!("Not a valid object name {name}")));
     }
-    resolve_rev(repo, name).map_err(|e| no_object(name, e))
+    resolve_rev(repo, name).map_err(|e| no_object(repo, name, e))
 }
 
 /// The error for `name`: git's own where a path is not there, without the hint for another one.
-fn no_object(name: &str, error: CliError) -> CliError {
-    let CliError::Exit(128, text) = &error else {
-        return CliError::fatal(format!("Not a valid object name {name}"));
-    };
-    match name.split_once(':') {
-        Some((rev, path)) if text.contains("\nhint: ") && !rev.is_empty() => {
-            CliError::fatal(format!("path '{path}' does not exist in '{rev}'"))
-        }
-        _ => error,
+fn no_object(repo: &Repository, name: &str, error: CliError) -> CliError {
+    match error {
+        CliError::Exit(128, _) => rev_path::error_without_hint(repo, name).unwrap_or(error),
+        _ => CliError::fatal(format!("Not a valid object name {name}")),
     }
 }
 

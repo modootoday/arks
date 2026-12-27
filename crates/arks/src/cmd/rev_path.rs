@@ -51,7 +51,31 @@ pub(crate) fn entry(repo: &Repository, rev: &str) -> Option<CliResult<Entry>> {
         Err(error @ CliError::Exit(..)) => Err(error),
         Err(_) => Err(CliError::fatal(format!("invalid object name '{tree}'."))),
     };
-    Some(found.and_then(|oid| in_tree(repo, &oid, tree, path)))
+    Some(found.and_then(|oid| in_tree(repo, &oid, tree, path, true)))
+}
+
+/// The tree before the colon of `rev`, its name and the path behind the colon.
+fn tree_and_path<'t>(repo: &Repository, rev: &'t str) -> Option<(Oid, &'t str, &'t str)> {
+    let (tree, path) = rev.split_at(colon(rev)?);
+    let oid = resolve_rev(repo, tree).ok()?;
+    let oid = peel_to_kind(repo, &oid, ObjKind::Tree, rev).ok()?;
+    Some((oid, tree, &path[1..]))
+}
+
+/// Whether `rev` names an entry whose relative path has no place in the repository.
+pub(crate) fn leads_out(repo: &Repository, rev: &str) -> bool {
+    let path = match rev.strip_prefix(':') {
+        Some(rest) => Some(stage_and_path(rest).1),
+        None => tree_and_path(repo, rev).map(|(_, _, path)| path),
+    };
+    path.is_some_and(|path| from_top(repo, path).is_err())
+}
+
+/// The error for the entry of a tree that `rev` names, without the hint for another path.
+/// `None` where `rev` names no tree or its entry is there.
+pub(crate) fn error_without_hint(repo: &Repository, rev: &str) -> Option<CliError> {
+    let (oid, tree, path) = tree_and_path(repo, rev)?;
+    in_tree(repo, &oid, tree, path, false).err()
 }
 
 /// The top of the work tree and the current directory below it, which is empty at the top.
@@ -117,8 +141,9 @@ fn find(repo: &Repository, tree: &Oid, path: &str) -> Option<(TreeMode, Oid)> {
     (!path.ends_with('/') || found.0.is_tree()).then_some(found)
 }
 
-/// The entry at `path` of `tree`, which `rev` names.
-fn in_tree(repo: &Repository, tree: &Oid, rev: &str, path: &str) -> CliResult<Entry> {
+/// The entry at `path` of `tree`, which `rev` names. With `hint` the error names the path from
+/// the current directory when that is there.
+fn in_tree(repo: &Repository, tree: &Oid, rev: &str, path: &str, hint: bool) -> CliResult<Entry> {
     let full = from_top(repo, path)?;
     if let Some((mode, oid)) = find(repo, tree, &full) {
         let mode = u32::from_str_radix(mode.as_str(), 8).unwrap_or(0);
@@ -133,7 +158,8 @@ fn in_tree(repo: &Repository, tree: &Oid, rev: &str, path: &str) -> CliResult<En
             "path '{full}' exists on disk, but not in '{rev}'"
         )));
     }
-    if let Some(meant) = below_here(repo, path)
+    if hint
+        && let Some(meant) = below_here(repo, path)
         && !is_relative(path)
         && find(repo, tree, &meant).is_some()
     {
@@ -147,23 +173,28 @@ fn in_tree(repo: &Repository, tree: &Oid, rev: &str, path: &str) -> CliResult<En
     )))
 }
 
-/// The entry of the index that `text`, which begins with a colon, names.
-fn in_index(repo: &Repository, text: &str) -> CliResult<Entry> {
-    let rest = text.strip_prefix(':').unwrap_or(text);
-    let (stage, path) = match rest.split_once(':') {
+/// The stage and the path in `<n>:<path>` or `<path>`.
+fn stage_and_path(text: &str) -> (Option<u8>, &str) {
+    match text.split_once(':') {
         Some(("0", path)) => (Some(0), path),
         Some(("1", path)) => (Some(1), path),
         Some(("2", path)) => (Some(2), path),
         Some(("3", path)) => (Some(3), path),
-        _ => (None, rest),
-    };
+        _ => (None, text),
+    }
+}
+
+/// The entry of the index that `text`, which begins with a colon, names.
+fn in_index(repo: &Repository, text: &str) -> CliResult<Entry> {
+    let rest = text.strip_prefix(':').unwrap_or(text);
+    let (stage, path) = stage_and_path(rest);
     let full = from_top(repo, path)?;
     let index = crate::util::read_index(repo)?;
     let wanted = stage.unwrap_or(0);
     if let Some(entry) = index
         .entries
         .iter()
-        .find(|e| e.path == full && e.stage() == wanted)
+        .find(|e| e.path == full && e.stage() == u16::from(wanted))
     {
         return Ok(Entry {
             oid: entry.oid,
