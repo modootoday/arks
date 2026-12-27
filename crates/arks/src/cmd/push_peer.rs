@@ -2,7 +2,7 @@
 
 use crate::error::{CliError, CliResult};
 use arks_oid::Oid;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ops::Deref;
 
 /// The refs of the receiving end, for the names, `--prune`, `--mirror` and the decision on each
@@ -10,8 +10,9 @@ use std::ops::Deref;
 pub(crate) struct PeerRefs {
     url: String,
     refs: Vec<(String, Oid)>,
-    /// For a server that only hands out files: the refs whose own file was asked for.
-    asked: Option<HashSet<String>>,
+    /// For a server that only hands out files: the refs whose own file was asked for, and
+    /// whether it is there.
+    asked: Option<HashMap<String, bool>>,
 }
 
 impl Deref for PeerRefs {
@@ -36,7 +37,7 @@ impl PeerRefs {
         Ok(Self {
             url: url.to_string(),
             refs,
-            asked: plain.then(HashSet::new),
+            asked: plain.then(HashMap::new),
         })
     }
 
@@ -48,15 +49,39 @@ impl PeerRefs {
         };
         let new: Vec<String> = names
             .into_iter()
-            .filter(|n| asked.insert(n.clone()))
+            .filter(|n| asked.insert(n.clone(), false).is_none())
             .collect();
         for (name, id) in arks_remote::own_files_of_refs(&self.url, &new)? {
+            asked.insert(name.clone(), true);
             match self.refs.iter_mut().find(|(n, _)| *n == name) {
                 Some(known) => known.1 = id,
                 None => self.refs.push((name, id)),
             }
         }
         Ok(())
+    }
+
+    /// Can these refs be deleted? As with git, not on a plain server where the branch of `HEAD` has
+    /// no file. A ref that has none itself is refused later and alone, but `--dry-run` does not
+    /// know that.
+    pub fn check_deletions(&self, names: &[&str], dry_run: bool) -> CliResult<()> {
+        let Some(asked) = &self.asked else {
+            return Ok(());
+        };
+        let to_delete = |name: &&str| dry_run || asked.get(*name) == Some(&true);
+        if !names.iter().any(to_delete) {
+            return Ok(());
+        }
+        match arks_remote::head_branch_without_file(&self.url)? {
+            Some(head) => Err(CliError::Exit(
+                1,
+                format!(
+                    "error: cannot delete a ref: '{head}', the branch of HEAD, has no file on the server\nerror: failed to push some refs to '{}'",
+                    self.url
+                ),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// The same for the refs that `dst` can mean.

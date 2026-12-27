@@ -198,6 +198,13 @@ impl Case {
         (out.status.code(), said)
     }
 
+    /// Every file with refs on the server.
+    fn refs(&self) -> Vec<Option<String>> {
+        let read = |name: &str| fs::read_to_string(self.server.join(name)).ok();
+        let loose = ["main", "side", "other"].map(|b| read(&format!("refs/heads/{b}")));
+        [loose.to_vec(), vec![read("packed-refs")]].concat()
+    }
+
     fn has(&self, branch: &str) -> Option<String> {
         let text = fs::read_to_string(self.server.join("refs/heads").join(branch)).ok()?;
         Some(text.trim().to_string())
@@ -274,6 +281,71 @@ fn a_file_with_content_stays_when_it_cannot_be_written() {
     assert_eq!(code, Some(1), "{said}");
     assert_eq!(case.has("full"), Some(one));
     assert!(case.deleted.lock().unwrap().is_empty());
+}
+
+// The three tests below state what git 2.43.0 and 2.56.1 do.
+
+#[test]
+fn a_branch_without_a_file_is_not_deleted() {
+    for lock_makes_file in [true, false] {
+        let case = Case::with(false, lock_makes_file);
+        case.pack("side");
+        ok(&case.own, &["fetch", "-q", "origin"]);
+        let tracking = ["rev-parse", "refs/remotes/origin/side"];
+        let one = ok(&case.own, &tracking);
+        let before = case.refs();
+        for args in [&[":side"][..], &["--prune", "refs/heads/s*:refs/heads/s*"]] {
+            let (code, said) = case.push(args);
+            assert_eq!(code, Some(1), "{args:?}: {said}");
+            assert!(said.contains("side (cannot remove)"), "{args:?}: {said}");
+            assert_eq!(case.refs(), before, "{args:?}");
+            assert_eq!(ok(&case.own, &tracking), one, "{args:?}");
+        }
+        let (code, said) = case.push(&["--dry-run", ":side"]);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(case.refs(), before);
+
+        // The other refs of the push go through.
+        assert_eq!(case.push(&["main:other"]).0, Some(0));
+        let (code, said) = case.push(&["--delete", "side", "other"]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("[deleted]"), "{said}");
+        assert_eq!(case.refs(), before);
+
+        // The file goes, and the packed id counts again.
+        case.commit(&["-m", "two"]);
+        assert_eq!(case.push(&["main:side"]).0, Some(0));
+        assert_eq!(case.push(&[":side"]).0, Some(0));
+        assert_eq!(case.refs(), before);
+    }
+}
+
+#[test]
+fn nothing_is_deleted_when_the_branch_of_head_has_no_file() {
+    let case = Case::new(true);
+    assert_eq!(case.push(&["main:side"]).0, Some(0));
+    case.commit(&["-m", "two"]);
+    let before = case.refs();
+    for args in [&[":side"][..], &["--dry-run", ":side"], &[":side", "main"]] {
+        let (code, said) = case.push(args);
+        assert_eq!(code, Some(1), "{args:?}: {said}");
+        assert!(said.contains("refs/heads/main"), "{args:?}: {said}");
+        assert_eq!(case.refs(), before, "{args:?}");
+    }
+}
+
+#[test]
+fn a_branch_that_only_the_listing_names_is_not_deleted_again() {
+    for lock_makes_file in [true, false] {
+        let case = Case::with(false, lock_makes_file);
+        assert_eq!(case.push(&["main:side"]).0, Some(0));
+        ok(&case.server, &["update-server-info"]);
+        assert_eq!(case.push(&[":side"]).0, Some(0));
+        let (code, said) = case.push(&[":side"]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("side (cannot remove)"), "{said}");
+        assert_eq!(case.has("side"), None);
+    }
 }
 
 #[test]

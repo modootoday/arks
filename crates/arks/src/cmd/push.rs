@@ -755,7 +755,7 @@ pub(crate) fn push_network(
     repo: &Repository,
     url: &str,
     updates: &[LocalPush],
-    remote_refs: &[(String, Oid)],
+    remote_refs: &PeerRefs,
     push_options: &[String],
     opts: &LocalPushOpts,
 ) -> CliResult<Vec<PushStatus>> {
@@ -788,6 +788,10 @@ pub(crate) fn push_network(
             *s = PushStatus::Rejected("atomic push failed");
         }
     }
+    let deleted = updates.iter().zip(&statuses);
+    let deleted = deleted.filter(|(_, status)| **status == PushStatus::Deleted);
+    let deleted: Vec<&str> = deleted.map(|(u, _)| u.dst.as_str()).collect();
+    remote_refs.check_deletions(&deleted, opts.dry_run)?;
     let send: Vec<usize> = (0..updates.len())
         .filter(|&i| sendable(&statuses[i]))
         .collect();
