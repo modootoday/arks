@@ -174,3 +174,65 @@ fn a_name_that_two_remotes_have() {
         followed(program, root, &["checkout", "far"], "far", up);
     }
 }
+
+/// `refs/` and `remotes/` in front of `<remote>/<branch>` are no part of the name.
+#[test]
+fn the_long_names_of_a_start() {
+    let far = "origin refs/heads/far";
+    for program in programs() {
+        for (args, name, upstream) in [
+            (&["checkout", "-t", "remotes/origin/far"][..], "far", far),
+            (&["checkout", "-t", "refs/remotes/origin/far"], "far", far),
+            (&["switch", "-t", "remotes/origin/far"], "far", far),
+            (&["switch", "-c", "n", "remotes/origin/far"], "n", far),
+            (&["checkout", "-b", "n", "remotes/origin/far"], "n", far),
+            (&["checkout", "-B", "n", "origin/far"], "n", far),
+            (
+                &["checkout", "-t", "-b", "n", "heads/main"],
+                "n",
+                ". refs/heads/main",
+            ),
+            (
+                &["checkout", "-t", "-b", "n", "HEAD"],
+                "n",
+                ". refs/heads/main",
+            ),
+            (&["checkout", "-t", "-b", "n"], "n", ". refs/heads/main"),
+        ] {
+            let dir = repository();
+            followed(program, dir.path(), args, name, upstream);
+        }
+        for command in ["checkout", "switch"] {
+            let dir = repository();
+            let args = [command, "--no-track", "remotes/origin/far"];
+            let out = run(program, dir.path(), &args);
+            assert_eq!(out.status.code(), Some(0), "{program} {args:?}");
+            let refs = ok(
+                dir.path(),
+                &["for-each-ref", "refs/heads", "--format=%(refname)"],
+            );
+            assert_eq!(
+                refs, "refs/heads/far\nrefs/heads/main",
+                "{program} {args:?}"
+            );
+            let out = run(ARKS, dir.path(), &["config", "branch.far.remote"]);
+            assert_eq!(out.status.code(), Some(1), "{program} {args:?}");
+        }
+        // What cannot be followed is refused before the branch is there.
+        let dir = repository();
+        let root = dir.path();
+        ok(root, &["tag", "t"]);
+        let no_branch = "starting point 't' is not a branch\n";
+        refused(
+            program,
+            root,
+            &["checkout", "-t", "-b", "n", "t"],
+            no_branch,
+        );
+        refused(program, root, &["switch", "-t", "-c", "n", "t"], no_branch);
+        let short = "fatal: missing branch name; try -b\n";
+        refused(program, root, &["checkout", "-t", "remotes/far"], short);
+        let taken = "fatal: a branch named 'main' already exists\n";
+        refused(program, root, &["checkout", "-t", "refs/heads/main"], taken);
+    }
+}

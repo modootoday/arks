@@ -4,6 +4,7 @@ mod first_checkout;
 mod for_branches;
 mod guess;
 mod orphan;
+mod start_name;
 
 use self::orphan::{checkout_orphan, switch_orphan};
 use crate::cmd::hook_points;
@@ -21,6 +22,7 @@ use arks_refs::RefTarget;
 use first_checkout::{first_checkout, move_files};
 use for_branches::{is_for_branches, refuse_no_commit, refuse_path_options, refuse_without_paths};
 use guess::{guess_for_checkout, guess_remote_branch};
+use start_name::{branch_after_remote, full_start, is_of_a_remote, upstream_of};
 use std::collections::HashMap;
 use std::fs;
 
@@ -155,33 +157,7 @@ pub(crate) fn set_upstream(
         };
         return Ok(Some(format!("branch '{short}' set up to track '{shown}'.")));
     }
-    let local = if start.starts_with("refs/heads/") {
-        start.to_string()
-    } else {
-        format!("refs/heads/{start}")
-    };
-    let remote_full = if start.starts_with("refs/remotes/") {
-        start.to_string()
-    } else {
-        format!("refs/remotes/{start}")
-    };
-    let (remote, merge, shown) = if repo.refs().resolve(&local).is_ok() {
-        (
-            ".".to_string(),
-            local.clone(),
-            local.trim_start_matches("refs/heads/").to_string(),
-        )
-    } else if repo.refs().resolve(&remote_full).is_ok() {
-        let rest = remote_full.trim_start_matches("refs/remotes/");
-        let (r, b) = rest
-            .split_once('/')
-            .ok_or_else(|| CliError::fatal(format!("not a valid upstream: {start}")))?;
-        (r.to_string(), format!("refs/heads/{b}"), rest.to_string())
-    } else {
-        return Err(CliError::fatal(format!(
-            "cannot set up tracking information; starting point '{start}' is not a branch"
-        )));
-    };
+    let (remote, merge, shown) = upstream_of(repo, start)?;
     crate::cmd::config::cmd_config(&[format!("branch.{short}.remote"), remote])?;
     crate::cmd::config::cmd_config(&[format!("branch.{short}.merge"), merge])?;
     Ok(Some(format!("branch '{short}' set up to track '{shown}'.")))
@@ -229,6 +205,13 @@ fn create_and_switch(
             "a branch named '{name}' already exists"
         )));
     }
+    // The ref of the start, while `HEAD` still names the old branch. What cannot be an upstream
+    // is refused before the branch is there.
+    let start_ref = full_start(&repo, start.unwrap_or("HEAD"));
+    let is_direct = |mode: &Option<String>| mode.as_deref().is_none_or(|mode| mode == "direct");
+    if o.track.as_ref().is_some_and(is_direct) {
+        upstream_of(&repo, start.unwrap_or("HEAD"))?;
+    }
     if o.is_switch {
         operation::refuse_switch(&repo)?;
     }
@@ -247,10 +230,6 @@ fn create_and_switch(
         move_files(&repo, &work, head.as_ref(), &oid)?
     };
     let from = crate::reflog::head_label(&repo);
-    let from_branch = match repo.head_target() {
-        Ok(RefTarget::Symbolic(s)) => Some(s),
-        _ => None,
-    };
     let old_tip = repo.refs().resolve(&full).ok();
     repo.refs_mut().update(&full, &oid, None)?;
     repo.refs_mut().set_symbolic("HEAD", &full)?;
@@ -271,22 +250,11 @@ fn create_and_switch(
     );
     // Tracking: explicit `--track`, or a remote-tracking start point
     // (branch.autoSetupMerge default).
-    let track_line = match (&o.track, start) {
-        (Some(Some(m)), _) if m == "no" => None,
-        (Some(m), Some(s)) => set_upstream(&repo, name, s, m.as_deref())?,
-        (Some(m), None) => match &from_branch {
-            Some(b) => set_upstream(&repo, name, b, m.as_deref())?,
-            None => set_upstream(&repo, name, "HEAD", None)?,
-        },
-        (None, Some(s))
-            if s.starts_with("refs/remotes/") || {
-                let rf = format!("refs/remotes/{s}");
-                repo.refs().resolve(&branch_ref(s)).is_err() && repo.refs().resolve(&rf).is_ok()
-            } =>
-        {
-            set_upstream(&repo, name, s, None)?
-        }
-        _ => None,
+    let track_line = match &o.track {
+        Some(Some(mode)) if mode == "no" => None,
+        Some(mode) => set_upstream(&repo, name, &start_ref, mode.as_deref())?,
+        None if is_of_a_remote(&repo, &start_ref) => set_upstream(&repo, name, &start_ref, None)?,
+        None => None,
     };
     if !o.quiet {
         for l in &carried {
@@ -413,12 +381,9 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         let Some(start) = positional.first().cloned() else {
             return Err(CliError::fatal("--track needs a branch name"));
         };
-        let short = start
-            .trim_start_matches("refs/remotes/")
-            .split_once('/')
-            .map(|(_, b)| b.to_string())
+        let short = branch_after_remote(&start)
             .ok_or_else(|| CliError::fatal("missing branch name; try -b"))?;
-        return create_and_switch(&short, Some(&start), false, &o);
+        return create_and_switch(short, Some(&start), false, &o);
     }
     if o.detach {
         return detach_to(positional.first().map(String::as_str), &o);
@@ -549,14 +514,11 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
         return detach_to(Some(&name), &o);
     }
     let repo = open_repo()?;
-    if o.track.as_ref().is_some_and(|t| t.as_deref() != Some("no")) {
-        let short = name
-            .trim_start_matches("refs/remotes/")
-            .split_once('/')
-            .map(|(_, b)| b.to_string())
+    if o.track.is_some() {
+        let short = branch_after_remote(&name)
             .ok_or_else(|| CliError::fatal("missing branch name; try -c"))?;
         drop(repo);
-        return create_and_switch(&short, Some(&name), false, &o);
+        return create_and_switch(short, Some(&name), false, &o);
     }
     if repo.refs().resolve(&branch_ref(&name)).is_ok() {
         drop(repo);

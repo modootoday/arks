@@ -157,9 +157,8 @@ fn new_branch(
         let Some(start) = start else {
             return refuse("--track needs a branch name".into());
         };
-        let short = start.trim_start_matches("refs/remotes/");
-        match short.split_once('/') {
-            Some((_, name)) => new.push(("track", name.to_string())),
+        match super::branch_after_remote(start) {
+            Some(name) => new.push(("track", name.to_string())),
             None => return refuse("missing branch name; try -b".into()),
         }
     }
