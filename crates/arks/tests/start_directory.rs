@@ -72,7 +72,8 @@ fn programs() -> Vec<&'static str> {
 }
 
 /// `main` has `a` and `d/f`. `side` has `s` and `gone`, which is one commit after `main`, has
-/// nothing: neither has the directory `d`. The hook `post-checkout` tells that it ran at the top.
+/// nothing: neither has the directory `d`. The hook `post-checkout` tells that it ran at the top; in a
+/// linked work tree, where `.git` is a file, it writes nothing.
 fn repository() -> TempDir {
     let root = TempDir::new().unwrap();
     let top = root.path();
@@ -94,7 +95,11 @@ fn repository() -> TempDir {
     ok(ARKS, top, &["switch", "-q", "main"]);
     let hook = top.join(".git/hooks/post-checkout");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    fs::write(&hook, "#!/bin/sh\necho \"$3\" >>.git/hook\n").unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\n[ ! -d .git ] || echo \"$3\" >>.git/hook\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

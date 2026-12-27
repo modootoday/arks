@@ -72,14 +72,17 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     let refs: Vec<&String> = paths.iter().collect();
     // `--overlay` keeps paths missing from the source; restore defaults to no overlay.
     let overlay = p.on("overlay");
-    restore_paths_mode(
-        &refs,
-        staged,
-        worktree,
-        source.as_deref(),
-        overlay,
-        unmerged,
-    )
+    crate::cmd::hook_points::with_post_checkout(|| {
+        crate::cmd::hook_points::checks_out_paths();
+        restore_paths_mode(
+            &refs,
+            staged,
+            worktree,
+            source.as_deref(),
+            overlay,
+            unmerged,
+        )
+    })
 }
 
 pub fn cmd_reset(args: &[String]) -> CliResult<()> {

@@ -637,7 +637,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
             }
             crate::cmd::rerere::auto_rerere(&repo, None)?;
             if o.squash {
-                say("Squash commit -- not updating HEAD".to_string());
+                end_of_squash(&repo, o);
             }
             tell("Automatic merge failed; fix conflicts and then commit the result.".to_string());
             return Err(CliError::silent(1));
@@ -649,7 +649,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     drop(lock);
     if o.squash {
         write_squash_msg(&repo, &head, &theirs)?;
-        say("Squash commit -- not updating HEAD".to_string());
+        end_of_squash(&repo, o);
         if !o.quiet {
             eprintln!("Automatic merge went well; stopped before committing as requested");
         }
@@ -749,6 +749,14 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     }
     hook_points::post_merge(&repo, false);
     Ok(())
+}
+
+/// The files of a `--squash` are there, with or without a conflict.
+fn end_of_squash(repo: &arks_repo::Repository, o: &MergeOpts) {
+    if !o.quiet {
+        println!("Squash commit -- not updating HEAD");
+    }
+    hook_points::post_merge(repo, true);
 }
 
 /// `.git/SQUASH_MSG` after `--squash`: the squashed commits, newest first.

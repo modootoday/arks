@@ -453,9 +453,12 @@ fn merge_heads(
         if is_ancestor(repo, &h, &one.oid)? {
             let label = format!("pull {}", operands.join(" "));
             if squash {
-                return squash_fast_forward(repo, &h, &one.oid, quiet, stat);
+                squash_fast_forward(repo, &h, &one.oid, quiet, stat)?;
+            } else {
+                fast_forward(repo, &h, &one.oid, label.trim_end(), quiet, stat)?;
             }
-            return fast_forward(repo, &h, &one.oid, label.trim_end(), quiet, stat);
+            crate::cmd::hook_points::post_merge(repo, squash);
+            return Ok(());
         }
     }
     let mut merge_args: Vec<String> = vec!["--no-edit".into()];
@@ -472,6 +475,9 @@ fn merge_heads(
     }
     if p.on("-n") || p.flag("stat") == Some(false) || p.flag("summary") == Some(false) {
         merge_args.push("--no-stat".into());
+    }
+    if p.flag("verify") == Some(false) {
+        merge_args.push("--no-verify".into());
     }
     merge_args.extend(
         p.opts()
