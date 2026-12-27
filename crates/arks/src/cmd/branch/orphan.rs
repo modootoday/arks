@@ -2,10 +2,10 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-checkout> and <https://git-scm.com/docs/git-switch>.
 
+use super::start::head_or_unborn;
 use super::{SwitchOpts, branch_ref, may_leave, move_files};
 use crate::cmd::marked::Refusal;
 use crate::cmd::operation;
-use crate::cmd::reset_head::on_unborn_branch;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -27,8 +27,7 @@ pub(super) fn checkout_orphan(
     // Before the first commit there is nothing to move to.
     let start = match start_point {
         Some(start) => Some(resolve_rev(&repo, start)?),
-        None if head.is_some() || on_unborn_branch(&repo)? => head,
-        None => return Err(CliError::fatal("You are on a branch yet to be born")),
+        None => head_or_unborn(&repo)?,
     };
     let full = branch_ref(name);
     if repo.refs().read(&full).is_ok() {
