@@ -88,6 +88,15 @@ pub(crate) fn read_again_at_top(
     read(work, args, everything)
 }
 
+/// [`read`] for a command that counts its arguments from the top, wherever it runs.
+pub(crate) fn read_at_top(
+    work: &Path,
+    args: &[String],
+    everything: Everything,
+) -> CliResult<Pathspec> {
+    read_in(work, work, args, everything)
+}
+
 fn read_in(
     work: &Path,
     cwd: &Path,
