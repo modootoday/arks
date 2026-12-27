@@ -1,5 +1,5 @@
-//! `checkout <name>` when only a remote has the branch: git-checkout(1), `--guess` and
-//! `checkout.defaultRemote`. The name of a file can mean the file too, and is refused. Each case
+//! `checkout <name>` when only a remote has the branch: git-checkout(1), `--guess`,
+//! `checkout.guess` and `checkout.defaultRemote`. The name of a file can mean the file too, and is refused. Each case
 //! has fixed values, and is compared with stock git where that is installed.
 
 use std::fs;
@@ -154,6 +154,65 @@ fn a_name_that_a_remote_has() {
         let invalid = "fatal: invalid reference: far\n";
         refused(program, root, &["switch", "far"], invalid);
         refused(program, root, &["checkout", "far", "--"], invalid);
+    }
+}
+
+/// `checkout.guess` counts without an option.
+#[test]
+fn a_configuration_without_a_guess() {
+    let far = "origin refs/heads/far";
+    for program in programs() {
+        let dir = repository();
+        let root = dir.path();
+        for value in ["false", "0", "no", ""] {
+            ok(root, &["config", "checkout.guess", value]);
+            fs::write(root.join("a"), "edited\n").unwrap();
+            let invalid = |name: &str| format!("fatal: invalid reference: {name}\n");
+            refused(program, root, &["switch", "a"], &invalid("a"));
+            refused(program, root, &["switch", "far"], &invalid("far"));
+            refused(program, root, &["checkout", "a", "--"], &invalid("a"));
+            refused(program, root, &["checkout", "--guess", "a"], BOTH);
+            let out = run(program, root, &["checkout", "far"]);
+            assert_eq!(out.status.code(), Some(1), "{program} {value}");
+            let out = run(program, root, &["checkout", "a"]);
+            assert_eq!(out.status.code(), Some(0), "{program} {value}");
+            assert_eq!(state(root).0, "one\n", "{program} {value}");
+            assert_eq!(state(root).2, "ref: refs/heads/main\n", "{program}");
+        }
+        fs::write(root.join("a"), "edited\n").unwrap();
+        for value in ["true", "2"] {
+            ok(root, &["config", "checkout.guess", value]);
+            refused(program, root, &["checkout", "a"], BOTH);
+        }
+        refused(
+            program,
+            root,
+            &["-c", "checkout.guess", "checkout", "a"],
+            BOTH,
+        );
+        // Without a truth value nothing begins, whatever the command names.
+        let bad = "fatal: bad boolean config value 'nope' for 'checkout.guess'\n";
+        for args in [
+            &["checkout", "a"][..],
+            &["checkout", "--", "a"],
+            &["checkout", "--guess", "far"],
+            &["checkout", "--no-guess", "a"],
+            &["checkout", "-b", "n"],
+            &["checkout", "main"],
+            &["switch", "far"],
+            &["switch", "main"],
+            &["restore", "a"],
+            &["-c", "checkout.guess=false", "checkout", "a"],
+        ] {
+            ok(root, &["config", "checkout.guess", "nope"]);
+            refused(program, root, args, bad);
+        }
+        for command in ["checkout", "switch"] {
+            let dir = repository();
+            let root = dir.path();
+            ok(root, &["config", "checkout.guess", "false"]);
+            followed(program, root, &[command, "--guess", "far"], "far", far);
+        }
     }
 }
 

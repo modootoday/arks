@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 pub fn cmd_restore(args: &[String]) -> CliResult<()> {
+    crate::cmd::branch::guess_config()?;
     // Every option of `git restore -h`. Cite: https://git-scm.com/docs/git-restore
     use crate::cmd::opt_parse::{Mode, parse, read_pathspec_file};
     let p = parse(
