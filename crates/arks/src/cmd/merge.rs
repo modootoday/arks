@@ -650,7 +650,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     }
     hook_points::before_merge_commit(&repo, o.no_verify, &mut msg, &theirs, o.ff == Ff::Never)?;
     if o.signoff {
-        msg = crate::cmd::core::add_signoff(&msg);
+        msg = crate::cmd::core::add_signoff(&msg, false);
     }
     if o.edit {
         let path = repo.git_dir().join("MERGE_MSG");

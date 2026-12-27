@@ -27,7 +27,7 @@ pub(super) fn step_message(dir: &Path, o: &Opts, kind: Kind, c: &Commit) -> CliR
     };
     if o.signoff && !adds {
         committer_signature()?;
-        return Ok(crate::cmd::core::add_signoff(&c.message));
+        return Ok(crate::cmd::core::add_signoff(&c.message, true));
     }
     Ok(c.message.clone())
 }

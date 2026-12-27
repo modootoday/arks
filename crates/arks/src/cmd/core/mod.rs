@@ -840,12 +840,14 @@ fn shorten_ref_name(full: &str) -> String {
 /// `-s`: append `Signed-off-by: <committer>` unless it is already the last
 /// trailer; a message ending in a trailer block gets no blank separator.
 /// Cite: https://git-scm.com/docs/git-commit#Documentation/git-commit.txt---signoff
-pub(crate) fn add_signoff(message: &str) -> String {
+///
+/// `at_end`: see [`append_line`](crate::cmd::trailers::append_line).
+pub(crate) fn add_signoff(message: &str, at_end: bool) -> String {
     let Ok(c) = committer_signature() else {
         return message.to_string();
     };
     let line = format!("Signed-off-by: {} <{}>", c.name, c.email);
-    crate::cmd::trailers::append_line(message, &line, false)
+    crate::cmd::trailers::append_line(message, &line, at_end)
 }
 
 pub fn cmd_status(args: &[String]) -> CliResult<()> {
