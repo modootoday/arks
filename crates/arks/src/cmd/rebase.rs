@@ -1070,11 +1070,14 @@ fn run(dir: &Path) -> CliResult<()> {
         if !o.quiet && !o.apply {
             eprint!("Rebasing ({n}/{total})\r");
         }
-        let outcome = step(dir, &line, &o, &todo[1..]);
-        if o.apply
-            && let Err(Stop::Refused(e)) = outcome
-        {
-            return Err(stop_refused_patch(dir, &line, e));
+        let mut outcome = step(dir, &line, &o, &todo[1..]);
+        if o.apply {
+            if let Err(Stop::Refused(e)) = outcome {
+                outcome = Err(Stop::Fail(stop_refused_patch(dir, &line, e)));
+            }
+            if outcome.is_err() {
+                from_git::leave(dir);
+            }
         }
         if let Err(Stop::Refused(e)) = outcome {
             let mut left = read_lines(&dir.join("git-rebase-todo"));

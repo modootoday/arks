@@ -1,5 +1,6 @@
-//! `rebase --continue` and `--skip` on a `rebase --apply` that git has stopped, compared with
-//! git alone: the commits that are left are made, or the rebase waits (#1931).
+//! `rebase --continue` and `--skip` on a `rebase --apply` that git has stopped, and git on one that
+//! arks has stopped, compared with git alone: the commits that are left are made, or the rebase
+//! waits (#1931).
 //! Cite: <https://git-scm.com/docs/git-rebase>.
 
 use std::fs;
@@ -263,6 +264,77 @@ fn am_leaves_the_rebase_as_it_is() {
     }
 }
 
+/// arks stops and git goes on, also when they take turns.
+#[test]
+fn git_goes_on_where_arks_has_stopped() {
+    let Some(outer) = repository() else { return };
+    let all: [&[&str]; 3] = [&[], &["--autostash"], &["--signoff"]];
+    for options in all {
+        for [first, second] in [
+            ["--skip", "--continue"],
+            ["--continue", "--skip"],
+            ["--continue", "--abort"],
+            ["--abort", "--abort"],
+        ] {
+            let answer = |[begins, next, last]: [&str; 3]| {
+                let dir = stopped(outer.path(), begins, options);
+                let status = git(&dir, &["status"]);
+                let mut answers = answers(&dir, &[(next, first)]);
+                if dir.join(".git/rebase-apply").exists() {
+                    answers.extend(self::answers(&dir, &[(last, second)]));
+                }
+                (status, answers)
+            };
+            let of_git = answer(["git", "git", "git"]);
+            for programs in [
+                [ARKS, "git", "git"],
+                [ARKS, "git", ARKS],
+                [ARKS, ARKS, "git"],
+                ["git", ARKS, "git"],
+            ] {
+                let what = format!("{options:?} {first} {second} {programs:?}");
+                assert_eq!(answer(programs), of_git, "{what}");
+            }
+        }
+    }
+}
+
+/// Stops at an empty commit and at a conflict, both left out: `post-rewrite` is told the same
+/// whichever program stopped and went on.
+#[cfg(unix)]
+#[test]
+fn both_take_turns_after_an_empty_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(outer) = repository() else { return };
+    let start = outer.path().join("start");
+    git(&start, &["checkout", "-q", "-b", "empty", "topic~4"]);
+    git(&start, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+    git(&start, &["cherry-pick", "topic~3", "topic"]);
+    let hook = start.join(".git/hooks/post-rewrite");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\ncat >.git/told\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let answer = |[first, second, third]: [&str; 3]| {
+        let dir = stopped(outer.path(), first, &[]);
+        let at_empty = state(&dir);
+        let codes = [second, third].map(|by| run(by, &dir, &["rebase", "--skip"], "A").0);
+        let told = fs::read_to_string(dir.join(".git/told")).unwrap();
+        (at_empty, codes, told, state(&dir))
+    };
+    let of_git = answer(["git"; 3]);
+    assert_eq!(of_git.1, [Some(1), Some(0)]);
+    for programs in [
+        [ARKS, ARKS, ARKS],
+        ["git", ARKS, ARKS],
+        [ARKS, "git", ARKS],
+        [ARKS, ARKS, "git"],
+        ["git", "git", ARKS],
+        [ARKS, "git", "git"],
+    ] {
+        assert_eq!(answer(programs), of_git, "{programs:?}");
+    }
+}
+
 /// The releases before left only the list of arks.
 #[test]
 fn a_rebase_that_an_earlier_arks_has_stopped_is_finished() {
@@ -279,6 +351,21 @@ fn a_rebase_that_an_earlier_arks_has_stopped_is_finished() {
         let _ = fs::remove_file(state.join(name));
     }
     assert_eq!(answers(&dir, &actions(ARKS)), of_git);
+}
+
+/// `git am` ends a rebase of the apply backend as well.
+#[test]
+fn git_am_ends_what_arks_has_stopped() {
+    let Some(outer) = repository() else { return };
+    for action in ["--continue", "--skip", "--abort", "--quit"] {
+        let answer = |begins| {
+            let dir = stopped(outer.path(), begins, &[]);
+            solve(&dir);
+            let (code, text) = run("git", &dir, &["am", action], "A");
+            (code, text, state(&dir))
+        };
+        assert_eq!(answer(ARKS), answer("git"), "{action}");
+    }
 }
 
 /// arks was killed after it had taken the next commit from its list, and before it made it.
