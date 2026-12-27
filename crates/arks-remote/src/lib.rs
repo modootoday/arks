@@ -78,7 +78,7 @@ pub use credential::{
     Credential, CredentialSource, approve as credential_approve, fill as credential_fill,
     reject as credential_reject, run_helper as credential_run_helper,
 };
-pub use dumb::{head_branch_without_file, own_files_of_refs};
+pub use dumb::{ListingLock, head_branch_without_file, own_files_of_refs};
 pub use error::RemoteError;
 pub use feed::feed_and_wait;
 pub use fetch::{

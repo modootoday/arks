@@ -371,3 +371,22 @@ fn a_ref_that_cannot_be_read_ends_the_push_before_it_writes() {
     assert_eq!(case.has("main"), one);
     assert_eq!(case.has("closed"), None);
 }
+
+/// git 2.56.1 and 2.43.0 end with 0, and with 254 for a branch that is no fast-forward.
+#[test]
+fn http_push_sends_a_new_branch_and_a_fast_forward_only() {
+    let case = Case::new(false);
+    let url = ok(&case.own, &["remote", "get-url", "origin"]);
+    let push = |name: &str| arks(&case.own, &["http-push", &url, name]).status.code();
+    let two = case.commit(&["-m", "two"]);
+    ok(&case.own, &["branch", "side"]);
+    for name in ["main", "refs/heads/side", "main"] {
+        assert_eq!(push(name), Some(0), "{name}");
+    }
+    assert_eq!(case.has("main").as_ref(), Some(&two));
+    assert_eq!(case.has("side").as_ref(), Some(&two));
+
+    case.commit(&["--amend", "-m", "three"]);
+    assert_eq!(push("main"), Some(254));
+    assert_eq!(case.has("main"), Some(two));
+}
