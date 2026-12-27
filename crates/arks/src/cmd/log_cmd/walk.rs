@@ -111,6 +111,7 @@ pub(super) fn try_fast_linear_oneline(
         || opts.parents
         || opts.children
         || opts.log_size
+        || opts.show_signature
         || !opts.line_ranges.is_empty()
         || matches!(opts.decorate, Some(Decorate::Short) | Some(Decorate::Full))
         || opts.rev.walk_reflogs
