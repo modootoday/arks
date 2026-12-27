@@ -606,7 +606,8 @@ pub fn read_index_first(repo: &Repository) -> CliResult<Index> {
 
 /// [`read_index`] for a command that puts a whole tree in the place of the index. An index that
 /// was cut inside its entries, or has a wrong number of them, counts as one without entries, as
-/// it does for git. So does a kind of index that arks cannot read yet. Every other one that cannot be read is an error.
+/// it does for git. So does a kind of index that arks cannot read yet. Every other one that
+/// cannot be read is an error.
 pub fn read_index_to_replace(repo: &Repository) -> CliResult<Index> {
     match read_index(repo) {
         Err(_) if is_replaceable(repo) => {
