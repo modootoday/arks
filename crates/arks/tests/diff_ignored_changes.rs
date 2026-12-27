@@ -290,3 +290,24 @@ fn a_form_feed_and_a_vertical_tab_are_text() {
         assert_eq!(!patch.is_empty(), shown, "{last:?}");
     }
 }
+
+/// There the files `.gitattributes` say nothing, the other two places do.
+#[test]
+fn the_attribute_counts_in_a_bare_repository() {
+    let dir = repository();
+    let at = dir.path();
+    commit(at, &[("t", "a\n")], "1");
+    commit(at, &[("t", "b\n")], "2");
+    ok(at, "clone -q --bare . bare.git");
+    let bare = at.join("bare.git");
+    let binary = |args: &str| ok(&bare, args).contains("Binary files a/t and b/t differ\n");
+    fs::write(bare.join(".gitattributes"), "t -diff\n").unwrap();
+    assert!(!binary("show"));
+    fs::write(bare.join("rules"), "t -diff\n").unwrap();
+    assert!(binary("-c core.attributesFile=rules show"));
+    fs::create_dir_all(bare.join("info")).unwrap();
+    fs::write(bare.join("info/attributes"), "t -diff\n").unwrap();
+    for args in ["show", "log -p", "diff-tree -p HEAD"] {
+        assert!(binary(args), "{args}");
+    }
+}
