@@ -17,8 +17,6 @@ pub(crate) struct Prune {
     pub expire: i64,
     pub dry_run: bool,
     pub verbose: bool,
-    /// For `gc`: a record that `worktree add` has not finished is left alone.
-    pub skip_unfinished: bool,
 }
 
 /// The time that `--expire=<text>` means.
@@ -130,17 +128,6 @@ pub(crate) fn prune(
     let mut double = Vec::new();
     for name in &names {
         let dir = root.join(name);
-        // TOCTOU-007 (M20 Cx-3): `worktree add` has begun this record and not finished it.
-        let unlocked = !dir.join("locked").is_file();
-        if unlocked && dir.join(".incomplete").is_file() && dir.join("gitdir").is_file() {
-            if how.skip_unfinished {
-                continue;
-            }
-            return Err(CliError::Msg(format!(
-                "worktree prune refused: incomplete admin '{}' (TOCTOU-007 — worktree add/prune race; wait for add to finish)",
-                dir.display()
-            )));
-        }
         match judge(&dir, how.expire) {
             Err(why) => remove(&dir, name, &why, how, gone)?,
             Ok(None) => {}
@@ -164,14 +151,13 @@ pub(crate) fn prune(
 }
 
 /// How `gc` prunes before it packs, so that the pack leaves out what only a missing worktree
-/// used. Another process may be adding a worktree.
+/// used.
 pub(crate) fn how_in_gc(repo: &Repository) -> CliResult<Prune> {
     let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     Ok(Prune {
         expire: gc_expiry(&config)?,
         dry_run: false,
         verbose: false,
-        skip_unfinished: true,
     })
 }
 
