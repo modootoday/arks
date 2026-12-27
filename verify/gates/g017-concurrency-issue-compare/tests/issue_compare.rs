@@ -3573,41 +3573,29 @@ fn cx5_lock003_rename_atomicity() {
     );
 }
 
-/// MISC-002 — archive to occupied output path refuse.
+/// MISC-002 — `archive -o` onto a file that is there. git writes the file anew; the last archive
+/// is whole.
 #[test]
 fn cx5_misc002_archive_collision() {
     require_git();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
-
-    let git_repo = init_repo("git", root, "git-misc002");
-    let outp = root.join("git-out.tar");
-    fs::write(&outp, b"occupied\n").unwrap();
-    let out = run_in(
-        "git",
-        &git_repo,
-        &["archive", "-o", outp.to_str().unwrap(), "HEAD"],
-    );
-    // Stock may overwrite; pathology class = shared output prefix risk.
-    let git_pathology = outp.is_file();
-    assert!(git_pathology || !ok(&out));
-
-    let arks_repo = init_repo("arks", root, "arks-misc002");
-    let outp = root.join("arks-out.tar");
-    fs::write(&outp, b"occupied\n").unwrap();
-    let out = run_in(
-        "arks",
-        &arks_repo,
-        &["archive", "-o", outp.to_str().unwrap(), "HEAD"],
-    );
-    let err = stderr_str(&out);
-    assert!(!ok(&out) && err.contains("MISC-002"), "stderr={err}");
-
+    for peer in ["git", "arks"] {
+        let repo = init_repo(peer, root, &format!("{peer}-misc002"));
+        let whole = run_in(peer, &repo, &["archive", "--format=tar", "HEAD"]);
+        assert!(ok(&whole), "{peer}: {}", stderr_str(&whole));
+        let path = root.join(format!("{peer}-out.tar"));
+        fs::write(&path, "occupied\n".repeat(9000)).unwrap();
+        let out = run_in(peer, &repo, &["archive", "-o", path.to_str().unwrap(), "HEAD"]);
+        assert!(ok(&out), "{peer}: {}", stderr_str(&out));
+        assert!(stderr_str(&out).is_empty(), "{peer}: {}", stderr_str(&out));
+        assert!(fs::read(&path).unwrap() == whole.stdout, "{peer}: not the archive");
+    }
     record(
         "MISC-002",
         "pathology_pass",
         "resolved_pass",
-        "occupied archive -o path → refuse MISC-002",
+        "occupied archive -o path → written anew, whole archive, as git",
     );
 }
 

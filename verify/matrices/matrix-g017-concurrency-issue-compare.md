@@ -141,7 +141,7 @@ Plan: `plan:root/20261110050000`.
 | PACK-001 | Plant pack `.lock` | concurrent pack class | Refuse PACK-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | WT-005 | Stale linked `gitdir` | broken pointer class | Repair refuse WT-005 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | LOCK-003 | Inspect rename atomicity | old-or-new readers | Inspect LOCK-003 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| MISC-002 | Archive `-o` occupied | shared prefix risk | Refuse MISC-002 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| MISC-002 | Archive `-o` occupied | file written anew | File written anew, as git | yes | `verify/gates/g017-concurrency-issue-compare` |
 | MISC-003 | Bundle under `HEAD.lock` | tip-unstable class | Refuse MISC-003 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | SHAL-003 | Plant filter info | filter mismatch class | Inspect SHAL-003 | yes | `verify/gates/g017-concurrency-issue-compare` |
 

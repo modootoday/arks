@@ -10,6 +10,9 @@
 //! target that the ustar header has no room for; zip: PKWARE APPNOTE (local headers, central
 //! directory, `UT` extra field, bit 11 for names in UTF-8); gzip: RFC 1952.
 
+mod output;
+
+use self::output::Output;
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -19,7 +22,6 @@ use arks_oid::Oid;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::fs;
-use std::io::{self, Write};
 
 const ARCHIVE_OPTS: &[OptDef] = &[
     o("format", ' ', Req, true),
@@ -59,37 +61,24 @@ struct Member {
 
 pub fn cmd_archive(args: &[String]) -> CliResult<()> {
     let p = parse("archive", args, ARCHIVE_OPTS, Mode::default())?;
+    let name = p.value("output");
     if p.on("list") {
-        println!("tar\ntgz\ntar.gz\nzip");
-        return Ok(());
+        let repo = open_repo().ok();
+        return Output::open(name.as_deref(), repo.as_ref())?.write(b"tar\ntgz\ntar.gz\nzip\n");
     }
-    let output = p.value("output");
-    let repo = match p.value("remote") {
-        Some(remote) => remote_repo(&remote)?,
-        None => open_repo()?,
-    };
-    // git opens (and truncates) `--output` before reading the tree-ish.
-    if let Some(path) = &output {
-        // MISC-002 (M20 Cx-5): parallel archive to same occupied prefix refuse.
-        let outp = std::path::Path::new(path);
-        if outp.exists() {
-            return Err(CliError::Msg(format!(
-                "archive output '{}' exists (MISC-002 — parallel archive/checkout-index to same prefix refuse; choose a unique path)",
-                outp.display()
-            )));
+    let (repo, output) = match p.value("remote") {
+        Some(remote) => {
+            let here = open_repo().ok();
+            let output = Output::open(name.as_deref(), here.as_ref())?;
+            (remote_repo(&remote)?, output)
         }
-        fs::write(outp, b"")?;
-    }
-    let bytes = archive_bytes(&repo, &p)?;
-    match output {
-        Some(path) => fs::write(path, bytes)?,
         None => {
-            let mut out = io::stdout().lock();
-            out.write_all(&bytes)?;
-            out.flush()?;
+            let repo = open_repo()?;
+            let output = Output::open(name.as_deref(), Some(&repo))?;
+            (repo, output)
         }
-    }
-    Ok(())
+    };
+    output.write(&archive_bytes(&repo, &p)?)
 }
 
 /// The archive stream for `args` (stock `git archive` options, no
