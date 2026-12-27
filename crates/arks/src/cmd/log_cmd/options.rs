@@ -65,6 +65,37 @@ pub(super) type ParsedLogOpts = (
     arks_config::ConfigSet,
 );
 
+/// The settings `log.*`; `short` is the date style that a format brings with it.
+fn take_settings(
+    o: &mut LogOpts,
+    cfg: &arks_config::ConfigSet,
+    short: Option<DateStyle>,
+) -> CliResult<()> {
+    if cfg.get_bool("log.mailmap") == Some(false) {
+        o.mailmap = false;
+    }
+    if cfg.get_bool("log.showsignature") == Some(true) {
+        o.show_signature = true;
+    }
+    if let Some(d) = cfg.get("log.date") {
+        o.date = DateStyle::parse(&d)?;
+    }
+    if let Some(short) = short {
+        o.date = short;
+    }
+    if cfg.get_bool("log.abbrevcommit") == Some(true) {
+        o.abbrev_commit = Some(true);
+    }
+    match cfg.get("log.decorate").as_deref() {
+        Some("full") => o.decorate = Some(Decorate::Full),
+        Some("short") | Some("true") | Some("yes") | Some("1") => {
+            o.decorate = Some(Decorate::Short)
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts> {
     let (head, mut paths): (Vec<String>, Vec<String>) = match args.iter().position(|a| a == "--") {
         Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
@@ -120,28 +151,7 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
     // `show` takes each object that is named, unless a later argument asks for a walk.
     o.rev.no_walk = (cmd == "show").then_some(false);
     if repo.is_some() {
-        if cfg.get_bool("log.mailmap") == Some(false) {
-            o.mailmap = false;
-        }
-        if cfg.get_bool("log.showsignature") == Some(true) {
-            o.show_signature = true;
-        }
-        if let Some(d) = cfg.get("log.date") {
-            o.date = DateStyle::parse(&d)?;
-        }
-        if let Some(short) = short {
-            o.date = short;
-        }
-        if cfg.get_bool("log.abbrevcommit") == Some(true) {
-            o.abbrev_commit = Some(true);
-        }
-        match cfg.get("log.decorate").as_deref() {
-            Some("full") => o.decorate = Some(Decorate::Full),
-            Some("short") | Some("true") | Some("yes") | Some("1") => {
-                o.decorate = Some(Decorate::Short)
-            }
-            _ => {}
-        }
+        take_settings(&mut o, &cfg, short)?;
     }
     let mut quiet = false;
     let mut a = Args::new(&head);

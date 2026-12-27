@@ -1,13 +1,13 @@
 //! Decorations, commit header formatting, and record/graph rendering for `log` and `show`.
 
 use super::follow;
-use super::options::LogOpts;
+use super::options::{Decorate, LogOpts};
 use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::combined;
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
 use crate::cmd::diffcore::options::DiffOptions;
 use crate::cmd::diffcore::{self, Content, Pair};
-use crate::cmd::log_format::names::Names;
+use crate::cmd::log_format::names::{Names, shows_mapped_names, shows_refs};
 use crate::cmd::log_format::{FmtCtx, Pretty, expand_ctx};
 use crate::cmd::log_graph::Graph;
 use crate::cmd::mailmap::Mailmap;
@@ -15,6 +15,7 @@ use crate::cmd::pretty::{MailStyle, mail};
 use crate::cmd::revwalk::Walked;
 use crate::cmd::shared::{abbrev_hex, tag_target};
 use crate::error::CliResult;
+use crate::util::work_tree;
 use arks_object::{Commit, ObjectKind, Signature};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -45,7 +46,7 @@ pub(crate) fn decoration_labels(repo: &Repository) -> CliResult<HashMap<Oid, Vec
     decorations_filtered(repo, false, &[], &[])
 }
 
-pub(super) fn decorations_filtered(
+fn decorations_filtered(
     repo: &Repository,
     full: bool,
     include: &[String],
@@ -148,6 +149,68 @@ pub(super) struct HeaderFmt<'a> {
     pub(super) ctx: FmtCtx<'a>,
 }
 
+/// The names that the headers of one command show, loaded as far as they are asked for.
+pub(super) struct Shown {
+    decorate: bool,
+    refs: Option<HashMap<Oid, Vec<String>>>,
+    mailmap: Option<Mailmap>,
+    /// For `%aN` and the like, which read the mailmap in any case.
+    names: Option<Mailmap>,
+}
+
+impl Shown {
+    pub(super) fn load(
+        repo: &Repository,
+        opts: &LogOpts,
+        cfg: &arks_config::ConfigSet,
+    ) -> CliResult<Self> {
+        let decorate = matches!(opts.decorate, Some(Decorate::Short | Decorate::Full));
+        let refs = (decorate || shows_refs(&opts.pretty)).then(|| {
+            decorations_filtered(
+                repo,
+                opts.decorate == Some(Decorate::Full),
+                &opts.decorate_refs,
+                &opts.decorate_refs_exclude,
+            )
+        });
+        let load = || Mailmap::load(work_tree(repo).ok().as_deref(), cfg);
+        Ok(Shown {
+            decorate,
+            refs: refs.transpose()?,
+            mailmap: opts.mailmap.then(load),
+            names: shows_mapped_names(&opts.pretty).then(load),
+        })
+    }
+}
+
+impl<'a> HeaderFmt<'a> {
+    pub(super) fn new(repo: &'a Repository, opts: &LogOpts, shown: &'a Shown) -> Self {
+        HeaderFmt {
+            repo,
+            pretty: opts.pretty.clone(),
+            decorate: shown.decorate,
+            abbrev: (opts.abbrev_commit == Some(true)).then_some(opts.abbrev),
+            parents: opts.parents,
+            children: None,
+            source: None,
+            mailmap: shown.mailmap.as_ref(),
+            log_size: opts.log_size,
+            show_signature: opts.show_signature,
+            mail: opts.mail.clone(),
+            ctx: FmtCtx {
+                date: opts.date.clone(),
+                decorations: shown.refs.as_ref(),
+                abbrev: Some(opts.abbrev),
+                repo: Some(repo),
+                reflog: None,
+                mark: None,
+                mailmap: shown.names.as_ref(),
+                indent: 0,
+            },
+        }
+    }
+}
+
 impl HeaderFmt<'_> {
     fn hex(&self, oid: &Oid) -> String {
         match self.abbrev {
@@ -161,11 +224,7 @@ impl HeaderFmt<'_> {
     }
 
     fn who(&self, sig: &Signature) -> String {
-        let (n, e) = match self.mailmap {
-            Some(m) => m.map(&sig.name, &sig.email),
-            None => (sig.name.clone(), sig.email.clone()),
-        };
-        format!("{n} <{e}>")
+        Mailmap::person(self.mailmap, sig)
     }
 
     /// `-g`: the lines about the entry, below the `commit` line.

@@ -69,6 +69,15 @@ impl Mailmap {
         self.entries.extend(parse_line(line));
     }
 
+    /// `name <email>`, mapped when there is a mailmap.
+    pub fn person(map: Option<&Self>, who: &arks_object::Signature) -> String {
+        let (name, email) = match map {
+            Some(map) => map.map(&who.name, &who.email),
+            None => (who.name.clone(), who.email.clone()),
+        };
+        format!("{name} <{email}>")
+    }
+
     /// Mapped `(name, email)`.
     pub fn map(&self, name: &str, email: &str) -> (String, String) {
         let mut best: Option<&Entry> = None;

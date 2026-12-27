@@ -2,14 +2,12 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-show>.
 
-use super::options::{Decorate, DiffMerges, LogOpts, ParsedLogOpts, parse_opts, pathspecs};
-use super::render::{HeaderFmt, Printer, RecordDiff, decorations_filtered, diff_against};
+use super::options::{DiffMerges, LogOpts, ParsedLogOpts, parse_opts, pathspecs};
+use super::render::{HeaderFmt, Printer, RecordDiff, Shown, diff_against};
 use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::exit_status::walk_status;
 use crate::cmd::diffcore::{Content, combined};
-use crate::cmd::log_format::names::{shows_mapped_names, shows_refs};
-use crate::cmd::log_format::{FmtCtx, Pretty, rfc2822};
-use crate::cmd::mailmap::Mailmap;
+use crate::cmd::log_format::{Pretty, rfc2822};
 use crate::cmd::revwalk::{self, LeftOut, RevOpts, Tips, Walked};
 use crate::cmd::shared::{resolve_rev, tag_target};
 use crate::error::{CliError, CliResult};
@@ -126,50 +124,16 @@ fn show_each((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts) -> CliRe
         resolve_rev(&repo, "HEAD")?;
     }
     let mut choice = Choice::new(&repo, &opts.rev, &tips)?;
-    let decorate = matches!(opts.decorate, Some(Decorate::Short) | Some(Decorate::Full));
-    let decos = if decorate || shows_refs(&opts.pretty) {
-        Some(decorations_filtered(
-            &repo,
-            opts.decorate == Some(Decorate::Full),
-            &opts.decorate_refs,
-            &opts.decorate_refs_exclude,
-        )?)
-    } else {
-        None
-    };
-    let load_names = || Mailmap::load(work_tree(&repo).ok().as_deref(), &parsed_cfg);
-    let mailmap = opts.mailmap.then(load_names);
-    // `%aN` and the like read it in any case.
-    let names = shows_mapped_names(&opts.pretty).then(load_names);
+    let shown_names = Shown::load(&repo, &opts, &parsed_cfg)?;
     let content = Content::new(&repo);
     let merges = opts.merges_or(DiffMerges::Dense);
-    let abbrev = (opts.abbrev_commit == Some(true)).then_some(opts.abbrev);
     let mut out = io::BufWriter::new(io::stdout().lock());
     let mut printer = Printer {
         content: &content,
         opts: &opts,
         fmt: HeaderFmt {
-            repo: &repo,
-            pretty: opts.pretty.clone(),
-            decorate,
-            abbrev,
-            parents: opts.parents,
-            children: None,
             source: opts.source.then_some(&tips.names),
-            mailmap: mailmap.as_ref(),
-            log_size: opts.log_size,
-            show_signature: opts.show_signature,
-            mail: opts.mail.clone(),
-            ctx: FmtCtx {
-                date: opts.date.clone(),
-                decorations: decos.as_ref(),
-                abbrev: Some(opts.abbrev),
-                repo: Some(&repo),
-                reflog: None,
-                mark: None,
-                mailmap: names.as_ref(),
-                indent: 0,
-            },
+            ..HeaderFmt::new(&repo, &opts, &shown_names)
         },
         shown_one: false,
         graph: None,
