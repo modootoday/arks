@@ -47,10 +47,14 @@ impl PeerRefs {
         let Some(asked) = &mut self.asked else {
             return Ok(());
         };
-        let new: Vec<String> = names
-            .into_iter()
-            .filter(|n| asked.insert(n.clone(), false).is_none())
-            .collect();
+        let mut new = Vec::new();
+        for name in names {
+            // A second question leaves the answer to the first one alone.
+            if !asked.contains_key(&name) {
+                asked.insert(name.clone(), false);
+                new.push(name);
+            }
+        }
         for (name, id) in arks_remote::own_files_of_refs(&self.url, &new)? {
             asked.insert(name.clone(), true);
             match self.refs.iter_mut().find(|(n, _)| *n == name) {
@@ -59,6 +63,14 @@ impl PeerRefs {
             }
         }
         Ok(())
+    }
+
+    /// The same for the refs that `dst` can mean.
+    pub fn ask_short(&mut self, dst: &str) -> CliResult<()> {
+        if dst.is_empty() || dst.starts_with("refs/") {
+            return Ok(());
+        }
+        self.ask(["heads", "tags"].map(|kind| format!("refs/{kind}/{dst}")))
     }
 
     /// Can these refs be deleted? As with git, not on a plain server where the branch of `HEAD` has
@@ -82,13 +94,5 @@ impl PeerRefs {
             )),
             None => Ok(()),
         }
-    }
-
-    /// The same for the refs that `dst` can mean.
-    pub fn ask_short(&mut self, dst: &str) -> CliResult<()> {
-        if dst.is_empty() || dst.starts_with("refs/") {
-            return Ok(());
-        }
-        self.ask(["heads", "tags"].map(|kind| format!("refs/{kind}/{dst}")))
     }
 }
