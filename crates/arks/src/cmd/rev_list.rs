@@ -11,6 +11,7 @@
 use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::options::Args;
 use crate::cmd::log_cmd::format_commit_header;
+use crate::cmd::log_format::names::Names;
 use crate::cmd::log_format::{FmtCtx, Pretty, expand_ctx, read_commit};
 use crate::cmd::pretty::Chosen;
 use crate::cmd::revwalk::{self, RevOpts, Walked};
@@ -550,22 +551,18 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     } else {
         HashMap::new()
     };
-    let decos = match &pretty {
-        Some(Pretty::Format(f)) | Some(Pretty::TFormat(f))
-            if f.contains("%d") || f.contains("%D") =>
-        {
-            Some(crate::cmd::log_cmd::decoration_labels(&repo)?)
-        }
-        _ => None,
+    let names = match &pretty {
+        Some(pretty) => Names::load(&repo, pretty)?,
+        None => Names::default(),
     };
     let mut ctx = FmtCtx {
         date: date.clone(),
-        decorations: decos.as_ref(),
+        decorations: names.refs.as_ref(),
         abbrev: Some(out.abbrev),
         repo: Some(&repo),
         reflog: None,
         mark: None,
-        mailmap: None,
+        mailmap: names.mailmap.as_ref(),
         indent: 0,
     };
     let mut ex: Vec<Oid> = Vec::new();
@@ -633,7 +630,7 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
                 }
             }
             Some(p) => {
-                let text = format_commit_header(&repo, &x.oid, &x.commit, p, &date);
+                let text = format_commit_header(&repo, &x.oid, &x.commit, p, &date, &names);
                 // The `commit` line carries rev-list's marks and ids; each
                 // record ends with a blank line.
                 let rest = text.iter().position(|b| *b == b'\n');

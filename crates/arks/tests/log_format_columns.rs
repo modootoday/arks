@@ -172,6 +172,53 @@ fn signs_add_or_drop_the_line_before_a_text() {
 }
 
 #[test]
+fn a_name_from_the_mailmap_is_no_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path();
+    fs::write(at.join(".mailmap"), "5%an <a@example.com>\n").unwrap();
+    output(at, "abc", &["init", "-q", "-b", "main"]);
+    output(at, "abc", &["commit", "-q", "--allow-empty", "-m", "s"]);
+    let format = "--pretty=format:%an|%<(6)%aN|%+cN";
+    let got = output(at, "abc", &["log", "-1", format]);
+    assert_eq!(got, "abc|5%an  |\n5%an");
+    // The option is for the lines of git's own formats.
+    for command in [
+        "log --no-mailmap",
+        "show",
+        "rev-list HEAD",
+        "diff-tree --root --always HEAD",
+    ] {
+        let mut args: Vec<&str> = command.split(' ').collect();
+        args.push("--format=%cN|");
+        let got = output(at, "abc", &args);
+        assert!(got.contains("5%an|\n"), "{command}: {got}");
+    }
+    let got = output(at, "abc", &["shortlog", "--format=%aN|", "HEAD"]);
+    assert_eq!(got, "5%an (1):\n      5%an|\n\n");
+}
+
+#[test]
+fn a_sign_goes_with_the_names_of_refs() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path();
+    output(at, "abc", &["init", "-q", "-b", "main"]);
+    output(at, "abc", &["commit", "-q", "--allow-empty", "-m", "s"]);
+    for (format, want) in [
+        ("%s%+d", "s\n (HEAD -> main)"),
+        ("%s%n%-D", "s\nHEAD -> main"),
+        ("%s% D", "s HEAD -> main"),
+    ] {
+        let format = format!("--pretty=format:{format}");
+        assert_eq!(output(at, "abc", &["log", &format]), want);
+        assert_eq!(output(at, "abc", &["show", "-s", &format]), want);
+        let listed = output(at, "abc", &["rev-list", &format, "HEAD"]);
+        assert!(listed.ends_with(&format!("{want}\n")), "{listed}");
+    }
+    let got = output(at, "abc", &["shortlog", "--format=%D", "HEAD"]);
+    assert_eq!(got, "abc (1):\n      HEAD -> main\n\n");
+}
+
+#[test]
 fn a_column_of_the_line_counts_the_graph() {
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path();
