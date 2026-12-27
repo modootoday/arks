@@ -5,12 +5,11 @@ use crate::key_formats::fixtures::{pgp_v4, ssh_ed25519};
 use crate::serve::{ForgeServeOptions, serve_forge_api};
 use serde_json::{Value, json};
 use std::io::Write;
-use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) type Leaf = fn(&Ctx, &[String], &mut dyn Write) -> Res;
 
@@ -34,27 +33,20 @@ impl Forge {
             SEQ.fetch_add(1, Ordering::SeqCst)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .map(|a| a.port())
-            .unwrap();
-        let opts = ForgeServeOptions {
-            listen: format!("127.0.0.1:{port}").parse().unwrap(),
-            data_dir: dir.join("data"),
-            rebind_desired: None,
-            tls: None,
-            git_root: None,
-            git_url: None,
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
-        let handle = thread::spawn(move || serve_forge_api(opts, stop2));
-        for _ in 0..400 {
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        let (port, (stop, handle)) =
+            crate::own_forge::start([127, 0, 0, 1].into(), |listen, slot| {
+                let opts = ForgeServeOptions {
+                    listen,
+                    data_dir: dir.join("data"),
+                    rebind_desired: Some(slot),
+                    tls: None,
+                    git_root: None,
+                    git_url: None,
+                };
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop2 = stop.clone();
+                (stop, thread::spawn(move || serve_forge_api(opts, stop2)))
+            });
         let ctx = Ctx {
             base: format!("http://127.0.0.1:{port}"),
             token: Some("local-dev-token".into()),

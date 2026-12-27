@@ -20,6 +20,8 @@
 //!     `stack sync` -> detects squash via tree patch fingerprint, restacks remaining change cleanly onto new trunk,
 //!     syncs colocated `HEAD` + `.git/index` (`git status --porcelain` empty), and passes `git fsck --full --strict`.
 
+mod own_server;
+
 use arks_kinetic::{ChangeUid, KineticCommitSpec, KineticStore, Visibility};
 use arks_object::{Commit, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use arks_oid::Oid;
@@ -39,6 +41,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn arks_bin() -> &'static str {
@@ -869,19 +872,7 @@ fn g51_classic_repo_od1_zero_sidecar_multirepo_and_non_bare_ui_safety() {
     // 4. `arks-hub` SEC-01 revoked `local-dev-token` fail-closed over live HTTP.
     let hub_root = tmp.path().join("hub_store");
     fs::create_dir_all(&hub_root).unwrap();
-    let boot_addr = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
-    let (boot_stop, boot_handle) = arks_hub::spawn_forge_api(arks_hub::ForgeServeOptions {
-        listen: boot_addr,
-        data_dir: hub_root.clone(),
-        rebind_desired: None,
-        tls: None,
-        git_root: None,
-        git_url: None,
-    })
-    .expect("bootstrap forge api");
+    let (boot_addr, boot_stop, boot_handle) = forge_api(&hub_root);
     let _ = http_raw(boot_addr, "GET", "/healthz", &[], &[]);
     boot_stop.store(true, Ordering::SeqCst);
     let _ = boot_handle.join();
@@ -893,19 +884,7 @@ fn g51_classic_repo_od1_zero_sidecar_multirepo_and_non_bare_ui_safety() {
     db_val["tokens"] = serde_json::json!(["rotated-secret-token"]);
     fs::write(&db_path, serde_json::to_string_pretty(&db_val).unwrap()).unwrap();
 
-    let hub_addr = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
-    let (hub_stop, hub_handle) = arks_hub::spawn_forge_api(arks_hub::ForgeServeOptions {
-        listen: hub_addr,
-        data_dir: hub_root.clone(),
-        rebind_desired: None,
-        tls: None,
-        git_root: None,
-        git_url: None,
-    })
-    .expect("spawn forge api");
+    let (hub_addr, hub_stop, hub_handle) = forge_api(&hub_root);
     let (st_revoked, _, _) = http_raw(
         hub_addr,
         "GET",
@@ -927,6 +906,44 @@ fn g51_classic_repo_od1_zero_sidecar_multirepo_and_non_bare_ui_safety() {
     assert_eq!(st_valid, 200, "rotated active token must succeed");
     hub_stop.store(true, Ordering::SeqCst);
     let _ = hub_handle.join();
+}
+
+/// A forge API on a port of its own: the address, the flag that stops it and its thread.
+///
+/// Another program can take a free port before the server binds it. Then, and only then, the
+/// server is started again. Only a server that has its port empties `rebind_desired`, and the
+/// address there is the one it has.
+fn forge_api(
+    data: &Path,
+) -> (
+    SocketAddr,
+    Arc<AtomicBool>,
+    thread::JoinHandle<Result<(), String>>,
+) {
+    for _ in 0..5 {
+        let listen = SocketAddr::from(([127, 0, 0, 1], own_server::free_port()));
+        let slot = Arc::new(Mutex::new(Some(listen)));
+        let (stop, handle) = arks_hub::spawn_forge_api(arks_hub::ForgeServeOptions {
+            listen,
+            data_dir: data.to_path_buf(),
+            rebind_desired: Some(slot.clone()),
+            tls: None,
+            git_root: None,
+            git_url: None,
+        })
+        .expect("spawn forge api");
+        let end = Instant::now() + Duration::from_secs(20);
+        while slot.lock().unwrap().is_some() && !handle.is_finished() {
+            assert!(Instant::now() < end, "the forge API does not listen");
+            thread::sleep(Duration::from_millis(10));
+        }
+        if slot.lock().unwrap().is_none() {
+            return (listen, stop, handle);
+        }
+        let why = handle.join().unwrap().unwrap_err();
+        assert!(own_server::was_lost(listen.port(), &why), "{why}");
+    }
+    panic!("the forge API lost its port 5 times");
 }
 
 #[test]

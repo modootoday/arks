@@ -8,12 +8,16 @@
 //! <https://git-scm.com/docs/gitprotocol-pack> (report-status),
 //! <https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets>.
 
+mod own_server;
+
+use own_server::Server;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::{Command, Output, Stdio};
+
+/// The forge module prints the address that it got behind this.
+const FORGE: &str = "arks forge API listening on http://";
 
 fn client(bin: &str) -> Command {
     let mut c = Command::new(bin);
@@ -28,34 +32,6 @@ fn client(bin: &str) -> Command {
 
 fn arks_bin() -> &'static str {
     env!("CARGO_BIN_EXE_arks")
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn wait_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    panic!("port {port} never opened");
-}
-
-struct Serve(Child);
-
-impl Drop for Serve {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// Minimal HTTP/1.1 request to the forge API; returns (status, body).
@@ -129,7 +105,7 @@ fn tip(git_dir: &Path, refname: &str) -> Option<String> {
 }
 
 struct Forge {
-    _serve: Serve,
+    serve: Server,
     _tmp: PathBuf,
     root: PathBuf,
     bare: PathBuf,
@@ -138,8 +114,7 @@ struct Forge {
 
 impl Drop for Forge {
     fn drop(&mut self) {
-        let _ = self._serve.0.kill();
-        let _ = self._serve.0.wait();
+        self.serve.end();
         let _ = std::fs::remove_dir_all(&self._tmp);
     }
 }
@@ -158,24 +133,21 @@ fn start(tag: &str) -> Forge {
         &tmp,
         &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
     );
-    let (http, api) = (free_port(), free_port());
-    let child = client(arks_bin())
-        .arg("serve")
-        .arg("--no-ssh")
-        .arg(format!("--forge-listen=127.0.0.1:{api}"))
-        .arg(format!("--forge-data={}", data.display()))
-        .arg("--listen")
-        .arg(format!("127.0.0.1:{http}"))
-        .arg(&bare)
-        .env("HOME", &tmp)
-        .env("ARKS_SERVE_CONFIG", tmp.join("serve.config"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn arks serve");
-    let serve = Serve(child);
-    wait_port(api);
-    wait_port(http);
+    let (mut serve, http) = Server::on_free_port(|http| {
+        let mut command = client(arks_bin());
+        command
+            .arg("serve")
+            .arg("--no-ssh")
+            .arg("--forge-listen=127.0.0.1:0")
+            .arg(format!("--forge-data={}", data.display()))
+            .arg("--listen")
+            .arg(format!("127.0.0.1:{http}"))
+            .arg(&bare)
+            .env("HOME", &tmp)
+            .env("ARKS_SERVE_CONFIG", tmp.join("serve.config"));
+        command
+    });
+    let api = serve.address_after(FORGE).port();
     let ruleset = r#"{"name":"protect main","target":"branch","enforcement":"active",
         "conditions":{"ref_name":{"include":["~DEFAULT_BRANCH"],"exclude":[]}},
         "rules":[{"type":"deletion"},{"type":"non_fast_forward"}]}"#;
@@ -184,7 +156,7 @@ fn start(tag: &str) -> Forge {
     let root = tmp.join("clients");
     std::fs::create_dir_all(&root).unwrap();
     Forge {
-        _serve: serve,
+        serve,
         _tmp: tmp,
         root,
         bare,
@@ -304,26 +276,23 @@ fn serve_root_links_forge_git_root_and_pr_diff_succeeds() {
         &tmp,
         &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()],
     );
-    let (http, api) = (free_port(), free_port());
-    let child = client(arks_bin())
-        .arg("serve")
-        .arg("--root")
-        .arg(&srv_root)
-        .arg("--listen")
-        .arg(format!("127.0.0.1:{http}"))
-        .arg("--no-ssh")
-        .arg(format!("--forge-listen=127.0.0.1:{api}"))
-        .arg(format!("--forge-data={}", data.display()))
-        .current_dir(&tmp)
-        .env("HOME", &tmp)
-        .env("ARKS_SERVE_CONFIG", tmp.join("serve.config"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn arks serve");
-    let _serve = Serve(child);
-    wait_port(api);
-    wait_port(http);
+    let (mut serve, http) = Server::on_free_port(|http| {
+        let mut command = client(arks_bin());
+        command
+            .arg("serve")
+            .arg("--root")
+            .arg(&srv_root)
+            .arg("--listen")
+            .arg(format!("127.0.0.1:{http}"))
+            .arg("--no-ssh")
+            .arg("--forge-listen=127.0.0.1:0")
+            .arg(format!("--forge-data={}", data.display()))
+            .current_dir(&tmp)
+            .env("HOME", &tmp)
+            .env("ARKS_SERVE_CONFIG", tmp.join("serve.config"));
+        command
+    });
+    let api = serve.address_after(FORGE).port();
 
     let (code, body) = forge(
         api,
@@ -398,6 +367,6 @@ fn serve_root_links_forge_git_root_and_pr_diff_succeeds() {
         diff_out.contains("+changed") && diff_out.contains("f1.txt"),
         "expected diff output, got:\n{diff_out}"
     );
-    drop(_serve);
+    serve.stop();
     let _ = std::fs::remove_dir_all(&tmp);
 }
