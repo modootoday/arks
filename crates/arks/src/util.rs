@@ -621,7 +621,7 @@ pub fn read_index_to_replace(repo: &Repository) -> CliResult<Index> {
 fn is_replaceable(repo: &Repository) -> bool {
     let bytes = std::fs::read(repo.index_path()).unwrap_or_default();
     match Index::read(&bytes, repo.oid_kind()) {
-        Err(IndexError::RefusedExtension(_)) => true,
+        Err(IndexError::RefusedExtension(_) | IndexError::NameNotUtf8) => true,
         Err(IndexError::UnknownEntryFormat(_)) => false,
         _ => arks_index::has_cut_entries(&bytes, repo.oid_kind()),
     }

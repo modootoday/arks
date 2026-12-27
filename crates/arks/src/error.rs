@@ -273,6 +273,7 @@ impl From<arks_index::IndexError> for CliError {
             e @ (arks_index::IndexError::Changed
             | arks_index::IndexError::Io(_)
             | arks_index::IndexError::RefusedExtension(_)
+            | arks_index::IndexError::NameNotUtf8
             | arks_index::IndexError::UnknownEntryFormat(_)) => Self::fatal(e.to_string()),
             other => {
                 let text = format!("error: {other}\nfatal: index file corrupt");

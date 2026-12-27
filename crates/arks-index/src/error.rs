@@ -24,6 +24,8 @@ pub enum IndexError {
     UnsortedEntries,
     #[error("arks cannot read an index with the extension {0}, yet")]
     RefusedExtension(String),
+    #[error("arks cannot read an index with a name that is not UTF-8, yet")]
+    NameNotUtf8,
     #[error("unknown index entry format {0:#010x}")]
     UnknownEntryFormat(u32),
     #[error("truncated index file")]

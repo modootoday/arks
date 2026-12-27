@@ -152,6 +152,44 @@ fn a_soft_reset_leaves_cut_entries_as_they_are() {
     assert_eq!(fs::read(&index).unwrap(), cut);
 }
 
+/// arks cannot read such an index yet; for git it is one like any other.
+#[test]
+fn a_name_that_is_not_utf_8_does_not_make_the_index_corrupt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    repository(dir);
+    let index = dir.join(".git/index");
+    let entries = ok(dir, "ls-files -s");
+    let mut other = fs::read(&index).unwrap();
+    other[12 + 64 + 62] = 0xe9;
+    let end = other.len() - 20;
+    other.truncate(end);
+    other.extend([0; 20]);
+    for (line, a) in [
+        ("reset -q", "edit"),
+        ("reset -q --hard", "a2"),
+        ("checkout -q -f", "a2"),
+        ("switch -q -f main", "a2"),
+        ("read-tree --reset HEAD", "edit"),
+    ] {
+        fs::write(dir.join("a"), "edit").unwrap();
+        fs::write(&index, &other).unwrap();
+        ok(dir, line);
+        assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), a, "{line}");
+        assert_eq!(ok(dir, "ls-files -s"), entries, "{line}");
+    }
+    fs::write(&index, &other).unwrap();
+    ok(dir, "reset -q --soft HEAD");
+    ok(dir, "fsck");
+    assert_eq!(fs::read(&index).unwrap(), other);
+    let out = run(dir, "status --porcelain");
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(!error.contains("corrupt"), "{error}");
+    if error.contains("arks cannot read an index") {
+        assert_eq!(out.status.code(), Some(128), "{error}");
+    }
+}
+
 #[test]
 fn other_commands_refuse_cut_entries() {
     let tmp = tempfile::tempdir().unwrap();

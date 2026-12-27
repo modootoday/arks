@@ -209,7 +209,7 @@ pub(crate) fn read_entry_v2_v3(
 }
 
 fn path(name: Vec<u8>) -> Result<String, IndexError> {
-    String::from_utf8(name).map_err(|_| IndexError::Corrupt("path not utf-8".into()))
+    String::from_utf8(name).map_err(|_| IndexError::NameNotUtf8)
 }
 
 fn until_nul(data: &[u8], start: usize) -> Result<&[u8], IndexError> {

@@ -81,6 +81,7 @@ impl Index {
         Self::read(bytes, hash_kind).map_err(|e| match e {
             IndexError::Io(_)
             | IndexError::RefusedExtension(_)
+            | IndexError::NameNotUtf8
             | IndexError::UnknownEntryFormat(_) => e,
             other => IndexError::ReadPath {
                 path: path.to_path_buf(),
