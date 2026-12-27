@@ -21,6 +21,7 @@ use arks_index::sort_entries;
 use arks_refs::RefTarget;
 use first_checkout::{first_checkout, move_files};
 use for_branches::{is_for_branches, refuse_no_commit, refuse_path_options, refuse_without_paths};
+pub(crate) use guess::guess_config;
 use guess::{guess_for_checkout, guess_remote_branch};
 use start_name::{branch_after_remote, full_start, is_of_a_remote, upstream_of};
 use std::collections::HashMap;
@@ -76,7 +77,10 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
         detach: p.on("detach"),
         keeps_tree: force_key != "force" || (p.opts().count() == 1 && p.value("-b").is_some()),
         track,
-        guess: p.flag("guess") != Some(false),
+        guess: match p.flag("guess") {
+            Some(guess) => guess,
+            None => guess_config()?,
+        },
         ignore_other_worktrees: p.on("ignore-other-worktrees"),
     })
 }
@@ -302,6 +306,7 @@ fn pathspecs_from(p: &Parsed, mut paths: Vec<String>) -> CliResult<Vec<String>> 
 }
 
 pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
+    guess_config()?;
     hook_points::with_post_checkout(|| checkout_inner(args))
 }
 
@@ -463,6 +468,7 @@ fn stay_on_head(o: &SwitchOpts) -> CliResult<()> {
 }
 
 pub fn cmd_switch(args: &[String]) -> CliResult<()> {
+    guess_config()?;
     hook_points::with_post_checkout(|| switch_inner(args))
 }
 

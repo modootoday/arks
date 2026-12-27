@@ -1,7 +1,7 @@
 //! `checkout <name>` and `switch <name>` when only a remote has the branch: `--guess`.
 //!
-//! Primary: <https://git-scm.com/docs/git-checkout>, `--guess` and `checkout.defaultRemote`. The
-//! words are measured with git 2.56.1.
+//! Primary: <https://git-scm.com/docs/git-checkout>, `--guess`, `checkout.guess` and
+//! `checkout.defaultRemote`. The words are measured with git 2.56.1.
 
 use super::SwitchOpts;
 use super::for_branches::{refuse, refuse_path_options};
@@ -10,9 +10,23 @@ use crate::cmd::opt_parse::Parsed;
 use crate::cmd::remote_local::parse_refspec;
 use crate::cmd::rev_spellings::branch_or_rev;
 use crate::error::{CliError, CliResult};
-use arks_config::ConfigSet;
+use arks_config::{ConfigSet, parse_bool};
 use arks_repo::Repository;
 use std::fs;
+
+/// `checkout.guess`, which counts without an option. A value that is no truth value stops
+/// `checkout`, `switch` and `restore` before anything else, also when a later one is right.
+pub(crate) fn guess_config() -> CliResult<bool> {
+    let config = ConfigSet::load_discovered(&crate::util::cwd()?);
+    let mut guess = true;
+    for value in config.get_all("checkout.guess") {
+        guess = parse_bool(&value).ok_or_else(|| {
+            let error = format!("bad boolean config value '{value}' for 'checkout.guess'");
+            CliError::fatal(error)
+        })?;
+    }
+    Ok(guess)
+}
 
 /// The remote-tracking branch for the only argument of `checkout`, if that is no revision here.
 /// The name of a file is refused, as it can mean both; so is what does not go with a branch.
