@@ -117,19 +117,34 @@ mod tests {
     }
 
     #[test]
-    fn checksum_mismatch() {
-        let idx = Index {
-            version: 2,
-            entries: vec![sample_entry("f", 0)],
-            extensions: vec![],
-        };
-        let mut bytes = idx.write(OidKind::Sha1).unwrap();
-        let last = bytes.len() - 1;
-        bytes[last] ^= 0xff;
-        assert_eq!(
-            Index::read(&bytes, OidKind::Sha1),
-            Err(IndexError::Checksum)
-        );
+    fn a_wrong_checksum_is_named_only_when_asked_for() {
+        for kind in [OidKind::Sha1, OidKind::Sha256] {
+            let mut entry = sample_entry("f", 0);
+            entry.oid = arks_oid::Oid::from_hex(&"1".repeat(2 * kind.digest_len())).unwrap();
+            let idx = Index {
+                version: 2,
+                entries: vec![entry],
+                extensions: vec![],
+            };
+            let good = idx.write(kind).unwrap();
+            let end = good.len() - kind.digest_len();
+            let mut zeros = good.clone();
+            zeros[end..].fill(0);
+            let mut wrong = good.clone();
+            *wrong.last_mut().unwrap() ^= 1;
+            let mut nearly_zeros = zeros.clone();
+            *nearly_zeros.last_mut().unwrap() = 1;
+            for (bytes, named) in [
+                (good, false),
+                (zeros, false),
+                (wrong, true),
+                (nearly_zeros, true),
+            ] {
+                assert_eq!(Index::read(&bytes, kind), Ok(idx.clone()));
+                assert_eq!(has_wrong_checksum(&bytes, kind), named);
+            }
+            assert!(!has_wrong_checksum(b"DIRC", kind));
+        }
     }
 
     #[test]

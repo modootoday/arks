@@ -4,7 +4,7 @@ use crate::error::IndexError;
 
 pub const SIGNATURE: &[u8; 4] = b"DIRC";
 
-const HEADER_LEN: usize = 12;
+pub(crate) const HEADER_LEN: usize = 12;
 
 pub(crate) fn parse_header(data: &[u8]) -> Result<(u32, u32, usize), IndexError> {
     if data.len() < HEADER_LEN {

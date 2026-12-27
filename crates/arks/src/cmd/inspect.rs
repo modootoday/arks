@@ -697,13 +697,14 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
             }
         }
     }
-    if (heads.is_empty() || use_cache)
-        && let Ok(index) = crate::util::read_index(&repo)
-    {
-        for e in &index.entries {
-            if e.mode != 0o160000 {
-                expected.entry(e.oid).or_insert("blob");
-                roots.push(e.oid);
+    if heads.is_empty() || use_cache {
+        crate::cmd::plumbing_ext::check_index_checksums(&repo)?;
+        if let Ok(index) = crate::util::read_index(&repo) {
+            for e in &index.entries {
+                if e.mode != 0o160000 {
+                    expected.entry(e.oid).or_insert("blob");
+                    roots.push(e.oid);
+                }
             }
         }
     }
