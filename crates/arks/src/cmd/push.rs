@@ -7,6 +7,7 @@
 use crate::cmd::fetch::{configured_source, default_remote};
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
 use crate::cmd::push_by_path::push_local;
+use crate::cmd::push_peer::PeerRefs;
 use crate::cmd::remote_local::{
     LocalPush, LocalPushOpts, PushStatus, classify_push, dwim, parse_refspec, report_push,
     short_ref,
@@ -148,18 +149,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         eprintln!("Pushing to {url}");
     }
 
-    // Remote refs (for DWIM, prune, mirror and statuses): the local repository's
-    // refs, or the receive-pack advertisement of a network remote.
-    let remote_refs: Vec<(String, Oid)> = if local {
-        let r = arks_remote::open_local_remote(&url).map_err(|e| CliError::fatal(e.to_string()))?;
-        r.refs().list_refs("refs/")?
-    } else {
-        arks_remote::ls_remote_for_push(&url)?
-            .into_iter()
-            .filter(|r| r.name.starts_with("refs/"))
-            .map(|r| (r.name, r.oid))
-            .collect()
-    };
+    let mut remote_refs = PeerRefs::of(&url)?;
     let local_refs = repo.refs().list_refs("refs/")?;
 
     // Expand refspecs into updates.
@@ -180,7 +170,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         {
             add(lp(n, n, Some(*oid), true), &mut updates);
         }
-        for (n, _) in &remote_refs {
+        for (n, _) in remote_refs.iter() {
             if n.starts_with("refs/arks/") {
                 continue;
             }
@@ -229,6 +219,8 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     for raw in &specs {
         if raw == ":" || raw == "+:" {
             // Matching refspec: branches that exist on both sides.
+            let heads = local_refs.iter().map(|(n, _)| n.clone());
+            remote_refs.ask(heads.filter(|n| n.starts_with("refs/heads/")))?;
             for (n, oid) in local_refs
                 .iter()
                 .filter(|(n, _)| n.starts_with("refs/heads/"))
@@ -253,6 +245,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
             }
             continue;
         }
+        remote_refs.ask_short(spec.dst.as_deref().unwrap_or_default())?;
         if spec.src.is_empty() {
             let d = spec.dst.clone().unwrap_or_default();
             let full = qualify_remote(&d, None, &remote_refs)
@@ -281,7 +274,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     }
     if p.on("prune") {
         for spec in &prune_globs {
-            for (n, _) in &remote_refs {
+            for (n, _) in remote_refs.iter() {
                 if let Some(src) = spec.map_dst(n)
                     && !local_refs.iter().any(|(l, _)| *l == src)
                 {
@@ -296,6 +289,8 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         }
         return Ok(());
     }
+
+    remote_refs.ask(updates.iter().map(|u| u.dst.clone()))?;
 
     // Leases.
     let leases: Vec<Lease> = p
@@ -694,6 +689,7 @@ fn push_network(
             &list,
             &arks_remote::PushOptions {
                 push_options: push_options.to_vec(),
+                seen: Some(remote_refs.to_vec()),
             },
         )?;
         for (&i, r) in send.iter().zip(report) {
