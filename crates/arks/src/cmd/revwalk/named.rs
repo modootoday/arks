@@ -99,10 +99,10 @@ impl Tips {
             self.add(repo, oid, text, not)?;
             return Ok(None);
         };
-        let ((left, right), (a, b)) = (range.names, range.oids);
-        let a = peel_commit(repo, &a)?.unwrap_or(a);
-        let b = peel_commit(repo, &b)?.unwrap_or(b);
+        let ((left, right), (mut a, mut b)) = (range.names, range.oids);
         if range.symmetric {
+            let commits = range.commits(repo)?;
+            [a, b] = commits.ok_or_else(|| rev_path::not_symmetric(text))?;
             for base in merge_bases(repo, &a, &b)? {
                 self.add(repo, base, "", !not)?;
                 self.bases.extend((a != b).then_some(base));
