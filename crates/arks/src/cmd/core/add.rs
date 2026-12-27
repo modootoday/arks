@@ -536,7 +536,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     if !dirty.is_empty() {
         let objects_dir = repo.store().objects_dir().to_path_buf();
         let common_dir = repo.common_dir().to_path_buf();
-        let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
+        let eol_cfg = crate::cmd::attr::EolConfig::load_for_add(&common_dir, renormalize);
         let format = repo.object_format();
         let entry_meta_of = |rel: &str| -> (Option<arks_oid::Oid>, Option<u32>) {
             let idx = stage0_exact(&index.entries, rel);

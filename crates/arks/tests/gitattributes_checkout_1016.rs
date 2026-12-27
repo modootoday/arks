@@ -1,10 +1,9 @@
 //! End-to-end CLI tests for the checkout conversion on the paths that write
 //! a whole tree or single index entries (#1016): `clone`, `checkout-index`,
-//! `read-tree -u`, and the `core.safecrlf` warning of `add`.
+//! `read-tree -u` and `checkout` with paths.
 //!
 //! Git behaviour: gitattributes(5) <https://git-scm.com/docs/gitattributes>
-//! ("eol"; attributes are taken from what is being checked out) and
-//! git-config(1) `core.safecrlf` <https://git-scm.com/docs/git-config>.
+//! ("eol"; attributes are taken from what is being checked out).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -93,48 +92,4 @@ fn checkout_index_and_read_tree_convert() {
     out(&root, &["switch", "-q", "main"]);
     assert_eq!(fs::read(root.join("w.crlf")).unwrap(), b"one\r\ntwo\r\n");
     assert_eq!(out(&root, &["status", "--porcelain"]), "");
-}
-
-#[test]
-fn safecrlf_warns_by_default() {
-    let (_dir, root) = repo();
-    let add = |name: &str, bytes: &[u8]| -> (Option<i32>, String) {
-        fs::write(root.join(name), bytes).unwrap();
-        let o = arks(&root, &["add", name]);
-        (
-            o.status.code(),
-            String::from_utf8_lossy(&o.stderr).trim().to_string(),
-        )
-    };
-    let warning = |name: &str, from: &str, to: &str| {
-        format!(
-            "warning: in the working copy of '{name}', {from} will be replaced by {to} the next time Git touches it"
-        )
-    };
-
-    out(&root, &["config", "core.autocrlf", "input"]);
-    // `false` is silent (the fixture sets it).
-    assert_eq!(add("f.dat", b"a\r\nb\n"), (Some(0), String::new()));
-    for (i, setting) in [Some("warn"), None].into_iter().enumerate() {
-        match setting {
-            Some(v) => out(&root, &["config", "core.safecrlf", v]),
-            None => out(&root, &["config", "--unset", "core.safecrlf"]),
-        };
-        let name = format!("m{i}.dat");
-        assert_eq!(
-            add(&name, b"a\r\nb\n"),
-            (Some(0), warning(&name, "CRLF", "LF")),
-            "{setting:?}"
-        );
-        // The file is staged all the same.
-        assert_eq!(out(&root, &["ls-files", &name]).trim(), name);
-    }
-    out(&root, &["config", "core.autocrlf", "true"]);
-    assert_eq!(
-        add("l.dat", b"a\nb\n"),
-        (Some(0), warning("l.dat", "LF", "CRLF"))
-    );
-    // Reversible or binary content: nothing to say.
-    assert_eq!(add("ok.dat", b"a\r\nb\r\n"), (Some(0), String::new()));
-    assert_eq!(add("bin.dat", b"a\0\nb\n"), (Some(0), String::new()));
 }

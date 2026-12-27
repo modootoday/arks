@@ -400,6 +400,16 @@ impl EolConfig {
         }
     }
 
+    /// The settings of `add`. With `renormalize` nothing is refused or said for `core.safecrlf`:
+    /// git stages such a file whatever that says.
+    pub fn load_for_add(common_dir: &Path, renormalize: bool) -> Self {
+        let mut settings = Self::load(common_dir);
+        if renormalize {
+            settings.safecrlf = SafeCrlf::Off;
+        }
+        settings
+    }
+
     /// `core.safecrlf`: checking `raw` in (giving `stored`) and out again
     /// would not give `raw` back. Returns the mode and the line endings that
     /// get replaced (`("CRLF", "LF")` or `("LF", "CRLF")`); `None` when the
