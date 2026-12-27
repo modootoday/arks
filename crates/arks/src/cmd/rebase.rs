@@ -231,6 +231,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
     // `--interactive` wins; `--whitespace` / `-C` are apply-only options.
     let backend = check::backend(p);
     let apply_opts = p.value("whitespace").is_some() || p.value("-C").is_some();
+    let by_setting = !apply_opts && check::is_apply_by_setting(p, &config)?;
     let mut o = Opts {
         quiet: p.on("quiet"),
         verbose: p.on("verbose"),
@@ -240,7 +241,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
         force: p.on("force-rebase") || p.on("no-ff"),
         committer_date_is_author_date: p.on("committer-date-is-author-date"),
         reset_author_date: p.on("reset-author-date") || p.on("ignore-date"),
-        apply: backend == Some("apply") || apply_opts,
+        apply: backend == Some("apply") || apply_opts || by_setting,
         interactive: p.on("interactive") && backend != Some("apply"),
         autosquash: p
             .flag("autosquash")
