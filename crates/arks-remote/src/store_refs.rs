@@ -8,6 +8,7 @@ use crate::advertise::Advertisement;
 use crate::config::{fetch_specs_for, map_refspec};
 use crate::error::RemoteError;
 use crate::fetch::FetchOptions;
+use crate::local::peel_tags;
 use arks_oid::Oid;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
@@ -77,8 +78,9 @@ pub(crate) fn store_refs(
         } else if r.name.starts_with("refs/tags/") && opts.tags != Some(false) {
             let is_here = repo.refs().resolve(&r.name).is_ok();
             let is_wanted = !is_here || opts.tags == Some(true);
-            let has_object = || repo.store().exists(&r.oid);
-            if is_wanted && has_object().map_err(|e| RemoteError::Msg(e.to_string()))? {
+            // What the tag names decides, not the tag alone.
+            let is_followed = || repo.store().exists(&peel_tags(repo, &r.oid));
+            if is_wanted && is_followed().map_err(|e| RemoteError::Msg(e.to_string()))? {
                 store_one(
                     repo,
                     &r.name,

@@ -1,5 +1,5 @@
 //! Reading from a server that only gives files (gitprotocol-http, "dumb clients"): what it does
-//! not have, and what a fetch of single objects takes along.
+//! not have, what a fetch of single objects takes along, and which tags come.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -175,4 +175,57 @@ fn a_tag_brings_the_commit_that_it_names() {
     case.get(&own, &tag, "refs/tags/v1");
     assert!(has(&own, &tag));
     assert!(has(&own, &apart), "the tag names a commit that is not here");
+}
+
+/// The tag comes in a pack, and the commit that it names is on no branch.
+#[test]
+fn a_tag_apart_from_the_branches_is_not_followed() {
+    let case = Case::new();
+    let apart = case.apart();
+    ok(&case.work, &["tag", "-a", "-m", "v1", "v1", &apart]);
+    let tag = ok(&case.work, &["rev-parse", "v1"]);
+    let args = ["pack-objects", "-q", ".git/objects/pack/pack"];
+    let out = arks(&case.work, &args, format!("{tag}\n").as_bytes());
+    assert!(out.status.success(), "{out:?}");
+    ok(&case.work, &["update-server-info"]);
+    ok(&case.top, &["init", "-q", "own"]);
+    let own = case.top.join("own");
+    ok(&own, &["remote", "add", "origin", &case.url]);
+
+    ok(&own, &["fetch", "-q", "origin"]);
+    assert_eq!(ok(&own, &["tag"]), "");
+    ok(&own, &["fsck"]);
+}
+
+#[test]
+fn a_tag_of_a_branch_is_followed() {
+    let case = Case::new();
+    ok(&case.work, &["tag", "-a", "-m", "v1", "v1", "main"]);
+    ok(&case.work, &["repack", "-a", "-d", "-q"]);
+    ok(&case.work, &["update-server-info"]);
+    ok(&case.top, &["init", "-q", "own"]);
+    let own = case.top.join("own");
+    ok(&own, &["remote", "add", "origin", &case.url]);
+
+    ok(&own, &["fetch", "-q", "origin"]);
+    let main = ok(&case.work, &["rev-parse", "main"]);
+    assert_eq!(ok(&own, &["rev-parse", "v1^{commit}"]), main);
+    ok(&own, &["fsck"]);
+}
+
+/// The server's HEAD names a commit that is on no branch.
+#[test]
+fn a_head_apart_from_the_branches_does_not_stop_a_fetch() {
+    let case = Case::new();
+    let apart = case.apart();
+    ok(&case.work, &["update-ref", "--no-deref", "HEAD", &apart]);
+    ok(&case.work, &["update-server-info"]);
+    ok(&case.top, &["init", "-q", "own"]);
+    let own = case.top.join("own");
+    ok(&own, &["remote", "add", "origin", &case.url]);
+
+    ok(&own, &["fetch", "-q", "origin"]);
+    let main = ok(&case.work, &["rev-parse", "main"]);
+    assert_eq!(ok(&own, &["rev-parse", "origin/main"]), main);
+    ok(&own, &["fsck"]);
 }
