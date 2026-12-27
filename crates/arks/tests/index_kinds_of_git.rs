@@ -107,3 +107,30 @@ fn a_split_index_is_replaced_and_not_called_corrupt() {
 fn a_sparse_index_is_replaced_and_no_file_is_deleted() {
     check("sparse-checkout set --cone --sparse-index in", b"sdir");
 }
+
+/// Not yet as git, which ends with 0 here: arks cannot read a tree with a name that is not UTF-8
+/// (#1674). Until then the commands that replace an index leave it as it is. The file name is
+/// made on Linux only: macOS and Windows refuse it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tree_with_a_name_that_is_not_utf_8_does_not_replace_the_index() {
+    use std::os::unix::ffi::OsStrExt;
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git(dir, "init -q -b main");
+    fs::write(dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9")), "1").unwrap();
+    git(dir, "add .");
+    git(dir, "commit -q -m 1");
+    let index = dir.join(".git/index");
+    let made = fs::read(&index).unwrap();
+    for line in ["reset", "reset --hard", "checkout -f"] {
+        let out = run(ARKS, dir, line);
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{line}: {error}");
+        assert!(error.contains("bad tree entry"), "{line}: {error}");
+        assert_eq!(fs::read(&index).unwrap(), made, "{line}");
+    }
+}
