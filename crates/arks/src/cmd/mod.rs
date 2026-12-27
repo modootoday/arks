@@ -103,6 +103,7 @@ pub(crate) mod other_format;
 pub(crate) mod other_repository;
 pub mod pack_bitmap;
 pub mod pack_objects;
+pub mod pack_redundant;
 pub mod pack_refs;
 pub mod pack_transport;
 pub mod patch;
@@ -224,9 +225,8 @@ pub use matrix_cmds::{
     cmd_bugreport, cmd_check_attr, cmd_check_mailmap, cmd_check_ref_format, cmd_cherry, cmd_column,
     cmd_credential_store, cmd_diagnose, cmd_fmt_merge_msg, cmd_for_each_repo,
     cmd_get_tar_commit_id, cmd_hook, cmd_merge_file, cmd_merge_tree, cmd_mktag, cmd_mktree,
-    cmd_pack_redundant, cmd_prune, cmd_prune_packed, cmd_shell, cmd_show_branch, cmd_show_index,
-    cmd_stripspace, cmd_unpack_file, cmd_unpack_objects, cmd_upload_archive, cmd_var,
-    cmd_verify_pack,
+    cmd_prune, cmd_prune_packed, cmd_shell, cmd_show_branch, cmd_show_index, cmd_stripspace,
+    cmd_unpack_file, cmd_unpack_objects, cmd_upload_archive, cmd_var, cmd_verify_pack,
 };
 pub use matrix_rest::{
     cmd_commit_graph, cmd_fast_export, cmd_fast_import, cmd_http_fetch, cmd_http_push,
@@ -240,6 +240,7 @@ pub use merge_strategies::{
     cmd_merge_recursive_theirs, cmd_merge_resolve, cmd_merge_subtree,
 };
 pub use notes::cmd_notes;
+pub use pack_redundant::cmd_pack_redundant;
 pub use pack_refs::cmd_pack_refs;
 pub use pack_transport::{cmd_fetch_pack, cmd_send_pack};
 pub use patch_id::cmd_patch_id;
