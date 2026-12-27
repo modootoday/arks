@@ -6,6 +6,7 @@
 use crate::cmd::log_format::read_commit;
 use crate::cmd::mail::plain_io;
 use crate::cmd::shared::{peel_tags, resolve_rev};
+use crate::error::CliResult;
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::fs;
@@ -38,4 +39,36 @@ pub(crate) fn read(repo: &Repository) -> Result<Option<Vec<Oid>>, String> {
         })
         .collect::<Result<_, _>>()
         .map(Some)
+}
+
+/// The parents of the commit that ends the merge. Without `no-ff` in `MERGE_MODE` a commit that
+/// another one of them contains is no parent, not even `head`.
+pub(crate) fn parents(
+    repo: &Repository,
+    head: Option<Oid>,
+    sides: Vec<Oid>,
+) -> CliResult<Vec<Oid>> {
+    let is_merge = !sides.is_empty();
+    let all: Vec<Oid> = head.into_iter().chain(sides).collect();
+    let mode = fs::read(repo.git_dir().join("MERGE_MODE"));
+    if !is_merge || mode.is_ok_and(|mode| mode == b"no-ff") {
+        return Ok(all);
+    }
+    let mut parents: Vec<Oid> = Vec::with_capacity(all.len());
+    for oid in all {
+        let mut is_contained = false;
+        let mut kept = Vec::with_capacity(parents.len() + 1);
+        for other in parents {
+            let base = arks_repo::merge_base_oid(repo, &other, &oid)?;
+            is_contained |= base == Some(oid);
+            if other == oid || base != Some(other) {
+                kept.push(other);
+            }
+        }
+        if !is_contained {
+            kept.push(oid);
+        }
+        parents = kept;
+    }
+    Ok(parents)
 }

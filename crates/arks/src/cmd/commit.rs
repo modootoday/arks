@@ -940,7 +940,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     let sides = merge_heads.map_err(CliError::fatal)?.unwrap_or_default();
     let parents: Vec<Oid> = match &prev {
         Some(c) => c.parents.clone(),
-        None => head.into_iter().chain(sides).collect(),
+        None => merge_heads::parents(&repo, head, sides)?,
     };
     let message = clean_message(&o, &seed, &text)?;
     // Author.
