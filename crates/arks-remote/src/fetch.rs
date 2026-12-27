@@ -213,12 +213,14 @@ pub(crate) fn fetch_with<T: Transport>(
     opts: &FetchOptions,
 ) -> Result<FetchOutcome, RemoteError> {
     let info_url = join_url(url, "info/refs?service=git-upload-pack");
-    let info = transport.exchange(&HttpRequest {
-        method: "GET".into(),
-        url: info_url,
-        headers: vec![("Accept".into(), UPLOAD_AD.into())],
-        body: Vec::new(),
-    })?;
+    let info = transport
+        .exchange(&HttpRequest {
+            method: "GET".into(),
+            url: info_url,
+            headers: vec![("Accept".into(), UPLOAD_AD.into())],
+            body: Vec::new(),
+        })
+        .map_err(|e| e.for_refs(url))?;
     require_success(&info, "info/refs")?;
     let ct = header(&info.headers, "content-type");
     // Smart clients MUST fall back to dumb when the peer returns a non-smart

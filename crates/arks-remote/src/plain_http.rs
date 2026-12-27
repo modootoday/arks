@@ -234,6 +234,7 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteErr
         parse_cleartext_headers(&buf[..header_end])?;
     // Build the body Vec directly — Vec::split_off allocates+copies the whole
     // upload-pack PACK (multi-MB on J-CLONE-LOCAL).
+    let mut left = 0;
     let body = if is_chunked {
         read_chunked_body(stream, &buf[header_end..])?
     } else if let Some(len) = content_length {
@@ -264,6 +265,7 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteErr
             }
         }
         body.truncate(len);
+        left = len - body.len();
         body
     } else {
         let mut body = buf.split_off(header_end);
@@ -280,6 +282,10 @@ fn read_http_response<R: Read>(stream: &mut R) -> Result<HttpResponse, RemoteErr
     if !(200..300).contains(&status) {
         let snippet = String::from_utf8_lossy(&body[..body.len().min(512)]);
         return Err(RemoteError::Http(format!("HTTP {status}: {snippet}")));
+    }
+    // 204 has no body, whatever length is named.
+    if left > 0 && status != 204 {
+        return Err(RemoteError::CutShort { left });
     }
     let mut headers = Vec::new();
     if let Some(len) = content_length {

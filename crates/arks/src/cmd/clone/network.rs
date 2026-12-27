@@ -75,6 +75,9 @@ pub(super) fn clone_network(p: &Parsed, url: &str, dest: &Path) -> CliResult<()>
         extra.push("remote.origin.tagOpt=--no-tags".into());
     }
     let head = checked_out_branch(&dest.join(".git"));
+    if head.is_none() && !p.on("no-checkout") && names_no_commit(&dest.join(".git")) {
+        eprintln!("warning: remote HEAD refers to nonexistent ref, unable to checkout");
+    }
     if !extra.is_empty() || head.is_some() {
         let cfg = dest.join(".git/config");
         let mut text = crate::cmd::config::read_to_edit(&cfg)?;
@@ -94,6 +97,14 @@ pub(super) fn clone_network(p: &Parsed, url: &str, dest: &Path) -> CliResult<()>
         fs::write(cfg, text)?;
     }
     Ok(cloned?)
+}
+
+/// `HEAD` has no commit, and there are refs of the server.
+fn names_no_commit(git_dir: &Path) -> bool {
+    Repository::open(git_dir).is_ok_and(|repo| {
+        let taken = repo.refs().list_refs("refs/remotes/");
+        repo.head_oid().is_err() && taken.is_ok_and(|refs| !refs.is_empty())
+    })
 }
 
 /// The short name of the branch that `HEAD` names, when it has a commit.
@@ -180,7 +191,7 @@ fn clone_network_no_checkout(
                 repo.refs_mut().update("HEAD", &oid, None)?;
             }
             (_, None) => {
-                if !p.on("quiet") {
+                if outcome.updated.is_empty() && !p.on("quiet") {
                     eprintln!("warning: You appear to have cloned an empty repository.");
                 }
             }
