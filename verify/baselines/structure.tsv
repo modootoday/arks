@@ -117,7 +117,7 @@ file	crates/arks/src/cmd/blame/mod.rs	1050
 file	crates/arks/src/cmd/bridge/filter_branch/mod.rs	1050
 file	crates/arks/src/cmd/bridge/send_email/mod.rs	1150
 file	crates/arks/src/cmd/commit_graph.rs	1150
-file	crates/arks/src/cmd/core/mod.rs	1100
+file	crates/arks/src/cmd/core/mod.rs	1050
 file	crates/arks/src/cmd/diffcore/emit.rs	1600
 file	crates/arks/src/cmd/fast_export.rs	1150
 file	crates/arks/src/cmd/for_each_ref.rs	1700
@@ -237,7 +237,6 @@ function	crates/arks/src/cmd/pick.rs::pick_one	300
 function	crates/arks/src/cmd/plumbing_ext/diag_merge.rs::merge_three	300
 function	crates/arks/src/cmd/plumbing_ext/refs_tx.rs::update_ref_stdin	200
 function	crates/arks/src/cmd/plumbing_ext/text_format.rs::fmt_merge_msg	300
-function	crates/arks/src/cmd/pull.rs::cmd_pull	200
 function	crates/arks/src/cmd/push.rs::cmd_push	400
 function	crates/arks/src/cmd/range_diff/assign.rs::assign	200
 function	crates/arks/src/cmd/rebase.rs::pick	200
