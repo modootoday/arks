@@ -161,3 +161,18 @@ fn single_objects_leave_the_refs_as_they_are() {
     assert!(!has(&own, &two), "main was not asked for");
     assert_eq!(ok(&own, &["for-each-ref"]), refs);
 }
+
+#[test]
+fn a_tag_brings_the_commit_that_it_names() {
+    let case = Case::new();
+    case.list();
+    let own = case.clone();
+    let apart = case.apart();
+    ok(&case.work, &["tag", "-a", "-m", "one", "v1", &apart]);
+    let tag = ok(&case.work, &["rev-parse", "v1"]).trim().to_string();
+    case.list();
+
+    case.get(&own, &tag, "refs/tags/v1");
+    assert!(has(&own, &tag));
+    assert!(has(&own, &apart), "the tag names a commit that is not here");
+}

@@ -257,7 +257,7 @@ fn ensure_object_closure<T: Transport>(
                 frontier.extend(c.parents);
             }
             ObjectKind::Tree => {
-                let t = Tree::decode(&obj.payload, oid.kind())
+                let t = Tree::decode(&obj.payload, repo.oid_kind())
                     .map_err(|e| RemoteError::Msg(e.to_string()))?;
                 for e in t.entries {
                     if e.mode == TreeMode::Gitlink {
@@ -266,7 +266,16 @@ fn ensure_object_closure<T: Transport>(
                     frontier.push(e.oid);
                 }
             }
-            ObjectKind::Tag | ObjectKind::Blob => {}
+            ObjectKind::Tag => {
+                let first = obj.payload.split(|b| *b == b'\n').next();
+                let hex = first.and_then(|line| line.strip_prefix(b"object "));
+                let target = hex
+                    .and_then(|hex| std::str::from_utf8(hex).ok())
+                    .and_then(|hex| Oid::from_hex(hex).ok())
+                    .ok_or_else(|| RemoteError::Msg(format!("tag {oid} names no object")))?;
+                frontier.push(target);
+            }
+            ObjectKind::Blob => {}
         }
     }
     Ok(())
