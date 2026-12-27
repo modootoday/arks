@@ -3,6 +3,7 @@
 //! Cite: [[sot:root/cli-git-help-matrix]]; never spawn `git`/`gh`.
 
 use crate::cmd::fast_import_ident::{DateFormat, person};
+use crate::cmd::fast_import_options::Settings;
 use crate::cmd::fast_import_refs::{StreamRefs, is_null};
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -48,31 +49,8 @@ pub fn cmd_fast_import(args: &[String]) -> CliResult<()> {
 }
 
 fn import_stream(args: &[String]) -> CliResult<()> {
-    let mut stats = false;
-    let mut quiet = false;
+    let mut settings = Settings::from_command_line(args)?;
     let mut refs = StreamRefs::default();
-    // `--done` or `feature done`: the stream has to end with `done`.
-    let mut must_be_done = false;
-    let mut dates = DateFormat::default();
-    for a in args {
-        refs.force |= a == "--force";
-        must_be_done |= a == "--done";
-        if a == "--stats" {
-            stats = true;
-            continue;
-        }
-        if a == "--quiet" || a == "-q" {
-            quiet = true;
-            continue;
-        }
-        if let Some(name) = a.strip_prefix("--date-format=") {
-            dates = DateFormat::named(name)?;
-            continue;
-        }
-        if a.starts_with('-') && !matches!(a.as_str(), "--done" | "--force") {
-            return Err(CliError::fatal(format!("unknown option `{a}`")));
-        }
-    }
     let mut repo = open_repo()?;
     let mut raw = Vec::new();
     io::stdin().read_to_end(&mut raw)?;
@@ -82,7 +60,13 @@ fn import_stream(args: &[String]) -> CliResult<()> {
     let mut done = false;
     let mut counts = FastImportCounts::default();
 
+    // `feature` and `option git` come before everything else, comments too.
+    let mut begun = false;
     while let Some(raw_line) = reader.next_line() {
+        if settings.read(&raw_line, begun)? {
+            continue;
+        }
+        begun = true;
         let line = raw_line.trim_end();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -92,19 +76,11 @@ fn import_stream(args: &[String]) -> CliResult<()> {
             break;
         }
         if line == "checkpoint" {
+            refs.force = settings.force;
             all_written &= refs.write(&mut repo)?;
             continue;
         }
-        refs.force |= line == "feature force";
-        must_be_done |= line == "feature done";
-        if let Some(name) = line.strip_prefix("feature date-format=") {
-            dates = DateFormat::named(name)?;
-            continue;
-        }
-        if line.starts_with("feature ")
-            || line.starts_with("option ")
-            || line.starts_with("progress ")
-        {
+        if line.starts_with("progress ") {
             continue;
         }
         if line == "blob" {
@@ -119,7 +95,7 @@ fn import_stream(args: &[String]) -> CliResult<()> {
                 rest.trim(),
                 &mut marks,
                 &mut refs,
-                dates,
+                settings.dates,
             )?;
             counts.commits += 1;
             continue;
@@ -136,18 +112,19 @@ fn import_stream(args: &[String]) -> CliResult<()> {
                 rest.trim(),
                 &mut marks,
                 &mut refs,
-                dates,
+                settings.dates,
             )?;
             counts.tags += 1;
             continue;
         }
         return Err(CliError::fatal(format!("Unsupported command: {line}")));
     }
-    if must_be_done && !done {
+    if settings.must_be_done && !done {
         return Err(CliError::fatal("stream ends early"));
     }
+    refs.force = settings.force;
     all_written &= refs.write(&mut repo)?;
-    if stats && !quiet {
+    if settings.stats && !settings.quiet {
         eprintln!(
             "fast-import: {} blobs, {} commits, {} tags, {} resets",
             counts.blobs, counts.commits, counts.tags, counts.refs

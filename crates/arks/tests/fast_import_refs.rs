@@ -203,7 +203,10 @@ fn an_error_in_the_stream_writes_no_ref() {
             commit("refs/heads/a..b", "z", ""),
             "Branch name doesn't conform to GIT standards: ",
         ),
-        ("feature done\n".to_string(), "stream ends early"),
+        (
+            "feature done\n".to_string(),
+            "got feature command 'done' after data command",
+        ),
         ("nonsense\n".to_string(), "Unsupported command: nonsense"),
     ] {
         let o = import(d, &format!("{good}{tag}{bad}"));
