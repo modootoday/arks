@@ -28,7 +28,7 @@ use for_branches::{
 };
 pub(crate) use guess::{guess_config, guess_for_worktree};
 use guess::{guess_for_checkout, guess_remote_branch};
-use start::{born_head, commit_of, head_or_unborn, is_plain};
+use start::{born_head, commit_of, head_or_unborn, is_plain, last_commit};
 use start_name::{branch_after_remote, upstream_of};
 pub(crate) use start_name::{full_start, is_of_a_remote};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -243,7 +243,13 @@ fn create_and_switch(
         Vec::new()
     } else {
         operation::refuse_unmerged(&repo)?;
-        move_files(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)?
+        move_files(
+            &repo,
+            &work,
+            last_commit(&repo).as_ref(),
+            &oid,
+            o.keeps_ignored,
+        )?
     };
     drop(lock);
     let from = crate::reflog::head_label(&repo);
@@ -639,7 +645,7 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
         give_up_edits(&repo, &work, &oid, o)?;
     } else if !(same_oid && index_populated) {
         let work = work_tree(&repo)?;
-        let head = repo.head_oid().ok();
+        let head = last_commit(&repo);
         if !first_checkout(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)? {
             carried = crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)?;
         }
@@ -694,7 +700,13 @@ fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
         give_up_edits(&repo, &work, &oid, o)?;
         Vec::new()
     } else {
-        move_files(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)?
+        move_files(
+            &repo,
+            &work,
+            last_commit(&repo).as_ref(),
+            &oid,
+            o.keeps_ignored,
+        )?
     };
     let from = crate::reflog::head_label(&repo);
     repo.refs_mut().update("HEAD", &oid, None)?;

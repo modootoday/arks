@@ -9,7 +9,7 @@ use crate::cmd::merge_reset::{
 use crate::cmd::mv_target;
 use crate::cmd::path_options;
 use crate::cmd::reset_args;
-use crate::cmd::reset_head::{self, move_head, on_unborn_branch};
+use crate::cmd::reset_head::{self, move_head, on_damaged_branch, on_unborn_branch};
 use crate::cmd::shared::head_blob_map;
 use crate::cmd::start_directory;
 use crate::cmd::switch_tree::worktree_clean;
@@ -99,7 +99,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     let quiet = p.on("quiet");
     let mode = crate::cmd::reset_head::mode_of_reset(&p);
     let mut repo = open_repo()?;
-    let unborn = on_unborn_branch(&repo)?;
+    let unborn = on_unborn_branch(&repo)? || on_damaged_branch(&repo);
     let dashdash = args.iter().any(|a| a == "--");
     let patch = p.on("patch");
     let named = reset_args::read(
@@ -124,6 +124,9 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     let paths = path_options::pathspecs_from(&p, paths)?;
     if paths.is_empty() {
         path_options::check_intent_to_add(&p, mode)?;
+    }
+    if mode == "keep" && unborn && paths.is_empty() {
+        return Err(reset_head::nothing_to_keep(&rev));
     }
     // On a branch without a commit, `HEAD` stands for no files.
     let unborn = unborn && rev == "HEAD";
@@ -162,9 +165,6 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             print_unstaged(&repo, &work)?;
         }
         return Ok(());
-    }
-    if mode == "keep" && repo.head_oid().is_err() {
-        return Err(reset_head::nothing_to_keep(&rev));
     }
     if mode == "keep" {
         keep_or_merge_check(&repo, &work, &target, Asks::Keep, &reset_failed(&rev))?;

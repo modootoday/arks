@@ -12,9 +12,13 @@ use arks_repo::Repository;
 /// The commit of `HEAD`. There is none before the first commit, and when the file of the branch
 /// is damaged or names an object that is not there.
 pub(super) fn born_head(repo: &Repository) -> CliResult<Oid> {
+    last_commit(repo).ok_or_else(|| CliError::fatal("You are on a branch yet to be born"))
+}
+
+/// The same, for a switch to a commit that is named: it leaves also a damaged branch.
+pub(super) fn last_commit(repo: &Repository) -> Option<Oid> {
     let head = repo.head_oid().ok();
     head.filter(|head| repo.get_object(head).is_ok())
-        .ok_or_else(|| CliError::fatal("You are on a branch yet to be born"))
 }
 
 /// `HEAD`, or `None` before the first commit.
