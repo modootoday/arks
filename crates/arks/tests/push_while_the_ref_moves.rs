@@ -192,6 +192,20 @@ fn by_path_none_is_changed_with_atomic() {
 }
 
 #[test]
+fn by_path_a_symbolic_ref_whose_branch_moves() {
+    let pair = Pair::new(false);
+    let alias = ["symbolic-ref", "refs/heads/alias", "refs/heads/side"];
+    ok(&pair.at("server"), &alias);
+    pair.meanwhile("update-ref refs/heads/side theirs");
+    let after = "alias theirs\nmain one\nside theirs\ntheirs theirs\nt one\n";
+    for refspec in ["+main:alias", ":alias"] {
+        pair.refused(&["o", refspec], after);
+        assert_eq!(ok(&pair.at("server"), &alias[..2]).trim(), alias[2]);
+        pair.set("refs/heads/side", "main");
+    }
+}
+
+#[test]
 fn by_path_the_reason_is_told() {
     let pair = Pair::new(false);
     let id = |name| ok(&pair.at("server"), &["rev-parse", name]);
