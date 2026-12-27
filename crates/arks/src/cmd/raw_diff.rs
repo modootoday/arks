@@ -186,13 +186,13 @@ fn commit_header(
             &spec,
             &Default::default(),
         )?;
-        out.write_all(text.as_bytes())?;
+        out.write_all(&text)?;
         // A blank line separates the message from the diff, except after
         // the one-line format.
         let separate = if user_format {
             true
         } else {
-            p != "oneline" && !text.ends_with("\n\n")
+            p != "oneline" && !text.ends_with(b"\n\n")
         };
         if o.diff.any_format() && !o.diff.no_output && separate {
             out.write_all(b"\n")?;

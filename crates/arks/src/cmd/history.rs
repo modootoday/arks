@@ -4,6 +4,8 @@ use crate::error::{CliError, CliResult};
 use crate::reflog::{resolve_reflog_name, show_reflog};
 use crate::util::open_repo;
 use std::collections::BTreeMap;
+use std::io::Write;
+
 /// One `--group` key.
 #[derive(Clone)]
 enum Group {
@@ -15,30 +17,54 @@ enum Group {
 
 /// git's `strbuf_add_wrapped_text`: greedy word fill to `width`, the first
 /// line indented by `i1` and the rest by `i2`.
-fn wrap(text: &str, width: usize, i1: usize, i2: usize) -> String {
-    let mut out = String::new();
-    let mut line = " ".repeat(i1);
+fn wrap(text: &[u8], width: usize, i1: usize, i2: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut line = vec![b' '; i1];
     let mut col = i1;
     let mut first_word = true;
-    for w in text.split_whitespace() {
+    let words = text.split(u8::is_ascii_whitespace);
+    for w in words.filter(|w| !w.is_empty()) {
         if !first_word && width > 0 && col + 1 + w.len() > width {
-            out.push_str(&line);
-            out.push('\n');
-            line = " ".repeat(i2);
+            out.extend_from_slice(&line);
+            out.push(b'\n');
+            line = vec![b' '; i2];
             col = i2;
             first_word = true;
         }
         if !first_word {
-            line.push(' ');
+            line.push(b' ');
             col += 1;
         }
-        line.push_str(w);
+        line.extend_from_slice(w);
         col += w.len();
         first_word = false;
     }
-    out.push_str(&line);
-    out.push('\n');
+    out.extend_from_slice(&line);
+    out.push(b'\n');
     out
+}
+
+/// What is before the first NUL.
+fn before_nul(text: &[u8]) -> &[u8] {
+    text.split(|b| *b == 0).next().unwrap_or_default()
+}
+
+/// The first paragraph of `text` as one line.
+fn one_line(text: &[u8]) -> Vec<u8> {
+    let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let text = before_nul(text);
+    let start = text.iter().position(|b| !is_space(b));
+    let mut line = Vec::new();
+    for part in text[start.unwrap_or(text.len())..].split(|b| *b == b'\n') {
+        let Some(last) = part.iter().rposition(|b| !is_space(b)) else {
+            break;
+        };
+        if !line.is_empty() {
+            line.push(b' ');
+        }
+        line.extend_from_slice(&part[..=last]);
+    }
+    line
 }
 
 pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
@@ -138,7 +164,7 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
     let mailmap =
         crate::cmd::mailmap::Mailmap::load(crate::util::work_tree(&repo).ok().as_deref(), &cfg);
-    let mut table: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut table: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     for w in &list {
         let c = &w.commit;
         let ctx = crate::cmd::log_format::FmtCtx {
@@ -149,29 +175,30 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
             let (n, e) = mailmap.map(&sig.name, &sig.email);
             if email { format!("{n} <{e}>") } else { n }
         };
-        let mut keys: Vec<String> = Vec::new();
+        let mut keys: Vec<Vec<u8>> = Vec::new();
         for g in &groups {
             match g {
-                Group::Author => keys.push(ident(&c.author)),
-                Group::Committer => keys.push(ident(&c.committer)),
+                Group::Author => keys.push(ident(&c.author).into_bytes()),
+                Group::Committer => keys.push(ident(&c.committer).into_bytes()),
                 Group::Trailer(t) => {
                     for line in c.message.lines() {
                         if let Some((k, v)) = line.split_once(':')
                             && k.trim().eq_ignore_ascii_case(t)
                         {
-                            keys.push(v.trim().to_string());
+                            keys.push(v.trim().as_bytes().to_vec());
                         }
                     }
                 }
                 Group::Format(f) => {
-                    keys.push(crate::cmd::log_format::expand_ctx(f, &w.oid, c, &ctx))
+                    let key = crate::cmd::log_format::expand_ctx(f, &w.oid, c, &ctx);
+                    keys.push(before_nul(&key).to_vec());
                 }
             }
         }
         let mut seen = std::collections::HashSet::new();
         let line = match &format {
-            Some(f) => crate::cmd::log_format::expand_ctx(f, &w.oid, c, &ctx),
-            None => crate::cmd::log_format::subject_line(&c.message),
+            Some(f) => one_line(&crate::cmd::log_format::expand_ctx(f, &w.oid, c, &ctx)),
+            None => crate::cmd::log_format::subject_line(&c.message).into_bytes(),
         };
         for k in keys {
             if seen.insert(k.clone()) {
@@ -179,26 +206,29 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
             }
         }
     }
-    let mut rows: Vec<(String, Vec<String>)> = table.into_iter().collect();
+    let mut rows: Vec<(Vec<u8>, Vec<Vec<u8>>)> = table.into_iter().collect();
     if numbered {
         rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     }
-    let mut out = String::new();
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     for (name, subjects) in rows {
         if summary {
-            out.push_str(&format!("{:6}\t{name}\n", subjects.len()));
-        } else {
-            out.push_str(&format!("{name} ({}):\n", subjects.len()));
-            for s in subjects.iter().rev() {
-                match wrap_opt {
-                    Some((w, i1, i2)) => out.push_str(&wrap(s, w, i1, i2)),
-                    None => out.push_str(&format!("      {s}\n")),
-                }
-            }
-            out.push('\n');
+            write!(out, "{:6}\t", subjects.len())?;
+            out.write_all(&name)?;
+            writeln!(out)?;
+            continue;
         }
+        out.write_all(&name)?;
+        writeln!(out, " ({}):", subjects.len())?;
+        for s in subjects.iter().rev() {
+            match wrap_opt {
+                Some((w, i1, i2)) => out.write_all(&wrap(s, w, i1, i2))?,
+                None => out.write_all(&[b"      ", &s[..], b"\n"].concat())?,
+            }
+        }
+        writeln!(out)?;
     }
-    print!("{out}");
+    out.flush()?;
     Ok(())
 }
 

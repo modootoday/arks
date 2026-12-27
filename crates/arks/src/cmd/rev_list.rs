@@ -690,7 +690,8 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
                 let text = expand_ctx(f, &x.oid, &x.commit, &ctx);
                 // A format that gives nothing leaves no blank line.
                 if !text.is_empty() {
-                    writeln!(w, "{text}")?;
+                    w.write_all(&text)?;
+                    writeln!(w)?;
                 }
             }
             Some(p) => {
@@ -706,9 +707,9 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
                 )?;
                 // The `commit` line carries rev-list's marks and ids; each
                 // record ends with a blank line.
-                let rest = text.split_once('\n').map_or("", |(_, r)| r);
+                let rest = text.iter().position(|b| *b == b'\n');
                 writeln!(w, "commit {line}")?;
-                w.write_all(rest.as_bytes())?;
+                w.write_all(rest.map_or(&[], |end| &text[end + 1..]))?;
                 writeln!(w)?;
             }
         }
