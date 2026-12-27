@@ -9,21 +9,21 @@
 use crate::cmd::attr::{AttrValue, Attributes};
 use arks_repo::Repository;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// The attribute files of a repository, each directory read once.
 pub(crate) struct FileKinds {
-    /// The work tree and the directory of the repository; without a work tree nothing is said.
-    place: Option<(PathBuf, PathBuf)>,
+    /// The work tree, if there is one, and the directory of the repository.
+    place: Option<(Option<PathBuf>, PathBuf)>,
     directories: Mutex<HashMap<String, Arc<Attributes>>>,
 }
 
 impl FileKinds {
     pub(crate) fn new(repo: Option<&Repository>) -> Self {
-        let place = repo.and_then(|repo| {
-            let work = repo.work_tree()?;
-            Some((work.to_path_buf(), repo.common_dir().to_path_buf()))
+        let place = repo.map(|repo| {
+            let work = repo.work_tree().map(Path::to_path_buf);
+            (work, repo.common_dir().to_path_buf())
         });
         Self {
             place,
@@ -39,7 +39,10 @@ impl FileKinds {
         let known = || self.directories.lock().unwrap_or_else(|e| e.into_inner());
         let found = known().get(directory).cloned();
         let attributes = found.unwrap_or_else(|| {
-            let read = Arc::new(Attributes::load(work, common, path));
+            // Without a work tree there are `info/attributes` and `core.attributesFile`.
+            let in_work = |name: &str| std::fs::read_to_string(work.as_ref()?.join(name)).ok();
+            let top = work.as_ref().unwrap_or(common);
+            let read = Arc::new(Attributes::load_with(top, common, path, &in_work));
             known().insert(directory.to_string(), Arc::clone(&read));
             read
         });
