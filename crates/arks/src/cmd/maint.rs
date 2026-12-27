@@ -54,6 +54,7 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let cfg = arks_config::ConfigSet::load(Some(repo.git_dir()));
+    crate::cmd::worktree_prune::gc_expiry(&cfg)?;
     if items.on("auto") {
         // gc.auto threshold: run only with more loose objects than the limit
         // (git estimates from objects/17; the full count is used here).
@@ -127,6 +128,7 @@ pub fn cmd_gc(args: &[String]) -> CliResult<()> {
             crate::cmd::pack_refs::cmd_pack_refs(&["--all".to_string(), "--prune".to_string()]);
         crate::cmd::unreadable_refs::after_pack_refs(packed)?;
     }
+    crate::cmd::worktree::prune_for_gc()?;
     run_repack(&RepackOpts {
         all: true,
         loosen_unreachable: !prune_now,
@@ -465,6 +467,7 @@ fn cmd_maintenance_run(args: &[String]) -> CliResult<()> {
 fn repack_for_task(task: &str) -> CliResult<()> {
     let run = || {
         if task == "gc" {
+            crate::cmd::worktree::prune_for_gc()?;
             let stays = |base: &std::path::Path| is_to_stay(base, &[]);
             refuse_damaged_index(&open_repo()?, UNUSABLE_INDEX, &stays)?;
         }
