@@ -187,3 +187,84 @@ fn the_command_line_counts_more_than_a_feature() {
         assert_eq!((code, written), (129, false), "{wrong}");
     }
 }
+
+/// The dates of the author and the committer of an import, or its message.
+fn dates(format: &str, date: &str) -> Result<String, String> {
+    let dir = repo();
+    let stream = COMMIT.replace("1700000000 +0000", date);
+    let option = format!("--date-format={format}");
+    let (code, _, err) = arks(dir.path(), &["fast-import", "--quiet", &option], &stream);
+    if code != 0 {
+        assert_eq!(code, 128, "{format} {date:?}: {err}");
+        let x = arks(dir.path(), &["rev-parse", "-q", "--verify", "x"], "");
+        assert_ne!(x.0, 0, "{format} {date:?}");
+        return Err(err);
+    }
+    let commit = arks(dir.path(), &["cat-file", "commit", "refs/heads/x"], "").1;
+    let mut found = commit
+        .lines()
+        .filter_map(|line| line.split_once("> ").map(|(_, date)| date.to_string()));
+    let author = found.next().unwrap();
+    assert_eq!(found.next().as_ref(), Some(&author), "{commit}");
+    Ok(author)
+}
+
+#[test]
+fn a_raw_date_has_seconds_and_an_offset() {
+    for format in ["raw", "raw-permissive"] {
+        for date in [
+            "0 +0000",
+            "-5 +0000",
+            "1700000000 -1400",
+            "1700000000 +0060",
+            "5 +5",
+        ] {
+            assert_eq!(dates(format, date).as_deref(), Ok(date), "{format}");
+        }
+        for date in [
+            "5", "5 0000", "5  +0000", "5 +05:00", "5 UTC", "now", "x +0000",
+        ] {
+            let err = dates(format, date).unwrap_err();
+            let why = format!("invalid raw date \"{date}\" in ident: A <a@example.com> {date}");
+            assert!(err.contains(&why), "{format}: {err}");
+        }
+    }
+    for date in ["1700000000 +1401", "1700000000 -9999", "1700000000 +05000"] {
+        assert!(dates("raw", date).is_err(), "{date}");
+        assert_eq!(dates("raw-permissive", date).as_deref(), Ok(date));
+    }
+}
+
+#[test]
+fn an_rfc2822_date_can_have_other_forms() {
+    for (date, read) in [
+        ("Tue, 14 Nov 2023 22:13:20 -0500", "1700018000 -0500"),
+        ("14 Nov 2023 22:13:20 +0000", "1700000000 +0000"),
+        ("Tue Feb 6 11:22:18 2007 -0500", "1170778938 -0500"),
+        ("2023-11-14T22:13:20Z", "1700000000 +0000"),
+        ("1700000000 +0100", "1700000000 +0100"),
+        ("@5 +0000", "5 +0000"),
+    ] {
+        assert_eq!(dates("rfc2822", date).as_deref(), Ok(read), "{date}");
+    }
+    // Without an offset the date is in the zone of the system.
+    let here = dates("rfc2822", "Tue, 14 Nov 2023 22:13:20").unwrap();
+    assert_eq!(dates("rfc2822", "2023-11-14 22:13:20"), Ok(here));
+    for date in ["5 +0000", "now", "yesterday", "14 Nov 2023", "nonsense"] {
+        let err = dates("rfc2822", date).unwrap_err();
+        let why = format!("invalid rfc2822 date \"{date}\" in ident: ");
+        assert!(err.contains(&why), "{err}");
+    }
+}
+
+#[test]
+fn now_is_the_only_word_of_its_format() {
+    assert!(dates("now", "now").is_ok());
+    for date in ["Now", " now", "1700000000 +0000"] {
+        let err = dates("now", date).unwrap_err();
+        assert!(
+            err.contains(format!("date in ident must be 'now': {date}").trim_end()),
+            "{err}"
+        );
+    }
+}
