@@ -1,4 +1,5 @@
-//! Go on with a rebase of the apply backend that git has stopped.
+//! Go on with a rebase of the apply backend that git has stopped, and leave one that arks has
+//! stopped so that git can go on.
 //!
 //! git keeps one numbered mail for each commit in `.git/rebase-apply`, and in `next` and `last`
 //! where it is. arks goes on with a list of commits, which it makes here from the first line of
@@ -9,11 +10,12 @@
 //! Cite: <https://git-scm.com/docs/git-rebase>.
 
 use super::state::{
-    is_touched_by_earlier, read_lines, read_oid, record_stopped, stopped_name, write_state,
-    write_todo,
+    is_touched_by_earlier, line_commit, read_lines, read_oid, record_stopped, stopped_name,
+    write_state, write_todo,
 };
 use super::{Kind, read_commit};
 use crate::cmd::log_format::subject_line;
+use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
@@ -52,7 +54,7 @@ fn read_mails(dir: &Path, is_skip: bool) -> CliResult<()> {
     let has_list = dir.join("git-rebase-todo").exists() && !is_touched;
     let done = read_lines(&dir.join("done")).len();
     if has_list && !dir.join("next").exists() {
-        // arks has stopped here, or was killed in a step.
+        // arks was killed in a step, or an arks that leaves nothing for git has stopped.
         let is_cut_off = !dir.join(stopped_name(dir)).exists();
         return if is_cut_off && !is_skip {
             take_back(dir)
@@ -128,6 +130,72 @@ pub(super) fn is_over(dir: &Path) {
     }
 }
 
+/// arks has stopped. Leave what git needs to go on: the numbers, the mails, of which it reads
+/// only the first line here, and the commit that is to be made. `next` comes last.
+pub(super) fn leave(dir: &Path) {
+    let write = || -> CliResult<()> {
+        let repo = open_repo()?;
+        let done = read_lines(&dir.join("done"));
+        let left = read_lines(&dir.join("git-rebase-todo"));
+        for (n, line) in done.iter().chain(&left).enumerate() {
+            let file = dir.join(format!("{:04}", n + 1));
+            let old = fs::read(&file).ok();
+            let oid = line_commit(line).and_then(|rev| resolve_rev(&repo, rev).ok());
+            match (oid.map(|oid| format!("From {} ", oid.to_hex())), old) {
+                (Some(id), Some(old)) if old.starts_with(id.as_bytes()) => {}
+                (Some(id), _) => fs::write(file, id + "Mon Sep 17 00:00:00 2001\n")?,
+                (None, None) if line != NO_MAIL => fs::write(file, "")?,
+                (None, _) => {}
+            }
+        }
+        let is = |name: &str| dir.join(format!("opt-{name}")).exists();
+        let yes = |value| if value { "t\n" } else { "f\n" };
+        for (name, text) in [
+            ("rebasing", ""),
+            ("threeway", "t\n"),
+            ("utf8", "t\n"),
+            ("sign", yes(is("signoff"))),
+        ] {
+            write_state(dir, name, text)?;
+        }
+        if !dir.join("quiet").exists() {
+            write_state(dir, "quiet", if is("quiet") { "" } else { "f\n" })?;
+        }
+        if is("signoff") {
+            write_state(dir, "signoff", "--signoff\n")?;
+        }
+        if let Ok(rewritten) = fs::read_to_string(dir.join("rewritten-list")) {
+            write_state(dir, "rewritten", &rewritten)?;
+        }
+        if let Some(oid) = read_oid(&dir.join(stopped_name(dir))) {
+            let commit = read_commit(&repo, &oid)?;
+            let author = &commit.author;
+            let date = format!("@{} {}", author.timestamp, author.timezone);
+            let script = format!(
+                "GIT_AUTHOR_NAME={}\nGIT_AUTHOR_EMAIL={}\nGIT_AUTHOR_DATE={}\n",
+                quoted(&author.name),
+                quoted(&author.email),
+                quoted(&date)
+            );
+            write_state(dir, "author-script", &script)?;
+            // arks up to 1.3.16 and 2.2.5 writes `kind` in place when it stops. As the same file
+            // it ends the script: git refuses, and does not take this author for a later commit.
+            let _ = fs::remove_file(dir.join("kind"));
+            let _ = fs::hard_link(dir.join("author-script"), dir.join("kind"));
+            if !dir.join("final-commit").exists() {
+                write_state(dir, "final-commit", &commit.message)?;
+            }
+        }
+        // Without it `git am --abort` does not go back.
+        let head = repo.head_oid()?.to_hex();
+        write_state(dir, "abort-safety", &format!("{head}\n"))?;
+        write_state(dir, "last", &format!("{}\n", done.len() + left.len()))?;
+        write_state(dir, "next", &format!("{}\n", done.len()))
+    };
+    // Without these files only arks can go on.
+    let _ = write();
+}
+
 /// The step `line` names no commit. As in git the rebase waits: `--continue` refuses then, and
 /// `--skip` goes on after it.
 pub(super) fn no_commit(dir: &Path, line: &str) -> CliError {
@@ -168,6 +236,12 @@ fn line(repo: &Repository, oid: &Oid) -> String {
 fn number(dir: &Path, name: &str) -> Option<usize> {
     let text = fs::read_to_string(dir.join(name)).ok()?;
     Some(text.trim().parse().unwrap_or(0))
+}
+
+/// `text` as one word of a shell script, as git writes it.
+fn quoted(text: &str) -> String {
+    let text = text.replace('\'', "'\\''").replace('!', "'\\!'");
+    format!("'{text}'")
 }
 
 fn refusal(why: &str) -> CliError {
