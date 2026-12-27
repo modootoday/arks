@@ -267,12 +267,13 @@ fn ensure_object_closure<T: Transport>(
                 }
             }
             ObjectKind::Tag => {
-                if let Ok(text) = std::str::from_utf8(&obj.payload)
-                    && let Some(hex) = text.lines().next().and_then(|l| l.strip_prefix("object "))
-                    && let Ok(target) = Oid::from_hex(hex.trim())
-                {
-                    frontier.push(target);
-                }
+                let first = obj.payload.split(|b| *b == b'\n').next();
+                let hex = first.and_then(|line| line.strip_prefix(b"object "));
+                let target = hex
+                    .and_then(|hex| std::str::from_utf8(hex).ok())
+                    .and_then(|hex| Oid::from_hex(hex).ok())
+                    .ok_or_else(|| RemoteError::Msg(format!("tag {oid} names no object")))?;
+                frontier.push(target);
             }
             ObjectKind::Blob => {}
         }
