@@ -1042,7 +1042,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     // Paths whose work-tree file must be (re)written or removed with -u.
     let mut writes: Vec<(String, Option<Blob>)> = Vec::new();
     let mut sparse = outside::Outside::of(&repo, update && merging, reset);
-    // unpack-trees `verify_uptodate` / `verify_absent` for a changed path.
+    // `make_room` looks at what is not tracked.
     let check_clean = |p: &str, repo: &Repository| -> CliResult<()> {
         let is_marked = |e: &IndexEntry| e.is_assume_unchanged() || e.is_skip_worktree();
         if index_only || reset && !cur.get(p).is_some_and(is_marked) {
@@ -1051,17 +1051,12 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         let Some(w) = work.as_ref() else {
             return Ok(());
         };
-        if let Some(e) = cur.get(p) {
-            if !stat_uptodate(repo, w, records, e) {
-                return Err(CliError::Exit(
-                    128,
-                    format!("error: Entry '{p}' not uptodate. Cannot merge."),
-                ));
-            }
-        } else if update && !sparse.is_outside(w, p) && w.join(p).is_file() {
+        if let Some(e) = cur.get(p)
+            && !stat_uptodate(repo, w, records, e)
+        {
             return Err(CliError::Exit(
                 128,
-                format!("error: Untracked working tree file '{p}' would be overwritten by merge."),
+                format!("error: Entry '{p}' not uptodate. Cannot merge."),
             ));
         }
         Ok(())

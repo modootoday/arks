@@ -151,6 +151,8 @@ fn an_untracked_file_in_the_place_of_a_file_or_a_directory_stays() {
         assert_eq!(read_tree("", args, &|top| put(top, "f")).0, Some(128));
         assert_eq!(read_tree("", args, &|top| put(top, "d")).0, Some(128));
     }
+    let args = &["--reset", "-u", "file"];
+    assert_eq!(read_tree("", args, &|top| put(top, "f")).0, Some(0));
 }
 
 #[test]
@@ -161,6 +163,11 @@ fn an_ignored_file_and_an_empty_directory_give_way() {
     };
     for args in &MERGES[..3] {
         assert_eq!(read_tree("", args, &ignored).0, Some(0));
+        let file = |top: &Path| {
+            put(top, "f");
+            fs::write(top.join(".git/info/exclude"), "f\n").unwrap();
+        };
+        assert_eq!(read_tree("", args, &file).0, Some(0));
         let empty = |top: &Path| fs::create_dir_all(top.join("f/below")).unwrap();
         assert_eq!(read_tree("", args, &empty).0, Some(0));
     }

@@ -18,8 +18,8 @@ pub(super) struct Merge<'a> {
     pub(super) aggressive: bool,
     /// `--reset`
     pub(super) reset: bool,
-    /// Refuse to change the path when its file was edited, or is not tracked and in the way. With
-    /// `--reset` only for a file marked by `update-index`.
+    /// Refuse to change the path when its file was edited. With `--reset`
+    /// only for a file marked by `update-index`.
     pub(super) check_clean: &'a dyn Fn(&str) -> CliResult<()>,
     /// With `--reset -u`: does the file have to be written again?
     pub(super) is_edited: &'a dyn Fn(&IndexEntry) -> bool,
