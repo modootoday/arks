@@ -3,6 +3,7 @@
 use crate::cmd::diffcore;
 use crate::cmd::diffcore::options::{Detect, DiffOptions};
 use crate::cmd::diffcore::xdiff::{LineOpts, Op, diff_lines};
+use crate::cmd::file_kind::FileKinds;
 use crate::cmd::log_format::read_commit;
 use crate::error::{CliError, CliResult};
 use arks_object::{Commit, RawObject};
@@ -284,6 +285,8 @@ fn probe_parent_blob(
 
 pub(super) struct Engine<'a> {
     pub(super) repo: &'a Repository,
+    /// By which a file is converted with `diff.<driver>.textconv`; `None` with `--no-textconv`.
+    pub(super) kinds: Option<FileKinds>,
     pub(super) target_path: String,
     pub(super) target_path_parts: Vec<Vec<u8>>,
     pub(super) origins: Vec<Origin>,
@@ -408,7 +411,34 @@ impl<'a> Engine<'a> {
             return Ok(*i);
         }
         let content = self.repo.store().get_shared(&blob)?;
-        Ok(self.get_origin_from_object(commit, path, blob, content))
+        self.get_origin_from_object(commit, path, blob, content)
+    }
+
+    /// The lines of `content`, as `blame` compares and shows them: of a file `path`, or as they
+    /// are without one.
+    pub(super) fn lines_of(&self, path: Option<&str>, content: Vec<u8>) -> CliResult<LineBuf> {
+        let text = match path {
+            Some(path) => self.as_text(path, &content)?,
+            None => None,
+        };
+        Ok(LineBuf::from_bytes(text.unwrap_or(content)))
+    }
+
+    fn as_text(&self, path: &str, content: &[u8]) -> CliResult<Option<Vec<u8>>> {
+        match &self.kinds {
+            Some(kinds) => kinds.as_text(path, content),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether a program makes text of `path` in `commit`: never of a symbolic link.
+    fn is_converted(&mut self, commit: Oid, path: &str) -> CliResult<bool> {
+        if !self.kinds.as_ref().is_some_and(|k| k.has_textconv(path)) {
+            return Ok(false);
+        }
+        let tree = self.commit_lite(commit)?.tree;
+        let entry = crate::cmd::shared::tree_entry_mode_at(self.repo, &tree, path);
+        Ok(entry.is_none_or(|(mode, _)| mode != arks_object::TreeMode::Symlink))
     }
 
     pub(super) fn get_origin_from_object(
@@ -417,21 +447,29 @@ impl<'a> Engine<'a> {
         path: &str,
         blob: Oid,
         content: Arc<RawObject>,
-    ) -> usize {
+    ) -> CliResult<usize> {
         if let Some(i) = self.by_key.get(&(commit, path.to_string())) {
-            return *i;
+            return Ok(*i);
         }
+        let text = match self.is_converted(commit, path)? {
+            true => self.as_text(path, &content.payload)?,
+            false => None,
+        };
+        let lines = match text {
+            Some(text) => LineBuf::from_bytes(text),
+            None => LineBuf::from_object(content),
+        };
         self.origins.push(Origin {
             commit,
             path: path.to_string(),
             blob: Some(blob),
-            lines: LineBuf::from_object(content),
+            lines,
             previous: None,
         });
         let i = self.origins.len() - 1;
         self.by_key.insert((commit, path.to_string()), i);
         self.seen_commits.insert(commit);
-        i
+        Ok(i)
     }
 
     fn get_origin_shared(
@@ -500,7 +538,17 @@ impl<'a> Engine<'a> {
         let Some(side) = source else {
             return Ok(None);
         };
+        let made = self.blob_in(child, path)?;
         match self.blob_in(parent, &side.path)? {
+            // Renamed without a change: the lines stay what they are, by whatever name.
+            Some(blob) if made == Some(blob) && self.by_key.contains_key(&(child, path.into())) => {
+                let lines = self.origins[self.by_key[&(child, path.into())]]
+                    .lines
+                    .clone();
+                Ok(Some(
+                    self.get_origin_shared(parent, &side.path, blob, lines),
+                ))
+            }
             Some(blob) => Ok(Some(self.get_origin(parent, &side.path, blob)?)),
             None => Ok(None),
         }

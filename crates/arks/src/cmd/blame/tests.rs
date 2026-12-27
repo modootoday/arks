@@ -1,4 +1,4 @@
-use super::engine::{alnum_score, merge_adjacent};
+use super::engine::{LineBuf, alnum_score, merge_adjacent};
 use super::*;
 use arks_object::RawObject;
 
