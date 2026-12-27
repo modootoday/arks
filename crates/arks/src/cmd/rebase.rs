@@ -50,8 +50,8 @@ use onto::{named_onto, resolve_commit};
 use squash::{Run, end_run, melds};
 use start::{go_back, tell_skipped};
 use state::{
-    begin_step, forget_stop, line_commit, read_lines, read_oid, record_stopped, stopped_name,
-    write_state, write_todo,
+    begin_step, forget_stop, read_lines, read_oid, record_stopped, stopped_name, write_state,
+    write_todo,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -76,6 +76,7 @@ struct Opts {
     update_refs: bool,
     reapply_cherry_picks: bool,
     autostash: bool,
+    reschedule_failed_exec: bool,
     favor: Favor,
     renames: Renames,
     strategy: Option<String>,
@@ -258,6 +259,9 @@ fn options(p: &Parsed) -> CliResult<Opts> {
         autostash: p
             .flag("autostash")
             .unwrap_or_else(|| truthy("rebase.autoStash")),
+        reschedule_failed_exec: p
+            .flag("reschedule-failed-exec")
+            .unwrap_or_else(|| truthy("rebase.rescheduleFailedExec")),
         favor,
         renames,
         strategy,
@@ -285,6 +289,11 @@ fn options(p: &Parsed) -> CliResult<Opts> {
                     "{name} requires the merge backend"
                 )));
             }
+        }
+        if p.flag("reschedule-failed-exec") == Some(true) {
+            return Err(CliError::fatal(
+                "--reschedule-failed-exec requires --exec or --interactive",
+            ));
         }
         o.update_refs = false;
     }
@@ -765,6 +774,11 @@ fn print_stat(repo: &Repository, from: &Oid, to: &Oid, summary: bool) -> CliResu
 }
 
 fn write_opts(dir: &Path, o: &Opts) -> CliResult<()> {
+    if !o.apply {
+        // git reads which of the two is there; the setting does not count any more.
+        let no = if o.reschedule_failed_exec { "" } else { "no-" };
+        fs::write(dir.join(format!("{no}reschedule-failed-exec")), "")?;
+    }
     for (name, on) in OPT_FLAGS.iter().zip(o.flags()) {
         if on {
             fs::write(dir.join(format!("opt-{name}")), "")?;
@@ -934,6 +948,7 @@ fn read_opts(dir: &Path) -> Opts {
         update_refs: has("opt-update-refs"),
         reapply_cherry_picks: has("opt-reapply-cherry-picks"),
         autostash: has("autostash"),
+        reschedule_failed_exec: has("reschedule-failed-exec"),
         favor: if strategy_options.lines().any(|x| x == "ours") {
             Favor::Ours
         } else if strategy_options.lines().any(|x| x == "theirs") {
@@ -1037,21 +1052,6 @@ fn with_line(e: CliError, line: &str) -> CliError {
     }
 }
 
-/// A step that went back on the todo list, with git's advice.
-fn rescheduled(e: CliError, line: &str) -> CliError {
-    // git names the commit in full.
-    let full = line_commit(line)
-        .and_then(|rev| Some((rev, resolve_rev(&open_repo().ok()?, rev).ok()?)))
-        .map(|(rev, oid)| line.replacen(rev, &oid.to_hex(), 1));
-    let line = full.as_deref().unwrap_or(line);
-    with_line(
-        e,
-        &format!(
-            "hint: Could not execute the todo command\nhint: \nhint:     {line}\nhint: \nhint: It has been rescheduled; To edit the command before continuing, please\nhint: edit the todo list first:\nhint: \nhint:     git rebase --edit-todo\nhint:     git rebase --continue"
-        ),
-    )
-}
-
 /// Run the remaining todo lines, then finish.
 fn run(dir: &Path) -> CliResult<()> {
     let o = read_opts(dir);
@@ -1083,7 +1083,7 @@ fn run(dir: &Path) -> CliResult<()> {
             let mut left = read_lines(&dir.join("git-rebase-todo"));
             left.insert(0, line.clone());
             write_todo(dir, &left)?;
-            return Err(rescheduled(e, &line));
+            return Err(changes::rescheduled(e, &line));
         }
         match outcome {
             Ok(()) => {}
@@ -1141,7 +1141,12 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
             let left = open_repo()
                 .and_then(|repo| worktree_state(&repo))
                 .map_err(Stop::Fail)?;
-            changes::after_exec(arg, ok, left.as_deref()).map_err(Stop::Fail)
+            changes::after_exec(arg, ok, left.as_deref()).map_err(|e| {
+                match o.reschedule_failed_exec {
+                    true => refuse(with_line(e, "")),
+                    false => Stop::Fail(e),
+                }
+            })
         }
         "break" | "b" => {
             if let Ok(repo) = open_repo()
