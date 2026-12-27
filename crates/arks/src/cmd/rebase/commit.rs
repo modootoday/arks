@@ -240,7 +240,8 @@ pub(super) fn begin_patch(
 /// The subject of the patch, which `applypatch-msg` can have changed.
 pub(super) fn patch_subject(dir: &Path, c: &Commit) -> String {
     let left = patch_hooks::message(dir);
-    crate::cmd::log_format::subject_line(left.as_ref().unwrap_or(&c.message))
+    let message = left.as_ref().unwrap_or(&c.message);
+    message.split('\n').next().unwrap_or_default().to_owned()
 }
 
 /// The hooks before a commit; `named` says that git names the failing hook.

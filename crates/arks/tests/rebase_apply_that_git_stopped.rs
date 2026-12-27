@@ -60,7 +60,7 @@ fn repository() -> Option<TempDir> {
     // A mail would cut this message short.
     let message = "two\n\nbody\n---\nmore\n\n\nFrom: X <x@example.com>  \n";
     commit("f", "two\n", message, "Zo\u{eb} O'B! x");
-    commit("three", "3\n", "three", "Zo\u{eb} O'B");
+    commit("three", "3\n", "three\nin two lines", "Zo\u{eb} O'B");
     commit("f", "four\n", "four", "A");
     commit("five", "5\n", "five", "A");
     git(&dir, &["checkout", "-q", "main"]);
@@ -199,7 +199,7 @@ fn without_a_solution_the_rebase_waits() {
         git(&dir, &["reset", "-q", "--hard"]);
         assert_eq!(run("git", &dir, &["rebase", "--skip"], "A").0, Some(1));
         let log = git(&dir, &["log", "-1", "--format=%s"]);
-        assert_eq!(log, "three\n", "{what}");
+        assert_eq!(log, "three in two lines\n", "{what}");
     }
 }
 
