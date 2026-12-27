@@ -155,6 +155,21 @@ fn other_commands_change_nothing() {
     }
 }
 
+/// `status --forge-only`, `mergetool --tool-help` and `submodule --help` read no file.
+#[test]
+fn some_arguments_need_no_work_tree() {
+    let dir = repositories();
+    for args in [
+        ["mergetool", "--tool-help"],
+        ["status", "--forge-only"],
+        ["submodule", "--help"],
+    ] {
+        let out = run(ARKS, &dir.path().join("b.git"), &[], &args);
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!error.contains("work"), "{args:?}: {error}");
+    }
+}
+
 #[test]
 fn the_usage_needs_no_work_tree() {
     let dir = repositories();
@@ -204,11 +219,23 @@ fn a_given_work_tree_counts() {
     assert_eq!(git(&usual, &["show", "main:f"]), "three\n");
 }
 
-/// `grep` and `ls-files` read the index, and `grep` a commit, where there is no work tree.
+/// `grep` and `ls-files` read the index, and `grep` a commit, where there is no work tree, and
+/// where `core.worktree` names a missing directory.
 #[test]
 fn the_index_and_a_commit_are_read() {
     let dir = repositories();
     let (bare, usual) = (dir.path().join("b.git"), dir.path().join("r/.git"));
+    let gone = dir.path().join("gone");
+    fs::create_dir_all(gone.join("d")).unwrap();
+    git(&gone, &["init", "-q"]);
+    git(&gone, &["config", "maintenance.auto", "false"]);
+    fs::write(gone.join("d/f"), "two\n").unwrap();
+    git(&gone, &["add", "d/f"]);
+    git(&gone, &["commit", "-qm", "one"]);
+    git(&gone, &["config", "core.worktree", "/no/such/directory"]);
+    for at in [&bare, &usual] {
+        fs::write(at.join("own"), "own\n").unwrap();
+    }
     for (at, args) in [
         (&bare, &["grep", "two", "HEAD"][..]),
         (&bare, &["grep", "-n", "one", "old", "--", "f"]),
@@ -224,6 +251,19 @@ fn the_index_and_a_commit_are_read() {
         (&usual.join("refs"), &["ls-files", "--error-unmatch", "f"]),
         (&usual, &["ls-files", "-o"]),
         (&usual, &["ls-files", "-m"]),
+        (&usual, &["ls-files", "--eol"]),
+        (&bare, &["grep", "--untracked", "own"]),
+        (&usual, &["grep", "--untracked", "own"]),
+        (&usual, &["grep", "--no-index", "--exclude-standard", "own"]),
+        (&usual, &["grep", "--cached", "--untracked", "two"]),
+        (&gone, &["ls-files"]),
+        (&gone, &["ls-files", "-s"]),
+        (&gone, &["ls-files", "-m"]),
+        (&gone, &["grep", "two"]),
+        (&gone, &["grep", "two", "HEAD"]),
+        (&gone, &["grep", "--cached", "two"]),
+        (&gone.join("d"), &["ls-files"]),
+        (&gone.join("d"), &["grep", "two", "HEAD"]),
     ] {
         let (ours, theirs) = (run(ARKS, at, &[], args), run("git", at, &[], args));
         let shown = |out: &Output| {
