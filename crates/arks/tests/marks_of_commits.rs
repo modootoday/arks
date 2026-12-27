@@ -183,3 +183,58 @@ fn the_option_cherry_leaves_merges_out() {
         "2\t0\n"
     );
 }
+
+/// The commits that `-n` leaves out count as boundary commits when a shown one has them as its
+/// parent (#1941).
+#[test]
+fn a_number_of_commits_has_its_boundary() {
+    let dir = repository();
+    for (args, want) in [
+        ("-1 --boundary main", &["> t1", "- m"][..]),
+        ("-2 --boundary main", &["> t1", "> m", "- base"]),
+        ("-3 --boundary main", &["> t1", "> m", "> base"]),
+        ("--skip=1 -1 --boundary main", &["> m", "- base"]),
+        ("-1 --boundary topic..main", &["> t1", "- m"]),
+        (
+            "-2 --boundary main...topic",
+            &["> t2", "< t1", "- m", "- t1"],
+        ),
+        ("-1 --boundary --reverse main", &["- m", "> t1"]),
+        ("-1 main", &["> t1"]),
+    ] {
+        let got = ok(dir.path(), &format!("log --format=%m_%s {args}"), 9);
+        let got = got.replace('_', " ");
+        assert_eq!(got.lines().collect::<Vec<_>>(), want, "{args}");
+    }
+    let count = "rev-list --count -1 --boundary main";
+    assert_eq!(lines(dir.path(), count), ["2"]);
+}
+
+/// Every parent that is not shown is one, whatever leaves it out; the last one found is first.
+#[test]
+fn a_filter_and_a_path_have_a_boundary() {
+    let dir = repository();
+    for (args, want) in [
+        ("--boundary main -- m", &["> m", "- base"][..]),
+        ("--boundary --grep=1 main", &["> t1", "- m"]),
+        ("--boundary --reverse --grep=1 main", &["- m", "> t1"]),
+        (
+            "--boundary --since=2001-09-09T01:46:44Z main",
+            &["> t1", "- m"],
+        ),
+        (
+            "--boundary --topo-order main...topic",
+            &["> t2", "> t1", "< t1", "< m", "- base"],
+        ),
+        (
+            "--boundary main...topic",
+            &["> t2", "< t1", "< m", "> t1", "- base"],
+        ),
+    ] {
+        let got = ok(dir.path(), &format!("log --format=%m_%s {args}"), 9);
+        let got = got.replace('_', " ");
+        assert_eq!(got.lines().collect::<Vec<_>>(), want, "{args}");
+    }
+    let count = "rev-list --count --left-right --boundary main~1...main";
+    assert_eq!(lines(dir.path(), count), ["1\t1"]);
+}

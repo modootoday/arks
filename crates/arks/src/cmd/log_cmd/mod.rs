@@ -79,16 +79,15 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
     let selects = opts.diff.pickaxe.is_some()
         || opts.diff.find_object.is_some()
         || opts.diff.diff_filter.is_some();
-    let can_limit_in_walk = !opts.graph
-        && !opts.source
+    let can_limit_in_walk = !opts.source
         && opts.line_ranges.is_empty()
         && !opts.diff.follow
         && !selects
         && cmd != "whatchanged"
-        && !opts.rev.reverse
-        && opts.rev.order.is_none()
-        && !opts.rev.boundary
-        && !opts.children;
+        && !opts.children
+        // The boundary commits depend on what `-n` leaves.
+        && (opts.rev.boundary
+            || !opts.graph && !opts.rev.reverse && opts.rev.order.is_none());
     let mut already_sliced = false;
     let mut follow_specs: HashMap<Oid, Vec<String>> = HashMap::new();
     let mut list = if opts.rev.walk_reflogs {
@@ -259,8 +258,9 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
             .map(|w| {
                 let lim = if opts.rev.first_parent { 1 } else { usize::MAX };
                 let mut kept: Vec<Oid> = Vec::new();
-                for p in w.parents.iter().take(lim) {
-                    if shown.contains(p) && !kept.contains(p) {
+                let open = w.parents.iter().take(lim).filter(|p| shown.contains(p));
+                for p in w.lanes.iter().chain(open) {
+                    if !kept.contains(p) {
                         kept.push(*p);
                     }
                 }
