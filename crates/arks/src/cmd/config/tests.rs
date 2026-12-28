@@ -1,5 +1,5 @@
 use super::parse_color;
-use super::writer::{Span, encode_value, remove_ranges, spans};
+use super::text::{Span, encode_value, remove_ranges, spans};
 
 #[test]
 fn colors_match_git_shapes() {
