@@ -1,6 +1,8 @@
-//! What the configuration names is taken: the refs that a fetch marks for the merge.
+//! What the configuration names is taken: the refs that a fetch marks for the merge, the branch
+//! of a remote for a new work tree.
 //!
 //! Sources: <https://git-scm.com/docs/git-pull> (DEFAULT BEHAVIOUR),
+//! <https://git-scm.com/docs/git-worktree> (`add`, `--guess-remote`),
 //! and runs of git 2.43.0 and 2.56.1.
 
 use std::fs;
@@ -33,6 +35,18 @@ impl Place {
         for refspec in refspecs {
             place.ok("c", &["config", "--add", "remote.o.fetch", refspec]);
         }
+        place
+    }
+
+    /// `c`, a clone of `src`, which has the branch topic beside main.
+    fn cloned() -> Self {
+        let place = Self::new();
+        place.ok(".", &["init", "-q", "-b", "main", "src"]);
+        place.commit("src", "one");
+        place.ok("src", &["checkout", "-q", "-b", "topic"]);
+        place.commit("src", "topic");
+        place.ok("src", &["checkout", "-q", "main"]);
+        place.ok(".", &["clone", "-q", "src", "c"]);
         place
     }
 
@@ -143,4 +157,55 @@ fn every_configured_branch_is_for_the_merge() {
         place.ok("c", &["fetch", "-q", "o"]);
         assert!(place.fetched().iter().all(|name| name.starts_with('-')));
     }
+}
+
+#[test]
+fn a_work_tree_starts_at_the_branch_of_the_remote() {
+    for args in [
+        vec!["worktree", "add", "-q", "--guess-remote", "../topic"],
+        vec![
+            "-c",
+            "worktree.guessRemote=true",
+            "worktree",
+            "add",
+            "-q",
+            "../topic",
+        ],
+        // A name that only a remote has needs no setting.
+        vec!["worktree", "add", "-q", "../topic", "topic"],
+    ] {
+        let place = Place::cloned();
+        place.ok("c", &args);
+        assert_eq!(place.last_subject("topic"), "topic", "{args:?}");
+        let upstream = ["for-each-ref", "--format=%(upstream)", "refs/heads/topic"];
+        let upstream = place.ok("topic", &upstream);
+        assert_eq!(upstream, "refs/remotes/origin/topic\n", "{args:?}");
+    }
+    for (args, upstream) in [
+        (vec!["--guess-remote", "--no-track", "../topic"], "topic"),
+        (vec!["--no-guess-remote", "../topic"], "one"),
+        (vec!["../topic"], "one"),
+    ] {
+        let place = Place::cloned();
+        let all: Vec<&str> = ["worktree", "add", "-q"].into_iter().chain(args).collect();
+        place.ok("c", &all);
+        assert_eq!(place.last_subject("topic"), upstream, "{all:?}");
+        let set = place.run("c", &["config", "branch.topic.merge"]);
+        assert_eq!(set.0, Some(1), "{all:?}: {set:?}");
+    }
+}
+
+/// `checkout.defaultRemote` decides between two remotes with the branch.
+#[test]
+fn a_work_tree_of_two_remotes() {
+    let place = Place::cloned();
+    place.ok("c", &["remote", "add", "z", "../src"]);
+    place.ok("c", &["fetch", "-q", "z"]);
+    let (code, _, said) = place.run("c", &["worktree", "add", "../topic", "topic"]);
+    assert_eq!(code, Some(128), "{said}");
+    assert!(!place.at("topic").exists());
+    place.ok("c", &["config", "checkout.defaultRemote", "z"]);
+    place.ok("c", &["worktree", "add", "-q", "../topic", "topic"]);
+    let upstream = ["for-each-ref", "--format=%(upstream)", "refs/heads/topic"];
+    assert_eq!(place.ok("topic", &upstream), "refs/remotes/z/topic\n");
 }
