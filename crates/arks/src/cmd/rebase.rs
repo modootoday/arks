@@ -29,6 +29,7 @@ mod start_dir;
 mod state;
 mod upstream;
 
+use self::changes::with_line;
 use crate::cmd::hook_points;
 use crate::cmd::log_format::{ChildFirst, child_first_order};
 use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree};
@@ -1022,15 +1023,6 @@ enum Stop {
     Refused(CliError),
     /// Stopped on purpose (edit, break): exit 0.
     Pause,
-}
-
-/// `e` with more lines after its text.
-fn with_line(e: CliError, line: &str) -> CliError {
-    match e {
-        CliError::Exit(code, text) if text.is_empty() => CliError::Exit(code, line.into()),
-        CliError::Exit(code, text) => CliError::Exit(code, format!("{text}\n{line}")),
-        other => CliError::Exit(1, format!("error: {other}\n{line}")),
-    }
 }
 
 /// Run the remaining todo lines, then finish.

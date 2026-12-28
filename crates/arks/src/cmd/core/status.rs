@@ -122,7 +122,7 @@ pub(super) fn cmd_status(args: &[String], amend: bool) -> CliResult<()> {
             "status refused (FSM-004 — incomplete fsmonitor FSM marker; refuse stampede full-scan under crash recovery)".into(),
         ));
     }
-    let locks_before = arks_index::index_lock_creations();
+    let index_locks_before = arks_index::index_lock_creations();
     use crate::cmd::status_report::{Untracked, collect_for, write_long};
     use std::io::Write as _;
     let mode = if untracked_no {
@@ -290,7 +290,7 @@ pub(super) fn cmd_status(args: &[String], amend: bool) -> CliResult<()> {
     io::stdout().lock().write_all(&out)?;
     // Honesty: status must not create optional index.lock (AGENT-006 / IDX-008 / IDX-002). The lock
     // of another command, such as a `commit` beside this one, does not count (#800).
-    if arks_index::index_lock_creations() != locks_before {
+    if arks_index::index_lock_creations() != index_locks_before {
         return Err(CliError::Msg(
             "internal error: status created index.lock (optional locks forbidden; IDX-002/AGENT-006)"
                 .into(),

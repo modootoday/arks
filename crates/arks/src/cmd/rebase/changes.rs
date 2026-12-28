@@ -1,7 +1,6 @@
 //! Changes of the user that a rebase must not write over.
 
 use super::state::line_commit;
-use super::with_line;
 use crate::cmd::in_the_way::InTheWay;
 use crate::cmd::marked::Refusal;
 use crate::cmd::merge_engine::{edited, untracked_in_the_way};
@@ -116,6 +115,15 @@ pub(super) fn after_exec(command: &str, ok: bool, left: Option<&str>) -> CliResu
         }
     };
     Err(CliError::Exit(1, text))
+}
+
+/// `e` with more lines after its text.
+pub(super) fn with_line(e: CliError, line: &str) -> CliError {
+    match e {
+        CliError::Exit(code, text) if text.is_empty() => CliError::Exit(code, line.into()),
+        CliError::Exit(code, text) => CliError::Exit(code, format!("{text}\n{line}")),
+        other => CliError::Exit(1, format!("error: {other}\n{line}")),
+    }
 }
 
 /// A step that went back on the todo list, with git's advice.

@@ -543,9 +543,8 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
         ));
     }
     if paths.is_empty() {
-        return Err(CliError::fatal(
-            "No pathspec was given. Which files should I remove?",
-        ));
+        let none = "No pathspec was given. Which files should I remove?";
+        return Err(CliError::fatal(none));
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
