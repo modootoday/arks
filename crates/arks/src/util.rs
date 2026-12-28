@@ -1,7 +1,7 @@
 //! Shared discovery / index helpers for Wave L commands.
 
 use crate::error::{CliError, CliResult};
-use arks_index::{Index, IndexError};
+use arks_index::{Checksum, Index, IndexError, IndexForm};
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
 use arks_store::ObjectFormat;
@@ -487,6 +487,8 @@ pub fn work_tree_or_here(repo: &Repository, needs_one: bool) -> CliResult<PathBu
 ///
 /// Returns an empty v2 index when the index file does not yet exist.
 pub fn read_index_raw(repo: &Repository) -> CliResult<Index> {
+    // As in git, a value that is not accepted ends a command that only reads the index as well.
+    repo.index_settings()?;
     let path = repo.index_path();
     if let Some(first) = Index::first_read(&path, repo.oid_kind()) {
         return Ok(first?);
@@ -604,8 +606,6 @@ where
 /// Read `$GIT_DIR/index`, automatically expanding `SDIR` sparse-directory entries into a
 /// full in-memory index so non-sparse-aware commands never corrupt sparse indices.
 pub fn read_index(repo: &Repository) -> CliResult<Index> {
-    // As in git, a value that is no boolean ends a command that only reads the index as well.
-    index_checksum(repo)?;
     let mut idx = read_index_raw(repo)?;
     let _ = expand_index_if_sparse(repo, &mut idx)?;
     Ok(idx)
@@ -642,7 +642,7 @@ fn is_replaceable(repo: &Repository) -> bool {
 }
 
 pub fn write_index(repo: &Repository, index: &Index) -> CliResult<()> {
-    write_index_checked(repo, index, None)
+    write_index_checked(repo, index, index_form(repo)?, None)
 }
 
 pub fn write_index_with_cache_tree(
@@ -650,18 +650,37 @@ pub fn write_index_with_cache_tree(
     index: &Index,
     cache_tree: &arks_index::CacheTree,
 ) -> CliResult<()> {
-    write_index_checked(repo, index, Some(cache_tree))
+    write_index_checked(repo, index, index_form(repo)?, Some(cache_tree))
 }
 
-/// The checksum of an index that is written for `repo`.
-pub fn index_checksum(repo: &Repository) -> CliResult<arks_index::Checksum> {
-    let is_left_out = repo.leaves_out_index_checksum()?;
-    Ok(arks_index::Checksum::left_out_if(is_left_out))
+/// [`write_index`] where the command says the version.
+pub fn write_index_in(repo: &Repository, index: &Index, form: IndexForm) -> CliResult<()> {
+    write_index_checked(repo, index, form, None)
+}
+
+/// The form of an index that is changed: it keeps its version.
+pub fn index_form(repo: &Repository) -> CliResult<IndexForm> {
+    let settings = repo.index_settings()?;
+    let checksum = Checksum::left_out_if(settings.leaves_out_checksum());
+    let new_version = || settings.new_version();
+    Ok(IndexForm::at(&repo.index_path(), checksum, new_version))
+}
+
+/// The form of an index that is made anew, whatever the present one is.
+pub fn new_index_form(repo: &Repository) -> CliResult<IndexForm> {
+    let version = repo.index_settings()?.new_version();
+    index_form_of(repo, version)
+}
+
+pub fn index_form_of(repo: &Repository, version: u32) -> CliResult<IndexForm> {
+    let checksum = Checksum::left_out_if(repo.index_settings()?.leaves_out_checksum());
+    Ok(IndexForm { version, checksum })
 }
 
 fn write_index_checked(
     repo: &Repository,
     index: &Index,
+    form: IndexForm,
     cache_tree: Option<&arks_index::CacheTree>,
 ) -> CliResult<()> {
     let work = work_tree(repo).ok();
@@ -671,14 +690,9 @@ fn write_index_checked(
         work.as_deref()
             .is_some_and(|work| no_hidden_edit(repo, work, eol_cfg, e))
     };
-    let checksum = index_checksum(repo)?;
-    Ok(index.write_path_checked(
-        &repo.index_path(),
-        repo.oid_kind(),
-        cache_tree,
-        checksum,
-        &unchanged,
-    )?)
+    let path = repo.index_path();
+    index.write_path_checked(&path, form, repo.oid_kind(), cache_tree, &unchanged)?;
+    Ok(())
 }
 
 /// Whether the stat data of `e` hides no edit of its file: the file has the
