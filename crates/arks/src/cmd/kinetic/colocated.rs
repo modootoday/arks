@@ -301,6 +301,14 @@ pub fn sync_index_to_tree_oid_at_with_trust(
     Ok(())
 }
 
+/// Let no other Kinetic command that asks for it work in this work tree until the guard ends.
+pub fn hold_work_tree(command: &str) -> CliResult<arks_kinetic::LaneLockGuard> {
+    let repo = crate::util::open_repo()?;
+    let work_tree = arks_kinetic::worktree_id_for_repo(&repo);
+    arks_kinetic::acquire_worktree_lock(repo.common_dir(), &work_tree, command)
+        .map_err(|e| CliError::Msg(e.to_string()))
+}
+
 /// Compare-and-swap update a Git ref to `target` using its currently observed target
 /// (or `update_if_absent` when currently unborn).
 pub fn cas_update_ref(repo: &mut Repository, refname: &str, target: &Oid) -> CliResult<()> {

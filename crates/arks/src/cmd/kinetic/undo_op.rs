@@ -888,6 +888,8 @@ fn cmd_op_restore(args: &[String]) -> CliResult<()> {
             "usage: arks op restore <op-id-prefix> [--json]".into(),
         ));
     };
+    // `HEAD`, the index and the files are compared before they are written.
+    let _lock = colocated::hold_work_tree("op restore")?;
     let (mut repo, kstore, _) = open_kinetic_and_sync(false)?;
     let ws_id = colocated::workspace_id_for_repo(&repo);
     let (heads, cur_view) = kstore
