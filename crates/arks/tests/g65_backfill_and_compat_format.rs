@@ -505,6 +505,9 @@ fn compat_object_format_config_recognition_and_fail_closed_guards() {
     assert!(opened_sha1.validate_extensions().is_ok());
     // CLI accepts the known v1 extension cleanly.
     arks_ok(&sha1_repo, &["status"]);
+    // git-rev-parse(1), `--show-object-format=compat`.
+    let compat = ["rev-parse", "--show-object-format=compat"];
+    assert_eq!(arks_ok(&sha1_repo, &compat).trim_end(), "sha256");
 
     // 2. SHA-256 primary + extensions.compatObjectFormat = sha1.
     let sha256_repo = tmp.path().join("sha256-compat");
@@ -525,6 +528,7 @@ fn compat_object_format_config_recognition_and_fail_closed_guards() {
         opened_sha256.compat_object_format(),
         Some(ObjectFormat::Sha1)
     );
+    assert_eq!(arks_ok(&sha256_repo, &compat).trim_end(), "sha1");
     assert!(opened_sha256.unknown_extensions().is_empty());
     assert!(opened_sha256.validate_extensions().is_ok());
     arks_ok(&sha256_repo, &["status"]);
