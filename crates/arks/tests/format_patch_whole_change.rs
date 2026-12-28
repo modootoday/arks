@@ -177,17 +177,17 @@ fn names_are_quoted_as_in_the_message_of_git() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     repo(dir);
-    let names = [
-        r#""a\tb""#,
-        r#""q\"r""#,
-        r#""b\\c""#,
-        "\u{e9} \u{fc}",
-        "x y",
-    ];
-    let files = |content: &'static [u8]| names.map(|name| (FILE, name, content));
+    // git for Windows takes none of the first three into the index.
+    let mut names = vec!["\u{e9} \u{fc}", "x y"];
+    if !cfg!(windows) {
+        names.splice(0..0, [r#""a\tb""#, r#""q\"r""#, r#""b\\c""#]);
+    }
+    let files = |content: &'static [u8]| -> Vec<Entry> {
+        names.iter().map(|&name| (FILE, name, content)).collect()
+    };
     commit(dir, "names", &files(b"one\n"));
     commit(dir, "names change", &files(b"two\n"));
-    commit(dir, "names go", &files(b"two\n")[1..3]);
+    commit(dir, "names go", &files(b"two\n")[1..=names.len() / 2]);
     for rev in ["HEAD", "HEAD~", "HEAD~2"] {
         let [ours, theirs] = [ARKS, "git"].map(|program| {
             let (code, out) = run(program, dir, &["format-patch", "-1", "--stdout", rev], b"");
