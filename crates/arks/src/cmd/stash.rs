@@ -29,6 +29,9 @@ mod untracked;
 mod work_tree_entry;
 
 use self::apply::apply_and_tell;
+pub(crate) use self::autostash::{
+    autostash_apply, autostash_place, autostash_pop, autostash_put, autostash_set_aside,
+};
 use self::cannot_save::{index_tree, no_index_tree, not_saved};
 use self::entry::{Entry, Says, entry};
 use self::in_tables::refuse_to_lose_entries;
@@ -36,11 +39,6 @@ pub(crate) use self::patch::push_patch_stash;
 use self::selected::{Selected, kind};
 use self::tracked::apply_tracked;
 use self::work_tree_entry::{new_entry, work_tree_entry};
-
-pub(crate) use autostash::{
-    autostash_apply, autostash_place, autostash_pop, autostash_put, autostash_set_aside,
-};
-
 use crate::cmd::marked::{self, Refusal};
 use crate::cmd::person::log_identity;
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
@@ -53,7 +51,7 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -272,7 +270,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         untracked::to_save(&work, &index.entries, o.untracked, &selected)?;
     let paths = index.entries.iter().map(|e| (&e.path, e.mode));
     let paths = paths.chain(head_map.iter().map(|(path, side)| (path, side.1)));
-    let matched: HashSet<String> = paths
+    let matched: std::collections::HashSet<String> = paths
         .filter(|(path, mode)| selected.has(path, kind(*mode)))
         .map(|(path, _)| path.clone())
         .collect();
