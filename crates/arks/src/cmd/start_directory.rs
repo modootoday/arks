@@ -60,6 +60,11 @@ pub(crate) fn place(work: &Path) -> Option<String> {
     (!path.is_empty()).then(|| path.replace(MAIN_SEPARATOR, "/"))
 }
 
+/// Whether the command was started in the directory `dir` or below it.
+pub(crate) fn is_in(dir: &Path) -> bool {
+    start().is_some_and(|start| dir.canonicalize().is_ok_and(|dir| start.starts_with(dir)))
+}
+
 /// Remove the directories above `file` that are empty, up to the top `work` and to the start
 /// directory.
 pub(crate) fn remove_empty_parents(work: &Path, file: &Path) {
