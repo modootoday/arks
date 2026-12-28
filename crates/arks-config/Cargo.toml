@@ -1,6 +1,6 @@
 [package]
 name = "arks-config"
-description = "Git config read-side: parse, merged precedence, identity"
+description = "Git config: parse, merged precedence, identity, writing a file under its lock"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
