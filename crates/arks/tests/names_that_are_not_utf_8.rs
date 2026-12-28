@@ -140,3 +140,16 @@ fn the_replacement_character_is_a_name() {
     fs::write(place.at(OsStr::from_bytes(NAME)), "mine\n").unwrap();
     place.refused(&["add", "-A"], "\"caf\\351\"");
 }
+
+#[test]
+fn an_argument_is_refused_without_a_panic() {
+    let place = Place::new();
+    fs::write(place.at(OsStr::from_bytes(NAME)), "mine\n").unwrap();
+    for command in ["add", "status", "log", "ls-files", "checkout"] {
+        let args = [command.as_bytes(), b"--", NAME].map(OsStr::from_bytes);
+        let (code, _, said) = place.run(&args);
+        let wanted = "fatal: arks cannot take an argument that is not UTF-8, yet: \"caf\\351\"\n";
+        assert_eq!((code, said.as_str()), (Some(128), wanted), "{command}");
+    }
+    assert_eq!(place.ok(&["ls-files"]), "k\n");
+}
