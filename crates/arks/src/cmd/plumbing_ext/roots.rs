@@ -9,7 +9,7 @@
 //! <https://git-scm.com/docs/git-prune>.
 
 use crate::error::{CliError, CliResult};
-use arks_index::{CacheTree, Index, IndexError, TREE_SIGNATURE, has_wrong_checksum};
+use arks_index::{CacheTree, Index, IndexError, TREE_SIGNATURE, has_wrong_checksum, wrong_order};
 use arks_oid::Oid;
 use arks_refs::reftable::{REFTABLE_HEAD_STUB, ReftableStack};
 use arks_repo::Repository;
@@ -144,7 +144,12 @@ pub(crate) fn check_index_checksums(repo: &Repository) -> CliResult<()> {
         // arks cannot read a split index or a name that is not UTF-8 yet, and says nothing
         // about it.
         match Index::read(&index, repo.oid_kind()) {
-            Ok(_) | Err(IndexError::RefusedExtension(_) | IndexError::NameNotUtf8) => {}
+            Ok(index) => {
+                if let Some(what) = wrong_order(&index.entries) {
+                    return Err(CliError::fatal(what));
+                }
+            }
+            Err(IndexError::RefusedExtension(_) | IndexError::NameNotUtf8) => {}
             Err(why) => return Err(why.into()),
         }
     }

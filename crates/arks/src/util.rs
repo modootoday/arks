@@ -569,12 +569,18 @@ pub fn index_form_of(repo: &Repository, version: u32) -> CliResult<IndexForm> {
     Ok(IndexForm { version, checksum })
 }
 
+/// Entries out of order, as a damaged index can have them, are written in order.
 fn write_index_checked(
     repo: &Repository,
     index: &Index,
     form: IndexForm,
     cache_tree: Option<&arks_index::CacheTree>,
 ) -> CliResult<()> {
+    if !arks_index::entries_sorted(&index.entries) {
+        let mut index = index.clone();
+        arks_index::sort_entries(&mut index.entries);
+        return write_index_checked(repo, &index, form, None);
+    }
     let work = work_tree(repo).ok();
     let eol_cfg = std::cell::OnceCell::new();
     let unchanged = |e: &arks_index::IndexEntry| {
