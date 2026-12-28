@@ -11,7 +11,7 @@
 //! no invented async multi-sequencer dialect). Catalog:
 //! `.spec/sot/multi-agent-git-concurrency-scenarios.sot.md`.
 
-use crate::cmd::entry_mode::write_link;
+use crate::cmd::entry_mode::{stands_for_a_link, write_link};
 use crate::cmd::replay_room::{Room, non_directory_parent, would_be_overwritten};
 use crate::cmd::shared::{committer_signature, flatten_tree, head_blob_map, resolve_rev};
 use crate::error::{CliError, CliResult};
@@ -851,7 +851,7 @@ pub(crate) fn ensure_clean(repo: &Repository) -> CliResult<HashMap<String, Oid>>
                         "worktree path '{path}' is dirty; clean apply refused"
                     )));
                 }
-                if cfg!(unix) && entry.mode == 0o120000 && !is_link {
+                if entry.mode == 0o120000 && !is_link && !stands_for_a_link(repo, entry, &meta) {
                     return Err(CliError::Msg(format!(
                         "worktree path '{path}' is dirty; clean apply refused"
                     )));

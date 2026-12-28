@@ -462,7 +462,8 @@ fn is_worktree_entry_dirty(
         return false;
     }
     let is_link = ft.is_symlink();
-    if is_link != (entry.mode == 0o120000) {
+    let stands_for_a_link = crate::cmd::entry_mode::stands_for_a_link(repo, entry, &meta);
+    if is_link != (entry.mode == 0o120000) && !stands_for_a_link {
         return true;
     }
     if !is_link && index_stat_matches(entry, &meta) {
