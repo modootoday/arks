@@ -200,6 +200,85 @@ fn textconv_gets_the_name_of_the_file() {
     );
 }
 
+/// Each side of a rename has the name and the driver of its own path.
+#[test]
+fn a_rename_has_the_driver_of_each_side() {
+    let (_dir, root) = repo("*.x diff=t\n*.y diff=t\n*.z diff=u\n*.bin -diff\n");
+    for name in ["t", "u"] {
+        let program = format!("f() {{ echo \"{name} ${{1##*/}}\"; tail -n 1 \"$1\"; }}; f");
+        out(
+            &root,
+            &["config", &format!("diff.{name}.textconv"), &program],
+        );
+    }
+    let renames = [
+        ("a.x", "a.y"),
+        ("b.x", "b.z"),
+        ("c.x", "c.none"),
+        ("d.none", "d.x"),
+        ("e.x", "e.bin"),
+        ("f.none", "f.bin"),
+    ];
+    let lines = |from: usize| -> String { (from..from + 20).map(|n| format!("{n}\n")).collect() };
+    for (n, (old, _)) in renames.iter().enumerate() {
+        fs::write(root.join(old), lines((n + 1) * 100)).unwrap();
+    }
+    out(&root, &["add", "."]);
+    out(&root, &["commit", "-qm", "old names"]);
+    for (old, new) in renames {
+        out(&root, &["mv", old, new]);
+        append(&root, new, "more\n");
+    }
+    out(&root, &["commit", "-qam", "new names"]);
+
+    let patch = |args: &[&str], new: &str| {
+        let all = out(&root, args);
+        let of_file = all.split("diff --git ").find(|part| {
+            let first = part.lines().next().unwrap_or("");
+            first.split([' ', '/']).any(|word| word == new)
+        });
+        of_file.expect(new).to_string()
+    };
+    let shown = |new: &str| patch(&["show", "-M", "--format=", "HEAD"], new);
+    assert!(
+        shown("a.y").ends_with("\n-t a.x\n-119\n+t a.y\n+more\n"),
+        "{}",
+        shown("a.y")
+    );
+    assert!(
+        shown("b.z").ends_with("\n-t b.x\n-219\n+u b.z\n+more\n"),
+        "{}",
+        shown("b.z")
+    );
+    let one_side = shown("c.none");
+    assert!(one_side.contains("\n-t c.x\n+300\n"), "{one_side}");
+    assert!(one_side.ends_with("\n 319\n+more\n"), "{one_side}");
+    let one_side = shown("d.x");
+    assert!(one_side.contains("\n-400\n"), "{one_side}");
+    assert!(one_side.ends_with("\n-419\n+t d.x\n+more\n"), "{one_side}");
+    // A side that is binary by its own path makes the pair binary, in both directions.
+    for new in ["e.bin", "f.bin"] {
+        assert!(shown(new).contains("\nBinary files "), "{}", shown(new));
+        let back = patch(&["diff", "-M", "-R", "HEAD^"], new);
+        assert!(back.contains("\nBinary files "), "{back}");
+    }
+}
+
+/// The text of a symbolic link is the name that it holds; no program converts it.
+#[cfg(unix)]
+#[test]
+fn textconv_leaves_a_symbolic_link_as_it_is() {
+    let (_dir, root) = repo("*.txt diff=up\n");
+    out(&root, &["config", "diff.up.textconv", "tr a-z A-Z <"]);
+    std::os::unix::fs::symlink("one", root.join("l.txt")).unwrap();
+    out(&root, &["add", "l.txt"]);
+    let shown = out(&root, &["diff", "--cached", "--", "l.txt"]);
+    assert!(
+        shown.ends_with("\n+one\n\\ No newline at end of file\n"),
+        "{shown}"
+    );
+}
+
 #[test]
 fn failing_textconv_is_an_error() {
     let (_dir, root) = repo("*.txt diff=bad\n");
