@@ -21,8 +21,6 @@ pub(super) enum Span {
         end: usize,
         canon: String,
         value: Option<String>,
-        /// Index of the owning header span.
-        header: Option<usize>,
     },
 }
 
@@ -36,7 +34,6 @@ fn line_end(text: &str, from: usize) -> usize {
 /// Parse `text` into spans (validated by `arks_config::parse_config_text` first).
 pub(super) fn spans(text: &str) -> Vec<Span> {
     let mut out = Vec::new();
-    let mut header: Option<usize> = None;
     let mut cur_canon_prefix = String::new();
     let mut pos = 0;
     while pos < text.len() {
@@ -59,7 +56,6 @@ pub(super) fn spans(text: &str) -> Vec<Span> {
                     sub: sub.clone(),
                     legacy,
                 });
-                header = Some(out.len() - 1);
                 cur_canon_prefix = match &sub {
                     Some(s) => format!("{}.{s}", section.to_ascii_lowercase()),
                     None => section.to_ascii_lowercase(),
@@ -101,7 +97,6 @@ pub(super) fn spans(text: &str) -> Vec<Span> {
             end,
             canon: format!("{cur_canon_prefix}.{}", name.to_ascii_lowercase()),
             value,
-            header,
         });
         pos = end;
     }
@@ -260,82 +255,85 @@ fn header_matches(sp: &Span, k: &Key) -> bool {
     }
 }
 
-/// Remove byte ranges and drop section headers left with no content.
-pub(super) fn remove_ranges(text: &str, sp: &[Span], remove: &[usize]) -> String {
-    let mut drop: Vec<(usize, usize)> = Vec::new();
-    for &i in remove {
-        if let Span::Entry { start, end, .. } = sp[i] {
-            drop.push((start, end));
-        }
-    }
-    // Headers whose section body consisted only of removed entries.
-    for (hi, h) in sp.iter().enumerate() {
-        let Span::Header {
-            start,
-            end,
-            line_end: hle,
-            ..
-        } = *h
-        else {
-            continue;
-        };
-        if hle != end && !text[end..hle].trim().is_empty() {
-            // An entry shares the header line; keep unless that entry is removed.
-            let same_line_removed = remove.iter().any(|&i| {
-                matches!(sp[i], Span::Entry { start: s, header: Some(h2), .. } if h2 == hi && s == start)
-            });
-            if !same_line_removed {
-                continue;
-            }
-        }
-        let next_header = sp[hi + 1..]
-            .iter()
-            .find_map(|s| match s {
-                Span::Header { start, .. } => Some(*start),
-                _ => None,
-            })
-            .unwrap_or(text.len());
-        let owned: Vec<usize> = sp
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| matches!(s, Span::Entry { header: Some(h2), .. } if *h2 == hi))
-            .map(|(i, _)| i)
-            .collect();
-        if owned.is_empty() || !owned.iter().all(|i| remove.contains(i)) {
-            continue;
-        }
-        // Everything between the header line and the next header must be removed entries.
-        let mut cursor = hle;
-        let mut clean = true;
-        for &i in &owned {
-            if let Span::Entry {
-                start: s, end: e, ..
-            } = sp[i]
-            {
-                if s > cursor {
-                    clean = false;
-                    break;
-                }
-                cursor = cursor.max(e);
-            }
-        }
-        if clean && cursor == next_header {
-            drop.push((start, hle));
-        }
-    }
-    drop.sort_unstable();
-    let mut out = String::new();
+/// `text` with each range replaced; a range within one before it is part of that one.
+fn splice(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+    edits.sort_unstable();
+    let mut out = String::with_capacity(text.len());
     let mut at = 0;
-    for (s, e) in drop {
-        if s < at {
-            at = at.max(e);
-            continue;
+    for (start, end, new) in edits {
+        if start >= at {
+            out.push_str(&text[at..start]);
+            out.push_str(&new);
         }
-        out.push_str(&text[at..s]);
-        at = e;
+        at = at.max(end);
     }
     out.push_str(&text[at..]);
     out
+}
+
+/// The change that puts `new` in the place of entry `i`. A header on the line of the entry stays
+/// there, with a line of its own.
+fn in_place_of(sp: &[Span], i: usize, new: &str) -> Option<(usize, usize, String)> {
+    let Span::Entry { start, end, .. } = sp[i] else {
+        return None;
+    };
+    let shared = i.checked_sub(1).and_then(|before| match sp[before] {
+        Span::Header {
+            start: line, end, ..
+        } if line == start => Some(end),
+        _ => None,
+    });
+    Some(match shared {
+        Some(header_end) => (header_end, end, format!("\n{new}")),
+        None => (start, end, new.to_string()),
+    })
+}
+
+/// The range that goes with the section of header `h` when the entries `remove` go: all of it,
+/// with the empty lines before it. `None` if an entry stays, or a comment stands before the
+/// header or in the section on a line that is no entry's.
+fn emptied_section(text: &str, sp: &[Span], h: usize, remove: &[usize]) -> Option<(usize, usize)> {
+    let Span::Header { start, end, .. } = sp[h] else {
+        return None;
+    };
+    let empty = |from: usize, to: usize| text[from..to].trim().is_empty();
+    let (before, from) = match h.checked_sub(1).map(|i| &sp[i]) {
+        Some(Span::Entry { end, .. }) => (*end, *end),
+        Some(Span::Header { end, line_end, .. }) => (*end, *line_end),
+        None => (0, 0),
+    };
+    let mut at = end;
+    let mut entries = 0;
+    let mut next = text.len();
+    for (i, span) in sp.iter().enumerate().skip(h + 1) {
+        match span {
+            Span::Header { start, .. } => {
+                next = *start;
+                break;
+            }
+            Span::Entry { start, end, .. } => {
+                if !remove.contains(&i) || (*start > at && !empty(at, *start)) {
+                    return None;
+                }
+                at = *end;
+                entries += 1;
+            }
+        }
+    }
+    if entries == 0 || !empty(before, start) || !empty(at, next) {
+        return None;
+    }
+    let blanks = text[next..].len() - text[next..].trim_start().len();
+    Some((from, next + blanks))
+}
+
+/// `text` without the entries `remove`, and without the sections that these leave empty.
+pub(super) fn remove_ranges(text: &str, sp: &[Span], remove: &[usize]) -> String {
+    let entries = remove.iter().filter_map(|i| in_place_of(sp, *i, ""));
+    let sections = (0..sp.len())
+        .filter_map(|h| emptied_section(text, sp, h, remove))
+        .map(|(from, to)| (from, to, String::new()));
+    splice(text, entries.chain(sections).collect())
 }
 
 fn new_entry_line(k: &Key, value: &str) -> String {
@@ -418,38 +416,17 @@ pub(crate) fn set(
     }
 }
 
-/// `text` with `value` in the place of the first value of `k` that `filter` takes, and without
-/// the others.
+/// `text` with `value` in the place of the last value of `k` that `filter` takes, and without
+/// the others. The section of these stays.
 pub(crate) fn replace_all(text: &str, k: &Key, value: &str, filter: Option<&ValueMatch>) -> String {
     let sp = spans(text);
     let selected = chosen(&sp, k, filter);
-    let Some((&first, others)) = selected.split_first() else {
+    let Some((last, others)) = selected.split_last() else {
         return insert_entry(text, &sp, k, value);
     };
-    let Span::Entry { start, end, .. } = sp[first] else {
-        unreachable!()
-    };
-    // Keep a header that shares the entry's line.
-    let shared = sp.iter().find_map(|s| match s {
-        Span::Header {
-            start: hs, end: he, ..
-        } if *hs == start => Some(*he),
-        _ => None,
-    });
-    let mut out = match shared {
-        Some(he) => format!("{}\n", &text[..he]),
-        None => text[..start].to_string(),
-    };
-    out.push_str(&new_entry_line(k, value));
-    let base = out.len();
-    out.push_str(&text[end..]);
-    if others.is_empty() {
-        return out;
-    }
-    let sp = spans(&out);
-    let behind = |i: &usize| matches!(sp[*i], Span::Entry { start, .. } if start >= base);
-    let others: Vec<usize> = chosen(&sp, k, filter).into_iter().filter(behind).collect();
-    remove_ranges(&out, &sp, &others)
+    let others = others.iter().filter_map(|i| in_place_of(&sp, *i, ""));
+    let last = in_place_of(&sp, *last, &new_entry_line(k, value));
+    splice(text, others.chain(last).collect())
 }
 
 /// `text` without the values of `k` that `filter` takes, and how many these were.
