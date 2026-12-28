@@ -20,7 +20,10 @@ use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
 use arks_refs::RefTarget;
 use first_checkout::{first_checkout, move_files};
-use for_branches::{is_for_branches, refuse_no_commit, refuse_path_options, refuse_without_paths};
+use for_branches::{
+    is_for_branches, refuse_merge_with_force, refuse_no_commit, refuse_path_options,
+    refuse_without_paths,
+};
 pub(crate) use guess::guess_config;
 use guess::{guess_for_checkout, guess_remote_branch};
 use start_name::{branch_after_remote, full_start, is_of_a_remote, upstream_of};
@@ -499,6 +502,14 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
     let o = switch_opts(&p, "discard-changes")?;
     let mut positional = p.args();
     positional.extend(p.after_dashdash());
+    let is_known = |name: &String| {
+        let repo = open_repo()?;
+        CliResult::Ok(expand_previous(name).is_ok_and(|name| branch_or_rev(&repo, &name).is_ok()))
+    };
+    // A name that is unknown is told first.
+    if positional.first().map_or(Ok(true), is_known)? {
+        refuse_merge_with_force(&p)?;
+    }
     if let Some(name) = p.value("orphan") {
         if !positional.is_empty() {
             return Err(CliError::fatal("'--orphan' cannot take <start-point>"));
@@ -555,6 +566,7 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
     if o.guess
         && let Some(remote) = guess_remote_branch(&repo, &name, true)?
     {
+        refuse_merge_with_force(&p)?;
         drop(repo);
         return create_and_switch(&name, Some(&remote), false, &o);
     }

@@ -64,9 +64,13 @@ fn repository() -> TempDir {
     dir
 }
 
+fn stays(prepare: impl Fn(&Path), args: &[&str], message: &str, path: &str) {
+    refused(prepare, args, &format!("error: {message}"), path);
+}
+
 /// Runs `args` with both programs after `prepare`: they end with 128 and `message`, on the same
 /// branch, with the same index and with the text `mine` in the file `path`.
-fn stays(prepare: impl Fn(&Path), args: &[&str], message: &str, path: &str) {
+fn refused(prepare: impl Fn(&Path), args: &[&str], message: &str, path: &str) {
     for program in ["git", ARKS] {
         let dir = repository();
         let top = dir.path();
@@ -75,7 +79,7 @@ fn stays(prepare: impl Fn(&Path), args: &[&str], message: &str, path: &str) {
         let out = run(program, top, args);
         let told = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(128), "{program} {args:?}: {told}");
-        assert_eq!(told.trim_end(), format!("error: {message}"), "{program}");
+        assert_eq!(told.trim_end(), message, "{program} {args:?}");
         let text = fs::read_to_string(top.join(path)).unwrap();
         assert_eq!(text, "mine\n", "{program} {args:?}");
         let head = git(top, &["symbolic-ref", "HEAD"]);
@@ -230,4 +234,43 @@ fn the_other_forms_are_as_before() {
         let text = fs::read_to_string(dir.path().join("notes")).unwrap();
         assert_eq!(text, "mine\n", "{program}");
     }
+}
+
+/// To give the edits up and to merge them exclude each other.
+#[test]
+fn a_merge_of_the_edits_is_refused() {
+    let discard = "'--discard-changes' cannot be used with '--merge'";
+    let force = "'-f' cannot be used with '-m'";
+    for (args, message) in [
+        (&["switch", "--discard-changes", "-m", "has"][..], discard),
+        (&["switch", "--discard-changes", "-m", "main"], discard),
+        (
+            &["switch", "--discard-changes", "--conflict=diff3", "has"],
+            discard,
+        ),
+        (
+            &["switch", "--discard-changes", "-m", "-c", "new", "has"],
+            discard,
+        ),
+        (&["switch", "-f", "-m", "has"], force),
+        (&["switch", "-f", "-m", "--detach", "has"], force),
+        (&["checkout", "-f", "-m"], force),
+        (&["checkout", "-f", "-m", "has"], force),
+        (&["checkout", "-f", "--conflict=merge", "has"], force),
+        (&["checkout", "-f", "-m", "-b", "new", "has"], force),
+        (&["checkout", "-f", "-m", "--orphan", "new", "has"], force),
+        (
+            &["switch", "-f", "-m", "nosuch"],
+            "invalid reference: nosuch",
+        ),
+    ] {
+        refused(
+            |top| put(top, "a", "mine\n"),
+            args,
+            &format!("fatal: {message}"),
+            "a",
+        );
+    }
+    let last = &["switch", "-m", "--no-merge", "--discard-changes", "has"];
+    goes(|top| put(top, "a", "mine\n"), last, "a", "theirs\n");
 }
