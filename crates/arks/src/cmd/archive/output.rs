@@ -30,8 +30,7 @@ impl Output {
                 Some(start) if !Path::new(name).has_root() => format!("{start}/{name}"),
                 _ => name.to_string(),
             };
-            let text = e.to_string();
-            let reason = text.split(" (os error").next().unwrap_or(&text);
+            let reason = crate::cmd::mail::plain_io(&e);
             CliError::fatal(format!("could not open '{shown}' for writing: {reason}"))
         })
     }
