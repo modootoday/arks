@@ -25,7 +25,6 @@ impl<'a> StreamReader<'a> {
         let length = rest.iter().position(|&b| b == b'\n');
         let line = &rest[..length.unwrap_or(rest.len())];
         let next = self.pos + length.map_or(rest.len(), |at| at + 1);
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
         Some((String::from_utf8_lossy(line).into_owned(), next))
     }
 
@@ -97,9 +96,6 @@ impl<'a> StreamReader<'a> {
         }
         let data = self.buf[self.pos..self.pos + count].to_vec();
         self.pos += count;
-        if self.buf[self.pos..].starts_with(b"\r\n") {
-            self.pos += 1;
-        }
         self.skip_empty_line();
         Ok(data)
     }
