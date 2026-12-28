@@ -855,19 +855,17 @@ fn cm2_agent003_backoff_guidance() {
 
     let arks_repo = init_repo("arks", root, "arks-agent003");
     fs::write(arks_repo.join("a.txt"), b"a\n").unwrap();
+    // A second try at once is refused like the first one. `lock inspect` says to wait.
+    for _ in 0..2 {
+        refused_beside_index_lock(&arks_repo, &["add", "a.txt"], "AGENT-003");
+    }
     let lock = arks_repo.join(".git/index.lock");
     fs::write(&lock, b"1\n").unwrap();
-    let add = run_in("arks", &arks_repo, &["add", "a.txt"]);
-    let err = stderr_str(&add);
     let insp = run_in("arks", &arks_repo, &["lock", "inspect"]);
     let insp_txt = stdout_str(&insp);
-    let arks_resolved = !ok(&add)
-        && (err.contains("AGENT-003") || err.contains("backoff") || err.contains("retry"))
-        && ok(&insp)
-        && (insp_txt.contains("AGENT-003") || insp_txt.contains("backoff"));
     assert!(
-        arks_resolved,
-        "arks must teach backoff on lock fail; stderr={err} inspect={insp_txt}"
+        ok(&insp) && (insp_txt.contains("AGENT-003") || insp_txt.contains("backoff")),
+        "arks lock inspect must teach backoff; inspect={insp_txt}"
     );
     fs::remove_file(&lock).ok();
 
@@ -875,7 +873,7 @@ fn cm2_agent003_backoff_guidance() {
         "AGENT-003",
         "pathology_pass",
         "resolved_pass",
-        "backoff/retry guidance on lock fail; no M12 lease scheduler",
+        "git's refusal on lock fail, backoff guidance in lock inspect; no M12 lease scheduler",
     );
 }
 
@@ -3317,10 +3315,7 @@ fn cx5_idx011_extension_lock() {
 
     let arks_repo = init_repo("arks", root, "arks-idx011");
     fs::write(arks_repo.join("e.txt"), b"e\n").unwrap();
-    fs::write(arks_repo.join(".git/index.lock"), b"1\n").unwrap();
-    let out = run_in("arks", &arks_repo, &["update-index", "--add", "e.txt"]);
-    let err = stderr_str(&out);
-    assert!(!ok(&out) && err.contains("IDX-011"), "stderr={err}");
+    refused_beside_index_lock(&arks_repo, &["update-index", "--add", "e.txt"], "IDX-011");
 
     record(
         "IDX-011",

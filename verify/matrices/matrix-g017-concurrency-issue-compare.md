@@ -26,7 +26,7 @@ Wave Cm-1 **Done** = Docker G17 PASS for **all four** rows + comparative evidenc
 eference-transaction hook | Hook runs in critical section (amplification class) | Refuse inventing async hook runners; --no-verify escape; sync honesty | yes | erify/g017-concurrency-issue-compare |
 | PACK-004 / MAINT-003 | Invoke gc / maintenance under writer load class | Stock gc/auto-detach/pack consolidation path available | rks gc/
 epack/maintenance refuse-closed (safer than concurrent prune) | yes | erify/g017-concurrency-issue-compare |
-| AGENT-003 | Contended lock + immediate retry herd sketch | Blind retries keep failing / amplify | Lock fail messages + rks lock note teach backoff/jitter; no M12 lease scheduler | yes | erify/g017-concurrency-issue-compare |
+| AGENT-003 | Contended lock + immediate retry herd sketch | Blind retries keep failing / amplify | `add` ends with 128 and git's words, twice; index, files and the lock unchanged; `arks lock inspect` teaches backoff/jitter; no M12 lease scheduler | yes | `verify/gates/g017-concurrency-issue-compare` |
 
 Wave Cm-2 **Done** = Docker G17 PASS for **all four** Cm-2 rows + Cm-1 regression green.
 
@@ -133,7 +133,7 @@ Plan: `plan:root/20261110050000`.
 | ID | Induce sketch | git pathology oracle | arks resolved oracle | Required | Harness |
 |----|---------------|----------------------|----------------------|----------|---------|
 | IDX-004 | Plant `sharedindex.lock` | split-index race class | Refuse IDX-004 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| IDX-011 | Plant `index.lock`; update-index | extension rewrite fails | Refuse IDX-011 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| IDX-011 | Plant `index.lock`; update-index | extension rewrite fails | arks ends with 128 and git's words; index, files and the lock unchanged | yes | `verify/gates/g017-concurrency-issue-compare` |
 | HOOK-003 | post-index-change present | hook thrash class | Inspect HOOK-003 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | MISC-019 | Plant `.gitattributes.lock` | concurrent attrs class | Refuse MISC-019 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | OBJ-001 | Dual `hash-object -w` same bytes | idempotent create | Idempotent + OBJ-001 note | yes | `verify/gates/g017-concurrency-issue-compare` |
