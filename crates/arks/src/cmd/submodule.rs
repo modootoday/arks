@@ -1010,6 +1010,12 @@ fn sm_update(args: &[String]) -> CliResult<()> {
     }
 }
 
+/// The fetch of `update --remote`. As with git, `--quiet` does not keep it quiet.
+fn fetch_of(abs: &Path, display: &str) -> CliResult<()> {
+    run_in_submodule(abs, &["fetch"])
+        .map_err(|_| CliError::fatal(format!("Unable to fetch in submodule path '{display}'")))
+}
+
 /// Update the submodules of `sp`. `false` when a commit could not be checked out in one of
 /// them: that one stays as it is, and the others are updated all the same.
 fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliResult<bool> {
@@ -1040,12 +1046,12 @@ fn update_in(sp: &Super, specs: &[String], o: &UpdateOpts, outer: &str) -> CliRe
             .get(&format!("submodule.{}.url", m.name))
             .unwrap_or_else(|| sp.resolve_url(&m.url));
         let abs = sp.work.join(&e.path);
+        // Kept by `deinit`: it is put back as it was, without a fetch.
+        let kept = sp.module_dir(&m.name).join("HEAD").is_file();
         let (sub, just_cloned) = open_or_clone(sp, m, &e.path, &url, o, &display)?;
         let head = sub.head_oid().ok();
-        if o.remote && !o.no_fetch && !just_cloned {
-            run_in_submodule(&abs, &["fetch", "-q"]).map_err(|_| {
-                CliError::fatal(format!("Unable to fetch in submodule path '{display}'"))
-            })?;
+        if o.remote && !o.no_fetch && (kept || !just_cloned) {
+            fetch_of(&abs, &display)?;
         }
         let target = if o.remote {
             remote_tip(sp, &sub, m)?

@@ -1,9 +1,9 @@
 //! What the configuration names is taken: the refs that a fetch marks for the merge, the branch
-//! of a remote for a new work tree.
+//! of a remote for a new work tree, and the newest commit for a submodule that `deinit` has kept.
 //!
 //! Sources: <https://git-scm.com/docs/git-pull> (DEFAULT BEHAVIOUR),
 //! <https://git-scm.com/docs/git-worktree> (`add`, `--guess-remote`),
-//! and runs of git 2.43.0 and 2.56.1.
+//! <https://git-scm.com/docs/git-submodule> (`update --remote`), and runs of git 2.43.0 and 2.56.1.
 
 use std::fs;
 use std::path::PathBuf;
@@ -208,4 +208,31 @@ fn a_work_tree_of_two_remotes() {
     place.ok("c", &["worktree", "add", "-q", "../topic", "topic"]);
     let upstream = ["for-each-ref", "--format=%(upstream)", "refs/heads/topic"];
     assert_eq!(place.ok("topic", &upstream), "refs/remotes/z/topic\n");
+}
+
+/// The repository of the submodule stays in `.git/modules`; `--remote` asks for new commits all
+/// the same.
+#[test]
+fn a_submodule_that_comes_back_is_fetched() {
+    for (option, wanted) in [("--remote", "newer"), ("--no-fetch", "old")] {
+        let place = Place::new();
+        place.ok(".", &["init", "-q", "-b", "main", "src"]);
+        place.commit("src", "old");
+        place.ok(".", &["init", "-q", "-b", "main", "top"]);
+        let source = place.at("src").display().to_string().replace('\\', "/");
+        place.ok("top", &["submodule", "--quiet", "add", &source, "m"]);
+        place.ok("top", &["commit", "-q", "-m", "one"]);
+        place.commit("src", "newer");
+        place.ok("top", &["submodule", "--quiet", "deinit", "-f", "m"]);
+        let update = [
+            "submodule",
+            "--quiet",
+            "update",
+            "--init",
+            "--remote",
+            option,
+        ];
+        place.ok("top", &update);
+        assert_eq!(place.last_subject("top/m"), wanted, "{option}");
+    }
 }
