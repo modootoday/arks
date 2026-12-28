@@ -21,6 +21,31 @@ pub fn is_lfs_path(path: &str) -> bool {
     path.contains("/info/lfs/")
 }
 
+/// Classify whether an LFS HTTP request requires write (`upload`) permission.
+///
+/// `GET`/`HEAD` and `POST .../info/lfs/objects/batch` with `"operation":"download"`
+/// are read-only; `PUT`, `POST .../info/lfs/verify`, `POST .../info/lfs/objects/batch`
+/// with `"operation":"upload"` (or unparseable/other operations), and any other method
+/// fail closed as write requests.
+pub fn is_lfs_write_request(req: &HttpRequest) -> bool {
+    let Some(idx) = req.path.find("/info/lfs/") else {
+        return true;
+    };
+    let sub = &req.path[idx + "/info/lfs/".len()..];
+    if req.method.eq_ignore_ascii_case("GET") || req.method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    if req.method.eq_ignore_ascii_case("POST") && sub == "objects/batch" {
+        if let Ok(v) = serde_json::from_slice::<Value>(&req.body)
+            && v.get("operation").and_then(Value::as_str) == Some("download")
+        {
+            return false;
+        }
+        return true;
+    }
+    true
+}
+
 fn is_valid_oid(oid: &str) -> bool {
     oid.len() == 64 && oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

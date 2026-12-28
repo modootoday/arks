@@ -16,6 +16,7 @@ mod hooks;
 mod http;
 pub mod lfs;
 pub mod lfs_locks;
+mod lfs_ssh;
 pub mod ops;
 pub mod ops_p2;
 pub mod proxy;

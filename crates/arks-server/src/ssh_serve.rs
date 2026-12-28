@@ -25,6 +25,7 @@ mod auth;
 mod end;
 
 use crate::error::ServerError;
+use crate::lfs_ssh::{build_lfs_authenticate_json, parse_lfs_authenticate_args};
 use crate::push_policy::Pusher;
 use crate::serve::ListenRebindSlot;
 use crate::ssh_openssh_chacha::OpenSshChaCha;
@@ -716,7 +717,7 @@ fn parse_ssh_ed25519_verifying(blob: &[u8]) -> Option<VerifyingKey> {
     VerifyingKey::from_bytes(&a).ok()
 }
 
-/// Parse `git-upload-pack '|git-receive-pack` from an SSH `exec` command string (Partial).
+/// Parse `git-upload-pack`, `git-receive-pack`, or `git-lfs-authenticate` from an SSH `exec` command.
 fn parse_git_exec_service(cmd: &str) -> Option<&'static str> {
     if cmd.contains('\0') {
         return None;
@@ -727,6 +728,7 @@ fn parse_git_exec_service(cmd: &str) -> Option<&'static str> {
     match base {
         "git-upload-pack" | "upload-pack" => Some("git-upload-pack"),
         "git-receive-pack" | "receive-pack" => Some("git-receive-pack"),
+        "git-lfs-authenticate" => Some("git-lfs-authenticate"),
         _ => None,
     }
 }
@@ -1468,9 +1470,21 @@ fn dispatch_git_exec_live(
     pipe: &mut SshChannelPipe<'_>,
 ) -> Result<String, String> {
     let Some(svc) = parse_git_exec_service(exec_cmd) else {
-        return Err(format!("exec not git-upload-pack|receive-pack: {exec_cmd}"));
+        return Err(format!(
+            "exec not git-upload-pack|receive-pack|git-lfs-authenticate: {exec_cmd}"
+        ));
     };
-    let mut repo = open_ssh_repo(repo_path, exec_cmd)?;
+    let (repo_lookup_cmd, lfs_args) = if svc == "git-lfs-authenticate" {
+        let (repo_arg, op) = parse_lfs_authenticate_args(exec_cmd)?;
+        (
+            format!("git-lfs-authenticate '{repo_arg}'"),
+            Some((repo_arg, op)),
+        )
+    } else {
+        (exec_cmd.to_string(), None)
+    };
+
+    let mut repo = open_ssh_repo(repo_path, &repo_lookup_cmd)?;
     let is_single_repo =
         repo_path.join("HEAD").is_file() || repo_path.join(".git").join("HEAD").is_file();
     if !is_single_repo
@@ -1517,6 +1531,36 @@ fn dispatch_git_exec_live(
                 ),
                 Err(e) => Err(format!("channel_exec=git-receive-pack live err={e}")),
             }
+        }
+        "git-lfs-authenticate" => {
+            let Some((repo_arg, op)) = lfs_args else {
+                return Err("git-lfs-authenticate missing parsed arguments".into());
+            };
+            let is_write = op == "upload";
+            if let Err(reason) = check_ssh_repo_rbac(&store, effective_user.as_deref(), is_write) {
+                pipe.send_stderr_notice(&format!("remote: {reason}\n"));
+                return Err(reason);
+            }
+            let local_ip = pipe.stream.local_addr().ok().map(|a| a.ip());
+            let json_line = match build_lfs_authenticate_json(
+                &repo_arg,
+                is_single_repo,
+                repo.common_dir(),
+                is_write,
+                effective_user.as_deref(),
+                local_ip,
+            ) {
+                Ok(line) => line,
+                Err(reason) => {
+                    pipe.send_stderr_notice(&format!("remote: {reason}\n"));
+                    return Err(reason);
+                }
+            };
+            pipe.write_all(json_line.as_bytes())
+                .map_err(|e| format!("git-lfs-authenticate write err={e}"))?;
+            pipe.flush()
+                .map_err(|e| format!("git-lfs-authenticate flush err={e}"))?;
+            Ok(format!("channel_exec=git-lfs-authenticate op={op} ok"))
         }
         _ => Err(format!("unknown service {svc}")),
     }

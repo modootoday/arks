@@ -14,7 +14,7 @@ use crate::error::ServerError;
 use crate::http::{HttpRequest, HttpResponse};
 use connection::{handle_connection, send_fast_503};
 use rustls::ServerConfig;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -298,6 +298,31 @@ pub fn serve_http(
     serve_http_with_opts(git_dir, addr, stop, ServeHttpOptions::default())
 }
 
+/// Where the HTTP listener of this process listens, and whether it speaks TLS.
+static HTTP_ADDRESS: Mutex<Option<(SocketAddr, bool)>> = Mutex::new(None);
+
+fn set_http_address(addr: SocketAddr, is_tls: bool) {
+    *HTTP_ADDRESS.lock().unwrap_or_else(|e| e.into_inner()) = Some((addr, is_tls));
+}
+
+/// The address of the HTTP listener for a client that has reached this server at `reached`.
+pub(crate) fn http_base_url(reached: Option<IpAddr>) -> String {
+    let known = *HTTP_ADDRESS.lock().unwrap_or_else(|e| e.into_inner());
+    http_base_url_of(known, reached)
+}
+
+fn http_base_url_of(known: Option<(SocketAddr, bool)>, reached: Option<IpAddr>) -> String {
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let (addr, is_tls) = known.unwrap_or((SocketAddr::new(loopback, 8080), false));
+    let ip = if addr.ip().is_unspecified() {
+        reached.map_or(loopback, |ip| ip.to_canonical())
+    } else {
+        addr.ip()
+    };
+    let scheme = if is_tls { "https" } else { "http" };
+    format!("{scheme}://{}", SocketAddr::new(ip, addr.port()))
+}
+
 pub fn serve_http_with_opts(
     git_dir: impl AsRef<Path>,
     addr: SocketAddr,
@@ -308,6 +333,8 @@ pub fn serve_http_with_opts(
     let _ = crate::web_ui::store::sweep_stale_temps(&git_dir, opts.multi_repo_root);
     let mut listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
+    let is_tls = opts.tls.is_some();
+    set_http_address(listener.local_addr().unwrap_or(addr), is_tls);
     let server_active = Arc::new(AtomicUsize::new(0));
     let mut current = addr;
     // A successful rebind keeps prior listeners accepting for this bounded
@@ -336,6 +363,7 @@ pub fn serve_http_with_opts(
                         let old = std::mem::replace(&mut listener, l);
                         draining.push((old, current, Instant::now() + Duration::from_secs(5)));
                         current = new_addr;
+                        set_http_address(listener.local_addr().unwrap_or(new_addr), is_tls);
                     }
                 }
                 Err(e) => {
