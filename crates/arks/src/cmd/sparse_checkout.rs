@@ -14,6 +14,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::{CE_EXTENDED, IndexEntry};
 use arks_oid::Oid;
+use arks_store::ObjectStore;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -181,6 +182,9 @@ fn sparse_write(pats: Option<&[String]>, cone: bool, sparse_index: Option<bool>)
         index.version = 3;
     }
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
+    can_come_back(&repo, &work, &rules, &index.entries)?;
+    // A file goes only when the others and the index are written.
+    let mut leaving = Vec::new();
     for entry in &mut index.entries {
         if entry.stage() != 0 {
             continue;
@@ -199,8 +203,7 @@ fn sparse_write(pats: Option<&[String]>, cone: bool, sparse_index: Option<bool>)
             if fs::symlink_metadata(&abs)
                 .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
             {
-                let _ = fs::remove_file(&abs);
-                remove_empty_parents(&work, &abs);
+                leaving.push(abs);
             }
         } else {
             let was_skipped = entry.is_skip_worktree();
@@ -211,6 +214,28 @@ fn sparse_write(pats: Option<&[String]>, cone: bool, sparse_index: Option<bool>)
         }
     }
     write_index(&repo, &index)?;
+    for file in leaving {
+        let _ = fs::remove_file(&file);
+        remove_empty_parents(&work, &file);
+    }
+    Ok(())
+}
+
+/// Refuse before anything is written when a file that has to come back is not in the store.
+fn can_come_back(
+    repo: &arks_repo::Repository,
+    work: &Path,
+    rules: &SparseRules,
+    entries: &[IndexEntry],
+) -> CliResult<()> {
+    let marked = entries.iter().filter(|e| e.is_skip_worktree());
+    let files = marked.filter(|e| !matches!(e.mode, 0o160000 | 0o040000));
+    for e in files.filter(|e| rules.includes(&e.path)) {
+        let is_there = || fs::symlink_metadata(work.join(&e.path)).is_ok();
+        if !repo.store().exists(&e.oid)? && !is_there() {
+            repo.get_object(&e.oid)?;
+        }
+    }
     Ok(())
 }
 
@@ -219,6 +244,12 @@ fn is_way_free(work: &Path, path: &str) -> bool {
     path.match_indices('/').all(|(end, _)| {
         fs::symlink_metadata(work.join(&path[..end])).map_or(true, |above| above.is_dir())
     })
+}
+
+/// Whether the entry is one of `add -N`: the index does not have the content of its file.
+fn is_announced(entry: &IndexEntry) -> bool {
+    let flags = entry.flags_extended;
+    flags.is_some_and(|f| f & arks_index::CE_INTENT_TO_ADD != 0)
 }
 
 /// Whether the file of an entry has to stay: it is not what the entry records, or that cannot
@@ -237,7 +268,8 @@ fn is_worktree_entry_dirty(
     if !meta.is_file() && !meta.is_symlink() {
         return false;
     }
-    !is_way_free(work, &entry.path)
+    is_announced(entry)
+        || !is_way_free(work, &entry.path)
         || meta.is_file() && fs::File::open(abs).is_err()
         || !worktree_clean(repo, work, eol_cfg, records, &entry.path, Some(entry)).unwrap_or(false)
 }
@@ -336,6 +368,7 @@ fn restore_sparsity(files: bool, before: &Before) -> CliResult<()> {
                     && !is_new
                     && rules.is_some()
                     && !before.unmerged.contains(&entry.path)
+                    && !is_announced(entry)
                     && worktree_clean(&repo, &work, &eol_cfg, records, &entry.path, Some(entry))
                         .unwrap_or(false);
                 if goes {
