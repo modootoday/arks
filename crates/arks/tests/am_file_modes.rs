@@ -224,3 +224,54 @@ fn modes_that_no_commit_has() {
         }
     }
 }
+
+/// A stopped `rebase --apply` keeps its state where `am` has its own. A mail is refused then, and
+/// nothing of the rebase is touched.
+#[test]
+fn a_mail_with_modes_beside_a_stopped_rebase() {
+    if !has_git() {
+        return;
+    }
+    let rows: [&[&str]; 4] = [
+        &["am", ".git/mail"],
+        &["am", "-3", ".git/mail"],
+        &["am", "--reject", ".git/mail"],
+        &["am", "--continue"],
+    ];
+    for args in rows {
+        let [expected, got] = ["git", ARKS].map(|program| {
+            let outer = tempfile::tempdir().unwrap();
+            let dir = outer.path();
+            let ours: Change = |dir| write(dir, "f", "another file\n");
+            repository(dir, ours, |dir| {
+                write(dir, "f", EDITED);
+                chmod(dir, "f", 0o755);
+            });
+            // Both begin with the state that git leaves.
+            assert_eq!(run("git", dir, &["rebase", "--apply", "side"]).0, Some(1));
+            let before = (state(dir), rebase_state(dir));
+            let (code, _) = run(program, dir, args);
+            assert_eq!(
+                (state(dir), rebase_state(dir)),
+                before,
+                "{program} {args:?}"
+            );
+            code
+        });
+        assert_eq!(got, expected, "{args:?}");
+    }
+}
+
+/// The names and the bytes of the files in `.git/rebase-apply`.
+fn rebase_state(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let entries = fs::read_dir(dir.join(".git/rebase-apply")).unwrap();
+    let mut files: Vec<_> = entries
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            (name, fs::read(entry.path()).unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
