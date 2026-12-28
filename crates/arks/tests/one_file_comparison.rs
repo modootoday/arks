@@ -5,6 +5,7 @@
 //! <https://git-scm.com/docs/racy-git>
 #![cfg(unix)]
 
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -70,12 +71,30 @@ fn repository(dir: &Path, settings: &[&str]) {
     ok(dir, &["update-index", "-q", "--refresh"]);
 }
 
+/// Change `path` until its ctime is in a later second than `before`. A wait of fixed length is
+/// not enough: a clock that is set back meanwhile leaves the ctime in the same second.
+fn change_later(path: &Path, before: i64, change: impl Fn()) {
+    loop {
+        change();
+        if ctime(path) > before {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn ctime(path: &Path) -> i64 {
+    std::fs::metadata(path).unwrap().ctime()
+}
+
 /// Edit `f` a second later, with the same size and the old time. Only the time that the system
 /// keeps shows it.
 fn hide_an_edit(dir: &Path) {
-    std::thread::sleep(Duration::from_millis(1300));
-    std::fs::write(dir.join("f"), "two\n2\n3\n4\n5\n6\n").unwrap();
-    set_time(&dir.join("f"), OLD, 0);
+    let f = dir.join("f");
+    change_later(&f, ctime(&f), || {
+        std::fs::write(&f, "two\n2\n3\n4\n5\n6\n").unwrap();
+        set_time(&f, OLD, 0);
+    });
 }
 
 /// Every command sees the edit by the time that the system keeps, and none writes over it.
@@ -147,10 +166,10 @@ fn another_file_in_its_place() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         repository(dir, &[setting]);
-        std::thread::sleep(Duration::from_millis(1300));
-        std::fs::write(dir.join("new"), "two\n2\n3\n4\n5\n6\n").unwrap();
-        set_time(&dir.join("new"), OLD, 0);
-        std::fs::rename(dir.join("new"), dir.join("f")).unwrap();
+        let (f, new) = (dir.join("f"), dir.join("new"));
+        std::fs::write(&new, "two\n2\n3\n4\n5\n6\n").unwrap();
+        change_later(&new, ctime(&f), || set_time(&new, OLD, 0));
+        std::fs::rename(&new, &f).unwrap();
         assert_eq!(ok(dir, &["status", "--porcelain"]), shown, "{setting}");
     }
 }
@@ -229,9 +248,11 @@ fn a_file_that_cannot_be_read_is_named() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     repository(dir, &[]);
-    std::thread::sleep(Duration::from_millis(1300));
     let mode = |mode| std::fs::Permissions::from_mode(mode);
-    std::fs::set_permissions(dir.join("f"), mode(0)).unwrap();
+    let f = dir.join("f");
+    change_later(&f, ctime(&f), || {
+        std::fs::set_permissions(&f, mode(0)).unwrap();
+    });
     if std::fs::read(dir.join("f")).is_ok() {
         return; // This user may read every file.
     }

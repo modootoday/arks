@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::SystemTime;
 use tempfile::TempDir;
 
 fn run_arks(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
@@ -255,13 +256,20 @@ fn issue_902_reset_behind_lane_refuses_commit_instead_of_reverting() {
 #[test]
 fn integrate_delete_lane_removes_a_lane_it_re_pointed() {
     let (_dir, root, _init) = repo_with_one_lane_commit();
-    // Let the clock move on so the replayed commit gets a new object ID and the
-    // lane is re-pointed onto it before `--delete-lane` looks at it.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
     let head = lane(&root, "la")["head_commit_oid"]
         .as_str()
         .unwrap()
         .to_string();
+    // Let the clock move on so the replayed commit gets a new object ID and the
+    // lane is re-pointed onto it before `--delete-lane` looks at it. A clock that
+    // is set back can make a wait of fixed length too short.
+    let args = ["log", "-1", "--format=%ct", &head];
+    let committed = assert_ok(&run_arks(&root, &args, GIT), "log");
+    let committed: u64 = committed.trim().parse().unwrap();
+    let now = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    while now().unwrap().as_secs() <= committed {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     let out: serde_json::Value = serde_json::from_str(&assert_ok(
         &run_arks(
             &root,
