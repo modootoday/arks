@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- `commit -a`, `commit -i`, `commit -p` and `commit <path>` keep `index.lock` until the branch has moved, and their hooks and their editor get the lock file in `GIT_INDEX_FILE`, as with git. A `commit -p` that a hook or an empty message stops leaves the index as it was; arks had left the chosen parts staged (part of `#1946`). A hook that unsets `GIT_INDEX_FILE` and calls `add` gets git's error beside such a commit, where arks had staged the file.
+- `commit` writes the index before `pre-commit` runs, and not after it. Without an index file it makes one, as git does.
+- The editor of a commit message starts at the top of the work tree and gets `GIT_PREFIX` and `GIT_INDEX_FILE`, as with git. It had started in the directory of the caller.
+- `commit` and `stash` name an index that cannot be read before they name a lock of another command, and `stash` ends with 128 then, not with 1.
 - With `index.skipHash`, or `feature.manyFiles` without it, a written index has zeros in the place of its checksum, as with git. A value of these keys that is no boolean ends every command that reads the index with 128 (`#1993`).
 - An index that is made anew has the version of `GIT_INDEX_VERSION`, `index.version` or `feature.manyFiles`, and one that is there keeps its version, 4 as well, as with git. arks wrote version 2 always. A value of `index.version` that is no number ends every command that reads the index with 128 (`#1993`).
 - `read-tree <tree>` and `read-tree --empty` replace an index that cannot be read, as with git. They had ended with 128 (`#1993`).
