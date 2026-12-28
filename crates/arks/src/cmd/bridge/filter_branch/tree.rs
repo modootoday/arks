@@ -49,13 +49,8 @@ pub fn write_index_file(repo: &Repository, path: &Path, entries: Vec<IndexEntry>
         extensions: Vec::new(),
     };
     // An index of our own for one commit; the next one reads the files anew.
-    idx.write_path_checked(
-        path,
-        repo.oid_kind(),
-        None,
-        arks_index::Checksum::OfTheContent,
-        &|_| true,
-    )?;
+    let form = arks_index::IndexForm::default();
+    idx.write_path_checked(path, form, repo.oid_kind(), None, &|_| true)?;
     Ok(())
 }
 

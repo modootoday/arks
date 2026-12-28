@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - With `index.skipHash`, or `feature.manyFiles` without it, a written index has zeros in the place of its checksum, as with git. A value of these keys that is no boolean ends every command that reads the index with 128 (`#1993`).
+- An index that is made anew has the version of `GIT_INDEX_VERSION`, `index.version` or `feature.manyFiles`, and one that is there keeps its version, 4 as well, as with git. arks wrote version 2 always. A value of `index.version` that is no number ends every command that reads the index with 128 (`#1993`).
 - Two commands that change the index at the same time no longer drop each other's change while both end with status 0: `add`, `rm`, `mv`, `restore`, `checkout`, `switch`, `apply`, `stash`, `merge`, `rebase`, `cherry-pick` and the others take `index.lock` before they read the index. `reset` reads the index first and takes the lock then. Beside a lock of another command they end with git's words and status, before a file, a ref or the index has changed (`#1737`).
 - `update-index` ends with 128 and git's words when its output cannot be written, not with a crash. The files are staged, as in git (`#1737`).
 - `reset --merge <commit>` in a repository without an index keeps an edited file and ends with 128, as git does. It replaced the file and ended with 0 (`#1737`).

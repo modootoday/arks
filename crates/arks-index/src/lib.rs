@@ -11,6 +11,7 @@ mod checksum;
 mod entry;
 mod error;
 mod extension;
+mod form;
 mod header;
 mod index;
 mod lock;
@@ -28,6 +29,7 @@ pub use entry::{
 };
 pub use error::IndexError;
 pub use extension::IndexExtension;
+pub use form::IndexForm;
 pub use index::{Index, sort_entries};
 pub use lock::{
     IndexLockGuard, before_index_lock, hold_index_lock, hold_index_lock_as_read,

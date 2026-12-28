@@ -10,6 +10,7 @@
 
 mod refresh;
 mod unread;
+mod written;
 
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::opt_parse::{self, Item, OptDef, Takes::*, o};
@@ -27,6 +28,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use unread::{Known, has_extension, is_marked};
+use written::{write_read_tree, write_update_index};
 
 const CE_SKIP_WORKTREE: u16 = 0x4000;
 const CE_INTENT_TO_ADD: u16 = 0x2000;
@@ -775,7 +777,7 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
         })?;
         sort_entries(&mut index.entries);
         index.extensions.clear();
-        crate::util::write_index(repo, &index)?;
+        write_update_index(repo, &index, new_version)?;
     }
     // The index is written: an output that cannot be written does not change that.
     let printed = print_all(&out);
@@ -1252,21 +1254,8 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             }
         }
     }
-    let new_index = Index {
-        version: old.version,
-        entries: result,
-        extensions: Vec::new(),
-    };
-    match index_output {
-        Some(path) => {
-            let checksum = crate::util::index_checksum(&repo)?;
-            let bytes = new_index.write_with_checksum(repo.oid_kind(), None, checksum)?;
-            fs::write(path, bytes)?;
-        }
-        None => crate::util::write_index(&repo, &new_index)?,
-    }
     let _ = &mut repo;
-    Ok(())
+    write_read_tree(&repo, merging, old.version, result, index_output)
 }
 
 // ---------------------------------------------------------------------------

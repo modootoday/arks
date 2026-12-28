@@ -1,4 +1,4 @@
-//! The checksum at the end of the index. Zeros (`index.skipHash`) and a wrong one stop no command;
+//! The version of an index, the order of its entries and the checksum at its end. Zeros (`index.skipHash`) and a wrong one stop no command;
 //! only `fsck` names a wrong one.
 //!
 //! Git behaviour: <https://git-scm.com/docs/git-config>, `index.skipHash`, and git 2.56.1.
@@ -276,5 +276,80 @@ fn a_value_that_is_no_boolean_ends_a_command_and_leaves_the_index() {
             assert_eq!(fs::read(&index).unwrap(), before, "{line}");
             assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "edited");
         }
+    }
+}
+
+/// The version of an index file.
+fn version_of(index: &Path) -> u8 {
+    fs::read(index).unwrap()[7]
+}
+
+/// An index keeps its version. One that is made anew has the version of the configuration, and
+/// so has one that `read-tree` makes without `-m`.
+#[test]
+fn a_new_index_has_the_version_that_is_configured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases: &[(&[&str], u8)] = &[
+        (&[], 2),
+        (&["index.version 4"], 4),
+        (&["feature.manyFiles true"], 4),
+        (&["feature.manyFiles true", "index.version 2"], 2),
+    ];
+    let commands = [
+        ("add f", false),
+        ("reset -q", false),
+        ("reset -q --hard", false),
+        ("read-tree -m HEAD", false),
+        ("read-tree HEAD", true),
+        ("read-tree --empty", true),
+    ];
+    for (n, (settings, version)) in cases.iter().enumerate() {
+        for (m, (line, is_new)) in commands.iter().enumerate() {
+            for present in [Some(2), Some(4), None] {
+                let name = format!("{n}-{m}-{}", present.unwrap_or(0));
+                let dir = repository(tmp.path(), &name);
+                let index = dir.join(".git/index");
+                match present {
+                    Some(old) => {
+                        ok(&dir, &format!("update-index --index-version {old}"));
+                        assert_eq!(version_of(&index), old);
+                    }
+                    None => fs::remove_file(&index).unwrap(),
+                }
+                for setting in *settings {
+                    ok(&dir, &format!("config {setting}"));
+                }
+                ok(&dir, line);
+                let wanted = present.filter(|_| !is_new).unwrap_or(*version);
+                assert_eq!(
+                    version_of(&index),
+                    wanted,
+                    "{line} {settings:?} {present:?}"
+                );
+                ok(&dir, "ls-files -s");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_version_that_is_none_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repository(tmp.path(), "r");
+    let index = dir.join(".git/index");
+    let out = run(&dir, "-c index.version=9 read-tree HEAD");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let warning = "warning: index.version set, but the value is invalid.\nUsing version 3\n";
+    assert_eq!(String::from_utf8_lossy(&out.stderr), warning);
+    assert_eq!(version_of(&index), 2);
+
+    let before = fs::read(&index).unwrap();
+    for line in ["add f", "status", "read-tree HEAD"] {
+        let out = run(&dir, &format!("-c index.version=x {line}"));
+        assert_eq!(out.status.code(), Some(128), "{line}: {out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        let named = "fatal: bad numeric config value 'x' for 'index.version'";
+        assert!(error.starts_with(named), "{line}: {error}");
+        assert_eq!(fs::read(&index).unwrap(), before, "{line}");
     }
 }

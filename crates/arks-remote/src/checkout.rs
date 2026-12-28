@@ -134,12 +134,14 @@ fn checkout_tree_except(
         entries,
         extensions: Vec::new(),
     };
-    let is_left_out = repo
-        .leaves_out_index_checksum()
+    let settings = repo
+        .index_settings()
         .map_err(|e| RemoteError::Msg(e.to_string()))?;
-    let checksum = arks_index::Checksum::left_out_if(is_left_out);
+    let checksum = arks_index::Checksum::left_out_if(settings.leaves_out_checksum());
+    let path = repo.index_path();
+    let form = arks_index::IndexForm::at(&path, checksum, || settings.new_version());
     index
-        .write_path_checked(&repo.index_path(), repo.oid_kind(), None, checksum, &|e| {
+        .write_path_checked(&path, form, repo.oid_kind(), None, &|e| {
             policy.has_filter(work, &e.path)
         })
         .map_err(|e| RemoteError::Msg(e.to_string()))?;

@@ -28,7 +28,7 @@ mod config_place;
 mod discover;
 mod disk;
 mod error;
-mod index_checksum;
+mod index_settings;
 mod index_stand_in;
 mod named_index;
 mod path_merge;
@@ -48,6 +48,7 @@ pub use discover::{
 };
 pub use disk::DiskAbilities;
 pub use error::RepoError;
+pub use index_settings::IndexSettings;
 pub use index_stand_in::IndexStandIn;
 pub use named_index::{index_file_for_made, index_file_for_started_in};
 pub use path_merge::{PathEntries, PathMergeStop, commit_entries, merge_commit_paths, merge_paths};
