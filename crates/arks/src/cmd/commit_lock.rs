@@ -1,13 +1,14 @@
 //! `index.lock` of a commit.
 //!
 //! A plain commit has it from before it reads the index until it has written it, which is before
-//! the first hook runs. What a commit stages itself, with `-a`, `-p` or paths, goes into the lock file, which its hooks and its editor are told of. The lock
-//! becomes the index when the branch has moved. Without a commit it goes, and the index is as it
-//! was before.
+//! the first hook runs. What a commit stages itself, with `-a`, `-p` or paths, goes into the lock
+//! file, which its hooks and its editor are told of. The lock becomes the index when the branch
+//! has moved. Without a commit it goes, and the index is as it was before.
 //!
 //! Cite: <https://git-scm.com/docs/git-commit>, <https://git-scm.com/docs/githooks>.
 
 use crate::error::{CliError, CliResult};
+use crate::index_lock::{first_readable, hold, keep};
 use crate::util::{read_index, write_index};
 use arks_index::{IndexLockGuard, index_lock_path};
 use arks_repo::{IndexStandIn, Repository};
@@ -23,17 +24,9 @@ impl CommitLock {
         if stages {
             return StagedInLock::new(repo).map(Self::Staged);
         }
-        let lock = first_readable(repo, crate::index_lock::hold(repo))?;
+        let lock = first_readable(repo, hold(repo))?;
         Ok(Self::Plain(lock))
     }
-}
-
-/// An index that cannot be read counts before a lock of another command.
-fn first_readable(repo: &Repository, lock: CliResult<IndexLockGuard>) -> CliResult<IndexLockGuard> {
-    if lock.is_err() {
-        read_index(repo)?;
-    }
-    lock
 }
 
 /// While this lives, commands of this process read and write the lock file as the index.
@@ -45,7 +38,7 @@ pub(super) struct StagedInLock {
 impl StagedInLock {
     fn new(repo: &Repository) -> CliResult<Self> {
         let index = repo.index_path();
-        let lock = first_readable(repo, crate::index_lock::keep(repo))?;
+        let lock = first_readable(repo, keep(repo))?;
         let file = index_lock_path(&index);
         let is_there = index.exists();
         if is_there {
