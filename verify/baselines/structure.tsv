@@ -132,7 +132,6 @@ file	crates/arks/src/cmd/shared.rs	1250
 file	crates/arks/src/cmd/stash.rs	1050
 file	crates/arks/src/cmd/submodule.rs	2100
 file	crates/arks/src/cmd/working_tree.rs	1100
-file	crates/arks/src/cmd/worktree.rs	1100
 function	crates/arks-agent/src/skills.rs::cmd_install_or_doctor	200
 function	crates/arks-hub/src/forge/discussion.rs::route	200
 function	crates/arks-hub/src/forge/issues.rs::route	250
