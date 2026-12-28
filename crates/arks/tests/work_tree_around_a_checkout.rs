@@ -293,6 +293,8 @@ fn a_staged_file_above_a_new_one_is_not_left_beside_it() {
                 let tmp = tempfile::tempdir().unwrap();
                 let dir = tmp.path();
                 history(dir);
+                // With `true`, as on macOS and Windows, git replaces an unchanged file in any case.
+                git(dir, &["config", "core.ignorecase", "false"]);
                 git(dir, &["checkout", "-q", "-b", "old", "main~1"]);
                 write(dir, ".git/info/exclude", &format!("{rule}\n"));
                 write(dir, "n", "staged\n");
