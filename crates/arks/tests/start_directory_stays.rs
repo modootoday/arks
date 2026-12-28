@@ -238,3 +238,46 @@ fn stash_does_not_keep_the_start_directory() {
         assert!(files.contains(&"d=file\n".to_owned()), "{args:?}");
     }
 }
+
+/// `d/x` goes, and a file `d` comes.
+const FILE_FOR_D: &str = "\
+diff --git a/d/x b/d/x
+deleted file mode 100644
+--- a/d/x
++++ /dev/null
+@@ -1 +0,0 @@
+-x
+diff --git a/d b/d
+new file mode 100644
+--- /dev/null
++++ b/d
+@@ -0,0 +1 @@
++file
+";
+
+/// A patch that has a file in the place of the start directory, or of one above it. git leaves out
+/// what is not below the start directory: nothing of this patch in `d/e`, and the new file in `d`.
+/// arks does not do that yet and refuses the patch.
+#[test]
+fn apply_changes_nothing_where_the_start_directory_is_in_the_way() {
+    for start in ["d/e", "d"] {
+        for option in [None, Some("--index"), Some("--3way"), Some("--reject")] {
+            let beside = TempDir::new().unwrap();
+            write(beside.path(), "p", FILE_FOR_D);
+            let patch = beside.path().join("p").display().to_string();
+            let [stock, ours] = ["git", ARKS].map(|program| {
+                let temp = TempDir::new().unwrap();
+                repository(temp.path());
+                let before = state(temp.path());
+                let mut args = vec!["apply"];
+                args.extend(option);
+                args.push(&patch);
+                let (code, _) = run(program, &temp.path().join(start), &args);
+                (code, before == state(temp.path()))
+            });
+            let what = format!("apply {option:?} started in {start}");
+            assert_eq!(stock, (Some(0), start == "d/e"), "{what}");
+            assert_eq!(ours, (Some(128), true), "{what}");
+        }
+    }
+}
