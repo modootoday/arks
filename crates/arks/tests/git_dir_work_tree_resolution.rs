@@ -999,17 +999,8 @@ fn matches_stock_git_oracle() {
             let a = run(arks_cmd, &case, query, &l.root);
             let g = run(stock_git_cmd, &case, query, &l.root);
             compared += 1;
-            // rev-parse: stdout, exit code and stderr. status: stdout and success only;
-            // its exit code and message for a repository without a work tree differ
-            // (arks: "error: work tree commands require a non-bare repository", 1; git:
-            // "fatal: this operation must be run in a work tree", 128), which predates
-            // #1160 and is tracked on its own.
-            let same = if query[0] == "rev-parse" {
-                (&a.stdout, a.code) == (&g.stdout, g.code)
-                    && (!stderr_comparable() || a.stderr == g.stderr)
-            } else {
-                (&a.stdout, a.code == Some(0)) == (&g.stdout, g.code == Some(0))
-            };
+            let same = (&a.stdout, a.code) == (&g.stdout, g.code)
+                && (!stderr_comparable() || a.stderr == g.stderr);
             if !same {
                 failures.push(format!(
                     "{}: {query:?}: git ({:?}, {:?}, {:?}), arks ({:?}, {:?}, {:?})",
