@@ -14,6 +14,7 @@ use crate::cmd::merge_options::{Ff, cannot_fast_forward};
 use crate::cmd::merge_strategies::{OctopusRemote, index_tree, octopus, tree_of};
 use crate::cmd::merge_tree::commit_to_merge;
 use crate::cmd::shared::is_ancestor;
+use crate::cmd::squash_message;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_object::{Commit, ObjectKind, RawObject};
@@ -21,7 +22,6 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::VecDeque;
 
 /// The `git merge` options a several-head merge honours.
 #[derive(Clone)]
@@ -116,6 +116,21 @@ fn have_a_common_commit(repo: &Repository, head: &Oid, heads: &[(String, Oid)]) 
     Ok(!common.is_empty())
 }
 
+/// Point the branch, or a detached `HEAD`, at the merge.
+fn move_head(repo: &mut Repository, head: &Oid, coid: &Oid, reflog: &str) -> CliResult<()> {
+    match repo.head_target()? {
+        RefTarget::Symbolic(branch) => {
+            repo.refs_mut().update(&branch, coid, Some(head))?;
+            let _ = crate::reflog::append_head_and_branch(repo, &branch, Some(head), coid, reflog);
+        }
+        RefTarget::Direct(_) => {
+            repo.refs_mut().update("HEAD", coid, Some(head))?;
+            let _ = crate::reflog::append_reflog(repo, "HEAD", Some(head), coid, reflog);
+        }
+    }
+    Ok(())
+}
+
 /// Merge every head in `names` into `HEAD`.
 pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutcome> {
     let mut repo = open_repo()?;
@@ -165,13 +180,13 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
     }
     let (tree, head_ff) = merged_tree(&mut repo, &strategy, &head, &kept, o)?;
     let msg = message_for(&repo, &kept, o)?;
+    let heads: Vec<Oid> = kept.iter().map(|(_, oid)| *oid).collect();
     if o.squash {
-        write_squash(&repo, &head, &kept)?;
+        squash_message::write(&repo, &head, &heads)?;
         hook_points::end_of_squash(&repo);
         eprintln!("Automatic merge went well; stopped before committing as requested");
         return Ok(ManyOutcome::Done);
     }
-    let heads: Vec<Oid> = kept.iter().map(|(_, oid)| *oid).collect();
     if !o.commit {
         leave_open(&repo, &msg, &heads, o.rules.no_ff)?;
         eprintln!("Automatic merge went well; stopped before committing as requested");
@@ -205,17 +220,7 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
     )?;
     let made = format!("Merge made by the '{strategy}' strategy.");
     let reflog = format!("merge {}: {made}", names.join(" "));
-    match repo.head_target()? {
-        RefTarget::Symbolic(branch) => {
-            repo.refs_mut().update(&branch, &coid, Some(&head))?;
-            let _ =
-                crate::reflog::append_head_and_branch(&repo, &branch, Some(&head), &coid, &reflog);
-        }
-        RefTarget::Direct(_) => {
-            repo.refs_mut().update("HEAD", &coid, Some(&head))?;
-            let _ = crate::reflog::append_reflog(&repo, "HEAD", Some(&head), &coid, &reflog);
-        }
-    }
+    move_head(&mut repo, &head, &coid, &reflog)?;
     if !o.quiet {
         println!("{made}");
         if o.stat {
@@ -251,15 +256,15 @@ fn merged_tree(
             match outcome.code {
                 0 => {}
                 1 => {
+                    let heads: Vec<Oid> = kept.iter().map(|(_, oid)| *oid).collect();
                     if o.squash {
-                        write_squash(repo, head, kept)?;
+                        squash_message::write(repo, head, &heads)?;
                         let conflicts = conflicts_text(repo)?;
                         std::fs::write(repo.git_dir().join("MERGE_MSG"), conflicts)?;
                         drop(lock);
                         hook_points::end_of_squash(repo);
                     } else {
                         let msg = message_for(repo, kept, o)? + &conflicts_text(repo)?;
-                        let heads: Vec<Oid> = kept.iter().map(|(_, oid)| *oid).collect();
                         leave_open(repo, &msg, &heads, o.rules.no_ff)?;
                     }
                     println!("Automatic merge failed; fix conflicts and then commit the result.");
@@ -309,40 +314,4 @@ fn conflicts_text(repo: &Repository) -> CliResult<String> {
     paths.dedup();
     let lines = paths.iter().map(|path| format!("#\t{path}\n"));
     Ok("\n# Conflicts:\n".to_string() + &lines.collect::<String>())
-}
-
-/// `SQUASH_MSG` listing the commits the squash brings in, newest first.
-fn write_squash(repo: &Repository, head: &Oid, kept: &[(String, Oid)]) -> CliResult<()> {
-    let ours = arks_repo::ancestor_set(repo, *head)?;
-    let mut queue: VecDeque<Oid> = kept.iter().map(|(_, o)| *o).collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut picked = Vec::new();
-    while let Some(c) = queue.pop_front() {
-        if ours.contains(&c) || !seen.insert(c) {
-            continue;
-        }
-        let commit = crate::cmd::log_format::read_commit(repo, &c)?;
-        queue.extend(commit.parents.iter().copied());
-        picked.push((c, commit));
-    }
-    picked.sort_by_key(|x| std::cmp::Reverse(x.1.committer.timestamp));
-    let mut text = String::from("Squashed commit of the following:\n");
-    for (oid, c) in picked {
-        text.push_str(&format!(
-            "\ncommit {}\nAuthor: {} <{}>\nDate:   {}\n\n",
-            oid.to_hex(),
-            c.author.name,
-            c.author.email,
-            crate::cmd::log_format::default_date(&c.author)
-        ));
-        for l in c.message.lines() {
-            if l.is_empty() {
-                text.push('\n');
-            } else {
-                text.push_str(&format!("    {l}\n"));
-            }
-        }
-    }
-    std::fs::write(repo.git_dir().join("SQUASH_MSG"), text)?;
-    Ok(())
 }

@@ -11,6 +11,7 @@ use crate::cmd::merge_message::{MessageRules, leave_open, message_of_merge};
 use crate::cmd::merge_options::Ff;
 use crate::cmd::merge_options::makes_a_commit;
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor};
+use crate::cmd::squash_message;
 use crate::cmd::switch_tree::{of_a_merge, two_way_switch};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -479,7 +480,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         say(format!("Updating {from}..{to}\nFast-forward"));
         if o.squash {
             println!("Squash commit -- not updating HEAD");
-            write_squash_msg(&repo, &head, &theirs)?;
+            squash_message::write(&repo, &head, &[theirs])?;
         } else {
             match repo.head_target()? {
                 RefTarget::Symbolic(branch) => {
@@ -599,7 +600,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                 msg.push_str(&format!("#\t{c}\n"));
             }
             if o.squash {
-                write_squash_msg(&repo, &head, &theirs)?;
+                squash_message::write(&repo, &head, &[theirs])?;
                 let conflicts_only = msg[msg.find("\n# Conflicts:").unwrap_or(0)..].to_string();
                 std::fs::write(repo.git_dir().join("MERGE_MSG"), conflicts_only)?;
             } else {
@@ -665,7 +666,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
     };
     drop(lock);
     if o.squash {
-        write_squash_msg(&repo, &head, &theirs)?;
+        squash_message::write(&repo, &head, &[theirs])?;
         hook_points::end_of_squash(&repo);
         eprintln!("Automatic merge went well; stopped before committing as requested");
         return Ok(());
@@ -729,46 +730,6 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         print_merge_diffstat(&repo, &head, &coid)?;
     }
     hook_points::post_merge(&repo, false);
-    Ok(())
-}
-
-/// `.git/SQUASH_MSG` after `--squash`: the squashed commits, newest first.
-fn write_squash_msg(
-    repo: &arks_repo::Repository,
-    head: &arks_oid::Oid,
-    theirs: &arks_oid::Oid,
-) -> CliResult<()> {
-    let ours = arks_repo::ancestor_set(repo, *head)?;
-    let mut queue = vec![*theirs];
-    let mut seen = std::collections::HashSet::new();
-    let mut picked = Vec::new();
-    while let Some(c) = queue.pop() {
-        if ours.contains(&c) || !seen.insert(c) {
-            continue;
-        }
-        let commit = crate::cmd::log_format::read_commit(repo, &c)?;
-        queue.extend(commit.parents.iter().copied());
-        picked.push((c, commit));
-    }
-    picked.sort_by_key(|x| std::cmp::Reverse(x.1.committer.timestamp));
-    let mut text = String::from("Squashed commit of the following:\n");
-    for (oid, c) in picked {
-        text.push_str(&format!(
-            "\ncommit {}\nAuthor: {} <{}>\nDate:   {}\n\n",
-            oid.to_hex(),
-            c.author.name,
-            c.author.email,
-            crate::cmd::log_format::default_date(&c.author)
-        ));
-        for l in c.message.lines() {
-            if l.is_empty() {
-                text.push('\n');
-            } else {
-                text.push_str(&format!("    {l}\n"));
-            }
-        }
-    }
-    std::fs::write(repo.git_dir().join("SQUASH_MSG"), text)?;
     Ok(())
 }
 

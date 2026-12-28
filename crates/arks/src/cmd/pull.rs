@@ -644,26 +644,9 @@ fn squash_fast_forward(
     let lock = crate::cmd::merge::hold_to_move(repo, head, theirs, quiet)?;
     crate::cmd::switch_tree::two_way_switch(repo, &work, Some(head), theirs).map_err(of_a_merge)?;
     drop(lock);
-    let mut msg = String::from("Squashed commit of the following:\n");
-    let mut cur = Some(*theirs);
-    while let Some(c) = cur.filter(|c| c != head) {
-        let obj = repo.get_object(&c)?;
-        let commit =
-            arks_object::Commit::decode(&obj.payload).map_err(|e| CliError::Msg(e.to_string()))?;
-        msg.push_str(&format!(
-            "\ncommit {}\nAuthor: {} <{}>\nDate:   {}\n\n",
-            c.to_hex(),
-            commit.author.name,
-            commit.author.email,
-            crate::cmd::log_format::DateMode::Default.format(&commit.author)
-        ));
-        for line in commit.message.trim_end_matches('\n').lines() {
-            msg.push_str(&format!("    {line}\n"));
-        }
-        cur = commit.parents.first().copied();
-    }
-    std::fs::write(repo.git_dir().join("SQUASH_MSG"), msg)?;
+    crate::cmd::squash_message::write(repo, head, &[*theirs])?;
     if quiet {
+        println!("Squash commit -- not updating HEAD");
         return Ok(());
     }
     println!(
