@@ -139,7 +139,7 @@ fn cmd_lfs_install(args: &[String]) -> CliResult<()> {
     let repo = open_repo()?;
     let cfg_path = repo.common_dir().join("config");
     let is_there = |text: &str| text.contains("[filter \"lfs\"]");
-    if !is_there(&crate::cmd::config::read_to_edit(&cfg_path)?) {
+    if !is_there(&crate::cmd::config::read_as_text(&cfg_path)?) {
         let file = Change::of_settings(&shared_config(&repo))?;
         let mut text = file.text().to_string();
         if !is_there(&text) {

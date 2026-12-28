@@ -1,5 +1,7 @@
 //! The actions of `config` that change a file, under its lock.
 
+use super::bytes::{to_bytes, to_text};
+use super::edit::read_as_text;
 use super::loc::{Loc, common_dir, from_the_top, git_dir, io_reason, shown};
 use super::types::{parse_key, typed_in, value_matcher};
 use super::{Ctx, text, usage};
@@ -96,7 +98,7 @@ fn refuse_unreadable(t: &Target, action: &str) -> CliResult<()> {
 }
 
 fn read_target(t: &Target, action: &str) -> CliResult<String> {
-    let text = super::read_to_edit(&t.path)?;
+    let text = read_as_text(&t.path)?;
     // Measured: git changes a section header also beside a line that it cannot read.
     if !is_for_a_section(action)
         && let Err(e) = arks_config::parse_config_text(&text)
@@ -115,11 +117,12 @@ pub(super) fn write_action(loc: &Loc, action: &str, pos: &[String], ctx: &Ctx) -
     refuse_unreadable(&t, action)?;
     let lock = lock_target(&t)?;
     let text = read_target(&t, action)?;
+    let pos: Vec<String> = pos.iter().map(|word| to_text(word.as_bytes())).collect();
     let new_text = match action {
-        "rename-section" | "remove-section" => section_edit(&text, action, pos)?,
-        _ => edit_key(&text, action, pos, ctx)?,
+        "rename-section" | "remove-section" => section_edit(&text, action, &pos)?,
+        _ => edit_key(&text, action, &pos, ctx)?,
     };
-    Ok(lock.replace(new_text.as_bytes())?)
+    Ok(lock.replace(&to_bytes(&new_text))?)
 }
 
 fn edit_key(text: &str, action: &str, pos: &[String], ctx: &Ctx) -> CliResult<String> {

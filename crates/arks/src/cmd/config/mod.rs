@@ -10,6 +10,7 @@
 //! (1 invalid key / missing, 2 no section, 5 unset missing / multiple values).
 //! Cite: <https://git-scm.com/docs/git-config>.
 
+mod bytes;
 mod edit;
 mod loc;
 mod query;
@@ -20,7 +21,9 @@ mod writer;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use edit::{Change, read_to_edit, shared_config, then, then_for_a_section};
+pub(crate) use edit::{
+    Change, read_as_text, read_to_edit, shared_config, then, then_for_a_section,
+};
 pub(crate) use types::bool_value;
 pub(crate) use types::{expiry_date, parse_color, parse_int};
 

@@ -1,5 +1,6 @@
 //! Changing a configuration file for another command than `config`.
 
+use super::bytes::{to_bytes, to_text};
 use super::loc::shown;
 use crate::cmd::mail::plain_io;
 use crate::error::{CliError, CliResult};
@@ -20,6 +21,16 @@ pub(crate) fn read_to_edit(path: &Path) -> CliResult<String> {
         let line = valid.iter().filter(|b| **b == b'\n').count() + 1;
         refused(path, &format!("line {line} is not valid UTF-8"))
     })
+}
+
+/// Text of `path` for [`Change`] and `config`, which write it with [`to_bytes`]: bytes that are
+/// no UTF-8 are as they were then. Empty if there is no such file.
+pub(crate) fn read_as_text(path: &Path) -> CliResult<String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(to_text(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(refused(path, &e.to_string())),
+    }
 }
 
 fn refused(path: &Path, why: &str) -> CliError {
@@ -91,7 +102,7 @@ impl Change {
                 format!("error: could not lock config file {name}: {why}"),
             )
         })?;
-        let text = read_to_edit(&file.path)?;
+        let text = read_as_text(&file.path)?;
         Ok(Self { lock, text })
     }
 
@@ -101,11 +112,11 @@ impl Change {
 
     /// Writes `text` into the file and gives the lock back.
     pub(crate) fn save(self, text: &str) -> CliResult<()> {
-        Ok(self.lock.write(text.as_bytes())?)
+        Ok(self.lock.write(&to_bytes(text))?)
     }
 
     /// Puts `text` in the place of the file. With `durable` it is on the disk before that.
     pub(crate) fn save_by_rename(self, text: &str, durable: bool) -> CliResult<()> {
-        Ok(self.lock.durable(durable).replace(text.as_bytes())?)
+        Ok(self.lock.durable(durable).replace(&to_bytes(text))?)
     }
 }
