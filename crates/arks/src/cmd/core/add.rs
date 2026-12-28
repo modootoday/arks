@@ -67,13 +67,15 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let renormalize = p.on("renormalize");
     // `--no-all` / `--ignore-removal`: stage additions and modifications only.
     let no_removal = p.flag("all") == Some(false) || p.on("ignore-removal");
-    let all = p.on("all");
-    let update = p.on("update") || renormalize;
-    if all && update {
+    if p.on("all") && p.on("update") {
         return Err(CliError::fatal(
             "options '-A' and '-u' cannot be used together",
         ));
     }
+    // `--renormalize` takes the files that are tracked, and none in conflict.
+    let is_whole = p.on("all") || p.on("update");
+    let all = p.on("all") && !renormalize;
+    let update = p.on("update") || renormalize;
     if p.on("refresh") {
         // Refresh only rewrites cached stat data; the staged content is unchanged.
         if pathspecs.is_empty() {
@@ -91,7 +93,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             )));
         }
     };
-    if pathspecs.is_empty() && !all && !update {
+    if pathspecs.is_empty() && !is_whole {
         open_repo()?;
         eprintln!("Nothing specified, nothing added.\nhint: Maybe you wanted to say 'git add .'?");
         return Ok(());
@@ -179,7 +181,9 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             select_all_tracked = true;
             // Unmerged paths have no stage-0 entry; `-u` resolves them from the
             // working tree like `-A` does (git-add(1) `-u`; #1003).
-            new_paths.extend(only_unmerged(&index.entries));
+            if !renormalize {
+                new_paths.extend(only_unmerged(&index.entries));
+            }
         } else {
             for (idx, e) in index.entries.iter().enumerate() {
                 if !crate::cmd::log_format::path_in_specs(&e.path, &specs) {
@@ -187,7 +191,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 }
                 if e.stage() == 0 {
                     tracked_idxs.push(idx);
-                } else if stage0_exact(&index.entries, &e.path).is_none() {
+                } else if !renormalize && stage0_exact(&index.entries, &e.path).is_none() {
                     new_paths.push(e.path.clone());
                 }
             }
@@ -210,6 +214,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             work.join(&rel)
         };
         let mut matched_tracked = false;
+        let mut matched_unmerged = false;
         let mut has_exact_stage0 = false;
         if rel.is_empty() {
             select_all_tracked = true;
@@ -223,6 +228,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 .entries
                 .partition_point(|e| e.path.as_str() < rel.as_str());
             for (idx, e) in index.entries.iter().enumerate().skip(start) {
+                matched_unmerged |=
+                    e.stage() != 0 && (e.path == rel || e.path.starts_with(&prefix));
                 if e.path == rel {
                     if e.stage() == 0 {
                         matched_tracked = true;
@@ -273,7 +280,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 )?;
             }
         } else if fs::symlink_metadata(&abs).is_err() && !matched_tracked {
-            if ignore_missing {
+            if ignore_missing || update && matched_unmerged {
                 continue;
             }
             return Err(CliError::fatal(format!(
@@ -297,6 +304,11 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         tracked_idxs.sort_unstable();
         tracked_idxs.dedup();
     }
+    let mut commits = Vec::new();
+    let unable = match renormalize {
+        true => super::add_renormalize::take_out(&work, &index, &mut tracked_idxs, &mut commits)?,
+        false => Ok(()),
+    };
     new_paths.sort();
     new_paths.dedup();
     if !new_paths.is_empty() && !index.entries.is_empty() {
@@ -461,13 +473,15 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
     }
 
-    let named_repositories: Vec<String> = repositories.shown();
+    let mut named_repositories: Vec<String> = repositories.shown();
+    named_repositories.extend(commits.iter().map(|e| e.path.clone()));
     let without_commit = repositories.without_commit;
     let stops = without_commit.as_deref().filter(|_| !p.on("ignore-errors"));
     updates.extend(
         repositories
             .entries
             .into_iter()
+            .chain(commits)
             .map(|e| (e.path.clone(), e)),
     );
 
@@ -480,6 +494,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         return super::add_repository::refuse(without_commit.as_deref(), true);
     }
     if dry_run {
+        unable?;
         super::add_repository::refuse(without_commit.as_deref(), false)?;
         return outside.refuse();
     }
@@ -596,6 +611,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         }
         write_index(&repo, &index)?;
     }
+    unable?;
     super::add_repository::refuse(without_commit.as_deref(), false)?;
     outside.refuse()
 }
