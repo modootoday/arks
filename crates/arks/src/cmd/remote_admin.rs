@@ -7,6 +7,7 @@
 //! <https://git-scm.com/docs/git-config#_configuration_file> (syntax).
 
 mod follow;
+mod known;
 
 use crate::cmd::bre::Bre;
 use crate::cmd::config::{
@@ -14,7 +15,7 @@ use crate::cmd::config::{
 };
 use crate::cmd::delete_ref::{delete_renamed_ref, delete_stale_ref};
 use crate::cmd::extended_pattern;
-use crate::cmd::fetch::{configured_source, remote_names};
+use crate::cmd::fetch::configured_source;
 use crate::cmd::fetched_ref::Action;
 use crate::cmd::opt_parse::{Mode, Takes::*, o, parse};
 use crate::cmd::remote_local::parse_refspec;
@@ -23,6 +24,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
 use follow::{Follower, rename_specs};
+use known::{fetch_urls, is_known, overlapping, push_urls, remote_names};
 use std::fs;
 
 const USAGE: &str = "usage: git remote [-v | --verbose]\n   or: git remote add [-t <branch>] [-m <master>] [-f] [--tags | --no-tags] [--mirror=<fetch|push>] <name> <url>\n   or: git remote rename [--[no-]progress] <old> <new>\n   or: git remote remove <name>\n   or: git remote set-head <name> (-a | --auto | -d | --delete | <branch>)\n   or: git remote [-v | --verbose] show [-n] <name>\n   or: git remote prune [-n | --dry-run] <name>\n   or: git remote [-v | --verbose] update [-p | --prune] [(<group> | <remote>)...]\n   or: git remote set-branches [--add] <name> <branch>...\n   or: git remote get-url [--push] [--all] <name>\n   or: git remote set-url [--push] <name> <newurl> [<oldurl>]\n   or: git remote set-url --add <name> <newurl>\n   or: git remote set-url --delete <name> <url>";
@@ -85,13 +87,16 @@ fn list_remotes(verbose: bool) -> CliResult<()> {
     let mut out = String::new();
     for name in remote_names(&cfg) {
         if verbose {
-            let urls = cfg.get_all(&format!("remote.{name}.url"));
-            let push = cfg.get_all(&format!("remote.{name}.pushurl"));
-            let fetch_url = urls.first().cloned().unwrap_or_default();
-            out.push_str(&format!("{name}\t{fetch_url} (fetch)\n"));
-            let pushes = if push.is_empty() { urls } else { push };
-            for u in pushes {
-                out.push_str(&format!("{name}\t{u} (push)\n"));
+            match fetch_urls(&cfg, &name).first() {
+                Some(url) => {
+                    let filter = cfg.get(&format!("remote.{name}.partialclonefilter"));
+                    let filter = filter.map_or(String::new(), |filter| format!(" [{filter}]"));
+                    out.push_str(&format!("{name}\t{url} (fetch){filter}\n"));
+                }
+                None => out.push_str(&format!("{name}\t\n")),
+            }
+            for url in push_urls(&cfg, &name) {
+                out.push_str(&format!("{name}\t{url} (push)\n"));
             }
         } else {
             out.push_str(&format!("{name}\n"));
@@ -144,7 +149,7 @@ fn remote_add(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let cfg = crate::util::settings(&repo);
-    if configured_source(&cfg, name).is_some() {
+    if is_known(&cfg, name) {
         return Err(CliError::Exit(
             3,
             format!("error: remote {name} already exists."),
@@ -154,6 +159,9 @@ fn remote_add(args: &[String]) -> CliResult<()> {
         return Err(CliError::fatal(format!(
             "'{name}' is not a valid remote name"
         )));
+    }
+    if let Some(why) = overlapping(&cfg, name) {
+        return Err(CliError::fatal(why));
     }
     let mut cf =
         Change::of_settings(&shared_config(&repo)).map_err(|why| not_set(why, name, "url", url))?;
@@ -204,10 +212,10 @@ fn remote_rename(args: &[String]) -> CliResult<()> {
     let (old, new) = (&operands[0], &operands[1]);
     let mut repo = open_repo()?;
     let cfg = crate::util::settings(&repo);
-    if configured_source(&cfg, old).is_none() {
+    if !is_known(&cfg, old) {
         return Err(no_such(old));
     }
-    if configured_source(&cfg, new).is_some() {
+    if is_known(&cfg, new) {
         return Err(CliError::Exit(
             3,
             format!("error: remote {new} already exists."),
@@ -269,9 +277,10 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
     let name = &operands[0];
     let mut repo = open_repo()?;
     let cfg = crate::util::settings(&repo);
-    let Some(src) = configured_source(&cfg, name) else {
+    if !is_known(&cfg, name) {
         return Err(no_such(name));
-    };
+    }
+    let specs = cfg.get_all(&format!("remote.{name}.fetch"));
     let mut cf =
         Change::of_settings(&shared_config(&repo)).map_err(|why| not_removed(why, &cfg, name))?;
     for follower in Follower::all(&cfg, name) {
@@ -282,7 +291,7 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
     cf.save_changes()?;
     // Drop the refs this remote's refspecs stored.
     let local = repo.refs().list_refs("refs/")?;
-    for spec in src.config_specs.iter().map(|s| parse_refspec(s)) {
+    for spec in specs.iter().map(|spec| parse_refspec(spec)) {
         for (n, _) in &local {
             let maps = spec.map_dst(n).is_some() || spec.dst.as_deref() == Some(n.as_str());
             if maps && n.starts_with("refs/remotes/") {
@@ -371,7 +380,7 @@ fn remote_set_branches(args: &[String]) -> CliResult<()> {
     };
     let repo = open_repo()?;
     let cfg = crate::util::settings(&repo);
-    if configured_source(&cfg, name).is_none() {
+    if !is_known(&cfg, name) {
         return Err(no_such_to_change(name));
     }
     let mirror = cfg
@@ -409,16 +418,17 @@ fn remote_get_url(args: &[String]) -> CliResult<()> {
     };
     let repo = open_repo()?;
     let cfg = crate::util::settings(&repo);
-    if configured_source(&cfg, name).is_none() {
+    if !is_known(&cfg, name) {
         return Err(no_such_to_change(name));
     }
-    let urls = cfg.get_all(&format!("remote.{name}.url"));
-    let push = cfg.get_all(&format!("remote.{name}.pushurl"));
-    let list = if p.on("push") && !push.is_empty() {
-        push
-    } else {
-        urls
+    let mut list = match p.on("push") {
+        true => push_urls(&cfg, name),
+        false => fetch_urls(&cfg, name),
     };
+    if list.is_empty() {
+        // Measured: a remote without a URL has its name as the URL.
+        list.push(name.clone());
+    }
     let shown: Vec<String> = if p.on("all") {
         list
     } else {
@@ -451,7 +461,7 @@ fn remote_set_url(args: &[String]) -> CliResult<()> {
     let name = &operands[0];
     let repo = open_repo()?;
     let cfg = crate::util::settings(&repo);
-    if configured_source(&cfg, name).is_none() {
+    if !is_known(&cfg, name) {
         return Err(no_such_to_change(name));
     }
     let current = cfg.get_all(&format!("remote.{name}.{key}"));
