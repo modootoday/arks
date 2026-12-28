@@ -982,10 +982,10 @@ impl<'a> Engine<'a> {
             }
         }
         if self.copy_level > 0 && !entries.is_empty() {
-            let ctree = if Some(c) == self.fake {
-                None
-            } else {
-                Some(self.commit_lite(c)?.tree)
+            // For lines without a commit the index says which files have changed.
+            let changed = match Some(c) == self.fake {
+                true => index_files(self.repo)?,
+                false => diffcore::flat_tree(self.repo, &self.commit_lite(c)?.tree)?,
             };
             for (i, p) in parents.iter().enumerate() {
                 if entries.is_empty() {
@@ -993,10 +993,6 @@ impl<'a> Engine<'a> {
                 }
                 let ptree = self.commit_lite(*p)?.tree;
                 let pf = crate::cmd::diffcore::flat_tree(self.repo, &ptree)?;
-                let cf = match ctree {
-                    Some(t) => crate::cmd::diffcore::flat_tree(self.repo, &t)?,
-                    None => BTreeMap::new(),
-                };
                 let harder =
                     self.copy_level >= 3 || (self.copy_level == 2 && porigins[i].is_none());
                 let mut cands = Vec::new();
@@ -1007,7 +1003,7 @@ impl<'a> Engine<'a> {
                     if porigins[i].is_some_and(|po| self.origins[po].path == *fp) {
                         continue;
                     }
-                    let modified = cf.get(fp).is_none_or(|(_, o)| o != oid);
+                    let modified = changed.get(fp).is_none_or(|(_, o)| o != oid);
                     if !modified && !harder {
                         continue;
                     }
@@ -1020,6 +1016,13 @@ impl<'a> Engine<'a> {
         }
         Ok((passed, entries))
     }
+}
+
+/// The mode and the object of each file in the index, without those in a conflict.
+fn index_files(repo: &Repository) -> CliResult<BTreeMap<String, (u32, Oid)>> {
+    let index = crate::util::read_index(repo)?;
+    let files = index.entries.into_iter().filter(|e| e.stage() == 0);
+    Ok(files.map(|e| (e.path, (e.mode, e.oid))).collect())
 }
 
 /// Merge entries of one origin that are adjacent in both files.
