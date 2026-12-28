@@ -4,8 +4,14 @@
 //! Cite: https://git-scm.com/docs/gitrepository-layout
 //! Plan: `.spec/plan/20261109022956-worktree-submodule-residual.plan.md`
 
+mod branches;
 mod submodules;
 mod target;
+
+pub(crate) use branches::{
+    branch_held_by_other_worktree, branch_left_for_a_while_at, branch_used_at, git_dirs,
+    work_tree_of,
+};
 
 use crate::cmd::branch::{full_start, guess_for_worktree, is_of_a_remote};
 use crate::cmd::shared::resolve_rev;
@@ -686,100 +692,6 @@ struct WorktreeInfo {
     lock_reason: Option<String>,
     is_main: bool,
     admin: Option<PathBuf>,
-}
-
-/// The path of another worktree that has branch `full_ref` checked out.
-/// Git allows one checkout per branch (git-worktree(1)); a branch that is
-/// being rebased or bisected counts as checked out. A worktree whose `HEAD`
-/// cannot be read holds no branch.
-pub(crate) fn branch_held_by_other_worktree(
-    repo: &Repository,
-    full_ref: &str,
-) -> CliResult<Option<PathBuf>> {
-    let here = repo.git_dir();
-    let is_here = |dir: &Path| {
-        dir == here || matches!((dir.canonicalize(), here.canonicalize()), (Ok(a), Ok(b)) if a == b)
-    };
-    worktree_where(repo, |dir| {
-        !is_here(dir)
-            && (Repository::open(dir)
-                .and_then(|r| r.head_target())
-                .is_ok_and(|t| matches!(t, RefTarget::Symbolic(name) if name == full_ref))
-                || branch_in_progress(dir, full_ref).is_some())
-    })
-}
-
-/// The path of the worktree, this one included, in which `full_ref` is being rebased or
-/// bisected, and which of the two.
-pub(crate) fn branch_in_progress_at(
-    repo: &Repository,
-    full_ref: &str,
-) -> CliResult<Option<(PathBuf, &'static str)>> {
-    if let Some(what) = branch_in_progress(repo.git_dir(), full_ref) {
-        return Ok(Some((crate::util::work_tree(repo)?, what)));
-    }
-    let what = std::cell::Cell::new(None);
-    let at = worktree_where(repo, |dir| {
-        what.set(branch_in_progress(dir, full_ref));
-        what.get().is_some()
-    })?;
-    Ok(at.zip(what.get()))
-}
-
-/// The path of the first worktree with a Git directory that `holds` takes.
-fn worktree_where(repo: &Repository, holds: impl Fn(&Path) -> bool) -> CliResult<Option<PathBuf>> {
-    let common = repo.common_dir();
-    let root = common.join("worktrees");
-    if !root.is_dir() {
-        return Ok(None);
-    }
-    let in_dot_git = common.file_name().is_some_and(|n| n == ".git");
-    let bare = arks_config::ConfigSet::load(Some(common))
-        .get_bool("core.bare")
-        .unwrap_or(!in_dot_git);
-    if !bare && holds(common) {
-        // Git names the Git directory when it is not `.git` (`--separate-git-dir`).
-        let path = match common.parent() {
-            Some(top) if in_dot_git => top.to_path_buf(),
-            _ => common.to_path_buf(),
-        };
-        return Ok(Some(strip_verbatim(
-            fs::canonicalize(&path).unwrap_or(path),
-        )));
-    }
-    let mut admins: Vec<PathBuf> = fs::read_dir(&root)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    admins.sort();
-    for admin in admins {
-        if holds(&admin)
-            && let Ok(path) = read_worktree_path(&admin)
-        {
-            return Ok(Some(path));
-        }
-    }
-    Ok(None)
-}
-
-/// Whether a branch is being rebased or bisected in `git_dir`: `HEAD` is detached and goes back
-/// to `full_ref` at the end.
-fn branch_in_progress(git_dir: &Path, full_ref: &str) -> Option<&'static str> {
-    [
-        ("rebase-merge/head-name", "rebased"),
-        ("rebase-apply/head-name", "rebased"),
-        ("BISECT_START", "bisected"),
-        ("arks-bisect/start", "bisected"),
-        ("arks/state/bisect/start", "bisected"),
-    ]
-    .into_iter()
-    .find(|(file, _)| {
-        fs::read_to_string(git_dir.join(file)).is_ok_and(|text| {
-            let name = text.trim();
-            name == full_ref || full_ref.strip_prefix("refs/heads/") == Some(name)
-        })
-    })
-    .map(|(_, what)| what)
 }
 
 fn list_worktrees(repo: &Repository) -> CliResult<Vec<WorktreeInfo>> {

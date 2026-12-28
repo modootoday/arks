@@ -8,6 +8,7 @@ use std::process::Command;
 use tempfile::TempDir;
 
 const ARKS: &str = env!("CARGO_BIN_EXE_arks");
+const STOCK_GIT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stock-git.config");
 
 fn run(program: &str, dir: &Path, args: &[&str]) -> (i32, String, String) {
     let mut command = Command::new(program);
@@ -20,7 +21,7 @@ fn run(program: &str, dir: &Path, args: &[&str]) -> (i32, String, String) {
         .env("ARKS_PERSONALITY", "git")
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", dir.join("no-such-file"))
+        .env("GIT_CONFIG_GLOBAL", STOCK_GIT)
         .env("GIT_AUTHOR_NAME", "t")
         .env("GIT_AUTHOR_EMAIL", "t@example.com")
         .env("GIT_COMMITTER_NAME", "t")
