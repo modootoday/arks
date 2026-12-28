@@ -151,8 +151,12 @@ fn checkout_tree_except(
         entries,
         extensions: Vec::new(),
     };
+    let is_left_out = repo
+        .leaves_out_index_checksum()
+        .map_err(|e| RemoteError::Msg(e.to_string()))?;
+    let checksum = arks_index::Checksum::left_out_if(is_left_out);
     index
-        .write_path_checked(&repo.index_path(), repo.oid_kind(), None, &|e| {
+        .write_path_checked(&repo.index_path(), repo.oid_kind(), None, checksum, &|e| {
             policy.has_filter(work, &e.path)
         })
         .map_err(|e| RemoteError::Msg(e.to_string()))?;

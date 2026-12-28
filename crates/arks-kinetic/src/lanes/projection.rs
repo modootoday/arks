@@ -1357,8 +1357,9 @@ pub(crate) fn sync_index_to_tree(
         extensions: Vec::new(),
     };
     let unchanged = |e: &IndexEntry| no_hidden_edit(repo, work_tree, e);
+    let checksum = arks_index::Checksum::left_out_if(repo.leaves_out_index_checksum()?);
     index
-        .write_path_checked(&index_path, oid_kind, None, &unchanged)
+        .write_path_checked(&index_path, oid_kind, None, checksum, &unchanged)
         .map_err(not_synced)?;
     note_index(&index_path);
     Ok(())

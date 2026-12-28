@@ -11,6 +11,7 @@
 //! the size 0 in the present file is compared again, however old it is.
 //! Primary: <https://git-scm.com/docs/racy-git>.
 
+use crate::checksum::Checksum;
 use crate::entry::IndexEntry;
 use crate::error::IndexError;
 use crate::index::Index;
@@ -37,6 +38,7 @@ impl Index {
         path: &Path,
         hash_kind: OidKind,
         cache_tree: Option<&CacheTree>,
+        checksum: Checksum,
         unchanged: &dyn Fn(&IndexEntry) -> bool,
     ) -> Result<(), IndexError> {
         let locked_before = is_ours(path);
@@ -46,7 +48,7 @@ impl Index {
             }
             let bytes = self
                 .without_hidden_edits(path, hash_kind, unchanged)
-                .write_with_cache_tree(hash_kind, cache_tree)?;
+                .write_with_checksum(hash_kind, cache_tree, checksum)?;
             wrote(path, &bytes);
             Ok(Some(bytes))
         })
@@ -192,7 +194,9 @@ mod tests {
             .set_modified(SystemTime::UNIX_EPOCH + Duration::new(u64::from(WRITTEN), 999))
             .unwrap();
         index(new)
-            .write_path_checked(&path, OidKind::Sha1, None, &|_| unchanged)
+            .write_path_checked(&path, OidKind::Sha1, None, Checksum::OfTheContent, &|_| {
+                unchanged
+            })
             .unwrap();
         let read = Index::read_path(&path, OidKind::Sha1).unwrap();
         read.entries.iter().map(|e| e.size).collect()
@@ -233,8 +237,10 @@ mod tests {
             let mut memory = index(vec![entry("a", WRITTEN), entry("a-long/name", WRITTEN)]);
             memory.version = version;
             let write = |i: &Index, unchanged: bool| {
-                i.write_path_checked(&path, OidKind::Sha1, None, &|_| unchanged)
-                    .unwrap();
+                i.write_path_checked(&path, OidKind::Sha1, None, Checksum::OfTheContent, &|_| {
+                    unchanged
+                })
+                .unwrap();
             };
             write(&memory, false);
             assert_eq!(sizes(&path), [7, 7]);

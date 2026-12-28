@@ -22,7 +22,7 @@ mod sparse;
 mod young;
 
 pub use cache_tree::{CacheTree, TREE_SIGNATURE};
-pub use checksum::has_wrong_checksum;
+pub use checksum::{Checksum, has_wrong_checksum};
 pub use entry::{
     CE_EXTENDED, CE_INTENT_TO_ADD, CE_SKIP_WORKTREE, CE_STAGEMASK, CE_VALID, IndexEntry,
     MODE_SPARSE_DIR, cmp_entries, entries_sorted,

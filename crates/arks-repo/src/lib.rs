@@ -28,6 +28,7 @@ mod config_place;
 mod discover;
 mod disk;
 mod error;
+mod index_checksum;
 mod index_stand_in;
 mod named_index;
 mod path_merge;

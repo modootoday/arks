@@ -172,3 +172,109 @@ fn reset_merge_without_an_index_keeps_an_edited_file() {
     assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "edited");
     assert_eq!(ok(&dir, "rev-parse HEAD"), head);
 }
+
+/// What the last bytes of an index file are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    Zeros,
+    Checksum,
+}
+
+fn end_of(index: &Path) -> End {
+    let bytes = fs::read(index).unwrap();
+    if bytes[bytes.len() - 20..].iter().all(|b| *b == 0) {
+        End::Zeros
+    } else {
+        End::Checksum
+    }
+}
+
+/// `index.skipHash` decides, and without it `feature.manyFiles`.
+#[test]
+fn zeros_are_written_where_the_configuration_asks_for_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases: &[(&[&str], End)] = &[
+        (&[], End::Checksum),
+        (&["index.skipHash true"], End::Zeros),
+        (&["index.skipHash 1"], End::Zeros),
+        (&["index.skipHash false"], End::Checksum),
+        (&["feature.manyFiles true"], End::Zeros),
+        (
+            &["feature.manyFiles true", "index.skipHash false"],
+            End::Checksum,
+        ),
+        (
+            &["feature.manyFiles false", "index.skipHash true"],
+            End::Zeros,
+        ),
+    ];
+    let commands = [
+        "add f",
+        "rm -q --cached g",
+        "reset -q",
+        "reset -q --hard",
+        "checkout -q -f side",
+        "read-tree HEAD",
+        "commit -q -a -m x",
+        "stash -q",
+    ];
+    for (n, (settings, end)) in cases.iter().enumerate() {
+        for (m, line) in commands.iter().enumerate() {
+            let dir = repository(tmp.path(), &format!("{n}-{m}"));
+            for setting in *settings {
+                ok(&dir, &format!("config {setting}"));
+            }
+            ok(&dir, line);
+            let index = dir.join(".git/index");
+            assert_eq!(end_of(&index), *end, "{line} {settings:?}");
+            ok(&dir, "fsck");
+            ok(&dir, "status --porcelain");
+        }
+    }
+}
+
+/// Every other place that an index is written to.
+#[test]
+fn zeros_are_written_into_other_index_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = repository(tmp.path(), "r");
+    let own = dir.join(".git/index");
+    ok(&dir, "-c index.skipHash=true add f");
+    assert_eq!(end_of(&own), End::Zeros, "-c");
+    ok(&dir, "reset -q");
+    assert_eq!(end_of(&own), End::Checksum, "no setting any more");
+
+    ok(&dir, "config index.skipHash true");
+    ok(&dir, "read-tree --index-output=.git/other HEAD");
+    assert_eq!(
+        end_of(&dir.join(".git/other")),
+        End::Zeros,
+        "--index-output"
+    );
+    ok(&dir, "worktree add -q --detach ../linked");
+    let linked = dir.join(".git/worktrees/linked/index");
+    assert_eq!(end_of(&linked), End::Zeros, "worktree add");
+    ok(tmp.path(), "clone -q -c index.skipHash=true r copy");
+    let copy = tmp.path().join("copy/.git/index");
+    assert_eq!(end_of(&copy), End::Zeros, "clone");
+}
+
+#[test]
+fn a_value_that_is_no_boolean_ends_a_command_and_leaves_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (n, key) in ["index.skipHash", "feature.manyFiles"].iter().enumerate() {
+        let dir = repository(tmp.path(), &n.to_string());
+        ok(&dir, &format!("config {key} maybe"));
+        let index = dir.join(".git/index");
+        let before = fs::read(&index).unwrap();
+        let key = key.to_ascii_lowercase();
+        let named = format!("fatal: bad boolean config value 'maybe' for '{key}'\n");
+        for line in ["add f", "reset -q", "reset -q --hard", "status", "ls-files"] {
+            let out = run(&dir, line);
+            assert_eq!(out.status.code(), Some(128), "{line}: {out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stderr), named, "{line}");
+            assert_eq!(fs::read(&index).unwrap(), before, "{line}");
+            assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "edited");
+        }
+    }
+}
