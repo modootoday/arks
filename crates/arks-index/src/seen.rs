@@ -120,10 +120,9 @@ fn same_entries_of(a: &[u8], b: &[u8], kind: OidKind) -> bool {
 }
 
 impl Index {
-    /// Read the index for a command that takes the lock only afterwards, and goes on with what it
-    /// has read here: a change that another process makes in between is written over, as git
-    /// does. Every reading of this thread gives the same until it writes the index, or takes the
-    /// lock with [`crate::hold_index_lock`].
+    /// Read the index for a command that takes the lock only afterwards, and goes on with this
+    /// reading. Every reading of this thread gives the same until it writes the index, or takes
+    /// the lock with [`crate::hold_index_lock`].
     pub fn read_path_first(path: &Path, kind: OidKind) -> Result<Self, IndexError> {
         forget(path);
         let file = match fs::metadata(path) {

@@ -25,5 +25,6 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     arks_remote::start_relative_paths_at(start_of_paths::of_a_remote);
+    arks_index::before_index_lock(index_lock::end_with_the_process);
     factory::dispatch_argv()
 }
