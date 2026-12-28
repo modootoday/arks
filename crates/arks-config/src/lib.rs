@@ -1,4 +1,4 @@
-//! Git config read-side for arks.
+//! Git config for arks: reading, and writing one file under its lock.
 //!
 //! Parses git-config files and merges them in stock precedence order
 //! (system → global → repository → `GIT_CONFIG_COUNT` env → `GIT_CONFIG_PARAMETERS`),
@@ -15,6 +15,7 @@
 mod command_line;
 mod ident;
 mod include_if;
+mod lock;
 mod parse;
 mod place;
 mod set;
@@ -23,6 +24,7 @@ mod text;
 pub use command_line::parse_config_parameters;
 pub use ident::{Ident, IdentError, IdentRole, resolve_ident};
 pub use include_if::{include_if_condition, include_if_matches};
+pub use lock::ConfigLock;
 pub use parse::{ParseError, RawEntry, parse_config_text};
 pub use place::{ConfigError, ConfigFile, ConfigPlace};
 pub use set::{
