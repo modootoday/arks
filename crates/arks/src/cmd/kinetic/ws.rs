@@ -1236,8 +1236,9 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
         return Err(CliError::NotFound(format!("workspace `{ws_id}` not found")));
     }
     if !keep_files && !force {
-        let ws_dir_opt = rec_dir.or(linked_dir);
-        if let Some(ws_dir) = ws_dir_opt {
+        // `worktree move` changes the linked place only, so both are asked.
+        let linked_dir = linked_dir.filter(|dir| Some(dir) != rec_dir.as_ref());
+        for ws_dir in rec_dir.into_iter().chain(linked_dir) {
             ws_changes::refuse(&repo, &ws_id, &ws_dir)?;
         }
     }
