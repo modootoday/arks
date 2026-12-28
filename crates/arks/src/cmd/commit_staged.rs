@@ -139,7 +139,7 @@ pub(super) fn keep_tree(repo: &Repository, index: &Index, first: &(Oid, CacheTre
     }
 }
 
-/// The index that the hooks of a commit are told of, when it is not simply the usual one.
+/// The index that the hooks and the editor of a commit are told of, when it is not simply the usual one.
 pub(super) struct HookIndex {
     own: Option<DryRunIndex>,
     _told: Option<IndexOfHooks>,
@@ -154,7 +154,7 @@ impl HookIndex {
     /// with its whole path then.
     pub(super) fn new(
         repo: &Repository,
-        no_verify: bool,
+        (no_verify, asks_editor): (bool, bool),
         paths: Option<&[IndexEntry]>,
         staged_now: bool,
     ) -> CliResult<Self> {
@@ -162,7 +162,7 @@ impl HookIndex {
         if !no_verify {
             asked.extend([PRE_COMMIT, "commit-msg"]);
         }
-        let mut any = false;
+        let mut any = asks_editor;
         for hook in asked {
             any |= executable_hook_path(repo, hook)?.is_some();
         }

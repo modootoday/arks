@@ -20,6 +20,7 @@ use crate::cmd::commit_staged::{
 };
 use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_dated};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
+use crate::cmd::hook_env::HookPlace;
 use crate::cmd::hook_points;
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
@@ -118,11 +119,14 @@ fn run_editor(repo: &Repository, seed: &str, cleanup: Cleanup) -> CliResult<Stri
     if editor == ":" {
         return Ok(text);
     }
-    let status = crate::cmd::hooks::shell_command()
+    let mut command = crate::cmd::hooks::shell_command();
+    command
         .arg("-c")
         .arg(format!("{editor} \"$@\""))
         .arg(&editor)
-        .arg(crate::cmd::hooks::shell_path_arg(&path))
+        .arg(crate::cmd::hooks::shell_path_arg(&path));
+    HookPlace::of(repo).apply_to_editor(&mut command);
+    let status = command
         .status()
         .map_err(|e| CliError::Msg(format!("could not launch editor '{editor}': {e}")))?;
     if !status.success() {
@@ -600,6 +604,12 @@ fn prepare_index(o: &Opts, lock: &mut Option<CommitLock>) -> CliResult<Staged> {
     Ok(staged(index, o.pathspecs.is_empty()))
 }
 
+/// Can the editor run for the message?
+fn may_ask_editor(o: &Opts) -> bool {
+    let given = !o.messages.is_empty() || o.file.is_some();
+    o.edit.unwrap_or(!given)
+}
+
 /// Does the commit stage something itself?
 fn stages(o: &Opts) -> bool {
     o.all || o.patch || o.interactive || !o.pathspecs.is_empty()
@@ -835,7 +845,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     let whole = o.pathspecs.is_empty();
     let staged_now = !reword && stages(&o);
     let only = paths.then_some(&entries[..]);
-    let mut for_hooks = HookIndex::new(&repo, o.no_verify, only, staged_now)?;
+    let mut for_hooks = HookIndex::new(&repo, (o.no_verify, may_ask_editor(&o)), only, staged_now)?;
     let after = after_pre_commit(&repo, o.no_verify, &mut for_hooks, whole)?;
     let prev = match head.filter(|_| o.amend) {
         Some(h) => Some(crate::cmd::log_format::read_commit(&repo, &h)?),
