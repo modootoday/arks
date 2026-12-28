@@ -492,6 +492,20 @@ fn unquote_c(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Options of which only one may be given, each with whether it is, in the words of git.
+pub(crate) fn refuse_together(options: &[(&str, bool)]) -> CliResult<()> {
+    let given = options.iter().filter(|(_, is_given)| *is_given);
+    let given: Vec<String> = given.map(|(name, _)| format!("'{name}'")).collect();
+    let names = match &given[..] {
+        [] | [_] => return Ok(()),
+        [one, other] => format!("{one} and {other}"),
+        [all @ .., last] => format!("{}, and {last}", all.join(", ")),
+    };
+    Err(CliError::fatal(format!(
+        "options {names} cannot be used together"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

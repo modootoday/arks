@@ -20,6 +20,7 @@ use super::global_opts::{GlobalOptions, GlobalParseAction, parse_global_options}
 use super::help_render;
 use super::layers::default_layers;
 use super::personality::{Personality, resolve_personality};
+use super::work_tree_check;
 use crate::error::{CliError, CliResult};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -363,9 +364,11 @@ impl CommandRegistry {
         }
     }
 
-    /// The global options, and the check of the configuration that the command needs.
+    /// The global options, and the checks of the configuration and of the work tree that the
+    /// command needs.
     fn parse_checked(&self, personality: Personality, raw_args: Vec<String>) -> GlobalParseAction {
-        config_check::checked(personality, parse_global_options(personality, raw_args))
+        let action = parse_global_options(personality, raw_args);
+        work_tree_check::checked(personality, config_check::checked(personality, action))
     }
 
     /// Parse the global options and expand `alias.*` names until the command

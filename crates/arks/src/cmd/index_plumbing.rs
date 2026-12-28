@@ -1119,7 +1119,10 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             lock.display()
         )));
     }
-    let work = work_tree(&repo).ok();
+    let work = match merging && !index_only {
+        true => Some(work_tree(&repo)?),
+        false => work_tree(&repo).ok(),
+    };
     let old = read_index(&repo)?;
     if trees.is_empty() && !empty && !merging {
         eprintln!(

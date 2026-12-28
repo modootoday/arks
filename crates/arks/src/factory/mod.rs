@@ -15,6 +15,7 @@ pub mod layers;
 mod overlap;
 pub mod personality;
 pub mod registry;
+mod work_tree_check;
 
 #[cfg(all(test, unix))]
 pub(crate) use git_dispatch::dispatch_git_leaf;
