@@ -158,3 +158,8 @@ fn a_mail_that_is_applied() {
 fn a_branch_that_is_rebased() {
     as_git(&["rebase", "-q", "side"], "side\r\n");
 }
+
+#[test]
+fn a_pull_that_rebases() {
+    as_git_on("last", &["pull", "-q", "--rebase", ".", "new"], "main\r\n");
+}
