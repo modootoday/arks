@@ -1541,10 +1541,7 @@ pub fn cmd_for_each_ref(args: &[String]) -> CliResult<()> {
     let color = want_color(p.last("color"), &cfg)?;
     let uses_mailmap =
         format.contains(":mailmap") || sorts.iter().any(|s| s.atom.contains("mailmap"));
-    let mailmap = uses_mailmap.then(|| {
-        let work = crate::util::work_tree(&repo).ok();
-        crate::cmd::mailmap::Mailmap::load(work.as_deref(), &cfg)
-    });
+    let mailmap = uses_mailmap.then(|| crate::cmd::mailmap::Mailmap::load(&repo, &cfg));
     let head = match repo.head_target() {
         Ok(RefTarget::Symbolic(s)) => Some(s),
         _ => None,

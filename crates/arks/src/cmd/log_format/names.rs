@@ -23,7 +23,7 @@ impl Names {
             .transpose()?;
         let mailmap = shows_mapped_names(pretty).then(|| {
             let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-            Mailmap::load(crate::util::work_tree(repo).ok().as_deref(), &cfg)
+            Mailmap::load(repo, &cfg)
         });
         Ok(Names { refs, mailmap })
     }

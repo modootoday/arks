@@ -15,7 +15,6 @@ use crate::cmd::pretty::{MailStyle, mail};
 use crate::cmd::revwalk::Walked;
 use crate::cmd::shared::{abbrev_hex, tag_target};
 use crate::error::CliResult;
-use crate::util::work_tree;
 use arks_object::{Commit, ObjectKind, Signature};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
@@ -173,7 +172,7 @@ impl Shown {
                 &opts.decorate_refs_exclude,
             )
         });
-        let load = || Mailmap::load(work_tree(repo).ok().as_deref(), cfg);
+        let load = || Mailmap::load(repo, cfg);
         Ok(Shown {
             decorate,
             refs: refs.transpose()?,
