@@ -468,28 +468,19 @@ pub(crate) fn edit_section(text: &str, old: &str, new: Option<&str>) -> Option<S
     };
     let sp = spans(text);
     let (osec, osub) = split(old);
-    let matches = |s: &Span| -> bool {
-        let Span::Header {
-            section,
-            sub,
-            legacy,
+    // Measured: the case of the letters counts here, also in the form `[section.sub]`.
+    let matches = |span: &Span| match span {
+        Span::Header {
+            start,
+            end,
+            legacy: true,
             ..
-        } = s
-        else {
-            return false;
-        };
-        section.eq_ignore_ascii_case(&osec)
-            && match (sub, &osub) {
-                (None, None) => true,
-                (Some(a), Some(b)) => {
-                    if *legacy {
-                        a.eq_ignore_ascii_case(b)
-                    } else {
-                        a == b
-                    }
-                }
-                _ => false,
-            }
+        } => {
+            let header = text[*start..*end].trim_start();
+            header[1..header.len() - 1] == *old
+        }
+        Span::Header { section, sub, .. } => *section == osec && *sub == osub,
+        Span::Entry { .. } => false,
     };
     let new_hdr = new.map(|new| {
         let (section, sub) = split(new);
@@ -515,11 +506,11 @@ pub(crate) fn edit_section(text: &str, old: &str, new: Option<&str>) -> Option<S
         out.push_str(&text[at..start]);
         match &new_hdr {
             Some(h) => {
-                let rest = &text[end..hle];
-                if rest.trim().is_empty() {
-                    out.push_str(h);
-                } else {
-                    out.push_str(h.trim_end_matches('\n'));
+                out.push_str(h);
+                // Measured: what follows the header gets a line of its own.
+                let rest = text[end..hle].trim_start();
+                if !rest.is_empty() {
+                    out.push('\t');
                     out.push_str(rest);
                 }
                 at = hle;
