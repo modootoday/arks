@@ -247,6 +247,8 @@ mod tests {
         }
     }
 
+    /// Each level takes a part of the stack. 2,048 levels did not fit in the 2 MB of a thread in a
+    /// debug build; the limit is an eighth of that. Without the cache tree a command is only slower.
     #[test]
     fn a_cache_tree_of_any_depth_is_read_or_refused() {
         let mut data = b"\0-1 1\n".repeat(200_000);
