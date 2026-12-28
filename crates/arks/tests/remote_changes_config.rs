@@ -244,6 +244,21 @@ fn urls_are_shown_as_they_are_used() {
 }
 
 #[test]
+fn a_mirror_and_other_refspecs() {
+    let mirror = "[remote \"o\"]\n\turl = u1\n\tfetch = +refs/*:refs/*\n\tmirror = true\n";
+    let special = format!(
+        "{O}\tfetch = ^refs/heads/no\n\tfetch = +refs/heads/a:refs/remotes/o/a\n\tfetch = refs/tags/*:refs/x/*\n"
+    );
+    let shared =
+        format!("{O}[remote \"w\"]\n\turl = w\n\tfetch = +refs/heads/main:refs/remotes/o/main\n");
+    for config in [mirror, &special, &shared] {
+        for args in CHANGES {
+            as_git(config.as_bytes(), args);
+        }
+    }
+}
+
+#[test]
 fn the_case_of_the_section_counts() {
     let config = O.replace("remote", "REMOTE");
     for args in ["remote rename o q", "remote remove o"] {
@@ -267,4 +282,37 @@ fn a_name_within_another_remote_is_refused() {
     }
     let repo = Repo::new(config.as_bytes(), &[]);
     assert_eq!(repo.after(ARKS, &["remote", "add", "ob", "z"]).0, 0);
+}
+
+/// As git 2.56.1: the section has the new name then, the refs and all other settings the old one.
+/// 2.43.0 writes over the ref.
+#[test]
+fn rename_keeps_a_ref_that_is_in_the_way() {
+    let there = "refs/remotes/w/main': reference already exists";
+    let above =
+        "refs/remotes/w/HEAD': 'refs/remotes/w' exists; cannot create 'refs/remotes/w/HEAD'";
+    let link = "refs/remotes/w/HEAD': dangling symref already exists";
+    for (in_the_way, why) in [
+        ("refs/remotes/w/main", there),
+        ("refs/remotes/w", above),
+        ("refs/remotes/w/HEAD -> refs/remotes/w/none", link),
+    ] {
+        let refs = [REFS[0], REFS[1], in_the_way];
+        let repo = Repo::new(
+            format!("{O}[branch \"m\"]\n\tremote = o\n").as_bytes(),
+            &refs,
+        );
+        let before = repo.refs();
+        let (code, _, err, config, _, after) = repo.after(ARKS, &["remote", "rename", "o", "w"]);
+        assert_eq!(code, 128, "{err}");
+        let start = "error: renaming remote references failed: cannot lock ref '";
+        assert!(err.starts_with(&format!("{start}{why}\n")), "{err}");
+        assert_eq!(after, before);
+        let config = String::from_utf8(config).unwrap();
+        let section = O.replace("\"o\"", "\"w\"");
+        assert!(
+            config.ends_with(&format!("{section}[branch \"m\"]\n\tremote = o\n")),
+            "{config}"
+        );
+    }
 }

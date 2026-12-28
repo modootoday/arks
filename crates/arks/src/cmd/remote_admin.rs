@@ -8,12 +8,13 @@
 
 mod follow;
 mod known;
+mod refs;
 
 use crate::cmd::bre::Bre;
 use crate::cmd::config::{
     Change, Key, ManyValues, bool_value, shared_config, then, then_for_a_section, value_matcher,
 };
-use crate::cmd::delete_ref::{delete_renamed_ref, delete_stale_ref};
+use crate::cmd::delete_ref::delete_stale_ref;
 use crate::cmd::extended_pattern;
 use crate::cmd::fetch::configured_source;
 use crate::cmd::fetched_ref::Action;
@@ -23,8 +24,9 @@ use crate::cmd::stale_refs::{dangling_after, stale_refs};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
-use follow::{Follower, rename_specs};
+use follow::{Follower, ends_in, rename_specs};
 use known::{fetch_urls, is_known, overlapping, push_urls, remote_names};
+use refs::{Moved, delete_followed};
 use std::fs;
 
 const USAGE: &str = "usage: git remote [-v | --verbose]\n   or: git remote add [-t <branch>] [-m <master>] [-f] [--tags | --no-tags] [--mirror=<fetch|push>] <name> <url>\n   or: git remote rename [--[no-]progress] <old> <new>\n   or: git remote remove <name>\n   or: git remote set-head <name> (-a | --auto | -d | --delete | <branch>)\n   or: git remote [-v | --verbose] show [-n] <name>\n   or: git remote prune [-n | --dry-run] <name>\n   or: git remote [-v | --verbose] update [-p | --prune] [(<group> | <remote>)...]\n   or: git remote set-branches [--add] <name> <branch>...\n   or: git remote get-url [--push] [--all] <name>\n   or: git remote set-url [--push] <name> <newurl> [<oldurl>]\n   or: git remote set-url --add <name> <newurl>\n   or: git remote set-url --delete <name> <url>";
@@ -235,6 +237,19 @@ fn remote_rename(args: &[String]) -> CliResult<()> {
         return Err(CliError::Exit(1, not_renamed));
     }
     let specs = cfg.get_all(&format!("remote.{old}.fetch"));
+    let moved = match specs
+        .iter()
+        .any(|spec| ends_in(spec, &format!("refs/remotes/{old}/")))
+    {
+        true => Moved::plan(&repo, old, new)?,
+        // Measured: without a refspec for them the refs keep their names.
+        false => Moved::default(),
+    };
+    if let Some(why) = moved.in_the_way(&repo)? {
+        // Measured: the section has its new name then, and all the rest stays.
+        cf.save_changes()?;
+        return Err(CliError::Exit(128, why));
+    }
     rename_specs(&mut cf, &specs, old, new);
     for follower in Follower::all(&cfg, old) {
         if follower.rename(&mut cf, new).is_err() {
@@ -245,27 +260,7 @@ fn remote_rename(args: &[String]) -> CliResult<()> {
         }
     }
     cf.save_changes()?;
-    let from = format!("refs/remotes/{old}/");
-    let to = format!("refs/remotes/{new}/");
-    let refs = repo.refs().list_refs(&from)?;
-    let head_target = match repo.refs().read(&format!("{from}HEAD")) {
-        Ok(arks_refs::RefTarget::Symbolic(t)) => Some(t),
-        _ => None,
-    };
-    for (n, oid) in refs {
-        if n == format!("{from}HEAD") {
-            continue;
-        }
-        let renamed = format!("{to}{}", &n[from.len()..]);
-        repo.refs_mut().update(&renamed, &oid, None)?;
-        delete_renamed_ref(&mut repo, &n)?;
-    }
-    if let Some(t) = head_target {
-        let _ = fs::remove_file(repo.common_dir().join(format!("{from}HEAD")));
-        repo.refs_mut()
-            .set_symbolic(&format!("{to}HEAD"), &t.replacen(&from, &to, 1))?;
-    }
-    Ok(())
+    moved.carry_out(&mut repo)
 }
 
 fn remote_remove(args: &[String]) -> CliResult<()> {
@@ -280,7 +275,6 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
     if !is_known(&cfg, name) {
         return Err(no_such(name));
     }
-    let specs = cfg.get_all(&format!("remote.{name}.fetch"));
     let mut cf =
         Change::of_settings(&shared_config(&repo)).map_err(|why| not_removed(why, &cfg, name))?;
     for follower in Follower::all(&cfg, name) {
@@ -289,19 +283,13 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
     // It is not there if the remote stands in the `config.worktree`. The refs go also then.
     let there = cf.edit_section(&format!("remote.{name}"), None);
     cf.save_changes()?;
-    // Drop the refs this remote's refspecs stored.
-    let local = repo.refs().list_refs("refs/")?;
-    for spec in specs.iter().map(|spec| parse_refspec(spec)) {
-        for (n, _) in &local {
-            let maps = spec.map_dst(n).is_some() || spec.dst.as_deref() == Some(n.as_str());
-            if maps && n.starts_with("refs/remotes/") {
-                delete_stale_ref(&mut repo, n)?;
-            }
-        }
-    }
+    let note = delete_followed(&mut repo, &cfg, name)?;
     if !there {
         let why = format!("error: Could not remove config section 'remote.{name}'");
         return Err(CliError::Exit(1, why));
+    }
+    if let Some(note) = note {
+        eprintln!("{note}");
     }
     Ok(())
 }
