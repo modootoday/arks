@@ -21,6 +21,7 @@ Changes slated for future `2.x` maintenance releases will be recorded here.
 - `read-tree <tree>` and `read-tree --empty` replace an index that cannot be read, as with git. They had ended with 128 (`#1993`).
 - `fsck` names an index whose entries are out of order or double and ends with 128, as with git. `rm --cached` and `checkout -b` write such an index in order; they had ended with 128 (`#1993`).
 - In a sparse checkout, `sparse-checkout disable` and new patterns keep edited files, files with another mode and files that cannot be read.
+- `sparse-checkout` commands that write files run `filter.<name>.smudge` (`#1252`).
 - In a sparse checkout, `reset --hard`, `checkout -f`, `switch -f`, `stash` and others leave an untracked file or directory outside of the patterns alone when its path is missing from the index. They wrote the committed file over it or removed it, with status 0 (`#1665`).
 - `commit <path>` passes over a file marked with `--skip-worktree` and commits the other files that are named. It ended with 1 and the words for a sparse checkout.
 - The patterns of a sparse checkout are read as git reads them: the last line that matches decides, only a file of cone lines is a cone, a missing file leaves nothing outside and an empty one everything. Files inside of the patterns no longer leave the work tree, and the settings go into `config.worktree`, so that a linked work tree has its own (`#1635`).
