@@ -1,5 +1,6 @@
 use super::parse_color;
-use super::text::{Span, edit_section, encode_value, remove_ranges, spans};
+use super::text::{edit_section, encode_value, replace_all, unset};
+use super::types::parse_key;
 
 #[test]
 fn colors_match_git_shapes() {
@@ -19,23 +20,61 @@ fn encode_quotes_like_git() {
     assert_eq!(encode_value("plain"), "plain");
 }
 
+/// Each text, and what is left of it without the values of `r.o.url`. Measured with git 2.43.0
+/// and 2.56.1.
 #[test]
-fn unset_drops_emptied_section_only() {
-    let text = "[a]\n\tk = 1\n[b]\n\tk = 2\n\n[c]\n";
-    let sp = spans(text);
-    let idx = sp
-        .iter()
-        .position(|s| matches!(s, Span::Entry { canon, .. } if canon == "a.k"))
-        .unwrap();
-    assert_eq!(remove_ranges(text, &sp, &[idx]), "[b]\n\tk = 2\n\n[c]\n");
-    let idx = sp
-        .iter()
-        .position(|s| matches!(s, Span::Entry { canon, .. } if canon == "b.k"))
-        .unwrap();
-    assert_eq!(
-        remove_ranges(text, &sp, &[idx]),
-        "[a]\n\tk = 1\n[b]\n\n[c]\n"
-    );
+fn a_section_goes_with_its_last_value() {
+    let key = parse_key("r.o.url").unwrap();
+    for (text, left) in [
+        (
+            "[x]\n\ty = 1\n\n[r \"o\"]\n\turl = u # c\n\n[z]\n",
+            "[x]\n\ty = 1\n[z]\n",
+        ),
+        (
+            "[x] y = 1\n\n  [r \"o\"] url = u\n\n  [z]\n",
+            "[x] y = 1\n[z]\n",
+        ),
+        ("\n[r \"o\"]\n\turl = u\n\n[r \"o\"]\n\n\turl = v\n\n", ""),
+        ("[x] y = 1 # c\n[r \"o\"]\n\turl = u\n", "[x] y = 1 # c\n"),
+        ("[r \"o\"] url = u", ""),
+        // A value that stays, on another line than the header.
+        (
+            "[r \"o\"] url = u\n\tfetch = a\n",
+            "[r \"o\"]\n\tfetch = a\n",
+        ),
+        (
+            "[r \"o\"] url = u\\\n b\n\tfetch = a\n",
+            "[r \"o\"]\n\tfetch = a\n",
+        ),
+        ("[r \"o\"] fetch = a\n\turl = u\n", "[r \"o\"] fetch = a\n"),
+        // A comment.
+        ("# c\n[r \"o\"] url = u\n", "# c\n[r \"o\"]\n"),
+        ("# c\n\n[r \"o\"]\n\turl = u\n", "# c\n\n[r \"o\"]\n"),
+        ("[x] # c\n[r \"o\"]\n\turl = u\n", "[x] # c\n[r \"o\"]\n"),
+        ("[r \"o\"] # c\n\turl = u\n[z]\n", "[r \"o\"] # c\n[z]\n"),
+        ("[r \"o\"]\n\turl = u\n# c\n[z]\n", "[r \"o\"]\n# c\n[z]\n"),
+    ] {
+        assert_eq!(unset(text, &key, None).0, left, "{text}");
+    }
+}
+
+/// Measured with git 2.43.0 and 2.56.1.
+#[test]
+fn a_new_value_stands_where_the_last_one_was() {
+    let key = parse_key("r.o.url").unwrap();
+    for (text, left) in [
+        (
+            "[r \"o\"] url = u\n\tx = 1\n\turl = v\n\ty = 1\n",
+            "[r \"o\"]\n\tx = 1\n\turl = w\n\ty = 1\n",
+        ),
+        (
+            "[r \"o\"]\n\turl = u\n\n[r \"o\"] url = v\n\n[z]\n",
+            "[r \"o\"]\n\n[r \"o\"]\n\turl = w\n\n[z]\n",
+        ),
+        ("[r \"o\"] url = u ; c", "[r \"o\"]\n\turl = w\n"),
+    ] {
+        assert_eq!(replace_all(text, &key, "w", None), left, "{text}");
+    }
 }
 
 /// Measured with git 2.43.0 and 2.56.1.
