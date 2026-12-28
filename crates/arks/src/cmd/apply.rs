@@ -17,6 +17,8 @@
 use super::apply_counts::{Checked, Reading, checked};
 use super::apply_whitespace::{Action, Whitespace};
 use super::attr::Attributes;
+use super::converted;
+use super::file_record::FileRecords;
 use super::plumbing::quote_as_set;
 use super::whitespace::WhitespaceRules;
 use crate::cmd::switch_tree::verify_no_symlink_ancestors;
@@ -29,6 +31,7 @@ use arks_store::ObjectStore;
 use std::fs;
 use std::path::Path;
 
+mod from_index;
 mod patched;
 use patched::{Patched, Start};
 
@@ -419,27 +422,6 @@ fn refuse_start_directory<'a>(
     Ok(())
 }
 
-/// A file that `--index` finds in the index and not in the work tree is checked out before the
-/// patch is looked at. It stays there with `--check` and after a refusal too (measured with git
-/// 2.43.0 and 2.56.1).
-fn restore_missing(
-    repo: &arks_repo::Repository,
-    work: Option<&Path>,
-    path: &str,
-    entry: Option<(arks_oid::Oid, u32)>,
-) -> CliResult<()> {
-    let (Some(work), Some((oid, mode))) = (work, entry) else {
-        return Ok(());
-    };
-    let is_missing = fs::symlink_metadata(work.join(path))
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    if mode == 0o160000 || !is_missing {
-        return Ok(());
-    }
-    let file = crate::cmd::switch_tree::TreeFile { oid, mode };
-    crate::cmd::replay_undo::write_file(repo, work, path, &file)
-}
-
 /// `--reject`: say which hunks applied, and write the others to `<path>.rej`.
 fn write_rejects(
     rejects: &[Reject],
@@ -466,6 +448,17 @@ fn write_rejects(
         }
     }
     Ok(())
+}
+
+/// Whether the lines that `patch` looks for end with CRLF.
+fn has_crlf(patch: &FilePatch) -> bool {
+    let lines = patch.hunks.iter().flat_map(|hunk| &hunk.lines);
+    lines.into_iter().any(|line| match line {
+        HunkLine::Context(text) | HunkLine::Del(text) => {
+            text.ends_with(b"\r\n") || text.ends_with(b"\r")
+        }
+        HunkLine::Add(_) => false,
+    })
 }
 
 pub fn cmd_apply(args: &[String]) -> CliResult<()> {
@@ -523,6 +516,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
         true => Some(crate::index_lock::hold(&repo)?),
         false => None,
     };
+    let records = FileRecords::load(&repo)?;
     let mut index = read_index(&repo)?;
     let idx_blob = |index: &arks_index::Index, path: &str| {
         index
@@ -561,8 +555,10 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                 Start::Untouched => {}
             }
             if use_work {
-                let abs = work.as_ref().expect("work tree").join(path);
-                return Ok(fs::read(&abs).ok());
+                let work = work.as_ref().expect("work tree");
+                let entry = idx_blob(&index, path).map(|(oid, _)| oid);
+                let is_raw = !o.index && has_crlf(p);
+                return Ok(converted::read(&repo, work, path, entry.as_ref(), is_raw));
             }
             match idx_blob(&index, path) {
                 Some((oid, _)) => Ok(Some(repo.get_object(&oid)?.payload)),
@@ -570,12 +566,19 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
             }
         };
         let current = match &p.old_path {
-            Some(op) => {
-                if o.index && use_work && patched.start(op, renames) == Start::Untouched {
-                    restore_missing(&repo, work.as_deref(), op, idx_blob(&index, op))?;
+            Some(op) if o.index && use_work && patched.start(op, renames) == Start::Untouched => {
+                let work = work.as_ref().expect("work tree");
+                match from_index::content(&repo, work, records, &index, op)? {
+                    Ok(content) => content,
+                    Err(why) => {
+                        errors.push(why);
+                        continue;
+                    }
                 }
-                let cur = read_current(op)?;
-                if cur.is_none() {
+            }
+            Some(op) => match read_current(op)? {
+                Some(content) => content,
+                None => {
                     let what = if use_work {
                         "No such file or directory"
                     } else {
@@ -584,21 +587,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                     errors.push(format!("error: {op}: {what}"));
                     continue;
                 }
-                if o.index && use_work && patched.start(op, renames) == Start::Untouched {
-                    let in_index = idx_blob(&index, op).map(|(oid, _)| oid);
-                    let on_disk = cur
-                        .as_ref()
-                        .map(|b| {
-                            RawObject::new(ObjectKind::Blob, b.clone()).oid(repo.object_format())
-                        })
-                        .transpose()?;
-                    if in_index.is_none() || in_index != on_disk {
-                        errors.push(format!("error: {op}: does not match index"));
-                        continue;
-                    }
-                }
-                cur.unwrap_or_default()
-            }
+            },
             None => {
                 if read_current(&path)?.is_some() {
                     let where_ = if use_work {
@@ -760,10 +749,12 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     }
     for (path, content) in &results {
         if use_work {
-            let abs = work.as_ref().expect("work tree").join(path);
+            let work = work.as_ref().expect("work tree");
+            let abs = work.join(path);
             match content {
                 Some((bytes, mode)) => {
-                    make_room(work.as_ref().expect("work tree"), path, *mode)?;
+                    let bytes = converted::for_file(&repo, work, path, *mode, bytes);
+                    make_room(work, path, *mode)?;
                     fs::write(&abs, bytes)?;
                     #[cfg(unix)]
                     {
@@ -774,7 +765,6 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                 }
                 None => {
                     let _ = fs::remove_file(&abs);
-                    let work = work.as_ref().expect("work tree");
                     if verify_no_symlink_ancestors(work, path).is_ok() {
                         crate::cmd::start_directory::remove_empty_parents(work, &abs);
                     }

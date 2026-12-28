@@ -37,6 +37,7 @@ mod commit_paths;
 mod commit_staged;
 pub mod config;
 pub(crate) mod configured_upstreams;
+mod converted;
 pub mod core;
 pub mod credential;
 pub mod credential_cache;

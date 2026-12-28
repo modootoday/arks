@@ -869,7 +869,10 @@ pub fn cmd_stash_patch(args: &[String], refused: u8) -> CliResult<()> {
     for (p, _, remain) in &applied {
         let abs = work.join(p);
         match remain {
-            Some((_, bytes)) => fs::write(&abs, bytes)?,
+            Some((mode, bytes)) => {
+                let bytes = crate::cmd::converted::for_file(&repo, &work, p, *mode, bytes);
+                fs::write(&abs, bytes)?
+            }
             None => {
                 let _ = fs::remove_file(&abs);
             }

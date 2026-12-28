@@ -103,7 +103,7 @@ file	crates/arks-server/src/web_ui/mod.rs	1700
 file	crates/arks-server/src/web_ui/multi_repo.rs	1150
 file	crates/arks-server/src/web_ui/store.rs	1300
 file	crates/arks-store/src/fs.rs	1050
-file	crates/arks/src/cmd/add_patch.rs	1400
+file	crates/arks/src/cmd/add_patch.rs	1300
 file	crates/arks/src/cmd/blame/mod.rs	1050
 file	crates/arks/src/cmd/bridge/filter_branch/mod.rs	1050
 file	crates/arks/src/cmd/bridge/send_email/mod.rs	1150
