@@ -169,6 +169,7 @@ fn an_empty_first_commit_stays() {
     both(&steps, &["rebase main"]);
     both(&steps, &["rebase --root --onto main"]);
 }
+
 #[test]
 fn apply_says_nothing_about_a_change_that_is_there() {
     let steps = [
@@ -184,4 +185,11 @@ fn apply_says_nothing_about_a_change_that_is_there() {
         "commit work",
     ];
     both(&steps, &["rebase --apply main"]);
+}
+
+#[test]
+fn nothing_to_replay_is_no_error() {
+    let only_empty = &BOTH_EMPTY[..5];
+    both(only_empty, &["rebase --no-keep-empty -i main"]);
+    both(only_empty, &["rebase -i HEAD"]);
 }
