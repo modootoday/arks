@@ -353,3 +353,23 @@ fn a_version_that_is_none_is_named() {
         assert_eq!(fs::read(&index).unwrap(), before, "{line}");
     }
 }
+
+/// `read-tree` without `-m` does not need the present index.
+#[test]
+fn read_tree_replaces_an_index_that_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (n, line) in ["read-tree HEAD", "read-tree --empty"].iter().enumerate() {
+        let dir = repository(tmp.path(), &n.to_string());
+        let index = dir.join(".git/index");
+        ok(&dir, line);
+        let wanted = ok(&dir, "ls-files -s");
+        let whole = fs::read(&index).unwrap();
+        for damaged in [&b"DIRX"[..], &b""[..], &b"DIRC\0\0\0\x02\0\0\0\x05cut"[..]] {
+            fs::write(&index, damaged).unwrap();
+            ok(&dir, line);
+            assert_eq!(ok(&dir, "ls-files -s"), wanted, "{line} {damaged:?}");
+            assert_eq!(fs::read(&index).unwrap(), whole, "{line} {damaged:?}");
+            assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "edited");
+        }
+    }
+}
