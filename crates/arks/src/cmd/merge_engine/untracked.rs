@@ -9,18 +9,30 @@ use std::fs;
 use std::path::Path;
 
 /// On a file system that ignores case, `path` can name a tracked file whose
-/// name differs in case only, in any part; some directory on the way then does
-/// not list the part as it is written here.
+/// name differs in case only, in any part.
 pub(crate) fn is_tracked_by_other_case(work: &Path, path: &str, known: &HashSet<&str>) -> bool {
+    let mut others = known.iter().filter(|k| k.eq_ignore_ascii_case(path));
+    others.any(|k| *k != path && is_same_place(work, k, path))
+}
+
+/// Do two names that differ in case only lead to the same file? Both are found
+/// then, and where they differ the directory lists one name, which can have a
+/// third spelling.
+fn is_same_place(work: &Path, one: &str, other: &str) -> bool {
+    let is_there = |path: &str| fs::symlink_metadata(work.join(path)).is_ok();
+    if !is_there(one) || !is_there(other) {
+        return false;
+    }
     let mut dir = work.to_path_buf();
-    let as_written = path.split('/').all(|part| {
-        let listed = fs::read_dir(&dir).is_ok_and(|mut entries| {
-            entries.any(|e| e.is_ok_and(|e| e.file_name().to_string_lossy() == part))
-        });
-        dir.push(part);
-        listed
-    });
-    !as_written && known.iter().any(|k| k.eq_ignore_ascii_case(path))
+    one.split('/').zip(other.split('/')).all(|(a, b)| {
+        let lists_one = a == b || {
+            let names = fs::read_dir(&dir).into_iter().flatten().flatten();
+            let is_name = |e: &fs::DirEntry| e.file_name().eq_ignore_ascii_case(a);
+            names.filter(is_name).count() == 1
+        };
+        dir.push(a);
+        lists_one
+    })
 }
 
 /// What stands in the place of `path`: a file or link that a directory on the
