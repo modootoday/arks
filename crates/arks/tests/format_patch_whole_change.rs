@@ -170,3 +170,32 @@ fn the_message_and_cherry_know_every_kind_of_change() {
     let want: String = commits[1..].iter().map(|c| format!("+ {c}\n")).collect();
     assert_eq!((code, String::from_utf8(out).unwrap()), (Some(0), want));
 }
+
+/// Names that git puts in quotes, and one with a blank, which a tab ends (#1850).
+#[test]
+fn names_are_quoted_as_in_the_message_of_git() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    repo(dir);
+    let names = [
+        r#""a\tb""#,
+        r#""q\"r""#,
+        r#""b\\c""#,
+        "\u{e9} \u{fc}",
+        "x y",
+    ];
+    let files = |content: &'static [u8]| names.map(|name| (FILE, name, content));
+    commit(dir, "names", &files(b"one\n"));
+    commit(dir, "names change", &files(b"two\n"));
+    commit(dir, "names go", &files(b"two\n")[1..3]);
+    for rev in ["HEAD", "HEAD~", "HEAD~2"] {
+        let [ours, theirs] = [ARKS, "git"].map(|program| {
+            let (code, out) = run(program, dir, &["format-patch", "-1", "--stdout", rev], b"");
+            assert_eq!(code, Some(0), "{program} {rev}");
+            let out = String::from_utf8(out).unwrap();
+            // The version of the program is behind this line.
+            out.split_once("\n-- \n").unwrap().0.to_string()
+        });
+        assert_eq!(ours, theirs, "{rev}");
+    }
+}
