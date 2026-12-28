@@ -1259,7 +1259,8 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     };
     match index_output {
         Some(path) => {
-            let bytes = new_index.write(repo.oid_kind())?;
+            let checksum = crate::util::index_checksum(&repo)?;
+            let bytes = new_index.write_with_checksum(repo.oid_kind(), None, checksum)?;
             fs::write(path, bytes)?;
         }
         None => crate::util::write_index(&repo, &new_index)?,

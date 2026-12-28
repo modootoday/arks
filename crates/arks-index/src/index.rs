@@ -1,7 +1,7 @@
 //! `Index` read/write orchestration.
 
 use crate::cache_tree::{CacheTree, TREE_SIGNATURE};
-use crate::checksum::{append_checksum, checksum_len};
+use crate::checksum::{Checksum, append_checksum, checksum_len};
 use crate::entry::{
     IndexEntry, cmp_entries, entries_sorted, read_entry_v2_v3, read_entry_v4, write_entry_v2,
 };
@@ -192,6 +192,16 @@ impl Index {
         hash_kind: OidKind,
         cache_tree: Option<&CacheTree>,
     ) -> Result<Vec<u8>, IndexError> {
+        self.write_with_checksum(hash_kind, cache_tree, Checksum::OfTheContent)
+    }
+
+    /// As [`Self::write_with_cache_tree`], and the checksum can be left out.
+    pub fn write_with_checksum(
+        &self,
+        hash_kind: OidKind,
+        cache_tree: Option<&CacheTree>,
+        checksum: Checksum,
+    ) -> Result<Vec<u8>, IndexError> {
         if !entries_sorted(&self.entries) {
             return Err(IndexError::UnsortedEntries);
         }
@@ -230,7 +240,7 @@ impl Index {
             safe.push(ct.to_extension(hash_kind)?);
         }
         write_extensions(&mut buf, &safe);
-        append_checksum(&mut buf, hash_kind);
+        append_checksum(&mut buf, hash_kind, checksum);
         Ok(buf)
     }
 
@@ -247,7 +257,8 @@ impl Index {
         hash_kind: OidKind,
         cache_tree: Option<&CacheTree>,
     ) -> Result<(), IndexError> {
-        self.write_path_checked(path, hash_kind, cache_tree, &|_| false)
+        let checksum = Checksum::OfTheContent;
+        self.write_path_checked(path, hash_kind, cache_tree, checksum, &|_| false)
     }
 }
 

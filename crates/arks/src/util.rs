@@ -484,6 +484,8 @@ pub fn work_tree_or_here(repo: &Repository, needs_one: bool) -> CliResult<PathBu
 }
 
 pub fn read_index(repo: &Repository) -> CliResult<Index> {
+    // As in git, a value that is no boolean ends a command that only reads the index as well.
+    index_checksum(repo)?;
     let path = repo.index_path();
     if let Some(first) = Index::first_read(&path, repo.oid_kind()) {
         return Ok(first?);
@@ -543,6 +545,12 @@ pub fn write_index_with_cache_tree(
     write_index_checked(repo, index, Some(cache_tree))
 }
 
+/// The checksum of an index that is written for `repo`.
+pub fn index_checksum(repo: &Repository) -> CliResult<arks_index::Checksum> {
+    let is_left_out = repo.leaves_out_index_checksum()?;
+    Ok(arks_index::Checksum::left_out_if(is_left_out))
+}
+
 fn write_index_checked(
     repo: &Repository,
     index: &Index,
@@ -555,7 +563,14 @@ fn write_index_checked(
         work.as_deref()
             .is_some_and(|work| no_hidden_edit(repo, work, eol_cfg, e))
     };
-    Ok(index.write_path_checked(&repo.index_path(), repo.oid_kind(), cache_tree, &unchanged)?)
+    let checksum = index_checksum(repo)?;
+    Ok(index.write_path_checked(
+        &repo.index_path(),
+        repo.oid_kind(),
+        cache_tree,
+        checksum,
+        &unchanged,
+    )?)
 }
 
 /// Whether the stat data of `e` hides no edit of its file: the file has the
