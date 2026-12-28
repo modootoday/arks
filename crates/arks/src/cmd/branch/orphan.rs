@@ -5,6 +5,7 @@
 use super::{SwitchOpts, branch_ref, may_leave, move_files};
 use crate::cmd::marked::Refusal;
 use crate::cmd::operation;
+use crate::cmd::reset_head::on_unborn_branch;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -23,8 +24,13 @@ pub(super) fn checkout_orphan(
     o: &SwitchOpts,
 ) -> CliResult<()> {
     let mut repo = open_repo()?;
-    let start = start_point.unwrap_or("HEAD");
-    let oid = resolve_rev(&repo, start)?;
+    let head = repo.head_oid().ok();
+    // Before the first commit there is nothing to move to.
+    let start = match start_point {
+        Some(start) => Some(resolve_rev(&repo, start)?),
+        None if head.is_some() || on_unborn_branch(&repo)? => head,
+        None => return Err(CliError::fatal("You are on a branch yet to be born")),
+    };
     let full = branch_ref(name);
     if repo.refs().read(&full).is_ok() {
         return Err(CliError::fatal(format!(
@@ -33,13 +39,14 @@ pub(super) fn checkout_orphan(
     }
     // The index and work tree move to <start-point> like a branch switch.
     let work = work_tree(&repo)?;
-    let head = repo.head_oid().ok();
     may_leave(&repo, o)?;
-    let carried = if o.force {
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
-        Vec::new()
-    } else {
-        move_files(&repo, &work, head.as_ref(), &oid)?
+    let carried = match start {
+        Some(start) if o.force => {
+            crate::cmd::working_tree::hard_reset_tree(&repo, &work, &start, Refusal::First)?;
+            Vec::new()
+        }
+        Some(start) => move_files(&repo, &work, head.as_ref(), &start)?,
+        None => Vec::new(),
     };
     // Unborn branch: symbolic HEAD only — do not create refs/heads/<name> yet.
     repo.refs_mut().set_symbolic("HEAD", &full)?;
