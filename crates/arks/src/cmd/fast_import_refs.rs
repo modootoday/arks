@@ -143,13 +143,17 @@ impl StreamRefs {
     pub(super) fn write(&self, repo: &mut Repository) -> CliResult<bool> {
         let cfg = ConfigSet::load(Some(repo.git_dir()));
         let mut all = true;
+        let mut late = None;
         // HEAD first, as in git: a branch that HEAD is on is then compared with what HEAD wrote.
         let mut branches: Vec<&Branch> = self.branches.iter().collect();
         branches.sort_by_key(|b| b.name != "HEAD");
         for b in branches {
             if b.tip.is_some() || b.delete {
-                all &= self.write_branch(repo, &cfg, b)?;
+                all &= self.write_branch(repo, &cfg, b, &mut late)?;
             }
+        }
+        if let Some(e) = late {
+            return Err(e);
         }
         let mut names: Vec<&str> = self.tags.iter().map(|(name, _)| name.as_str()).collect();
         names.sort_unstable();
@@ -163,12 +167,18 @@ impl StreamRefs {
             return Ok(false);
         }
         for (name, oid) in &self.tags {
-            all &= move_ref(repo, &cfg, name, Some(*oid))?;
+            all &= move_ref(repo, &cfg, name, Some(*oid), &mut None)?;
         }
         Ok(all)
     }
 
-    fn write_branch(&self, repo: &mut Repository, cfg: &ConfigSet, b: &Branch) -> CliResult<bool> {
+    fn write_branch(
+        &self,
+        repo: &mut Repository,
+        cfg: &ConfigSet,
+        b: &Branch,
+        late: &mut Option<CliError>,
+    ) -> CliResult<bool> {
         let old = repo.refs().resolve(&b.name).ok();
         if let (Some(old), Some(new), false) = (old, b.tip, self.force)
             && old != new
@@ -187,7 +197,7 @@ impl StreamRefs {
                 return Ok(false);
             }
         }
-        move_ref(repo, cfg, &b.name, b.tip)
+        move_ref(repo, cfg, &b.name, b.tip, late)
     }
 }
 
@@ -223,12 +233,14 @@ fn blocked(repo: &Repository, names: &[&str]) -> CliResult<Option<String>> {
 }
 
 /// Move the ref `name` stands for, through a symbolic ref such as `HEAD`, or delete it.
-/// `false`: it was not written, which has been said on stderr.
+/// `false`: it was not written, which has been said on stderr. `late`: the ref moved, and what
+/// kept `HEAD` from noting it ends the import after the last branch.
 fn move_ref(
     repo: &mut Repository,
     cfg: &ConfigSet,
     name: &str,
     new: Option<Oid>,
+    late: &mut Option<CliError>,
 ) -> CliResult<bool> {
     let op = RefOp {
         name: name.to_string(),
@@ -248,8 +260,16 @@ fn move_ref(
         logs.extend(moves.then_some(target.as_str()));
         logs.extend(on_head.then_some("HEAD"));
         logs.retain(|name| is_logged(repo, cfg, name));
-        if !logs.is_empty() && !has_committer(cfg)? {
-            logs.clear();
+        if !logs.is_empty() {
+            match has_committer(cfg) {
+                Ok(true) => {}
+                Ok(false) => logs.clear(),
+                Err(e) if name != "HEAD" && logs == ["HEAD"] => {
+                    logs.clear();
+                    late.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(said((|| {
