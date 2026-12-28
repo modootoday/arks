@@ -12,10 +12,11 @@
 //! `DELETE` for zero-oid updates.
 
 use crate::advertise::{AdvertisedRef, Advertisement};
-use crate::config::{fetch_specs_for, map_refspec};
+use crate::config::map_refspec;
 use crate::error::RemoteError;
 use crate::fetch::{FetchOptions, FetchOutcome};
 use crate::push::{PushOptions, PushUpdate, objects_to_send, zero_oid};
+use crate::store_refs::{specs_of, store_refs};
 use crate::transport::{HttpRequest, Transport, header, require_success};
 use crate::url::join_url;
 use arks_object::{
@@ -107,17 +108,24 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
             }
         }
         return Ok(FetchOutcome {
-            updated: Vec::new(),
             head_branch,
             head_oid,
+            ..Default::default()
         });
     }
 
+    let specs = specs_of(repo, remote_name, ad, opts)?;
     download_packs(transport, repo, url)?;
 
+    // The tags that are asked for come with the branches.
     let mut wants: Vec<Oid> = Vec::new();
     for r in &ad.refs {
-        if r.name.starts_with("refs/heads/") && !wants.contains(&r.oid) {
+        let is_wanted = r.name.starts_with("refs/heads/")
+            || (opts.tags == Some(true) && r.name.starts_with("refs/tags/"))
+            || specs
+                .iter()
+                .any(|spec| map_refspec(spec, &r.name).is_some());
+        if is_wanted && !wants.contains(&r.oid) {
             wants.push(r.oid);
         }
     }
@@ -131,28 +139,14 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
         ensure_object_closure(transport, repo, url, tip)?;
     }
 
-    let specs = fetch_specs_for(&repo.common_dir().join("config"), remote_name);
-    let mut updated = Vec::new();
-    for r in &ad.refs {
-        for spec in &specs {
-            if let Some(dest) = map_refspec(spec, &r.name) {
-                repo.refs_mut()
-                    .update(&dest, &r.oid, None)
-                    .map_err(|e| RemoteError::Msg(e.to_string()))?;
-                updated.push((dest, r.oid));
-                break;
-            }
-        }
-    }
+    let stored = store_refs(repo, ad, &specs, opts)?;
     if let Some(branch) = &head_branch
         && let Some(rest) = branch.strip_prefix("refs/heads/")
     {
         let tracking = format!("refs/remotes/{remote_name}/{rest}");
         let sym = format!("refs/remotes/{remote_name}/HEAD");
         if let Some(oid) = head_oid {
-            repo.refs_mut()
-                .update(&tracking, &oid, None)
-                .map_err(|e| RemoteError::Msg(e.to_string()))?;
+            opts.store(repo, branch, &tracking, &oid)?;
         }
         repo.refs_mut()
             .set_symbolic(&sym, &tracking)
@@ -160,7 +154,9 @@ pub(crate) fn fetch_dumb_with<T: Transport>(
     }
 
     Ok(FetchOutcome {
-        updated,
+        updated: stored.updated,
+        kept_tags: stored.kept_tags,
+        asked_tags: stored.asked_tags,
         head_branch,
         head_oid,
     })
@@ -278,12 +274,13 @@ fn ensure_object_closure<T: Transport>(
                 }
             }
             ObjectKind::Tag => {
-                if let Ok(text) = std::str::from_utf8(&obj.payload)
-                    && let Some(hex) = text.lines().next().and_then(|l| l.strip_prefix("object "))
-                    && let Ok(target) = Oid::from_hex(hex.trim())
-                {
-                    frontier.push(target);
-                }
+                let first = obj.payload.split(|b| *b == b'\n').next();
+                let hex = first.and_then(|line| line.strip_prefix(b"object "));
+                let target = hex
+                    .and_then(|hex| std::str::from_utf8(hex).ok())
+                    .and_then(|hex| Oid::from_hex(hex).ok())
+                    .ok_or_else(|| RemoteError::Msg(format!("tag {oid} names no object")))?;
+                frontier.push(target);
             }
             ObjectKind::Blob => {}
         }

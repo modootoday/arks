@@ -61,7 +61,7 @@ duplicate	crates/arks-remote/src/checkout.rs	220
 duplicate	crates/arks-remote/src/checkout/missing.rs	20
 duplicate	crates/arks-remote/src/config.rs	50
 duplicate	crates/arks-remote/src/credential.rs	10
-duplicate	crates/arks-remote/src/fetch.rs	130
+duplicate	crates/arks-remote/src/fetch.rs	70
 duplicate	crates/arks-remote/src/git.rs	30
 duplicate	crates/arks-remote/src/push.rs	10
 duplicate	crates/arks-remote/src/ssh.rs	30
@@ -190,7 +190,7 @@ file	crates/arks-kinetic/src/store/mod.rs	1850
 file	crates/arks-pack/src/bitmap.rs	1400
 file	crates/arks-remote/src/checkout.rs	1550
 file	crates/arks-remote/src/credential.rs	1450
-file	crates/arks-remote/src/fetch.rs	1500
+file	crates/arks-remote/src/fetch.rs	1450
 file	crates/arks-revset/src/eval.rs	1100
 file	crates/arks-server/src/ref_gate.rs	1150
 file	crates/arks-server/src/serve/connection.rs	1400
@@ -316,7 +316,7 @@ function	crates/arks-net/src/h2/client.rs::process_client_frame	250
 function	crates/arks-net/src/h2/server.rs::process_server_frame	300
 function	crates/arks-pack/src/bitmap.rs::PackBitmap::from_bytes	250
 function	crates/arks-pack/src/midx.rs::MultiPackIndex::from_bytes	200
-function	crates/arks-remote/src/fetch.rs::apply_fetch_from_ad	250
+function	crates/arks-remote/src/fetch.rs::apply_fetch_from_ad	200
 function	crates/arks-remote/src/fetch.rs::apply_fetch_v2	350
 function	crates/arks-revset/src/core_eval.rs::eval_pure_depth	300
 function	crates/arks-revset/src/eval.rs::eval_set_depth	300
@@ -469,8 +469,8 @@ function	crates/arks/src/cmd/policy.rs::evaluate_policy_with_context	300
 function	crates/arks/src/cmd/push.rs::cmd_push	450
 function	crates/arks/src/cmd/range_diff/assign.rs::assign	200
 function	crates/arks/src/cmd/rebase.rs::pick	200
-function	crates/arks/src/cmd/rebase.rs::start	400
-function	crates/arks/src/cmd/remote_local.rs::fetch_local	500
+function	crates/arks/src/cmd/rebase.rs::start	350
+function	crates/arks/src/cmd/remote_local.rs::fetch_local	350
 function	crates/arks/src/cmd/rev_list.rs::cmd_rev_list	400
 function	crates/arks/src/cmd/revwalk.rs::raw_walk	200
 function	crates/arks/src/cmd/revwalk.rs::walk	300

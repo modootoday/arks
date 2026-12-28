@@ -14,6 +14,8 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub(crate) mod kept;
+
 fn zero_oid_hex(len: usize) -> String {
     "0".repeat(len)
 }

@@ -279,7 +279,7 @@ impl Log {
 }
 
 /// The ref that `name` stands for by the rules of gitrevisions(7), links followed.
-fn full_name(repo: &Repository, name: &str) -> Option<String> {
+pub(crate) fn full_name(repo: &Repository, name: &str) -> Option<String> {
     let name = if name == "@" { "HEAD" } else { name };
     let mut full = [
         name.to_string(),

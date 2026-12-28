@@ -46,6 +46,7 @@ pub mod kinetic;
 pub mod lfs;
 mod local;
 mod ls_remote;
+mod move_ref;
 mod os_store;
 mod push;
 mod shallow;
@@ -53,6 +54,7 @@ mod smudge_rules;
 mod ssh;
 pub mod ssh_agent;
 pub mod ssh_config;
+mod store_refs;
 mod transport;
 mod unfinished;
 mod url;
@@ -100,12 +102,14 @@ pub use local::{
     copy_objects, is_local_remote, local_refs, open_local_remote, start_relative_paths_at,
 };
 pub use ls_remote::{RemoteRef, ls_remote, ls_remote_for_push, ls_remote_with_head};
+pub use move_ref::MoveRef;
 pub use os_store::{OsStore, run_os_store_helper, select_os_store};
 pub use push::{
     PushOptions, PushRefResult, PushRefStatus, PushUpdate, push_git, push_git_report,
     push_git_with, push_http, push_http_report, push_http_with, push_remote, push_remote_report,
     push_remote_with, push_ssh, push_ssh_report, push_ssh_with,
 };
+pub use store_refs::KeptTag;
 pub use transport::{HttpRequest, HttpResponse, RecordedExchange, RecordedTransport, Transport};
 pub use unfinished::{UnfinishedClone, clear_unfinished_clones, clones_are_ending};
 pub use url::{GitDaemonUrl, HttpRemoteUrl, LocalRemoteUrl, SshRemoteUrl};

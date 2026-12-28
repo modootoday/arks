@@ -20,6 +20,7 @@ use options::{Listing, Naming, Options};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use tips::Tip;
+pub(crate) use tips::full_name;
 
 /// The colours of the columns, from the left; the thirteenth column starts again.
 const COLUMN_COLOURS: [&str; 12] = [

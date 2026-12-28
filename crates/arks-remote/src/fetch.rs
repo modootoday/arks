@@ -25,12 +25,13 @@ use crate::advertise::{
     AdvertisedRef, Advertisement, cap_advertised, content_type_is, ensure_remote_object_format,
     parse_advertisement, parse_pack_advertisement, symref_target,
 };
-use crate::config::{fetch_specs_for, map_refspec};
+use crate::config::map_refspec;
 use crate::error::RemoteError;
 use crate::git::{GitDaemonService, GitDaemonSession};
 use crate::http::UreqTransport;
 use crate::shallow::{apply_shallow_update, read_shallow, write_shallow};
 use crate::ssh::{SshService, SshSession};
+use crate::store_refs::{KeptTag, specs_of, store_refs};
 use crate::transport::{HttpRequest, Transport, header, require_success};
 use crate::url::{GitDaemonUrl, SshRemoteUrl, join_url};
 use arks_oid::Oid;
@@ -69,6 +70,10 @@ pub struct FetchOptions {
     /// point into the fetched history, `Some(true)` fetches every advertised
     /// tag (`--tags`, and `git clone`), `Some(false)` fetches none (`--no-tags`).
     pub tags: Option<bool>,
+    /// Refspecs for tags from the command line, such as `refs/tags/v1:refs/tags/v1`.
+    pub tag_specs: Vec<String>,
+    /// `--force`: also a tag that is here with another object moves.
+    pub force: bool,
     /// What of a received pack is flushed to the disk (`core.fsync`).
     pub pack_flush: Flush,
     /// Protocol v2 `server-option=<val>` strings sent in the capability section.
@@ -78,12 +83,18 @@ pub struct FetchOptions {
     /// Explicit Protocol v2 override (`Some(true)` prefer v2, `Some(false)` force v1,
     /// `None` follow env/config with default v2 and automatic v1 fallback).
     pub protocol_v2: Option<bool>,
+    /// How a ref is moved, for a log with an entry about it. `None` only moves it.
+    pub move_ref: Option<crate::move_ref::MoveRef>,
 }
 
 /// Refs updated by one fetch, plus the peer HEAD branch when advertised.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FetchOutcome {
     pub updated: Vec<(String, Oid)>,
+    /// Tags that stay as they are here.
+    pub kept_tags: Vec<KeptTag>,
+    /// The refs that [`FetchOptions::tag_specs`] took, with their objects.
+    pub asked_tags: Vec<(String, Oid)>,
     pub head_branch: Option<String>,
     pub head_oid: Option<Oid>,
 }
@@ -658,7 +669,7 @@ fn apply_fetch_v2<P: V2Peer>(
     }
 
     let (mut head_branch, mut head_oid) = head_from_ad(&ad);
-    let specs = fetch_specs_for(&repo.common_dir().join("config"), remote_name);
+    let specs = specs_of(repo, remote_name, &ad, opts)?;
 
     let (wants, want_refs): (Vec<Oid>, Vec<String>) = if use_ref_in_want {
         (Vec::new(), opts.want_refs.clone())
@@ -694,9 +705,9 @@ fn apply_fetch_v2<P: V2Peer>(
 
     if wants.is_empty() && want_refs.is_empty() {
         return Ok(FetchOutcome {
-            updated: Vec::new(),
             head_branch,
             head_oid,
+            ..Default::default()
         });
     }
 
@@ -854,25 +865,13 @@ fn apply_fetch_v2<P: V2Peer>(
 
     if opts.want_oids.is_some() {
         return Ok(FetchOutcome {
-            updated: Vec::new(),
             head_branch,
             head_oid,
+            ..Default::default()
         });
     }
 
-    let mut updated = Vec::new();
-    for r in &ad.refs {
-        for spec in &specs {
-            if let Some(dest) = map_refspec(spec, &r.name) {
-                repo.refs_mut()
-                    .update(&dest, &r.oid, None)
-                    .map_err(|e| RemoteError::Msg(e.to_string()))?;
-                updated.push((dest, r.oid));
-                break;
-            }
-        }
-    }
-    store_fetched_tags(repo, &ad, opts.tags, &mut updated)?;
+    let stored = store_refs(repo, &ad, &specs, opts)?;
     if let Some(branch) = &head_branch
         && let Some(rest) = branch.strip_prefix("refs/heads/")
     {
@@ -883,7 +882,9 @@ fn apply_fetch_v2<P: V2Peer>(
             .map_err(|e| RemoteError::Msg(e.to_string()))?;
     }
     Ok(FetchOutcome {
-        updated,
+        updated: stored.updated,
+        kept_tags: stored.kept_tags,
+        asked_tags: stored.asked_tags,
         head_branch,
         head_oid,
     })
@@ -920,7 +921,7 @@ where
     ensure_remote_object_format(repo, ad)?;
 
     let (head_branch, head_oid) = head_from_ad(ad);
-    let specs = fetch_specs_for(&repo.common_dir().join("config"), remote_name);
+    let specs = specs_of(repo, remote_name, ad, opts)?;
     let wants: Vec<Oid> = if let Some(extra) = &opts.want_oids {
         extra.clone()
     } else {
@@ -944,9 +945,9 @@ where
     };
     if wants.is_empty() {
         return Ok(FetchOutcome {
-            updated: Vec::new(),
             head_branch,
             head_oid,
+            ..Default::default()
         });
     }
 
@@ -1061,25 +1062,13 @@ where
     // Demand-fetch (want_oids) only fills missing objects; do not rewrite tracking refs.
     if opts.want_oids.is_some() {
         return Ok(FetchOutcome {
-            updated: Vec::new(),
             head_branch,
             head_oid,
+            ..Default::default()
         });
     }
 
-    let mut updated = Vec::new();
-    for r in &ad.refs {
-        for spec in &specs {
-            if let Some(dest) = map_refspec(spec, &r.name) {
-                repo.refs_mut()
-                    .update(&dest, &r.oid, None)
-                    .map_err(|e| RemoteError::Msg(e.to_string()))?;
-                updated.push((dest, r.oid));
-                break;
-            }
-        }
-    }
-    store_fetched_tags(repo, ad, opts.tags, &mut updated)?;
+    let stored = store_refs(repo, ad, &specs, opts)?;
     if let Some(branch) = &head_branch
         && let Some(rest) = branch.strip_prefix("refs/heads/")
     {
@@ -1090,46 +1079,12 @@ where
             .map_err(|e| RemoteError::Msg(e.to_string()))?;
     }
     Ok(FetchOutcome {
-        updated,
+        updated: stored.updated,
+        kept_tags: stored.kept_tags,
+        asked_tags: stored.asked_tags,
         head_branch,
         head_oid,
     })
-}
-
-/// Store advertised `refs/tags/*` per git-fetch TAG AUTO-FOLLOWING: with
-/// `--tags` every tag, by default every tag whose object is now local (the
-/// peer sent it, or it already was), never with `--no-tags`. A tag that
-/// already exists locally is left alone, as git does without `--force`; a
-/// configured refspec that already wrote the ref is not repeated.
-fn store_fetched_tags(
-    repo: &mut Repository,
-    ad: &Advertisement,
-    mode: Option<bool>,
-    updated: &mut Vec<(String, Oid)>,
-) -> Result<(), RemoteError> {
-    if mode == Some(false) {
-        return Ok(());
-    }
-    for r in &ad.refs {
-        if !r.name.starts_with("refs/tags/") || updated.iter().any(|(n, _)| n == &r.name) {
-            continue;
-        }
-        if repo.refs().resolve(&r.name).is_ok() {
-            continue;
-        }
-        let present = repo
-            .store()
-            .exists(&r.oid)
-            .map_err(|e| RemoteError::Msg(e.to_string()))?;
-        if !present {
-            continue;
-        }
-        repo.refs_mut()
-            .update(&r.name, &r.oid, None)
-            .map_err(|e| RemoteError::Msg(e.to_string()))?;
-        updated.push((r.name.clone(), r.oid));
-    }
-    Ok(())
 }
 
 /// Claimed filter-spec gate (S1/O2 + FS4 + G6 + sparse:oid).
