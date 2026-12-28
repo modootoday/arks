@@ -27,6 +27,9 @@ const RECEIVE_RES: &str = "application/x-git-receive-pack-result";
 pub struct HttpRequest {
     pub method: String,
     pub path: String,
+    /// With `serve --root`, the front of the requested path that names the repository, such as
+    /// `/r.git`; `path` is the rest then. Empty when `path` is whole.
+    pub repo_path: String,
     pub query: String,
     pub body: Vec<u8>,
     /// Raw `Git-Protocol` header value (e.g. `version=2`), if present.
@@ -62,6 +65,7 @@ impl HttpRequest {
         Self {
             method: method.into(),
             path: path.into(),
+            repo_path: String::new(),
             query: query.into(),
             body,
             git_protocol: None,

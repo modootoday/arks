@@ -584,6 +584,7 @@ pub fn handle_multi_repo_full(
 
     let mut sub_req = req.clone();
     sub_req.path = rest.clone();
+    sub_req.repo_path = path.strip_suffix(rest.as_str()).unwrap_or("").to_string();
 
     // Git Smart/Dumb HTTP, WebDAV & LFS traffic for `/<repo>.git/...`
     let is_dav = crate::dav::is_dav_method(&sub_req.method);

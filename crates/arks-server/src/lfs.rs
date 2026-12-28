@@ -148,7 +148,7 @@ fn handle_batch(
     };
 
     let host = req.host.as_deref().unwrap_or("127.0.0.1");
-    let base_lfs = format!("{scheme}://{host}{repo_prefix}/info/lfs");
+    let base_lfs = format!("{scheme}://{host}{}{repo_prefix}/info/lfs", req.repo_path);
     let auth_header = req.authorization.as_deref();
 
     let mut out_objs = Vec::with_capacity(objs.len());
@@ -344,6 +344,7 @@ mod tests {
                 let req = HttpRequest {
                     method: "PUT".into(),
                     path: format!("/info/lfs/objects/{o}"),
+                    repo_path: String::new(),
                     query: String::new(),
                     body,
                     git_protocol: None,
