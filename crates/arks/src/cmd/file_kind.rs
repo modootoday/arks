@@ -97,24 +97,56 @@ impl FileKinds {
     }
 }
 
-/// `content` as text: the output of the program `command`, which gets the name of a file with the
-/// content as its last argument. `git_dir` takes that file.
-pub(crate) fn run_textconv(git_dir: &Path, command: &str, content: &[u8]) -> CliResult<Vec<u8>> {
+/// `content` of the file `path` as text: the output of the program `command`. Its last argument is
+/// the name of a file with the content. The last part of that name is the last part of `path`,
+/// because a program can choose by the extension. `git_dir` takes the file.
+pub(crate) fn run_textconv(
+    git_dir: &Path,
+    command: &str,
+    path: &str,
+    content: &[u8],
+) -> CliResult<Vec<u8>> {
+    let directory = own_directory(git_dir)?;
+    let output = convert(command, &directory.join(name_for_textconv(path)), content);
+    let _ = std::fs::remove_dir_all(&directory);
+    output
+}
+
+/// A new directory in `git_dir`, for one temporary file.
+fn own_directory(git_dir: &Path) -> CliResult<PathBuf> {
     let pid = std::process::id();
-    let mut names = (0u32..).map(|n| git_dir.join(format!("arks-textconv-{pid}-{n}")));
-    let file = names
-        .find(|name| std::fs::symlink_metadata(name).is_err())
-        .ok_or_else(|| CliError::fatal("no name is free for a temporary file"))?;
-    std::fs::write(&file, content)?;
+    for n in 0u32.. {
+        let directory = git_dir.join(format!("arks-textconv-{pid}-{n}"));
+        match std::fs::create_dir(&directory) {
+            Ok(()) => return Ok(directory),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(CliError::fatal("no name is free for a temporary file"))
+}
+
+/// The last part of `path`. On Windows `_` replaces the characters that no file name can have.
+fn name_for_textconv(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let is_refused = |c: char| c.is_control() || r#"<>:"\|?*"#.contains(c);
+    match cfg!(windows) {
+        true => name.replace(is_refused, "_"),
+        false => name.to_string(),
+    }
+}
+
+/// Writes `content` to `file` and runs `command` on it.
+fn convert(command: &str, file: &Path, content: &[u8]) -> CliResult<Vec<u8>> {
+    std::fs::write(file, content)?;
     let output = shell_command()
         .arg("-c")
         .arg(format!("{command} \"$@\""))
         .arg(command)
-        .arg(shell_path_arg(&file))
+        .arg(shell_path_arg(file))
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit())
         .output();
-    let _ = std::fs::remove_file(&file);
     match output {
         Ok(output) if output.status.success() => Ok(output.stdout),
         _ => Err(CliError::fatal(format!(

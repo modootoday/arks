@@ -163,6 +163,43 @@ fn textconv_converts_the_patch_of_porcelain_commands() {
     assert!(!mail.contains("+MORE"), "{mail}");
 }
 
+/// The program can choose by the extension: the last part of the name that it gets is the last
+/// part of the path.
+#[test]
+fn textconv_gets_the_name_of_the_file() {
+    let (_dir, root) = repo("*.txt diff=named\n");
+    out(
+        &root,
+        &[
+            "config",
+            "diff.named.textconv",
+            "f() { echo \"${1##*/}\"; cat \"$1\"; }; f",
+        ],
+    );
+    let names = ["two words.txt", "-n.txt", "it's $HOME.txt", "t.txt"];
+    for name in names {
+        fs::write(root.join("d").join(name), "hello\n").unwrap();
+    }
+    out(&root, &["add", "d"]);
+    out(&root, &["commit", "-qm", "names"]);
+    for name in names {
+        let path = format!("d/{name}");
+        append(&root, &path, "more\n");
+        let hunk = format!("@@ -1,2 +1,3 @@\n {name}\n hello\n+more\n");
+        let shown = out(&root, &["diff", "--", &path]);
+        assert!(shown.ends_with(&hunk), "{shown}");
+    }
+    out(&root, &["commit", "-qam", "more"]);
+    let shown = out(
+        &root,
+        &["show", "--format=", "HEAD", "--", "d/two words.txt"],
+    );
+    assert!(
+        shown.ends_with(" two words.txt\n hello\n+more\n"),
+        "{shown}"
+    );
+}
+
 #[test]
 fn failing_textconv_is_an_error() {
     let (_dir, root) = repo("*.txt diff=bad\n");
