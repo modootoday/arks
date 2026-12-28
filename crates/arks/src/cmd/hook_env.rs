@@ -169,8 +169,17 @@ impl HookPlace {
         path.to_string_lossy().into_owned()
     }
 
-    /// Let `hook` start here, with the variables that git sets.
+    /// Let the hook `name` start here, with the variables that git sets.
     pub(crate) fn apply(&self, hook: &mut Command, name: &str) {
+        self.set(hook, WITH_INDEX.contains(&name));
+    }
+
+    /// The same for the editor of a commit message, which is told of the index too.
+    pub(crate) fn apply_to_editor(&self, editor: &mut Command) {
+        self.set(editor, true);
+    }
+
+    fn set(&self, hook: &mut Command, index: bool) {
         hook.current_dir(&self.dir).env("GIT_PREFIX", &self.prefix);
         if let Some(dir) = &self.git_dir {
             hook.env("GIT_DIR", hook_env_path(dir));
@@ -178,7 +187,7 @@ impl HookPlace {
         if let Some(dir) = &self.work_tree {
             hook.env("GIT_WORK_TREE", hook_env_path(dir));
         }
-        if !self.own || !WITH_INDEX.contains(&name) {
+        if !self.own || !index {
             return;
         }
         let other = INDEX.lock().unwrap_or_else(|e| e.into_inner()).clone();
