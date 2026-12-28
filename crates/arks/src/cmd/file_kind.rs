@@ -62,9 +62,8 @@ impl FileKinds {
         let found = known().get(directory).cloned();
         let attributes = found.unwrap_or_else(|| {
             // Without a work tree there are `info/attributes` and `core.attributesFile`.
-            let in_work = |name: &str| std::fs::read_to_string(work.as_ref()?.join(name)).ok();
-            let top = work.as_ref().unwrap_or(git_dir);
-            let read = Arc::new(Attributes::load_with(top, git_dir, path, &in_work));
+            let in_work = |name: &str| arks_repo::read_attribute_file(&work.as_ref()?.join(name));
+            let read = Arc::new(Attributes::load_with(git_dir, path, &in_work));
             known().insert(directory.to_string(), Arc::clone(&read));
             read
         });
