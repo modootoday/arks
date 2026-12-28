@@ -436,7 +436,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     let result = crate::cmd::cmd_reset(args);
     let moved = before.has_moved();
     // Without `--hard`, `--keep` or `--merge` the files in the work tree stay.
-    let files = match crate::cmd::working_tree::reset_mode(args) {
+    let files = match crate::cmd::reset_head::reset_mode(args) {
         Some("soft") | None => return result,
         Some("hard") => result.is_ok(),
         Some("keep" | "merge") => result.is_ok() && moved,
