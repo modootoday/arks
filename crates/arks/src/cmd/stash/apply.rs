@@ -94,7 +94,7 @@ pub(super) fn stash_apply(
     let w = named.commit;
     let wc = crate::cmd::log_format::read_commit(&repo, &w)?;
     refuse_unmerged(&read_index(&repo)?)?;
-    let conflicted = apply_tracked(&mut repo, &w, &wc, says, with_index);
+    let conflicted = apply_tracked(&mut repo, &wc, says, with_index);
     if let Err(stop @ (Stop::Before(_) | Stop::Unmerged(_) | Stop::Other(_))) = conflicted {
         return Err(stop);
     }

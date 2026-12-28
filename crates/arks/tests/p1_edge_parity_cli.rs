@@ -408,7 +408,7 @@ fn merge_rename_rename_1to2_conflicts_fail_closed() {
 }
 
 #[test]
-fn stash_push_keep_index_then_stash_branch_succeeds() {
+fn stash_push_keep_index_then_stash_branch_conflicts() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     ok_stdout(dir, &["init", "-b", "main"]);
@@ -430,13 +430,17 @@ fn stash_push_keep_index_then_stash_branch_succeeds() {
         "staged\n"
     );
 
-    ok_stdout(dir, &["stash", "branch", "from-stash"]);
+    // The staged version is still there, and the entry has another one of the same line: git
+    // 2.43.0 and 2.56.1 stop with a conflict on the new branch and keep the entry.
+    let out = run_arks(dir, &["stash", "branch", "from-stash"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert_eq!(
         fs::read_to_string(dir.join("tracked.txt"))
             .unwrap()
             .replace("\r\n", "\n"),
-        "unstaged\n"
+        "<<<<<<< Updated upstream\nstaged\n=======\nunstaged\n>>>>>>> Stashed changes\n"
     );
+    assert_eq!(ok_stdout(dir, &["stash", "list"]).lines().count(), 1);
     assert_eq!(
         fs::read_to_string(dir.join("untracked_s.txt"))
             .unwrap()
