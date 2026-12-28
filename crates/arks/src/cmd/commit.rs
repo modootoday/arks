@@ -11,11 +11,12 @@
 use crate::cmd::commit_amend::{leaves_nothing, show_nothing};
 use crate::cmd::commit_at_stop;
 use crate::cmd::commit_author::GivenAuthor;
+use crate::cmd::commit_lock::StagedInLock;
 use crate::cmd::commit_paths::{
     check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
 };
 use crate::cmd::commit_staged::{
-    HookIndex, after_pre_commit, move_head, staged, tree_of, tree_to_commit,
+    HookIndex, Staged, after_pre_commit, move_head, staged, tree_of, tree_to_commit,
 };
 use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_dated};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
@@ -26,7 +27,6 @@ use crate::cmd::sign::{sign_commit, want_sign_commit};
 use crate::cmd::trailers::{self, Cleanup, IfExists, IfMissing, NewTrailer, Where};
 use crate::error::{CliError, CliResult};
 use crate::util::{expand_index_if_sparse, open_repo, read_index, read_index_raw, work_tree};
-use arks_index::SavedIndex;
 use arks_index::sort_entries;
 use arks_object::{Commit, ObjectKind, RawObject, Signature};
 use arks_oid::Oid;
@@ -508,7 +508,9 @@ fn clear_assume_unchanged(pathspecs: &[String]) -> CliResult<()> {
 
 /// Stage what the commit takes and return the index entries to commit (plus the
 /// original `Index` when committing the full stage-0 index cleanly for `TREE` stamping).
-fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<arks_index::Index>)> {
+///
+/// `lock` gets the one of a commit that stages something itself.
+fn prepare_index(o: &Opts, lock: &mut Option<StagedInLock>) -> CliResult<Staged> {
     // `--only` (the default with paths) commits HEAD plus the named paths: what
     // the merge brought into the other files would be missing from the result
     // while both parents are recorded. Git refuses too (git-commit(1)).
@@ -523,14 +525,15 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     if !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive {
         check_pathspecs_known(&o.pathspecs)?;
     }
-    dry_run_index::refuse_locked(&open_repo()?)?;
+    let repo = open_repo()?;
+    if !o.dry_run && stages(o) {
+        *lock = Some(StagedInLock::new(&repo)?);
+    } else {
+        dry_run_index::refuse_locked(&repo)?;
+    }
     if o.all {
         cmd_add(&["-u".into()])?;
     }
-    // git holds the lock while it asks, so that what others add does not come into the commit.
-    let asks = o.patch || o.interactive;
-    let lock = asks.then(|| crate::index_lock::keep(&open_repo()?));
-    let lock = lock.transpose()?;
     if o.patch {
         let mut a = vec!["-p".to_string(), "--".to_string()];
         a.extend(o.pathspecs.iter().cloned());
@@ -551,8 +554,6 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     } else {
         read_index(&repo)?
     };
-    // What others stage from here on is not in the commit.
-    drop(lock);
     // An unmerged path has no stage-0 entry, so committing now would record
     // it as deleted (#1003). Git refuses the same way (git-commit(1)), except
     // for `--dry-run`, which shows the status, and for named paths, which are
@@ -599,15 +600,20 @@ fn prepare_index(o: &Opts) -> CliResult<(Vec<arks_index::IndexEntry>, Option<ark
     Ok(staged(index, o.pathspecs.is_empty()))
 }
 
+/// Does the commit stage something itself?
+fn stages(o: &Opts) -> bool {
+    o.all || o.patch || o.interactive || !o.pathspecs.is_empty()
+}
+
 /// `--dry-run` and the status formats: show what would be committed and exit 1
 /// when nothing would be. What it stages goes into an index of its own.
 fn dry_run(p: &Parsed, o: &Opts) -> CliResult<()> {
     let repo = open_repo()?;
-    let stages = o.all || o.patch || o.interactive || !o.pathspecs.is_empty();
+    let stages = stages(o);
     dry_run_index::refuse_locked(&repo)?;
     let _own_index = stages.then(|| DryRunIndex::new(&repo)).transpose()?;
     let committable = (|| -> CliResult<bool> {
-        let (entries, _) = prepare_index(o)?;
+        let (entries, _) = prepare_index(o, &mut None)?;
         let repo = open_repo()?;
         let mut index = read_index_raw(&repo)?;
         let has_sparse = entries.iter().any(arks_index::IndexEntry::is_sparse_dir);
@@ -767,24 +773,6 @@ pub(super) fn scan_staged_commit_secrets(
 }
 
 pub fn cmd_commit(args: &[String]) -> CliResult<()> {
-    let mut before = None;
-    let res = commit_with_index_snapshot(args, &mut before);
-    // A commit that fails after `-a` or paths staged content (a rejecting
-    // hook, a signing failure) leaves the index as it was: Git stages into a
-    // temporary index and discards it (#1017). Nothing is restored once a
-    // commit exists, whatever failed afterwards.
-    if res.is_err()
-        && let Some(index) = before
-        && let Err(e) = index.put_back()
-    {
-        eprintln!("warning: the index was not put back: {e}");
-    }
-    res
-}
-
-/// `before` gets the index as it is before `-a` or paths stage anything, until there is a
-/// commit.
-fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) -> CliResult<()> {
     let p = parse(
         "commit",
         args,
@@ -814,6 +802,8 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     // A bad `--author` or `--date` counts before the hook.
     let given = GivenAuthor::read(o.author.as_deref(), o.date.as_deref())?;
     let reword = o.fixup.as_deref().is_some_and(|f| f.starts_with("reword:"));
+    // What `-a` or paths stage is in `index.lock` until there is a commit (#1017).
+    let mut lock = None;
     let (entries, index) = if reword {
         // `--fixup=reword:` records only a message: the tree stays HEAD's.
         let repo = open_repo()?;
@@ -825,10 +815,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         }
         (v, None)
     } else {
-        if (o.all || !o.pathspecs.is_empty()) && !o.patch && !o.interactive {
-            *before = SavedIndex::take(&open_repo()?.index_path());
-        }
-        prepare_index(&o)?
+        prepare_index(&o, &mut lock)?
     };
     let mut repo = open_repo()?;
     let merge_heads: Vec<Oid> = fs::read_to_string(repo.git_dir().join("MERGE_HEAD"))
@@ -842,7 +829,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     let may_be_empty = !merge_heads.is_empty() || o.allow_empty || reword;
     let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
     let whole = o.pathspecs.is_empty();
-    let staged_now = !reword && (o.all || !whole || o.patch || o.interactive);
+    let staged_now = !reword && stages(&o);
     let only = paths.then_some(&entries[..]);
     let mut for_hooks = HookIndex::new(&repo, o.no_verify, only, staged_now)?;
     let after = after_pre_commit(&repo, o.no_verify, &mut for_hooks, whole)?;
@@ -857,7 +844,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         && leaves_nothing(&repo, head.filter(|_| o.amend), first.0, entries.is_empty())?;
     if nothing {
         // git prints the status (what is not staged) and exits 1. For named paths that
-        // is the state on top of HEAD; the index comes back with the error.
+        // is the state on top of HEAD; it goes with the lock.
         if paths {
             let mut index = read_index(&repo)?;
             index.entries = entries;
@@ -962,7 +949,10 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     };
     let reflog_msg = format!("{what}: {subject}");
     move_head(&mut repo, head.as_ref(), &coid, &reflog_msg)?;
-    *before = None;
+    drop(for_hooks);
+    if let Some(lock) = lock {
+        lock.keep()?;
+    }
     crate::cmd::rerere::auto_rerere(&repo, None)?;
     crate::cmd::pick::leave(&repo, false);
     crate::cmd::operation::forget_merge(&repo);
@@ -972,7 +962,6 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         let show = o.date.is_some() || taken && !o.reset_author;
         print_commit_summary_dated(&repo, &coid, Some(show))?;
     }
-    drop(for_hooks);
     hook_points::after_commit(&repo, head.as_ref().filter(|_| o.amend), &coid);
     crate::cmd::merge_autostash::bring_back(&repo)
 }
