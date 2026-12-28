@@ -8,7 +8,8 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-apply>.
 
-use std::collections::HashMap;
+use arks_object::FilePatch;
+use std::collections::{HashMap, HashSet};
 
 /// The contents and the mode of a file.
 type File = (Vec<u8>, u32);
@@ -34,6 +35,8 @@ pub(super) struct Patched {
     now: HashMap<String, Option<Vec<u8>>>,
     going: Vec<String>,
     made: Vec<(String, File)>,
+    /// Names that this patch file takes from a file: another one can have them.
+    let_go: HashSet<String>,
 }
 
 impl Patched {
@@ -64,8 +67,24 @@ impl Patched {
         self.made.push((path.to_owned(), (bytes, mode)));
     }
 
-    /// The next part is from another patch file: it finds the files as this one leaves them.
-    pub(super) fn next_patch(&mut self) {
+    /// Whether `path` is free for a file with a new name; `None` when that is for the work tree
+    /// and the index to say.
+    pub(super) fn is_free(&self, path: &str) -> Option<bool> {
+        if self.let_go.contains(path) {
+            return Some(true);
+        }
+        self.before.get(path).map(|(_, file)| file.is_none())
+    }
+
+    /// The next parts are `files`, from another patch file: they find the files as the one before
+    /// leaves them.
+    pub(super) fn next_patch(&mut self, files: &[FilePatch]) {
+        self.close();
+        let freed = files.iter().filter(|file| file.old_path != file.new_path);
+        self.let_go = freed.filter_map(|file| file.old_path.clone()).collect();
+    }
+
+    fn close(&mut self) {
         self.now.clear();
         let removed = std::mem::take(&mut self.going).into_iter();
         let made = std::mem::take(&mut self.made).into_iter();
@@ -78,7 +97,7 @@ impl Patched {
 
     /// What to write, each path once: the files to remove come first.
     pub(super) fn results(mut self) -> Vec<(String, Option<File>)> {
-        self.next_patch();
+        self.close();
         let mut results: Vec<_> = self.before.into_iter().collect();
         results.sort_by_key(|(_, (at, file))| (file.is_some(), *at));
         let results = results.into_iter();
@@ -112,8 +131,11 @@ mod tests {
     fn the_next_patch_file_starts_from_the_last_one() {
         let mut patched = Patched::default();
         rename(&mut patched, "f", "n", b"f");
-        patched.next_patch();
+        patched.next_patch(&[]);
         assert_eq!(patched.start("f", true), Start::Gone);
+        assert_eq!(patched.is_free("f"), Some(true));
+        assert_eq!(patched.is_free("n"), Some(false));
+        assert_eq!(patched.is_free("m"), None);
         assert_eq!(patched.start("n", true), Start::Made(b"f".to_vec()));
         rename(&mut patched, "n", "m", b"f");
         let names = patched.results().into_iter();
