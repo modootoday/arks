@@ -13,6 +13,7 @@
 mod edit;
 mod loc;
 mod query;
+mod text;
 mod types;
 mod writer;
 

@@ -51,7 +51,7 @@ duplicate	crates/arks/src/cmd/branch_cmd.rs	20
 duplicate	crates/arks/src/cmd/clone.rs	40
 duplicate	crates/arks/src/cmd/clone/from_bundle.rs	10
 duplicate	crates/arks/src/cmd/commit_graph.rs	30
-duplicate	crates/arks/src/cmd/config/writer.rs	30
+duplicate	crates/arks/src/cmd/config/text.rs	30
 duplicate	crates/arks/src/cmd/core/add.rs	10
 duplicate	crates/arks/src/cmd/core/mod.rs	70
 duplicate	crates/arks/src/cmd/diffcore/emit.rs	70
