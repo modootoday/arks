@@ -133,7 +133,8 @@ impl From<arks_remote::RemoteError> for CliError {
                     "error: RPC failed; curl 18 {e}\nfatal: the remote end hung up unexpectedly"
                 ),
             ),
-            // A failure at which Git dies.
+            // Failures at which Git dies.
+            e @ arks_remote::RemoteError::NoAnswer => Self::fatal(e.to_string()),
             arks_remote::RemoteError::Msg(m) if m.starts_with("fatal: ") => Self::Exit(128, m),
             other => Self::Msg(other.to_string()),
         }
