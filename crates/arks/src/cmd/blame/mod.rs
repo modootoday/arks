@@ -615,7 +615,7 @@ fn run(args: &[String], annotate: bool, sink: &mut dyn Write) -> CliResult<()> {
         });
     }
 
-    let mailmap = crate::cmd::mailmap::Mailmap::load(Some(&work), &cfg);
+    let mailmap = crate::cmd::mailmap::Mailmap::load(&repo, &cfg);
     let mut out = std::io::BufWriter::new(sink);
 
     // The walk: newest commit first; ties in insertion order.

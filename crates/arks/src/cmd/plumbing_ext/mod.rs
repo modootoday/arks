@@ -26,5 +26,5 @@ pub(crate) use packs::{Packs, flush_setting, is_to_stay, refuse_damaged_index};
 pub(crate) use refs_tx::{RefCheck, RefOp, RefUpdateOpts, update_ref_stdin, validate_object};
 pub(crate) use roots::{check_index_checksums, logged};
 pub(crate) use text_format::{
-    ColumnLayout, ColumnOpts, Mailmap, credential_store, expand_home, fmt_merge_msg, render_columns,
+    ColumnLayout, ColumnOpts, credential_store, expand_home, fmt_merge_msg, render_columns,
 };

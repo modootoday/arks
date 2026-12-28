@@ -13,6 +13,7 @@
 //! <https://git-scm.com/docs/git-diff-index>, <https://git-scm.com/docs/git-diff-files>,
 //! <https://git-scm.com/docs/diff-format>.
 
+use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diff_cmd::finish_output;
 use crate::cmd::diffcore::combined;
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
@@ -22,12 +23,16 @@ use crate::cmd::diffcore::sources::{
     WorktreeSourceCtx, index_entries, index_side, tree_sides, worktree_side_with_ctx,
 };
 use crate::cmd::diffcore::{self, Content, Pair, Side, flat_pairs};
-use crate::cmd::log_format::read_commit;
+use crate::cmd::log_cmd::format_commit_header;
+use crate::cmd::log_format::names::Names;
+use crate::cmd::log_format::{Pretty, read_commit};
+use crate::cmd::pretty::Chosen;
 use crate::cmd::shared::{ObjKind, peel_to_kind, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
@@ -48,7 +53,13 @@ struct Opts {
     missing_ok: bool,
     silent_missing: bool,
     stage: Option<u8>,
-    pretty: Option<String>,
+    /// `--pretty` and the like, as given.
+    formats: Vec<String>,
+    pretty: Option<Pretty>,
+    /// What the format shows besides the commit, loaded with the first one.
+    names: OnceCell<Names>,
+    date: DateStyle,
+    has_date: bool,
     revs: Vec<String>,
     specs: Vec<String>,
 }
@@ -104,10 +115,15 @@ fn parse(args: &[String]) -> CliResult<Opts> {
             "-1" | "--base" => o.stage = Some(1),
             "-2" | "--ours" => o.stage = Some(2),
             "-3" | "--theirs" => o.stage = Some(3),
-            "-v" => o.pretty = Some("medium".into()),
-            "--pretty" => o.pretty = Some("medium".into()),
-            x if x.starts_with("--pretty=") => o.pretty = Some(x[9..].to_string()),
-            x if x.starts_with("--format=") => o.pretty = Some(format!("tformat:{}", &x[9..])),
+            "-v" => o.formats.push("--pretty".into()),
+            "--pretty" | "--oneline" => o.formats.push(cur),
+            x if x.starts_with("--pretty=") || x.starts_with("--format=") => o.formats.push(cur),
+            x if x == "--date" || x.starts_with("--date=") => {
+                if let Some(style) = a.long_req("--date")? {
+                    o.date = DateStyle::parse(&style)?;
+                    o.has_date = true;
+                }
+            }
             x if x.starts_with('-') && x.len() > 1 => {
                 return Err(CliError::NotImplemented(format!("unsupported option: {x}")));
             }
@@ -117,6 +133,21 @@ fn parse(args: &[String]) -> CliResult<Opts> {
     }
     o.diff.finish()?;
     Ok(o)
+}
+
+/// Read the format of the commits.
+fn read_format(repo: &Repository, o: &mut Opts) -> CliResult<()> {
+    if o.formats.is_empty() {
+        return Ok(());
+    }
+    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let mut chosen = Chosen::none();
+    chosen.take(&mut o.formats, &config)?;
+    if !o.has_date {
+        o.date = chosen.date().unwrap_or_default();
+    }
+    o.pretty = chosen.pretty;
+    Ok(())
 }
 
 /// Raw output is the default; patch / stat formats imply recursion.
@@ -163,47 +194,44 @@ fn commit_header(
     repo: &Repository,
     o: &Opts,
     commit: &Oid,
-    parent: Option<&Oid>,
+    changes: bool,
 ) -> CliResult<()> {
     if o.no_commit_id {
         return Ok(());
     }
-    if let Some(p) = &o.pretty {
+    if let Some(pretty) = &o.pretty {
         let c = read_commit(repo, commit)?;
-        let user_format = p.contains('%') || p.starts_with("format:") || p.starts_with("tformat:");
-        // diff-tree shows full object names unless --abbrev is given.
-        let spec = if user_format && o.diff.abbrev.is_none() {
-            p.replace("%h", "%H")
-                .replace("%t", "%T")
-                .replace("%p", "%P")
-        } else {
-            p.clone()
+        let names = match o.names.get() {
+            Some(names) => names,
+            None => {
+                let mut names = Names::load(repo, pretty)?;
+                // diff-tree shows whole ids unless --abbrev is given.
+                names.abbrev = Some(match (o.diff.abbrev, o.diff.abbrev_given) {
+                    (Some(0), _) | (_, false) => usize::MAX,
+                    (Some(length), _) => length.max(4),
+                    (None, _) => crate::cmd::shared::default_abbrev_len(repo),
+                });
+                o.names.get_or_init(|| names)
+            }
         };
-        let text = crate::cmd::log_cmd::format_commit_header(
-            repo,
-            commit,
-            &c,
-            &spec,
-            &Default::default(),
-        )?;
-        out.write_all(text.as_bytes())?;
-        // A blank line separates the message from the diff, except after
+        let text = format_commit_header(repo, commit, &c, pretty, &o.date, names);
+        out.write_all(&text)?;
+        // A blank line separates the message from the changes, except after
         // the one-line format.
-        let separate = if user_format {
-            true
-        } else {
-            p != "oneline" && !text.ends_with("\n\n")
+        let separate = match pretty {
+            Pretty::Oneline => false,
+            Pretty::Format(text) | Pretty::TFormat(text) => !text.is_empty(),
+            Pretty::Mail { .. } => true,
+            _ => !text.ends_with(b"\n\n"),
         };
-        if o.diff.any_format() && !o.diff.no_output && separate {
+        let shown = o.diff.any_format() && !o.diff.no_output && !o.diff.quiet;
+        if changes && shown && separate {
             out.write_all(b"\n")?;
         }
         return Ok(());
     }
     let term: &[u8] = if o.diff.nul { b"\0" } else { b"\n" };
-    match parent {
-        Some(p) => write!(out, "{} (from {})", commit.to_hex(), p.to_hex())?,
-        None => write!(out, "{}", commit.to_hex())?,
-    }
+    write!(out, "{}", commit.to_hex())?;
     out.write_all(term)?;
     Ok(())
 }
@@ -220,16 +248,13 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
         if let Some(mode) = o.combined {
             let parents: Vec<Oid> = cm.parents.to_vec();
             let entries = combined::entries(c, &o.diff, &parents, commit, &o.specs)?;
-            if entries.is_empty() && !o.always && !o.diff.no_output {
-                return Ok(());
-            }
             let first_parent = if combined::wants_stat(&o.diff) {
                 let pt = read_commit(repo, &parents[0])?.tree;
                 tree_queue(c, o, Some(&pt), Some(&cm.tree))?
             } else {
                 Vec::new()
             };
-            commit_header(out, repo, o, commit, None)?;
+            commit_header(out, repo, o, commit, true)?;
             combined::emit(
                 out,
                 c,
@@ -247,7 +272,7 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
         }
         if !o.split_merges {
             if o.always {
-                commit_header(out, repo, o, commit, None)?;
+                commit_header(out, repo, o, commit, false)?;
             }
             return Ok(());
         }
@@ -257,7 +282,7 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
             if pairs.is_empty() && !o.always {
                 continue;
             }
-            commit_header(out, repo, o, commit, None)?;
+            commit_header(out, repo, o, commit, !pairs.is_empty())?;
             emit(out, c, &o.diff, ctx, &pairs)?;
         }
         return Ok(());
@@ -266,17 +291,17 @@ fn diff_commit(out: &mut impl Write, c: &Content<'_>, o: &Opts, commit: &Oid) ->
         Some(p) => Some(read_commit(repo, p)?.tree),
         None if o.root => None,
         None => {
-            if o.always || o.diff.no_output {
-                commit_header(out, repo, o, commit, None)?;
+            if o.always {
+                commit_header(out, repo, o, commit, false)?;
             }
             return Ok(());
         }
     };
     let pairs = tree_queue(c, o, parent_tree.as_ref(), Some(&cm.tree))?;
-    if pairs.is_empty() && !o.always && !o.diff.no_output {
+    if pairs.is_empty() && !o.always {
         return Ok(());
     }
-    commit_header(out, repo, o, commit, None)?;
+    commit_header(out, repo, o, commit, !pairs.is_empty())?;
     emit(out, c, &o.diff, ctx, &pairs)
 }
 
@@ -308,6 +333,7 @@ pub fn cmd_diff_tree(args: &[String]) -> CliResult<()> {
     defaults(&mut o);
     let repo = open_repo()?;
     configured_limit(&repo, &mut o)?;
+    read_format(&repo, &mut o)?;
     let c = Content::new(&repo);
     let ctx = EmitCtx {
         raw_full: true,

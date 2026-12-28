@@ -77,6 +77,8 @@ pub struct RevOpts {
     pub since_as_filter: bool,
     pub authors: Vec<String>,
     pub committers: Vec<String>,
+    /// The names that `authors` and `committers` are compared with.
+    pub mailmap: Option<crate::cmd::mailmap::Mailmap>,
     pub greps: Vec<String>,
     pub grep_reflog: Vec<String>,
     pub all_match: bool,

@@ -211,6 +211,11 @@ impl<T: Copy + Eq> Graph<T> {
         self.row = row;
     }
 
+    /// The columns in front of the text of the commit.
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
     /// True when the next row is the commit's `*` row.
     pub(crate) fn commit_row_next(&self) -> bool {
         self.row == Row::Commit

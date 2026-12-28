@@ -1,15 +1,17 @@
 //! Decorations, commit header formatting, and record/graph rendering for `log` and `show`.
 
 use super::follow;
-use super::options::LogOpts;
+use super::options::{Decorate, LogOpts};
 use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::combined;
 use crate::cmd::diffcore::emit::{EmitCtx, emit};
 use crate::cmd::diffcore::options::DiffOptions;
 use crate::cmd::diffcore::{self, Content, Pair};
-use crate::cmd::log_format::{FmtCtx, Pretty, expand_ctx, take_pretty};
+use crate::cmd::log_format::names::{Names, shows_mapped_names, shows_refs};
+use crate::cmd::log_format::{FmtCtx, Pretty, expand_ctx};
 use crate::cmd::log_graph::Graph;
 use crate::cmd::mailmap::Mailmap;
+use crate::cmd::pretty::{MailStyle, mail};
 use crate::cmd::revwalk::Walked;
 use crate::cmd::shared::{abbrev_hex, tag_target};
 use crate::error::CliResult;
@@ -43,7 +45,7 @@ pub(crate) fn decoration_labels(repo: &Repository) -> CliResult<HashMap<Oid, Vec
     decorations_filtered(repo, false, &[], &[])
 }
 
-pub(super) fn decorations_filtered(
+fn decorations_filtered(
     repo: &Repository,
     full: bool,
     include: &[String],
@@ -142,7 +144,70 @@ pub(super) struct HeaderFmt<'a> {
     pub(super) mailmap: Option<&'a Mailmap>,
     pub(super) log_size: bool,
     pub(super) show_signature: bool,
+    pub(super) mail: MailStyle,
     pub(super) ctx: FmtCtx<'a>,
+}
+
+/// The names that the headers of one command show, loaded as far as they are asked for.
+pub(super) struct Shown {
+    decorate: bool,
+    refs: Option<HashMap<Oid, Vec<String>>>,
+    mailmap: Option<Mailmap>,
+    /// For `%aN` and the like, which read the mailmap in any case.
+    names: Option<Mailmap>,
+}
+
+impl Shown {
+    pub(super) fn load(
+        repo: &Repository,
+        opts: &LogOpts,
+        cfg: &arks_config::ConfigSet,
+    ) -> CliResult<Self> {
+        let decorate = matches!(opts.decorate, Some(Decorate::Short | Decorate::Full));
+        let refs = (decorate || shows_refs(&opts.pretty)).then(|| {
+            decorations_filtered(
+                repo,
+                opts.decorate == Some(Decorate::Full),
+                &opts.decorate_refs,
+                &opts.decorate_refs_exclude,
+            )
+        });
+        let load = || Mailmap::load(repo, cfg);
+        Ok(Shown {
+            decorate,
+            refs: refs.transpose()?,
+            mailmap: opts.mailmap.then(load),
+            names: shows_mapped_names(&opts.pretty).then(load),
+        })
+    }
+}
+
+impl<'a> HeaderFmt<'a> {
+    pub(super) fn new(repo: &'a Repository, opts: &LogOpts, shown: &'a Shown) -> Self {
+        HeaderFmt {
+            repo,
+            pretty: opts.pretty.clone(),
+            decorate: shown.decorate,
+            abbrev: (opts.abbrev_commit == Some(true)).then_some(opts.abbrev),
+            parents: opts.parents,
+            children: None,
+            source: None,
+            mailmap: shown.mailmap.as_ref(),
+            log_size: opts.log_size,
+            show_signature: opts.show_signature,
+            mail: opts.mail.clone(),
+            ctx: FmtCtx {
+                date: opts.date.clone(),
+                decorations: shown.refs.as_ref(),
+                abbrev: Some(opts.abbrev),
+                repo: Some(repo),
+                reflog: None,
+                mark: None,
+                mailmap: shown.names.as_ref(),
+                indent: 0,
+            },
+        }
+    }
 }
 
 impl HeaderFmt<'_> {
@@ -154,11 +219,11 @@ impl HeaderFmt<'_> {
     }
 
     fn person(&self, label: &str, sig: &Signature) -> String {
-        let (n, e) = match self.mailmap {
-            Some(m) => m.map(&sig.name, &sig.email),
-            None => (sig.name.clone(), sig.email.clone()),
-        };
-        format!("{label}{n} <{e}>\n")
+        format!("{label}{}\n", self.who(sig))
+    }
+
+    fn who(&self, sig: &Signature) -> String {
+        Mailmap::person(self.mailmap, sig)
     }
 
     /// `-g`: the lines about the entry, below the `commit` line.
@@ -220,12 +285,16 @@ impl HeaderFmt<'_> {
             format!("commit {id_line}\n")
         };
         s.push_str(&self.reflog_lines());
-        if self.show_signature
-            && let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c)
-        {
-            s.push_str(&sig);
-        }
+        s.push_str(&self.signature(c));
         s
+    }
+
+    /// The lines of `--show-signature`; nothing without it.
+    fn signature(&self, c: &Commit) -> String {
+        if !self.show_signature {
+            return String::new();
+        }
+        crate::cmd::sign::verify_commit_for_display(self.repo, c).unwrap_or_default()
     }
 
     /// The first lines, then `log size <n>` (bytes of the rest of the record) when
@@ -246,7 +315,7 @@ impl HeaderFmt<'_> {
         s
     }
 
-    fn header(&self, oid: &Oid, c: &Commit, mark: &str, from: Option<&Oid>) -> String {
+    fn header(&self, oid: &Oid, c: &Commit, mark: &str, from: Option<&Oid>) -> Vec<u8> {
         let commit_line = || {
             let mut s = String::new();
             if c.parents.len() > 1 && !matches!(self.pretty, Pretty::Raw) {
@@ -264,7 +333,7 @@ impl HeaderFmt<'_> {
             }
             s
         };
-        match &self.pretty {
+        let text = match &self.pretty {
             Pretty::Default => {
                 let mut s = commit_line();
                 s.push_str(&self.person("Author: ", &c.author));
@@ -327,59 +396,46 @@ impl HeaderFmt<'_> {
             Pretty::Oneline => {
                 let text = match &self.ctx.reflog {
                     Some(line) => format!("{}: {}", line.selector, line.message),
-                    None => crate::cmd::log_format::subject_line(&c.message),
+                    None => self.signature(c) + &crate::cmd::log_format::subject_line(&c.message),
                 };
-                let mut s = format!("{} {text}\n", self.id_line(oid, c, mark, from, true));
-                if self.show_signature
-                    && let Some(sig) = crate::cmd::sign::verify_commit_for_display(self.repo, c)
-                {
-                    s.push_str(&sig);
+                format!("{} {text}\n", self.id_line(oid, c, mark, from, true))
+            }
+            Pretty::Mail { mboxrd } => {
+                let mut s = format!("From {} Mon Sep 17 00:00:00 2001\n", oid.to_hex());
+                s.push_str(&self.signature(c));
+                let rest = mail(c, &self.who(&c.author), *mboxrd, &self.mail);
+                if self.log_size {
+                    s.push_str(&format!("log size {}\n", rest.len()));
                 }
+                s.push_str(&rest);
                 s
             }
-            Pretty::TFormat(f) if f.is_empty() => String::new(),
-            Pretty::TFormat(f) => self.expand(f, oid, c) + "\n",
-            Pretty::Format(f) => self.expand(f, oid, c),
-        }
-    }
-
-    fn expand(&self, f: &str, oid: &Oid, c: &Commit) -> String {
-        match self.mailmap {
-            Some(m)
-                if f.contains("%aN")
-                    || f.contains("%aE")
-                    || f.contains("%cN")
-                    || f.contains("%cE") =>
-            {
-                let mut c2 = c.clone();
-                let (an, ae) = m.map(&c.author.name, &c.author.email);
-                let (cn, ce) = m.map(&c.committer.name, &c.committer.email);
-                let f = f
-                    .replace("%aN", &an)
-                    .replace("%aE", &ae)
-                    .replace("%cN", &cn)
-                    .replace("%cE", &ce);
-                c2.message = c.message.clone();
-                expand_ctx(&f, oid, &c2, &self.ctx)
+            Pretty::TFormat(f) if f.is_empty() => self.signature(c),
+            Pretty::TFormat(f) | Pretty::Format(f) => {
+                let mut text = self.signature(c).into_bytes();
+                text.extend(expand_ctx(f, oid, c, &self.ctx));
+                if matches!(self.pretty, Pretty::TFormat(_)) {
+                    text.push(b'\n');
+                }
+                return text;
             }
-            _ => expand_ctx(f, oid, c, &self.ctx),
-        }
+        };
+        text.into_bytes()
     }
 }
 
-/// One commit header as `diff-tree --pretty=<spec>` prints it.
+/// One commit header as `diff-tree --pretty` prints it.
 pub(crate) fn format_commit_header(
     repo: &Repository,
     oid: &Oid,
     c: &Commit,
-    spec: &str,
+    pretty: &Pretty,
     date: &DateStyle,
-) -> CliResult<String> {
-    let mut v = vec![format!("--pretty={spec}")];
-    let pretty = take_pretty(&mut v)?;
+    names: &Names,
+) -> Vec<u8> {
     let h = HeaderFmt {
         repo,
-        pretty,
+        pretty: pretty.clone(),
         decorate: false,
         abbrev: None,
         parents: false,
@@ -388,12 +444,16 @@ pub(crate) fn format_commit_header(
         mailmap: None,
         log_size: false,
         show_signature: false,
+        mail: MailStyle::default(),
         ctx: FmtCtx {
             date: date.clone(),
+            decorations: names.refs.as_ref(),
+            mailmap: names.mailmap.as_ref(),
+            abbrev: names.abbrev,
             ..FmtCtx::default()
         },
     };
-    Ok(h.header(oid, c, "", None))
+    h.header(oid, c, "", None)
 }
 
 /// Writes commit records with git's separator / terminator rules.
@@ -409,6 +469,11 @@ pub(super) struct Printer<'a> {
 impl Printer<'_> {
     fn uses_terminator(&self) -> bool {
         matches!(self.opts.pretty, Pretty::Oneline | Pretty::TFormat(_))
+    }
+
+    /// The byte behind a record: with `-z` NUL, else a line end.
+    fn record_end(&self) -> u8 {
+        if self.opts.diff.nul { 0 } else { b'\n' }
     }
 
     fn format_is_empty(&self) -> bool {
@@ -447,7 +512,11 @@ impl Printer<'_> {
             if !is_combined && d.stat && d.patch && !d.name_only && !d.name_status {
                 text.push_str("---");
             }
-            text.push('\n');
+            text.push(if empty {
+                self.record_end().into()
+            } else {
+                '\n'
+            });
         }
         let mut buf = Vec::new();
         match diff {
@@ -486,6 +555,7 @@ impl Printer<'_> {
         diff: &RecordDiff,
         force_sep: bool,
     ) -> CliResult<()> {
+        self.fmt.ctx.indent = self.graph.as_ref().map_or(0, Graph::width);
         let header = self.fmt.header(oid, c, mark, from);
         let diff_text = self.diff_text(diff, force_sep)?;
         if self.graph.is_some() {
@@ -494,26 +564,32 @@ impl Printer<'_> {
         let lp = self.opts.diff.line_prefix.clone();
         if self.shown_one && !self.uses_terminator() {
             write!(out, "{lp}")?;
-            writeln!(out)?;
+            out.write_all(&[self.record_end()])?;
         }
         self.shown_one = true;
-        let text = header + &diff_text;
+        let hlen = header.len();
+        let mut text = header;
+        if self.uses_terminator()
+            && let Some(last) = text.last_mut()
+        {
+            *last = self.record_end();
+        }
+        text.extend_from_slice(diff_text.as_bytes());
         if self.opts.graph {
             // `show --graph`: every record is a lone commit.
-            for (i, line) in text.split_inclusive('\n').enumerate() {
+            for (i, line) in text.split_inclusive(|b| *b == b'\n').enumerate() {
                 out.write_all(if i == 0 { b"* " } else { b"  " })?;
-                out.write_all(line.as_bytes())?;
+                out.write_all(line)?;
             }
         } else if lp.is_empty() {
-            out.write_all(text.as_bytes())?;
+            out.write_all(&text)?;
         } else {
             // Diff lines carry the prefix already; prefix header lines.
-            let hlen = text.len() - diff_text.len();
-            for line in text[..hlen].split_inclusive('\n') {
+            for line in text[..hlen].split_inclusive(|b| *b == b'\n') {
                 out.write_all(lp.as_bytes())?;
-                out.write_all(line.as_bytes())?;
+                out.write_all(line)?;
             }
-            out.write_all(diff_text.as_bytes())?;
+            out.write_all(&text[hlen..])?;
         }
         Ok(())
     }
@@ -522,39 +598,40 @@ impl Printer<'_> {
     fn commit_with_graph(
         &mut self,
         out: &mut impl Write,
-        header: &str,
+        header: &[u8],
         diff_text: &str,
     ) -> CliResult<()> {
         let terminator = self.uses_terminator();
         let format_is_empty = self.format_is_empty();
+        let end = [self.record_end()];
         let Some(g) = self.graph.as_mut() else {
             return Ok(());
         };
         if self.shown_one && !terminator {
-            if !self.missing_newline {
+            if !self.missing_newline && !self.opts.diff.nul {
                 out.write_all(g.separator_row().as_bytes())?;
             }
-            writeln!(out)?;
+            out.write_all(&end)?;
         }
         self.shown_one = true;
         let msg = if terminator {
-            header.strip_suffix('\n').unwrap_or(header)
+            header.strip_suffix(b"\n").unwrap_or(header)
         } else {
             header
         };
-        self.missing_newline = !msg.ends_with('\n');
+        self.missing_newline = !msg.ends_with(b"\n");
         while !g.commit_row_next() && !g.finished() {
             writeln!(out, "{}", g.next_row())?;
         }
         out.write_all(g.next_row().as_bytes())?;
-        for (i, line) in msg.split_inclusive('\n').enumerate() {
+        for (i, line) in msg.split_inclusive(|b| *b == b'\n').enumerate() {
             if i > 0 {
                 out.write_all(g.next_row().as_bytes())?;
             }
-            out.write_all(line.as_bytes())?;
+            out.write_all(line)?;
         }
         if !g.finished() {
-            if !msg.is_empty() && !msg.ends_with('\n') {
+            if !msg.is_empty() && !msg.ends_with(b"\n") {
                 writeln!(out)?;
             }
             let mut first = true;
@@ -565,7 +642,7 @@ impl Printer<'_> {
                 first = false;
                 out.write_all(g.next_row().as_bytes())?;
             }
-            if msg.ends_with('\n') {
+            if msg.ends_with(b"\n") {
                 writeln!(out)?;
             }
         }
@@ -573,7 +650,7 @@ impl Printer<'_> {
             if !self.missing_newline {
                 out.write_all(g.next_row().as_bytes())?;
             }
-            writeln!(out)?;
+            out.write_all(&end)?;
         }
         for line in diff_text.split_inclusive('\n') {
             out.write_all(g.next_row().as_bytes())?;
@@ -637,10 +714,6 @@ pub(super) fn diff_against(
     };
     diffcore::transform_with_sources(content, o, &mut pairs, &unchanged)?;
     Ok(pairs)
-}
-
-pub(super) fn pretty_uses_decoration(p: &Pretty) -> bool {
-    matches!(p, Pretty::Format(f) | Pretty::TFormat(f) if f.contains("%d") || f.contains("%D"))
 }
 
 pub(super) fn mark_of(w: &Walked, o: &LogOpts) -> String {

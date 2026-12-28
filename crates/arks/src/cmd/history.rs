@@ -4,6 +4,8 @@ use crate::error::{CliError, CliResult};
 use crate::reflog::{resolve_reflog_name, show_reflog};
 use crate::util::open_repo;
 use std::collections::BTreeMap;
+use std::io::Write;
+
 /// One `--group` key.
 #[derive(Clone)]
 enum Group {
@@ -15,30 +17,69 @@ enum Group {
 
 /// git's `strbuf_add_wrapped_text`: greedy word fill to `width`, the first
 /// line indented by `i1` and the rest by `i2`.
-fn wrap(text: &str, width: usize, i1: usize, i2: usize) -> String {
-    let mut out = String::new();
-    let mut line = " ".repeat(i1);
+fn wrap(text: &[u8], width: usize, i1: usize, i2: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut line = vec![b' '; i1];
     let mut col = i1;
     let mut first_word = true;
-    for w in text.split_whitespace() {
+    let words = text.split(u8::is_ascii_whitespace);
+    for w in words.filter(|w| !w.is_empty()) {
         if !first_word && width > 0 && col + 1 + w.len() > width {
-            out.push_str(&line);
-            out.push('\n');
-            line = " ".repeat(i2);
+            out.extend_from_slice(&line);
+            out.push(b'\n');
+            line = vec![b' '; i2];
             col = i2;
             first_word = true;
         }
         if !first_word {
-            line.push(' ');
+            line.push(b' ');
             col += 1;
         }
-        line.push_str(w);
+        line.extend_from_slice(w);
         col += w.len();
         first_word = false;
     }
-    out.push_str(&line);
-    out.push('\n');
+    out.extend_from_slice(&line);
+    out.push(b'\n');
     out
+}
+
+/// What is before the first NUL.
+fn before_nul(text: &[u8]) -> &[u8] {
+    text.split(|b| *b == 0).next().unwrap_or_default()
+}
+
+/// The first paragraph of `text` as one line, without a `[PATCH...]` before
+/// it. A commit without any text is `<none>`.
+fn one_line(text: &[u8]) -> Vec<u8> {
+    if text.is_empty() {
+        return b"<none>".to_vec();
+    }
+    let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let text = before_nul(text);
+    let start = text.iter().position(|b| !is_space(b));
+    let mut text = &text[start.unwrap_or(text.len())..];
+    if text.starts_with(b"[PATCH") {
+        let end = text.iter().position(|b| matches!(b, b']' | b'\n'));
+        if let Some(end) = end.filter(|at| text[*at] == b']') {
+            text = &text[end + 1..];
+        }
+    }
+    let mut line = Vec::new();
+    for part in text.split(|b| *b == b'\n') {
+        let Some(last) = part.iter().rposition(|b| !is_space(b)) else {
+            break;
+        };
+        let part = &part[..=last];
+        if line.is_empty() {
+            let first = part.iter().position(|b| !is_space(b)).unwrap_or(0);
+            line.extend_from_slice(&part[first..]);
+        } else {
+            line.push(b' ');
+            line.extend_from_slice(part);
+        }
+    }
+    line
 }
 
 pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
@@ -46,12 +87,13 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
     // arguments select: `-s`, `-n`, `-e`, `-c`, `-w`, `--format`, mailmap.
     // Cite: https://git-scm.com/docs/git-shortlog
     use crate::cmd::diffcore::options::Args;
+    use crate::cmd::log_format::Pretty;
     use crate::cmd::revwalk::RevOpts;
     let args = crate::util::split_short_bundles(args, "snec", "");
     let (mut summary, mut numbered, mut email) = (false, false, false);
     let mut groups: Vec<Group> = Vec::new();
     let mut wrap_opt: Option<(usize, usize, usize)> = None;
-    let mut format: Option<String> = None;
+    let mut formats: Vec<String> = Vec::new();
     let mut rev = RevOpts::default();
     let (head, paths): (Vec<String>, Vec<String>) = match args.iter().position(|a| a == "--") {
         Some(i) => (args[..i].to_vec(), args[i + 1..].to_vec()),
@@ -87,10 +129,11 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
             _ => {
                 if let Some(v) = a.long_req("--group")? {
                     groups.push(match v.as_str() {
-                        "author" => Group::Author,
-                        "committer" => Group::Committer,
+                        x if x.eq_ignore_ascii_case("author") => Group::Author,
+                        x if x.eq_ignore_ascii_case("committer") => Group::Committer,
                         x if x.starts_with("trailer:") => Group::Trailer(x[8..].to_string()),
                         x if x.starts_with("format:") => Group::Format(x[7..].to_string()),
+                        x if x.contains('%') => Group::Format(x.to_string()),
                         x => {
                             return Err(CliError::Exit(
                                 129,
@@ -99,7 +142,7 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
                         }
                     });
                 } else if let Some(v) = a.long_req("--format")?.or(a.long_req("--pretty")?) {
-                    format = Some(v.strip_prefix("format:").unwrap_or(&v).to_string());
+                    formats.push(format!("--format={v}"));
                 } else if rev.take(&mut a)? {
                 } else if cur.starts_with('-') && cur.len() > 1 {
                     return Err(CliError::NotImplemented(format!(
@@ -116,6 +159,14 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
         groups.push(Group::Author);
     }
     let repo = open_repo()?;
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let mut chosen = crate::cmd::pretty::Chosen::none();
+    chosen.take(&mut formats, &cfg)?;
+    let date = chosen.date().unwrap_or_default();
+    let format = match chosen.pretty {
+        Some(Pretty::Format(text) | Pretty::TFormat(text)) => Some(text),
+        _ => None,
+    };
     rev.specs.extend(paths);
     let no_revs = rev.revs.is_empty() && !rev.has_ref_selection() && !rev.stdin;
     if no_revs && repo.head_oid().is_err() {
@@ -135,70 +186,85 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
     }
     let tips = crate::cmd::revwalk::resolve_tips(&repo, &rev, Some("HEAD"))?;
     let list = crate::cmd::revwalk::walk(&repo, &rev, &tips)?;
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-    let mailmap =
-        crate::cmd::mailmap::Mailmap::load(crate::util::work_tree(&repo).ok().as_deref(), &cfg);
-    let mut table: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mailmap = crate::cmd::mailmap::Mailmap::load(&repo, &cfg);
+    let grouped = groups.iter().filter_map(|group| match group {
+        Group::Format(format) => Some(format),
+        _ => None,
+    });
+    let refs = format
+        .iter()
+        .chain(grouped)
+        .any(|format| crate::cmd::log_format::names::asks_for_refs(format))
+        .then(|| crate::cmd::log_cmd::decoration_labels(&repo))
+        .transpose()?;
+    let mut table: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     for w in &list {
         let c = &w.commit;
         let ctx = crate::cmd::log_format::FmtCtx {
+            date: date.clone(),
             mark: Some(w.mark()),
+            mailmap: Some(&mailmap),
+            decorations: refs.as_ref(),
             ..Default::default()
         };
         let ident = |sig: &arks_object::Signature| {
             let (n, e) = mailmap.map(&sig.name, &sig.email);
             if email { format!("{n} <{e}>") } else { n }
         };
-        let mut keys: Vec<String> = Vec::new();
+        let mut keys: Vec<Vec<u8>> = Vec::new();
         for g in &groups {
             match g {
-                Group::Author => keys.push(ident(&c.author)),
-                Group::Committer => keys.push(ident(&c.committer)),
+                Group::Author => keys.push(ident(&c.author).into_bytes()),
+                Group::Committer => keys.push(ident(&c.committer).into_bytes()),
                 Group::Trailer(t) => {
                     for line in c.message.lines() {
                         if let Some((k, v)) = line.split_once(':')
                             && k.trim().eq_ignore_ascii_case(t)
                         {
-                            keys.push(v.trim().to_string());
+                            keys.push(v.trim().as_bytes().to_vec());
                         }
                     }
                 }
                 Group::Format(f) => {
-                    keys.push(crate::cmd::log_format::expand_ctx(f, &w.oid, c, &ctx))
+                    let key = crate::cmd::log_format::expand_ctx(f, &w.oid, c, &ctx);
+                    keys.push(before_nul(&key).to_vec());
                 }
             }
         }
         let mut seen = std::collections::HashSet::new();
-        let line = match &format {
+        let line = one_line(&match &format {
             Some(f) => crate::cmd::log_format::expand_ctx(f, &w.oid, c, &ctx),
-            None => crate::cmd::log_format::subject_line(&c.message),
-        };
+            None => crate::cmd::log_format::subject_line(&c.message).into_bytes(),
+        });
         for k in keys {
             if seen.insert(k.clone()) {
                 table.entry(k).or_default().push(line.clone());
             }
         }
     }
-    let mut rows: Vec<(String, Vec<String>)> = table.into_iter().collect();
+    let mut rows: Vec<(Vec<u8>, Vec<Vec<u8>>)> = table.into_iter().collect();
     if numbered {
         rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     }
-    let mut out = String::new();
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     for (name, subjects) in rows {
         if summary {
-            out.push_str(&format!("{:6}\t{name}\n", subjects.len()));
-        } else {
-            out.push_str(&format!("{name} ({}):\n", subjects.len()));
-            for s in subjects.iter().rev() {
-                match wrap_opt {
-                    Some((w, i1, i2)) => out.push_str(&wrap(s, w, i1, i2)),
-                    None => out.push_str(&format!("      {s}\n")),
-                }
-            }
-            out.push('\n');
+            write!(out, "{:6}\t", subjects.len())?;
+            out.write_all(&name)?;
+            writeln!(out)?;
+            continue;
         }
+        out.write_all(&name)?;
+        writeln!(out, " ({}):", subjects.len())?;
+        for s in subjects.iter().rev() {
+            match wrap_opt {
+                Some((w, i1, i2)) => out.write_all(&wrap(s, w, i1, i2))?,
+                None => out.write_all(&[b"      ", &s[..], b"\n"].concat())?,
+            }
+        }
+        writeln!(out)?;
     }
-    print!("{out}");
+    out.flush()?;
     Ok(())
 }
 
