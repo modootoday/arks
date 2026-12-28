@@ -19,15 +19,19 @@ use super::apply_whitespace::{Action, Whitespace};
 use super::attr::Attributes;
 use super::plumbing::quote_as_set;
 use super::whitespace::WhitespaceRules;
+use crate::cmd::merge_helpers::remove_empty_parents;
+use crate::cmd::switch_tree::verify_no_symlink_ancestors;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::sort_entries;
 use arks_object::{FilePatch, HunkLine, NameRules, ObjectKind, RawObject};
 use arks_object::{apply_hunks, parse_unified_diff_as};
 use arks_store::ObjectStore;
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+
+mod patched;
+use patched::{Patched, Start};
 
 #[derive(Default)]
 struct Opts {
@@ -184,8 +188,9 @@ pub(crate) fn refuse_quoted_copy(patches: &[FilePatch]) -> Result<(), String> {
 }
 
 /// The patches in the files and on standard input, in the order of the arguments. Each is read
-/// for itself: a patch may end without a line end, or with a header that has no hunk.
-fn read_patches(o: &Opts) -> CliResult<Vec<FilePatch>> {
+/// for itself: a patch may end without a line end, or with a header that has no hunk. The numbers
+/// are the places where the parts of the next file begin.
+fn read_patches(o: &Opts) -> CliResult<(Vec<FilePatch>, Vec<usize>)> {
     let is_shown = o.stat || o.numstat || o.summary;
     let checked = |patch: &[u8], name: &str| {
         let reading = Reading {
@@ -205,7 +210,7 @@ fn read_patches(o: &Opts) -> CliResult<Vec<FilePatch>> {
     } else {
         &o.files
     };
-    let mut patches = Vec::new();
+    let (mut patches, mut ends) = (Vec::new(), Vec::new());
     for f in files {
         let (patch, name) = if f == "-" {
             let mut patch = Vec::new();
@@ -228,14 +233,16 @@ fn read_patches(o: &Opts) -> CliResult<Vec<FilePatch>> {
             let error = "error: No valid patches in input (allow with \"--allow-empty\")";
             return Err(CliError::Exit(128, error.into()));
         }
+        let mut read = read;
         if o.reverse {
             // A file may be changed twice.
-            patches.extend(read.iter().rev().map(FilePatch::reversed));
-        } else {
-            patches.extend(read);
+            read = read.iter().rev().map(FilePatch::reversed).collect();
         }
+        read.retain(|p| path_selected(p.display_path(), &o.rules));
+        patches.extend(read);
+        ends.push(patches.len());
     }
-    Ok(patches)
+    Ok((patches, ends))
 }
 
 /// The rules for the file of each patch. Attributes count only in a repository.
@@ -319,16 +326,78 @@ fn add_intents(
     Ok(())
 }
 
+const NO_BLOB: &str = "error: repository lacks the necessary blob to perform 3-way merge.";
+
+/// The contents that the `index` line of a patch names for the file before it.
+fn pre_image(repo: &arks_repo::Repository, p: &FilePatch) -> Option<Vec<u8>> {
+    let (old, _) = p.index_oids.as_ref()?;
+    let oid = crate::cmd::shared::resolve_rev(repo, old).ok()?;
+    let object = repo.get_object(&oid).ok()?;
+    (object.kind == ObjectKind::Blob).then_some(object.payload)
+}
+
+/// Where a file stands that would lose its place to one that is renamed to `path`: in `index` or
+/// in the work tree, as far as the command writes there. Where the file system ignores case, the
+/// file itself stands at a new name that differs in case only: git refuses that (measured, git
+/// 2.43.0 and 2.56.1).
+fn taken(
+    path: &str,
+    patched: &Patched,
+    index: Option<&arks_index::Index>,
+    work: Option<&Path>,
+) -> Option<&'static str> {
+    let is_free = patched.is_free(path);
+    if is_free == Some(true) {
+        return None;
+    }
+    let is_entry = |index: &arks_index::Index| index.entries.iter().any(|e| e.path == path);
+    let is_file = |work: &Path| {
+        let found = work.join(path).symlink_metadata();
+        found.is_ok_and(|found| !found.is_dir())
+    };
+    if index.is_some_and(|index| is_free.is_some() || is_entry(index)) {
+        return Some("index");
+    }
+    (is_free.is_some() || work.is_some_and(is_file)).then_some("working directory")
+}
+
+/// Make the directories for the file `path`, and take away an empty one that is in its place. On
+/// Windows such a directory stays and the file is refused, as with Git for Windows.
+fn make_room(work: &Path, path: &str, mode: u32) -> CliResult<()> {
+    let refused = |why: &str| {
+        let error = format!("error: unable to write file '{path}' mode {mode:o}: {why}");
+        Err(CliError::Exit(128, error))
+    };
+    let place = work.join(path);
+    let parent = place.parent().unwrap_or(work);
+    if let Err(error) = fs::create_dir_all(parent) {
+        let mut above = parent.ancestors().take_while(|dir| *dir != work);
+        if above.any(Path::is_file) {
+            return refused("Not a directory");
+        }
+        return Err(error.into());
+    }
+    let is_directory = place.symlink_metadata().is_ok_and(|found| found.is_dir());
+    if is_directory && cfg!(windows) {
+        return refused("Is a directory");
+    }
+    if is_directory
+        && (verify_no_symlink_ancestors(work, path).is_err() || fs::remove_dir(&place).is_err())
+    {
+        return refused("Directory not empty");
+    }
+    Ok(())
+}
+
 pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let config = arks_config::ConfigSet::load_discovered(&std::env::current_dir()?);
     let core_rules = WhitespaceRules::from_config(&config)?;
     let o = parse_opts(args, Action::from_config(&config)?)?;
-    let mut patches = read_patches(&o)?;
+    let (mut patches, ends) = read_patches(&o)?;
     let common = open_repo().ok().map(|repo| repo.common_dir().to_owned());
     let quote_high = arks_config::ConfigSet::load(common.as_deref()).get_bool("core.quotePath");
     let quote_high = quote_high.unwrap_or(true);
     let quoted = |name: &str| quote_as_set(name, quote_high);
-    patches.retain(|p| path_selected(p.display_path(), &o.rules));
     let mut rules = whitespace_rules(&patches, core_rules)?;
     let mut whitespace = Whitespace::new(o.whitespace);
     for (p, rules) in patches.iter_mut().zip(&mut rules) {
@@ -383,16 +452,17 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
             .map(|e| (e.oid, e.mode))
     };
     let mut errors = Vec::new();
-    // Planned results: path -> new content (None = delete), plus mode.
-    let mut results: Vec<(String, Option<Vec<u8>>, u32)> = Vec::new();
-    // Content as already patched in this run (several patches may touch one path).
-    let mut staged: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+    let mut patched = Patched::default();
     // `--reject`: (path, rejected hunk numbers, hunk count, rejected hunks).
     let mut rejects: Vec<Reject> = Vec::new();
     // `--3way` conflicts: (path, base, ours, theirs) blobs for stages 1/2/3.
     let mut conflicts: Vec<ThreeWay> = Vec::new();
     let mut three_way_msgs: Vec<String> = Vec::new();
-    for (p, rules) in patches.iter().zip(&rules) {
+    for (at, (p, rules)) in patches.iter().zip(&rules).enumerate() {
+        if at == 0 || ends.contains(&at) {
+            let end = ends.iter().find(|end| **end > at);
+            patched.next_patch(&patches[at..*end.unwrap_or(&patches.len())]);
+        }
         if o.verbose && !o.quiet {
             eprintln!("Checking patch {}...", quoted(p.display_path()));
         }
@@ -403,9 +473,12 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
             ));
             continue;
         }
+        let renames = matches!((&p.old_path, &p.new_path), (Some(old), Some(new)) if old != new);
         let read_current = |path: &str| -> CliResult<Option<Vec<u8>>> {
-            if let Some(v) = staged.get(path) {
-                return Ok(v.clone());
+            match patched.start(path, renames) {
+                Start::Made(bytes) => return Ok(Some(bytes)),
+                Start::Gone => return Ok(None),
+                Start::Untouched => {}
             }
             if use_work {
                 let abs = work.as_ref().expect("work tree").join(path);
@@ -428,7 +501,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                     errors.push(format!("error: {op}: {what}"));
                     continue;
                 }
-                if o.index && use_work && !staged.contains_key(op.as_str()) {
+                if o.index && use_work && patched.start(op, renames) == Start::Untouched {
                     let in_index = idx_blob(&index, op).map(|(oid, _)| oid);
                     let on_disk = cur
                         .as_ref()
@@ -456,6 +529,28 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                 Vec::new()
             }
         };
+        if let Some(new) = p.new_path.as_ref().filter(|_| renames)
+            && let Some(place) = taken(
+                new,
+                &patched,
+                use_index.then_some(&index),
+                work.as_deref().filter(|_| use_work),
+            )
+        {
+            if !o.three_way {
+                errors.push(format!("error: {new}: already exists in {place}"));
+                continue;
+            }
+            // Where the contents can be merged, git writes over the file.
+            if p.hunks.is_empty() || pre_image(&repo, p).is_none() {
+                let old = p.old_path.as_deref().unwrap_or_default();
+                if !p.hunks.is_empty() {
+                    errors.push(NO_BLOB.to_owned());
+                }
+                errors.push(format!("error: {old}: patch does not apply"));
+                continue;
+            }
+        }
         match apply_hunks(&current, p) {
             Ok(new) => {
                 let new = whitespace.check_end(&current, p, new, rules);
@@ -468,17 +563,11 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                             .map(|(_, m)| m)
                     })
                     .unwrap_or(0o100644);
-                if let (Some(op), Some(np)) = (&p.old_path, &p.new_path)
-                    && op != np
-                {
-                    staged.insert(op.clone(), None);
-                    results.push((op.clone(), None, mode));
+                if let Some(op) = p.old_path.as_ref().filter(|_| renames) {
+                    patched.remove(op);
                 }
                 match &p.new_path {
-                    Some(np) => {
-                        staged.insert(np.clone(), Some(new.clone()));
-                        results.push((np.clone(), Some(new), mode));
-                    }
+                    Some(np) => patched.make(np, new, mode),
                     None => {
                         let op = p.old_path.clone().unwrap_or_default();
                         if !new.is_empty() {
@@ -487,8 +576,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                             ));
                             continue;
                         }
-                        staged.insert(op.clone(), None);
-                        results.push((op, None, mode));
+                        patched.remove(&op);
                     }
                 }
             }
@@ -515,20 +603,13 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                     eprintln!("error: patch failed: {op}:{line}");
                     let np = p.new_path.clone().unwrap_or(op.clone());
                     let mode = idx_blob(&index, &op).map(|(_, m)| m).unwrap_or(0o100644);
-                    staged.insert(np.clone(), Some(content.clone()));
-                    results.push((np.clone(), Some(content), mode));
+                    patched.make(&np, content, mode);
                     rejects.push((np, bad, p.hunks.len(), bad_hunks));
                     continue;
                 }
                 if o.three_way {
                     // Fall back to a three-way merge with the pre-image blob.
-                    let base = p
-                        .index_oids
-                        .as_ref()
-                        .and_then(|(a, _)| crate::cmd::shared::resolve_rev(&repo, a).ok())
-                        .and_then(|oid| repo.get_object(&oid).ok())
-                        .filter(|obj| obj.kind == ObjectKind::Blob)
-                        .map(|obj| obj.payload);
+                    let base = pre_image(&repo, p);
                     let theirs = base.as_ref().and_then(|b| apply_hunks(b, p).ok());
                     if let (Some(base), Some(theirs)) = (base, theirs) {
                         three_way_msgs.push(format!(
@@ -555,8 +636,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                         crate::cmd::merge_driver::warn_binary(&np, &result, &labels);
                         let (merged, conflicted) = (result.bytes, result.conflict);
                         let mode = idx_blob(&index, &op).map(|(_, m)| m).unwrap_or(0o100644);
-                        staged.insert(np.clone(), Some(merged.clone()));
-                        results.push((np.clone(), Some(merged), mode));
+                        patched.make(&np, merged, mode);
                         if conflicted {
                             three_way_msgs.push(format!("Applied patch to '{np}' with conflicts."));
                             conflicts.push((np, Some(base), current.clone(), theirs));
@@ -566,7 +646,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                         continue;
                     }
                     errors.push(format!(
-                        "error: patch failed: {op}:{line}\nerror: repository lacks the necessary blob to perform 3-way merge.\nerror: {op}: patch does not apply"
+                        "error: patch failed: {op}:{line}\n{NO_BLOB}\nerror: {op}: patch does not apply"
                     ));
                     continue;
                 }
@@ -592,14 +672,12 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
         return Ok(());
     }
     let mut repo = repo;
-    for (path, content, mode) in &results {
+    for (path, content) in &patched.results() {
         if use_work {
             let abs = work.as_ref().expect("work tree").join(path);
             match content {
-                Some(bytes) => {
-                    if let Some(parent) = abs.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
+                Some((bytes, mode)) => {
+                    make_room(work.as_ref().expect("work tree"), path, *mode)?;
                     fs::write(&abs, bytes)?;
                     #[cfg(unix)]
                     {
@@ -610,12 +688,16 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                 }
                 None => {
                     let _ = fs::remove_file(&abs);
+                    let work = work.as_ref().expect("work tree");
+                    if verify_no_symlink_ancestors(work, path).is_ok() {
+                        remove_empty_parents(work, &abs);
+                    }
                 }
             }
         }
         if use_index {
             index.entries.retain(|e| &e.path != path);
-            if let Some(bytes) = content {
+            if let Some((bytes, mode)) = content {
                 let format = repo.object_format();
                 let oid = repo
                     .store_mut()

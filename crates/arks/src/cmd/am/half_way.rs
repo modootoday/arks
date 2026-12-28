@@ -6,7 +6,7 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-am>, <https://git-scm.com/docs/git-apply> (`--index`).
 
-use super::{MailMessage, Opts, in_the_way};
+use super::{MailMessage, Opts, in_the_way, names};
 use crate::cmd::merge_engine::write_version;
 use crate::cmd::merge_helpers::remove_empty_parents;
 use crate::cmd::replay::put_blob;
@@ -21,7 +21,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path};
 
-/// The errors when there is no room for a file of a mail, after what git writes by then.
+/// The errors when there is no room for a file of a mail, after what git writes by then. A name
+/// that a file of `head` keeps is refused before anything is written.
 /// `applies` tells whether the mail applies to `head`.
 ///
 /// A submodule that would replace files that are not tracked is refused before that, with 1. With
@@ -34,6 +35,9 @@ pub(super) fn stop(
     applies: &dyn Fn(&Repository) -> CliResult<bool>,
     o: &Opts,
 ) -> CliResult<Option<String>> {
+    if let Some(errors) = names::errors(head, files, o.three_way) {
+        return Ok(Some(errors));
+    }
     if !o.three_way
         && let Some(way) = in_the_way::below_a_submodule(repo, head, files)?
         && (o.reject || applies(repo)?)

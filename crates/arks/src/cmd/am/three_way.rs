@@ -171,6 +171,8 @@ fn make_room(
 struct Sides {
     base: Files,
     theirs: Files,
+    /// Names that the mail has given to a file or whose contents it has changed.
+    made: BTreeSet<String>,
 }
 
 /// The contents that `hex` in an `index` line names.
@@ -191,7 +193,11 @@ impl Sides {
     /// Where the change of a file starts.
     fn start(&mut self, repo: &Repository, fp: &FilePatch, head: &Files) -> Result<Side, String> {
         let old = fp.old_path.as_deref().unwrap_or_default();
-        if let Some(side) = self.theirs.get(old) {
+        // A rename takes the file from before the mail, not the one that has its name by now.
+        let is_taken =
+            fp.new_path.as_ref().is_some_and(|new| new != old) && self.made.contains(old);
+        let known = if is_taken { &self.base } else { &self.theirs };
+        if let Some(side) = known.get(old) {
             return Ok(*side);
         }
         if self.base.contains_key(old) {
@@ -212,7 +218,9 @@ impl Sides {
         let mode = mode.unwrap_or(0o100644);
         let side = Side { mode, oid };
         self.base.insert(old.to_owned(), side);
-        self.theirs.insert(old.to_owned(), side);
+        if !is_taken {
+            self.theirs.insert(old.to_owned(), side);
+        }
         Ok(side)
     }
 
@@ -256,7 +264,7 @@ impl Sides {
                 Err(line) => return Ok(Err(does_not_apply(shown, line))),
             }
         };
-        if let Some(old) = &fp.old_path {
+        if let Some(old) = fp.old_path.as_ref().filter(|old| !self.made.contains(*old)) {
             self.theirs.remove(old);
         }
         if let Some(new) = &fp.new_path {
@@ -266,6 +274,7 @@ impl Sides {
                 oid: put_blob(repo, &after)?,
             };
             self.theirs.insert(new.clone(), side);
+            self.made.insert(new.clone());
         }
         Ok(Ok(()))
     }

@@ -32,6 +32,7 @@ pub mod ui;
 pub mod undo_op;
 pub mod user_staging;
 pub mod ws;
+mod ws_changes;
 pub(crate) mod ws_submodules;
 
 use crate::cmd::shared::committer_signature;

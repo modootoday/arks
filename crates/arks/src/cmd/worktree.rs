@@ -4,11 +4,14 @@
 //! Cite: https://git-scm.com/docs/gitrepository-layout
 //! Plan: `.spec/plan/20261109022956-worktree-submodule-residual.plan.md`
 
+mod submodules;
+mod target;
+
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::worktree_lock::RecordLock;
 use crate::cmd::worktree_prune;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, work_tree};
+use crate::util::open_repo;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
@@ -424,7 +427,7 @@ fn wt_list(args: &[String]) -> CliResult<()> {
             print!("HEAD {}{eol}", wt.oid.to_hex());
             if let Some(b) = &wt.branch {
                 print!("branch {b}{eol}");
-            } else {
+            } else if !is_unreadable(&wt) {
                 print!("detached{eol}");
             }
             if wt.locked {
@@ -458,6 +461,8 @@ fn wt_list(args: &[String]) -> CliResult<()> {
         let trail = if let Some(b) = &wt.branch {
             let name = b.strip_prefix("refs/heads/").unwrap_or(b);
             format!("[{name}]")
+        } else if is_unreadable(&wt) {
+            "(error)".to_string()
         } else {
             "(detached HEAD)".to_string()
         };
@@ -504,10 +509,10 @@ fn wt_lock(args: &[String]) -> CliResult<()> {
     let reason = p.value("reason");
     let path_arg = &pos[0];
     let repo = open_repo()?;
-    let target = find_worktree(&repo, path_arg)?;
+    let target = target::find(&repo, path_arg)?;
     if target.is_main {
-        return Err(CliError::Msg(
-            "cannot lock the main working tree (no admin dir)".into(),
+        return Err(CliError::fatal(
+            "The main working tree cannot be locked or unlocked",
         ));
     }
     let admin = target
@@ -532,10 +537,10 @@ fn wt_unlock(args: &[String]) -> CliResult<()> {
     }
     let path_arg = &pos[0];
     let repo = open_repo()?;
-    let target = find_worktree(&repo, path_arg)?;
+    let target = target::find(&repo, path_arg)?;
     if target.is_main {
-        return Err(CliError::Msg(
-            "cannot unlock the main working tree (no admin dir)".into(),
+        return Err(CliError::fatal(
+            "The main working tree cannot be locked or unlocked",
         ));
     }
     let admin = target
@@ -552,6 +557,10 @@ fn wt_unlock(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+fn is_main(arg: &str) -> CliError {
+    CliError::fatal(format!("'{arg}' is a main working tree"))
+}
+
 fn wt_remove(args: &[String]) -> CliResult<()> {
     let (p, pos) = sub_opts("remove", args, crate::cmd::porcelain_opts::WORKTREE__REMOVE)?;
     if pos.len() != 1 {
@@ -562,21 +571,18 @@ fn wt_remove(args: &[String]) -> CliResult<()> {
     let force = forces > 0;
     let path_arg = &pos[0];
     let repo = open_repo()?;
-    let target = find_worktree(&repo, path_arg)?;
+    let target = target::find(&repo, path_arg)?;
     if target.is_main {
-        return Err(CliError::Msg("cannot remove the main working tree".into()));
+        return Err(is_main(path_arg));
     }
-    if target.locked && forces < 2 {
-        return Err(CliError::fatal(format!(
-            "cannot remove a locked working tree '{}'; use 'remove -f -f' to override or unlock first",
-            target.path.display()
-        )));
-    }
-    if !force && !is_clean_worktree(&target.path)? {
-        return Err(CliError::Msg(format!(
-            "'{}' contains modified or untracked files, use --force to delete it",
-            target.path.display()
-        )));
+    target::refuse_locked(&target, "remove", forces)?;
+    // A work tree that is gone already has nothing to lose.
+    if target.path.exists() {
+        target::refuse_unlinked(&target, "remove")?;
+        if !force {
+            submodules::refuse(&target)?;
+            target::refuse_changed(&target, path_arg)?;
+        }
     }
     let admin = target
         .admin
@@ -627,23 +633,13 @@ fn wt_move(args: &[String]) -> CliResult<()> {
     }
     let forces = p.count("force");
     let repo = open_repo()?;
-    // SUB-008 (M20 Cx-3): stock refuses move when worktree contains submodules.
-    // Cite: https://git-scm.com/docs/git-worktree (move notes)
-    if repo.common_dir().join("modules").is_dir() || worktree_has_gitmodules(&repo, &args[0])? {
-        return Err(CliError::Msg(
-            "worktree move refused: submodules present (SUB-008 — cannot move worktree containing submodules)".into(),
-        ));
-    }
-    let target = find_worktree(&repo, &args[0])?;
+    let target = target::find(&repo, &args[0])?;
     if target.is_main {
-        return Err(CliError::Msg("cannot move the main working tree".into()));
+        return Err(is_main(&args[0]));
     }
-    if target.locked && forces < 2 {
-        return Err(CliError::fatal(format!(
-            "cannot move a locked working tree '{}'; use 'move -f -f' to override or unlock first",
-            target.path.display()
-        )));
-    }
+    submodules::refuse(&target)?;
+    target::refuse_locked(&target, "move", forces)?;
+    target::refuse_unlinked(&target, "move")?;
     let new_path = absolutize(Path::new(&args[1]))?;
     if new_path.exists() {
         return Err(CliError::Msg(format!(
@@ -667,12 +663,6 @@ fn wt_move(args: &[String]) -> CliResult<()> {
         format!("{}\n", path_to_unix(&gitfile_abs)),
     )?;
     Ok(())
-}
-
-fn worktree_has_gitmodules(repo: &Repository, path_arg: &str) -> CliResult<bool> {
-    let target = find_worktree(repo, path_arg)?;
-    Ok(target.path.join(".gitmodules").is_file()
-        || target.path.join(".git").join("modules").is_dir())
 }
 
 #[derive(Debug, Clone)]
@@ -844,26 +834,6 @@ fn list_worktrees(repo: &Repository) -> CliResult<Vec<WorktreeInfo>> {
     Ok(out)
 }
 
-fn find_worktree(repo: &Repository, arg: &str) -> CliResult<WorktreeInfo> {
-    let want = absolutize(Path::new(arg)).unwrap_or_else(|_| PathBuf::from(arg));
-    let want_canon = fs::canonicalize(&want).unwrap_or(want.clone());
-    let name = Path::new(arg)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned());
-    for wt in list_worktrees(repo)? {
-        let path_canon = fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
-        if path_canon == want_canon || wt.path == want {
-            return Ok(wt);
-        }
-        if let (Some(n), Some(admin)) = (&name, &wt.admin)
-            && admin.file_name().is_some_and(|f| f == n.as_str())
-        {
-            return Ok(wt);
-        }
-    }
-    Err(CliError::fatal(format!("'{arg}' is not a working tree")))
-}
-
 fn read_worktree_path(admin: &Path) -> CliResult<PathBuf> {
     let text = fs::read_to_string(admin.join("gitdir"))?;
     let line = text
@@ -871,140 +841,33 @@ fn read_worktree_path(admin: &Path) -> CliResult<PathBuf> {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .ok_or_else(|| CliError::Msg("empty gitdir pointer".into()))?;
-    let gitfile = PathBuf::from(line);
-    Ok(strip_verbatim(
-        gitfile
-            .parent()
-            .ok_or_else(|| CliError::Msg("gitdir has no parent".into()))?
-            .to_path_buf(),
-    ))
-}
-
-fn head_info(repo: &Repository) -> CliResult<(Oid, Option<String>)> {
-    let oid = repo.head_oid()?;
-    let branch = match repo.head_target()? {
-        RefTarget::Symbolic(name) if name.starts_with("refs/heads/") => Some(name),
-        _ => None,
+    let dir = Path::new(line)
+        .parent()
+        .ok_or_else(|| CliError::Msg("gitdir has no parent".into()))?;
+    // A relative path starts from the record.
+    let dir = match dir.is_absolute() {
+        true => dir.to_path_buf(),
+        false => target::real(&admin.join(dir)),
     };
+    Ok(strip_verbatim(dir))
+}
+
+/// Whether [`head_info`] could not read `HEAD`.
+fn is_unreadable(wt: &WorktreeInfo) -> bool {
+    wt.branch.is_none() && wt.oid.as_bytes().iter().all(|byte| *byte == 0)
+}
+
+/// The commit and the branch of a work tree. The id is all zeros when the branch has no commit,
+/// and without a branch when `HEAD` cannot be read.
+fn head_info(repo: &Repository) -> CliResult<(Oid, Option<String>)> {
+    let zeros = "0".repeat(repo.oid_kind().hex_len());
+    let branch = match repo.head_target() {
+        Ok(RefTarget::Direct(oid)) => return Ok((oid, None)),
+        Ok(RefTarget::Symbolic(name)) => Some(name).filter(|name| name.starts_with("refs/heads/")),
+        Err(_) => return Ok((Oid::from_hex(&zeros)?, None)),
+    };
+    let oid = repo.head_oid().or_else(|_| Oid::from_hex(&zeros))?;
     Ok((oid, branch))
-}
-
-fn is_clean_worktree(path: &Path) -> CliResult<bool> {
-    // Advisory cleanliness: no untracked non-ignored files besides `.git`;
-    // index dirty check via status-like walk.
-    let repo = Repository::discover(path)?;
-    let work = work_tree(&repo)?;
-    let common_dir = repo.common_dir().to_path_buf();
-    let format = repo.object_format();
-    let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
-    let core_symlinks = arks_config::ConfigSet::load(Some(&common_dir))
-        .get_bool("core.symlinks")
-        .unwrap_or(true);
-    let index = crate::util::read_index(&repo)?;
-    for e in index.entries.iter().filter(|e| e.stage() == 0) {
-        let p = work.join(&e.path);
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            return Ok(false);
-        };
-        let ft = meta.file_type();
-        if e.mode == 0o160000 {
-            if !ft.is_dir() {
-                return Ok(false);
-            }
-            continue;
-        }
-        if e.mode == 0o120000 {
-            if ft.is_symlink() {
-                let target = fs::read_link(&p)?
-                    .to_string_lossy()
-                    .into_owned()
-                    .into_bytes();
-                let oid = arks_object::RawObject::new(arks_object::ObjectKind::Blob, target)
-                    .oid(format)?;
-                if oid != e.oid {
-                    return Ok(false);
-                }
-                continue;
-            }
-            if !core_symlinks && ft.is_file() {
-                let raw = fs::read(&p)?;
-                let oid =
-                    arks_object::RawObject::new(arks_object::ObjectKind::Blob, raw).oid(format)?;
-                if oid != e.oid {
-                    return Ok(false);
-                }
-                continue;
-            }
-            return Ok(false);
-        }
-        if !ft.is_file() {
-            return Ok(false);
-        }
-        let raw = fs::read(&p)?;
-        let oid = eol_cfg.worktree_blob_oid(&repo, &work, &e.path, Some(&e.oid), &raw)?;
-        if oid != e.oid {
-            return Ok(false);
-        }
-    }
-    // Untracked non-ignored (non-.git) files → dirty.
-    if has_untracked(&work, &index)? {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-fn has_untracked(work: &Path, index: &arks_index::Index) -> CliResult<bool> {
-    use std::collections::HashSet;
-    let mut tracked: HashSet<String> = HashSet::new();
-    let mut gitlinks: HashSet<String> = HashSet::new();
-    for e in index.entries.iter().filter(|e| e.stage() == 0) {
-        if e.mode == 0o160000 {
-            gitlinks.insert(e.path.clone());
-        } else {
-            tracked.insert(e.path.clone());
-        }
-    }
-    let mut ig = crate::cmd::ignore::Ignore::new(work);
-    fn walk(
-        dir: &Path,
-        prefix: &str,
-        tracked: &HashSet<String>,
-        gitlinks: &HashSet<String>,
-        ig: &mut crate::cmd::ignore::Ignore,
-    ) -> CliResult<bool> {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            if name_s == ".git" {
-                continue;
-            }
-            let rel = if prefix.is_empty() {
-                name_s.to_string()
-            } else {
-                format!("{prefix}/{name_s}")
-            };
-            let ft = entry.file_type()?;
-            if ft.is_dir() {
-                if gitlinks.contains(&rel) {
-                    continue;
-                }
-                let has_tracked_inside = tracked.iter().any(|p| p.starts_with(&format!("{rel}/")));
-                if !has_tracked_inside && ig.is_ignored(&rel, true) {
-                    continue;
-                }
-                if walk(&entry.path(), &rel, tracked, gitlinks, ig)? {
-                    return Ok(true);
-                }
-            } else if !tracked.contains(&rel) && !ig.is_ignored(&rel, false) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-    let found = walk(work, "", &tracked, &gitlinks, &mut ig)?;
-    ig.check()?;
-    Ok(found)
 }
 
 /// Summary of a Git linked worktree for unified concurrency inspection (`sl`, `ui`).
@@ -1026,6 +889,8 @@ pub(crate) fn list_linked_worktrees(repo: &Repository) -> Vec<LinkedWorktreeSumm
     };
     trees
         .into_iter()
+        // A work tree without a commit has nothing to show there.
+        .filter(|wt| wt.oid.as_bytes().iter().any(|byte| *byte != 0))
         .map(|wt| {
             let id = if wt.is_main {
                 "main".to_string()
