@@ -4,6 +4,7 @@
 
 use crate::cmd::commit::tree_map;
 use crate::cmd::core::{cmd_add, pathspec_rel};
+use crate::cmd::marked;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use std::fs;
@@ -19,20 +20,21 @@ pub(super) fn stage_named_paths(pathspecs: &[String], include: bool) -> CliResul
         let merged = index.entries.iter().filter(|e| e.stage() == 0);
         merged.map(|e| e.path.as_str())
     };
+    let left = marked::not_taken(&repo, &work, &index.entries);
+    let has_file = |p: &str| left.contains(p) && work.join(p).symlink_metadata().is_ok();
     let literal = |p: &str| work.join(p).to_string_lossy().into_owned();
     let mut update = vec!["-u".to_string(), "--sparse".into(), "--".into()];
     let mut specs = Vec::with_capacity(pathspecs.len());
     for spec in pathspecs {
         let rel = pathspec_rel(&work, spec)?;
         let one = [rel.clone()];
-        let named: Vec<String> = tracked()
-            .filter(|p| path_in_specs(p, &one))
-            .map(literal)
-            .collect();
-        // A glob is resolved here: `add` takes literal paths.
-        if rel.contains(['*', '?', '[']) && !tracked().any(|p| p == rel) {
-            update.extend(named);
-        } else if !named.is_empty() {
+        let named: Vec<&str> = tracked().filter(|p| path_in_specs(p, &one)).collect();
+        let mut taken = named.iter().filter(|p| !left.contains(**p)).peekable();
+        // A glob is resolved here: `add` takes literal paths. So is what names a file to leave.
+        let is_glob = rel.contains(['*', '?', '[']) && !tracked().any(|p| p == rel);
+        if is_glob || named.iter().any(|p| has_file(p)) {
+            update.extend(taken.map(|p| literal(p)));
+        } else if taken.peek().is_some() {
             update.push(spec.clone());
         }
         specs.push(rel);

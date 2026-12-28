@@ -85,3 +85,27 @@ fn a_named_file_is_committed() {
     ];
     compare(&["--assume-unchanged"], &commands);
 }
+
+#[test]
+fn commit_with_paths_leaves_a_file_with_skip_worktree_out() {
+    let stage = "git update-index --cacheinfo 100644,$(git hash-object -w k),d/t
+                 git update-index --skip-worktree d/t";
+    let paths = [
+        ".",
+        "d",
+        "d/t",
+        "d/t k",
+        "-o d",
+        "-i .",
+        "-i d/t",
+        "'*'",
+        "--dry-run --short .",
+    ];
+    let mut commands = Vec::new();
+    for paths in paths {
+        commands.push(format!("$P commit -qm x {paths}"));
+        commands.push(format!("{stage}; $P commit -qm x {paths}"));
+    }
+    let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+    compare(&["--skip-worktree"], &commands);
+}
