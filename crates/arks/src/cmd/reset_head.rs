@@ -9,7 +9,6 @@ use arks_object::ObjectKind;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
-use std::fs;
 
 /// `HEAD` names a branch that has no commit yet.
 pub(super) fn on_unborn_branch(repo: &Repository) -> CliResult<bool> {
@@ -18,21 +17,6 @@ pub(super) fn on_unborn_branch(repo: &Repository) -> CliResult<bool> {
     };
     let found = repo.refs().resolve(&name);
     Ok(matches!(found, Err(arks_refs::RefsError::NotFound(_))))
-}
-
-/// Whether an argument in front of `--` can be meant as a path: a pattern, or a name that is
-/// there.
-pub(super) fn may_be_path(arg: &str) -> bool {
-    arg.starts_with(':') || arg.contains(['*', '?', '[']) || fs::symlink_metadata(arg).is_ok()
-}
-
-/// The error for an argument that is neither a revision nor a path.
-pub(super) fn neither(arg: &str) -> CliError {
-    CliError::fatal(format!(
-        "ambiguous argument '{arg}': unknown revision or path not in the working tree.\n\
-         Use '--' to separate paths from revisions, like this:\n\
-         'git <command> [<revision>...] -- [<file>...]'"
-    ))
 }
 
 /// The commit that `rev` names, and with paths also a tree. What is neither is refused before

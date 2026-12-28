@@ -103,12 +103,20 @@ fn reset(branch: Branch, start: &str, args: &[&str]) -> (Option<i32>, String) {
 #[test]
 fn everything_is_unstaged() {
     for branch in [Branch::First, Branch::Orphan] {
-        for args in [&[][..], &["-q"], &["--mixed"], &["--"], &["--", "."]] {
+        for args in [
+            &[][..],
+            &["-q"],
+            &["--mixed"],
+            &["--"],
+            &["HEAD", "--"],
+            &["--", "."],
+        ] {
             assert_eq!(reset(branch, "", args), (Some(0), String::new()));
         }
         reset(branch, "d", &[]);
         reset(branch, "", &["-N"]);
         reset(branch, "", &["--soft"]);
+        reset(branch, "", &["--hard", "HEAD", "--"]);
     }
 }
 

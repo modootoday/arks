@@ -5,8 +5,9 @@ use crate::cmd::file_record::FileRecords;
 use crate::cmd::marked::{self, Refusal};
 use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed};
 use crate::cmd::mv_target;
-use crate::cmd::reset_head::{self, may_be_path, move_head, on_unborn_branch};
-use crate::cmd::shared::{head_blob_map, resolve_rev};
+use crate::cmd::reset_args;
+use crate::cmd::reset_head::{self, move_head, on_unborn_branch};
+use crate::cmd::shared::head_blob_map;
 use crate::cmd::start_directory;
 use crate::cmd::switch_tree::worktree_clean;
 use crate::cmd::unmerged_paths::{Unmerged, check_options};
@@ -104,6 +105,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             mode = key;
         }
     }
+    let mut repo = open_repo()?;
+    let unborn = on_unborn_branch(&repo)?;
+    let dashdash = args.iter().any(|a| a == "--");
+    let named = reset_args::read(&repo, &p.args(), dashdash, p.after_dashdash(), unborn)?;
     if p.on("patch") {
         let mut a = vec!["-p".to_string()];
         a.extend(p.args());
@@ -113,8 +118,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     }
     let intent = p.on("intent-to-add");
     let quiet = quiet || p.on("no-refresh");
-    let opts = p.args();
-    let mut paths = p.after_dashdash();
+    let (rev, mut paths) = (named.revision, named.paths);
     if let Some(f) = p.value("pathspec-from-file") {
         if !paths.is_empty() {
             return Err(CliError::fatal(
@@ -126,21 +130,6 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         return Err(CliError::fatal(
             "the option '--pathspec-file-nul' requires '--pathspec-from-file'",
         ));
-    }
-    let mut repo = open_repo()?;
-    let positional: Vec<&String> = opts.iter().collect();
-    let mut rev = "HEAD".to_string();
-    let unborn = on_unborn_branch(&repo)?;
-    for (i, p) in positional.iter().enumerate() {
-        if i == 0 && resolve_rev(&repo, p).is_ok() {
-            rev = (*p).clone();
-        } else if i == 0 && unborn && !paths.is_empty() && *p == "HEAD" {
-            continue;
-        } else if i == 0 && unborn && paths.is_empty() && !may_be_path(p) {
-            return Err(reset_head::neither(p));
-        } else {
-            paths.push((*p).clone());
-        }
     }
     // On a branch without a commit, `HEAD` stands for no files.
     let unborn = unborn && rev == "HEAD";
