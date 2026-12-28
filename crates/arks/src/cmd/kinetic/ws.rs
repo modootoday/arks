@@ -6,7 +6,7 @@
 
 use crate::cmd::kinetic::{
     colocated, default_actor, default_signature, load_view_and_dag, resolve_single_rev,
-    wants_help_flag,
+    wants_help_flag, ws_changes,
     ws_submodules::{self, SubmoduleSpawnMode, SubmoduleSpawnOutcome},
 };
 use crate::error::{CliError, CliResult};
@@ -1237,31 +1237,8 @@ fn cmd_ws_remove(args: &[String]) -> CliResult<()> {
     }
     if !keep_files && !force {
         let ws_dir_opt = rec_dir.or(linked_dir);
-        if let Some(ws_dir) = ws_dir_opt
-            && ws_dir.is_dir()
-            && let Ok(ws_repo) = Repository::discover(&ws_dir)
-            && let Ok(status) = crate::cmd::status_report::collect(
-                &ws_repo,
-                crate::cmd::status_report::Untracked::Normal,
-            )
-        {
-            let mut dirty = std::collections::BTreeSet::new();
-            for p in status
-                .staged
-                .keys()
-                .chain(status.unstaged.keys())
-                .chain(status.unmerged.keys())
-                .chain(status.untracked.iter())
-            {
-                dirty.insert(p.clone());
-            }
-            if !dirty.is_empty() {
-                let sample: Vec<String> = dirty.into_iter().take(10).collect();
-                return Err(CliError::Msg(format!(
-                    "workspace `{ws_id}` contains modified or untracked files, use --force to delete it:\n  {}",
-                    sample.join("\n  ")
-                )));
-            }
+        if let Some(ws_dir) = ws_dir_opt {
+            ws_changes::refuse(&repo, &ws_id, &ws_dir)?;
         }
     }
     ws_submodules::cleanup_workspace_submodule_keeps(&repo, &ws_id);
