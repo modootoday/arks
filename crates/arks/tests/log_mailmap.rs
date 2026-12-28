@@ -105,3 +105,72 @@ fn an_author_is_looked_for_by_the_name_that_is_shown() {
         assert_eq!(text.ends_with("one\n"), found, "{args}: {text}");
     }
 }
+
+/// The person of the commit by each command, with these lines as `.mailmap`.
+#[test]
+fn entries_for_one_person_are_put_together() {
+    let dir = repository();
+    let at = dir.path();
+    let old = "abc <abc@example.com>";
+    for (lines, want) in [
+        (
+            "N <abc@example.com>\nO <abc@example.com>",
+            "O <abc@example.com>",
+        ),
+        ("N <abc@example.com>\n<n@x> <abc@example.com>", "N <n@x>"),
+        ("N <n@x> <abc@example.com>\nO <abc@example.com>", "O <n@x>"),
+        (
+            "S <s@x> ABC <Abc@example.com>\nN <abc@example.com>",
+            "S <s@x>",
+        ),
+        ("S <s@x> other <abc@example.com>", old),
+        ("# N <abc@example.com>", old),
+        ("N # c <abc@example.com>", "N # c <abc@example.com>"),
+        ("N <n@x> <abc@example.com> <z@x>", "N <n@x>"),
+        ("N < abc@example.com >", old),
+    ] {
+        fs::write(at.join(".mailmap"), format!("{lines}\n")).unwrap();
+        let text = output(at, "log --format=%aN%x20<%aE>");
+        assert_eq!(text, format!("{want}\n"), "log: {lines}");
+        let text = output(at, "shortlog -se HEAD");
+        assert_eq!(text, format!("     1\t{want}\n"), "shortlog: {lines}");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_arks"));
+        command.current_dir(at).env("ARKS_PERSONALITY", "git");
+        let out = command.args(["check-mailmap", old]).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(text, format!("{want}\n"), "check-mailmap: {lines}");
+    }
+}
+
+#[test]
+fn a_byte_that_is_no_utf8_spoils_its_own_line_only() {
+    let dir = repository();
+    let lines = b"L\xe9 <l@example.com>\nN <abc@example.com>\n";
+    fs::write(dir.path().join(".mailmap"), lines).unwrap();
+    assert_eq!(output(dir.path(), "log --format=%aN"), "N\n");
+}
+
+#[test]
+fn the_mailmap_can_be_an_object_or_another_file() {
+    let dir = repository();
+    let at = dir.path();
+    fs::create_dir(at.join("sub")).unwrap();
+    fs::write(at.join("other"), "Other <abc@example.com>\n").unwrap();
+    fs::write(at.join("sub/other"), "Wrong <abc@example.com>\n").unwrap();
+    output(at, "add other .mailmap");
+    output(at, "commit -q -m two");
+    output(at, "clone -q --bare . bare.git");
+    for (place, args, want) in [
+        ("", "log", "New Name"),
+        ("", "-c mailmap.blob=HEAD:other log", "Other"),
+        ("", "-c mailmap.blob=HEAD:missing log", "New Name"),
+        ("sub", "-c mailmap.file=other log", "Other"),
+        ("bare.git", "log", "New Name"),
+        ("bare.git", "-c mailmap.blob=HEAD:other log", "Other"),
+        ("bare.git", "-c mailmap.blob= log", "abc"),
+        ("bare.git", "-c mailmap.file=../other log", "Other"),
+    ] {
+        let text = output(&at.join(place), &format!("{args} -1 --format=%aN"));
+        assert_eq!(text, format!("{want}\n"), "{args} in '{place}'");
+    }
+}

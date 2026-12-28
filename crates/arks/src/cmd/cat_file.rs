@@ -13,7 +13,7 @@ use crate::cmd::mailmap::Mailmap;
 use crate::cmd::rev_path;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, work_tree};
+use crate::util::open_repo;
 use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_repo::Repository;
@@ -157,7 +157,7 @@ fn apply_mailmap(mm: &Mailmap, payload: &[u8]) -> Vec<u8> {
 
 fn load_mailmap(repo: &Repository) -> Mailmap {
     let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-    Mailmap::load(work_tree(repo).ok().as_deref(), &cfg)
+    Mailmap::load(repo, &cfg)
 }
 
 /// Object contents as `-p` shows them.
@@ -553,7 +553,7 @@ mod tests {
     #[test]
     fn mailmap_rewrites_idents() {
         let mut mm = Mailmap::default();
-        mm.add_line("Proper <proper@x> <old@x>");
+        mm.add(b"Proper <proper@x> <old@x>");
         let p = b"tree t\nauthor Old <old@x> 1 +0000\ncommitter C <c@x> 1 +0000\n\nmsg\n";
         let out = String::from_utf8(apply_mailmap(&mm, p)).unwrap();
         assert!(out.contains("author Proper <proper@x> 1 +0000\n"));

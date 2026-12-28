@@ -227,7 +227,7 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
     // `--author` and `--committer` look at the names that are shown.
     let looks_for_names = !o.rev.authors.is_empty() || !o.rev.committers.is_empty();
     if let Some(repo) = repo.as_ref().filter(|_| o.mailmap && looks_for_names) {
-        o.rev.mailmap = Some(Mailmap::load(work_tree(repo).ok().as_deref(), &cfg));
+        o.rev.mailmap = Some(Mailmap::load(repo, &cfg));
     }
     paths.append(&mut o.rev.specs);
     Ok((o, paths, repo, cfg))

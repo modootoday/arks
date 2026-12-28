@@ -186,8 +186,7 @@ pub fn cmd_shortlog(args: &[String]) -> CliResult<()> {
     }
     let tips = crate::cmd::revwalk::resolve_tips(&repo, &rev, Some("HEAD"))?;
     let list = crate::cmd::revwalk::walk(&repo, &rev, &tips)?;
-    let mailmap =
-        crate::cmd::mailmap::Mailmap::load(crate::util::work_tree(&repo).ok().as_deref(), &cfg);
+    let mailmap = crate::cmd::mailmap::Mailmap::load(&repo, &cfg);
     let grouped = groups.iter().filter_map(|group| match group {
         Group::Format(format) => Some(format),
         _ => None,
