@@ -28,6 +28,7 @@ mod in_the_way;
 mod leftover;
 mod modes;
 mod moved;
+mod names;
 mod three_way;
 
 #[derive(Clone, Default)]
@@ -863,6 +864,7 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
         }
     }
     drop(repo);
+    names::keep_taken(&mut deltas);
     commit_message(msg, o, &head_map, (&deltas, &modes), None)
 }
 
