@@ -393,6 +393,33 @@ fn lines_are_read_as_they_stand() {
     );
 }
 
+/// A carriage return before the end of a line belongs to the line.
+#[test]
+fn a_carriage_return_stays_in_its_line() {
+    for line in ["commit refs/heads/x\n", "+0000\n", "inline f\ndata 1\na\n"] {
+        let stream = COMMIT.replacen(line, &format!("{}\r\n", line.trim_end()), 1);
+        assert_ne!(stream, COMMIT);
+        assert_eq!(import(&[], &stream).0, 128, "{stream:?}");
+    }
+    for line in ["deleteall\r\n", "\r\n", "done\r\n"] {
+        assert_eq!(import(&[], &format!("{COMMIT}{line}")).0, 128, "{line:?}");
+    }
+    // What follows a number does not count.
+    taken(&COMMIT.replace("data 1\n", "data 1\r\n"));
+
+    let dir = repo();
+    let contents = COMMIT.replace("data 1\na\n", "data <<EOF\na\r\nEOF\r\nb\nEOF\n");
+    let stream = format!("{contents}\nM 100644 inline g\r\ndata 1\na\n");
+    assert_eq!(arks(dir.path(), &["fast-import", "--quiet"], &stream).0, 0);
+    let show = |what: &str| {
+        let (_, id, _) = arks(dir.path(), &["cat-file", "-s", what], "");
+        id
+    };
+    assert_eq!(show("x:f"), "10");
+    let (_, names, _) = arks(dir.path(), &["ls-tree", "--name-only", "x"], "");
+    assert_eq!(names, "f\n\"g\\r\"");
+}
+
 /// The files of a commit that has `a`, `a b` and `d d/e`, after the lines of `changes`.
 fn files(changes: &str) -> Result<String, String> {
     let dir = repo();
