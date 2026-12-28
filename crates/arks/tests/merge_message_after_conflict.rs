@@ -83,6 +83,13 @@ fn a_conflict_does_not_lose_the_message() {
         (&["-m", "ends\n"], "ends\n"),
         (&["-F", "text"], "from a file\n\nwith a body\n"),
         (&["--no-ff", "--signoff", "-m", "my text"], "my text\n"),
+        (&["--log", "-m", "my text"], "my text\n\n* side:\n  side\n"),
+        (
+            &["--log", "-F", "text"],
+            "from a file\n\nwith a body\n\n* side:\n  side\n",
+        ),
+        (&["--log=0", "-m", "my text"], "my text\n"),
+        (&["--log=0"], "Merge branch 'side'\n"),
         (&[], "Merge branch 'side'\n"),
     ] {
         for end in [
@@ -95,5 +102,35 @@ fn a_conflict_does_not_lose_the_message() {
             assert!(ours.0.starts_with(first), "{options:?}: {ours:?}");
             assert!(ours.1.starts_with(first), "{options:?}: {ours:?}");
         }
+    }
+}
+
+/// Without a conflict, too, the list of `--log` stands below a given message.
+#[test]
+fn a_given_message_gets_the_list_of_the_commits() {
+    let made = |program: &str, options: &[&str]| {
+        let dir = repository();
+        let root = dir.path();
+        git(root, &["reset", "-q", "--hard", "HEAD~1"]);
+        let args = [&["merge", "-q", "--no-ff"], options, &["side"]].concat();
+        let out = run(program, root, &args);
+        assert!(out.status.success(), "{program} {options:?}: {out:?}");
+        git(root, &["log", "-1", "--format=%B"])
+    };
+    let text = "from a file\n\nwith a body\n";
+    for (options, message) in [
+        (
+            &["--log", "-m", "my text"][..],
+            "my text\n\n* side:\n  side\n\n",
+        ),
+        (
+            &["--log", "-F", "text"],
+            &format!("{text}\n* side:\n  side\n\n"),
+        ),
+        (&["--log=0", "-F", "text"], &format!("{text}\n")),
+        (&["--log=0", "-m", "my text"], "my text\n\n"),
+    ] {
+        assert_eq!(made(ARKS, options), message, "{options:?}");
+        assert_eq!(made("git", options), message, "{options:?}");
     }
 }
