@@ -26,6 +26,7 @@
 mod ancestry;
 mod config_place;
 mod discover;
+mod disk;
 mod error;
 mod index_stand_in;
 mod named_index;
@@ -44,6 +45,7 @@ pub use discover::{
     Discovery, GitDirKind, discover, discover_git_dir, parse_commondir, parse_gitdir_file,
     read_git_file, resolve_common_dir, resolved_path,
 };
+pub use disk::DiskAbilities;
 pub use error::RepoError;
 pub use index_stand_in::IndexStandIn;
 pub use named_index::{index_file_for_made, index_file_for_started_in};

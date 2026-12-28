@@ -126,6 +126,36 @@ pub(super) fn set_kind(git_dir: &Path, is_bare: bool, work_tree: Option<&Path>) 
     Ok(())
 }
 
+/// The configuration of a new repository. What the disk can do is tried in `git_dir`.
+pub(super) fn first_config(
+    git_dir: &Path,
+    is_bare: bool,
+    object_format: &str,
+    shared: Option<&str>,
+) -> CliResult<String> {
+    let disk = arks_repo::DiskAbilities::of(git_dir)?;
+    let is_sha256 = object_format == "sha256";
+    let mut text = format!(
+        "[core]\n\trepositoryformatversion = {}\n\tfilemode = {}\n\tbare = {is_bare}\n",
+        u8::from(is_sha256),
+        disk.filemode()
+    );
+    if let Some(shared) = shared {
+        text += &format!("\tsharedrepository = {shared}\n");
+    }
+    text += "\tlogallrefupdates = true\n";
+    for (name, value) in disk.exceptions() {
+        text += &format!("\t{name} = {value}\n");
+    }
+    if is_sha256 {
+        text += "[extensions]\n\tobjectFormat = sha256\n";
+    }
+    if shared.is_some() {
+        text += "[receive]\n\tdenyNonFastforwards = true\n";
+    }
+    Ok(text)
+}
+
 /// Git takes a repository for a bare one unless its path ends in `.git`, letter by letter:
 /// `./.git` does, `.git/` and `a.git` do not.
 fn is_dot_git(path: &Path) -> bool {

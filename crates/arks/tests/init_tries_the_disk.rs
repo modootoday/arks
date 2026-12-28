@@ -1,0 +1,170 @@
+//! `init` and `clone` try the disk and write what it can do into `core`.
+//!
+//! Cite: `core.fileMode`, `core.ignoreCase` and `core.symlinks` in
+//! <https://git-scm.com/docs/git-config>. Every row was measured with git 2.43.0 and 2.56.1 on
+//! Linux, and on a Windows disk that Linux had mounted.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+struct Place {
+    _dir: TempDir,
+    top: PathBuf,
+}
+
+impl Place {
+    /// `src` has one commit with the file `f`.
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let top = dir.path().to_path_buf();
+        let here = Self { _dir: dir, top };
+        here.ok(".", "init -q -b main src");
+        fs::write(here.top.join("src/f"), "1\n").unwrap();
+        here.ok("src", "add f");
+        here.ok("src", "commit -qm one");
+        here
+    }
+
+    fn run(&self, cwd: &str, line: &str) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_arks"));
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            command.env_remove(name);
+        }
+        command
+            .args(line.split_whitespace())
+            .current_dir(self.top.join(cwd))
+            .env("HOME", &self.top)
+            .env("XDG_CONFIG_HOME", self.top.join("none"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@example.com")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@example.com")
+            .env("ARKS_PERSONALITY", "git")
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, cwd: &str, line: &str) -> String {
+        let out = self.run(cwd, line);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{line}: {err}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// What the file `config` has for the four names, `-` for nothing.
+    fn settings(&self, config: &str) -> [String; 4] {
+        ["filemode", "symlinks", "ignorecase", "precomposeunicode"].map(|name| {
+            let line = format!("config -f {config} core.{name}");
+            let out = String::from_utf8(self.run(".", &line).stdout).unwrap();
+            if out.is_empty() { "-" } else { out.trim_end() }.to_string()
+        })
+    }
+
+    /// The same, as the disk of the tests answers.
+    fn disk(&self) -> [String; 4] {
+        let file = self.top.join("trial");
+        fs::write(&file, "").unwrap();
+        let link = self.top.join("trial-link");
+        let has_links = make_link(&file, &link).is_ok();
+        let ignores_case = self.top.join("TRIAL").exists();
+        fs::write(self.top.join("trial-\u{e4}"), "").unwrap();
+        let joins = cfg!(target_os = "macos") && self.top.join("trial-a\u{308}").exists();
+        let only = |is_needed: bool, value: &str| if is_needed { value } else { "-" }.to_string();
+        [
+            keeps_mode(&file).to_string(),
+            only(!has_links, "false"),
+            only(ignores_case, "true"),
+            only(joins, "true"),
+        ]
+    }
+}
+
+#[cfg(unix)]
+fn make_link(to: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(to, link)
+}
+
+#[cfg(windows)]
+fn make_link(to: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(to, link)
+}
+
+#[cfg(unix)]
+fn set_mode(file: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+fn keeps_mode(file: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let has = |mode: u32| {
+        set_mode(file, mode);
+        fs::metadata(file).unwrap().permissions().mode() & 0o100 == mode & 0o100
+    };
+    has(0o755) && has(0o644)
+}
+
+/// Windows has no execute bit.
+#[cfg(windows)]
+fn set_mode(_: &Path, _: u32) {}
+
+#[cfg(windows)]
+fn keeps_mode(_: &Path) -> bool {
+    false
+}
+
+#[test]
+fn a_new_repository_states_what_the_disk_can_do() {
+    let place = Place::new();
+    let disk = place.disk();
+    // A setting for all repositories says nothing about this disk.
+    let other = "[core]\n\tfilemode = false\n\tignorecase = false\n\tsymlinks = true\n";
+    fs::write(place.top.join(".gitconfig"), other).unwrap();
+    place.ok(".", "init -q -b main super");
+    for (cwd, line, config) in [
+        (".", "init -q a", "a/.git/config"),
+        (".", "init -q --bare b", "b/config"),
+        (".", "init -q --shared c", "c/.git/config"),
+        (".", "init -q --object-format=sha256 d", "d/.git/config"),
+        (".", "init -q --separate-git-dir=e.git e", "e.git/config"),
+        (".", "-c core.filemode=false init -q g", "g/.git/config"),
+        (".", "clone -q src h", "h/.git/config"),
+        (".", "clone -q --bare src i", "i/config"),
+        (".", "clone -q --mirror src j", "j/config"),
+        (".", "clone -q --shared src k", "k/.git/config"),
+        (".", "clone -q --no-checkout src l", "l/.git/config"),
+        (
+            "super",
+            "-c protocol.file.allow=always submodule --quiet add ../src m",
+            "super/.git/modules/m/config",
+        ),
+    ] {
+        let line = line.replace("../src", &place.top.join("src").display().to_string());
+        place.ok(cwd, &line);
+        assert_eq!(place.settings(config), disk, "{line}");
+        let git_dir = place.top.join(config).parent().unwrap().to_path_buf();
+        let mut names = fs::read_dir(git_dir)
+            .unwrap()
+            .map(|x| x.unwrap().file_name());
+        assert!(
+            !names.any(|x| x.to_string_lossy().contains("trial")),
+            "{line}"
+        );
+    }
+}
+
+/// `clone -c` has the last word: its value comes after the one of the disk.
+#[test]
+fn a_setting_of_the_command_line_stays_in_a_clone() {
+    let place = Place::new();
+    place.ok(".", "clone -q -c core.ignorecase=false src a");
+    let [filemode, _, ignorecase, _] = place.disk();
+    let seen = place.settings("a/.git/config");
+    assert_eq!([&seen[0], "false"], [&filemode, seen[2].as_str()]);
+    let all = place.ok(".", "config -f a/.git/config --get-all core.ignorecase");
+    assert_eq!(all.lines().count(), 1 + usize::from(ignorecase == "true"));
+}
