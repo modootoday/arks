@@ -2,6 +2,7 @@
 
 use super::types::bool_value;
 use crate::cmd::mail::plain_io;
+use crate::cmd::pathspec_args;
 use crate::error::{CliError, CliResult};
 use arks_config::{ConfigEntry, ConfigFile, ConfigScope, ConfigSet};
 use std::fs;
@@ -206,9 +207,12 @@ pub(super) fn resolve_loc(
 /// Display form of a config file path (relative to the cwd when below it).
 pub(super) fn shown(p: &Path) -> String {
     let cwd = std::env::current_dir().unwrap_or_default();
-    match p.strip_prefix(&cwd) {
-        Ok(r) if p.is_absolute() => r.display().to_string(),
-        _ => p.display().to_string(),
+    // Windows gives the directory as it was named, while `p` can be the canonical name of it.
+    let real = cwd.canonicalize().unwrap_or_default();
+    let below = [&cwd, &real].map(|dir| p.strip_prefix(dir).ok());
+    match below.into_iter().flatten().next() {
+        Some(below) if p.is_absolute() => pathspec_args::shown(below),
+        _ => pathspec_args::shown(p),
     }
 }
 
