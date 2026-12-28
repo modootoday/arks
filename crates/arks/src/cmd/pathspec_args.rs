@@ -113,14 +113,14 @@ fn read_in(
 /// error for that one is the second value.
 pub(crate) fn plain_paths(
     work: &Path,
-    args: &[String],
+    typed: &[String],
 ) -> CliResult<(Vec<String>, Option<CliError>)> {
-    in_place(work, &cwd()?, args, Everything::WorkTree, |place, args| {
+    in_place(work, &cwd()?, typed, Everything::WorkTree, |place, args| {
         let mut paths = Vec::new();
-        for arg in args {
+        for (arg, typed) in args.iter().zip(typed) {
             let Some((path, _)) = below(arg, place) else {
                 let top = place.top;
-                let refused = format!("'{arg}' is outside repository at '{top}'");
+                let refused = format!("'{typed}' is outside repository at '{top}'");
                 return Ok((paths, Some(CliError::fatal(refused))));
             };
             paths.push(path);
