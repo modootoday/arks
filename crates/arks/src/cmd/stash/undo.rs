@@ -12,6 +12,7 @@ use super::untracked;
 use super::work_tree_entry::{new_entry, work_tree_entry};
 use super::{PushOpts, checkout_blob, stash_repo_flags};
 use crate::cmd::attr::EolConfig;
+use crate::cmd::file_record::FileRecords;
 use crate::cmd::marked::{is_marked, is_touched, look_at_present_files};
 use crate::cmd::pathspec::{Everything, Kind, Pathspec, Selection};
 use crate::cmd::pathspec_args;
@@ -35,6 +36,7 @@ pub(super) fn undo(
     head: &Sides,
 ) -> CliResult<()> {
     let _lock = crate::index_lock::hold(repo)?;
+    let records = FileRecords::load(repo)?;
     let mut index = read_index(repo)?;
     let stashed = index.clone();
     // Read before anything is removed: that can take the start directory away.
@@ -43,7 +45,7 @@ pub(super) fn undo(
     let (added, matched) = choose(repo, work, &index, &new, head, &spec)?;
 
     let mut now: Entries = by_path(&index);
-    let changed = add(repo, work, &mut now, &added)?;
+    let changed = add(repo, work, &mut now, &added, records)?;
     let differs = |path: &&String| side(now.get(*path)) != head.get(*path).copied();
     let undone: Vec<&String> = matched.iter().filter(differs).collect();
     let eol_cfg = EolConfig::load(repo.common_dir());
@@ -129,6 +131,7 @@ fn add(
     work: &Path,
     now: &mut Entries,
     added: &HashSet<String>,
+    records: FileRecords,
 ) -> CliResult<bool> {
     let eol_cfg = EolConfig::load(repo.common_dir());
     let flags = stash_repo_flags(repo);
@@ -141,7 +144,7 @@ fn add(
         let Some(e) = known.clone().or_else(|| new_entry(repo, work, path)) else {
             continue;
         };
-        let found = work_tree_entry(repo, work, &e, false, &eol_cfg, flags)?;
+        let found = work_tree_entry(repo, work, &e, false, &eol_cfg, records, flags)?;
         changed |= side(found.entry.as_ref()) != side(known.as_ref());
         put_entry(now, path, found.entry);
     }

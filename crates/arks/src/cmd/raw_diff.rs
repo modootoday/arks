@@ -446,13 +446,13 @@ pub fn cmd_diff_index(args: &[String]) -> CliResult<()> {
         tree = read_commit(&repo, &base)?.tree;
     }
     let old = tree_sides(&repo, &tree)?;
-    let (index, unmerged) = index_entries(&repo)?;
-    let mut new: BTreeMap<String, Side> = BTreeMap::new();
     let work = if o.cached {
         None
     } else {
         Some((work_tree(&repo)?, DiffWorktreeCtx::load(&repo)?))
     };
+    let (index, unmerged) = index_entries(&repo)?;
+    let mut new: BTreeMap<String, Side> = BTreeMap::new();
     for (p, e) in &index {
         match &work {
             None => {

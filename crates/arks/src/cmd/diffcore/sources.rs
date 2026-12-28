@@ -9,7 +9,7 @@
 //! <https://git-scm.com/docs/git-diff-index>.
 
 use super::{MODE_GITLINK, MODE_LINK, Side};
-use crate::cmd::shared::CtimeCheck;
+use crate::cmd::file_record::FileRecords;
 use crate::cmd::submodule_state::{IgnoreSubmodules, SubmoduleIgnoreConfig, inspect_submodule};
 use crate::error::CliResult;
 use crate::util::read_index;
@@ -40,63 +40,19 @@ pub fn index_side(e: &IndexEntry) -> Side {
     Side::blob(&e.path, e.mode, e.oid)
 }
 
-/// git `ie_match_stat` (core.checkStat=default); ctime as `ctime` says.
-pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata, ctime: CtimeCheck) -> bool {
-    crate::cmd::shared::index_stat_matches(e, meta) && is_same_file(e, meta, ctime)
-}
-
-/// Whether the file is the one that the entry was recorded from, by its change time, its number
-/// and its owner.
-fn is_same_file(e: &IndexEntry, meta: &fs::Metadata, ctime: CtimeCheck) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ctime.matches(
-            (e.ctime_sec, e.ctime_nsec),
-            (meta.ctime() as u32, meta.ctime_nsec() as u32),
-        ) && e.ino == meta.ino() as u32
-            && e.uid == meta.uid()
-            && e.gid == meta.gid()
-    }
-    // Not compared on Windows, where git records the creation time as ctime.
-    #[cfg(not(unix))]
-    {
-        let _ = (e, meta, ctime);
-        true
-    }
-}
-
-/// git `ie_match_stat` (core.checkStat=default) with optional racy-git guard.
-pub(crate) fn stat_clean_with_mtime(
-    e: &IndexEntry,
-    meta: &fs::Metadata,
-    index_mtime: Option<(u32, u32)>,
-    ctime: CtimeCheck,
-) -> bool {
-    if !stat_clean(e, meta, ctime) {
-        return false;
-    }
-    if let Some((idx_s, idx_ns)) = index_mtime
-        && (e.mtime_sec, e.mtime_nsec) >= (idx_s, idx_ns)
-    {
-        return false;
-    }
-    true
-}
-
 /// Cached repository config and EOL settings shared across worktree diff entries.
 #[derive(Clone, Debug)]
 pub struct DiffWorktreeCtx {
     pub eol_cfg: crate::cmd::attr::EolConfig,
     pub check_filemode: bool,
     pub check_symlinks: bool,
-    pub index_mtime: Option<(u32, u32)>,
-    pub ctime: CtimeCheck,
+    pub(crate) records: FileRecords,
     pub sub_ignore: SubmoduleIgnoreConfig,
     pub cli_ignore_submodules: Option<IgnoreSubmodules>,
 }
 
 impl DiffWorktreeCtx {
+    /// To be asked for before the index is read.
     pub fn load(repo: &Repository) -> CliResult<Self> {
         let work = repo.work_tree().unwrap_or_else(|| Path::new("."));
         Self::load_with_opts(repo, work, None)
@@ -110,21 +66,19 @@ impl DiffWorktreeCtx {
         // The end-of-line, file mode, symlink and submodule settings are read from the
         // common directory, as before #1161; which `config.worktree` files a linked
         // worktree should see is a separate issue (`ConfigSet::load` reads one without
-        // `extensions.worktreeConfig`). `core.trustctime` is read as `CtimeCheck::load`
-        // reads it everywhere (this worktree's `config.worktree` only under the extension).
+        // `extensions.worktreeConfig`). What a file is compared by is read as everywhere
+        // (this worktree's `config.worktree` only under the extension).
         let repo_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
         let eol_cfg = crate::cmd::attr::EolConfig::from_config(&repo_cfg);
         let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
         let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
-        let index_mtime = crate::cmd::shared::index_file_mtime(repo);
-        let ctime = CtimeCheck::load(repo)?;
+        let records = FileRecords::load(repo)?;
         let sub_ignore = SubmoduleIgnoreConfig::load(work, &repo_cfg);
         Ok(Self {
             eol_cfg,
             check_filemode,
             check_symlinks,
-            index_mtime,
-            ctime,
+            records,
             sub_ignore,
             cli_ignore_submodules,
         })
@@ -216,7 +170,8 @@ pub fn worktree_side_if_changed_at_with_ctx(
     } else {
         crate::cmd::shared::file_mode(&meta)
     };
-    if stat_clean_with_mtime(e, &meta, ctx.index_mtime, ctx.ctime) && mode == e.mode {
+    let looks_the_same = ctx.records.fit(e, &meta) && mode == e.mode;
+    if looks_the_same && ctx.records.is_older(e) {
         return Ok(None);
     }
     let abs = work.join(&e.path);
@@ -226,16 +181,9 @@ pub fn worktree_side_if_changed_at_with_ctx(
         oid: None,
         work: Some(abs.clone()),
     };
-    // A racily clean entry (stat data equal, but written in the same instant as
-    // the index) cannot be trusted either way, so its content decides even for
-    // the plumbing callers that do not refresh. Git does the same in
-    // `ie_match_stat` (Documentation/technical/racy-git; #1007).
-    let racily_clean = !refresh && {
-        let (_, _, mtime_sec, mtime_nsec) = crate::cmd::shared::file_times(&meta);
-        let size = meta.len().min(u64::from(u32::MAX)) as u32;
-        e.size == size && e.mtime_sec == mtime_sec && e.mtime_nsec == mtime_nsec
-    };
-    if refresh || racily_clean {
+    // Written in the second of the index, a file can hold an edit that does not show: its
+    // content decides then, for a plumbing command as well.
+    if refresh || looks_the_same {
         let read_path = if cwd_is_work {
             Path::new(&e.path)
         } else {
@@ -293,15 +241,12 @@ fn is_as_recorded_of(
     meta: &fs::Metadata,
     created: Option<(u32, u32)>,
 ) -> CliResult<bool> {
-    let mut ctx = DiffWorktreeCtx::load(repo)?;
-    // The time tells nothing about a file of the second in which the index was written.
-    ctx.index_mtime = ctx.index_mtime.map(|(sec, _)| (sec, 0));
-    let (_, _, sec, nsec) = crate::cmd::shared::file_times(meta);
-    let size = meta.len().min(u32::MAX as u64) as u32;
-    let is_same = (e.size, e.mtime_sec, e.mtime_nsec) == (size, sec, nsec);
-    let is_recorded = is_from_a_file(e, created);
-    let has_numbers = created.is_none();
-    if is_recorded && (!is_same || has_numbers && !is_same_file(e, meta, ctx.ctime)) {
+    let ctx = DiffWorktreeCtx::load(repo)?;
+    let fits = match created {
+        None => ctx.records.fit(e, meta),
+        Some(_) => FileRecords::fit_without_number(e, meta),
+    };
+    if is_from_a_file(e, created) && !fits {
         return Ok(false);
     }
     let changed = worktree_side_if_changed_at_with_ctx(repo, work, &ctx, false, e, true)?;
@@ -461,17 +406,17 @@ mod tests {
             let meta = fs::symlink_metadata(&path).unwrap();
             let ctx = DiffWorktreeCtx::load(&repo).unwrap();
             let clean = crate::cmd::working_tree::stat_entry("a.txt", oid, &meta);
-            assert!(stat_clean(&clean, &meta, ctx.ctime), "{cfg:?}");
+            assert!(ctx.records.fit(&clean, &meta), "{cfg:?}");
             let mut ctime_only = clean.clone();
             ctime_only.ctime_sec ^= 1;
             assert_eq!(
-                !stat_clean(&ctime_only, &meta, ctx.ctime),
+                !ctx.records.fit(&ctime_only, &meta),
                 ctime_counts,
                 "{cfg:?}"
             );
             let mut mtime_too = ctime_only.clone();
             mtime_too.mtime_sec ^= 1;
-            assert!(!stat_clean(&mtime_too, &meta, ctx.ctime), "{cfg:?}");
+            assert!(!ctx.records.fit(&mtime_too, &meta), "{cfg:?}");
         }
     }
 
@@ -500,8 +445,7 @@ mod tests {
             eol_cfg: crate::cmd::attr::EolConfig::load(repo.git_dir()),
             check_filemode: false,
             check_symlinks: true,
-            index_mtime: None,
-            ctime: CtimeCheck::TRUSTED,
+            records: FileRecords::load(&repo).unwrap(),
             sub_ignore: SubmoduleIgnoreConfig::default(),
             cli_ignore_submodules: None,
         };

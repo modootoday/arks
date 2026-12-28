@@ -30,9 +30,16 @@ impl FileRecords {
         self.is_older(entry) && self.fit(entry, file)
     }
 
-    /// The same for a file whose content has been compared.
+    /// Whether `file` looks like the file of `entry`, which says nothing of an edit from the
+    /// second in which the index was written.
     pub(crate) fn fit(&self, entry: &IndexEntry, file: &fs::Metadata) -> bool {
         self.fields.fit(entry, file)
+    }
+
+    /// Whether the size and the time of `file` are those of `entry`: all that there is where
+    /// files have no numbers.
+    pub(crate) fn fit_without_number(entry: &IndexEntry, file: &fs::Metadata) -> bool {
+        RecordFields::new(false, Some("minimal")).fit(entry, file)
     }
 
     /// Whether the file of `entry` was recorded before the second in which the index was written.

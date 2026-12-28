@@ -1,12 +1,14 @@
 //! Working-tree / index path ops: restore, reset, diff, rm, mv, clean.
 
 use crate::cmd::branch::restore_paths_mode;
+use crate::cmd::file_record::FileRecords;
 use crate::cmd::marked::{self, Refusal};
 use crate::cmd::merge_reset::{keep_or_merge_check, merge_reset_tree, prepare_keep, reset_failed};
 use crate::cmd::mv_target;
 use crate::cmd::reset_head::{self, may_be_path, move_head, on_unborn_branch};
 use crate::cmd::shared::{head_blob_map, resolve_rev};
 use crate::cmd::start_directory;
+use crate::cmd::switch_tree::worktree_clean;
 use crate::cmd::unmerged_paths::{Unmerged, check_options};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, rel_path_from_worktree, work_tree, write_index};
@@ -492,6 +494,7 @@ pub(crate) fn index_entry_for(
 
 /// git-reset (mixed) report: `Unstaged changes after reset:` + `M`/`D` lines.
 fn print_unstaged(repo: &Repository, work: &Path) -> CliResult<()> {
+    let records = FileRecords::load(repo)?;
     let index = read_index(repo)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let mut lines = Vec::new();
@@ -503,23 +506,10 @@ fn print_unstaged(repo: &Repository, work: &Path) -> CliResult<()> {
             lines.push(format!("A\t{}", e.path));
             continue;
         }
-        match fs::metadata(&abs) {
-            Err(_) => lines.push(format!("D\t{}", e.path)),
-            Ok(m) => {
-                if crate::cmd::shared::index_stat_matches(e, &m) {
-                    continue;
-                }
-                let oid = eol_cfg.worktree_blob_oid(
-                    repo,
-                    work,
-                    &e.path,
-                    Some(&e.oid),
-                    &fs::read(&abs)?,
-                )?;
-                if oid != e.oid {
-                    lines.push(format!("M\t{}", e.path));
-                }
-            }
+        if fs::symlink_metadata(&abs).is_err() {
+            lines.push(format!("D\t{}", e.path));
+        } else if !worktree_clean(repo, work, &eol_cfg, records, &e.path, Some(e))? {
+            lines.push(format!("M\t{}", e.path));
         }
     }
     if !lines.is_empty() {
@@ -564,6 +554,7 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
     let mut repo = open_repo()?;
     let work = work_tree(&repo)?;
     let _lock = crate::index_lock::hold(&repo)?;
+    let records = FileRecords::load(&repo)?;
     let mut index = read_index(&repo)?;
     let targets =
         super::rm_paths::selected(&repo, &work, &index, &paths, recursive, ignore_unmatch)?;
@@ -594,17 +585,8 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
                 .is_dirty()
                     || crate::cmd::submodule_state::holds_other_files(&abs)
             } else {
-                abs.is_file() && {
-                    let meta = fs::metadata(&abs)?;
-                    !crate::cmd::shared::index_stat_matches(e, &meta)
-                        && eol_cfg.worktree_blob_oid(
-                            &repo,
-                            &work,
-                            t,
-                            Some(&e.oid),
-                            &fs::read(&abs)?,
-                        )? != e.oid
-                }
+                fs::symlink_metadata(&abs).is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+                    && !worktree_clean(&repo, &work, &eol_cfg, records, t, Some(e))?
             };
             let idx_differs = head.get(t) != Some(&e.oid);
             if idx_differs && wt_differs {
@@ -1138,6 +1120,7 @@ pub fn cmd_clean(args: &[String]) -> CliResult<()> {
 /// Tracked paths as they are in the working tree (missing files omitted).
 /// Hashes without writing objects; stat-clean entries reuse the index OID.
 pub(crate) fn worktree_map(repo: &Repository, work: &Path) -> CliResult<HashMap<String, Oid>> {
+    let records = FileRecords::load(repo)?;
     let index = read_index(repo)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let repo_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
@@ -1160,7 +1143,7 @@ pub(crate) fn worktree_map(repo: &Repository, work: &Path) -> CliResult<HashMap<
         if !ft.is_file() && !is_link {
             continue;
         }
-        if crate::cmd::shared::index_stat_matches(e, &meta) {
+        if records.hold(e, &meta) {
             out.insert(e.path.clone(), e.oid);
             continue;
         }
