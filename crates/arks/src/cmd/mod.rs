@@ -105,6 +105,7 @@ pub mod notes;
 mod operation;
 pub mod opt_parse;
 pub(crate) mod other_format;
+pub(crate) mod other_heads;
 pub(crate) mod other_repository;
 pub mod pack_bitmap;
 pub mod pack_objects;
@@ -168,6 +169,8 @@ pub mod update_check;
 pub(crate) mod whitespace;
 pub mod working_tree;
 pub mod worktree;
+mod worktree_lock;
+mod worktree_prune;
 pub(crate) mod written_file;
 
 pub use am::cmd_am;

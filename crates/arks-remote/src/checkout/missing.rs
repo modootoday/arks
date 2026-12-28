@@ -3,7 +3,7 @@
 use super::read_commit;
 use crate::error::RemoteError;
 use arks_object::{ObjectKind, Tree, TreeMode};
-use arks_oid::{Oid, OidKind};
+use arks_oid::Oid;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use std::collections::HashSet;
@@ -57,7 +57,7 @@ fn collect_missing_checkout_oids(
         )));
     }
     let tree =
-        Tree::decode(&obj.payload, OidKind::Sha1).map_err(|e| RemoteError::Msg(e.to_string()))?;
+        Tree::decode(&obj.payload, repo.oid_kind()).map_err(|e| RemoteError::Msg(e.to_string()))?;
     for entry in tree.entries {
         match entry.mode {
             TreeMode::Tree => collect_missing_checkout_oids(repo, &entry.oid, missing, seen)?,

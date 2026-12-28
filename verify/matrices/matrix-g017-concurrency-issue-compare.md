@@ -96,7 +96,7 @@ Research: `.spec/research/20261110021546-git-concurrency-contention-resolution.r
 | SPARSE-001 | Plant `info/sparse-checkout.lock` | `sparse-checkout set` fails / race | Fail-closed SPARSE-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | MISC-018 | Plant `index.lock`; reapply | reapply fails | Fail-closed MISC-018 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | SUB-008 | `modules/` + move | stock move refuses | Refuse SUB-008 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| TOCTOU-007 | Incomplete admin + prune | race class | Refuse TOCTOU-007 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| TOCTOU-007 | Record in the making + prune | Locked, stays | Locked, stays | yes | `verify/gates/g017-concurrency-issue-compare` |
 | PACK-009 | Plant `*.keep` | keep blocks GC class | Inspect PACK-009 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | MAINT-002 | Plant `gc.log` | auto-gc suppress class | Inspect MAINT-002 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | NET-009 | Clone into non-empty dest | clone fails | Refuse NET-009 | yes | `verify/gates/g017-concurrency-issue-compare` |
