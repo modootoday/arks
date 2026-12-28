@@ -189,7 +189,7 @@ fn pair_patch_text(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Pair
     let text = |side: &Option<Side>, content: &[u8]| -> CliResult<std::rc::Rc<Vec<u8>>> {
         let is_there = side.as_ref().is_some_and(|side| !side.is_tree());
         let text = match is_there {
-            true => run_textconv(c.repo.git_dir(), &command, content)?,
+            true => run_textconv(c.repo.git_dir(), &command, p.path(), content)?,
             false => Vec::new(),
         };
         Ok(std::rc::Rc::new(text))
