@@ -245,6 +245,21 @@ pub enum DiffDriver {
     Textconv(String),
 }
 
+/// The content of the work-tree file at `file`. A file that is gone since has none. One that
+/// cannot be read ends the command: an empty side would be a patch that deletes its lines.
+fn read_side(file: &Path, name: &str) -> CliResult<Vec<u8>> {
+    std::fs::read(file).or_else(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound || file.is_dir() {
+            return Ok(Vec::new());
+        }
+        eprintln!(
+            "error: open(\"{name}\"): {}",
+            crate::cmd::mail::plain_io(&e)
+        );
+        Err(CliError::fatal(format!("cannot hash {name}")))
+    })
+}
+
 impl<'r> Content<'r> {
     /// The diff driver gitattributes selects for `path` (cached).
     pub(crate) fn diff_driver(&self, path: &str) -> DiffDriver {
@@ -366,30 +381,30 @@ impl<'r> Content<'r> {
         map.get(rel).copied()
     }
 
-    fn worktree_bytes(&self, p: &Path, mode: u32, fallback_path: &str) -> Vec<u8> {
+    fn worktree_bytes(&self, p: &Path, mode: u32, fallback_path: &str) -> CliResult<Vec<u8>> {
         if mode == MODE_LINK {
             if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
-                return crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default();
+                return Ok(crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default());
             }
-            return std::fs::read(p).unwrap_or_default();
+            return read_side(p, fallback_path);
         }
         if mode == MODE_GITLINK {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let raw = std::fs::read(p).unwrap_or_default();
+        let raw = read_side(p, fallback_path)?;
         // Nothing to convert: no CRLF and no expanded `ident` keyword.
         if !raw.windows(2).any(|w| w == b"\r\n") && !raw.windows(4).any(|w| w == b"$Id:") {
-            return raw;
+            return Ok(raw);
         }
         let Some((work, eol_cfg)) = self.work_ctx() else {
-            return raw;
+            return Ok(raw);
         };
         let rel_owned = relative_work_path(p, &work);
         let rel = rel_owned.as_deref().unwrap_or(fallback_path);
         let entry_oid = self.index_oid_for(rel);
-        eol_cfg
+        Ok(eol_cfg
             .normalize_checkin_for_entry(self.repo, &work, rel, entry_oid.as_ref(), &raw)
-            .into_owned()
+            .into_owned())
     }
 
     /// Zero-clone bytes of one side (symlinks: the link target). Holds `Arc<RawObject>`
@@ -430,7 +445,7 @@ impl<'r> Content<'r> {
             format!("Subproject commit {oid_hex}{dirty}\n").into_bytes()
         } else {
             match (&s.work, &s.oid) {
-                (Some(p), _) => self.worktree_bytes(p, s.mode, &s.path),
+                (Some(p), _) => self.worktree_bytes(p, s.mode, &s.path)?,
                 (None, Some(o)) => {
                     if let Some(cached) = self.shared_objects.borrow().get(o) {
                         cached.payload.clone()
