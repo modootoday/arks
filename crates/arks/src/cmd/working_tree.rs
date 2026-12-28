@@ -34,6 +34,10 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     let staged = p.on("staged");
     let worktree = p.on("worktree") || !staged;
     let source = p.value("source");
+    if staged || source.is_some() {
+        let repo = open_repo()?;
+        crate::cmd::restore_source::tree_of(&repo, source.as_deref())?;
+    }
     let mut paths = p.args();
     paths.extend(p.after_dashdash());
     if let Some(f) = p.value("pathspec-from-file") {
