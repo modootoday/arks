@@ -210,7 +210,7 @@ fn hook_status(
     let place = HookPlace::of(repo);
     let start = |mut cmd: Command| {
         cmd.args(args);
-        place.apply(&mut cmd, repo, name);
+        place.apply(&mut cmd, name);
         cmd.envs(extra_envs.iter().copied());
         cmd.stdin(match stdin {
             Some(_) => Stdio::piped(),

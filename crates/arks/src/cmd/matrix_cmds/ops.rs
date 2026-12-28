@@ -253,7 +253,7 @@ pub fn cmd_hook(args: &[String]) -> CliResult<()> {
     };
     let mut cmd = crate::cmd::hooks::hook_command(&path);
     cmd.args(&hook_args);
-    crate::cmd::hook_env::HookPlace::of(&repo).apply(&mut cmd, &repo, "");
+    crate::cmd::hook_env::HookPlace::of(&repo).apply(&mut cmd, "");
     match &to_stdin {
         Some(p) => {
             cmd.stdin(fs::File::open(p).map_err(|e| CliError::fatal(format!("{p}: {e}")))?);

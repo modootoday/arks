@@ -351,6 +351,8 @@ pub struct FmtCtx<'a> {
     pub repo: Option<&'a Repository>,
     /// `-g`: the entry that is shown.
     pub reflog: Option<ReflogLine>,
+    /// `%m`, where it is not `>`.
+    pub mark: Option<char>,
 }
 
 impl FmtCtx<'_> {
@@ -395,6 +397,7 @@ pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> String 
         };
         match n {
             '%' => out.push('%'),
+            'm' => out.push(ctx.mark.unwrap_or('>')),
             'n' => out.push('\n'),
             'H' => out.push_str(&hex),
             'h' => out.push_str(&ctx.short_hex(oid)),

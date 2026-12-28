@@ -17,6 +17,7 @@
 //! (§Commit Limiting, §History Simplification, §Commit Ordering),
 //! <https://git-scm.com/docs/gitrevisions>.
 
+mod boundary;
 mod named;
 mod parents;
 mod stdin;
@@ -155,6 +156,7 @@ impl RevOpts {
             "--cherry" => {
                 self.right_only = true;
                 self.cherry_mark = true;
+                self.max_parents = Some(1);
                 self.no_walk = None;
             }
             "--boundary" => self.boundary = true,
@@ -406,10 +408,12 @@ pub struct Walked {
     pub side: Option<char>,
     /// `--boundary` commit.
     pub boundary: bool,
-    /// `--cherry-mark`: `=` equivalent on the other side, `+` not.
-    pub cherry: Option<char>,
+    /// `--cherry-mark`: a commit of the other side makes the same change.
+    pub same: bool,
     /// Parents as rewritten for display (`--parents`, graphs).
     pub parents: Vec<Oid>,
+    /// The parents of a boundary commit to which `--graph` draws a line.
+    pub lanes: Vec<Oid>,
     /// `-g`: the reflog entry.
     pub reflog: Option<crate::cmd::reflog_walk::ReflogLine>,
 }
@@ -421,6 +425,8 @@ pub struct Tips {
     pub exclude: Vec<Oid>,
     /// Commits reachable from the left side of a symmetric range.
     pub left: Option<HashSet<Oid>>,
+    /// The left ends of the symmetric ranges.
+    pub left_ends: Vec<Oid>,
     pub symmetric: bool,
     /// Every object in the order of the arguments, also what is excluded.
     pub named: Vec<Named>,
@@ -438,12 +444,16 @@ fn peel_commit(repo: &Repository, oid: &Oid) -> CliResult<Option<Oid>> {
 /// Resolve revision arguments into tips. Without one, `default` (normally `HEAD`) is used.
 pub fn resolve_tips(repo: &Repository, o: &RevOpts, default: Option<&str>) -> CliResult<Tips> {
     let mut t = Tips::default();
-    let mut left_tips = Vec::new();
     for (i, text) in o.revs.iter().enumerate() {
         match t.add_text(repo, text) {
-            Ok(left) => left_tips.extend(left),
-            Err(_) if o.from_stdin.contains(&i) => {
-                return Err(CliError::fatal(format!("bad revision '{text}'")));
+            Ok(left) => t.left_ends.extend(left),
+            Err(error) if o.from_stdin.contains(&i) => {
+                let text = text.strip_prefix(NOT_RANGE).unwrap_or(text);
+                // A range of objects that are no commits has an error of its own.
+                return Err(match crate::cmd::rev_path::range(repo, text) {
+                    Some(_) => error,
+                    None => CliError::fatal(format!("bad revision '{text}'")),
+                });
             }
             Err(_) if o.ignore_missing => {}
             Err(e) => return Err(e),
@@ -481,8 +491,8 @@ pub fn resolve_tips(repo: &Repository, o: &RevOpts, default: Option<&str>) -> Cl
     }
     if t.symmetric {
         let mut l = HashSet::new();
-        for x in left_tips {
-            l.extend(arks_repo::ancestor_set(repo, x)?);
+        for x in &t.left_ends {
+            l.extend(arks_repo::ancestor_set(repo, *x)?);
         }
         t.left = Some(l);
     }
@@ -1058,7 +1068,8 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
                 commit: c,
                 side: None,
                 boundary: false,
-                cherry: None,
+                same: false,
+                lanes: Vec::new(),
                 reflog: None,
             });
         }
@@ -1194,8 +1205,9 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
             commit: c,
             side,
             boundary: false,
-            cherry: None,
+            same: false,
             parents,
+            lanes: Vec::new(),
             reflog: None,
         });
     }
@@ -1226,14 +1238,14 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
             .collect();
         if o.cherry_mark {
             for w in &mut list {
-                w.cherry = Some(if equiv.contains(&w.oid) { '=' } else { '+' });
+                w.same = equiv.contains(&w.oid);
             }
         } else {
             list.retain(|w| !equiv.contains(&w.oid));
         }
     }
     if o.left_only {
-        list.retain(|w| w.side != Some('>'));
+        list.retain(|w| w.side == Some('<'));
     }
     if o.right_only {
         list.retain(|w| w.side != Some('<'));
@@ -1269,33 +1281,15 @@ pub fn walk(repo: &Repository, o: &RevOpts, tips: &Tips) -> CliResult<Vec<Walked
         let mut by = by;
         list = sorted.into_iter().filter_map(|x| by.remove(&x)).collect();
     }
+    let sides = boundary::Sides::new(tips, &hidden, &list);
     let mut list: Vec<Walked> = list
         .into_iter()
         .skip(o.skip)
         .take(o.max_count.unwrap_or(usize::MAX))
         .collect();
     if o.boundary {
-        let shown: HashSet<Oid> = list.iter().map(|w| w.oid).collect();
-        let mut extra: Vec<Oid> = Vec::new();
-        for w in &list {
-            for p in &w.parents {
-                if !shown.contains(p) && !extra.contains(p) && hidden.contains(p) {
-                    extra.push(*p);
-                }
-            }
-        }
-        for b in extra {
-            let c = read_commit(repo, &b)?;
-            list.push(Walked {
-                oid: b,
-                parents: c.parents.clone(),
-                commit: c,
-                side: None,
-                boundary: true,
-                cherry: None,
-                reflog: None,
-            });
-        }
+        let behind = boundary::commits(repo, o, &sides, &list)?;
+        list.extend(behind);
     }
     if o.reverse {
         list.reverse();
