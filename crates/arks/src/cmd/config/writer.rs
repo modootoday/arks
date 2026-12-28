@@ -319,8 +319,7 @@ impl Drop for Target {
 }
 
 /// Take `<file>.lock` before the file is read, so two writers cannot both
-/// start from the same text and drop each other's key (#1015). Git locks the
-/// file first as well (`git_config_set_multivar_in_file_gently`).
+/// start from the same text and drop each other's key (#1015).
 fn lock_target(t: &Target) -> CliResult<()> {
     if let Some(parent) = t.path.parent()
         && !parent.as_os_str().is_empty()
