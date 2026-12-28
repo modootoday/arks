@@ -28,7 +28,7 @@ pub(crate) use guess::{guess_config, guess_for_worktree};
 use guess::{guess_for_checkout, guess_remote_branch};
 use start_name::{branch_after_remote, upstream_of};
 pub(crate) use start_name::{full_start, is_of_a_remote};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 /// Options shared by `checkout` and `switch` once parsed.
@@ -301,10 +301,12 @@ fn checkout_paths(
     source: Option<&str>,
     overlay: bool,
     unmerged: Unmerged,
+    marked: bool,
 ) -> CliResult<()> {
     hook_points::checks_out_paths();
     let refs: Vec<&String> = paths.iter().collect();
-    restore_paths_mode(&refs, source.is_some(), true, source, overlay, unmerged)
+    let staged = source.is_some();
+    restore_paths_mode(&refs, staged, true, source, overlay, unmerged, marked)
 }
 
 fn pathspecs_from(p: &Parsed, mut paths: Vec<String>) -> CliResult<Vec<String>> {
@@ -363,6 +365,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         return crate::cmd::interactive_patch::cmd_checkout_patch(&a);
     }
     let overlay = p.flag("overlay") != Some(false);
+    let marked = p.on("ignore-skip-worktree-bits");
     if !for_branches && !from_file && p.after_dashdash().is_empty() {
         for_branches = dashdash;
         refuse_without_paths(&repo, &p, picks_side, dashdash)?;
@@ -382,7 +385,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
             return Err(CliError::fatal("you must specify path(s) to restore"));
         }
         check_options(&p, source.is_some())?;
-        return checkout_paths(&paths, source.as_deref(), overlay, unmerged);
+        return checkout_paths(&paths, source.as_deref(), overlay, unmerged, marked);
     }
     drop(repo);
     if let Some(remote) = remote {
@@ -449,7 +452,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         });
         if tracked {
             check_options(&p, false)?;
-            return checkout_paths(&positional, None, overlay, unmerged.counted());
+            return checkout_paths(&positional, None, overlay, unmerged.counted(), marked);
         }
         return Err(CliError::Exit(
             1,
@@ -457,7 +460,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         ));
     } else if positional.len() > 1 {
         check_options(&p, true)?;
-        return checkout_paths(&positional[1..], Some(&first), overlay, unmerged);
+        return checkout_paths(&positional[1..], Some(&first), overlay, unmerged, marked);
     }
     refuse_path_options(&p, picks_side, true)?;
     let is_branch = repo.refs().resolve(&branch_ref(&first)).is_ok();
@@ -727,7 +730,7 @@ fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
 /// git-restore core (also `checkout -- <path>`): copy `<pathspec>` matches
 /// from the source (`--source`, else HEAD for `--staged`, else the index)
 /// into the index and/or working tree; `overlay` (git-checkout default) never removes paths
-/// missing from the source.
+/// missing from the source. Files marked with `--skip-worktree` are taken too with `marked`.
 pub(crate) fn restore_paths_mode(
     paths: &[&String],
     staged: bool,
@@ -735,6 +738,7 @@ pub(crate) fn restore_paths_mode(
     source: Option<&str>,
     overlay: bool,
     how: Unmerged,
+    marked: bool,
 ) -> CliResult<()> {
     for p in paths {
         crate::cmd::core::refuse_empty_pathspec(p)?;
@@ -743,6 +747,7 @@ pub(crate) fn restore_paths_mode(
     let work = work_tree(&repo)?;
     let _lock = crate::index_lock::hold(&repo)?;
     let mut index = read_index(&repo)?;
+    crate::cmd::marked::look_at_present_files(&repo, &work, &mut index.entries);
     let idx_map: HashMap<String, (arks_oid::Oid, u32)> = index
         .entries
         .iter()
@@ -760,11 +765,17 @@ pub(crate) fn restore_paths_mode(
     };
     let tree = (source.is_some() || staged).then_some(&src_map);
     let unmerged = UnmergedPaths::of(&index, tree, overlay);
+    let left_alone = match marked {
+        true => HashSet::new(),
+        false => super::restore_paths::left_alone(&index, tree),
+    };
     let mut matched: Vec<String> = Vec::new();
     for p in paths {
         let rel = crate::cmd::core::pathspec_rel(&work, p)?;
         let prefix = format!("{rel}/");
-        let hit = |k: &String| rel.is_empty() || *k == rel || k.starts_with(&prefix);
+        let hit = |k: &String| {
+            (rel.is_empty() || *k == rel || k.starts_with(&prefix)) && !left_alone.contains(k)
+        };
         let before = matched.len();
         let known = src_map.keys().chain(unmerged.paths());
         matched.extend(known.filter(|k| hit(k)).cloned());
@@ -858,7 +869,7 @@ pub(crate) fn restore_paths_mode(
                     }
                     written.push(entry_of_written(&work, &rel, *oid, *mode)?);
                 }
-                if staged {
+                if staged && !super::restore_paths::has_entry(&index, &rel, oid, *mode) {
                     // The size is a hint; a submodule has no object here.
                     let size = repo.get_object(oid).map_or(0, |o| o.payload.len());
                     index.entries.retain(|e| e.path != rel);

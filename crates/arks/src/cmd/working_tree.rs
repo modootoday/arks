@@ -83,6 +83,7 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
             source.as_deref(),
             overlay,
             unmerged,
+            p.on("ignore-skip-worktree-bits"),
         )
     })
 }
