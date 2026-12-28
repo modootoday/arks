@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod compat_format;
+mod empty_tree;
 mod fs;
 mod memory;
 pub mod pack_files;
@@ -35,10 +36,10 @@ pub trait ObjectStore {
     /// Store an object; returns its OID for the given repository object format.
     fn put(&mut self, format: ObjectFormat, obj: &RawObject) -> Result<Oid, Self::Error>;
 
-    /// Load an object by OID.
+    /// Load an object by OID. The empty tree is known also when it is not stored.
     fn get(&self, oid: &Oid) -> Result<RawObject, Self::Error>;
 
-    /// Whether an object is present.
+    /// Whether [`Self::get`] knows the object.
     fn exists(&self, oid: &Oid) -> Result<bool, Self::Error>;
 }
 
