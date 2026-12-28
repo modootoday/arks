@@ -27,6 +27,18 @@ impl CommitLock {
         let lock = first_readable(repo, hold(repo))?;
         Ok(Self::Plain(lock))
     }
+
+    /// The index is written and no hook has run: from here on others may write it, unless the
+    /// commit has staged something itself.
+    pub(super) fn after_writing(self) -> Option<StagedInLock> {
+        match self {
+            Self::Staged(lock) => Some(lock),
+            Self::Plain(lock) => {
+                drop(lock);
+                None
+            }
+        }
+    }
 }
 
 /// While this lives, commands of this process read and write the lock file as the index.
