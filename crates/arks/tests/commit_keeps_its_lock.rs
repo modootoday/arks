@@ -125,8 +125,9 @@ impl Repo {
     fn told(&self) -> String {
         let told = fs::read_to_string(self.log()).unwrap();
         let place = self.dir().canonicalize().unwrap();
-        let told = told.replace(&format!("{}/", self.dir().display()), "");
+        // The resolved name first: on macOS it ends with the other one.
         let told = told.replace(&format!("{}/", place.display()), "");
+        let told = told.replace(&format!("{}/", self.dir().display()), "");
         let told = told.replace(place.to_str().unwrap(), "TOP");
         let Some((before, after)) = told.trim_end().split_once("next-index-") else {
             return told.trim_end().to_string();
