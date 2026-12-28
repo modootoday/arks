@@ -270,6 +270,7 @@ pub use plumbing::{
     cmd_write_tree,
 };
 pub mod ergonomics;
+mod extended_pattern;
 mod onboarding;
 mod stale_refs;
 pub use ergonomics::cmd_migrate;

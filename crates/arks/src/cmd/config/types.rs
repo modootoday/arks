@@ -1,16 +1,45 @@
 //! Config key validation, typed value conversion, expiry dates, color parsing, and value matching.
 
+use super::bytes::to_text;
 use super::err;
 use super::loc::expand_tilde;
 use crate::error::{CliError, CliResult};
 
 /// Split and validate a user key (`git_config_parse_key`). Returns
 /// (canonical key, section as typed, subsection, name as typed).
-pub(super) struct Key {
+pub(crate) struct Key {
     pub(super) canon: String,
     pub(super) section: String,
     pub(super) sub: Option<String>,
     pub(super) name: String,
+}
+
+impl Key {
+    /// The key `name` in the section `section "sub"`. The caller knows that git takes them.
+    pub(crate) fn of(section: &str, sub: &str, name: &str) -> Self {
+        let sub = to_text(sub.as_bytes());
+        Self {
+            canon: format!("{section}.{sub}.{}", name.to_ascii_lowercase()),
+            section: section.into(),
+            sub: Some(sub),
+            name: name.into(),
+        }
+    }
+
+    /// The key `name` in the section `section`.
+    pub(crate) fn in_section(section: &str, name: &str) -> Self {
+        Self {
+            canon: format!("{section}.{}", name.to_ascii_lowercase()),
+            section: section.into(),
+            sub: None,
+            name: name.into(),
+        }
+    }
+
+    /// The key as messages name it when a value is in the way.
+    pub(crate) fn lower(&self) -> &str {
+        &self.canon
+    }
 }
 
 pub(super) fn parse_key(key: &str) -> CliResult<Key> {
@@ -365,9 +394,10 @@ fn attr_code(w: &str) -> Option<u32> {
     })
 }
 
-pub(super) type ValueMatch = Box<dyn Fn(Option<&str>) -> bool>;
+/// Which values of a key a change takes.
+pub(crate) type ValueMatch = Box<dyn Fn(Option<&str>) -> bool>;
 
-pub(super) fn value_matcher(pat: &str, fixed: bool) -> ValueMatch {
+pub(crate) fn value_matcher(pat: &str, fixed: bool) -> ValueMatch {
     if fixed {
         let p = pat.to_string();
         return Box::new(move |v| v.unwrap_or("") == p);

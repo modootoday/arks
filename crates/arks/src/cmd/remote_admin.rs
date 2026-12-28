@@ -6,10 +6,14 @@
 //! Primary: <https://git-scm.com/docs/git-remote>,
 //! <https://git-scm.com/docs/git-config#_configuration_file> (syntax).
 
-mod shared_config;
+mod follow;
 
-use crate::cmd::config::{then, then_for_a_section};
+use crate::cmd::bre::Bre;
+use crate::cmd::config::{
+    Change, Key, ManyValues, bool_value, shared_config, then, then_for_a_section, value_matcher,
+};
 use crate::cmd::delete_ref::{delete_renamed_ref, delete_stale_ref};
+use crate::cmd::extended_pattern;
 use crate::cmd::fetch::{configured_source, remote_names};
 use crate::cmd::fetched_ref::Action;
 use crate::cmd::opt_parse::{Mode, Takes::*, o, parse};
@@ -18,7 +22,7 @@ use crate::cmd::stale_refs::{dangling_after, stale_refs};
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
-use shared_config::SharedConfig;
+use follow::{Follower, rename_specs};
 use std::fs;
 
 const USAGE: &str = "usage: git remote [-v | --verbose]\n   or: git remote add [-t <branch>] [-m <master>] [-f] [--tags | --no-tags] [--mirror=<fetch|push>] <name> <url>\n   or: git remote rename [--[no-]progress] <old> <new>\n   or: git remote remove <name>\n   or: git remote set-head <name> (-a | --auto | -d | --delete | <branch>)\n   or: git remote [-v | --verbose] show [-n] <name>\n   or: git remote prune [-n | --dry-run] <name>\n   or: git remote [-v | --verbose] update [-p | --prune] [(<group> | <remote>)...]\n   or: git remote set-branches [--add] <name> <branch>...\n   or: git remote get-url [--push] [--all] <name>\n   or: git remote set-url [--push] <name> <newurl> [<oldurl>]\n   or: git remote set-url --add <name> <newurl>\n   or: git remote set-url --delete <name> <url>";
@@ -97,6 +101,15 @@ fn list_remotes(verbose: bool) -> CliResult<()> {
     Ok(())
 }
 
+/// The refspec for one branch of the remote `name`. A mirror has the refs of the remote under
+/// their own names.
+fn spec_of(name: &str, branch: &str, mirror: bool) -> String {
+    match mirror {
+        true => format!("+refs/{branch}:refs/{branch}"),
+        false => format!("+refs/heads/{branch}:refs/remotes/{name}/{branch}"),
+    }
+}
+
 fn remote_add(args: &[String]) -> CliResult<()> {
     let p = parse(
         "remote add",
@@ -142,39 +155,27 @@ fn remote_add(args: &[String]) -> CliResult<()> {
             "'{name}' is not a valid remote name"
         )));
     }
-    let mut cf = SharedConfig::lock(&repo).map_err(|why| not_set(why, name, "url", url))?;
-    let sub = Some(name.as_str());
-    cf.add("remote", sub, "url", url);
+    let mut cf =
+        Change::of_settings(&shared_config(&repo)).map_err(|why| not_set(why, name, "url", url))?;
+    let key = |key: &str| Key::of("remote", name, key);
+    cf.add(&key("url"), url);
+    let tracks = p.values("track");
     match mirror {
-        Some("fetch") => cf.add("remote", sub, "fetch", "+refs/*:refs/*"),
-        Some(_) => cf.add("remote", sub, "mirror", "true"),
+        Some("fetch") => cf.add(&key("fetch"), "+refs/*:refs/*"),
+        Some(_) => cf.add(&key("mirror"), "true"),
+        None if tracks.is_empty() => cf.add(&key("fetch"), &spec_of(name, "*", false)),
         None => {
-            let tracks = p.values("track");
-            if tracks.is_empty() {
-                cf.add(
-                    "remote",
-                    sub,
-                    "fetch",
-                    &format!("+refs/heads/*:refs/remotes/{name}/*"),
-                );
-            } else {
-                for t in tracks {
-                    cf.add(
-                        "remote",
-                        sub,
-                        "fetch",
-                        &format!("+refs/heads/{t}:refs/remotes/{name}/{t}"),
-                    );
-                }
+            for branch in tracks {
+                cf.add(&key("fetch"), &spec_of(name, &branch, false));
             }
         }
     }
     match p.flag("tags") {
-        Some(true) => cf.add("remote", sub, "tagOpt", "--tags"),
-        Some(false) => cf.add("remote", sub, "tagOpt", "--no-tags"),
+        Some(true) => cf.add(&key("tagOpt"), "--tags"),
+        Some(false) => cf.add(&key("tagOpt"), "--no-tags"),
         None => {}
     }
-    cf.save()?;
+    cf.save_changes()?;
     if p.on("fetch") {
         println!("Updating {name}");
         crate::cmd::fetch::fetch_added(name)?;
@@ -203,9 +204,9 @@ fn remote_rename(args: &[String]) -> CliResult<()> {
     let (old, new) = (&operands[0], &operands[1]);
     let mut repo = open_repo()?;
     let cfg = crate::util::settings(&repo);
-    let Some(src) = configured_source(&cfg, old) else {
+    if configured_source(&cfg, old).is_none() {
         return Err(no_such(old));
-    };
+    }
     if configured_source(&cfg, new).is_some() {
         return Err(CliError::Exit(
             3,
@@ -219,32 +220,25 @@ fn remote_rename(args: &[String]) -> CliResult<()> {
     }
     let not_renamed =
         format!("error: Could not rename config section 'remote.{old}' to 'remote.{new}'");
-    let mut cf =
-        SharedConfig::lock(&repo).map_err(|why| then_for_a_section(why, 1, &not_renamed))?;
-    if cf.sections("remote", Some(old)).is_empty() {
+    let mut cf = Change::of_settings(&shared_config(&repo))
+        .map_err(|why| then_for_a_section(why, 1, &not_renamed))?;
+    let section = |name: &str| format!("remote.{name}");
+    if !cf.edit_section(&section(old), Some(&section(new))) {
         return Err(CliError::Exit(1, not_renamed));
     }
-    cf.rename_section("remote", old, new);
-    // Default-shaped fetch refspecs follow the rename.
-    let from = format!("refs/remotes/{old}/");
-    let to = format!("refs/remotes/{new}/");
-    for spec in &src.config_specs {
-        if spec.contains(&from) {
-            let renamed = spec.replace(&from, &to);
-            let target = spec.clone();
-            cf.unset_where("remote", Some(new), "fetch", &move |v| v == target);
-            cf.add("remote", Some(new), "fetch", &renamed);
+    let specs = cfg.get_all(&format!("remote.{old}.fetch"));
+    rename_specs(&mut cf, &specs, old, new);
+    for follower in Follower::all(&cfg, old) {
+        if follower.rename(&mut cf, new).is_err() {
+            // Measured: what was changed before this stays.
+            cf.save_changes()?;
+            let why = format!("fatal: could not set '{}' to '{new}'", follower.typed());
+            return Err(CliError::Exit(128, why));
         }
     }
-    for b in cf.subs_with("branch", "remote", old) {
-        cf.unset_where("branch", Some(&b), "remote", &|_| true);
-        cf.add("branch", Some(&b), "remote", new);
-    }
-    for b in cf.subs_with("branch", "pushremote", old) {
-        cf.unset_where("branch", Some(&b), "pushremote", &|_| true);
-        cf.add("branch", Some(&b), "pushRemote", new);
-    }
-    cf.save()?;
+    cf.save_changes()?;
+    let from = format!("refs/remotes/{old}/");
+    let to = format!("refs/remotes/{new}/");
     let refs = repo.refs().list_refs(&from)?;
     let head_target = match repo.refs().read(&format!("{from}HEAD")) {
         Ok(arks_refs::RefTarget::Symbolic(t)) => Some(t),
@@ -278,19 +272,14 @@ fn remote_remove(args: &[String]) -> CliResult<()> {
     let Some(src) = configured_source(&cfg, name) else {
         return Err(no_such(name));
     };
-    let mut cf = SharedConfig::lock(&repo).map_err(|why| not_removed(why, &cfg, name))?;
-    for b in cf.subs_with("branch", "remote", name) {
-        for k in ["remote", "merge", "pushremote"] {
-            cf.unset_where("branch", Some(&b), k, &|_| true);
-        }
-        if cf.is_empty("branch", Some(&b)) {
-            cf.remove_section("branch", Some(&b));
-        }
+    let mut cf =
+        Change::of_settings(&shared_config(&repo)).map_err(|why| not_removed(why, &cfg, name))?;
+    for follower in Follower::all(&cfg, name) {
+        follower.remove(&mut cf);
     }
     // It is not there if the remote stands in the `config.worktree`. The refs go also then.
-    let there = !cf.sections("remote", Some(name)).is_empty();
-    cf.remove_section("remote", Some(name));
-    cf.save()?;
+    let there = cf.edit_section(&format!("remote.{name}"), None);
+    cf.save_changes()?;
     // Drop the refs this remote's refspecs stored.
     let local = repo.refs().list_refs("refs/")?;
     for spec in src.config_specs.iter().map(|s| parse_refspec(s)) {
@@ -385,32 +374,26 @@ fn remote_set_branches(args: &[String]) -> CliResult<()> {
     if configured_source(&cfg, name).is_none() {
         return Err(no_such_to_change(name));
     }
-    let mut cf = SharedConfig::lock(&repo).map_err(|why| match operands.get(1) {
-        Some(b) if p.on("add") => {
-            let spec = format!("+refs/heads/{b}:refs/remotes/{name}/{b}");
-            not_set(why, name, "fetch", &spec)
-        }
-        _ => match why {
-            CliError::Exit(255, words) => CliError::Exit(1, words),
-            other => other,
-        },
-    })?;
-    if !p.on("add") {
-        let gone = cf.unset_where("remote", Some(name), "fetch", &|_| true);
-        if gone == 0 {
-            // Measured: git ends here without a word.
-            return Err(CliError::silent(1));
-        }
+    let mirror = cfg
+        .get(&format!("remote.{name}.mirror"))
+        .is_some_and(|value| bool_value(Some(&value)) == Some(true));
+    let mut cf =
+        Change::of_settings(&shared_config(&repo)).map_err(|why| match operands.get(1) {
+            Some(b) if p.on("add") => not_set(why, name, "fetch", &spec_of(name, b, mirror)),
+            _ => match why {
+                CliError::Exit(255, words) => CliError::Exit(1, words),
+                other => other,
+            },
+        })?;
+    let key = Key::of("remote", name, "fetch");
+    if !p.on("add") && cf.unset_all(&key, None) == 0 {
+        // Measured: git ends here without a word.
+        return Err(CliError::silent(1));
     }
     for b in &operands[1..] {
-        cf.add(
-            "remote",
-            Some(name),
-            "fetch",
-            &format!("+refs/heads/{b}:refs/remotes/{name}/{b}"),
-        );
+        cf.add(&key, &spec_of(name, b, mirror));
     }
-    cf.save()
+    cf.save_changes()
 }
 
 fn remote_get_url(args: &[String]) -> CliResult<()> {
@@ -480,7 +463,15 @@ fn remote_set_url(args: &[String]) -> CliResult<()> {
         operands.get(2)
     };
     if let Some(old) = old {
-        let matching = current.iter().filter(|u| u.contains(old)).count();
+        if !extended_pattern::is_valid(old) {
+            return Err(CliError::fatal(format!("Invalid old URL pattern: {old}")));
+        }
+        let pattern = Bre::with_mode(old, false, true);
+        let taken = |url: &&String| {
+            let url = arks_net::rewrite_url_instead_of_from_config(&cfg, url, false);
+            pattern.is_match(url.as_bytes())
+        };
+        let matching = current.iter().filter(taken).count();
         if matching == 0 && !p.on("delete") {
             return Err(CliError::fatal(format!("No such URL found: {old}")));
         }
@@ -488,26 +479,27 @@ fn remote_set_url(args: &[String]) -> CliResult<()> {
             return Err(CliError::fatal("Will not delete all non-push URLs"));
         }
     }
+    let of_config = Key::of("remote", name, key);
+    let old = old.map(|old| value_matcher(old, false));
     if p.on("delete") {
         let not_unset = format!("fatal: could not unset 'remote.{name}.{key}'");
-        let mut cf = SharedConfig::lock(&repo).map_err(|why| then(why, 128, &not_unset))?;
+        let mut cf =
+            Change::of_settings(&shared_config(&repo)).map_err(|why| then(why, 128, &not_unset))?;
         // The URL can stand in another file.
-        if cf.unset_where("remote", Some(name), key, &|v| v.contains(new)) == 0 {
+        if cf.unset_all(&of_config, old.as_ref()) == 0 {
             return Err(CliError::Exit(128, not_unset));
         }
-        return cf.save();
+        return cf.save_changes();
     }
-    let mut cf = SharedConfig::lock(&repo).map_err(|why| not_set(why, name, key, new))?;
-    let here = cf.get_all("remote", Some(name), key);
-    let first = here
-        .iter()
-        .find(|u| old.is_none_or(|old| u.contains(old)))
-        .filter(|_| !p.on("add"));
-    match first {
-        Some(first) => cf.replace_value(name, key, first, new),
-        None => cf.add("remote", Some(name), key, new),
+    let mut cf =
+        Change::of_settings(&shared_config(&repo)).map_err(|why| not_set(why, name, key, new))?;
+    if p.on("add") {
+        cf.add(&of_config, new);
+    } else if let Err(ManyValues) = cf.set(&of_config, new, old.as_ref()) {
+        let why = format!("warning: {} has multiple values", of_config.lower());
+        return Err(not_set(CliError::Exit(255, why), name, key, new));
     }
-    cf.save()
+    cf.save_changes()
 }
 
 /// How git ends a command that could not set `remote.<name>.<key>`.
