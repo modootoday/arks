@@ -6,6 +6,7 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-am>.
 
+use crate::cmd::rebase::by_am;
 use crate::error::{CliError, CliResult};
 use std::fs;
 use std::path::Path;
@@ -16,7 +17,7 @@ pub(super) fn not_resuming() -> CliError {
 
 /// An open session takes no other mails.
 pub(super) fn check_mails(dir: &Path) -> CliResult<()> {
-    if is_session(dir) || is_rebase(dir) {
+    if is_session(dir) || by_am::is_open(dir) {
         return Err(CliError::fatal(
             "previous rebase directory .git/rebase-apply still exists but mbox given.",
         ));
@@ -26,11 +27,10 @@ pub(super) fn check_mails(dir: &Path) -> CliResult<()> {
 
 /// May `action` go on with a session? `false` when it is done already.
 pub(super) fn check_action(dir: &Path, action: &str) -> CliResult<bool> {
-    if is_session(dir) {
+    if is_session(dir) || by_am::is_open(dir) {
         return Ok(true);
     }
-    // The state of a `rebase --apply` is for `rebase` only.
-    if is_rebase(dir) || dir.symlink_metadata().is_err() {
+    if dir.symlink_metadata().is_err() {
         return Err(not_resuming());
     }
     if !matches!(action, "abort" | "quit") {
@@ -47,7 +47,7 @@ fn is_session(dir: &Path) -> bool {
     dir.join("next").exists() && dir.join("last").exists() && !is_rebase(dir)
 }
 
-fn is_rebase(dir: &Path) -> bool {
+pub(super) fn is_rebase(dir: &Path) -> bool {
     dir.join("onto").exists()
 }
 

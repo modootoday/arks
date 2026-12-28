@@ -12,6 +12,7 @@ use crate::cmd::apply_counts::{Reading, checked};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::patch::parse_rfc2822_date;
 use crate::cmd::patch_hooks;
+use crate::cmd::rebase;
 use crate::cmd::replay::{PathDelta, put_blob};
 use crate::cmd::shared::{commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
@@ -23,6 +24,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod clean_index;
 mod half_way;
 mod in_the_way;
 mod leftover;
@@ -148,6 +150,12 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
             return Ok(());
         }
         drop(repo);
+        if leftover::is_rebase(&dir) && !matches!(a, "abort" | "quit") {
+            return match a {
+                "show-current-patch" => rebase::by_am::show(&dir, p.value(a).as_deref()),
+                _ => rebase::by_am::go_on(&dir, a, p.on("quiet")),
+            };
+        }
         let missing = match a {
             "continue" | "resolved" | "allow-empty" => {
                 Some("cannot resume: .git/rebase-apply/final-commit does not exist.")
@@ -180,22 +188,14 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
             "skip" => {
                 let repo = open_repo()?;
                 let work = work_tree(&repo)?;
-                crate::cmd::merge_reset::merge_reset_tree(
-                    &repo,
-                    &work,
-                    &repo.head_oid()?,
-                    "failed to clean index",
-                )?;
+                clean_index::clean_index(&repo, &work, &repo.head_oid()?)?;
                 bump(&dir)?;
                 drop(repo);
                 resume(&dir, false)
             }
             "abort" if lock::goes_back(&dir) => moved::abort(&dir),
             // Before a mail was read there is nothing to go back from: what is staged stays.
-            "abort" | "quit" => {
-                fs::remove_dir_all(&dir)?;
-                Ok(())
-            }
+            "abort" | "quit" => Ok(fs::remove_dir_all(&dir)?),
             _ => {
                 let mode = p
                     .value("show-current-patch")

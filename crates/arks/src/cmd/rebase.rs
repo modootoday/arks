@@ -13,6 +13,7 @@
 
 mod apply;
 mod autostash;
+pub(crate) mod by_am;
 mod changes;
 mod check;
 mod commit;
@@ -37,13 +38,14 @@ use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
-use apply::{RESOLVE_BY_HAND, patch_failed, say_already_applied, stop_refused_patch};
 use apply::{fast_forwarded, stop_at_empty};
+use apply::{patch_failed, say_already_applied, stop_refused_patch};
 use arks_object::{Commit, ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
+use by_am::{Caller, how_to_go_on};
 use commit::{
     At, amend, commit_step, follow_rewritten, record_left_out, remove_commit_files, rewritten,
     settle_run, step_message,
@@ -85,6 +87,8 @@ struct Opts {
     strategy: Option<String>,
     sign_args: Vec<String>,
     exec: Vec<String>,
+    /// `am` goes on with the rebase, and not `rebase`.
+    by_am: bool,
 }
 
 const OPT_FLAGS: &[&str] = &[
@@ -171,7 +175,7 @@ pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
         };
         drop(repo);
         return match *a {
-            "continue" => resume(&dir, true),
+            "continue" => resume(&dir),
             "skip" => skip(&dir),
             "abort" => abort(&dir),
             "quit" => {
@@ -270,6 +274,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
         strategy,
         sign_args: crate::cmd::commit::sign_args(p),
         exec: p.values("exec"),
+        by_am: false,
     };
     if o.verbose {
         o.stat = true;
@@ -662,7 +667,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     if o.interactive {
         check::first(&dir, &text)?;
     }
-    run(&dir)
+    run(&dir, Caller::default())
 }
 
 /// git's refusal for local changes, or `None` when the tree is clean.
@@ -906,7 +911,7 @@ fn rearrange_autosquash(
     out
 }
 
-fn read_opts(dir: &Path) -> Opts {
+fn read_opts(dir: &Path, caller: Caller) -> Opts {
     let has = |n: &str| dir.join(n).exists();
     let strategy_options = fs::read_to_string(dir.join("strategy_opts")).unwrap_or_default();
     let mut renames = Renames::default();
@@ -914,7 +919,7 @@ fn read_opts(dir: &Path) -> Opts {
         renames.apply(x);
     }
     Opts {
-        quiet: has("opt-quiet"),
+        quiet: caller.quiet || has("opt-quiet"),
         verbose: has("opt-verbose"),
         stat: has("opt-stat"),
         signoff: has("opt-signoff"),
@@ -944,6 +949,7 @@ fn read_opts(dir: &Path) -> Opts {
             .map(|s| s.lines().map(String::from).collect())
             .unwrap_or_default(),
         exec: Vec::new(),
+        by_am: caller.is_am,
     }
 }
 
@@ -1025,12 +1031,20 @@ enum Stop {
     Pause,
 }
 
-/// Run the remaining todo lines, then finish.
-fn run(dir: &Path) -> CliResult<()> {
-    let o = read_opts(dir);
+/// Run the remaining todo lines, then finish. `am` leaves the end to `rebase`.
+fn run(dir: &Path, caller: Caller) -> CliResult<()> {
+    let quiet = false;
+    let o = read_opts(dir, Caller { quiet, ..caller });
     loop {
+        if o.apply {
+            let _ = from_git::note_head(&open_repo()?, dir);
+        }
         let todo = read_lines(&dir.join("git-rebase-todo"));
         let Some(line) = todo.first().cloned() else {
+            if o.apply {
+                // Unlike the merge backend, as in git.
+                let _ = fs::remove_file(dir.with_file_name("REBASE_HEAD"));
+            }
             break;
         };
         begin_step(dir, &line, &todo[1..])?;
@@ -1046,10 +1060,10 @@ fn run(dir: &Path) -> CliResult<()> {
         let mut outcome = step(dir, &line, &o, &todo[1..]);
         if o.apply {
             if let Err(Stop::Refused(e)) = outcome {
-                outcome = Err(Stop::Fail(stop_refused_patch(dir, &line, e)));
+                outcome = Err(Stop::Fail(stop_refused_patch(dir, &line, e, &o)));
             }
             if outcome.is_err() {
-                from_git::leave(dir);
+                from_git::leave(dir, false);
             }
         }
         if let Err(Stop::Refused(e)) = outcome {
@@ -1063,6 +1077,10 @@ fn run(dir: &Path) -> CliResult<()> {
             Err(Stop::Pause) => return Ok(()),
             Err(Stop::Fail(e) | Stop::Refused(e)) => return Err(e),
         }
+    }
+    if o.by_am {
+        from_git::leave(dir, true);
+        return Ok(());
     }
     finish(dir, &o)
 }
@@ -1190,7 +1208,7 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
     }
     let parent = c.parents.first().copied();
     if o.apply {
-        stop_at_empty(&mut repo, dir, oid, &c).map_err(Stop::Fail)?;
+        stop_at_empty(&mut repo, dir, oid, &c, o).map_err(Stop::Fail)?;
     }
     // Fast-forward: the commit already sits on HEAD.
     let rewrite = o.rewrites() || !o.sign_args.is_empty();
@@ -1300,7 +1318,7 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
         let subject = crate::cmd::log_format::subject_line(&c.message);
         let text = if o.apply {
             let _ = fs::remove_file(git_dir.join("MERGE_MSG"));
-            return Err(Stop::Fail(patch_failed(dir, &c)));
+            return Err(Stop::Fail(patch_failed(dir, &c, o)));
         } else {
             format!(
                 "error: could not apply {short}... {subject}\nhint: Resolve all conflicts manually, mark them as resolved with\nhint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\".\nhint: You can instead skip this commit: run \"git rebase --skip\".\nhint: To abort and get back to the state before \"git rebase\", run \"git rebase --abort\".\nCould not apply {short}... {subject}"
@@ -1423,8 +1441,8 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
 
 /// `--continue`: commit what the stop left staged (if anything), then run the
 /// rest.
-fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
-    let mut repo = open_repo()?;
+fn resume(dir: &Path) -> CliResult<()> {
+    let repo = open_repo()?;
     let (unstaged, staged) = changes::local_changes(&repo)?;
     if unstaged {
         let unmerged: std::collections::BTreeSet<String> = read_index(&repo)?
@@ -1440,8 +1458,20 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
         return Err(CliError::silent(1));
     }
     from_git::read(dir, false)?;
-    let o = read_opts(dir);
+    let o = read_opts(dir, Caller::default());
     check::go_on(dir)?;
+    commit_and_go_on(repo, dir, &o, staged, false)
+}
+
+/// Commit what is `staged` for the step that has stopped, then run the rest. `allow_empty` takes
+/// a commit without a change as it is.
+fn commit_and_go_on(
+    mut repo: Repository,
+    dir: &Path,
+    o: &Opts,
+    staged: bool,
+    allow_empty: bool,
+) -> CliResult<()> {
     let head = repo.head_oid().ok();
     let amended = read_oid(&dir.join("amend"));
     if let (Some(from), Some(to)) = (&amended, &head) {
@@ -1449,15 +1479,17 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
     }
     let stopped = read_oid(&dir.join(stopped_name(dir)));
     if staged || (o.apply && stopped.is_some()) {
-        commit_staged(&mut repo, dir, &o, head, amended, stopped, staged)?;
+        let is_allowed = staged || allow_empty && by_am::is_empty_commit(&repo, stopped.as_ref())?;
+        commit_staged(&mut repo, dir, o, head, amended, stopped, is_allowed)?;
     } else {
         record_left_out(&repo, dir, None);
-        settle_run(&mut repo, dir, &o, amended, true)?;
+        settle_run(&mut repo, dir, o, amended, true)?;
     }
     remove_commit_files(&repo);
     forget_stop(dir);
     drop(repo);
-    run(dir)
+    let (is_am, quiet) = (o.by_am, false);
+    run(dir, Caller { is_am, quiet })
 }
 
 /// The commit of `--continue`: an amended HEAD after an `edit` stop, else the
@@ -1496,14 +1528,13 @@ fn commit_staged(
     };
     let c = read_commit(repo, &oid)?;
     if o.apply {
-        if !o.quiet {
-            println!("Applying: {}", commit::patch_subject(dir, &c));
-        }
+        apply::say_stopped(repo, dir, o)?;
         if !staged {
             println!(
-                "No changes - did you forget to use 'git add'?\nIf there is nothing left to stage, chances are that something else\nalready introduced the same changes; you might want to skip this patch.\n{RESOLVE_BY_HAND}"
+                "No changes - did you forget to use 'git add'?\nIf there is nothing left to stage, chances are that something else\nalready introduced the same changes; you might want to skip this patch.\n{}",
+                how_to_go_on(o)
             );
-            return Err(CliError::silent(1));
+            return Err(by_am::stop(o));
         }
     }
     let kind = match fs::read_to_string(dir.join("kind")).ok().as_deref() {
@@ -1522,21 +1553,27 @@ fn commit_staged(
 }
 
 fn skip(dir: &Path) -> CliResult<()> {
-    let mut repo = open_repo()?;
+    from_git::refuse_at_the_end(dir)?;
+    let repo = open_repo()?;
     let work = work_tree(&repo)?;
     if let Ok(h) = repo.head_oid() {
         let last = "could not discard worktree changes";
         changes::go_back(&repo, &work, &h, last)?;
     }
+    leave_out_and_go_on(repo, dir, Caller::default())
+}
+
+/// Run the steps after the one that has stopped.
+fn leave_out_and_go_on(mut repo: Repository, dir: &Path, caller: Caller) -> CliResult<()> {
     remove_commit_files(&repo);
     from_git::read(dir, true)?;
     check::go_on(dir)?;
     let at = read_oid(&dir.join("amend"));
     record_left_out(&repo, dir, at.as_ref());
-    settle_run(&mut repo, dir, &read_opts(dir), at, false)?;
+    settle_run(&mut repo, dir, &read_opts(dir, caller), at, false)?;
     forget_stop(dir);
     drop(repo);
-    run(dir)
+    run(dir, caller)
 }
 
 fn abort(dir: &Path) -> CliResult<()> {
