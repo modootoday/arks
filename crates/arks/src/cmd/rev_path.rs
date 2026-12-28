@@ -7,9 +7,9 @@
 //! messages are those of git 2.43.0 and 2.56.1.
 
 use crate::cmd::diffcore::{normalize_for_prefix, relative_work_path};
-use crate::cmd::shared::{ObjKind, peel_to_kind, resolve_rev, tree_entry_mode_at};
+use crate::cmd::shared::{ObjKind, peel_tags, peel_to_kind, resolve_rev, tree_entry_mode_at};
 use crate::error::{CliError, CliResult};
-use arks_object::TreeMode;
+use arks_object::{ObjectKind, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::path::{Path, PathBuf};
@@ -251,6 +251,31 @@ pub(crate) struct Range<'t> {
     pub names: (&'t str, &'t str),
     pub oids: (Oid, Oid),
     pub symmetric: bool,
+}
+
+impl Range<'_> {
+    /// The commits that the sides of `<a>...<b>` are or that their tags lead to. `None` where a
+    /// side is a tree or a blob, after a line on standard error for each such side.
+    pub fn commits(&self, repo: &Repository) -> CliResult<Option<[Oid; 2]>> {
+        let mut commits = [self.oids.0, self.oids.1];
+        let mut all = true;
+        for oid in &mut commits {
+            let peeled = peel_tags(repo, oid)?;
+            let kind = repo.store().get_shared(&peeled)?.kind;
+            if kind != ObjectKind::Commit {
+                let (hex, kind) = (oid.to_hex(), kind.as_str());
+                eprintln!("error: object {hex} is a {kind}, not a commit");
+                all = false;
+            }
+            *oid = peeled;
+        }
+        Ok(all.then_some(commits))
+    }
+}
+
+/// The error for `<a>...<b>` with a side that is no commit.
+pub(crate) fn not_symmetric(text: &str) -> CliError {
+    CliError::fatal(format!("Invalid symmetric difference expression {text}"))
 }
 
 /// `text` as a range. `None` where a side names nothing: the dots may belong to a path or to

@@ -79,16 +79,15 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
     let selects = opts.diff.pickaxe.is_some()
         || opts.diff.find_object.is_some()
         || opts.diff.diff_filter.is_some();
-    let can_limit_in_walk = !opts.graph
-        && !opts.source
+    let can_limit_in_walk = !opts.source
         && opts.line_ranges.is_empty()
         && !opts.diff.follow
         && !selects
         && cmd != "whatchanged"
-        && !opts.rev.reverse
-        && opts.rev.order.is_none()
-        && !opts.rev.boundary
-        && !opts.children;
+        && !opts.children
+        // The boundary commits depend on what `-n` leaves.
+        && (opts.rev.boundary
+            || !opts.graph && !opts.rev.reverse && opts.rev.order.is_none());
     let mut already_sliced = false;
     let mut follow_specs: HashMap<Oid, Vec<String>> = HashMap::new();
     let mut list = if opts.rev.walk_reflogs {
@@ -262,8 +261,9 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
             .map(|w| {
                 let lim = if opts.rev.first_parent { 1 } else { usize::MAX };
                 let mut kept: Vec<Oid> = Vec::new();
-                for p in w.parents.iter().take(lim) {
-                    if shown.contains(p) && !kept.contains(p) {
+                let open = w.parents.iter().take(lim).filter(|p| shown.contains(p));
+                for p in w.lanes.iter().chain(open) {
+                    if !kept.contains(p) {
                         kept.push(*p);
                     }
                 }
@@ -304,6 +304,7 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
                 abbrev: Some(opts.abbrev),
                 repo: Some(&repo),
                 reflog: None,
+                mark: None,
             },
         },
         shown_one: false,
@@ -327,9 +328,11 @@ fn run_log((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts, cmd: &str)
         };
         let mark = mark_of(w, &opts);
         if let Some(g) = printer.graph.as_mut() {
+            g.mark = w.graph_mark(&opts.rev);
             g.next_commit(w.oid, graph_parents.remove(&w.oid).unwrap_or_default());
         }
         printer.fmt.ctx.reflog = w.reflog.clone();
+        printer.fmt.ctx.mark = Some(w.mark());
         let is_merge = w.commit.parents.len() > 1;
         if let Some(patches) = &line_log {
             let diff = match patches.get(&w.oid) {

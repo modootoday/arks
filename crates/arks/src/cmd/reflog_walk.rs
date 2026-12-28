@@ -161,7 +161,8 @@ pub fn walk(
             commit,
             side: o.left_right.then_some('>'),
             boundary: false,
-            cherry: None,
+            same: false,
+            lanes: Vec::new(),
             reflog: Some(line),
         });
     }

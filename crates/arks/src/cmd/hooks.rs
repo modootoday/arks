@@ -333,7 +333,7 @@ fn hook_status(
     let place = HookPlace::of(repo);
     let start = |mut cmd: Command| {
         cmd.args(args);
-        place.apply(&mut cmd, repo, name);
+        place.apply(&mut cmd, name);
         cmd.envs(extra_envs.iter().copied());
         let mut active_slugs: std::collections::BTreeSet<String> =
             arks_kinetic::active_lock_slugs().into_iter().collect();
