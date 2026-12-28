@@ -1170,7 +1170,7 @@ pub(crate) fn trust_filemode(repo: &Repository) -> bool {
 }
 
 /// Computes the staged blob mode for a worktree entry, preserving an existing regular file mode
-/// (such as `0o100755`) when `trust_filemode` is `false` unless an explicit `--chmod` is given.
+/// (such as `0o100755`, else `0o100644`) when `trust_filemode` is `false` unless an explicit `--chmod` is given.
 pub(crate) fn effective_file_mode(
     meta: &fs::Metadata,
     existing_mode: Option<u32>,
@@ -1180,11 +1180,11 @@ pub(crate) fn effective_file_mode(
     if let Some(m) = chmod_mode {
         return m;
     }
-    if !trust_filemode
-        && let Some(old) = existing_mode
-        && (old & 0o170000) == 0o100000
-    {
-        return old;
+    if !trust_filemode && meta.is_file() {
+        // A file that is new to the index has no execute bit then.
+        return existing_mode
+            .filter(|old| old & 0o170000 == 0o100000)
+            .unwrap_or(0o100644);
     }
     file_mode(meta)
 }

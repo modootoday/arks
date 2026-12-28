@@ -349,15 +349,16 @@ impl Ui<'_> {
                 }
                 let oid = hash_file(self.repo, &abs, &meta, !self.st.info_only)?;
                 let mut e = entry_from_stat(path, oid, &meta);
-                if let Some(old) = self
-                    .index
-                    .entries
-                    .iter()
-                    .find(|x| x.path == path && x.stage() == 0)
-                    && !filemode_trusted(self.repo)
-                    && e.mode != 0o120000
-                {
-                    e.mode = old.mode;
+                if meta.is_file() && !filemode_trusted(self.repo) {
+                    let mut entries = self.index.entries.iter();
+                    let old = entries.find(|x| x.path == path && x.stage() == 0);
+                    let old = old.map(|x| x.mode);
+                    // Without links on the disk a file stands for one.
+                    e.mode = if old == Some(0o120000) && !has_links(self.repo) {
+                        0o120000
+                    } else {
+                        crate::cmd::shared::effective_file_mode(&meta, old, false, None)
+                    };
                 }
                 // A file as young as the index has been read. It can be the one that is known.
                 let is_known = old.is_some_and(|old| {
@@ -534,6 +535,11 @@ impl Ui<'_> {
         }
         Ok(())
     }
+}
+
+fn has_links(repo: &Repository) -> bool {
+    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    config.get_bool("core.symlinks").unwrap_or(true)
 }
 
 fn filemode_trusted(repo: &Repository) -> bool {

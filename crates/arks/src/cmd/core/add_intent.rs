@@ -3,6 +3,7 @@
 //! Primary: <https://git-scm.com/docs/git-add> (`--intent-to-add`).
 
 use super::add::INTENT_TO_ADD;
+use crate::cmd::shared::{effective_file_mode, trust_filemode};
 use crate::error::CliResult;
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject, write_loose};
@@ -27,6 +28,9 @@ pub(super) fn stage(
     for path in paths {
         let meta = fs::symlink_metadata(work.join(&path))?;
         let mut entry = crate::cmd::working_tree::stat_entry(&path, oid, &meta);
+        if meta.is_file() {
+            entry.mode = effective_file_mode(&meta, None, trust_filemode(repo), None);
+        }
         entry.size = 0;
         entry.flags |= arks_index::CE_EXTENDED;
         entry.flags_extended = Some(INTENT_TO_ADD);
