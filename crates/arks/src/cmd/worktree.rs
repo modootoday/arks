@@ -167,7 +167,8 @@ fn wt_add(args: &[String]) -> CliResult<()> {
         Ok(list_worktrees(repo)?
             .into_iter()
             .find(|wt| wt.branch.as_deref() == Some(full))
-            .map(|wt| wt.path))
+            .map(|wt| wt.path)
+            .or(branch_left_for_a_while_at(repo, full)?.map(|(at, _)| at)))
     };
     let resolve_commit = |repo: &Repository, rev: &str| -> CliResult<Oid> {
         let o = resolve_rev(repo, rev)
