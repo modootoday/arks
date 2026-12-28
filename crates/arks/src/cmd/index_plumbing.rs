@@ -771,20 +771,38 @@ pub(crate) fn update_index(args: &[String]) -> CliResult<()> {
         out,
         ..
     } = ui;
-    print!("{out}");
     if st.changed || force_write {
-        let _lock = lock.map_err(|why| match st.quiet {
-            true => CliError::silent(128),
-            false => why,
+        let _lock = lock.map_err(|why| {
+            let _ = print_all(&out);
+            match st.quiet {
+                true => CliError::silent(128),
+                false => why,
+            }
         })?;
         sort_entries(&mut index.entries);
         index.extensions.clear();
         crate::util::write_index(repo, &index)?;
     }
+    // The index is written: an output that cannot be written does not change that.
+    let printed = print_all(&out);
     if st.needs_update {
         return Err(CliError::silent(1));
     }
-    Ok(())
+    printed
+}
+
+/// Print `text`. Without a reader the status is the one of a program that a closed pipe ends.
+fn print_all(text: &str) -> CliResult<()> {
+    let mut to = std::io::stdout().lock();
+    let printed = to.write_all(text.as_bytes()).and_then(|()| to.flush());
+    printed.map_err(|why| {
+        if why.kind() == std::io::ErrorKind::BrokenPipe {
+            return CliError::silent(141);
+        }
+        let why = why.to_string();
+        let why = why.split(" (os error").next().unwrap_or(&why);
+        CliError::fatal(format!("write failure on standard output: {why}"))
+    })
 }
 
 // ---------------------------------------------------------------------------
