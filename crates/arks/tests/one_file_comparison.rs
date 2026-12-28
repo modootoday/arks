@@ -237,7 +237,13 @@ fn a_file_that_cannot_be_read_is_named() {
     }
     assert_eq!(ok(dir, &["status", "--porcelain"]), " M f\n");
     assert_eq!(ok(dir, &["ls-files", "-m"]), "f\n");
-    assert_eq!(ok(dir, &["diff-files", "--name-only"]), "f\n");
+    for command in ["diff-files", "diff"] {
+        assert_eq!(ok(dir, &[command, "--name-only"]), "f\n");
+        for form in ["-p", "--stat"] {
+            // No patch that takes the lines of the file away.
+            assert_eq!(git(dir, &[command, form]), (128, String::new()), "{form}");
+        }
+    }
     assert_eq!(git(dir, &["checkout", "-q", "side"]).0, 1);
     assert_ne!(git(dir, &["commit", "-qam", "x"]).0, 0);
     std::fs::set_permissions(dir.join("f"), mode(0o644)).unwrap();

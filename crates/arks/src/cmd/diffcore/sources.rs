@@ -149,13 +149,18 @@ pub fn worktree_side_if_changed_at_with_ctx(
         };
         let bytes = if is_link {
             crate::cmd::shared::read_link_git_bytes(read_path)?
-        } else if fallback_plain_link {
-            fs::read(read_path)?
         } else {
-            let raw = fs::read(read_path)?;
-            ctx.eol_cfg
-                .normalize_checkin_for_entry(repo, &ctx.work, &e.path, Some(&e.oid), &raw)
-                .into_owned()
+            // A file that cannot be read is not known to be the same.
+            let Ok(raw) = fs::read(read_path) else {
+                return Ok(Some(Some(side)));
+            };
+            if fallback_plain_link {
+                raw
+            } else {
+                ctx.eol_cfg
+                    .normalize_checkin_for_entry(repo, &ctx.work, &e.path, Some(&e.oid), &raw)
+                    .into_owned()
+            }
         };
         let oid = RawObject::new(ObjectKind::Blob, bytes).oid(repo.object_format())?;
         // Match stock Git `run_diff_files`: drop only when both content and mode match.
