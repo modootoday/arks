@@ -9,19 +9,22 @@
 //! subcommand), <https://git-scm.com/docs/git-checkout>,
 //! <https://git-scm.com/docs/git-reset>, <https://git-scm.com/docs/git-stash>.
 
-use crate::cmd::shared::{TrustedModes, effective_file_mode};
+use crate::cmd::file_record::FileRecords;
+use crate::cmd::shared::TrustedModes;
 use crate::cmd::unified_diff::{HunkStyle, write_hunks};
 use crate::error::CliResult;
-use crate::util::{read_index, work_tree, write_index};
-use arks_index::{IndexEntry, sort_entries};
+use crate::util::{read_index, work_tree};
+use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
-use arks_store::ObjectStore;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+
+mod files;
+
+use files::{set_index, set_worktree};
 
 /// What the selected hunks do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -511,31 +514,6 @@ fn contents(repo: &Repository, entry: Option<(u32, Oid)>, other: &Side) -> CliRe
     Ok(Some((mode, bytes)))
 }
 
-fn read_worktree(
-    work: &Path,
-    path: &str,
-    existing_mode: Option<u32>,
-    trusted: TrustedModes,
-) -> Side {
-    let abs = work.join(path);
-    let meta = fs::symlink_metadata(&abs).ok()?;
-    if meta.is_dir() {
-        return None;
-    }
-    let is_link = meta.file_type().is_symlink();
-    let mode = if is_link {
-        0o120000
-    } else {
-        effective_file_mode(&meta, existing_mode, trusted, None)
-    };
-    let bytes = if is_link {
-        crate::cmd::shared::read_link_git_bytes(&abs).ok()?
-    } else {
-        fs::read(&abs).ok()?
-    };
-    Some((mode, bytes))
-}
-
 fn in_pathspec(specs: &[String], path: &str) -> bool {
     specs.is_empty()
         || specs.iter().any(|s| {
@@ -553,7 +531,25 @@ fn collect(
 ) -> CliResult<Vec<(String, Side, Side)>> {
     let work = work_tree(repo)?;
     let trusted = TrustedModes::of(repo);
+    let records = FileRecords::load(repo)?;
     let index = read_index(repo)?;
+    let entries: HashMap<&str, &IndexEntry> = index
+        .entries
+        .iter()
+        .filter(|e| e.stage() == 0)
+        .map(|e| (e.path.as_str(), e))
+        .collect();
+    let work_side = |p: &str, existing: Option<u32>| -> Source {
+        Source::Read(files::side(
+            repo,
+            &work,
+            records,
+            p,
+            entries.get(p).copied(),
+            existing,
+            trusted,
+        ))
+    };
     let mut idx: BTreeMap<String, (u32, Oid, bool)> = BTreeMap::new();
     for e in &index.entries {
         if e.stage() == 0 {
@@ -565,7 +561,6 @@ fn collect(
         let entry = idx.get(p).filter(|(_, _, ita)| !ita);
         Source::Entry(entry.map(|(m, o, _)| (*m, *o)))
     };
-    let work_side = |p: &str, existing| Source::Read(read_worktree(&work, p, existing, trusted));
     let tree = |r: &str| -> CliResult<BTreeMap<String, (u32, Oid)>> {
         match commit_tree(repo, r) {
             Ok(t) => Ok(t),
@@ -1076,118 +1071,12 @@ fn next_index(f: &FileDiff, i: usize) -> usize {
         .unwrap_or(f.hunks.len())
 }
 
-fn put_blob(repo: &mut Repository, bytes: &[u8]) -> CliResult<Oid> {
-    let format = repo.object_format();
-    Ok(repo
-        .store_mut()
-        .put(format, &RawObject::new(ObjectKind::Blob, bytes.to_vec()))?)
-}
-
 /// The lock for one file. Beside a lock of another command git says so, leaves the entry as it
 /// is and goes on with the next file.
 fn lock_or_say(repo: &Repository, then: &str) -> Option<arks_index::IndexLockGuard> {
     crate::index_lock::hold(repo)
         .map_err(|why| eprintln!("{why}{then}"))
         .ok()
-}
-
-/// Set (or remove) `path` in the index. The caller holds the lock.
-fn set_index(repo: &mut Repository, work: &Path, path: &str, side: &Side) -> CliResult<()> {
-    let trusted = TrustedModes::of(repo);
-    let mut index = read_index(repo)?;
-    let old = index
-        .entries
-        .iter()
-        .find(|e| e.path == path && e.stage() == 0)
-        .cloned();
-    index
-        .entries
-        .retain(|e| !(e.path == path && e.stage() == 0));
-    if let Some((mode, bytes)) = side {
-        let oid = put_blob(repo, bytes)?;
-        let meta = fs::symlink_metadata(work.join(path)).ok();
-        let mut e = old.unwrap_or(IndexEntry {
-            ctime_sec: 0,
-            ctime_nsec: 0,
-            mtime_sec: 0,
-            mtime_nsec: 0,
-            dev: 0,
-            ino: 0,
-            mode: *mode,
-            uid: 0,
-            gid: 0,
-            size: 0,
-            oid,
-            flags: (path.len().min(0x0fff)) as u16,
-            flags_extended: None,
-            path: path.to_string(),
-        });
-        if let Some(meta) = &meta {
-            e = e.recorded(meta);
-        }
-        e.oid = oid;
-        e.mode = *mode;
-        let same_as_worktree =
-            read_worktree(work, path, Some(*mode), trusted).is_some_and(|(_, w)| &w == bytes);
-        if !same_as_worktree {
-            e.mtime_sec = 0;
-            e.mtime_nsec = 0;
-        }
-        if let Some(f) = e.flags_extended.as_mut() {
-            *f &= !0x2000;
-        }
-        index.entries.push(e);
-    }
-    sort_entries(&mut index.entries);
-    // Racy-git (Documentation/technical/racy-git.txt): an entry whose mtime
-    // is not older than the index file it was read from may hide a change
-    // made in the same second; when its file no longer matches, smudge the
-    // size so that readers compare content again.
-    let read_at = fs::metadata(repo.index_path())
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    for e in &mut index.entries {
-        if u64::from(e.mtime_sec) < read_at || e.mode == 0o160000 || e.path == path {
-            continue;
-        }
-        let matches = read_worktree(work, &e.path, Some(e.mode), trusted).is_some_and(|(_, w)| {
-            RawObject::new(ObjectKind::Blob, w)
-                .oid(repo.object_format())
-                .ok()
-                == Some(e.oid)
-        });
-        if !matches {
-            e.size = 0;
-        }
-    }
-    write_index(repo, &index)?;
-    Ok(())
-}
-
-fn set_worktree(work: &Path, path: &str, side: &Side) -> CliResult<()> {
-    let abs = work.join(path);
-    match side {
-        None => {
-            let _ = fs::remove_file(&abs);
-        }
-        Some((mode, bytes)) => {
-            if let Some(parent) = abs.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&abs, bytes)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let bits = if *mode == 0o100755 { 0o755 } else { 0o644 };
-                let _ = fs::set_permissions(&abs, fs::Permissions::from_mode(bits));
-            }
-            #[cfg(not(unix))]
-            let _ = mode;
-        }
-    }
-    Ok(())
 }
 
 /// The side that results from taking the hunks `take(i)` on `old`.
@@ -1292,7 +1181,7 @@ pub(crate) fn run_files(
                     }
                 }
                 PatchMode::CheckoutIndex | PatchMode::WorktreeHead | PatchMode::WorktreeNothead => {
-                    set_worktree(&work, &f.path, &result)?;
+                    set_worktree(&repo, &work, &f.path, &result)?;
                 }
                 PatchMode::CheckoutHead | PatchMode::CheckoutNothead => {
                     // The same hunks must also apply to the index entry.
@@ -1315,7 +1204,7 @@ pub(crate) fn run_files(
                     };
                     match index_result {
                         Some(ir) => {
-                            set_worktree(&work, &f.path, &result)?;
+                            set_worktree(&repo, &work, &f.path, &result)?;
                             if let Some(_lock) = lock_or_say(&repo, "") {
                                 set_index(&mut repo, &work, &f.path, &ir)?;
                             }
@@ -1340,7 +1229,7 @@ pub(crate) fn run_files(
                             let yes_answer =
                                 input.read().is_some_and(|a| a.starts_with(['y', 'Y']));
                             if yes_answer {
-                                set_worktree(&work, &f.path, &result)?;
+                                set_worktree(&repo, &work, &f.path, &result)?;
                             } else {
                                 eprintln!("Nothing was applied.\n");
                             }

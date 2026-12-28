@@ -203,7 +203,7 @@ file	crates/arks-vfs/src/fuse_proto/mod.rs	1700
 file	crates/arks-vfs/src/nfs_v3/mod.rs	1450
 file	crates/arks-vfs/src/projection/mod.rs	1800
 file	crates/arks-vfs/src/watcher.rs	1350
-file	crates/arks/src/cmd/add_patch.rs	1400
+file	crates/arks/src/cmd/add_patch.rs	1300
 file	crates/arks/src/cmd/blame/engine.rs	1050
 file	crates/arks/src/cmd/blame/mod.rs	1100
 file	crates/arks/src/cmd/bridge/filter_branch/mod.rs	1050
