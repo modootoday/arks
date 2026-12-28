@@ -14,6 +14,8 @@ use std::collections::HashMap;
 pub(crate) struct Names {
     pub(crate) refs: Option<HashMap<Oid, Vec<String>>>,
     pub(crate) mailmap: Option<Mailmap>,
+    /// Least length of a short id, where the command has one of its own.
+    pub(crate) abbrev: Option<usize>,
 }
 
 impl Names {
@@ -25,7 +27,11 @@ impl Names {
             let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
             Mailmap::load(repo, &cfg)
         });
-        Ok(Names { refs, mailmap })
+        Ok(Names {
+            refs,
+            mailmap,
+            abbrev: None,
+        })
     }
 }
 

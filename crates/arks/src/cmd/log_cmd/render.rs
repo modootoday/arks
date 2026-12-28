@@ -449,6 +449,7 @@ pub(crate) fn format_commit_header(
             date: date.clone(),
             decorations: names.refs.as_ref(),
             mailmap: names.mailmap.as_ref(),
+            abbrev: names.abbrev,
             ..FmtCtx::default()
         },
     };
