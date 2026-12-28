@@ -280,3 +280,51 @@ fn a_stash_keeps_an_edit_beside_a_directory_outside() {
         assert_eq!(git, arks, "{stash}");
     }
 }
+
+/// A name that only a remote has as a branch, and a file of `add -N`, which stays.
+#[test]
+fn a_branch_of_a_remote_and_an_announced_file() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let remote = "git remote add o \"$PWD\"; git fetch -q o; git branch -qD other";
+    let announced = "mkdir -p d3; : > d3/n; git add -N --sparse d3/n";
+    for (mine, command) in [
+        (remote, "$P checkout other"),
+        (remote, "$P switch other"),
+        (announced, "$P sparse-checkout reapply"),
+        (announced, "$P sparse-checkout set d1"),
+        (announced, "$P switch other"),
+    ] {
+        // git 2.43.0 does its work and crashes at the end with such a file.
+        let command = format!("({command}); true");
+        let of = |program| {
+            run(
+                program,
+                "echo 2 > d1/f; echo 2 > d3/f; echo 1 > d3/m",
+                mine,
+                &command,
+            )
+        };
+        assert_eq!(of("git"), of(env!("CARGO_BIN_EXE_arks")), "{command}");
+    }
+}
+
+/// A file that has to come back cannot be read, so none goes and none comes.
+#[test]
+fn no_file_goes_when_another_cannot_come() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("stock git not installed; skipped");
+        return;
+    }
+    let mine = "git sparse-checkout disable; echo lost > d3/lost; git add d3/lost; git commit -qm lost
+id=$(git rev-parse :d3/lost); git sparse-checkout set d1; rm -f \".git/objects/$(echo $id | cut -c1-2)/$(echo $id | cut -c3-)\"";
+    for program in ["git", env!("CARGO_BIN_EXE_arks")] {
+        let seen = run(program, "echo 2 > d1/f", mine, "$P sparse-checkout set d3");
+        assert!(!seen.contains("= 0"), "{program}: {seen}");
+        assert!(seen.contains("./d1/f: 1"), "{program}: {seen}");
+        assert!(seen.contains("H d1/f"), "{program}: {seen}");
+        assert!(!seen.contains("./d3/f"), "{program}: {seen}");
+    }
+}
