@@ -883,11 +883,19 @@ fn a_commit_keeps_what_others_add_meanwhile() {
 /// A command that has the lock and waits for its input.
 fn holder(dir: &Path) -> Child {
     let mut held = command(dir);
-    let mut held = held
-        .args(["update-index", "--stdin"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+    held.args(["update-index", "--stdin"]).stdin(Stdio::piped());
+    // A script that starts the tests with `&` has these two ignored, and a child keeps that.
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `signal` may be called between fork and exec.
+        held.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut held = held.spawn().unwrap();
     let start = Instant::now();
     while !dir.join(".git/index.lock").exists() {
         assert!(held.try_wait().unwrap().is_none(), "it waits for its input");
