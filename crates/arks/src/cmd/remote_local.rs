@@ -8,7 +8,7 @@
 //! Output shapes (`From`, `To`, summary column, porcelain flags) follow the
 //! OUTPUT sections of those pages and observed stock git output.
 
-use crate::cmd::configured_upstreams::configured_upstreams;
+use crate::cmd::configured_upstreams::ForMerge;
 use crate::cmd::fetch_refs::{Failed, Updates};
 use crate::cmd::fetch_report::{Entry, Origin, Outcome, Report};
 use crate::cmd::fetched_ref::mover;
@@ -193,6 +193,7 @@ fn is_commit(repo: &Repository, oid: &Oid) -> bool {
 }
 
 /// The source repository of a fetch: a named remote or a bare URL.
+#[derive(Default)]
 pub(crate) struct FetchSource {
     pub name: Option<String>,
     pub url: String,
@@ -234,6 +235,21 @@ fn set_upstream(branch: &str, remote: &str, merge: &str) -> CliResult<()> {
     }
 }
 
+/// The refspecs of `--prefetch`.
+fn for_prefetch(specs: &mut Vec<Refspec>) {
+    // git-fetch --prefetch: store under refs/prefetch/, never into tags.
+    specs.retain(|s| s.negative || s.dst.as_deref().is_some_and(|d| !d.is_empty()));
+    specs.retain(|s| s.negative || !s.dst.as_deref().unwrap_or("").starts_with("refs/tags/"));
+    for s in specs.iter_mut().filter(|s| !s.negative) {
+        let d = s.dst.take().unwrap_or_default();
+        s.dst = Some(format!(
+            "refs/prefetch/{}",
+            d.strip_prefix("refs/").unwrap_or(&d)
+        ));
+        s.force = true;
+    }
+}
+
 /// `fetch` from a local repository. Returns `Err(Exit(1))` when a ref update
 /// was rejected (after reporting), as git does.
 pub(crate) fn fetch_local(
@@ -249,7 +265,8 @@ pub(crate) fn fetch_local(
     // For-merge: explicit refs, else the current branch's configured upstream.
     let cfg = crate::util::settings(&repo);
     let current = checked_out_branch(&repo);
-    let upstreams = configured_upstreams(&cfg, current.as_deref(), source);
+    let for_merge = ForMerge::of(&cfg, current.as_deref(), source, &remote_refs);
+    let upstreams = &for_merge.names;
     let has_config_specs = source.name.is_some() && !source.config_specs.is_empty();
     let mut specs: Vec<Refspec> = if explicit {
         cmdline.iter().map(|s| parse_refspec(s)).collect()
@@ -274,17 +291,7 @@ pub(crate) fn fetch_local(
         _ => None,
     });
     if o.prefetch {
-        // git-fetch --prefetch: store under refs/prefetch/, never into tags.
-        specs.retain(|s| s.negative || s.dst.as_deref().is_some_and(|d| !d.is_empty()));
-        specs.retain(|s| s.negative || !s.dst.as_deref().unwrap_or("").starts_with("refs/tags/"));
-        for s in specs.iter_mut().filter(|s| !s.negative) {
-            let d = s.dst.take().unwrap_or_default();
-            s.dst = Some(format!(
-                "refs/prefetch/{}",
-                d.strip_prefix("refs/").unwrap_or(&d)
-            ));
-            s.force = true;
-        }
+        for_prefetch(&mut specs);
     }
     // The refspec of `--tags` removes no tag with `--prune`.
     let mut prune_specs = specs.clone();
@@ -336,7 +343,10 @@ pub(crate) fn fetch_local(
             .as_deref()
             .filter(|d| !d.is_empty())
             .map(|d| qualify_dst(d, &full));
-        let merge = explicit || source.name.is_none() || upstreams.contains(&full);
+        let merge = explicit
+            || !has_config_specs
+            || upstreams.contains(&full)
+            || (si == 0 && for_merge.first);
         plan.push(Entry {
             src: full,
             oid,
@@ -345,6 +355,10 @@ pub(crate) fn fetch_local(
             merge,
             origin: Origin::Spec,
         });
+    }
+    if !explicit && has_config_specs {
+        let missing = for_merge.not_in(&plan, &remote_refs).into_iter();
+        plan.splice(0..0, missing.filter(|entry| !excluded(&entry.src)));
     }
     // Two refspecs may take the same ref to the same place, as `--tags` does with one for tags.
     let mut taken = HashSet::new();
