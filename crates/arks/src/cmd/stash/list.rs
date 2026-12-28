@@ -296,10 +296,7 @@ fn not_locked(path: &Path, e: &Error) -> String {
     if e.kind() != ErrorKind::AlreadyExists {
         return format!("Unable to create '{path}': {}", text(e));
     }
-    format!(
-        "Unable to create '{path}': File exists.\n\nAnother git process seems to be running in \
-         this repository, or the lock file may be stale"
-    )
+    crate::index_lock::is_there(path)
 }
 
 /// What the system says, without its number.

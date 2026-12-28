@@ -88,15 +88,19 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
     })
 }
 
-/// Before HEAD and the tree move.
-fn may_leave(repo: &arks_repo::Repository, o: &SwitchOpts) -> CliResult<()> {
+/// Before HEAD and the tree move. The index stays locked until the guard goes.
+fn may_leave(
+    repo: &arks_repo::Repository,
+    o: &SwitchOpts,
+) -> CliResult<arks_index::IndexLockGuard> {
     if o.is_switch {
         operation::refuse_switch(repo)?;
     }
+    let lock = crate::index_lock::keep(repo)?;
     if !o.force {
         operation::refuse_unmerged(repo)?;
     }
-    Ok(())
+    Ok(lock)
 }
 
 /// The branch `@{-n}` names (n-th previous `checkout: moving from X to Y`).
@@ -227,7 +231,12 @@ fn create_and_switch(
     }
     // Two-way switch first: refuse without moving refs when local changes conflict.
     let work = work_tree(&repo)?;
-    let carried = if start.is_none() && o.keeps_tree {
+    let only_a_name = start.is_none() && o.keeps_tree;
+    let lock = match only_a_name {
+        true => None,
+        false => Some(crate::index_lock::keep(&repo)?),
+    };
+    let carried = if only_a_name {
         Vec::new()
     } else if o.force {
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
@@ -236,6 +245,7 @@ fn create_and_switch(
         operation::refuse_unmerged(&repo)?;
         move_files(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)?
     };
+    drop(lock);
     let from = crate::reflog::head_label(&repo);
     let old_tip = repo.refs().resolve(&full).ok();
     repo.refs_mut().update(&full, &oid, None)?;
@@ -458,7 +468,7 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
 /// changes to tracked files away.
 fn stay_on_head(o: &SwitchOpts) -> CliResult<()> {
     let repo = open_repo()?;
-    may_leave(&repo, o)?;
+    let _lock = may_leave(&repo, o)?;
     if let Ok(head) = repo.head_oid() {
         let work = work_tree(&repo)?;
         if o.force {
@@ -593,6 +603,7 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     if !o.ignore_other_worktrees {
         refuse_branch_held_elsewhere(&repo, name, &full)?;
     }
+    let _lock = crate::index_lock::keep(&repo)?;
     if !o.force {
         operation::refuse_unmerged(&repo)?;
     }
@@ -655,11 +666,12 @@ fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
         rev,
     )?;
     let head = repo.head_oid().ok();
-    if keeps_tree {
+    let _lock = if keeps_tree {
         operation::refuse_switch(&repo)?;
+        None
     } else {
-        may_leave(&repo, o)?;
-    }
+        Some(may_leave(&repo, o)?)
+    };
     // The two-way switch also reports carried local changes for a same-commit detach.
     let work = work_tree(&repo)?;
     let carried = if keeps_tree {
@@ -708,6 +720,7 @@ pub(crate) fn restore_paths_mode(
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let _lock = crate::index_lock::hold(&repo)?;
     let mut index = read_index(&repo)?;
     let idx_map: HashMap<String, (arks_oid::Oid, u32)> = index
         .entries

@@ -28,7 +28,12 @@ impl FileRecords {
     /// was written can have an edit that does not show: its content has to be compared.
     /// Cite: <https://git-scm.com/docs/racy-git>
     pub(crate) fn hold(&self, entry: &IndexEntry, file: &fs::Metadata) -> bool {
-        self.is_older(entry) && self.fields.fit(entry, file)
+        self.is_older(entry) && self.fit(entry, file)
+    }
+
+    /// The same for a file whose content has been compared.
+    pub(crate) fn fit(&self, entry: &IndexEntry, file: &fs::Metadata) -> bool {
+        self.fields.fit(entry, file)
     }
 
     /// Whether the file of `entry` was recorded before the second in which the index was written.

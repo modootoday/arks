@@ -19,7 +19,9 @@ mod cannot_save;
 mod entry;
 mod in_tables;
 mod list;
+mod lock;
 mod merge;
+mod patch;
 mod selected;
 mod staged;
 mod undo;
@@ -34,10 +36,10 @@ use self::cannot_save::{index_tree, no_index_tree, not_saved};
 use self::entry::{Entry, Says, entry};
 use self::in_tables::refuse_to_lose_entries;
 use self::merge::{PathMerge, merge_path, restore_staged, write_merged};
+pub(crate) use self::patch::push_patch_stash;
 use self::selected::{Selected, kind};
 use self::staged::ready_index;
 use self::work_tree_entry::work_tree_entry;
-use crate::cmd::interactive_patch::cmd_stash_patch;
 use crate::cmd::marked::{self, Refusal};
 use crate::cmd::shared::{abbrev_hex, commit_signature, committer_signature};
 use crate::error::{CliError, CliResult};
@@ -69,19 +71,6 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                 t::STASH__SAVE
             };
             let p = parse(&format!("stash {sub}"), rest, table, Mode::default())?;
-            if p.on("patch") {
-                let mut a = vec!["-p".to_string()];
-                if let Some(m) = p.value("message") {
-                    a.extend(["-m".to_string(), m]);
-                }
-                if p.on("quiet") {
-                    a.push("-q".to_string());
-                }
-                a.push("--".to_string());
-                a.extend(p.args());
-                a.extend(p.after_dashdash());
-                return cmd_stash_patch(&a);
-            }
             let mut o = PushOpts {
                 message: p.value("message"),
                 unnamed: args.first().is_none_or(|arg| arg.starts_with('-')),
@@ -96,7 +85,11 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                     Untracked::None
                 },
                 pathspecs: Vec::new(),
+                named: args.first().is_some_and(|word| word == sub),
             };
+            if p.on("patch") {
+                return patch::stash_patch(&o, &p);
+            }
             let mut words = p.args();
             words.extend(p.after_dashdash());
             if sub == "save" {
@@ -125,7 +118,7 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                     "options '--staged' and '--include-untracked' cannot be used together",
                 ));
             }
-            stash_push(&o).map_err(|why| selected::status(args, why))
+            stash_push(&o)
         }
         "list" => stash_list(rest),
         "pop" | "apply" => {
@@ -169,7 +162,9 @@ pub fn cmd_stash(args: &[String]) -> CliResult<()> {
                 message: (!rest.is_empty()).then(|| rest.join(" ")),
                 ..PushOpts::default()
             };
-            if let Some(w) = create_stash(&mut open_repo()?, &o)? {
+            let mut repo = open_repo()?;
+            let _lock = lock::hold(&repo, 128)?;
+            if let Some(w) = create_stash(&mut repo, &o)? {
                 println!("{}", w.commit.to_hex());
             }
             Ok(())
@@ -221,6 +216,15 @@ struct PushOpts {
     staged: bool,
     untracked: Untracked,
     pathspecs: Vec<String>,
+    /// The word `push` or `save` is there.
+    named: bool,
+}
+
+impl PushOpts {
+    /// The status beside a lock and with a path that matches nothing, as git 2.56.1 ends.
+    fn refused(&self) -> u8 {
+        if self.named { 128 } else { 1 }
+    }
 }
 
 /// Public for FS3 `stash -p`.
@@ -446,32 +450,22 @@ fn checkout_blob(
         }
         None => {
             let _ = fs::remove_file(&abs);
-            remove_empty_parents(work, &abs);
+            untracked::remove_empty_parents(work, &abs);
             Ok(None)
         }
     }
 }
 
-fn remove_empty_parents(work: &Path, abs: &Path) {
-    let mut dir = abs.parent();
-    while let Some(d) = dir {
-        if d == work || fs::remove_dir(d).is_err() {
-            break;
-        }
-        dir = d.parent();
-    }
-}
-
 fn stash_push(o: &PushOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
+    let lock = lock::hold(&repo, o.refused())?;
     let Some(c) = create_stash(&mut repo, o)? else {
         if !o.quiet {
             println!("No local changes to save");
         }
         return Ok(());
     };
-    arks_index::refuse_locked(&repo.index_path())?;
-    list::add(&repo, &c.commit, &c.message).map_err(not_saved)?;
+    list::add(&repo, &c.commit, &c.message).map_err(|why| not_saved(why, o.refused(), o.quiet))?;
     if !o.quiet {
         println!("Saved working directory and index state {}", c.message);
     }
@@ -487,7 +481,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         let stashed = read_index(&repo)?;
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head, Refusal::Reset("HEAD"))?;
         if o.keep_index {
-            undo::keep_index(&repo, &work, &stashed, None)?;
+            undo::keep_index(&repo, &work, &stashed, o, None)?;
         }
     } else {
         // Only the staged changes go.
@@ -539,6 +533,7 @@ fn stash_push(o: &PushOpts) -> CliResult<()> {
         sort_entries(&mut index.entries);
         write_index(&repo, &index)?;
     }
+    drop(lock);
     untracked::remove_saved(&repo, &work, o, &c.untracked)?;
     if o.pathspecs.is_empty() {
         crate::cmd::operation::end(&repo, false)?;
@@ -979,69 +974,4 @@ fn stash_clear() -> CliResult<()> {
     let repo = open_repo()?;
     refuse_to_lose_entries(&repo)?;
     list::clear(&repo).map_err(CliError::Msg)
-}
-
-/// `stash push -p`: record a stash whose index is the current index and
-/// whose work tree is HEAD with `selected` (path, mode and content, `None`
-/// for a deletion) applied, then print git's "Saved ..." line.
-pub(crate) fn push_patch_stash(
-    selected: &[(String, crate::cmd::add_patch::Side)],
-    message: Option<&str>,
-    quiet: bool,
-) -> CliResult<()> {
-    let mut repo = open_repo()?;
-    let head = repo
-        .head_oid()
-        .map_err(|_| CliError::fatal("You do not have the initial commit yet"))?;
-    let index = read_index(&repo)?;
-    let i_tree = tree_of(&mut repo, &index.entries)?;
-    let h_commit = crate::cmd::log_format::read_commit(&repo, &head)?;
-    let mut map = head_entry_map(&repo, &h_commit.tree)?;
-    for (path, side) in selected {
-        match side {
-            Some((mode, bytes)) => {
-                let oid = put(&mut repo, ObjectKind::Blob, bytes.clone())?;
-                map.insert(path.clone(), (oid, *mode));
-            }
-            None => {
-                map.remove(path);
-            }
-        }
-    }
-    let w_tree = tree_from_map(&mut repo, &map)?;
-    let branch = match repo.head_target()? {
-        RefTarget::Symbolic(s) => s.strip_prefix("refs/heads/").unwrap_or(&s).to_string(),
-        RefTarget::Direct(_) => "(no branch)".to_string(),
-    };
-    let base = format!(
-        "{branch}: {} {}",
-        abbrev_hex(&repo, &head, 7),
-        crate::cmd::log_format::subject_line(&h_commit.message)
-    );
-    let author = commit_signature()?;
-    let committer = committer_signature()?;
-    let mut commit = |tree: Oid, parents: Vec<Oid>, msg: String| -> CliResult<Oid> {
-        let c = Commit {
-            tree,
-            parents,
-            author: author.clone(),
-            committer: committer.clone(),
-            gpgsig: None,
-            message: msg,
-        };
-        let payload = c.encode()?;
-        put(&mut repo, ObjectKind::Commit, payload)
-    };
-    let i_commit = commit(i_tree, vec![head], format!("index on {base}\n"))?;
-    let w_msg = match message {
-        Some(m) => format!("On {branch}: {m}"),
-        None => format!("WIP on {base}"),
-    };
-    let w_commit = commit(w_tree, vec![head, i_commit], w_msg.clone())?;
-    let repo = open_repo()?;
-    list::add(&repo, &w_commit, &w_msg).map_err(not_saved)?;
-    if !quiet {
-        println!("Saved working directory and index state {w_msg}");
-    }
-    Ok(())
 }

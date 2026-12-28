@@ -225,6 +225,7 @@ fn write_cherry_pick_conflict(
 ) -> CliResult<()> {
     let mut repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let _lock = crate::index_lock::hold_as_read(&repo)?;
     let prior_modes: HashMap<String, u32> = read_index(&repo)
         .map(|idx| {
             idx.entries
@@ -403,6 +404,7 @@ fn materialize_tree_only_with_modes(
 ) -> CliResult<()> {
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let _lock = crate::index_lock::hold_as_read(&repo)?;
     let prior = read_index(&repo).unwrap_or(Index {
         version: 2,
         entries: Vec::new(),

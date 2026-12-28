@@ -75,6 +75,7 @@ impl Model {
 
     /// Re-read HEAD, the index and the working tree.
     pub fn rescan(&mut self) -> CliResult<()> {
+        arks_index::forget_seen_indexes();
         let repo = open_repo()?;
         work_tree(&repo)?;
         let d = status_report::collect(&repo, Untracked::All)?;
@@ -120,6 +121,7 @@ impl Model {
 
     /// Stage paths: present files are added, missing ones removed from the index.
     fn add_paths(paths: &[String]) -> CliResult<()> {
+        arks_index::forget_seen_indexes();
         let repo = open_repo()?;
         let work = work_tree(&repo)?;
         let (present, gone): (Vec<String>, Vec<String>) = paths
@@ -165,6 +167,7 @@ impl Model {
 
     /// Unstage one path (back to HEAD, or out of the index before the first commit).
     pub fn unstage(&mut self, path: &str) -> CliResult<()> {
+        arks_index::forget_seen_indexes();
         if !self.staged.iter().any(|r| r.path == path) {
             return Err(CliError::Msg(format!("'{path}' has no staged changes")));
         }
@@ -294,6 +297,7 @@ impl Model {
 
     /// The commit button ("Commit", or "Done" with `--nocommit`).
     pub fn commit(&mut self) -> CliResult<Committed> {
+        arks_index::forget_seen_indexes();
         if self.unstaged.iter().any(|r| r.state == 'U') {
             return Err(CliError::Msg(
                 "Unmerged files cannot be committed. Resolve and stage them first.".into(),

@@ -34,6 +34,7 @@ pub(super) fn undo(
     o: &PushOpts,
     head: &Sides,
 ) -> CliResult<()> {
+    let _lock = crate::index_lock::hold(repo)?;
     let mut index = read_index(repo)?;
     let stashed = index.clone();
     // Read before anything is removed: that can take the start directory away.
@@ -64,7 +65,7 @@ pub(super) fn undo(
         return Err(CliError::Exit(128, refusal));
     }
     if o.keep_index {
-        keep_index(repo, work, &stashed, Some(&spec))?;
+        keep_index(repo, work, &stashed, o, Some(&spec))?;
     }
     Ok(())
 }
@@ -187,6 +188,7 @@ pub(super) fn keep_index(
     repo: &Repository,
     work: &Path,
     stashed: &Index,
+    o: &PushOpts,
     spec: Option<&Pathspec>,
 ) -> CliResult<()> {
     let eol_cfg = EolConfig::load(repo.common_dir());
@@ -206,7 +208,7 @@ pub(super) fn keep_index(
         }
     }
     if let Some(unknown) = selection.as_ref().and_then(unknown_to_git) {
-        return Err(CliError::Exit(128, unknown));
+        return Err(CliError::Exit(o.refused(), unknown));
     }
     // What goes away makes room first: a file can stand where a directory was.
     back.sort_by_key(|path| entries.contains_key(path));

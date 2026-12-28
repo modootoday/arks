@@ -77,10 +77,23 @@ impl From<arks_object::ObjectError> for CliError {
 impl From<arks_index::IndexError> for CliError {
     fn from(e: arks_index::IndexError) -> Self {
         match e {
-            arks_index::IndexError::LockFailed(m) => Self::Msg(format!(
-                "{m}; wait and retry with jitter (consider isolated workspaces via `arks workspace spawn` or `arks lease`)"
-            )),
-            other => Self::Msg(other.to_string()),
+            arks_index::IndexError::LockFailed(lock) => {
+                crate::index_lock::refusal(crate::index_lock::is_there(lock))
+            }
+            arks_index::IndexError::LockNotMade { lock, why } => {
+                let lock = crate::cmd::pathspec_args::shown(std::path::Path::new(&lock));
+                crate::index_lock::refusal(format!("Unable to create '{lock}': {why}"))
+            }
+            // These have words of their own; most of them are about a sound index.
+            e @ (arks_index::IndexError::Changed
+            | arks_index::IndexError::Io(_)
+            | arks_index::IndexError::RefusedExtension(_)
+            | arks_index::IndexError::NameNotUtf8
+            | arks_index::IndexError::UnknownEntryFormat(_)) => Self::fatal(e.to_string()),
+            other => {
+                let text = format!("error: {other}\nfatal: index file corrupt");
+                Self::Exit(128, text)
+            }
         }
     }
 }

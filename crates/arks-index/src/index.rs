@@ -1,10 +1,7 @@
 //! `Index` read/write orchestration.
 
 use crate::cache_tree::{CacheTree, TREE_SIGNATURE};
-use crate::checksum::{
-    append_checksum, checksum_len, object_format, read_and_verify_checksum,
-    verify_checksum_precomputed,
-};
+use crate::checksum::{append_checksum, checksum_len};
 use crate::entry::{
     IndexEntry, cmp_entries, entries_sorted, read_entry_v2_v3, read_entry_v4, write_entry_v2,
 };
@@ -14,10 +11,6 @@ use crate::header::{parse_header, validate_version, write_header};
 use arks_oid::OidKind;
 use std::fs;
 use std::path::Path;
-
-/// Minimum index byte size before spawning a scoped thread to overlap trailer
-/// checksum verification with entry parsing.
-const PARALLEL_CHECKSUM_MIN_BYTES: usize = 128 * 1024;
 
 /// Parsed `.git/index` (subset of `gitformat-index`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,54 +28,24 @@ impl Index {
         if bytes.len() < offset + csum_len {
             return Err(IndexError::Truncated);
         }
-        let csum_start = bytes.len() - csum_len;
 
-        let mut parse_body =
-            || -> Result<(Vec<IndexEntry>, Vec<IndexExtension>, usize), IndexError> {
-                let mut entries = Vec::with_capacity(count as usize);
-                let mut prev_path = String::new();
-                for _ in 0..count {
-                    let (entry, next) = if version == 4 {
-                        read_entry_v4(bytes, offset, &prev_path, hash_kind)?
-                    } else {
-                        read_entry_v2_v3(bytes, offset, version, hash_kind)?
-                    };
-                    if version == 4 {
-                        prev_path = entry.path.clone();
-                    }
-                    offset = next;
-                    entries.push(entry);
-                }
-                let (extensions, ext_end) =
-                    if offset < csum_start && bytes[offset].is_ascii_uppercase() {
-                        read_extensions(bytes, offset, csum_len)?
-                    } else {
-                        (Vec::new(), offset)
-                    };
-                Ok((entries, extensions, ext_end))
+        // As in git, the checksum itself is not compared here: `index.skipHash`
+        // leaves zeros in its place.
+        let mut entries = Vec::with_capacity((count as usize).min(bytes.len() / 40));
+        let mut prev_path = String::new();
+        for _ in 0..count {
+            let (entry, next) = if version == 4 {
+                read_entry_v4(bytes, offset, &prev_path, hash_kind)?
+            } else {
+                read_entry_v2_v3(bytes, offset, version, hash_kind)?
             };
-
-        let (entries, extensions) = if bytes.len() >= PARALLEL_CHECKSUM_MIN_BYTES {
-            let fmt = object_format(hash_kind);
-            let (parsed, digest_res) = std::thread::scope(|s| {
-                let hash_handle =
-                    s.spawn(move || arks_hash::hash_container_bytes(fmt, &bytes[..csum_start]));
-                let parsed = parse_body();
-                let digest_res = hash_handle
-                    .join()
-                    .map_err(|_| IndexError::Io("index checksum worker panicked".into()));
-                (parsed, digest_res)
-            });
-            let (entries, extensions, ext_end) = parsed?;
-            let digest = digest_res?;
-            verify_checksum_precomputed(bytes, ext_end, hash_kind, digest)?;
-            (entries, extensions)
-        } else {
-            let (entries, extensions, ext_end) = parse_body()?;
-            read_and_verify_checksum(bytes, ext_end, hash_kind)?;
-            (entries, extensions)
-        };
-
+            if version == 4 {
+                prev_path = entry.path.clone();
+            }
+            offset = next;
+            entries.push(entry);
+        }
+        let extensions = read_extensions(bytes, offset, csum_len)?;
         Ok(Self {
             version,
             entries,
@@ -91,9 +54,24 @@ impl Index {
     }
 
     pub fn read_path(path: &Path, hash_kind: OidKind) -> Result<Self, IndexError> {
-        let bytes = fs::read(path).map_err(|e| IndexError::Io(e.to_string()))?;
-        Self::read(&bytes, hash_kind).map_err(|e| match e {
-            IndexError::Io(_) => e,
+        Self::read_at(path, &Self::bytes_at(path)?, hash_kind)
+    }
+
+    pub(crate) fn bytes_at(path: &Path) -> Result<Vec<u8>, IndexError> {
+        fs::read(path).map_err(|e| IndexError::Io(e.to_string()))
+    }
+
+    /// The index in `bytes`, which are those of the file at `path`.
+    pub(crate) fn read_at(
+        path: &Path,
+        bytes: &[u8],
+        hash_kind: OidKind,
+    ) -> Result<Self, IndexError> {
+        Self::read(bytes, hash_kind).map_err(|e| match e {
+            IndexError::Io(_)
+            | IndexError::RefusedExtension(_)
+            | IndexError::NameNotUtf8
+            | IndexError::UnknownEntryFormat(_) => e,
             other => IndexError::ReadPath {
                 path: path.to_path_buf(),
                 message: other.to_string(),
@@ -115,10 +93,9 @@ impl Index {
 
     /// Zero-allocation streaming scan of all entry paths for v2/v3 index files.
     ///
-    /// Verifies the trailing container checksum in parallel on large indices and
-    /// returns `Ok(None)` for v4 indices so callers fall back to [`Self::read_path`].
+    /// Returns `Ok(None)` for v4 indices so callers fall back to [`Self::read_path`].
     /// Callers MUST buffer output and only flush after this function returns `Ok(Some(()))`
-    /// so corrupt checksums never leak unverified paths.
+    /// so a damaged index never leaks unverified paths.
     pub fn visit_paths_v2_v3<E>(
         path: &Path,
         hash_kind: OidKind,
@@ -134,11 +111,10 @@ impl Index {
         if bytes.len() < offset + csum_len {
             return Err(IndexError::Truncated);
         }
-        let csum_start = bytes.len() - csum_len;
         let oid_len = hash_kind.digest_len();
         let fixed_after_header = 40 + oid_len + 2;
 
-        let mut scan_all = || -> Result<(usize, Result<(), E>), IndexError> {
+        let mut scan_all = || -> Result<Result<(), E>, IndexError> {
             let mut cb_res: Result<(), E> = Ok(());
             for _ in 0..count {
                 let entry_start = offset;
@@ -154,58 +130,44 @@ impl Index {
                             "extended flags in index version < 3".into(),
                         ));
                     }
-                    if bytes.len() < r + 2 {
-                        return Err(IndexError::Truncated);
-                    }
+                    let more = bytes.get(r..r + 2).ok_or(IndexError::Truncated)?;
+                    crate::entry::extended_flags([more[0], more[1]])?;
                     r += 2;
                 }
                 let name_len = (flags & crate::entry::CE_NAMEMASK) as usize;
-                let path_slice = if flags & crate::entry::CE_EXTENDED != 0 {
+                let path_slice = if name_len < crate::entry::CE_NAMEMASK as usize {
+                    let slice = bytes.get(r..r + name_len).ok_or(IndexError::Truncated)?;
+                    if bytes.get(r + name_len).is_some_and(|b| *b != 0) {
+                        return Err(IndexError::Corrupt("missing path NUL".into()));
+                    }
+                    if slice.contains(&0) {
+                        return Err(IndexError::PathNul);
+                    }
+                    slice
+                } else {
+                    // gitformat-index: name_len == 0x0fff signals path >= 4095 bytes; scan to NUL.
                     let rest = &bytes[r..];
                     let nul = rest
                         .iter()
                         .position(|&b| b == 0)
                         .ok_or(IndexError::Truncated)?;
                     &rest[..nul]
-                } else if name_len < crate::entry::CE_NAMEMASK as usize {
-                    if bytes.len() < r + name_len + 1 {
-                        return Err(IndexError::Truncated);
-                    }
-                    if bytes[r + name_len] != 0 {
-                        return Err(IndexError::Corrupt("missing path NUL".into()));
-                    }
-                    &bytes[r..r + name_len]
-                } else {
-                    return Err(IndexError::Corrupt("invalid name length in flags".into()));
                 };
                 if cb_res.is_ok() {
                     cb_res = on_path(path_slice);
                 }
                 let consumed = (r + path_slice.len() + 1) - entry_start;
                 let pad = (8 - (consumed % 8)) % 8;
-                let next = entry_start + consumed + pad;
-                if bytes.len() < next {
-                    return Err(IndexError::Truncated);
-                }
-                offset = next;
+                offset = entry_start + consumed + pad;
             }
-            let ext_end = if offset < csum_start && bytes[offset].is_ascii_uppercase() {
-                crate::extension::validate_extensions(&bytes, offset, csum_len)?
-            } else {
-                offset
-            };
-            Ok((ext_end, cb_res))
+            crate::extension::validate_extensions(&bytes, offset, csum_len)?;
+            Ok(cb_res)
         };
 
         // Read-only path visitors (`ls-files`, `grep`) validate header, entry
-        // framing, NUL terminators, extension signatures/bounds, and exact
-        // trailing checksum length without re-hashing the full index file,
-        // matching stock Git's read-only index path (`read-cache.c`).
-        // Full `Index::read` / `Index::read_path` retain full trailer verification.
-        let (ext_end, cb_res) = scan_all()?;
-        if ext_end + csum_len != bytes.len() {
-            return Err(IndexError::Truncated);
-        }
+        // framing, NUL terminators and extension signatures as `Index::read`
+        // does, without a copy of the entries.
+        let cb_res = scan_all()?;
         Ok(Some(cb_res))
     }
 

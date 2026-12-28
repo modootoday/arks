@@ -1958,6 +1958,8 @@ fn sm_add(args: &[String]) -> CliResult<()> {
     if path.is_empty() {
         return Err(usage());
     }
+    // git asks for the lock before it clones, and takes it when the submodule is there.
+    drop(crate::index_lock::hold(&sp.repo)?);
     let index = read_index(&sp.repo)?;
     if index.entries.iter().any(|e| e.path == path) {
         return Err(CliError::fatal(format!(
@@ -2060,6 +2062,7 @@ fn sm_add(args: &[String]) -> CliResult<()> {
 
     // Stage the gitlink and .gitmodules.
     let mut repo = open_repo()?;
+    let _lock = crate::index_lock::hold(&repo)?;
     let mut index = read_index(&repo)?;
     index
         .entries

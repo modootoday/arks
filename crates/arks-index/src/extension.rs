@@ -12,87 +12,72 @@ pub struct IndexExtension {
 const LINK: &[u8; 4] = b"LINK";
 const SDIR: &[u8; 4] = b"SDIR";
 
+/// The signature of an extension and what is in it.
+type Extension<'a> = ([u8; 4], &'a [u8]);
+
+/// The next extension, and `offset` behind it. As in git, what is left when an extension does not
+/// fit into the file, or fewer bytes than a header has, is no extension and no error. One that a
+/// reader has to know, with a small first letter, is refused.
+fn next_extension<'a>(
+    data: &'a [u8],
+    offset: &mut usize,
+    checksum_len: usize,
+) -> Result<Option<Extension<'a>>, IndexError> {
+    let end = data.len().saturating_sub(checksum_len);
+    let rest = data.get(*offset..end).unwrap_or_default();
+    let Some((head, rest)) = rest.split_at_checked(8) else {
+        return Ok(None);
+    };
+    let sig = [head[0], head[1], head[2], head[3]];
+    let size = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    let refused = |kind| {
+        let name = String::from_utf8_lossy(&sig);
+        Err(IndexError::RefusedExtension(format!(
+            "{name}, a {kind} index"
+        )))
+    };
+    if &sig == LINK || &sig == b"link" {
+        return refused("split");
+    }
+    if &sig == SDIR || &sig == b"sdir" {
+        return refused("sparse");
+    }
+    if !sig[0].is_ascii_uppercase() {
+        return Err(IndexError::Corrupt(format!(
+            "invalid extension signature {:?}",
+            std::str::from_utf8(&sig)
+        )));
+    }
+    let Some(payload) = rest.get(..size) else {
+        return Ok(None);
+    };
+    *offset += 8 + size;
+    Ok(Some((sig, payload)))
+}
+
 pub(crate) fn read_extensions(
     data: &[u8],
     mut offset: usize,
     checksum_len: usize,
-) -> Result<(Vec<IndexExtension>, usize), IndexError> {
-    let end = data.len().saturating_sub(checksum_len);
+) -> Result<Vec<IndexExtension>, IndexError> {
     let mut out = Vec::new();
-    while offset < end {
-        if offset + 8 > end {
-            return Err(IndexError::Truncated);
-        }
-        let mut sig = [0u8; 4];
-        sig.copy_from_slice(&data[offset..offset + 4]);
-        offset += 4;
-        let size_bytes: [u8; 4] = data[offset..offset + 4]
-            .try_into()
-            .map_err(|_| IndexError::Truncated)?;
-        let size = u32::from_be_bytes(size_bytes) as usize;
-        offset += 4;
-        if offset + size > end {
-            return Err(IndexError::Truncated);
-        }
-        if &sig == LINK {
-            return Err(IndexError::RefusedExtension("LINK split-index".into()));
-        }
-        if &sig == SDIR {
-            return Err(IndexError::RefusedExtension("SDIR sparse directory".into()));
-        }
-        if !sig[0].is_ascii_uppercase() {
-            return Err(IndexError::Corrupt(format!(
-                "invalid extension signature {:?}",
-                std::str::from_utf8(&sig)
-            )));
-        }
-        let payload = data[offset..offset + size].to_vec();
-        offset += size;
+    while let Some((signature, payload)) = next_extension(data, &mut offset, checksum_len)? {
         out.push(IndexExtension {
-            signature: sig,
-            data: payload,
+            signature,
+            data: payload.to_vec(),
         });
     }
-    Ok((out, offset))
+    Ok(out)
 }
 
-/// Validate extension headers and bounds without cloning extension payloads.
+/// Look at the extensions without a copy of what is in them.
 pub(crate) fn validate_extensions(
     data: &[u8],
     mut offset: usize,
     checksum_len: usize,
-) -> Result<usize, IndexError> {
-    let end = data.len().saturating_sub(checksum_len);
-    while offset < end {
-        if offset + 8 > end {
-            return Err(IndexError::Truncated);
-        }
-        let mut sig = [0u8; 4];
-        sig.copy_from_slice(&data[offset..offset + 4]);
-        offset += 4;
-        let size_bytes: [u8; 4] = data[offset..offset + 4]
-            .try_into()
-            .map_err(|_| IndexError::Truncated)?;
-        let size = u32::from_be_bytes(size_bytes) as usize;
-        offset += 4;
-        if offset + size > end {
-            return Err(IndexError::Truncated);
-        }
-        if &sig == LINK {
-            return Err(IndexError::RefusedExtension("LINK split-index".into()));
-        }
-        if &sig == SDIR {
-            return Err(IndexError::RefusedExtension("SDIR sparse directory".into()));
-        }
-        if !sig[0].is_ascii_uppercase() {
-            return Err(IndexError::Corrupt(format!(
-                "invalid extension signature {:?}",
-                std::str::from_utf8(&sig)
-            )));
-        }
-        offset += size;
-    }
-    Ok(offset)
+) -> Result<(), IndexError> {
+    while next_extension(data, &mut offset, checksum_len)?.is_some() {}
+    Ok(())
 }
 
 pub(crate) fn write_extensions(buf: &mut Vec<u8>, extensions: &[IndexExtension]) {

@@ -258,7 +258,7 @@ pub(crate) fn two_way_switch(
         None => None,
     };
     let to_tree = tree_oid_of(repo, to)?;
-    arks_index::refuse_locked(&repo.index_path())?;
+    let _lock = crate::index_lock::keep(repo)?;
     let mut index = read_index(repo)?;
     if index.entries.iter().any(|e| e.stage() != 0) {
         return Err(CliError::Msg(

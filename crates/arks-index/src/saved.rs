@@ -1,8 +1,9 @@
 //! An index file that a command changes for a while and puts back.
 
 use crate::error::IndexError;
-use crate::lock::index_lock_path;
-use std::fs::{self, File, OpenOptions};
+use crate::lock::replace_index;
+use crate::seen::{refuse_changed, wrote};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -42,29 +43,17 @@ impl SavedIndex {
         {
             return Ok(());
         }
-        let io = |e: std::io::Error| IndexError::Io(e.to_string());
-        let lock = index_lock_path(&self.path);
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => {
-                    IndexError::LockFailed(lock.display().to_string())
-                }
-                _ => io(e),
-            })?;
-        let done = self
-            .fill(file)
-            .and_then(|()| fs::rename(&lock, &self.path))
-            .map_err(io);
-        if done.is_err() {
-            let _ = fs::remove_file(&lock);
-        }
-        done
+        replace_index(&self.path, |file| {
+            refuse_changed(&self.path)?;
+            self.fill(file).map_err(|e| IndexError::Io(e.to_string()))?;
+            Ok(true)
+        })?;
+        wrote(&self.path, &self.bytes);
+        Ok(())
     }
 
-    fn fill(&self, mut file: File) -> std::io::Result<()> {
+    fn fill(&self, file: &Path) -> std::io::Result<()> {
+        let mut file = File::create(file)?;
         file.write_all(&self.bytes)?;
         self.time.map_or(Ok(()), |time| file.set_modified(time))
     }

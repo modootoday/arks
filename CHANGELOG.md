@@ -8,6 +8,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Two commands that change the index at the same time no longer drop each other's change while both end with status 0: `add`, `rm`, `mv`, `restore`, `checkout`, `switch`, `apply`, `stash`, `merge`, `rebase`, `cherry-pick` and the others take `index.lock` before they read the index. `reset` reads the index first and takes the lock then. Beside a lock of another command they end with git's words and status, before a file, a ref or the index has changed (`#1737`).
+- `update-index` ends with 128 and git's words when its output cannot be written, not with a crash. The files are staged, as in git (`#1737`).
+- `reset --merge <commit>` in a repository without an index keeps an edited file and ends with 128, as git does. It replaced the file and ended with 0 (`#1737`).
+- An index with zeros in place of its checksum, as `index.skipHash` and `feature.manyFiles` leave it, or with a wrong checksum no longer stops a command. `fsck` names a wrong one and ends with 128, as git does (part of `#1993`).
+- An index that was cut behind its last entry, or that has a broken extension there, is read again. `reset`, `reset --hard`, `checkout -f`, `switch -f` and `read-tree --reset` make a new index when the old one was cut inside an entry. `reset --soft` leaves such a file as it is and ends with 0. Every other command ends with 128 when it cannot read the index, not with 1, and `fsck` does so too (part of `#1993`).
+- `reset`, `reset --hard`, `checkout -f`, `switch -f` and `read-tree --reset` write a whole index in the place of a split or a sparse index of git, or of an index with a name that is not UTF-8, and `reset --soft` leaves it as it is. The other commands say that arks cannot read it yet, and no longer call it corrupt.
+- `reset` in a sparse checkout keeps the marks of the files that are not checked out; `status` had shown them as deleted afterwards. After `reset <commit>`, a file that only that commit has still shows as deleted, and `reset --hard <commit>` still writes the files outside of the patterns that differ. After a `reset` of 1.3.16, `git sparse-checkout reapply` sets the marks again and keeps edited files. Make the next commit with git: `commit -a` and `add -A` of arks 1.x still record these files as deleted, with or without the marks (`#1485`).
+- An index of version 4 with neighbouring names that differ inside a character, such as two Korean syllables, no longer stops every command (`#1995`).
+- An index entry with an extended flag that git does not know ends every command with 128, as in git. `reset --hard` replaced such an index (part of `#1993`).
+- An index with a number of entries that is far too high no longer ends arks with a signal, but with 128 (part of `#1993`).
+- `reset --hard`, `checkout -f`, `switch -f` and `stash` work in a SHA-256 repository. 1.3.16 ended them with 1 when the new index was written and files of the old commit were deleted already, and `HEAD` had not moved.
+- `arks status` beside a `commit` in the same repository no longer fails because of the `index.lock` of that commit (`#800`).
 - `arks repack -ad` removes a multi-pack-index that names deleted packs, before it removes them (`#1220`).
 
 ## [1.3.16] - 2026-12-09

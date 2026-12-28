@@ -11,8 +11,10 @@
 //! Git porcelain remains Claimed-path via factory::git_dispatch.
 
 mod cmd;
+mod ending;
 mod error;
 mod factory;
+mod index_lock;
 mod reflog;
 mod repository_in_use;
 mod start_of_paths;
@@ -23,5 +25,6 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     arks_remote::start_relative_paths_at(start_of_paths::of_a_remote);
+    arks_index::before_index_lock(index_lock::end_with_the_process);
     factory::dispatch_argv()
 }

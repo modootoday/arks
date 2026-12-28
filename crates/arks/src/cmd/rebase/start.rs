@@ -106,7 +106,11 @@ pub(super) fn not_detached(
 
 fn print_error(why: &CliError) {
     let text = why.to_string();
-    eprintln!("error: {}", text.strip_prefix("error: ").unwrap_or(&text));
+    let text = ["error: ", "fatal: "]
+        .iter()
+        .find_map(|word| text.strip_prefix(word))
+        .unwrap_or(&text);
+    eprintln!("error: {text}");
 }
 
 pub(super) fn tell_skipped(repo: &Repository, skipped: &[Oid]) {

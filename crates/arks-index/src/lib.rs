@@ -16,9 +16,11 @@ mod index;
 mod lock;
 mod marks;
 mod saved;
+mod seen;
 mod young;
 
 pub use cache_tree::{CacheTree, TREE_SIGNATURE};
+pub use checksum::has_wrong_checksum;
 pub use entry::{
     CE_EXTENDED, CE_INTENT_TO_ADD, CE_SKIP_WORKTREE, CE_STAGEMASK, CE_VALID, IndexEntry,
     cmp_entries, entries_sorted,
@@ -26,8 +28,15 @@ pub use entry::{
 pub use error::IndexError;
 pub use extension::IndexExtension;
 pub use index::{Index, sort_entries};
-pub use lock::{index_lock_path, refuse_locked, update_index_locked, write_index_locked};
+pub use lock::{
+    IndexLockGuard, before_index_lock, hold_index_lock, hold_index_lock_as_read,
+    index_lock_creations, index_lock_path, index_locked_by_another, keep_index_lock,
+    keep_index_lock_after_reading, remove_index_locks, remove_with_index_locks,
+    update_index_locked, write_index_locked,
+};
+pub use marks::has_cut_entries;
 pub use saved::SavedIndex;
+pub use seen::{forget_seen_indexes, index_metadata};
 
 #[cfg(test)]
 mod tests;

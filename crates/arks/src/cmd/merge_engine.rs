@@ -197,13 +197,13 @@ pub(crate) fn merge_trees_worktree(
     ours_checked_out: bool,
     labels: &MergeLabels,
 ) -> CliResult<MergeResult> {
+    let _lock = crate::index_lock::keep(repo)?;
     let keep = ours_checked_out;
     let plan = plan_trees(repo, base_tree, ours_tree, theirs_tree, labels)?;
     let mut entries = plan.entries;
     let conflicts = plan.conflicts;
     let auto_merged = plan.auto_merged;
     let words = plan.words;
-    arks_index::refuse_locked(&repo.index_path())?;
     edited::refuse_edited(repo, work, &plan.ops, keep)?;
     untracked::refuse_untracked(repo, work, &plan.ops, keep)?;
     for text in plan.made.into_values() {
