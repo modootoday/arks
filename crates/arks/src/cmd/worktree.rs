@@ -7,6 +7,7 @@
 mod submodules;
 mod target;
 
+use crate::cmd::branch::{full_start, guess_for_worktree, is_of_a_remote};
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::worktree_lock::RecordLock;
 use crate::cmd::worktree_prune;
@@ -79,7 +80,7 @@ fn wt_add(args: &[String]) -> CliResult<()> {
         crate::cmd::porcelain_opts::WORKTREE__ADD,
         Mode::default(),
     )?;
-    let new_b = p.value("-b");
+    let mut new_b = p.value("-b");
     let reset_b = p.value("-B");
     let detach = p.on("detach");
     let orphan = p.on("orphan");
@@ -126,7 +127,7 @@ fn wt_add(args: &[String]) -> CliResult<()> {
         ));
     }
     let path = PathBuf::from(&positional[0]);
-    let commit_ish = positional.get(1).cloned();
+    let mut commit_ish = positional.get(1).cloned();
 
     let mut repo = open_repo()?;
     let common = repo.common_dir().to_path_buf();
@@ -145,6 +146,13 @@ fn wt_add(args: &[String]) -> CliResult<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let guess = p.flag("guess-remote");
+    if !(new_b.is_some() || reset_b.is_some() || detach || orphan)
+        && let Some((name, start)) =
+            guess_for_worktree(&repo, &positional[0], commit_ish.as_deref(), guess)?
+    {
+        (new_b, commit_ish) = (Some(name), Some(start));
+    }
     // What HEAD of the new worktree will be: a branch (created, reset or
     // existing), a detached commit, or an unborn orphan branch.
     let mut branch: Option<(String, bool)> = None; // (name, create)
@@ -261,7 +269,7 @@ fn wt_add(args: &[String]) -> CliResult<()> {
         );
         let auto = commit_ish
             .as_deref()
-            .is_some_and(|c| repo.refs().resolve(&format!("refs/remotes/{c}")).is_ok());
+            .is_some_and(|c| is_of_a_remote(&repo, &full_start(&repo, c)));
         if (track == Some(true) || (track.is_none() && auto))
             && let Some(line) = crate::cmd::branch::set_upstream(
                 &repo,
