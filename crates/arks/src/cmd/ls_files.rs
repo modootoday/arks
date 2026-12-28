@@ -483,7 +483,7 @@ pub fn cmd_ls_files(args: &[String]) -> CliResult<()> {
         && cwd_is_work
         && !o.dedup
     {
-        let idx_path = repo.index_path();
+        let idx_path = crate::util::index_to_visit(&repo)?;
         let term = if o.nul { b'\0' } else { b'\n' };
         let mut buf: Vec<u8> = Vec::with_capacity(512 * 1024);
         match arks_index::Index::visit_paths_v2_v3(

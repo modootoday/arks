@@ -483,6 +483,13 @@ pub fn work_tree_or_here(repo: &Repository, needs_one: bool) -> CliResult<PathBu
     cwd()
 }
 
+/// The index file for a command that goes through its names without [`read_index`]: the same
+/// settings end it.
+pub(crate) fn index_to_visit(repo: &Repository) -> CliResult<PathBuf> {
+    repo.index_settings()?;
+    Ok(repo.index_path())
+}
+
 /// Read `$GIT_DIR/index` directly, preserving `SDIR` sparse-directory entries.
 ///
 /// Returns an empty v2 index when the index file does not yet exist.
