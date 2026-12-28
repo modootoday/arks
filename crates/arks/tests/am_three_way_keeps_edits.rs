@@ -269,33 +269,45 @@ fn started_in_the_directory_an_ignored_file_stays() {
     assert_eq!(state(&dir), before);
 }
 
-/// git stops with the tracked files deleted here; arks before it deletes anything.
+/// The mail stops with the tracked files deleted, and `--abort` leaves that so.
 #[test]
 fn an_untracked_file_below_the_directory_stays() {
     if Command::new("git").arg("--version").output().is_err() {
         return;
     }
     for mail in [Mail::DirectoryToFile, Mail::TwoLevels, Mail::Rename] {
-        let outer = TempDir::new().unwrap();
-        let (dir, mails) = repository(outer.path(), mail);
-        write(&dir, &format!("{}/e/u", mail.place()), "mine\n");
-        let before = state(&dir);
-        let args = ["am", "-q", "-3", mails[1].as_str()];
-        assert_eq!(run(ARKS, &dir, &args).0, Some(128), "{mail:?}");
-        assert_eq!(state(&dir)[..5], before[..5], "{mail:?}");
-        assert_eq!(run(ARKS, &dir, &["am", "--abort"]).0, Some(0), "{mail:?}");
-        assert_eq!(state(&dir), before, "{mail:?}");
+        let [expected, got] = ["git", ARKS].map(|program| {
+            let outer = TempDir::new().unwrap();
+            let (dir, mails) = repository(outer.path(), mail);
+            write(&dir, &format!("{}/e/u", mail.place()), "mine\n");
+            let args = ["am", "-q", "-3", mails[1].as_str()];
+            let mut seen = vec![format!("{:?}", run(program, &dir, &args).0)];
+            seen.extend(state(&dir));
+            seen.push(format!("{:?}", run(program, &dir, &["am", "--abort"]).0));
+            seen.extend(state(&dir));
+            seen
+        });
+        assert_eq!(expected[0], "Some(128)", "{mail:?}");
+        assert_eq!(got[0], "Some(128)", "{mail:?}");
+        assert_eq!(got[7], "Some(0)", "{mail:?}");
+        for files in [&got[1], &got[8]] {
+            assert!(files.contains("mine") && !files.contains("y\\n"), "{files}");
+        }
+        // git 2.43.0 writes the new file beside the directory, and `--abort` fails.
+        if !expected[1].contains("~second") {
+            assert_eq!(got, expected, "{mail:?}");
+        }
     }
 }
 
 /// Without `-3` git writes no file over an ignored one: exit code 128, and `am` stays open.
-/// It has changed the other files of the mail in some rows by then; arks has changed none.
+/// Other files of the mail are changed in some rows by then.
 #[test]
 fn an_ignored_file_stays_without_three_way() {
     if Command::new("git").arg("--version").output().is_err() {
         return;
     }
-    // The file that the mail adds, the file of the user, whether git changes nothing either.
+    // The file that the mail adds, the file of the user, whether nothing is changed.
     for (added, mine, same) in [
         ("ig", "ig", true),
         ("ig", "ig/u", false),
@@ -344,13 +356,8 @@ fn an_ignored_file_stays_without_three_way() {
             });
             assert_eq!(expected[0], "Some(128)", "{added}, {mine}");
             assert_eq!(got[0], expected[0], "{added}, {mine}");
-            assert_eq!(got[1..6], before[..5], "{added}, {mine}");
-            assert_eq!(got[6], "Some(\"1\")", "{added}, {mine}");
-            assert_eq!(got[7], "Some(0)", "{added}, {mine}, {then}");
-            assert_eq!(got[8..], before[..], "{added}, {mine}, {then}");
-            if same {
-                assert_eq!(got, expected, "{added}, {mine}, {then}");
-            }
+            assert_eq!(got[1..6] == before[..5], same, "{added}, {mine}");
+            assert_eq!(got, expected, "{added}, {mine}, {then}");
         }
     }
 }
@@ -385,21 +392,19 @@ fn an_ignored_file_and_three_way() {
             // `ig/u` is no obstacle for `ig/n`, and `ig` is one for both.
             let mine = if added == "ig/n" { "ig" } else { mine };
             let stays = if added == "ig/n" { other == "a" } else { stays };
-            for program in ["git", ARKS] {
+            let [expected, got] = ["git", ARKS].map(|program| {
                 let _ = fs::remove_dir_all(dir.join(".git/rebase-apply"));
                 git(&dir, &["checkout", "-qfB", "work", "main"]);
                 git(&dir, &["clean", "-ffdqx"]);
                 write(&dir, mine, "mine\n");
-                let before = state(&dir);
                 let (code, _) = run(program, &dir, &["am", "-q", "-3", mail.trim()]);
                 let name = format!("{program}: {other}, {added}, {mine}");
                 assert_eq!(code, Some(if stays { 128 } else { 0 }), "{name}");
                 let kept = fs::read_to_string(dir.join(mine));
                 assert_eq!(kept.is_ok_and(|text| text == "mine\n"), stays, "{name}");
-                if stays && program == ARKS {
-                    assert_eq!(state(&dir)[..5], before[..5], "{name}");
-                }
-            }
+                state(&dir)
+            });
+            assert_eq!(got, expected, "{other}, {added}, {mine}");
         }
     }
 }

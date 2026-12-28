@@ -1,11 +1,12 @@
 //! How the apply backend stops and reports, in the words of `am`.
 
 use super::state::{line_commit, read_lines, record_stopped};
-use super::{Kind, read_commit, tree_map, with_line};
+use super::{Kind, from_git, read_commit, tree_map, with_line};
+use crate::cmd::patch_hooks;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
-use arks_object::Commit;
+use arks_object::{Commit, ObjectKind};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::path::Path;
@@ -23,6 +24,41 @@ pub(super) fn patch_failed(dir: &Path, c: &Commit) -> CliError {
     )
 }
 
+/// Stop at a commit that changes nothing: the apply backend makes a patch of each commit, and
+/// this one has none. `--skip` leaves the commit out.
+///
+/// Cite: git-rebase(1), <https://git-scm.com/docs/git-rebase#_behavioral_differences>.
+pub(super) fn stop_at_empty(
+    repo: &mut Repository,
+    dir: &Path,
+    oid: &Oid,
+    c: &Commit,
+) -> CliResult<()> {
+    let before = match c.parents.first() {
+        Some(p) => read_commit(repo, p)?.tree,
+        None => super::put(repo, ObjectKind::Tree, Vec::new())?,
+    };
+    if c.tree != before {
+        return Ok(());
+    }
+    // No hook of this patch has run; what is there belongs to the one before.
+    patch_hooks::forget(dir);
+    record_stopped(repo.git_dir(), dir, oid, c, Kind::Pick);
+    println!("Patch is empty.\n{RESOLVE_BY_HAND}");
+    Err(CliError::silent(1))
+}
+
+/// The new base holds the whole branch: there is nothing to apply, and the branch moves to it.
+/// git says so with `--quiet` too.
+pub(super) fn fast_forwarded(head_name: &str, named: Option<String>, onto: &Oid) {
+    let branch = match head_name.strip_prefix("refs/") {
+        Some(name) => name.strip_prefix("heads/").unwrap_or(head_name),
+        None => "HEAD",
+    };
+    let onto = named.unwrap_or_else(|| onto.to_hex());
+    println!("Fast-forwarded {branch} to {onto}.");
+}
+
 /// The apply backend does not run a refused step again: like `am`, it waits
 /// for the result to be staged.
 pub(super) fn stop_refused_patch(dir: &Path, line: &str, e: CliError) -> CliError {
@@ -38,7 +74,7 @@ pub(super) fn stop_refused_patch(dir: &Path, line: &str, e: CliError) -> CliErro
     };
     match stop() {
         Ok(CliError::Exit(_, text)) => with_line(e, &text),
-        _ => e,
+        _ => from_git::no_commit(dir, line),
     }
 }
 

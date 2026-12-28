@@ -72,8 +72,8 @@ Local mitigate-with-compat races still unclaimed after Cx-1. Plan: `plan:root/20
 | BISECT-001 | Second `bisect start` | Goes back to the start and begins again | The same (as Git) | yes | `verify/gates/g017-concurrency-issue-compare` |
 | BISECT-002 | Dirty WT mid-bisect | Checkout/mark fails dirty class | `bisect good/bad` keep the change and stop only where the checkout would overwrite it (as Git) | yes | `verify/gates/g017-concurrency-issue-compare` |
 | SEQ-006 | Plant interactive `git-rebase-todo` | Second rebase fails | arks rebase refuse SEQ-006/SEQ-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| SEQ-007 | Plant `rebase-apply`; `am` | Stock am fails | arks am refuse SEQ-007 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| MISC-007 | Same apply-state class | Stock am fails | arks cite MISC-007 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| SEQ-007 | Plant `rebase-apply` that is no session; `am` | 128, "Stray .git/rebase-apply directory found.", nothing changed; `am --abort` takes it away and the mail applies | the same as git; index, files, `HEAD` and the directory compared before and after | yes | `verify/gates/g017-concurrency-issue-compare` |
+| MISC-007 | Empty `rebase-apply`; an `am` that has stopped; `am` again | 128, "Stray .git/rebase-apply directory found."; 128, "previous rebase directory .git/rebase-apply still exists but mbox given."; nothing changed | the same as git; index, files, `HEAD` and the directory compared before and after | yes | `verify/gates/g017-concurrency-issue-compare` |
 | STASH-001 | Plant `refs/stash.lock` | Stock stash fails | arks refuse STASH-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | STASH-002 | Plant `index.lock`; stash pop | Stock pop fails | arks refuse STASH-002 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | REF-021 | Plant `HEAD.lock`; symbolic-ref | Stock fails | arks fail-closed REF-021 | yes | `verify/gates/g017-concurrency-issue-compare` |

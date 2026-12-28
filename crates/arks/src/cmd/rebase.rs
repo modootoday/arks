@@ -17,6 +17,7 @@ mod changes;
 mod check;
 mod commit;
 mod conflict;
+mod from_git;
 mod onto;
 mod refs;
 mod root;
@@ -35,20 +36,21 @@ use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use apply::{RESOLVE_BY_HAND, patch_failed, say_already_applied, stop_refused_patch};
+use apply::{fast_forwarded, stop_at_empty};
 use arks_object::{Commit, ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
 use commit::{
-    At, amend, commit_step, follow_rewritten, remove_commit_files, rewritten, settle_run,
-    step_message,
+    At, amend, commit_step, follow_rewritten, record_left_out, remove_commit_files, rewritten,
+    settle_run, step_message,
 };
 use onto::{named_onto, resolve_commit};
 use squash::{Run, end_run, melds};
 use start::{go_back, tell_skipped};
 use state::{
-    begin_step, forget_stop, line_commit, read_lines, read_oid, record_stopped, write_state,
+    begin_step, forget_stop, read_lines, read_oid, record_stopped, stopped_name, write_state,
     write_todo,
 };
 use std::collections::{HashMap, HashSet};
@@ -74,6 +76,7 @@ struct Opts {
     update_refs: bool,
     reapply_cherry_picks: bool,
     autostash: bool,
+    reschedule_failed_exec: bool,
     favor: Favor,
     renames: Renames,
     strategy: Option<String>,
@@ -231,6 +234,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
     // `--interactive` wins; `--whitespace` / `-C` are apply-only options.
     let backend = check::backend(p);
     let apply_opts = p.value("whitespace").is_some() || p.value("-C").is_some();
+    let by_setting = !apply_opts && check::is_apply_by_setting(p, &config)?;
     let mut o = Opts {
         quiet: p.on("quiet"),
         verbose: p.on("verbose"),
@@ -240,7 +244,7 @@ fn options(p: &Parsed) -> CliResult<Opts> {
         force: p.on("force-rebase") || p.on("no-ff"),
         committer_date_is_author_date: p.on("committer-date-is-author-date"),
         reset_author_date: p.on("reset-author-date") || p.on("ignore-date"),
-        apply: backend == Some("apply") || apply_opts,
+        apply: backend == Some("apply") || apply_opts || by_setting,
         interactive: p.on("interactive") && backend != Some("apply"),
         autosquash: p
             .flag("autosquash")
@@ -255,6 +259,9 @@ fn options(p: &Parsed) -> CliResult<Opts> {
         autostash: p
             .flag("autostash")
             .unwrap_or_else(|| truthy("rebase.autoStash")),
+        reschedule_failed_exec: p
+            .flag("reschedule-failed-exec")
+            .unwrap_or_else(|| truthy("rebase.rescheduleFailedExec")),
         favor,
         renames,
         strategy,
@@ -282,6 +289,11 @@ fn options(p: &Parsed) -> CliResult<Opts> {
                     "{name} requires the merge backend"
                 )));
             }
+        }
+        if p.flag("reschedule-failed-exec") == Some(true) {
+            return Err(CliError::fatal(
+                "--reschedule-failed-exec requires --exec or --interactive",
+            ));
         }
         o.update_refs = false;
     }
@@ -337,7 +349,8 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     {
         return Err(CliError::fatal(format!("no such branch/commit '{b}'")));
     }
-    // The upstream: argument, else the branch's configured upstream.
+    // The upstream: argument, else the branch's configured upstream, which git names in full.
+    let mut configured = None;
     let upstream: Option<Oid> = match &upstream_arg {
         Some(u) => Some(
             resolve_commit(&repo, u)
@@ -357,6 +370,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
                     format!("refs/remotes/{remote}/{short}")
                 })
             });
+            configured.clone_from(&up);
             match up.and_then(|u| repo.refs().resolve(&u).ok()) {
                 Some(o) => Some(o),
                 None => {
@@ -651,6 +665,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             onto_arg
                 .clone()
                 .or(upstream_arg.clone())
+                .or(configured.clone())
                 .unwrap_or_else(|| onto.to_hex())
         ),
     );
@@ -658,6 +673,10 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         println!("First, rewinding head to replay your work on top of it...");
     }
     drop(repo);
+    if o.apply && mb == Some(head) {
+        fast_forwarded(&head_name, onto_arg.or(upstream_arg).or(configured), &onto);
+        return finish(&dir, &o);
+    }
     if o.interactive {
         check::first(&dir, &text)?;
     }
@@ -755,6 +774,11 @@ fn print_stat(repo: &Repository, from: &Oid, to: &Oid, summary: bool) -> CliResu
 }
 
 fn write_opts(dir: &Path, o: &Opts) -> CliResult<()> {
+    if !o.apply {
+        // git reads which of the two is there; the setting does not count any more.
+        let no = if o.reschedule_failed_exec { "" } else { "no-" };
+        fs::write(dir.join(format!("{no}reschedule-failed-exec")), "")?;
+    }
     for (name, on) in OPT_FLAGS.iter().zip(o.flags()) {
         if on {
             fs::write(dir.join(format!("opt-{name}")), "")?;
@@ -924,6 +948,7 @@ fn read_opts(dir: &Path) -> Opts {
         update_refs: has("opt-update-refs"),
         reapply_cherry_picks: has("opt-reapply-cherry-picks"),
         autostash: has("autostash"),
+        reschedule_failed_exec: has("reschedule-failed-exec"),
         favor: if strategy_options.lines().any(|x| x == "ours") {
             Favor::Ours
         } else if strategy_options.lines().any(|x| x == "theirs") {
@@ -1027,21 +1052,6 @@ fn with_line(e: CliError, line: &str) -> CliError {
     }
 }
 
-/// A step that went back on the todo list, with git's advice.
-fn rescheduled(e: CliError, line: &str) -> CliError {
-    // git names the commit in full.
-    let full = line_commit(line)
-        .and_then(|rev| Some((rev, resolve_rev(&open_repo().ok()?, rev).ok()?)))
-        .map(|(rev, oid)| line.replacen(rev, &oid.to_hex(), 1));
-    let line = full.as_deref().unwrap_or(line);
-    with_line(
-        e,
-        &format!(
-            "hint: Could not execute the todo command\nhint: \nhint:     {line}\nhint: \nhint: It has been rescheduled; To edit the command before continuing, please\nhint: edit the todo list first:\nhint: \nhint:     git rebase --edit-todo\nhint:     git rebase --continue"
-        ),
-    )
-}
-
 /// Run the remaining todo lines, then finish.
 fn run(dir: &Path) -> CliResult<()> {
     let o = read_opts(dir);
@@ -1060,17 +1070,20 @@ fn run(dir: &Path) -> CliResult<()> {
         if !o.quiet && !o.apply {
             eprint!("Rebasing ({n}/{total})\r");
         }
-        let outcome = step(dir, &line, &o, &todo[1..]);
-        if o.apply
-            && let Err(Stop::Refused(e)) = outcome
-        {
-            return Err(stop_refused_patch(dir, &line, e));
+        let mut outcome = step(dir, &line, &o, &todo[1..]);
+        if o.apply {
+            if let Err(Stop::Refused(e)) = outcome {
+                outcome = Err(Stop::Fail(stop_refused_patch(dir, &line, e)));
+            }
+            if outcome.is_err() {
+                from_git::leave(dir);
+            }
         }
         if let Err(Stop::Refused(e)) = outcome {
             let mut left = read_lines(&dir.join("git-rebase-todo"));
             left.insert(0, line.clone());
             write_todo(dir, &left)?;
-            return Err(rescheduled(e, &line));
+            return Err(changes::rescheduled(e, &line));
         }
         match outcome {
             Ok(()) => {}
@@ -1128,7 +1141,12 @@ fn step(dir: &Path, line: &str, o: &Opts, rest: &[String]) -> Result<(), Stop> {
             let left = open_repo()
                 .and_then(|repo| worktree_state(&repo))
                 .map_err(Stop::Fail)?;
-            changes::after_exec(arg, ok, left.as_deref()).map_err(Stop::Fail)
+            changes::after_exec(arg, ok, left.as_deref()).map_err(|e| {
+                match o.reschedule_failed_exec {
+                    true => refuse(with_line(e, "")),
+                    false => Stop::Fail(e),
+                }
+            })
         }
         "break" | "b" => {
             if let Ok(repo) = open_repo()
@@ -1197,8 +1215,11 @@ fn pick(dir: &Path, oid: &Oid, kind: Kind, o: &Opts, rest: &[String]) -> Result<
             format!("error: commit {hex} is a merge but no -m option was given."),
         )));
     }
-    // Fast-forward: the commit already sits on HEAD.
     let parent = c.parents.first().copied();
+    if o.apply {
+        stop_at_empty(&mut repo, dir, oid, &c).map_err(Stop::Fail)?;
+    }
+    // Fast-forward: the commit already sits on HEAD.
     let rewrite = o.rewrites() || !o.sign_args.is_empty();
     if !rewrite && !squashing && parent == head && kind != Kind::Reword {
         // The tree first: a refused switch must leave HEAD where it was.
@@ -1349,18 +1370,6 @@ fn stopped_at(repo: &Repository, oid: &Oid, c: &Commit) -> String {
     format!("{}... {subject}", abbrev_hex(repo, oid, 7))
 }
 
-fn kind_name(k: Kind) -> &'static str {
-    match k {
-        Kind::Pick => "pick",
-        Kind::Reword => "reword",
-        Kind::Edit => "edit",
-        Kind::Squash => "squash",
-        Kind::Fixup => "fixup",
-        Kind::FixupUseMsg => "fixup-C",
-        Kind::FixupReword => "fixup-c",
-    }
-}
-
 /// An `edit` stop, and a stop in a run of squashes, hand HEAD to the user.
 /// `--continue` puts what is staged into it, while HEAD is still that commit.
 fn hand_over_head(repo: &Repository, dir: &Path) -> CliResult<()> {
@@ -1442,7 +1451,6 @@ fn finish(dir: &Path, o: &Opts) -> CliResult<()> {
 /// `--continue`: commit what the stop left staged (if anything), then run the
 /// rest.
 fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
-    let o = read_opts(dir);
     let mut repo = open_repo()?;
     let (unstaged, staged) = changes::local_changes(&repo)?;
     if unstaged {
@@ -1458,16 +1466,19 @@ fn resume(dir: &Path, _commit_needed: bool) -> CliResult<()> {
         println!("{}", changes::UNSTAGED);
         return Err(CliError::silent(1));
     }
+    from_git::read(dir, false)?;
+    let o = read_opts(dir);
     check::go_on(dir)?;
     let head = repo.head_oid().ok();
     let amended = read_oid(&dir.join("amend"));
     if let (Some(from), Some(to)) = (&amended, &head) {
         follow_rewritten(dir, from, to);
     }
-    let stopped = read_oid(&dir.join("stopped-sha"));
+    let stopped = read_oid(&dir.join(stopped_name(dir)));
     if staged || (o.apply && stopped.is_some()) {
         commit_staged(&mut repo, dir, &o, head, amended, stopped, staged)?;
     } else {
+        record_left_out(&repo, dir, None);
         settle_run(&mut repo, dir, &o, amended, true)?;
     }
     remove_commit_files(&repo);
@@ -1545,8 +1556,10 @@ fn skip(dir: &Path) -> CliResult<()> {
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h, Refusal::All(last))?;
     }
     remove_commit_files(&repo);
+    from_git::read(dir, true)?;
     check::go_on(dir)?;
     let at = read_oid(&dir.join("amend"));
+    record_left_out(&repo, dir, at.as_ref());
     settle_run(&mut repo, dir, &read_opts(dir), at, false)?;
     forget_stop(dir);
     drop(repo);

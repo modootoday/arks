@@ -23,7 +23,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod half_way;
 mod in_the_way;
+mod leftover;
 mod moved;
 mod three_way;
 
@@ -132,7 +134,6 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
     let p = parse("am", args, crate::cmd::porcelain_opts::AM, Mode::default())?;
     let repo = open_repo()?;
     let dir = state_dir(&repo);
-    let in_progress = dir.join("applying").exists() || dir.join("last").exists();
     let action = [
         "continue",
         "resolved",
@@ -145,8 +146,8 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
     .into_iter()
     .find(|a| p.flag(a).is_some() || p.last(a).is_some());
     if let Some(a) = action {
-        if !in_progress {
-            return Err(not_resuming());
+        if !leftover::check_action(&dir, a)? {
+            return Ok(());
         }
         drop(repo);
         let missing = match a {
@@ -236,20 +237,7 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
         f.extend(p.after_dashdash());
         f
     };
-    if in_progress {
-        return Err(CliError::fatal(
-            "previous rebase directory .git/rebase-apply still exists but mbox given.",
-        ));
-    }
-    {
-        let git = repo.git_dir();
-        if git.join("rebase-merge").is_dir() {
-            return Err(CliError::Msg(
-                "am refused: sequencer/apply state present (SEQ-007 / MISC-007); no dual-am dialect"
-                    .into(),
-            ));
-        }
-    }
+    leftover::check_mails(&dir)?;
     // Read the mailbox(es).
     let mut texts = Vec::new();
     if files.is_empty() {
@@ -298,6 +286,8 @@ pub fn cmd_am(args: &[String]) -> CliResult<()> {
         let mut r = open_repo()?;
         let _ = r.refs_mut().update("ORIG_HEAD", &head, None);
     }
+    // The commit where a rebase has stopped is not the one that the mails stop at.
+    let _ = fs::remove_file(repo.git_dir().join("REBASE_HEAD"));
     drop(repo);
     if interactive {
         let first = &messages[0];
@@ -656,23 +646,39 @@ fn edited_files(repo: &Repository, work: &Path, patch: &[FilePatch]) -> CliResul
     Ok(edited)
 }
 
-/// Apply and commit one mailbox message on top of HEAD.
-fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
-    let mut repo = open_repo()?;
-    let head_map = crate::cmd::shared::head_blob_map(&repo)?;
-    let index = read_index(&repo)?;
+/// A staged change or a conflict stops `am` before it reads a mail.
+fn check_index(repo: &Repository, index: &arks_index::Index) -> CliResult<()> {
     let dirty = match repo.head_oid() {
-        Ok(head) => crate::cmd::merge_strategies::staged_changes(&repo, &head)?,
+        Ok(head) => crate::cmd::merge_strategies::staged_changes(repo, &head)?,
         Err(_) => index.entries.iter().map(|e| e.path.clone()).collect(),
     };
     if !dirty.is_empty() {
+        let mut unmerged: Vec<&str> = index
+            .entries
+            .iter()
+            .filter(|e| e.stage() != 0)
+            .map(|e| e.path.as_str())
+            .collect();
+        unmerged.dedup();
+        for path in unmerged {
+            println!("{path}: needs merge");
+        }
         // The mails stay for `--skip`, `--abort` and `--quit`.
-        fs::write(state_dir(&repo).join(NOT_BEGUN), "")?;
+        fs::write(state_dir(repo).join(NOT_BEGUN), "")?;
         return Err(CliError::fatal(format!(
             "Dirty index: cannot apply patches (dirty: {})",
             dirty.join(" ")
         )));
     }
+    Ok(())
+}
+
+/// Apply and commit one mailbox message on top of HEAD.
+fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
+    let mut repo = open_repo()?;
+    let head_map = crate::cmd::shared::head_blob_map(&repo)?;
+    let index = read_index(&repo)?;
+    check_index(&repo, &index)?;
     // The file that an error names, and that the user can look at or apply by hand.
     fs::write(state_dir(&repo).join("patch"), &msg.patch)?;
     let subject = message_subject(msg, o);
@@ -752,9 +758,8 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             "hint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
         ));
     }
-    if let Some(errors) = in_the_way::errors(&repo, &head_map, &files, o.three_way)?
-        && (!o.three_way || !edited && applies(&repo, &files, &head_map, true)?)
-    {
+    let fits = |repo: &Repository| Ok(!edited && applies(repo, &files, &head_map, true)?);
+    if let Some(errors) = half_way::stop(&mut repo, &head_map, &files, msg, &fits, o)? {
         println!("{}", stop_hints(""));
         let hint = "hint: Use 'git am --show-current-patch=diff' to see the failed patch";
         return Err(CliError::Exit(128, format!("{errors}\n{hint}")));
@@ -770,7 +775,18 @@ fn am_one(msg: &MailMessage, n: usize, o: &Opts) -> CliResult<()> {
             three_way::Merged::Stopped(errors) => Err(stopped(errors)),
             three_way::Merged::Clean(change) => {
                 drop(repo);
-                let write = || change.write()?.map_err(stopped);
+                let write = || {
+                    let Err(errors) = change.write()? else {
+                        return Ok(());
+                    };
+                    let mut repo = open_repo()?;
+                    if in_the_way::stops_at(&repo, &head_map, &files, false)?.is_some()
+                        && fits(&repo)?
+                    {
+                        half_way::write(&mut repo, &head_map, &files, msg.patch.as_bytes())?;
+                    }
+                    Err(stopped(errors))
+                };
                 commit_message(msg, o, &head_map, &change.deltas, Some(&write))
             }
         };

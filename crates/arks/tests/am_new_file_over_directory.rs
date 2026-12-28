@@ -83,10 +83,12 @@ fn a_new_file_does_not_replace_a_directory() {
                 assert_eq!(mine.unwrap(), "mine\n", "{name}");
                 let after = git(&dir, &["rev-parse", "HEAD"]) + &git(&dir, &["ls-files", "-s"]);
                 assert_eq!(after, before, "{name}");
-                // git has written the other file of the mail by then.
-                if program == ARKS {
-                    assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), "a\n", "{name}");
-                }
+                // The other file of the mail is written by then.
+                assert_eq!(
+                    fs::read_to_string(dir.join("a")).unwrap(),
+                    "theirs\n",
+                    "{name}"
+                );
                 run("git", &dir, &["am", "--quit"]);
                 git(&dir, &["reset", "-q", "--hard"]);
             }

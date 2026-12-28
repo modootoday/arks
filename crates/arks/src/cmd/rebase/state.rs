@@ -1,23 +1,34 @@
 //! The state of a rebase on disk: the todo list, what is done, and the recorded
 //! stop.
 
-use super::{Kind, kind_name};
+use super::Kind;
 use crate::error::CliResult;
 use arks_object::Commit;
 use arks_oid::Oid;
 use std::fs;
 use std::path::Path;
 
+/// The first line of the list while the apply backend waits; the stopped commit is the second.
+/// arks up to 1.3.16 and 2.2.5 does not know [`stopped_name`] and would go on without that
+/// commit. It refuses this line, and when it is asked again it applies the commit once more.
+const FOR_EARLIER: &str = "go-on-with-a-later-arks-or-git";
+
+/// The steps in the list or in `done`.
 pub(super) fn read_lines(path: &Path) -> Vec<String> {
-    fs::read_to_string(path)
-        .map(|t| {
-            t.lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default()
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let skipped = if text.starts_with(FOR_EARLIER) { 2 } else { 0 };
+    text.lines()
+        .skip(skipped)
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && *l != FOR_EARLIER)
+        .map(String::from)
+        .collect()
+}
+
+/// Whether arks up to 1.3.16 or 2.2.5 has tried to go on: it has taken lines from the list.
+pub(super) fn is_touched_by_earlier(dir: &Path) -> bool {
+    let done = fs::read_to_string(dir.join("done")).unwrap_or_default();
+    done.lines().any(|line| line == FOR_EARLIER)
 }
 
 /// Replace a state file in one step, so that a killed process leaves the old
@@ -61,13 +72,40 @@ pub(super) fn begin_step(dir: &Path, line: &str, rest: &[String]) -> CliResult<(
     write_todo(dir, rest)
 }
 
+fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::Pick => "pick",
+        Kind::Reword => "reword",
+        Kind::Edit => "edit",
+        Kind::Squash => "squash",
+        Kind::Fixup => "fixup",
+        Kind::FixupUseMsg => "fixup-C",
+        Kind::FixupReword => "fixup-c",
+    }
+}
+
 /// Record that the step stopped with its result in the index: `--continue`
-/// commits it. `stopped-sha` comes last, since it is what `--continue` reads.
+/// commits it. The id comes last, since it is what `--continue` reads.
 pub(super) fn record_stopped(git_dir: &Path, dir: &Path, oid: &Oid, c: &Commit, kind: Kind) {
     let _ = fs::write(git_dir.join("REBASE_HEAD"), format!("{}\n", oid.to_hex()));
     let _ = fs::write(dir.join("message"), &c.message);
-    let _ = fs::write(dir.join("kind"), kind_name(kind));
-    let _ = fs::write(dir.join("stopped-sha"), format!("{}\n", oid.to_hex()));
+    let _ = write_state(dir, "kind", kind_name(kind));
+    if dir.ends_with("rebase-apply") {
+        let mut list = vec![FOR_EARLIER.to_owned(), format!("pick {}", oid.to_hex())];
+        list.extend(read_lines(&dir.join("git-rebase-todo")));
+        let _ = write_todo(dir, &list);
+    }
+    let _ = fs::write(dir.join(stopped_name(dir)), format!("{}\n", oid.to_hex()));
+}
+
+/// Where the id of the stopped commit is. For the apply backend it is the name that git reads:
+/// git does not end a rebase while a `stopped-sha` is in `rebase-apply`.
+pub(super) fn stopped_name(dir: &Path) -> &'static str {
+    if dir.ends_with("rebase-apply") {
+        "original-commit"
+    } else {
+        "stopped-sha"
+    }
 }
 
 pub(super) fn read_oid(path: &Path) -> Option<Oid> {
@@ -78,4 +116,5 @@ pub(super) fn forget_stop(dir: &Path) {
     for f in ["stopped-sha", "amend", "squash-stopped"] {
         let _ = fs::remove_file(dir.join(f));
     }
+    super::from_git::is_over(dir);
 }
