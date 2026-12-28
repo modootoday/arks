@@ -1,7 +1,8 @@
 //! How the apply backend stops and reports, in the words of `am`.
 
-use super::state::{line_commit, read_lines, record_stopped};
-use super::{Kind, from_git, read_commit, tree_map, with_line};
+use super::by_am::{how_to_go_on, how_to_go_on_at_empty, stop};
+use super::state::{line_commit, read_lines, read_oid, record_stopped, stopped_name};
+use super::{Kind, Opts, from_git, read_commit, tree_map, with_line};
 use crate::cmd::patch_hooks;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -14,10 +15,10 @@ use std::path::Path;
 pub(super) const RESOLVE_BY_HAND: &str = "Resolve all conflicts manually, mark them as resolved with\n\"git add/rm <conflicted_files>\", then run \"git rebase --continue\".\nYou can instead skip this commit: run \"git rebase --skip\".\nTo abort and get back to the state before \"git rebase\", run \"git rebase --abort\".";
 
 /// How the apply backend stops at a patch.
-pub(super) fn patch_failed(dir: &Path, c: &Commit) -> CliError {
+pub(super) fn patch_failed(dir: &Path, c: &Commit, o: &Opts) -> CliError {
     let n = read_lines(&dir.join("done")).len();
     let subject = super::commit::patch_subject(dir, c);
-    println!("Patch failed at {n:04} {subject}\n{RESOLVE_BY_HAND}");
+    println!("Patch failed at {n:04} {subject}\n{}", how_to_go_on(o));
     CliError::Exit(
         1,
         "error: Failed to merge in the changes.\nhint: Use 'git am --show-current-patch=diff' to see the failed patch".into(),
@@ -33,6 +34,7 @@ pub(super) fn stop_at_empty(
     dir: &Path,
     oid: &Oid,
     c: &Commit,
+    o: &Opts,
 ) -> CliResult<()> {
     let before = match c.parents.first() {
         Some(p) => read_commit(repo, p)?.tree,
@@ -44,8 +46,8 @@ pub(super) fn stop_at_empty(
     // No hook of this patch has run; what is there belongs to the one before.
     patch_hooks::forget(dir);
     record_stopped(repo.git_dir(), dir, oid, c, Kind::Pick);
-    println!("Patch is empty.\n{RESOLVE_BY_HAND}");
-    Err(CliError::silent(1))
+    println!("Patch is empty.\n{}", how_to_go_on_at_empty(o));
+    Err(stop(o))
 }
 
 /// The new base holds the whole branch: there is nothing to apply, and the branch moves to it.
@@ -61,7 +63,7 @@ pub(super) fn fast_forwarded(head_name: &str, named: Option<String>, onto: &Oid)
 
 /// The apply backend does not run a refused step again: like `am`, it waits
 /// for the result to be staged.
-pub(super) fn stop_refused_patch(dir: &Path, line: &str, e: CliError) -> CliError {
+pub(super) fn stop_refused_patch(dir: &Path, line: &str, e: CliError, o: &Opts) -> CliError {
     let stop = || -> CliResult<CliError> {
         let repo = open_repo()?;
         let oid = resolve_rev(&repo, line_commit(line).unwrap_or_default())?;
@@ -70,7 +72,7 @@ pub(super) fn stop_refused_patch(dir: &Path, line: &str, e: CliError) -> CliErro
         println!(
             "Using index info to reconstruct a base tree...\nFalling back to patching base and 3-way merge..."
         );
-        Ok(patch_failed(dir, &c))
+        Ok(patch_failed(dir, &c, o))
     };
     match stop() {
         Ok(CliError::Exit(_, text)) => with_line(e, &text),
@@ -108,5 +110,14 @@ pub(super) fn say_already_applied(
     println!(
         "Falling back to patching base and 3-way merge...\nNo changes -- Patch already applied."
     );
+    Ok(())
+}
+
+/// `--apply` names the patch that has stopped before it goes on.
+pub(super) fn say_stopped(repo: &Repository, dir: &Path, o: &Opts) -> CliResult<()> {
+    if let Some(oid) = read_oid(&dir.join(stopped_name(dir))).filter(|_| !o.quiet) {
+        let c = read_commit(repo, &oid)?;
+        println!("Applying: {}", super::commit::patch_subject(dir, &c));
+    }
     Ok(())
 }

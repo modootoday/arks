@@ -307,7 +307,11 @@ fn create_commit(repo: &mut Repository, draft: Draft, verb: &str, o: &Opts) -> C
     let new = put(repo, ObjectKind::Commit, commit.encode()?)?;
     // The reflog has the first line, not the whole subject.
     let subject = commit.message.lines().next().unwrap_or_default();
-    set_head(repo, &new, &format!("rebase ({verb}): {subject}"))?;
+    let action = match o.by_am {
+        true => "am".to_owned(),
+        false => format!("rebase ({verb})"),
+    };
+    set_head(repo, &new, &format!("{action}: {subject}"))?;
     remove_commit_files(repo);
     Ok(new)
 }
