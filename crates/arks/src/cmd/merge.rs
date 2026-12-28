@@ -316,6 +316,20 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
     }
 }
 
+/// The message that the merge begins with. git ends a given one with one more line feed.
+fn first_message(
+    repo: &arks_repo::Repository,
+    name: &str,
+    head: &arks_oid::Oid,
+    theirs: &arks_oid::Oid,
+    o: &MergeOpts,
+) -> CliResult<String> {
+    match &o.message {
+        Some(given) => Ok(format!("{given}\n")),
+        None => default_merge_message(repo, name, head, theirs, o),
+    }
+}
+
 /// The default merge message (`fmt-merge-msg`): `Merge <label>`, plus
 /// ` into <branch>` unless the branch is main/master, plus `--log` lines.
 fn default_merge_message(
@@ -589,21 +603,16 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
                 result.merged_lines(p).into_iter().for_each(tell);
             }
         } else {
-            // `-m <msg>` is what `merge --continue` / `commit` later use.
-            let mut msg = match &o.message {
-                Some(m) if m.ends_with('\n') => m.clone(),
-                Some(m) => format!("{m}\n"),
-                None => default_merge_message(&repo, name, &head, &theirs, o)?,
-            };
-            msg.push_str("\n# Conflicts:\n");
-            for c in &result.conflicts {
-                msg.push_str(&format!("#\t{c}\n"));
-            }
+            let list: String = (result.conflicts.iter())
+                .map(|c| format!("#\t{c}\n"))
+                .collect();
+            let list = format!("\n# Conflicts:\n{list}");
             if o.squash {
                 squash_message::write(&repo, &head, &[theirs])?;
-                let conflicts_only = msg[msg.find("\n# Conflicts:").unwrap_or(0)..].to_string();
-                std::fs::write(repo.git_dir().join("MERGE_MSG"), conflicts_only)?;
+                std::fs::write(repo.git_dir().join("MERGE_MSG"), list)?;
             } else {
+                // `commit` and `merge --continue` take the message from there.
+                let msg = first_message(&repo, name, &head, &theirs, o)? + &list;
                 leave_open(&repo, &msg, &[theirs], o.ff == Ff::Never)?;
             }
             // A conflicted path with no common-ancestor stage was added on
@@ -671,11 +680,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         eprintln!("Automatic merge went well; stopped before committing as requested");
         return Ok(());
     }
-    let msg = match &o.message {
-        // git ends it with one more line, whatever its end is.
-        Some(m) => format!("{m}\n"),
-        None => default_merge_message(&repo, name, &head, &theirs, o)?,
-    };
+    let msg = first_message(&repo, name, &head, &theirs, o)?;
     if !o.commit {
         leave_open(&repo, &msg, &[theirs], o.ff == Ff::Never)?;
         eprintln!("Automatic merge went well; stopped before committing as requested");
