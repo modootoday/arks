@@ -45,6 +45,7 @@ pub mod diff_cmd;
 pub mod diff_render;
 pub mod diffcore;
 mod dry_run_index;
+mod entry_mode;
 pub mod fast_export;
 mod fast_import_files;
 mod fast_import_ident;

@@ -29,6 +29,10 @@ impl Place {
     }
 
     fn run(&self, cwd: &str, line: &str) -> Output {
+        self.command(cwd, line).output().unwrap()
+    }
+
+    fn command(&self, cwd: &str, line: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_arks"));
         for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
             command.env_remove(name);
@@ -43,9 +47,8 @@ impl Place {
             .env("GIT_AUTHOR_EMAIL", "a@example.com")
             .env("GIT_COMMITTER_NAME", "A")
             .env("GIT_COMMITTER_EMAIL", "a@example.com")
-            .env("ARKS_PERSONALITY", "git")
-            .output()
-            .unwrap()
+            .env("ARKS_PERSONALITY", "git");
+        command
     }
 
     fn ok(&self, cwd: &str, line: &str) -> String {
@@ -258,6 +261,49 @@ fn a_file_in_the_place_of_a_link_is_recorded_as_a_link() {
             }
             assert_eq!(place.modes(), "100644 f,120000 l,", "{line}");
             assert_eq!(place.ok("r", "cat-file blob :l"), text, "{line}");
+        }
+    }
+}
+
+/// A conflict that is resolved with `add` or `commit -a` keeps the mode of our side; without our
+/// side it is that of the base, then theirs.
+#[test]
+fn a_resolved_conflict_has_the_mode_of_our_side() {
+    let cases = [
+        (&["100644 1", "100755 2", "100644 3"][..], "100755"),
+        (&["100644 1", "100644 2", "100755 3"], "100644"),
+        (&["100644 1", "120000 2", "100644 3"], "120000"),
+        (&["120000 1", "100644 2", "120000 3"], "100644"),
+        (&["100755 1", "100644 3"], "100755"),
+        (&["120000 3"], "120000"),
+    ];
+    for (sides, mode) in cases {
+        let place = Place::new();
+        place.ok(".", "init -q -b main r");
+        place.ok("r", "config core.filemode false");
+        place.ok("r", "config core.symlinks false");
+        fs::write(place.top.join("r/f"), "text\n").unwrap();
+        let id = place.ok("r", "hash-object -w f");
+        let list: String = sides
+            .iter()
+            .map(|side| {
+                let (mode, stage) = side.split_once(' ').unwrap();
+                format!("{mode} {} {stage}\tf\n", id.trim())
+            })
+            .collect();
+        fs::write(place.top.join("list"), list).unwrap();
+        for line in ["add f", "add .", "add -u", "commit -qam one"] {
+            let list = fs::File::open(place.top.join("list")).unwrap();
+            place.ok("r", "update-index --force-remove f");
+            // The stages come from stock git: arks does not read the lines of `ls-files -s` yet.
+            let mut unmerged = Command::new("git");
+            unmerged.args(["update-index", "--index-info"]);
+            let config = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stock-git.config");
+            unmerged.env("GIT_CONFIG_GLOBAL", config);
+            unmerged.current_dir(place.top.join("r")).stdin(list);
+            assert!(unmerged.status().unwrap().success());
+            place.ok("r", line);
+            assert_eq!(place.modes(), format!("{mode} f,"), "{sides:?} {line}");
         }
     }
 }

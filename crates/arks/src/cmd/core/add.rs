@@ -1,6 +1,7 @@
 //! Index staging (`git add`) and pathspec helpers.
 
 use super::apply_clean_filter;
+use crate::cmd::entry_mode::mode_before;
 use crate::cmd::shared::{TrustedModes, effective_file_mode, file_times};
 use crate::error::{CliError, CliResult};
 use crate::util::{cwd, open_repo, read_index, work_tree, write_index};
@@ -502,7 +503,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     if intent {
         // The content and the mode of a tracked file are not staged with `-N`.
         dirty.clear();
-        super::add_intent::stage(&repo, &work, intents, &mut updates)?;
+        super::add_intent::stage(&repo, &work, &index.entries, intents, &mut updates)?;
     }
     if !dirty.is_empty() {
         let objects_dir = repo.store().objects_dir().to_path_buf();
@@ -516,8 +517,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             } else {
                 idx.map(|i| index.entries[i].oid)
             };
-            let mode = idx.map(|i| index.entries[i].mode);
-            (oid, mode)
+            (oid, mode_before(&index.entries, rel))
         };
         let workers = parallel_workers(dirty.len());
         if workers <= 1 {
@@ -558,7 +558,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                             } else {
                                 idx.map(|i| entries_ref[i].oid)
                             };
-                            let existing_mode = idx.map(|i| entries_ref[i].mode);
+                            let existing_mode = mode_before(entries_ref, rel);
                             local.push(stage_blob_entry(
                                 repo_ref,
                                 work,
