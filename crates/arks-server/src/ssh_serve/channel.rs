@@ -5,15 +5,15 @@ use super::auth::{
 use super::end::{wait_for_the_close, wait_for_the_end};
 use super::transport::SshTransport;
 use super::{
-    HostEd25519, SSH_CHANNEL_INBOX_MAX_BYTES, SSH_LFS_TOKEN_TTL_SECS, SSH_LOCAL_INITIAL_WINDOW,
-    SSH_LOCAL_MAX_PACKET, SSH_LOCAL_WINDOW_REFILL_THRESHOLD, path_status, read_ssh_bytes, read_u32,
-    sign_ssh_ed25519, ssh_name_list, ssh_string,
+    HostEd25519, SSH_CHANNEL_INBOX_MAX_BYTES, SSH_LOCAL_INITIAL_WINDOW, SSH_LOCAL_MAX_PACKET,
+    SSH_LOCAL_WINDOW_REFILL_THRESHOLD, path_status, read_ssh_bytes, read_u32, sign_ssh_ed25519,
+    ssh_name_list, ssh_string,
 };
+use crate::lfs_ssh::{build_lfs_authenticate_json, parse_lfs_authenticate_args};
 use crate::push_policy::Pusher;
 use crate::stdio::{receive_pack_stream_as, upload_pack_stream, upload_pack_stream_with_protocol};
 use crate::web_ui::store::ForgeStore;
 use arks_repo::Repository;
-use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{Cursor, Read, Write};
@@ -33,165 +33,6 @@ pub(super) fn parse_git_exec_service(cmd: &str) -> Option<&'static str> {
         "git-lfs-authenticate" => Some("git-lfs-authenticate"),
         _ => None,
     }
-}
-
-/// Split simple shell-quoted words from an SSH `exec` command string (rejecting NUL bytes).
-fn split_ssh_exec_args(cmd: &str) -> Result<Vec<String>, String> {
-    if cmd.contains('\0') {
-        return Err("invalid ssh exec command: NUL byte rejected".into());
-    }
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut in_token = false;
-    for ch in cmd.chars() {
-        match quote {
-            Some(q) if ch == q => {
-                quote = None;
-            }
-            Some(_) => {
-                cur.push(ch);
-            }
-            None if ch == '\'' || ch == '"' => {
-                quote = Some(ch);
-                in_token = true;
-            }
-            None if ch.is_whitespace() => {
-                if in_token {
-                    out.push(std::mem::take(&mut cur));
-                    in_token = false;
-                }
-            }
-            None => {
-                cur.push(ch);
-                in_token = true;
-            }
-        }
-    }
-    if quote.is_some() {
-        return Err("unterminated quote in ssh exec command".into());
-    }
-    if in_token {
-        out.push(cur);
-    }
-    Ok(out)
-}
-
-/// Parse `git-lfs-authenticate <repo> <upload|download>` into `(repo_arg, operation)`.
-fn parse_lfs_authenticate_args(cmd: &str) -> Result<(String, &'static str), String> {
-    let args = split_ssh_exec_args(cmd)?;
-    if args.len() != 3 {
-        return Err(format!(
-            "git-lfs-authenticate expects 2 arguments (<repo> <upload|download>), got {}",
-            args.len().saturating_sub(1)
-        ));
-    }
-    let repo_arg = args[1].clone();
-    let op = match args[2].as_str() {
-        "upload" => "upload",
-        "download" => "download",
-        other => {
-            return Err(format!(
-                "git-lfs-authenticate unsupported operation '{other}' (expected upload|download)"
-            ));
-        }
-    };
-    Ok((repo_arg, op))
-}
-
-/// Strictly validate and sanitize `<repo>` passed to `git-lfs-authenticate` in both
-/// single-repo and multi-repo modes. Rejects path traversal (`..`), backslashes (`\`),
-/// query/fragment delimiters (`?`, `#`), whitespace, control characters, empty segments,
-/// and hidden dot-segments. In single-repo mode, `.` or an empty/`/` path omits the
-/// repository path segment (`None` -> `{base}/info/lfs`).
-pub(super) fn sanitize_lfs_repo_arg(
-    repo_arg: &str,
-    is_single_repo: bool,
-) -> Result<Option<String>, String> {
-    if repo_arg.contains("..")
-        || repo_arg
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '?' | '#'))
-    {
-        return Err(format!(
-            "invalid git-lfs-authenticate repo path: {repo_arg}"
-        ));
-    }
-    let rel = repo_arg.trim_matches('/');
-    if rel.is_empty() || rel == "." {
-        if is_single_repo {
-            return Ok(None);
-        }
-        return Err(format!(
-            "invalid git-lfs-authenticate repo path: {repo_arg}"
-        ));
-    }
-    if rel.contains("//") {
-        return Err(format!(
-            "invalid git-lfs-authenticate repo path: {repo_arg}"
-        ));
-    }
-    for seg in rel.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
-            return Err(format!(
-                "invalid git-lfs-authenticate repo path: {repo_arg}"
-            ));
-        }
-    }
-    Ok(Some(rel.to_string()))
-}
-
-/// Generate a Git LFS SSH authenticate JSON line and register the ephemeral scoped
-/// Bearer token in [`crate::lfs`] for HTTP verification:
-/// `{"href":"...","header":{"Authorization":"Bearer ..."},"expires_in":3600}\n`.
-fn build_lfs_authenticate_json(
-    repo_arg: &str,
-    is_single_repo: bool,
-    repo_common_dir: &Path,
-    op_upload: bool,
-    effective_user: Option<&str>,
-) -> Result<String, String> {
-    let sanitized_rel = sanitize_lfs_repo_arg(repo_arg, is_single_repo)?;
-    let base_raw = std::env::var("ARKS_SERVE_LFS_BASE_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("ARKS_SERVE_PUBLIC_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| "http://127.0.0.1:3000".to_string());
-    let base = base_raw.trim().trim_end_matches('/');
-    let href = match sanitized_rel {
-        Some(rel) => format!("{base}/{rel}/info/lfs"),
-        None => format!("{base}/info/lfs"),
-    };
-
-    let rng = SystemRandom::new();
-    let mut raw_token = [0u8; 32];
-    rng.fill(&mut raw_token)
-        .map_err(|_| "CSPRNG failure generating LFS bearer token".to_string())?;
-    let mut token = String::with_capacity(9 + 64);
-    token.push_str(crate::lfs::SSH_LFS_TOKEN_PREFIX);
-    for byte in raw_token {
-        use std::fmt::Write as _;
-        let _ = write!(&mut token, "{byte:02x}");
-    }
-    crate::lfs::register_ssh_lfs_token_for_user(
-        token.clone(),
-        repo_common_dir,
-        op_upload,
-        SSH_LFS_TOKEN_TTL_SECS,
-        effective_user,
-    );
-    let payload = serde_json::json!({
-        "href": href,
-        "header": {
-            "Authorization": format!("Bearer {token}")
-        },
-        "expires_in": SSH_LFS_TOKEN_TTL_SECS,
-    });
-    Ok(format!("{payload}\n"))
 }
 
 fn extract_ssh_exec_path_arg(exec_cmd: &str) -> Result<String, String> {
@@ -895,6 +736,7 @@ fn dispatch_git_exec_live(
                 repo.common_dir(),
                 is_write,
                 effective_user.as_deref(),
+                pipe.transport.local_ip(),
             ) {
                 Ok(line) => line,
                 Err(reason) => {

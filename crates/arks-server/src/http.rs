@@ -167,58 +167,25 @@ pub fn handle_smart_http_auth_opts(
     scheme: &str,
 ) -> Result<HttpResponse, ServerError> {
     let is_lfs = crate::lfs::is_lfs_path(&req.path);
-    let has_ssh_lfs_bearer = req
-        .authorization
-        .as_deref()
-        .is_some_and(crate::lfs::is_ssh_lfs_bearer_header);
+    let auth = req.authorization.as_deref();
+    let ssh_lfs_user = || {
+        let is_write = crate::lfs::is_lfs_write_request(req);
+        crate::lfs_ssh::verify_ssh_lfs_bearer(auth, repo.common_dir(), is_write)
+            .filter(|_| is_lfs && enable_lfs)
+    };
+    let has_ssh_lfs = auth.is_some_and(crate::lfs_ssh::is_ssh_lfs_bearer_header);
     let verified_basic_user = if let Some(cfg) = basic {
-        match cfg.authorized_user(req.authorization.as_deref()) {
-            Some(user) => Some(user),
-            None if is_lfs && enable_lfs => {
-                match crate::lfs::verify_ssh_lfs_bearer(
-                    req.authorization.as_deref(),
-                    repo.common_dir(),
-                    crate::lfs::is_lfs_write_request(req),
-                ) {
-                    Some(user) => Some(user),
-                    None => {
-                        return Ok(HttpResponse {
-                            status: 401,
-                            content_type: "text/plain".into(),
-                            body: b"unauthorized\n".to_vec(),
-                            www_authenticate: Some(cfg.challenge_header()),
-                            extra_headers: Vec::new(),
-                        });
-                    }
-                }
-            }
-            None => {
-                return Ok(HttpResponse {
-                    status: 401,
-                    content_type: "text/plain".into(),
-                    body: b"unauthorized\n".to_vec(),
-                    www_authenticate: Some(cfg.challenge_header()),
-                    extra_headers: Vec::new(),
-                });
-            }
+        let user = cfg.authorized_user(auth).or_else(ssh_lfs_user);
+        if user.is_none() {
+            return Ok(unauthorized(cfg.challenge_header()));
         }
-    } else if is_lfs && enable_lfs && has_ssh_lfs_bearer {
-        match crate::lfs::verify_ssh_lfs_bearer(
-            req.authorization.as_deref(),
-            repo.common_dir(),
-            crate::lfs::is_lfs_write_request(req),
-        ) {
-            Some(user) => Some(user),
-            None => {
-                return Ok(HttpResponse {
-                    status: 401,
-                    content_type: "text/plain".into(),
-                    body: b"unauthorized\n".to_vec(),
-                    www_authenticate: Some("Bearer realm=\"arks\"".into()),
-                    extra_headers: Vec::new(),
-                });
-            }
+        user
+    } else if is_lfs && enable_lfs && has_ssh_lfs {
+        let user = ssh_lfs_user();
+        if user.is_none() {
+            return Ok(unauthorized("Bearer realm=\"arks\"".into()));
         }
+        user
     } else {
         None
     };
@@ -442,6 +409,13 @@ fn typed(status: u16, ct: &str, body: Vec<u8>) -> HttpResponse {
     }
 }
 
+fn unauthorized(challenge: String) -> HttpResponse {
+    HttpResponse {
+        www_authenticate: Some(challenge),
+        ..text(401, b"unauthorized\n")
+    }
+}
+
 fn text(status: u16, body: &[u8]) -> HttpResponse {
     HttpResponse {
         status,
@@ -611,8 +585,20 @@ mod tests {
         let oid = "a".repeat(64);
         let ul_tok = format!("arks_lfs_http_ul_{}", std::process::id());
         let dl_tok = format!("arks_lfs_http_dl_{}", std::process::id());
-        crate::lfs::register_ssh_lfs_token(ul_tok.clone(), repo.common_dir(), true, 300);
-        crate::lfs::register_ssh_lfs_token(dl_tok.clone(), repo.common_dir(), false, 300);
+        crate::lfs_ssh::register_ssh_lfs_token_for_user(
+            ul_tok.clone(),
+            repo.common_dir(),
+            true,
+            300,
+            None,
+        );
+        crate::lfs_ssh::register_ssh_lfs_token_for_user(
+            dl_tok.clone(),
+            repo.common_dir(),
+            false,
+            300,
+            None,
+        );
 
         let upload_body = serde_json::json!({
             "operation": "upload",

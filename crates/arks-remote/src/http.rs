@@ -77,6 +77,8 @@ impl UreqTransport {
                 .timeout_per_write(Some(Duration::from_secs(120)))
                 .user_agent("arks/2.0.0")
                 .http_status_as_error(false)
+                // A push to a WebDAV server needs `LOCK`, `MKCOL` and others.
+                .allow_non_standard_methods(true)
                 .build()
                 .new_agent();
             self.agents.insert(key.clone(), agent);
@@ -205,7 +207,8 @@ impl UreqTransport {
         if let Some(auth) = effective_auth {
             req_builder = req_builder.header("Authorization", auth);
         }
-        let resp = if request.method == "POST" || request.method == "PUT" {
+        let resp = if matches!(request.method.as_str(), "POST" | "PUT") || !request.body.is_empty()
+        {
             let req = req_builder
                 .body(request.body.as_slice())
                 .map_err(|e| RemoteError::Http(e.to_string()))?;

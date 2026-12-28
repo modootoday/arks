@@ -289,6 +289,7 @@ fn dispatch_authenticated_request(
 ) -> HttpResponse {
     if let Some(cfg) = &opts.basic_auth
         && !cfg.check_authorization(req.authorization.as_deref())
+        && !crate::lfs_ssh::has_ssh_lfs_header(req, git_dir, opts.multi_repo_root)
     {
         return HttpResponse {
             status: 401,
