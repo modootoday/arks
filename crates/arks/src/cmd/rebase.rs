@@ -19,6 +19,7 @@ mod commit;
 mod conflict;
 mod fork_point;
 mod from_git;
+mod lock;
 mod onto;
 mod refs;
 mod root;
