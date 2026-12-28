@@ -3,7 +3,7 @@ id: sot:root/crate-architecture
 title: Crate architecture
 status: active
 created: 2026-11-08T08:21:10Z
-updated: 2026-12-25T12:00:00Z
+updated: 2026-12-29T01:00:00Z
 tags: [crates, architecture, rust, bottom-up, engine]
 verify: manual
 rel:
@@ -14,7 +14,7 @@ rel:
 
 # Crate architecture
 
-Version 0.2.14. Normative **workspace crate graph** and **inner → outer dependency rule** for arks. Product name / primary crate / bin: [[sot:root/product-naming]]. Build principle: [[sot:root/product-intent]]. Compatibility envelope: [[sot:root/git-compat-surface]]. Native engine + zero-`gix` end state: [[adr:root/20261108083507]]. CELIR dual-path (index-only opt-in): [[sot:root/storage-celir-boundary]], [[adr:root/20261110052030]].
+Version 0.2.15. Normative **workspace crate graph** and **inner → outer dependency rule** for arks. Product name / primary crate / bin: [[sot:root/product-naming]]. Build principle: [[sot:root/product-intent]]. Compatibility envelope: [[sot:root/git-compat-surface]]. Native engine + zero-`gix` end state: [[adr:root/20261108083507]]. CELIR dual-path (index-only opt-in): [[sot:root/storage-celir-boundary]], [[adr:root/20261110052030]].
 
 Convention affinity (cite, do not fork): humanymous crate-architecture patterns at `C:\workspaces\humanymous\.spec\sot\crate-architecture.sot.md` — kebab-case packages, acyclic responsibility graph, no artificial fragmentation. Cross-cutting SRP / flat-list / context-dir / language-standard layout rules: [[sot:root/structural-conventions]].
 
@@ -56,7 +56,7 @@ Workspace members present: `crates/arks-hash`, `crates/arks-oid`, `crates/arks-o
 
 | Crate | Ring | Responsibility |
 |-------|------|----------------|
-| `arks-config` | 0 | Git config files read-side: parse + merged precedence (system → global → repo → `GIT_CONFIG_COUNT` → `GIT_CONFIG_PARAMETERS`) + identity resolution ([[sot:root/cloud-agent-dropin]] §C); no writes |
+| `arks-config` | 0 | Git config files read-side: parse + merged precedence (system → global → repo → `GIT_CONFIG_COUNT` → `GIT_CONFIG_PARAMETERS`) + identity resolution ([[sot:root/cloud-agent-dropin]] §C). Write-side: one file under its lock, for `config` and the settings that `branch` and `init` change. It takes `<file>.lock` beside the file, or beside the file that a symbolic link leads to, reads the file under the lock, puts the new text in its place by a rename, and leaves the link. The caller decides what the new text is |
 | `arks-net` | 1 | HTTPS client policy shared by `arks-remote` and `arks-hub`: trust anchors (`http.sslCAInfo`, `GIT_SSL_CAINFO`, `SSL_CERT_FILE`) + proxy (`http.proxy`, `HTTPS_PROXY`, `NO_PROXY`) ([[sot:root/cloud-agent-dropin]] §T); depends on `arks-config` only |
 | `arks-hostfs` | 0 | Host filesystem detection (cloud-sync volumes, placeholders, security-module notes); non-default workspace member. Ring 0: it depends on no workspace crate |
 | `arks-hash` | 0 | Object-format hashing (SHA-1 / SHA-256 per repo object format); no I/O |
