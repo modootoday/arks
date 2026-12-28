@@ -331,13 +331,63 @@ pub fn instaweb(git_dir: &std::path::Path, start: impl Fn(u16)) -> u16 {
     panic!("the server lost its port {ATTEMPTS} times");
 }
 
+/// A port where nothing listens and that no other program can take, as long as this value.
+///
+/// On Linux a connect can get the very port that it goes to as its own, when that port is among
+/// those that the system hands out, and then it reaches itself. So the port is one of
+/// [`free_port`], with a socket that is bound and does not listen.
+#[cfg(target_os = "linux")]
+pub struct ClosedPort {
+    port: u16,
+    _held: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl ClosedPort {
+    pub fn new() -> Self {
+        for _ in 0..ATTEMPTS {
+            let port = free_port();
+            if let Some(held) = bound(port) {
+                return Self { port, _held: held };
+            }
+        }
+        panic!("lost the port {ATTEMPTS} times");
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        ([127, 0, 0, 1], self.port).into()
+    }
+}
+
+/// A socket on `port` that does not listen, `None` when the port is taken.
+#[cfg(target_os = "linux")]
+fn bound(port: u16) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: the call takes no pointers.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: the descriptor is new and belongs to nothing else.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: all zeros is a value of this structure.
+    let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    address.sin_family = libc::AF_INET as libc::sa_family_t;
+    address.sin_port = port.to_be();
+    address.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+    let size = std::mem::size_of_val(&address) as libc::socklen_t;
+    // SAFETY: the address lives during the call, and `size` is its size.
+    let status = unsafe { libc::bind(socket.as_raw_fd(), (&raw const address).cast(), size) };
+    (status == 0).then_some(socket)
+}
+
 /// A port where nothing listens and that no other program can take: it is one end of a
 /// connection that stays open as long as this value.
+#[cfg(not(target_os = "linux"))]
 pub struct ClosedPort {
     near: TcpStream,
     _far: TcpStream,
 }
 
+#[cfg(not(target_os = "linux"))]
 impl ClosedPort {
     pub fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

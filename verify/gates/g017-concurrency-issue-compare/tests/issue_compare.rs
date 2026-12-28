@@ -2459,18 +2459,18 @@ fn cx3_sub008_move_with_submodules() {
     );
 
     let arks_repo = init_repo("arks", root, "arks-sub008");
-    fs::create_dir_all(arks_repo.join(".git/modules/demo")).unwrap();
-    fs::write(
-        arks_repo.join(".gitmodules"),
-        b"[submodule \"demo\"]\n\tpath = demo\n",
-    )
-    .unwrap();
+    let file_allowed = ["-c", "protocol.file.allow=always", "submodule"];
+    let source = sub_src.to_str().unwrap();
     let wt = root.join("arks-wt-sub008");
-    assert!(ok(&run_in(
-        "arks",
-        &arks_repo,
-        &["worktree", "add", "--detach", wt.to_str().unwrap()]
-    )));
+    for (dir, args) in [
+        (&arks_repo, [&file_allowed[..], &["add", source, "demo"]].concat()),
+        (&arks_repo, vec!["commit", "-m", "add submodule"]),
+        (&arks_repo, vec!["worktree", "add", "--detach", wt.to_str().unwrap()]),
+        (&wt, [&file_allowed[..], &["update", "--init"]].concat()),
+    ] {
+        let out = run_in("arks", dir, &args);
+        assert!(ok(&out), "arks {args:?}: {}", stderr_str(&out));
+    }
     let dest = root.join("arks-wt-sub008-moved");
     let mv = run_in(
         "arks",
@@ -2484,7 +2484,7 @@ fn cx3_sub008_move_with_submodules() {
     );
     let err = stderr_str(&mv);
     assert!(
-        !ok(&mv) && err.contains("SUB-008"),
+        !ok(&mv) && err.contains("submodules cannot be moved"),
         "arks worktree move must refuse SUB-008; stderr={err}"
     );
 

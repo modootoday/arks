@@ -467,7 +467,7 @@ Of the claimed IDs, these are as Git, their earlier refusal is withdrawn (owner 
 | SUB-005 | submodule | fsmonitor superproject noise from submodule edits | Daemon reports submodule path events to super | Perf hit; client filters correctness OK | git-fsmonitor--daemon docs | S4 | common | fsmonitor on; agents edit inside submodule | mitigate-with-compat |
 | SUB-006 | submodule | Gitlink stage vs nested checkout mismatch | Super index records SHA A; worktree at B | `+` dirty submodule status storms | gitlink 160000 semantics | S3 | common | Agent commits in submodule without super update | mitigate-with-compat |
 | SUB-007 | submodule | Parallel clone into .git/modules | Two clones of same submodule name | Directory create races; partial clones | modules/ layout | S2 | occasional | Agents submodule update --init same name | differentiate-beyond-git |
-| SUB-008 | submodule | Worktree containing submodules cannot move | move refused with submodules | Command failure | git-worktree move notes | S3 | rare | Move linked wt with submodules | mitigate-with-compat |
+| SUB-008 | submodule | Worktree containing submodules cannot move | move refused with submodules | Command failure | git-worktree move notes | S3 | rare | Move linked wt with submodules | **compat — git-symmetric**: `worktree move`, and `worktree remove` without `--force`, end with 128 when a submodule was initialised in that worktree (its `.git/worktrees/<id>/modules` exists, or a submodule is checked out there); without one they go on, also when the main worktree has submodules (git 2.43.0 and 2.56.1; #1307, [git-worktree](https://git-scm.com/docs/git-worktree)) |
 
 ### Class `toctou` (5)
 

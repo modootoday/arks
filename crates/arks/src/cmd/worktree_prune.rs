@@ -195,7 +195,7 @@ fn plain(path: &Path) -> String {
 }
 
 /// `path` for a message: from the current directory on when it is below it.
-fn shown(path: &Path) -> String {
+pub(super) fn shown(path: &Path) -> String {
     let path = plain(path);
     let here = std::env::current_dir().and_then(std::fs::canonicalize);
     let below = here.ok().and_then(|here| {
