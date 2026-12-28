@@ -90,7 +90,7 @@ duplicate	crates/arks/src/cmd/subtree.rs	50
 duplicate	crates/arks/src/cmd/switch_tree.rs	10
 duplicate	crates/arks/src/cmd/tag.rs	20
 duplicate	crates/arks/src/cmd/unified_diff.rs	20
-duplicate	crates/arks/src/cmd/working_tree.rs	50
+duplicate	crates/arks/src/cmd/working_tree.rs	10
 file	crates/arks-agent/src/lib.rs	1850
 file	crates/arks-hub/src/forge/repos.rs	1050
 file	crates/arks-hub/src/leaves/actions.rs	1450

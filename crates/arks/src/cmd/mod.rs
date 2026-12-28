@@ -151,6 +151,7 @@ mod replay_undo;
 pub mod request_pull;
 pub mod rerere;
 mod reset_head;
+mod restore_source;
 pub mod rev_list;
 pub(crate) mod rev_path;
 pub(crate) mod rev_spellings;
