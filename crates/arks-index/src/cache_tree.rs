@@ -16,8 +16,8 @@ use arks_oid::{Oid, OidKind};
 /// Extension signature for the cache tree.
 pub const TREE_SIGNATURE: [u8; 4] = *b"TREE";
 
-/// Directories inside of each other: more than a path of 4096 bytes can have.
-const MAX_DEPTH: usize = 2048;
+/// Directories inside of each other. A deeper cache tree is left out, which only costs time.
+const MAX_DEPTH: usize = 256;
 
 /// One node in the Git index `TREE` cache-tree extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
