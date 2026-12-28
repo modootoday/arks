@@ -1005,6 +1005,10 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
         true => Some(work_tree(&repo)?),
         false => work_tree(&repo).ok(),
     };
+    if !merging {
+        // Nothing of the present index stays: one that cannot be read is no obstacle.
+        Index::count_as_empty(&repo.index_path());
+    }
     let records = FileRecords::load(&repo)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let old = match reset {
