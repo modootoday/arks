@@ -3,7 +3,7 @@ id: sot:root/arks-store
 title: arks-store unit
 status: active
 created: 2026-11-08T09:26:51Z
-updated: 2026-11-09T20:28:15Z
+updated: 2026-12-29T00:00:00Z
 tags: [m2, unit, store, facade, ring-4, restart, celir-index]
 verify: manual
 rel:
@@ -14,12 +14,12 @@ rel:
 
 # arks-store unit
 
-Version **0.6.0**. Unit SoT for Ring 4 Git-first object-store facade ([[plan:root/20261108090647]], M2 Phase S). Under [[sot:root/program-roadmap]] **v0.3.1**, M2 restart / re-verify after M1 re-prove ([[evidence:root/20261108185319]]) is carried by [[evidence:root/20261108190033]]; prior [[evidence:root/20261108093059]] remains **historical / non-carrying alone**. CELIR dual-path: [[sot:root/storage-celir-boundary]] v0.8.1 + [[adr:root/20261110052030]] + companion [[sot:root/celir-index-dual-path]]. Additive **pack-aware read + pack ingest** supports M15/M14 clone paths without exploding every received pack to loose.
+Version **0.6.1**. Unit SoT for Ring 4 Git-first object-store facade ([[plan:root/20261108090647]], M2 Phase S). Under [[sot:root/program-roadmap]] **v0.3.1**, M2 restart / re-verify after M1 re-prove ([[evidence:root/20261108185319]]) is carried by [[evidence:root/20261108190033]]; prior [[evidence:root/20261108093059]] remains **historical / non-carrying alone**. CELIR dual-path: [[sot:root/storage-celir-boundary]] v0.8.1 + [[adr:root/20261110052030]] + companion [[sot:root/celir-index-dual-path]]. Additive **pack-aware read + pack ingest** supports M15/M14 clone paths without exploding every received pack to loose.
 
 ## Rule
 
 1. **Facade trait:** `ObjectStore` with associated `Error` and `put` / `get` / `exists` using [[sot:root/arks-object]] `RawObject`, [[sot:root/arks-hash]] `ObjectFormat`, and [[sot:root/arks-oid]] `Oid`. ObjectStore surface MUST stay Git-first — **MUST NOT** implement put/get/exists via CELIR ([[sot:root/storage-celir-boundary]]).
-2. **M2 backends:** `MemoryObjectStore` for host-advisory unit tests. **`FilesystemGitStore`** implements the same trait for Git objects under an `objects/` root: loose via [[sot:root/arks-object]] `write_loose` / `read_loose`, plus **additive** `objects/pack/pack-*.{pack,idx}` read (lazy decode) and `ingest_pack_bytes` write ([gitformat-pack](https://git-scm.com/docs/gitformat-pack) / gitrepository-layout). Missing objects MUST surface as `StoreError::NotFound` for `get`.
+2. **M2 backends:** `MemoryObjectStore` for host-advisory unit tests. **`FilesystemGitStore`** implements the same trait for Git objects under an `objects/` root: loose via [[sot:root/arks-object]] `write_loose` / `read_loose`, plus **additive** `objects/pack/pack-*.{pack,idx}` read (lazy decode) and `ingest_pack_bytes` write ([gitformat-pack](https://git-scm.com/docs/gitformat-pack) / gitrepository-layout). Missing objects MUST surface as `StoreError::NotFound` for `get`. **The empty tree is known without being stored:** in both backends `get`, `exists` and the visitor and session read paths answer a tree of size 0 for `4b825dc642cb6eb9a060e54bf8d69288fbee4904` (SHA-1) and `6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321` (SHA-256), as [git-cat-file](https://git-scm.com/docs/git-cat-file) does (runs of git 2.43.0 and 2.56.1). The empty blob is not known that way. `is_stored` and the lists of objects tell only what is there: [git-fsck](https://git-scm.com/docs/git-fsck) reports `missing tree`, and what copies objects MUST take the empty tree along.
 3. **No CELIR.** The crate has no CELIR feature, module or dependency ([[adr:root/20261119200000]]; the former optional `celir-index` feature is withdrawn).
 4. **No `gix`** and no product-path `git` subprocess ([[adr:root/20261108083507]]).
 5. **Out of scope (this unit):** refs/index/repo layout; MIDX/`.rev` product claims; CELIR ObjectStore; porcelain CLI for CELIR indexes; M3+ porcelain orchestration.
