@@ -159,8 +159,7 @@ fn archive_bytes(
     // "ATTRIBUTES").
     let mut attr_files = Vec::new();
     collect_attribute_files(repo, &tree, "", &mut attr_files)?;
-    let info = repo.common_dir().join("info").join("attributes");
-    let attrs = Attributes::from_texts(&attr_files, Some(&info));
+    let attrs = Attributes::from_texts(&attr_files, repo.git_dir());
     if let Some((top, base)) = selected.tree(repo, &tree, &attrs)? {
         let above = &mut Vec::new();
         collect_tree(

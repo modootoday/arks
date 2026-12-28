@@ -17,7 +17,7 @@ use arks_config::ConfigSet;
 use arks_index::{Index, IndexEntry, RecordFields, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::Oid;
-use arks_repo::Repository;
+use arks_repo::{AttrValue, AttributeLines, Repository, read_attribute_file};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -824,20 +824,6 @@ fn holds_entry(e: &IndexEntry, path: &Path, policy: &CheckoutPolicy, index_secon
         && policy.records.fit(e, &file)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AttrValue {
-    Set,
-    Unset,
-    Unspecified,
-    Value(String),
-}
-
-struct AttrLine {
-    base: String,
-    pattern: String,
-    assigns: Vec<(String, AttrValue)>,
-}
-
 struct CheckoutPolicy {
     symlinks: bool,
     records: RecordFields,
@@ -845,12 +831,14 @@ struct CheckoutPolicy {
     file_mode: bool,
     autocrlf: Option<String>,
     core_eol: Option<String>,
-    base_lines: Vec<AttrLine>,
-    /// How many of `base_lines` come from the global attributes file; the
-    /// rest are the top-level `.gitattributes`.
-    global_len: usize,
-    info_lines: Vec<AttrLine>,
-    macros: BTreeMap<String, Vec<(String, AttrValue)>>,
+    /// The global attributes file.
+    global: AttributeLines,
+    /// The top-level `.gitattributes`.
+    root: AttributeLines,
+    /// `$GIT_DIR/info/attributes`.
+    info: AttributeLines,
+    /// `core.ignoreCase`: patterns match without regard to case.
+    ignore_case: bool,
 }
 
 impl CheckoutPolicy {
@@ -875,35 +863,17 @@ impl CheckoutPolicy {
                     })
             });
 
-        let mut macros = BTreeMap::new();
-        macros.insert(
-            "binary".into(),
-            vec![
-                ("diff".into(), AttrValue::Unset),
-                ("merge".into(), AttrValue::Unset),
-                ("text".into(), AttrValue::Unset),
-            ],
-        );
-        let mut base_lines = Vec::new();
-        if let Some(g) = &global_attr {
-            add_attr_file(g, "", false, &mut base_lines, &mut macros);
-        }
-        let global_len = base_lines.len();
-        add_attr_file(
-            &work.join(".gitattributes"),
-            "",
-            true,
-            &mut base_lines,
-            &mut macros,
-        );
-        let mut info_lines = Vec::new();
-        add_attr_file(
-            &repo.common_dir().join("info").join("attributes"),
-            "",
-            true,
-            &mut info_lines,
-            &mut macros,
-        );
+        let own = |path: &Path, source: &str| {
+            let text = read_attribute_file(path).unwrap_or_default();
+            AttributeLines::read(&text, "", source, true)
+        };
+        let global = global_attr.map_or_else(AttributeLines::default, |path| {
+            own(&path, &path.display().to_string())
+        });
+        let root = own(&work.join(".gitattributes"), ".gitattributes");
+        let info = repo.common_dir().join("info").join("attributes");
+        let info = own(&info, &info.display().to_string());
+        let ignore_case = cfg.get_bool("core.ignorecase");
 
         Self {
             symlinks,
@@ -911,19 +881,17 @@ impl CheckoutPolicy {
             file_mode,
             autocrlf,
             core_eol,
-            base_lines,
-            global_len,
-            info_lines,
-            macros,
+            global,
+            root,
+            info,
+            ignore_case: ignore_case.unwrap_or(false),
         }
     }
 
     /// Use `text` as the top-level `.gitattributes` in place of the file
     /// the work tree had when the policy was loaded.
     fn replace_root_attributes(&mut self, text: &str) {
-        let info = self.base_lines.split_off(self.global_len);
-        drop(info);
-        add_attr_text(text, "", true, &mut self.base_lines, &mut self.macros);
+        self.root = AttributeLines::read(text, "", ".gitattributes", true);
     }
 
     /// `ident`: `$Id$` in a text blob becomes `$Id: <blob object name> $`
@@ -1023,222 +991,24 @@ impl CheckoutPolicy {
     }
 
     fn attrs_for_path(&self, work: &Path, rel: &str) -> BTreeMap<String, AttrValue> {
-        let mut out = BTreeMap::new();
-        let mut apply = |line: &AttrLine| {
-            if attr_line_matches(line, rel) {
-                for (k, v) in &line.assigns {
-                    if let (Some(expansion), AttrValue::Set) = (self.macros.get(k), v) {
-                        for (mk, mv) in expansion {
-                            out.insert(mk.clone(), mv.clone());
-                        }
-                    }
-                    out.insert(k.clone(), v.clone());
-                }
-            }
-        };
-        for line in &self.base_lines {
-            apply(line);
-        }
-        if rel.contains('/') {
-            let comps: Vec<&str> = rel.split('/').collect();
-            let mut dir = String::new();
-            let mut dummy_macros = BTreeMap::new();
-            for c in &comps[..comps.len().saturating_sub(1)] {
-                dir = if dir.is_empty() {
-                    (*c).to_string()
-                } else {
-                    format!("{dir}/{c}")
-                };
-                let path = work.join(&dir).join(".gitattributes");
-                if path.is_file() {
-                    let mut sub_lines = Vec::new();
-                    add_attr_file(&path, &dir, false, &mut sub_lines, &mut dummy_macros);
-                    for line in &sub_lines {
-                        apply(line);
-                    }
-                }
+        let mut below = Vec::new();
+        for (at, _) in rel.match_indices('/') {
+            let name = format!("{}/.gitattributes", &rel[..at]);
+            if let Some(text) = read_attribute_file(&work.join(&name)) {
+                below.push(AttributeLines::read(&text, &rel[..at], &name, false));
             }
         }
-        for line in &self.info_lines {
-            apply(line);
-        }
-        out
+        let files: Vec<&AttributeLines> = [&self.global, &self.root]
+            .into_iter()
+            .chain(&below)
+            .chain([&self.info])
+            .collect();
+        AttributeLines::states(&files, rel, false, self.ignore_case)
     }
 }
 
 fn is_binary_bytes(data: &[u8]) -> bool {
     data[..data.len().min(8000)].contains(&0)
-}
-
-fn parse_attr_assign(tok: &str) -> (String, AttrValue) {
-    if let Some(k) = tok.strip_prefix('-') {
-        (k.to_string(), AttrValue::Unset)
-    } else if let Some(k) = tok.strip_prefix('!') {
-        (k.to_string(), AttrValue::Unspecified)
-    } else if let Some((k, v)) = tok.split_once('=') {
-        (k.to_string(), AttrValue::Value(v.to_string()))
-    } else {
-        (tok.to_string(), AttrValue::Set)
-    }
-}
-
-fn add_attr_file(
-    path: &Path,
-    base: &str,
-    macros_ok: bool,
-    lines: &mut Vec<AttrLine>,
-    macros: &mut BTreeMap<String, Vec<(String, AttrValue)>>,
-) {
-    let Ok(text) = fs::read_to_string(path) else {
-        return;
-    };
-    add_attr_text(&text, base, macros_ok, lines, macros);
-}
-
-fn add_attr_text(
-    text: &str,
-    base: &str,
-    macros_ok: bool,
-    lines: &mut Vec<AttrLine>,
-    macros: &mut BTreeMap<String, Vec<(String, AttrValue)>>,
-) {
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut toks = line.split_whitespace();
-        let Some(pat) = toks.next() else { continue };
-        let assigns: Vec<(String, AttrValue)> = toks.map(parse_attr_assign).collect();
-        if let Some(name) = pat.strip_prefix("[attr]") {
-            if macros_ok {
-                macros.insert(name.to_string(), assigns);
-            }
-            continue;
-        }
-        lines.push(AttrLine {
-            base: base.to_string(),
-            pattern: pat.to_string(),
-            assigns,
-        });
-    }
-}
-
-fn attr_line_matches(line: &AttrLine, rel: &str) -> bool {
-    let sub = if line.base.is_empty() {
-        rel
-    } else {
-        match rel.strip_prefix(&format!("{}/", line.base)) {
-            Some(s) => s,
-            None => return false,
-        }
-    };
-    let pat = line.pattern.strip_prefix('/').unwrap_or(&line.pattern);
-    if line.pattern.contains('/') {
-        wildmatch(pat.as_bytes(), sub.as_bytes())
-    } else {
-        let base = sub.rsplit('/').next().unwrap_or(sub);
-        wildmatch(pat.as_bytes(), base.as_bytes())
-    }
-}
-
-fn wildmatch(p: &[u8], t: &[u8]) -> bool {
-    let (mut pi, mut ti) = (0, 0);
-    while pi < p.len() {
-        match p[pi] {
-            b'*' => {
-                if p.get(pi + 1) == Some(&b'*') {
-                    let after = pi + 2;
-                    if (pi == 0 || p[pi - 1] == b'/') && p.get(after) == Some(&b'/') {
-                        let rest = &p[after + 1..];
-                        if wildmatch(rest, &t[ti..]) {
-                            return true;
-                        }
-                        let mut k = ti;
-                        while k < t.len() {
-                            if t[k] == b'/' && wildmatch(rest, &t[k + 1..]) {
-                                return true;
-                            }
-                            k += 1;
-                        }
-                        return false;
-                    }
-                    let rest = &p[after..];
-                    return (ti..=t.len()).any(|k| wildmatch(rest, &t[k..]));
-                }
-                let rest = &p[pi + 1..];
-                let mut k = ti;
-                loop {
-                    if wildmatch(rest, &t[k..]) {
-                        return true;
-                    }
-                    if k >= t.len() || t[k] == b'/' {
-                        return false;
-                    }
-                    k += 1;
-                }
-            }
-            b'?' => {
-                if ti >= t.len() || t[ti] == b'/' {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-            b'[' => {
-                if ti >= t.len() || t[ti] == b'/' {
-                    return false;
-                }
-                let c = t[ti];
-                let mut j = pi + 1;
-                let neg = matches!(p.get(j), Some(b'!') | Some(b'^'));
-                if neg {
-                    j += 1;
-                }
-                let mut hit = false;
-                let mut first = true;
-                while j < p.len() && (first || p[j] != b']') {
-                    first = false;
-                    let mut lo = p[j];
-                    if lo == b'\\' && j + 1 < p.len() {
-                        j += 1;
-                        lo = p[j];
-                    }
-                    if j + 2 < p.len() && p[j + 1] == b'-' && p[j + 2] != b']' {
-                        if (lo..=p[j + 2]).contains(&c) {
-                            hit = true;
-                        }
-                        j += 3;
-                    } else {
-                        if lo == c {
-                            hit = true;
-                        }
-                        j += 1;
-                    }
-                }
-                if j >= p.len() || hit == neg {
-                    return false;
-                }
-                pi = j + 1;
-                ti += 1;
-            }
-            b'\\' if pi + 1 < p.len() => {
-                if ti >= t.len() || t[ti] != p[pi + 1] {
-                    return false;
-                }
-                pi += 2;
-                ti += 1;
-            }
-            c => {
-                if ti >= t.len() || t[ti] != c {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-        }
-    }
-    ti == t.len()
 }
 
 fn home_dir_path() -> Option<PathBuf> {

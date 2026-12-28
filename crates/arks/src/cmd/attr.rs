@@ -8,166 +8,48 @@
 //! otherwise it is anchored to its file's directory (wildmatch with
 //! `WM_PATHNAME`). Values: `attr` (set), `-attr` (unset), `!attr`
 //! (unspecified), `attr=value`. `[attr]<name> ...` defines a macro in the
-//! root `.gitattributes` or `info/attributes`; the built-in `binary` macro
-//! is `-diff -merge -text`.
+//! global file, the root `.gitattributes` or `info/attributes`; the built-in
+//! `binary` macro is `-diff -merge -text`. The lines are read by
+//! [`arks_repo::AttributeLines`].
 //!
 //! Primary: <https://git-scm.com/docs/gitattributes>.
 
+pub use arks_repo::AttrValue;
+use arks_repo::{AttributeLines, read_attribute_file};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
-
-/// One attribute state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttrValue {
-    Set,
-    Unset,
-    Unspecified,
-    Value(String),
-}
-
-impl AttrValue {
-    pub fn display(&self) -> &str {
-        match self {
-            Self::Set => "set",
-            Self::Unset => "unset",
-            Self::Unspecified => "unspecified",
-            Self::Value(v) => v,
-        }
-    }
-}
-
-struct Line {
-    /// Directory (work-tree relative, `""` = root) the pattern is relative to.
-    base: String,
-    pattern: String,
-    assigns: Vec<(String, AttrValue)>,
-}
-
-fn parse_assign(tok: &str) -> (String, AttrValue) {
-    if let Some(k) = tok.strip_prefix('-') {
-        (k.to_string(), AttrValue::Unset)
-    } else if let Some(k) = tok.strip_prefix('!') {
-        (k.to_string(), AttrValue::Unspecified)
-    } else if let Some((k, v)) = tok.split_once('=') {
-        (k.to_string(), AttrValue::Value(v.to_string()))
-    } else {
-        (tok.to_string(), AttrValue::Set)
-    }
-}
 
 /// Attribute rules for one work tree.
 pub struct Attributes {
-    lines: Vec<Line>,
-    macros: BTreeMap<String, Vec<(String, AttrValue)>>,
+    /// Lowest precedence first.
+    files: Vec<AttributeLines>,
     /// Attribute names in git's registration order (built-in `binary`
     /// macro first, then first appearance in the order of reading: global,
     /// root `.gitattributes`, `info/attributes`, subdirectories); `-a`
     /// lists attributes in this order.
     order: Vec<String>,
+    /// `core.ignoreCase`: patterns match without regard to case.
+    ignore_case: bool,
 }
 
 impl Attributes {
     pub fn load(work: &Path, git_dir: &Path, rel: &str) -> Self {
-        Self::load_with(work, git_dir, rel, &|name| {
-            fs::read_to_string(work.join(name)).ok()
-        })
+        Self::load_with(git_dir, rel, &|name| read_attribute_file(&work.join(name)))
     }
 
     /// [`Self::load`] with a reader for the `.gitattributes` files of the work tree, which
-    /// gets their path below `work`. [`Self::order`] does not use it.
+    /// gets their path below `work`.
     pub(crate) fn load_with(
-        work: &Path,
         git_dir: &Path,
         rel: &str,
         read: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
-        let mut a = Attributes {
-            lines: Vec::new(),
-            macros: BTreeMap::new(),
-            order: ["binary", "diff", "merge", "text"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-        };
-        a.macros.insert(
-            "binary".into(),
-            vec![
-                ("diff".into(), AttrValue::Unset),
-                ("merge".into(), AttrValue::Unset),
-                ("text".into(), AttrValue::Unset),
-            ],
-        );
-        let cfg = arks_config::ConfigSet::load(Some(git_dir));
-        let global = cfg.get_path("core.attributesFile").or_else(|| {
-            std::env::var_os("XDG_CONFIG_HOME")
-                .filter(|v| !v.is_empty())
-                .map(|x| PathBuf::from(x).join("git").join("attributes"))
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(|h| PathBuf::from(h).join(".config/git/attributes"))
-                })
-        });
-        let mut subdirs = Vec::new();
-        let mut dir = String::new();
-        let comps: Vec<&str> = rel.split('/').collect();
-        for c in &comps[..comps.len().saturating_sub(1)] {
-            dir = if dir.is_empty() {
-                c.to_string()
-            } else {
-                format!("{dir}/{c}")
-            };
-            subdirs.push(dir.clone());
-        }
-        let common = arks_repo::resolve_common_dir(git_dir);
-        let common = common.unwrap_or_else(|_| git_dir.to_path_buf());
-        let info = common.join("info").join("attributes");
-        // Registration follows the order of reading (info before subdirs).
-        for p in global
-            .iter()
-            .cloned()
-            .chain([work.join(".gitattributes"), info.clone()])
-            .chain(subdirs.iter().map(|d| work.join(d).join(".gitattributes")))
-        {
-            a.register(&p);
-        }
-        // Precedence: global < root < subdirectories < info/attributes.
-        if let Some(g) = &global {
-            a.add_file(g, "", false);
-        }
-        if let Some(text) = read(".gitattributes") {
-            a.add_text(&text, "", true);
-        }
-        for d in &subdirs {
-            if let Some(text) = read(&format!("{d}/.gitattributes")) {
-                a.add_text(&text, d, false);
-            }
-        }
-        a.add_file(&info, "", true);
-        a
-    }
-
-    fn register(&mut self, path: &Path) {
-        let Ok(text) = fs::read_to_string(path) else {
-            return;
-        };
-        for line in text.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let mut toks = line.split_whitespace();
-            let first = toks.next().unwrap_or("");
-            let names = first
-                .strip_prefix("[attr]")
-                .into_iter()
-                .map(str::to_string)
-                .chain(toks.map(|t| parse_assign(t).0));
-            for n in names {
-                if !self.order.contains(&n) {
-                    self.order.push(n);
-                }
-            }
-        }
+        let directories = rel.match_indices('/').map(|(at, _)| &rel[..at]);
+        let texts: Vec<(String, String)> = std::iter::once("")
+            .chain(directories)
+            .filter_map(|dir| Some((dir.to_string(), read(&file_name(dir))?)))
+            .collect();
+        Self::from_texts(&texts, git_dir)
     }
 
     /// Attribute names in registration order (for `check-attr -a`).
@@ -177,85 +59,48 @@ impl Attributes {
 
     /// Attributes read from `.gitattributes` texts instead of the work
     /// tree: `files` holds `(directory, text)` pairs (`""` for the root), as
-    /// found in a tree. `info` is `$GIT_DIR/info/attributes`, which wins.
-    pub fn from_texts(files: &[(String, String)], info: Option<&Path>) -> Self {
-        let mut a = Attributes {
-            lines: Vec::new(),
-            macros: BTreeMap::new(),
-            order: Vec::new(),
+    /// found in a tree. The global file comes below them, `$GIT_DIR/info/attributes` wins.
+    pub fn from_texts(texts: &[(String, String)], git_dir: &Path) -> Self {
+        let cfg = arks_config::ConfigSet::load(Some(git_dir));
+        let own = |path: &Path| {
+            let text = read_attribute_file(path).unwrap_or_default();
+            AttributeLines::read(&text, "", &shown(path), true)
         };
-        a.macros.insert(
-            "binary".into(),
-            vec![
-                ("diff".into(), AttrValue::Unset),
-                ("merge".into(), AttrValue::Unset),
-                ("text".into(), AttrValue::Unset),
-            ],
-        );
-        let mut files: Vec<&(String, String)> = files.iter().collect();
+        let global = global_file(&cfg).map_or_else(AttributeLines::default, |path| own(&path));
+        let mut texts: Vec<&(String, String)> = texts.iter().collect();
         // Shallower directories first, so deeper files take precedence.
-        files
+        texts
             .sort_by_key(|(dir, _)| (dir.matches('/').count() + usize::from(!dir.is_empty()), dir));
-        for (dir, text) in files {
-            a.add_text(text, dir, dir.is_empty());
-        }
-        if let Some(info) = info {
-            a.add_file(info, "", true);
-        }
-        a
-    }
-
-    fn add_file(&mut self, path: &Path, base: &str, macros_ok: bool) {
-        let Ok(text) = fs::read_to_string(path) else {
-            return;
+        let (root, below): (Vec<_>, Vec<_>) =
+            texts.into_iter().partition(|(dir, _)| dir.is_empty());
+        let lines = |(dir, text): &(String, String)| {
+            AttributeLines::read(text, dir, &file_name(dir), dir.is_empty())
         };
-        self.add_text(&text, base, macros_ok);
-    }
-
-    fn add_text(&mut self, text: &str, base: &str, macros_ok: bool) {
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+        let mut files = vec![global];
+        files.extend(root.into_iter().map(lines));
+        let common = arks_repo::resolve_common_dir(git_dir);
+        let common = common.unwrap_or_else(|_| git_dir.to_path_buf());
+        let info = own(&common.join("info").join("attributes"));
+        let below: Vec<AttributeLines> = below.into_iter().map(lines).collect();
+        let mut order: Vec<String> = ["binary", "diff", "merge", "text"]
+            .map(str::to_string)
+            .to_vec();
+        for name in files
+            .iter()
+            .chain([&info])
+            .chain(&below)
+            .flat_map(AttributeLines::names)
+        {
+            if !order.contains(name) {
+                order.push(name.clone());
             }
-            let mut toks = line.split_whitespace();
-            let Some(pat) = toks.next() else { continue };
-            let assigns: Vec<(String, AttrValue)> = toks.map(parse_assign).collect();
-            if let Some(name) = pat.strip_prefix("[attr]") {
-                if macros_ok {
-                    self.macros.insert(name.to_string(), assigns);
-                }
-                continue;
-            }
-            self.lines.push(Line {
-                base: base.to_string(),
-                pattern: pat.to_string(),
-                assigns,
-            });
         }
-    }
-
-    fn matches(line: &Line, rel: &str, is_directory: bool) -> bool {
-        let sub = if line.base.is_empty() {
-            rel
-        } else {
-            match rel.strip_prefix(&format!("{}/", line.base)) {
-                Some(s) => s,
-                None => return false,
-            }
-        };
-        // `name/` is for directories, and is found at any depth as `name` is.
-        let pattern = match line.pattern.strip_suffix('/') {
-            Some(_) if !is_directory => return false,
-            Some(pattern) => pattern,
-            None => &line.pattern,
-        };
-        let pat = pattern.strip_prefix('/').unwrap_or(pattern);
-        if pattern.contains('/') {
-            crate::cmd::ignore::wildmatch(pat.as_bytes(), sub.as_bytes())
-        } else {
-            let base = sub.rsplit('/').next().unwrap_or(sub);
-            crate::cmd::ignore::wildmatch(pat.as_bytes(), base.as_bytes())
+        files.extend(below);
+        files.push(info);
+        Self {
+            files,
+            order,
+            ignore_case: cfg.get_bool("core.ignorecase").unwrap_or(false),
         }
     }
 
@@ -270,20 +115,36 @@ impl Attributes {
     }
 
     fn states(&self, rel: &str, is_directory: bool) -> BTreeMap<String, AttrValue> {
-        let mut out = BTreeMap::new();
-        let applies = |line: &&Line| Self::matches(line, rel, is_directory);
-        for line in self.lines.iter().filter(applies) {
-            for (k, v) in &line.assigns {
-                if let (Some(expansion), AttrValue::Set) = (self.macros.get(k), v) {
-                    for (mk, mv) in expansion {
-                        out.insert(mk.clone(), mv.clone());
-                    }
-                }
-                out.insert(k.clone(), v.clone());
-            }
-        }
-        out
+        let files: Vec<&AttributeLines> = self.files.iter().collect();
+        AttributeLines::states(&files, rel, is_directory, self.ignore_case)
     }
+}
+
+/// `core.attributesFile`, or the place that gitattributes(5) names without it.
+fn global_file(cfg: &arks_config::ConfigSet) -> Option<PathBuf> {
+    cfg.get_path("core.attributesFile").or_else(|| {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|x| PathBuf::from(x).join("git").join("attributes"))
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/git/attributes"))
+            })
+    })
+}
+
+fn file_name(dir: &str) -> String {
+    if dir.is_empty() {
+        ".gitattributes".to_string()
+    } else {
+        format!("{dir}/.gitattributes")
+    }
+}
+
+/// `path` as a message names it: from the current directory when it lies below that.
+fn shown(path: &Path) -> String {
+    let here = std::env::current_dir().ok();
+    let below = here.and_then(|here| path.strip_prefix(here).ok());
+    below.unwrap_or(path).display().to_string()
 }
 
 /// `ident` on check-in: `$Id: <any text> $` is stored as `$Id$`
@@ -716,6 +577,7 @@ impl EolConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn eol_checkin_and_checkout_honor_text_eol_and_binary_attrs() {
