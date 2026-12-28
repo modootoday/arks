@@ -8,6 +8,7 @@
 
 use crate::cmd::delete_ref::{delete_renamed_ref, delete_stale_ref};
 use crate::cmd::fetch::{configured_source, remote_names};
+use crate::cmd::fetched_ref::Action;
 use crate::cmd::opt_parse::{Mode, Takes::*, o, parse};
 use crate::cmd::remote_local::parse_refspec;
 use crate::cmd::stale_refs::{dangling_after, stale_refs};
@@ -762,6 +763,7 @@ fn remote_update(args: &[String], verbose: bool) -> CliResult<()> {
     )?;
     let operands = p.operands();
     let mut fetch: Vec<String> = Vec::new();
+    let mut words = None;
     if verbose {
         fetch.push("-v".into());
     }
@@ -783,6 +785,9 @@ fn remote_update(args: &[String], verbose: bool) -> CliResult<()> {
                 })
                 .collect();
             if names.len() == 1 {
+                // What git runs, for the reflogs.
+                let all = ["--multiple", "--all"].map(String::from);
+                words = Some(fetch.iter().rev().cloned().chain(all).collect::<Vec<_>>());
                 fetch.push(names[0].clone());
             } else {
                 fetch.push("--multiple".into());
@@ -793,7 +798,7 @@ fn remote_update(args: &[String], verbose: bool) -> CliResult<()> {
         fetch.push("--multiple".into());
         fetch.extend(operands.iter().cloned());
     }
-    crate::cmd::fetch::fetch_within(&fetch)
+    crate::cmd::fetch::fetch_within(&fetch, &Action::fetch(words.as_ref().unwrap_or(&fetch)))
 }
 
 fn remote_show(args: &[String], verbose: bool) -> CliResult<()> {

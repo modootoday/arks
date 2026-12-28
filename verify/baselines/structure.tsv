@@ -155,7 +155,7 @@ function	crates/arks-hub/src/leaves/pr_checks.rs::fetch_checks	200
 function	crates/arks-hub/src/leaves/ruleset.rs::run	200
 function	crates/arks-hub/src/leaves/search.rs::run	350
 function	crates/arks-hub/src/lib.rs::run_from_args	250
-function	crates/arks-remote/src/fetch.rs::apply_fetch_from_ad	250
+function	crates/arks-remote/src/fetch.rs::apply_fetch_from_ad	200
 function	crates/arks-server/src/receive.rs::receive_pack_with	450
 function	crates/arks-server/src/serve/connection.rs::handle_connection_io	700
 function	crates/arks-server/src/serve/dispatch.rs::write_http_response_full	200
@@ -239,8 +239,8 @@ function	crates/arks/src/cmd/plumbing_ext/text_format.rs::fmt_merge_msg	300
 function	crates/arks/src/cmd/push.rs::cmd_push	400
 function	crates/arks/src/cmd/range_diff/assign.rs::assign	200
 function	crates/arks/src/cmd/rebase.rs::pick	200
-function	crates/arks/src/cmd/rebase.rs::start	400
-function	crates/arks/src/cmd/remote_local.rs::fetch_local	500
+function	crates/arks/src/cmd/rebase.rs::start	350
+function	crates/arks/src/cmd/remote_local.rs::fetch_local	350
 function	crates/arks/src/cmd/rev_list.rs::cmd_rev_list	350
 function	crates/arks/src/cmd/revwalk.rs::raw_walk	200
 function	crates/arks/src/cmd/revwalk.rs::walk	300

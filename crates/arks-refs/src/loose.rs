@@ -42,9 +42,9 @@ pub fn read_loose_at(path: &Path) -> Result<Option<RefTarget>, RefsError> {
     }
 }
 
-/// Make room for the ref `path` where only empty directories stand. A directory that holds
+/// Make room for the ref or the log `path` where only empty directories stand. A directory that holds
 /// something stays, and so does everything in it. A link is not a directory.
-pub(crate) fn remove_empty_directories(path: &Path) {
+pub fn remove_empty_directories(path: &Path) {
     if !std::fs::symlink_metadata(path).is_ok_and(|found| found.is_dir()) {
         return;
     }
