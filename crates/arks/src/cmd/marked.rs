@@ -66,6 +66,20 @@ pub(crate) fn is_passed_over(e: &IndexEntry, present: bool) -> bool {
     e.is_assume_unchanged() || e.is_skip_worktree() && !present
 }
 
+/// The entries that `commit <path>` does not take, whatever is staged for them: those with the
+/// skip-worktree bit, unless the file is there and [`are_present_files_looked_at`].
+pub(crate) fn not_taken<'a>(
+    repo: &Repository,
+    work: &Path,
+    entries: &'a [IndexEntry],
+) -> HashSet<&'a str> {
+    let present = are_present_files_looked_at(repo);
+    let is_there = |e: &IndexEntry| present && work.join(&e.path).symlink_metadata().is_ok();
+    let marked = entries.iter().filter(|e| e.is_skip_worktree());
+    let marked = marked.filter(|e| !is_there(e));
+    marked.map(|e| e.path.as_str()).collect()
+}
+
 /// Whether a file that is there counts although its entry has the skip-worktree bit.
 pub(crate) fn are_present_files_looked_at(repo: &Repository) -> bool {
     let config = arks_config::ConfigSet::load(Some(repo.git_dir()));

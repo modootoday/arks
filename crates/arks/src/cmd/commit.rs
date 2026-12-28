@@ -24,6 +24,7 @@ use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_
 use crate::cmd::dry_run_index::{self, DryRunIndex};
 use crate::cmd::hook_env::HookPlace;
 use crate::cmd::hook_points;
+use crate::cmd::marked;
 use crate::cmd::merge_heads;
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
@@ -579,8 +580,11 @@ fn prepare_index(o: &Opts, lock: &mut Option<CommitLock>) -> CliResult<Staged> {
             let tree = crate::cmd::log_format::read_commit(&repo, &head)?.tree;
             crate::cmd::plumbing::flatten_tree_to_index(&repo, &tree, "", &mut entries)?;
         }
-        entries.retain(|e| !named(e));
-        entries.extend(index.entries.iter().filter(|e| named(e)).cloned());
+        let left = marked::not_taken(&repo, &work, &index.entries);
+        let taken = |e: &arks_index::IndexEntry| named(e) && !left.contains(e.path.as_str());
+        entries.retain(|e| !taken(e));
+        marked::keep_marks(&index.entries, &mut entries);
+        entries.extend(index.entries.iter().filter(|e| taken(e)).cloned());
         sort_entries(&mut entries);
         index.entries = entries;
     }
