@@ -24,7 +24,10 @@ pub(super) fn remove(work: &Path, ops: Vec<WorkOp>, before: &Index) -> Vec<WorkO
     for op in &leaving {
         let WorkOp::Remove(path) = op else { continue };
         if !submodules.contains(path.as_str()) {
-            let _ = fs::remove_file(work.join(path));
+            let file = work.join(path);
+            if fs::remove_file(&file).is_ok() {
+                remove_empty_parents(work, &file);
+            }
         } else if remove_gitlink_dir(work, path, any_below(path, written.iter().copied())) {
             remove_empty_parents(work, &work.join(path));
         }

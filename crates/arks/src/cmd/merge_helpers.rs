@@ -463,8 +463,10 @@ pub(crate) fn set_exec(abs: &Path, mode: u32) -> CliResult<()> {
 /// Remove now-empty parent directories of `abs` up to (not including) `work`.
 pub(crate) fn remove_empty_parents(work: &Path, abs: &Path) {
     let mut dir = abs.parent();
+    let start = std::env::current_dir().and_then(fs::canonicalize).ok();
+    let is_start = |d: &Path| start.is_some() && fs::canonicalize(d).ok() == start;
     while let Some(d) = dir {
-        if d == work || !d.starts_with(work) || fs::remove_dir(d).is_err() {
+        if d == work || !d.starts_with(work) || is_start(d) || fs::remove_dir(d).is_err() {
             break;
         }
         dir = d.parent();

@@ -106,7 +106,8 @@ fn state(dir: &Path) -> Vec<String> {
 }
 
 /// Our side has changed the file that the mail replaces, or has one of its own there. git stops
-/// with a conflict and gives one of the two another name; the exit codes are the same.
+/// with a conflict and gives one of the two another name; the exit codes are the same. Where the
+/// mail applies and only `f/new` is in the way, git has changed the files before `f` by then.
 #[test]
 fn a_file_against_a_directory_changes_nothing() {
     if Command::new("git").arg("--version").output().is_err() {
@@ -119,6 +120,7 @@ fn a_file_against_a_directory_changes_nothing() {
     ] {
         for edit in [false, true] {
             for (then, ends) in [("--continue", 128), ("--skip", 0), ("--abort", 0)] {
+                let mut half_way = Vec::new();
                 for program in ["git", ARKS] {
                     let outer = TempDir::new().unwrap();
                     let dir = outer.path().join("r");
@@ -130,13 +132,19 @@ fn a_file_against_a_directory_changes_nothing() {
                     let name = format!("{program}: {ours}, {to}, {edit}, {then}");
                     let code = run(program, &dir, &["am", "-q", "-3", &mail]).0;
                     assert_eq!(code, Some(128), "{name}");
-                    if program == ARKS {
-                        assert_eq!(state(&dir)[..5], before[..5], "{name}");
-                    }
+                    let stopped = state(&dir);
                     let code = run(program, &dir, &["am", then]).0;
                     assert_eq!(code, Some(ends), "{name}");
-                    if program == ARKS {
-                        assert_eq!(state(&dir)[..5], before[..5], "{name}");
+                    let after = state(&dir);
+                    if program == "git" && ours == "f/new" {
+                        half_way = vec![stopped, after];
+                    } else if program == ARKS {
+                        let [first, second] = match &half_way[..] {
+                            [first, second] => [first, second],
+                            _ => [&before, &before],
+                        };
+                        assert_eq!(stopped[..5], first[..5], "{name}");
+                        assert_eq!(after[..5], second[..5], "{name}");
                         let open = dir.join(".git/rebase-apply").exists();
                         assert_eq!(open, ends != 0, "{name}");
                     }

@@ -91,7 +91,7 @@ fn sh(dir: &Path, program: &str, script: &str) -> (Option<i32>, String, String) 
 const STATE: &str = "git log --format='%an|%s|%b' --name-status main..HEAD; git status --porcelain
 if [ -d .git/rebase-merge ] || [ -d .git/rebase-apply ]; then echo 'in progress'
 for f in REBASE_HEAD MERGE_MSG CHERRY_PICK_HEAD; do [ -e .git/$f ] && echo $f; done; fi
-git reflog --format=%gs";
+git reflog --format=%gs; [ ! -e .git/pairs ] || cat .git/pairs";
 
 /// The words are those of git 2.43. Next to another git only exit status and
 /// state count.
@@ -255,6 +255,111 @@ fn continue_under_apply_wants_staged_changes() {
         &["$P rebase --skip"],
     ];
     same(&format!("{PLAIN}{IN_THE_WAY}"), start, ways);
+}
+
+/// A commit that is skipped, or that the user commits by hand, counts as the commit that HEAD
+/// is at. `STATE` prints what the hook got.
+#[test]
+fn the_hook_is_told_of_a_skipped_commit() {
+    let setup = format!("{CONFLICT}hook post-rewrite 'cat > .git/pairs'\n");
+    let by_hand = "echo mine > a; git commit -qam own";
+    let ways: &[&[&str]] = &[
+        &["$P rebase --skip"],
+        &[RESOLVE, CONTINUE],
+        &[by_hand, CONTINUE],
+    ];
+    same(&setup, "$P rebase --apply main", ways);
+    same(&setup, "$P rebase --merge main", ways);
+}
+
+/// `rebase.backend` counts where no option names a backend or needs the other one.
+#[test]
+fn the_setting_names_the_backend() {
+    let applies: &[&[&str]] = &[&["[ -d .git/rebase-apply ]", "$P rebase --abort"]];
+    for (setting, options) in [
+        ("apply", ""),
+        ("apply", "-f"),
+        ("apply", "--signoff"),
+        ("apply", "--merge"),
+        ("apply", "-i"),
+        ("apply", "--exec true"),
+        ("apply", "--keep-empty"),
+        ("apply", "--no-keep-empty"),
+        ("apply", "--empty=drop"),
+        ("apply", "-X patience"),
+        ("apply", "--reapply-cherry-picks"),
+        ("apply", "--update-refs"),
+        ("merge", ""),
+        ("merge", "--apply"),
+        ("nonsense", ""),
+        ("nonsense", "--merge"),
+        ("nonsense", "--apply"),
+        ("Apply", ""),
+        ("", ""),
+    ] {
+        let start = format!("$P -c rebase.backend={setting} rebase {options} main >/dev/null 2>&1");
+        same(CONFLICT, &start, applies);
+    }
+}
+
+/// `rebase --apply` makes a patch of each commit, and an empty commit has none.
+#[test]
+fn an_empty_commit_stops_the_apply_backend() {
+    let empty = "git commit -q --allow-empty -m empty";
+    let setup = format!("{PLAIN}{empty}; {empty}2; echo 4 > f4; git add f4; git commit -qm c4\n");
+    let skip = "$P rebase --skip";
+    let own = "git commit -q --allow-empty -m own";
+    let ways: &[&[&str]] = &[
+        &[CONTINUE],
+        &["echo new > new; git add new", CONTINUE, skip],
+        &[skip],
+        &[skip, skip],
+        &[own, skip, skip],
+        &["$P rebase --abort"],
+        &["$P rebase --quit"],
+    ];
+    same(&setup, "$P rebase --apply main", ways);
+    same(
+        &setup,
+        "$P -c rebase.backend=apply rebase main",
+        &[&[skip, skip]],
+    );
+    same(&setup, "$P rebase --merge main", &[&[]]);
+    // The hooks of a patch do not run for a commit without one.
+    let hooks = "hook applypatch-msg 'echo message >&2'; hook post-rewrite 'cat > .git/pairs'\n";
+    let hooks = format!("{setup}{hooks}");
+    let staged = "echo new > new; git add new";
+    let ways: &[&[&str]] = &[&[skip, skip], &[own, skip, skip], &[staged, CONTINUE, skip]];
+    same(&hooks, "$P rebase --apply main", ways);
+    // The first commit on the new base, and one that has HEAD as its parent.
+    let first = format!("{PLAIN}git checkout -q -b first main~1; {empty}\n");
+    same(&first, "$P rebase --apply main", &[&[], &[skip]]);
+    let quiet = "$P rebase --apply --quiet --onto topic~1 main";
+    same(&format!("{PLAIN}{empty}\n"), quiet, &[&[skip]]);
+}
+
+/// A new base that holds the whole branch: `rebase --apply` replays nothing, and an empty
+/// commit does not come twice.
+#[test]
+fn a_new_base_that_holds_the_branch_replays_nothing() {
+    let more = "git commit -q --allow-empty -m empty; git checkout -q -b ahead
+echo h > h; git add h; git commit -qm h; git checkout -q topic\n";
+    let setup = format!("{PLAIN}{more}");
+    let detached = format!("{setup}git checkout -q --detach\n");
+    for rest in ["--onto ahead main", "--quiet --onto ahead main", "ahead"] {
+        let start =
+            format!("$P rebase --apply {rest}; git log --format=%s ahead..; git status -sb");
+        same(&setup, &start, &[&[]]);
+        same(&detached, &start, &[&[]]);
+    }
+    let edits = format!("{setup}echo edit >> a\n");
+    same(
+        &edits,
+        "$P rebase --apply --autostash --onto ahead main >/dev/null; cat a",
+        &[&[]],
+    );
+    let configured = format!("{setup}git branch -q -u ahead\n");
+    same(&configured, "$P rebase --apply", &[&[]]);
 }
 
 #[test]

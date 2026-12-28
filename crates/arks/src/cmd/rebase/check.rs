@@ -9,6 +9,7 @@ use super::{Item, Opts, Parsed};
 use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
+use arks_config::ConfigSet;
 use arks_object::ObjectKind;
 use arks_oid::Oid;
 use arks_repo::Repository;
@@ -262,8 +263,12 @@ pub(super) fn first(dir: &Path, before: &str) -> CliResult<()> {
     edited(dir, &without_comments(dir))
 }
 
-/// Before `--continue` and `--skip` go on.
+/// Before `--continue` and `--skip` go on. Nobody edits the list of the apply backend: a step
+/// that cannot be read stops it when its turn comes.
 pub(super) fn go_on(dir: &Path) -> CliResult<()> {
+    if dir.ends_with("rebase-apply") {
+        return Ok(());
+    }
     let repo = open_repo()?;
     let text = fs::read_to_string(dir.join("git-rebase-todo")).unwrap_or_default();
     let mut found = faults(&repo, &text, dir.join("done").exists());
@@ -317,6 +322,34 @@ pub(super) fn backend(p: &Parsed) -> Option<&'static str> {
             .find(|name| name == key),
         _ => None,
     })
+}
+
+/// Does `rebase.backend` ask for the apply backend? It counts where no option names or needs
+/// one of the two. Cite: <https://git-scm.com/docs/git-config>.
+pub(super) fn is_apply_by_setting(p: &Parsed, config: &ConfigSet) -> CliResult<bool> {
+    let needs_merge = ["empty", "strategy", "strategy-option", "exec"]
+        .iter()
+        .any(|name| !p.values(name).is_empty())
+        || ["keep-empty", "reapply-cherry-picks"]
+            .iter()
+            .any(|name| p.flag(name).is_some())
+        || [
+            "ignore-whitespace",
+            "update-refs",
+            "rebase-merges",
+            "autosquash",
+        ]
+        .iter()
+        .any(|name| p.on(name))
+        || (p.on("root") && p.value("onto").is_none());
+    if backend(p).is_some() || needs_merge {
+        return Ok(false);
+    }
+    match config.get("rebase.backend").as_deref() {
+        None | Some("merge") => Ok(false),
+        Some("apply") => Ok(true),
+        Some(name) => Err(CliError::fatal(format!("Unknown rebase backend: {name}"))),
+    }
 }
 
 /// `am` keeps its state where the apply backend does.
