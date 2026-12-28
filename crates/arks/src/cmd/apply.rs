@@ -361,7 +361,8 @@ fn taken(
     (is_free.is_some() || work.is_some_and(is_file)).then_some("working directory")
 }
 
-/// Make the directories for the file `path`, and take away an empty one that is in its place.
+/// Make the directories for the file `path`, and take away an empty one that is in its place. On
+/// Windows such a directory stays and the file is refused, as with Git for Windows.
 fn make_room(work: &Path, path: &str, mode: u32) -> CliResult<()> {
     let refused = |why: &str| {
         let error = format!("error: unable to write file '{path}' mode {mode:o}: {why}");
@@ -377,6 +378,9 @@ fn make_room(work: &Path, path: &str, mode: u32) -> CliResult<()> {
         return Err(error.into());
     }
     let is_directory = place.symlink_metadata().is_ok_and(|found| found.is_dir());
+    if is_directory && cfg!(windows) {
+        return refused("Is a directory");
+    }
     if is_directory
         && (verify_no_symlink_ancestors(work, path).is_err() || fs::remove_dir(&place).is_err())
     {
