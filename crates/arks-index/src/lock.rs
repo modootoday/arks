@@ -8,7 +8,7 @@ use crate::seen::{end_first, forget, refuse_changed};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -33,11 +33,20 @@ impl Held {
 /// Other files that go when this process ends by a signal.
 static ALSO: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// What this process does before it makes its first lock.
+static BEFORE: OnceLock<fn()> = OnceLock::new();
+
 static INDEX_LOCK_CREATIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Number of `index.lock` exclusive creations performed by this process.
 pub fn index_lock_creations() -> u64 {
     INDEX_LOCK_CREATIONS.load(Ordering::Relaxed)
+}
+
+/// Let `prepare` run before each lock that this process makes. A program names what takes its
+/// locks away when it ends early.
+pub fn before_index_lock(prepare: fn()) {
+    let _ = BEFORE.set(prepare);
 }
 
 /// Path of the exclusive lock sibling for `index_path` (`index` → `index.lock`).
@@ -53,6 +62,9 @@ fn held() -> MutexGuard<'static, Vec<Held>> {
 
 /// Make the lock file, or find it among our own. Returns whether it was made.
 fn take(lock: PathBuf, stays: bool) -> Result<bool, IndexError> {
+    if let Some(prepare) = BEFORE.get() {
+        prepare();
+    }
     let mut held = held();
     if held.iter().any(|h| h.is(&lock)) {
         return Ok(false);
