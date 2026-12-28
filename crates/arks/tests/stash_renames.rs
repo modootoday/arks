@@ -278,6 +278,45 @@ fn files_come_back_with_their_line_ends() {
     }
 }
 
+/// After a `pop` that wrote files with CR LF, `diff-files`, `status` and `diff` show the change of
+/// the entry and nothing else.
+#[test]
+fn files_with_their_line_ends_count_as_unchanged() {
+    // The change of the entry, `diff-files --name-status`, `status`, and the lines of `diff`.
+    let rows: [(Change, &str, &str, &str); 2] = [
+        ((Some("f"), LAST), "M\tf\n", " M f\n", "-9\n+nine\n"),
+        ((Some("g"), LAST), "D\tf\n", " D f\nA  g\n", ""),
+    ];
+    for (stashed, raw, status, lines) in rows {
+        for tool in tools() {
+            let tmp = repository((Some("f"), PLAIN), (Some("f"), PLAIN));
+            let dir = tmp.path();
+            arks(dir, &["config", "core.autocrlf", "true"]);
+            change(dir, stashed);
+            arks(dir, &["stash", "push", "-q"]);
+            change(dir, (Some("f"), FIRST));
+            arks(dir, &["commit", "-q", "-a", "-m", "head"]);
+            let (code, out, err) = run(tool, dir, &["stash", "pop", "-q"]);
+            let case = format!("{tool}, stashed {stashed:?}: {out}{err}");
+            assert_eq!(code, Some(0), "{case}");
+            let written = fs::read_to_string(dir.join(stashed.0.unwrap())).unwrap();
+            assert_eq!(written, text(BOTH).replace('\n', "\r\n"), "{case}");
+            for reader in tools() {
+                let read = |args: &[&str]| run(reader, dir, args).1;
+                let case = format!("{reader} after {case}");
+                assert_eq!(read(&["diff-files", "--name-status"]), raw, "{case}");
+                let found = read(&["status", "--porcelain", "--no-renames"]);
+                assert_eq!(found, status, "{case}");
+                let diff = read(&["diff", "--diff-filter=M", "-U0"]);
+                // Without the names of the files and the hunk header.
+                let changed: String = diff.split_inclusive('\n').skip(5).collect();
+                assert_eq!(changed, lines, "{case}: {diff}");
+                assert!(!diff.contains('\r'), "{case}: {diff:?}");
+            }
+        }
+    }
+}
+
 /// With a file that is only marked with `add -N` nothing comes back, and the entry stays: when
 /// it touches other files, when it has the marked one, and when that is not there any more.
 #[test]
