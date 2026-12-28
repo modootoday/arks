@@ -782,6 +782,65 @@ pub(super) fn scan_staged_commit_secrets(
     )))
 }
 
+/// The message as the commit has it: `seed` with its trailers, and after the hooks and the editor.
+fn message_of(repo: &Repository, o: &Opts, seed: &Seed) -> CliResult<String> {
+    let mut text = seed.text.clone();
+    if o.signoff {
+        text = add_signoff(&text, false);
+    }
+    if !o.trailers.is_empty() {
+        let new = o
+            .trailers
+            .iter()
+            .map(|t| {
+                let (token, value) = trailers::split_arg(t)?;
+                Ok(NewTrailer {
+                    token,
+                    value,
+                    place: Where::End,
+                    if_exists: IfExists::AddIfDifferentNeighbor,
+                    if_missing: IfMissing::Add,
+                })
+            })
+            .collect::<CliResult<Vec<_>>>()?;
+        text = trailers::process(&text, &new, &trailers::Opts::default());
+    }
+    prepare_message(repo, o, seed, &mut text)?;
+    let edited = seed.editor && editor_command().is_some();
+    if seed.editor {
+        let raw = run_editor(repo, &text, o.cleanup)?;
+        text = raw;
+    }
+    // The hook gets the message with its comments; the clean-up comes last.
+    crate::cmd::hooks::run_commit_msg_hook(repo, o.no_verify, &mut text)?;
+    let message = trailers::cleanup(&text, o.cleanup, edited);
+    if message.trim().is_empty() && !o.allow_empty_message {
+        return Err(CliError::Exit(
+            1,
+            "Aborting commit due to empty commit message.".into(),
+        ));
+    }
+    if let Some(t) = &seed.template
+        && !t.trim().is_empty()
+        && message == trailers::cleanup(t, o.cleanup, edited)
+    {
+        return Err(CliError::Exit(
+            1,
+            "Aborting commit; you did not edit the message.".into(),
+        ));
+    }
+    Ok(message)
+}
+
+/// REF-009 (M20 Cx-4): early refuse when reflog lock held (commit appends logs).
+fn refuse_locked_logs(repo: &Repository) -> CliResult<()> {
+    crate::reflog::refuse_if_reflog_locked(repo, "HEAD")?;
+    if let Ok(RefTarget::Symbolic(name)) = repo.head_target() {
+        crate::reflog::refuse_if_reflog_locked(repo, &name)?;
+    }
+    Ok(())
+}
+
 pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     let p = parse(
         "commit",
@@ -793,14 +852,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     if o.amend {
         commit_at_stop::refuse_amend(&open_repo()?)?;
     }
-    // REF-009 (M20 Cx-4): early refuse when reflog lock held (commit appends logs).
-    {
-        let repo = open_repo()?;
-        crate::reflog::refuse_if_reflog_locked(&repo, "HEAD")?;
-        if let Ok(RefTarget::Symbolic(name)) = repo.head_target() {
-            crate::reflog::refuse_if_reflog_locked(&repo, &name)?;
-        }
-    }
+    refuse_locked_logs(&open_repo()?)?;
     if o.dry_run {
         return dry_run(&p, &o);
     }
@@ -839,7 +891,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     if let Some(index) = &index {
         keep_tree(&repo, index, &first);
     }
-    drop(lock.take_if(|lock| matches!(lock, CommitLock::Plain(_))));
+    let lock = lock.and_then(CommitLock::after_writing);
     let may_be_empty = !merge_heads.is_empty() || o.allow_empty || reword;
     let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
     let whole = o.pathspecs.is_empty();
@@ -884,51 +936,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
             "Aborting commit due to empty commit message.".into(),
         ));
     };
-    let mut text = seed.text.clone();
-    if o.signoff {
-        text = add_signoff(&text, false);
-    }
-    if !o.trailers.is_empty() {
-        let new = o
-            .trailers
-            .iter()
-            .map(|t| {
-                let (token, value) = trailers::split_arg(t)?;
-                Ok(NewTrailer {
-                    token,
-                    value,
-                    place: Where::End,
-                    if_exists: IfExists::AddIfDifferentNeighbor,
-                    if_missing: IfMissing::Add,
-                })
-            })
-            .collect::<CliResult<Vec<_>>>()?;
-        text = trailers::process(&text, &new, &trailers::Opts::default());
-    }
-    prepare_message(&repo, &o, &seed, &mut text)?;
-    let edited = seed.editor && editor_command().is_some();
-    if seed.editor {
-        let raw = run_editor(&repo, &text, o.cleanup)?;
-        text = raw;
-    }
-    // The hook gets the message with its comments; the clean-up comes last.
-    crate::cmd::hooks::run_commit_msg_hook(&repo, o.no_verify, &mut text)?;
-    let message = trailers::cleanup(&text, o.cleanup, edited);
-    if message.trim().is_empty() && !o.allow_empty_message {
-        return Err(CliError::Exit(
-            1,
-            "Aborting commit due to empty commit message.".into(),
-        ));
-    }
-    if let Some(t) = &seed.template
-        && !t.trim().is_empty()
-        && message == trailers::cleanup(t, o.cleanup, edited)
-    {
-        return Err(CliError::Exit(
-            1,
-            "Aborting commit; you did not edit the message.".into(),
-        ));
-    }
+    let message = message_of(&repo, &o, &seed)?;
     // Author.
     let picked = commit_at_stop::picked(&repo)?;
     let mut author = author_before_options(&repo, &o, picked.as_ref(), prev.as_ref())?;
@@ -964,7 +972,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     let reflog_msg = format!("{what}: {subject}");
     move_head(&mut repo, head.as_ref(), &coid, &reflog_msg)?;
     drop(for_hooks);
-    if let Some(CommitLock::Staged(lock)) = lock {
+    if let Some(lock) = lock {
         lock.keep()?;
     }
     crate::cmd::rerere::auto_rerere(&repo, None)?;
