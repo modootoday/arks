@@ -322,3 +322,26 @@ fn a_work_tree_that_is_not_known_keeps_its_head() {
     };
     as_git(lost, &ROWS[..1]);
 }
+
+#[test]
+fn a_name_that_begins_like_a_ref_is_taken_as_it_is() {
+    let twice = |root: &Path| {
+        git(&root.join("r"), &["branch", "refs/heads/l"]);
+        git(
+            &root.join("r"),
+            &["config", "branch.refs/heads/l.remote", "q"],
+        );
+    };
+    let rows: &[(&str, &[&str])] = &[
+        ("r", &["-D", "refs/heads/l"]),
+        ("r", &["-D", "refs/heads/other"]),
+        ("r", &["-D", "refs/heads/refs/heads/l"]),
+        ("r", &["-m", "refs/heads/l", "new"]),
+        ("r", &["-m", "refs/heads/other", "new"]),
+        ("r", &["-c", "l", "refs/heads/other"]),
+        ("r", &["refs/heads/other"]),
+        ("r", &["-f", "refs/heads/l", "other"]),
+    ];
+    let said = as_git(twice, rows);
+    assert_eq!(said[1], "error: branch 'refs/heads/other' not found\n");
+}

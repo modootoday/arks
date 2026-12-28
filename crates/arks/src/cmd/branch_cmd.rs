@@ -792,9 +792,10 @@ fn worktree_with(repo: &Repository, full: &str) -> CliResult<Option<(std::path::
     crate::cmd::worktree::branch_used_at(repo, full)
 }
 
-/// The ref of the branch `name`.
+/// The ref of the branch `name`. Also a name that begins with `refs/heads/` is that of a branch
+/// below `refs/heads/`.
 fn named(name: &str) -> String {
-    branch_ref(name)
+    format!("refs/heads/{name}")
 }
 
 fn create_branch(pos: &[String], force: bool) -> CliResult<()> {
