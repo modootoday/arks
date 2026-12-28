@@ -5,6 +5,8 @@
 //! Plan: `.spec/plan/20261109022956-worktree-submodule-residual.plan.md`
 
 use crate::cmd::shared::resolve_rev;
+use crate::cmd::worktree_lock::RecordLock;
+use crate::cmd::worktree_prune;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
 use arks_oid::Oid;
@@ -283,9 +285,8 @@ fn wt_add(args: &[String]) -> CliResult<()> {
         )));
     }
     fs::create_dir_all(&admin)?;
-    if lock {
-        fs::write(admin.join("locked"), reason.clone().unwrap_or_default())?;
-    }
+    let reason = lock.then(|| reason.clone().unwrap_or_default());
+    let _lock = RecordLock::new(&admin, reason.as_deref())?;
     // commondir relative to admin → common
     let rel_common = pathdiff_to(&admin, &common)?;
     fs::write(
@@ -408,8 +409,12 @@ fn wt_list(args: &[String]) -> CliResult<()> {
             "options '--verbose' and '--porcelain' cannot be used together",
         ));
     }
-    // `--expire` only changes which missing worktrees list as prunable.
-    let _ = p.value("expire");
+    // `--expire` changes which missing worktrees are called prunable.
+    let expire = worktree_prune::expire_option(&p)?;
+    let prunable = |wt: &WorktreeInfo| {
+        let admin = wt.admin.as_deref()?;
+        worktree_prune::prunable(admin, expire)
+    };
     let eol = if nul { '\0' } else { '\n' };
     let repo = open_repo()?;
     let trees = list_worktrees(&repo)?;
@@ -433,6 +438,8 @@ fn wt_list(args: &[String]) -> CliResult<()> {
                 } else {
                     print!("locked{eol}");
                 }
+            } else if let Some(why) = prunable(&wt) {
+                print!("prunable {why}{eol}");
             }
             print!("{eol}");
         }
@@ -454,7 +461,7 @@ fn wt_list(args: &[String]) -> CliResult<()> {
         } else {
             "(detached HEAD)".to_string()
         };
-        let lock_same_line = if wt.locked {
+        let mark = if wt.locked {
             if verbose {
                 match wt.lock_reason.as_deref().map(str::trim) {
                     Some(r) if !r.is_empty() => {
@@ -468,14 +475,22 @@ fn wt_list(args: &[String]) -> CliResult<()> {
                 " locked"
             }
         } else {
-            ""
+            match prunable(&wt) {
+                Some(why) if verbose => {
+                    println!("{:<w$} {} {}", wt.path.display().to_string(), short, trail);
+                    println!("\tprunable: {why}");
+                    continue;
+                }
+                Some(_) => " prunable",
+                None => "",
+            }
         };
         println!(
             "{:<w$} {} {}{}",
             wt.path.display().to_string(),
             short,
             trail,
-            lock_same_line
+            mark
         );
     }
     Ok(())
@@ -584,58 +599,25 @@ fn wt_prune(args: &[String]) -> CliResult<()> {
         return Err(CliError::Exit(129, USAGE.to_string()));
     }
     let dry_run = p.on("dry-run");
-    let verbose = p.on("verbose") || dry_run;
-    // `--expire never` keeps everything; other times prune what is stale now.
-    if p.value("expire").as_deref() == Some("never") {
-        return Ok(());
-    }
+    let expire = worktree_prune::expire_option(&p)?;
+    let how = worktree_prune::Prune {
+        expire,
+        dry_run,
+        verbose: p.on("verbose"),
+    };
+    prune_records(&open_repo()?, &how)
+}
+
+/// The records of missing worktrees that `gc` deletes.
+pub(crate) fn prune_for_gc() -> CliResult<()> {
     let repo = open_repo()?;
-    let common = repo.common_dir();
-    let root = common.join("worktrees");
-    if !root.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(&root)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let admin = entry.path();
-        if admin.join("locked").is_file() {
-            continue;
-        }
-        // TOCTOU-007 (M20 Cx-3): refuse pruning incomplete-in-progress admin
-        // (gitdir present + .incomplete marker) — add/prune race class.
-        // Cite: https://git-scm.com/docs/git-worktree
-        if admin.join(".incomplete").is_file() && admin.join("gitdir").is_file() {
-            return Err(CliError::Msg(format!(
-                "worktree prune refused: incomplete admin '{}' (TOCTOU-007 — worktree add/prune race; wait for add to finish)",
-                admin.display()
-            )));
-        }
-        let gitdir_path = admin.join("gitdir");
-        let stale = if !gitdir_path.is_file() {
-            true
-        } else {
-            let text = fs::read_to_string(&gitdir_path)?;
-            let line = text.lines().map(str::trim).find(|l| !l.is_empty());
-            match line {
-                Some(p) => !Path::new(p).exists(),
-                None => true,
-            }
-        };
-        if stale {
-            let id = entry.file_name().to_string_lossy().into_owned();
-            if verbose {
-                println!("Removing worktrees/{id}: gitdir file points to non-existent location");
-            }
-            if !dry_run {
-                fs::remove_dir_all(&admin)?;
-                unregister_worktree_in_kinetic_if_enabled(&repo, &id)?;
-            }
-        }
-    }
-    Ok(())
+    prune_records(&repo, &worktree_prune::how_in_gc(&repo)?)
+}
+
+fn prune_records(repo: &Repository, how: &worktree_prune::Prune) -> CliResult<()> {
+    worktree_prune::prune(repo, how, &|id| {
+        unregister_worktree_in_kinetic_if_enabled(repo, id)
+    })
 }
 
 fn wt_move(args: &[String]) -> CliResult<()> {

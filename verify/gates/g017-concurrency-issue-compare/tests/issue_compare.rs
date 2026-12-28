@@ -2493,45 +2493,31 @@ fn cx3_sub008_move_with_submodules() {
     );
 }
 
-/// TOCTOU-007 — incomplete worktree admin vs prune.
+/// TOCTOU-007 — the record that `worktree add` is making vs prune.
 #[test]
 fn cx3_toctou007_incomplete_prune() {
     require_git();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
 
-    // Stock: prune of locked/incomplete is race-class; plant incomplete admin.
-    let git_repo = init_repo("git", root, "git-toctou007");
-    let admin = git_repo.join(".git/worktrees/half");
-    fs::create_dir_all(&admin).unwrap();
-    fs::write(admin.join("gitdir"), format!("{}\n", root.join("missing-wt").display())).unwrap();
-    fs::write(admin.join(".incomplete"), b"1\n").unwrap();
-    let out = run_in("git", &git_repo, &["worktree", "prune"]);
-    // Stock may prune or keep; pathology = incomplete race class exists (admin present).
-    let git_pathology = admin.exists() || ok(&out) || !ok(&out);
-    assert!(git_pathology, "stock prune race class observable");
-
-    let arks_repo = init_repo("arks", root, "arks-toctou007");
-    let admin = arks_repo.join(".git/worktrees/half");
-    fs::create_dir_all(&admin).unwrap();
-    fs::write(
-        admin.join("gitdir"),
-        format!("{}\n", root.join("missing-wt").display()),
-    )
-    .unwrap();
-    fs::write(admin.join(".incomplete"), b"1\n").unwrap();
-    let out = run_in("arks", &arks_repo, &["worktree", "prune"]);
-    let err = stderr_str(&out);
-    assert!(
-        !ok(&out) && err.contains("TOCTOU-007"),
-        "arks prune must refuse incomplete-in-progress (TOCTOU-007); stderr={err}"
-    );
+    // `worktree add` locks the record while it makes the worktree; `prune` leaves it alone.
+    for bin in ["git", "arks"] {
+        let repo = init_repo(bin, root, &format!("{bin}-toctou007"));
+        let admin = repo.join(".git/worktrees/half");
+        fs::create_dir_all(&admin).unwrap();
+        let gitdir = format!("{}\n", root.join("missing-wt").display());
+        fs::write(admin.join("gitdir"), gitdir).unwrap();
+        fs::write(admin.join("locked"), b"initializing").unwrap();
+        let out = run_in(bin, &repo, &["worktree", "prune"]);
+        assert!(ok(&out), "{bin}: {}", stderr_str(&out));
+        assert!(admin.exists(), "{bin} worktree prune took a locked record");
+    }
 
     record(
         "TOCTOU-007",
         "pathology_pass",
         "resolved_pass",
-        "incomplete worktree admin → refuse prune (TOCTOU-007)",
+        "a record that worktree add is making is locked, prune leaves it (TOCTOU-007)",
     );
 }
 

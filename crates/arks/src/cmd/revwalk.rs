@@ -21,8 +21,8 @@ mod boundary;
 mod named;
 mod parents;
 mod stdin;
+mod text_filters;
 
-use crate::cmd::bre::Bre;
 use crate::cmd::diffcore::options::Args;
 use crate::cmd::log_format::{ChildFirst, path_in_specs, read_commit};
 use crate::cmd::shared::{peel_tags, resolve_rev};
@@ -34,6 +34,8 @@ use named::NOT_RANGE;
 pub use named::{LeftOut, Named};
 use parents::is_limiting;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+pub(crate) use text_filters::compile;
+pub use text_filters::message_filter;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RegexMode {
@@ -54,7 +56,8 @@ pub enum Order {
 /// A ref-selection request pending `--exclude` patterns.
 #[derive(Clone, Debug)]
 enum RefSel {
-    All,
+    /// `true`: with the `HEAD` of every other worktree.
+    All(bool),
     Prefix(&'static str, Option<String>),
     Glob(String),
 }
@@ -65,6 +68,8 @@ pub struct RevOpts {
     pub revs: Vec<String>,
     negate: bool,
     pending_excludes: Vec<String>,
+    /// `--single-worktree`, for what `--all` after it means.
+    single_worktree: bool,
     pub max_count: Option<usize>,
     pub skip: usize,
     pub since: Option<i64>,
@@ -137,7 +142,7 @@ impl RevOpts {
     pub fn take(&mut self, a: &mut Args<'_>) -> CliResult<bool> {
         let cur = a.cur();
         match cur {
-            "--all" => self.add_refs(RefSel::All),
+            "--all" => self.add_refs(RefSel::All(!self.single_worktree)),
             "--branches" => self.add_refs(RefSel::Prefix("refs/heads/", None)),
             "--tags" => self.add_refs(RefSel::Prefix("refs/tags/", None)),
             "--remotes" => self.add_refs(RefSel::Prefix("refs/remotes/", None)),
@@ -209,7 +214,8 @@ impl RevOpts {
                 ));
             }
             // Bitmaps, progress and alternates do not change the result.
-            "--use-bitmap-index" | "--alternate-refs" | "--single-worktree" => {}
+            "--use-bitmap-index" | "--alternate-refs" => {}
+            "--single-worktree" => self.single_worktree = true,
             _ => return self.take_valued(a),
         }
         Ok(true)
@@ -313,7 +319,8 @@ impl RevOpts {
         let neg = if self.negate { "^" } else { "" };
         // Encoded as a pseudo revision resolved later.
         let code = match sel {
-            RefSel::All => "all".to_string(),
+            RefSel::All(true) => "all".to_string(),
+            RefSel::All(false) => "here".to_string(),
             RefSel::Prefix(p, pat) => format!("prefix\u{1}{p}\u{1}{}", pat.unwrap_or_default()),
             RefSel::Glob(g) => format!("glob\u{1}{g}"),
         };
@@ -345,7 +352,7 @@ pub(crate) fn select_refs(repo: &Repository, code: &str) -> CliResult<Vec<String
         .collect();
     refs.sort();
     let mut out: Vec<String> = match sel.split('\u{1}').collect::<Vec<_>>().as_slice() {
-        ["all"] => {
+        ["all" | "here"] => {
             let mut v = refs.clone();
             if repo.head_oid().is_ok() {
                 v.push("HEAD".into());
@@ -502,55 +509,6 @@ pub fn resolve_tips(repo: &Repository, o: &RevOpts, default: Option<&str>) -> Cl
 /// Every best common ancestor of `a` and `b`.
 pub fn merge_bases(repo: &Repository, a: &Oid, b: &Oid) -> CliResult<Vec<Oid>> {
     Ok(arks_repo::merge_bases(repo, a, b)?)
-}
-
-pub(crate) fn compile(p: &str, o: &RevOpts) -> Bre {
-    match o.regex {
-        RegexMode::Fixed => {
-            let mut esc = String::new();
-            for ch in p.chars() {
-                if "\\.[]*^$+?|(){}".contains(ch) {
-                    esc.push('\\');
-                }
-                esc.push(ch);
-            }
-            Bre::with_mode(&esc, o.icase, false)
-        }
-        RegexMode::Extended | RegexMode::Perl => Bre::with_mode(p, o.icase, true),
-        RegexMode::Basic => Bre::with_mode(p, o.icase, false),
-    }
-}
-
-/// Header / message filters (`--author`, `--committer`, `--grep`).
-pub fn message_filter(o: &RevOpts) -> impl Fn(&Commit) -> bool + '_ {
-    let authors: Vec<Bre> = o.authors.iter().map(|p| compile(p, o)).collect();
-    let committers: Vec<Bre> = o.committers.iter().map(|p| compile(p, o)).collect();
-    let greps: Vec<Bre> = o.greps.iter().map(|p| compile(p, o)).collect();
-    move |c: &Commit| {
-        let who = |s: &arks_object::Signature| format!("{} <{}>", s.name, s.email);
-        if !authors.is_empty() {
-            let w = who(&c.author);
-            if !authors.iter().any(|r| r.is_match(w.as_bytes())) {
-                return false;
-            }
-        }
-        if !committers.is_empty() {
-            let w = who(&c.committer);
-            if !committers.iter().any(|r| r.is_match(w.as_bytes())) {
-                return false;
-            }
-        }
-        if greps.is_empty() {
-            return true;
-        }
-        let hit = |r: &Bre| c.message.lines().any(|l| r.is_match(l.as_bytes()));
-        let ok = if o.all_match {
-            greps.iter().all(hit)
-        } else {
-            greps.iter().any(hit)
-        };
-        ok != o.invert_grep
-    }
 }
 
 /// One walked commit: id, lightweight header, optional full commit (decoded lazily

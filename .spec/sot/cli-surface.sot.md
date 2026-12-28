@@ -261,6 +261,29 @@ Primary: [git-pack-redundant(1)](https://git-scm.com/docs/git-pack-redundant). I
 | `--verbose` | Statistics on standard error. With alternates it also changes the choice: when everything that is still missing is in their packs, no further pack stays, also without `--alt-odb`. |
 | Damaged files | Only the `.idx` files are read, and only those of packs that are looked at. One with a wrong size or fanout table gives an error on standard error, and its pack is left out. A damaged `.pack` is not noticed. |
 
+### Linked worktrees in `prune`, `gc` and `--all` (git-worktree)
+
+Primary: [git-worktree(1)](https://git-scm.com/docs/git-worktree), [git-gc(1)](https://git-scm.com/docs/git-gc), [git-rev-list(1)](https://git-scm.com/docs/git-rev-list). Where the pages are silent, the rule is what Git 2.43.0 and 2.56.1 do; where these two differ, Git 2.56.1:
+
+| Case | Normative meaning |
+|------|-------------------|
+| `worktree prune` | Deletes the record of a worktree that is missing when the `index` in the record is not newer than `--expire`; a record without an index is old. `never`, `false` and `--no-expire` keep it, and without the option every such record goes. The last `--expire` counts. A text that is no time ends with 128 and deletes nothing. |
+| Other records | Without `gitdir`, with an empty one, or no directory at all: they go at any age. Of two records for one worktree the first by name stays, and the main worktree needs none. A record with a file `locked` always stays; `worktree add` locks the record that it is making, with the reason `initializing`. |
+| Messages of `prune` | On standard error, with `-v` or `-n`. A record that cannot be deleted is named, the others go, and the exit status is 0. The directory `worktrees` goes with its last record. |
+| `worktree list` | Calls a record `prunable` that `prune` with the same `--expire` would delete because its worktree is missing. |
+| `gc`, `maintenance run` | Delete these records before they pack, by `gc.worktreePruneExpire`, or after three months. The value is `now` or a time before the present; another one ends with 128 before anything is done. |
+| `--all` | Also the `HEAD` of every other worktree, in `rev-list`, `log`, `pack-objects` and `fsck`, under the names `main-worktree/HEAD` and `worktrees/<id>/HEAD`. One that cannot be read or has no commit yet is left out; one whose commit is missing ends with 128. `--single-worktree` turns this off for each `--all` after it. |
+
+### Header of a bundle (git-bundle)
+
+Primary: [gitformat-bundle(5)](https://git-scm.com/docs/gitformat-bundle), [git-bundle(1)](https://git-scm.com/docs/git-bundle).
+
+| Case | Normative meaning |
+|------|-------------------|
+| Version that `create` writes | 2 for SHA-1 and 3 for SHA-256, also with `--version=-1`. Version 3 names the object format. Version 2 for SHA-256 ends with 128. |
+| Reading | An object format or a capability that is not known is refused. `clone` makes a repository of the object format of the bundle. |
+| Bundle of a SHA-256 repository with the header of SHA-1 | Versions of arks up to 1.3.16 and 2.2.5 wrote it, and Git cannot read it. arks reads it by the length of its ids. |
+
 ### UX principles (arks-specific, non-semantic)
 
 11. **Git muscle memory without lying.** Same subcommand names as Git for inventory commands; never advertise full parity before Wave Pc exit.

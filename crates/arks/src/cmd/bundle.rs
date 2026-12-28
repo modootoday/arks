@@ -11,10 +11,10 @@ use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo_or;
 use arks_object::{Commit, ObjectKind, RawObject, Tree, TreeMode};
-use arks_oid::Oid;
+use arks_oid::{Oid, OidKind};
 use arks_pack::{DecodedPack, EncodedPack};
 use arks_repo::Repository;
-use arks_store::ObjectStore;
+use arks_store::{ObjectFormat, ObjectStore};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
@@ -43,10 +43,18 @@ pub fn cmd_bundle(args: &[String]) -> CliResult<()> {
 
 /// A parsed bundle: header refs, prerequisites and the pack bytes.
 pub(crate) struct Bundle {
-    pub(crate) version: u8,
+    pub(crate) format: ObjectFormat,
     pub(crate) prereqs: Vec<(Oid, String)>,
     pub(crate) refs: Vec<(Oid, String)>,
     pub(crate) pack: Vec<u8>,
+}
+
+/// The name of an object format, as headers and `extensions.objectFormat` have it.
+pub(crate) fn format_name(format: ObjectFormat) -> &'static str {
+    match format {
+        ObjectFormat::Sha1 => "sha1",
+        ObjectFormat::Sha256 => "sha256",
+    }
 }
 
 /// Returns `true` when `path` begins with a v2 or v3 Git bundle header.
@@ -77,6 +85,7 @@ pub(crate) fn read_bundle(path: &str) -> CliResult<Bundle> {
     } else {
         return Err(bad());
     };
+    let mut format = ObjectFormat::Sha1;
     let mut i = 16;
     let mut prereqs = Vec::new();
     let mut refs = Vec::new();
@@ -90,7 +99,20 @@ pub(crate) fn read_bundle(path: &str) -> CliResult<Bundle> {
         if line.is_empty() {
             break;
         }
-        if line.starts_with('@') {
+        if let Some(capability) = line.strip_prefix('@').filter(|_| version == 3) {
+            if let Some(name) = capability.strip_prefix("object-format=") {
+                format = match name {
+                    "sha1" => ObjectFormat::Sha1,
+                    "sha256" => ObjectFormat::Sha256,
+                    _ => {
+                        let why = format!("error: unrecognized bundle hash algorithm: {name}");
+                        return Err(CliError::Exit(1, why));
+                    }
+                };
+            } else if !capability.starts_with("filter=") {
+                let why = format!("error: unknown capability '{capability}'");
+                return Err(CliError::Exit(1, why));
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix('-') {
@@ -101,8 +123,13 @@ pub(crate) fn read_bundle(path: &str) -> CliResult<Bundle> {
             refs.push((Oid::from_hex(h).map_err(|_| bad())?, name.to_string()));
         }
     }
+    // Bundles of a SHA-256 repository from arks up to 1.3.16 and 2.2.5 have the header of
+    // SHA-1, so the length of the ids decides.
+    if refs.iter().any(|(oid, _)| oid.kind() == OidKind::Sha256) {
+        format = ObjectFormat::Sha256;
+    }
     Ok(Bundle {
-        version,
+        format,
         prereqs,
         refs,
         pack: bytes[i..].to_vec(),
@@ -156,14 +183,32 @@ fn bundle_create(args: &[String]) -> CliResult<()> {
         Mode::default(),
     )?;
     let version = match p.value("version").as_deref() {
-        None => 2,
-        Some("2") => 2,
-        Some("3") => 3,
+        None => None,
+        Some("2") => Some(2),
+        Some("3") => Some(3),
+        Some("-1") => None,
+        Some(v) if v.parse::<i64>().is_err() => {
+            return Err(CliError::Exit(
+                129,
+                "error: option `version' expects an integer value with an optional k/m/g suffix"
+                    .into(),
+            ));
+        }
         Some(v) => return Err(CliError::fatal(format!("unsupported bundle version {v}"))),
     };
     let file = &args[file_pos];
     let revs = &args[file_pos + 1..];
     let repo = open_repo_or(CliError::fatal("Need a repository to create a bundle."))?;
+    // Version 2 has no place for the object format, so it is for SHA-1 only.
+    let version = match (version, repo.object_format()) {
+        (Some(2), ObjectFormat::Sha256) => {
+            return Err(CliError::fatal(
+                "cannot write bundle version 2 with algorithm sha256",
+            ));
+        }
+        (None, ObjectFormat::Sha256) => 3,
+        (version, _) => version.unwrap_or(2),
+    };
     // MISC-003 (M20 Cx-5): bundle create while refs move — honor HEAD.lock.
     let head_lock = repo.git_dir().join("HEAD.lock");
     if head_lock.is_file() {
@@ -294,7 +339,8 @@ fn bundle_create(args: &[String]) -> CliResult<()> {
         b"# v2 git bundle\n"
     });
     if version == 3 {
-        out.extend_from_slice(b"@object-format=sha1\n");
+        let format = format_name(repo.object_format());
+        out.extend_from_slice(format!("@object-format={format}\n").as_bytes());
     }
     for (_, o, s) in &prereqs {
         out.extend_from_slice(format!("-{} {s}\n", o.to_hex()).as_bytes());
@@ -447,10 +493,10 @@ fn bundle_verify(args: &[String]) -> CliResult<()> {
         for (o, _) in &b.prereqs {
             out.push_str(&format!("{} \n", o.to_hex()));
         }
-        out.push_str("The bundle uses this hash algorithm: sha1\n");
+        let format = format_name(b.format);
+        out.push_str(&format!("The bundle uses this hash algorithm: {format}\n"));
         print!("{out}");
     }
-    let _ = b.version;
     eprintln!("{file} is okay");
     Ok(())
 }

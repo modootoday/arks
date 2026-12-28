@@ -668,6 +668,14 @@ pub fn cmd_fsck(args: &[String]) -> CliResult<()> {
             }
         }
         roots.extend(head);
+        for (name, oid) in crate::cmd::other_heads::heads_elsewhere(&repo)? {
+            if present.contains(&oid) {
+                roots.push(oid);
+            } else {
+                eprintln!("error: {name}: invalid sha1 pointer {}", oid.to_hex());
+                errors |= 2;
+            }
+        }
         // A symbolic ref whose target does not exist. The check goes on.
         for name in repo.refs().symbolic_refs_to_nothing()? {
             let zeros = "0".repeat(repo.oid_kind().hex_len());
