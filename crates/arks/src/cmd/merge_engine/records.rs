@@ -16,10 +16,10 @@ use std::path::Path;
 pub(super) struct Records(HashMap<String, IndexEntry>);
 
 impl Records {
-    /// `files` are the records of `index`, `written` has the paths that the merge writes. An
-    /// entry that is not older than the index file is left out: its file can have an edit that
-    /// shows neither in the size nor in the time, and beside the new index file it would look
-    /// old enough. Its content is compared the next time.
+    /// `files` are the records of `index`, `written` has the paths that the merge writes. The
+    /// file of an entry that is not older than the index file can have an edit that shows
+    /// neither in the size nor in the time, and beside the new index file it would look old
+    /// enough. So its content is compared now, and with an edit the entry is left out.
     /// Cite: <https://git-scm.com/docs/racy-git>
     pub(super) fn new(
         repo: &Repository,
@@ -39,10 +39,10 @@ impl Records {
             if files.hold(entry, &file) {
                 return Some(entry.clone());
             }
-            // The file was copied or touched. The content is read after its times: an edit from
-            // the next second on has other ones. As in git, an edit within this second can have
-            // the same.
-            let is_unedited = files.is_older(entry) && has_content(repo, work, entry, &file, &eol);
+            // The file was copied or touched, or it is as young as the index. The content is read
+            // after its times: an edit from the next second on has other ones. As in git, an
+            // edit within this second can have the same.
+            let is_unedited = has_content(repo, work, entry, &file, &eol);
             is_unedited.then(|| FileRecords::renew(entry.clone(), &file))
         });
         Self(known.map(|entry| (entry.path.clone(), entry)).collect())
