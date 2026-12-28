@@ -1,5 +1,5 @@
 use super::parse_color;
-use super::text::{Span, encode_value, remove_ranges, spans};
+use super::text::{Span, edit_section, encode_value, remove_ranges, spans};
 
 #[test]
 fn colors_match_git_shapes() {
@@ -36,4 +36,37 @@ fn unset_drops_emptied_section_only() {
         remove_ranges(text, &sp, &[idx]),
         "[a]\n\tk = 1\n[b]\n\n[c]\n"
     );
+}
+
+/// Measured with git 2.43.0 and 2.56.1.
+#[test]
+fn a_section_is_renamed_by_its_name_as_it_is_written() {
+    let renamed = |header: &str, old: &str| {
+        let text = format!("{header}\n\ty = 1\n");
+        edit_section(&text, old, Some("n.m"))
+    };
+    let plain = Some("[n \"m\"]\n\ty = 1\n".to_string());
+    for (header, old) in [
+        ("[remote \"o\"]", "remote.o"),
+        ("[remote   \"o\"]", "remote.o"),
+        ("[remote.O]", "remote.O"),
+        ("[AB]", "AB"),
+    ] {
+        assert_eq!(renamed(header, old), plain, "{header} {old}");
+    }
+    for (header, old) in [
+        ("[REMOTE \"o\"]", "remote.o"),
+        ("[remote \"O\"]", "remote.o"),
+        ("[remote.O]", "remote.o"),
+        ("[AB]", "ab"),
+    ] {
+        assert_eq!(renamed(header, old), None, "{header} {old}");
+    }
+    for (header, line) in [
+        ("[remote \"o\"] ; c", "; c"),
+        (" [remote \"o\"]x = 1", "x = 1"),
+    ] {
+        let text = format!("[n \"m\"]\n\t{line}\n\ty = 1\n");
+        assert_eq!(renamed(header, "remote.o"), Some(text), "{header}");
+    }
 }
