@@ -16,6 +16,9 @@ use arks_oid::{Oid, OidKind};
 /// Extension signature for the cache tree.
 pub const TREE_SIGNATURE: [u8; 4] = *b"TREE";
 
+/// Directories inside of each other. A deeper cache tree is left out, which only costs time.
+const MAX_DEPTH: usize = 256;
+
 /// One node in the Git index `TREE` cache-tree extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheTree {
@@ -94,7 +97,7 @@ impl CacheTree {
     /// Decode a `TREE` extension payload into a [`CacheTree`].
     pub fn decode(data: &[u8], hash_kind: OidKind) -> Result<Self, IndexError> {
         let mut pos = 0usize;
-        let tree = Self::decode_node(data, &mut pos, hash_kind)?;
+        let tree = Self::decode_node(data, &mut pos, hash_kind, 0)?;
         if pos != data.len() {
             return Err(IndexError::Corrupt(
                 "trailing bytes in TREE cache-tree extension".into(),
@@ -103,7 +106,15 @@ impl CacheTree {
         Ok(tree)
     }
 
-    fn decode_node(data: &[u8], pos: &mut usize, hash_kind: OidKind) -> Result<Self, IndexError> {
+    fn decode_node(
+        data: &[u8],
+        pos: &mut usize,
+        hash_kind: OidKind,
+        depth: usize,
+    ) -> Result<Self, IndexError> {
+        if depth > MAX_DEPTH {
+            return Err(IndexError::Corrupt("cache-tree is too deep".into()));
+        }
         let nul = data[*pos..]
             .iter()
             .position(|&b| b == 0)
@@ -148,7 +159,7 @@ impl CacheTree {
 
         let mut subtrees = Vec::with_capacity(subtree_count.min(1024));
         for _ in 0..subtree_count {
-            subtrees.push(Self::decode_node(data, pos, hash_kind)?);
+            subtrees.push(Self::decode_node(data, pos, hash_kind, depth + 1)?);
         }
 
         Ok(Self {

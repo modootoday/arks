@@ -123,13 +123,6 @@ fn check_sparse_locks(repo: &arks_repo::Repository) -> CliResult<()> {
             sparse_lock.display()
         )));
     }
-    let index_lock = arks_index::index_lock_path(&repo.index_path());
-    if index_lock.is_file() {
-        return Err(CliError::Msg(format!(
-            "{} (MISC-018 / MISC-008 — sparse-checkout set/reapply under index.lock refuse; parallel cone vs materialize)",
-            index_lock.display()
-        )));
-    }
     Ok(())
 }
 
@@ -137,6 +130,7 @@ fn sparse_init(cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
     validate_sparse_index_cone(cone, sparse_index)?;
     let repo = open_repo()?;
     check_sparse_locks(&repo)?;
+    let lock = crate::index_lock::keep(&repo)?;
     crate::cmd::config::read_to_edit(&local_config_path(&repo))?;
     let info = repo.git_dir().join("info");
     fs::create_dir_all(&info)?;
@@ -157,6 +151,7 @@ fn sparse_init(cone: bool, sparse_index: Option<bool>) -> CliResult<()> {
             vec!["/*".into(), "!/*/".into()]
         }
     };
+    drop(lock);
     drop(repo);
     sparse_set(&pats, cone, sparse_index)
 }
@@ -165,6 +160,7 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
     validate_sparse_index_cone(cone, sparse_index)?;
     let mut repo = open_repo()?;
     check_sparse_locks(&repo)?;
+    let _lock = crate::index_lock::keep(&repo)?;
     let cfg_path = local_config_path(&repo);
     set_config_bool_at(&cfg_path, "core.sparseCheckout", true)?;
     set_config_bool_at(&cfg_path, "core.sparseCheckoutCone", cone)?;
@@ -322,6 +318,7 @@ fn restore_sparsity_in(repo: &arks_repo::Repository) -> CliResult<()> {
     let dirs = cone_dirs_from_patterns(&text);
     let dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
     let lines: Vec<String> = text.lines().map(String::from).collect();
+    let _lock = crate::index_lock::hold(repo)?;
     let mut index = read_index_raw(repo)?;
     let unmerged: HashSet<String> = index
         .entries
@@ -664,6 +661,7 @@ fn sparse_list() -> CliResult<()> {
 fn sparse_disable() -> CliResult<()> {
     let mut repo = open_repo()?;
     check_sparse_locks(&repo)?;
+    let _lock = crate::index_lock::keep(&repo)?;
     crate::cmd::config::read_to_edit(&local_config_path(&repo))?;
     let work = work_tree(&repo)?;
     let had_index_file = repo.index_path().is_file();

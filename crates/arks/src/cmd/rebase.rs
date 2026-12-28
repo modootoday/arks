@@ -19,6 +19,7 @@ mod commit;
 mod conflict;
 mod fork_point;
 mod from_git;
+mod lock;
 mod onto;
 mod refs;
 mod root;
@@ -28,9 +29,9 @@ mod start_dir;
 mod state;
 mod upstream;
 
+use self::changes::with_line;
 use crate::cmd::hook_points;
 use crate::cmd::log_format::{ChildFirst, child_first_order};
-use crate::cmd::marked::Refusal;
 use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree};
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, peel_tags, resolve_rev};
@@ -393,7 +394,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     // Before anything else, as git does: also where the branch turns out to be up to date. The
     // commit with the edits needs a person here, and an up-to-date branch does without one.
     if dirty.is_some() && (branch_arg.is_some() || crate::cmd::merge_autostash::has_person()) {
-        *early = autostash::set_aside(&repo, &dir)?;
+        *early = autostash::set_aside(&dir)?;
     }
     // HEAD goes to the new base at once, not to <branch> first.
     let at = repo.head_oid().ok();
@@ -583,7 +584,7 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     }
     // Before there is a rebase that `--abort` could end: that resets the work tree.
     if early.is_none() && dirty.is_some() {
-        *early = autostash::set_aside(&repo, &dir)?;
+        *early = autostash::set_aside(&dir)?;
     }
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("head-name"), format!("{head_name}\n"))?;
@@ -1022,15 +1023,6 @@ enum Stop {
     Refused(CliError),
     /// Stopped on purpose (edit, break): exit 0.
     Pause,
-}
-
-/// `e` with more lines after its text.
-fn with_line(e: CliError, line: &str) -> CliError {
-    match e {
-        CliError::Exit(code, text) if text.is_empty() => CliError::Exit(code, line.into()),
-        CliError::Exit(code, text) => CliError::Exit(code, format!("{text}\n{line}")),
-        other => CliError::Exit(1, format!("error: {other}\n{line}")),
-    }
 }
 
 /// Run the remaining todo lines, then finish.
@@ -1484,6 +1476,9 @@ fn commit_staged(
     let format = repo.object_format();
     let tree = crate::write_tree::write_tree_from_index(repo.store_mut(), &index.entries, format)?;
     let failed = |e| with_line(e, "error: could not commit staged changes.");
+    if !o.apply {
+        lock::refuse_to_commit(repo)?;
+    }
     if let Some(at) = amended {
         if head != Some(at) {
             return Err(CliError::Exit(
@@ -1533,8 +1528,7 @@ fn skip(dir: &Path) -> CliResult<()> {
     let work = work_tree(&repo)?;
     if let Ok(h) = repo.head_oid() {
         let last = "could not discard worktree changes";
-        changes::refuse_or_make_room(&repo, &work, &h, last)?;
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &h, Refusal::All(last))?;
+        changes::go_back(&repo, &work, &h, last)?;
     }
     remove_commit_files(&repo);
     from_git::read(dir, true)?;
@@ -1555,8 +1549,7 @@ fn abort(dir: &Path) -> CliResult<()> {
     let orig = resolve_rev(&repo, fs::read_to_string(dir.join("orig-head"))?.trim())?;
     let work = work_tree(&repo)?;
     let back = format!("could not move back to {}", orig.to_hex());
-    changes::refuse_or_make_room(&repo, &work, &orig, &back)?;
-    crate::cmd::working_tree::hard_reset_tree(&repo, &work, &orig, Refusal::All(&back))?;
+    changes::go_back(&repo, &work, &orig, &back)?;
     let head = repo.head_oid().ok();
     if head_name.starts_with("refs/") {
         refs::restore_branch(&mut repo, &head_name, &orig)?;

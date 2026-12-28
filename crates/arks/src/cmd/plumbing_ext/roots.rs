@@ -9,7 +9,7 @@
 //! <https://git-scm.com/docs/git-prune>.
 
 use crate::error::{CliError, CliResult};
-use arks_index::{CacheTree, Index, TREE_SIGNATURE};
+use arks_index::{CacheTree, Index, IndexError, TREE_SIGNATURE, has_wrong_checksum};
 use arks_oid::Oid;
 use arks_refs::reftable::{REFTABLE_HEAD_STUB, ReftableStack};
 use arks_repo::Repository;
@@ -128,6 +128,27 @@ fn git_dirs(repo: &Repository) -> CliResult<Vec<PathBuf>> {
         .filter(|dir| dir.is_dir())
         .for_each(&mut add);
     Ok(dirs)
+}
+
+/// The indexes of all worktrees, for `fsck`. It looks at the files in the git
+/// directories, and `GIT_INDEX_FILE` does not count.
+pub(crate) fn check_index_checksums(repo: &Repository) -> CliResult<()> {
+    for dir in git_dirs(repo)? {
+        let Some(index) = read(&dir.join("index"))? else {
+            continue;
+        };
+        if has_wrong_checksum(&index, repo.oid_kind()) {
+            let text = "error: bad index file sha1 signature\nfatal: index file corrupt";
+            return Err(CliError::Exit(128, text.into()));
+        }
+        // arks cannot read a split index or a name that is not UTF-8 yet, and says nothing
+        // about it.
+        match Index::read(&index, repo.oid_kind()) {
+            Ok(_) | Err(IndexError::RefusedExtension(_) | IndexError::NameNotUtf8) => {}
+            Err(why) => return Err(why.into()),
+        }
+    }
+    Ok(())
 }
 
 fn canonical(path: &Path) -> PathBuf {

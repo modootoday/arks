@@ -1439,6 +1439,7 @@ fn cmd_sandbox_promote(args: &[String]) -> CliResult<()> {
             .ok()
             .map(|c| c.tree)
     };
+    let _index = super::user_staging::hold_index(&repo)?;
     match (
         prev_wc.as_ref().and_then(commit_tree),
         commit_tree(&commit_oid),

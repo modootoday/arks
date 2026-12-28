@@ -334,6 +334,7 @@ pub fn open_kinetic_and_sync(
         };
         return Ok((repo, kstore, None));
     }
+    arks_kinetic::note_index(&repo.index_path());
     let was_enabled = is_kinetic_enabled(repo.common_dir());
     let kstore = KineticStore::open(repo.common_dir()).map_err(|e| CliError::Msg(e.to_string()))?;
     let ws = colocated::workspace_id_for_repo(&repo);

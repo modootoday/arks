@@ -641,6 +641,7 @@ fn cmd_conflict_resolve(args: &[String]) -> CliResult<()> {
         None => resolved_oid,
     };
 
+    let _index = super::user_staging::hold_index(&repo)?;
     colocated::update_local_branches_pointing_at(&mut repo, &mut view, &pairs)?;
     materialize_commit_to_worktree(&repo, &new_wc, wc_oid.as_ref())?;
     colocated::sync_colocated_head_and_index(&mut repo, &new_wc, head_branch_at_wc.as_deref())?;

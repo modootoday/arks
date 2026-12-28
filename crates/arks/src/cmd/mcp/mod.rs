@@ -227,6 +227,7 @@ pub(crate) fn finalize_kinetic_wc_update(
     op_verb: &str,
     summary: String,
 ) -> Result<String, ToolError> {
+    let _index = crate::cmd::kinetic::user_staging::hold_index(repo).map_err(exec_err)?;
     if use_diff_materialize {
         materialize_commit_to_worktree_diff(repo, new_wc, prev_wc).map_err(exec_err)?;
     } else {
@@ -339,6 +340,7 @@ pub(crate) fn resolve_classic_index_conflict(
     content: &str,
 ) -> Result<Option<Value>, ToolError> {
     use arks_store::ObjectStore as _;
+    let _lock = crate::index_lock::hold(repo).map_err(exec_err)?;
     let mut idx = crate::util::read_index_raw(repo).map_err(exec_err)?;
     if !idx
         .entries

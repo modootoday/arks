@@ -33,6 +33,7 @@ pub mod dsse;
 pub mod envelope;
 pub mod error;
 pub mod format;
+mod index_beside;
 pub mod intent_graph;
 pub mod journal;
 pub mod lanes;
@@ -99,6 +100,7 @@ pub use format::{
     kinetic_root, kmeta_dir, lanes_dir, list_object_files, meta_dir, purge_kinetic_sidecar,
     resolve_object_path, sharded_object_path, workspaces_dir,
 };
+pub use index_beside::{index_before_a_change, lock_and_read_index, note_index};
 pub use intent_graph::{
     SemanticIntentGraph, SymbolGuidedMergeOutcome, changed_symbols_between,
     merge_files_with_symbol_leases,

@@ -138,6 +138,7 @@ pub fn cmd_absorb(args: &[String]) -> CliResult<()> {
         rewrites.push((*old_oid, *new_oid));
     }
 
+    let _index = super::user_staging::hold_index(&repo)?;
     materialize_commit_to_worktree(&repo, &outcome.new_tip_oid, Some(&wc_oid))?;
     colocated::sync_colocated_head_and_index(
         &mut repo,

@@ -72,6 +72,10 @@ fn commands_that_read_trees_end_like_git() {
         &["revert", "--no-edit", "HEAD"],
         &["rm", "d/nested"],
         &["rm", "-r", "d"],
+        &["reset", "--hard"],
+        &["reset", "--hard", "side"],
+        &["checkout", "-f", "side"],
+        &["switch", "-f", "side"],
     ] {
         assert_eq!(
             state(env!("CARGO_BIN_EXE_arks"), args),

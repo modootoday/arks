@@ -20,6 +20,8 @@ type TreeEntry = (u32, Oid);
 /// Staged entries and staged deletions relative to the old `HEAD` tree.
 #[derive(Default)]
 pub struct UserStaging {
+    /// Nobody else writes the index between [`Self::capture`] and the end of [`Self::restore`].
+    lock: Option<arks_index::IndexLockGuard>,
     old_tree: BTreeMap<String, TreeEntry>,
     entries: Vec<IndexEntry>,
     deletions: Vec<String>,
@@ -50,11 +52,16 @@ impl UserStaging {
     /// Record what the index stages against `old_head`. Nothing is recorded
     /// when there is no old `HEAD` or no readable index.
     pub fn capture(repo: &Repository, old_head: Option<&Oid>) -> CliResult<Self> {
-        let Some(old_head) = old_head else {
+        if repo.is_bare() {
             return Ok(Self::default());
+        }
+        let (lock, index) = arks_kinetic::lock_and_read_index(&repo.index_path(), repo.oid_kind())?;
+        let nothing = |lock| Self {
+            lock: Some(lock),
+            ..Self::default()
         };
-        let Ok(index) = Index::read_path(&repo.index_path(), repo.oid_kind()) else {
-            return Ok(Self::default());
+        let (Some(old_head), Some(index)) = (old_head, index) else {
+            return Ok(nothing(lock));
         };
         let old_tree = flat_tree_of_commit(repo, old_head)?;
         let mut present: BTreeSet<&str> = BTreeSet::new();
@@ -71,10 +78,42 @@ impl UserStaging {
             .cloned()
             .collect();
         Ok(Self {
+            lock: Some(lock),
             old_tree,
             entries,
             deletions,
         })
+    }
+
+    /// [`Self::capture`], but only what was staged since this command began. The earlier staging
+    /// is part of what the command itself has worked on.
+    pub fn capture_since_the_start(repo: &Repository, old_head: Option<&Oid>) -> CliResult<Self> {
+        if repo.is_bare() {
+            return Ok(Self::default());
+        }
+        let (path, kind) = (repo.index_path(), repo.oid_kind());
+        let (lock, _) = arks_kinetic::lock_and_read_index(&path, kind)?;
+        let Some(before) = arks_kinetic::index_before_a_change(&path, kind) else {
+            return Ok(Self {
+                lock: Some(lock),
+                ..Self::default()
+            });
+        };
+        let mut staging = Self::capture(repo, old_head)?;
+        staging.lock = Some(lock);
+        let before: BTreeMap<&str, TreeEntry> = before
+            .entries
+            .iter()
+            .filter(|e| e.stage() == 0)
+            .map(|e| (e.path.as_str(), (e.mode, e.oid)))
+            .collect();
+        staging
+            .entries
+            .retain(|e| before.get(e.path.as_str()) != Some(&(e.mode, e.oid)));
+        staging
+            .deletions
+            .retain(|path| before.contains_key(path.as_str()));
+        Ok(staging)
     }
 
     /// Put the recorded staging back into the index, which now matches
@@ -84,6 +123,7 @@ impl UserStaging {
             return Ok(Vec::new());
         }
         let index_path = repo.index_path();
+        let _lock = &self.lock;
         let mut index = Index::read_path(&index_path, repo.oid_kind())
             .map_err(|e| CliError::Msg(format!("read index: {e}")))?;
         let new_tree = flat_tree_of_commit(repo, new_head)?;
@@ -160,8 +200,19 @@ impl UserStaging {
             index.version = 3;
         }
         crate::util::write_index(repo, &index)?;
+        arks_kinetic::note_index(&index_path);
         overlapped.sort();
         overlapped.dedup();
         Ok(overlapped)
     }
+}
+
+/// Keep other commands from writing the index. Taken before the first file or branch moves: a lock
+/// that stays ends the command there.
+pub fn hold_index(repo: &Repository) -> CliResult<Option<arks_index::IndexLockGuard>> {
+    if repo.is_bare() {
+        return Ok(None);
+    }
+    let (lock, _) = arks_kinetic::lock_and_read_index(&repo.index_path(), repo.oid_kind())?;
+    Ok(Some(lock))
 }

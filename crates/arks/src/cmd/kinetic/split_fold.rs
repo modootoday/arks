@@ -1126,6 +1126,7 @@ pub fn cmd_split(args: &[String]) -> CliResult<()> {
             .map_err(|e| CliError::Msg(e.to_string()))?;
         set_workspace_head(&mut view, &ws_id, &nwc, Some(wc_env.change_uid.to_base32()));
         if Some(nwc) != wc_oid {
+            let _index = super::user_staging::hold_index(&repo)?;
             materialize_commit_to_worktree(&repo, &nwc, wc_oid.as_ref())?;
             colocated::sync_colocated_head_and_index(
                 &mut repo,
@@ -1503,6 +1504,7 @@ pub fn cmd_fold(args: &[String]) -> CliResult<()> {
     };
 
     let rewrites: Vec<(Oid, Oid)> = rewritten_map.into_iter().collect();
+    let _index = super::user_staging::hold_index(&repo)?;
     materialize_commit_to_worktree(&repo, &new_wc, wc_oid.as_ref())?;
     colocated::sync_colocated_head_and_index(&mut repo, &new_wc, head_branch_at_wc.as_deref())?;
     colocated::record_colocated_head_in_view(&repo, &mut view);

@@ -150,6 +150,7 @@ pub fn cmd_compose(args: &[String]) -> CliResult<()> {
 
     let prior_branch = colocated::current_symbolic_head(&repo);
     let uid_str = env.change_uid.to_base32();
+    let _index = super::user_staging::hold_index(&repo)?;
     materialize_commit_to_worktree(&repo, &new_oid, prev_wc.as_ref())?;
     colocated::sync_colocated_head_and_index(&mut repo, &new_oid, None)?;
     colocated::record_colocated_head_in_view(&repo, &mut view);

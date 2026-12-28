@@ -263,6 +263,7 @@ pub(crate) use arks_remote::win_shell::{apply_windows_shell_path, shell_path_arg
 /// The shell for a command line that a setting, an option or a file names: an editor, a merge
 /// driver, `rebase --exec`. It works in the repository that the options name.
 pub(crate) fn shell_command() -> Command {
+    arks_index::forget_seen_indexes();
     let mut shell = arks_remote::win_shell::shell_command();
     crate::util::export_named_repository(&mut shell);
     shell
@@ -272,6 +273,8 @@ pub(crate) fn shell_command() -> Command {
 pub(crate) use arks_remote::win_shell::{normalize_shell_path, resolve_windows_program};
 
 pub(crate) fn hook_command(path: &Path) -> Command {
+    // What the hook does to the index belongs to this command.
+    arks_index::forget_seen_indexes();
     #[cfg(windows)]
     let mut c = {
         let mut c = shell_command();

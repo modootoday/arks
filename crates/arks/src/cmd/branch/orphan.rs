@@ -39,7 +39,7 @@ pub(super) fn checkout_orphan(
     }
     // The index and work tree move to <start-point> like a branch switch.
     let work = work_tree(&repo)?;
-    may_leave(&repo, o)?;
+    let _lock = may_leave(&repo, o)?;
     let carried = match start {
         Some(start) if o.force => {
             crate::cmd::working_tree::hard_reset_tree(&repo, &work, &start, Refusal::First)?;
@@ -70,6 +70,7 @@ pub(super) fn switch_orphan(name: &str) -> CliResult<()> {
         )));
     }
     operation::refuse_switch(&repo)?;
+    let _lock = crate::index_lock::hold(&repo)?;
     operation::refuse_unmerged(&repo)?;
     let work = work_tree(&repo)?;
     let head_files = match repo.head_oid() {

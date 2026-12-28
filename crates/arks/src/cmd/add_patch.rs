@@ -1060,7 +1060,15 @@ fn put_blob(repo: &mut Repository, bytes: &[u8]) -> CliResult<Oid> {
         .put(format, &RawObject::new(ObjectKind::Blob, bytes.to_vec()))?)
 }
 
-/// Set (or remove) `path` in the index.
+/// The lock for one file. Beside a lock of another command git says so, leaves the entry as it
+/// is and goes on with the next file.
+fn lock_or_say(repo: &Repository, then: &str) -> Option<arks_index::IndexLockGuard> {
+    crate::index_lock::hold(repo)
+        .map_err(|why| eprintln!("{why}{then}"))
+        .ok()
+}
+
+/// Set (or remove) `path` in the index. The caller holds the lock.
 fn set_index(repo: &mut Repository, work: &Path, path: &str, side: &Side) -> CliResult<()> {
     let mut index = read_index(repo)?;
     let old = index
@@ -1261,7 +1269,9 @@ pub(crate) fn run_files(
             let result = result_side(f, take);
             match mode {
                 PatchMode::Stage | PatchMode::ResetHead | PatchMode::ResetNothead => {
-                    set_index(&mut repo, &work, &f.path, &result)?;
+                    if let Some(_lock) = lock_or_say(&repo, "\nerror: 'git apply' failed") {
+                        set_index(&mut repo, &work, &f.path, &result)?;
+                    }
                 }
                 PatchMode::CheckoutIndex | PatchMode::WorktreeHead | PatchMode::WorktreeNothead => {
                     set_worktree(&work, &f.path, &result)?;
@@ -1284,7 +1294,9 @@ pub(crate) fn run_files(
                     match index_result {
                         Some(ir) => {
                             set_worktree(&work, &f.path, &result)?;
-                            set_index(&mut repo, &work, &f.path, &ir)?;
+                            if let Some(_lock) = lock_or_say(&repo, "") {
+                                set_index(&mut repo, &work, &f.path, &ir)?;
+                            }
                         }
                         None => {
                             eprintln!(

@@ -336,6 +336,7 @@ fn cmd_fabric_recover(args: &[String]) -> CliResult<()> {
     }
     if do_checkout {
         let prev_oid = crate::cmd::kinetic::current_wc_oid_for(&view, &ws);
+        let _index = super::user_staging::hold_index(&repo)?;
         materialize_commit_to_worktree(&repo, &commit_oid, prev_oid.as_ref())?;
         crate::cmd::kinetic::colocated::sync_colocated_head_and_index(
             &mut repo,

@@ -141,22 +141,10 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         true => crate::cmd::switch_tree::empty_tree(&repo)?,
         false => reset_head::target(&repo, &rev, !paths.is_empty())?,
     };
-    // MISC-005 (M19 Cx-2): parallel reset --hard contends on index.lock.
-    crate::cmd::merge_unfinished::refuse_reset(&repo, mode)?;
-    if mode != "soft" {
-        let mut lock = repo.index_path().into_os_string();
-        lock.push(".lock");
-        if std::path::PathBuf::from(lock).is_file() {
-            return Err(CliError::Msg(
-                "Unable to create index.lock (MISC-005 — parallel reset honors exclusive lock; no skip)"
-                    .into(),
-            ));
-        }
-    }
     let target_files = crate::cmd::switch_tree::commit_files(&repo, &target)?;
+    let (mut index, lock) = reset_head::read_and_lock(&repo, mode, paths.is_empty())?;
     let work = work_tree(&repo)?;
     if !paths.is_empty() {
-        let mut index = read_index(&repo)?;
         let chosen = chosen_paths(&repo, &work, &index, &target_files, &paths)?;
         if mode != "mixed" {
             let why = format!("Cannot do {mode} reset with paths.");
@@ -178,6 +166,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         index.entries = kept;
         index.extensions.clear();
         write_index(&repo, &index)?;
+        drop(lock);
         if !quiet {
             print_unstaged(&repo, &work)?;
         }
@@ -189,7 +178,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
     if mode == "keep" {
         keep_or_merge_check(&repo, &work, &target, true, &reset_failed(&rev))?;
     }
-    let prior_index = read_index(&repo).map(|i| i.entries).unwrap_or_default();
+    let prior_index = index.entries;
     let old = repo.head_oid().ok();
     // Apply worktree/index transitions BEFORE advancing HEAD so a refused checkout
     // (e.g. symlink directory escape or conflict) never leaves HEAD silently moved.
@@ -262,6 +251,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
             extensions: Vec::new(),
         },
     )?;
+    drop(lock);
     if !quiet {
         print_unstaged(&repo, &work)?;
     }
@@ -324,7 +314,8 @@ pub(crate) fn hard_reset_tree(
     target: &Oid,
     refusal: Refusal,
 ) -> CliResult<()> {
-    let prior = read_index(repo).map(|i| i.entries).unwrap_or_default();
+    let _lock = crate::index_lock::keep(repo)?;
+    let prior = crate::util::read_index_to_replace(repo)?.entries;
     reset_tree_paths(repo, work, target, &prior, refusal)
 }
 
@@ -373,7 +364,6 @@ fn reset_tree_paths(
     prior: &[IndexEntry],
     refusal: Refusal,
 ) -> CliResult<()> {
-    arks_index::refuse_locked(&repo.index_path())?;
     let mut prior = prior.to_vec();
     marked::look_at_present_files(repo, work, &mut prior);
     let prior_paths: Vec<String> = prior.iter().map(|e| e.path.clone()).collect();
@@ -382,7 +372,7 @@ fn reset_tree_paths(
     let marks = marked::Marks::before_reset(repo, work, &prior, &target_files, refusal)?;
     refuse_links_above(work, &prior, &target_files)?;
     // Prior tracked paths absent from the target are removed (incl. staged new files).
-    let links = crate::cmd::submodule_state::gitlink_paths(&read_index(repo)?.entries);
+    let links = crate::cmd::submodule_state::gitlink_paths(&prior);
     for p in prior_paths {
         if !target_files.contains_key(p) {
             if links.contains(p) {
@@ -557,12 +547,12 @@ pub fn cmd_rm(args: &[String]) -> CliResult<()> {
         ));
     }
     if paths.is_empty() {
-        return Err(CliError::fatal(
-            "No pathspec was given. Which files should I remove?",
-        ));
+        let none = "No pathspec was given. Which files should I remove?";
+        return Err(CliError::fatal(none));
     }
     let mut repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let _lock = crate::index_lock::hold(&repo)?;
     let mut index = read_index(&repo)?;
     let targets =
         super::rm_paths::selected(&repo, &work, &index, &paths, recursive, ignore_unmatch)?;
@@ -751,6 +741,7 @@ pub fn cmd_mv(args: &[String]) -> CliResult<()> {
     }
     let mut repo = open_repo()?;
     let work = work_tree(&repo)?;
+    let _lock = crate::index_lock::hold(&repo)?;
     let mut index = read_index(&repo)?;
     // Submodules move as one entry: the gitlink, the work tree, the link to
     // the git directory and the `.gitmodules` path (git-mv).

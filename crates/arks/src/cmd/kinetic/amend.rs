@@ -238,6 +238,7 @@ pub fn cmd_amend(args: &[String]) -> CliResult<()> {
             set_workspace_head(&mut view, &ws_id, &new_wc, wc_uid);
         }
 
+        let _index = super::user_staging::hold_index(&repo)?;
         if worktree_snapshotted {
             materialize_commit_to_worktree_diff(&repo, &new_wc, Some(&wc_oid))?;
         } else {
@@ -399,6 +400,7 @@ fn amend_in_place(
         None,
     )?;
 
+    let _index = super::user_staging::hold_index(repo)?;
     if worktree_snapshotted {
         materialize_commit_to_worktree_diff(repo, &new_oid, Some(&wc_oid))?;
     } else {

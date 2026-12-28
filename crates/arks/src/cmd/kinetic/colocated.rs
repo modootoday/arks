@@ -4,6 +4,7 @@
 //! Ensures stock `git` and `arks` Kinetic operations interoperate losslessly on
 //! the same repository without index/HEAD drift, dangling refs, or leaked sidecar refs.
 
+use crate::cmd::kinetic::user_staging::UserStaging;
 use crate::cmd::kinetic::{current_at_op, flatten_tree_local};
 use crate::cmd::shared::file_times;
 use crate::error::{CliError, CliResult};
@@ -121,7 +122,12 @@ pub fn sync_index_to_tree_oid_at_with_trust(
     let oid_kind = repo.oid_kind();
     let flat = flatten_tree_local(repo, oid_kind, *tree_oid)?;
 
-    let existing_index = Index::read_path(index_path, oid_kind).ok();
+    let (_lock, existing_index) = if index_path == repo.index_path() {
+        let (lock, index) = arks_kinetic::lock_and_read_index(index_path, oid_kind)?;
+        (Some(lock), index)
+    } else {
+        (None, Index::read_path(index_path, oid_kind).ok())
+    };
     let index_mtime_sec = fs::metadata(index_path)
         .ok()
         .map(|m| file_times(&m).2)
@@ -294,10 +300,19 @@ pub fn sync_index_to_tree_oid_at_with_trust(
 
     if index_path == repo.index_path() {
         write_index(repo, &index)?;
+        arks_kinetic::note_index(index_path);
     } else {
         index.write_path(index_path, oid_kind)?;
     }
     Ok(())
+}
+
+/// Let no other Kinetic command that asks for it work in this work tree until the guard ends.
+pub fn hold_work_tree(command: &str) -> CliResult<arks_kinetic::LaneLockGuard> {
+    let repo = crate::util::open_repo()?;
+    let work_tree = arks_kinetic::worktree_id_for_repo(&repo);
+    arks_kinetic::acquire_worktree_lock(repo.common_dir(), &work_tree, command)
+        .map_err(|e| CliError::Msg(e.to_string()))
 }
 
 /// Compare-and-swap update a Git ref to `target` using its currently observed target
@@ -344,6 +359,8 @@ pub fn sync_colocated_head_and_index(
     branch_to_advance: Option<&str>,
 ) -> CliResult<()> {
     let old_head_oid = repo.head_oid().ok();
+    // Before a ref moves: a lock that stays ends the command here.
+    let staging = UserStaging::capture_since_the_start(repo, old_head_oid.as_ref())?;
     let old_head_label = crate::reflog::head_label(repo);
     let old_head_sym = current_symbolic_head(repo);
     let sig = crate::cmd::kinetic::default_signature(repo);
@@ -411,7 +428,9 @@ pub fn sync_colocated_head_and_index(
             );
         }
     }
-    sync_index_to_tree(repo, target_commit)
+    sync_index_to_tree(repo, target_commit)?;
+    staging.restore(repo, target_commit)?;
+    Ok(())
 }
 
 /// Mirror the repository's live `HEAD` state into `view` before committing a journal op

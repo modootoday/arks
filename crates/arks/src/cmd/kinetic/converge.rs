@@ -174,6 +174,7 @@ pub fn cmd_converge(args: &[String]) -> CliResult<()> {
     colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &merged_oid);
 
     let rewrites: Vec<(Oid, Oid)> = oids.iter().map(|&o| (o, merged_oid)).collect();
+    let _index = super::user_staging::hold_index(&repo)?;
     colocated::update_local_branches_pointing_at(&mut repo, &mut view, &rewrites)?;
     materialize_commit_to_worktree(&repo, &merged_oid, prev_wc.as_ref())?;
     colocated::sync_colocated_head_and_index(&mut repo, &merged_oid, head_branch.as_deref())?;

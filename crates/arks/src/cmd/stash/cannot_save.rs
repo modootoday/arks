@@ -29,11 +29,15 @@ pub(super) fn no_index_tree(what: &str, o: &PushOpts) -> CliError {
 pub(super) const NO_INDEX_TREE: &str = "Cannot save the current index state";
 
 /// What `stash push` says when there is no new entry, as git does.
-pub(super) fn not_saved(why: String) -> CliError {
+/// The entry was not stored; with `-q` git says nothing.
+pub(super) fn not_saved(why: String, status: u8, quiet: bool) -> CliError {
+    if quiet {
+        return CliError::silent(status);
+    }
     let mut text = "Cannot save the current status".to_string();
     if why.contains("File exists") {
         // The gate G17 looks for this mark.
         text.push_str("\n(STASH-001 — another process holds refs/stash.lock)");
     }
-    CliError::Exit(128, text)
+    CliError::Exit(status, text)
 }

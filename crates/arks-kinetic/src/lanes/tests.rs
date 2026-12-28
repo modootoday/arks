@@ -946,7 +946,7 @@ fn broken_sibling_hunk_never_blocks_disjoint_lane_commit() {
 }
 
 #[test]
-fn commit_lane_retries_transient_index_lock_and_warns_if_held_past_timeout() {
+fn commit_lane_waits_for_the_index_lock_and_changes_nothing_beside_one_that_stays() {
     let dir = TempDir::new().unwrap();
     let (mut repo, _) = init_repo_with_files(dir.path(), &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
     let kstore = KineticStore::open(repo.common_dir()).unwrap();
@@ -985,29 +985,37 @@ fn commit_lane_retries_transient_index_lock_and_warns_if_held_past_timeout() {
         out1.warnings
     );
 
-    // 2. Persistent lock held past retry timeout after lane ref move: returns Ok with warning.
+    // 2. A lock that stays: an error, and the lane is as before. The same call works afterwards.
     fs::write(dir.path().join("b.txt"), b"b2\n").unwrap();
     assign_file(&mut repo, &kstore, dir.path(), "lb", "b.txt", "dev", "ws-1").unwrap();
+    let before = load_lane(repo.common_dir(), "lb").unwrap();
+    let mut commit_lb = || {
+        let message = "feat(b): beside a stuck index lock\n";
+        let (author, committer) = (sig(300), sig(300));
+        commit_lane(
+            &mut repo,
+            &kstore,
+            dir.path(),
+            "lb",
+            message,
+            author,
+            committer,
+            false,
+            "dev",
+            "ws-1",
+        )
+    };
     fs::write(&lock_file, b"stuck").unwrap();
-    let out2 = commit_lane(
-        &mut repo,
-        &kstore,
-        dir.path(),
-        "lb",
-        "feat(b): warn on stuck index lock\n",
-        sig(300),
-        sig(300),
-        false,
-        "dev",
-        "ws-1",
-    )
-    .unwrap();
-    let _ = fs::remove_file(&lock_file);
-    assert!(
-        !out2.warnings.is_empty(),
-        "expected index sync warning when index.lock stays held"
-    );
-    let lb = load_lane(repo.common_dir(), "lb").unwrap();
+    let refused = commit_lb().unwrap_err().to_string();
+    assert!(refused.contains("index.lock"), "{refused}");
+    let lb = load_lane(dir.path().join(".git").as_path(), "lb").unwrap();
+    assert_eq!(lb.head_commit_oid, before.head_commit_oid);
+    assert_eq!(lb.owned_files, before.owned_files);
+
+    fs::remove_file(&lock_file).unwrap();
+    let out2 = commit_lb().unwrap();
+    assert!(out2.warnings.is_empty(), "{:?}", out2.warnings);
+    let lb = load_lane(dir.path().join(".git").as_path(), "lb").unwrap();
     assert_eq!(lb.head_commit_oid, out2.commit_oid);
     assert!(lb.owned_files.is_empty());
 }
@@ -1234,6 +1242,27 @@ fn issue_797_submodule_gitlink_lane_bump_assign_commit_and_conflict() {
         matches!(conflict_err, KineticError::LaneConflict(_)),
         "expected LaneConflict on overlapping gitlink bump, got: {conflict_err}"
     );
+}
+
+/// A command looks at the index, waits for a lock, and another run writes the index meanwhile.
+#[test]
+fn an_index_changed_during_a_wait_is_synced_from_its_new_state() {
+    let dir = TempDir::new().unwrap();
+    let (repo, head) = init_repo_with_files(dir.path(), &[("a", b"1\n"), ("b", b"1\n")]);
+    let tree = crate::lanes::projection::commit_tree_oid(&repo, &head).unwrap();
+    let sync = || crate::lanes::projection::sync_index_to_tree(&repo, Some(dir.path()), tree);
+    let path = repo.index_path();
+    sync().unwrap();
+    let mut index = Index::read_path_seen(&path, OidKind::Sha1).unwrap();
+    index.entries.retain(|e| e.path != "a");
+    let bytes = index.write(OidKind::Sha1).unwrap();
+    fs::write(&path, bytes).unwrap();
+    // `a` counts as staged for deletion by the other run; the time of `b` is written anew.
+    fs::write(dir.path().join("b"), "22\n").unwrap();
+    sync().unwrap();
+    let now = Index::read_path(&path, OidKind::Sha1).unwrap();
+    let names: Vec<&str> = now.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(names, ["b"]);
 }
 
 #[test]

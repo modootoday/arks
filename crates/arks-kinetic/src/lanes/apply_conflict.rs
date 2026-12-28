@@ -12,6 +12,7 @@ use crate::atomic::now_ms;
 use crate::conflict::ConflictManifest;
 use crate::envelope::{Visibility, upsert_change_id_trailer};
 use crate::error::KineticError;
+use crate::index_beside::hold_index;
 use crate::lanes::ops::ensure_lane_owned_by_worktree;
 use crate::lanes::projection::{
     WorkingTreeState, commit_tree_oid, composite_committed_tree, composite_committed_tree_at,
@@ -434,6 +435,7 @@ pub fn finish_apply_conflict(
     kstore.pin_gc_tree(repo, &pre_wt_tree)?;
 
     let old_head = Oid::from_hex(&target.head_commit_oid)?;
+    let _index = hold_index(repo)?;
     if let Some(side) = side {
         let source_commit = match side {
             LaneConflictSide::Ours => onto,

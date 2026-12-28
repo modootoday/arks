@@ -83,16 +83,7 @@ pub(super) fn stash_apply(
 ) -> Result<(), Stop> {
     let mut repo = open_repo()?;
     let quiet = says != Says::All;
-    {
-        let mut lock = repo.index_path().into_os_string();
-        lock.push(".lock");
-        if std::path::PathBuf::from(lock).is_file() {
-            return Err(Stop::Before(
-                "error: index.lock held; refuse stash pop/apply under concurrent writers (STASH-002)"
-                    .into(),
-            ));
-        }
-    }
+    let _lock = super::lock::hold(&repo, 128).map_err(|e| Stop::Before(e.to_string()))?;
     if drop_after {
         refuse_to_lose_entries(&repo)?;
     }

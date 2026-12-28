@@ -1,7 +1,7 @@
 //! Shared discovery / index helpers for Wave L commands.
 
 use crate::error::{CliError, CliResult};
-use arks_index::Index;
+use arks_index::{Index, IndexError};
 use arks_object::{ObjectKind, RawObject};
 use arks_repo::Repository;
 use arks_store::ObjectFormat;
@@ -477,7 +477,11 @@ pub fn work_tree_or_here(repo: &Repository, needs_one: bool) -> CliResult<PathBu
 /// Returns an empty v2 index when the index file does not yet exist.
 pub fn read_index_raw(repo: &Repository) -> CliResult<Index> {
     let path = repo.index_path();
+    if let Some(first) = Index::first_read(&path, repo.oid_kind()) {
+        return Ok(first?);
+    }
     if !path.is_file() {
+        Index::seen_none(&path);
         return Ok(Index {
             version: 2,
             entries: Vec::new(),
@@ -487,7 +491,7 @@ pub fn read_index_raw(repo: &Repository) -> CliResult<Index> {
     let kind = repo.oid_kind();
     let mut attempt = 0u8;
     loop {
-        match Index::read_path(&path, kind) {
+        match Index::read_path_seen(&path, kind) {
             Ok(idx) => return Ok(idx),
             Err(arks_index::IndexError::Io(_)) if attempt < 5 => {
                 attempt += 1;
@@ -592,6 +596,36 @@ pub fn read_index(repo: &Repository) -> CliResult<Index> {
     let mut idx = read_index_raw(repo)?;
     let _ = expand_index_if_sparse(repo, &mut idx)?;
     Ok(idx)
+}
+
+/// [`read_index`] for a command that takes the lock only afterwards: until it writes the index,
+/// every [`read_index`] gives what was read here.
+pub fn read_index_first(repo: &Repository) -> CliResult<Index> {
+    Ok(Index::read_path_first(&repo.index_path(), repo.oid_kind())?)
+}
+
+/// [`read_index`] for a command that puts a whole tree in the place of the index. An index that
+/// was cut inside its entries, or has a wrong number of them, counts as one without entries, as
+/// it does for git. So does a kind of index that arks cannot read yet. Every other one that
+/// cannot be read is an error.
+pub fn read_index_to_replace(repo: &Repository) -> CliResult<Index> {
+    match read_index(repo) {
+        Err(_) if is_replaceable(repo) => {
+            Index::count_as_empty(&repo.index_path());
+            read_index(repo)
+        }
+        index => index,
+    }
+}
+
+/// Whether the index has cut entries, or is sound and of a kind that arks cannot read yet.
+fn is_replaceable(repo: &Repository) -> bool {
+    let bytes = std::fs::read(repo.index_path()).unwrap_or_default();
+    match Index::read(&bytes, repo.oid_kind()) {
+        Err(IndexError::RefusedExtension(_) | IndexError::NameNotUtf8) => true,
+        Err(IndexError::UnknownEntryFormat(_)) => false,
+        _ => arks_index::has_cut_entries(&bytes, repo.oid_kind()),
+    }
 }
 
 pub fn write_index(repo: &Repository, index: &Index) -> CliResult<()> {

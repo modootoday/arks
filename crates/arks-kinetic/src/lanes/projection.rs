@@ -6,6 +6,7 @@ use crate::conflict::{
     ConflictExpr, ConflictManifest, SameChangePolicy, merge_text_three_way, merge_trees_algebraic,
 };
 use crate::error::KineticError;
+use crate::index_beside::{lock_and_read_index, not_synced, note_index};
 use crate::lanes::hunk::{apply_hunks_to_bytes, decompose_file_hunks, project_hunks_onto_base};
 use crate::lanes::store::validate_repo_rel_path;
 use crate::lanes::{CheckinConvertFn, HunkOwnership, LaneRecord};
@@ -13,7 +14,7 @@ use crate::snapshot::ignore::{
     IgnoreRule, append_ignore_file, is_ignored_path, load_initial_ignore_rules,
 };
 use arks_hash::ObjectFormat;
-use arks_index::{Index, IndexEntry, IndexError, sort_entries};
+use arks_index::{Index, IndexEntry, sort_entries};
 use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::{Oid, OidKind};
 use arks_repo::Repository;
@@ -21,7 +22,7 @@ use arks_store::ObjectStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone)]
 pub(crate) struct WtFileEntry {
@@ -1191,7 +1192,7 @@ pub(crate) fn sync_index_to_tree(
     let oid_kind = oid_kind_for(repo);
     let flat = flatten_tree_with_mode(repo, oid_kind, tree_oid)?;
     let index_path = repo.index_path();
-    let existing_index = Index::read_path(&index_path, oid_kind).ok();
+    let (_lock, existing_index) = lock_and_read_index(&index_path, oid_kind).map_err(not_synced)?;
     let index_mtime_sec = if existing_index.is_some() {
         fs::metadata(&index_path)
             .ok()
@@ -1355,22 +1356,12 @@ pub(crate) fn sync_index_to_tree(
         entries,
         extensions: Vec::new(),
     };
-    let started = Instant::now();
-    let timeout = Duration::from_secs(5);
-    let mut attempt = 0u64;
-    loop {
-        let unchanged = |e: &IndexEntry| no_hidden_edit(repo, work_tree, e);
-        match index.write_path_checked(&index_path, oid_kind, None, &unchanged) {
-            Ok(()) => return Ok(()),
-            Err(IndexError::LockFailed(_)) if started.elapsed() < timeout => {
-                attempt = attempt.saturating_add(1);
-                let jitter = (attempt * 19) % 45;
-                let sleep_ms = (20 + jitter).min(90);
-                std::thread::sleep(Duration::from_millis(sleep_ms));
-            }
-            Err(err) => return Err(KineticError::Io(format!("sync index: {err}"))),
-        }
-    }
+    let unchanged = |e: &IndexEntry| no_hidden_edit(repo, work_tree, e);
+    index
+        .write_path_checked(&index_path, oid_kind, None, &unchanged)
+        .map_err(not_synced)?;
+    note_index(&index_path);
+    Ok(())
 }
 
 /// Recompute `lane.owned_hunks` against `new_comp_tree` after a sibling lane
