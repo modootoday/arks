@@ -463,8 +463,8 @@ pub(crate) fn collect_inner(
     let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
     let repo_cfg = arks_config::ConfigSet::load(Some(&common_dir));
     let sub_ignore = SubmoduleIgnoreConfig::load(&work, &repo_cfg);
-    let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
-    let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
+    let trusted = crate::cmd::shared::TrustedModes::of(repo);
+    let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
     let (branch, head_abbrev) = match crate::cmd::unreadable_refs::head(repo)? {
         None => (None, None),
         Some(RefTarget::Symbolic(s)) => (

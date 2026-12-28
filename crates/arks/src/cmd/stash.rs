@@ -390,10 +390,8 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
 }
 
 fn stash_repo_flags(repo: &Repository) -> (bool, bool) {
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-    let check_filemode = cfg!(unix) && cfg.get_bool("core.filemode").unwrap_or(true);
-    let check_symlinks = cfg!(unix) && cfg.get_bool("core.symlinks").unwrap_or(true);
-    (check_filemode, check_symlinks)
+    let trusted = crate::cmd::shared::TrustedModes::of(repo);
+    (trusted.execute, cfg!(unix) && trusted.links)
 }
 
 /// Write `oid` (or remove the file when `None`) at `path` and return the

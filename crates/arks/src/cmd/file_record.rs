@@ -1,7 +1,9 @@
 //! Whether the file of an index entry was changed, by what the index knows of it.
 
-use super::shared::{CtimeCheck, index_file_mtime};
-use crate::error::CliResult;
+use super::config::bool_value;
+use super::shared::index_file_mtime;
+use crate::error::{CliError, CliResult};
+use crate::util::settings;
 use arks_config::ConfigSet;
 use arks_index::{IndexEntry, RecordFields};
 use arks_repo::Repository;
@@ -55,7 +57,19 @@ impl FileRecords {
 
 /// By `core.trustCtime` and `core.checkStat`.
 fn fields(repo: &Repository) -> CliResult<RecordFields> {
-    let trust_ctime = CtimeCheck::load(repo)? == CtimeCheck::TRUSTED;
-    let check_stat = ConfigSet::load(Some(repo.git_dir())).get("core.checkstat");
+    let config = settings(repo);
+    let trust_ctime = is_ctime_trusted(&config)?;
+    let check_stat = config.get("core.checkstat");
     Ok(RecordFields::new(trust_ctime, check_stat.as_deref()))
+}
+
+/// `core.trustCtime`, "True by default" (git-config(1)). A value that is no boolean is an error,
+/// as in git.
+pub(crate) fn is_ctime_trusted(config: &ConfigSet) -> CliResult<bool> {
+    let key = "core.trustctime";
+    let Some(value) = config.get(key) else {
+        return Ok(true);
+    };
+    bool_value(Some(&value))
+        .ok_or_else(|| CliError::fatal(format!("bad boolean config value '{value}' for '{key}'")))
 }

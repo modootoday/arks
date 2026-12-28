@@ -242,7 +242,7 @@ file	crates/arks/src/cmd/plumbing.rs	1050
 file	crates/arks/src/cmd/rebase.rs	1600
 file	crates/arks/src/cmd/revwalk.rs	1350
 file	crates/arks/src/cmd/server/mod.rs	1150
-file	crates/arks/src/cmd/shared.rs	1500
+file	crates/arks/src/cmd/shared.rs	1400
 file	crates/arks/src/cmd/status_report.rs	1050
 file	crates/arks/src/cmd/update_self.rs	1600
 file	crates/arks/src/cmd/working_tree.rs	1200

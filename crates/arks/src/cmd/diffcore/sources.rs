@@ -63,15 +63,16 @@ impl DiffWorktreeCtx {
         work: &Path,
         cli_ignore_submodules: Option<IgnoreSubmodules>,
     ) -> CliResult<Self> {
-        // The end-of-line, file mode, symlink and submodule settings are read from the
-        // common directory, as before #1161; which `config.worktree` files a linked
-        // worktree should see is a separate issue (`ConfigSet::load` reads one without
-        // `extensions.worktreeConfig`). What a file is compared by is read as everywhere
-        // (this worktree's `config.worktree` only under the extension).
+        // The end-of-line, symlink and submodule settings are read from the common
+        // directory, as before #1161; which `config.worktree` files a linked worktree
+        // should see is a separate issue (`ConfigSet::load` reads one without
+        // `extensions.worktreeConfig`). What a file is compared by, and whether its execute
+        // bit counts, is read as everywhere (this worktree's `config.worktree` only under
+        // the extension).
         let repo_cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
         let eol_cfg = crate::cmd::attr::EolConfig::from_config(&repo_cfg);
-        let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
-        let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
+        let trusted = crate::cmd::shared::TrustedModes::of(repo);
+        let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
         let records = FileRecords::load(repo)?;
         let sub_ignore = SubmoduleIgnoreConfig::load(work, &repo_cfg);
         Ok(Self {
