@@ -4,6 +4,7 @@
 //! Cite: https://git-scm.com/docs/gitrepository-layout
 //! Plan: `.spec/plan/20261109022956-worktree-submodule-residual.plan.md`
 
+mod submodules;
 mod target;
 
 use crate::cmd::shared::resolve_rev;
@@ -576,6 +577,9 @@ fn wt_remove(args: &[String]) -> CliResult<()> {
             target.path.display()
         )));
     }
+    if !force {
+        submodules::refuse(&target)?;
+    }
     if !force && !is_clean_worktree(&target.path)? {
         return Err(CliError::Msg(format!(
             "'{}' contains modified or untracked files, use --force to delete it",
@@ -624,17 +628,11 @@ fn wt_move(args: &[String]) -> CliResult<()> {
     }
     let forces = p.count("force");
     let repo = open_repo()?;
-    // SUB-008 (M20 Cx-3): stock refuses move when worktree contains submodules.
-    // Cite: https://git-scm.com/docs/git-worktree (move notes)
-    if repo.common_dir().join("modules").is_dir() || worktree_has_gitmodules(&repo, &args[0])? {
-        return Err(CliError::Msg(
-            "worktree move refused: submodules present (SUB-008 — cannot move worktree containing submodules)".into(),
-        ));
-    }
     let target = target::find(&repo, &args[0])?;
     if target.is_main {
         return Err(is_main(&args[0]));
     }
+    submodules::refuse(&target)?;
     if target.locked && forces < 2 {
         return Err(CliError::fatal(format!(
             "cannot move a locked working tree '{}'; use 'move -f -f' to override or unlock first",
@@ -664,12 +662,6 @@ fn wt_move(args: &[String]) -> CliResult<()> {
         format!("{}\n", path_to_unix(&gitfile_abs)),
     )?;
     Ok(())
-}
-
-fn worktree_has_gitmodules(repo: &Repository, path_arg: &str) -> CliResult<bool> {
-    let target = target::find(repo, path_arg)?;
-    Ok(target.path.join(".gitmodules").is_file()
-        || target.path.join(".git").join("modules").is_dir())
 }
 
 #[derive(Debug, Clone)]
