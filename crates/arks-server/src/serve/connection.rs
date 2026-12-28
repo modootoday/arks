@@ -1216,6 +1216,7 @@ fn try_handle_streaming_lfs<S: HttpStream>(
     let req = HttpRequest {
         method: meta.method.to_string(),
         path: meta.path.to_string(),
+        repo_path: String::new(),
         query: meta.query.to_string(),
         body: Vec::new(),
         git_protocol: None,

@@ -232,6 +232,7 @@ pub(super) fn dispatch_parsed_request(
     let mut req = HttpRequest {
         method,
         path: path.clone(),
+        repo_path: String::new(),
         query,
         body,
         git_protocol,
@@ -254,7 +255,7 @@ pub(super) fn dispatch_parsed_request(
         LFS_BYTES_TOTAL.fetch_add(req.body.len() as u64, Ordering::Relaxed);
     }
 
-    let resp = if let Some(gh) = &opts.github_app_webhook {
+    let mut resp = if let Some(gh) = &opts.github_app_webhook {
         if req.path == gh.config.webhook_path {
             crate::github_app_webhook::handle_github_app_webhook(
                 gh,
@@ -269,7 +270,6 @@ pub(super) fn dispatch_parsed_request(
         dispatch_authenticated_request(&mut req, is_lfs, is_tls, git_dir, opts)
     };
 
-    let mut resp = resp;
     let trace = crate::ops::RequestTrace::from_request(&req);
     trace.attach_headers(&mut resp);
     if !is_head {
