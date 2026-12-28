@@ -99,6 +99,7 @@ fn repository(dir: &Path, ahead: bool) -> String {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "a directory in use cannot be removed there")]
 fn the_command_ends_what_it_began() {
     if Command::new("git").arg("--version").output().is_err() {
         return;
