@@ -5,8 +5,8 @@ use super::types::{Key, parse_key, typed_in, value_matcher};
 use super::{Ctx, usage};
 use crate::cmd::mail::plain_io;
 use crate::error::{CliError, CliResult};
+use arks_config::ConfigLock;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
@@ -271,9 +271,6 @@ fn header_matches(sp: &Span, k: &Key) -> bool {
 
 struct Target {
     path: PathBuf,
-    lock: PathBuf,
-    /// Whether this process holds `lock` (taken before the file is read).
-    held: std::cell::Cell<bool>,
 }
 
 fn write_target(loc: &Loc) -> CliResult<Target> {
@@ -285,9 +282,6 @@ fn write_target(loc: &Loc) -> CliResult<Target> {
             common_dir(&gd).join("config")
         }
     };
-    let mut l = path.clone().into_os_string();
-    l.push(".lock");
-    let lock = PathBuf::from(l);
     // WT-006 (M20 Cx-4): a held config.worktree.lock refuses worktree config writes.
     if let Loc::File { scope: "local", .. } = loc
         && let Some(gd) = git_dir()?
@@ -303,24 +297,12 @@ fn write_target(loc: &Loc) -> CliResult<Target> {
             ));
         }
     }
-    Ok(Target {
-        path,
-        lock,
-        held: std::cell::Cell::new(false),
-    })
-}
-
-impl Drop for Target {
-    fn drop(&mut self) {
-        if self.held.get() {
-            let _ = fs::remove_file(&self.lock);
-        }
-    }
+    Ok(Target { path })
 }
 
 /// Take `<file>.lock` before the file is read, so two writers cannot both
 /// start from the same text and drop each other's key (#1015).
-fn lock_target(t: &Target) -> CliResult<()> {
+fn lock_target(t: &Target) -> CliResult<ConfigLock> {
     if let Some(parent) = t.path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -337,47 +319,20 @@ fn lock_target(t: &Target) -> CliResult<()> {
             ),
         ));
     }
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&t.lock)
-    {
-        Ok(_) => {
-            t.held.set(true);
-            Ok(())
-        }
-        Err(e) => {
-            let why = if e.kind() == std::io::ErrorKind::AlreadyExists {
-                "File exists"
-            } else {
-                io_reason(&e)
-            };
-            Err(CliError::Exit(
-                255,
-                format!(
-                    "error: could not lock config file {}: {why}",
-                    shown(&t.path)
-                ),
-            ))
-        }
-    }
-}
-
-fn commit_text(t: &Target, text: &str) -> CliResult<()> {
-    if !t.held.get() {
-        lock_target(t)?;
-    }
-    // On any failure the lock stays marked as held and `Drop` removes it.
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&t.lock)?;
-    f.write_all(text.as_bytes())?;
-    f.flush()?;
-    drop(f);
-    fs::rename(&t.lock, &t.path)?;
-    t.held.set(false);
-    Ok(())
+    ConfigLock::behind_links(&t.path).map_err(|e| {
+        let why = if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "File exists"
+        } else {
+            io_reason(&e)
+        };
+        CliError::Exit(
+            255,
+            format!(
+                "error: could not lock config file {}: {why}",
+                shown(&t.path)
+            ),
+        )
+    })
 }
 
 /// `--rename-section` and `--remove-section`, which git handles in a way of its own.
@@ -542,12 +497,12 @@ fn insert_entry(text: &str, sp: &[Span], k: &Key, value: &str) -> String {
 pub(super) fn write_action(loc: &Loc, action: &str, pos: &[String], ctx: &Ctx) -> CliResult<()> {
     let t = write_target(loc)?;
     refuse_unreadable(&t, action)?;
-    lock_target(&t)?;
+    let lock = lock_target(&t)?;
     let text = read_target(&t, action)?;
     let sp = spans(&text);
     match action {
         "rename-section" | "remove-section" => {
-            return section_edit(&t, &text, &sp, action, pos);
+            return section_edit(lock, &text, &sp, action, pos);
         }
         _ => {}
     }
@@ -658,11 +613,11 @@ pub(super) fn write_action(loc: &Loc, action: &str, pos: &[String], ctx: &Ctx) -
         }
         _ => return Err(usage("")),
     };
-    commit_text(&t, &new_text)
+    Ok(lock.replace(new_text.as_bytes())?)
 }
 
 fn section_edit(
-    t: &Target,
+    lock: ConfigLock,
     text: &str,
     sp: &[Span],
     action: &str,
@@ -761,5 +716,5 @@ fn section_edit(
         return Err(CliError::fatal(format!("no such section: {old}")));
     }
     out.push_str(&text[at..]);
-    commit_text(t, &out)
+    Ok(lock.replace(out.as_bytes())?)
 }
