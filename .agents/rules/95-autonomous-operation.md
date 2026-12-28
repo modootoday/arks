@@ -25,6 +25,9 @@ decisions `.spec/adr/20261124000000-autonomous-operation-until-completion.adr.md
    step, leave a draft PR, report, and move on.
 5. Claim only from Docker clean-room receipts; host runs are advisory.
 6. Commit as the owner noreply identity via per-command env vars; no trailers.
+7. Check waiting packages together on one integration head per line (SoT §7.6): lint, own tests and
+   the comparison with Git for each package, the whole suite once for the train.
+8. Run an old issue on the current tip before writing code for it; close what is repaired (SoT §7.7).
 
 ## Must not
 

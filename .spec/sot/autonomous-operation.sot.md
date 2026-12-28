@@ -3,7 +3,7 @@ id: sot:root/autonomous-operation
 title: Autonomous operation — unattended agent governance until final completion
 status: active
 created: 2026-11-24T00:00:00Z
-updated: 2026-12-15T00:00:00Z
+updated: 2026-12-29T00:00:00Z
 tags: [agents, governance, autonomy, unattended, permissions, merge, escalation, honesty, completion, agy, parallelism]
 verify: manual
 rel:
@@ -28,7 +28,7 @@ rel:
 
 # Autonomous operation
 
-Version **2.2.0**. This SoT defines how AI agents run arks **without a human in the loop** until
+Version **2.3.0**. This SoT defines how AI agents run arks **without a human in the loop** until
 the program reaches final completion (§11), and which decisions stay with the owner. It owns the
 *process* of unattended work. Product meaning stays with the domain SoTs; this SoT never makes a
 product claim.
@@ -206,6 +206,27 @@ Notes:
    open PRs, or merge.
 5. **Shared resources.** One Docker clean-room run at a time per host; corpus outputs go outside
    the repository (scratch space) and are moved out before any commit.
+6. **Integration train.** When several packages wait for the same line, the integrator checks them
+   together instead of one by one:
+   1. A package alone gets lint, its own tests, the tests of the commands it touches, and its
+      comparison with stock Git. It does not get the whole suite.
+   2. Packages that another agent has read and passed are put on one local integration head per
+      release line, at most eight, with their commits apart. The whole suite, the other crates and
+      the gates run **once** on that head.
+   3. When the head is red, the package at fault leaves the train, its owner repairs it, and the
+      others go on. A failure without a known cause stops the train.
+   4. A package that only moves to a new base keeps its results when `git range-diff` shows every
+      commit as equal and lint passes on the new base. Required CI still tests the merge.
+   5. No long run starts on a head whose base will still change.
+   6. Test files may run in groups beside each other. The number of groups comes from a
+      measurement on the host. A test is never changed, skipped or weakened to make it fit.
+7. **Issues before code.** Before new code is written for an old issue, its commands run on the
+   current tip of each affected line and on stock Git. An issue that is already repaired is closed
+   with that evidence. New findings that lose no data, do not crash and are no step back against a
+   release go to one collected issue, not to one issue each.
+8. **Distance to a release.** For each release line the integrator keeps one count of open issues in
+   five states: merged and to be checked, code written, partly written, not begun, waiting for the
+   owner. An estimate of a release date names this count and the measured rate it rests on.
 
 ## 8. Identity, attribution and commits
 
