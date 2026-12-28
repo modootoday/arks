@@ -23,6 +23,7 @@ use super::store::{
 };
 use super::{ActiveTab, RepoContext, format_timestamp, html_escape, render_page};
 use crate::http::{HttpRequest, HttpResponse};
+use crate::web::core::url_encode_component;
 use arks_repo::Repository;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -640,6 +641,12 @@ pub fn handle_download_asset(repo: &Repository, id_str: &str, filename: &str) ->
     }
 }
 
+/// The pattern of a branch rule as part of an address; its slashes stay.
+fn rule_address(pattern: &str) -> String {
+    let parts: Vec<String> = pattern.split('/').map(url_encode_component).collect();
+    parts.join("/")
+}
+
 /// Render `GET /settings/branches` — Branch Protection Rules UI.
 pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse {
     let m = ctx.mount_prefix();
@@ -668,7 +675,7 @@ pub fn render_branch_rules(repo: &Repository, ctx: &RepoContext) -> HttpResponse
             r.block_delete,
             r.require_attestation,
             r.require_signed_attestation,
-            html_escape(&r.pattern),
+            rule_address(&r.pattern),
         ));
     }
     if rows.is_empty() {

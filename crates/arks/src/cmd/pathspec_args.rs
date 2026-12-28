@@ -3,7 +3,7 @@
 
 use super::attr::{AttrValue, Attributes};
 use super::config::bool_value;
-use super::pathspec::{Everything, Pathspec, Place, Settings};
+use super::pathspec::{Everything, Pathspec, Place, Settings, below};
 use crate::error::{CliError, CliResult};
 use crate::util::cwd;
 use arks_index::Index;
@@ -103,6 +103,39 @@ fn read_in(
         noglob: setting(NOGLOB)?,
         icase: setting(ICASE)?,
     };
+    in_place(work, cwd, args, everything, |place, args| {
+        Pathspec::parse(args, place, &settings).map_err(|e| CliError::fatal(e.to_string()))
+    })
+}
+
+/// The paths below the top of the work tree that `args` name, for a command that takes
+/// paths and no patterns. They end before the first path outside of the work tree; the
+/// error for that one is the second value.
+pub(crate) fn plain_paths(
+    work: &Path,
+    typed: &[String],
+) -> CliResult<(Vec<String>, Option<CliError>)> {
+    in_place(work, &cwd()?, typed, Everything::WorkTree, |place, args| {
+        let mut paths = Vec::new();
+        for (arg, typed) in args.iter().zip(typed) {
+            let Some((path, _)) = below(arg, place) else {
+                let top = place.top;
+                let refused = format!("'{typed}' is outside repository at '{top}'");
+                return Ok((paths, Some(CliError::fatal(refused))));
+            };
+            paths.push(path);
+        }
+        Ok((paths, None))
+    })
+}
+
+fn in_place<T>(
+    work: &Path,
+    cwd: &Path,
+    args: &[String],
+    everything: Everything,
+    read: impl FnOnce(&Place<'_>, &[String]) -> CliResult<T>,
+) -> CliResult<T> {
     let top = real(work);
     // Outside of the work tree (`--work-tree`), stock git reads the arguments at its top.
     let cwd = real(cwd);
@@ -119,7 +152,7 @@ fn read_in(
         .iter()
         .map(|a| a.replace('\\', "/"))
         .collect::<Vec<_>>()[..];
-    Pathspec::parse(args, &place, &settings).map_err(|e| CliError::fatal(e.to_string()))
+    read(&place, args)
 }
 
 /// The directory as Git for Windows writes it in a message and in a `.git` file, `C:/r`;

@@ -43,6 +43,8 @@ struct SwitchOpts {
     /// conflict too: always for `switch`, for `checkout` only when `-b <new>`
     /// is all there is, without `--`.
     keeps_tree: bool,
+    /// `--no-overwrite-ignore`.
+    keeps_ignored: bool,
 }
 
 fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
@@ -76,6 +78,7 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
         force: p.on(force_key) || p.on("force"),
         detach: p.on("detach"),
         keeps_tree: force_key != "force" || (p.opts().count() == 1 && p.value("-b").is_some()),
+        keeps_ignored: p.flag("overwrite-ignore") == Some(false),
         track,
         guess: match p.flag("guess") {
             Some(guess) => guess,
@@ -231,7 +234,7 @@ fn create_and_switch(
         Vec::new()
     } else {
         operation::refuse_unmerged(&repo)?;
-        move_files(&repo, &work, head.as_ref(), &oid)?
+        move_files(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)?
     };
     let from = crate::reflog::head_label(&repo);
     let old_tip = repo.refs().resolve(&full).ok();
@@ -461,7 +464,7 @@ fn stay_on_head(o: &SwitchOpts) -> CliResult<()> {
         if o.force {
             crate::cmd::working_tree::hard_reset_tree(&repo, &work, &head, Refusal::First)?;
         } else {
-            first_checkout(&repo, &work, Some(&head), &head)?;
+            first_checkout(&repo, &work, Some(&head), &head, false)?;
         }
     }
     operation::end(&repo, !o.quiet)
@@ -562,7 +565,7 @@ pub(crate) fn branch_ref(name: &str) -> String {
 /// Refuse to attach `HEAD` to a branch another worktree has checked out: two
 /// checkouts of one branch leave the other one stale after a commit
 /// (git-checkout: "fatal: '<name>' is already used by worktree at '<path>'").
-fn refuse_branch_held_elsewhere(
+pub(super) fn refuse_branch_held_elsewhere(
     repo: &arks_repo::Repository,
     name: &str,
     full: &str,
@@ -610,7 +613,7 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     } else if !(same_oid && index_populated) {
         let work = work_tree(&repo)?;
         let head = repo.head_oid().ok();
-        if !first_checkout(&repo, &work, head.as_ref(), &oid)? {
+        if !first_checkout(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)? {
             carried = crate::cmd::switch_tree::two_way_switch(&repo, &work, head.as_ref(), &oid)?;
         }
     }
@@ -665,7 +668,7 @@ fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
         crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
         Vec::new()
     } else {
-        move_files(&repo, &work, head.as_ref(), &oid)?
+        move_files(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)?
     };
     let from = crate::reflog::head_label(&repo);
     repo.refs_mut().update("HEAD", &oid, None)?;

@@ -183,7 +183,7 @@ pub fn cmd_reset(args: &[String]) -> CliResult<()> {
         }
         return Ok(());
     }
-    if mode == "keep" && unborn {
+    if mode == "keep" && repo.head_oid().is_err() {
         return Err(reset_head::nothing_to_keep(&rev));
     }
     if mode == "keep" {
@@ -338,7 +338,32 @@ pub(crate) fn may_reset_hard(
     let mut prior = read_index(repo)?.entries;
     marked::look_at_present_files(repo, work, &mut prior);
     let files = crate::cmd::switch_tree::commit_files(repo, target)?;
-    marked::Marks::before_reset(repo, work, &prior, &files, refusal).map(drop)
+    marked::Marks::before_reset(repo, work, &prior, &files, refusal)?;
+    refuse_links_above(work, &prior, &files)
+}
+
+/// Refuse to write a file of `target` below a symbolic link that stays, before anything is changed.
+fn refuse_links_above(
+    work: &Path,
+    prior: &[IndexEntry],
+    target: &HashMap<String, crate::cmd::switch_tree::TreeFile>,
+) -> CliResult<()> {
+    let prior: HashSet<&str> = prior.iter().map(|e| e.path.as_str()).collect();
+    for path in target.keys() {
+        for (end, _) in path.match_indices('/') {
+            let above = &path[..end];
+            if prior.contains(above) && !target.contains_key(above) {
+                continue;
+            }
+            if fs::symlink_metadata(work.join(above)).is_ok_and(|m| m.file_type().is_symlink()) {
+                let part = above.rsplit('/').next().unwrap_or(above);
+                return Err(CliError::Msg(format!(
+                    "refusing to traverse symlink directory '{part}' for '{path}'"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reset_tree_paths(
@@ -348,38 +373,14 @@ fn reset_tree_paths(
     prior: &[IndexEntry],
     refusal: Refusal,
 ) -> CliResult<()> {
+    arks_index::refuse_locked(&repo.index_path())?;
     let mut prior = prior.to_vec();
     marked::look_at_present_files(repo, work, &mut prior);
     let prior_paths: Vec<String> = prior.iter().map(|e| e.path.clone()).collect();
     let prior_paths = prior_paths.as_slice();
     let target_files = crate::cmd::switch_tree::commit_files(repo, target)?;
     let marks = marked::Marks::before_reset(repo, work, &prior, &target_files, refusal)?;
-    let prior_set: HashSet<&str> = prior_paths.iter().map(String::as_str).collect();
-    // Fail closed BEFORE removing prior paths or writing index if any target path
-    // would traverse an untracked symlink ancestor inside the worktree.
-    for path in target_files.keys() {
-        let mut cur = work.to_path_buf();
-        let mut parts = path.split('/').peekable();
-        let mut prefix = String::new();
-        while let Some(part) = parts.next() {
-            if parts.peek().is_none() {
-                break;
-            }
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(part);
-            cur.push(part);
-            if prior_set.contains(prefix.as_str()) && !target_files.contains_key(&prefix) {
-                continue;
-            }
-            if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(CliError::Msg(format!(
-                    "refusing to traverse symlink directory '{part}' for '{path}'"
-                )));
-            }
-        }
-    }
+    refuse_links_above(work, &prior, &target_files)?;
     // Prior tracked paths absent from the target are removed (incl. staged new files).
     let links = crate::cmd::submodule_state::gitlink_paths(&read_index(repo)?.entries);
     for p in prior_paths {

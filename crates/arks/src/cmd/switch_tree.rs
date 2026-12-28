@@ -7,6 +7,8 @@
 //! untracked file would be overwritten.
 //! Cite: `.spec/sot/cloud-agent-dropin.sot.md` §O.
 
+use crate::cmd::in_the_way::{InTheWay, edited_below};
+use crate::cmd::replay_room::Room;
 use crate::cmd::shared::{file_mode, file_times, index_stat_matches};
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
@@ -202,6 +204,47 @@ fn move_gitlinks(
     Ok(())
 }
 
+/// The refusal of a switch in the words of a merge; the lines with files stay as they are.
+pub(crate) fn of_a_merge(e: CliError) -> CliError {
+    let CliError::Msg(text) = e else {
+        return e;
+    };
+    let lines = text.lines().map(|line| match line.strip_prefix('\t') {
+        Some(_) => line.to_string(),
+        None => line
+            .replace("by checkout", "by merge")
+            .replace("switch branches", "merge"),
+    });
+    CliError::Msg(lines.collect::<Vec<_>>().join("\n"))
+}
+
+/// Whether the file at `path` has the content of `want` already.
+fn is_as_wanted(
+    repo: &Repository,
+    work: &Path,
+    eol_cfg: &crate::cmd::attr::EolConfig,
+    path: &str,
+    want: &TreeFile,
+) -> bool {
+    let abs = work.join(path);
+    let Ok(meta) = fs::symlink_metadata(&abs) else {
+        return false;
+    };
+    let oid = if meta.file_type().is_symlink() {
+        crate::cmd::shared::read_link_git_bytes(&abs)
+            .ok()
+            .and_then(|b| {
+                let blob = RawObject::new(ObjectKind::Blob, b);
+                blob.oid(repo.object_format()).ok()
+            })
+    } else {
+        fs::read(&abs)
+            .ok()
+            .and_then(|b| eol_cfg.worktree_blob_oid(repo, work, path, None, &b).ok())
+    };
+    meta.file_type().is_symlink() == (want.mode == 0o120000) && oid == Some(want.oid)
+}
+
 /// Switch the index and working tree from `from` (HEAD, `None` = unborn) to `to`.
 /// Returns the carried local changes as `X\tpath` lines (git prints them on stdout).
 pub(crate) fn two_way_switch(
@@ -215,6 +258,7 @@ pub(crate) fn two_way_switch(
         None => None,
     };
     let to_tree = tree_oid_of(repo, to)?;
+    arks_index::refuse_locked(&repo.index_path())?;
     let mut index = read_index(repo)?;
     if index.entries.iter().any(|e| e.stage() != 0) {
         return Err(CliError::Msg(
@@ -244,7 +288,6 @@ pub(crate) fn two_way_switch(
     )?;
 
     let mut conflicts = Vec::new();
-    let mut untracked = Vec::new();
     let mut updates: Vec<(String, Option<TreeFile>)> = Vec::with_capacity(pairs.len());
     let mut gitlinks: Vec<(String, Option<TreeFile>)> = Vec::new();
     let mut index_matches_to = index_matched_from;
@@ -297,67 +340,50 @@ pub(crate) fn two_way_switch(
             conflicts.push(p.to_owned());
             continue;
         }
-        if iv.is_some() {
-            if !worktree_clean(repo, work, &eol_cfg, p, iv)? {
-                index_matches_to = false;
-                conflicts.push(p.to_owned());
-                continue;
-            }
-        } else if let Some(target_file) = tv
-            && !makes_room(work, &leaving, p)
-            && let Ok(meta) = fs::symlink_metadata(work.join(p))
-        {
-            let same = if meta.file_type().is_symlink() {
-                target_file.mode == 0o120000
-                    && crate::cmd::shared::read_link_git_bytes(&work.join(p))
-                        .ok()
-                        .and_then(|b| {
-                            RawObject::new(ObjectKind::Blob, b)
-                                .oid(repo.object_format())
-                                .ok()
-                        })
-                        == Some(target_file.oid)
-            } else if meta.is_file() {
-                target_file.mode != 0o120000
-                    && fs::read(work.join(p))
-                        .ok()
-                        .and_then(|b| eol_cfg.worktree_blob_oid(repo, work, p, None, &b).ok())
-                        == Some(target_file.oid)
-            } else {
-                false
-            };
-            if !same {
-                untracked.push(p.to_owned());
-                continue;
-            }
+        if iv.is_some() && !worktree_clean(repo, work, &eol_cfg, p, iv)? {
+            index_matches_to = false;
+            conflicts.push(p.to_owned());
+            continue;
         }
         updates.push((p.to_owned(), tv));
     }
 
-    if !conflicts.is_empty() || !untracked.is_empty() {
-        let mut msg = String::new();
-        if !conflicts.is_empty() {
-            msg.push_str(
-                "Your local changes to the following files would be overwritten by checkout:\n",
-            );
-            for c in &conflicts {
-                msg.push_str(&format!("\t{c}\n"));
-            }
-            msg.push_str("Please commit your changes or stash them before you switch branches.\n");
-        }
-        if !untracked.is_empty() {
-            msg.push_str(
-                "The following untracked working tree files would be overwritten by checkout:\n",
-            );
-            for c in &untracked {
-                msg.push_str(&format!("\t{c}\n"));
-            }
-            msg.push_str("Please move or remove them before you switch branches.\n");
-        }
-        msg.push_str("Aborting");
-        return Err(CliError::Msg(msg));
+    let staged = |path: &str| {
+        let at = |e: &IndexEntry| e.path.as_bytes().cmp(path.as_bytes());
+        index.entries.binary_search_by(at).is_ok()
+    };
+    let gone: std::collections::HashSet<&str> = updates
+        .iter()
+        .filter(|(_, to)| to.is_none())
+        .map(|(p, _)| p.as_str())
+        .collect();
+    let new = updates.iter().filter_map(|(p, to)| {
+        let same = from.is_none() && is_as_wanted(repo, work, &eol_cfg, p, to.as_ref()?);
+        let wanted = to.is_some() && !same && !staged(p) && !makes_room(work, &leaving, p);
+        wanted.then_some(p.as_str())
+    });
+    let new: Vec<&str> = new.collect();
+    let edited = edited_below(repo, work, &index, &new, |path| gone.contains(path))?;
+    if !edited.is_empty() {
+        conflicts.extend(edited);
+        conflicts.sort();
+    }
+    // As in git, what is staged below a new file goes with the directory, when the work tree
+    // still has what was staged.
+    let in_the_way = InTheWay::of(work, new.iter().copied(), false, |below, path| {
+        gone.contains(path)
+            || (below.is_some() && staged(path))
+            || crate::cmd::merge_engine::is_tracked_by_other_case(work, path, &gone)
+    });
+    if !conflicts.is_empty() || !in_the_way.is_empty() {
+        return Err(CliError::Msg(in_the_way.text(
+            &conflicts,
+            "checkout",
+            "switch branches",
+        )));
     }
 
+    look_above(work, &updates, staged)?;
     let mut removals: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut writes: Vec<(String, TreeFile)> = Vec::new();
     remove_submodules(work, &gitlinks, &updates, &mut removals);
@@ -373,11 +399,17 @@ pub(crate) fn two_way_switch(
         }
     }
 
+    let mut room = Room::new(work, staged);
+    for (p, _) in writes.iter().filter(|(p, _)| !staged(p)) {
+        room.make(p, false);
+    }
+
     // Fail closed BEFORE writing if any target path would traverse an existing symlink ancestor.
     for (p, _) in &writes {
         verify_no_symlink_ancestors(work, p)?;
     }
 
+    let sparse = crate::cmd::sparse_checkout::is_sparse(repo);
     let mut inserts: Vec<IndexEntry> = Vec::new();
     let mut replaced_existing = false;
     for (p, f) in writes {
@@ -415,7 +447,7 @@ pub(crate) fn two_way_switch(
         };
         #[cfg(not(unix))]
         let (dev, ino, uid, gid) = (0, 0, 0, 0);
-        let new_entry = IndexEntry {
+        let mut new_entry = IndexEntry {
             ctime_sec,
             ctime_nsec,
             mtime_sec,
@@ -443,6 +475,11 @@ pub(crate) fn two_way_switch(
             .entries
             .binary_search_by(|e| e.path.as_bytes().cmp(p.as_bytes()))
         {
+            // The mark of `update-index --skip-worktree` stays, that of a sparse checkout is set
+            // by its patterns.
+            if !sparse && index.entries[pos].is_skip_worktree() {
+                crate::cmd::sparse_checkout::set_skip_worktree(&mut new_entry, true);
+            }
             index.entries[pos] = new_entry;
             replaced_existing = true;
         } else {
@@ -455,6 +492,17 @@ pub(crate) fn two_way_switch(
         index.entries.retain(|e| !removals.contains(&e.path));
     }
     if !inserts.is_empty() {
+        let new: std::collections::HashSet<&str> =
+            inserts.iter().map(|e| e.path.as_str()).collect();
+        fn above(path: &str) -> impl Iterator<Item = &str> {
+            path.match_indices('/').map(|(end, _)| &path[..end])
+        }
+        let dirs: std::collections::HashSet<&str> =
+            new.iter().flat_map(|path| above(path)).collect();
+        // No name can be a file and a directory.
+        index.entries.retain(|e| {
+            !dirs.contains(e.path.as_str()) && !above(&e.path).any(|dir| new.contains(dir))
+        });
         index.entries.extend(inserts);
         sort_entries(&mut index.entries);
     }
@@ -499,20 +547,42 @@ pub(crate) fn two_way_switch(
     Ok(carried)
 }
 
+/// Refuse to write below a symbolic link before anything is changed. One above a new file gives
+/// way or is in the way as an untracked file; one above a known file does not give way.
+fn look_above(
+    work: &Path,
+    updates: &[(String, Option<TreeFile>)],
+    known: impl Fn(&str) -> bool,
+) -> CliResult<()> {
+    for (path, _) in updates.iter().filter(|(_, to)| to.is_some()) {
+        if known(path) {
+            verify_no_symlink_ancestors(work, path)?;
+        } else {
+            refuse_unsafe_name(path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a path with a part that is no name of a file in the work tree.
+fn refuse_unsafe_name(rel: &str) -> CliResult<()> {
+    let unsafe_part = |part: &str| {
+        matches!(part, "" | "." | "..")
+            || part.contains(['\\', '\0'])
+            || part.eq_ignore_ascii_case(".git")
+    };
+    match rel.split('/').any(unsafe_part) {
+        true => Err(CliError::Msg(format!("unsafe worktree path '{rel}'"))),
+        false => Ok(()),
+    }
+}
+
 /// Refuse to write a worktree path whose ancestor directory inside `work` is a symlink.
 pub(crate) fn verify_no_symlink_ancestors(work: &Path, rel: &str) -> CliResult<()> {
+    refuse_unsafe_name(rel)?;
     let mut cur = work.to_path_buf();
     let mut parts = rel.split('/').peekable();
     while let Some(part) = parts.next() {
-        if part.is_empty()
-            || part == "."
-            || part == ".."
-            || part.contains('\\')
-            || part.contains('\0')
-            || part.eq_ignore_ascii_case(".git")
-        {
-            return Err(CliError::Msg(format!("unsafe worktree path '{rel}'")));
-        }
         if parts.peek().is_none() {
             break;
         }

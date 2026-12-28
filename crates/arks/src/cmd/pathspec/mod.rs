@@ -21,6 +21,7 @@ mod tests;
 mod wildcard;
 
 use super::attr::AttrValue;
+pub(crate) use parse::below;
 use std::collections::BTreeMap;
 use std::fmt;
 use wildcard::Wildcard;

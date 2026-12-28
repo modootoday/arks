@@ -93,6 +93,31 @@ fn files_of_the_user_stay() {
     assert_eq!(std::fs::read_to_string(r.join("f")).unwrap(), "mine");
 }
 
+/// Other than at a pull into a branch with commits: an ignored file stays, and the pull stops.
+#[test]
+fn ignored_files_of_the_user_stay() {
+    for (mine, staged) in [("f", false), ("d", false), ("f/in", false), ("d", true)] {
+        let tmp = two_repositories();
+        let (s, r) = (tmp.path().join("s"), tmp.path().join("r"));
+        std::fs::create_dir(s.join("d")).unwrap();
+        std::fs::write(s.join("d/new"), "new").unwrap();
+        say(&s, &["add", "d"]);
+        say(&s, &["commit", "-qm", "3"]);
+        std::fs::write(r.join(".git/info/exclude"), "f\nd\nin\n").unwrap();
+        std::fs::create_dir_all(r.join(mine).parent().unwrap()).unwrap();
+        std::fs::write(r.join(mine), "mine").unwrap();
+        if staged {
+            say(&r, &["add", "-f", mine]);
+            std::fs::write(r.join(mine), "edited").unwrap();
+        }
+        let before = std::fs::read_to_string(r.join(mine)).unwrap();
+        let out = arks(&r, &["pull", "-q", "../s", "main"]);
+        assert_eq!(out.status.code(), Some(1), "{mine}: {out:?}");
+        assert_eq!(std::fs::read_to_string(r.join(mine)).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&r).unwrap().count(), 2, "{mine}");
+    }
+}
+
 #[test]
 fn several_branches_have_no_common_start() {
     let tmp = two_repositories();
