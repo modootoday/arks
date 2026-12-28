@@ -191,9 +191,80 @@ fn settings_that_name_the_remote_follow_it() {
 }
 
 #[test]
+fn a_remote_without_a_url_is_a_remote() {
+    for config in [
+        "[remote \"o\"]\n\tfetch = +refs/heads/*:refs/remotes/o/*\n",
+        "[remote \"o\"]\n\tpushurl = p1\n",
+        "[remote \"o\"]\n\tprune = true\n",
+    ] {
+        for args in CHANGES.iter().chain(&[
+            "remote",
+            "remote -v",
+            "remote add o z",
+            "remote get-url o",
+            "remote get-url --push --all o",
+        ]) {
+            as_git(config.as_bytes(), args);
+        }
+    }
+}
+
+#[test]
+fn only_a_remote_of_the_repository_is_changed() {
+    for args in CHANGES
+        .iter()
+        .chain(&["remote", "remote -v", "remote add o z"])
+    {
+        let left = ["git", ARKS].map(|program| {
+            let repo = Repo::new(b"", REFS);
+            fs::write(repo.global(), O).unwrap();
+            let words: Vec<&str> = args.split(' ').collect();
+            repo.after(program, &words)
+        });
+        assert_eq!(left[1], left[0], "{args}");
+    }
+}
+
+#[test]
+fn urls_are_shown_as_they_are_used() {
+    let instead = format!("{O}[url \"zz/\"]\n\tinsteadOf = u\n");
+    let push = format!("{O}[url \"zz/\"]\n\tpushInsteadOf = u\n");
+    let filter = format!("{O}\tpartialCloneFilter = blob:none\n");
+    let nested = format!("[remote \"o/a\"]\n\turl = u2\n{O}");
+    for config in [instead, push, filter, nested] {
+        for args in [
+            "remote",
+            "remote -v",
+            "remote get-url o",
+            "remote get-url --push o",
+        ] {
+            as_git(config.as_bytes(), args);
+        }
+    }
+}
+
+#[test]
 fn the_case_of_the_section_counts() {
     let config = O.replace("remote", "REMOTE");
     for args in ["remote rename o q", "remote remove o"] {
         as_git(config.as_bytes(), args);
     }
+}
+
+/// As git 2.56.1. 2.43.0 takes these names.
+#[test]
+fn a_name_within_another_remote_is_refused() {
+    let config = format!("{O}[remote \"a/b\"]\n\turl = u\n");
+    for (name, why) in [
+        ("o/b", "'o/b' is a subset of existing remote 'o'"),
+        ("a", "'a' is a superset of existing remote 'a/b'"),
+    ] {
+        let repo = Repo::new(config.as_bytes(), &[]);
+        let before = fs::read(repo.config()).unwrap();
+        let (code, _, err, after, ..) = repo.after(ARKS, &["remote", "add", name, "z"]);
+        assert_eq!((code, err), (128, format!("fatal: remote name {why}\n")));
+        assert_eq!(after, before);
+    }
+    let repo = Repo::new(config.as_bytes(), &[]);
+    assert_eq!(repo.after(ARKS, &["remote", "add", "ob", "z"]).0, 0);
 }
