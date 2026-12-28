@@ -55,8 +55,6 @@ const SSH_LOCAL_WINDOW_REFILL_THRESHOLD: u32 = 512 * 1024;
 const SSH_LOCAL_MAX_PACKET: u32 = 32_768;
 /// Maximum unread inbound channel bytes buffered in `SshChannelPipe.inbox` (4 MiB).
 const SSH_CHANNEL_INBOX_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Lifetime in seconds for ephemeral `git-lfs-authenticate` Bearer tokens.
-const SSH_LFS_TOKEN_TTL_SECS: u64 = 3600;
 /// Default byte threshold for automatic RFC 4253 §9 SSH session rekeying (1 GiB).
 const SSH_DEFAULT_REKEY_BYTES: u64 = 1024 * 1024 * 1024;
 /// Minimum allowed byte threshold when overriding via `ARKS_SSH_REKEY_BYTES`.

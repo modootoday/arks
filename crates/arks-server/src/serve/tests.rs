@@ -858,8 +858,8 @@ fn the_header_of_git_lfs_authenticate_opens_batch_and_objects() {
         format!("arks_lfs_serve_test_down_{id}"),
         format!("arks_lfs_serve_test_up_{id}"),
     );
-    crate::lfs::register_ssh_lfs_token_for_user(download.clone(), &repo, false, 600, Some("u"));
-    crate::lfs::register_ssh_lfs_token_for_user(upload.clone(), &repo, true, 600, Some("u"));
+    crate::lfs_ssh::register_ssh_lfs_token_for_user(download.clone(), &repo, false, 600, Some("u"));
+    crate::lfs_ssh::register_ssh_lfs_token_for_user(upload.clone(), &repo, true, 600, Some("u"));
 
     for (multi_repo_root, basic) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut opts = ServeHttpOptions {

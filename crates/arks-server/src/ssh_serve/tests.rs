@@ -4,7 +4,7 @@ use super::auth::{
 };
 use super::channel::{
     SshChannelPipe, dispatch_git_exec_to_pack, open_ssh_repo, parse_git_exec_service,
-    run_session_channel_pack, sanitize_lfs_repo_arg,
+    run_session_channel_pack,
 };
 use super::transport::{
     PeerKexInit, SshTransport, encrypted_transport_selfcheck, is_wrong_kex_guess,
@@ -663,53 +663,6 @@ fn publickey_query_rejects_cert_algorithm_header_mismatch() {
         &cert,
         "alice"
     ));
-}
-
-#[test]
-fn sanitize_lfs_repo_arg_hardens_single_and_multi_repo_modes() {
-    // Single-repo omits path segment for `.` / empty / `/`.
-    assert_eq!(sanitize_lfs_repo_arg(".", true).unwrap(), None);
-    assert_eq!(sanitize_lfs_repo_arg("", true).unwrap(), None);
-    assert_eq!(sanitize_lfs_repo_arg("/", true).unwrap(), None);
-    assert_eq!(
-        sanitize_lfs_repo_arg("/demo.git", true).unwrap().as_deref(),
-        Some("demo.git")
-    );
-
-    // Multi-repo rejects empty or `.`.
-    assert!(sanitize_lfs_repo_arg(".", false).is_err());
-    assert!(sanitize_lfs_repo_arg("", false).is_err());
-    assert_eq!(
-        sanitize_lfs_repo_arg("/org/demo.git", false)
-            .unwrap()
-            .as_deref(),
-        Some("org/demo.git")
-    );
-
-    // Both single-repo and multi-repo reject traversal, query, fragment, backslash, whitespace, control chars.
-    for bad in [
-        "../secret.git",
-        "repo/../secret",
-        "repo\\evil",
-        "repo?foo=bar",
-        "repo#frag",
-        "repo name",
-        "repo\tname",
-        "repo\r\n",
-        "repo\0x",
-        ".hidden.git",
-        "org/.hidden",
-        "a//b",
-    ] {
-        assert!(
-            sanitize_lfs_repo_arg(bad, true).is_err(),
-            "single-repo must reject {bad:?}"
-        );
-        assert!(
-            sanitize_lfs_repo_arg(bad, false).is_err(),
-            "multi-repo must reject {bad:?}"
-        );
-    }
 }
 
 #[test]

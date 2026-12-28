@@ -193,9 +193,8 @@ file	crates/arks-remote/src/credential.rs	1450
 file	crates/arks-remote/src/fetch.rs	1450
 file	crates/arks-revset/src/eval.rs	1100
 file	crates/arks-server/src/ref_gate.rs	1150
-file	crates/arks-server/src/serve/connection.rs	1400
+file	crates/arks-server/src/serve/connection.rs	1350
 file	crates/arks-server/src/ssh_pq_crypto.rs	1250
-file	crates/arks-server/src/ssh_serve/channel.rs	1050
 file	crates/arks-server/src/ssh_serve/transport.rs	1050
 file	crates/arks-server/src/v2.rs	1150
 file	crates/arks-server/src/web_ui/actions.rs	1100
@@ -323,7 +322,6 @@ function	crates/arks-revset/src/eval.rs::eval_set_depth	300
 function	crates/arks-revset/src/lexer.rs::tokenize	200
 function	crates/arks-revset/src/parser.rs::Parser<'_>::parse_function	200
 function	crates/arks-server/src/fabric.rs::handle_fabric_sync_as	250
-function	crates/arks-server/src/http.rs::handle_smart_http_auth_opts	200
 function	crates/arks-server/src/push_onto.rs::execute_push_onto_as	400
 function	crates/arks-server/src/receive.rs::receive_pack_with	450
 function	crates/arks-server/src/serve/connection.rs::handle_connection_io	450

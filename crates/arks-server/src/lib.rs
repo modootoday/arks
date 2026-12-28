@@ -19,6 +19,7 @@ pub mod kinetic_wave;
 pub mod lfs;
 pub mod lfs_locks;
 pub mod lfs_s3;
+mod lfs_ssh;
 pub mod ops;
 pub mod ops_p2;
 pub mod proxy;

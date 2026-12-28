@@ -9,10 +9,11 @@ use super::{
 };
 use crate::error::ServerError;
 use crate::http::{HttpRequest, HttpResponse};
+use crate::lfs_ssh::resolve_lfs_stream_repo_dir;
 use arks_repo::Repository;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -1017,63 +1018,6 @@ pub(crate) fn parse_lfs_object_route(path: &str) -> Option<(&str, &str)> {
     crate::lfs::is_valid_oid(oid).then_some((prefix, oid))
 }
 
-fn is_valid_repo_seg(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg.len() <= 80
-        && !seg.starts_with('.')
-        && !seg.contains("..")
-        && seg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-fn find_repo_dir_in(base: &Path, name: &str) -> Option<PathBuf> {
-    let clean = name.trim_end_matches(".git");
-    if !is_valid_repo_seg(clean) {
-        return None;
-    }
-    [
-        base.join(format!("{clean}.git")),
-        base.join(clean).join(".git"),
-        base.join(clean),
-    ]
-    .into_iter()
-    .find(|cand| cand.join("HEAD").is_file())
-}
-
-fn resolve_lfs_stream_repo_dir(
-    git_dir: &Path,
-    repo_prefix: &str,
-    multi_repo_root: bool,
-) -> Option<PathBuf> {
-    if !multi_repo_root {
-        return Some(git_dir.to_path_buf());
-    }
-    let trimmed = repo_prefix.trim_matches('/');
-    if trimmed.is_empty() || trimmed.contains('\\') {
-        return None;
-    }
-    let segs: Vec<&str> = trimmed.split('/').collect();
-    match segs.as_slice() {
-        [repo] => find_repo_dir_in(git_dir, repo),
-        [owner, repo] if is_valid_repo_seg(owner) => find_repo_dir_in(&git_dir.join(owner), repo),
-        _ => None,
-    }
-}
-
-/// Whether `req` has a header from `git-lfs-authenticate` that is good for its repository.
-pub(super) fn has_ssh_lfs_header(
-    req: &HttpRequest,
-    git_dir: &Path,
-    opts: &ServeHttpOptions,
-) -> bool {
-    let Some((repo_prefix, _)) = req.path.split_once("/info/lfs/") else {
-        return false;
-    };
-    resolve_lfs_stream_repo_dir(git_dir, repo_prefix, opts.multi_repo_root)
-        .is_some_and(|dir| crate::lfs::ssh_lfs_user(req, &dir).is_some())
-}
-
 fn write_streaming_lfs_200_headers<S: Write>(
     stream: &mut S,
     content_length: u64,
@@ -1166,7 +1110,7 @@ fn check_lfs_stream_auth(
     let auth = req.authorization.as_deref();
     if let Some(cfg) = &opts.basic_auth {
         let ok = cfg.check_authorization(auth)
-            || crate::lfs::verify_ssh_lfs_bearer(auth, repo.common_dir(), is_put).is_some();
+            || crate::lfs_ssh::verify_ssh_lfs_bearer(auth, repo.common_dir(), is_put).is_some();
         if !ok {
             return Some(lfs_resp(
                 401,
@@ -1182,8 +1126,8 @@ fn check_lfs_stream_auth(
     if opts.basic_auth.is_some() {
         return None;
     }
-    if auth.is_some_and(crate::lfs::is_ssh_lfs_bearer_header) {
-        return crate::lfs::verify_ssh_lfs_bearer(auth, repo.common_dir(), is_put)
+    if auth.is_some_and(crate::lfs_ssh::is_ssh_lfs_bearer_header) {
+        return crate::lfs_ssh::verify_ssh_lfs_bearer(auth, repo.common_dir(), is_put)
             .is_none()
             .then(|| {
                 lfs_resp(
@@ -1593,7 +1537,7 @@ mod tests {
             503
         );
         let ssh_tok = format!("arks_lfs_corrupt_{}", std::process::id());
-        crate::lfs::register_ssh_lfs_token_for_user(
+        crate::lfs_ssh::register_ssh_lfs_token_for_user(
             ssh_tok.clone(),
             corrupt_repo.common_dir(),
             true,
@@ -1625,7 +1569,7 @@ mod tests {
         assert!(check_lfs_stream_auth(&arch_repo, &req_basic, false, &basic_opts).is_none());
 
         let arch_ssh_tok = format!("arks_lfs_arch_{}", std::process::id());
-        crate::lfs::register_ssh_lfs_token_for_user(
+        crate::lfs_ssh::register_ssh_lfs_token_for_user(
             arch_ssh_tok.clone(),
             arch_repo.common_dir(),
             true,

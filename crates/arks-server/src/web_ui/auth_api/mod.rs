@@ -520,10 +520,10 @@ pub fn check_git_http_auth(
         });
     }
     let auth = req.authorization.as_deref();
-    if crate::lfs::takes_ssh_lfs_header(&req.path)
-        && auth.is_some_and(crate::lfs::is_ssh_lfs_bearer_header)
+    if crate::lfs_ssh::takes_ssh_lfs_header(&req.path)
+        && auth.is_some_and(crate::lfs_ssh::is_ssh_lfs_bearer_header)
     {
-        return match crate::lfs::ssh_lfs_user(req, git_dir) {
+        return match crate::lfs_ssh::ssh_lfs_user(req, git_dir) {
             Some(_) => Ok(()),
             None => Err(HttpResponse {
                 status: 401,
