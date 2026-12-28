@@ -1,6 +1,6 @@
 //! In-memory `ObjectStore` for host-advisory unit tests.
 
-use crate::{ObjectStore, StoreError};
+use crate::{ObjectStore, StoreError, empty_tree};
 use arks_hash::ObjectFormat;
 use arks_object::RawObject;
 use arks_oid::Oid;
@@ -28,6 +28,9 @@ impl ObjectStore for MemoryObjectStore {
     }
 
     fn get(&self, oid: &Oid) -> Result<RawObject, Self::Error> {
+        if empty_tree::is(oid) {
+            return Ok(empty_tree::object());
+        }
         let key = oid.to_hex();
         let obj = self
             .by_oid
@@ -49,7 +52,7 @@ impl ObjectStore for MemoryObjectStore {
     }
 
     fn exists(&self, oid: &Oid) -> Result<bool, Self::Error> {
-        Ok(self.by_oid.contains_key(&oid.to_hex()))
+        Ok(empty_tree::is(oid) || self.by_oid.contains_key(&oid.to_hex()))
     }
 }
 

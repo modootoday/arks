@@ -5,7 +5,7 @@
 //! <https://git-scm.com/docs/gitformat-pack>
 
 use crate::pack_files::{Flush, PackContent, is_index_version_1, place_pack};
-use crate::{ObjectStore, StoreError};
+use crate::{ObjectStore, StoreError, empty_tree};
 use arks_hash::ObjectFormat;
 use arks_object::{ObjectError, RawObject, loose_rel_path, read_loose_hot, write_loose};
 use arks_oid::Oid;
@@ -527,6 +527,9 @@ impl FilesystemGitStore {
 
     /// Shared object handle (cheap `Arc` clone). Prefer for parallel checkout.
     pub fn get_shared(&self, oid: &Oid) -> Result<Arc<RawObject>, StoreError> {
+        if empty_tree::is(oid) {
+            return Ok(Arc::new(empty_tree::object()));
+        }
         self.get_shared_impl(oid, LOOKUP_RETRIES)
     }
 
@@ -584,6 +587,9 @@ impl FilesystemGitStore {
         oid: &Oid,
         f: impl FnOnce(arks_object::ObjectKind, &[u8]) -> R,
     ) -> Result<R, StoreError> {
+        if empty_tree::is(oid) {
+            return Ok(f(arks_object::ObjectKind::Tree, &[]));
+        }
         if let Some(obj) = self.cached_pack_object(oid) {
             return Ok(f(obj.kind, &obj.payload));
         }
@@ -993,6 +999,14 @@ impl ObjectStore for FilesystemGitStore {
     }
 
     fn exists(&self, oid: &Oid) -> Result<bool, Self::Error> {
+        Ok(empty_tree::is(oid) || self.is_stored(oid)?)
+    }
+}
+
+impl FilesystemGitStore {
+    /// Whether the object is in this store or its alternates. [`ObjectStore::exists`]
+    /// says yes for the empty tree also when it is in none of them.
+    pub fn is_stored(&self, oid: &Oid) -> Result<bool, StoreError> {
         for attempt in 0..=LOOKUP_RETRIES {
             if self.cached_pack_object(oid).is_some() {
                 return Ok(true);
@@ -1007,7 +1021,7 @@ impl ObjectStore for FilesystemGitStore {
                 || self
                     .alternate_stores()
                     .iter()
-                    .any(|alt| alt.exists(oid).unwrap_or(false))
+                    .any(|alt| alt.is_stored(oid).unwrap_or(false))
             {
                 return Ok(true);
             }

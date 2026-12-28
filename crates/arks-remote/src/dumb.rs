@@ -263,12 +263,13 @@ fn ensure_object_closure<T: Transport>(
         if !seen.insert(oid) {
             continue;
         }
-        let present = repo
-            .store()
-            .exists(&oid)
-            .map_err(|e| RemoteError::Msg(e.to_string()))?;
-        if !present {
-            fetch_loose(transport, repo, url, &oid)?;
+        let store_error = |e: arks_store::StoreError| RemoteError::Msg(e.to_string());
+        if !repo.store().is_stored(&oid).map_err(store_error)? {
+            let fetched = fetch_loose(transport, repo, url, &oid);
+            // The server need not have the empty tree, which is known without its object.
+            if !repo.store().exists(&oid).map_err(store_error)? {
+                fetched?;
+            }
         }
         let obj = repo
             .store()
@@ -926,6 +927,7 @@ mod tests {
     use super::*;
     use crate::fetch::fetch_with;
     use crate::mock::MemoryPeer;
+    use crate::transport::HttpResponse;
     use std::path::Path;
     use tempfile::TempDir;
 
@@ -1037,5 +1039,44 @@ a3c2e2402b99163d1d59756e5f207ae21cccba4c\trefs/tags/v1.0^{}\n";
         assert!(empty_outcome.updated.is_empty());
         assert!(repo2.refs().resolve("refs/remotes/origin/main").is_err());
         assert!(repo2.refs().read("refs/remotes/origin/HEAD").is_err());
+    }
+
+    /// A server that has the files below a directory.
+    struct Files(std::path::PathBuf);
+
+    impl Transport for Files {
+        fn exchange(&mut self, request: &HttpRequest) -> Result<HttpResponse, RemoteError> {
+            let path = request.url.strip_prefix("http://memory.test/").unwrap();
+            let file = std::fs::read(self.0.join(path));
+            Ok(HttpResponse {
+                status: if file.is_ok() { 200 } else { 404 },
+                headers: Vec::new(),
+                body: file.unwrap_or_default(),
+            })
+        }
+    }
+
+    #[test]
+    fn the_empty_tree_comes_along_when_the_server_has_it() {
+        for has_tree in [true, false] {
+            let (there, here) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let mut server = init_empty_repo(there.path());
+            let mut repo = init_empty_repo(here.path());
+            let format = repo.object_format();
+            let tree = RawObject::new(ObjectKind::Tree, Vec::new());
+            if has_tree {
+                server.store_mut().put(format, &tree).unwrap();
+            }
+            let tree = tree.oid(format).unwrap();
+            let who = "n <n@example.invalid> 1700000000 +0000";
+            let commit = format!("tree {tree}\nauthor {who}\ncommitter {who}\n\nc\n");
+            let commit = RawObject::new(ObjectKind::Commit, commit.into_bytes());
+            let tip = server.store_mut().put(format, &commit).unwrap();
+
+            let mut files = Files(there.path().join(".git"));
+            ensure_object_closure(&mut files, &mut repo, "http://memory.test", &tip).unwrap();
+            assert!(repo.store().is_stored(&tip).unwrap());
+            assert_eq!(repo.store().is_stored(&tree).unwrap(), has_tree);
+        }
     }
 }

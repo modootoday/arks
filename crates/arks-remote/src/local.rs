@@ -123,7 +123,11 @@ pub fn copy_objects(
     let mut copied = 0usize;
     let format = dst.object_format();
     while let Some(oid) = stack.pop() {
-        if !seen.insert(oid) || dst.get_object(&oid).is_ok() {
+        // The empty tree is known everywhere, and comes along as from a pack.
+        let is_there = |dst: &Repository| {
+            dst.get_object(&oid).is_ok() && dst.store().is_stored(&oid).unwrap_or(false)
+        };
+        if !seen.insert(oid) || is_there(dst) {
             continue;
         }
         let obj = src

@@ -487,7 +487,9 @@ pub(crate) fn tree_entry_at(repo: &Repository, tree: &Oid, path: &str) -> Option
 }
 
 fn resolve_rev_base(repo: &Repository, rev: &str) -> CliResult<Oid> {
-    if let Ok(oid) = Oid::from_hex(rev) {
+    if let Ok(oid) = Oid::from_hex(rev)
+        && oid.kind() == repo.oid_kind()
+    {
         return Ok(oid);
     }
     if rev == "HEAD" || rev == "@" {
