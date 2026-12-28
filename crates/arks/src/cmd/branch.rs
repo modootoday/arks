@@ -28,7 +28,7 @@ pub(crate) use guess::{guess_config, guess_for_worktree};
 use guess::{guess_for_checkout, guess_remote_branch};
 use start_name::{branch_after_remote, upstream_of};
 pub(crate) use start_name::{full_start, is_of_a_remote};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 
 /// Options shared by `checkout` and `switch` once parsed.
@@ -443,21 +443,11 @@ pub(crate) fn checkout_inner(args: &[String]) -> CliResult<()> {
         repo.refs().resolve(&branch_ref(&first)).is_ok() || resolve_rev(&repo, &first).is_ok();
     if !is_rev {
         crate::cmd::core::refuse_empty_pathspec(&first)?;
-        let work = work_tree(&repo)?;
-        let index = read_index(&repo)?;
-        let tracked = crate::cmd::core::pathspec_rel(&work, &first).is_ok_and(|rel| {
-            let below = format!("{rel}/");
-            let hit = |path: &str| rel.is_empty() || path == rel || path.starts_with(&below);
-            index.entries.iter().any(|e| hit(&e.path))
-        });
-        if tracked {
+        if super::restore_paths::names_tracked(&repo, &first)? {
             check_options(&p, false)?;
-            return checkout_paths(&positional, None, overlay, unmerged.counted(), marked);
         }
-        return Err(CliError::Exit(
-            1,
-            format!("error: pathspec '{first}' did not match any file(s) known to git"),
-        ));
+        // No argument names a branch; each one that names no path is told.
+        return checkout_paths(&positional, None, overlay, unmerged.counted(), marked);
     } else if positional.len() > 1 {
         check_options(&p, true)?;
         return checkout_paths(&positional[1..], Some(&first), overlay, unmerged, marked);
@@ -769,38 +759,18 @@ pub(crate) fn restore_paths_mode(
         true => HashSet::new(),
         false => super::restore_paths::left_alone(&index, tree),
     };
-    let mut matched: Vec<String> = Vec::new();
-    for p in paths {
-        let rel = crate::cmd::core::pathspec_rel(&work, p)?;
-        let prefix = format!("{rel}/");
-        let hit = |k: &String| {
-            (rel.is_empty() || *k == rel || k.starts_with(&prefix)) && !left_alone.contains(k)
-        };
-        let before = matched.len();
-        let known = src_map.keys().chain(unmerged.paths());
-        matched.extend(known.filter(|k| hit(k)).cloned());
-        let dest_known: Vec<String> = if overlay {
-            Vec::new()
-        } else if staged {
-            idx_map.keys().filter(|k| hit(k)).cloned().collect()
-        } else {
-            // Work-tree restore from a tree also drops tracked paths absent there.
-            idx_map
-                .keys()
-                .filter(|k| source.is_some() && hit(k))
-                .cloned()
-                .collect()
-        };
-        matched.extend(dest_known);
-        if matched.len() == before {
-            return Err(CliError::Exit(
-                1,
-                format!("error: pathspec '{p}' did not match any file(s) known to git"),
-            ));
-        }
+    let mut known: BTreeMap<&str, u32> = BTreeMap::new();
+    if !overlay || tree.is_none() {
+        // What the source lacks is deleted, so it can be named too.
+        known.extend(idx_map.iter().map(|(path, e)| (path.as_str(), e.1)));
     }
-    matched.sort();
-    matched.dedup();
+    known.extend(unmerged.paths().map(|path| (path.as_str(), 0o100644)));
+    let super::restore_paths::Selected {
+        paths: mut matched,
+        index_only,
+        not_given,
+    } = super::restore_paths::selected(&repo, &work, &index, known, tree, &left_alone, paths)?;
+    src_map.retain(|path, _| !not_given.contains(path));
     let to_index = staged.then_some(&mut index);
     unmerged.settle(&repo, how, overlay, &mut matched, &mut src_map, to_index)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
@@ -808,8 +778,10 @@ pub(crate) fn restore_paths_mode(
         .get_bool("core.symlinks")
         .unwrap_or(true);
     let mut written = Vec::new();
+    matched.extend(index_only.iter().filter(|_| staged).cloned());
     for rel in matched {
         let abs = work.join(&rel);
+        let worktree = worktree && !index_only.contains(&rel);
         match src_map.get(&rel) {
             Some((oid, mode)) => {
                 if worktree && *mode == 0o160000 {
@@ -872,11 +844,9 @@ pub(crate) fn restore_paths_mode(
                 if staged && !super::restore_paths::has_entry(&index, &rel, oid, *mode) {
                     // The size is a hint; a submodule has no object here.
                     let size = repo.get_object(oid).map_or(0, |o| o.payload.len());
-                    index.entries.retain(|e| e.path != rel);
                     let size = size.min(u32::MAX as usize) as u32;
-                    index
-                        .entries
-                        .push(entry_without_times(&rel, *oid, *mode, size));
+                    let entry = entry_without_times(&rel, *oid, *mode, size);
+                    super::restore_paths::put_entry(&mut index, entry);
                 }
             }
             None => {
