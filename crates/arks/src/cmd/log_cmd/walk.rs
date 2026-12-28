@@ -104,12 +104,14 @@ pub(super) fn try_fast_linear_oneline(
         || !matches!(opts.pretty, Pretty::Oneline)
         || opts.diff.any_format()
         || opts.diff.exit_code
+        || opts.diff.nul
         || selects
         || opts.graph
         || opts.source
         || opts.parents
         || opts.children
         || opts.log_size
+        || opts.show_signature
         || !opts.line_ranges.is_empty()
         || matches!(opts.decorate, Some(Decorate::Short) | Some(Decorate::Full))
         || opts.rev.walk_reflogs
@@ -139,10 +141,7 @@ pub(super) fn try_fast_linear_oneline(
         return Ok(false);
     }
 
-    let abbrev = match opts.abbrev_commit {
-        Some(false) => None,
-        Some(true) | None => Some(opts.abbrev),
-    };
+    let abbrev = (opts.abbrev_commit == Some(true)).then_some(opts.abbrev);
     let max_emit = opts.rev.max_count.unwrap_or(usize::MAX);
     if max_emit == 0 {
         return Ok(true);

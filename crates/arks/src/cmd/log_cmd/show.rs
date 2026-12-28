@@ -2,15 +2,12 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-show>.
 
-use super::options::{Decorate, DiffMerges, LogOpts, ParsedLogOpts, parse_opts, pathspecs};
-use super::render::{
-    HeaderFmt, Printer, RecordDiff, decorations_filtered, diff_against, pretty_uses_decoration,
-};
+use super::options::{DiffMerges, LogOpts, ParsedLogOpts, parse_opts, pathspecs};
+use super::render::{HeaderFmt, Printer, RecordDiff, Shown, diff_against};
 use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::exit_status::walk_status;
 use crate::cmd::diffcore::{Content, combined};
-use crate::cmd::log_format::{FmtCtx, Pretty};
-use crate::cmd::mailmap::Mailmap;
+use crate::cmd::log_format::{Pretty, rfc2822};
 use crate::cmd::revwalk::{self, LeftOut, RevOpts, Tips, Walked};
 use crate::cmd::shared::{resolve_rev, tag_target};
 use crate::error::{CliError, CliResult};
@@ -127,59 +124,23 @@ fn show_each((mut opts, paths, parsed_repo, parsed_cfg): ParsedLogOpts) -> CliRe
         resolve_rev(&repo, "HEAD")?;
     }
     let mut choice = Choice::new(&repo, &opts.rev, &tips)?;
-    let decorate = matches!(opts.decorate, Some(Decorate::Short) | Some(Decorate::Full));
-    let decos = if decorate || pretty_uses_decoration(&opts.pretty) {
-        Some(decorations_filtered(
-            &repo,
-            opts.decorate == Some(Decorate::Full),
-            &opts.decorate_refs,
-            &opts.decorate_refs_exclude,
-        )?)
-    } else {
-        None
-    };
-    let mailmap = if opts.mailmap {
-        Some(Mailmap::load(work_tree(&repo).ok().as_deref(), &parsed_cfg))
-    } else {
-        None
-    };
+    let shown_names = Shown::load(&repo, &opts, &parsed_cfg)?;
     let content = Content::new(&repo);
     let merges = opts.merges_or(DiffMerges::Dense);
-    let abbrev = match (opts.abbrev_commit, &opts.pretty) {
-        (Some(false), _) => None,
-        (Some(true), _) | (None, Pretty::Oneline) => Some(opts.abbrev),
-        _ => None,
-    };
     let mut out = io::BufWriter::new(io::stdout().lock());
     let mut printer = Printer {
         content: &content,
         opts: &opts,
         fmt: HeaderFmt {
-            repo: &repo,
-            pretty: opts.pretty.clone(),
-            decorate,
-            abbrev,
-            parents: opts.parents,
-            children: None,
             source: opts.source.then_some(&tips.names),
-            mailmap: mailmap.as_ref(),
-            log_size: opts.log_size,
-            show_signature: opts.show_signature,
-            ctx: FmtCtx {
-                date: opts.date.clone(),
-                decorations: decos.as_ref(),
-                abbrev: Some(opts.abbrev),
-                repo: Some(&repo),
-                reflog: None,
-                mark: None,
-            },
+            ..HeaderFmt::new(&repo, &opts, &shown_names)
         },
         shown_one: false,
         graph: None,
         missing_newline: false,
     };
     let mark = match opts.pretty {
-        Pretty::Format(_) | Pretty::TFormat(_) => "",
+        Pretty::Format(_) | Pretty::TFormat(_) | Pretty::Mail { .. } => "",
         _ => "^ ",
     };
     for (name, mut oid) in tips.named.iter().map(|one| (&one.name, one.oid)) {
@@ -343,6 +304,7 @@ fn write_tag(
         let who = format!("{} <{}>", t.name, t.email);
         match pretty {
             Pretty::Oneline => {}
+            Pretty::Mail { .. } => writeln!(out, "From: {who}\nDate: {}", rfc2822(t))?,
             Pretty::Default => writeln!(out, "Tagger: {who}\nDate:   {}", date.format(t))?,
             Pretty::Fuller => {
                 writeln!(out, "Tagger:     {who}\nTaggerDate: {}", date.format(t))?;

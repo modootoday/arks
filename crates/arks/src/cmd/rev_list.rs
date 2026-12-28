@@ -10,7 +10,10 @@
 
 use crate::cmd::date_spec::DateStyle;
 use crate::cmd::diffcore::options::Args;
-use crate::cmd::log_format::{FmtCtx, Pretty, expand_ctx, read_commit, take_pretty};
+use crate::cmd::log_cmd::format_commit_header;
+use crate::cmd::log_format::names::Names;
+use crate::cmd::log_format::{FmtCtx, Pretty, expand_ctx, read_commit};
+use crate::cmd::pretty::Chosen;
 use crate::cmd::revwalk::{self, RevOpts, Walked};
 use crate::cmd::shared::abbrev_hex;
 use crate::error::{CliError, CliResult};
@@ -302,15 +305,13 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         (Some(a), Some(b)) => a > b,
         _ => false,
     };
-    let pretty = if head
-        .iter()
-        .any(|a| a.starts_with("--pretty") || a.starts_with("--format") || a == "--oneline")
-    {
-        Some(take_pretty(&mut head)?)
-    } else {
-        None
-    };
     let repo = open_repo()?;
+    let mut chosen = Chosen::none();
+    let is_named = |a: &String| a.starts_with("--pretty") || a.starts_with("--format");
+    if head.iter().any(|a| is_named(a) || a == "--oneline") {
+        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        chosen.take(&mut head, &config)?;
+    }
     let default_abbrev = crate::cmd::shared::default_abbrev_len(&repo);
     let mut rev = RevOpts::default();
     let mut out = Out {
@@ -319,7 +320,8 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
         object_names: true,
         ..Default::default()
     };
-    let mut date = DateStyle::default();
+    let mut date = chosen.date().unwrap_or_default();
+    let pretty = chosen.pretty;
     let mut a = Args::new(&head);
     while a.i < head.len() {
         let cur = a.cur().to_string();
@@ -563,21 +565,19 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
     } else {
         HashMap::new()
     };
-    let decos = match &pretty {
-        Some(Pretty::Format(f)) | Some(Pretty::TFormat(f))
-            if f.contains("%d") || f.contains("%D") =>
-        {
-            Some(crate::cmd::log_cmd::decoration_labels(&repo)?)
-        }
-        _ => None,
+    let names = match &pretty {
+        Some(pretty) => Names::load(&repo, pretty)?,
+        None => Names::default(),
     };
     let mut ctx = FmtCtx {
         date: date.clone(),
-        decorations: decos.as_ref(),
+        decorations: names.refs.as_ref(),
         abbrev: Some(out.abbrev),
         repo: Some(&repo),
         reflog: None,
         mark: None,
+        mailmap: names.mailmap.as_ref(),
+        indent: 0,
     };
     let mut ex: Vec<Oid> = Vec::new();
     if out.objects {
@@ -639,25 +639,17 @@ pub fn cmd_rev_list(args: &[String]) -> CliResult<()> {
                 let text = expand_ctx(f, &x.oid, &x.commit, &ctx);
                 // A format that gives nothing leaves no blank line.
                 if !text.is_empty() {
-                    writeln!(w, "{text}")?;
+                    w.write_all(&text)?;
+                    writeln!(w)?;
                 }
             }
             Some(p) => {
-                let spec = match p {
-                    Pretty::Short => "short",
-                    Pretty::Full => "full",
-                    Pretty::Fuller => "fuller",
-                    Pretty::Raw => "raw",
-                    _ => "medium",
-                };
-                let text = crate::cmd::log_cmd::format_commit_header(
-                    &repo, &x.oid, &x.commit, spec, &date,
-                )?;
+                let text = format_commit_header(&repo, &x.oid, &x.commit, p, &date, &names);
                 // The `commit` line carries rev-list's marks and ids; each
                 // record ends with a blank line.
-                let rest = text.split_once('\n').map_or("", |(_, r)| r);
+                let rest = text.iter().position(|b| *b == b'\n');
                 writeln!(w, "commit {line}")?;
-                w.write_all(rest.as_bytes())?;
+                w.write_all(rest.map_or(&[], |end| &text[end + 1..]))?;
                 writeln!(w)?;
             }
         }

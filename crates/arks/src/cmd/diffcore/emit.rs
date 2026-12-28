@@ -117,6 +117,13 @@ impl<W: Write> Out<'_, W> {
         Ok(())
     }
 
+    /// What parts the patch from the output in front of it: a blank line, with `-z` a NUL.
+    fn before_patch(&mut self, nul: bool) -> CliResult<()> {
+        self.w.write_all(self.prefix.as_bytes())?;
+        self.w.write_all(if nul { b"\0" } else { b"\n" })?;
+        Ok(())
+    }
+
     pub(super) fn raw(&mut self, b: &[u8]) -> CliResult<()> {
         self.w.write_all(b)?;
         Ok(())
@@ -310,7 +317,7 @@ pub fn emit(
     if named.is_empty() {
         // The blank line before the patch stays where every file is left out.
         if o.patch && !exclusive && (o.raw || wants_stats) {
-            out.line("", "")?;
+            out.before_patch(o.nul)?;
         }
         return Ok(());
     }
@@ -382,7 +389,7 @@ pub fn emit(
     }
     if o.patch {
         if separator {
-            out.line("", "")?;
+            out.before_patch(o.nul)?;
         }
         for p in pairs {
             if stat_only(c, p)? {

@@ -8,12 +8,17 @@
 //! `--topo-order` is given); [`child_first_order`] reorders a walk for
 //! `--topo-order` / `--date-order` (and `--graph`).
 
+mod layout;
+pub(crate) mod names;
+
 use crate::cmd::date_spec::{self, DateStyle, civil, with_date};
+use crate::cmd::mailmap::Mailmap;
 use crate::cmd::reflog_walk::ReflogLine;
 use crate::error::{CliError, CliResult};
 use arks_object::{Commit, ObjectKind, Signature};
 use arks_oid::Oid;
 use arks_repo::Repository;
+use layout::{Column, Wrap};
 use std::collections::{BinaryHeap, HashSet};
 
 /// Parsed `--format` / `--pretty`.
@@ -31,65 +36,10 @@ pub enum Pretty {
     Format(String),
     /// `--format=` / `--pretty=tformat:` — terminator semantics.
     TFormat(String),
-}
-
-/// Consume `--format=…`, `--pretty=…`, `--pretty` `<x>`, `--oneline` from `args`.
-pub fn take_pretty(args: &mut Vec<String>) -> CliResult<Pretty> {
-    let mut out = Pretty::Default;
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].clone();
-        if a == "--" {
-            break;
-        }
-        let spec = if let Some(v) = a.strip_prefix("--format=") {
-            Some((v.to_string(), true))
-        } else if let Some(v) = a.strip_prefix("--pretty=") {
-            Some((v.to_string(), false))
-        } else if a == "--pretty" {
-            // Bare `--pretty` means the default (medium) format.
-            Some(("medium".to_string(), false))
-        } else if a == "--format" {
-            let v = args
-                .get(i + 1)
-                .cloned()
-                .ok_or_else(|| CliError::Usage(format!("{a} requires a value")))?;
-            args.remove(i + 1);
-            Some((v, a == "--format"))
-        } else if a == "--oneline" {
-            out = Pretty::Oneline;
-            args.remove(i);
-            continue;
-        } else {
-            None
-        };
-        let Some((v, is_format_flag)) = spec else {
-            i += 1;
-            continue;
-        };
-        args.remove(i);
-        out = if let Some(f) = v.strip_prefix("format:") {
-            Pretty::Format(f.to_string())
-        } else if let Some(f) = v.strip_prefix("tformat:") {
-            Pretty::TFormat(f.to_string())
-        } else {
-            match v.as_str() {
-                "oneline" => Pretty::Oneline,
-                "medium" => Pretty::Default,
-                "short" => Pretty::Short,
-                "full" => Pretty::Full,
-                "fuller" => Pretty::Fuller,
-                "raw" => Pretty::Raw,
-                _ if v.contains('%') || is_format_flag => Pretty::TFormat(v),
-                other => {
-                    return Err(CliError::NotImplemented(format!(
-                        "unsupported pretty format: {other}"
-                    )));
-                }
-            }
-        };
-    }
-    Ok(out)
+    /// `email`, and `mboxrd`, which marks lines of the message that begin with `From `.
+    Mail {
+        mboxrd: bool,
+    },
 }
 
 /// Commits reachable from `include` minus those reachable from `exclude`,
@@ -353,6 +303,10 @@ pub struct FmtCtx<'a> {
     pub reflog: Option<ReflogLine>,
     /// `%m`, where it is not `>`.
     pub mark: Option<char>,
+    /// The names that `%aN` and the like show.
+    pub mailmap: Option<&'a Mailmap>,
+    /// Columns in front of each line: those of the graph.
+    pub indent: usize,
 }
 
 impl FmtCtx<'_> {
@@ -378,125 +332,189 @@ impl FmtCtx<'_> {
 /// Expand pretty-format placeholders for one commit.
 #[cfg(test)]
 pub fn expand(fmt: &str, oid: &Oid, c: &Commit) -> String {
-    expand_ctx(fmt, oid, c, &FmtCtx::default())
+    String::from_utf8_lossy(&expand_ctx(fmt, oid, c, &FmtCtx::default())).into_owned()
+}
+
+/// What a format gives: text, and with `%x` any bytes.
+#[derive(Default)]
+struct Output(Vec<u8>);
+
+impl Output {
+    fn push(&mut self, c: char) {
+        self.push_str(c.encode_utf8(&mut [0; 4]));
+    }
+
+    fn push_str(&mut self, text: &str) {
+        self.0.extend_from_slice(text.as_bytes());
+    }
+}
+
+/// The byte of two hexadecimal digits. Without two of them nothing is taken.
+fn take_hex_byte(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u8> {
+    let mut probe = chars.clone();
+    let high = probe.next()?.to_digit(16)?;
+    let low = probe.next()?.to_digit(16)?;
+    *chars = probe;
+    u8::try_from(high * 16 + low).ok()
 }
 
 /// [`expand`] honouring `--date=`, decorations, and abbreviation length.
-pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> String {
-    let hex = oid.to_hex();
-    let mut out = String::new();
+pub fn expand_ctx(fmt: &str, oid: &Oid, c: &Commit, ctx: &FmtCtx<'_>) -> Vec<u8> {
+    let mut out = Output::default();
+    let (mut wrap, mut column) = (Wrap::default(), None);
     let mut chars = fmt.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch != '%' {
             out.push(ch);
             continue;
         }
-        let Some(n) = chars.next() else {
+        if chars.next_if_eq(&'%').is_some() {
             out.push('%');
-            break;
-        };
-        match n {
-            '%' => out.push('%'),
-            'm' => out.push(ctx.mark.unwrap_or('>')),
-            'n' => out.push('\n'),
-            'x' => {
-                let mut probe = chars.clone();
-                if let (Some(c1), Some(c2)) = (probe.next(), probe.next())
-                    && c1.is_ascii_hexdigit()
-                    && c2.is_ascii_hexdigit()
-                {
-                    chars.next();
-                    chars.next();
-                    let mut hex_pair = String::with_capacity(2);
-                    hex_pair.push(c1);
-                    hex_pair.push(c2);
-                    if let Ok(byte) = u8::from_str_radix(&hex_pair, 16) {
-                        out.push(byte as char);
-                    }
-                } else {
-                    out.push_str("%x");
-                }
-            }
-            'H' => out.push_str(&hex),
-            'h' => out.push_str(&ctx.short_hex(oid)),
-            'T' => out.push_str(&c.tree.to_hex()),
-            't' => out.push_str(&ctx.short_hex(&c.tree)),
-            'P' => out.push_str(&join(c.parents.iter().map(|p| p.to_hex()))),
-            'p' => out.push_str(&join(c.parents.iter().map(|p| ctx.short_hex(p)))),
-            's' => out.push_str(&subject_line(&c.message)),
-            'b' => out.push_str(&body(&c.message)),
-            'B' => out.push_str(&c.message),
-            'd' | 'D' => {
-                let d = ctx.decoration(oid);
-                if n == 'D' {
-                    out.push_str(&d);
-                } else if !d.is_empty() {
-                    out.push_str(&format!(" ({d})"));
-                }
-            }
-            'a' | 'c' => {
-                let sig = if n == 'a' { &c.author } else { &c.committer };
-                let Some(k) = chars.next() else {
-                    out.push('%');
-                    out.push(n);
-                    break;
-                };
-                match person(sig, k, &ctx.date) {
-                    Some(v) => out.push_str(&v),
-                    None => {
-                        out.push('%');
-                        out.push(n);
-                        out.push(k);
-                    }
-                }
-            }
-            'g' => {
-                let Some(k) = chars.next() else {
-                    out.push_str("%g");
-                    break;
-                };
-                let part = |line: &ReflogLine| match k {
-                    'D' => line.selector.clone(),
-                    'd' => line.short_selector.clone(),
-                    's' => line.message.clone(),
-                    'n' | 'N' => line.who.name.clone(),
-                    _ => line.who.email.clone(),
-                };
-                if "DdsnNeE".contains(k) {
-                    out.push_str(&ctx.reflog.as_ref().map(part).unwrap_or_default());
-                } else {
-                    out.push_str("%g");
-                    out.push(k);
-                }
-            }
-            '(' => {
-                let mut inner = String::new();
-                let mut closed = false;
-                for c2 in chars.by_ref() {
-                    if c2 == ')' {
-                        closed = true;
-                        break;
-                    }
-                    inner.push(c2);
-                }
-                if closed && (inner == "trailers" || inner.starts_with("trailers:")) {
-                    let opts = inner.strip_prefix("trailers:").unwrap_or("");
-                    out.push_str(&format_trailers(&c.message, opts));
-                } else {
-                    out.push_str("%(");
-                    out.push_str(&inner);
-                    if closed {
-                        out.push(')');
-                    }
-                }
-            }
-            other => {
+            continue;
+        }
+        let behind = chars.clone();
+        // `%+s`, `%-s` and `% s`: what to do with the line before the text.
+        let sign = chars.next_if(|c| matches!(c, '+' | '-' | ' '));
+        let given: Option<Column> = column.take();
+        let mut after = chars.clone();
+        let mut start = out.0.len();
+        let known = match after.peek() {
+            Some('w') if sign.is_some() => {
                 out.push('%');
-                out.push(other);
+                chars = behind;
+                column = given;
+                continue;
             }
+            Some('w') => {
+                after.next();
+                let next = Wrap::parse(&mut after);
+                if let Some(next) = next {
+                    wrap.change(&mut out.0, next);
+                    start = out.0.len();
+                }
+                next.is_some()
+            }
+            Some('<' | '>') => {
+                let (read, known) = Column::parse(&mut after);
+                column = read.filter(|_| given.is_none());
+                known
+            }
+            _ => placeholder(&mut after, oid, c, ctx, &mut out),
+        };
+        if known {
+            chars = after;
+        } else {
+            out.0.truncate(start);
+        }
+        if let Some(given) = given {
+            start = given.fit(&mut out.0, start, ctx.indent);
+        }
+        let is_empty = out.0.len() == start;
+        match sign {
+            Some('-') if is_empty => {
+                while out.0.last() == Some(&b'\n') {
+                    out.0.pop();
+                }
+            }
+            Some('+') if !is_empty => out.0.insert(start, b'\n'),
+            Some(' ') if !is_empty => out.0.insert(start, b' '),
+            None if !known => out.push('%'),
+            _ => {}
         }
     }
-    out
+    wrap.change(&mut out.0, Wrap::default());
+    out.0
+}
+
+/// Write what the placeholder behind a `%` stands for. Without one the answer is false.
+fn placeholder(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    oid: &Oid,
+    c: &Commit,
+    ctx: &FmtCtx<'_>,
+    out: &mut Output,
+) -> bool {
+    let Some(n) = chars.next() else {
+        return false;
+    };
+    match n {
+        'm' => out.push(ctx.mark.unwrap_or('>')),
+        'n' => out.push('\n'),
+        'x' => match take_hex_byte(chars) {
+            Some(byte) => out.0.push(byte),
+            None => return false,
+        },
+        'H' => out.push_str(&oid.to_hex()),
+        'h' => out.push_str(&ctx.short_hex(oid)),
+        'T' => out.push_str(&c.tree.to_hex()),
+        't' => out.push_str(&ctx.short_hex(&c.tree)),
+        'P' => out.push_str(&join(c.parents.iter().map(|p| p.to_hex()))),
+        'p' => out.push_str(&join(c.parents.iter().map(|p| ctx.short_hex(p)))),
+        's' => out.push_str(&subject_line(&c.message)),
+        'b' => out.push_str(&body(&c.message)),
+        'B' => out.push_str(&c.message),
+        'd' | 'D' => {
+            let d = ctx.decoration(oid);
+            if n == 'D' {
+                out.push_str(&d);
+            } else if !d.is_empty() {
+                out.push_str(&format!(" ({d})"));
+            }
+        }
+        'a' | 'c' => {
+            let sig = if n == 'a' { &c.author } else { &c.committer };
+            let Some(k) = chars.next() else {
+                return false;
+            };
+            let mapped = match (k, ctx.mailmap) {
+                ('N' | 'E', Some(names)) => Some(names.map(&sig.name, &sig.email)),
+                _ => None,
+            };
+            match mapped {
+                Some((name, email)) => out.push_str(if k == 'N' { &name } else { &email }),
+                None => match person(sig, k, &ctx.date) {
+                    Some(v) => out.push_str(&v),
+                    None => return false,
+                },
+            }
+        }
+        'g' => {
+            let Some(k) = chars.next() else {
+                return false;
+            };
+            let part = |line: &ReflogLine| match k {
+                'D' => line.selector.clone(),
+                'd' => line.short_selector.clone(),
+                's' => line.message.clone(),
+                'n' | 'N' => line.who.name.clone(),
+                _ => line.who.email.clone(),
+            };
+            if "DdsnNeE".contains(k) {
+                out.push_str(&ctx.reflog.as_ref().map(part).unwrap_or_default());
+            } else {
+                return false;
+            }
+        }
+        '(' => {
+            let mut inner = String::new();
+            let mut closed = false;
+            for c2 in chars.by_ref() {
+                if c2 == ')' {
+                    closed = true;
+                    break;
+                }
+                inner.push(c2);
+            }
+            if closed && (inner == "trailers" || inner.starts_with("trailers:")) {
+                let opts = inner.strip_prefix("trailers:").unwrap_or("");
+                out.push_str(&format_trailers(&c.message, opts));
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn join(it: impl Iterator<Item = String>) -> String {
@@ -717,7 +735,7 @@ fn iso_like(sig: &Signature) -> String {
 }
 
 /// git `--date=rfc2822`: `Wed, 15 Nov 2023 05:13:20 +0000`.
-fn rfc2822(sig: &Signature) -> String {
+pub(crate) fn rfc2822(sig: &Signature) -> String {
     let sig = &with_date(sig);
     let c = civil(sig.timestamp, &sig.timezone);
     format!(
@@ -810,17 +828,6 @@ mod tests {
             "0123456\tA U Thor\tsubj line wrapped|%xZ1"
         );
         assert_eq!(expand("%b", &oid, &c), "body text\n");
-    }
-
-    #[test]
-    fn take_pretty_forms() {
-        let mut a: Vec<String> = vec!["--format=%H".into(), "x".into()];
-        assert_eq!(take_pretty(&mut a).unwrap(), Pretty::TFormat("%H".into()));
-        assert_eq!(a, vec!["x".to_string()]);
-        let mut b: Vec<String> = vec!["--pretty=format:%s".into()];
-        assert_eq!(take_pretty(&mut b).unwrap(), Pretty::Format("%s".into()));
-        let mut c: Vec<String> = vec!["--pretty=oneline".into()];
-        assert_eq!(take_pretty(&mut c).unwrap(), Pretty::Oneline);
     }
 
     #[test]

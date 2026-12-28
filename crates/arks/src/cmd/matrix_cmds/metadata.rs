@@ -625,6 +625,24 @@ pub fn cmd_show_branch(args: &[String]) -> CliResult<()> {
     crate::cmd::show_branch::cmd_show_branch(args)
 }
 
+/// One `Name <email>` as the mailmap has it; anything else is refused.
+fn mapped_contact(map: &crate::cmd::mailmap::Mailmap, contact: &str) -> CliResult<String> {
+    let (name, email) = match (contact.find('<'), contact.rfind('>')) {
+        (Some(a), Some(b)) if b > a => (contact[..a].trim(), &contact[a + 1..b]),
+        _ => {
+            return Err(CliError::fatal(format!(
+                "unable to parse contact: {contact}"
+            )));
+        }
+    };
+    let (name, email) = map.map(name, email);
+    Ok(if name.is_empty() {
+        format!("<{email}>")
+    } else {
+        format!("{name} <{email}>")
+    })
+}
+
 /// `arks check-mailmap [--stdin] <contact>...` — map `Name <email>` through
 /// `.mailmap`, `mailmap.file` and `mailmap.blob`.
 /// Cite: https://git-scm.com/docs/git-check-mailmap, gitmailmap(5)
@@ -648,10 +666,11 @@ pub fn cmd_check_mailmap(args: &[String]) -> CliResult<()> {
         return Err(CliError::fatal("no contacts specified"));
     }
     let repo = open_repo()?;
-    let map = crate::cmd::plumbing_ext::Mailmap::load(&repo);
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let map = crate::cmd::mailmap::Mailmap::load(&repo, &cfg);
     let mut out = String::new();
     for c in contacts {
-        out.push_str(&map.check(c)?);
+        out.push_str(&mapped_contact(&map, c)?);
         out.push('\n');
     }
     print!("{out}");
@@ -660,7 +679,7 @@ pub fn cmd_check_mailmap(args: &[String]) -> CliResult<()> {
         io::stdin().read_to_string(&mut input)?;
         let mut o = io::stdout().lock();
         for line in input.lines() {
-            let mapped = map.check(line)?;
+            let mapped = mapped_contact(&map, line)?;
             io::Write::write_all(&mut o, format!("{mapped}\n").as_bytes())?;
             io::Write::flush(&mut o)?;
         }

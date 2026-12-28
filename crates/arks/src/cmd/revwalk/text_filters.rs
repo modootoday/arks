@@ -29,18 +29,14 @@ pub fn message_filter(o: &RevOpts) -> impl Fn(&Commit) -> bool + '_ {
     let committers: Vec<Bre> = o.committers.iter().map(|p| compile(p, o)).collect();
     let greps: Vec<Bre> = o.greps.iter().map(|p| compile(p, o)).collect();
     move |c: &Commit| {
-        let who = |s: &arks_object::Signature| format!("{} <{}>", s.name, s.email);
-        if !authors.is_empty() {
-            let w = who(&c.author);
-            if !authors.iter().any(|r| r.is_match(w.as_bytes())) {
-                return false;
+        let named = |wanted: &[Bre], who: &arks_object::Signature| {
+            wanted.is_empty() || {
+                let who = crate::cmd::mailmap::Mailmap::person(o.mailmap.as_ref(), who);
+                wanted.iter().any(|r| r.is_match(who.as_bytes()))
             }
-        }
-        if !committers.is_empty() {
-            let w = who(&c.committer);
-            if !committers.iter().any(|r| r.is_match(w.as_bytes())) {
-                return false;
-            }
+        };
+        if !named(&authors, &c.author) || !named(&committers, &c.committer) {
+            return false;
         }
         if greps.is_empty() {
             return true;
