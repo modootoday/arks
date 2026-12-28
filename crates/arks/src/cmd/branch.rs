@@ -45,6 +45,8 @@ struct SwitchOpts {
     keeps_tree: bool,
     /// `--no-overwrite-ignore`.
     keeps_ignored: bool,
+    /// `--discard-changes` without `-f`: an untracked file is not given up.
+    keeps_untracked: bool,
 }
 
 fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
@@ -79,6 +81,7 @@ fn switch_opts(p: &Parsed, force_key: &str) -> CliResult<SwitchOpts> {
         detach: p.on("detach"),
         keeps_tree: force_key != "force" || (p.opts().count() == 1 && p.value("-b").is_some()),
         keeps_ignored: p.flag("overwrite-ignore") == Some(false),
+        keeps_untracked: p.on("discard-changes") && !p.on("force"),
         track,
         guess: match p.flag("guess") {
             Some(guess) => guess,
@@ -239,7 +242,7 @@ fn create_and_switch(
     let carried = if only_a_name {
         Vec::new()
     } else if o.force {
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
+        give_up_edits(&repo, &work, &oid, o)?;
         Vec::new()
     } else {
         operation::refuse_unmerged(&repo)?;
@@ -512,12 +515,6 @@ fn switch_inner(args: &[String]) -> CliResult<()> {
             "usage: git switch [<options>] [<branch>]".into(),
         ));
     }
-    let edits_only = p.on("discard-changes") && !p.on("force");
-    if let Some(to) = positional.first().filter(|_| edits_only) {
-        let ignored_too = p.flag("overwrite-ignore") == Some(false);
-        let to = expand_previous(to)?;
-        crate::cmd::submodule_state::refuse_untracked(&open_repo()?, &to, ignored_too)?;
-    }
     if let Some((name, force_create)) = create {
         let start = positional.first().cloned();
         return create_and_switch(&name, start.as_deref(), force_create, &o);
@@ -593,6 +590,19 @@ pub(super) fn refuse_branch_held_elsewhere(
     }
 }
 
+/// The files of the commit `to`, whatever was edited: `-f` and `--discard-changes`.
+fn give_up_edits(
+    repo: &arks_repo::Repository,
+    work: &std::path::Path,
+    to: &arks_oid::Oid,
+    o: &SwitchOpts,
+) -> CliResult<()> {
+    if o.keeps_untracked {
+        crate::cmd::in_the_way::refuse_untracked(repo, work, to, o.keeps_ignored)?;
+    }
+    crate::cmd::working_tree::hard_reset_tree(repo, work, to, Refusal::First)
+}
+
 fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     let mut repo = open_repo()?;
     let full = branch_ref(name);
@@ -620,7 +630,7 @@ fn switch_branch(name: &str, o: &SwitchOpts) -> CliResult<()> {
     let mut carried = Vec::new();
     if o.force {
         let work = work_tree(&repo)?;
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
+        give_up_edits(&repo, &work, &oid, o)?;
     } else if !(same_oid && index_populated) {
         let work = work_tree(&repo)?;
         let head = repo.head_oid().ok();
@@ -677,7 +687,7 @@ fn detach_to(rev: Option<&str>, o: &SwitchOpts) -> CliResult<()> {
     let carried = if keeps_tree {
         Vec::new()
     } else if o.force {
-        crate::cmd::working_tree::hard_reset_tree(&repo, &work, &oid, Refusal::First)?;
+        give_up_edits(&repo, &work, &oid, o)?;
         Vec::new()
     } else {
         move_files(&repo, &work, head.as_ref(), &oid, o.keeps_ignored)?
