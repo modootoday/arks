@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 /// The path of another worktree that has branch `full_ref` checked out.
 /// Git allows one checkout per branch (git-worktree(1)); a branch that is
-/// being rebased or bisected counts as checked out. A worktree whose `HEAD`
-/// cannot be read holds no branch.
+/// being rebased or bisected counts as checked out, until `HEAD` there gets another branch.
+/// A worktree whose `HEAD` cannot be read holds no branch.
 pub(crate) fn branch_held_by_other_worktree(
     repo: &Repository,
     full_ref: &str,
@@ -26,7 +26,7 @@ pub(crate) fn branch_held_by_other_worktree(
             && (Repository::open(dir)
                 .and_then(|r| r.head_target())
                 .is_ok_and(|t| matches!(t, RefTarget::Symbolic(name) if name == full_ref))
-                || branch_in_progress(dir, full_ref).is_some())
+                || branch_left_for_a_while(dir, full_ref).is_some())
     })
 }
 
