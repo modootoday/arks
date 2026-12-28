@@ -7,6 +7,7 @@ mod add_repository;
 mod add_shown;
 mod init_again;
 mod init_place;
+mod place;
 mod required_filter;
 mod status;
 
@@ -30,6 +31,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+use place::{Place, canon};
 
 pub fn cmd_init(args: &[String]) -> CliResult<()> {
     // Every option of `git init -h`. Cite: https://git-scm.com/docs/git-init
@@ -539,36 +542,9 @@ pub fn cmd_rev_parse(mut args: &[String]) -> CliResult<()> {
     let mut short: Option<usize> = None;
     let mut pending: Vec<String> = Vec::new();
     let repo = open_repo()?;
-    let cwd = crate::util::cwd()?;
-    // The work tree `open_repo` resolved (GIT_WORK_TREE / --work-tree, core.worktree,
-    // the current directory for an explicit GIT_DIR, or discovery), never a guess here.
-    let work = repo.work_tree().map(Path::to_path_buf);
-    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    // A work-tree path as stock git prints it: on Windows without the `\\?\` prefix
-    // and with forward slashes (Git for Windows prints `C:/...`).
-    let shown = |p: &Path| -> String {
-        let s = canon(p).display().to_string();
-        if cfg!(windows) {
-            crate::cmd::shared::normalize_windows_symlink_target(&s)
-        } else {
-            s
-        }
-    };
-    let inside_work = work.as_ref().is_some_and(|w| {
-        canon(&cwd).starts_with(canon(w)) && !canon(&cwd).starts_with(canon(repo.git_dir()))
-    });
-    let prefix = work
-        .as_ref()
-        .filter(|_| inside_work)
-        .and_then(|w| {
-            canon(&cwd)
-                .strip_prefix(canon(w))
-                .ok()
-                .map(Path::to_path_buf)
-        })
-        .unwrap_or_default();
+    let place = Place::of(&repo)?;
     let git_dir_display = |dir: &Path| -> String {
-        if canon(&cwd.join(".git")) == canon(dir) {
+        if canon(&place.cwd.join(".git")) == canon(dir) {
             ".git".to_string()
         } else {
             canon(dir).display().to_string()
@@ -589,46 +565,23 @@ pub fn cmd_rev_parse(mut args: &[String]) -> CliResult<()> {
                 short = Some(crate::cmd::shared::default_abbrev_len(&repo));
                 verify = true;
             }
-            "--show-toplevel" => match &work {
-                // The path's bytes on Unix, as stock git prints them (a `\xff` stays).
-                #[cfg(unix)]
-                Some(w) => {
-                    use std::io::Write;
-                    use std::os::unix::ffi::OsStrExt;
-                    let mut line = canon(w).as_os_str().as_bytes().to_vec();
-                    line.push(b'\n');
-                    std::io::stdout().write_all(&line)?;
-                }
-                #[cfg(not(unix))]
-                Some(w) => println!("{}", shown(w)),
-                None => {
-                    return Err(CliError::fatal("this operation must be run in a work tree"));
-                }
-            },
+            "--show-toplevel" => place.show_toplevel()?,
             "--git-dir" => println!("{}", git_dir_display(repo.git_dir())),
             "--git-common-dir" => println!("{}", git_dir_display(repo.common_dir())),
             "--absolute-git-dir" => println!("{}", canon(repo.git_dir()).display()),
             "--show-prefix" => {
-                let p = prefix.to_string_lossy().replace('\\', "/");
+                let p = place.prefix.to_string_lossy().replace('\\', "/");
                 if p.is_empty() {
                     println!();
                 } else {
                     println!("{p}/");
                 }
             }
-            // Outside the work tree stock git prints the work tree's path, or nothing
-            // when there is none (git-rev-parse(1); measured: stock git 2.43.0).
-            "--show-cdup" => match &work {
-                Some(_) if inside_work => {
-                    println!("{}", "../".repeat(prefix.components().count()))
-                }
-                Some(w) => println!("{}", shown(w)),
-                None => {}
-            },
+            "--show-cdup" => place.show_cdup(),
             "--local-env-vars" => crate::cmd::other_repository::list_variables(),
-            "--is-inside-work-tree" => println!("{inside_work}"),
+            "--is-inside-work-tree" => println!("{}", place.in_work_tree),
             "--is-inside-git-dir" => {
-                println!("{}", canon(&cwd).starts_with(canon(repo.git_dir())))
+                println!("{}", place.cwd.starts_with(canon(repo.git_dir())))
             }
             "--is-bare-repository" => {
                 let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
@@ -671,7 +624,7 @@ pub fn cmd_rev_parse(mut args: &[String]) -> CliResult<()> {
         }
         if !verify && !abbrev_ref && !symbolic_full {
             for rev in pending.drain(..) {
-                print_rev_arg(&repo, &rev, work.as_deref())?;
+                print_rev_arg(&repo, &rev, place.work.as_deref())?;
             }
         }
     }
@@ -709,7 +662,7 @@ pub fn cmd_rev_parse(mut args: &[String]) -> CliResult<()> {
         } else if symbolic_full {
             println!("{}", symbolic_full_name(&repo, &rev)?);
         } else {
-            print_rev_arg(&repo, &rev, work.as_deref())?;
+            print_rev_arg(&repo, &rev, place.work.as_deref())?;
         }
     }
     Ok(())
