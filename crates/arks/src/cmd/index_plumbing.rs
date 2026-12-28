@@ -1085,6 +1085,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
             old: &old,
             aggressive,
             reset,
+            update,
             check_clean: &|p| check_clean(p, &repo),
             is_edited: &is_edited,
             result,

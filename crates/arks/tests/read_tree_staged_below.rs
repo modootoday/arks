@@ -296,3 +296,22 @@ fn a_changed_link_stays() {
         put(top, "p/l", "o");
     });
 }
+
+/// `read-tree -m -u` refuses instead of writing an index that `write-tree` refuses.
+#[test]
+fn a_file_and_a_path_below_it_are_never_both_in_the_index() {
+    for options in [&["-m", "-u"][..], &["-n", "-m", "-u"]] {
+        let dir = repository();
+        let top = dir.path();
+        stage(top, "p/y");
+        fs::remove_dir_all(top.join("p")).unwrap();
+        let before = git(top, &["ls-files", "-s"]);
+        let args = [&["read-tree"], options, &["HEAD", "file"]].concat();
+        let out = run(env!("CARGO_BIN_EXE_arks"), top, &args);
+        assert_eq!(out.status.code(), Some(128), "{out:?}");
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert!(text.contains("Entry 'p/y' not uptodate."), "{text}");
+        assert_eq!(git(top, &["ls-files", "-s"]), before);
+        assert!(!top.join("p").exists());
+    }
+}

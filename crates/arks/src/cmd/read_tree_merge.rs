@@ -4,6 +4,7 @@
 //! "3-Way Merge", `--reset`, `--aggressive`).
 
 use super::index_plumbing::{Blob, zero_entry};
+use super::read_tree_room::parents;
 use crate::error::{CliError, CliResult};
 use arks_index::{CE_SKIP_WORKTREE, CE_VALID, Index, IndexEntry};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +19,8 @@ pub(super) struct Merge<'a> {
     pub(super) aggressive: bool,
     /// `--reset`
     pub(super) reset: bool,
+    /// `-u`
+    pub(super) update: bool,
     /// Refuse to change the path when its file was edited. With `--reset`
     /// only for a file marked by `update-index`.
     pub(super) check_clean: &'a dyn Fn(&str) -> CliResult<()>,
@@ -66,6 +69,40 @@ impl Merge<'_> {
         }
     }
 
+    /// The entry added last for `p` takes the place of a file above it: a new staged `d/f` that of
+    /// the file `d` of the new tree. Git leaves both in the index when `head` has files in `d` and
+    /// no path of a tree comes after `p`. With `-m -u`, `make_room` decides.
+    fn replace_file_above(&mut self, p: &str, head: &Files, new: &Files) {
+        let is_added = self.result.last().is_some_and(|e| e.path == p);
+        if !is_added || self.update && !self.reset {
+            return;
+        }
+        let is_after = |tree: &Files| {
+            tree.keys()
+                .next_back()
+                .is_some_and(|last| last.as_str() > p)
+        };
+        let is_end = !is_after(head) && !is_after(new);
+        for dir in parents(p) {
+            let Ok(at) = self.result.binary_search_by(|e| e.path.as_str().cmp(dir)) else {
+                continue;
+            };
+            let below = format!("{dir}/");
+            let mut first = head.range(below.clone()..);
+            if is_end
+                && first
+                    .next()
+                    .is_some_and(|(path, _)| path.starts_with(&below))
+            {
+                continue;
+            }
+            self.result.remove(at);
+            if let Ok(at) = self.writes.binary_search_by(|w| w.0.as_str().cmp(dir)) {
+                self.writes.remove(at);
+            }
+        }
+    }
+
     fn one_tree(&mut self, t: &Files) -> CliResult<()> {
         for (p, b) in t {
             match self.cur.get(p) {
@@ -106,38 +143,33 @@ impl Merge<'_> {
         for p in paths {
             if unmerged.contains(p) {
                 self.discard(p, m.get(p));
-                continue;
+            } else {
+                self.two_way(p, h.get(p), m.get(p))?;
             }
-            let (hv, mv, iv) = (h.get(p), m.get(p), self.cur.get(p));
-            let i_is = |b: Option<&Blob>| match (iv, b) {
-                (None, None) => true,
-                (Some(e), Some(b)) => same(e, b),
-                _ => false,
-            };
-            if hv == mv {
-                if let Some(e) = iv {
-                    self.result.push(e.clone());
-                }
-                continue;
-            }
-            if i_is(mv) {
-                if let Some(e) = iv {
-                    self.result.push(e.clone());
-                }
-                continue;
-            }
-            if !i_is(hv) {
-                return Err(CliError::Exit(
-                    128,
-                    format!("error: Entry '{p}' would be overwritten by merge. Cannot merge."),
-                ));
-            }
-            (self.check_clean)(p)?;
-            match mv {
-                Some(b) => self.put(p, b),
-                None => self.writes.push((p.clone(), None)),
-            }
+            self.replace_file_above(p, h, m);
         }
+        Ok(())
+    }
+
+    fn two_way(&mut self, p: &str, hv: Option<&Blob>, mv: Option<&Blob>) -> CliResult<()> {
+        let iv = self.cur.get(p);
+        let i_is = |b: Option<&Blob>| match (iv, b) {
+            (None, None) => true,
+            (Some(e), Some(b)) => same(e, b),
+            _ => false,
+        };
+        if hv == mv || i_is(mv) {
+            self.result.extend(iv.cloned());
+            return Ok(());
+        }
+        if !i_is(hv) {
+            return Err(CliError::Exit(
+                128,
+                format!("error: Entry '{p}' would be overwritten by merge. Cannot merge."),
+            ));
+        }
+        (self.check_clean)(p)?;
+        self.discard(p, mv);
         Ok(())
     }
 
