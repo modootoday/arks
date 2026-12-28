@@ -23,8 +23,8 @@ type Change<'a> = (&'a str, Option<u32>);
 
 /// Refuse the command, or take the entries in the way of a new file or directory out of `result`,
 /// the new index, and add them to `writes`. They are in neither tree, so that no change of a tree
-/// speaks of them. `unedited` refuses an entry whose file was edited. Untracked files and edits are given up with
-/// `reset`; the directory that the command was started in never is.
+/// speaks of them. `unedited` refuses an entry whose file was edited. Untracked files are given up
+/// with `reset`; the directory that the command was started in never is.
 pub(super) fn make_room(
     repo: &Repository,
     work: &Path,
@@ -52,11 +52,13 @@ pub(super) fn make_room(
             leave.insert(e.path.clone());
             continue;
         }
-        if !parents(&e.path).any(|dir| new.contains(dir)) {
-            continue;
-        }
+        // With `reset` the merge has decided between the two.
+        let file = parents(&e.path).find(|dir| !reset && new.contains(dir));
+        let Some(file) = file else { continue };
         let is_intent = e.flags_extended.is_some_and(|f| f & CE_INTENT_TO_ADD != 0);
-        if !reset && is_intent && place.is_ok() {
+        // Never both names in the index: `write-tree` would refuse it.
+        let is_gone = fs::symlink_metadata(work.join(file)).is_err();
+        if is_gone || is_intent && place.is_ok() {
             return Err(CliError::Exit(
                 128,
                 format!("error: Entry '{}' not uptodate. Cannot merge.", e.path),
@@ -81,7 +83,7 @@ fn new_path<'a>((path, mode): &Change<'a>) -> Option<&'a str> {
 }
 
 /// The directories on the way to `path`.
-fn parents(path: &str) -> impl Iterator<Item = &str> {
+pub(super) fn parents(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(|(end, _)| &path[..end])
 }
 

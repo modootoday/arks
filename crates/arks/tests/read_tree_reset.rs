@@ -232,3 +232,91 @@ fn a_mark_stays_with_a_file_that_changes() {
         assert_eq!(read_tree(dir.path(), args, state).0, Some(0));
     }
 }
+
+/// A new staged file stays where the new tree has a file in the place of its directory.
+#[test]
+fn a_staged_file_below_a_file_of_the_new_tree() {
+    let dir = repository();
+    let top = dir.path();
+    git(top, &["checkout", "-qb", "places", "main"]);
+    for name in ["d", "e/in", "z"] {
+        fs::create_dir_all(top.join(name).parent().unwrap()).unwrap();
+        stage(top, name, "new\n");
+    }
+    git(top, &["commit", "-qm", "places"]);
+    for staged in [
+        &["d/in"][..],
+        &["e"],
+        &["z/in"],
+        &["z/a", "z/in"],
+        &["d/in", "e", "z/in"],
+        &["d/in", "z/in"],
+    ] {
+        for options in [&["-m"][..], &["--reset"], &["--reset", "-u"]] {
+            if options.len() == 2 && staged.contains(&"e") {
+                continue;
+            }
+            let mut seen = Vec::new();
+            for program in ["git", env!("CARGO_BIN_EXE_arks")] {
+                git(top, &["reset", "-q", "--hard", "main"]);
+                git(top, &["clean", "-qfdx"]);
+                for name in staged {
+                    fs::create_dir_all(top.join(name).parent().unwrap()).unwrap();
+                    stage(top, name, "staged\n");
+                    put(top, name, "mine\n");
+                }
+                let args = [&["read-tree"], options, &["main", "places"]].concat();
+                let out = run(program, top, &args);
+                let names = ["d", "d/in", "e", "e/in", "z", "z/a", "z/in"];
+                seen.push((
+                    out.status.code(),
+                    git(top, &["ls-files", "-s"]),
+                    names.map(|name| fs::read_to_string(top.join(name)).ok()),
+                ));
+            }
+            assert_eq!(seen[1], seen[0], "{options:?} with {staged:?}");
+            if options.len() == 2 {
+                let kept = seen[1].2.iter().flatten().filter(|text| *text == "mine\n");
+                assert_eq!(kept.count(), staged.len());
+            }
+        }
+    }
+}
+
+/// Git leaves both in the index when the first tree has files in that directory and no path of a
+/// tree comes after the staged file.
+#[test]
+fn a_staged_file_in_a_directory_that_becomes_a_file() {
+    let dir = repository();
+    let top = dir.path();
+    for (old, after) in [("z/b", None), ("z/x", None), ("z/b", Some("zz"))] {
+        git(top, &["checkout", "-qfB", "directory", "main"]);
+        for name in [Some(old), after].into_iter().flatten() {
+            fs::create_dir_all(top.join(name).parent().unwrap()).unwrap();
+            stage(top, name, "old\n");
+        }
+        git(top, &["commit", "-qm", "directory"]);
+        git(top, &["checkout", "-qB", "file"]);
+        git(top, &["rm", "-qr", "z"]);
+        stage(top, "z", "new\n");
+        git(top, &["commit", "-qm", "file"]);
+        for options in [&["-m"][..], &["--reset"], &["--reset", "-u"]] {
+            let mut seen = Vec::new();
+            for program in ["git", env!("CARGO_BIN_EXE_arks")] {
+                git(top, &["checkout", "-qf", "directory"]);
+                git(top, &["reset", "-q", "--hard"]);
+                git(top, &["clean", "-qfdx"]);
+                stage(top, "z/s", "staged\n");
+                put(top, "z/s", "mine\n");
+                let args = [&["read-tree"], options, &["directory", "file"]].concat();
+                let out = run(program, top, &args);
+                seen.push((
+                    out.status.code(),
+                    git(top, &["ls-files", "-s"]),
+                    ["z", "z/s"].map(|name| fs::read_to_string(top.join(name)).ok()),
+                ));
+            }
+            assert_eq!(seen[1], seen[0], "{options:?} with {old} and {after:?}");
+        }
+    }
+}
