@@ -43,3 +43,16 @@ fn quoted(path: &Path) -> String {
     let parts = path.iter().map(|part| part.as_encoded_bytes());
     quote_bytes(&parts.collect::<Vec<_>>().join(&b'/'))
 }
+
+/// The arguments of the command, or the refusal of one that is not UTF-8.
+pub(crate) fn arguments() -> CliResult<Vec<String>> {
+    let text = |arg: std::ffi::OsString| {
+        arg.into_string().map_err(|arg| {
+            CliError::fatal(format!(
+                "arks cannot take an argument that is not UTF-8, yet: {}",
+                quote_bytes(arg.as_encoded_bytes())
+            ))
+        })
+    };
+    std::env::args_os().skip(1).map(text).collect()
+}

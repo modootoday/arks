@@ -423,7 +423,9 @@ pub fn default_registry() -> &'static CommandRegistry {
 
 /// Top-level CLI entry point invoked by `main.rs`.
 pub fn dispatch_argv() -> ExitCode {
-    let argv0 = env::args().next();
+    let argv0 = env::args_os()
+        .next()
+        .map(|a| a.to_string_lossy().into_owned());
     let personality = match resolve_personality(argv0.as_deref()) {
         Ok(p) => p,
         Err(e) => {
@@ -433,7 +435,10 @@ pub fn dispatch_argv() -> ExitCode {
     };
     arks_hub::set_gh_faithful_exit(personality == Personality::Gh);
 
-    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let raw_args = match crate::cmd::other_names::arguments() {
+        Ok(args) => args,
+        Err(why) => return crate::factory::core::cli_result_to_exit(Err(why)),
+    };
     default_registry().dispatch(personality, raw_args)
 }
 
