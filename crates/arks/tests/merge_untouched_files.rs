@@ -218,6 +218,58 @@ fn an_edit_in_the_second_of_the_index_still_shows() {
     }
 }
 
+/// Without an edit the same entry is still known as unchanged: `diff-files`, which reads no
+/// content, names what it names after git's command. Here no merge changes the attributes.
+#[test]
+fn an_unedited_file_from_the_second_of_the_index_is_known() {
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    // `side` changes one end of `m`, `main` the other one.
+    let outer = TempDir::new().unwrap();
+    let young = |name: &str| {
+        let dir = outer.path().join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "maintenance.auto", "false"]);
+        git(&dir, &["config", "core.autocrlf", "false"]);
+        git(&dir, &["config", "core.trustctime", "false"]);
+        for file in ["m", "other", "u"] {
+            fs::write(dir.join(file), text("8", "10")).unwrap();
+        }
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "base"]);
+        git(&dir, &["checkout", "-q", "-b", "side"]);
+        fs::write(dir.join("m"), text("8", "TEN")).unwrap();
+        git(&dir, &["commit", "-q", "-a", "-m", "side"]);
+        let patch = git(&dir, &["format-patch", "--stdout", "-1"]);
+        fs::write(outer.path().join("side.patch"), patch).unwrap();
+        git(&dir, &["checkout", "-q", "main"]);
+        fs::write(dir.join("m"), format!("0\n{}", text("8", "10"))).unwrap();
+        git(&dir, &["commit", "-q", "-a", "-m", "main"]);
+        for file in ["m", "other", "u"] {
+            set_time(&dir.join(file));
+        }
+        git(&dir, &["update-index", "-q", "--refresh"]);
+        set_time(&dir.join(".git/index"));
+        dir
+    };
+    let others = ["revert", "stash"];
+    for args in COMMANDS
+        .into_iter()
+        .filter(|args| !others.contains(&args[0]))
+    {
+        let [expected, got] = [("git", "g"), (ARKS, "a")].map(|(program, name)| {
+            let dir = young(name);
+            let code = output(program, &dir, args).status.code();
+            (code, git(&dir, &["diff-files", "--name-only"]))
+        });
+        assert_eq!(got, expected, "{args:?}");
+        assert_eq!(got, (Some(0), String::new()), "{args:?}");
+    }
+}
+
 /// Another file in its place, with the same size and time, is an edit by its number.
 #[cfg(unix)]
 #[test]
