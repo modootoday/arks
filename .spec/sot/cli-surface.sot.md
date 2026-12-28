@@ -114,6 +114,7 @@ Primary: [githooks(5)](https://git-scm.com/docs/githooks) and [git(1)](https://g
 | `GIT_PREFIX` | From the top of the work tree to the directory of the caller, with `/` at the end; empty at the top. |
 | `GIT_INDEX_FILE` | For `pre-commit`, `pre-merge-commit`, `prepare-commit-msg`, `commit-msg` and `post-commit`: the index of the commit. With `-a` or paths it is a whole path until the commit is made; with paths alone it is an index of its own that goes away afterwards. |
 | `rev-parse --local-env-vars` | Lists the variables that a hook unsets before it works in another repository; needs no repository itself ([git-rev-parse(1)](https://git-scm.com/docs/git-rev-parse)). |
+| `rev-parse --show-object-format[=(storage\|input\|output\|compat)]` | Prints `sha1` or `sha256` for the storage of the repository, for its input and for its output; for `compat` an empty line, as there is no second format. Any other value is refused with 128 ([git-rev-parse(1)](https://git-scm.com/docs/git-rev-parse)) |
 | Refusal of a hook | The command adds no message: the hook has said why. A signal is reported, and a hook that cannot be started. |
 | `GIT_DIR` or `GIT_WORK_TREE` is empty for the command itself | An empty name is no repository, and no path of a work tree: 128. |
 
