@@ -535,3 +535,28 @@ fn am_goes_on_only_with_a_committer() {
         assert_eq!(state(&dir), before, "{action}");
     }
 }
+
+/// Also when no branch is rebased, `--abort` writes a line for `HEAD`, unless it is there already.
+#[test]
+fn an_abort_on_a_detached_head_is_in_the_reflog() {
+    let Some(outer) = repository() else { return };
+    for backend in ["--apply", "--merge"] {
+        for is_back in [false, true] {
+            let answer = |program: &str| {
+                let dir = outer.path().join("detached");
+                let _ = fs::remove_dir_all(&dir);
+                copy(&outer.path().join("start"), &dir);
+                git(&dir, &["checkout", "-q", "--detach"]);
+                let start = ["rebase", backend, "main"];
+                assert_eq!(run(program, &dir, &start, "A").0, Some(1));
+                if is_back {
+                    git(&dir, &["reset", "-q", "--hard", "ORIG_HEAD"]);
+                }
+                assert_eq!(run(program, &dir, &["rebase", "--abort"], "A").0, Some(0));
+                let log = git(&dir, &["log", "-g", "--format=%H %gs", "HEAD"]);
+                log.lines().take(2).map(str::to_owned).collect::<Vec<_>>()
+            };
+            assert_eq!(answer(ARKS), answer("git"), "{backend} {is_back}");
+        }
+    }
+}

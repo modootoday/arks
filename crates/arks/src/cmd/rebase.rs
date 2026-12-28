@@ -11,6 +11,7 @@
 //! `--edit-todo` and `--show-current-patch`.
 //! Cite: <https://git-scm.com/docs/git-rebase> (behaviour, not code).
 
+mod abort;
 mod apply;
 mod autostash;
 pub(crate) mod by_am;
@@ -177,14 +178,8 @@ pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
         return match *a {
             "continue" => resume(&dir),
             "skip" => skip(&dir),
-            "abort" => abort(&dir),
-            "quit" => {
-                if autostash::put_into_stash(&open_repo()?, &dir)? {
-                    crate::cmd::merge_autostash::say_kept();
-                }
-                fs::remove_dir_all(&dir)?;
-                Ok(())
-            }
+            "abort" => abort::abort(&dir),
+            "quit" => abort::quit(&dir),
             "edit-todo" => check::edit_todo(&dir),
             _ => {
                 let repo = open_repo()?;
@@ -1576,35 +1571,4 @@ fn leave_out_and_go_on(mut repo: Repository, dir: &Path, caller: Caller) -> CliR
     forget_stop(dir);
     drop(repo);
     run(dir, caller)
-}
-
-fn abort(dir: &Path) -> CliResult<()> {
-    let mut repo = open_repo()?;
-    let head_name = fs::read_to_string(dir.join("head-name"))?
-        .trim()
-        .to_string();
-    let orig = resolve_rev(&repo, fs::read_to_string(dir.join("orig-head"))?.trim())?;
-    let work = work_tree(&repo)?;
-    let back = format!("could not move back to {}", orig.to_hex());
-    changes::go_back(&repo, &work, &orig, &back)?;
-    let head = repo.head_oid().ok();
-    if head_name.starts_with("refs/") {
-        refs::restore_branch(&mut repo, &head_name, &orig)?;
-        repo.refs_mut().set_symbolic("HEAD", &head_name)?;
-        let _ = crate::reflog::append_reflog(
-            &repo,
-            "HEAD",
-            head.as_ref(),
-            &orig,
-            &format!("rebase (abort): returning to {head_name}"),
-        );
-    } else {
-        repo.refs_mut().update("HEAD", &orig, None)?;
-    }
-    autostash::bring_back(&repo, dir)?;
-    crate::cmd::merge_autostash::remove_state(dir)?;
-    for f in ["MERGE_MSG", "SQUASH_MSG", "CHERRY_PICK_HEAD", "REBASE_HEAD"] {
-        let _ = fs::remove_file(repo.git_dir().join(f));
-    }
-    Ok(())
 }
