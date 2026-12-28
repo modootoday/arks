@@ -7,6 +7,7 @@ use crate::atomic::now_ms;
 use crate::conflict::{ConflictExpr, SameChangePolicy, merge_trees_algebraic};
 use crate::envelope::{ChangeUid, Visibility, upsert_change_id_trailer};
 use crate::error::KineticError;
+use crate::index_beside::hold_index;
 use crate::lanes::hunk::{hunk_matches_line_span, hunks_overlap, parse_hunk_spec};
 use crate::lanes::projection::{
     WorkingTreeState, build_lane_commit_tree, commit_tree_oid, composite_committed_tree,
@@ -1705,6 +1706,7 @@ pub fn unapply_lane(
     let new_wt_tree = wt_outcome.git_tree_oid;
     kstore.pin_gc_tree(repo, &new_wt_tree)?;
 
+    let _index = hold_index(repo)?;
     let managed_prev = collect_managed_paths(&old_comp_flat, &pre_lanes, &cur_wt);
     materialize_tree_to_work_tree(repo, work_tree, new_wt_tree, &managed_prev)?;
     let head_index_tree = head_or_fallback_index_tree(repo, new_comp_tree);
@@ -1977,6 +1979,7 @@ pub fn apply_lane(
         None
     };
 
+    let _index = hold_index(repo)?;
     let managed_prev = collect_managed_paths(&old_comp_flat, &pre_lanes, &cur_wt);
     materialize_tree_to_work_tree(repo, work_tree, new_wt_tree, &managed_prev)?;
     let head_index_tree = head_or_fallback_index_tree(repo, new_comp_tree);
@@ -2714,6 +2717,7 @@ pub fn commit_lane_with_hooks(
 
     // Advance lane ref (`refs/arks/lanes/<name>`), GC keep ref, and optional bound bookmark
     // only after all conflict checks and tree projections succeed cleanly.
+    let _index = hold_index(repo)?;
     let (heads, mut view) = kstore.journal().current_view()?;
     view.record_change_commit(
         &new_env.change_uid.to_base32(),
@@ -3263,6 +3267,7 @@ pub fn undo_lane_op(
         _ => None,
     };
 
+    let _index = hold_index(repo)?;
     let (undo_op, restored_view) = kstore.journal().undo(steps, actor, workspace_id)?;
     let restored_lanes = restore_lanes_map(repo.common_dir(), &restored_lanes_map)?;
 

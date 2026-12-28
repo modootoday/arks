@@ -316,6 +316,7 @@ fn cmd_disable(args: &[String]) -> CliResult<()> {
                 matching_branch
             };
 
+            let _index = super::user_staging::hold_index(&repo)?;
             if needs_materialize {
                 materialize_commit_to_worktree(&repo, &wc, prev_head.as_ref())?;
             }

@@ -1374,6 +1374,7 @@ fn cmd_stack_sync(args: &[String]) -> CliResult<()> {
                 view.visible_heads.remove(&spec.commit_oid);
             }
         }
+        let _index = super::user_staging::hold_index(&repo)?;
         materialize_commit_to_worktree(&repo, &target_wc_oid, prev_oid.as_ref())?;
         sync_colocated_head_and_index(&mut repo, &target_wc_oid, branch_to_advance.as_deref())?;
         let target_uid = kstore

@@ -252,6 +252,39 @@ fn hand_resolution_finishes_as_a_merge_onto_head_and_integrates() {
     git(&root, &["fsck", "--full", "--strict"]);
 }
 
+/// Beside an `index.lock` that stays, no file, lane or branch changes, and the same command works
+/// when the lock is gone.
+#[test]
+fn a_lock_that_stays_ends_the_resolution_before_anything_moves() {
+    // `lane commit` leaves `HEAD` alone, so the merged file differs from it afterwards.
+    let commands: [(&[&str], &str); 2] = [
+        (&["conflict", "resolve", "--lane", "la", "--ours"], ""),
+        (&["lane", "commit", "la", "-m", "merge"], " M pkg-a/x\n"),
+    ];
+    for (command, then) in commands {
+        let (_dir, root) = conflicted_repo(false);
+        apply_la(&root);
+        if command[0] == "lane" {
+            keep_lane_line(&root);
+        }
+        let state = || {
+            let places = ["for-each-ref", "refs/heads", "refs/arks/lanes"];
+            let index = fs::read(root.join(".git/index")).unwrap();
+            (git(&root, &places), x(&root), index)
+        };
+        let before = state();
+        let lock = root.join(".git/index.lock");
+        fs::write(&lock, "").unwrap();
+        let out = run(&root, command, "arks");
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        assert!(text(&out).contains("index.lock"), "{}", text(&out));
+        assert_eq!(state(), before, "{command:?}");
+        fs::remove_file(&lock).unwrap();
+        arks(&root, command);
+        assert_eq!(status(&root), then);
+    }
+}
+
 #[test]
 fn conflict_resolve_takes_one_side() {
     for (side, expected) in [("--theirs", "lane-5"), ("--ours", "human-5")] {

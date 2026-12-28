@@ -176,6 +176,7 @@ pub fn cmd_draft(args: &[String]) -> CliResult<()> {
     colocated::mirror_commit_history_note_best_effort(&mut repo, &kstore, &new_oid);
 
     let uid_str = env.change_uid.to_base32();
+    let _index = super::user_staging::hold_index(&repo)?;
     if snap_report.is_some() {
         materialize_commit_to_worktree_diff(&repo, &new_oid, prev_wc.as_ref())?;
     } else {
@@ -355,6 +356,7 @@ pub fn cmd_prev(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let uid = env.change_uid.to_base32();
 
+    let _index = super::user_staging::hold_index(&repo)?;
     if snap_report.is_some() {
         materialize_commit_to_worktree_diff(&repo, &target, Some(&cur))?;
     } else {
@@ -425,6 +427,7 @@ pub fn cmd_next(args: &[String]) -> CliResult<()> {
         .map_err(|e| CliError::Msg(e.to_string()))?;
     let uid = env.change_uid.to_base32();
 
+    let _index = super::user_staging::hold_index(&repo)?;
     if snap_report.is_some() {
         materialize_commit_to_worktree_diff(&repo, &target, Some(&cur))?;
     } else {

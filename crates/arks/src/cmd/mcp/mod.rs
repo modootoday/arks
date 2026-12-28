@@ -227,6 +227,7 @@ pub(crate) fn finalize_kinetic_wc_update(
     op_verb: &str,
     summary: String,
 ) -> Result<String, ToolError> {
+    let _index = crate::cmd::kinetic::user_staging::hold_index(repo).map_err(exec_err)?;
     if use_diff_materialize {
         materialize_commit_to_worktree_diff(repo, new_wc, prev_wc).map_err(exec_err)?;
     } else {
