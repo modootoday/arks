@@ -9,6 +9,7 @@ use crate::cmd::in_the_way::refuse_ignored;
 use crate::cmd::merge_autostash::{after_a_squash, around, bring_back, forget, keep_as_entry};
 use crate::cmd::merge_message::{MessageRules, leave_open, message_of_merge};
 use crate::cmd::merge_options::Ff;
+use crate::cmd::merge_options::makes_a_commit;
 use crate::cmd::shared::{commit_signature, current_branch_name, is_ancestor, resolve_rev};
 use crate::cmd::switch_tree::{of_a_merge, two_way_switch};
 use crate::error::{CliError, CliResult};
@@ -23,6 +24,8 @@ use arks_store::ObjectStore;
 #[derive(Clone)]
 struct MergeOpts {
     ff: Ff,
+    /// The strategy does not count for this one. It matters where there is no commit yet.
+    no_ff_given: bool,
     commit: bool,
     squash: bool,
     stat: bool,
@@ -156,7 +159,12 @@ pub(crate) fn merge_after(
         ),
     };
     let o = MergeOpts {
-        ff,
+        no_ff_given: ff == Ff::Never,
+        ff: if makes_a_commit(&strategies) {
+            Ff::Never
+        } else {
+            ff
+        },
         commit,
         squash,
         stat,
@@ -429,11 +437,11 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         name,
     )?;
     let Some(head) = crate::cmd::pull::head_if_born(&repo)? else {
-        return match (o.squash, o.ff) {
+        return match (o.squash, o.no_ff_given) {
             (true, _) => Err(CliError::fatal(
                 "Squash commit into empty head not supported yet",
             )),
-            (_, Ff::Never) => Err(CliError::fatal(
+            (_, true) => Err(CliError::fatal(
                 "Non-fast-forward commit does not make sense into an empty head",
             )),
             _ => crate::cmd::pull::start_branch(&repo, &theirs),
@@ -463,7 +471,7 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         let plain = without_autostash(o);
         return around(o.squash && !fast_forward, || merge_one(name, &plain));
     }
-    if fast_forward && o.strategy.as_deref() != Some("ours") {
+    if fast_forward {
         // Fast-forward keeps non-conflicting local changes (two-way switch).
         let work = work_tree(&repo)?;
         let lock = hold_to_move(&repo, &head, &theirs, o.quiet)?;

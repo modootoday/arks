@@ -211,6 +211,13 @@ pub(crate) fn label(repo: &Repository, name: &str) -> String {
     format!("{kind} '{name}'")
 }
 
+/// Whether one of `strategies` is `ours` or `subtree`. These always make a merge commit: no
+/// option and no setting for fast-forwards counts then.
+pub(crate) fn makes_a_commit(strategies: &[String]) -> bool {
+    let commits = |name: &String| matches!(name.as_str(), "ours" | "subtree");
+    strategies.iter().any(commits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
