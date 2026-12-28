@@ -363,6 +363,80 @@ fn a_rebase_that_cannot_go_back_or_on_changes_nothing() {
     }
 }
 
+/// What `--abort` and `--skip` are refused for is looked at before the first file is removed.
+#[test]
+fn a_refused_end_of_a_rebase_changes_nothing() {
+    type Change = fn(&Path);
+    let locked: Change = |dir| write(dir, ".git/index.lock", "");
+    let marked: Change = |dir| {
+        write(dir, "other", "staged\n");
+        git(dir, &["add", "other"]);
+        git(dir, &["update-index", "--skip-worktree", "other"]);
+        write(dir, "other", "edited\n");
+    };
+    for (name, change) in [("locked", locked), ("marked", marked)] {
+        for end in ["--abort", "--skip"] {
+            for backend in ["--merge", "--apply"] {
+                let [theirs, ours] = ["git", ARKS].map(|program| {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let dir = tmp.path();
+                    git(dir, &["init", "-q", "-b", "main", "."]);
+                    write(dir, ".git/info/exclude", "*.ig\n");
+                    for file in ["keep", "other", "p"] {
+                        write(dir, file, "1\n");
+                    }
+                    git(dir, &["add", "."]);
+                    git(dir, &["commit", "-q", "-m", "one"]);
+                    git(dir, &["checkout", "-q", "-b", "topic"]);
+                    write(dir, "keep", "topic\n");
+                    write(dir, "other", "topic\n");
+                    git(dir, &["commit", "-q", "-a", "-m", "topic"]);
+                    git(dir, &["checkout", "-q", "main"]);
+                    write(dir, "keep", "main\n");
+                    git(dir, &["rm", "-q", "p"]);
+                    write(dir, "p/x", "main\n");
+                    git(dir, &["add", "."]);
+                    git(dir, &["commit", "-q", "-a", "-m", "main"]);
+                    git(dir, &["checkout", "-q", "topic"]);
+                    assert_eq!(run(program, dir, &["rebase", backend, "main"]).0, Some(1));
+                    write(dir, "p/x", "edited\n");
+                    write(dir, "p/mine.ig", "ignored\n");
+                    change(dir);
+                    let (code, _) = run(program, dir, &["rebase", end]);
+                    let _ = fs::remove_file(dir.join(".git/index.lock"));
+                    let edits = ["p/x", "p/mine.ig", "other"];
+                    let edits = edits.map(|file| fs::read_to_string(dir.join(file)).ok());
+                    (code, edits, state(dir))
+                });
+                let row = format!("{name}: {backend} {end}");
+                assert_eq!(theirs.0, Some(128), "{row}");
+                assert_eq!(ours, theirs, "{row}");
+            }
+        }
+    }
+}
+
+/// `checkout -f` gives edits up, but not while another command has the index.
+#[test]
+fn a_forced_checkout_changes_nothing_while_the_index_is_locked() {
+    for command in [
+        &["checkout", "-f", "up"][..],
+        &["switch", "--discard-changes", "up"],
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        history(dir);
+        git(dir, &["checkout", "-q", "-b", "old", "main~1"]);
+        write(dir, "p/x", "edited\n");
+        let before = state(dir);
+        write(dir, ".git/index.lock", "");
+        assert_ne!(run(ARKS, dir, command).0, Some(0), "{command:?}");
+        fs::remove_file(dir.join(".git/index.lock")).unwrap();
+        assert_eq!(state(dir), before, "{command:?}");
+        assert_eq!(fs::read_to_string(dir.join("p/x")).unwrap(), "edited\n");
+    }
+}
+
 /// `--no-overwrite-ignore`: an ignored file is in the way, with equal content too.
 #[test]
 fn an_ignored_file_stays_when_the_command_is_told_so() {
