@@ -240,14 +240,14 @@ fn a_change_and_a_rename_in_one_patch() {
     }
 }
 
-/// An empty directory gives way, but not on Windows. With a file in it, or a file above the new
-/// name, git stops after it has taken the old name away.
+/// An empty directory gives way, but not on Windows. With a file in it git stops after it has taken
+/// the old name away.
 #[test]
 fn a_directory_has_the_new_name() {
     if !has_git() {
         return;
     }
-    for name in ["empty", "full", "g/n", "d"] {
+    for name in ["empty", "full", "d"] {
         let setup = |dir: &Path| {
             fs::create_dir(dir.join("empty")).unwrap();
             fs::create_dir(dir.join("full")).unwrap();
@@ -257,6 +257,19 @@ fn a_directory_has_the_new_name() {
         check(name, &setup, &[&["apply", "../p"]]);
         check(name, &setup, &[&["apply", "--index", "../p"]]);
     }
+}
+
+/// The file `g` is in the place of the directory that the new name needs.
+/// git stops here too after it has taken the old name away.
+#[test]
+#[cfg_attr(windows, ignore = "Git for Windows ends with 0 here, arks with 128")]
+fn a_file_has_the_name_of_the_directory() {
+    if !has_git() {
+        return;
+    }
+    let setup = |dir: &Path| fs::write(dir.join("../p"), renamed("f", "g/n")).unwrap();
+    check("g/n", &setup, &[&["apply", "../p"]]);
+    check("g/n", &setup, &[&["apply", "--index", "../p"]]);
 }
 
 /// The second patch file finds the files as the first one leaves them.
