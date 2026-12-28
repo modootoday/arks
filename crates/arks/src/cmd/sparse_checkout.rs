@@ -262,6 +262,7 @@ fn materialize_entry(
     if entry.mode == 0o120000 {
         crate::cmd::entry_mode::write_link(repo, &abs, &payload)?;
     } else {
+        let payload = arks_remote::smudge_worktree_blob(repo, work, &entry.path, &payload)?;
         let out = eol_cfg.normalize_checkout(work, repo.common_dir(), &entry.path, &payload);
         fs::write(&abs, out.as_ref())?;
         #[cfg(unix)]
