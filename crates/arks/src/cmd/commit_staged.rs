@@ -208,7 +208,7 @@ pub(super) fn after_pre_commit(
 
 /// An index with `entries`; those that the real index has too keep the file times.
 fn index_of(repo: &Repository, entries: &[IndexEntry]) -> CliResult<DryRunIndex> {
-    let own = DryRunIndex::new(repo)?;
+    let own = DryRunIndex::of_paths(repo)?;
     let mut index = read_index(repo)?;
     let mut known: BTreeMap<String, IndexEntry> = BTreeMap::new();
     for e in index.entries.drain(..).filter(|e| e.stage() == 0) {
