@@ -17,7 +17,7 @@ pub(crate) use base_tree::{merge_base_tree, tree_of_bases};
 pub(crate) use check::may_merge_in_worktree;
 pub(crate) use edited::{edited, mode_counts, stays, touched};
 pub(crate) use untracked::{
-    ignored_in_the_way, in_the_place_of, refused_as, untracked_in_the_way, would_be_overwritten,
+    ignored_in_the_way, in_the_place_of, is_tracked_by_other_case, refused_as, untracked_in_the_way,
 };
 
 use crate::cmd::merge_driver::{MARKER, merge_content, merge_mode};
@@ -203,6 +203,7 @@ pub(crate) fn merge_trees_worktree(
     let conflicts = plan.conflicts;
     let auto_merged = plan.auto_merged;
     let words = plan.words;
+    arks_index::refuse_locked(&repo.index_path())?;
     edited::refuse_edited(repo, work, &plan.ops, keep)?;
     untracked::refuse_untracked(repo, work, &plan.ops, keep)?;
     for text in plan.made.into_values() {
@@ -216,14 +217,17 @@ pub(crate) fn merge_trees_worktree(
     let written = records::paths_written(&plan.ops, keep);
     let records = records::Records::new(repo, work, &before, files, &written);
     let deferred = removed::remove(work, plan.ops, &before);
+    let mut room = crate::cmd::replay_room::Room::new(work, |_: &str| false);
     for op in &deferred {
         match op {
             WorkOp::Merged { path, .. }
             | WorkOp::ConflictText { path, .. }
             | WorkOp::Conflict { path, .. } => {
+                room.make(path, false);
                 crate::cmd::switch_tree::verify_no_symlink_ancestors(work, path)?;
             }
-            WorkOp::Write { path, ours, .. } if !(keep && *ours) => {
+            WorkOp::Write { path, side, ours } if !(keep && *ours) => {
+                room.make(path, side.mode == 0o160000);
                 crate::cmd::switch_tree::verify_no_symlink_ancestors(work, path)?;
             }
             _ => {}
@@ -274,10 +278,10 @@ pub(crate) fn merge_trees_worktree(
     }
 
     records.keep(&mut entries);
-    keep_skip_worktree_marks(repo, &mut entries)?;
+    let version = crate::cmd::marked::keep(repo, before.entries, &mut entries);
     sort_entries(&mut entries);
     let index = Index {
-        version: 2,
+        version,
         entries,
         extensions: Vec::new(),
     };
@@ -587,22 +591,6 @@ fn walk_tree(
                 };
                 out.insert(path, Side { mode, oid: e.oid });
             }
-        }
-    }
-    Ok(())
-}
-
-/// A file outside a sparse checkout stays out when the merge does not change it. Without its
-/// mark it would count as deleted.
-fn keep_skip_worktree_marks(repo: &Repository, entries: &mut [IndexEntry]) -> CliResult<()> {
-    let before = crate::util::read_index(repo)?.entries.into_iter();
-    let marked = before.filter(|e| e.stage() == 0 && e.is_skip_worktree());
-    let marked: BTreeMap<String, IndexEntry> = marked.map(|e| (e.path.clone(), e)).collect();
-    for entry in entries.iter_mut().filter(|e| e.stage() == 0) {
-        if let Some(old) = marked.get(&entry.path)
-            && (old.oid, old.mode) == (entry.oid, entry.mode)
-        {
-            *entry = old.clone();
         }
     }
     Ok(())

@@ -2,40 +2,76 @@
 
 use super::state::line_commit;
 use super::with_line;
-use crate::cmd::merge_engine::{edited, untracked_in_the_way, would_be_overwritten};
+use crate::cmd::in_the_way::InTheWay;
+use crate::cmd::marked::Refusal;
+use crate::cmd::merge_engine::{edited, untracked_in_the_way};
 use crate::cmd::merge_reset::make_room;
+use crate::cmd::replay_room::Room;
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::status_report::{Untracked, collect};
+use crate::cmd::working_tree::may_reset_hard;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::HashSet;
+use std::fs;
 use std::path::Path;
 
 /// `--abort` and `--skip` give up edits to tracked files, but no untracked file
-/// at a path that `target` has. A file that stands for a tracked directory is
-/// such an edit; it is removed, as is an ignored one.
+/// at a path that `target` has, or in a directory in the place of one. All that the reset is
+/// refused for is looked at before the first file is removed. A file that stands for a tracked directory is such an edit; it
+/// is removed, as is what is ignored.
 pub(super) fn refuse_or_make_room(
     repo: &Repository,
     work: &Path,
     target: &Oid,
     fatal: &str,
 ) -> CliResult<()> {
+    let lock = arks_index::index_lock_path(&repo.index_path());
+    if lock.exists() {
+        let text = format!("Unable to create '{}': File exists.", lock.display());
+        return Err(CliError::Exit(
+            128,
+            format!("error: {text}\nfatal: {fatal}"),
+        ));
+    }
     let files = crate::cmd::switch_tree::commit_files(repo, target)?;
     let index = read_index(repo)?;
     let tracked: HashSet<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
-    let paths = files.keys().map(String::as_str);
-    let new = paths.clone().filter(|p| !tracked.contains(p));
-    let in_the_way = untracked_in_the_way(repo, work, new)?;
-    if in_the_way.is_empty() {
-        for path in paths {
-            make_room(work, path)?;
+    let submodule = 0o160000;
+    let is_dir = |path: &str| fs::symlink_metadata(work.join(path)).is_ok_and(|m| m.is_dir());
+    let mut paths: Vec<&str> = files.keys().map(String::as_str).collect();
+    paths.sort_unstable();
+    let new = paths.iter().filter(|p| !tracked.contains(*p)).copied();
+    let files_there = untracked_in_the_way(repo, work, new)?;
+    let mut in_the_way = InTheWay {
+        files: files_there.into_iter().map(str::to_owned).collect(),
+        ..InTheWay::default()
+    };
+    let mut room = Room::new(work, |path: &str| tracked.contains(path));
+    let dirs = paths.iter().filter(|p| files[**p].mode != submodule);
+    let dirs: Vec<&str> = dirs.filter(|p| is_dir(p)).copied().collect();
+    for dir in &dirs {
+        if room.untracked_in_the_way(dir, false).is_some() {
+            in_the_way.dirs.insert((*dir).to_owned());
         }
-        return Ok(());
     }
-    let text = would_be_overwritten(&in_the_way, "reset");
-    Err(CliError::Exit(128, format!("{text}\nfatal: {fatal}")))
+    if !in_the_way.is_empty() {
+        let text = in_the_way.text(&[], "reset", "reset");
+        return Err(CliError::Exit(
+            128,
+            format!("error: {text}\nfatal: {fatal}"),
+        ));
+    }
+    may_reset_hard(repo, work, target, Refusal::All(fatal))?;
+    for path in paths {
+        make_room(work, path)?;
+    }
+    for dir in dirs {
+        room.make(dir, false);
+    }
+    Ok(())
 }
 
 pub(super) const UNSTAGED: &str =

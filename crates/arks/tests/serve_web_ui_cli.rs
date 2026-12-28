@@ -980,6 +980,21 @@ fn serve_wave4_prs_inline_review_releases_webhooks_and_branch_rules() {
     assert_eq!(st_rm_rule, 303);
     let (st_del_ok, _, _) = http_post(addr, "/pulls/feat/w4/delete-branch", "");
     assert_eq!(st_del_ok, 303);
+    // The button of a rule removes it, also when the pattern has a character of addresses.
+    for (form, button) in [
+        ("feature%3Fx", "/settings/branches/feature%3Fx/delete"),
+        ("rel%2F%2A", "/settings/branches/rel/%2A/delete"),
+        ("a%23b", "/settings/branches/a%23b/delete"),
+        ("50%2525", "/settings/branches/50%2525/delete"),
+    ] {
+        let (code, _, _) = http_post(addr, "/settings/branches", &format!("pattern={form}"));
+        assert_eq!(code, 303, "{form}");
+        let (_, _, page) = http_get(addr, "/settings/branches");
+        assert!(page.contains(button), "{form}: {page}");
+        assert_eq!(http_post(addr, button, "").0, 303, "{form}");
+        let (_, _, page) = http_get(addr, "/settings/branches");
+        assert!(!page.contains(button), "{form}: {page}");
+    }
 
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();

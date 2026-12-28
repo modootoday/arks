@@ -809,6 +809,56 @@ fn dav_lock<T: Transport>(transport: &mut T, base: &str, rel: &str) -> Result<St
     )))
 }
 
+/// The WebDAV lock of `info/refs`. `http-push` holds it while it works, so it needs a server that
+/// has such locks (<https://git-scm.com/docs/git-http-push>).
+pub struct ListingLock {
+    transport: crate::http::UreqTransport,
+    url: String,
+    token: Option<String>,
+}
+
+impl ListingLock {
+    /// Without a listing there is nothing to lock. `None` when the server gives no lock.
+    pub fn take(url: &str) -> Result<Option<Self>, RemoteError> {
+        let mut transport = crate::http::UreqTransport::new();
+        let token = match get_if_there(&mut transport, url, "info/refs")? {
+            Some(_) if !has_directory(&mut transport, url, "info/") => return Ok(None),
+            Some(_) => match dav_lock(&mut transport, url, "info/refs") {
+                Ok(token) => Some(token),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
+        Ok(Some(Self {
+            transport,
+            url: url.to_string(),
+            token,
+        }))
+    }
+
+    /// The push has its result already, whatever becomes of the lock.
+    pub fn release(mut self) {
+        if let Some(token) = &self.token {
+            let _ = dav_unlock(&mut self.transport, &self.url, "info/refs", token);
+        }
+    }
+}
+
+/// `MKCOL` answers 405 for a directory that is there (RFC 4918, 9.3.1). As git, ask before a lock.
+fn has_directory<T: Transport>(transport: &mut T, base: &str, rel: &str) -> bool {
+    let made = transport.exchange(&HttpRequest {
+        method: "MKCOL".into(),
+        url: join_url(base, rel),
+        headers: Vec::new(),
+        body: Vec::new(),
+    });
+    match made {
+        Ok(resp) => resp.status == 405 || (200..300).contains(&resp.status),
+        Err(RemoteError::Http(msg)) => msg.starts_with("HTTP 405"),
+        Err(_) => false,
+    }
+}
+
 fn dav_unlock<T: Transport>(
     transport: &mut T,
     base: &str,

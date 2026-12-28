@@ -524,17 +524,10 @@ fn rel_specs(specs: &[String]) -> CliResult<Vec<String>> {
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
-    let cwd = std::env::current_dir()?;
-    let mut out = Vec::new();
-    for s in specs {
-        crate::cmd::core::refuse_empty_pathspec(s)?;
-        let abs = cwd.join(s);
-        match crate::util::rel_path_from_worktree(&work, &abs) {
-            Ok(r) => out.push(r),
-            Err(_) => out.push(s.clone()),
-        }
-    }
-    Ok(out)
+    let paths = specs.iter();
+    paths
+        .map(|spec| crate::cmd::core::pathspec_rel(&work, spec))
+        .collect()
 }
 
 /// FS3 `add -e`: edit full-file patch then stage result.

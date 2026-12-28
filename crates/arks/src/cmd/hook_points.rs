@@ -9,7 +9,6 @@ use crate::cmd::hooks::{
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
-use arks_refs::RefTarget;
 use arks_repo::Repository;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -114,14 +113,6 @@ pub(super) fn post_merge(repo: &Repository, squash: bool) {
         &[if squash { "1" } else { "0" }],
         None,
     );
-}
-
-/// The branch of HEAD with its full name, or the commit when HEAD is detached.
-pub(super) fn where_head_is(repo: &Repository) -> CliResult<String> {
-    Ok(match repo.head_target()? {
-        RefTarget::Symbolic(name) => name,
-        RefTarget::Direct(_) => repo.head_oid()?.to_hex(),
-    })
 }
 
 /// `pre-rebase <upstream> [<branch>]`, before anything is touched. `false`: it refuses.

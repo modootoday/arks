@@ -63,7 +63,7 @@ fn bisect_start_opts(args: &[String]) -> CliResult<()> {
     let pathspecs = p
         .after_dashdash()
         .iter()
-        .map(|spec| crate::cmd::core::pathspec_rel(&work, spec))
+        .map(|spec| path_to_record(&work, spec))
         .collect::<CliResult<Vec<String>>>()?;
     let new = p.value("term-new").or_else(|| p.value("term-bad"));
     let old = p.value("term-old").or_else(|| p.value("term-good"));
@@ -110,7 +110,7 @@ fn bisect_start_opts(args: &[String]) -> CliResult<()> {
         let rest = &words[revs.len()..];
         if rest.len() > 1 {
             for word in rest {
-                paths.push(crate::cmd::core::pathspec_rel(&work, word)?);
+                paths.push(path_to_record(&work, word)?);
             }
         }
     }
@@ -403,6 +403,28 @@ fn read_oids(path: &Path) -> Vec<Oid> {
         .collect()
 }
 
+fn may_lead_out(path: &str) -> bool {
+    Path::new(path).is_absolute() || path.split('/').any(|part| part == "..")
+}
+
+/// `path` from the top of the work tree, or as given where it leads out: git refuses that one
+/// when it looks for the next commit, not before.
+fn path_to_record(work: &Path, path: &str) -> CliResult<String> {
+    let found = crate::cmd::core::pathspec_rel(work, path);
+    if found.is_err() && may_lead_out(path) {
+        return Ok(path.to_string());
+    }
+    found
+}
+
+/// Refuse a path that [`path_to_record`] recorded as given.
+fn refuse_paths_that_lead_out(repo: &Repository, paths: &[String]) -> CliResult<()> {
+    for path in paths.iter().filter(|path| may_lead_out(path)) {
+        crate::cmd::core::pathspec_rel(&work_tree(repo)?, path)?;
+    }
+    Ok(())
+}
+
 fn read_pathspecs(dir: &Path) -> Vec<String> {
     fs::read_to_string(dir.join("paths"))
         .unwrap_or_default()
@@ -575,7 +597,9 @@ fn bisect_step(repo: &mut Repository) -> CliResult<Step> {
         fs::write(related, "")?;
     }
     let first_parent = dir.join("first-parent").exists();
-    let range = commits_to_test(repo, &bad, &goods, first_parent, &read_pathspecs(&dir))?;
+    let paths = read_pathspecs(&dir);
+    refuse_paths_that_lead_out(repo, &paths)?;
+    let range = commits_to_test(repo, &bad, &goods, first_parent, &paths)?;
     if range.is_empty() {
         return Err(CliError::Exit(
             1,

@@ -1219,7 +1219,8 @@ fn dispatch_repo_route(
         RepoRoute::PostDeleteBranchRule => {
             let rest = params.get("rest").unwrap_or("");
             if let Some(pat) = rest.strip_suffix("/delete") {
-                return forge_extras::handle_delete_branch_rule(repo, ctx, pat);
+                let pat = crate::http::percent_decode_path(pat);
+                return forge_extras::handle_delete_branch_rule(repo, ctx, &pat);
             }
             method_not_allowed_response(ctx, &[])
         }

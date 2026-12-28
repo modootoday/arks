@@ -64,7 +64,9 @@ mod hook_env;
 mod hook_points;
 pub mod hooks;
 pub mod host_skew;
+mod http_push;
 pub mod ignore;
+mod in_the_way;
 pub mod index_plumbing;
 pub mod inspect;
 pub mod interactive_patch;
@@ -211,6 +213,7 @@ pub use host_skew::{
     cmd_diff_pairs, cmd_format_rev, cmd_history, cmd_last_modified, cmd_refs, cmd_repo, cmd_survey,
     cmd_url_parse,
 };
+pub use http_push::cmd_http_push;
 pub use inspect::{cmd_count_objects, cmd_fsck};
 pub use internal_helpers::{
     cmd_add_interactive_helper, cmd_bisect_helper, cmd_checkout_worker, cmd_env_helper,
@@ -234,8 +237,8 @@ pub use matrix_cmds::{
     cmd_unpack_file, cmd_unpack_objects, cmd_upload_archive, cmd_var, cmd_verify_pack,
 };
 pub use matrix_rest::{
-    cmd_commit_graph, cmd_fast_export, cmd_fast_import, cmd_http_fetch, cmd_http_push,
-    cmd_multi_pack_index, cmd_rerere, cmd_subtree,
+    cmd_commit_graph, cmd_fast_export, cmd_fast_import, cmd_http_fetch, cmd_multi_pack_index,
+    cmd_rerere, cmd_subtree,
 };
 pub use merge::cmd_merge;
 pub use merge_base::cmd_merge_base;

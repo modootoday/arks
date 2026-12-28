@@ -26,7 +26,7 @@ pub use entry::{
 pub use error::IndexError;
 pub use extension::IndexExtension;
 pub use index::{Index, sort_entries};
-pub use lock::{index_lock_path, update_index_locked, write_index_locked};
+pub use lock::{index_lock_path, refuse_locked, update_index_locked, write_index_locked};
 pub use saved::SavedIndex;
 
 #[cfg(test)]

@@ -21,8 +21,8 @@ mod boundary;
 mod named;
 mod parents;
 mod stdin;
+mod text_filters;
 
-use crate::cmd::bre::Bre;
 use crate::cmd::diffcore::options::Args;
 use crate::cmd::log_format::{ChildFirst, path_in_specs, read_commit};
 use crate::cmd::shared::{peel_tags, resolve_rev};
@@ -34,6 +34,8 @@ use named::NOT_RANGE;
 pub use named::{LeftOut, Named};
 use parents::is_limiting;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+pub(crate) use text_filters::compile;
+pub use text_filters::message_filter;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RegexMode {
@@ -507,55 +509,6 @@ pub fn resolve_tips(repo: &Repository, o: &RevOpts, default: Option<&str>) -> Cl
 /// Every best common ancestor of `a` and `b`.
 pub fn merge_bases(repo: &Repository, a: &Oid, b: &Oid) -> CliResult<Vec<Oid>> {
     Ok(arks_repo::merge_bases(repo, a, b)?)
-}
-
-pub(crate) fn compile(p: &str, o: &RevOpts) -> Bre {
-    match o.regex {
-        RegexMode::Fixed => {
-            let mut esc = String::new();
-            for ch in p.chars() {
-                if "\\.[]*^$+?|(){}".contains(ch) {
-                    esc.push('\\');
-                }
-                esc.push(ch);
-            }
-            Bre::with_mode(&esc, o.icase, false)
-        }
-        RegexMode::Extended | RegexMode::Perl => Bre::with_mode(p, o.icase, true),
-        RegexMode::Basic => Bre::with_mode(p, o.icase, false),
-    }
-}
-
-/// Header / message filters (`--author`, `--committer`, `--grep`).
-pub fn message_filter(o: &RevOpts) -> impl Fn(&Commit) -> bool + '_ {
-    let authors: Vec<Bre> = o.authors.iter().map(|p| compile(p, o)).collect();
-    let committers: Vec<Bre> = o.committers.iter().map(|p| compile(p, o)).collect();
-    let greps: Vec<Bre> = o.greps.iter().map(|p| compile(p, o)).collect();
-    move |c: &Commit| {
-        let who = |s: &arks_object::Signature| format!("{} <{}>", s.name, s.email);
-        if !authors.is_empty() {
-            let w = who(&c.author);
-            if !authors.iter().any(|r| r.is_match(w.as_bytes())) {
-                return false;
-            }
-        }
-        if !committers.is_empty() {
-            let w = who(&c.committer);
-            if !committers.iter().any(|r| r.is_match(w.as_bytes())) {
-                return false;
-            }
-        }
-        if greps.is_empty() {
-            return true;
-        }
-        let hit = |r: &Bre| c.message.lines().any(|l| r.is_match(l.as_bytes()));
-        let ok = if o.all_match {
-            greps.iter().all(hit)
-        } else {
-            greps.iter().any(hit)
-        };
-        ok != o.invert_grep
-    }
 }
 
 /// One walked commit: id, lightweight header, optional full commit (decoded lazily

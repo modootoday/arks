@@ -48,7 +48,7 @@ use commit::{
 };
 use onto::{named_onto, resolve_commit};
 use squash::{Run, end_run, melds};
-use start::{go_back, tell_skipped};
+use start::tell_skipped;
 use state::{
     begin_step, forget_stop, read_lines, read_oid, record_stopped, stopped_name, write_state,
     write_todo,
@@ -315,7 +315,7 @@ fn begin(p: &Parsed) -> CliResult<()> {
 /// `early` is the state directory with the edits that were set aside, until the rebase begins.
 fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     let o = options(p)?;
-    let repo = open_repo()?;
+    let mut repo = open_repo()?;
     check::refuse_second(&repo, p, &o)?;
     crate::cmd::replay::refuse_exclusive_sequencer_state(
         &repo,
@@ -342,13 +342,10 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     } else {
         (pos.first().cloned(), pos.get(1).cloned())
     };
-    // Switch to <branch> first, as git does.
-    if let Some(b) = &branch_arg
-        && repo.refs().resolve(&format!("refs/heads/{b}")).is_err()
-        && resolve_rev(&repo, b).is_err()
-    {
-        return Err(CliError::fatal(format!("no such branch/commit '{b}'")));
-    }
+    let named = match &branch_arg {
+        Some(name) => Some(start::named(&repo, name)?),
+        None => None,
+    };
     // The upstream: argument, else the branch's configured upstream, which git names in full.
     let mut configured = None;
     let upstream: Option<Oid> = match &upstream_arg {
@@ -423,24 +420,14 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     if dirty.is_some() && (branch_arg.is_some() || crate::cmd::merge_autostash::has_person()) {
         *early = autostash::set_aside(&repo, &dir)?;
     }
-    let mut switched_from = None;
-    if let Some(b) = &branch_arg {
-        drop(repo);
-        let r = open_repo()?;
-        let from = hook_points::where_head_is(&r)?;
-        if from != format!("refs/heads/{b}") {
-            switched_from = Some(from);
-            drop(r);
-            crate::cmd::branch::checkout_inner(&["-q".into(), b.clone()])?;
-        }
-    } else {
-        drop(repo);
-    }
-    let mut repo = open_repo()?;
-    let head = repo.head_oid()?;
-    let head_name = match repo.head_target()? {
-        RefTarget::Symbolic(s) => s,
-        RefTarget::Direct(_) => "detached HEAD".into(),
+    // HEAD goes to the new base at once, not to <branch> first.
+    let at = repo.head_oid().ok();
+    let (head, head_name) = match named {
+        Some(named) => named,
+        None => match repo.head_target()? {
+            RefTarget::Symbolic(name) => (repo.head_oid()?, name),
+            RefTarget::Direct(oid) => (oid, start::DETACHED.into()),
+        },
     };
     let branch_label = head_name
         .strip_prefix("refs/heads/")
@@ -486,7 +473,10 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
     }
     let order = topo_oldest_first(&repo, &commits)?;
     // With `--keep-base` upstream is not below the result, so nothing is there already.
-    let compared = upstream.filter(|_| !o.reapply_cherry_picks && !p.on("keep-base"));
+    // `--root --onto` compares with the new base.
+    let compared = upstream
+        .or_else(|| (root && !root_onto).then_some(onto))
+        .filter(|_| !o.reapply_cherry_picks && !p.on("keep-base"));
     let (skipped, todo_commits) = match compared {
         Some(u) => upstream::part(&repo, order, u, head, o.apply)?,
         None => (Vec::new(), order),
@@ -524,6 +514,9 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         "HEAD".to_string()
     };
     if up_to_date && !o.rewrites() {
+        if let Some(name) = &branch_arg {
+            start::go_to(&mut repo, at, (&head, &head_name), name)?;
+        }
         if !o.quiet {
             println!("{up_to_date_subject} is up to date.");
         }
@@ -536,7 +529,6 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         root,
         branch_arg.as_deref(),
     ) {
-        go_back(repo, switched_from)?;
         return Err(CliError::Exit(
             1,
             "error: The pre-rebase hook refused to rebase.".into(),
@@ -597,6 +589,10 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
             }
         }
     }
+    // An empty list would mean "stop" after the editor.
+    if o.interactive && todo.is_empty() {
+        todo.push("noop".into());
+    }
     // Before there is a rebase that `--abort` could end: that resets the work tree.
     if early.is_none() && dirty.is_some() {
         *early = autostash::set_aside(&repo, &dir)?;
@@ -646,19 +642,24 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
         fs::write(dir.join("end"), format!("{}\n", kept.len()))?;
     }
     early.take();
-    let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
     // Detach HEAD at the new base.
     let work = work_tree(&repo)?;
     if root_onto {
         root::record_start(&dir, &onto)?;
     }
-    crate::cmd::switch_tree::two_way_switch(&repo, &work, Some(&head), &onto)?;
-    repo.refs_mut().update("HEAD", &onto, None)?;
-    crate::cmd::hooks::run_post_checkout_best_effort(&repo, &head, &onto);
+    if o.apply && !o.quiet {
+        println!("First, rewinding head to replay your work on top of it...");
+    }
+    let at = match start::detach(&mut repo, &work, at, &onto) {
+        Ok(at) => at,
+        Err(why) => return Err(start::not_detached(&repo, &dir, &o, &why)?),
+    };
+    let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
+    crate::cmd::hooks::run_post_checkout_best_effort(&repo, &at, &onto);
     let _ = crate::reflog::append_reflog(
         &repo,
         "HEAD",
-        Some(&head),
+        Some(&at),
         &onto,
         &format!(
             "rebase (start): checkout {}",
@@ -669,9 +670,6 @@ fn start(p: &Parsed, early: &mut Option<PathBuf>) -> CliResult<()> {
                 .unwrap_or_else(|| onto.to_hex())
         ),
     );
-    if o.apply && !o.quiet {
-        println!("First, rewinding head to replay your work on top of it...");
-    }
     drop(repo);
     if o.apply && mb == Some(head) {
         fast_forwarded(&head_name, onto_arg.or(upstream_arg).or(configured), &onto);

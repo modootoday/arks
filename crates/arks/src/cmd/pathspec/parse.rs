@@ -260,7 +260,7 @@ fn item(arg: &str, magic: Magic, place: &Place<'_>) -> Result<Item, PathspecErro
 
 /// The path below the top that `typed` means in the current directory, and the length of
 /// the part taken from the current directory. `None` for a path outside.
-fn below(typed: &str, place: &Place<'_>) -> Option<(String, usize)> {
+pub(crate) fn below(typed: &str, place: &Place<'_>) -> Option<(String, usize)> {
     let absolute = Path::new(typed).has_root();
     let (cwd, typed) = if absolute {
         ("", (place.below_top)(typed)?)
