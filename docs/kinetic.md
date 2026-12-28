@@ -213,6 +213,8 @@ All settings live in standard Git config files (`.git/config`, `config.worktree`
 
 A `pre-commit` hook may rewrite and re-stage the files of an `arks lane commit` (for example a formatter followed by `git add`). The lane commits the re-staged content, as `git commit` does. A new file the hook creates and stages joins the lane commit as well; when the lane cannot take that path (another lane owns it, or a lease refuses it), the commit stops and names the path.
 
+When a Kinetic command has moved a branch and then finds `.git/index.lock` held, it waits up to five seconds for the lock. If the lock is still there, the command ends with an error that names the file, and the index stays as it was. Remove the file only when no other command is running, then run `arks reset` to bring the index to the commit. The Git commands do not wait for the lock, as `git` does not.
+
 ## `--json` error contract
 
 When `--json` is passed and a command fails, `arks` emits `{"ok":false,"error":{"code":"...","message":"...","hint":"..."}}` using fixed machine-readable error codes. The envelope is printed once, on stdout; the plain-text `error: ...` line is not repeated on stderr, so a caller that captures both streams together still reads a single JSON document:
