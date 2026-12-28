@@ -1,5 +1,6 @@
 //! `merge` and `pull` of several branches, one of which has a history of its own, compared with
-//! git. Without `--allow-unrelated-histories` nothing is written.
+//! git. Without `--allow-unrelated-histories` nothing is written; with it the merge waits, and so
+//! does one with a conflict.
 //!
 //! Cite: git-merge(1), `--allow-unrelated-histories`, <https://git-scm.com/docs/git-merge>.
 
@@ -129,4 +130,52 @@ fn the_commit_is_common_to_all() {
     let git = ended("git", &before, &["merge -q a b"]);
     assert_eq!(git.0, ["Some(0) None"]);
     assert_eq!(ended(ARKS, &before, &["merge -q a b"]), git);
+}
+
+#[test]
+fn a_merge_that_is_allowed_waits_for_its_commit() {
+    let allow = "--allow-unrelated-histories";
+    for command in [
+        format!("merge {allow} a un"),
+        format!("merge {allow} un un2"),
+        format!("merge {allow} --no-commit a un"),
+        format!("merge {allow} --squash a un"),
+        format!("pull -q --no-rebase {allow} . a un"),
+    ] {
+        let git = ended("git", &[], &[&command]);
+        assert_eq!(git.0, ["Some(1) None"], "{command}");
+        assert_eq!(ended(ARKS, &[], &[&command]), git, "{command}");
+    }
+    let commands = [&format!("merge {allow} a un"), "commit -q -m on"];
+    let git = ended("git", &[], &commands);
+    assert_eq!(git.0, ["Some(1) None", "Some(0) None"]);
+    assert_eq!(ended(ARKS, &[], &commands), git);
+}
+
+/// The squashed commits are no parents, also when there was a conflict.
+#[test]
+fn a_squash_with_a_conflict_stays_a_squash() {
+    let side = [
+        "checkout -q --detach a",
+        "mv -f a f",
+        "commit -qm a2",
+        "checkout -q --detach b",
+        "mv -f b f",
+        "commit -qm b2",
+        "tag two",
+        "checkout -q main",
+    ];
+    let mut before = side.to_vec();
+    before.insert(3, "tag one");
+    let commands = [
+        "merge --squash one two",
+        "checkout --theirs f",
+        "add f",
+        "commit -q --no-edit",
+    ];
+    for count in [1, 4] {
+        let git = ended("git", &before, &commands[..count]);
+        assert!(git.0[0].starts_with("Some(1) "), "{git:?}");
+        assert_eq!(ended(ARKS, &before, &commands[..count]), git);
+    }
 }
