@@ -34,9 +34,8 @@ impl WorktreeSourceCtx {
     pub fn load(repo: &Repository, work: &Path) -> CliResult<Self> {
         let common_dir = repo.common_dir();
         let eol_cfg = crate::cmd::attr::EolConfig::load(common_dir);
-        let repo_cfg = arks_config::ConfigSet::load(Some(common_dir));
-        let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
-        let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
+        let trusted = crate::cmd::shared::TrustedModes::of(repo);
+        let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
         Ok(Self {
             work: work.to_path_buf(),
             eol_cfg,

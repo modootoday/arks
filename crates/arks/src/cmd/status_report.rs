@@ -180,9 +180,8 @@ pub fn collect_for(repo: &Repository, mode: Untracked, amend: bool) -> CliResult
     let index = read_index(repo)?;
     let common_dir = repo.common_dir().to_path_buf();
     let eol_cfg = crate::cmd::attr::EolConfig::load(&common_dir);
-    let repo_cfg = arks_config::ConfigSet::load(Some(&common_dir));
-    let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
-    let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
+    let trusted = crate::cmd::shared::TrustedModes::of(repo);
+    let (check_filemode, check_symlinks) = (trusted.execute, trusted.links);
     let (branch, head_abbrev) = match crate::cmd::unreadable_refs::head(repo)? {
         None => (None, None),
         Some(RefTarget::Symbolic(s)) => (
