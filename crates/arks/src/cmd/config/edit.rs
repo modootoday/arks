@@ -2,6 +2,8 @@
 
 use super::bytes::{to_bytes, to_text};
 use super::loc::shown;
+use super::text::{self, ManyValues};
+use super::types::{Key, ValueMatch};
 use crate::cmd::mail::plain_io;
 use crate::error::{CliError, CliResult};
 use arks_config::{ConfigFile, ConfigLock};
@@ -108,6 +110,50 @@ impl Change {
 
     pub(crate) fn text(&self) -> &str {
         &self.text
+    }
+
+    /// One more value of `k` in the text.
+    pub(crate) fn add(&mut self, k: &Key, value: &str) {
+        self.text = text::add(&self.text, k, &to_text(value.as_bytes()));
+    }
+
+    /// `value` in the place of the one value of `k` that `filter` takes, or a new one.
+    pub(crate) fn set(
+        &mut self,
+        k: &Key,
+        value: &str,
+        filter: Option<&ValueMatch>,
+    ) -> Result<(), ManyValues> {
+        self.text = text::set(&self.text, k, &to_text(value.as_bytes()), filter)?;
+        Ok(())
+    }
+
+    /// The text without the one value of `k`, if it has one.
+    pub(crate) fn unset(&mut self, k: &Key) -> Result<(), ManyValues> {
+        match text::unset(&self.text, k, None) {
+            (text, 0 | 1) => self.text = text,
+            _ => return Err(ManyValues),
+        }
+        Ok(())
+    }
+
+    /// The text without the values of `k` that `filter` takes. Says how many these were.
+    pub(crate) fn unset_all(&mut self, k: &Key, filter: Option<&ValueMatch>) -> usize {
+        let (text, count) = text::unset(&self.text, k, filter);
+        self.text = text;
+        count
+    }
+
+    /// The name `new` for the section `old`, or the text without it. Says whether it is there.
+    pub(crate) fn edit_section(&mut self, old: &str, new: Option<&str>) -> bool {
+        let [old, new] = [Some(old), new].map(|name| name.map(|name| to_text(name.as_bytes())));
+        let edited = text::edit_section(&self.text, &old.unwrap_or_default(), new.as_deref());
+        edited.map(|text| self.text = text).is_some()
+    }
+
+    /// Writes what the changes made of the text into the file and gives the lock back.
+    pub(crate) fn save_changes(self) -> CliResult<()> {
+        Ok(self.lock.write(&to_bytes(&self.text))?)
     }
 
     /// Writes `text` into the file and gives the lock back.

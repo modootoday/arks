@@ -1,0 +1,199 @@
+//! `arks remote` changes only the lines of a configuration file that its change is about, and
+//! finds them wherever git finds them. Every row runs with stock Git too, on a copy of its own.
+//! Cite: <https://git-scm.com/docs/git-remote>, <https://git-scm.com/docs/git-config#_syntax>.
+
+use std::fs;
+
+use std::process::Command;
+use tempfile::TempDir;
+
+const ARKS: &str = env!("CARGO_BIN_EXE_arks");
+const O: &str = "[remote \"o\"]\n\turl = u1\n\tfetch = +refs/heads/*:refs/remotes/o/*\n";
+
+struct Repo {
+    dir: TempDir,
+}
+
+/// What a command leaves: exit code, output, messages, the two files, the refs.
+type Left = (i32, String, String, Vec<u8>, Vec<u8>, String);
+
+impl Repo {
+    fn new(config: &[u8], refs: &[&str]) -> Self {
+        let repo = Self {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        fs::write(repo.dir.path().join("global"), "").unwrap();
+        repo.git(&["init", "-q", "-b", "main", "."]);
+        repo.git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        for name in refs {
+            match name.split_once(" -> ") {
+                Some((name, target)) => repo.git(&["symbolic-ref", name, target]),
+                None => repo.git(&["update-ref", name, "HEAD"]),
+            }
+        }
+        let core = b"[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+        fs::write(repo.config(), [&core[..], config].concat()).unwrap();
+        repo
+    }
+
+    fn config(&self) -> std::path::PathBuf {
+        self.dir.path().join(".git/config")
+    }
+
+    fn global(&self) -> std::path::PathBuf {
+        self.dir.path().join("global")
+    }
+
+    fn command(&self, program: &str, args: &[&str]) -> std::process::Output {
+        let mut command = Command::new(program);
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+            command.env_remove(name);
+        }
+        command
+            .args(args)
+            .current_dir(self.dir.path())
+            .env("ARKS_PERSONALITY", "git")
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", self.global())
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .output()
+            .unwrap()
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = self.command("git", args);
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    fn refs(&self) -> String {
+        let format = "--format=%(refname) %(symref)";
+        let out = self.command("git", &["for-each-ref", format]);
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn after(&self, program: &str, args: &[&str]) -> Left {
+        let out = self.command(program, args);
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            fs::read(self.config()).unwrap(),
+            fs::read(self.global()).unwrap(),
+            self.refs(),
+        )
+    }
+}
+
+const REFS: &[&str] = &[
+    "refs/remotes/o/main",
+    "refs/remotes/o/HEAD -> refs/remotes/o/main",
+    "refs/remotes/w/x",
+];
+
+/// Runs `args`, words with a space between them, with both programs.
+fn as_git(config: &[u8], args: &str) {
+    let args: Vec<&str> = args.split(' ').collect();
+    let git = Repo::new(config, REFS).after("git", &args);
+    let arks = Repo::new(config, REFS).after(ARKS, &args);
+    let shown = String::from_utf8_lossy(config);
+    let text = |left: &Left| String::from_utf8_lossy(&left.3).into_owned();
+    assert_eq!(text(&arks), text(&git), "{args:?} with\n{shown}");
+    assert_eq!(arks, git, "{args:?} with\n{shown}");
+}
+
+const CHANGES: &[&str] = &[
+    "remote add n z",
+    "remote set-url o z",
+    "remote set-url --add o z",
+    "remote set-url --push o z",
+    "remote set-branches o a b",
+    "remote set-branches --add o a",
+    "remote rename o q",
+    "remote remove o",
+];
+
+#[test]
+fn a_change_leaves_all_other_lines_as_they_are() {
+    let shapes = [
+        // A value over two lines.
+        "[remote \"o\"]\n\turl = u\\\n1\n\tfetch = +refs/heads/*:\\\nrefs/remotes/o/*\n[a]\n\tb = \"x ; y\" \n",
+        // An entry in the line of its header.
+        "[remote \"o\"] url = u1\n\tfetch = +refs/heads/*:refs/remotes/o/*\n[branch \"side\"] remote = o\n",
+        // Comments behind the last entry.
+        "# top\n[remote \"o\"] # head\n\t; in\n\turl = u1 # after\n\tfetch = +refs/heads/*:refs/remotes/o/*\n\t# last\n\n# far\n[a]\n\tb = c\n",
+        // An entry that is no part of the change between two that are.
+        "[branch \"m\"]\n\tremote = o\n\tmerge = refs/heads/m\n\trebase = true\n[remote \"o\"]\n\turl = u1\n\tprune\n\tfetch = +refs/heads/*:refs/remotes/o/*\n\ttagOpt = --no-tags\n",
+        "[remote.o]\n\turl = u1\n\tfetch = +refs/heads/*:refs/remotes/o/*\n",
+        "[remote \"o\"]\r\n\turl = u1\r\n\tfetch = +refs/heads/*:refs/remotes/o/*\r\n[a]\r\n\tb = c\r\n",
+        // No line end at the end.
+        "[remote \"o\"]\n\turl = u1\n\tfetch = +refs/heads/*:refs/remotes/o/*",
+        // The section twice.
+        "[remote \"o\"]\n\turl = u1\n[a]\n\tb = c\n[remote \"o\"]\n\tfetch = +refs/heads/*:refs/remotes/o/*\n",
+    ];
+    for shape in shapes {
+        for args in CHANGES {
+            as_git(shape.as_bytes(), args);
+        }
+    }
+}
+
+#[test]
+fn bytes_that_are_no_utf8_stay() {
+    let config = [O.as_bytes(), b"# caf\xe9\n[a]\n\tb = \xb1\xe8\n"].concat();
+    for args in CHANGES {
+        as_git(&config, args);
+    }
+}
+
+#[test]
+fn one_of_several_urls_is_changed_by_a_pattern() {
+    let two = "[remote \"o\"]\n\turl = u1\n\turl = u2\n\tpushurl = p1\n\tpushurl = p2\n";
+    for args in [
+        "remote set-url o z",
+        "remote set-url o z u1",
+        "remote set-url o z u.",
+        "remote set-url o z u(2|3)+$",
+        "remote set-url o z U1",
+        "remote set-url o z [",
+        "remote set-url o z !u1",
+        "remote set-url --push o z p1",
+        "remote set-url --push o z p",
+        "remote set-url --delete o 1$",
+        "remote set-url --delete o u",
+        "remote set-url --delete o !u1",
+        "remote set-url --delete o [",
+        "remote set-url --delete o nothere",
+        "remote set-url --delete --push o p.",
+    ] {
+        as_git(two.as_bytes(), args);
+    }
+}
+
+#[test]
+fn settings_that_name_the_remote_follow_it() {
+    let default = format!("[remote]\n\tpushDefault = o\n{O}");
+    let push = format!("{O}[branch \"m\"]\n\tremote = w\n\tpushRemote = o\n\trebase = true\n");
+    let two = format!("{O}[branch \"m\"]\n\tremote = w\n\tremote = o\n");
+    let two_merges = format!(
+        "{O}[branch \"m\"]\n\tremote = o\n\tmerge = refs/heads/a\n\tmerge = refs/heads/b\n"
+    );
+    for config in [default, push, two, two_merges] {
+        for args in ["remote rename o q", "remote remove o"] {
+            as_git(config.as_bytes(), args);
+        }
+    }
+}
+
+#[test]
+fn the_case_of_the_section_counts() {
+    let config = O.replace("remote", "REMOTE");
+    for args in ["remote rename o q", "remote remove o"] {
+        as_git(config.as_bytes(), args);
+    }
+}

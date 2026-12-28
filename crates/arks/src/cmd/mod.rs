@@ -277,6 +277,7 @@ pub use plumbing::{
 };
 pub use policy::{cmd_land, cmd_policy};
 pub mod ergonomics;
+mod extended_pattern;
 mod onboarding;
 mod stale_refs;
 pub use ergonomics::cmd_migrate;

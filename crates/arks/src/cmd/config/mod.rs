@@ -21,7 +21,8 @@ mod writer;
 pub(crate) use edit::{
     Change, read_as_text, read_to_edit, shared_config, then, then_for_a_section,
 };
-pub(crate) use types::bool_value;
+pub(crate) use text::ManyValues;
+pub(crate) use types::{Key, bool_value, value_matcher};
 
 #[cfg(test)]
 mod tests;
