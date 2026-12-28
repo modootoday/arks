@@ -807,6 +807,7 @@ fn refuse_dirty_tracked(
     touched: &std::collections::HashSet<String>,
 ) -> CliResult<()> {
     let head = crate::cmd::switch_tree::commit_files(repo, &repo.head_oid()?)?;
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = crate::util::read_index(repo)?;
     let work = work_tree(repo)?;
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
@@ -823,6 +824,7 @@ fn refuse_dirty_tracked(
                     repo,
                     &work,
                     &eol_cfg,
+                    records,
                     &e.path,
                     Some(e),
                 )?

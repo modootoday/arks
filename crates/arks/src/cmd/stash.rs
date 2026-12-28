@@ -261,6 +261,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
         .head_oid()
         .map_err(|_| CliError::fatal("You do not have the initial commit yet"))?;
     let work = work_tree(repo)?;
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let mut index = read_index(repo)?;
     marked::look_at_present_files(repo, &work, &mut index.entries);
     let head_map = commit_entry_map(repo, &head)?;
@@ -306,7 +307,7 @@ fn create_stash(repo: &mut Repository, o: &PushOpts) -> CliResult<Option<Created
             w_entries.push(e.clone());
             continue;
         }
-        let found = work_tree_entry(repo, &work, e, staged_change, &eol_cfg, flags)?;
+        let found = work_tree_entry(repo, &work, e, staged_change, &eol_cfg, records, flags)?;
         if found.changed {
             beside += usize::from(found.beside);
             tracked.push(e.path.clone());

@@ -132,6 +132,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     let trusted = TrustedModes::of(&repo);
     let cwd_is_work = cwd().ok().as_deref() == Some(work.as_path());
     let _lock = crate::index_lock::hold(&repo)?;
+    let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let mut index = read_index(&repo)?;
     let mut tracked_idxs: Vec<usize> = Vec::new();
     let mut new_paths: Vec<String> = Vec::new();
@@ -354,7 +355,6 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     // short-circuit with racy-git timestamp guard; gitformat-index + racy-git).
     // Uses relative paths when cwd == work.
     if !tracked_idxs.is_empty() {
-        let index_mtime = crate::cmd::shared::index_file_mtime(&repo);
         let entries = &index.entries;
         let workers = parallel_workers(tracked_idxs.len());
         let classify_slice = |slice: &[usize]| -> (Vec<String>, Vec<String>) {
@@ -386,13 +386,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                     } else {
                         effective_file_mode(&meta, Some(existing.mode), trusted, None)
                     };
-                    if existing.mode == expected_mode
-                        && crate::cmd::shared::index_stat_matches_clean(
-                            existing,
-                            &meta,
-                            index_mtime,
-                        )
-                    {
+                    if existing.mode == expected_mode && records.hold(existing, &meta) {
                         continue;
                     }
                 }

@@ -1,6 +1,7 @@
 //! What an entry records of its file.
 
 use crate::IndexEntry;
+use crate::checksum::object_format;
 use std::fs::Metadata;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -80,7 +81,9 @@ impl RecordFields {
     pub fn fit(self, entry: &IndexEntry, file: &Metadata) -> bool {
         let (_, _, seconds, _) = file_times(file);
         let size = file.len().min(u64::from(u32::MAX)) as u32;
-        (entry.size, entry.mtime_sec) == (size, seconds) && self.is_same_file(entry, file)
+        (entry.size, entry.mtime_sec) == (size, seconds)
+            && !has_no_size(entry)
+            && self.is_same_file(entry, file)
     }
 
     #[cfg(unix)]
@@ -97,6 +100,13 @@ impl RecordFields {
     fn is_same_file(self, _: &IndexEntry, _: &Metadata) -> bool {
         true
     }
+}
+
+/// Whether the size 0 of `entry` is a mark that its file may have another content (see `young.rs`),
+/// and not the size of a file: an emptied file must not fit it.
+fn has_no_size(entry: &IndexEntry) -> bool {
+    let empty = || arks_hash::hash_bytes(object_format(entry.oid.kind()), b"blob 0\0");
+    entry.size == 0 && !empty().is_ok_and(|empty| entry.oid.as_bytes() == empty.as_bytes())
 }
 
 #[cfg(all(test, unix))]
@@ -160,5 +170,20 @@ mod tests {
         }
         let by_default = RecordFields::new(true, Some("default"));
         assert_eq!(RecordFields::new(true, None), by_default);
+    }
+
+    /// The size 0 of an entry with content is a mark, and no emptied file is the one of it.
+    #[test]
+    fn an_empty_file_fits_only_the_empty_object() {
+        const EMPTY: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("f"), "").unwrap();
+        let file = dir.path().join("f").symlink_metadata().unwrap();
+        let mut entry = entry(&file);
+        for minimal in [None, Some("minimal")] {
+            assert!(!RecordFields::new(true, minimal).fit(&entry, &file));
+        }
+        entry.oid = arks_oid::Oid::from_hex(EMPTY).unwrap();
+        assert!(RecordFields::new(true, None).fit(&entry, &file));
     }
 }

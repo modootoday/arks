@@ -1,10 +1,10 @@
 //! `reset --merge` and `--keep`, and what aborting a stopped operation shares
 //! with them.
 
+use crate::cmd::file_record::FileRecords;
 use crate::cmd::merge_engine::{
     edited, ignored_in_the_way, in_the_place_of, mode_counts, untracked_in_the_way,
 };
-use crate::cmd::shared::index_file_mtime;
 use crate::cmd::working_tree::stat_entry;
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
@@ -40,7 +40,7 @@ pub(crate) fn keep_or_merge_check(
         Err(_) => HashMap::new(),
     };
     let tgt = crate::cmd::switch_tree::commit_files(repo, target)?;
-    let index_time = index_file_mtime(repo);
+    let records = FileRecords::load(repo)?;
     let index = read_index(repo)?;
     let idx: HashMap<&str, &IndexEntry> = index
         .entries
@@ -83,8 +83,8 @@ pub(crate) fn keep_or_merge_check(
                 }
                 Ok(_) if !keep && never_statted(e) => !edited(repo, work, e)?,
                 Ok(m) => {
-                    strict_stat_matches(e, &m, mode_counts)
-                        && (!racy(e, index_time) || !edited(repo, work, e)?)
+                    looks_the_same(e, &m, records, mode_counts)
+                        && (records.is_older(e) || !edited(repo, work, e)?)
                 }
                 Err(_) => true,
             };
@@ -126,14 +126,6 @@ pub(crate) fn keep_or_merge_check(
 /// looking at the file: there are no stat data to compare.
 fn never_statted(e: &IndexEntry) -> bool {
     e.ctime_sec == 0 || e.mtime_sec == 0 || (cfg!(unix) && e.ino == 0)
-}
-
-/// Was the file written in the same second as the index, or after it? Then an
-/// edit can have left the time as it is, and only the content tells. git
-/// compares whole seconds here.
-/// Cite: <https://git-scm.com/docs/racy-git>
-fn racy(e: &IndexEntry, index_time: Option<(u32, u32)>) -> bool {
-    index_time.is_none_or(|(sec, _)| e.mtime_sec >= sec)
 }
 
 /// The file that stands where `path` needs a directory.
@@ -214,37 +206,22 @@ fn holds_only(work: &Path, dir: &str, known: &HashSet<&str>) -> bool {
     })
 }
 
-/// git's default stat comparison (core.checkStat=default): size, mtime,
-/// ctime, inode, device, owner and file mode.
-fn strict_stat_matches(e: &IndexEntry, meta: &fs::Metadata, mode_counts: bool) -> bool {
-    let fresh = stat_entry(&e.path, e.oid, meta);
-    (
-        fresh.size,
-        fresh.ctime_sec,
-        fresh.ctime_nsec,
-        fresh.mtime_sec,
-        fresh.mtime_nsec,
-        fresh.ino,
-        fresh.dev,
-        fresh.uid,
-        fresh.gid,
-    ) == (
-        e.size,
-        e.ctime_sec,
-        e.ctime_nsec,
-        e.mtime_sec,
-        e.mtime_nsec,
-        e.ino,
-        e.dev,
-        e.uid,
-        e.gid,
-    ) && (fresh.mode == e.mode
-        || e.mode == 0o120000
-        || !mode_counts
-            && matches!(
-                (fresh.mode, e.mode),
-                (0o100644 | 0o100755, 0o100644 | 0o100755)
-            ))
+/// Whether the file looks like the one of `e`, by what the index says of it and by its mode.
+fn looks_the_same(
+    e: &IndexEntry,
+    meta: &fs::Metadata,
+    records: FileRecords,
+    mode_counts: bool,
+) -> bool {
+    let mode = if meta.file_type().is_symlink() {
+        0o120000
+    } else {
+        crate::cmd::shared::file_mode(meta)
+    };
+    records.fit(e, meta)
+        && (mode == e.mode
+            || e.mode == 0o120000
+            || !mode_counts && matches!((mode, e.mode), (0o100644 | 0o100755, 0o100644 | 0o100755)))
 }
 
 /// A stage-0 submodule entry without stat data.

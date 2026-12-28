@@ -504,12 +504,14 @@ pub(crate) fn recursive(
     let o = tree_sides(repo, &ours_tree)?;
     let t = tree_sides(repo, &their_tree)?;
     let work = work_tree(repo)?;
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = read_index(repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let mut dirty: Vec<String> = o
         .keys()
         .chain(t.keys())
         .filter(|k| o.get(*k) != t.get(*k))
-        .filter(|k| !worktree_matches_index(repo, &work, &index.entries, k))
+        .filter(|k| !worktree_matches_index(repo, &work, &eol_cfg, &index.entries, records, k))
         .cloned()
         .collect();
     dirty.sort();

@@ -13,6 +13,7 @@ use super::proc;
 use super::tools::{Files, Mode, ToolConfig, launch};
 use crate::cmd::diff_cmd::{Queue, diff_queue};
 use crate::cmd::diffcore::{Content, Pair, Side};
+use crate::cmd::file_record::FileRecords;
 use crate::cmd::opt_parse::{Item, Mode as ParseMode, OptDef, Takes::*, o, parse};
 use crate::error::{CliError, CliResult};
 use arks_config::ConfigSet;
@@ -184,12 +185,14 @@ struct Worktree<'r> {
     repo: &'r arks_repo::Repository,
     top: PathBuf,
     index: std::collections::HashMap<String, arks_index::IndexEntry>,
+    records: FileRecords,
     /// The comparison involves the work tree, so the index was refreshed.
     refreshed: bool,
 }
 
 impl<'r> Worktree<'r> {
     fn new(repo: &'r arks_repo::Repository, top: &Path, refreshed: bool) -> CliResult<Self> {
+        let records = FileRecords::load(repo)?;
         let index = crate::util::read_index(repo)?
             .entries
             .into_iter()
@@ -200,6 +203,7 @@ impl<'r> Worktree<'r> {
             repo,
             top: top.to_path_buf(),
             index,
+            records,
             refreshed,
         })
     }
@@ -215,7 +219,7 @@ impl<'r> Worktree<'r> {
         let Ok(meta) = fs::symlink_metadata(&abs) else {
             return false;
         };
-        if !self.refreshed && !crate::cmd::diffcore::sources::stat_clean(e, &meta) {
+        if !self.refreshed && !self.records.fit(e, &meta) {
             return false;
         }
         worktree_oid(self.repo, &abs).is_some_and(|o| o == oid)

@@ -11,6 +11,7 @@ use crate::cmd::merge_options::{Ff, cannot_fast_forward};
 use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
 use crate::cmd::pull_replay::{Aside, rebase_onto};
 use crate::cmd::shared::is_ancestor;
+use crate::cmd::switch_tree::worktree_clean;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
 use arks_oid::Oid;
@@ -666,6 +667,7 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
         Ok(h) => crate::cmd::switch_tree::commit_files(repo, &h)?,
         Err(_) => Default::default(),
     };
+    let records = crate::cmd::file_record::FileRecords::load(repo)?;
     let index = crate::util::read_index(repo)?;
     let work = crate::util::work_tree(repo)?;
     let mut staged = index.entries.iter().filter(|e| e.stage() == 0).any(|e| {
@@ -675,31 +677,7 @@ fn refuse_dirty_for_rebase(repo: &arks_repo::Repository, autostash: bool) -> Cli
     staged |= head.len() != index.entries.iter().filter(|e| e.stage() == 0).count();
     let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let unstaged = index.entries.iter().filter(|e| e.stage() == 0).any(|e| {
-        let abs = work.join(&e.path);
-        match std::fs::symlink_metadata(&abs) {
-            Ok(meta) if crate::cmd::merge_helpers::executable_bit_changed(repo, e, &meta) => true,
-            Ok(meta) if crate::cmd::shared::index_stat_matches(e, &meta) => false,
-            Ok(meta) if meta.file_type().is_symlink() => {
-                crate::cmd::shared::read_link_git_bytes(&abs)
-                    .ok()
-                    .and_then(|b| {
-                        arks_object::RawObject::new(arks_object::ObjectKind::Blob, b)
-                            .oid(repo.object_format())
-                            .ok()
-                    })
-                    != Some(e.oid)
-            }
-            Ok(_) => match std::fs::read(&abs) {
-                Ok(b) => {
-                    eol_cfg
-                        .worktree_blob_oid(repo, &work, &e.path, Some(&e.oid), &b)
-                        .ok()
-                        != Some(e.oid)
-                }
-                Err(_) => true,
-            },
-            Err(_) => true,
-        }
+        !worktree_clean(repo, &work, &eol_cfg, records, &e.path, Some(e)).unwrap_or(false)
     });
     if !staged && !unstaged {
         return Ok(());

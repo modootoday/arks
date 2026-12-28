@@ -3,6 +3,7 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-sparse-checkout>
 
+use crate::cmd::switch_tree::worktree_clean;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
 use arks_index::{CE_EXTENDED, IndexEntry};
@@ -158,6 +159,7 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
     fs::write(info.join("sparse-checkout"), lines.join("\n") + "\n")?;
     let work = work_tree(&repo)?;
     let had_index = repo.index_path().is_file();
+    let records = crate::cmd::file_record::FileRecords::load(&repo)?;
     let mut index = read_index(&repo)?;
     if index.entries.is_empty() && !had_index {
         return Ok(());
@@ -180,36 +182,10 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
         if !included {
             // Files with local changes stay (git warns and leaves them).
             let dirty = match fs::symlink_metadata(&abs) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    crate::cmd::shared::read_link_git_bytes(&abs)
-                        .ok()
-                        .and_then(|bytes| {
-                            arks_object::RawObject::new(arks_object::ObjectKind::Blob, bytes)
-                                .oid(repo.object_format())
-                                .ok()
-                        })
-                        != Some(entry.oid)
-                }
-                Ok(meta) if meta.is_file() => {
-                    if crate::cmd::shared::index_stat_matches(entry, &meta) {
-                        false
-                    } else {
-                        match fs::read(&abs) {
-                            Ok(b) => {
-                                eol_cfg
-                                    .worktree_blob_oid(
-                                        &repo,
-                                        &work,
-                                        &entry.path,
-                                        Some(&entry.oid),
-                                        &b,
-                                    )
-                                    .ok()
-                                    != Some(entry.oid)
-                            }
-                            Err(_) => false,
-                        }
-                    }
+                Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+                    let path = &entry.path;
+                    !worktree_clean(&repo, &work, &eol_cfg, records, path, Some(&*entry))
+                        .unwrap_or(false)
                 }
                 _ => false,
             };

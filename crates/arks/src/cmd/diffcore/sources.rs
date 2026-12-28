@@ -9,6 +9,7 @@
 //! <https://git-scm.com/docs/git-diff-index>.
 
 use super::{MODE_GITLINK, MODE_LINK, Side};
+use crate::cmd::file_record::FileRecords;
 use crate::error::CliResult;
 use crate::util::read_index;
 use arks_index::IndexEntry;
@@ -25,24 +26,24 @@ pub struct WorktreeSourceCtx {
     pub eol_cfg: crate::cmd::attr::EolConfig,
     pub check_filemode: bool,
     pub check_symlinks: bool,
-    pub index_mtime: Option<(u32, u32)>,
+    pub(crate) records: FileRecords,
 }
 
 impl WorktreeSourceCtx {
-    pub fn load(repo: &Repository, work: &Path) -> Self {
+    /// To be asked for before the index is read.
+    pub fn load(repo: &Repository, work: &Path) -> CliResult<Self> {
         let common_dir = repo.common_dir();
         let eol_cfg = crate::cmd::attr::EolConfig::load(common_dir);
         let repo_cfg = arks_config::ConfigSet::load(Some(common_dir));
         let check_filemode = cfg!(unix) && repo_cfg.get_bool("core.filemode").unwrap_or(true);
         let check_symlinks = repo_cfg.get_bool("core.symlinks").unwrap_or(true);
-        let index_mtime = crate::cmd::shared::index_file_mtime(repo);
-        Self {
+        Ok(Self {
             work: work.to_path_buf(),
             eol_cfg,
             check_filemode,
             check_symlinks,
-            index_mtime,
-        }
+            records: FileRecords::load(repo)?,
+        })
     }
 }
 
@@ -66,47 +67,6 @@ pub fn index_side(e: &IndexEntry) -> Side {
     Side::blob(&e.path, e.mode, e.oid)
 }
 
-/// git `ie_match_stat` (core.checkStat=default).
-pub(crate) fn stat_clean(e: &IndexEntry, meta: &fs::Metadata) -> bool {
-    crate::cmd::shared::index_stat_matches(e, meta) && is_same_file(e, meta)
-}
-
-/// Whether the file is the one that the entry was recorded from, by its change time, its number
-/// and its owner.
-fn is_same_file(e: &IndexEntry, meta: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        e.ctime_sec == meta.ctime() as u32
-            && e.ctime_nsec == meta.ctime_nsec() as u32
-            && e.ino == meta.ino() as u32
-            && e.uid == meta.uid()
-            && e.gid == meta.gid()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (e, meta);
-        true
-    }
-}
-
-/// git `ie_match_stat` (core.checkStat=default) with optional racy-git guard.
-pub(crate) fn stat_clean_with_mtime(
-    e: &IndexEntry,
-    meta: &fs::Metadata,
-    index_mtime: Option<(u32, u32)>,
-) -> bool {
-    if !stat_clean(e, meta) {
-        return false;
-    }
-    if let Some((idx_s, idx_ns)) = index_mtime
-        && (e.mtime_sec, e.mtime_nsec) >= (idx_s, idx_ns)
-    {
-        return false;
-    }
-    true
-}
-
 /// Fast path for index-vs-worktree diff: returns `Ok(None)` when the working-tree
 /// entry matches the index entry without allocating `Side` or cloning `e.path`.
 /// Returns `Ok(Some(None))` when deleted on disk, or `Ok(Some(Some(side)))` when modified.
@@ -117,8 +77,8 @@ pub fn worktree_side_if_changed(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Option<Side>>> {
-    let ctx = WorktreeSourceCtx::load(repo, work);
-    worktree_side_if_changed_at_with_ctx(repo, &ctx, false, e, refresh, ctx.index_mtime)
+    let ctx = WorktreeSourceCtx::load(repo, work)?;
+    worktree_side_if_changed_at_with_ctx(repo, &ctx, false, e, refresh)
 }
 
 /// Same as [`worktree_side_if_changed`], using relative `Path::new(&e.path)` when
@@ -130,10 +90,9 @@ pub fn worktree_side_if_changed_at(
     cwd_is_work: bool,
     e: &IndexEntry,
     refresh: bool,
-    index_mtime: Option<(u32, u32)>,
 ) -> CliResult<Option<Option<Side>>> {
-    let ctx = WorktreeSourceCtx::load(repo, work);
-    worktree_side_if_changed_at_with_ctx(repo, &ctx, cwd_is_work, e, refresh, index_mtime)
+    let ctx = WorktreeSourceCtx::load(repo, work)?;
+    worktree_side_if_changed_at_with_ctx(repo, &ctx, cwd_is_work, e, refresh)
 }
 
 /// Same as [`worktree_side_if_changed_at`], reusing a preloaded [`WorktreeSourceCtx`].
@@ -143,7 +102,6 @@ pub fn worktree_side_if_changed_at_with_ctx(
     cwd_is_work: bool,
     e: &IndexEntry,
     refresh: bool,
-    index_mtime: Option<(u32, u32)>,
 ) -> CliResult<Option<Option<Side>>> {
     let meta = if cwd_is_work {
         fs::symlink_metadata(Path::new(&e.path))
@@ -170,7 +128,8 @@ pub fn worktree_side_if_changed_at_with_ctx(
     } else {
         crate::cmd::shared::file_mode(&meta)
     };
-    if stat_clean_with_mtime(e, &meta, index_mtime) && mode == e.mode {
+    let looks_the_same = ctx.records.fit(e, &meta) && mode == e.mode;
+    if looks_the_same && ctx.records.is_older(e) {
         return Ok(None);
     }
     let abs = ctx.work.join(&e.path);
@@ -180,7 +139,9 @@ pub fn worktree_side_if_changed_at_with_ctx(
         oid: None,
         work: Some(abs.clone()),
     };
-    if refresh {
+    // Written in the second of the index, a file can hold an edit that does not show: its
+    // content decides then, for a plumbing command as well.
+    if refresh || looks_the_same {
         let read_path = if cwd_is_work {
             Path::new(&e.path)
         } else {
@@ -238,18 +199,15 @@ fn is_as_recorded_of(
     meta: &fs::Metadata,
     created: Option<(u32, u32)>,
 ) -> CliResult<bool> {
-    let ctx = WorktreeSourceCtx::load(repo, work);
-    let (_, _, sec, nsec) = crate::cmd::shared::file_times(meta);
-    let size = meta.len().min(u32::MAX as u64) as u32;
-    let is_same = (e.size, e.mtime_sec, e.mtime_nsec) == (size, sec, nsec);
-    let is_recorded = is_from_a_file(e, created);
-    let has_numbers = created.is_none();
-    if is_recorded && (!is_same || has_numbers && !is_same_file(e, meta)) {
+    let ctx = WorktreeSourceCtx::load(repo, work)?;
+    let fits = match created {
+        None => ctx.records.fit(e, meta),
+        Some(_) => FileRecords::fit_without_number(e, meta),
+    };
+    if is_from_a_file(e, created) && !fits {
         return Ok(false);
     }
-    // The time tells nothing about a file of the second in which the index was written.
-    let index_mtime = ctx.index_mtime.map(|(sec, _)| (sec, 0));
-    let changed = worktree_side_if_changed_at_with_ctx(repo, &ctx, false, e, true, index_mtime)?;
+    let changed = worktree_side_if_changed_at_with_ctx(repo, &ctx, false, e, true)?;
     Ok(changed.is_none())
 }
 
@@ -260,7 +218,7 @@ pub fn worktree_side_with_ctx(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Side>> {
-    match worktree_side_if_changed_at_with_ctx(repo, ctx, false, e, refresh, ctx.index_mtime)? {
+    match worktree_side_if_changed_at_with_ctx(repo, ctx, false, e, refresh)? {
         None => Ok(Some(index_side(e))),
         Some(changed) => Ok(changed),
     }
@@ -275,7 +233,7 @@ pub fn worktree_side(
     e: &IndexEntry,
     refresh: bool,
 ) -> CliResult<Option<Side>> {
-    let ctx = WorktreeSourceCtx::load(repo, work);
+    let ctx = WorktreeSourceCtx::load(repo, work)?;
     worktree_side_with_ctx(repo, &ctx, e, refresh)
 }
 
@@ -388,21 +346,18 @@ mod tests {
             eol_cfg: crate::cmd::attr::EolConfig::load(repo.common_dir()),
             check_filemode: false,
             check_symlinks: true,
-            index_mtime: None,
+            records: FileRecords::load(&repo).unwrap(),
         };
 
-        let res =
-            worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true, ctx.index_mtime)
-                .unwrap();
+        let res = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true).unwrap();
         assert!(res.is_none(), "expected unchanged executable entry");
 
         // Content edit preserves 0o100755 when check_filemode is false.
         fs::write(work.join("run.sh"), b"#!/bin/sh\necho changed\n").unwrap();
-        let changed =
-            worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true, ctx.index_mtime)
-                .unwrap()
-                .unwrap()
-                .unwrap();
+        let changed = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(changed.mode, 0o100755);
         assert!(changed.work.is_some());
     }
@@ -419,14 +374,13 @@ mod tests {
         fs::write(&path, data).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let entry = make_entry("run.sh", 0o100755, oid, data.len() as u32);
-        let ctx = WorktreeSourceCtx::load(&repo, work);
+        let ctx = WorktreeSourceCtx::load(&repo, work).unwrap();
         assert!(ctx.check_filemode);
 
-        let side =
-            worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true, ctx.index_mtime)
-                .unwrap()
-                .unwrap()
-                .unwrap();
+        let side = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(side.mode, 0o100644);
         assert!(
             side.oid.is_none(),
@@ -443,12 +397,10 @@ mod tests {
         let oid = put_blob(&mut repo, target);
         fs::write(work.join("skills"), target).unwrap();
         let entry = make_entry("skills", MODE_LINK, oid, target.len() as u32);
-        let ctx = WorktreeSourceCtx::load(&repo, work);
+        let ctx = WorktreeSourceCtx::load(&repo, work).unwrap();
         assert!(!ctx.check_symlinks);
 
-        let res =
-            worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true, ctx.index_mtime)
-                .unwrap();
+        let res = worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &entry, true).unwrap();
         assert!(res.is_none(), "expected plain-file symlink fallback clean");
     }
 
@@ -462,18 +414,11 @@ mod tests {
         let lf_oid = put_blob(&mut repo, lf_bytes);
         fs::write(work.join("lf.txt"), b"line1\r\nline2\r\n").unwrap();
         let lf_entry = make_entry("lf.txt", 0o100644, lf_oid, lf_bytes.len() as u32);
-        let ctx = WorktreeSourceCtx::load(&repo, work);
+        let ctx = WorktreeSourceCtx::load(&repo, work).unwrap();
         assert!(
-            worktree_side_if_changed_at_with_ctx(
-                &repo,
-                &ctx,
-                false,
-                &lf_entry,
-                true,
-                ctx.index_mtime
-            )
-            .unwrap()
-            .is_none()
+            worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &lf_entry, true)
+                .unwrap()
+                .is_none()
         );
 
         // CRLF blob already stored in index (`i/crlf`) -> stays CRLF -> None.
@@ -482,16 +427,9 @@ mod tests {
         fs::write(work.join("keep.txt"), crlf_bytes).unwrap();
         let crlf_entry = make_entry("keep.txt", 0o100644, crlf_oid, crlf_bytes.len() as u32);
         assert!(
-            worktree_side_if_changed_at_with_ctx(
-                &repo,
-                &ctx,
-                false,
-                &crlf_entry,
-                true,
-                ctx.index_mtime,
-            )
-            .unwrap()
-            .is_none()
+            worktree_side_if_changed_at_with_ctx(&repo, &ctx, false, &crlf_entry, true)
+                .unwrap()
+                .is_none()
         );
     }
 }
