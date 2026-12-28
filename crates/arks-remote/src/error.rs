@@ -36,6 +36,11 @@ pub enum RemoteError {
     /// Push `report-status` rejected a ref or unpack.
     #[error("push rejected: {0}")]
     Rejected(String),
+    /// The other side ended before it said anything.
+    #[error(
+        "Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists."
+    )]
+    NoAnswer,
     /// Object, ref, or work-tree failure with context.
     #[error("{0}")]
     Msg(String),

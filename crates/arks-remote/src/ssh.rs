@@ -34,11 +34,13 @@ impl SshService {
     }
 }
 
-/// Live OpenSSH child with stdin/stdout connected to the pack peer.
+/// Live OpenSSH child with stdin/stdout connected to the pack peer. Its end waits for the child, so
+/// that everything that ssh says stands before what the command says next.
 pub struct SshSession {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
+    /// There until the end.
+    stdout: Option<ChildStdout>,
 }
 
 impl SshSession {
@@ -75,18 +77,18 @@ impl SshSession {
         Ok(Self {
             child,
             stdin: Some(stdin),
-            stdout,
+            stdout: Some(stdout),
         })
     }
 
     /// Read the raw initial advertisement (v1 refs or v2 capability lines) through flush-pkt.
     pub fn read_advertisement_raw(&mut self) -> Result<Vec<u8>, RemoteError> {
-        read_until_flush(&mut self.stdout)
+        read_first(self.answer()?)
     }
 
     /// Read the v1 pack-protocol ref advertisement (through flush-pkt).
     pub fn read_advertisement(&mut self) -> Result<Advertisement, RemoteError> {
-        let body = read_until_flush(&mut self.stdout)?;
+        let body = read_first(self.answer()?)?;
         parse_pack_advertisement(&body)
     }
 
@@ -112,7 +114,7 @@ impl SshSession {
     /// Read remaining stdout until EOF (upload-pack exits after the pack).
     pub fn read_to_end(&mut self) -> Result<Vec<u8>, RemoteError> {
         let mut buf = Vec::new();
-        self.stdout
+        self.answer()?
             .read_to_end(&mut buf)
             .map_err(|e| RemoteError::Msg(format!("ssh read: {e}")))?;
         Ok(buf)
@@ -120,21 +122,51 @@ impl SshSession {
 
     /// Read pkt-lines until a flush-pkt (report-status / v2 command response).
     pub fn read_until_flush(&mut self) -> Result<Vec<u8>, RemoteError> {
-        read_until_flush(&mut self.stdout)
+        read_until_flush(self.answer()?)
+    }
+
+    fn answer(&mut self) -> Result<&mut ChildStdout, RemoteError> {
+        let gone = || RemoteError::Msg("ssh stdout missing".into());
+        self.stdout.as_mut().ok_or_else(gone)
+    }
+
+    /// End the dialogue. A client that asks for nothing says so with a flush-pkt: the other side
+    /// would complain of a connection that is just gone.
+    /// Cite: <https://git-scm.com/docs/gitprotocol-pack#_packfile_negotiation>.
+    fn leave(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            // ssh can be gone already.
+            let _ = stdin.write_all(b"0000");
+        }
+    }
+
+    /// Leave, and wait until ssh itself has ended. Some servers answer the flush-pkt, and complain
+    /// when nobody reads that. The reader is not waited for: a program that ssh left behind can
+    /// hold the pipe for longer than ssh lives. Without a reader a long answer ends the child.
+    fn end(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.leave();
+        if let Some(rest) = self.stdout.take() {
+            let read = move || std::io::copy(&mut rest.take(65_536), &mut std::io::sink());
+            let _ = std::thread::Builder::new().spawn(read);
+        }
+        self.child.wait()
     }
 
     /// Close stdin, wait for the ssh child, surface non-zero as error.
     pub fn finish(mut self) -> Result<(), RemoteError> {
-        self.stdin.take();
-        let status = self
-            .child
-            .wait()
-            .map_err(|e| RemoteError::Msg(format!("ssh wait: {e}")))?;
+        let ended = self.end();
+        let status = ended.map_err(|e| RemoteError::Msg(format!("ssh wait: {e}")))?;
         if status.success() {
             Ok(())
         } else {
             Err(RemoteError::Msg(format!("ssh exited with status {status}")))
         }
+    }
+}
+
+impl Drop for SshSession {
+    fn drop(&mut self) {
+        let _ = self.end();
     }
 }
 
@@ -185,6 +217,17 @@ fn shell_single_quote(path: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+/// The first answer, through flush-pkt. ssh itself, or the program on the other side, has told on
+/// the standard error why there is none.
+fn read_first(reader: &mut impl Read) -> Result<Vec<u8>, RemoteError> {
+    let mut first = [0u8; 1];
+    let read = reader.read(&mut first);
+    match read.map_err(|e| RemoteError::Msg(format!("ssh read: {e}")))? {
+        0 => Err(RemoteError::NoAnswer),
+        _ => read_until_flush(&mut first.as_slice().chain(reader)),
+    }
 }
 
 fn read_until_flush(reader: &mut impl Read) -> Result<Vec<u8>, RemoteError> {
