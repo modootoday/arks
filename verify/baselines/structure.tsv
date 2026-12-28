@@ -167,7 +167,6 @@ function	crates/arks/src/cmd/am.rs::cmd_am	200
 function	crates/arks/src/cmd/apply.rs::cmd_apply	400
 function	crates/arks/src/cmd/blame/engine.rs::<'a>Engine<'a>::pass_blame	200
 function	crates/arks/src/cmd/blame/mod.rs::run	750
-function	crates/arks/src/cmd/branch.rs::restore_paths_mode	200
 function	crates/arks/src/cmd/branch_cmd.rs::cmd_branch	200
 function	crates/arks/src/cmd/branch_cmd.rs::list_branches	200
 function	crates/arks/src/cmd/bridge/filter_branch/mod.rs::<'a>Rewrite<'a>::rewrite_one	200
