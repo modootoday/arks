@@ -1,4 +1,5 @@
-//! `init` and `clone` try the disk and write what it can do into `core`.
+//! `init` and `clone` try the disk and write what it can do into `core`, and what `add` makes of
+//! an execute bit that the disk does not keep.
 //!
 //! Cite: `core.fileMode`, `core.ignoreCase` and `core.symlinks` in
 //! <https://git-scm.com/docs/git-config>. Every row was measured with git 2.43.0 and 2.56.1 on
@@ -79,6 +80,16 @@ impl Place {
             only(ignores_case, "true"),
             only(joins, "true"),
         ]
+    }
+
+    /// Mode and name of every entry of the index of `r`.
+    fn modes(&self) -> String {
+        let entries = self.ok("r", "ls-files -s");
+        let rows = entries.lines().map(|line| {
+            let (entry, name) = line.split_once('\t').unwrap();
+            format!("{} {name},", &entry[..6])
+        });
+        rows.collect()
     }
 }
 
@@ -167,4 +178,48 @@ fn a_setting_of_the_command_line_stays_in_a_clone() {
     assert_eq!([&seen[0], "false"], [&filemode, seen[2].as_str()]);
     let all = place.ok(".", "config -f a/.git/config --get-all core.ignorecase");
     assert_eq!(all.lines().count(), 1 + usize::from(ignorecase == "true"));
+}
+
+/// With `core.filemode=false` a new file has no execute bit, and an entry keeps the one it has.
+#[test]
+fn a_mode_that_the_disk_does_not_keep_is_not_recorded() {
+    for (line, new) in [
+        ("add n", "100644 n,"),
+        ("add .", "100644 n,"),
+        ("add -N n", "100644 n,"),
+        ("update-index --add n", "100644 n,"),
+        ("add --chmod=+x n", "100755 n,"),
+        ("commit -qam two", ""),
+        ("add -u", ""),
+    ] {
+        let place = Place::new();
+        place.ok(".", "init -q -b main r");
+        let file = |name: &str| place.top.join("r").join(name);
+        for name in ["f", "k"] {
+            fs::write(file(name), "1\n").unwrap();
+        }
+        place.ok("r", "config core.filemode false");
+        place.ok("r", "add f");
+        place.ok("r", "add --chmod=+x k");
+        place.ok("r", "commit -qm one");
+        for name in ["f", "k", "n"] {
+            fs::write(file(name), "2, longer\n").unwrap();
+        }
+        set_mode(&file("f"), 0o755);
+        set_mode(&file("k"), 0o644);
+        set_mode(&file("n"), 0o755);
+        place.ok("r", line);
+        assert_eq!(place.modes(), format!("100644 f,100755 k,{new}"), "{line}");
+    }
+}
+
+#[test]
+fn stash_records_a_new_file_without_the_bit() {
+    let place = Place::new();
+    place.ok("src", "config core.filemode false");
+    fs::write(place.top.join("src/n"), "2\n").unwrap();
+    set_mode(&place.top.join("src/n"), 0o755);
+    place.ok("src", "stash -q -u");
+    let tree = place.ok("src", "ls-tree -r stash@{0}^3");
+    assert!(tree.starts_with("100644 blob "), "{tree}");
 }
