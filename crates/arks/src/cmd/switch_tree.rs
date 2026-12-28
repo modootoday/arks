@@ -356,8 +356,13 @@ pub(crate) fn two_way_switch(
             continue;
         }
         if !index_matches(hv) {
-            if index_matches(tv) && worktree_clean(repo, work, &eol_cfg, records, p, iv)? {
-                continue; // index already holds the target content
+            // The index holds the target already: nothing is written, and an edit made
+            // after that stays, as in git.
+            let edited = || iv.is_some() && fs::symlink_metadata(work.join(p)).is_ok();
+            if index_matches(tv)
+                && (edited() || worktree_clean(repo, work, &eol_cfg, records, p, iv)?)
+            {
+                continue;
             }
             index_matches_to = false;
             conflicts.push(p.to_owned());
@@ -427,7 +432,6 @@ pub(crate) fn two_way_switch(
 
     let sparse = crate::cmd::sparse_checkout::is_sparse(repo);
     let mut inserts: Vec<IndexEntry> = Vec::new();
-    let mut replaced_existing = false;
     for (p, f) in writes {
         let abs = work.join(&p);
         ensure_safe_parent_dir(work, &p)?;
@@ -463,13 +467,11 @@ pub(crate) fn two_way_switch(
                 crate::cmd::sparse_checkout::set_skip_worktree(&mut new_entry, true);
             }
             index.entries[pos] = new_entry;
-            replaced_existing = true;
         } else {
             inserts.push(new_entry);
         }
     }
     move_gitlinks(work, &gitlinks, &mut index, &mut inserts)?;
-    let _ = replaced_existing;
     if !removals.is_empty() {
         index.entries.retain(|e| !removals.contains(&e.path));
     }
