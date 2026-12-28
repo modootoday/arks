@@ -11,7 +11,7 @@
 use super::{MODE_GITLINK, MODE_LINK, Side};
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::submodule_state::{IgnoreSubmodules, SubmoduleIgnoreConfig, inspect_submodule};
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::util::read_index;
 use arks_index::IndexEntry;
 use arks_object::{ObjectKind, RawObject};
@@ -301,6 +301,21 @@ pub fn tree_sides(repo: &Repository, tree: &arks_oid::Oid) -> CliResult<BTreeMap
             (p, s)
         })
         .collect())
+}
+
+/// The content of the work-tree file at `file`. A file that is gone since has none. One that
+/// cannot be read ends the command: an empty side would be a patch that deletes its lines.
+pub(super) fn read_side(file: &Path, name: &str) -> CliResult<Vec<u8>> {
+    fs::read(file).or_else(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound || file.is_dir() {
+            return Ok(Vec::new());
+        }
+        eprintln!(
+            "error: open(\"{name}\"): {}",
+            crate::cmd::mail::plain_io(&e)
+        );
+        Err(CliError::fatal(format!("cannot hash {name}")))
+    })
 }
 
 #[cfg(test)]

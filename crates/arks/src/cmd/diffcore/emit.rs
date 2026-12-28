@@ -175,26 +175,38 @@ pub(super) fn pair_lines(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResul
         Some(s) if !s.is_tree() => c.bytes(s)?,
         _ => empty(),
     };
-    let binary = !o.text && c.is_binary(p.path(), &[&a, &b]);
+    let binary = !o.text && c.pair_is_binary(p, &a, &b);
     Ok((a, b, binary))
 }
 
-/// The two sides as the patch body shows them: with `diff.<name>.textconv`
-/// (and `--textconv` in effect) both sides are converted and diffed as text.
+/// The two sides as the patch body shows them, plus whether one is binary: with `--textconv` in
+/// effect, the driver of a file's own path converts it (`diff.<name>.textconv`). What it converts
+/// is text. A symbolic link stays as it is.
 fn pair_patch_text(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<PairBytes> {
     let (a, b, binary) = pair_lines(c, o, p)?;
-    let Some(command) = c.textconv_of(p.path()).filter(|_| o.textconv) else {
+    let program = |side: &Option<Side>| {
+        let is_file = |side: &&Side| side.mode & 0o170000 == 0o100000;
+        let side = side.as_ref().filter(is_file).filter(|_| o.textconv)?;
+        Some((c.textconv_of(&side.path)?, side.path.clone()))
+    };
+    let (old, new) = (program(&p.old), program(&p.new));
+    if old.is_none() && new.is_none() {
         return Ok((a, b, binary));
+    }
+    let is_binary = |side: &Option<Side>, content: &[u8]| {
+        let side = side.as_ref().filter(|side| !o.text && !side.is_tree());
+        side.is_some_and(|side| c.is_binary(&side.path, &[content]))
     };
-    let text = |side: &Option<Side>, content: &[u8]| -> CliResult<std::rc::Rc<Vec<u8>>> {
-        let is_there = side.as_ref().is_some_and(|side| !side.is_tree());
-        let text = match is_there {
-            true => run_textconv(c.repo.git_dir(), &command, p.path(), content)?,
-            false => Vec::new(),
-        };
-        Ok(std::rc::Rc::new(text))
+    if old.is_none() && is_binary(&p.old, &a) || new.is_none() && is_binary(&p.new, &b) {
+        return Ok((a, b, true));
+    }
+    let text = |program: Option<(String, String)>, content: std::rc::Rc<Vec<u8>>| match program {
+        Some((command, path)) => {
+            run_textconv(c.repo.git_dir(), &command, &path, &content).map(std::rc::Rc::new)
+        }
+        None => Ok(content),
     };
-    Ok((text(&p.old, &a)?, text(&p.new, &b)?, false))
+    Ok((text(old, a)?, text(new, b)?, false))
 }
 
 #[inline]
@@ -224,7 +236,7 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
         (None, None) => Ok(Stat::Lines(0, 0)),
         (None, Some(ns)) => {
             let b = c.bytes(ns)?;
-            if c.is_binary(p.path(), &[&[], &b]) {
+            if c.pair_is_binary(p, &[], &b) {
                 return Ok(Stat::Binary(0, b.len()));
             }
             if o.line.is_plain_raw() {
@@ -235,7 +247,7 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
         }
         (Some(os), None) => {
             let a = c.bytes(os)?;
-            if c.is_binary(p.path(), &[&a, &[]]) {
+            if c.pair_is_binary(p, &a, &[]) {
                 return Ok(Stat::Binary(a.len(), 0));
             }
             if o.irreversible_delete || o.line.is_plain_raw() {
@@ -249,7 +261,7 @@ fn pair_stat(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<Stat> {
             let b = c.bytes(ns)?;
             // Diffstat decides binary-ness from the attribute and the
             // content (`-a` is ignored).
-            if c.is_binary(p.path(), &[&a, &b]) {
+            if c.pair_is_binary(p, &a, &b) {
                 let (a, b) = if a == b { (0, 0) } else { (a.len(), b.len()) };
                 return Ok(Stat::Binary(a, b));
             }
@@ -1249,7 +1261,7 @@ fn write_patch<W: Write>(
     }
     let is_bin = {
         let (a, b, _) = pair_lines(c, o, p)?;
-        c.is_binary(p.path(), &[&a, &b])
+        c.pair_is_binary(p, &a, &b)
     };
     if p.new.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)
         || p.old.as_ref().is_some_and(|s| s.mode == MODE_GITLINK)

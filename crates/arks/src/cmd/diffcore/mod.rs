@@ -7,6 +7,7 @@
 //! <https://git-scm.com/docs/diff-format>, <https://git-scm.com/docs/gitdiffcore>.
 
 pub mod combined;
+mod drivers;
 pub mod emit;
 pub mod emit_rd;
 pub mod exit_status;
@@ -233,33 +234,7 @@ pub struct Content<'r> {
     kinds: FileKinds,
 }
 
-/// The content of the work-tree file at `file`. A file that is gone since has none. One that
-/// cannot be read ends the command: an empty side would be a patch that deletes its lines.
-fn read_side(file: &Path, name: &str) -> CliResult<Vec<u8>> {
-    std::fs::read(file).or_else(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound || file.is_dir() {
-            return Ok(Vec::new());
-        }
-        eprintln!(
-            "error: open(\"{name}\"): {}",
-            crate::cmd::mail::plain_io(&e)
-        );
-        Err(CliError::fatal(format!("cannot hash {name}")))
-    })
-}
-
 impl<'r> Content<'r> {
-    /// Whether `path` is shown as binary: its attributes decide, else the content.
-    pub(crate) fn is_binary(&self, path: &str, contents: &[&[u8]]) -> bool {
-        let by_content = || contents.iter().any(|content| xdiff::is_binary(content));
-        self.kinds.binary(path).unwrap_or_else(by_content)
-    }
-
-    /// The program that makes text of `path`, if its driver names one.
-    pub(crate) fn textconv_of(&self, path: &str) -> Option<String> {
-        self.kinds.driver(path).textconv
-    }
-
     pub fn new(repo: &'r Repository) -> Self {
         Self {
             repo,
@@ -308,12 +283,12 @@ impl<'r> Content<'r> {
             if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
                 return Ok(crate::cmd::shared::read_link_git_bytes(p).unwrap_or_default());
             }
-            return read_side(p, fallback_path);
+            return sources::read_side(p, fallback_path);
         }
         if mode == MODE_GITLINK {
             return Ok(Vec::new());
         }
-        let raw = read_side(p, fallback_path)?;
+        let raw = sources::read_side(p, fallback_path)?;
         // Nothing to convert: no CRLF and no expanded `ident` keyword.
         if !raw.windows(2).any(|w| w == b"\r\n") && !raw.windows(4).any(|w| w == b"$Id:") {
             return Ok(raw);
@@ -863,7 +838,7 @@ pub fn pickaxe_hit(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<bool
         })
     };
     let (a, b) = (blob(&p.old)?, blob(&p.new)?);
-    if !o.text && matches!(px, Pickaxe::Grep(_)) && c.is_binary(p.path(), &[&a, &b]) {
+    if !o.text && matches!(px, Pickaxe::Grep(_)) && c.pair_is_binary(p, &a, &b) {
         return Ok(false);
     }
     match px {
