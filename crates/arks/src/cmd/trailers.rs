@@ -461,10 +461,12 @@ pub fn parse_cleanup(v: &str) -> CliResult<Cleanup> {
     })
 }
 
+/// The line at which [`Cleanup::Scissors`] cuts an edited message.
+pub(crate) const SCISSORS: &str = "# ------------------------ >8 ------------------------";
+
 /// Apply a cleanup mode; `edited` = the message went through the editor
 /// (`default` then strips comments, otherwise only whitespace).
 pub fn cleanup(msg: &str, mode: Cleanup, edited: bool) -> String {
-    const SCISSORS: &str = "# ------------------------ >8 ------------------------";
     match mode {
         Cleanup::Verbatim => msg.to_string(),
         Cleanup::Whitespace => stripspace(msg, false),
