@@ -55,6 +55,7 @@ fn tree(top: &Path, dir: &Path, out: &mut Vec<String>) {
     for entry in entries.iter().filter(|e| e.file_name() != ".git") {
         let path = entry.path();
         let name = path.strip_prefix(top).unwrap().display().to_string();
+        let name = name.replace(std::path::MAIN_SEPARATOR, "/");
         if path.is_dir() {
             out.push(format!("{name}/"));
             tree(top, &path, out);
