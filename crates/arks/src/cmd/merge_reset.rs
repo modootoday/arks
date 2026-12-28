@@ -278,6 +278,7 @@ fn write_file(
     make_room(work, p)?;
     crate::cmd::switch_tree::ensure_safe_parent_dir(work, p)?;
     let abs = work.join(p);
+    crate::cmd::start_directory::remove_empty_directories(&abs);
     if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
         let _ = fs::remove_file(&abs);
     }
@@ -371,7 +372,7 @@ pub(crate) fn merge_reset_tree(
                 .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
             {
                 fs::remove_file(&abs)?;
-                crate::cmd::merge_helpers::remove_empty_parents(work, &abs);
+                crate::cmd::start_directory::remove_empty_parents(work, &abs);
             }
         }
     }

@@ -290,6 +290,7 @@ pub fn known_git_leaf_names() -> impl Iterator<Item = &'static str> {
 /// Dispatch a git-owned leaf through the unified catalog.
 /// Does **not** own hub/agent/flat-forge early exits — those stay in the Registry.
 pub fn dispatch_git_leaf(cmd: &str, args: &[String]) -> CliResult<()> {
+    crate::cmd::start_directory::remember(cmd, args);
     if matches!(cmd, "--help" | "-h") {
         return Ok(());
     }

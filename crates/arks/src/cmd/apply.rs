@@ -19,7 +19,6 @@ use super::apply_whitespace::{Action, Whitespace};
 use super::attr::Attributes;
 use super::plumbing::quote_as_set;
 use super::whitespace::WhitespaceRules;
-use crate::cmd::merge_helpers::remove_empty_parents;
 use crate::cmd::switch_tree::verify_no_symlink_ancestors;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, read_index, work_tree, write_index};
@@ -690,7 +689,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                     let _ = fs::remove_file(&abs);
                     let work = work.as_ref().expect("work tree");
                     if verify_no_symlink_ancestors(work, path).is_ok() {
-                        remove_empty_parents(work, &abs);
+                        crate::cmd::start_directory::remove_empty_parents(work, &abs);
                     }
                 }
             }

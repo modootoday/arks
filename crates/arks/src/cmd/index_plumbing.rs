@@ -954,16 +954,6 @@ fn stat_uptodate(
     true
 }
 
-fn remove_empty_parents(work: &Path, file: &Path) {
-    let mut cur = file.parent();
-    while let Some(dir) = cur {
-        if dir == work || fs::remove_dir(dir).is_err() {
-            break;
-        }
-        cur = dir.parent();
-    }
-}
-
 pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
     let items = opt_parse::parse(
         "read-tree",
@@ -1286,7 +1276,7 @@ pub(crate) fn read_tree(args: &[String]) -> CliResult<()> {
                 None => {
                     if abs.is_file() || abs.is_symlink() {
                         let _ = fs::remove_file(&abs);
-                        remove_empty_parents(w, &abs);
+                        crate::cmd::start_directory::remove_empty_parents(w, &abs);
                     }
                 }
             }

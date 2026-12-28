@@ -262,6 +262,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         };
     }
 
+    crate::cmd::start_directory::go_to_the_top()?;
     if rebase {
         if heads.len() > 1 {
             return Err(CliError::fatal("Cannot rebase onto multiple branches."));

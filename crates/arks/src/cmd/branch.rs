@@ -854,6 +854,7 @@ pub(crate) fn restore_paths_mode(
                     crate::cmd::submodule_state::restore_without(&work, &rel, src_map.keys());
                 } else if worktree && (abs.is_file() || abs.is_symlink()) {
                     fs::remove_file(&abs)?;
+                    crate::cmd::start_directory::remove_empty_parents(&work, &abs);
                 }
                 if staged {
                     index.entries.retain(|e| e.path != rel);
