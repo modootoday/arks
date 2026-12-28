@@ -373,3 +373,51 @@ fn read_tree_replaces_an_index_that_cannot_be_read() {
         }
     }
 }
+
+/// The entries of `f` and `g` change places, or `g` gets the name `f`.
+fn put_out_of_order(index: &Path, twice: bool) {
+    const HEADER: usize = 12;
+    const ENTRY: usize = 64;
+    let mut bytes = fs::read(index).unwrap();
+    let (f, g) = bytes[HEADER..HEADER + 2 * ENTRY].split_at_mut(ENTRY);
+    assert_eq!((f[62], g[62]), (b'f', b'g'));
+    if twice {
+        g[62] = b'f';
+    } else {
+        f.swap_with_slice(g);
+    }
+    let end = bytes.len() - 20;
+    bytes[end..].fill(0);
+    fs::write(index, bytes).unwrap();
+}
+
+#[test]
+fn entries_out_of_order_stop_only_fsck() {
+    let tmp = tempfile::tempdir().unwrap();
+    let named = [
+        "fatal: unordered stage entries in index\n",
+        "fatal: multiple stage entries for merged file 'f'\n",
+    ];
+    for (twice, named) in [false, true].into_iter().zip(named) {
+        let dir = repository(tmp.path(), &format!("fsck-{twice}"));
+        put_out_of_order(&dir.join(".git/index"), twice);
+        let out = run(&dir, "fsck");
+        assert_eq!(out.status.code(), Some(128), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), named);
+    }
+    for (n, line) in [
+        "rm -q --cached g",
+        "checkout -q -b new",
+        "add f",
+        "reset -q",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = repository(tmp.path(), &n.to_string());
+        put_out_of_order(&dir.join(".git/index"), false);
+        ok(&dir, line);
+        ok(&dir, "ls-files -s");
+        assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "edited");
+    }
+}

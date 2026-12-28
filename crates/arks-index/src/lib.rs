@@ -26,7 +26,7 @@ pub use cache_tree::{CacheTree, TREE_SIGNATURE};
 pub use checksum::{Checksum, has_wrong_checksum};
 pub use entry::{
     CE_EXTENDED, CE_INTENT_TO_ADD, CE_SKIP_WORKTREE, CE_STAGEMASK, CE_VALID, IndexEntry,
-    MODE_SPARSE_DIR, cmp_entries, entries_sorted,
+    MODE_SPARSE_DIR, cmp_entries, entries_sorted, wrong_order,
 };
 pub use error::IndexError;
 pub use extension::{IndexExtension, SDIR_SIGNATURE};

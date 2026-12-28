@@ -2,6 +2,7 @@
 
 use crate::error::IndexError;
 use arks_oid::{Oid, OidKind};
+use std::cmp::Ordering;
 
 pub const CE_VALID: u16 = 0x8000;
 pub const CE_EXTENDED: u16 = 0x4000;
@@ -107,9 +108,9 @@ pub(crate) fn validate_sparse_dir_entry(entry: &IndexEntry) -> Result<(), IndexE
 }
 
 /// Compare paths as unsigned bytes (`memcmp`), then stage.
-pub fn cmp_entries(a: &IndexEntry, b: &IndexEntry) -> std::cmp::Ordering {
+pub fn cmp_entries(a: &IndexEntry, b: &IndexEntry) -> Ordering {
     let path_ord = a.path.as_bytes().cmp(b.path.as_bytes());
-    if path_ord != std::cmp::Ordering::Equal {
+    if path_ord != Ordering::Equal {
         return path_ord;
     }
     a.stage().cmp(&b.stage())
@@ -118,7 +119,25 @@ pub fn cmp_entries(a: &IndexEntry, b: &IndexEntry) -> std::cmp::Ordering {
 pub fn entries_sorted(entries: &[IndexEntry]) -> bool {
     entries
         .windows(2)
-        .all(|w| cmp_entries(&w[0], &w[1]) != std::cmp::Ordering::Greater)
+        .all(|w| cmp_entries(&w[0], &w[1]) != Ordering::Greater)
+}
+
+/// What `fsck` says of entries that do not stand in the order of their names and stages, or of
+/// a second entry for a file that is merged.
+pub fn wrong_order(entries: &[IndexEntry]) -> Option<String> {
+    entries.windows(2).find_map(|pair| {
+        let (first, second) = (&pair[0], &pair[1]);
+        let name = &first.path;
+        match name.as_bytes().cmp(second.path.as_bytes()) {
+            Ordering::Less => None,
+            Ordering::Greater => Some("unordered stage entries in index".into()),
+            Ordering::Equal if first.stage() == 0 => {
+                Some(format!("multiple stage entries for merged file '{name}'"))
+            }
+            Ordering::Equal => (first.stage() > second.stage())
+                .then(|| format!("unordered stage entries for '{name}'")),
+        }
+    })
 }
 
 /// The extended flags of an entry. gitformat-index: the first bit is reserved, and all bits behind
