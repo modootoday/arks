@@ -400,6 +400,7 @@ fn materialize_tree_only_with_modes(
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     let _lock = crate::index_lock::hold_as_read(&repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let prior = read_index(&repo).unwrap_or(Index {
         version: 2,
         entries: Vec::new(),
@@ -466,7 +467,7 @@ fn materialize_tree_only_with_modes(
             let _ = fs::remove_file(&abs);
             write_link(&repo, &abs, &blob.payload)?;
         } else {
-            fs::write(&abs, &blob.payload)?;
+            eol_cfg.write_file(&repo, &work, path, &blob.payload)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
