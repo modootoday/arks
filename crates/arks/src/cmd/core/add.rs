@@ -100,37 +100,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
         refuse_empty_pathspec(p)?;
     }
     let positional: Vec<&String> = pathspecs.iter().collect();
-    {
-        let repo = open_repo()?;
-        // FS-007 opt-in refuse when .git under sync root (ARKS_HOST_ENV_REFUSE_SYNC=1).
-        // IDX-004 (M20 Cx-5): split-index sharedindex.lock race refuse.
-        let shared = repo.git_dir().join("sharedindex.lock");
-        if shared.is_file() {
-            return Err(CliError::Msg(format!(
-                "{} (IDX-004 — split-index / sharedindex.lock contention refuse; no parallel shared-index dialect)",
-                shared.display()
-            )));
-        }
-        // MISC-008 (M20 Cx-7): sparse cone rewrite vs concurrent materialize.
-        let sparse_lock = repo.git_dir().join("info/sparse-checkout.lock");
-        if sparse_lock.is_file() {
-            return Err(CliError::Msg(format!(
-                "{} (MISC-008 — parallel sparse-checkout cone vs materialize refuse; lease ≠ skip)",
-                sparse_lock.display()
-            )));
-        }
-        // MISC-019 (M20 Cx-5): concurrent gitattributes install.
-        if let Ok(wt) = work_tree(&repo) {
-            let attr_lock = wt.join(".gitattributes.lock");
-            if attr_lock.is_file() {
-                return Err(CliError::Msg(format!(
-                    "{} (MISC-019 — concurrent .gitattributes install refuse; lease ≠ skip)",
-                    attr_lock.display()
-                )));
-            }
-        }
-    }
     let repo = open_repo()?;
+    refuse_held_locks(&repo)?;
     let work = work_tree(&repo)?;
     let trusted = TrustedModes::of(&repo);
     let cwd_is_work = cwd().ok().as_deref() == Some(work.as_path());
@@ -615,15 +586,9 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 updates.keys().any(|k| k.starts_with(d))
             })?;
         }
-        index.entries.retain(|e| {
-            if updates.contains_key(&e.path) {
-                return false;
-            }
-            if removals.contains(&e.path) {
-                return false;
-            }
-            true
-        });
+        index
+            .entries
+            .retain(|e| !updates.contains_key(&e.path) && !removals.contains(&e.path));
         index.entries.extend(updates.into_values());
         sort_entries(&mut index.entries);
         if index.entries.iter().any(|e| e.flags_extended.is_some()) && index.version < 3 {
@@ -674,6 +639,38 @@ fn ignored(names: &[String]) -> CliError {
              hint: Use -f if you really want to add them."
         ),
     )
+}
+
+/// Refuses to begin while another command holds the lock of a file that `add` reads.
+fn refuse_held_locks(repo: &arks_repo::Repository) -> CliResult<()> {
+    // FS-007 opt-in refuse when .git under sync root (ARKS_HOST_ENV_REFUSE_SYNC=1).
+    // IDX-004 (M20 Cx-5): split-index sharedindex.lock race refuse.
+    let shared = repo.git_dir().join("sharedindex.lock");
+    if shared.is_file() {
+        return Err(CliError::Msg(format!(
+            "{} (IDX-004 — split-index / sharedindex.lock contention refuse; no parallel shared-index dialect)",
+            shared.display()
+        )));
+    }
+    // MISC-008 (M20 Cx-7): sparse cone rewrite vs concurrent materialize.
+    let sparse_lock = repo.git_dir().join("info/sparse-checkout.lock");
+    if sparse_lock.is_file() {
+        return Err(CliError::Msg(format!(
+            "{} (MISC-008 — parallel sparse-checkout cone vs materialize refuse; lease ≠ skip)",
+            sparse_lock.display()
+        )));
+    }
+    // MISC-019 (M20 Cx-5): concurrent gitattributes install.
+    if let Ok(wt) = work_tree(repo) {
+        let attr_lock = wt.join(".gitattributes.lock");
+        if attr_lock.is_file() {
+            return Err(CliError::Msg(format!(
+                "{} (MISC-019 — concurrent .gitattributes install refuse; lease ≠ skip)",
+                attr_lock.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// On-disk extended flag of an intent-to-add entry (gitformat-index).
