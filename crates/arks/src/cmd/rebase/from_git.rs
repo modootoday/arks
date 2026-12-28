@@ -15,6 +15,7 @@ use super::state::{
 };
 use super::{Kind, read_commit};
 use crate::cmd::log_format::subject_line;
+use crate::cmd::patch_hooks;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
@@ -31,6 +32,15 @@ const BAD_MAIL: &str = "pick .git/rebase-apply/";
 
 /// The step for a mail that is missing: git passes over it, and the others keep their numbers.
 const NO_MAIL: &str = "noop";
+
+/// What the commit is made from.
+const OF_COMMIT: [&str; 3] = ["final-commit", "author-script", "original-commit"];
+
+/// Is all here that git needs to go on? Then `read` does not refuse.
+pub(super) fn is_whole(dir: &Path) -> bool {
+    let has = |name: &&str| dir.join(name).exists();
+    !has(&"stopped-sha") && ["next", "last"].iter().chain(&OF_COMMIT).all(has)
+}
 
 /// Write down for arks where git is in `dir`, if git has stopped this rebase.
 pub(super) fn read(dir: &Path, is_skip: bool) -> CliResult<()> {
@@ -67,8 +77,7 @@ fn read_mails(dir: &Path, is_skip: bool) -> CliResult<()> {
             "Stray .git/rebase-apply directory found.\nUse \"git am --abort\" to remove it.",
         ));
     };
-    let needed = ["final-commit", "author-script", "original-commit"];
-    let missing = needed.iter().find(|name| !dir.join(name).exists());
+    let missing = OF_COMMIT.iter().find(|name| !dir.join(name).exists());
     if let Some(name) = missing.filter(|_| !is_skip) {
         let why = format!("cannot resume: .git/rebase-apply/{name} does not exist.");
         return Err(refusal(&why));
@@ -105,6 +114,23 @@ fn read_mails(dir: &Path, is_skip: bool) -> CliResult<()> {
     Ok(())
 }
 
+/// `am` has gone through all commits: nothing has stopped, so there is nothing to leave out.
+pub(super) fn refuse_at_the_end(dir: &Path) -> CliResult<()> {
+    let is_after = number(dir, "next") > number(dir, "last");
+    if dir.ends_with("rebase-apply") && is_after && !dir.join(stopped_name(dir)).exists() {
+        return Err(refusal(
+            "cannot resume: .git/rebase-apply/final-commit does not exist.",
+        ));
+    }
+    Ok(())
+}
+
+/// Where `HEAD` is. Without it, or when `HEAD` has moved, `am --abort` does not go back.
+pub(super) fn note_head(repo: &Repository, dir: &Path) -> CliResult<()> {
+    let head = repo.head_oid()?.to_hex();
+    write_state(dir, "abort-safety", &format!("{head}\n"))
+}
+
 /// arks was killed in a step. The step is made again, since nobody knows whether its commit is
 /// there: if it is, the patch is found to be applied already.
 fn take_back(dir: &Path) -> CliResult<()> {
@@ -131,8 +157,9 @@ pub(super) fn is_over(dir: &Path) {
 }
 
 /// arks has stopped. Leave what git needs to go on: the numbers, the mails, of which it reads
-/// only the first line here, and the commit that is to be made. `next` comes last.
-pub(super) fn leave(dir: &Path) {
+/// only the first line here, and the commit that is to be made. `next` comes last. `at_the_end`
+/// tells that all steps are done.
+pub(super) fn leave(dir: &Path, at_the_end: bool) {
     let write = || -> CliResult<()> {
         let repo = open_repo()?;
         let done = read_lines(&dir.join("done"));
@@ -186,11 +213,13 @@ pub(super) fn leave(dir: &Path) {
                 write_state(dir, "final-commit", &commit.message)?;
             }
         }
-        // Without it `git am --abort` does not go back.
-        let head = repo.head_oid()?.to_hex();
-        write_state(dir, "abort-safety", &format!("{head}\n"))?;
+        note_head(&repo, dir)?;
         write_state(dir, "last", &format!("{}\n", done.len() + left.len()))?;
-        write_state(dir, "next", &format!("{}\n", done.len()))
+        if at_the_end {
+            patch_hooks::forget(dir);
+        }
+        let next = done.len() + usize::from(at_the_end);
+        write_state(dir, "next", &format!("{next}\n"))
     };
     // Without these files only arks can go on.
     let _ = write();

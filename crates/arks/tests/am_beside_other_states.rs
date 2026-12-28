@@ -108,7 +108,6 @@ fn mails_do_not_end_our_own_rebase_apply() {
         "fatal: previous rebase directory .git/rebase-apply still exists but mbox given.\n";
     let (code, _, err) = all(ARKS, root, &["am", "p.patch"]);
     assert_eq!((code, err.as_str()), (128, refused));
-    assert_eq!(all(ARKS, root, &["am", "--abort"]).0, 128);
     let (code, _, err) = all(ARKS, root, &["rebase", "--abort"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(log(root), "ours,base,one,");

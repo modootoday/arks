@@ -2,8 +2,8 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-am#Documentation/git-am.txt---abort>
 
+use super::clean_index::clean_index;
 use crate::cmd::delete_ref::delete_ref_any;
-use crate::cmd::merge_reset::merge_reset_tree;
 use crate::cmd::shared::{ObjKind, peel_to_kind, resolve_rev};
 use crate::error::{CliError, CliResult};
 use crate::reflog::append_reflog;
@@ -46,7 +46,7 @@ pub(super) fn abort(dir: &Path) -> CliResult<()> {
         let text = format!("error: Could not parse object '{hex}'.\nfatal: failed to clean index");
         return Err(CliError::Exit(128, text));
     };
-    merge_reset_tree(&repo, &work, &commit, "failed to clean index")?;
+    clean_index(&repo, &work, &commit)?;
     if commit != orig {
         // A tag: git has the files of its commit in place when it refuses.
         let branch = match repo.head_target()? {
@@ -58,15 +58,28 @@ pub(super) fn abort(dir: &Path) -> CliResult<()> {
              trying to write non-commit object {hex} to branch '{branch}'"
         )));
     }
-    if head != orig {
-        match repo.head_target()? {
-            RefTarget::Symbolic(branch) => {
-                repo.refs_mut().update(&branch, &orig, Some(&head))?;
-            }
-            RefTarget::Direct(_) => {
-                repo.refs_mut().update("HEAD", &orig, None)?;
-            }
+    let has_moved = head != orig;
+    let branch = match repo.head_target()? {
+        RefTarget::Symbolic(branch) => Some(branch),
+        RefTarget::Direct(_) => None,
+    };
+    // A line that cannot be written stops nothing: the files are back already.
+    let log = |repo: &Repository, name: &str| {
+        let _ = append_reflog(repo, name, Some(&head), &orig, "am --abort");
+    };
+    if has_moved {
+        let (name, old) = match &branch {
+            Some(branch) => (branch.as_str(), Some(&head)),
+            None => ("HEAD", None),
+        };
+        repo.refs_mut().update(name, &orig, old)?;
+        if branch.is_some() {
+            log(&repo, name);
         }
+    }
+    // On a branch git writes the line for `HEAD` in every case.
+    if has_moved || branch.is_some() {
+        log(&repo, "HEAD");
     }
     Ok(fs::remove_dir_all(dir)?)
 }
@@ -82,7 +95,7 @@ fn without_orig_head(repo: &mut Repository, work: &Path, head: &Oid) -> CliResul
     let format = repo.object_format();
     let no_files = RawObject::new(ObjectKind::Tree, Vec::new());
     let no_files = repo.store_mut().put(format, &no_files)?;
-    merge_reset_tree(repo, work, &no_files, "failed to clean index")?;
+    clean_index(repo, work, &no_files)?;
     let logs = |dir: &Path, name: &str| fs::remove_file(dir.join("logs").join(name));
     match repo.head_target()? {
         RefTarget::Symbolic(branch) => {

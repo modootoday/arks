@@ -31,6 +31,7 @@ fn run(program: &str, dir: &Path, args: &[&str], author: &str) -> (Option<i32>, 
     let text = String::from_utf8_lossy(&out.stdout);
     // git 2.56 has the hints elsewhere.
     let text = text.split("Resolve all conflicts manually").next().unwrap();
+    let text = text.split("When you have resolved this").next().unwrap();
     (out.status.code(), text.to_owned())
 }
 
@@ -247,19 +248,82 @@ fn a_damaged_state_is_answered_as_by_git() {
     }
 }
 
-/// Its mails are not those of an `am`, which would end the rebase without the commits.
+/// The commands of `am` on the rebase. `--skip` and `--continue` make the commits that are left
+/// and leave the end to `rebase`: no commit is missing from the branch, which has not moved.
 #[test]
-fn am_leaves_the_rebase_as_it_is() {
+fn am_goes_on_with_the_rebase_as_git_does() {
     let Some(outer) = repository() else { return };
-    for first in ["git", ARKS] {
-        let dir = stopped(outer.path(), first, &[]);
-        let before = state(&dir);
-        for action in ["--abort", "--quit", "--skip", "--continue"] {
-            assert_eq!(run(ARKS, &dir, &["am", action], "A").0, Some(128));
-            assert_eq!(state(&dir), before, "{first} {action}");
+    let ways: [&[&str]; 14] = [
+        &["am --abort"],
+        &["am --quit"],
+        &["am --show-current-patch"],
+        &["am --show-current-patch=diff", "am --abort"],
+        &["am --continue", "am --skip"],
+        &["am --skip", "am --abort"],
+        &["am --skip", "am --quit"],
+        &["am --skip", "rebase --skip"],
+        &["am --skip", "solve", "rebase --continue"],
+        &["solve", "am --resolved", "am --skip", "rebase --abort"],
+        &["solve", "am --continue", "am --skip", "am --abort"],
+        &[
+            "am --skip",
+            "am --skip",
+            "rebase --continue",
+            "rebase --quit",
+        ],
+        &["solve", "edit", "am --continue", "am --skip"],
+        &["edit", "am --skip", "rebase --abort"],
+    ];
+    for options in [&[][..], &["--autostash"], &["--quiet"]] {
+        for way in ways {
+            let answer = |first: &str, program: &str| {
+                let dir = stopped(outer.path(), first, options);
+                let mut answers = Vec::new();
+                for step in way {
+                    match *step {
+                        "solve" => solve_as(&dir, &format!("solved {}\n", answers.len())),
+                        "edit" => fs::write(dir.join("kept"), "not staged\n").unwrap(),
+                        _ => {
+                            let args: Vec<&str> = step.split(' ').collect();
+                            let (code, text) = run(program, &dir, &args, "A");
+                            let kept = fs::read_to_string(dir.join("kept")).unwrap();
+                            let log = git(&dir, &["log", "-g", "--format=%gs", "HEAD"]);
+                            answers.push((code, text, state(&dir), kept, log));
+                        }
+                    }
+                }
+                answers
+            };
+            let of_git = answer("git", "git");
+            for (first, program) in [("git", ARKS), (ARKS, ARKS), (ARKS, "git")] {
+                let what = format!("{options:?} {way:?}, stopped by {first}, then {program}");
+                assert_eq!(answer(first, program), of_git, "{what}");
+            }
         }
-        for (action, code) in [("--skip", 1), ("--abort", 0)] {
-            assert_eq!(run(ARKS, &dir, &["rebase", action], "A").0, Some(code));
+    }
+}
+
+/// A directory that lacks `next` or `last` is no session for `am`, and only `--abort` and
+/// `--quit` take it away. A lock on the index changes nothing.
+#[test]
+fn am_on_a_damaged_or_locked_rebase() {
+    let Some(outer) = repository() else { return };
+    for damage in ["next", "last", "lock"] {
+        for action in ["--continue", "--skip", "--abort", "--quit"] {
+            let answer = |first: &str, program: &str| {
+                let dir = stopped(outer.path(), first, &[]);
+                match damage {
+                    "lock" => fs::write(dir.join(".git/index.lock"), "").unwrap(),
+                    name => fs::remove_file(dir.join(".git/rebase-apply").join(name)).unwrap(),
+                }
+                let (code, _) = run(program, &dir, &["am", action], "A");
+                let _ = fs::remove_file(dir.join(".git/index.lock"));
+                (code, state(&dir))
+            };
+            let of_git = answer("git", "git");
+            for first in ["git", ARKS] {
+                assert_eq!(answer(first, ARKS), of_git, "{damage} {action} {first}");
+            }
         }
     }
 }
@@ -390,4 +454,109 @@ fn a_step_that_was_cut_off_is_made() {
     }
     let (code, text) = run(ARKS, &dir, &["rebase", "--continue"], "A");
     assert_eq!((code, text, state(&dir)), of_git);
+}
+
+/// Stopped at a commit of `rebase --apply`, or at a mail of `am`.
+fn stopped_in(outer: &Path, is_rebase: bool) -> std::path::PathBuf {
+    if is_rebase {
+        return stopped(outer, "git", &[]);
+    }
+    let start = outer.join("start");
+    let mail = |args: &[&str]| git(&start, &[&["format-patch", "--stdout"], args].concat());
+    let mails = [mail(&["-1", "topic~4"]), mail(&["-2", "topic"])];
+    fs::write(outer.join("mails"), mails.concat()).unwrap();
+    let dir = outer.join("mail");
+    let _ = fs::remove_dir_all(&dir);
+    copy(&start, &dir);
+    git(&dir, &["checkout", "-q", "main"]);
+    assert_ne!(run("git", &dir, &["am", "../mails"], "A").0, Some(0));
+    dir
+}
+
+/// Only the time of a file has changed, for example in a copy of the repository.
+#[test]
+fn a_file_with_another_time_is_not_an_edit() {
+    let Some(outer) = repository() else { return };
+    for is_rebase in [true, false] {
+        for action in ["--abort", "--skip"] {
+            let answer = |program: &str| {
+                let dir = stopped_in(outer.path(), is_rebase);
+                for name in ["one", "kept"] {
+                    let file = fs::File::options().append(true).open(dir.join(name));
+                    let age = std::time::Duration::from_secs(1_600_000_000);
+                    let time = std::time::UNIX_EPOCH + age;
+                    file.unwrap().set_modified(time).unwrap();
+                }
+                let (code, _) = run(program, &dir, &["am", action], "A");
+                (code, state(&dir))
+            };
+            assert_eq!(answer(ARKS), answer("git"), "{is_rebase} {action}");
+        }
+    }
+}
+
+/// `--abort` is done when the files are back: a reflog that cannot be written does not stop it.
+#[test]
+fn am_abort_does_not_need_the_reflog() {
+    let Some(outer) = repository() else { return };
+    for is_rebase in [true, false] {
+        let answer = |program: &str| {
+            let dir = stopped_in(outer.path(), is_rebase);
+            let log = dir.join(".git/logs/HEAD");
+            fs::remove_file(&log).unwrap();
+            fs::create_dir_all(log.join("in the way")).unwrap();
+            let (code, _) = run(program, &dir, &["am", "--abort"], "A");
+            (code, state(&dir))
+        };
+        assert_eq!(answer(ARKS), answer("git"), "{is_rebase}");
+    }
+}
+
+/// Without a committer nothing changes: the conflict is not given up for a commit that cannot
+/// be made.
+#[test]
+fn am_goes_on_only_with_a_committer() {
+    let Some(outer) = repository() else { return };
+    for action in ["--skip", "--continue"] {
+        let dir = stopped_in(outer.path(), true);
+        let before = state(&dir);
+        let out = Command::new(ARKS)
+            .args(["am", action])
+            .current_dir(&dir)
+            .env("ARKS_PERSONALITY", "git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", outer.path().join("none"))
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .env_remove("EMAIL")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(128), "{action}");
+        assert_eq!(state(&dir), before, "{action}");
+    }
+}
+
+/// Also when no branch is rebased, `--abort` writes a line for `HEAD`, unless it is there already.
+#[test]
+fn an_abort_on_a_detached_head_is_in_the_reflog() {
+    let Some(outer) = repository() else { return };
+    for backend in ["--apply", "--merge"] {
+        for is_back in [false, true] {
+            let answer = |program: &str| {
+                let dir = outer.path().join("detached");
+                let _ = fs::remove_dir_all(&dir);
+                copy(&outer.path().join("start"), &dir);
+                git(&dir, &["checkout", "-q", "--detach"]);
+                let start = ["rebase", backend, "main"];
+                assert_eq!(run(program, &dir, &start, "A").0, Some(1));
+                if is_back {
+                    git(&dir, &["reset", "-q", "--hard", "ORIG_HEAD"]);
+                }
+                assert_eq!(run(program, &dir, &["rebase", "--abort"], "A").0, Some(0));
+                let log = git(&dir, &["log", "-g", "--format=%H %gs", "HEAD"]);
+                log.lines().take(2).map(str::to_owned).collect::<Vec<_>>()
+            };
+            assert_eq!(answer(ARKS), answer("git"), "{backend} {is_back}");
+        }
+    }
 }
