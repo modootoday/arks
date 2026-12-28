@@ -7,7 +7,7 @@
 
 use crate::cmd::fetched_ref::Action;
 use crate::cmd::merge_autostash::has_person;
-use crate::cmd::merge_options::{Ff, cannot_fast_forward};
+use crate::cmd::merge_options::{Ff, cannot_fast_forward, makes_a_commit};
 use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
 use crate::cmd::pull_replay::{Aside, rebase_onto};
 use crate::cmd::shared::is_ancestor;
@@ -300,11 +300,13 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         .flag("autostash")
         .unwrap_or_else(|| cfg.get_bool("merge.autostash").unwrap_or(false));
     crate::cmd::merge_unfinished::refuse_merge(&repo)?;
-    let (up_to_date, fast_forward) = how_heads_relate(&repo, head.as_ref(), &heads, no_ff)?;
+    let commits = makes_a_commit(&p.values("strategy"));
+    let (up_to_date, fast_forward) =
+        how_heads_relate(&repo, head.as_ref(), &heads, no_ff || commits)?;
     let squash = p.on("squash") && !up_to_date;
     let merge = || merge_heads(&p, &repo, &heads, head, &msg, ff_only, no_ff);
     crate::cmd::merge_autostash::after_a_squash(squash, || {
-        if !autostash || up_to_date || (ff_only && !fast_forward) {
+        if !autostash || up_to_date || (ff_only && !commits && !fast_forward) {
             return merge();
         }
         crate::cmd::merge_autostash::around(squash && !fast_forward, merge)
@@ -443,7 +445,8 @@ fn merge_heads(
             && !matches!(key, "edit" | "squash")
             && !(FF_SAFE_KEYS.contains(&key))
     });
-    if let (Some(h), [one], false, false) = (head, heads, no_ff, passthrough) {
+    let commits = no_ff || makes_a_commit(&p.values("strategy"));
+    if let (Some(h), [one], false, false) = (head, heads, commits, passthrough) {
         if h == one.oid || is_ancestor(repo, &one.oid, &h)? {
             if !quiet {
                 println!("Already up to date.");
