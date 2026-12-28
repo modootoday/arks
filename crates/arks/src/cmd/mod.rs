@@ -155,6 +155,7 @@ mod replay_room;
 mod replay_undo;
 pub mod request_pull;
 pub mod rerere;
+mod reset_args;
 mod reset_head;
 mod restore_source;
 pub mod rev_list;
