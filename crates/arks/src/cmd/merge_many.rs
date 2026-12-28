@@ -8,6 +8,8 @@
 //! The `resolve`, `recursive`, `ort` and `subtree` strategies refuse more
 //! than one head (`Merge with strategy <s> failed.`, exit 2).
 
+use crate::cmd::hook_points;
+use crate::cmd::merge_message::{MessageRules, leave_open, message_of_merge};
 use crate::cmd::merge_options::{Ff, cannot_fast_forward, not_mergeable};
 use crate::cmd::merge_strategies::{OctopusRemote, commit_of, index_tree, octopus, tree_of};
 use crate::cmd::shared::is_ancestor;
@@ -18,6 +20,7 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
+use std::collections::VecDeque;
 
 /// The `git merge` options a several-head merge honours.
 #[derive(Clone)]
@@ -32,6 +35,7 @@ pub(crate) struct ManyOpts {
     pub into_name: Option<String>,
     pub log: Option<usize>,
     pub autostash: bool,
+    pub rules: MessageRules,
 }
 
 /// Whether a single-head merge is "really trivial" (no path changed on both
@@ -111,7 +115,8 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
     match kept.len() {
         0 => {
             if !o.quiet {
-                println!("Already up to date.");
+                let squash = if o.squash { " (nothing to squash)" } else { "" };
+                println!("Already up to date.{squash}");
             }
             return Ok(ManyOutcome::Done);
         }
@@ -140,74 +145,33 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
     if o.commit && !o.squash {
         crate::cmd::merge_options::needs_a_committer()?;
     }
-    let lock = crate::cmd::merge::hold_to_merge(&repo)?;
-    let (tree, head_ff) = match strategy.as_str() {
-        "octopus" => {
-            // git merge hands the strategy full object names.
-            let remotes: Vec<OctopusRemote> = kept
-                .iter()
-                .map(|(n, oid)| OctopusRemote {
-                    arg: oid.to_hex(),
-                    name: n.clone(),
-                    oid: *oid,
-                })
-                .collect();
-            let outcome = octopus(&mut repo, &head, &remotes)?;
-            match outcome.code {
-                0 => {}
-                1 => {
-                    write_merge_state(&repo, &kept, &message_for(&repo, &kept, o)?, true, o.ff)?;
-                    println!("Automatic merge failed; fix conflicts and then commit the result.");
-                    return Err(CliError::silent(1));
-                }
-                _ => {
-                    let text = "Merge with strategy octopus failed.";
-                    return Err(CliError::Exit(2, text.into()));
-                }
-            }
-            let tree = index_tree(&mut repo)?
-                .ok_or_else(|| CliError::Msg("merge: unmerged index after octopus".into()))?;
-            (tree, outcome.head_fast_forwarded)
-        }
-        "ours" => (tree_of(&repo, &head)?, false),
-        "resolve" => {
-            let text = "Merge with strategy resolve failed.";
-            return Err(CliError::Exit(2, text.into()));
-        }
-        other => {
-            return Err(CliError::Exit(
-                2,
-                format!(
-                    "error: Not handling anything other than two heads merge.\nMerge with strategy {other} failed."
-                ),
-            ));
-        }
-    };
-    drop(lock);
+    let (tree, head_ff) = merged_tree(&mut repo, &strategy, &head, &kept, o)?;
     let msg = message_for(&repo, &kept, o)?;
     if o.squash {
         write_squash(&repo, &head, &kept)?;
+        hook_points::end_of_squash(&repo);
         eprintln!("Automatic merge went well; stopped before committing as requested");
-        println!("Squash commit -- not updating HEAD");
         return Ok(ManyOutcome::Done);
     }
+    let heads: Vec<Oid> = kept.iter().map(|(_, oid)| *oid).collect();
     if !o.commit {
-        write_merge_state(&repo, &kept, &msg, false, o.ff)?;
+        leave_open(&repo, &msg, &heads, o.rules.no_ff)?;
         eprintln!("Automatic merge went well; stopped before committing as requested");
         return Ok(ManyOutcome::Done);
     }
+    let msg = message_of_merge(&repo, &msg, &heads, o.rules)?;
     let author = match crate::cmd::shared::commit_signature() {
         Ok(author) => author,
         Err(e) => {
-            write_merge_state(&repo, &kept, &msg, false, o.ff)?;
+            leave_open(&repo, &msg, &heads, o.rules.no_ff)?;
             return Err(crate::cmd::merge_options::unknown(e));
         }
     };
     let mut parents = Vec::new();
-    if !head_ff || o.ff == Ff::Never {
+    if !head_ff || o.rules.no_ff {
         parents.push(head);
     }
-    parents.extend(kept.iter().map(|(_, oid)| *oid));
+    parents.extend(heads);
     let commit = Commit {
         tree,
         parents,
@@ -240,7 +204,72 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
             crate::cmd::merge::print_merge_diffstat(&repo, &head, &coid)?;
         }
     }
+    hook_points::post_merge(&repo, false);
     Ok(ManyOutcome::Done)
+}
+
+/// The tree that `strategy` makes of `HEAD` and the heads, and whether `HEAD` was behind the
+/// first of them. A conflict leaves its state in the repository.
+fn merged_tree(
+    repo: &mut Repository,
+    strategy: &str,
+    head: &Oid,
+    kept: &[(String, Oid)],
+    o: &ManyOpts,
+) -> CliResult<(Oid, bool)> {
+    let lock = crate::cmd::merge::hold_to_merge(repo)?;
+    match strategy {
+        "octopus" => {
+            // git merge hands the strategy full object names.
+            let remotes: Vec<OctopusRemote> = kept
+                .iter()
+                .map(|(n, oid)| OctopusRemote {
+                    arg: oid.to_hex(),
+                    name: n.clone(),
+                    oid: *oid,
+                })
+                .collect();
+            let outcome = octopus(repo, head, &remotes)?;
+            match outcome.code {
+                0 => {}
+                1 => {
+                    if o.squash {
+                        write_squash(repo, head, kept)?;
+                        let conflicts = conflicts_text(repo)?;
+                        std::fs::write(repo.git_dir().join("MERGE_MSG"), conflicts)?;
+                        drop(lock);
+                        hook_points::end_of_squash(repo);
+                    } else {
+                        let msg = message_for(repo, kept, o)? + &conflicts_text(repo)?;
+                        let heads: Vec<Oid> = kept.iter().map(|(_, oid)| *oid).collect();
+                        leave_open(repo, &msg, &heads, o.rules.no_ff)?;
+                    }
+                    println!("Automatic merge failed; fix conflicts and then commit the result.");
+                    return Err(CliError::silent(1));
+                }
+                _ => {
+                    return Err(CliError::Exit(
+                        2,
+                        "Merge with strategy octopus failed.".into(),
+                    ));
+                }
+            }
+            let tree = index_tree(repo)?
+                .ok_or_else(|| CliError::Msg("merge: unmerged index after octopus".into()))?;
+            Ok((tree, outcome.head_fast_forwarded))
+        }
+        "ours" => Ok((tree_of(repo, head)?, false)),
+        "resolve" => Err(CliError::Exit(
+            2,
+            "Merge with strategy resolve failed.".into(),
+        )),
+        other => Err(CliError::Exit(
+            2,
+            format!(
+                "error: Not handling anything other than two heads merge.\nMerge with strategy {other} failed."
+            ),
+        )),
+    }
 }
 
 fn message_for(repo: &Repository, kept: &[(String, Oid)], o: &ManyOpts) -> CliResult<String> {
@@ -258,48 +287,23 @@ fn message_for(repo: &Repository, kept: &[(String, Oid)], o: &ManyOpts) -> CliRe
     crate::cmd::plumbing_ext::fmt_merge_msg(repo, &input, None, o.into_name.as_deref(), o.log)
 }
 
-/// `MERGE_HEAD` (one line per head), `MERGE_MSG` and `MERGE_MODE`.
-fn write_merge_state(
-    repo: &Repository,
-    kept: &[(String, Oid)],
-    msg: &str,
-    conflicts: bool,
-    ff: Ff,
-) -> CliResult<()> {
-    let git_dir = repo.git_dir();
-    let heads: String = kept
-        .iter()
-        .map(|(_, o)| format!("{}\n", o.to_hex()))
-        .collect();
-    std::fs::write(git_dir.join("MERGE_HEAD"), heads)?;
-    let mut text = msg.to_string();
-    if conflicts {
-        let index = crate::util::read_index(repo)?;
-        let mut paths: Vec<&str> = index
-            .entries
-            .iter()
-            .filter(|e| e.stage() > 0)
-            .map(|e| e.path.as_str())
-            .collect();
-        paths.dedup();
-        text.push_str("\n# Conflicts:\n");
-        for p in paths {
-            text.push_str(&format!("#\t{p}\n"));
-        }
-    }
-    std::fs::write(git_dir.join("MERGE_MSG"), text)?;
-    let mode = if ff == Ff::Never { "no-ff" } else { "" };
-    std::fs::write(git_dir.join("MERGE_MODE"), mode)?;
-    Ok(())
+/// What `MERGE_MSG` says of the files with a conflict.
+fn conflicts_text(repo: &Repository) -> CliResult<String> {
+    let index = crate::util::read_index(repo)?;
+    let unmerged = index.entries.iter().filter(|e| e.stage() > 0);
+    let mut paths: Vec<&str> = unmerged.map(|e| e.path.as_str()).collect();
+    paths.dedup();
+    let lines = paths.iter().map(|path| format!("#\t{path}\n"));
+    Ok("\n# Conflicts:\n".to_string() + &lines.collect::<String>())
 }
 
 /// `SQUASH_MSG` listing the commits the squash brings in, newest first.
 fn write_squash(repo: &Repository, head: &Oid, kept: &[(String, Oid)]) -> CliResult<()> {
     let ours = arks_repo::ancestor_set(repo, *head)?;
-    let mut queue: Vec<Oid> = kept.iter().map(|(_, o)| *o).collect();
+    let mut queue: VecDeque<Oid> = kept.iter().map(|(_, o)| *o).collect();
     let mut seen = std::collections::HashSet::new();
     let mut picked = Vec::new();
-    while let Some(c) = queue.pop() {
+    while let Some(c) = queue.pop_front() {
         if ours.contains(&c) || !seen.insert(c) {
             continue;
         }

@@ -103,6 +103,7 @@ pub(crate) mod merge_driver;
 pub mod merge_engine;
 pub mod merge_helpers;
 pub mod merge_many;
+mod merge_message;
 mod merge_options;
 mod merge_reset;
 pub mod merge_strategies;
