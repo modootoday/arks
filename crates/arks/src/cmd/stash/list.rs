@@ -13,6 +13,7 @@ use super::Entry;
 use crate::cmd::shared::committer_signature;
 use crate::reflog::{log_line, log_path_for_ref, reflog_lock_path};
 use crate::util::open_repo;
+use arks_object::Signature;
 use arks_oid::Oid;
 use arks_refs::{RefTarget, RefsError, ref_lock_path};
 use arks_repo::Repository;
@@ -51,8 +52,18 @@ pub(super) fn entries(repo: &Repository) -> Vec<(Oid, String)> {
 
 /// Make `commit` the newest entry. An error says why, in git's words.
 pub(super) fn add(repo: &Repository, commit: &Oid, message: &str) -> Result<(), String> {
+    let who = committer_signature().map_err(|e| e.to_string())?;
+    add_as(repo, commit, message, &who)
+}
+
+/// The same, with `who` in the reflog.
+pub(super) fn add_as(
+    repo: &Repository,
+    commit: &Oid,
+    message: &str,
+    who: &Signature,
+) -> Result<(), String> {
     let mut writer = open_repo().map_err(|e| e.to_string())?;
-    let sig = committer_signature().map_err(|e| e.to_string())?;
     let mut why = None;
     let refs = writer.refs_mut();
     let path = log_path_for_ref(repo, STASH);
@@ -67,7 +78,7 @@ pub(super) fn add(repo: &Repository, commit: &Oid, message: &str) -> Result<(), 
             // Storing the current entry again changes nothing (no reflog line).
             return Ok(());
         }
-        let line = log_line(old, commit, &sig, message);
+        let line = log_line(old, commit, who, message);
         append(repo, &path, &line).map_err(|text| keep(&mut why, text))
     };
     let moved = refs.update_with(STASH, commit, None, log);

@@ -959,9 +959,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     *before = None;
     crate::cmd::rerere::auto_rerere(&repo, None)?;
     crate::cmd::pick::leave(&repo, false);
-    for f in ["MERGE_HEAD", "SQUASH_MSG", "MERGE_MSG", "MERGE_MODE"] {
-        let _ = fs::remove_file(repo.git_dir().join(f));
-    }
+    crate::cmd::operation::forget_merge(&repo);
     if !o.quiet {
         // Git shows the date of the author when it was given or comes from a commit.
         let taken = o.reuse.is_some() || prev.is_some() || picked.is_some();
