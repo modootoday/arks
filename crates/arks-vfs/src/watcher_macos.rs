@@ -5,6 +5,7 @@
 //! [`MacosFsEventsWatcher`] directly calling `CoreServices` `FSEventStream*`,
 //! `CoreFoundation`, and `libSystem` GCD serial dispatch queues.
 
+use crate::watcher::changes::{Changes, is_git_internal_path};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -40,8 +41,7 @@ pub struct FsEventRecord {
 pub struct FsEventsState {
     root: PathBuf,
     canonical_root: PathBuf,
-    dirty_dirs: BTreeSet<String>,
-    overflow_full_rescan: bool,
+    changes: Changes,
     last_event_id: u64,
 }
 
@@ -53,8 +53,7 @@ impl FsEventsState {
         Self {
             root: root_buf,
             canonical_root,
-            dirty_dirs: BTreeSet::new(),
-            overflow_full_rescan: false,
+            changes: Changes::default(),
             last_event_id: 0,
         }
     }
@@ -77,8 +76,7 @@ impl FsEventsState {
                 | FSEVENT_FLAG_ROOT_CHANGED))
             != 0;
         if global_overflow {
-            self.overflow_full_rescan = true;
-            self.dirty_dirs.insert(String::new());
+            self.changes.mark_overflow();
         }
 
         let Some(rel) = self.normalize_event_path(&record.path) else {
@@ -90,26 +88,18 @@ impl FsEventsState {
         }
 
         if (record.flags & FSEVENT_FLAG_MUST_SCAN_SUBDIRS) != 0 {
-            self.overflow_full_rescan = true;
-            self.dirty_dirs.insert(String::new());
+            self.changes.mark_overflow();
             if !rel.is_empty() {
-                self.dirty_dirs.insert(rel.clone());
-                self.dirty_dirs.insert(parent_rel_dir(&rel));
+                self.changes.mark_dir(&rel);
+                self.changes.mark_entry(&rel);
             }
             return;
         }
 
-        if rel.is_empty() {
-            self.dirty_dirs.insert(String::new());
-            return;
-        }
-
         if (record.flags & FSEVENT_FLAG_ITEM_IS_DIR) != 0 {
-            self.dirty_dirs.insert(rel.clone());
-            self.dirty_dirs.insert(parent_rel_dir(&rel));
-        } else {
-            self.dirty_dirs.insert(parent_rel_dir(&rel));
+            self.changes.mark_dir(&rel);
         }
+        self.changes.mark_entry(&rel);
     }
 
     /// Process a slice of `FSEvents` records in order.
@@ -121,9 +111,13 @@ impl FsEventsState {
 
     /// Drain sorted dirty directory paths and the overflow/rescan flag, resetting both.
     pub fn drain(&mut self) -> (Vec<String>, bool) {
-        let dirty = std::mem::take(&mut self.dirty_dirs).into_iter().collect();
-        let overflow = std::mem::replace(&mut self.overflow_full_rescan, false);
-        (dirty, overflow)
+        let (dirs, overflow, _) = self.changes.drain();
+        (dirs, overflow)
+    }
+
+    /// Like [`Self::drain`], with the entries of the root that the records name.
+    pub fn drain_with_root_names(&mut self) -> (Vec<String>, bool, BTreeSet<String>) {
+        self.changes.drain()
     }
 
     fn normalize_event_path(&self, raw: &str) -> Option<String> {
@@ -158,21 +152,11 @@ impl FsEventsState {
     }
 }
 
-fn is_git_internal_path(rel: &str) -> bool {
-    rel == ".git" || rel.starts_with(".git/") || rel.split('/').any(|seg| seg == ".git")
-}
-
-fn parent_rel_dir(rel: &str) -> String {
-    match rel.rsplit_once('/') {
-        Some((parent, _)) => parent.to_string(),
-        None => String::new(),
-    }
-}
-
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos_native {
     use super::{FsEventRecord, FsEventsState};
+    use std::collections::BTreeSet;
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::io;
     use std::path::{Path, PathBuf};
@@ -493,6 +477,13 @@ mod macos_native {
         /// Non-blocking drain of accumulated dirty directory hints and overflow status.
         pub fn drain_dirty_dirs(&self) -> (Vec<String>, bool) {
             self.state.lock().unwrap_or_else(|e| e.into_inner()).drain()
+        }
+
+        /// Like [`Self::drain_dirty_dirs_flushed`], with the entries of the root that the records name.
+        pub fn drain_with_root_names(&self) -> (Vec<String>, bool, BTreeSet<String>) {
+            self.flush_sync();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.drain_with_root_names()
         }
 
         /// Flush pending `FSEvents` synchronously and then drain accumulated dirty directories.

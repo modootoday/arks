@@ -6,11 +6,14 @@
 //! Win32 named pipes on Windows (`\\.\pipe\arks-fsmonitor-<sha256[..32]>`),
 //! backed by [`DirtyDirWatcher`].
 
+mod root_files;
+
+use self::root_files::RootFileSnapshot;
 use crate::error::VfsError;
 use crate::watcher::{DirtyDirWatcher, WatcherDrainResult};
 use arks_hash::{ObjectFormat, hash_container_bytes};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -664,84 +667,6 @@ fn next_epoch() -> u64 {
     }
 }
 
-/// Snapshot of direct non-directory children of `work_tree` so root-level file edits
-/// report exact file names instead of forcing full-tree rescans.
-#[derive(Debug, Default)]
-struct RootFileSnapshot {
-    entries: BTreeMap<String, RootFileMeta>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RootFileMeta {
-    kind: u8,
-    size: u64,
-    mtime_ns: u128,
-}
-
-impl RootFileSnapshot {
-    fn capture(work_tree: &Path) -> io::Result<Self> {
-        let mut entries = BTreeMap::new();
-        for entry in fs::read_dir(work_tree)? {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == ".git" {
-                continue;
-            }
-            let meta = match fs::symlink_metadata(entry.path()) {
-                Ok(m) => m,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
-            };
-            let ft = meta.file_type();
-            if ft.is_dir() {
-                continue;
-            }
-            let kind = if ft.is_symlink() {
-                2u8
-            } else if ft.is_file() {
-                1u8
-            } else {
-                3u8
-            };
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            entries.insert(
-                name,
-                RootFileMeta {
-                    kind,
-                    size: meta.len(),
-                    mtime_ns,
-                },
-            );
-        }
-        Ok(Self { entries })
-    }
-
-    fn diff_and_update(&mut self, work_tree: &Path) -> io::Result<Vec<String>> {
-        let fresh = Self::capture(work_tree)?;
-        let mut changed = Vec::new();
-        for (name, meta) in &fresh.entries {
-            if self.entries.get(name) != Some(meta) {
-                changed.push(name.clone());
-            }
-        }
-        for old_name in self.entries.keys() {
-            if !fresh.entries.contains_key(old_name) {
-                changed.push(old_name.clone());
-            }
-        }
-        self.entries = fresh.entries;
-        Ok(changed)
-    }
-}
-
 struct DaemonContext {
     work_tree: PathBuf,
     watcher: DirtyDirWatcher,
@@ -769,6 +694,12 @@ impl DaemonContext {
                 return;
             }
         };
+        let root_names = self.watcher.root_names().clone();
+        self.record_changes(&drain, &root_names);
+    }
+
+    /// Records one drain; `root_names` are the entries of the root that its records name.
+    fn record_changes(&mut self, drain: &WatcherDrainResult, root_names: &BTreeSet<String>) {
         if !drain.overflow_full_rescan && drain.dirty_dirs.is_empty() {
             return;
         }
@@ -792,12 +723,12 @@ impl DaemonContext {
         }
 
         if root_dirty {
-            match self.root_files.diff_and_update(&self.work_tree) {
-                Ok(changed_root_files) => {
-                    paths.extend(changed_root_files);
+            match self.root_files.changed_paths(&self.work_tree, root_names) {
+                Ok(changed) => {
+                    paths.extend(changed);
                     if paths.is_empty() {
-                        // Root directory changed (e.g. same-tick overwrite or metadata change)
-                        // with no observable root-file delta and no dirty subdirs: fail safe.
+                        // The root changed, no record names an entry of it and none looks
+                        // different: fail safe.
                         self.state.record_paths(Vec::new(), true);
                         return;
                     }

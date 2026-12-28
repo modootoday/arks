@@ -2,6 +2,10 @@
 //! and `IN_Q_OVERFLOW` fail-safe rescan + portable directory-state snapshot detector
 //! everywhere) emitting `dirty_dir_hints` for `DirstateV2::scan_incremental`.
 
+pub(crate) mod changes;
+mod fingerprint;
+
+use self::fingerprint::{ChildDigestEntry, DirFingerprint};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,51 +144,6 @@ pub fn encode_raw_inotify_event(wd: i32, mask: u32, cookie: u32, name: Option<&s
     out
 }
 
-/// Deterministic directory state fingerprint resilient to coarse filesystem mtime
-/// ticks (e.g., Windows NTFS 15.6 ms timer granularity) and in-place file edits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DirFingerprint {
-    dir_mtime_ns: u128,
-    max_entry_mtime_ns: u128,
-    child_count: usize,
-    child_digest: u64,
-    racy_file_hashes: BTreeMap<String, u64>,
-}
-
-impl DirFingerprint {
-    /// Returns `true` if metadata changed or if any recently touched small regular file
-    /// changed content within the coarse mtime tick window.
-    fn has_changed_from(&self, prev: &Self) -> bool {
-        if self.dir_mtime_ns != prev.dir_mtime_ns
-            || self.max_entry_mtime_ns != prev.max_entry_mtime_ns
-            || self.child_count != prev.child_count
-            || self.child_digest != prev.child_digest
-        {
-            return true;
-        }
-        for (name, hash) in &self.racy_file_hashes {
-            if let Some(prev_hash) = prev.racy_file_hashes.get(name)
-                && prev_hash != hash
-            {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-struct ChildDigestEntry {
-    name: String,
-    kind: u8,
-    executable: u8,
-    size: u64,
-    mtime_ns: u128,
-    ctime_ns: i128,
-    ino: u64,
-    symlink_target_len: u64,
-    symlink_target_hash: u64,
-}
-
 /// Lightweight directory change watcher feeding `DirstateV2::scan_incremental`.
 #[derive(Debug)]
 pub struct DirtyDirWatcher {
@@ -192,6 +151,7 @@ pub struct DirtyDirWatcher {
     backend: WatchBackend,
     dir_states: BTreeMap<String, DirFingerprint>,
     last_poll_ns: u128,
+    root_names: BTreeSet<String>,
     #[cfg(target_os = "linux")]
     fanotify: Option<crate::watcher_fanotify::FanotifyWatcher>,
     #[cfg(target_os = "linux")]
@@ -239,6 +199,7 @@ impl DirtyDirWatcher {
                     backend: WatchBackend::LinuxInotify,
                     dir_states,
                     last_poll_ns: poll_start_ns,
+                    root_names: BTreeSet::new(),
                     fanotify: None,
                     inotify_fd: Some(fd),
                     wd_to_rel,
@@ -259,6 +220,7 @@ impl DirtyDirWatcher {
                     backend: WatchBackend::MacosFsEvents,
                     dir_states,
                     last_poll_ns: poll_start_ns,
+                    root_names: BTreeSet::new(),
                     macos_fsevents: Some(macos),
                 });
             }
@@ -272,6 +234,7 @@ impl DirtyDirWatcher {
                     backend: WatchBackend::WindowsReadDirectoryChanges,
                     dir_states,
                     last_poll_ns: poll_start_ns,
+                    root_names: BTreeSet::new(),
                     windows_rdcw: Some(rdcw),
                 });
             }
@@ -282,6 +245,7 @@ impl DirtyDirWatcher {
             backend: WatchBackend::DirectoryMtimePoll,
             dir_states,
             last_poll_ns: poll_start_ns,
+            root_names: BTreeSet::new(),
             #[cfg(target_os = "linux")]
             fanotify: None,
             #[cfg(target_os = "linux")]
@@ -314,6 +278,7 @@ impl DirtyDirWatcher {
                     backend: WatchBackend::LinuxFanotify,
                     dir_states,
                     last_poll_ns: poll_start_ns,
+                    root_names: BTreeSet::new(),
                     fanotify: Some(fan),
                     inotify_fd: None,
                     wd_to_rel: BTreeMap::new(),
@@ -387,6 +352,7 @@ impl DirtyDirWatcher {
     /// Drain modified repository-relative directory paths since the last call,
     /// including overflow status for fail-safe full-rescan escalation.
     pub fn drain_dirty_dirs_detailed(&mut self) -> io::Result<WatcherDrainResult> {
+        self.root_names.clear();
         #[cfg(target_os = "linux")]
         if self.backend == WatchBackend::LinuxFanotify
             && let Some(ref mut fan) = self.fanotify
@@ -412,7 +378,8 @@ impl DirtyDirWatcher {
         if self.backend == WatchBackend::MacosFsEvents
             && let Some(ref macos) = self.macos_fsevents
         {
-            let (dirty_dirs, overflow_full_rescan) = macos.drain_dirty_dirs_flushed();
+            let (dirty_dirs, overflow_full_rescan, root_names) = macos.drain_with_root_names();
+            self.root_names = root_names;
             return Ok(WatcherDrainResult {
                 dirty_dirs,
                 overflow_full_rescan,
@@ -423,7 +390,8 @@ impl DirtyDirWatcher {
         if self.backend == WatchBackend::WindowsReadDirectoryChanges
             && let Some(ref rdcw) = self.windows_rdcw
         {
-            let (dirty_dirs, overflow_full_rescan) = rdcw.drain_dirty_dirs();
+            let (dirty_dirs, overflow_full_rescan, root_names) = rdcw.drain_with_root_names();
+            self.root_names = root_names;
             return Ok(WatcherDrainResult {
                 dirty_dirs,
                 overflow_full_rescan,
@@ -461,6 +429,12 @@ impl DirtyDirWatcher {
         })
     }
 
+    /// The entries of the root that the records of the last drain name. A backend without
+    /// records (`fanotify` here, and the comparison of directory states) names none.
+    pub fn root_names(&self) -> &BTreeSet<String> {
+        &self.root_names
+    }
+
     /// Process a raw native-endian Linux `inotify_event` byte buffer against this watcher.
     ///
     /// Available on all host OSes (zero `unsafe`) so `IN_Q_OVERFLOW` fail-safe recovery
@@ -468,6 +442,7 @@ impl DirtyDirWatcher {
     /// exercised deterministically on Linux, macOS, and Windows.
     pub fn process_raw_inotify_bytes(&mut self, bytes: &[u8]) -> io::Result<WatcherDrainResult> {
         let events = parse_inotify_events(bytes);
+        self.root_names.clear();
         let mut dirty: BTreeSet<String> = BTreeSet::new();
         let mut overflow_full_rescan = false;
         #[cfg(target_os = "linux")]
@@ -496,6 +471,9 @@ impl DirtyDirWatcher {
                 continue;
             };
             dirty.insert(rel.clone());
+            if rel.is_empty() && !ev.name.is_empty() && ev.name != ".git" {
+                self.root_names.insert(ev.name.clone());
+            }
 
             let is_dir_create_or_move_in = (ev.mask & (INOTIFY_IN_CREATE | INOTIFY_IN_MOVED_TO))
                 != 0

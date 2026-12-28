@@ -1,4 +1,14 @@
 use super::*;
+use crate::watcher::changes::Drained;
+use crate::watcher::{INOTIFY_IN_CREATE, INOTIFY_IN_MODIFY, encode_raw_inotify_event};
+use crate::watcher_macos::{
+    FSEVENT_FLAG_ITEM_CREATED, FSEVENT_FLAG_ITEM_IS_DIR, FSEVENT_FLAG_ITEM_MODIFIED, FsEventRecord,
+    FsEventsState,
+};
+use crate::watcher_windows::{
+    FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_OLD_NAME,
+    WindowsRdcwState, encode_file_notify_information,
+};
 use std::sync::mpsc;
 
 #[test]
@@ -224,6 +234,28 @@ fn state_journal_handles_incremental_stale_unknown_and_overflow_tokens() {
     assert_eq!(post_overflow.dirty_paths, vec!["crates/"]);
 }
 
+/// Asks from `token` on until no record has come for a while: the token then, and whether a
+/// record ordered a rescan. The records of one change can come in more than one drain.
+fn until_quiet(
+    mut token: String,
+    mut ask: impl FnMut(&str) -> FsMonitorResponse,
+) -> (String, bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last_change = Instant::now();
+    let mut has_rescan = false;
+    while last_change.elapsed() < Duration::from_millis(200) {
+        assert!(Instant::now() < deadline, "records come without an end");
+        let resp = ask(&token);
+        has_rescan |= resp.trivial_full_rescan;
+        if resp.token != token {
+            token = resp.token;
+            last_change = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (token, has_rescan)
+}
+
 #[test]
 fn live_daemon_round_trip_status_mutation_query_and_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -255,6 +287,14 @@ fn live_daemon_round_trip_status_mutation_query_and_stop() {
     let status = probe_fsmonitor_status(&git_dir);
     assert!(matches!(status, FsMonitorStatus::Running { .. }));
     assert!(state_file_path(&git_dir).is_file());
+
+    // Records of the files made above can still come.
+    let quiet = |token: String| {
+        until_quiet(token, |token| {
+            query_fsmonitor_daemon(&git_dir, token).unwrap()
+        })
+    };
+    quiet(String::new());
 
     // Initial query with empty token returns trivial full rescan and a valid token.
     let q0 = query_fsmonitor_daemon(&git_dir, "").unwrap();
@@ -294,15 +334,21 @@ fn live_daemon_round_trip_status_mutation_query_and_stop() {
         q1.dirty_paths
     );
 
+    let (token, has_rescan) = quiet(q1.token);
+    assert!(!has_rescan, "a late record orders a rescan");
+
     // Mutate a file at worktree root and verify exact root file reporting.
     fs::write(wt.join("root_added.txt"), b"hello root\n").unwrap();
-    let q2 = wait_for_dirty(&q1.token, "root_added.txt");
+    let q2 = wait_for_dirty(&token, "root_added.txt");
     assert!(!q2.trivial_full_rescan);
     assert!(
         q2.dirty_paths.iter().any(|p| p == "root_added.txt"),
         "expected root_added.txt in dirty_paths, got {:?}",
         q2.dirty_paths
     );
+
+    let (_, has_rescan) = quiet(q2.token);
+    assert!(!has_rescan, "a late record orders a rescan");
 
     // Stop daemon via IPC and confirm clean shutdown & idempotent second stop.
     assert!(stop_fsmonitor_daemon(&git_dir).unwrap());
@@ -314,4 +360,161 @@ fn live_daemon_round_trip_status_mutation_query_and_stop() {
     ));
     assert!(!state_file_path(&git_dir).exists());
     assert!(!stop_fsmonitor_daemon(&git_dir).unwrap());
+}
+
+/// A daemon's state on a work tree with `src/lib.rs` and `README.md`.
+fn context() -> (tempfile::TempDir, DaemonContext) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/lib.rs"), b"pub fn a() {}\n").unwrap();
+    fs::write(dir.path().join("README.md"), b"initial\n").unwrap();
+    let ctx = DaemonContext::new(dir.path().to_path_buf()).unwrap();
+    (dir, ctx)
+}
+
+fn windows_drain(records: &[(u32, &str)]) -> Drained {
+    let mut state = WindowsRdcwState::new();
+    state.push_raw_buffer(&encode_file_notify_information(records));
+    state.drain_with_root_names()
+}
+
+fn macos_drain(root: &Path, name: &str, flags: u32) -> Drained {
+    let mut state = FsEventsState::new(root);
+    state.push_event(&FsEventRecord {
+        path: root.join(name).to_string_lossy().into_owned(),
+        flags,
+        event_id: 1,
+    });
+    state.drain_with_root_names()
+}
+
+/// What a client gets that asks after `drained` with the token from before it.
+fn answer(ctx: &mut DaemonContext, (dirty_dirs, overflow, names): Drained) -> FsMonitorResponse {
+    let token = ctx.state.current_token();
+    let drain = WatcherDrainResult {
+        dirty_dirs,
+        overflow_full_rescan: overflow,
+    };
+    ctx.record_changes(&drain, &names);
+    ctx.state.query_since(&token)
+}
+
+#[track_caller]
+fn assert_paths(answer: &FsMonitorResponse, paths: &[&str]) {
+    assert!(!answer.trivial_full_rescan, "a rescan of the whole tree");
+    assert_eq!(answer.dirty_paths, paths);
+}
+
+#[test]
+fn a_late_record_of_a_new_file_in_a_directory_names_the_directory() {
+    let (dir, mut ctx) = context();
+    fs::write(dir.path().join("src/new.rs"), b"pub fn b() {}\n").unwrap();
+    // Windows tells of the new file and then of the directory, whose time changed.
+    let first = windows_drain(&[(FILE_ACTION_ADDED, r"src\new.rs")]);
+    assert_paths(&answer(&mut ctx, first), &["src/"]);
+    let second = windows_drain(&[(FILE_ACTION_MODIFIED, "src")]);
+    assert_paths(&answer(&mut ctx, second), &["src/"]);
+    let is_dir = FSEVENT_FLAG_ITEM_MODIFIED | FSEVENT_FLAG_ITEM_IS_DIR;
+    let second = macos_drain(dir.path(), "src", is_dir);
+    assert_paths(&answer(&mut ctx, second), &["src/"]);
+}
+
+#[test]
+fn a_late_record_of_a_file_in_the_root_names_the_file() {
+    let (dir, mut ctx) = context();
+    fs::write(dir.path().join("new.txt"), b"hello\n").unwrap();
+    for action in [FILE_ACTION_ADDED, FILE_ACTION_MODIFIED] {
+        let drained = windows_drain(&[(action, "new.txt")]);
+        assert_paths(&answer(&mut ctx, drained), &["new.txt"]);
+    }
+    for flags in [FSEVENT_FLAG_ITEM_CREATED, FSEVENT_FLAG_ITEM_MODIFIED] {
+        let drained = macos_drain(dir.path(), "new.txt", flags);
+        assert_paths(&answer(&mut ctx, drained), &["new.txt"]);
+    }
+    // Beside another change it is not lost either: size and time of the file are as before.
+    let both = windows_drain(&[
+        (FILE_ACTION_MODIFIED, "new.txt"),
+        (FILE_ACTION_MODIFIED, r"src\lib.rs"),
+    ]);
+    assert_paths(&answer(&mut ctx, both), &["new.txt", "src/"]);
+}
+
+#[test]
+fn a_record_of_an_entry_that_is_gone_names_what_it_was() {
+    let (dir, mut ctx) = context();
+    fs::remove_file(dir.path().join("README.md")).unwrap();
+    fs::rename(dir.path().join("src"), dir.path().join(".git")).unwrap();
+    let gone = windows_drain(&[
+        (FILE_ACTION_REMOVED, "README.md"),
+        (FILE_ACTION_RENAMED_OLD_NAME, "src"),
+        (FILE_ACTION_REMOVED, "came-and-went"),
+    ]);
+    let paths = ["README.md", "came-and-went", "src/"];
+    assert_paths(&answer(&mut ctx, gone), &paths);
+
+    // A file in the place of a directory: both names, or what was in the directory is missed.
+    fs::create_dir(dir.path().join("place")).unwrap();
+    let made = windows_drain(&[(FILE_ACTION_ADDED, "place")]);
+    assert_paths(&answer(&mut ctx, made), &["place/"]);
+    fs::remove_dir(dir.path().join("place")).unwrap();
+    fs::write(dir.path().join("place"), b"a file\n").unwrap();
+    let replaced = windows_drain(&[(FILE_ACTION_ADDED, "place")]);
+    assert_paths(&answer(&mut ctx, replaced), &["place", "place/"]);
+}
+
+#[test]
+fn a_change_of_the_root_that_cannot_be_named_orders_a_rescan() {
+    let (_dir, mut ctx) = context();
+    let unnamed = (vec![String::new()], false, BTreeSet::new());
+    assert!(answer(&mut ctx, unnamed).trivial_full_rescan);
+    // A name that leads to a file and is not the one that the root lists.
+    let other = BTreeSet::from(["./README.md".to_string()]);
+    let spelling = (vec![String::new()], false, other);
+    assert!(answer(&mut ctx, spelling).trivial_full_rescan);
+    let overflow = (vec![String::new()], true, BTreeSet::new());
+    assert!(answer(&mut ctx, overflow).trivial_full_rescan);
+}
+
+#[test]
+fn inotify_records_name_the_entries_of_the_root() {
+    let (_dir, mut ctx) = context();
+    // Any number is the root where the watcher has no inotify; on Linux it is the first one.
+    let mut raw = encode_raw_inotify_event(1, INOTIFY_IN_CREATE, 0, Some("new.txt"));
+    raw.extend(encode_raw_inotify_event(1, INOTIFY_IN_MODIFY, 0, None));
+    raw.extend(encode_raw_inotify_event(
+        1,
+        INOTIFY_IN_MODIFY,
+        0,
+        Some(".git"),
+    ));
+    let drain = ctx.watcher.process_raw_inotify_bytes(&raw).unwrap();
+    assert_eq!(drain.dirty_dirs, [""]);
+    assert_eq!(ctx.watcher.root_names().len(), 1);
+    assert!(ctx.watcher.root_names().contains("new.txt"));
+    ctx.watcher.process_raw_inotify_bytes(&[]).unwrap();
+    assert!(ctx.watcher.root_names().is_empty());
+}
+
+#[test]
+fn a_file_that_is_written_across_two_drains_orders_no_rescan() {
+    let (dir, mut ctx) = context();
+    let ask = |ctx: &mut DaemonContext, token: &str| {
+        ctx.drain_watcher();
+        ctx.state.query_since(token)
+    };
+    let (start, _) = until_quiet(String::new(), |token| ask(&mut ctx, token));
+    let mut file = fs::File::create(dir.path().join("new.txt")).unwrap();
+    file.write_all(b"hello\n").unwrap();
+    ctx.drain_watcher();
+    // On Linux closing the file is a record of its own.
+    drop(file);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ctx.state.current_token() == start {
+        assert!(Instant::now() < deadline, "no record comes");
+        std::thread::sleep(Duration::from_millis(20));
+        ctx.drain_watcher();
+    }
+    let (_, has_rescan) = until_quiet(start.clone(), |token| ask(&mut ctx, token));
+    assert!(!has_rescan);
+    assert_paths(&ctx.state.query_since(&start), &["new.txt"]);
 }
