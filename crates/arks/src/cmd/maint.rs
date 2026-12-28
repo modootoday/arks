@@ -507,7 +507,7 @@ fn canonical_repo_root() -> CliResult<String> {
 fn cmd_maintenance_register(args: &[String]) -> CliResult<()> {
     let list = register_file(args)?;
     let repo_path = canonical_repo_root()?;
-    crate::cmd::config::read_to_edit(list.path())?;
+    crate::cmd::config::read_as_text(list.path())?;
     // Set local maintenance.strategy = incremental if not yet configured.
     let local = change_auto(&open_repo()?, "false")?;
     if !local.text().contains("strategy =") {
@@ -552,7 +552,7 @@ fn cmd_maintenance_unregister(args: &[String]) -> CliResult<()> {
     let repo_path = canonical_repo_root()?;
     let target = format!("repo = {repo_path}");
     let is_registered = |text: &str| text.lines().any(|line| line.trim() == target);
-    if !is_registered(&crate::cmd::config::read_to_edit(list.path())?) {
+    if !is_registered(&crate::cmd::config::read_as_text(list.path())?) {
         if force {
             return Ok(());
         }
@@ -628,7 +628,7 @@ fn cmd_maintenance_stop(args: &[String]) -> CliResult<()> {
     refuse_unknown_flags(args, &[])?;
     let repo = open_repo()?;
     let started = "auto = true";
-    if !crate::cmd::config::read_to_edit(&shared_config(&repo).path)?.contains(started) {
+    if !crate::cmd::config::read_as_text(&shared_config(&repo).path)?.contains(started) {
         return Ok(());
     }
     let local = change_auto(&repo, "false")?;
