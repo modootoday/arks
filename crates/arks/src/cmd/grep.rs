@@ -814,7 +814,7 @@ pub fn cmd_grep(args: &[String]) -> CliResult<()> {
         let mut wt_paths: Vec<String> = Vec::new();
         let mut streamed_index = false;
         if !o.untracked && specs.is_empty() && prefix.is_empty() && o.max_depth.is_none() {
-            let idx_path = repo.index_path();
+            let idx_path = crate::util::index_to_visit(&repo)?;
             if idx_path.is_file() {
                 let mut prev: Vec<u8> = Vec::new();
                 if let Some(res) = arks_index::Index::visit_paths_v2_v3(

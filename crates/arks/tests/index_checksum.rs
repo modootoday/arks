@@ -269,7 +269,14 @@ fn a_value_that_is_no_boolean_ends_a_command_and_leaves_the_index() {
         let before = fs::read(&index).unwrap();
         let key = key.to_ascii_lowercase();
         let named = format!("fatal: bad boolean config value 'maybe' for '{key}'\n");
-        for line in ["add f", "reset -q", "reset -q --hard", "status", "ls-files"] {
+        for line in [
+            "add f",
+            "reset -q",
+            "reset -q --hard",
+            "status",
+            "ls-files",
+            "grep edited",
+        ] {
             let out = run(&dir, line);
             assert_eq!(out.status.code(), Some(128), "{line}: {out:?}");
             assert_eq!(String::from_utf8_lossy(&out.stderr), named, "{line}");

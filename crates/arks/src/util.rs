@@ -483,6 +483,13 @@ pub fn work_tree_or_here(repo: &Repository, needs_one: bool) -> CliResult<PathBu
     cwd()
 }
 
+/// The index file for a command that goes through its names without [`read_index`]: the same
+/// settings end it.
+pub(crate) fn index_to_visit(repo: &Repository) -> CliResult<PathBuf> {
+    repo.index_settings()?;
+    Ok(repo.index_path())
+}
+
 pub fn read_index(repo: &Repository) -> CliResult<Index> {
     // As in git, a value that is not accepted ends a command that only reads the index as well.
     repo.index_settings()?;
