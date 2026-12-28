@@ -3,16 +3,18 @@
 //! Cite: [[sot:root/cli-git-help-matrix]]; never spawn `git`/`gh`.
 
 use crate::cmd::fast_import_files::{Files, check_kind, path_to_modify};
-use crate::cmd::fast_import_ident::{DateFormat, person};
+use crate::cmd::fast_import_ident::person;
+use crate::cmd::fast_import_marks::Marks;
 use crate::cmd::fast_import_options::Settings;
 use crate::cmd::fast_import_reader::StreamReader;
 use crate::cmd::fast_import_refs::{StreamRefs, is_null};
+use crate::cmd::fast_import_signatures::{CommitSignatures, tag_message};
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, refuse_unknown_flags};
 use arks_object::{Commit, ObjectKind, RawObject, TreeMode};
 use arks_oid::Oid;
 use arks_store::ObjectStore;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::io::{self, Read};
 
 /// `commit-graph`: see [`crate::cmd::commit_graph`].
@@ -81,14 +83,26 @@ fn import_stream(args: &[String]) -> CliResult<()> {
             continue;
         }
         if let Some(name) = line.strip_prefix("tag ") {
-            let dates = settings.dates;
-            import_tag(&mut repo, &mut reader, name, &mut sent, &mut refs, dates)?;
+            import_tag(
+                &mut repo,
+                &mut reader,
+                name,
+                &mut sent,
+                &mut refs,
+                &settings,
+            )?;
             counts.tags += 1;
             continue;
         }
         if let Some(name) = line.strip_prefix("commit ") {
-            let dates = settings.dates;
-            import_commit(&mut repo, &mut reader, name, &mut sent, &mut refs, dates)?;
+            import_commit(
+                &mut repo,
+                &mut reader,
+                name,
+                &mut sent,
+                &mut refs,
+                &settings,
+            )?;
             counts.commits += 1;
         } else if let Some(name) = line.strip_prefix("reset ") {
             import_reset(&repo, &mut reader, name, &sent.marks, &mut refs)?;
@@ -122,7 +136,7 @@ fn import_stream(args: &[String]) -> CliResult<()> {
 /// The objects that the stream has sent so far.
 #[derive(Default)]
 struct Sent {
-    marks: BTreeMap<u32, Oid>,
+    marks: Marks,
     /// Known to be blobs, so that they need not be read again.
     blobs: HashSet<Oid>,
 }
@@ -140,7 +154,7 @@ fn import_blob(
     reader: &mut StreamReader<'_>,
     sent: &mut Sent,
 ) -> CliResult<()> {
-    let mark = reader.mark()?;
+    let mark = reader.mark();
     reader.after("original-oid ");
     let data = reader.data()?;
     let format = repo.object_format();
@@ -150,9 +164,7 @@ fn import_blob(
         .put(format, &obj)
         .map_err(|e| CliError::Msg(e.to_string()))?;
     sent.blobs.insert(oid);
-    if let Some(m) = mark {
-        sent.marks.insert(m, oid);
-    }
+    sent.marks.declare(mark, oid);
     Ok(())
 }
 
@@ -160,7 +172,7 @@ fn import_reset(
     repo: &arks_repo::Repository,
     reader: &mut StreamReader<'_>,
     refname: &str,
-    marks: &BTreeMap<u32, Oid>,
+    marks: &Marks,
     refs: &mut StreamRefs,
 ) -> CliResult<()> {
     refs.open(refname)?;
@@ -180,9 +192,9 @@ fn import_tag(
     name: &str,
     sent: &mut Sent,
     refs: &mut StreamRefs,
-    dates: DateFormat,
+    settings: &Settings,
 ) -> CliResult<()> {
-    let mark = reader.mark()?;
+    let mark = reader.mark();
     let Some(rev) = reader.after("from ") else {
         let found = reader.peek_line().unwrap_or_default();
         let why = format!("expected from command, got {found}");
@@ -191,8 +203,10 @@ fn import_tag(
     let target = refs.tagged(repo, &sent.marks, &rev)?;
     reader.after("original-oid ");
     let tagger = reader.after("tagger ");
-    let tagger = tagger.map(|text| person(&text, dates)).transpose()?;
-    let msg = reader.data()?;
+    let tagger = tagger
+        .map(|text| person(&text, settings.dates))
+        .transpose()?;
+    let msg = tag_message(name, reader.data()?, settings.signed_tags)?;
     let target_type = match repo.get_object(&target)?.kind {
         ObjectKind::Commit => "commit",
         ObjectKind::Tree => "tree",
@@ -214,9 +228,7 @@ fn import_tag(
         .store_mut()
         .put(format, &RawObject::new(ObjectKind::Tag, bytes))
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    if let Some(m) = mark {
-        sent.marks.insert(m, oid);
-    }
+    sent.marks.declare(mark, oid);
     refs.add_tag(format!("refs/tags/{name}"), oid);
     Ok(())
 }
@@ -227,17 +239,20 @@ fn import_commit(
     refname: &str,
     sent: &mut Sent,
     refs: &mut StreamRefs,
-    dates: DateFormat,
+    settings: &Settings,
 ) -> CliResult<()> {
     let mut base = refs.open(refname)?;
-    let mark = reader.mark()?;
+    let mark = reader.mark();
     reader.after("original-oid ");
     let author = reader.after("author ");
-    let author = author.map(|text| person(&text, dates)).transpose()?;
+    let author = author
+        .map(|text| person(&text, settings.dates))
+        .transpose()?;
     let committer = reader
         .after("committer ")
         .ok_or_else(|| CliError::fatal("expected committer but didn't get one"))?;
-    let committer = person(&committer, dates)?;
+    let committer = person(&committer, settings.dates)?;
+    let signatures = CommitSignatures::read(reader, settings.signed_commits)?;
     reader.after("encoding ");
     let msg = reader.data()?;
 
@@ -287,15 +302,14 @@ fn import_commit(
         gpgsig: None,
         message: String::from_utf8_lossy(&msg).into_owned(),
     };
-    let payload = commit.encode().map_err(|e| CliError::Msg(e.to_string()))?;
+    let mut payload = commit.encode().map_err(|e| CliError::Msg(e.to_string()))?;
+    signatures.add_to(&mut payload);
     let format = repo.object_format();
     let oid = repo
         .store_mut()
         .put(format, &RawObject::new(ObjectKind::Commit, payload))
         .map_err(|e| CliError::Msg(e.to_string()))?;
-    if let Some(m) = mark {
-        sent.marks.insert(m, oid);
-    }
+    sent.marks.declare(mark, oid);
     refs.set(refname, Some(oid), false);
     Ok(())
 }
@@ -311,8 +325,14 @@ fn apply_modify(
     let (mode, after_mode) = mode
         .and_then(|(mode, rest)| Some((TreeMode::parse(mode.trim_start_matches('0')).ok()?, rest)))
         .ok_or_else(|| CliError::fatal(format!("corrupt mode: M {rest}")))?;
-    let (dataref, path) = after_mode
-        .split_once(' ')
+    let marked = after_mode.starts_with(':').then(|| {
+        let line = format!("M {rest}");
+        sent.marks.object_and_rest(after_mode, &line)
+    });
+    let marked = marked.transpose()?;
+    let (dataref, path) = marked
+        .map(|(_, path)| (":", path))
+        .or_else(|| after_mode.split_once(' '))
         .ok_or_else(|| CliError::fatal(format!("invalid dataref: M {rest}")))?;
     let path = path_to_modify(path, rest, mode == TreeMode::Tree)?;
     let oid = if dataref == "inline" {
@@ -321,14 +341,8 @@ fn apply_modify(
         repo.store_mut()
             .put(format, &RawObject::new(ObjectKind::Blob, data))
             .map_err(|e| CliError::Msg(e.to_string()))?
-    } else if let Some(m_tok) = dataref.strip_prefix(':') {
-        let m: u32 = m_tok
-            .parse()
-            .map_err(|_| CliError::Msg("fast-import: bad M mark".into()))?;
-        *sent
-            .marks
-            .get(&m)
-            .ok_or_else(|| CliError::Msg(format!("mark :{m} not declared")))?
+    } else if let Some((oid, _)) = marked {
+        oid
     } else {
         Oid::from_hex(dataref)
             .map_err(|e| CliError::Msg(format!("fast-import: bad oid {dataref}: {e}")))?

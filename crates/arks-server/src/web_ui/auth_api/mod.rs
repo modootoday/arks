@@ -492,6 +492,7 @@ pub fn resolve_session_ctx(store: &ForgeStore, req: &HttpRequest) -> Option<Sess
 }
 
 /// Unified Git Smart HTTP authentication against `ForgeStore` users/PATs.
+/// A request for LFS objects may have the header from `git-lfs-authenticate` instead.
 /// When zero users exist, loopback access stays open; once users exist, `git-receive-pack`
 /// requires an `admin` or `maintainer` credential (Basic password, Basic PAT, or Bearer PAT).
 pub fn check_git_http_auth(
@@ -511,6 +512,21 @@ pub fn check_git_http_auth(
             www_authenticate: None,
             extra_headers: Vec::new(),
         });
+    }
+    let auth = req.authorization.as_deref();
+    if crate::lfs_ssh::takes_ssh_lfs_header(&req.path)
+        && auth.is_some_and(crate::lfs_ssh::is_ssh_lfs_bearer_header)
+    {
+        return match crate::lfs_ssh::ssh_lfs_user(req, git_dir) {
+            Some(_) => Ok(()),
+            None => Err(HttpResponse {
+                status: 401,
+                content_type: "text/plain".into(),
+                body: b"unauthorized\n".to_vec(),
+                www_authenticate: Some("Bearer realm=\"arks\"".into()),
+                extra_headers: Vec::new(),
+            }),
+        };
     }
     let is_private = store.is_private();
     if store.users.is_empty() || (!is_write && !is_private) {

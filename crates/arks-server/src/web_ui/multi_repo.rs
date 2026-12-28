@@ -605,7 +605,11 @@ pub fn handle_multi_repo_full(
             || (rest.contains("/info/refs") && sub_req.query.contains("git-receive-pack"))
             || (rest.contains("/info/lfs/") && sub_req.method == "PUT")
             || is_dav_write;
-        if !has_basic_auth
+        let has_ssh_lfs = sub_req
+            .authorization
+            .as_deref()
+            .is_some_and(crate::lfs_ssh::is_ssh_lfs_bearer_header);
+        if (!has_basic_auth || has_ssh_lfs)
             && let Err(denied) = super::auth_api::check_git_http_auth(&git_dir, &sub_req, is_write)
         {
             return Some(denied);

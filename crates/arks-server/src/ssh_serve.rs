@@ -21,15 +21,18 @@
 //! fail-closed and silent degrade is forbidden. Ops SSHD + `arks upload-pack` /
 //! `receive-pack` remains valid. Cite: [[sot:root/arks-self-host-server]]
 
+mod auth;
 mod end;
 
 use crate::error::ServerError;
+use crate::lfs_ssh::{build_lfs_authenticate_json, parse_lfs_authenticate_args};
 use crate::push_policy::Pusher;
 use crate::serve::ListenRebindSlot;
 use crate::ssh_openssh_chacha::OpenSshChaCha;
 use crate::stdio::{receive_pack_stream_as, upload_pack_stream};
 use crate::web_ui::store::ForgeStore;
 use arks_repo::Repository;
+use auth::resolve_ssh_identity;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use end::{wait_for_the_close, wait_for_the_end};
 use sha2::{Digest, Sha256};
@@ -609,64 +612,6 @@ fn verify_publickey_against_authorized(
     Ok(matched.comment_user.clone())
 }
 
-/// Resolve the effective authenticated username for an SSH session against `ForgeStore` (`SEC-02`).
-///
-/// Trust precedence prevents login-name spoofing:
-/// 1. Cryptographic match of the verified Ed25519 key against `store.users[*].ssh_keys`.
-/// 2. Key-matched `# <user> (<title>)` annotation from `authorized_keys` (cross-checked against
-///    `store.users` when users are configured).
-/// 3. `SSH_MSG_USERAUTH_REQUEST` username ONLY in single-user mode (`store.users.is_empty()`);
-///    when `ForgeStore` users exist, never fall back to an untrusted `request_user` even for
-///    keyless accounts.
-fn resolve_ssh_identity(store: &ForgeStore, auth: &SshAuthIdentity) -> Option<String> {
-    if store.corrupt {
-        return None;
-    }
-    let presented_vk = parse_ssh_ed25519_verifying(&auth.public_blob);
-
-    // 1. Direct cryptographic key match inside ForgeStore user records.
-    if let Some(ref vk) = presented_vk {
-        for acct in &store.users {
-            for rec in &acct.ssh_keys {
-                if let Some((stored_vk, stored_blob)) =
-                    parse_authorized_ed25519_line(rec.public_key.trim())
-                    && (stored_vk.as_bytes() == vk.as_bytes()
-                        || stored_blob.as_slice() == auth.public_blob.as_slice())
-                {
-                    return Some(acct.username.clone());
-                }
-            }
-        }
-    }
-
-    // 2. `# <user> (<title>)` ownership annotation from `authorized_keys`.
-    if let Some(ref comment_user) = auth.key_comment_user {
-        let cu = comment_user.trim();
-        if !cu.is_empty() {
-            if store.users.is_empty() {
-                return Some(cu.to_string());
-            }
-            if let Some(acct) = store.users.iter().find(|u| u.username == cu) {
-                return Some(acct.username.clone());
-            }
-            // Key explicitly belongs to an unknown user; never fall back to request_user.
-            return None;
-        }
-    }
-
-    // 3. Fallback to SSH `USERAUTH_REQUEST` username ONLY in single-user mode
-    // (`store.users.is_empty()`). When `ForgeStore` accounts exist, fail closed
-    // so an unannotated key cannot impersonate keyless accounts via `request_user`.
-    if !store.users.is_empty() {
-        return None;
-    }
-    let req_user = auth.request_user.trim();
-    if req_user.is_empty() {
-        return None;
-    }
-    Some(req_user.to_string())
-}
-
 /// Enforce `ForgeStore` repository RBAC on SSH `git-upload-pack` / `git-receive-pack` (`SEC-02`).
 ///
 /// Mirrors `web_ui::auth_api`:
@@ -772,7 +717,7 @@ fn parse_ssh_ed25519_verifying(blob: &[u8]) -> Option<VerifyingKey> {
     VerifyingKey::from_bytes(&a).ok()
 }
 
-/// Parse `git-upload-pack '|git-receive-pack` from an SSH `exec` command string (Partial).
+/// Parse `git-upload-pack`, `git-receive-pack`, or `git-lfs-authenticate` from an SSH `exec` command.
 fn parse_git_exec_service(cmd: &str) -> Option<&'static str> {
     if cmd.contains('\0') {
         return None;
@@ -783,6 +728,7 @@ fn parse_git_exec_service(cmd: &str) -> Option<&'static str> {
     match base {
         "git-upload-pack" | "upload-pack" => Some("git-upload-pack"),
         "git-receive-pack" | "receive-pack" => Some("git-receive-pack"),
+        "git-lfs-authenticate" => Some("git-lfs-authenticate"),
         _ => None,
     }
 }
@@ -1524,9 +1470,21 @@ fn dispatch_git_exec_live(
     pipe: &mut SshChannelPipe<'_>,
 ) -> Result<String, String> {
     let Some(svc) = parse_git_exec_service(exec_cmd) else {
-        return Err(format!("exec not git-upload-pack|receive-pack: {exec_cmd}"));
+        return Err(format!(
+            "exec not git-upload-pack|receive-pack|git-lfs-authenticate: {exec_cmd}"
+        ));
     };
-    let mut repo = open_ssh_repo(repo_path, exec_cmd)?;
+    let (repo_lookup_cmd, lfs_args) = if svc == "git-lfs-authenticate" {
+        let (repo_arg, op) = parse_lfs_authenticate_args(exec_cmd)?;
+        (
+            format!("git-lfs-authenticate '{repo_arg}'"),
+            Some((repo_arg, op)),
+        )
+    } else {
+        (exec_cmd.to_string(), None)
+    };
+
+    let mut repo = open_ssh_repo(repo_path, &repo_lookup_cmd)?;
     let is_single_repo =
         repo_path.join("HEAD").is_file() || repo_path.join(".git").join("HEAD").is_file();
     if !is_single_repo
@@ -1573,6 +1531,36 @@ fn dispatch_git_exec_live(
                 ),
                 Err(e) => Err(format!("channel_exec=git-receive-pack live err={e}")),
             }
+        }
+        "git-lfs-authenticate" => {
+            let Some((repo_arg, op)) = lfs_args else {
+                return Err("git-lfs-authenticate missing parsed arguments".into());
+            };
+            let is_write = op == "upload";
+            if let Err(reason) = check_ssh_repo_rbac(&store, effective_user.as_deref(), is_write) {
+                pipe.send_stderr_notice(&format!("remote: {reason}\n"));
+                return Err(reason);
+            }
+            let local_ip = pipe.stream.local_addr().ok().map(|a| a.ip());
+            let json_line = match build_lfs_authenticate_json(
+                &repo_arg,
+                is_single_repo,
+                repo.common_dir(),
+                is_write,
+                effective_user.as_deref(),
+                local_ip,
+            ) {
+                Ok(line) => line,
+                Err(reason) => {
+                    pipe.send_stderr_notice(&format!("remote: {reason}\n"));
+                    return Err(reason);
+                }
+            };
+            pipe.write_all(json_line.as_bytes())
+                .map_err(|e| format!("git-lfs-authenticate write err={e}"))?;
+            pipe.flush()
+                .map_err(|e| format!("git-lfs-authenticate flush err={e}"))?;
+            Ok(format!("channel_exec=git-lfs-authenticate op={op} ok"))
         }
         _ => Err(format!("unknown service {svc}")),
     }

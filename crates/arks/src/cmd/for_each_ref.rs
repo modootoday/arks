@@ -785,6 +785,7 @@ fn compile(fmt: &str) -> CliResult<Vec<Node>> {
 /// Shared evaluation state.
 struct Ctx<'a> {
     repo: &'a Repository,
+    disk: crate::cmd::object_files::DiskSizes<'a>,
     head: Option<String>,
     quote: Quote,
     color: bool,
@@ -1029,7 +1030,7 @@ fn atom(ctx: &Ctx<'_>, r: &RefInfo, atom: &str) -> CliResult<String> {
         "objectname" => short_of(&r.oid),
         "objecttype" => r.kind.as_str().to_string(),
         "objectsize" => match arg {
-            "disk" => crate::cmd::cat_file::disk_size(repo, &r.oid).to_string(),
+            "disk" => ctx.disk.of(&r.oid).to_string(),
             _ => r.payload.len().to_string(),
         },
         "deltabase" => "0".repeat(r.oid.to_hex().len()),
@@ -1556,6 +1557,7 @@ pub fn cmd_for_each_ref(args: &[String]) -> CliResult<()> {
     };
     let ctx = Ctx {
         repo: &repo,
+        disk: crate::cmd::object_files::DiskSizes::new(&repo),
         head,
         quote: quote_style,
         color,
