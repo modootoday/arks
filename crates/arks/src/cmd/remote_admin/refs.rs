@@ -1,13 +1,14 @@
 //! The refs that follow a remote, when the remote gets another name or goes.
 
 use super::known::remote_names;
-use crate::cmd::delete_ref::{delete_renamed_ref, delete_stale_ref};
+use crate::cmd::delete_ref::{delete_renamed_ref, delete_stale_refs};
 use crate::cmd::remote_local::{Refspec, parse_refspec};
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use arks_config::ConfigSet;
 use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
+use std::collections::BTreeSet;
 use std::fs;
 
 /// The refs below `refs/remotes/<old>/` that get names below `refs/remotes/<new>/`.
@@ -100,12 +101,9 @@ fn beside(repo: &Repository, name: &str) -> CliResult<Option<String>> {
 }
 
 /// Deletes the refs that the refspecs of the remote `name` store below `refs/remotes/`, if no
-/// other remote stores them. Gives the note of git on the branches that stay.
-pub(super) fn delete_followed(
-    repo: &mut Repository,
-    cfg: &ConfigSet,
-    name: &str,
-) -> CliResult<Option<String>> {
+/// other remote stores them. All of them stay when one is locked.
+/// Prints the note of git on the branches that stay, also then.
+pub(super) fn delete_followed(repo: &mut Repository, cfg: &ConfigSet, name: &str) -> CliResult<()> {
     let specs_of = |remote: &str| {
         let specs = cfg.get_all(&format!("remote.{remote}.fetch"));
         specs
@@ -124,25 +122,37 @@ pub(super) fn delete_followed(
             .iter()
             .any(|spec| spec.map_dst(r).is_some() || spec.dst.as_deref() == Some(r))
     };
+    let mut stale = BTreeSet::new();
     let mut branches = Vec::new();
     for (r, _) in repo.refs().list_refs("refs/")? {
         if !stores(&own, &r) || stores(&others, &r) {
             continue;
         }
         if r.starts_with("refs/remotes/") {
-            delete_stale_ref(repo, &r)?;
+            stale.insert(r);
         } else if let Some(branch) = r.strip_prefix("refs/heads/") {
             branches.push(format!("\n  git branch -d {branch}"));
         }
     }
     let note = match branches.len() {
-        0 => return Ok(None),
+        0 => String::new(),
         1 => {
-            "Note: A branch outside the refs/remotes/ hierarchy was not removed;\nto delete it, use:"
+            "\nNote: A branch outside the refs/remotes/ hierarchy was not removed;\nto delete it, use:"
+                .into()
         }
         _ => {
-            "Note: Some branches outside the refs/remotes/ hierarchy were not removed;\nto delete them, use:"
+            "\nNote: Some branches outside the refs/remotes/ hierarchy were not removed;\nto delete them, use:"
+                .into()
         }
-    };
-    Ok(Some(format!("{note}{}", branches.concat())))
+    } + &branches.concat();
+    match delete_stale_refs(repo, &stale) {
+        Err(CliError::Msg(why)) => Err(CliError::Exit(1, format!("error: {why}{note}"))),
+        Err(other) => Err(other),
+        Ok(()) => {
+            if !note.is_empty() {
+                eprintln!("{}", note.trim_start());
+            }
+            Ok(())
+        }
+    }
 }

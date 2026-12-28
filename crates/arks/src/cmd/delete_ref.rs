@@ -3,6 +3,7 @@
 use crate::error::{CliError, CliResult};
 use arks_refs::RefsError;
 use arks_repo::Repository;
+use std::collections::BTreeSet;
 use std::fs;
 
 /// Delete the ref `name`; it need not exist. Its reflog stays.
@@ -65,10 +66,29 @@ pub(crate) fn delete_log(repo: &Repository, name: &str) {
 
 /// Delete a ref for `fetch --prune` and `remote`, which name a failure so.
 pub(crate) fn delete_stale_ref(repo: &mut Repository, name: &str) -> CliResult<()> {
-    delete_ref_and_log(repo, name).map_err(|e| match e {
+    delete_ref_and_log(repo, name).map_err(not_deleted_stale)
+}
+
+/// Delete all of `names`, or none of them when one is locked.
+pub(crate) fn delete_stale_refs(repo: &mut Repository, names: &BTreeSet<String>) -> CliResult<()> {
+    let gone = repo.refs_mut().delete_all(names);
+    gone.map_err(|(name, e)| match not_deleted(repo, &name, e) {
+        CliError::Msg(why) if names.len() == 1 => {
+            CliError::Msg(format!("could not delete reference {name}: {why}"))
+        }
+        why => not_deleted_stale(why),
+    })?;
+    for name in names {
+        delete_log(repo, name);
+    }
+    Ok(())
+}
+
+fn not_deleted_stale(e: CliError) -> CliError {
+    match e {
         CliError::Msg(why) => CliError::Msg(format!("could not delete references: {why}")),
         other => other,
-    })
+    }
 }
 
 /// Delete the old name of a ref for `remote rename`. Its reflog stays: git moves it to the new
@@ -161,6 +181,10 @@ mod tests {
                 let mut repo = Repository::discover(dir).unwrap();
                 delete_ref_and_log(&mut repo, "refs/heads/d/old").unwrap();
                 delete_ref_and_log(&mut repo, "refs/heads/not-there").unwrap();
+                let all = ["refs/heads/d/a", "refs/heads/d/b"].map(String::from);
+                git(dir, &format!("git branch d/a; {pack}; git branch d/b"));
+                let mut repo = Repository::discover(dir).unwrap();
+                delete_stale_refs(&mut repo, &BTreeSet::from(all)).unwrap();
                 assert_eq!(git(dir, REFS), "refs/heads/main\nrefs/heads/new\n");
                 assert!(!dir.join(".git/logs/refs/heads/d").exists());
                 assert!(dir.join(".git/logs/refs/heads").exists() || !format.is_empty());
