@@ -570,12 +570,9 @@ pub fn cmd_rev_parse(mut args: &[String]) -> CliResult<()> {
             "--absolute-git-dir" => println!("{}", canon(repo.git_dir()).display()),
             "--show-prefix" => {
                 let p = place.prefix.to_string_lossy().replace('\\', "/");
-                if p.is_empty() {
-                    println!();
-                } else {
-                    println!("{p}/");
-                }
+                println!("{p}{}", if p.is_empty() { "" } else { "/" });
             }
+            "--show-object-format" => crate::cmd::other_format::show(&repo, "storage")?,
             "--show-cdup" => place.show_cdup(),
             "--local-env-vars" => crate::cmd::other_repository::list_variables(),
             "--is-inside-work-tree" => println!("{}", place.in_work_tree),
@@ -612,6 +609,8 @@ pub fn cmd_rev_parse(mut args: &[String]) -> CliResult<()> {
                             .clamp(4, hex_len),
                     );
                     verify = true;
+                } else if let Some(mode) = x.strip_prefix("--show-object-format=") {
+                    crate::cmd::other_format::show(&repo, mode)?;
                 } else if let Some(limit) = crate::cmd::date_text::age_limit(x) {
                     println!("{limit}");
                 } else if x.starts_with('-') && x.len() > 1 && !x.starts_with("^") {
