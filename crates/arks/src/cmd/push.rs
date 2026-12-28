@@ -6,9 +6,11 @@
 
 use crate::cmd::fetch::{configured_source, default_remote};
 use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
+use crate::cmd::push_by_path::push_local;
+use crate::cmd::push_peer::PeerRefs;
 use crate::cmd::remote_local::{
-    LocalPush, LocalPushOpts, PushStatus, classify_push, dwim, parse_refspec, push_local,
-    report_push, short_ref,
+    LocalPush, LocalPushOpts, PushStatus, classify_push, dwim, parse_refspec, report_push,
+    short_ref,
 };
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -147,18 +149,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         eprintln!("Pushing to {url}");
     }
 
-    // Remote refs (for DWIM, prune, mirror and statuses): the local repository's
-    // refs, or the receive-pack advertisement of a network remote.
-    let remote_refs: Vec<(String, Oid)> = if local {
-        let r = arks_remote::open_local_remote(&url).map_err(|e| CliError::fatal(e.to_string()))?;
-        r.refs().list_refs("refs/")?
-    } else {
-        arks_remote::ls_remote_for_push(&url)?
-            .into_iter()
-            .filter(|r| r.name.starts_with("refs/"))
-            .map(|r| (r.name, r.oid))
-            .collect()
-    };
+    let mut remote_refs = PeerRefs::of(&url)?;
     let local_refs = repo.refs().list_refs("refs/")?;
 
     // Expand refspecs into updates.
@@ -179,7 +170,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         {
             add(lp(n, n, Some(*oid), true), &mut updates);
         }
-        for (n, _) in &remote_refs {
+        for (n, _) in remote_refs.iter() {
             if n.starts_with("refs/arks/") {
                 continue;
             }
@@ -228,6 +219,8 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     for raw in &specs {
         if raw == ":" || raw == "+:" {
             // Matching refspec: branches that exist on both sides.
+            let heads = local_refs.iter().map(|(n, _)| n.clone());
+            remote_refs.ask(heads.filter(|n| n.starts_with("refs/heads/")))?;
             for (n, oid) in local_refs
                 .iter()
                 .filter(|(n, _)| n.starts_with("refs/heads/"))
@@ -252,6 +245,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
             }
             continue;
         }
+        remote_refs.ask_short(spec.dst.as_deref().unwrap_or_default())?;
         if spec.src.is_empty() {
             let d = spec.dst.clone().unwrap_or_default();
             let full = qualify_remote(&d, None, &remote_refs)
@@ -280,7 +274,7 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
     }
     if p.on("prune") {
         for spec in &prune_globs {
-            for (n, _) in &remote_refs {
+            for (n, _) in remote_refs.iter() {
                 if let Some(src) = spec.map_dst(n)
                     && !local_refs.iter().any(|(l, _)| *l == src)
                 {
@@ -295,6 +289,8 @@ pub fn cmd_push(args: &[String]) -> CliResult<()> {
         }
         return Ok(());
     }
+
+    remote_refs.ask(updates.iter().map(|u| u.dst.clone()))?;
 
     // Leases.
     let leases: Vec<Lease> = p
@@ -594,9 +590,10 @@ fn run_pre_push(
     updates: &[LocalPush],
     remote_refs: &[(String, Oid)],
 ) -> CliResult<()> {
-    let Some(hook) = crate::cmd::hooks::executable_hook_path(repo, "pre-push")? else {
+    const HOOK: &str = "pre-push";
+    if crate::cmd::hooks::executable_hook_path(repo, HOOK)?.is_none() {
         return Ok(());
-    };
+    }
     let hex_len = updates
         .iter()
         .find_map(|u| u.new.as_ref().map(|o| o.to_hex().len()))
@@ -616,28 +613,14 @@ fn run_pre_push(
         };
         stdin.push_str(&format!("{lref} {loid} {} {remote}\n", u.dst));
     }
-    let mut cmd = crate::cmd::hooks::hook_command(&hook);
-    cmd.arg(name)
-        .arg(url)
-        .env("GIT_DIR", crate::cmd::hooks::hook_env_path(repo.git_dir()))
-        .stdin(std::process::Stdio::piped());
-    match crate::util::work_tree(repo) {
-        Ok(wt) => {
-            cmd.current_dir(&wt)
-                .env("GIT_WORK_TREE", crate::cmd::hooks::hook_env_path(&wt));
-        }
-        Err(_) => {
-            cmd.current_dir(repo.git_dir());
-        }
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| CliError::Msg(format!("pre-push: {e}")))?;
-    if let Some(mut s) = child.stdin.take() {
-        let _ = s.write_all(stdin.as_bytes());
-    }
-    let st = child.wait()?;
-    if !st.success() {
+    let ran = crate::cmd::hooks::run_sync_hook_with_args(
+        repo,
+        false,
+        HOOK,
+        &[name, url],
+        Some(stdin.as_bytes()),
+    );
+    if ran.is_err() {
         return Err(CliError::Exit(
             1,
             format!("error: failed to push some refs to '{url}'"),
@@ -650,11 +633,11 @@ fn run_pre_push(
 /// against the receive-pack advertisement, send the ones that need a command,
 /// then map report-status per ref ([[sot:root/arks-remote]] 7d) and print
 /// git-push's status table (<https://git-scm.com/docs/git-push#_output>).
-fn push_network(
+pub(crate) fn push_network(
     repo: &Repository,
     url: &str,
     updates: &[LocalPush],
-    remote_refs: &[(String, Oid)],
+    remote_refs: &PeerRefs,
     push_options: &[String],
     opts: &LocalPushOpts,
 ) -> CliResult<Vec<PushStatus>> {
@@ -687,6 +670,10 @@ fn push_network(
             *s = PushStatus::Rejected("atomic push failed");
         }
     }
+    let deleted = updates.iter().zip(&statuses);
+    let deleted = deleted.filter(|(_, status)| **status == PushStatus::Deleted);
+    let deleted: Vec<&str> = deleted.map(|(u, _)| u.dst.as_str()).collect();
+    remote_refs.check_deletions(&deleted, opts.dry_run)?;
     let send: Vec<usize> = (0..updates.len())
         .filter(|&i| sendable(&statuses[i]))
         .collect();
@@ -706,6 +693,7 @@ fn push_network(
             &list,
             &arks_remote::PushOptions {
                 push_options: push_options.to_vec(),
+                seen: Some(remote_refs.to_vec()),
             },
         )?;
         for (&i, r) in send.iter().zip(report) {

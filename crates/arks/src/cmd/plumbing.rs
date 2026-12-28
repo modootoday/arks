@@ -10,7 +10,7 @@ use crate::error::{CliError, CliResult};
 use crate::util::{
     FORMAT, open_repo, read_index, refuse_unknown_flags, rel_path_from_worktree, work_tree,
 };
-use crate::write_tree::write_tree_from_index;
+use crate::write_tree::{write_tree_from_index, write_tree_of_known_files};
 use arks_index::IndexEntry;
 use arks_object::{Commit, ObjectKind, RawObject, Tree};
 use arks_oid::Oid;
@@ -23,8 +23,8 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 pub fn cmd_write_tree(args: &[String]) -> CliResult<()> {
-    // `--missing-ok` (arks never checks object presence while writing trees)
-    // and `--prefix=<dir>/` (print the subtree). Cite: git-write-tree(1).
+    // `--missing-ok` (else a file whose object is missing is refused) and
+    // `--prefix=<dir>/` (print the subtree). Cite: git-write-tree(1).
     use crate::cmd::opt_parse::{self, OptDef, Takes::*, o};
     const SPEC: &[OptDef] = &[o("missing-ok", ' ', No, true), o("prefix", ' ', Req, true)];
     let items = opt_parse::parse("write-tree", args, SPEC, opt_parse::Mode::default())?;
@@ -48,8 +48,15 @@ pub fn cmd_write_tree(args: &[String]) -> CliResult<()> {
     let oid = if index.entries.is_empty() {
         let obj = RawObject::new(ObjectKind::Tree, Vec::new());
         repo.store_mut().put(format, &obj)?
-    } else {
+    } else if items.on("missing-ok") {
         write_tree_from_index(repo.store_mut(), &index.entries, format)?
+    } else {
+        let (oid, _, missing) = write_tree_of_known_files(&mut repo, &index.entries)?;
+        if let Some(what) = missing {
+            let text = format!("error: {what}\nfatal: git-write-tree: error building trees");
+            return Err(CliError::Exit(128, text));
+        }
+        oid
     };
     let oid = match prefix.as_deref().map(|p| p.trim_end_matches('/')) {
         Some(p) if !p.is_empty() => crate::cmd::shared::tree_entry_at(&repo, &oid, p)

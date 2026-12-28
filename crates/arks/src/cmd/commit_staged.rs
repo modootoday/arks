@@ -9,7 +9,8 @@
 use super::commit_paths::unmerged_files;
 use super::core::INTENT_TO_ADD;
 use super::dry_run_index::DryRunIndex;
-use super::hooks::{executable_hook_path, hook_env_path, run_sync_hook_with_env};
+use super::hook_env::IndexOfHooks;
+use super::hooks::{executable_hook_path, run_sync_hook_with_args};
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
 use arks_index::{CacheTree, Index, IndexEntry};
@@ -38,15 +39,19 @@ pub(super) fn staged(mut index: Index, whole: bool) -> Staged {
     (index.entries, as_it_is)
 }
 
-/// Write the tree of `entries`.
+/// Write the tree of `entries`. git says it at once when the content of a file is missing, and
+/// refuses the commit after `pre-commit`: without the last `true` nothing may be committed.
 pub(super) fn tree_of(
     repo: &mut Repository,
     entries: &[IndexEntry],
-) -> CliResult<(Oid, CacheTree)> {
+) -> CliResult<(Oid, CacheTree, bool)> {
     let format = repo.object_format();
     if !entries.is_empty() {
-        let tree = crate::write_tree::write_tree_and_cache_tree(repo.store_mut(), entries, format)?;
-        return Ok(tree);
+        let (oid, cache, missing) = crate::write_tree::write_tree_of_known_files(repo, entries)?;
+        if let Some(what) = &missing {
+            eprintln!("error: {what}");
+        }
+        return Ok((oid, cache, missing.is_none()));
     }
     let empty = RawObject::new(ObjectKind::Tree, Vec::new());
     let oid = repo.store_mut().put(format, &empty)?;
@@ -56,7 +61,7 @@ pub(super) fn tree_of(
         oid: Some(oid),
         subtrees: Vec::new(),
     };
-    Ok((oid, cache_tree))
+    Ok((oid, cache_tree, true))
 }
 
 /// Does `HEAD` have `tree` already? Without a commit yet: is there no file in it?
@@ -101,8 +106,32 @@ pub(super) fn move_head(
     Ok(())
 }
 
+/// The tree of the commit: `first`, or the one of what is staged `after` the hook.
+pub(super) fn tree_to_commit(
+    repo: &mut Repository,
+    first: (Oid, CacheTree, bool),
+    after: Option<Staged>,
+    before: Staged,
+) -> CliResult<Oid> {
+    let again = after.is_some() || !first.2;
+    let (entries, index) = after.unwrap_or(before);
+    let (tree, cache_tree, complete) = if again {
+        tree_of(repo, &entries)?
+    } else {
+        first
+    };
+    if !complete {
+        return Err(CliError::Msg("Error building trees".into()));
+    }
+    if let Some(index) = &index {
+        // Now: while the other hooks or the editor run, somebody may stage more.
+        keep_tree(repo, index, tree, &cache_tree);
+    }
+    Ok(tree)
+}
+
 /// Keep `tree` in the index that has its files, for the next command.
-pub(super) fn keep_tree(repo: &Repository, index: &Index, tree: Oid, cache_tree: &CacheTree) {
+fn keep_tree(repo: &Repository, index: &Index, tree: Oid, cache_tree: &CacheTree) {
     let known = index.cache_tree(repo.oid_kind()).is_some_and(|known| {
         let entries = known.entry_count as usize == index.entries.len();
         known.is_valid() && known.oid == Some(tree) && entries
@@ -112,34 +141,69 @@ pub(super) fn keep_tree(repo: &Repository, index: &Index, tree: Oid, cache_tree:
     }
 }
 
+/// The index that the hooks of a commit are told of, when it is not simply the usual one.
+pub(super) struct HookIndex {
+    own: Option<DryRunIndex>,
+    _told: Option<IndexOfHooks>,
+}
+
+impl HookIndex {
+    /// With `paths` the commit is made of `HEAD` and the named paths, and the index keeps
+    /// what else is staged. The hooks then get an index of the commit, which goes away with
+    /// it: what `pre-commit` stages is in the commit, and not in the index.
+    ///
+    /// `staged_now`: `-a` or paths have staged something for this commit. git names the index
+    /// with its whole path then.
+    pub(super) fn new(
+        repo: &Repository,
+        no_verify: bool,
+        paths: Option<&[IndexEntry]>,
+        staged_now: bool,
+    ) -> CliResult<Self> {
+        let mut asked = vec!["prepare-commit-msg"];
+        if !no_verify {
+            asked.extend([PRE_COMMIT, "commit-msg"]);
+        }
+        let mut any = false;
+        for hook in asked {
+            any |= executable_hook_path(repo, hook)?.is_some();
+        }
+        if !any {
+            let (own, _told) = (None, None);
+            return Ok(Self { own, _told });
+        }
+        let own = paths.map(|entries| index_of(repo, entries)).transpose()?;
+        let _told = match &own {
+            Some(own) => Some(IndexOfHooks::is(own.path())),
+            None => staged_now.then(|| IndexOfHooks::is(&repo.index_path())),
+        };
+        Ok(Self { own, _told })
+    }
+}
+
+const PRE_COMMIT: &str = "pre-commit";
+
 /// Run `pre-commit`, and say what is staged then; `None` when there is no such hook.
-///
-/// With `paths` the commit is made of `HEAD` and the named paths, and the index keeps
-/// what else is staged. The hook then gets an index of the commit, which goes away with
-/// it: what the hook stages is in the commit, and not in the index.
 pub(super) fn after_pre_commit(
     repo: &Repository,
     no_verify: bool,
-    paths: Option<&[IndexEntry]>,
+    index: &mut HookIndex,
     whole: bool,
 ) -> CliResult<Option<Staged>> {
-    const HOOK: &str = "pre-commit";
-    if no_verify || executable_hook_path(repo, HOOK)?.is_none() {
-        return Ok(None);
+    let after = if no_verify || executable_hook_path(repo, PRE_COMMIT)?.is_none() {
+        None
+    } else {
+        run_sync_hook_with_args(repo, false, PRE_COMMIT, &[], None)?;
+        let index = read_index(repo)?;
+        if index.entries.iter().any(|e| e.stage() != 0) {
+            return Err(unmerged_files());
+        }
+        Some(staged(index, whole))
+    };
+    if let Some(own) = &mut index.own {
+        own.set_aside();
     }
-    let own = paths.map(|entries| index_of(repo, entries)).transpose()?;
-    let own_path = own.as_ref().map(|own| hook_env_path(own.path()));
-    let env: Vec<_> = own_path
-        .as_deref()
-        .map(|p| ("GIT_INDEX_FILE", p))
-        .into_iter()
-        .collect();
-    run_sync_hook_with_env(repo, false, HOOK, &[], None, &env)?;
-    let index = read_index(repo)?;
-    if index.entries.iter().any(|e| e.stage() != 0) {
-        return Err(unmerged_files());
-    }
-    Ok(Some(staged(index, whole)))
+    Ok(after)
 }
 
 /// An index with `entries`; those that the real index has too keep the file times.

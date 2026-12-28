@@ -23,8 +23,7 @@ pub(crate) fn before_patch(
 ) -> CliResult<()> {
     let file = dir.join(MESSAGE);
     fs::write(&file, message)?;
-    let work = crate::util::work_tree(repo).ok();
-    let file = format_hook_arg_path(work.as_deref(), &file);
+    let file = format_hook_arg_path(repo, &file);
     ask(repo, no_verify, "applypatch-msg", &[file.as_str()])
 }
 

@@ -74,6 +74,12 @@ pub fn cmd_backfill(args: &[String]) -> CliResult<()> {
     Err(CliError::fatal("backfill did not converge"))
 }
 
+/// Whether a file may be missing here and be with the other side.
+pub(crate) fn is_partial_clone(repo: &arks_repo::Repository) -> bool {
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    cfg.get("extensions.partialClone").is_some() || promisor_url(&cfg).is_some()
+}
+
 /// URL of the promisor remote (`extensions.partialClone`, else the first
 /// remote with `remote.<name>.promisor = true`).
 fn promisor_url(cfg: &arks_config::ConfigSet) -> Option<String> {

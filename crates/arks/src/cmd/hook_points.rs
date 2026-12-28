@@ -3,7 +3,8 @@
 //! Cite: <https://git-scm.com/docs/githooks>.
 
 use crate::cmd::hooks::{
-    run_post_commit_hook_best_effort, run_prepare_commit_msg_hook_with_env, run_sync_hook_with_args,
+    run_commit_msg_hook, run_post_commit_hook_best_effort, run_prepare_commit_msg_hook_with_env,
+    run_sync_hook_with_args, status_of_hook,
 };
 use crate::error::{CliError, CliResult};
 use crate::util::open_repo;
@@ -34,25 +35,21 @@ fn head_for_post_checkout() -> String {
 
 /// Run `inner`, then `post-checkout <old-head> <new-head> <flag>` when it
 /// succeeded: flag 1 for a branch checkout, 0 for a path checkout. The hook's
-/// exit status becomes the command's (githooks(5)).
+/// exit status becomes the command's (githooks(5)); after a branch checkout it is 1.
 pub(super) fn with_post_checkout(inner: impl FnOnce() -> CliResult<()>) -> CliResult<()> {
     let old = head_for_post_checkout();
     CHECKOUT_PATH_MODE.store(false, Ordering::Relaxed);
     inner()?;
-    let flag = if CHECKOUT_PATH_MODE.swap(false, Ordering::Relaxed) {
-        "0"
-    } else {
-        "1"
-    };
+    let paths = CHECKOUT_PATH_MODE.swap(false, Ordering::Relaxed);
+    let flag = if paths { "0" } else { "1" };
     let new = head_for_post_checkout();
     let repo = open_repo()?;
-    run_sync_hook_with_args(
-        &repo,
-        false,
-        "post-checkout",
-        &[old.as_str(), new.as_str(), flag],
-        None,
-    )
+    let args = [old.as_str(), new.as_str(), flag];
+    match status_of_hook(&repo, "post-checkout", &args)? {
+        0 => Ok(()),
+        code if paths => Err(CliError::silent(code.clamp(1, 255) as u8)),
+        _ => Err(CliError::silent(1)),
+    }
 }
 
 /// `pre-merge-commit` gates the merge commit (skipped by `--no-verify`);
@@ -67,12 +64,34 @@ pub(super) fn before_merge_commit(
 ) -> CliResult<()> {
     let hooks = run_sync_hook_with_args(repo, no_verify, "pre-merge-commit", &[], None)
         .and_then(|()| run_prepare_commit_msg_hook_with_env(repo, false, msg, "merge", None, &[]));
+    stay_in_merge_when(hooks, repo, msg, theirs, no_ff)
+}
+
+/// `commit-msg` for the message of a merge commit. The merge stays in progress when it refuses.
+pub(super) fn message_of_merge(
+    repo: &Repository,
+    no_verify: bool,
+    msg: &mut String,
+    theirs: &Oid,
+    no_ff: bool,
+) -> CliResult<()> {
+    let hook = run_commit_msg_hook(repo, no_verify, msg);
+    stay_in_merge_when(hook, repo, msg, theirs, no_ff)
+}
+
+fn stay_in_merge_when(
+    hooks: CliResult<()>,
+    repo: &Repository,
+    msg: &str,
+    theirs: &Oid,
+    no_ff: bool,
+) -> CliResult<()> {
     if hooks.is_err() {
         fs::write(
             repo.git_dir().join("MERGE_HEAD"),
             format!("{}\n", theirs.to_hex()),
         )?;
-        fs::write(repo.git_dir().join("MERGE_MSG"), msg.as_str())?;
+        fs::write(repo.git_dir().join("MERGE_MSG"), msg)?;
         fs::write(
             repo.git_dir().join("MERGE_MODE"),
             if no_ff { "no-ff" } else { "" },

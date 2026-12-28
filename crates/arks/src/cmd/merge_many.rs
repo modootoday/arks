@@ -8,6 +8,7 @@
 //! The `resolve`, `recursive`, `ort` and `subtree` strategies refuse more
 //! than one head (`Merge with strategy <s> failed.`, exit 2).
 
+use crate::cmd::merge_options::{Ff, cannot_fast_forward, not_mergeable};
 use crate::cmd::merge_strategies::{OctopusRemote, commit_of, index_tree, octopus, tree_of};
 use crate::cmd::shared::is_ancestor;
 use crate::error::{CliError, CliResult};
@@ -27,7 +28,7 @@ pub(crate) struct ManyOpts {
     pub message: Option<String>,
     pub commit: bool,
     pub squash: bool,
-    pub ff_only: bool,
+    pub ff: Ff,
     pub into_name: Option<String>,
     pub log: Option<usize>,
     pub autostash: bool,
@@ -61,40 +62,36 @@ pub(crate) enum ManyOutcome {
 }
 
 fn label_line(repo: &Repository, name: &str, oid: &Oid) -> String {
-    let refs = repo.refs();
-    let desc = if let Some(b) = name.strip_prefix("refs/heads/") {
-        format!("branch '{b}'")
-    } else if refs.resolve(&format!("refs/heads/{name}")).is_ok() {
-        format!("branch '{name}'")
-    } else if refs.resolve(&format!("refs/remotes/{name}")).is_ok() {
-        format!("remote-tracking branch '{name}'")
-    } else if refs.resolve(&format!("refs/tags/{name}")).is_ok() {
-        format!("tag '{name}'")
-    } else {
-        format!("'{name}'")
+    let label = crate::cmd::merge_options::label(repo, name);
+    let desc = match label.strip_prefix("commit ") {
+        Some(plain) => plain.to_string(),
+        None if label.ends_with(" (early part)") => format!("'{name}'"),
+        None => label,
     };
     format!("{}\t\t{desc} of .\n", oid.to_hex())
 }
 
-/// Merge every head in `names` into `HEAD`.
-pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutcome> {
-    let mut repo = open_repo()?;
-    let head = repo.head_oid()?;
+/// The heads in `names` that are not contained in `HEAD` or in another head.
+fn heads_to_merge(
+    repo: &Repository,
+    names: &[String],
+    head: Option<&Oid>,
+) -> CliResult<Vec<(String, Oid)>> {
     let mut heads: Vec<(String, Oid)> = Vec::new();
     for n in names {
-        let oid = commit_of(&repo, n)
-            .map_err(|_| CliError::fatal(format!("{n} - not something we can merge")))?;
+        let oid = commit_of(repo, n).map_err(|_| not_mergeable(n))?;
         heads.push((n.clone(), oid));
     }
-    // Drop heads already contained in HEAD or in another head.
     let mut kept: Vec<(String, Oid)> = Vec::new();
     for (i, (n, oid)) in heads.iter().enumerate() {
-        if *oid == head || is_ancestor(&repo, oid, &head)? {
+        if let Some(head) = head
+            && (oid == head || is_ancestor(repo, oid, head)?)
+        {
             continue;
         }
         let mut covered = false;
         for (j, (_, other)) in heads.iter().enumerate() {
-            if i != j && other != oid && is_ancestor(&repo, oid, other)? {
+            if i != j && other != oid && is_ancestor(repo, oid, other)? {
                 covered = true;
                 break;
             }
@@ -103,6 +100,14 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
             kept.push((n.clone(), *oid));
         }
     }
+    Ok(kept)
+}
+
+/// Merge every head in `names` into `HEAD`.
+pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutcome> {
+    let mut repo = open_repo()?;
+    let head = crate::cmd::pull::head_if_born(&repo)?;
+    let kept = heads_to_merge(&repo, names, head.as_ref())?;
     match kept.len() {
         0 => {
             if !o.quiet {
@@ -113,12 +118,15 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
         1 => return Ok(ManyOutcome::Single(kept[0].0.clone())),
         _ => {}
     }
-    let strategy = o.strategy.clone().unwrap_or_else(|| "octopus".to_string());
-    if o.ff_only {
-        return Err(CliError::Exit(
-            128,
-            "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint: \nhint: \tgit merge --no-ff\nhint: \nhint: or:\nhint: \nhint: \tgit rebase\nhint: \nhint: Disable this message with \"git config advice.diverging false\"\nfatal: Not possible to fast-forward, aborting.".into(),
+    let Some(head) = head else {
+        return Err(CliError::fatal(
+            "Can merge only exactly one commit into empty head",
         ));
+    };
+    let strategy = o.strategy.clone().unwrap_or_else(|| "octopus".to_string());
+    if o.ff == Ff::Only {
+        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        return Err(cannot_fast_forward(&config));
     }
     if o.autostash {
         drop(repo);
@@ -129,6 +137,9 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
         return Ok(ManyOutcome::Done);
     }
     let _ = repo.refs_mut().update("ORIG_HEAD", &head, None);
+    if o.commit && !o.squash {
+        crate::cmd::merge_options::needs_a_committer()?;
+    }
     let (tree, head_ff) = match strategy.as_str() {
         "octopus" => {
             // git merge hands the strategy full object names.
@@ -144,7 +155,7 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
             match outcome.code {
                 0 => {}
                 1 => {
-                    write_merge_state(&repo, &kept, &message_for(&repo, &kept, o)?, true)?;
+                    write_merge_state(&repo, &kept, &message_for(&repo, &kept, o)?, true, o.ff)?;
                     println!("Automatic merge failed; fix conflicts and then commit the result.");
                     return Err(CliError::silent(1));
                 }
@@ -183,19 +194,26 @@ pub(crate) fn merge_heads(names: &[String], o: &ManyOpts) -> CliResult<ManyOutco
         return Ok(ManyOutcome::Done);
     }
     if !o.commit {
-        write_merge_state(&repo, &kept, &msg, false)?;
+        write_merge_state(&repo, &kept, &msg, false, o.ff)?;
         eprintln!("Automatic merge went well; stopped before committing as requested");
         return Ok(ManyOutcome::Done);
     }
+    let author = match crate::cmd::shared::commit_signature() {
+        Ok(author) => author,
+        Err(e) => {
+            write_merge_state(&repo, &kept, &msg, false, o.ff)?;
+            return Err(crate::cmd::merge_options::unknown(e));
+        }
+    };
     let mut parents = Vec::new();
-    if !head_ff {
+    if !head_ff || o.ff == Ff::Never {
         parents.push(head);
     }
     parents.extend(kept.iter().map(|(_, oid)| *oid));
     let commit = Commit {
         tree,
         parents,
-        author: crate::cmd::shared::commit_signature()?,
+        author,
         committer: crate::cmd::shared::committer_signature()?,
         gpgsig: None,
         message: msg,
@@ -248,6 +266,7 @@ fn write_merge_state(
     kept: &[(String, Oid)],
     msg: &str,
     conflicts: bool,
+    ff: Ff,
 ) -> CliResult<()> {
     let git_dir = repo.git_dir();
     let heads: String = kept
@@ -271,7 +290,8 @@ fn write_merge_state(
         }
     }
     std::fs::write(git_dir.join("MERGE_MSG"), text)?;
-    std::fs::write(git_dir.join("MERGE_MODE"), "")?;
+    let mode = if ff == Ff::Never { "no-ff" } else { "" };
+    std::fs::write(git_dir.join("MERGE_MODE"), mode)?;
     Ok(())
 }
 

@@ -631,6 +631,33 @@ fn open_populated(sp: &Super, path: &str) -> CliResult<Option<Repository>> {
     crate::util::find_repo_at(&sp.work.join(path))
 }
 
+/// Run `f` with the current directory at `dir`.
+fn at_directory<T>(dir: &Path, f: impl FnOnce() -> CliResult<T>) -> CliResult<T> {
+    let prev = std::env::current_dir()?;
+    std::env::set_current_dir(dir)?;
+    let result = f();
+    let _ = std::env::set_current_dir(prev);
+    result
+}
+
+/// Refuse an address that `submodule add` cannot record: it is absolute, has a colon, or begins
+/// with `./` or `../`, and the last two only at the top of the work tree (`below` is false).
+/// The words are those of git.
+fn check_address(url: &str, below: bool) -> CliResult<()> {
+    if is_relative_url(url) {
+        if below {
+            return Err(CliError::fatal(
+                "Relative path can only be used from the toplevel of the working tree",
+            ));
+        }
+    } else if !Path::new(url).is_absolute() && !url.starts_with('/') && !url.contains(':') {
+        return Err(CliError::fatal(format!(
+            "repo URL: '{url}' must be absolute or begin with ./|../"
+        )));
+    }
+    Ok(())
+}
+
 /// Run `f` for the submodule at `dir`, with the current directory there. `stopped` says that
 /// it went wrong inside, after the words for what it was.
 fn in_submodule<T>(
@@ -638,10 +665,9 @@ fn in_submodule<T>(
     stopped: &str,
     f: impl FnOnce(Super) -> CliResult<T>,
 ) -> CliResult<T> {
-    let prev = std::env::current_dir()?;
-    std::env::set_current_dir(dir)?;
-    let r = arks_config::in_another_repository(|| Super::at(dir).and_then(f));
-    let _ = std::env::set_current_dir(prev);
+    let r = at_directory(dir, || {
+        arks_config::in_another_repository(|| Super::at(dir).and_then(f))
+    });
     r.map_err(|inside| {
         let words = match &inside {
             CliError::Msg(words) => format!("error: {words}\n"),
@@ -1292,7 +1318,9 @@ fn clone_submodule(
     args.push(format!("--separate-git-dir={}", gitdir.display()));
     args.push(url.to_string());
     args.push(abs.to_string_lossy().into_owned());
-    crate::cmd::clone::clone_new(&args, true).map_err(|e| {
+    // A relative address starts at the top of the work tree, `clone` at the current directory.
+    let cloned = at_directory(&sp.work, || crate::cmd::clone::clone_new(&args, true));
+    cloned.map_err(|e| {
         let msg = e.to_string();
         if !msg.trim().is_empty() {
             eprintln!("{}", msg.trim_end());
@@ -1895,6 +1923,7 @@ fn sm_add(args: &[String]) -> CliResult<()> {
         return Err(CliError::fatal(format!("'{d}' is not a valid depth")));
     }
     let sp = Super::open()?;
+    check_address(&repo_arg, !sp.prefix.is_empty())?;
     // Both files change at the end; find out first whether they can.
     crate::cmd::config::read_to_edit(&sp.config_path())?;
     crate::cmd::config::read_to_edit(&sp.gitmodules_path())?;

@@ -4,7 +4,7 @@
 
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
-use crate::util::{open_repo, refuse_unknown_flags, work_tree};
+use crate::util::{open_repo, refuse_unknown_flags};
 use arks_object::{ObjectKind, RawObject};
 use arks_store::ObjectStore;
 use std::fs;
@@ -252,15 +252,8 @@ pub fn cmd_hook(args: &[String]) -> CliResult<()> {
         ));
     };
     let mut cmd = crate::cmd::hooks::hook_command(&path);
-    cmd.args(&hook_args).env("GIT_DIR", repo.git_dir());
-    match work_tree(&repo) {
-        Ok(wt) => {
-            cmd.current_dir(&wt).env("GIT_WORK_TREE", &wt);
-        }
-        Err(_) => {
-            cmd.current_dir(repo.git_dir());
-        }
-    }
+    cmd.args(&hook_args);
+    crate::cmd::hook_env::HookPlace::of(&repo).apply(&mut cmd, &repo, "");
     match &to_stdin {
         Some(p) => {
             cmd.stdin(fs::File::open(p).map_err(|e| CliError::fatal(format!("{p}: {e}")))?);

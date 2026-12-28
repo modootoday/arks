@@ -38,6 +38,7 @@ pub mod daemon;
 pub mod date_spec;
 pub(crate) mod date_text;
 mod delete_ref;
+mod diff_blobs;
 pub mod diff_cmd;
 pub mod diff_render;
 pub mod diffcore;
@@ -45,6 +46,7 @@ mod dry_run_index;
 pub mod fast_export;
 mod fast_import_refs;
 pub mod fetch;
+pub(crate) mod file_kind;
 mod file_record;
 pub mod for_each_ref;
 pub mod format_patch;
@@ -53,6 +55,7 @@ pub mod git_replay;
 pub mod grep;
 pub mod gui;
 pub mod history;
+mod hook_env;
 mod hook_points;
 pub mod hooks;
 pub mod host_skew;
@@ -85,6 +88,7 @@ pub(crate) mod merge_driver;
 pub mod merge_engine;
 pub mod merge_helpers;
 pub mod merge_many;
+mod merge_options;
 mod merge_reset;
 pub mod merge_strategies;
 pub mod merge_subtree;
@@ -98,6 +102,7 @@ pub(crate) mod other_format;
 pub(crate) mod other_repository;
 pub mod pack_bitmap;
 pub mod pack_objects;
+pub mod pack_redundant;
 pub mod pack_refs;
 pub mod pack_transport;
 pub mod patch;
@@ -112,6 +117,8 @@ pub mod porcelain_opts;
 pub mod pull;
 mod pull_replay;
 pub mod push;
+mod push_by_path;
+mod push_peer;
 pub mod range_diff;
 pub mod raw_diff;
 pub mod rebase;
@@ -130,6 +137,7 @@ pub mod request_pull;
 pub mod rerere;
 mod reset_head;
 pub mod rev_list;
+pub(crate) mod rev_path;
 pub(crate) mod rev_spellings;
 pub mod revwalk;
 mod rm_paths;
@@ -151,7 +159,7 @@ pub mod unified_diff;
 pub(crate) mod unmerged_paths;
 mod unreadable_refs;
 pub mod update_check;
-mod whitespace;
+pub(crate) mod whitespace;
 pub mod working_tree;
 pub mod worktree;
 pub(crate) mod written_file;
@@ -213,9 +221,8 @@ pub use matrix_cmds::{
     cmd_bugreport, cmd_check_attr, cmd_check_mailmap, cmd_check_ref_format, cmd_cherry, cmd_column,
     cmd_credential_store, cmd_diagnose, cmd_fmt_merge_msg, cmd_for_each_repo,
     cmd_get_tar_commit_id, cmd_hook, cmd_merge_file, cmd_merge_tree, cmd_mktag, cmd_mktree,
-    cmd_pack_redundant, cmd_prune, cmd_prune_packed, cmd_shell, cmd_show_branch, cmd_show_index,
-    cmd_stripspace, cmd_unpack_file, cmd_unpack_objects, cmd_upload_archive, cmd_var,
-    cmd_verify_pack,
+    cmd_prune, cmd_prune_packed, cmd_shell, cmd_show_branch, cmd_show_index, cmd_stripspace,
+    cmd_unpack_file, cmd_unpack_objects, cmd_upload_archive, cmd_var, cmd_verify_pack,
 };
 pub use matrix_rest::{
     cmd_commit_graph, cmd_fast_export, cmd_fast_import, cmd_http_fetch, cmd_http_push,
@@ -229,6 +236,7 @@ pub use merge_strategies::{
     cmd_merge_recursive_theirs, cmd_merge_resolve, cmd_merge_subtree,
 };
 pub use notes::cmd_notes;
+pub use pack_redundant::cmd_pack_redundant;
 pub use pack_refs::cmd_pack_refs;
 pub use pack_transport::{cmd_fetch_pack, cmd_send_pack};
 pub use patch_id::cmd_patch_id;

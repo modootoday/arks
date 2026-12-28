@@ -43,7 +43,6 @@ pub(super) struct LogOpts {
     pub(super) abbrev: usize,
     pub(super) source: bool,
     pub(super) mailmap: bool,
-    pub(super) quiet: bool,
     pub(super) merges: Option<DiffMerges>,
     pub(super) combined_all_paths: bool,
     pub(super) parents: bool,
@@ -102,7 +101,6 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
         abbrev: default_abbrev,
         source: false,
         mailmap: false,
-        quiet: false,
         merges: None,
         combined_all_paths: false,
         parents: false,
@@ -135,9 +133,16 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
             _ => {}
         }
     }
+    let mut quiet = false;
     let mut a = Args::new(&head);
     while a.i < head.len() {
         let cur = a.cur().to_string();
+        // Here `--quiet` is as `-s` before every other option, wherever it stands.
+        if matches!(cur.as_str(), "-q" | "--quiet" | "--no-quiet") {
+            quiet = cur != "--no-quiet";
+            a.i += 1;
+            continue;
+        }
         let before = (o.diff.any_format(), o.diff.no_output);
         if o.diff.take(&mut a)? {
             if (o.diff.any_format(), o.diff.no_output) != before {
@@ -169,6 +174,10 @@ pub(super) fn parse_opts(args: &[String], cmd: &str) -> CliResult<ParsedLogOpts>
         // Pushed in order so `--not` negates only what follows it.
         o.rev.push_rev(&cur);
         a.i += 1;
+    }
+    let alone = o.diff.name_only || o.diff.name_status || o.diff.check;
+    if quiet && (alone || !o.diff.any_format()) {
+        (o.diff.no_output, o.diff_given) = (true, true);
     }
     o.diff.finish()?;
     if oneline_abbrevs {
@@ -215,8 +224,6 @@ fn take_log_opt(o: &mut LogOpts, a: &mut Args<'_>, default_abbrev: usize) -> Cli
     match cur {
         "--graph" => o.graph = true,
         "--no-graph" => o.graph = false,
-        "-q" | "--quiet" => o.quiet = true,
-        "--no-quiet" => o.quiet = false,
         "--source" => o.source = true,
         "--no-source" => o.source = false,
         "--use-mailmap" | "--mailmap" => o.mailmap = true,

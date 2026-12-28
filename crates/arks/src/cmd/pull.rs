@@ -6,7 +6,8 @@
 //! <https://git-scm.com/docs/git-fmt-merge-msg> (merge message shape).
 
 use crate::cmd::merge_autostash::has_person;
-use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
+use crate::cmd::merge_options::{Ff, cannot_fast_forward};
+use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
 use crate::cmd::pull_replay::{Aside, rebase_onto};
 use crate::cmd::shared::is_ancestor;
 use crate::error::{CliError, CliResult};
@@ -101,6 +102,11 @@ const MERGE_KEYS: &[&str] = &[
     "strategy-option",
     "gpg-sign",
     "allow-unrelated-histories",
+    // Only from the options of the branch.
+    "message",
+    "file",
+    "into-name",
+    "no-verify",
 ];
 
 /// Merge options that leave a fast-forward a fast-forward.
@@ -110,6 +116,10 @@ const FF_SAFE_KEYS: &[&str] = &[
     "strategy-option",
     "gpg-sign",
     "allow-unrelated-histories",
+    "message",
+    "file",
+    "into-name",
+    "no-verify",
 ];
 
 /// Re-spell one parsed occurrence as a long option.
@@ -180,18 +190,13 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
             .or_else(|| cfg.get_bool("pull.rebase"))
             .unwrap_or(false),
     };
-    let ff_flag = p.flag("ff");
-    let ff_only =
-        p.on("ff-only") || (ff_flag.is_none() && cfg.get("pull.ff").as_deref() == Some("only"));
-    let no_ff = ff_flag == Some(false)
-        || (ff_flag.is_none()
-            && !p.on("ff-only")
-            && cfg.get("pull.ff").as_deref() == Some("false"));
-    let reconcile_chosen = rebase_mode.is_some()
-        || ff_flag.is_some()
-        || p.on("ff-only")
-        || cfg.get("pull.rebase").is_some()
-        || cfg.get("pull.ff").is_some();
+    // What `pull` itself was told; the options of the branch and `merge.ff` come after that.
+    let ff = match Ff::asked(&p) {
+        Some(ff) => Some(ff),
+        None => Ff::of_pulls(&cfg)?,
+    };
+    let reconcile_chosen =
+        rebase_mode.is_some() || cfg.get("pull.rebase").is_some() || ff.is_some();
 
     // `--autostash`, else `rebase.autoStash`, for the rebase path.
     let rebase_autostash = p
@@ -247,6 +252,7 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         return rebase_branch(repo, head, onto, current.as_deref(), rebase_autostash);
     }
 
+    let told = ff;
     // Divergent history needs an explicit choice (git >= 2.33 default).
     if let (Some(h), [one]) = (head, heads.as_slice()) {
         let ff = is_ancestor(&repo, &h, &one.oid)?;
@@ -257,32 +263,24 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
                 "hint: You have divergent branches and need to specify how to reconcile them.\nhint: You can do so by running one of the following commands sometime before\nhint: your next pull:\nhint: \nhint:   git config pull.rebase false  # merge\nhint:   git config pull.rebase true   # rebase\nhint:   git config pull.ff only       # fast-forward only\nhint: \nhint: You can replace \"git config\" with \"git config --global\" to set a default\nhint: preference for all repositories. You can also pass --rebase, --no-rebase,\nhint: or --ff-only on the command line to override the configured default per\nhint: invocation.\nfatal: Need to specify how to reconcile divergent branches.".into(),
             ));
         }
-        if !ff && !up_to_date && ff_only {
-            return Err(CliError::fatal("Not possible to fast-forward, aborting."));
+        if !ff && !up_to_date && told == Some(Ff::Only) {
+            return Err(cannot_fast_forward(&cfg));
         }
     }
 
-    // Merge message: fmt-merge-msg title, optional shortlog, optional sign-off.
-    let log_n = match p.opts().rev().find(|(key, _, _)| *key == "log") {
-        Some((_, _, true)) => None,
-        Some((_, value, false)) => Some(value.and_then(|v| v.parse().ok()).unwrap_or(20usize)),
-        None => cfg.get("merge.log").and_then(|v| {
-            v.parse::<usize>()
-                .ok()
-                .or_else(|| arks_config::parse_bool(&v).and_then(|b| b.then_some(20)))
-        }),
+    let of_branch = crate::cmd::merge_options::of_branch(&repo, &cfg)?;
+    let p = Parsed {
+        items: of_branch.into_iter().chain(p.items).collect(),
     };
-    let lines: String = heads
-        .iter()
-        .map(|h| format!("{}\t\t{}\n", h.oid.to_hex(), h.desc))
-        .collect();
-    let log_n = log_n.filter(|n| *n > 0);
-    let msg = crate::cmd::plumbing_ext::fmt_merge_msg(&repo, &lines, None, None, log_n)?;
-    let mut msg = msg.trim_end().to_string();
-    if p.on("signoff") {
-        let who = crate::cmd::shared::committer_signature()?;
-        msg.push_str(&format!("\n\nSigned-off-by: {} <{}>", who.name, who.email));
+    if let Some(op) = crate::cmd::merge_options::operation(&p) {
+        return Err(crate::cmd::merge_options::takes_no_arguments(op));
     }
+    let ff = told
+        .or_else(|| Ff::asked(&p))
+        .unwrap_or_else(|| Ff::of_merges(&cfg));
+    let (ff_only, no_ff) = (ff == Ff::Only, ff == Ff::Never);
+
+    let msg = message_of(&p, &repo, &cfg, &heads)?;
     if let Some(mode) = p.value("cleanup")
         && !matches!(
             mode.as_str(),
@@ -304,6 +302,36 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
         }
         crate::cmd::merge_autostash::around(squash && !fast_forward, merge)
     })
+}
+
+/// The message of the merge: the title, the shortlog and the sign-off that were asked for.
+fn message_of(
+    p: &Parsed,
+    repo: &arks_repo::Repository,
+    cfg: &arks_config::ConfigSet,
+    heads: &[MergeHead],
+) -> CliResult<String> {
+    let log_n = match p.opts().rev().find(|(key, _, _)| *key == "log") {
+        Some((_, _, true)) => None,
+        Some((_, value, false)) => Some(value.and_then(|v| v.parse().ok()).unwrap_or(20usize)),
+        None => cfg.get("merge.log").and_then(|v| {
+            v.parse::<usize>()
+                .ok()
+                .or_else(|| arks_config::parse_bool(&v).and_then(|b| b.then_some(20)))
+        }),
+    };
+    let lines: String = heads
+        .iter()
+        .map(|h| format!("{}\t\t{}\n", h.oid.to_hex(), h.desc))
+        .collect();
+    let log_n = log_n.filter(|n| *n > 0);
+    let msg = crate::cmd::plumbing_ext::fmt_merge_msg(repo, &lines, None, None, log_n)?;
+    let mut msg = msg.trim_end().to_string();
+    if p.on("signoff") {
+        let who = crate::cmd::shared::committer_signature()?;
+        msg.push_str(&format!("\n\nSigned-off-by: {} <{}>", who.name, who.email));
+    }
+    Ok(msg)
 }
 
 /// Whether there is nothing to merge, and whether HEAD can fast-forward.
@@ -385,6 +413,9 @@ fn merge_heads(
         merge_args.push("--ff-only".into());
     } else if no_ff {
         merge_args.push("--no-ff".into());
+    } else {
+        // Settled here: `merge.ff` does not count again.
+        merge_args.push("--ff".into());
     }
     if p.on("quiet") {
         merge_args.push("-q".into());
@@ -397,11 +428,17 @@ fn merge_heads(
             .filter(|(key, _, _)| MERGE_KEYS.contains(key) && *key != "edit")
             .map(respell),
     );
-    merge_args.push("-m".into());
-    merge_args.push(msg);
+    // A message in the options of the branch takes the place of the one that is made here.
+    if !p
+        .opts()
+        .any(|(key, _, _)| ["message", "file"].contains(&key))
+    {
+        merge_args.push("-m".into());
+        merge_args.push(msg);
+    }
     merge_args.extend(heads.iter().map(|h| h.oid.to_hex()));
-    let _ = repo;
-    crate::cmd::merge::cmd_merge(&merge_args)
+    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    crate::cmd::merge::merge_after(Vec::new(), &merge_args, &config)
 }
 
 /// The refusal of a switch in the words of a merge; the lines with files stay as they are.
@@ -473,7 +510,7 @@ fn rebase_branch(
 
 /// The commit of `HEAD`, or `None` for a branch without any. A branch that is there and
 /// cannot be read is an error.
-fn head_if_born(repo: &arks_repo::Repository) -> CliResult<Option<Oid>> {
+pub(crate) fn head_if_born(repo: &arks_repo::Repository) -> CliResult<Option<Oid>> {
     match repo.refs().resolve("HEAD") {
         Ok(oid) => Ok(Some(oid)),
         Err(arks_refs::RefsError::NotFound(_)) => Ok(None),
@@ -483,7 +520,7 @@ fn head_if_born(repo: &arks_repo::Repository) -> CliResult<Option<Oid>> {
 
 /// The first commits of a branch without any: it starts at `theirs`, whatever the
 /// options say about a merge or a rebase. Staged files that `theirs` lacks stay.
-fn start_branch(repo: &arks_repo::Repository, theirs: &Oid) -> CliResult<()> {
+pub(crate) fn start_branch(repo: &arks_repo::Repository, theirs: &Oid) -> CliResult<()> {
     let work = crate::util::work_tree(repo)?;
     crate::cmd::switch_tree::two_way_switch(repo, &work, None, theirs).map_err(of_a_merge)?;
     let mut repo_mut = open_repo()?;

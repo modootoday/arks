@@ -364,6 +364,40 @@ pub fn process(input: &str, new: &[NewTrailer], opts: &Opts) -> String {
     out
 }
 
+/// `msg` with `line` as its last trailer: `Signed-off-by: ` of `--signoff`, or
+/// `(cherry picked from commit `. It stands directly below a trailer block, below a blank line
+/// where the message has none; a message whose last trailer it is already stays as it is.
+///
+/// `commit` and `merge` put it before blank and comment lines at the end of the message, except
+/// in a message of blank lines; the other commands put it behind them (`at_end`).
+pub fn append_line(msg: &str, line: &str, at_end: bool) -> String {
+    let mut text = msg.to_string();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let opts = Opts {
+        no_divider: true,
+        ..Opts::default()
+    };
+    let lay = layout(&text, &opts);
+    let (body, tail) = text.split_at(text.len() - lay.tail.len());
+    if body.trim_end_matches('\n') == line || lay.has_block && body.lines().last() == Some(line) {
+        return text;
+    }
+    let (body, tail) = if at_end || body.trim().is_empty() {
+        (&text[..], "")
+    } else {
+        (body, tail)
+    };
+    let gap = if lay.has_block { "" } else { "\n" };
+    // A last line without its end stays so.
+    let tail = match msg.ends_with('\n') {
+        true => tail,
+        false => tail.trim_end_matches('\n'),
+    };
+    format!("{body}{gap}{line}\n{tail}")
+}
+
 /// git `stripspace`: drop trailing whitespace, collapse runs of blank lines,
 /// drop leading and trailing blank lines; with `strip_comments`, drop lines
 /// starting with `#`. Non-empty output ends with a newline.

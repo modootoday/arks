@@ -195,12 +195,15 @@ pub(super) fn cmd_status(args: &[String], amend: bool) -> CliResult<()> {
         // v1 porcelain: optional `## branch` then XY PATH (git-status §Short Format):
         // X = index vs HEAD (A/M/D), Y = worktree vs index (M/D), sorted by path,
         // untracked (`??`) last.
+        // `--porcelain` and `-z` are never coloured.
+        let color = format == Fmt::Short && !nul && has_colours(&repo);
+        let (green, red, reset) = if color {
+            ("\x1b[32m", "\x1b[31m", "\x1b[m")
+        } else {
+            ("", "", "")
+        };
         if show_branch {
-            match (&d.branch, d.initial) {
-                (Some(b), true) => writeln!(out, "## No commits yet on {b}")?,
-                (Some(b), false) => writeln!(out, "## {b}")?,
-                (None, _) => writeln!(out, "## HEAD (no branch)")?,
-            }
+            write_short_branch(&mut out, &d, (green, red, reset))?;
         }
         let mut tracked: std::collections::BTreeMap<&String, (char, char)> =
             std::collections::BTreeMap::new();
@@ -233,13 +236,28 @@ pub(super) fn cmd_status(args: &[String], amend: bool) -> CliResult<()> {
             }
         };
         for (p, (x, y)) in &tracked {
-            writeln!(out, "{x}{y} {}", show(p))?;
+            // Index column green, work-tree column red, unmerged codes red.
+            let xy = if !color {
+                format!("{x}{y}")
+            } else if d.unmerged.iter().any(|(u, _)| u == *p) {
+                format!("{red}{x}{y}{reset}")
+            } else {
+                let paint = |c: char, on: &str| {
+                    if c == ' ' {
+                        " ".to_string()
+                    } else {
+                        format!("{on}{c}{reset}")
+                    }
+                };
+                format!("{}{}", paint(*x, green), paint(*y, red))
+            };
+            writeln!(out, "{xy} {}", show(p))?;
         }
         for p in &d.untracked {
-            writeln!(out, "?? {}", show(p))?;
+            writeln!(out, "{red}??{reset} {}", show(p))?;
         }
         for p in &d.ignored {
-            writeln!(out, "!! {}", show(p))?;
+            writeln!(out, "{red}!!{reset} {}", show(p))?;
         }
     } else {
         let mut long = Vec::new();
@@ -552,4 +570,42 @@ pub fn wants_no_optional_locks(args: &[String]) -> bool {
     }
     // Default product path: status never takes optional locks (compat mitigate).
     true
+}
+
+/// Whether the short format has colours: `color.status`, then `color.ui`; `auto` colours a
+/// terminal. Cite: git-status(1) "Short Format", git-config(1).
+fn has_colours(repo: &Repository) -> bool {
+    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
+    let when = cfg.get("color.status").or_else(|| cfg.get("color.ui"));
+    // An unset or a `dumb` TERM is a terminal without colours.
+    let able = || std::env::var("TERM").is_ok_and(|t| !t.is_empty() && t != "dumb");
+    match when.unwrap_or_default().to_ascii_lowercase().as_str() {
+        "always" => true,
+        "never" | "false" | "no" | "off" | "0" => false,
+        _ => std::io::IsTerminal::is_terminal(&std::io::stdout()) && able(),
+    }
+}
+
+/// The first line of `status -sb`.
+fn write_short_branch(
+    out: &mut impl io::Write,
+    d: &crate::cmd::status_report::StatusData,
+    (green, red, reset): (&str, &str, &str),
+) -> CliResult<()> {
+    match (&d.branch, d.initial) {
+        (Some(b), true) => writeln!(out, "## No commits yet on {green}{b}{reset}")?,
+        (Some(b), false) => match b.split_once("...") {
+            Some((local, rest)) if !green.is_empty() => {
+                let (upstream, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+                let sep = if tail.is_empty() { "" } else { " " };
+                writeln!(
+                    out,
+                    "## {green}{local}{reset}...{red}{upstream}{reset}{sep}{tail}"
+                )?
+            }
+            _ => writeln!(out, "## {green}{b}{reset}")?,
+        },
+        (None, _) => writeln!(out, "## {red}HEAD (no branch){reset}")?,
+    }
+    Ok(())
 }

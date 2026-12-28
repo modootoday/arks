@@ -10,6 +10,7 @@
 
 use crate::cmd::diffcore::options::Args;
 use crate::cmd::mailmap::Mailmap;
+use crate::cmd::rev_path;
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
 use crate::util::{open_repo, work_tree};
@@ -17,7 +18,7 @@ use arks_object::{ObjectKind, RawObject};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use std::collections::BTreeSet;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Write};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Batch {
@@ -110,6 +111,22 @@ fn parse(args: &[String]) -> CliResult<Opts> {
         a.i += 1;
     }
     Ok(o)
+}
+
+/// The object that `name` names; a search in the messages (`:/text`) is none here, only in a batch.
+fn object_of(repo: &Repository, name: &str) -> CliResult<Oid> {
+    if name.starts_with(":/") {
+        return Err(CliError::fatal(format!("Not a valid object name {name}")));
+    }
+    resolve_rev(repo, name).map_err(|e| no_object(repo, name, e))
+}
+
+/// The error for `name`: git's own where a path is not there, without the hint for another one.
+fn no_object(repo: &Repository, name: &str, error: CliError) -> CliError {
+    match error {
+        CliError::Exit(128, _) => rev_path::error_without_hint(repo, name).unwrap_or(error),
+        _ => CliError::fatal(format!("Not a valid object name {name}")),
+    }
 }
 
 /// Rewrite `author` / `committer` / `tagger` idents through the mailmap.
@@ -382,19 +399,24 @@ fn run_batch(o: &Opts, kind: Batch, fmt: Option<String>) -> CliResult<()> {
         w.flush()?;
         return Ok(());
     }
-    let mut input = Vec::new();
-    io::stdin().read_to_end(&mut input)?;
+    let mut input = io::stdin().lock();
+    let mut raw = Vec::new();
     let delim = if o.nul_in { b'\0' } else { b'\n' };
     let mut queued: Vec<(String, bool)> = Vec::new();
-    for raw in input.split(|b| *b == delim) {
-        let line = String::from_utf8_lossy(raw).into_owned();
+    // Every line is answered before the next one is read: a program may wait for the answer.
+    while input.read_until(delim, &mut raw)? > 0 {
+        let line = String::from_utf8_lossy(raw.strip_suffix(&[delim]).unwrap_or(&raw)).into_owned();
+        raw.clear();
         let line = line.strip_suffix('\r').map(str::to_string).unwrap_or(line);
-        if raw.is_empty() {
+        if line.is_empty() {
             continue;
         }
         match kind {
             Batch::Contents | Batch::Check => {
                 ctx.one(&mut w, &line, kind == Batch::Contents)?;
+                if !o.buffer {
+                    w.flush()?;
+                }
             }
             Batch::Command => {
                 let (cmd, arg) = line.split_once(' ').unwrap_or((line.as_str(), ""));
@@ -463,8 +485,7 @@ pub fn cmd_cat_file(args: &[String]) -> CliResult<()> {
             _ => return Err(usage()),
         };
         let repo = open_repo()?;
-        let oid = resolve_rev(&repo, &name)
-            .map_err(|_| CliError::fatal(format!("Not a valid object name {name}")))?;
+        let oid = object_of(&repo, &name)?;
         let obj = repo.get_object(&oid)?;
         io::stdout().write_all(&obj.payload)?;
         return Ok(());
@@ -475,8 +496,7 @@ pub fn cmd_cat_file(args: &[String]) -> CliResult<()> {
             return Err(usage());
         };
         let repo = open_repo()?;
-        let oid = resolve_rev(&repo, object)
-            .map_err(|_| CliError::fatal(format!("Not a valid object name {object}")))?;
+        let oid = object_of(&repo, object)?;
         let want = ObjectKind::parse(kind)
             .map_err(|_| CliError::fatal(format!("invalid object type \"{kind}\"")))?;
         let mut obj = repo.get_object(&oid)?;
@@ -499,8 +519,7 @@ pub fn cmd_cat_file(args: &[String]) -> CliResult<()> {
         return Err(usage());
     };
     let repo = open_repo()?;
-    let oid = resolve_rev(&repo, object)
-        .map_err(|_| CliError::fatal(format!("Not a valid object name {object}")))?;
+    let oid = object_of(&repo, object)?;
     let obj = match repo.get_object(&oid) {
         Ok(x) => x,
         Err(_) if mode == "-e" => return Err(CliError::silent(1)),

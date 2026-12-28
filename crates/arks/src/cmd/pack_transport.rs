@@ -1,13 +1,16 @@
 //! `fetch-pack` and `send-pack`: the transport plumbing behind fetch and
-//! push. Local peers go through the in-process object copy and the push
-//! engine in `remote_local`; network peers through `arks_remote`.
+//! push. `send-pack` decides and sends as `push` does, by path and over a network.
+//! `fetch-pack` copies the objects of a local peer and asks a server through `arks_remote`.
 //!
 //! Primary: <https://git-scm.com/docs/git-fetch-pack>,
 //! <https://git-scm.com/docs/git-send-pack>.
 
-use crate::cmd::opt_parse::{Mode, OptDef, Takes::*, o, parse};
+use crate::cmd::opt_parse::{Mode, OptDef, Parsed, Takes::*, o, parse};
+use crate::cmd::push::push_network;
+use crate::cmd::push_by_path::push_local;
+use crate::cmd::push_peer::PeerRefs;
 use crate::cmd::remote_local::{
-    LocalPush, LocalPushOpts, PushStatus, advertised_refs, dwim, parse_refspec, push_local,
+    LocalPush, LocalPushOpts, PushStatus, advertised_refs, dwim, parse_refspec,
 };
 use crate::cmd::shared::resolve_rev;
 use crate::error::{CliError, CliResult};
@@ -170,6 +173,23 @@ const SEND_PACK_OPTS: &[OptDef] = &[
     o("force-if-includes", ' ', No, true),
 ];
 
+/// Options that arks does not carry out over a network. To pass over them would send something
+/// else than the user asked for.
+fn refuse_over_network(p: &Parsed, signed: bool) -> CliResult<()> {
+    let given = |name: &str| p.on(name) || p.value(name).is_some();
+    let unable = [
+        ("--signed", signed),
+        ("--stateless-rpc", given("stateless-rpc")),
+        ("--receive-pack", given("receive-pack") || given("exec")),
+    ];
+    match unable.iter().find(|(_, asked)| *asked) {
+        Some((name, _)) => Err(CliError::fatal(format!(
+            "send-pack {name} is not supported over a network"
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub fn cmd_send_pack(args: &[String]) -> CliResult<()> {
     let p = parse("send-pack", args, SEND_PACK_OPTS, Mode::default())?;
     let operands = p.operands();
@@ -191,51 +211,23 @@ pub fn cmd_send_pack(args: &[String]) -> CliResult<()> {
         );
     }
     let repo = open_repo()?;
-    if !arks_remote::is_local_remote(&url) {
-        let mut list = Vec::new();
-        for raw in &specs {
-            let spec = parse_refspec(raw);
-            let oid = resolve_rev(&repo, &spec.src)?;
-            let dst = spec.dst.clone().unwrap_or_else(|| spec.src.clone());
-            let full = if dst.starts_with("refs/") {
-                dst
-            } else {
-                format!("refs/heads/{dst}")
-            };
-            list.push(arks_remote::PushUpdate {
-                refname: full,
-                new_oid: oid,
-                expected_old: None,
-            });
-        }
-        arks_remote::push_remote_with(
-            &repo,
-            &url,
-            &list,
-            &arks_remote::PushOptions {
-                push_options: p.values("push-option"),
-            },
-        )
-        .map_err(|e| CliError::Msg(e.to_string()))?;
-        for u in &list {
-            println!("ok {}", u.refname);
-        }
-        return Ok(());
+    let local = arks_remote::is_local_remote(&url);
+    let signed = matches!(p.value("signed").as_deref(), Some("yes" | "true"))
+        || (p.on("signed") && p.value("signed").is_none());
+    if !local {
+        refuse_over_network(&p, signed)?;
     }
-    if !p.values("push-option").is_empty() {
+    if local && !p.values("push-option").is_empty() {
         return Err(CliError::fatal(
             "the receiving end does not support push options\nfatal: the remote end hung up unexpectedly",
         ));
     }
-    if matches!(p.value("signed").as_deref(), Some("yes" | "true"))
-        || (p.on("signed") && p.value("signed").is_none())
-    {
+    if local && signed {
         return Err(CliError::fatal(
             "the receiving end does not support --signed push\nfatal: the remote end hung up unexpectedly",
         ));
     }
-    let peer = arks_remote::open_local_remote(&url).map_err(|e| CliError::fatal(e.to_string()))?;
-    let remote_refs = peer.refs().list_refs("refs/")?;
+    let mut remote_refs = PeerRefs::of(&url)?;
     let local_refs = repo.refs().list_refs("refs/")?;
     let force = p.on("force");
     let mut updates: Vec<LocalPush> = Vec::new();
@@ -256,7 +248,7 @@ pub fn cmd_send_pack(args: &[String]) -> CliResult<()> {
             let label = crate::cmd::remote_local::short_ref(n).to_string();
             push(&mut updates, &label, n, Some(*o), force);
         }
-        for (n, _) in &remote_refs {
+        for (n, _) in remote_refs.iter() {
             if !local_refs.iter().any(|(l, _)| l == n && l != "refs/stash") {
                 push(&mut updates, "", n, None, force);
             }
@@ -270,6 +262,8 @@ pub fn cmd_send_pack(args: &[String]) -> CliResult<()> {
         }
     } else if specs.is_empty() {
         // Matching refs: heads present on both sides.
+        let heads = local_refs.iter().map(|(n, _)| n.clone());
+        remote_refs.ask(heads.filter(|n| n.starts_with("refs/heads/")))?;
         for (n, o) in local_refs
             .iter()
             .filter(|(n, _)| n.starts_with("refs/heads/"))
@@ -329,6 +323,7 @@ pub fn cmd_send_pack(args: &[String]) -> CliResult<()> {
         eprintln!("Everything up-to-date");
         return Ok(());
     }
+    remote_refs.ask(updates.iter().map(|u| u.dst.clone()))?;
     let opts = LocalPushOpts {
         quiet: false,
         verbose: p.count("verbose") > 0,
@@ -336,12 +331,17 @@ pub fn cmd_send_pack(args: &[String]) -> CliResult<()> {
         dry_run: p.on("dry-run"),
         atomic: p.on("atomic"),
     };
-    drop(repo);
-    let statuses = push_local(&url, &updates, &remote_refs, &opts)?;
+    let statuses = match local {
+        true => push_local(&url, &updates, &remote_refs, &opts)?,
+        false => {
+            let options = p.values("push-option");
+            push_network(&repo, &url, &updates, &remote_refs, &options, &opts)?
+        }
+    };
     if p.on("helper-status") {
         // One line per advertised ref (unmatched ones "no match"), new refs after.
         let mut lines = Vec::new();
-        for (n, _) in &remote_refs {
+        for (n, _) in remote_refs.iter() {
             match updates.iter().position(|u| &u.dst == n) {
                 Some(i) => lines.push(helper_line(n, &statuses[i])),
                 None => lines.push(format!("error {n} no match")),

@@ -3,6 +3,7 @@
 //! Cite: <https://git-scm.com/docs/githooks>
 //! Sync hooks only — no async / out-of-band scheduler (no L3).
 
+use crate::cmd::hook_env::HookPlace;
 use crate::error::{CliError, CliResult};
 use crate::util::work_tree;
 use arks_config::{ConfigScope, ConfigSet};
@@ -131,8 +132,7 @@ pub(crate) fn run_sync_hook_with_env(
     let Some(path) = executable_hook_path(repo, name)? else {
         return Ok(());
     };
-    let work = work_tree(repo).ok();
-    exec_hook_file(repo, work.as_deref(), &path, name, args, stdin, extra_envs)
+    exec_hook_file(repo, &path, name, args, stdin, extra_envs)
 }
 
 pub(crate) use arks_remote::win_shell::{apply_windows_shell_path, shell_path_arg};
@@ -175,63 +175,104 @@ pub(crate) fn hook_env_path(path: &Path) -> OsString {
     }
 }
 
+/// Run the hook in `path`. When it refuses, it has said why itself, and git adds nothing. For
+/// a lane (`extra_envs`) the message names the hook.
 fn exec_hook_file(
     repo: &Repository,
-    work: Option<&Path>,
     path: &Path,
     name: &str,
     args: &[&str],
     stdin: Option<&[u8]>,
     extra_envs: &[(&str, &OsStr)],
 ) -> CliResult<()> {
+    match hook_status(repo, path, name, args, stdin, extra_envs)? {
+        0 => Ok(()),
+        code if !extra_envs.is_empty() => {
+            Err(CliError::Msg(format!("hook {name} failed with {code}")))
+        }
+        _ => Err(CliError::silent(1)),
+    }
+}
+
+/// The exit status of the hook in `path`; one that a signal ends has 128 and the signal.
+fn hook_status(
+    repo: &Repository,
+    path: &Path,
+    name: &str,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    extra_envs: &[(&str, &OsStr)],
+) -> CliResult<i32> {
     // Unix: execute hook path directly. Windows host advisory: prefer Git for
     // Windows `sh.exe` (with Git `usr/bin` and `bin` on `PATH`) rather than
     // `bash` so we never hit the Windows System32 WSL `bash.exe` stub when
     // running `#!/bin/sh` hooks.
-    let mut cmd = hook_command(path);
-    cmd.args(args);
-    cmd.env("GIT_DIR", hook_env_path(repo.git_dir()));
-    match work {
-        Some(wt) => {
-            cmd.current_dir(wt);
-            cmd.env("GIT_WORK_TREE", hook_env_path(wt));
-        }
-        None => {
-            cmd.current_dir(repo.git_dir());
-        }
+    let place = HookPlace::of(repo);
+    let start = |mut cmd: Command| {
+        cmd.args(args);
+        place.apply(&mut cmd, repo, name);
+        cmd.envs(extra_envs.iter().copied());
+        cmd.stdin(match stdin {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
+        });
+        cmd.stdout(Stdio::inherit());
+        cmd.stderr(Stdio::inherit());
+        cmd.spawn()
+    };
+    let shown = place.shown(repo, path);
+    let mut child = match start(hook_command(path)) {
+        // Without a `#!` line it is for the shell.
+        Err(e) if cfg!(unix) && e.raw_os_error() == Some(NO_EXEC) => start(through_shell(path)),
+        started => started,
     }
-    for &(k, v) in extra_envs {
-        cmd.env(k, v);
-    }
-    if stdin.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.stdout(Stdio::inherit());
-    cmd.stderr(Stdio::inherit());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| CliError::Msg(format!("hook {name}: {e}")))?;
+    .map_err(|e| {
+        let why = super::mail::plain_io(&e);
+        eprintln!("fatal: cannot exec '{shown}': {why}");
+        CliError::silent(1)
+    })?;
     if let Some(bytes) = stdin
         && let Some(mut hin) = child.stdin.take()
     {
-        hin.write_all(bytes)
-            .map_err(|e| CliError::Msg(format!("hook {name} stdin: {e}")))?;
+        match hin.write_all(bytes) {
+            // The hook does not have to read it.
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                return Err(CliError::Msg(format!("hook {name} stdin: {e}")));
+            }
+            _ => {}
+        }
     }
     let status = child
         .wait()
         .map_err(|e| CliError::Msg(format!("hook {name}: {e}")))?;
-    if !status.success() {
-        return Err(CliError::Msg(format!(
-            "hook {name} failed with {}",
-            status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".into())
-        )));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        // Those that a user or a closed pipe sends are not reported.
+        if let Some(signal) = status.signal().filter(|n| ![2, 3, 13].contains(n)) {
+            eprintln!("error: {shown} died of signal {signal}");
+        }
     }
-    Ok(())
+    Ok(super::bridge::proc::code_of(&status))
+}
+
+/// `ENOEXEC`: the file is no program and has no `#!` line.
+const NO_EXEC: i32 = 8;
+
+fn through_shell(path: &Path) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg(path);
+    crate::util::apply_global_child_env(&mut cmd);
+    super::pathspec_args::export_options(&mut cmd);
+    cmd
+}
+
+/// Run the hook `name` and give its exit status; 0 when there is none.
+pub(crate) fn status_of_hook(repo: &Repository, name: &str, args: &[&str]) -> CliResult<i32> {
+    match executable_hook_path(repo, name)? {
+        Some(path) => hook_status(repo, &path, name, args, None, &[]),
+        None => Ok(0),
+    }
 }
 
 /// Run named sync hooks from the resolved hooks directory (`core.hooksPath` or
@@ -272,27 +313,9 @@ pub(crate) fn run_commit_msg_hook(
     };
     let msg_path = repo.git_dir().join("COMMIT_EDITMSG");
     fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
-    let work = work_tree(repo).ok();
-    let arg_path = match &work {
-        Some(wt) => msg_path
-            .strip_prefix(wt)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|_| msg_path.clone()),
-        None => msg_path.clone(),
-    };
-    let arg_str = {
-        #[cfg(windows)]
-        {
-            normalize_shell_path(&arg_path)
-        }
-        #[cfg(not(windows))]
-        {
-            arg_path.to_string_lossy().into_owned()
-        }
-    };
+    let arg_str = format_hook_arg_path(repo, &msg_path);
     exec_hook_file(
         repo,
-        work.as_deref(),
         &hook_path,
         "commit-msg",
         &[arg_str.as_str()],
@@ -345,22 +368,9 @@ pub(crate) fn run_post_checkout_best_effort(
     );
 }
 
-pub(crate) fn format_hook_arg_path(work: Option<&Path>, msg_path: &Path) -> String {
-    let arg_path = match work {
-        Some(wt) => msg_path
-            .strip_prefix(wt)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|_| msg_path.to_path_buf()),
-        None => msg_path.to_path_buf(),
-    };
-    #[cfg(windows)]
-    {
-        normalize_shell_path(&arg_path)
-    }
-    #[cfg(not(windows))]
-    {
-        arg_path.to_string_lossy().into_owned()
-    }
+/// A file of the repository as a hook gets it for an argument.
+pub(crate) fn format_hook_arg_path(repo: &Repository, path: &Path) -> String {
+    HookPlace::of(repo).shown(repo, path)
 }
 
 /// Run `prepare-commit-msg <file> <source> [sha]` with extra env vars and read back edits on success.
@@ -380,8 +390,7 @@ pub(crate) fn run_prepare_commit_msg_hook_with_env(
     };
     let msg_path = repo.git_dir().join("COMMIT_EDITMSG");
     fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
-    let work = work_tree(repo).ok();
-    let arg_str = format_hook_arg_path(work.as_deref(), &msg_path);
+    let arg_str = format_hook_arg_path(repo, &msg_path);
     // Without a source (a plain `commit` that opens the editor) Git passes
     // the message file only.
     let mut hook_args = vec![arg_str.as_str()];
@@ -393,7 +402,6 @@ pub(crate) fn run_prepare_commit_msg_hook_with_env(
     }
     exec_hook_file(
         repo,
-        work.as_deref(),
         &hook_path,
         "prepare-commit-msg",
         &hook_args,

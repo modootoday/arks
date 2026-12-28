@@ -2,9 +2,10 @@
 //! `shim`, `doctor`, `migrate`).
 
 use crate::cmd;
+use crate::factory::alias;
 use crate::factory::core::{
-    ALL_PERSONALITIES, ARKS_ONLY, CommandDomain, CommandLayer, CommandMeta, CommandTier, FnCommand,
-    HelpMode, LayerId, cli_result_to_exit, print_version,
+    ALL_PERSONALITIES, ARKS_ONLY, CommandContext, CommandDomain, CommandLayer, CommandMeta,
+    CommandTier, FnCommand, HelpMode, LayerId, cli_result_to_exit, print_version,
 };
 use crate::factory::help_render;
 use crate::factory::registry::CommandRegistryBuilder;
@@ -80,6 +81,36 @@ impl CommandLayer for AgentLayer {
     }
 }
 
+/// `help [<command>]`.
+fn show_help(ctx: &CommandContext<'_>, args: &[String]) -> ExitCode {
+    if args.iter().any(|a| a == "--json") {
+        return match help_render::print_help_json(ctx.registry, ctx.personality) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if let Some(target) = args.iter().find(|a| !a.starts_with('-')) {
+        if let Some(cmd) = ctx.registry.resolve(ctx.personality, target) {
+            if cmd.meta().help_mode == HelpMode::Delegated {
+                let child = ctx.child(target);
+                return cmd.execute(&child, &["--help".to_string()]);
+            }
+            help_render::print_subcommand_help(ctx.personality, cmd.meta());
+            return ExitCode::SUCCESS;
+        }
+        match ctx.registry.alias_value(ctx.personality, target) {
+            Ok(Some(value)) => println!("{}", alias::described(target, &value)),
+            _ => help_render::print_generic_git_subcommand_help(ctx.personality, target),
+        }
+    } else {
+        help_render::print_top_help(ctx.registry, ctx.personality);
+    }
+    ExitCode::SUCCESS
+}
+
 pub struct OpsLayer;
 
 impl CommandLayer for OpsLayer {
@@ -105,31 +136,7 @@ impl CommandLayer for OpsLayer {
                 arks_summary: None,
                 show_in_top_help: false,
             },
-            |ctx, args| {
-                if args.iter().any(|a| a == "--json") {
-                    return match help_render::print_help_json(ctx.registry, ctx.personality) {
-                        Ok(()) => ExitCode::SUCCESS,
-                        Err(e) => {
-                            eprintln!("error: {e}");
-                            ExitCode::from(1)
-                        }
-                    };
-                }
-                if let Some(target) = args.iter().find(|a| !a.starts_with('-')) {
-                    if let Some(cmd) = ctx.registry.resolve(ctx.personality, target) {
-                        if cmd.meta().help_mode == HelpMode::Delegated {
-                            let child = ctx.child(target);
-                            return cmd.execute(&child, &["--help".to_string()]);
-                        }
-                        help_render::print_subcommand_help(ctx.personality, cmd.meta());
-                        return ExitCode::SUCCESS;
-                    }
-                    help_render::print_generic_git_subcommand_help(ctx.personality, target);
-                } else {
-                    help_render::print_top_help(ctx.registry, ctx.personality);
-                }
-                ExitCode::SUCCESS
-            },
+            show_help,
         ));
 
         builder.register_command(FnCommand::new(

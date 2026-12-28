@@ -14,7 +14,9 @@ use crate::cmd::commit_author::GivenAuthor;
 use crate::cmd::commit_paths::{
     check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
 };
-use crate::cmd::commit_staged::{after_pre_commit, keep_tree, move_head, staged, tree_of};
+use crate::cmd::commit_staged::{
+    HookIndex, after_pre_commit, move_head, staged, tree_of, tree_to_commit,
+};
 use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_dated};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
 use crate::cmd::hook_points;
@@ -271,9 +273,25 @@ fn opts_from(p: &Parsed) -> CliResult<Opts> {
     })
 }
 
+/// The texts of `-m`, each a paragraph of its own. A text that ends its last line gets no second
+/// line end, and an empty one leaves a blank line, as measured with git.
+fn paragraphs(texts: &[String]) -> String {
+    let mut all = String::new();
+    for text in texts {
+        if !all.is_empty() {
+            all.push('\n');
+        }
+        all.push_str(text);
+        if !all.is_empty() && !all.ends_with('\n') {
+            all.push('\n');
+        }
+    }
+    all
+}
+
 /// Build the message seed (before sign-off, trailers, editor and cleanup).
 fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult<Option<Seed>> {
-    let joined = (!o.messages.is_empty()).then(|| o.messages.join("\n\n"));
+    let joined = (!o.messages.is_empty()).then(|| paragraphs(&o.messages));
     let editor_if = |default: bool| o.edit.unwrap_or(default);
     if let Some(spec) = &o.fixup {
         let (kind, rev) = match spec.split_once(':') {
@@ -288,7 +306,6 @@ fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult
             if let Some(m) = &joined {
                 text.push('\n');
                 text.push_str(m);
-                text.push('\n');
             }
             return Ok(Some(Seed {
                 text,
@@ -319,7 +336,6 @@ fn message_seed(repo: &Repository, o: &Opts, prev: Option<&Commit>) -> CliResult
             ));
         }
         text.push_str(m);
-        text.push('\n');
         return Ok(Some(Seed {
             text,
             editor: editor_if(false),
@@ -662,7 +678,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     // A bad `--author` or `--date` counts before the hook.
     let given = GivenAuthor::read(o.author.as_deref(), o.date.as_deref())?;
     let reword = o.fixup.as_deref().is_some_and(|f| f.starts_with("reword:"));
-    let (mut entries, mut index) = if reword {
+    let (entries, index) = if reword {
         // `--fixup=reword:` records only a message: the tree stays HEAD's.
         let repo = open_repo()?;
         dry_run_index::refuse_locked(&repo)?;
@@ -686,11 +702,14 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
                 .collect()
         })
         .unwrap_or_default();
-    let (mut tree, mut cache_tree) = tree_of(&mut repo, &entries)?;
+    let first = tree_of(&mut repo, &entries)?;
     let may_be_empty = !merge_heads.is_empty() || o.allow_empty || reword;
     let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
     let whole = o.pathspecs.is_empty();
-    let after = after_pre_commit(&repo, o.no_verify, paths.then_some(&entries[..]), whole)?;
+    let staged_now = !reword && (o.all || !whole || o.patch || o.interactive);
+    let only = paths.then_some(&entries[..]);
+    let mut for_hooks = HookIndex::new(&repo, o.no_verify, only, staged_now)?;
+    let after = after_pre_commit(&repo, o.no_verify, &mut for_hooks, whole)?;
     let prev = match head.filter(|_| o.amend) {
         Some(h) => Some(crate::cmd::log_format::read_commit(&repo, &h)?),
         None => None,
@@ -698,8 +717,8 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     // A file or a commit that cannot be read counts before "nothing to commit".
     let seed = message_seed(&repo, &o, prev.as_ref())?;
     // What was staged before the hook, against the commit that is there now.
-    let nothing =
-        !may_be_empty && leaves_nothing(&repo, head.filter(|_| o.amend), tree, entries.is_empty())?;
+    let nothing = !may_be_empty
+        && leaves_nothing(&repo, head.filter(|_| o.amend), first.0, entries.is_empty())?;
     if nothing {
         // git prints the status (what is not staged) and exits 1. For named paths that
         // is the state on top of HEAD; the index comes back with the error.
@@ -711,14 +730,8 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         show_nothing(o.amend)?;
         return Err(CliError::silent(1));
     }
-    if let (Some(after), false) = (after, reword) {
-        (entries, index) = after;
-        (tree, cache_tree) = tree_of(&mut repo, &entries)?;
-    }
-    if let Some(index) = &index {
-        // Now: while the other hooks or the editor run, somebody may stage more.
-        keep_tree(&repo, index, tree, &cache_tree);
-    }
+    let after = after.filter(|_| !reword);
+    let tree = tree_to_commit(&mut repo, first, after, (entries, index))?;
     let parents: Vec<Oid> = match &prev {
         Some(c) => c.parents.clone(),
         None => head
@@ -735,7 +748,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
     };
     let mut text = seed.text.clone();
     if o.signoff {
-        text = add_signoff(&text);
+        text = add_signoff(&text, false);
     }
     if !o.trailers.is_empty() {
         let new = o
@@ -824,6 +837,7 @@ fn commit_with_index_snapshot(args: &[String], before: &mut Option<SavedIndex>) 
         let show = o.date.is_some() || taken && !o.reset_author;
         print_commit_summary_dated(&repo, &coid, Some(show))?;
     }
+    drop(for_hooks);
     hook_points::after_commit(&repo, head.as_ref().filter(|_| o.amend), &coid);
     crate::cmd::merge_autostash::bring_back(&repo)
 }

@@ -48,7 +48,7 @@ pub(crate) fn is_ancestor_set(
 /// hex, `HEAD`/`@`, `FETCH_HEAD`, ref DWIM (`refs/`, heads, remotes, tags),
 /// `<rev>@{u}` / `@{upstream}`, any chain of `~N`, `^N`, `^`, `^{<type>}`,
 /// `^{}` suffixes, `<rev>:<path>` (tree entry) and `:<path>` / `:<n>:<path>`
-/// (index entry). `~`/`^N` peel annotated tags to their commit first.
+/// (index entry, both in `cmd::rev_path`). `~`/`^N` peel annotated tags to their commit first.
 /// `:/<text>`, `<rev>^{/<text>}` and `<refname>@{<date>}` are resolved by
 /// `cmd::rev_spellings`.
 /// Cite: <https://git-scm.com/docs/gitrevisions#_specifying_revisions>.
@@ -57,14 +57,8 @@ pub(crate) fn resolve_rev(repo: &Repository, rev: &str) -> CliResult<Oid> {
         return crate::cmd::rev_spellings::search_all_refs(repo, text)?
             .ok_or_else(|| CliError::Msg(format!("unknown revision: {rev}")));
     }
-    if let Some(rest) = rev.strip_prefix(':') {
-        return resolve_index_path(repo, rev, rest);
-    }
-    if let Some(colon) = rev_path_colon(rev) {
-        let (r, path) = (&rev[..colon], &rev[colon + 1..]);
-        let tree = peel_to_kind(repo, &resolve_rev(repo, r)?, ObjKind::Tree, rev)?;
-        return tree_entry_at(repo, &tree, path)
-            .ok_or_else(|| CliError::fatal(format!("path '{path}' does not exist in '{r}'")));
+    if let Some(entry) = crate::cmd::rev_path::entry(repo, rev) {
+        return entry.map(|entry| entry.oid);
     }
     let cut = rev
         .char_indices()
@@ -313,20 +307,6 @@ pub(crate) enum ObjKind {
     Tree,
 }
 
-/// Byte offset of the `<rev>:<path>` separator (outside any `@{...}`).
-fn rev_path_colon(rev: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, c) in rev.char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            ':' if depth == 0 => return Some(i),
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Target of an annotated tag object (`object <hex>` header line).
 pub(crate) fn tag_target(payload: &[u8]) -> Option<Oid> {
     let text = String::from_utf8_lossy(payload);
@@ -504,27 +484,6 @@ pub(crate) fn compare_path_in_trees(
 /// Object at `path` below `tree` (empty path = the tree itself).
 pub(crate) fn tree_entry_at(repo: &Repository, tree: &Oid, path: &str) -> Option<Oid> {
     tree_entry_mode_at(repo, tree, path).map(|(_, oid)| oid)
-}
-
-/// `:<path>` / `:<n>:<path>` -- blob recorded in the index at stage `n` (default 0).
-fn resolve_index_path(repo: &Repository, rev: &str, rest: &str) -> CliResult<Oid> {
-    let (stage, path) = match rest.split_once(':') {
-        Some((n, p)) if n.len() == 1 && n.as_bytes()[0].is_ascii_digit() => {
-            (u16::from(n.as_bytes()[0] - b'0'), p)
-        }
-        _ => (0, rest),
-    };
-    let index = crate::util::read_index(repo)?;
-    index
-        .entries
-        .iter()
-        .find(|e| e.path == path && e.stage() == stage)
-        .map(|e| e.oid)
-        .ok_or_else(|| {
-            CliError::fatal(format!(
-                "path '{path}' does not exist (neither on disk nor in the index) ({rev})"
-            ))
-        })
 }
 
 fn resolve_rev_base(repo: &Repository, rev: &str) -> CliResult<Oid> {

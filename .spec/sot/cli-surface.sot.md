@@ -3,7 +3,7 @@ id: sot:root/cli-surface
 title: CLI surface
 status: active
 created: 2026-11-08T08:21:48Z
-updated: 2026-12-26T00:00:00Z
+updated: 2026-12-27T00:00:00Z
 tags: [cli, porcelain, ux, arks, parity, git-cli, alias, drop-in, server, worktree, submodule, m15, m16, full-symmetric, complete-symmetry, credential, personality]
 verify: manual
 rel:
@@ -102,6 +102,20 @@ These remain **out of the default parity inventory** unless a future SoT amendme
 | Byte-identical stderr / advice text | Unless a gate asserts it | this SoT §Identity |
 
 **Hooks:** When a claimed porcelain command would run hooks under stock Git, arks MUST honor the documented hook points for that command by running **sync** hook scripts from `$GIT_DIR/hooks` (hook *scripts* are user content). Inventing a parallel hook API or async/out-of-band hook scheduler is forbidden (no L3). Skipping hooks by default on claimed commands is forbidden unless the pin’s option (e.g. documented `--no-verify`) is used. “Refuse whenever any hook file exists” is **not** hook honor.
+
+### What a hook finds in its environment
+
+Primary: [githooks(5)](https://git-scm.com/docs/githooks) and [git(1)](https://git-scm.com/docs/git). The first page says where a hook starts and that `GIT_DIR`, `GIT_WORK_TREE` "etc." are exported, but not when. Where the pages are silent, the rule is what Git 2.43.0 and 2.56.1 do, which agree in all of them (#1166, #1187, #1188):
+
+| Variable | Normative meaning |
+|----------|-------------------|
+| `GIT_DIR` | Set when the repository does not follow from the directory of the hook: it was named (`--git-dir`, `GIT_DIR`), `.git` is a file (a linked work tree, a submodule), the work tree was named or configured, or there is none. Otherwise it is not set, so that a hook can go into another repository and work there. A name given at the top of the work tree is handed on as it was given; below the top it becomes the whole path. |
+| `GIT_WORK_TREE` | `.` when `--work-tree` or `GIT_WORK_TREE` names one, else not set. |
+| `GIT_PREFIX` | From the top of the work tree to the directory of the caller, with `/` at the end; empty at the top. |
+| `GIT_INDEX_FILE` | For `pre-commit`, `pre-merge-commit`, `prepare-commit-msg`, `commit-msg` and `post-commit`: the index of the commit. With `-a` or paths it is a whole path until the commit is made; with paths alone it is an index of its own that goes away afterwards. |
+| `rev-parse --local-env-vars` | Lists the variables that a hook unsets before it works in another repository; needs no repository itself ([git-rev-parse(1)](https://git-scm.com/docs/git-rev-parse)). |
+| Refusal of a hook | The command adds no message: the hook has said why. A signal is reported, and a hook that cannot be started. |
+| `GIT_DIR` or `GIT_WORK_TREE` is empty for the command itself | An empty name is no repository, and no path of a work tree: 128. |
 
 ### Layers (CLI vs format)
 
@@ -207,6 +221,20 @@ Primary: [git-fast-import(1)](https://git-scm.com/docs/git-fast-import). Where t
 | `from`, `merge` and the `from` of a tag | A name that the stream has used stands for its commit in the stream. Everything else is a revision as in [gitrevisions(7)](https://git-scm.com/docs/gitrevisions), so `refs/heads/x^0` is the value of the ref. A branch that starts from itself, an unknown name and an object that is no commit are refused with 128. |
 | New value does not contain the old one | The ref stays, a warning names it, the other refs are written, and the exit status is 1. `--force` and `feature force` write it. This holds for every ref that `commit` and `reset` name; a tag of the `tag` command replaces the one before. |
 | Reflog | The message is `fast-import`. `core.logAllRefUpdates` says which refs are noted; unset, a bare repository notes none. Without a name or an address for the committer the refs are written and the exit status is 0; the entry is left out, where Git makes up a name. An invalid `GIT_COMMITTER_DATE` ends with 128 before a ref that would be noted is written. |
+
+### Packs that `pack-redundant` names (git-pack-redundant)
+
+Primary: [git-pack-redundant(1)](https://git-scm.com/docs/git-pack-redundant). Its output goes to `xargs rm`, so a wrong name loses objects. Where the page is silent, the rule is what Git 2.43.0 and 2.56.1 do (#1965):
+
+| Case | Normative meaning |
+|------|-------------------|
+| Without `--i-still-use-this` | Refused with 128; nothing is named. |
+| Which packs are named | A pack is named, with its `.idx` before it, only when each of its objects is in a pack that is not named. Loose objects do not count. `--alt-odb` lets the packs of alternates count; they are not named themselves. An object that standard input gives need not be in any pack. A `.keep`, a `.promisor` and a `multi-pack-index` change nothing. |
+| Which packs stay | Each pack with an object that no other has, then the one with the most of what is still missing, until nothing is. Of several, the one with the most objects is taken, then the one that was ahead in the step before, then the newest by the second. In the same second it is the order of the directory, where the two versions of Git differ; the rule is that of 2.56.1. |
+| Pack names as arguments | Any part of the path of a `.pack` with 40 characters or more. Only the packs that are given are looked at, and only they can stand in for each other; of equal ones the one that is given first is taken. This holds for packs of alternates too. |
+| A `.pack` without `.idx`, or the reverse | It is not named, and its objects do not count. |
+| `--verbose` | Statistics on standard error. With alternates it also changes the choice: when everything that is still missing is in their packs, no further pack stays, also without `--alt-odb`. |
+| Damaged files | Only the `.idx` files are read, and only those of packs that are looked at. One with a wrong size or fanout table gives an error on standard error, and its pack is left out. A damaged `.pack` is not noticed. |
 
 ### UX principles (arks-specific, non-semantic)
 

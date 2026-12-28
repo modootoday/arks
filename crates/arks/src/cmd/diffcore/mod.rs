@@ -9,6 +9,8 @@
 pub mod combined;
 pub mod emit;
 pub mod emit_rd;
+pub mod exit_status;
+mod ignored;
 pub mod options;
 pub mod rename;
 mod shortest;
@@ -192,6 +194,7 @@ pub struct Content<'r> {
     abbrevs: RefCell<HashMap<(Oid, usize), String>>,
     work_ctx: RefCell<Option<Option<(PathBuf, crate::cmd::attr::EolConfig)>>>,
     index_oids: RefCell<Option<HashMap<String, Oid>>>,
+    kinds: crate::cmd::file_kind::FileKinds,
 }
 
 impl<'r> Content<'r> {
@@ -202,7 +205,14 @@ impl<'r> Content<'r> {
             abbrevs: RefCell::new(HashMap::new()),
             work_ctx: RefCell::new(None),
             index_oids: RefCell::new(None),
+            kinds: crate::cmd::file_kind::FileKinds::new(Some(repo)),
         }
+    }
+
+    /// Whether `path` is shown as binary: its attributes decide, else the content.
+    pub(crate) fn is_binary(&self, path: &str, contents: &[&[u8]]) -> bool {
+        let by_content = || contents.iter().any(|content| xdiff::is_binary(content));
+        self.kinds.binary(path).unwrap_or_else(by_content)
     }
 
     fn work_ctx(&self) -> Option<(PathBuf, crate::cmd::attr::EolConfig)> {
@@ -661,7 +671,7 @@ pub fn pickaxe_hit(c: &Content<'_>, o: &DiffOptions, p: &Pair) -> CliResult<bool
         })
     };
     let (a, b) = (blob(&p.old)?, blob(&p.new)?);
-    if !o.text && (xdiff::is_binary(&a) || xdiff::is_binary(&b)) && matches!(px, Pickaxe::Grep(_)) {
+    if !o.text && matches!(px, Pickaxe::Grep(_)) && c.is_binary(p.path(), &[&a, &b]) {
         return Ok(false);
     }
     match px {
