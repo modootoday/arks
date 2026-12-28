@@ -44,6 +44,7 @@ pub(super) fn to_save(
 ) -> CliResult<(Vec<String>, bool)> {
     let mut paths = list(work, entries, which)?;
     paths.retain(|path| selected.has_untracked(path));
+    crate::cmd::other_names::refuse(work, &paths)?;
     let any = !paths.is_empty();
     paths.retain(|path| {
         let repository = path.ends_with('/');
