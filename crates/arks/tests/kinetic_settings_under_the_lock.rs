@@ -115,7 +115,11 @@ fn bookmarks_and_config_at_the_same_time_lose_no_change() {
                             break;
                         }
                         let why = String::from_utf8_lossy(&out.stderr);
-                        assert!(why.contains("lock"), "{args:?}: {why}");
+                        // Windows refuses access to a file that is about to go: to the lock
+                        // that the other command just gives back, or to the file that it
+                        // replaces. The words have no "lock" in them then.
+                        let going = cfg!(windows) && why.contains("(os error 5)");
+                        assert!(why.contains("lock") || going, "{args:?}: {why}");
                     }
                 });
             }
