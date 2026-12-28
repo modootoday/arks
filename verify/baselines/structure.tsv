@@ -128,7 +128,7 @@ duplicate	crates/arks/src/cmd/lease.rs	140
 duplicate	crates/arks/src/cmd/log_cmd/options.rs	10
 duplicate	crates/arks/src/cmd/log_format.rs	20
 duplicate	crates/arks/src/cmd/matrix_cmds/ops.rs	10
-duplicate	crates/arks/src/cmd/merge.rs	70
+duplicate	crates/arks/src/cmd/merge.rs	50
 duplicate	crates/arks/src/cmd/merge_engine.rs	30
 duplicate	crates/arks/src/cmd/merge_helpers.rs	20
 duplicate	crates/arks/src/cmd/merge_many.rs	50

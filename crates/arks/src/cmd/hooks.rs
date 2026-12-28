@@ -474,20 +474,27 @@ pub(crate) fn run_commit_msg_hook(
     if no_verify {
         return Ok(());
     }
-    let Some(hook_path) = executable_hook_path(repo, "commit-msg")? else {
+    run_message_hook(repo, "COMMIT_EDITMSG", "commit-msg", &[], message, &[])
+}
+
+/// Run a hook that gets the message in `file` of the repository, before `args`, and may change it.
+pub(crate) fn run_message_hook(
+    repo: &Repository,
+    file: &str,
+    name: &str,
+    args: &[&str],
+    message: &mut String,
+    extra_envs: &[(&str, &OsStr)],
+) -> CliResult<()> {
+    let Some(hook_path) = executable_hook_path(repo, name)? else {
         return Ok(());
     };
-    let msg_path = repo.git_dir().join("COMMIT_EDITMSG");
+    let msg_path = repo.git_dir().join(file);
     fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
-    let arg_str = format_hook_arg_path(repo, &msg_path);
-    exec_hook_file(
-        repo,
-        &hook_path,
-        "commit-msg",
-        &[arg_str.as_str()],
-        None,
-        &[],
-    )?;
+    let shown = format_hook_arg_path(repo, &msg_path);
+    let mut hook_args = vec![shown.as_str()];
+    hook_args.extend(args);
+    exec_hook_file(repo, &hook_path, name, &hook_args, None, extra_envs)?;
     if let Ok(updated) = fs::read_to_string(&msg_path) {
         *message = updated;
     }
@@ -551,43 +558,14 @@ pub(crate) fn run_prepare_commit_msg_hook_with_env(
     if no_verify {
         return Ok(());
     }
-    let Some(hook_path) = executable_hook_path(repo, "prepare-commit-msg")? else {
-        return Ok(());
-    };
-    // A command of git gives the hook the usual file; the lanes run side by side.
-    let (msg_path, _guard) = if extra_envs.is_empty() {
-        (repo.git_dir().join("COMMIT_EDITMSG"), None)
-    } else {
-        let nonce = TEMP_HOOK_NONCE.fetch_add(1, Ordering::Relaxed);
-        let path = repo.git_dir().join(format!(
-            "KINETIC_COMMIT_EDITMSG_{}_{nonce}",
-            std::process::id()
-        ));
-        (path.clone(), Some(TempMsgFileGuard { path }))
-    };
-    fs::write(&msg_path, message.as_bytes()).map_err(|e| CliError::Msg(e.to_string()))?;
-    let arg_str = format_hook_arg_path(repo, &msg_path);
     // Without a source (a plain `commit` that opens the editor) Git passes
     // the message file only.
-    let mut hook_args = vec![arg_str.as_str()];
-    if !source.is_empty() {
-        hook_args.push(source);
-        if let Some(s) = sha {
-            hook_args.push(s);
-        }
-    }
-    exec_hook_file(
-        repo,
-        &hook_path,
-        "prepare-commit-msg",
-        &hook_args,
-        None,
-        extra_envs,
-    )?;
-    if let Ok(updated) = fs::read_to_string(&msg_path) {
-        *message = updated;
-    }
-    Ok(())
+    let args: Vec<&str> = match source {
+        "" => Vec::new(),
+        _ => std::iter::once(source).chain(sha).collect(),
+    };
+    let name = "prepare-commit-msg";
+    run_message_hook(repo, "COMMIT_EDITMSG", name, &args, message, extra_envs)
 }
 
 /// Run `commit-msg <file>` using an isolated temp message file and extra env vars, reading back edits on success.
