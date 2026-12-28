@@ -2,6 +2,7 @@
 //!
 //! Cite: <https://git-scm.com/docs/git-am>, <https://git-scm.com/docs/git-apply> (`--index`).
 
+use crate::cmd::merge_engine::is_tracked_by_other_case;
 use crate::cmd::replay_room::Room;
 use crate::error::CliResult;
 use crate::util::{read_index, work_tree};
@@ -113,7 +114,8 @@ fn look(
         if mode == SUBMODULE && (untracked.as_ref() != Some(path) || work.join(path).is_dir()) {
             continue;
         }
-        if untracked.as_ref() == Some(path) {
+        // Where the file system ignores case, the file that gets the name is in the way itself.
+        if untracked.as_ref() == Some(path) || is_tracked_by_other_case(&work, path, &staged) {
             exists.push(format!(
                 "error: {path}: already exists in working directory"
             ));

@@ -326,6 +326,41 @@ fn add_intents(
     Ok(())
 }
 
+const NO_BLOB: &str = "error: repository lacks the necessary blob to perform 3-way merge.";
+
+/// The contents that the `index` line of a patch names for the file before it.
+fn pre_image(repo: &arks_repo::Repository, p: &FilePatch) -> Option<Vec<u8>> {
+    let (old, _) = p.index_oids.as_ref()?;
+    let oid = crate::cmd::shared::resolve_rev(repo, old).ok()?;
+    let object = repo.get_object(&oid).ok()?;
+    (object.kind == ObjectKind::Blob).then_some(object.payload)
+}
+
+/// Where a file stands that would lose its place to one that is renamed to `path`: in `index` or
+/// in the work tree, as far as the command writes there. Where the file system ignores case, the
+/// file itself stands at a new name that differs in case only: git refuses that (measured, git
+/// 2.43.0 and 2.56.1).
+fn taken(
+    path: &str,
+    patched: &Patched,
+    index: Option<&arks_index::Index>,
+    work: Option<&Path>,
+) -> Option<&'static str> {
+    let is_free = patched.is_free(path);
+    if is_free == Some(true) {
+        return None;
+    }
+    let is_entry = |index: &arks_index::Index| index.entries.iter().any(|e| e.path == path);
+    let is_file = |work: &Path| {
+        let found = work.join(path).symlink_metadata();
+        found.is_ok_and(|found| !found.is_dir())
+    };
+    if index.is_some_and(|index| is_free.is_some() || is_entry(index)) {
+        return Some("index");
+    }
+    (is_free.is_some() || work.is_some_and(is_file)).then_some("working directory")
+}
+
 /// Make the directories for the file `path`, and take away an empty one that is in its place.
 fn make_room(work: &Path, path: &str, mode: u32) -> CliResult<()> {
     let refused = |why: &str| {
@@ -416,8 +451,9 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
     let mut conflicts: Vec<ThreeWay> = Vec::new();
     let mut three_way_msgs: Vec<String> = Vec::new();
     for (at, (p, rules)) in patches.iter().zip(&rules).enumerate() {
-        if ends.contains(&at) {
-            patched.next_patch();
+        if at == 0 || ends.contains(&at) {
+            let end = ends.iter().find(|end| **end > at);
+            patched.next_patch(&patches[at..*end.unwrap_or(&patches.len())]);
         }
         if o.verbose && !o.quiet {
             eprintln!("Checking patch {}...", quoted(p.display_path()));
@@ -485,6 +521,28 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                 Vec::new()
             }
         };
+        if let Some(new) = p.new_path.as_ref().filter(|_| renames)
+            && let Some(place) = taken(
+                new,
+                &patched,
+                use_index.then_some(&index),
+                work.as_deref().filter(|_| use_work),
+            )
+        {
+            if !o.three_way {
+                errors.push(format!("error: {new}: already exists in {place}"));
+                continue;
+            }
+            // Where the contents can be merged, git writes over the file.
+            if p.hunks.is_empty() || pre_image(&repo, p).is_none() {
+                let old = p.old_path.as_deref().unwrap_or_default();
+                if !p.hunks.is_empty() {
+                    errors.push(NO_BLOB.to_owned());
+                }
+                errors.push(format!("error: {old}: patch does not apply"));
+                continue;
+            }
+        }
         match apply_hunks(&current, p) {
             Ok(new) => {
                 let new = whitespace.check_end(&current, p, new, rules);
@@ -543,13 +601,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                 }
                 if o.three_way {
                     // Fall back to a three-way merge with the pre-image blob.
-                    let base = p
-                        .index_oids
-                        .as_ref()
-                        .and_then(|(a, _)| crate::cmd::shared::resolve_rev(&repo, a).ok())
-                        .and_then(|oid| repo.get_object(&oid).ok())
-                        .filter(|obj| obj.kind == ObjectKind::Blob)
-                        .map(|obj| obj.payload);
+                    let base = pre_image(&repo, p);
                     let theirs = base.as_ref().and_then(|b| apply_hunks(b, p).ok());
                     if let (Some(base), Some(theirs)) = (base, theirs) {
                         three_way_msgs.push(format!(
@@ -586,7 +638,7 @@ pub fn cmd_apply(args: &[String]) -> CliResult<()> {
                         continue;
                     }
                     errors.push(format!(
-                        "error: patch failed: {op}:{line}\nerror: repository lacks the necessary blob to perform 3-way merge.\nerror: {op}: patch does not apply"
+                        "error: patch failed: {op}:{line}\n{NO_BLOB}\nerror: {op}: patch does not apply"
                     ));
                     continue;
                 }

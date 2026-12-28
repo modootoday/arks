@@ -286,3 +286,139 @@ fn two_patch_files() {
         }
     }
 }
+
+/// The first `count` lines that `program` prints after `setup`.
+fn said(program: &str, setup: &dyn Fn(&Path), args: &[&str], count: usize) -> Vec<String> {
+    let outer = tempfile::tempdir().unwrap();
+    let dir = outer.path().join("r");
+    prepare(&dir);
+    setup(&dir);
+    let (_, text) = run(program, &dir, args);
+    text.lines().take(count).map(str::to_owned).collect()
+}
+
+fn removed(name: &str) -> String {
+    let lines: String = contents(name).lines().map(|l| format!("-{l}\n")).collect();
+    format!(
+        "diff --git a/{name} b/{name}\ndeleted file mode 100644\n--- a/{name}\n+++ /dev/null\n\
+         @@ -1,99 +0,0 @@\n{lines}"
+    )
+}
+
+/// A file that keeps its name is not written over by one that is renamed.
+#[test]
+fn a_name_that_is_taken_is_refused() {
+    if !has_git() {
+        return;
+    }
+    let patches = [
+        ("tracked", renamed("f", "g")),
+        ("tracked, and a change", edited("f", "g")),
+        ("not tracked", renamed("f", "u")),
+        ("not tracked, and a change", edited("f", "u")),
+        (
+            "a hunk that does not fit",
+            edited("f", "g").replace("f 2", "f 7"),
+        ),
+        ("no such file", renamed("no", "g")),
+        ("deleted before", removed("g") + &renamed("f", "g")),
+        ("deleted after", renamed("f", "g") + &removed("g")),
+        (
+            "a chain onto a deleted file",
+            removed("h") + &renamed("g", "h") + &renamed("f", "g"),
+        ),
+    ];
+    for (name, patch) in patches {
+        let setup = |dir: &Path| {
+            fs::write(dir.join("u"), "not tracked\n").unwrap();
+            fs::write(dir.join("../p"), &patch).unwrap();
+            fs::write(dir.join("../m"), mail(&patch)).unwrap();
+        };
+        for command in APPLY {
+            let command = [command, &["../p"]].concat();
+            check(name, &setup, &[&command]);
+        }
+        check(name, &setup, &[&["am", "../m"]]);
+    }
+    let setup = |dir: &Path| {
+        fs::write(dir.join("u"), "not tracked\n").unwrap();
+        fs::write(dir.join("../p"), renamed("f", "g") + &renamed("h", "u")).unwrap();
+    };
+    for command in &APPLY[..3] {
+        let command = [command, &["../p"][..]].concat();
+        let expected = said("git", &setup, &command, 2);
+        assert_eq!(said(ARKS, &setup, &command, 2), expected, "{command:?}");
+    }
+}
+
+/// An edit in the file that has the name stays as well.
+#[test]
+fn a_mail_does_not_replace_a_file_of_another_name() {
+    if !has_git() {
+        return;
+    }
+    for edit in [false, true] {
+        let setup = |dir: &Path| {
+            git(dir, &["branch", "up"]);
+            fs::write(dir.join("z"), "ours\n").unwrap();
+            git(dir, &["add", "z"]);
+            git(dir, &["commit", "-q", "-m", "our z"]);
+            git(dir, &["checkout", "-q", "up"]);
+            git(dir, &["mv", "f", "z"]);
+            git(dir, &["commit", "-q", "-m", "rename f to z"]);
+            let mail = git(dir, &["format-patch", "-M", "-1", "--stdout"]);
+            fs::write(dir.join("../m"), mail).unwrap();
+            git(dir, &["checkout", "-q", "main"]);
+            if edit {
+                fs::write(dir.join("z"), "ours\nedited\n").unwrap();
+            }
+        };
+        for command in AM {
+            let command = [command, &["../m"]].concat();
+            check("a file of ours", &setup, &[&command]);
+        }
+    }
+}
+
+/// `apply --3way` writes over the file where the `index` line names contents to merge.
+#[test]
+fn a_merge_takes_the_name() {
+    if !has_git() {
+        return;
+    }
+    for is_named in [false, true] {
+        let setup = |dir: &Path| {
+            let old = git(dir, &["rev-parse", "HEAD:f"]);
+            let index = format!("index {}..{} 100644\n--- a/f", old.trim(), "1".repeat(40));
+            let patch = match is_named {
+                true => edited("f", "u").replace("--- a/f", &index),
+                false => edited("f", "u"),
+            };
+            fs::write(dir.join("../p"), patch).unwrap();
+            fs::write(dir.join("u"), "not tracked\n").unwrap();
+        };
+        check("not tracked", &setup, &[&["apply", "--3way", "../p"]]);
+    }
+}
+
+/// Where the file system ignores case, `apply` and `am` find the old file at the new name and
+/// refuse; `am -3` renames it. Elsewhere it is a rename like any other.
+#[test]
+fn a_rename_in_case_only() {
+    if !has_git() {
+        return;
+    }
+    for (old, new) in [("f", "F"), ("d/a", "D/a")] {
+        for patch in [renamed(old, new), edited(old, new)] {
+            let setup = |dir: &Path| {
+                fs::write(dir.join("../p"), &patch).unwrap();
+                fs::write(dir.join("../m"), mail(&patch)).unwrap();
+            };
+            for command in &APPLY[..4] {
+                let command = [command, &["../p"][..]].concat();
+                check(new, &setup, &[&command]);
+            }
+            check(new, &setup, &[&["am", "../m"]]);
+        }
+    }
+}
