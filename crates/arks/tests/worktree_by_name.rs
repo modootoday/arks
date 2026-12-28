@@ -86,13 +86,22 @@ fn the_named_work_tree_is_removed_and_no_other() {
         ("main", "../a/../b/w"),
         ("main/.git", "../../b/w"),
         ("a/w", "../../b/w"),
-        ("b/w", "."),
     ] {
         let repo = Repo::new();
         ok(&repo.path(from), &["worktree", "remove", "--force", name]);
         assert_eq!(repo.left(), ["a"], "{name} from {from}");
         assert!(!repo.path("b/w").exists(), "{name} from {from}");
     }
+}
+
+/// From inside of it, by the name `.`.
+#[test]
+#[cfg_attr(windows, ignore = "Windows keeps a directory in which a program runs")]
+fn the_work_tree_around_the_command_is_removed() {
+    let repo = Repo::new();
+    ok(&repo.path("b/w"), &["worktree", "remove", "--force", "."]);
+    assert_eq!(repo.left(), ["a"]);
+    assert!(!repo.path("b/w").exists());
 }
 
 #[test]
