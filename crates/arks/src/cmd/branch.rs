@@ -728,20 +728,12 @@ pub(crate) fn restore_paths_mode(
         .filter(|e| e.stage() == 0)
         .map(|e| (e.path.clone(), (e.oid, e.mode)))
         .collect();
-    let tree_files = |oid: &arks_oid::Oid| -> CliResult<HashMap<String, (arks_oid::Oid, u32)>> {
-        let peeled = crate::cmd::shared::peel_tags(&repo, oid)?;
-        Ok(crate::cmd::switch_tree::commit_files(&repo, &peeled)?
+    let mut src_map: HashMap<String, (arks_oid::Oid, u32)> = if source.is_some() || staged {
+        let tree = crate::cmd::restore_source::tree_of(&repo, source)?;
+        crate::cmd::switch_tree::commit_files(&repo, &tree)?
             .into_iter()
             .map(|(k, f)| (k, (f.oid, f.mode)))
-            .collect())
-    };
-    let mut src_map = if let Some(rev) = source {
-        tree_files(&branch_or_rev(&repo, rev)?)?
-    } else if staged {
-        match repo.head_oid() {
-            Ok(h) => tree_files(&h)?,
-            Err(_) => HashMap::new(),
-        }
+            .collect()
     } else {
         idx_map.clone()
     };
