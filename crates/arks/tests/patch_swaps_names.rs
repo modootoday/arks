@@ -240,8 +240,8 @@ fn a_change_and_a_rename_in_one_patch() {
     }
 }
 
-/// An empty directory gives way. With a file in it, or a file above the new name, git stops after
-/// it has taken the old name away.
+/// An empty directory gives way, but not on Windows. With a file in it, or a file above the new
+/// name, git stops after it has taken the old name away.
 #[test]
 fn a_directory_has_the_new_name() {
     if !has_git() {
