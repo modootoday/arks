@@ -383,6 +383,7 @@ pub(crate) fn two_way_switch(
         )));
     }
 
+    look_above(work, &updates, staged)?;
     let mut removals: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut writes: Vec<(String, TreeFile)> = Vec::new();
     remove_submodules(work, &gitlinks, &updates, &mut removals);
@@ -546,20 +547,42 @@ pub(crate) fn two_way_switch(
     Ok(carried)
 }
 
+/// Refuse to write below a symbolic link before anything is changed. One above a new file gives
+/// way or is in the way as an untracked file; one above a known file does not give way.
+fn look_above(
+    work: &Path,
+    updates: &[(String, Option<TreeFile>)],
+    known: impl Fn(&str) -> bool,
+) -> CliResult<()> {
+    for (path, _) in updates.iter().filter(|(_, to)| to.is_some()) {
+        if known(path) {
+            verify_no_symlink_ancestors(work, path)?;
+        } else {
+            refuse_unsafe_name(path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a path with a part that is no name of a file in the work tree.
+fn refuse_unsafe_name(rel: &str) -> CliResult<()> {
+    let unsafe_part = |part: &str| {
+        matches!(part, "" | "." | "..")
+            || part.contains(['\\', '\0'])
+            || part.eq_ignore_ascii_case(".git")
+    };
+    match rel.split('/').any(unsafe_part) {
+        true => Err(CliError::Msg(format!("unsafe worktree path '{rel}'"))),
+        false => Ok(()),
+    }
+}
+
 /// Refuse to write a worktree path whose ancestor directory inside `work` is a symlink.
 pub(crate) fn verify_no_symlink_ancestors(work: &Path, rel: &str) -> CliResult<()> {
+    refuse_unsafe_name(rel)?;
     let mut cur = work.to_path_buf();
     let mut parts = rel.split('/').peekable();
     while let Some(part) = parts.next() {
-        if part.is_empty()
-            || part == "."
-            || part == ".."
-            || part.contains('\\')
-            || part.contains('\0')
-            || part.eq_ignore_ascii_case(".git")
-        {
-            return Err(CliError::Msg(format!("unsafe worktree path '{rel}'")));
-        }
         if parts.peek().is_none() {
             break;
         }
