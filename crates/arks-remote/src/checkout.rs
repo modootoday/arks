@@ -44,6 +44,17 @@ pub fn checkout_commit_except(
     checkout_tree_except(repo, work, &parsed.tree, leave)
 }
 
+/// The text of `.gitattributes` at the top of `tree`, when it has one.
+fn root_gitattributes(repo: &Repository, tree: &Oid) -> Option<String> {
+    let obj = repo.get_object(tree).ok()?;
+    let tree = Tree::decode(&obj.payload, repo.oid_kind()).ok()?;
+    let entry = tree.entries.iter().find(|e| {
+        e.name == ".gitattributes" && matches!(e.mode, TreeMode::File | TreeMode::Executable)
+    })?;
+    let blob = repo.get_object(&entry.oid).ok()?;
+    String::from_utf8(blob.payload.clone()).ok()
+}
+
 fn read_commit(repo: &Repository, commit: &Oid) -> Result<Commit, RemoteError> {
     let obj = repo
         .store()
@@ -69,7 +80,13 @@ fn checkout_tree_except(
     tree: &Oid,
     leave: &HashMap<String, IndexEntry>,
 ) -> Result<(), RemoteError> {
-    let policy = CheckoutPolicy::load(repo, work);
+    let mut policy = CheckoutPolicy::load(repo, work);
+    // The attributes that apply are the ones being checked out: on a clone
+    // the work tree has no `.gitattributes` yet, and on a switch it still
+    // has the old one (gitattributes(5), checkout direction).
+    if let Some(text) = root_gitattributes(repo, tree) {
+        policy.replace_root_attributes(&text);
+    }
     let index_seconds =
         fs::metadata(repo.index_path()).map_or(0, |file| arks_index::file_times(&file).2);
     let prior = load_stage0_index(repo)?;
@@ -551,6 +568,7 @@ fn write_cached_blob(
     } else {
         room::for_a_file(path)?;
         let payload = apply_smudge(repo, work, rel, &blob.payload)?;
+        let payload = policy.expand_ident(work, rel, oid, payload);
         let out = policy.normalize_checkout(work, rel, &payload);
         fs::write(path, out.as_ref()).map_err(|e| RemoteError::Msg(e.to_string()))?;
         #[cfg(unix)]
@@ -828,6 +846,9 @@ struct CheckoutPolicy {
     autocrlf: Option<String>,
     core_eol: Option<String>,
     base_lines: Vec<AttrLine>,
+    /// How many of `base_lines` come from the global attributes file; the
+    /// rest are the top-level `.gitattributes`.
+    global_len: usize,
     info_lines: Vec<AttrLine>,
     macros: BTreeMap<String, Vec<(String, AttrValue)>>,
 }
@@ -867,6 +888,7 @@ impl CheckoutPolicy {
         if let Some(g) = &global_attr {
             add_attr_file(g, "", false, &mut base_lines, &mut macros);
         }
+        let global_len = base_lines.len();
         add_attr_file(
             &work.join(".gitattributes"),
             "",
@@ -890,9 +912,46 @@ impl CheckoutPolicy {
             autocrlf,
             core_eol,
             base_lines,
+            global_len,
             info_lines,
             macros,
         }
+    }
+
+    /// Use `text` as the top-level `.gitattributes` in place of the file
+    /// the work tree had when the policy was loaded.
+    fn replace_root_attributes(&mut self, text: &str) {
+        let info = self.base_lines.split_off(self.global_len);
+        drop(info);
+        add_attr_text(text, "", true, &mut self.base_lines, &mut self.macros);
+    }
+
+    /// `ident`: `$Id$` in a text blob becomes `$Id: <blob object name> $`
+    /// in the work tree (gitattributes(5)).
+    fn expand_ident(&self, work: &Path, rel: &str, oid: &Oid, payload: Vec<u8>) -> Vec<u8> {
+        const KEYWORD: &[u8] = b"$Id$";
+        if !payload.windows(KEYWORD.len()).any(|w| w == KEYWORD)
+            || is_binary_bytes(&payload)
+            || !matches!(
+                self.attrs_for_path(work, rel).get("ident"),
+                Some(AttrValue::Set)
+            )
+        {
+            return payload;
+        }
+        let expanded = format!("$Id: {} $", oid.to_hex()).into_bytes();
+        let mut out = Vec::with_capacity(payload.len() + 64);
+        let mut i = 0;
+        while i < payload.len() {
+            if payload[i..].starts_with(KEYWORD) {
+                out.extend_from_slice(&expanded);
+                i += KEYWORD.len();
+            } else {
+                out.push(payload[i]);
+                i += 1;
+            }
+        }
+        out
     }
 
     /// Whether `file` can be executed as `e` says, where the modes of files count.
@@ -954,13 +1013,13 @@ impl CheckoutPolicy {
         Cow::Owned(out)
     }
 
-    /// Whether a filter, `ident` or another encoding stands between the file and its
+    /// Whether a filter or another encoding stands between the file and its
     /// blob. Such a file cannot be compared here; its entry stays as it is.
     fn has_filter(&self, work: &Path, rel: &str) -> bool {
         let attrs = self.attrs_for_path(work, rel);
-        ["filter", "working-tree-encoding", "ident"]
+        ["filter", "working-tree-encoding"]
             .iter()
-            .any(|name| matches!(attrs.get(*name), Some(AttrValue::Value(_) | AttrValue::Set)))
+            .any(|name| matches!(attrs.get(*name), Some(AttrValue::Value(v)) if !v.is_empty()))
     }
 
     fn attrs_for_path(&self, work: &Path, rel: &str) -> BTreeMap<String, AttrValue> {
@@ -1033,6 +1092,16 @@ fn add_attr_file(
     let Ok(text) = fs::read_to_string(path) else {
         return;
     };
+    add_attr_text(&text, base, macros_ok, lines, macros);
+}
+
+fn add_attr_text(
+    text: &str,
+    base: &str,
+    macros_ok: bool,
+    lines: &mut Vec<AttrLine>,
+    macros: &mut BTreeMap<String, Vec<(String, AttrValue)>>,
+) {
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {

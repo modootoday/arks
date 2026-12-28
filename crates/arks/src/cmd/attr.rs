@@ -334,13 +334,10 @@ fn has_bare_cr(data: &[u8]) -> bool {
 }
 
 /// Whether the content of `rel` can be compared only by running a filter
-/// command, converting its encoding or taking back an expanded `$Id$`
-/// (gitattributes(5), `filter`, `working-tree-encoding` and `ident`).
+/// command or converting its encoding (gitattributes(5), `filter` and
+/// `working-tree-encoding`).
 pub(crate) fn has_filter(repo: &arks_repo::Repository, work: &Path, rel: &str) -> bool {
     let attrs = Attributes::load(work, repo.git_dir(), rel).for_path(rel);
-    if matches!(attrs.get("ident"), Some(AttrValue::Set)) {
-        return true;
-    }
     let value = |name: &str| match attrs.get(name) {
         Some(AttrValue::Value(v)) if !v.is_empty() => Some(v.as_str()),
         _ => None,
@@ -435,7 +432,7 @@ impl EolConfig {
             }
             _ => {}
         }
-        let back = self.normalize_checkout(work, git_dir, rel, stored);
+        let back = self.normalize_checkout_eol(work, git_dir, rel, stored);
         if back.as_ref() == raw {
             return None;
         }
@@ -525,6 +522,25 @@ impl EolConfig {
         eol
     }
 
+    /// The line-ending part of [`Self::normalize_checkin_for_entry`], without
+    /// the `ident` step.
+    pub fn normalize_checkin_eol_for_entry<'a>(
+        &self,
+        repo: &arks_repo::Repository,
+        work: &Path,
+        rel: &str,
+        entry_oid: Option<&arks_oid::Oid>,
+        payload: &'a [u8],
+    ) -> std::borrow::Cow<'a, [u8]> {
+        self.normalize_checkin_eol_with(work, repo.git_dir(), rel, payload, || {
+            entry_oid.is_some_and(|oid| {
+                repo.store()
+                    .get_shared(oid)
+                    .is_ok_and(|obj| obj.payload.contains(&b'\r'))
+            })
+        })
+    }
+
     fn normalize_checkin_eol_with<'a, F>(
         &self,
         work: &Path,
@@ -592,6 +608,59 @@ impl EolConfig {
     /// Convert canonical LF blob bytes into worktree EOL representation on checkout
     /// per gitattributes(5) (`-text`/`binary`, `eol=crlf|lf`, `text`/`text=auto`, `core.autocrlf`, `core.eol`).
     pub fn normalize_checkout<'a>(
+        &self,
+        work: &Path,
+        git_dir: &Path,
+        rel: &str,
+        payload: &'a [u8],
+    ) -> std::borrow::Cow<'a, [u8]> {
+        const KEYWORD: &[u8] = b"$Id$";
+        let has_keyword = payload.windows(KEYWORD.len()).any(|w| w == KEYWORD);
+        if !has_keyword
+            || is_binary_bytes(payload)
+            || !matches!(
+                Attributes::load(work, git_dir, rel)
+                    .for_path(rel)
+                    .get("ident"),
+                Some(AttrValue::Set)
+            )
+        {
+            return self.normalize_checkout_eol(work, git_dir, rel, payload);
+        }
+        // `ident`: `$Id$` becomes `$Id: <blob object name> $` before the
+        // line-ending conversion (gitattributes(5)).
+        let format = match arks_config::ConfigSet::load(Some(git_dir))
+            .get("extensions.objectformat")
+            .as_deref()
+        {
+            Some("sha256") => arks_store::ObjectFormat::Sha256,
+            _ => arks_store::ObjectFormat::Sha1,
+        };
+        let Ok(oid) = arks_object::RawObject::new(arks_object::ObjectKind::Blob, payload.to_vec())
+            .oid(format)
+        else {
+            return self.normalize_checkout_eol(work, git_dir, rel, payload);
+        };
+        let expanded_keyword = format!("$Id: {} $", oid.to_hex()).into_bytes();
+        let mut expanded = Vec::with_capacity(payload.len() + 64);
+        let mut i = 0;
+        while i < payload.len() {
+            if payload[i..].starts_with(KEYWORD) {
+                expanded.extend_from_slice(&expanded_keyword);
+                i += KEYWORD.len();
+            } else {
+                expanded.push(payload[i]);
+                i += 1;
+            }
+        }
+        std::borrow::Cow::Owned(
+            self.normalize_checkout_eol(work, git_dir, rel, &expanded)
+                .into_owned(),
+        )
+    }
+
+    /// The line-ending part of [`Self::normalize_checkout`].
+    fn normalize_checkout_eol<'a>(
         &self,
         work: &Path,
         git_dir: &Path,
