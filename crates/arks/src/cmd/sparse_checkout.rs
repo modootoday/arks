@@ -403,6 +403,12 @@ impl Before {
         })
     }
 
+    /// Whether another branch or commit is checked out.
+    fn has_left_head(&self) -> bool {
+        let head = |repo: arks_repo::Repository| fs::read(repo.git_dir().join("HEAD")).ok();
+        open_repo().ok().and_then(head) != self.position.0
+    }
+
     fn has_moved(&self) -> bool {
         let now = |repo| Some(position(&repo, &read_index(&repo).ok()?.entries));
         open_repo().ok().and_then(now).as_ref() != Some(&self.position)
@@ -476,20 +482,29 @@ pub fn cmd_pull(args: &[String]) -> CliResult<()> {
 /// `checkout <paths>` brings the files that were asked for; only a switch, also to the branch
 /// that is checked out, keeps out what is outside.
 pub fn cmd_checkout(args: &[String]) -> CliResult<()> {
-    switching(crate::cmd::cmd_checkout, args, takes_paths(args))
+    let paths = takes_paths(args);
+    // A name that only a remote has as a branch looks like a path before the branch is made.
+    switching(crate::cmd::cmd_checkout, args, |before| {
+        paths && !before.has_left_head()
+    })
 }
 
 pub fn cmd_switch(args: &[String]) -> CliResult<()> {
-    switching(crate::cmd::cmd_switch, args, only_makes_a_branch(args))
+    let stays = only_makes_a_branch(args);
+    switching(crate::cmd::cmd_switch, args, |_| stays)
 }
 
-/// `stays`: the command leaves the files outside of the patterns alone.
-fn switching(verb: fn(&[String]) -> CliResult<()>, args: &[String], stays: bool) -> CliResult<()> {
-    let Some(before) = Before::of_sparse().filter(|_| !stays) else {
+/// `stays`: the command has left the files outside of the patterns alone.
+fn switching(
+    verb: fn(&[String]) -> CliResult<()>,
+    args: &[String],
+    stays: impl Fn(&Before) -> bool,
+) -> CliResult<()> {
+    let Some(before) = Before::of_sparse() else {
         return verb(args);
     };
     let result = verb(args);
-    if result.is_err() && !before.has_moved() {
+    if stays(&before) || result.is_err() && !before.has_moved() {
         return result;
     }
     result.and(restore_sparsity(true, &before))
