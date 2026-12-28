@@ -1,7 +1,7 @@
 //! Index staging (`git add`) and pathspec helpers.
 
 use super::apply_clean_filter;
-use crate::cmd::shared::{effective_file_mode, file_mode, file_times, trust_filemode};
+use crate::cmd::shared::{TrustedModes, effective_file_mode, file_times};
 use crate::error::{CliError, CliResult};
 use crate::util::{cwd, open_repo, read_index, work_tree, write_index};
 use arks_index::{IndexEntry, sort_entries};
@@ -128,7 +128,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
     }
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
-    let trust_fm = trust_filemode(&repo);
+    let trusted = TrustedModes::of(&repo);
     let cwd_is_work = cwd().ok().as_deref() == Some(work.as_path());
     let _lock = crate::index_lock::hold(&repo)?;
     let mut index = read_index(&repo)?;
@@ -382,10 +382,8 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                 if chmod_mode.is_none() && !renormalize {
                     let expected_mode = if is_link {
                         0o120000
-                    } else if !trust_fm && (existing.mode & 0o170000) == 0o100000 {
-                        existing.mode
                     } else {
-                        file_mode(&meta)
+                        effective_file_mode(&meta, Some(existing.mode), trusted, None)
                     };
                     if existing.mode == expected_mode
                         && crate::cmd::shared::index_stat_matches_clean(
@@ -533,7 +531,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                     &rel,
                     existing_oid.as_ref(),
                     existing_mode,
-                    trust_fm,
+                    trusted,
                     chmod_mode,
                     format,
                 )?;
@@ -569,7 +567,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
                                 rel,
                                 existing_oid.as_ref(),
                                 existing_mode,
-                                trust_fm,
+                                trusted,
                                 chmod_mode,
                                 format,
                             )?);
@@ -673,7 +671,7 @@ fn stage_blob_entry(
     rel: &str,
     existing_oid: Option<&arks_oid::Oid>,
     existing_mode: Option<u32>,
-    trust_fm: bool,
+    trusted: TrustedModes,
     chmod_mode: Option<u32>,
     format: arks_store::ObjectFormat,
 ) -> CliResult<IndexEntry> {
@@ -701,7 +699,7 @@ fn stage_blob_entry(
         }
         (
             payload,
-            effective_file_mode(&meta, existing_mode, trust_fm, chmod_mode),
+            effective_file_mode(&meta, existing_mode, trusted, chmod_mode),
         )
     };
     let size = if is_link {

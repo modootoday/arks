@@ -1162,25 +1162,42 @@ pub(crate) fn file_mode(meta: &fs::Metadata) -> u32 {
 /// Returns `true` when `core.filemode` is trusted on this platform.
 /// Always `false` on non-Unix hosts (e.g. Windows NTFS) where the POSIX `+x` bit is unsupported.
 pub(crate) fn trust_filemode(repo: &Repository) -> bool {
-    if !cfg!(unix) {
-        return false;
-    }
-    let cfg = arks_config::ConfigSet::load(Some(repo.common_dir()));
-    cfg.get_bool("core.filemode").unwrap_or(true)
+    TrustedModes::of(repo).execute
 }
 
-/// Computes the staged blob mode for a worktree entry, preserving an existing regular file mode
-/// (such as `0o100755`, else `0o100644`) when `trust_filemode` is `false` unless an explicit `--chmod` is given.
+/// Which parts of the mode of a file in the work tree count for the index.
+#[derive(Clone, Copy)]
+pub(crate) struct TrustedModes {
+    execute: bool,
+    links: bool,
+}
+
+impl TrustedModes {
+    pub(crate) fn of(repo: &Repository) -> Self {
+        let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+        Self {
+            execute: cfg!(unix) && config.get_bool("core.filemode").unwrap_or(true),
+            links: config.get_bool("core.symlinks").unwrap_or(true),
+        }
+    }
+}
+
+/// The mode that the index gets for a file that is no link. Where the disk has no links, a file
+/// stands for the one that the index holds. Where the execute bit does not count, the index
+/// keeps the one that it has, unless `--chmod` gives another.
 pub(crate) fn effective_file_mode(
     meta: &fs::Metadata,
     existing_mode: Option<u32>,
-    trust_filemode: bool,
+    trusted: TrustedModes,
     chmod_mode: Option<u32>,
 ) -> u32 {
+    if existing_mode == Some(0o120000) && !trusted.links && meta.is_file() {
+        return 0o120000;
+    }
     if let Some(m) = chmod_mode {
         return m;
     }
-    if !trust_filemode && meta.is_file() {
+    if !trusted.execute && meta.is_file() {
         // A file that is new to the index has no execute bit then.
         return existing_mode
             .filter(|old| old & 0o170000 == 0o100000)

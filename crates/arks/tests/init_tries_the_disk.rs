@@ -223,3 +223,41 @@ fn stash_records_a_new_file_without_the_bit() {
     let tree = place.ok("src", "ls-tree -r stash@{0}^3");
     assert!(tree.starts_with("100644 blob "), "{tree}");
 }
+
+/// With `core.symlinks=false` a file stands for a link of the index.
+#[test]
+fn a_file_in_the_place_of_a_link_is_recorded_as_a_link() {
+    for line in [
+        "add .",
+        "add -A",
+        "add -u",
+        "add l",
+        "add --renormalize l",
+        "commit -qam two",
+        "commit -qm two l",
+        "update-index l",
+        "update-index --add l",
+    ] {
+        for text in ["f", "other"] {
+            let place = Place::new();
+            place.ok(".", "init -q -b main r");
+            place.ok("r", "config core.symlinks false");
+            let file = |name: &str| place.top.join("r").join(name);
+            fs::write(file("f"), "1\n").unwrap();
+            fs::write(place.top.join("text"), "f").unwrap();
+            place.ok("r", "add f");
+            let id = place.ok("r", "hash-object -w --no-filters ../text");
+            let link = format!("update-index --add --cacheinfo 120000,{},l", id.trim());
+            place.ok("r", &link);
+            place.ok("r", "commit -qm one");
+            fs::write(file("l"), text).unwrap();
+            if text == "f" && line.starts_with("commit") {
+                assert_eq!(place.run("r", line).status.code(), Some(1), "{line}");
+            } else {
+                place.ok("r", line);
+            }
+            assert_eq!(place.modes(), "100644 f,120000 l,", "{line}");
+            assert_eq!(place.ok("r", "cat-file blob :l"), text, "{line}");
+        }
+    }
+}

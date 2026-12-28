@@ -4,7 +4,7 @@
 
 use super::unread::Known;
 use super::{CE_INTENT_TO_ADD, CE_SKIP_WORKTREE, Ui, entry_from_stat, has_ext};
-use crate::cmd::shared::{effective_file_mode, read_link_git_bytes, trust_filemode};
+use crate::cmd::shared::{TrustedModes, effective_file_mode, read_link_git_bytes};
 use crate::cmd::submodule_state::open_submodule_repo;
 use crate::error::CliResult;
 use arks_index::{CE_VALID, IndexEntry};
@@ -27,7 +27,7 @@ enum Found {
 
 impl Ui<'_> {
     pub(super) fn refresh(&mut self, really: bool) -> CliResult<()> {
-        let trusted = trust_filemode(self.repo);
+        let trusted = TrustedModes::of(self.repo);
         let mut lines = Vec::new();
         let mut unmerged = BTreeSet::new();
         for e in &mut self.index.entries {
@@ -95,7 +95,7 @@ fn find_submodule(e: &IndexEntry, dir: &Path) -> Found {
 fn find_file(
     repo: &Repository,
     known: Known,
-    trusted: bool,
+    trusted: TrustedModes,
     e: &IndexEntry,
     file: &Path,
 ) -> CliResult<Found> {

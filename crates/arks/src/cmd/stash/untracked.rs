@@ -4,7 +4,7 @@
 
 use super::{PushOpts, Selected, Untracked, put};
 use crate::cmd::attr::EolConfig;
-use crate::cmd::shared::{effective_file_mode, trust_filemode};
+use crate::cmd::shared::{TrustedModes, effective_file_mode};
 use crate::error::CliResult;
 use crate::util::read_index;
 use arks_index::{IndexEntry, sort_entries};
@@ -116,7 +116,7 @@ pub(super) fn entries(
             ent.mode = 0o120000;
             ent.size = byte_len.min(u32::MAX as usize) as u32;
         } else {
-            ent.mode = effective_file_mode(&meta, None, trust_filemode(repo), None);
+            ent.mode = effective_file_mode(&meta, None, TrustedModes::of(repo), None);
         }
         u_entries.push(ent);
     }
