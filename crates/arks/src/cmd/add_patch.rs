@@ -18,7 +18,7 @@ use arks_object::{ObjectKind, RawObject, Tree, TreeMode};
 use arks_oid::Oid;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -472,6 +472,9 @@ fn tree_entries(
 
 fn commit_tree(repo: &Repository, rev: &str) -> CliResult<BTreeMap<String, (u32, Oid)>> {
     let oid = crate::cmd::shared::resolve_rev(repo, rev)?;
+    if oid == crate::cmd::switch_tree::empty_tree(repo)? {
+        return Ok(BTreeMap::new());
+    }
     let tree =
         crate::cmd::shared::peel_to_kind(repo, &oid, crate::cmd::shared::ObjKind::Tree, rev)?;
     let mut m = BTreeMap::new();
@@ -479,8 +482,33 @@ fn commit_tree(repo: &Repository, rev: &str) -> CliResult<BTreeMap<String, (u32,
     Ok(m)
 }
 
-fn blob(repo: &Repository, oid: &Oid) -> Vec<u8> {
-    repo.get_object(oid).map(|o| o.payload).unwrap_or_default()
+/// A side of a path before its contents are read.
+enum Source {
+    /// From a tree or the index.
+    Entry(Option<(u32, Oid)>),
+    Read(Side),
+}
+
+/// What `entry` holds. An object that is not there is an error: taken for an empty file it would
+/// be written over a file with contents. It is not needed when `other` has these contents.
+fn contents(repo: &Repository, entry: Option<(u32, Oid)>, other: &Side) -> CliResult<Side> {
+    let Some((mode, oid)) = entry else {
+        return Ok(None);
+    };
+    if mode == 0o160_000 {
+        return Ok(Some((mode, Vec::new())));
+    }
+    let bytes = match (repo.get_object(&oid), other) {
+        (Ok(object), _) => object.payload,
+        (Err(_), Some((_, bytes)))
+            if RawObject::new(ObjectKind::Blob, bytes.clone()).oid(repo.object_format())?
+                == oid =>
+        {
+            bytes.clone()
+        }
+        (Err(e), _) => return Err(e.into()),
+    };
+    Ok(Some((mode, bytes)))
 }
 
 fn read_worktree(work: &Path, path: &str, existing_mode: Option<u32>, trust_fm: bool) -> Side {
@@ -528,50 +556,62 @@ fn collect(
             idx.insert(e.path.clone(), (e.mode, e.oid, ita));
         }
     }
-    let idx_side = |p: &str| -> Side {
-        idx.get(p)
-            .filter(|(_, _, ita)| !ita)
-            .map(|(m, o, _)| (*m, blob(repo, o)))
+    let idx_side = |p: &str| {
+        let entry = idx.get(p).filter(|(_, _, ita)| !ita);
+        Source::Entry(entry.map(|(m, o, _)| (*m, *o)))
     };
+    let work_side = |p: &str, existing| Source::Read(read_worktree(&work, p, existing, trust_fm));
     let tree = |r: &str| -> CliResult<BTreeMap<String, (u32, Oid)>> {
         match commit_tree(repo, r) {
             Ok(t) => Ok(t),
-            Err(_) if r == "HEAD" => Ok(BTreeMap::new()),
+            // There is no commit yet. One that cannot be read is not a commit without files.
+            Err(_) if r == "HEAD" && repo.head_oid().is_err() => Ok(BTreeMap::new()),
             Err(e) => Err(e),
         }
     };
-    let tree_side = |t: &BTreeMap<String, (u32, Oid)>, p: &str| -> Side {
-        t.get(p).map(|(m, o)| (*m, blob(repo, o)))
+    let tree_side = |t: &BTreeMap<String, (u32, Oid)>, p: &str| Source::Entry(t.get(p).copied());
+    let with_index = |t: &BTreeMap<String, (u32, Oid)>| -> BTreeSet<String> {
+        t.keys().chain(idx.keys()).cloned().collect()
     };
     let mut out = Vec::new();
-    let mut push = |p: &str, a: Side, b: Side| {
-        if a != b && in_pathspec(specs, p) {
+    let mut push = |p: &str, a: Source, b: Source| -> CliResult<()> {
+        if !in_pathspec(specs, p) {
+            return Ok(());
+        }
+        let (a, b) = match (a, b) {
+            (Source::Entry(a), Source::Entry(b)) if a == b => return Ok(()),
+            (Source::Entry(a), Source::Entry(b)) => {
+                (contents(repo, a, &None)?, contents(repo, b, &None)?)
+            }
+            (Source::Entry(a), Source::Read(b)) => (contents(repo, a, &b)?, b),
+            (Source::Read(a), Source::Entry(b)) => {
+                let b = contents(repo, b, &a)?;
+                (a, b)
+            }
+            (Source::Read(a), Source::Read(b)) => (a, b),
+        };
+        if a != b {
             out.push((p.to_string(), a, b));
         }
+        Ok(())
     };
     match mode {
         PatchMode::Stage | PatchMode::CheckoutIndex => {
             for p in idx.keys() {
                 let existing = idx.get(p).map(|(m, _, _)| *m);
-                push(p, idx_side(p), read_worktree(&work, p, existing, trust_fm));
+                push(p, idx_side(p), work_side(p, existing))?;
             }
         }
         PatchMode::ResetHead => {
             let t = tree("HEAD")?;
-            let mut paths: Vec<&String> = t.keys().chain(idx.keys()).collect();
-            paths.sort();
-            paths.dedup();
-            for p in paths {
-                push(p, tree_side(&t, p), idx_side(p));
+            for p in with_index(&t) {
+                push(&p, tree_side(&t, &p), idx_side(&p))?;
             }
         }
         PatchMode::ResetNothead => {
             let t = tree(rev.unwrap_or("HEAD"))?;
-            let mut paths: Vec<&String> = t.keys().chain(idx.keys()).collect();
-            paths.sort();
-            paths.dedup();
-            for p in paths {
-                push(p, idx_side(p), tree_side(&t, p));
+            for p in with_index(&t) {
+                push(&p, idx_side(&p), tree_side(&t, &p))?;
             }
         }
         PatchMode::Stash => {
@@ -579,45 +619,23 @@ fn collect(
             let t = tree("HEAD")?;
             for p in t.keys() {
                 let existing = t.get(p).map(|(m, _)| *m);
-                push(
-                    p,
-                    tree_side(&t, p),
-                    read_worktree(&work, p, existing, trust_fm),
-                );
+                push(p, tree_side(&t, p), work_side(p, existing))?;
             }
         }
         PatchMode::CheckoutHead | PatchMode::WorktreeHead => {
             let t = tree(rev.unwrap_or("HEAD"))?;
-            let mut paths: Vec<&String> = t.keys().chain(idx.keys()).collect();
-            paths.sort();
-            paths.dedup();
-            for p in paths {
-                let existing = idx
-                    .get(p)
-                    .map(|(m, _, _)| *m)
-                    .or_else(|| t.get(p).map(|(m, _)| *m));
-                push(
-                    p,
-                    tree_side(&t, p),
-                    read_worktree(&work, p, existing, trust_fm),
-                );
+            for p in with_index(&t) {
+                let recorded = || t.get(&p).map(|(m, _)| *m);
+                let existing = idx.get(&p).map(|(m, _, _)| *m).or_else(recorded);
+                push(&p, tree_side(&t, &p), work_side(&p, existing))?;
             }
         }
         PatchMode::CheckoutNothead | PatchMode::WorktreeNothead => {
             let t = tree(rev.unwrap_or("HEAD"))?;
-            let mut paths: Vec<&String> = t.keys().chain(idx.keys()).collect();
-            paths.sort();
-            paths.dedup();
-            for p in paths {
-                let existing = idx
-                    .get(p)
-                    .map(|(m, _, _)| *m)
-                    .or_else(|| t.get(p).map(|(m, _)| *m));
-                push(
-                    p,
-                    read_worktree(&work, p, existing, trust_fm),
-                    tree_side(&t, p),
-                );
+            for p in with_index(&t) {
+                let recorded = || t.get(&p).map(|(m, _)| *m);
+                let existing = idx.get(&p).map(|(m, _, _)| *m).or_else(recorded);
+                push(&p, work_side(&p, existing), tree_side(&t, &p))?;
             }
         }
     }
@@ -1278,18 +1296,22 @@ pub(crate) fn run_files(
                 }
                 PatchMode::CheckoutHead | PatchMode::CheckoutNothead => {
                     // The same hunks must also apply to the index entry.
-                    let index_side = read_index(&repo)?
+                    let entry = read_index(&repo)?
                         .entries
                         .iter()
                         .find(|e| e.path == f.path && e.stage() == 0)
-                        .map(|e| (e.mode, blob(&repo, &e.oid)));
+                        .map(|e| (e.mode, e.oid));
+                    // To one that cannot be read they do not.
+                    let index_side = contents(&repo, entry, &None);
                     let reverse = mode == PatchMode::CheckoutHead;
                     let index_result = match (&index_side, &result) {
                         (_, None) => Some(None),
-                        (Some((m, b)), Some((rm, _))) => apply_checked(b, &f.hunks, &yes, reverse)
-                            .map(|bytes| Some((if *m == *rm { *m } else { *rm }, bytes))),
-                        (None, Some(_)) if f.old.is_none() != reverse => Some(result.clone()),
-                        (None, Some(_)) => None,
+                        (Ok(Some((m, b))), Some((rm, _))) => {
+                            apply_checked(b, &f.hunks, &yes, reverse)
+                                .map(|bytes| Some((if *m == *rm { *m } else { *rm }, bytes)))
+                        }
+                        (Ok(None), Some(_)) if f.old.is_none() != reverse => Some(result.clone()),
+                        (_, Some(_)) => None,
                     };
                     match index_result {
                         Some(ir) => {

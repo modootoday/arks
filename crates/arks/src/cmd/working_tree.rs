@@ -36,11 +36,7 @@ pub fn cmd_restore(args: &[String]) -> CliResult<()> {
     let source = p.value("source");
     if staged || source.is_some() {
         let repo = open_repo()?;
-        let tree = crate::cmd::restore_source::tree_of(&repo, source.as_deref())?;
-        if p.on("patch") {
-            // What cannot be read here is no change to ask about.
-            crate::cmd::switch_tree::commit_files(&repo, &tree)?;
-        }
+        crate::cmd::restore_source::tree_of(&repo, source.as_deref())?;
     }
     let mut paths = p.args();
     paths.extend(p.after_dashdash());
