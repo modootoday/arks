@@ -85,6 +85,13 @@ impl Place {
         ]
     }
 
+    /// What a file holds that is no link.
+    fn plain_file(&self, name: &str) -> String {
+        let file = self.top.join(name);
+        assert!(fs::symlink_metadata(&file).unwrap().is_file());
+        fs::read_to_string(file).unwrap()
+    }
+
     /// Mode and name of every entry of the index of `r`.
     fn modes(&self) -> String {
         let entries = self.ok("r", "ls-files -s");
@@ -305,5 +312,34 @@ fn a_resolved_conflict_has_the_mode_of_our_side() {
             place.ok("r", line);
             assert_eq!(place.modes(), format!("{mode} f,"), "{sides:?} {line}");
         }
+    }
+}
+
+#[test]
+fn a_link_of_another_branch_is_written_as_a_file() {
+    let lines = [
+        "switch -q other",
+        "checkout -q other",
+        "merge -q other",
+        "merge -q --no-ff -m two other",
+        "pull -q --no-rebase . other",
+        "rebase -q other",
+        "cherry-pick other",
+        "cherry-pick -n other",
+        "reset -q --keep other",
+        "reset -q --merge other",
+    ];
+    for line in lines {
+        let place = Place::new();
+        place.ok("src", "config core.symlinks false");
+        let id = place.ok("src", "rev-parse HEAD:f");
+        let entry = format!("120000,{},l", id.trim());
+        place.ok("src", &format!("update-index --add --cacheinfo {entry}"));
+        place.ok("src", "commit -qm two");
+        place.ok("src", "branch other");
+        place.ok("src", "reset -q --hard HEAD~1");
+        place.ok("src", line);
+        assert_eq!(place.plain_file("src/l"), "1\n", "{line}");
+        assert_eq!(place.ok("src", "diff --name-only"), "", "{line}");
     }
 }

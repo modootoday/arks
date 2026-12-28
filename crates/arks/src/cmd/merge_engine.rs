@@ -646,14 +646,7 @@ fn write_blob(repo: &Repository, work: &Path, path: &str, s: &Side) -> CliResult
     }
     if s.mode == 0o120000 {
         let _ = fs::remove_file(&abs);
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let target = std::ffi::OsStr::from_bytes(&obj.payload);
-            std::os::unix::fs::symlink(target, &abs)?;
-        }
-        #[cfg(not(unix))]
-        fs::write(&abs, &obj.payload)?;
+        crate::cmd::entry_mode::write_link(repo, &abs, &obj.payload)?;
     } else {
         fs::write(&abs, &obj.payload)?;
         set_exec(&abs, s.mode)?;

@@ -1516,7 +1516,7 @@ pub(crate) fn trust_filemode(repo: &Repository) -> bool {
 #[derive(Clone, Copy)]
 pub(crate) struct TrustedModes {
     execute: bool,
-    links: bool,
+    pub(crate) links: bool,
 }
 
 impl TrustedModes {

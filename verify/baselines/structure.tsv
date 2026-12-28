@@ -146,7 +146,7 @@ duplicate	crates/arks/src/cmd/porcelain_opts.rs	60
 duplicate	crates/arks/src/cmd/range_diff/mod.rs	20
 duplicate	crates/arks/src/cmd/rebase.rs	30
 duplicate	crates/arks/src/cmd/remote_admin.rs	30
-duplicate	crates/arks/src/cmd/replay.rs	50
+duplicate	crates/arks/src/cmd/replay.rs	20
 duplicate	crates/arks/src/cmd/request_pull.rs	10
 duplicate	crates/arks/src/cmd/rev_list.rs	60
 duplicate	crates/arks/src/cmd/revwalk.rs	80
