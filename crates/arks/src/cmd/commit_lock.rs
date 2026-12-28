@@ -1,6 +1,7 @@
-//! `index.lock` of a commit that stages something itself: with `-a`, `-p` or paths.
+//! `index.lock` of a commit.
 //!
-//! What it stages goes into the lock file, which its hooks and its editor are told of. The lock
+//! A plain commit has it from before it reads the index until it has written it, which is before
+//! the first hook runs. What a commit stages itself, with `-a`, `-p` or paths, goes into the lock file, which its hooks and its editor are told of. The lock
 //! becomes the index when the branch has moved. Without a commit it goes, and the index is as it
 //! was before.
 //!
@@ -12,6 +13,29 @@ use arks_index::{IndexLockGuard, index_lock_path};
 use arks_repo::{IndexStandIn, Repository};
 use std::fs;
 
+pub(super) enum CommitLock {
+    Staged(StagedInLock),
+    Plain(IndexLockGuard),
+}
+
+impl CommitLock {
+    pub(super) fn new(repo: &Repository, stages: bool) -> CliResult<Self> {
+        if stages {
+            return StagedInLock::new(repo).map(Self::Staged);
+        }
+        let lock = first_readable(repo, crate::index_lock::hold(repo))?;
+        Ok(Self::Plain(lock))
+    }
+}
+
+/// An index that cannot be read counts before a lock of another command.
+fn first_readable(repo: &Repository, lock: CliResult<IndexLockGuard>) -> CliResult<IndexLockGuard> {
+    if lock.is_err() {
+        read_index(repo)?;
+    }
+    lock
+}
+
 /// While this lives, commands of this process read and write the lock file as the index.
 pub(super) struct StagedInLock {
     stand_in: IndexStandIn,
@@ -19,13 +43,9 @@ pub(super) struct StagedInLock {
 }
 
 impl StagedInLock {
-    pub(super) fn new(repo: &Repository) -> CliResult<Self> {
+    fn new(repo: &Repository) -> CliResult<Self> {
         let index = repo.index_path();
-        let lock = crate::index_lock::keep(repo).or_else(|why| {
-            // An index that cannot be read counts first.
-            read_index(repo)?;
-            Err(why)
-        })?;
+        let lock = first_readable(repo, crate::index_lock::keep(repo))?;
         let file = index_lock_path(&index);
         let is_there = index.exists();
         if is_there {

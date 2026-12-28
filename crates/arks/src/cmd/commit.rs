@@ -11,12 +11,12 @@
 use crate::cmd::commit_amend::{leaves_nothing, show_nothing};
 use crate::cmd::commit_at_stop;
 use crate::cmd::commit_author::GivenAuthor;
-use crate::cmd::commit_lock::StagedInLock;
+use crate::cmd::commit_lock::CommitLock;
 use crate::cmd::commit_paths::{
     check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
 };
 use crate::cmd::commit_staged::{
-    HookIndex, Staged, after_pre_commit, move_head, staged, tree_of, tree_to_commit,
+    HookIndex, Staged, after_pre_commit, keep_tree, move_head, staged, tree_of, tree_to_commit,
 };
 use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_dated};
 use crate::cmd::dry_run_index::{self, DryRunIndex};
@@ -509,8 +509,8 @@ fn clear_assume_unchanged(pathspecs: &[String]) -> CliResult<()> {
 /// Stage what the commit takes and return the index entries to commit (plus the
 /// original `Index` when committing the full stage-0 index cleanly for `TREE` stamping).
 ///
-/// `lock` gets the one of a commit that stages something itself.
-fn prepare_index(o: &Opts, lock: &mut Option<StagedInLock>) -> CliResult<Staged> {
+/// `lock` gets the one of the commit; a dry run has none.
+fn prepare_index(o: &Opts, lock: &mut Option<CommitLock>) -> CliResult<Staged> {
     // `--only` (the default with paths) commits HEAD plus the named paths: what
     // the merge brought into the other files would be missing from the result
     // while both parents are recorded. Git refuses too (git-commit(1)).
@@ -526,10 +526,10 @@ fn prepare_index(o: &Opts, lock: &mut Option<StagedInLock>) -> CliResult<Staged>
         check_pathspecs_known(&o.pathspecs)?;
     }
     let repo = open_repo()?;
-    if !o.dry_run && stages(o) {
-        *lock = Some(StagedInLock::new(&repo)?);
-    } else {
+    if o.dry_run {
         dry_run_index::refuse_locked(&repo)?;
+    } else {
+        *lock = Some(CommitLock::new(&repo, stages(o))?);
     }
     if o.all {
         cmd_add(&["-u".into()])?;
@@ -826,6 +826,10 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
         })
         .unwrap_or_default();
     let first = tree_of(&mut repo, &entries)?;
+    if let Some(index) = &index {
+        keep_tree(&repo, index, &first);
+    }
+    drop(lock.take_if(|lock| matches!(lock, CommitLock::Plain(_))));
     let may_be_empty = !merge_heads.is_empty() || o.allow_empty || reword;
     let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
     let whole = o.pathspecs.is_empty();
@@ -854,7 +858,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
         return Err(CliError::silent(1));
     }
     let after = after.filter(|_| !reword);
-    let tree = tree_to_commit(&mut repo, first, after, (entries, index))?;
+    let tree = tree_to_commit(&mut repo, first, after, &entries)?;
     let parents: Vec<Oid> = match &prev {
         Some(c) => c.parents.clone(),
         None => head
@@ -950,7 +954,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     let reflog_msg = format!("{what}: {subject}");
     move_head(&mut repo, head.as_ref(), &coid, &reflog_msg)?;
     drop(for_hooks);
-    if let Some(lock) = lock {
+    if let Some(CommitLock::Staged(lock)) = lock {
         lock.keep()?;
     }
     crate::cmd::rerere::auto_rerere(&repo, None)?;

@@ -111,32 +111,30 @@ pub(super) fn tree_to_commit(
     repo: &mut Repository,
     first: (Oid, CacheTree, bool),
     after: Option<Staged>,
-    before: Staged,
+    before: &[IndexEntry],
 ) -> CliResult<Oid> {
     let again = after.is_some() || !first.2;
-    let (entries, index) = after.unwrap_or(before);
-    let (tree, cache_tree, complete) = if again {
-        tree_of(repo, &entries)?
+    let (tree, _, complete) = if again {
+        let entries = after.as_ref().map_or(before, |(entries, _)| entries);
+        tree_of(repo, entries)?
     } else {
         first
     };
     if !complete {
         return Err(CliError::Msg("Error building trees".into()));
     }
-    if let Some(index) = &index {
-        // Now: while the other hooks or the editor run, somebody may stage more.
-        keep_tree(repo, index, tree, &cache_tree);
-    }
     Ok(tree)
 }
 
-/// Keep `tree` in the index that has its files, for the next command.
-fn keep_tree(repo: &Repository, index: &Index, tree: Oid, cache_tree: &CacheTree) {
+/// Keep the tree of [`tree_of`] in the index that has its files, for the next command. This is
+/// before the first hook: while a hook or the editor runs, somebody may stage more.
+pub(super) fn keep_tree(repo: &Repository, index: &Index, first: &(Oid, CacheTree, bool)) {
+    let (tree, cache_tree, complete) = first;
     let known = index.cache_tree(repo.oid_kind()).is_some_and(|known| {
         let entries = known.entry_count as usize == index.entries.len();
-        known.is_valid() && known.oid == Some(tree) && entries
+        known.is_valid() && known.oid == Some(*tree) && entries
     });
-    if !known && repo.index_path().is_file() {
+    if *complete && !(known && repo.index_path().is_file()) {
         let _ = crate::util::write_index_with_cache_tree(repo, index, cache_tree);
     }
 }
