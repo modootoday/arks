@@ -24,7 +24,7 @@ use arks_oid::Oid;
 use arks_refs::RefTarget;
 use arks_repo::Repository;
 use arks_store::ObjectStore;
-use init_place::{Asked, InitPlace, set_kind};
+use init_place::{Asked, InitPlace, first_config, set_kind};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
@@ -199,25 +199,7 @@ pub fn cmd_init(args: &[String]) -> CliResult<()> {
         )?;
     }
     fs::write(git_dir.join("HEAD"), format!("ref: refs/heads/{branch}\n"))?;
-    let bare_cfg = if bare { "true" } else { "false" };
-    let filemode_cfg = if cfg!(unix) { "true" } else { "false" };
-    let mut cfg = if object_format == "sha256" {
-        format!(
-            "[core]\n\trepositoryformatversion = 1\n\tfilemode = {filemode_cfg}\n\tbare = {bare_cfg}\n\tlogallrefupdates = true\n[extensions]\n\tobjectFormat = sha256\n"
-        )
-    } else {
-        format!(
-            "[core]\n\trepositoryformatversion = 0\n\tfilemode = {filemode_cfg}\n\tbare = {bare_cfg}\n\tlogallrefupdates = true\n"
-        )
-    };
-    if let Some(sh) = &shared {
-        cfg = cfg.replacen(
-            &format!("\tbare = {bare_cfg}\n"),
-            &format!("\tbare = {bare_cfg}\n\tsharedrepository = {sh}\n"),
-            1,
-        );
-        cfg.push_str("[receive]\n\tdenyNonFastforwards = true\n");
-    }
+    let cfg = first_config(&git_dir, bare, &object_format, shared.as_deref())?;
     fs::write(git_dir.join("config"), cfg)?;
     set_kind(&git_dir, bare, place.work_tree.as_deref())?;
     if !quiet {

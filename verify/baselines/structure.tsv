@@ -218,7 +218,7 @@ file	crates/arks/src/cmd/blame/mod.rs	1100
 file	crates/arks/src/cmd/bridge/filter_branch/mod.rs	1050
 file	crates/arks/src/cmd/bridge/send_email/mod.rs	1150
 file	crates/arks/src/cmd/commit_graph.rs	1150
-file	crates/arks/src/cmd/core/mod.rs	1200
+file	crates/arks/src/cmd/core/mod.rs	1150
 file	crates/arks/src/cmd/diffcore/emit.rs	1800
 file	crates/arks/src/cmd/diffcore/mod.rs	1100
 file	crates/arks/src/cmd/fast_export.rs	1150
