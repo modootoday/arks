@@ -102,6 +102,7 @@ mod merge_unfinished;
 pub mod midx;
 pub(crate) mod mv_target;
 pub mod notes;
+mod operation;
 pub mod opt_parse;
 pub(crate) mod other_format;
 pub(crate) mod other_repository;

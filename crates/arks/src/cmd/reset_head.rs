@@ -90,11 +90,3 @@ pub(super) fn move_head(
     };
     Ok(())
 }
-
-/// The message of `merge --squash` goes with every kind of reset, and with it what a conflict
-/// in that squash added.
-pub(super) fn forget_squash(repo: &Repository) {
-    if fs::remove_file(repo.git_dir().join("SQUASH_MSG")).is_ok() {
-        let _ = fs::remove_file(repo.git_dir().join("MERGE_MSG"));
-    }
-}

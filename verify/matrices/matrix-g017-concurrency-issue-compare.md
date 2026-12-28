@@ -77,7 +77,7 @@ Local mitigate-with-compat races still unclaimed after Cx-1. Plan: `plan:root/20
 | STASH-001 | Plant `refs/stash.lock` | Stock stash fails | arks refuse STASH-001 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | STASH-002 | Plant `index.lock`; stash pop | Stock pop fails | arks refuse STASH-002 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | REF-021 | Plant `HEAD.lock`; symbolic-ref | Stock fails | arks fail-closed REF-021 | yes | `verify/gates/g017-concurrency-issue-compare` |
-| TOCTOU-003 | Dirty WT; checkout other | Stock overwrite refuse | arks refuse TOCTOU-003 | yes | `verify/gates/g017-concurrency-issue-compare` |
+| TOCTOU-003 | Dirty WT; checkout other | Stock overwrite refuse | arks refuses with the words of git; the edit stays | yes | `verify/gates/g017-concurrency-issue-compare` |
 | MISC-005 | Plant `index.lock`; reset --hard | Stock fails | arks refuse MISC-005 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | CORR-002 | `gc --force` available | Stock offers --force | arks refuse CORR-002 | yes | `verify/gates/g017-concurrency-issue-compare` |
 | LOCK-004 | Plant lock; porcelain add | Stock die-class | arks die-class + LOCK-004 inspect | yes | `verify/gates/g017-concurrency-issue-compare` |
