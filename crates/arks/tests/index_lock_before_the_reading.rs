@@ -757,22 +757,32 @@ fn to_turn_a_cache_off_is_a_write_when_it_is_there() {
     }
 }
 
-/// The index of a checkout knows the files: then `--refresh` has nothing to write.
+/// These record the files that they have written: then `--refresh` has nothing to write.
 #[cfg(unix)]
 #[test]
 fn a_checkout_leaves_nothing_to_refresh() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    branches(dir);
-    // `stash` in there leaves other times in the index than its files have.
-    ok(dir, "update-index --refresh");
-    ok(dir, "checkout -q side");
-    // As if the files were from long before: no entry is as young as the index.
-    let index = fs::File::options().write(true).open(dir.join(".git/index"));
-    let late = std::time::UNIX_EPOCH + Duration::from_secs(4_000_000_000);
-    index.unwrap().set_modified(late).unwrap();
-    fs::write(dir.join(".git/index.lock"), "another").unwrap();
-    ok(dir, "update-index --refresh");
+    for line in [
+        "checkout -q side",
+        "reset -q --hard side",
+        "merge -q --no-edit side",
+        "clone -q . copy",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        branches(dir);
+        // `stash` in there leaves other times in the index than its files have.
+        ok(dir, "update-index --refresh");
+        ok(dir, line);
+        let copy = dir.join("copy");
+        let dir = if copy.exists() { copy.as_path() } else { dir };
+        // As if the files were from long before: no entry is as young as the index.
+        let index = fs::File::options().write(true).open(dir.join(".git/index"));
+        let late = std::time::UNIX_EPOCH + Duration::from_secs(4_000_000_000);
+        index.unwrap().set_modified(late).unwrap();
+        fs::write(dir.join(".git/index.lock"), "another").unwrap();
+        let out = run(dir, "update-index --refresh");
+        assert!(out.status.success(), "{line}: {out:?}");
+    }
 }
 
 const WRITERS: usize = 6;
