@@ -7,7 +7,7 @@
 //! untracked file would be overwritten.
 //! Cite: `.spec/sot/cloud-agent-dropin.sot.md` §O.
 
-use crate::cmd::entry_mode::write_link;
+use crate::cmd::entry_mode::{stands_for_a_link, write_link};
 use crate::cmd::in_the_way::{InTheWay, edited_below};
 use crate::cmd::replay_room::Room;
 use crate::cmd::shared::{file_mode, file_times, index_stat_matches};
@@ -662,7 +662,7 @@ fn worktree_clean_at(
     if is_link && e.mode != 0o120000 {
         return Ok(false);
     }
-    if cfg!(unix) && e.mode == 0o120000 && !is_link {
+    if e.mode == 0o120000 && !is_link && !stands_for_a_link(repo, e, &meta) {
         return Ok(false);
     }
     if !is_link && !meta.is_file() {

@@ -85,11 +85,35 @@ impl Place {
         ]
     }
 
+    /// `r` keeps links as files. The link `l` leads to `main` on the branch `main`, which is
+    /// checked out, and to `other` on `other`.
+    fn with_a_link_on_two_branches() -> Self {
+        let place = Self::new();
+        place.ok(".", "init -q -b main r");
+        place.ok("r", "config core.symlinks false");
+        for target in ["main", "other"] {
+            fs::write(place.top.join("target"), target).unwrap();
+            let id = place.ok("r", "hash-object -w ../target");
+            let entry = format!("120000,{},l", id.trim());
+            place.ok("r", &format!("update-index --add --cacheinfo {entry}"));
+            place.ok("r", &format!("commit -qm {target}"));
+        }
+        place.ok("r", "branch other");
+        place.ok("r", "reset -q --hard HEAD~1");
+        assert_eq!(fs::read(place.top.join("r/l")).unwrap(), b"main");
+        place
+    }
+
     /// What a file holds that is no link.
     fn plain_file(&self, name: &str) -> String {
         let file = self.top.join(name);
         assert!(fs::symlink_metadata(&file).unwrap().is_file());
         fs::read_to_string(file).unwrap()
+    }
+
+    /// Where the link `l` leads to in a commit of `r`.
+    fn target(&self, commit: &str) -> String {
+        self.ok("r", &format!("cat-file blob {commit}:l"))
     }
 
     /// Mode and name of every entry of the index of `r`.
@@ -342,4 +366,49 @@ fn a_link_of_another_branch_is_written_as_a_file() {
         assert_eq!(place.plain_file("src/l"), "1\n", "{line}");
         assert_eq!(place.ok("src", "diff --name-only"), "", "{line}");
     }
+}
+
+/// A file that stands for a link has no changes while it holds the target. Commands that move the
+/// branch go on then and write such a file again. They refuse an edit that is not committed.
+#[test]
+fn a_file_that_stands_for_a_link_is_no_change() {
+    let lines = [
+        ("switch -q other", "other"),
+        ("checkout -q other", "other"),
+        ("merge -q other", "other"),
+        ("pull -q --no-rebase . other", "other"),
+        ("rebase -q other", "other"),
+        ("cherry-pick other", "other"),
+        ("reset -q --keep other", "other"),
+    ];
+    for (line, target) in lines {
+        let place = Place::with_a_link_on_two_branches();
+        fs::write(place.top.join("r/l"), "new").unwrap();
+        assert!(!place.run("r", line).status.success(), "{line}");
+        assert_eq!(fs::read(place.top.join("r/l")).unwrap(), b"new", "{line}");
+
+        fs::write(place.top.join("r/l"), "main").unwrap();
+        if line.starts_with("reset") {
+            // `reset --keep` may refuse a file for its new time alone.
+            place.ok("r", "add l");
+        }
+        place.ok("r", line);
+        assert_eq!(place.target("HEAD"), target, "{line}");
+        assert_eq!(place.plain_file("r/l"), target, "{line}");
+        assert_eq!(place.modes(), "120000 l,", "{line}");
+    }
+}
+
+#[test]
+fn a_branch_is_left_after_the_commit_of_a_file_that_stands_for_a_link() {
+    let place = Place::with_a_link_on_two_branches();
+    fs::write(place.top.join("r/l"), "new").unwrap();
+    place.ok("r", "commit -qam new");
+    place.ok("r", "switch -q other");
+    assert_eq!(place.target("HEAD"), "other");
+    assert_eq!(place.plain_file("r/l"), "other");
+    place.ok("r", "switch -q main");
+    assert_eq!(place.target("HEAD"), "new");
+    assert_eq!(place.plain_file("r/l"), "new");
+    assert_eq!(place.modes(), "120000 l,");
 }

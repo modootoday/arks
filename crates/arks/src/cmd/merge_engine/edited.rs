@@ -3,6 +3,7 @@
 use super::WorkOp;
 use crate::cmd::attr::EolConfig;
 use crate::cmd::core::apply_clean_filter;
+use crate::cmd::entry_mode::stands_for_a_link;
 use crate::cmd::file_record::FileRecords;
 use crate::cmd::shared::read_link_git_bytes;
 use crate::cmd::switch_tree::TreeFile;
@@ -104,7 +105,9 @@ pub(crate) fn edited(repo: &Repository, work: &Path, e: &IndexEntry) -> CliResul
         return Ok(!meta.is_dir());
     }
     let link = meta.file_type().is_symlink();
-    if meta.is_dir() || (cfg!(unix) && link != (e.mode == 0o120000)) {
+    if meta.is_dir()
+        || (cfg!(unix) && link != (e.mode == 0o120000) && !stands_for_a_link(repo, e, &meta))
+    {
         return Ok(true);
     }
     if !link
