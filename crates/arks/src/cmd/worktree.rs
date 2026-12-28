@@ -4,6 +4,8 @@
 //! Cite: https://git-scm.com/docs/gitrepository-layout
 //! Plan: `.spec/plan/20261109022956-worktree-submodule-residual.plan.md`
 
+mod target;
+
 use crate::cmd::shared::resolve_rev;
 use crate::cmd::worktree_lock::RecordLock;
 use crate::cmd::worktree_prune;
@@ -504,10 +506,10 @@ fn wt_lock(args: &[String]) -> CliResult<()> {
     let reason = p.value("reason");
     let path_arg = &pos[0];
     let repo = open_repo()?;
-    let target = find_worktree(&repo, path_arg)?;
+    let target = target::find(&repo, path_arg)?;
     if target.is_main {
-        return Err(CliError::Msg(
-            "cannot lock the main working tree (no admin dir)".into(),
+        return Err(CliError::fatal(
+            "The main working tree cannot be locked or unlocked",
         ));
     }
     let admin = target
@@ -532,10 +534,10 @@ fn wt_unlock(args: &[String]) -> CliResult<()> {
     }
     let path_arg = &pos[0];
     let repo = open_repo()?;
-    let target = find_worktree(&repo, path_arg)?;
+    let target = target::find(&repo, path_arg)?;
     if target.is_main {
-        return Err(CliError::Msg(
-            "cannot unlock the main working tree (no admin dir)".into(),
+        return Err(CliError::fatal(
+            "The main working tree cannot be locked or unlocked",
         ));
     }
     let admin = target
@@ -552,6 +554,10 @@ fn wt_unlock(args: &[String]) -> CliResult<()> {
     Ok(())
 }
 
+fn is_main(arg: &str) -> CliError {
+    CliError::fatal(format!("'{arg}' is a main working tree"))
+}
+
 fn wt_remove(args: &[String]) -> CliResult<()> {
     let (p, pos) = sub_opts("remove", args, crate::cmd::porcelain_opts::WORKTREE__REMOVE)?;
     if pos.len() != 1 {
@@ -562,9 +568,9 @@ fn wt_remove(args: &[String]) -> CliResult<()> {
     let force = forces > 0;
     let path_arg = &pos[0];
     let repo = open_repo()?;
-    let target = find_worktree(&repo, path_arg)?;
+    let target = target::find(&repo, path_arg)?;
     if target.is_main {
-        return Err(CliError::Msg("cannot remove the main working tree".into()));
+        return Err(is_main(path_arg));
     }
     if target.locked && forces < 2 {
         return Err(CliError::fatal(format!(
@@ -634,9 +640,9 @@ fn wt_move(args: &[String]) -> CliResult<()> {
             "worktree move refused: submodules present (SUB-008 — cannot move worktree containing submodules)".into(),
         ));
     }
-    let target = find_worktree(&repo, &args[0])?;
+    let target = target::find(&repo, &args[0])?;
     if target.is_main {
-        return Err(CliError::Msg("cannot move the main working tree".into()));
+        return Err(is_main(&args[0]));
     }
     if target.locked && forces < 2 {
         return Err(CliError::fatal(format!(
@@ -670,7 +676,7 @@ fn wt_move(args: &[String]) -> CliResult<()> {
 }
 
 fn worktree_has_gitmodules(repo: &Repository, path_arg: &str) -> CliResult<bool> {
-    let target = find_worktree(repo, path_arg)?;
+    let target = target::find(repo, path_arg)?;
     Ok(target.path.join(".gitmodules").is_file()
         || target.path.join(".git").join("modules").is_dir())
 }
@@ -844,26 +850,6 @@ fn list_worktrees(repo: &Repository) -> CliResult<Vec<WorktreeInfo>> {
     Ok(out)
 }
 
-fn find_worktree(repo: &Repository, arg: &str) -> CliResult<WorktreeInfo> {
-    let want = absolutize(Path::new(arg)).unwrap_or_else(|_| PathBuf::from(arg));
-    let want_canon = fs::canonicalize(&want).unwrap_or(want.clone());
-    let name = Path::new(arg)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned());
-    for wt in list_worktrees(repo)? {
-        let path_canon = fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
-        if path_canon == want_canon || wt.path == want {
-            return Ok(wt);
-        }
-        if let (Some(n), Some(admin)) = (&name, &wt.admin)
-            && admin.file_name().is_some_and(|f| f == n.as_str())
-        {
-            return Ok(wt);
-        }
-    }
-    Err(CliError::fatal(format!("'{arg}' is not a working tree")))
-}
-
 fn read_worktree_path(admin: &Path) -> CliResult<PathBuf> {
     let text = fs::read_to_string(admin.join("gitdir"))?;
     let line = text
@@ -871,13 +857,15 @@ fn read_worktree_path(admin: &Path) -> CliResult<PathBuf> {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .ok_or_else(|| CliError::Msg("empty gitdir pointer".into()))?;
-    let gitfile = PathBuf::from(line);
-    Ok(strip_verbatim(
-        gitfile
-            .parent()
-            .ok_or_else(|| CliError::Msg("gitdir has no parent".into()))?
-            .to_path_buf(),
-    ))
+    let dir = Path::new(line)
+        .parent()
+        .ok_or_else(|| CliError::Msg("gitdir has no parent".into()))?;
+    // A relative path starts from the record.
+    let dir = match dir.is_absolute() {
+        true => dir.to_path_buf(),
+        false => target::real(&admin.join(dir)),
+    };
+    Ok(strip_verbatim(dir))
 }
 
 fn head_info(repo: &Repository) -> CliResult<(Oid, Option<String>)> {
