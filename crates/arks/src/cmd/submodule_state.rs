@@ -245,45 +245,6 @@ pub(crate) fn gitlink_paths(entries: &[arks_index::IndexEntry]) -> HashSet<Strin
     links.map(|e| e.path.clone()).collect()
 }
 
-/// `switch --discard-changes` gives up edits, not a file that git does not know: refuse where
-/// one stands in the place of a submodule of the commit `to`. An ignored file counts only with
-/// `ignored_too`.
-pub(crate) fn refuse_untracked(
-    repo: &Repository,
-    to: &str,
-    ignored_too: bool,
-) -> crate::error::CliResult<()> {
-    let Ok(to) = crate::cmd::shared::resolve_rev(repo, &format!("{to}^{{commit}}")) else {
-        return Ok(());
-    };
-    let work = crate::util::work_tree(repo)?;
-    let known = crate::util::read_index(repo)?.entries;
-    let files = crate::cmd::switch_tree::commit_files(repo, &to)?;
-    let links = files.iter().filter(|(_, f)| f.mode == 0o160000);
-    let mut taken: Vec<&String> = links
-        .map(|(path, _)| path)
-        .filter(|path| !known.iter().any(|e| e.path == **path))
-        .filter(|path| in_directories(&work, path))
-        .filter(|path| fs::symlink_metadata(work.join(path)).is_ok_and(|m| !m.is_dir()))
-        .collect();
-    if !ignored_too && !taken.is_empty() {
-        let mut rules = crate::cmd::ignore::Ignore::new(&work);
-        let mut ignored = |p: &str| {
-            rules
-                .matching_with_parents(p, false)
-                .is_some_and(|m| m.excluded)
-        };
-        taken.retain(|path| !ignored(path));
-    }
-    taken.sort();
-    taken.first().map_or(Ok(()), |path| {
-        Err(crate::error::CliError::Exit(
-            128,
-            format!("error: Untracked working tree file '{path}' would be overwritten by merge."),
-        ))
-    })
-}
-
 /// Replace a file in the place of a submodule by a directory.
 pub(crate) fn make_room<'a>(
     work: &Path,
