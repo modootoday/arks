@@ -168,7 +168,7 @@ impl Before {
                 }
                 found if ours.contains(path) || holds(path, &found, written) => {
                     if fs::remove_file(&abs).is_ok() {
-                        crate::cmd::merge_helpers::remove_empty_parents(work, &abs);
+                        crate::cmd::start_directory::remove_empty_parents(work, &abs);
                     } else {
                         left.push((*path).clone());
                     }

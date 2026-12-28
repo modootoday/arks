@@ -245,7 +245,7 @@ pub(crate) fn merge_one_file(repo: &mut Repository, a: &[String]) -> CliResult<u
             println!("Removing {path}");
             if abs.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&abs);
-                remove_empty_parents(&work, &abs);
+                crate::cmd::start_directory::remove_empty_parents(&work, &abs);
             }
         }
         if abs.symlink_metadata().is_err() {
@@ -458,19 +458,6 @@ pub(crate) fn set_exec(abs: &Path, mode: u32) -> CliResult<()> {
     Ok(())
 }
 
-/// Remove now-empty parent directories of `abs` up to (not including) `work`.
-pub(crate) fn remove_empty_parents(work: &Path, abs: &Path) {
-    let mut dir = abs.parent();
-    let start = std::env::current_dir().and_then(fs::canonicalize).ok();
-    let is_start = |d: &Path| start.is_some() && fs::canonicalize(d).ok() == start;
-    while let Some(d) = dir {
-        if d == work || !d.starts_with(work) || is_start(d) || fs::remove_dir(d).is_err() {
-            break;
-        }
-        dir = d.parent();
-    }
-}
-
 /// Result of a trivial (read-tree style) three-way merge into the index.
 pub(crate) struct TrivialMerge {
     /// Paths that need a file-level merge, in index order.
@@ -574,7 +561,7 @@ pub(crate) fn trivial_merge(
                 let abs = work.join(path);
                 if abs.symlink_metadata().is_ok() {
                     let _ = fs::remove_file(&abs);
-                    remove_empty_parents(&work, &abs);
+                    crate::cmd::start_directory::remove_empty_parents(&work, &abs);
                 }
             }
         }

@@ -235,9 +235,7 @@ fn sparse_set(pats: &[String], cone: bool, sparse_index: Option<bool>) -> CliRes
                 .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
             {
                 let _ = fs::remove_file(&abs);
-                if let Some(parent) = abs.parent() {
-                    let _ = remove_empty_parents(parent, &work);
-                }
+                crate::cmd::start_directory::remove_empty_parents(&work, &abs);
             }
         } else {
             let was_skipped = entry.is_skip_worktree();
@@ -355,9 +353,7 @@ fn restore_sparsity_in(repo: &arks_repo::Repository) -> CliResult<()> {
         changed = true;
         if present {
             let _ = fs::remove_file(&abs);
-            if let Some(parent) = abs.parent() {
-                let _ = remove_empty_parents(parent, &work);
-            }
+            crate::cmd::start_directory::remove_empty_parents(&work, &abs);
         }
     }
     if !changed {
@@ -992,22 +988,6 @@ fn config_get_simple(text: &str, section: &str, name: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn remove_empty_parents(mut dir: &Path, work: &Path) -> std::io::Result<()> {
-    while dir.starts_with(work) && dir != work {
-        match fs::remove_dir(dir) {
-            Ok(()) => {
-                if let Some(parent) = dir.parent() {
-                    dir = parent;
-                } else {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

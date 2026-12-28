@@ -170,6 +170,7 @@ pub mod shared;
 pub mod show_branch;
 pub mod sign;
 pub mod sparse_checkout;
+pub(crate) mod start_directory;
 pub mod stash;
 pub mod status_report;
 pub mod submodule;

@@ -421,7 +421,7 @@ fn materialize_tree_only_with_modes(
             .is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
         {
             let _ = fs::remove_file(&p);
-            crate::cmd::merge_helpers::remove_empty_parents(&work, &p);
+            crate::cmd::start_directory::remove_empty_parents(&work, &p);
         }
     }
     let mut entries = Vec::with_capacity(paths.len());

@@ -27,7 +27,6 @@ mod refs;
 mod root;
 mod squash;
 mod start;
-mod start_dir;
 mod state;
 mod upstream;
 
@@ -141,7 +140,7 @@ fn no_rebase() -> CliError {
 }
 
 pub fn cmd_rebase(args: &[String]) -> CliResult<()> {
-    start_dir::go_to_the_top()?;
+    crate::cmd::start_directory::go_to_the_top()?;
     let p = parse(
         "rebase",
         args,

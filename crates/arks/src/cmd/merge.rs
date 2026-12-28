@@ -504,7 +504,10 @@ fn merge_one(name: &str, o: &MergeOpts) -> CliResult<()> {
         crate::cmd::log_format::read_commit(&repo, &head)?.tree
     } else if can_ff {
         // `--no-ff` of a fast-forwardable branch: the result is their tree.
-        two_way_switch(&repo, &work, Some(&head), &theirs).map_err(of_a_merge)?;
+        two_way_switch(&repo, &work, Some(&head), &theirs).map_err(|e| {
+            let text = of_a_merge(e).to_string();
+            CliError::Exit(2, format!("error: {text}\nMerge with strategy ort failed."))
+        })?;
         crate::cmd::log_format::read_commit(&repo, &theirs)?.tree
     } else {
         let style = arks_config::ConfigSet::load(Some(repo.common_dir()))
