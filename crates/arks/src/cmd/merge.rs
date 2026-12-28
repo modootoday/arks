@@ -324,7 +324,8 @@ fn merge_sequencer_op(op: &str) -> CliResult<()> {
     }
 }
 
-/// The message that the merge begins with. git ends a given one with one more line feed.
+/// The message that the merge begins with. git ends a given one with one more line feed, but not
+/// above the lines of `--log`.
 fn first_message(
     repo: &arks_repo::Repository,
     name: &str,
@@ -332,19 +333,20 @@ fn first_message(
     theirs: &arks_oid::Oid,
     o: &MergeOpts,
 ) -> CliResult<String> {
-    match &o.message {
-        Some(given) => Ok(format!("{given}\n")),
-        None => default_merge_message(repo, name, head, theirs, o),
-    }
+    let log = log_lines(repo, name, head, theirs, o)?;
+    let message = match &o.message {
+        Some(given) if log.is_empty() => format!("{given}\n"),
+        Some(given) => given.clone(),
+        None => default_merge_message(repo, name, o)?,
+    };
+    Ok(with_log(message, &log))
 }
 
 /// The default merge message (`fmt-merge-msg`): `Merge <label>`, plus
-/// ` into <branch>` unless the branch is main/master, plus `--log` lines.
+/// ` into <branch>` unless the branch is main/master.
 fn default_merge_message(
     repo: &arks_repo::Repository,
     name: &str,
-    head: &arks_oid::Oid,
-    theirs: &arks_oid::Oid,
     o: &MergeOpts,
 ) -> CliResult<String> {
     let mut msg = format!("Merge {}", crate::cmd::merge_options::label(repo, name));
@@ -358,7 +360,27 @@ fn default_merge_message(
         msg.push_str(&format!(" into {t}"));
     }
     msg.push('\n');
-    if let Some(limit) = o.log {
+    Ok(msg)
+}
+
+/// `message` with the lines of `--log` below it, which begin on a line of their own.
+fn with_log(mut message: String, log: &str) -> String {
+    if !log.is_empty() && !message.is_empty() && !message.ends_with('\n') {
+        message.push('\n');
+    }
+    message + log
+}
+
+/// The lines of `--log`: the subjects of the commits that come in.
+fn log_lines(
+    repo: &arks_repo::Repository,
+    name: &str,
+    head: &arks_oid::Oid,
+    theirs: &arks_oid::Oid,
+    o: &MergeOpts,
+) -> CliResult<String> {
+    let mut msg = String::new();
+    if let Some(limit) = o.log.filter(|limit| *limit > 0) {
         let ours = arks_repo::ancestor_set(repo, *head)?;
         let mut queue = vec![*theirs];
         let mut seen = std::collections::HashSet::new();
