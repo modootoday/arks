@@ -60,10 +60,8 @@ duplicate	crates/arks/src/cmd/internal_helpers.rs	10
 duplicate	crates/arks/src/cmd/log_cmd/options.rs	10
 duplicate	crates/arks/src/cmd/log_format.rs	20
 duplicate	crates/arks/src/cmd/matrix_cmds/ops.rs	10
-duplicate	crates/arks/src/cmd/merge.rs	50
 duplicate	crates/arks/src/cmd/merge_engine.rs	30
 duplicate	crates/arks/src/cmd/merge_helpers.rs	20
-duplicate	crates/arks/src/cmd/merge_many.rs	50
 duplicate	crates/arks/src/cmd/merge_tree.rs	20
 duplicate	crates/arks/src/cmd/midx.rs	40
 duplicate	crates/arks/src/cmd/notes.rs	20
@@ -118,7 +116,7 @@ file	crates/arks/src/cmd/grep.rs	1700
 file	crates/arks/src/cmd/index_plumbing.rs	1550
 file	crates/arks/src/cmd/pick.rs	1050
 file	crates/arks/src/cmd/plumbing.rs	1050
-file	crates/arks/src/cmd/rebase.rs	1600
+file	crates/arks/src/cmd/rebase.rs	1550
 file	crates/arks/src/cmd/revwalk.rs	1300
 file	crates/arks/src/cmd/server/mod.rs	1150
 file	crates/arks/src/cmd/shared.rs	1150
@@ -213,7 +211,7 @@ function	crates/arks/src/cmd/ls_files.rs::cmd_ls_files	350
 function	crates/arks/src/cmd/maint.rs::cmd_maintenance_run	200
 function	crates/arks/src/cmd/maint.rs::run_repack	250
 function	crates/arks/src/cmd/matrix_cmds/metadata.rs::cmd_check_attr	200
-function	crates/arks/src/cmd/merge.rs::merge_one	350
+function	crates/arks/src/cmd/merge.rs::merge_one	300
 function	crates/arks/src/cmd/onboarding.rs::cmd_doctor	200
 function	crates/arks/src/cmd/onboarding.rs::cmd_shim	200
 function	crates/arks/src/cmd/opt_parse.rs::parse	200
