@@ -1,6 +1,12 @@
-//! The mode that the index holds for a path, also while its sides are in conflict.
+//! The mode that the index holds for a path, also while its sides are in conflict, and the file of
+//! a link where the disk has none.
 
+use crate::cmd::shared::TrustedModes;
+use crate::error::CliResult;
 use arks_index::IndexEntry;
+use arks_repo::Repository;
+use std::fs;
+use std::path::Path;
 
 /// The mode that `entries`, which are sorted, hold for `path`. In a conflict it is that of our
 /// side, and without one the first that is there.
@@ -9,4 +15,18 @@ pub(crate) fn mode_before(entries: &[IndexEntry], path: &str) -> Option<u32> {
     let sides = || entries[start..].iter().take_while(|e| e.path == path);
     let ours = sides().find(|e| matches!(e.stage(), 0 | 2));
     ours.or_else(|| sides().next()).map(|e| e.mode)
+}
+
+/// Put a link to `target` at `place`, where nothing is: a plain file with the target where the
+/// disk has no links.
+/// Cite: `core.symlinks` in <https://git-scm.com/docs/git-config>
+pub(crate) fn write_link(repo: &Repository, place: &Path, target: &[u8]) -> CliResult<()> {
+    #[cfg(unix)]
+    if TrustedModes::of(repo).links {
+        use std::os::unix::ffi::OsStrExt;
+        let target = std::ffi::OsStr::from_bytes(target);
+        return Ok(std::os::unix::fs::symlink(target, place)?);
+    }
+    let _ = repo;
+    Ok(fs::write(place, target)?)
 }

@@ -7,6 +7,7 @@
 //! untracked file would be overwritten.
 //! Cite: `.spec/sot/cloud-agent-dropin.sot.md` §O.
 
+use crate::cmd::entry_mode::write_link;
 use crate::cmd::in_the_way::{InTheWay, edited_below};
 use crate::cmd::replay_room::Room;
 use crate::cmd::shared::{file_mode, file_times, index_stat_matches};
@@ -421,13 +422,7 @@ pub(crate) fn two_way_switch(
         }
         let _ = fs::remove_file(&abs);
         if f.mode == 0o120000 {
-            #[cfg(unix)]
-            {
-                let target = String::from_utf8_lossy(&blob.payload).to_string();
-                std::os::unix::fs::symlink(target, &abs)?;
-            }
-            #[cfg(not(unix))]
-            fs::write(&abs, &blob.payload)?;
+            write_link(repo, &abs, &blob.payload)?;
         } else {
             let out = eol_cfg.normalize_checkout(work, &common_dir, &p, &blob.payload);
             fs::write(&abs, out.as_ref())?;

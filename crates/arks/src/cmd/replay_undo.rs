@@ -275,13 +275,8 @@ fn write_file(repo: &Repository, work: &Path, path: &str, file: &TreeFile) -> Cl
         Ok(_) => fs::remove_file(&abs)?,
         Err(_) => {}
     }
-    #[cfg(unix)]
     if file.mode == 0o120000 {
-        use std::os::unix::ffi::OsStrExt;
-        return Ok(std::os::unix::fs::symlink(
-            std::ffi::OsStr::from_bytes(&bytes),
-            &abs,
-        )?);
+        return crate::cmd::entry_mode::write_link(repo, &abs, &bytes);
     }
     fs::write(&abs, &bytes)?;
     #[cfg(unix)]

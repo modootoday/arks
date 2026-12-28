@@ -431,11 +431,8 @@ pub(crate) fn checkout_side(
     if abs.symlink_metadata().is_ok() && !abs.is_dir() {
         let _ = fs::remove_file(&abs);
     }
-    #[cfg(unix)]
     if side.mode == 0o120000 {
-        let target = String::from_utf8_lossy(&payload).to_string();
-        std::os::unix::fs::symlink(target, &abs)?;
-        return Ok(());
+        return crate::cmd::entry_mode::write_link(repo, &abs, &payload);
     }
     fs::write(&abs, payload)?;
     set_exec(&abs, side.mode)

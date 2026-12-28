@@ -284,14 +284,7 @@ fn write_file(
     let payload = repo.get_object(&f.oid)?.payload;
     if f.mode == 0o120000 {
         let _ = fs::remove_file(&abs);
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let target = std::ffi::OsStr::from_bytes(&payload);
-            std::os::unix::fs::symlink(target, &abs)?;
-        }
-        #[cfg(not(unix))]
-        fs::write(&abs, &payload)?;
+        crate::cmd::entry_mode::write_link(repo, &abs, &payload)?;
     } else {
         let payload = arks_remote::smudge_worktree_blob(repo, work, p, &payload)?;
         let out = eol_cfg.normalize_checkout(work, repo.common_dir(), p, &payload);
