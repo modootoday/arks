@@ -17,6 +17,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -228,9 +229,23 @@ fn touch_ctime(cases: &[&Case]) {
     // Out of the second the index was written in, so no entry is racily clean.
     std::thread::sleep(std::time::Duration::from_millis(1100));
     for c in cases {
-        let third = c.shared.with_extension("third");
-        fs::hard_link(&c.shared, &third).unwrap();
+        new_ctime(&c.shared);
+    }
+}
+
+/// Make and remove a third name until the ctime is in a later second: a clock that is set back
+/// during the wait leaves it in the same one.
+fn new_ctime(shared: &Path) {
+    let ctime = || fs::metadata(shared).unwrap().ctime();
+    let before = ctime();
+    let third = shared.with_extension("third");
+    loop {
+        fs::hard_link(shared, &third).unwrap();
         fs::remove_file(&third).unwrap();
+        if ctime() > before {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -432,10 +447,7 @@ fn linked_worktree_reads_its_own_config_worktree() {
             }
             std::thread::sleep(std::time::Duration::from_millis(1100));
             for w in ["m", "lw"] {
-                let shared = base.join(format!("{w}.shared"));
-                let third = shared.with_extension("third");
-                fs::hard_link(&shared, &third).unwrap();
-                fs::remove_file(&third).unwrap();
+                new_ctime(&base.join(format!("{w}.shared")));
             }
             let dir = base.join(at);
             let what = format!("{tool:?}: extension {ext}, config.worktree of {holder}, in {at}");
