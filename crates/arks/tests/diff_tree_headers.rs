@@ -93,3 +93,28 @@ fn a_merge_without_differences_is_named_with_c() {
         ("-c --no-commit-id HEAD", ""),
     ]);
 }
+
+#[test]
+fn the_ids_are_whole_unless_abbrev_is_given() {
+    let dir = repository();
+    let run = |args: &str| output(dir.path(), &args.split(' ').collect::<Vec<_>>());
+    let ids = run("rev-parse HEAD HEAD^1 HEAD^2 HEAD^{tree}");
+    let ids: Vec<&str> = ids.lines().collect();
+    let (id, one, two, tree) = (ids[0], ids[1], ids[2], ids[3]);
+    for (args, want) in [
+        ("--format=%h", id.to_string()),
+        ("--format=%%h", "%h".to_string()),
+        ("--format=%+h%-t", format!("\n{id}{tree}")),
+        ("--format=%p", format!("{one} {two}")),
+        ("--no-abbrev --format=%h", id.to_string()),
+        ("--abbrev --format=%h", id[..7].to_string()),
+        ("--abbrev=9 --format=%h", id[..9].to_string()),
+        ("--abbrev=9 --format=%H", id.to_string()),
+    ] {
+        let got = run(&format!("diff-tree -s --always {args} HEAD"));
+        assert_eq!(got, format!("{want}\n"), "{args}");
+    }
+    let text = run("diff-tree -s --always --pretty HEAD");
+    let merge = format!("commit {id}\nMerge: {one} {two}\n");
+    assert!(text.starts_with(&merge), "{text}");
+}

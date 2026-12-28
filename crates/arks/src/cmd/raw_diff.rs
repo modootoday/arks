@@ -147,15 +147,6 @@ fn read_format(repo: &Repository, o: &mut Opts) -> CliResult<()> {
         o.date = chosen.date().unwrap_or_default();
     }
     o.pretty = chosen.pretty;
-    // diff-tree shows full object names unless --abbrev is given.
-    if o.diff.abbrev.is_none()
-        && let Some(Pretty::Format(text) | Pretty::TFormat(text)) = &mut o.pretty
-    {
-        *text = text
-            .replace("%h", "%H")
-            .replace("%t", "%T")
-            .replace("%p", "%P");
-    }
     Ok(())
 }
 
@@ -213,7 +204,13 @@ fn commit_header(
         let names = match o.names.get() {
             Some(names) => names,
             None => {
-                let names = Names::load(repo, pretty)?;
+                let mut names = Names::load(repo, pretty)?;
+                // diff-tree shows whole ids unless --abbrev is given.
+                names.abbrev = Some(match (o.diff.abbrev, o.diff.abbrev_given) {
+                    (Some(0), _) | (_, false) => usize::MAX,
+                    (Some(length), _) => length.max(4),
+                    (None, _) => crate::cmd::shared::default_abbrev_len(repo),
+                });
                 o.names.get_or_init(|| names)
             }
         };
