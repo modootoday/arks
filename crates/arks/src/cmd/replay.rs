@@ -400,17 +400,24 @@ fn materialize_tree_only_with_modes(
     let repo = open_repo()?;
     let work = work_tree(&repo)?;
     let _lock = crate::index_lock::hold_as_read(&repo)?;
+    let eol_cfg = crate::cmd::attr::EolConfig::load(repo.common_dir());
     let prior = read_index(&repo).unwrap_or(Index {
         version: 2,
         entries: Vec::new(),
         extensions: Vec::new(),
     });
+    let mut paths: Vec<&String> = files.keys().collect();
+    paths.sort();
+    // A submodule is not passed over, nor is a file that is in the index in any version.
+    let known: HashSet<&str> = prior.entries.iter().map(|e| e.path.as_str()).collect();
+    let is_submodule = |path: &str| mode_overrides.get(path) == Some(&0o160000);
+    let new = paths.iter().map(|path| path.as_str());
+    let new = new.filter(|path| !known.contains(path) && !is_submodule(path));
+    let outside = crate::cmd::marked::names_outside(&repo, &work, new);
     let mut prior_map: HashMap<String, IndexEntry> = HashMap::new();
     for e in prior.entries.into_iter().filter(|e| e.stage() == 0) {
         prior_map.insert(e.path.clone(), e);
     }
-    let mut paths: Vec<&String> = files.keys().collect();
-    paths.sort();
     let kept: HashSet<&String> = paths.iter().copied().collect();
     // Remove deleted entries BEFORE writing so replaced symlinks are unlinked first.
     for path in prior_map.keys() {
@@ -445,6 +452,12 @@ fn materialize_tree_only_with_modes(
             entries.push(e);
             continue;
         }
+        if outside.contains(path.as_str()) {
+            let mut e = crate::cmd::working_tree::index_entry_for(&repo, path, oid, mode)?;
+            crate::cmd::sparse_checkout::set_skip_worktree(&mut e, true);
+            entries.push(e);
+            continue;
+        }
         let blob = repo.get_object(&oid)?;
         if blob.kind != ObjectKind::Blob {
             return Err(CliError::Msg(format!("path '{path}' is not a blob")));
@@ -466,7 +479,7 @@ fn materialize_tree_only_with_modes(
             let _ = fs::remove_file(&abs);
             write_link(&repo, &abs, &blob.payload)?;
         } else {
-            fs::write(&abs, &blob.payload)?;
+            eol_cfg.write_file(&repo, &work, path, &blob.payload)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -604,8 +617,10 @@ pub(crate) fn refuse_untracked_overwrites(
             format!("error: unable to write file '{path}': '{other}' is in the way"),
         ));
     }
+    let new = deltas.iter().map(|delta| delta.path.as_str());
+    let outside = crate::cmd::marked::names_outside(repo, &work, new.filter(|p| !tracked(p)));
     for delta in deltas {
-        if delta.tip.is_none() || tracked(&delta.path) {
+        if delta.tip.is_none() || tracked(&delta.path) || outside.contains(delta.path.as_str()) {
             continue;
         }
         if let Some(way) = room.untracked_in_the_way(&delta.path, false) {

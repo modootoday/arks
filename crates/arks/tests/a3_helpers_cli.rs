@@ -207,11 +207,10 @@ fn bisect_and_add_interactive_helpers_route_to_their_porcelain() {
         b"",
     );
     assert!(o.status.success(), "{o:?}");
-    // arks keeps its bisect state under .git/arks/state/bisect.
-    assert!(d.join(".git/arks/state/bisect").exists());
+    assert!(d.join(".git/BISECT_START").exists());
     let o = run_in(&d, &["bisect--helper", "reset"], b"");
     assert!(o.status.success(), "{o:?}");
-    assert!(!d.join(".git/arks/state/bisect").exists());
+    assert!(!d.join(".git/BISECT_START").exists());
     let o = run_in(&d, &["bisect--helper", "--bogus"], b"");
     assert_eq!(o.status.code(), Some(129));
     let o = run_in(&d, &["add--interactive", "--patch=bogus"], b"");

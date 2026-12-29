@@ -36,7 +36,7 @@ impl Aside {
         let aside = Self(repo.git_dir().join("rebase-merge"));
         fs::create_dir_all(&aside.0)?;
         let edited = autostash_set_aside(&aside.note(), || Ok(()));
-        if !matches!(edited, Ok(true)) {
+        if !matches!(edited, Ok(true)) && !aside.note().exists() {
             let _ = fs::remove_dir_all(&aside.0);
         }
         if !edited? {

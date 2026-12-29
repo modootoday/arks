@@ -12,8 +12,9 @@
 
 use self::left::clear_state;
 use self::lock::hold_to_pick;
+use crate::cmd::commit_cleanup;
 use crate::cmd::merge_engine::{Favor, MergeLabels, Renames, merge_trees_worktree, refused_as};
-use crate::cmd::merge_reset::{merge_reset_tree, reset_failed};
+use crate::cmd::merge_reset::{Asks, merge_reset_tree, reset_failed};
 use crate::cmd::opt_parse::{Mode, Parsed, parse};
 use crate::cmd::shared::{abbrev_hex, committer_signature, resolve_rev};
 use crate::cmd::switch_tree::{commit_files, two_way_switch, worktree_clean};
@@ -584,8 +585,11 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         // The merge itself refuses to write over a file without an entry.
         let sides = (base_map.get(*p), head_map.get(*p), theirs_map.get(*p));
         let moves = crate::cmd::switch_tree::moves_submodule(sides.0, sides.1, sides.2);
+        let sides = [&base_map, &head_map, &theirs_map];
+        // Where both sides changed the lines, the merge itself looks for an edit.
         let worktree_dirty = entry.is_some()
             && !moves
+            && !crate::cmd::merge_engine::is_merged_by_lines(p, sides)
             && !worktree_clean(&repo, &work, &eol_cfg, records, p, entry)?;
         let index_dirty = o.no_commit && entry.map_or_else(|| head_map.contains_key(*p), staged);
         if worktree_dirty || index_dirty {
@@ -608,19 +612,19 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
             x => drop(renames.apply(x)),
         }
     }
+    let parent_label = format!("parent of {desc}");
+    let (base, theirs) = match op {
+        Op::Pick => (parent_label, desc.clone()),
+        Op::Revert => (desc.clone(), parent_label),
+    };
     let labels = MergeLabels {
         ours: "HEAD".into(),
-        base: match op {
-            Op::Pick => format!("parent of {desc}"),
-            Op::Revert => desc.clone(),
-        },
-        theirs: match op {
-            Op::Pick => desc.clone(),
-            Op::Revert => format!("parent of {desc}"),
-        },
+        base,
+        theirs,
         diff3: matches!(style.as_str(), "diff3" | "zdiff3"),
         favor,
         renames,
+        merged_as_stored: matches!(o.strategy.as_deref(), Some("resolve" | "octopus")),
         ..Default::default()
     };
     let result = if o.strategy.as_deref() == Some("ours") {
@@ -709,10 +713,8 @@ fn pick_one(op: Op, oid: &Oid, o: &Opts) -> CliResult<()> {
         }
     }
     if !result.conflicts.is_empty() {
-        msg.push_str("\n# Conflicts:\n");
-        for p in &result.conflicts {
-            msg.push_str(&format!("#\t{p}\n"));
-        }
+        let is_cut = commit_cleanup::cuts(&crate::util::settings(&repo), o.cleanup.as_deref());
+        msg.push_str(&commit_cleanup::conflicts(&result.conflicts, is_cut));
         fs::write(git_dir.join("MERGE_MSG"), &msg)?;
         write_head_file(keep_head_file)?;
         return Err(CliError::Exit(
@@ -918,7 +920,13 @@ fn abort(op: Op) -> CliResult<()> {
     };
     let head = repo.head_oid()?;
     let work = work_tree(&repo)?;
-    merge_reset_tree(&repo, &work, &target, &reset_failed(&target.to_hex()))?;
+    merge_reset_tree(
+        &repo,
+        &work,
+        &target,
+        Asks::Back,
+        &reset_failed(&target.to_hex()),
+    )?;
     left::set_orig_head(&repo, &head)?;
     let moved = format!("reset: moving to {}", target.to_hex());
     update_head(&repo, &head, &target, &moved)?;
@@ -935,7 +943,7 @@ fn skip(op: Op) -> CliResult<()> {
     let work = work_tree(&repo)?;
     let (failed, verb) = (reset_failed(&head.to_hex()), op.name());
     let fatal = format!("{failed}\nerror: failed to skip the commit\nfatal: {verb} failed");
-    merge_reset_tree(&repo, &work, &head, &fatal)?;
+    merge_reset_tree(&repo, &work, &head, Asks::Back, &fatal)?;
     left::set_orig_head(&repo, &head)?;
     for f in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_MSG", "AUTO_MERGE"] {
         let _ = fs::remove_file(repo.git_dir().join(f));

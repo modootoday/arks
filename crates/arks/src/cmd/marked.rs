@@ -6,12 +6,14 @@
 //! 2.43.0 and 2.56.1.
 
 use crate::cmd::diffcore::sources::is_as_recorded;
+use crate::cmd::merge_reset::never_statted;
+use crate::cmd::sparse_rules::{SparseRules, is_directory};
 use crate::cmd::switch_tree::TreeFile;
 use crate::error::{CliError, CliResult};
 use crate::util::{read_index, write_index};
 use arks_index::{CE_VALID, IndexEntry};
 use arks_repo::Repository;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::Path;
 
@@ -59,8 +61,29 @@ pub(crate) fn look_at_present_files(repo: &Repository, work: &Path, entries: &mu
     }
 }
 
-fn are_present_files_looked_at(repo: &Repository) -> bool {
-    let config = arks_config::ConfigSet::load(Some(repo.common_dir()));
+/// Whether the commands that compare the work tree pass `e` over: the file counts as it is in the
+/// index, also when it is gone. `present` is what [`are_present_files_looked_at`] says.
+pub(crate) fn is_passed_over(e: &IndexEntry, present: bool) -> bool {
+    e.is_assume_unchanged() || e.is_skip_worktree() && !present
+}
+
+/// The entries that `commit <path>` does not take, whatever is staged for them: those with the
+/// skip-worktree bit, unless the file is there and [`are_present_files_looked_at`].
+pub(crate) fn not_taken<'a>(
+    repo: &Repository,
+    work: &Path,
+    entries: &'a [IndexEntry],
+) -> HashSet<&'a str> {
+    let present = are_present_files_looked_at(repo);
+    let is_there = |e: &IndexEntry| present && work.join(&e.path).symlink_metadata().is_ok();
+    let marked = entries.iter().filter(|e| e.is_skip_worktree());
+    let marked = marked.filter(|e| !is_there(e));
+    marked.map(|e| e.path.as_str()).collect()
+}
+
+/// Whether a file that is there counts although its entry has the skip-worktree bit.
+pub(crate) fn are_present_files_looked_at(repo: &Repository) -> bool {
+    let config = arks_config::ConfigSet::load(Some(repo.git_dir()));
     crate::cmd::sparse_checkout::is_sparse(repo)
         && config.get_bool("sparse.expectFilesOutsideOfPatterns") != Some(true)
 }
@@ -77,6 +100,71 @@ fn own_file(work: &Path, path: &str) -> Option<OwnFile> {
     let mut above = path.match_indices('/').map(|(end, _)| &path[..end]);
     let in_place = above.all(|dir| work.join(dir).symlink_metadata().is_ok_and(|m| m.is_dir()));
     Some(OwnFile { meta, in_place })
+}
+
+/// `reset` without a work tree part: an entry of the new index keeps its skip-worktree bit, and
+/// its assume-unchanged bit when nothing else of it changes (measured, git 2.43.0 and 2.56.1).
+pub(crate) fn keep_marks(prior: &[IndexEntry], entries: &mut [IndexEntry]) {
+    let marked = prior.iter().filter(|e| e.stage() == 0 && is_marked(e));
+    let marked: HashMap<&str, &IndexEntry> = marked.map(|e| (e.path.as_str(), e)).collect();
+    for e in entries.iter_mut().filter(|e| e.stage() == 0) {
+        let Some(old) = marked.get(e.path.as_str()) else {
+            continue;
+        };
+        if (old.oid, old.mode) == (e.oid, e.mode) {
+            *e = (*old).clone();
+        } else if old.is_skip_worktree() {
+            crate::cmd::sparse_checkout::set_skip_worktree(e, true);
+        }
+    }
+}
+
+/// The entries of `HEAD` that the patterns of a sparse checkout leave out and that have no file:
+/// what an index that has to be made anew starts with.
+pub(crate) fn left_out(repo: &Repository) -> CliResult<Vec<IndexEntry>> {
+    let mut out = Vec::new();
+    let (Some(rules), Ok(head), Ok(work)) = (
+        SparseRules::of(repo),
+        repo.head_oid(),
+        crate::util::work_tree(repo),
+    ) else {
+        return Ok(out);
+    };
+    for (path, f) in crate::cmd::switch_tree::commit_files(repo, &head)? {
+        let is_missing = || work.join(&path).symlink_metadata().is_err();
+        if f.mode != 0o160000 && !rules.includes(&path) && is_missing() {
+            let mut e = crate::cmd::working_tree::index_entry_for(repo, &path, f.oid, f.mode)?;
+            crate::cmd::sparse_checkout::set_skip_worktree(&mut e, true);
+            out.push(e);
+        }
+    }
+    arks_index::sort_entries(&mut out);
+    Ok(out)
+}
+
+/// What is at the path of an entry.
+pub(crate) enum Presence {
+    Present,
+    Absent,
+    /// Not in the directories of this work tree.
+    OutOfPlace,
+    /// It cannot be looked at.
+    Unknown,
+}
+
+pub(crate) fn presence(work: &Path, path: &str) -> Presence {
+    match own_file(work, path) {
+        Some(file) if file.in_place => Presence::Present,
+        Some(_) => Presence::OutOfPlace,
+        None if is_absent(work.join(path).symlink_metadata()) => Presence::Absent,
+        None => Presence::Unknown,
+    }
+}
+
+/// Whether there is no file, and not only no answer.
+pub(crate) fn is_absent(found: std::io::Result<Metadata>) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    found.is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
 }
 
 /// No entry is made of a file that is not in the place its path names. Nothing is stored yet.
@@ -113,7 +201,8 @@ pub(crate) fn refuse_out_of_place<'a>(
 
 /// Whether `reset` and `stash push -- <path>` find the file of a marked entry changed. What the
 /// index records of the file decides, so one that was only touched counts as changed; one that is
-/// gone does not.
+/// gone does not. One outside of the sparse patterns that the index has no record of was not
+/// written by a command: it counts as changed as well when it has the assume-unchanged bit.
 /// The content is read when the time cannot tell
 /// ([racy-git](https://git-scm.com/docs/racy-git)).
 pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
@@ -124,7 +213,79 @@ pub(crate) fn is_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool
     plain.flags &= !CE_VALID;
     crate::cmd::sparse_checkout::set_skip_worktree(&mut plain, false);
     let same = file.in_place && is_as_recorded(repo, work, &plain, &file.meta).unwrap_or(false);
-    !same
+    let is_unknown = e.is_assume_unchanged() && never_statted(e);
+    !same || is_unknown && !names_outside(repo, work, std::iter::once(e.path.as_str())).is_empty()
+}
+
+/// Whether a file with the assume-unchanged bit is in the way of a command that writes or removes
+/// it: also when only its time is not the recorded one (measured, git 2.43.0 and 2.56.1).
+pub(crate) fn is_assumed_and_touched(repo: &Repository, work: &Path, e: &IndexEntry) -> bool {
+    e.is_assume_unchanged() && e.mode != 0o160000 && is_touched(repo, work, e)
+}
+
+/// The files and submodules of `target` outside the sparse patterns that the index does not
+/// have. Git enters them with the skip-worktree bit and leaves alone what stands there, which
+/// is not tracked (measured, git 2.43.0 and 2.56.1).
+pub(crate) fn new_outside<'a>(
+    repo: &Repository,
+    work: &Path,
+    prior: impl Iterator<Item = &'a str>,
+    target: &HashMap<String, TreeFile>,
+) -> CliResult<HashMap<String, IndexEntry>> {
+    let known: HashSet<&str> = prior.collect();
+    outside(repo, work, target, |path| !known.contains(path))
+}
+
+/// The same for a hard reset, which also leaves a directory in the place of a file that the
+/// index has, and what stands in the place of a submodule.
+pub(crate) fn left_outside(
+    repo: &Repository,
+    work: &Path,
+    prior: &[IndexEntry],
+    target: &HashMap<String, TreeFile>,
+) -> CliResult<HashMap<String, IndexEntry>> {
+    let known = prior.iter().map(|e| {
+        (
+            e.path.as_str(),
+            e.is_assume_unchanged() && e.mode != 0o160000,
+        )
+    });
+    let known: HashMap<&str, bool> = known.collect();
+    outside(repo, work, target, |path| match known.get(path) {
+        None => true,
+        Some(is_assumed) => {
+            !is_assumed && (target[path].mode == 0o160000 || is_directory(work, path))
+        }
+    })
+}
+
+fn outside(
+    repo: &Repository,
+    work: &Path,
+    target: &HashMap<String, TreeFile>,
+    is_left: impl Fn(&str) -> bool,
+) -> CliResult<HashMap<String, IndexEntry>> {
+    let mut found = HashMap::new();
+    let left = target.iter().filter(|(path, _)| is_left(path));
+    for path in names_outside(repo, work, left.map(|(path, _)| path.as_str())) {
+        let f = &target[path];
+        let mut e = crate::cmd::working_tree::index_entry_for(repo, path, f.oid, f.mode)?;
+        crate::cmd::sparse_checkout::set_skip_worktree(&mut e, true);
+        found.insert(path.to_owned(), e);
+    }
+    Ok(found)
+}
+
+/// Those of `paths` that the sparse patterns leave out; none without a sparse checkout.
+pub(crate) fn names_outside<'a>(
+    repo: &Repository,
+    work: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> HashSet<&'a str> {
+    match SparseRules::of(repo) {
+        Some(rules) => paths.filter(|p| !rules.includes_at(work, p)).collect(),
+        None => HashSet::new(),
+    }
 }
 
 /// How a command words its refusal.
@@ -185,7 +346,8 @@ impl Refusal<'_> {
 /// The marked entries under `reset --hard`. Git leaves the file of such an entry to the user
 /// (#1013, #1553).
 pub(crate) struct Marks {
-    /// Entries that the target has as well, those with the skip-worktree bit, those whose file is
+    /// The new entries outside a sparse checkout ([`left_outside`]), and of the marked entries
+    /// that the target has as well those with the skip-worktree bit, those whose file is
     /// as recorded, and for the autostash all: neither the entry nor the file is touched, whatever
     /// stands in its place.
     pub leave: HashMap<String, IndexEntry>,
@@ -203,7 +365,7 @@ impl Marks {
         refusal: Refusal,
     ) -> CliResult<Self> {
         let mut marks = Self {
-            leave: HashMap::new(),
+            leave: left_outside(repo, work, prior, target)?,
             bits: HashMap::new(),
         };
         let mut touched = Vec::new();
@@ -213,7 +375,9 @@ impl Marks {
             let to = target.get(&e.path);
             let same = to.is_some_and(|f| f.oid == e.oid && f.mode == e.mode);
             let is_touched = is_touched(repo, work, e);
-            if !same && is_touched {
+            // What stands in the place of a submodule is no change of it.
+            let is_file = e.mode != 0o160000;
+            if !same && is_touched && is_file && !marks.leave.contains_key(&e.path) {
                 touched.push(e.path.as_str());
             }
             // A file that is as the index records it is not written again.

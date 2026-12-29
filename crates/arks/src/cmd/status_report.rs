@@ -121,6 +121,7 @@ struct WorktreeCheckCtx<'a> {
     sub_ignore: &'a SubmoduleIgnoreConfig,
     cli_ignore_submodules: Option<IgnoreSubmodules>,
     depth: u8,
+    present: bool,
 }
 
 type WorktreeEntryOutcome = (Option<(String, char)>, Option<(String, SubmoduleState)>);
@@ -129,15 +130,14 @@ fn check_worktree_entry(
     ctx: WorktreeCheckCtx<'_>,
     e: &arks_index::IndexEntry,
 ) -> CliResult<WorktreeEntryOutcome> {
-    // Assume-unchanged entries are taken as clean, as Git's `ie_match_stat` (#1013).
-    if e.is_skip_worktree() || e.is_sparse_dir() || e.is_assume_unchanged() {
+    if e.is_sparse_dir() || crate::cmd::marked::is_passed_over(e, ctx.present) {
         return Ok((None, None));
     }
     let abs_owned = (!ctx.cwd_is_work).then(|| ctx.work.join(&e.path));
     let abs: &Path = abs_owned.as_deref().unwrap_or_else(|| Path::new(&e.path));
-    let meta = fs::symlink_metadata(abs);
-    let Ok(meta) = meta else {
-        return Ok((Some((e.path.clone(), 'D')), None));
+    let Ok(meta) = fs::symlink_metadata(abs) else {
+        // Outside a sparse checkout no file is there: that is no deletion.
+        return Ok(((!e.is_skip_worktree()).then(|| (e.path.clone(), 'D')), None));
     };
     let ft = meta.file_type();
     if e.mode == 0o160000 {
@@ -180,10 +180,7 @@ fn check_worktree_entry(
             .into_owned()
     };
     let oid = RawObject::new(ObjectKind::Blob, bytes).oid(ctx.format)?;
-    if oid != e.oid {
-        return Ok((Some((e.path.clone(), 'M')), None));
-    }
-    Ok((None, None))
+    Ok(((oid != e.oid).then(|| (e.path.clone(), 'M')), None))
 }
 
 enum IdxChild<'a> {
@@ -595,13 +592,14 @@ pub(crate) fn collect_inner(
         sub_ignore: &sub_ignore,
         cli_ignore_submodules,
         depth,
+        present: crate::cmd::marked::are_present_files_looked_at(repo),
     };
     let mut submodule_states: BTreeMap<String, SubmoduleState> = BTreeMap::new();
     let mut untracked = Vec::new();
     let stage0: Vec<&arks_index::IndexEntry> = index
         .entries
         .iter()
-        .filter(|e| e.stage() == 0 && !e.is_skip_worktree() && !e.is_sparse_dir())
+        .filter(|e| e.stage() == 0 && !e.is_sparse_dir())
         .collect();
 
     if stage0.len() >= 256 {
@@ -1105,6 +1103,7 @@ mod tests {
             sub_ignore: &sub_ignore,
             cli_ignore_submodules: None,
             depth: 0,
+            present: false,
         };
         assert_eq!(check_worktree_entry(ctx, &skipped).unwrap(), (None, None));
         assert_eq!(

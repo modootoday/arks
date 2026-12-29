@@ -660,25 +660,9 @@ pub const WORKTREE__PRUNE: &[OptDef] = &[
 pub const WORKTREE__REMOVE: &[OptDef] = &[o("force", 'f', No, true)];
 
 // Subcommands whose `-h` prints no option list: names from the git manual
-// pages (git-sparse-checkout, git-mailsplit, git-bisect, git-stash).
+// pages (git-sparse-checkout, git-mailsplit, git-stash).
 pub const SPARSE_CHECKOUT__ADD: &[OptDef] =
     &[o("skip-checks", ' ', No, false), o("stdin", ' ', No, false)];
 
 pub const SPARSE_CHECKOUT__REAPPLY: &[OptDef] =
     &[o("cone", ' ', No, true), o("sparse-index", ' ', No, true)];
-
-pub const BISECT__START: &[OptDef] = &[
-    o("term-new", ' ', Req, false),
-    o("term-bad", ' ', Req, false),
-    o("term-old", ' ', Req, false),
-    o("term-good", ' ', Req, false),
-    o("no-checkout", ' ', No, false),
-    o("first-parent", ' ', No, false),
-];
-
-pub const BISECT__TERMS: &[OptDef] = &[
-    o("term-good", ' ', No, false),
-    o("term-old", ' ', No, false),
-    o("term-bad", ' ', No, false),
-    o("term-new", ' ', No, false),
-];

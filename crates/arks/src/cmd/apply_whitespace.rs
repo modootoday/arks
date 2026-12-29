@@ -1,4 +1,4 @@
-//! `apply`: what happens to added lines with a whitespace error.
+//! `apply`: what happens to lines with a whitespace error.
 //!
 //! Cite: <https://git-scm.com/docs/git-apply> (`--whitespace`) and
 //! <https://git-scm.com/docs/git-config> (`apply.whitespace`). When git refuses and how it
@@ -7,7 +7,7 @@
 use super::whitespace::{WhitespaceRules, is_blank, last_value};
 use crate::error::{CliError, CliResult};
 use arks_config::ConfigSet;
-use arks_object::{FilePatch, Hunk, HunkLine, apply_hunks};
+use arks_object::{Applied, FilePatch, Hunk, HunkLine, Mending, apply_mending};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -40,60 +40,84 @@ impl Action {
 /// The whitespace errors of a run.
 pub(crate) struct Whitespace {
     action: Action,
+    ignores_blanks: bool,
     errors: usize,
     fixed: usize,
 }
 
 impl Whitespace {
-    pub(crate) fn new(action: Action) -> Self {
+    /// `ignores_blanks` is `--ignore-whitespace`, which has a comparison of its own.
+    pub(crate) fn new(action: Action, ignores_blanks: bool) -> Self {
         Self {
             action,
+            ignores_blanks,
             errors: 0,
             fixed: 0,
         }
     }
 
-    /// Count the added lines of `patch` that have an error, and mend them if that is asked for.
-    /// When the patch has an old line with a carriage return at its end, that is no error in the
-    /// lines after it, and every added line of the file keeps its own.
-    pub(crate) fn check_lines(&mut self, patch: &mut FilePatch, rules: &mut WhitespaceRules) {
-        if self.action == Action::Ignore {
-            return;
-        }
-        for line in patch.hunks.iter().flat_map(|hunk| &hunk.lines) {
-            match line {
-                HunkLine::Add(line) => self.errors += usize::from(rules.judge(line).is_error),
-                HunkLine::Context(line) | HunkLine::Del(line) => {
-                    rules.cr_at_eol |= line.ends_with(b"\r\n");
+    /// Count the lines of `patch` that have an error, and give the rules for its file: when the
+    /// patch has an old line with a carriage return at its end, that is no error from there on.
+    pub(crate) fn check_lines(
+        &mut self,
+        patch: &FilePatch,
+        rules: WhitespaceRules,
+        is_reversed: bool,
+    ) -> WhitespaceRules {
+        let mut rules = rules;
+        let lines = patch.hunks.iter().flat_map(|hunk| &hunk.lines);
+        let mut added = Vec::new();
+        for line in lines {
+            let (text, counts) = match line {
+                HunkLine::Add(text) => {
+                    added.push(text);
+                    (text, true)
                 }
+                HunkLine::Context(text) => (text, self.action == Action::Fix && !is_reversed),
+                HunkLine::Del(text) => (text, false),
+            };
+            if !matches!(line, HunkLine::Add(_)) && text.ends_with(b"\r\n") {
+                rules.cr_at_eol = true;
+            }
+            if counts && self.action != Action::Ignore {
+                self.errors += usize::from(rules.judge(text).is_error);
             }
         }
-        if self.action != Action::Fix {
-            return;
+        if self.action == Action::Fix {
+            // Git does not count a line that loses only its carriage return.
+            let is_mended = |line: &&&Vec<u8>| {
+                let mended = rules.judge(line).fixed;
+                mended != ***line && Some(mended) != without_return(line)
+            };
+            self.fixed += added.iter().filter(is_mended).count();
         }
-        for line in patch.hunks.iter_mut().flat_map(|hunk| &mut hunk.lines) {
-            let HunkLine::Add(line) = line else { continue };
-            let fixed = rules.judge(line).fixed;
-            if fixed != *line {
-                *line = fixed;
-                self.fixed += 1;
-            }
-        }
+        rules
+    }
+
+    /// Apply `patch` to `old`, and mend the lines if that is asked for.
+    pub(crate) fn apply(&self, old: &[u8], patch: &FilePatch, rules: &WhitespaceRules) -> Applied {
+        let mending = Mending {
+            mend: &|line| rules.judge(line).fixed,
+            has_mended_context: !self.ignores_blanks,
+            has_blank_end: rules.blank_at_eof,
+        };
+        apply_mending(old, patch, (self.action == Action::Fix).then_some(&mending))
     }
 
     /// Count the blank lines that `patch` adds at the end of the file, once for all, and give
-    /// the file without them if they are to be mended. `new` is `old` with the patch.
+    /// the file without them if they are to be mended. `applied` is `old` with the patch.
     pub(crate) fn check_end(
         &mut self,
         old: &[u8],
         patch: &FilePatch,
-        new: Vec<u8>,
+        applied: Applied,
         rules: &WhitespaceRules,
     ) -> Vec<u8> {
+        let new = applied.content;
         let Some((last, others)) = patch.hunks.split_last() else {
             return new;
         };
-        if self.action == Action::Ignore || !rules.blank_at_eof || !is_at_end(old, last, &new) {
+        if self.action == Action::Ignore || !rules.blank_at_eof || !applied.is_at_end {
             return new;
         }
         let Some(shorter) = without_blank_end(last) else {
@@ -109,7 +133,12 @@ impl Whitespace {
             hunks,
             ..patch.clone()
         };
-        apply_hunks(old, &mended).unwrap_or(new)
+        let mended = self.apply(old, &mended, rules);
+        if mended.rejected.is_empty() {
+            mended.content
+        } else {
+            new
+        }
     }
 
     /// Git writes nothing then.
@@ -145,20 +174,11 @@ impl Whitespace {
     }
 }
 
-/// Whether `hunk`, the last one of a patch, reaches the end of the file.
-fn is_at_end(old: &[u8], hunk: &Hunk, new: &[u8]) -> bool {
-    let (mut before, mut after) = (Vec::new(), Vec::new());
-    for line in &hunk.lines {
-        match line {
-            HunkLine::Context(line) => {
-                before.extend_from_slice(line);
-                after.extend_from_slice(line);
-            }
-            HunkLine::Del(line) => before.extend_from_slice(line),
-            HunkLine::Add(line) => after.extend_from_slice(line),
-        }
-    }
-    old.ends_with(&before) && new.ends_with(&after)
+/// `line` without a carriage return at its end, if it has one.
+fn without_return(line: &[u8]) -> Option<Vec<u8>> {
+    let end: &[u8] = if line.ends_with(b"\n") { b"\n" } else { b"" };
+    let body = line[..line.len() - end.len()].strip_suffix(b"\r")?;
+    Some([body, end].concat())
 }
 
 /// `hunk` without the blank lines it adds at its end; `None` if there are none.

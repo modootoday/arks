@@ -84,6 +84,7 @@ impl FilesystemRefStore {
                 | "CHERRY_PICK_HEAD"
                 | "REVERT_HEAD"
                 | "BISECT_LOG"
+                | "BISECT_HEAD"
                 | "AUTO_MERGE"
         ) || name.starts_with("refs/bisect/")
             || name.starts_with("refs/worktree/")

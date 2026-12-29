@@ -11,7 +11,6 @@
 //!
 //! Primary: <https://git-scm.com/docs/git-patch-id>.
 
-use crate::cmd::diffcore::emit::pair_is_binary;
 use crate::cmd::diffcore::options::{Detect, DiffOptions};
 use crate::cmd::diffcore::xdiff::{self, HunkOpts, Op};
 use crate::cmd::diffcore::{self, Content, MODE_GITLINK, Pair, Side};
@@ -347,7 +346,7 @@ fn hash_pair(content: &Content<'_>, pair: &Pair, add: &mut dyn FnMut(&[u8])) -> 
         })
     };
     let (a, b) = (bytes(&pair.old)?, bytes(&pair.new)?);
-    if pair_is_binary(content, pair, &a, &b) {
+    if content.pair_is_binary(pair, &a, &b) {
         for side in [&pair.old, &pair.new] {
             let name = side.as_ref().map(|s| content.oid(s)).transpose()?;
             add(name

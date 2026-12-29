@@ -109,12 +109,16 @@ fn checkout_tree_except(
         &mut gitlink_rels,
     )?;
     for job in &mut jobs {
-        if let CheckoutJob::Write { rel, .. } = job
-            && let Some(entry) = leave.get(rel)
-        {
+        let rel = match &*job {
+            CheckoutJob::Write { rel, .. } => rel,
+            CheckoutJob::Keep(e) if e.mode == 0o160000 => &e.path,
+            CheckoutJob::Keep(_) => continue,
+        };
+        if let Some(entry) = leave.get(rel) {
             *job = CheckoutJob::Keep(entry.clone());
         }
     }
+    gitlink_rels.retain(|rel| !leave.contains_key(rel));
     for link_ci in &symlink_paths_ci {
         if dir_prefixes_ci.contains(link_ci) {
             return Err(RemoteError::Protocol(format!(

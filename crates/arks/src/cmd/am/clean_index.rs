@@ -3,7 +3,7 @@
 //! Cite: <https://git-scm.com/docs/git-am>.
 
 use crate::cmd::merge_engine::edited;
-use crate::cmd::merge_reset::merge_reset_tree;
+use crate::cmd::merge_reset::{Asks, merge_reset_tree};
 use crate::cmd::working_tree::stat_entry;
 use crate::error::CliResult;
 use crate::util::{read_index, write_index};
@@ -18,7 +18,7 @@ use std::path::Path;
 pub(crate) fn clean_index(repo: &Repository, work: &Path, target: &Oid) -> CliResult<()> {
     let _lock = crate::index_lock::keep(repo)?;
     refresh(repo, work)?;
-    merge_reset_tree(repo, work, target, "failed to clean index")
+    merge_reset_tree(repo, work, target, Asks::Back, "failed to clean index")
 }
 
 /// Unlike `reset --merge`, `am` looks first whether a file with another time is really edited.

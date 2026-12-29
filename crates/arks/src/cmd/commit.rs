@@ -11,9 +11,11 @@
 use crate::cmd::commit_amend::{leaves_nothing, show_nothing};
 use crate::cmd::commit_at_stop;
 use crate::cmd::commit_author::GivenAuthor;
+use crate::cmd::commit_cleanup;
 use crate::cmd::commit_lock::CommitLock;
 use crate::cmd::commit_paths::{
-    check_pathspecs_known, partial_commit_blocker, stage_named_paths, unmerged_files,
+    check_pathspecs_known, clear_assume_unchanged, partial_commit_blocker, stage_named_paths,
+    unmerged_files,
 };
 use crate::cmd::commit_staged::{
     HookIndex, Staged, after_pre_commit, keep_tree, move_head, staged, tree_of, tree_to_commit,
@@ -22,6 +24,8 @@ use crate::cmd::core::{add_signoff, cmd_add, pathspec_rel, print_commit_summary_
 use crate::cmd::dry_run_index::{self, DryRunIndex};
 use crate::cmd::hook_env::HookPlace;
 use crate::cmd::hook_points;
+use crate::cmd::marked;
+use crate::cmd::merge_heads;
 use crate::cmd::opt_parse::{Item, Mode, Parsed, parse, read_pathspec_file};
 use crate::cmd::shared::{commit_signature, committer_signature, resolve_rev};
 use crate::cmd::sign::{sign_commit, want_sign_commit};
@@ -98,10 +102,11 @@ pub(crate) fn with_notes(seed: &str, cleanup: Cleanup) -> String {
     }
     // Lines with `#` stay in the message here, so the notes stand below the line that ends it.
     if cleanup == Cleanup::Scissors {
-        text.push('\n');
-        text.push_str(trailers::SCISSORS);
-        text.push_str("\n# Do not modify or remove the line above.\n");
-        text.push_str("# Everything below it will be ignored.\n");
+        // A command that stopped may have written them.
+        if !text.contains(&commit_cleanup::cut_line()) {
+            text.push('\n');
+            text.push_str(&commit_cleanup::cut_line());
+        }
         return text;
     }
     text.push_str("\n# Please enter the commit message for your changes.");
@@ -208,10 +213,8 @@ fn opts_from(p: &Parsed) -> CliResult<Opts> {
             "--reset-author can be used only with -C, -c or --amend.",
         ));
     }
-    let cleanup = match p.value("cleanup") {
-        Some(v) => trailers::parse_cleanup(&v)?,
-        None => Cleanup::Default,
-    };
+    let config = crate::util::settings(&open_repo()?);
+    let cleanup = commit_cleanup::mode(&config, p.value("cleanup").as_deref())?;
     let mut pathspecs = p.args();
     pathspecs.extend(p.after_dashdash());
     if let Some(f) = p.value("pathspec-from-file") {
@@ -489,32 +492,6 @@ pub(super) fn tree_map(
     Ok(v.into_iter().map(|e| (e.path, e.oid)).collect())
 }
 
-/// Paths named to `commit` are taken from the work tree even when marked
-/// assume-unchanged, and lose the bit, as Git (#1013).
-fn clear_assume_unchanged(pathspecs: &[String]) -> CliResult<()> {
-    let repo = open_repo()?;
-    let mut index = read_index_raw(&repo)?;
-    if !index.entries.iter().any(|e| e.is_assume_unchanged()) {
-        return Ok(());
-    }
-    let work = work_tree(&repo)?;
-    let specs = pathspecs
-        .iter()
-        .map(|p| pathspec_rel(&work, p))
-        .collect::<CliResult<Vec<_>>>()?;
-    let mut changed = false;
-    for e in &mut index.entries {
-        if e.is_assume_unchanged() && crate::cmd::log_format::path_in_specs(&e.path, &specs) {
-            e.flags &= !arks_index::CE_VALID;
-            changed = true;
-        }
-    }
-    if changed {
-        crate::util::write_index(&repo, &index)?;
-    }
-    Ok(())
-}
-
 /// Stage what the commit takes and return the index entries to commit (plus the
 /// original `Index` when committing the full stage-0 index cleanly for `TREE` stamping).
 ///
@@ -554,7 +531,9 @@ fn prepare_index(o: &Opts, lock: &mut Option<CommitLock>) -> CliResult<Staged> {
         a.extend(o.pathspecs.iter().cloned());
         cmd_add(&a)?;
     } else if !o.pathspecs.is_empty() {
-        clear_assume_unchanged(&o.pathspecs)?;
+        if !o.include {
+            clear_assume_unchanged(&o.pathspecs)?;
+        }
         stage_named_paths(&o.pathspecs, o.include)?;
     }
     let repo = open_repo()?;
@@ -601,8 +580,11 @@ fn prepare_index(o: &Opts, lock: &mut Option<CommitLock>) -> CliResult<Staged> {
             let tree = crate::cmd::log_format::read_commit(&repo, &head)?.tree;
             crate::cmd::plumbing::flatten_tree_to_index(&repo, &tree, "", &mut entries)?;
         }
-        entries.retain(|e| !named(e));
-        entries.extend(index.entries.iter().filter(|e| named(e)).cloned());
+        let left = marked::not_taken(&repo, &work, &index.entries);
+        let taken = |e: &arks_index::IndexEntry| named(e) && !left.contains(e.path.as_str());
+        entries.retain(|e| !taken(e));
+        marked::keep_marks(&index.entries, &mut entries);
+        entries.extend(index.entries.iter().filter(|e| taken(e)).cloned());
         sort_entries(&mut entries);
         index.entries = entries;
     }
@@ -787,9 +769,11 @@ pub(super) fn scan_staged_commit_secrets(
     )))
 }
 
-/// The message as the commit has it: `seed` with its trailers, and after the hooks and the editor.
+/// `seed` with its trailers, after the hooks and the editor and before the clean-up.
 fn message_of(repo: &Repository, o: &Opts, seed: &Seed) -> CliResult<String> {
-    let mut text = seed.text.clone();
+    // What is added to the message stands above a line with scissors, in every mode.
+    let (text, below) = commit_cleanup::at_the_cut(&seed.text);
+    let mut text = text.to_string();
     if o.signoff {
         text = add_signoff(&text, false);
     }
@@ -810,15 +794,21 @@ fn message_of(repo: &Repository, o: &Opts, seed: &Seed) -> CliResult<String> {
             .collect::<CliResult<Vec<_>>>()?;
         text = trailers::process(&text, &new, &trailers::Opts::default());
     }
+    text.push_str(below);
     prepare_message(repo, o, seed, &mut text)?;
-    let edited = seed.editor && editor_command().is_some();
     if seed.editor {
         let raw = run_editor(repo, &text, o.cleanup)?;
         text = raw;
     }
     // The hook gets the message with its comments; the clean-up comes last.
     crate::cmd::hooks::run_commit_msg_hook(repo, o.no_verify, &mut text)?;
-    let message = trailers::cleanup(&text, o.cleanup, edited);
+    Ok(text)
+}
+
+/// The message as the commit has it, or a refusal when there is none.
+fn clean_message(o: &Opts, seed: &Seed, text: &str) -> CliResult<String> {
+    let edited = seed.editor && editor_command().is_some();
+    let message = trailers::cleanup(text, o.cleanup, edited);
     if message.trim().is_empty() && !o.allow_empty_message {
         return Err(CliError::Exit(
             1,
@@ -885,19 +875,14 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
         prepare_index(&o, &mut lock)?
     };
     let mut repo = open_repo()?;
-    let merge_heads: Vec<Oid> = fs::read_to_string(repo.git_dir().join("MERGE_HEAD"))
-        .map(|t| {
-            t.lines()
-                .filter_map(|l| Oid::from_hex(l.trim()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let merge_heads = merge_heads::read(&repo);
+    let is_merge = merge_heads != Ok(None);
     let first = tree_of(&mut repo, &entries)?;
     if let Some(index) = &index {
         keep_tree(&repo, index, &first);
     }
     let lock = lock.and_then(CommitLock::after_writing);
-    let may_be_empty = !merge_heads.is_empty() || o.allow_empty || reword;
+    let may_be_empty = is_merge || o.allow_empty || reword;
     let paths = !o.pathspecs.is_empty() && !o.include && !o.patch && !o.interactive;
     let whole = o.pathspecs.is_empty();
     let staged_now = !reword && stages(&o);
@@ -926,13 +911,6 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     }
     let after = after.filter(|_| !reword);
     let tree = tree_to_commit(&mut repo, first, after, &entries)?;
-    let parents: Vec<Oid> = match &prev {
-        Some(c) => c.parents.clone(),
-        None => head
-            .into_iter()
-            .chain(merge_heads.iter().copied())
-            .collect(),
-    };
     scan_staged_commit_secrets(&repo, &tree, head.as_ref())?;
     // Message.
     let Some(seed) = seed else {
@@ -941,7 +919,14 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
             "Aborting commit due to empty commit message.".into(),
         ));
     };
-    let message = message_of(&repo, &o, &seed)?;
+    let text = message_of(&repo, &o, &seed)?;
+    // Git reads `MERGE_HEAD` here, behind the hooks and the editor.
+    let sides = merge_heads.map_err(CliError::fatal)?.unwrap_or_default();
+    let parents: Vec<Oid> = match &prev {
+        Some(c) => c.parents.clone(),
+        None => merge_heads::parents(&repo, head, sides)?,
+    };
+    let message = clean_message(&o, &seed, &text)?;
     // Author.
     let picked = commit_at_stop::picked(&repo)?;
     let mut author = author_before_options(&repo, &o, picked.as_ref(), prev.as_ref())?;
@@ -965,7 +950,7 @@ pub fn cmd_commit(args: &[String]) -> CliResult<()> {
     let coid = repo.store_mut().put(format, &cobj)?;
     let what = if prev.is_some() {
         "commit (amend)"
-    } else if !merge_heads.is_empty() {
+    } else if is_merge {
         "commit (merge)"
     } else if picked.is_some() {
         "commit (cherry-pick)"
