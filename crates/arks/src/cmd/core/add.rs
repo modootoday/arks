@@ -181,15 +181,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             select_all_tracked = true;
             // Unmerged paths have no stage-0 entry; `-u` resolves them from the
             // working tree like `-A` does (git-add(1) `-u`; #1003).
-            let mut prev_unmerged = "";
-            for e in &index.entries {
-                if e.stage() != 0 && e.path != prev_unmerged {
-                    prev_unmerged = &e.path;
-                    if stage0_exact(&index.entries, &e.path).is_none() {
-                        new_paths.push(e.path.clone());
-                    }
-                }
-            }
+            new_paths.extend(only_unmerged(&index.entries));
         } else {
             for (idx, e) in index.entries.iter().enumerate() {
                 if !crate::cmd::log_format::path_in_specs(&e.path, &specs) {
@@ -225,15 +217,7 @@ pub fn cmd_add(args: &[String]) -> CliResult<()> {
             select_all_tracked = true;
             matched_tracked = index.entries.iter().any(|e| e.stage() == 0);
             if !update {
-                let mut prev_unmerged = "";
-                for e in &index.entries {
-                    if e.stage() != 0 && e.path != prev_unmerged {
-                        prev_unmerged = &e.path;
-                        if stage0_exact(&index.entries, &e.path).is_none() {
-                            new_paths.push(e.path.clone());
-                        }
-                    }
-                }
+                new_paths.extend(only_unmerged(&index.entries));
             }
         } else {
             let prefix = format!("{rel}/");
@@ -638,6 +622,13 @@ pub(crate) fn refuse_empty_pathspec(p: &str) -> CliResult<()> {
         ));
     }
     Ok(())
+}
+
+/// The paths that have only the entries of a conflict.
+fn only_unmerged(entries: &[IndexEntry]) -> impl Iterator<Item = String> + '_ {
+    let paths = entries.chunk_by(|a, b| a.path == b.path);
+    let unmerged = paths.filter(|of| of.iter().all(|e| e.stage() != 0));
+    unmerged.map(|of| of[0].path.clone())
 }
 
 /// The path below the top of the work tree that a pathspec names (`.` at the top gives
